@@ -651,8 +651,9 @@ library address, and all five are verified on chainscan. The 2026-11-24 set
 (the TrustRegistry impl, beacon and proxy; AgenticID 1.4.0,
 VerifiedFeedbackRegistry 1.3.0, FeedbackBatcher v5) was deployed by the same
 key, which holds no role on it either; each runtime is identical to
-testnet's apart from its immutables. None of the six is verified on
-chainscan yet (read 2026-11-30).
+testnet's apart from its immutables, and all six are verified on chainscan
+(2026-11-30, `script/verify.sh` for the three proxies' stacks; the batcher
+with the same helper).
 
 **TrustRegistry lists (read on chain 2026-11-30).** One vault `multicall` on
 2026-11-24 (tx `0xf01bfc45810119fea6d947dafe8f5a348680e16bd88b3c3ddce02201a2eb297c`,
@@ -749,10 +750,10 @@ version's beacon upgrade executed, or when the proxy was deployed at it):
 > 1.1.0), are built with the current
 > settings (solc 0.8.38, runs 1, Cancun, `bytecode_hash = "none"`;
 > UPGRADING.md §1). Every dev and test impl, both of their FeedbackBatcher v5
-> deployments, every mainnet impl up to 1.3.0 and all three libraries are
-> verified on chainscan with the settings they were built with (the 1.3.0
-> impls with their library's link address; read 2026-11-24); mainnet's
-> 2026-11-24 set is not yet (§6.2m). The
+> deployments, every mainnet impl and all three libraries are verified on
+> chainscan with the settings they were built with (the 1.3.0 impls with
+> their library's link address; read 2026-11-24, mainnet's 2026-11-24 set
+> verified 2026-11-30). The
 > deprecated fork's source reads **1.3.0** only because a shared base changed
 > under it; it is never to be deployed, and its deployed 1.2.0 instances are
 > paused. Policy-mode cloning (issue #133) shipped as the **CloneGate
@@ -1279,8 +1280,7 @@ Changelog:
     guardian the vault), VerifiedFeedbackRegistry 1.3.0, FeedbackBatcher v5**
     (2026-11-28; §6.2m): the 1.2-era and older image hashes were dropped by
     the migration. Left: delist the four 0.4 images once their transition
-    period ends (2027-01-04 09:00 UTC, `releases/mainnet.json`), and verify
-    the 2026-11-24 contracts on chainscan.
+    period ends (2027-01-04 09:00 UTC, `releases/mainnet.json`).
   - **Recommended (not verifiable from chain):** a Fordefi approval policy
     that requires a human quorum for any vault transaction targeting the
     governance contracts (AgenticID / VerifiedFeedbackRegistry /
