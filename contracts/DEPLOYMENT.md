@@ -431,7 +431,9 @@ constructor argument. Browser
 > 1.4.0 with TrustRegistry 1.1.0, VerifiedFeedbackRegistry 1.3.0 and
 > FeedbackBatcher v5 on **2026-11-19** (§6.1). Every proxy `VERSION()` and
 > `beacon.implementation()` in §6.1 / §6.2 / §6.2m was re-read on chain
-> **2026-11-24** (§7).
+> **2026-11-24** (§7). Mainnet took AgenticID 1.4.0 with TrustRegistry 1.1.0,
+> VerifiedFeedbackRegistry 1.3.0 and FeedbackBatcher v5 on **2026-11-28**
+> (§6.2m, read back on chain the same day; its lists re-read **2026-11-30**).
 >
 > **Three canonical-bound environments run in parallel** — pick the set by env
 > (attestor `/config` values as of 2026-10-19):
@@ -587,7 +589,8 @@ Full stack via `Deploy.s.sol` (RPC `https://evmrpc.0g.ai`). **The production
 attestor `agentdna.0g.ai` (formerly `agenticid.0g.ai`, which still answers)
 serves this set** (§6 header).
 
-**Governance — as read on chain 2026-10-19, re-read 2026-11-03** (`owner()` /
+**Governance — as read on chain 2026-10-19, re-read 2026-11-03; the
+TrustRegistry as of 2026-11-30** (`owner()` /
 `pauser()` / `teeOracleAddress()` / `getMinDelay()` / `hasRole` /
 `pendingOwner()`, plus the Timelock's `RoleGranted` / `RoleRevoked` /
 `MinDelayChange` logs; `pendingOwner()` is zero on all three):
@@ -596,7 +599,13 @@ serves this set** (§6 header).
   **pauser** of all three, and the TEEDataVerifier **TEE oracle** =
   `0xc0603224dE8c3B910a4487368E476e19dC6127cF`, a **Fordefi MPC vault**
   (`cast codesize` = 0 — an MPC address looks like an EOA on chain). Admin
-  calls are direct vault calls, not timelocked (§1).
+  calls are direct vault calls, not timelocked (§1), except additions of
+  trust to the TrustRegistry (next item).
+- **TrustRegistry** `0xb9F8…57Af` (1.1.0): owner = the Timelock (accepted in
+  the AgenticID 1.4.0 batch, 2026-11-28), guardian = the vault. Listing a
+  version, trusting or binding an attestor and requiring instance binding are
+  vault-proposed Timelock operations that wait a day; delisting and removing
+  an attestor are direct vault calls (§1).
 - **Timelock** `0x399a…0cF7`: `minDelay = 86400` (1 day; raised from 0 on
   2026-10-16); PROPOSER + CANCELLER = the vault; EXECUTOR = `address(0)` (open
   execution). All four beacons are owned by the Timelock.
@@ -616,15 +625,17 @@ which mainnet-checklist items are satisfied and which remain.
 
 | Contract | Address |
 |---|---|
-| AgenticID proxy | `0x92F66386092883f738032c472424255362A2CC6d` (**1.3.0**, instance-bound attestors — beacon-upgraded 2026-11-02 straight from 1.1.0; §7) |
-| AgenticID impl / beacon | `0x2503f5B751A57d375F92A2eF7E879fa659c5b3c9` (links AttestorAppBindingLib `0xC786…A2ee`; previous: 1.1.0 `0xAa63e6B6260402F9f0bFA9Fe4Df749d44C588817`) / `0x882FCD3c3B7b32EB53B11886B024cf656456F21C` |
-| AttestorAppBindingLib (linked library — stateless, no proxy) | `0xC786e015D85B6B0028D219628b3E4e740908A2ee` (deployed 2026-10-28 with the 1.3.0 impl) |
-| VerifiedFeedback proxy | `0x666391a61f3980bF942CE8C3CC8DfD7f2F7b2f4C` (**1.2.0**, beacon-upgraded 2026-11-02, **upgrade block 49064412**; it had emitted no log before that block, so there are no pre-cut marks, §7; anchors canonical rep `0x8004BAa1…9b63`) |
-| VerifiedFeedback impl / beacon | `0xe8625870DB276850Ab150f772a77e5f3f229D79e` (previous: 1.1.0 `0x2943075CcC8123Ce31c1f7c8950Ac4371144FD31`) / `0x1C23A210806568bf0815c3289E56719325c36827` |
+| AgenticID proxy | `0x92F66386092883f738032c472424255362A2CC6d` (**1.4.0**, trust read from the TrustRegistry below — beacon-upgraded 2026-11-28 13:24 UTC, upgrade block 51673123, schedule `0x2b54009f7e2762c2fc144081d2cc6953f4b2628ee1bf899322c09a8db6c74c20`, execute `0x35e2eeb6c480236901ab2b954206beb0217b0a2ce9cb1adcefefc0badd9805bb`; 1.3.0 on 2026-11-02 straight from 1.1.0; §7) |
+| AgenticID impl / beacon | `0x817244A5dE2C438a11B01CF38f2ef0895d49FF99` (1.4.0: fixes TrustRegistry `0xb9F8…57Af` (`trustRegistry()`); no linked library; deploy `0x25c81a2d6bfbc7fd05989030fa91b4aba9fd1234c6ff2c7b32e0b972e39e9ad3`. Previous: 1.3.0 `0x2503f5B751A57d375F92A2eF7E879fa659c5b3c9` (links AttestorAppBindingLib `0xC786…A2ee`), 1.1.0 `0xAa63e6B6260402F9f0bFA9Fe4Df749d44C588817`) / `0x882FCD3c3B7b32EB53B11886B024cf656456F21C` |
+| AttestorAppBindingLib (linked library — stateless, no proxy) | `0xC786e015D85B6B0028D219628b3E4e740908A2ee` (deployed 2026-10-28 with the 1.3.0 impl; 1.4.0 links none) |
+| TrustRegistry proxy | `0xb9F81B6f89B88710c369c41bc0E985a07BF457Af` (**1.1.0**, guardian). Deployed 2026-11-24 (`DeployTrustRegistry.s.sol`, block 51229797, tx `0xbb588120c263c5f4e9ce7e81928205332e9f1a8b05ab886ec811709316190f01`); owner the Timelock since block 51673123 (the 1.4.0 batch accepted the transfer the vault proposed at block 51234018); guardian the vault. Lists below |
+| TrustRegistry impl / beacon | `0x98cCfb9cde41A5Cd7D8aB5da0C24aaFE25C200b0` (1.1.0, deploy `0x1b2a5f2a84fcab9a6f9f9ebaf3a800c53a41124eab9c7a1201ec75fd4d117f2c`) / `0x8B9231605eab105E38B0dd970aEbD43d16d976FD` (owned by the Timelock; deploy `0x8095c551f247f2711e4aeac07fc0c2f3f22863d52b554713afdfb28ffddd9e31`) |
+| VerifiedFeedback proxy | `0x666391a61f3980bF942CE8C3CC8DfD7f2F7b2f4C` (**1.3.0**, beacon-upgraded 2026-11-28 in the same batch as AgenticID 1.4.0, upgrade block 51673123; 1.2.0 on 2026-11-02, **upgrade block 49064412** — it had emitted no log before that block, so there are no pre-cut marks, §7; anchors canonical rep `0x8004BAa1…9b63`) |
+| VerifiedFeedback impl / beacon | `0x7814aEAa428d35c256e64FA2Ba8156fcC2D71bab` (1.3.0, deploy `0x9bb5ee4e22581b331439491f339dd255ec689f79dc35f3fc3e53745a8851753a`; previous: 1.2.0 `0xe8625870DB276850Ab150f772a77e5f3f229D79e`, 1.1.0 `0x2943075CcC8123Ce31c1f7c8950Ac4371144FD31`) / `0x1C23A210806568bf0815c3289E56719325c36827` |
 | CloneGate proxy | `0x1d33086b367a9dF4b4f4d7A29b35fC1187380303` (**1.1.0**, beacon-upgraded 2026-11-02, §7; a trusted attestor of AgenticID, bound to the attestor app, below) |
 | CloneGate impl / beacon | `0xf8f018E6a09b00EfA6B9f6810a4b3AFd20591034` (previous: 1.0.1 `0xfb7617A73eDc3C0a20B36e5744bb4fbED70A4E29`) / `0x941fAb5f87799F7EA60427a216A6386207CEc186` |
 | StandardCloneAuthorizer | `0xEa7C23874a7530C9dd42c6C2CDAa52Eab0E19FF9` |
-| FeedbackBatcher (no beacon) | `0x8FbB46AeDc21e1f5CD853d014F47642Fa65d80B8` (v4) |
+| FeedbackBatcher (no beacon) | `0x6dB5A2a9fe908FA3E83fD8d66aE1DCa6A510f794` (v5, deploy `0x765eabae2281942e2b081e2b0a088ff60274fef74587f7e7e4b9197f062e3e66`; the attestor names it since 2026-11-30; previous: v4 `0x8FbB46AeDc21e1f5CD853d014F47642Fa65d80B8`) |
 | TEEDataVerifier proxy | `0x6867b17d0092E8d497D1b5110484138285E4D1B2` (**1.2.0**, beacon-upgraded 2026-11-02, §7) |
 | TEEDataVerifier impl / beacon | `0xdA63c7920C371DBF6c5526c85EECd726bF0f18ec` (previous: 1.1.0 `0x6D82f34CD671E4593A7E3BCDa253B23a2722403a`) / `0xf74242B94dc958c3973Eb3e6219435c5956563fC` |
 | TimelockController | `0x399ab112B03104f20524Df0f9a4A2F0C199A0cF7` (`minDelay` 86400; proposer + canceller + admin = the vault, admin also self; open execution) |
@@ -636,9 +647,41 @@ which mainnet-checklist items are satisfied and which remain.
 The four 2026-10-28 impls and the library were deployed by `0x9C58…80Bb`,
 which holds no role on them or on this stack (the beacons belong to the
 Timelock); each runtime is identical to testnet's, AgenticID's up to its
-library address, and all five are verified on chainscan.
+library address, and all five are verified on chainscan. The 2026-11-24 set
+(the TrustRegistry impl, beacon and proxy; AgenticID 1.4.0,
+VerifiedFeedbackRegistry 1.3.0, FeedbackBatcher v5) was deployed by the same
+key, which holds no role on it either; each runtime is identical to
+testnet's apart from its immutables, and all six are verified on chainscan
+(2026-11-30, `script/verify.sh` for the three proxies' stacks; the batcher
+with the same helper).
 
-**Trusted attestors (AgenticID 1.3.0, read on chain 2026-11-03).**
+**TrustRegistry lists (read on chain 2026-11-30).** One vault `multicall` on
+2026-11-24 (tx `0xf01bfc45810119fea6d947dafe8f5a348680e16bd88b3c3ddce02201a2eb297c`,
+block 51234018) ran `MigrateTrust.s.sol` with `IMAGES` = the four 0.4 images
+(openclaw `0x287c697e…26c1fa`, hermes `0x84fbfa11…4fdb88`, prime-agent
+`0x871941eb…cb8704`, 0g-harness `0xb7febbbe…2a10cd`), copying the two bound
+attestors and instance binding, then `setGuardian(vault)` and
+`transferOwnership(Timelock)`. The Timelock batch that upgraded AgenticID and
+VerifiedFeedbackRegistry (scheduled by the vault on 2026-11-24, executed
+2026-11-28, txs in the table) first ran `acceptOwnership` and one `multicall`
+listing the four 0.5.0 images (`0xfe12743b…f45f`, `0xf647c3da…c3e7`,
+`0x529c5404…5fc9`, `0xe3bacac8…652c`), sealed `0x46531887…8b26` and harness
+`0xcf96343f…156d` (0.5.2). Sealed `0x616691cf…5df8` and harness
+`0x01ea5ca1…3494` for 0.5.3 came in a later Timelock operation: `scheduleBatch`
+by the vault on 2026-11-28 14:08 UTC (tx
+`0x9915f8676a2e7ecbb4f95c5e732a79592d5fcf915cc7588f6daae3c12d33863c`, block
+51676426, predecessor the 1.4.0 batch), `executeBatch` on 2026-11-30 01:38 UTC
+(tx `0xeccbc4f68ed44cc58ee0e804527d5dbab34dc00184855e62a96e32e4fa042e88`, block
+51834754). The registry lists eight image hashes (the four 0.4 and the four
+0.5.0), two sealed (latest `0x616691cf…5df8`) and two harness (latest
+`0x01ea5ca1…3494`). AgenticID 1.3.0's other seven image hashes (`0x4b6e11cd…`,
+`0x51dcccbf…`, `0x09b6cfd2…`, `0x7b2c5a8d…`, `0x9e0cebe3…`, `0xa77fdea3…`,
+`0xe91d01b8…`) are not listed: a container on one fails `/provision` until
+its owner resets it.
+
+**Trusted attestors (set on AgenticID 1.3.0, read on chain 2026-11-03; in
+the TrustRegistry since 2026-11-24, which AgenticID 1.4.0 reads since
+2026-11-28 — both still trusted there, read 2026-11-30).**
 `instanceBoundAttestorsRequired()` = `true` since 2026-11-03 01:47 UTC (tx
 `0x3f4af7aae5bf133de50bacd1871ff8a925b899aa25aa41c6df4ffb0f0dbe2512`, block
 49112339, by the vault). Two addresses are bound, both to TappRegistry
@@ -678,37 +721,39 @@ vault (`removeTrustedAttestor`, tx
 
 Current impl versions (`VERSION()` on every proxy and
 `beacon.implementation()` on every beacon read on chain 2026-11-24 on all
-three environments; the date is when that version's beacon upgrade executed,
-or when the proxy was deployed at it):
+three environments, mainnet again on 2026-11-28; the date is when that
+version's beacon upgrade executed, or when the proxy was deployed at it):
 
 | Contract | dev VERSION | test VERSION | mainnet VERSION |
 |---|---|---|---|
-| AgenticID | **1.4.0** (2026-11-12) | **1.4.0** (2026-11-19) | **1.3.0** (2026-11-02) |
-| TrustRegistry | **1.1.0** (2026-11-13) | **1.1.0** (deployed 2026-11-19) | — (AgenticID 1.3.0 reads none: `trustRegistry()` reverts) |
+| AgenticID | **1.4.0** (2026-11-12) | **1.4.0** (2026-11-19) | **1.4.0** (2026-11-28) |
+| TrustRegistry | **1.1.0** (2026-11-13) | **1.1.0** (deployed 2026-11-19) | **1.1.0** (deployed 2026-11-24) |
 | TEEDataVerifier | **1.2.0** (2026-10-21) | **1.2.0** (2026-10-23) | **1.2.0** (2026-11-02) |
 | AgenticIDReputationRegistry (deprecated) | **1.2.0**, paused | **1.2.0**, paused | — (not deployed) |
-| VerifiedFeedbackRegistry | **1.3.0** (2026-11-12) | **1.3.0** (2026-11-19) | **1.2.0** (2026-11-02) |
+| VerifiedFeedbackRegistry | **1.3.0** (2026-11-12) | **1.3.0** (2026-11-19) | **1.3.0** (2026-11-28) |
 | CloneGate | **1.1.0** (2026-10-21) | **1.1.0** (2026-10-23) | **1.1.0** (2026-11-02) |
 
-> Dev and test run the source's AgenticID **1.4.0** with TrustRegistry
-> **1.1.0** (AgenticID's `trustRegistry()`: dev `0x71b4…5b17`, test
-> `0xB667…Eb6f`; §6.2 / §6.1), VerifiedFeedbackRegistry **1.3.0** and
-> FeedbackBatcher v5 — dev since 2026-11-12 (TrustRegistry 1.1.0 since
-> 2026-11-13), test since 2026-11-19. Mainnet runs AgenticID **1.3.0**
-> (instance-bound attestors required, §6.2m) and VerifiedFeedbackRegistry
-> **1.2.0**, reached on 2026-11-02 with AgenticID straight from 1.1.0
-> (changelog entries below), and follows by UPGRADING.md "AgenticID 1.4.0".
+> All three environments run the source's AgenticID **1.4.0** with
+> TrustRegistry **1.1.0** (AgenticID's `trustRegistry()`: dev `0x71b4…5b17`,
+> test `0xB667…Eb6f`, mainnet `0xb9F8…57Af`; §6.2 / §6.1 / §6.2m),
+> VerifiedFeedbackRegistry **1.3.0** and FeedbackBatcher v5 — dev since
+> 2026-11-12 (TrustRegistry 1.1.0 since 2026-11-13), test since 2026-11-19,
+> mainnet since 2026-11-28 (from AgenticID 1.3.0 and VerifiedFeedbackRegistry
+> 1.2.0, reached there on 2026-11-02 with AgenticID straight from 1.1.0).
 > All three run TEEDataVerifier **1.2.0** and CloneGate **1.1.0**. Each
 > environment has its own impls (dev
 > and test deployed separately on the same chain). The 1.2.0 / 1.1.0 impls
 > are solc 0.8.24 builds (optimizer runs 200, via-IR — the `foundry.toml` of
 > `27aef57`); AgenticID 1.3.0 and its library, and the 1.4.0 set of dev and
 > test (AgenticID 1.4.0, TrustRegistry 1.0.0 / 1.1.0, VerifiedFeedbackRegistry
-> 1.3.0, FeedbackBatcher v5), are built with the current
+> 1.3.0, FeedbackBatcher v5) and mainnet's copy of that set (TrustRegistry
+> 1.1.0), are built with the current
 > settings (solc 0.8.38, runs 1, Cancun, `bytecode_hash = "none"`;
-> UPGRADING.md §1). Every impl, both FeedbackBatcher v5 deployments and all
-> three libraries are verified on chainscan with the settings they were built
-> with (the 1.3.0 impls with their library's link address; read 2026-11-24). The
+> UPGRADING.md §1). Every dev and test impl, both of their FeedbackBatcher v5
+> deployments, every mainnet impl and all three libraries are verified on
+> chainscan with the settings they were built with (the 1.3.0 impls with
+> their library's link address; read 2026-11-24, mainnet's 2026-11-24 set
+> verified 2026-11-30). The
 > deprecated fork's source reads **1.3.0** only because a shared base changed
 > under it; it is never to be deployed, and its deployed 1.2.0 instances are
 > paused. Policy-mode cloning (issue #133) shipped as the **CloneGate
@@ -720,7 +765,9 @@ Changelog:
 - **TrustRegistry 1.1.0 — dev beacon-upgraded 2026-11-13 (upgrade block
   65339219) and handed to the dev Timelock (block 65339465; §6.2); test
   deployed at 1.1.0 on 2026-11-19 (block 66429864) and handed to the test
-  Timelock (block 66432258; §6.1)** — a guardian,
+  Timelock (block 66432258; §6.1); mainnet deployed at 1.1.0 on 2026-11-24
+  (block 51229797) and handed to the mainnet Timelock (accepted at block
+  51673123; §6.2m)** — a guardian,
   so adding trust can wait for the Timelock while removing it does not (§1):
   `guardian` appended to the namespaced struct (zero until set, no
   reinitializer); `delist` and `removeTrustedAttestor` take the owner or the
@@ -732,7 +779,8 @@ Changelog:
   owner's alone, through the Timelock once it owns the registry.
 - **AgenticID 1.4.0 + TrustRegistry 1.0.0 — dev beacon-upgraded 2026-11-12
   (upgrade block 65156470; §6.2), test 2026-11-19 (upgrade block 66433234,
-  on TrustRegistry 1.1.0; §6.1)** — the trust
+  on TrustRegistry 1.1.0; §6.1), mainnet 2026-11-28 (upgrade block 51673123,
+  on TrustRegistry 1.1.0; §6.2m)** — the trust
   decisions move to a new beacon-proxied `TrustRegistry` (sealed/LAYERS.md
   §10): the attestor list with its app bindings and instance mode — same
   functions, events and errors as AgenticID 1.3.0 — plus code lists by kind
@@ -756,12 +804,15 @@ Changelog:
   read the same on AgenticID 1.3.0 and the registry) and after it (AgenticID
   read the registry; the kept hashes were listed, the dropped ones not). Test
   (2026-11-19) left `IMAGES` unset: the migration listed all 16 image hashes
-  AgenticID listed (§6.1). An
+  AgenticID listed (§6.1). Mainnet (2026-11-24) kept the four 0.4 images
+  (`IMAGES`) of its eleven; `MODE=check` passed after the copy and after the
+  upgrade (§6.2m). An
   environment's `IMAGES` keeps every image its containers may boot again
   (UPGRADING.md "AgenticID 1.4.0", step 0): a container on a dropped image
   fails `/provision` at its next boot until its owner resets it.
 - **VerifiedFeedbackRegistry 1.3.0 — dev beacon-upgraded 2026-11-12 (upgrade
-  block 65156596), test 2026-11-19 (upgrade block 66433488)** — versioned
+  block 65156596), test 2026-11-19 (upgrade block 66433488), mainnet
+  2026-11-28 (upgrade block 51673123)** — versioned
   ServeProofs
   (ServeProof v2, the 0g-harness layered runtime): `attestVersionedFeedback`
   takes a `VersionedServeProof` (version 2 only, else
@@ -771,7 +822,7 @@ Changelog:
   `sealedHash` / `harnessHash` (append-safe); new `VersionedFeedbackVerified`
   event and `getServeLayers` view. The v1 entry points, digest and events are
   unchanged. **FeedbackBatcher v5 — dev 2026-11-12 (`0x86e7…04D5`), test
-  2026-11-19 (`0x9ACb…b185`)** — adds
+  2026-11-19 (`0x9ACb…b185`), mainnet 2026-11-24 (`0x6dB5…f794`)** — adds
   `giveFeedbackAndAttestVersioned`; a new address, like every batcher change.
 - **AgenticID 1.3.0 — dev beacon-upgraded 2026-10-26, test 2026-10-27,
   mainnet 2026-11-02** — instance-bound trusted attestors (app identities,
@@ -1202,7 +1253,7 @@ Changelog:
 - The suite uses `CanonicalIdentityRegistryMock`; `CanonicalForkIntegration.t.sol`
   runs against the real registry when `FORK_RPC` is set.
 - **Mainnet checklist** (state of §6.2m as read on chain 2026-10-19, re-read
-  2026-11-03):
+  2026-11-03 and, for the 1.4.0 set, 2026-11-30):
   - **Done — owner / pauser / proposer / canceller moved to the Fordefi MPC
     vault `0xc060…27cF`** instead of the multisig this list originally asked
     for: no single private key; whether a transaction needs more than one
@@ -1223,9 +1274,13 @@ Changelog:
     and emits `TeeOracleUpdated`).
   - **Done — AgenticID 1.3.0, TEEDataVerifier / VerifiedFeedbackRegistry
     1.2.0, CloneGate 1.1.0** (2026-11-02): two-step ownership + setter guards,
-    the ServeProof cut and instance-bound attestors (§7, §6.2m). Left: remove
-    the attestor's old address-only entry and, once every agent has reset, the
-    old framework hashes.
+    the ServeProof cut and instance-bound attestors (§7, §6.2m). The
+    attestor's old address-only entry was removed on 2026-11-03.
+  - **Done — AgenticID 1.4.0, TrustRegistry 1.1.0 (owner the Timelock,
+    guardian the vault), VerifiedFeedbackRegistry 1.3.0, FeedbackBatcher v5**
+    (2026-11-28; §6.2m): the 1.2-era and older image hashes were dropped by
+    the migration. Left: delist the four 0.4 images once their transition
+    period ends (2027-01-04 09:00 UTC, `releases/mainnet.json`).
   - **Recommended (not verifiable from chain):** a Fordefi approval policy
     that requires a human quorum for any vault transaction targeting the
     governance contracts (AgenticID / VerifiedFeedbackRegistry /
