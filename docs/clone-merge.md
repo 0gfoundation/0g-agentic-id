@@ -75,7 +75,7 @@ clone's seal. The upstream does not need to be online.
 ## Merge flow
 
 ```
-1. start    the clone's owner starts a merge (CLI `merge`); the app shows
+1. start    the clone's owner starts a merge (CLI `/merge`); the app shows
             when the upstream has a newer version
 2. check    the clone's sealed reads mergeAllowed(clone) on chain; no → stop
 3. pull     base version + the upstream's current version → decrypt into a
@@ -121,4 +121,4 @@ safety and merges the files both sides changed.
 | attestor | owner-mode clones through `cloneFrom`; lineage backfill at every worker start (nothing before CloneGate 1.2.0); `POST /merge/keys`: the source's current keys re-sealed to the clone when `mergeAllowed` says yes |
 | sealed | `upstream` item; merge check; pending area and change list; merge commit |
 | 0g-harness | merge background task; keeping an upstream memory item's `trusted_by` |
-| SDK / CLI | `merge` command; "upstream has a newer version", from the source's iData on chain against the clone's `upstream` item |
+| SDK / CLI | `mergeUpstream`, `upstreamMergeStatus`, `upstreamOf`; the CLI's `/merge [status]` in an agent's session; "upstream has a newer version" on entering a clone's session, from the source's iData on chain against the clone's `upstream` item |

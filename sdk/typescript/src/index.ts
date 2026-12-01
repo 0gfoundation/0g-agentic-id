@@ -128,6 +128,9 @@ export {
 export type { BuildServeProofHashParams, BuildServeProofSigningHashParams, ServeProofLayers } from './ServeProof';
 export { TRUST_KINDS, trustRegistryOf, isListed, listedHashes } from './TrustRegistry';
 export type { TrustKind } from './TrustRegistry';
+// ── Clone upstream merge (docs/clone-merge.md) ──
+export { MERGE_END_STATES, UPSTREAM_ROLE, mergeEnded, mergeStatusOf, upstreamDigest, upstreamRecordOf } from './UpstreamMerge';
+export type { MergeState, MergeStatus, UpstreamInfo } from './UpstreamMerge';
 export { taskHashOf, requestUriOf, requestUriCandidates } from './taskHash';
 
 // ── Types ──

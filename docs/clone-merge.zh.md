@@ -64,7 +64,7 @@ seal）。seal 私钥只在 sealed 手里，agent 以另一个用户运行，读
 ## 合并流程
 
 ```
-1. 发起   克隆体的主人发起合并（CLI `merge`）；上游有新版本时 app 会提示
+1. 发起   克隆体的主人发起合并（CLI `/merge`）；上游有新版本时 app 会提示
 2. 检查   克隆体的 sealed 读链上的 mergeAllowed(克隆体)；否 → 停止
 3. 拉取   基准版本 + 上游当前版本 → 解密到沙盒里只读的待处理区
 4. 合并   按文件三方合并（见下）；agent 作为后台任务运行，给主人一份总结
@@ -101,4 +101,4 @@ seal）。seal 私钥只在 sealed 手里，agent 以另一个用户运行，读
 | attestor | 主人模式克隆改走 `cloneFrom`；worker 每次启动时补记血统（CloneGate 1.2.0 之前不做）；`POST /merge/keys`：`mergeAllowed` 同意时把来源当前的钥匙重新封给克隆体 |
 | sealed | `upstream` 项；合并检查；待处理区和改动清单；合并提交 |
 | 0g-harness | 合并后台任务；保留上游记忆条目的 `trusted_by` |
-| SDK / CLI | `merge` 命令；对比来源链上的 iData 和克隆体的 `upstream` 项，显示"上游有新版本" |
+| SDK / CLI | `mergeUpstream`、`upstreamMergeStatus`、`upstreamOf`；CLI 在 agent 会话里的 `/merge [status]`；进入克隆体的会话时，对比来源链上的 iData 和克隆体的 `upstream` 项，显示"上游有新版本" |

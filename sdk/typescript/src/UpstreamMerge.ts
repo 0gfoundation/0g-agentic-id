@@ -1,0 +1,146 @@
+/**
+ * @file UpstreamMerge.ts
+ * @description A clone's upstream merge (docs/clone-merge.md): a clone takes
+ * in its source's later versions without losing its own changes. Two views:
+ *
+ *   - the container's: the status sealed reports on `GET /_seal/merge`
+ *     ({@link MergeStatus}; sealed/internal/merge/status.go);
+ *   - the chain's: the clone's `upstream` iData entry names the source and a
+ *     digest of the source version last merged, so whether the source has
+ *     moved on is read from the chain alone ({@link upstreamDigest},
+ *     {@link upstreamRecordOf}; sealed/internal/uploader/upstream.go).
+ */
+
+import { concat, keccak256, type Hash } from 'viem';
+
+/** Where a merge stands; the last three are end states. */
+export type MergeState = 'checking' | 'pulling' | 'merging' | 'applying' | 'committed' | 'nothing-new' | 'failed';
+
+/** The states a merge ends in. */
+export const MERGE_END_STATES: readonly MergeState[] = ['committed', 'nothing-new', 'failed'];
+
+/** Whether `state` is an end state (anything else: the merge still runs). */
+export function mergeEnded(state: string): boolean {
+  return (MERGE_END_STATES as readonly string[]).includes(state);
+}
+
+/**
+ * The current or last merge on an agent's container. `reason` says why a
+ * merge failed; `summary` is the merge task's report (written by the agent:
+ * clean it before printing it) or what a merge with nothing for the agent
+ * did; `note` what the merge could not use; `units` how many units code took
+ * as they are (`auto`) and how many the agent merges (`agent`). Times are
+ * unix seconds. A runtime newer than this SDK may report a state it does not
+ * name; it is passed on as it is.
+ */
+export interface MergeStatus {
+  mergeId: string;
+  state: MergeState;
+  reason?: string;
+  sourceAgentId?: bigint;
+  /** The 0g-harness task the agent merges in (`/tasks`), from `merging` on. */
+  taskId?: string;
+  startedAt: number;
+  updatedAt: number;
+  summary?: string;
+  note?: string;
+  units?: { auto: number; agent: number };
+}
+
+function str(v: unknown): string | undefined {
+  return typeof v === 'string' && v.length > 0 ? v : undefined;
+}
+
+function num(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+}
+
+/** A positive decimal agentId, as sealed writes one. */
+function decimalId(v: unknown): bigint | undefined {
+  return typeof v === 'string' && /^[1-9]\d*$/.test(v) ? BigInt(v) : undefined;
+}
+
+/** A merge status from the container's JSON; null when it is none. */
+export function mergeStatusOf(raw: unknown): MergeStatus | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const mergeId = str(r.merge_id);
+  const state = str(r.state);
+  if (!mergeId || !state) return null;
+  const st: MergeStatus = { mergeId, state: state as MergeState, startedAt: num(r.started_at), updatedAt: num(r.updated_at) };
+  const reason = str(r.reason);
+  if (reason) st.reason = reason;
+  const source = decimalId(r.source_agent_id);
+  if (source !== undefined) st.sourceAgentId = source;
+  const taskId = str(r.task_id);
+  if (taskId) st.taskId = taskId;
+  const summary = str(r.summary);
+  if (summary) st.summary = summary;
+  const note = str(r.note);
+  if (note) st.note = note;
+  const u = r.units as { auto?: unknown; agent?: unknown } | null | undefined;
+  if (u && typeof u === 'object') st.units = { auto: num(u.auto), agent: num(u.agent) };
+  return st;
+}
+
+/** The role of a clone's upstream record in its iData. */
+export const UPSTREAM_ROLE = 'upstream';
+
+const HASH32 = /^0x[0-9a-fA-F]{64}$/;
+
+/**
+ * keccak256 of the dataHashes concatenated in order (32 bytes each): the
+ * digest of one iData version, as a clone's upstream record names the source
+ * version it merged last. Pass the source's `intelligentDatasOf` hashes, in
+ * order, to compare its current version with that record.
+ */
+export function upstreamDigest(dataHashes: readonly Hash[]): Hash {
+  for (const h of dataHashes) {
+    if (!HASH32.test(h)) throw new Error(`upstreamDigest: ${h} is not a 32-byte hash`);
+  }
+  return keccak256(dataHashes.length ? concat([...dataHashes]) : '0x');
+}
+
+/**
+ * What a clone's `upstream` iData entry says on chain: the source it last
+ * merged from and the digest of that version (lowercase). Null when the
+ * clone has no such entry, or none that parses. The entry's dataDescription:
+ * `{"role":"upstream", …, "upstream":{"source":"<decimal>","digest":"0x…"}}`.
+ */
+export function upstreamRecordOf(entries: ReadonlyArray<{ dataDescription: string }>): { source: bigint; digest: Hash } | null {
+  for (const e of entries) {
+    let d: { role?: unknown; upstream?: { source?: unknown; digest?: unknown } } | null;
+    try {
+      d = JSON.parse(e.dataDescription) as typeof d;
+    } catch {
+      continue;
+    }
+    if (!d || typeof d !== 'object' || d.role !== UPSTREAM_ROLE) continue;
+    const source = decimalId(d.upstream?.source);
+    const digest = d.upstream?.digest;
+    if (source === undefined || typeof digest !== 'string' || !HASH32.test(digest)) return null;
+    return { source, digest: digest.toLowerCase() as Hash };
+  }
+  return null;
+}
+
+/**
+ * A clone's upstream as the chain shows it ({@link AgentApi.upstreamOf}):
+ *
+ *   - `sourceAgentId`: the clone's recorded source; null when the agent is
+ *     not a clone or the environment has no CloneGate;
+ *   - `mergeAllowed`: CloneGate's verdict for the clone's current owner;
+ *     null on a gate older than 1.2.0, which cannot tell;
+ *   - `sourceDigest`: the digest of the source's current iData (a clone only);
+ *   - `mergedDigest`: the digest of the source version the clone merged last;
+ *     null when it never merged from this source;
+ *   - `hasUpdate`: the source has a version the clone has not merged; null
+ *     when the clone never merged (unknown).
+ */
+export interface UpstreamInfo {
+  sourceAgentId: bigint | null;
+  mergeAllowed: boolean | null;
+  sourceDigest?: Hash;
+  mergedDigest: Hash | null;
+  hasUpdate: boolean | null;
+}

@@ -14,6 +14,7 @@ import {
 import { agenticIDAbi, cloneGateAbi, standardCloneAuthorizerAbi } from './abi';
 import { RECEIPT_WAIT } from './constants';
 import { requireWallet, type Ctx } from './context';
+import { isContractRevert } from './viemErrors';
 
 export interface IntelligentDataResult {
   dataDescription: string;
@@ -169,6 +170,31 @@ export class AgenticIDClient {
     return this.ctx.publicClient.readContract({
       address: this.cloneGateAddress, abi: cloneGateAbi, functionName: 'cloneSourceOf', args: [agentId],
     }) as Promise<bigint>;
+  }
+
+  /** Whether this environment has a CloneGate (the attestor /config names one). */
+  hasCloneGate(): boolean {
+    const a = this.ctx.addresses.cloneGate;
+    return !!a && a !== '0x0000000000000000000000000000000000000000';
+  }
+
+  /**
+   * CloneGate 1.2.0+: whether `cloneAgentId` may merge its source's newer
+   * versions, and its recorded source (0n = none). The gate answers false
+   * rather than reverting for a missing token or a misbehaving policy, so a
+   * revert means a gate older than 1.2.0, which has no such function: null.
+   */
+  async mergeAllowed(cloneAgentId: bigint): Promise<{ sourceAgentId: bigint; allowed: boolean } | null> {
+    try {
+      const [sourceAgentId, allowed] = (await this.ctx.publicClient.readContract({
+        address: this.cloneGateAddress, abi: cloneGateAbi, functionName: 'mergeAllowed', args: [cloneAgentId],
+      })) as readonly [bigint, boolean];
+      return { sourceAgentId, allowed };
+    } catch (e) {
+      // LEGACY(CloneGate pre-1.2.0)
+      if (isContractRevert(e)) return null;
+      throw e;
+    }
   }
 
   // ── Standard-policy purchase management (StandardCloneAuthorizer) ─────────

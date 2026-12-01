@@ -73,6 +73,10 @@ func TestDigest(t *testing.T) {
 	if DigestHex([][32]byte{a, b}) != "0x"+hex.EncodeToString(want) {
 		t.Fatal("DigestHex")
 	}
+	// Fixed vector shared with the SDK (sdk/typescript upstreamDigest test).
+	if DigestHex([][32]byte{a, b}) != "0x28faffb31be2af2ee4492554f3173df559d1e66aab67b77d0b87c31d0c479b6f" {
+		t.Fatal("DigestHex differs from the vector the SDK pins")
+	}
 	if Digest([][32]byte{b, a}) == got {
 		t.Fatal("order does not matter to the digest")
 	}
