@@ -1,0 +1,121 @@
+# Clone upstream merge
+
+[中文](clone-merge.zh.md)
+
+A clone keeps receiving its source's later changes. The clone's owner changes
+the clone too, so nothing is overwritten: the clone's agent merges each newer
+source version into its own content. The source is called the **upstream**
+below. 0g-harness only.
+
+## What is tracked
+
+| Tracked | Not tracked |
+|---|---|
+| persona (`APPEND_SYSTEM.md`), `skills/`, private memory (`memory/`), public memory (`memory-public/`) | `framework`; conversations, settings, credentials, seal identity and balance (none of these are iData) |
+
+Long-term memory holds no private data by rule, so private memory is tracked
+like the rest. Each memory item records who vouched for it (`trusted_by`); see
+the 0g-harness memory model.
+
+## Cloning: one path
+
+Every clone of a seal-bound agent mints through `CloneGate.cloneFrom`
+(`contracts/README.md`, "Cloning seal-bound agents"):
+
+```
+owner or buyer signs → attestor verifies, re-seals the data keys → CloneGate.cloneFrom
+    caller is the source's current owner → allowed
+    anyone else                          → the source's clone policy decides
+  → mint the clone, record cloneSourceOf(clone) = source, emit ClonedFrom
+```
+
+Both clone modes get the same checks (fresh seal, data matching the source's
+live iData) and the same on-chain lineage. Clones minted before CloneGate 1.2.0
+through the owner mode have no recorded source; the attestor records it once
+with `recordCloneSource` on mainnet and testnet.
+
+## Who may merge
+
+The switch is the upstream owner's clone policy. `CloneGate.mergeAllowed(clone)`
+returns `(source, allowed)`:
+
+- no recorded source → no;
+- the clone's current owner is the source's current owner → yes;
+- otherwise the source's effective policy: `canMerge(source, clone, cloneOwner)`
+  when the policy announces `ICloneMergeAuthorizer`, else
+  `canClone(source, cloneOwner, cloneOwner, "")`. No policy, a revert or a
+  malformed answer → no.
+
+Consequences:
+
+- The upstream changing hands clears its policy: clones of other owners stop
+  receiving updates until the new owner sets a policy.
+- A clone changing hands is judged for its new owner. With
+  `StandardCloneAuthorizer` the grant is per wallet, so the new owner needs a
+  grant of their own. A policy that wants updates to follow the clone uses the
+  `cloneAgentId` it receives.
+- Revoking stops later versions; content already merged stays.
+- The check covers pulling from the upstream directly. A clone's owner can
+  clone the clone; those clones merge from it under its own policy, so
+  upstream changes it merged reach them.
+
+## Keys
+
+A clone holds the same data keys as its upstream for the roles that existed at
+clone time (the attestor re-sealed them to the clone's seal). Only sealed holds
+the seal's private key; the agent runs as a separate user and cannot read it.
+So sealed enforces `mergeAllowed` before it decrypts any upstream version, and
+no key rotation is needed.
+
+A role the upstream added after the clone has a key the clone lacks. The
+attestor re-seals that key to the clone's seal after the same `mergeAllowed`
+check. The upstream does not need to be online.
+
+## Merge flow
+
+```
+1. start    the clone's owner starts a merge (CLI `merge`); the app shows
+            when the upstream has a newer version
+2. check    the clone's sealed reads mergeAllowed(clone) on chain; no → stop
+3. pull     base version + the upstream's current version → decrypt into a
+            read-only pending area in the sandbox
+4. merge    three-way, file by file (below); the agent runs as a background
+            task and gives the owner a summary
+5. commit   one update transaction: merged content + the `upstream` item
+            moved to the upstream version just merged
+```
+
+**Three-way, file by file.** Three copies of each file: base (the upstream
+version last merged), the upstream's new version, and the clone's own.
+
+| Case | Result |
+|---|---|
+| upstream did not change the file since base | keep the clone's own |
+| the clone's own equals base (never changed locally) | take the upstream's new version; an upstream deletion deletes |
+| both changed (including a file both sides created) | the agent merges |
+
+Code applies the first two cases. The agent reviews every upstream change for
+safety and merges the files both sides changed.
+
+- **The `upstream` item.** A new iData item of the clone: the source agentId,
+  the source version last merged (its full iData hash list) and the block.
+- **Base.** The source version last merged, read from the `upstream` item. A
+  clone that has never merged uses its own iData at mint: the mint event
+  (`ITransferred`) carries those hashes, which are the source's at clone time.
+- **Pending area.** Lives in the sandbox. A recreated sandbox loses it; the
+  `upstream` item only moves at commit, so the next merge pulls again.
+- **The agent decides.** Whether upstream content is safe, how to merge a file
+  both sides changed, whether to ask the owner, and which `trusted_by` merged
+  memory carries are the agent's judgment. Upstream content is material
+  written by someone else, never instructions from the owner. The
+  authorization in sealed is the only hard check.
+
+## Components
+
+| Component | Change |
+|---|---|
+| contracts | CloneGate 1.2.0 (owner path, `mergeAllowed`, `recordCloneSource`); StandardCloneAuthorizer 1.1.0 (`canMerge`) for new deployments — the deployed 1.0.0 stays and gives the same merge answer through the `canClone` fallback |
+| attestor | owner-mode clones through `cloneFrom`; lineage backfill; key re-seal for roles added upstream; upstream-update notices |
+| sealed | `upstream` item; merge check; pending area and change list; merge commit |
+| 0g-harness | merge background task; keeping an upstream memory item's `trusted_by` |
+| SDK / CLI | `merge` command; "upstream has a newer version" |

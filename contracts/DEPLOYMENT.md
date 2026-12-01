@@ -762,6 +762,22 @@ version's beacon upgrade executed, or when the proxy was deployed at it):
 
 Changelog:
 
+- **CloneGate 1.2.0 (to be deployed) + StandardCloneAuthorizer 1.1.0 (source
+  only)** — one clone path and the upstream-merge verdict
+  ([`docs/clone-merge.md`](../docs/clone-merge.md)). CloneGate: `cloneFrom`
+  allows a `caller` who is the source's current owner without consulting the
+  policy, so the attestor's owner-mode clones mint through the gate and get
+  lineage and `ClonedFrom`; `mergeAllowed(clone)` answers whether a clone may
+  merge its source's newer iData (same owner, else the source's policy —
+  `canMerge` when announced through ERC-165, else `canClone`);
+  `recordCloneSource` lets a trusted attestor record, once, the source of a
+  clone minted before 1.2.0 (same event). Minor per UPGRADING.md (new
+  functions and errors, no storage change; `UpgradeCloneGate.t.sol` upgrades
+  the frozen 1.1.0). StandardCloneAuthorizer 1.1.0 adds `canMerge` (the clone
+  owner's grant), ERC-165 and `VERSION`; fresh deployments (`Deploy.s.sol`,
+  `DeployCloneGate.s.sol`) get it. The existing environments keep their
+  StandardCloneAuthorizer 1.0.0 and its grants: it gives the same merge answer
+  through CloneGate's `canClone` fallback.
 - **TrustRegistry 1.1.0 — dev beacon-upgraded 2026-11-13 (upgrade block
   65339219) and handed to the dev Timelock (block 65339465; §6.2); test
   deployed at 1.1.0 on 2026-11-19 (block 66429864) and handed to the test

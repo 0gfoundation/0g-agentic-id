@@ -494,8 +494,14 @@ protocol), ERC-8004 (identity registration and reputation), AgenticID
 NonceRegistry (unified replay protection), along with their extension
 points and dependencies. Walks through the three main flows (`register`,
 `attestFeedback`, `iTransferFrom`) with their on-chain logic and ecrecover
-validation, plus 290 Foundry tests across 28 suites and full deploy, upgrade,
+validation, plus 376 Foundry tests across 35 suites and full deploy, upgrade,
 and Etherscan-verify scripts.
+
+**[`docs/clone-merge.md`](docs/clone-merge.md) — clone upstream merge**
+
+How a clone keeps receiving its source's later changes: what is tracked, the
+one clone path with on-chain lineage, who may merge (the source owner's clone
+policy, checked by sealed), keys, and the merge flow the clone's agent runs.
 
 **[`docs/credentials.md`](docs/credentials.md) — credentials, in plain terms**
 

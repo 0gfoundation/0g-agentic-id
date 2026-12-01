@@ -438,20 +438,23 @@ sybil 类问题，所以 `getVerifiedSummary` 要求调用方显式给出信任�
   （issue #133）：**owner 模式**——源 agent 现任 owner 签
   `AgenticID.Clone.v1` 意图；**contract 模式**（市场分叉）——**买家**签
   `AgenticID.CloneContract.v1` 意图（canonical 绑定 `keccak256(auth_data)` 与
-  authorizer 地址），由 owner 配置的 `ICloneAuthorizer` 在 `CloneGate.cloneFrom`
-  里（卫星合约——AgenticID 接近 EIP-170 字节码上限，本体不动）
-  原子决策。
+  authorizer 地址）。两种都经 `CloneGate.cloneFrom` 铸造：源的现任 owner 不需要
+  政策，其他人由 owner 配置的 `ICloneAuthorizer` 原子决策（卫星合约——AgenticID
+  接近 EIP-170 字节码上限，本体不动）。
 - **无 seal agent**（数据 blob）：普通 transfer 保持禁用；ownership 只能走下面
   proof 门禁的 `iTransferFrom`，原子地把 dataKey 重加密给买家。`iCloneFrom` 可用。
 
-### 政策模式克隆（issue #133）：`CloneGate` 卫星合约
+### 克隆 seal 绑定的 agent：`CloneGate` 卫星合约
 
-seal 绑定 agent 的 owner 可以把 fork 授权委托给一个政策合约——市场分叉流程：
+seal 绑定 agent 的每个克隆都经 `CloneGate.cloneFrom` 铸造。克隆逻辑都在
+`CloneGate` 卫星里——AgenticID 本体不动（它接近 EIP-170 上限；新能力一律以伴生
+合约交付，同 `VerifiedFeedbackRegistry`）。gate 必须是 TrustRegistry 上的
+trusted attestor（它经 `registerWithSeal` 铸造）；AgenticID 暂停即克隆暂停。
 
-所有政策克隆逻辑都在 `CloneGate` 卫星里——AgenticID 本体不动（它接近 EIP-170
-上限；新能力一律以伴生合约交付，同 `VerifiedFeedbackRegistry`）。gate 必须是
-TrustRegistry 上的 trusted attestor（它经 `registerWithSeal` 铸造）；AgenticID
-暂停即克隆暂停。流程：
+- **owner 克隆：** `caller` 是源的现任 owner（attestor 已按实时 `ownerOf` 验过
+  owner 模式的签名）时直接放行，`to` 可以是任何人。不问政策；dataHash、arity
+  和新 seal 的检查照旧。
+- **政策克隆（issue #133）：** 其他 caller 需要源 owner 的政策。市场分叉流程：
 
 1. **发布者一次性 opt-in：** `CloneGate.setCloneAuthorizer(tokenId, authorizer)`——
    `ICloneAuthorizer` 的纯 view `canClone(source, to, caller, authData)` 决定
@@ -480,6 +483,31 @@ TrustRegistry 上的 trusted attestor（它经 `registerWithSeal` 铸造）；Ag
    revert。`nonReentrant`，与 iTransferFrom/iCloneFrom 同款。revert 的
    authorizer 冒泡自己的 revert 数据（fail-closed、保留诊断信息）；
    `CloneGateDenied` 只用于未配置、已失效或明确拒绝。
+
+**血统。** 每个经 gate 的克隆都记录 `cloneSourceOf(clone) = source` 并发出
+`ClonedFrom(source, clone, to, caller)`。CloneGate 1.2.0 之前，attestor 的
+owner 模式直接走 `registerWithSeal` 铸造，没有留下血统；受信 attestor 用
+`recordCloneSource(source, clone, to, caller)` 为这类克隆补记一次来源（同一个
+事件；已记录的来源永不覆盖）。`cloneSourceOf` 用 0 表示"无来源"，所以 0 号 agent
+不能作为记录的来源；已部署的 AgenticID 上没有 0 号 agent。
+
+### 上游合并判定：`mergeAllowed`
+
+克隆体可以合并其来源后来的 iData 版本（[`docs/clone-merge.zh.md`](../docs/clone-merge.zh.md)）。
+克隆体的 sealed 在拉取来源的新版本前，先问 `CloneGate.mergeAllowed(clone)` →
+`(source, allowed)`。克隆体有记录的来源，并且满足下面任一条时放行：
+
+- 克隆体的现任 owner 就是来源的现任 owner；
+- 来源的生效政策同意：authorizer 通过 ERC-165 声明了 `ICloneMergeAuthorizer`
+  时问 `canMerge(source, clone, cloneOwner)`，否则问
+  `canClone(source, cloneOwner, cloneOwner, "")`。
+
+token 不存在、没有生效政策、政策 revert 或返回格式不对，都返回 `false`；这个
+view 不会 revert。来源换手会清掉它的政策，与克隆相同；克隆体换手后按新 owner
+重新判断。`canMerge` 收到克隆体编号，政策可以按克隆体授权，而不是按 owner。
+`StandardCloneAuthorizer` 1.1.0 实现了 `ICloneMergeAuthorizer`，用与 `canClone`
+相同的按钱包授权：克隆体的现任 owner 持有生效的 grant 时，它就能收到更新。已部署的
+1.0.0（没有 ERC-165）经 `canClone` 回退给出同样的答案。
 
 ### `iTransferFrom`（无 seal）—— 更换 ownership + 原子交付 dataKey
 
@@ -599,7 +627,7 @@ AgenticID.iTransferFrom(from, to, tokenId, proofs[])
 
 ## 9. 测试
 
-356 个 Foundry tests / 33 suites（354 通过，2 个 fork 测试未设 `FORK_RPC`
+376 个 Foundry tests / 35 suites（374 通过，2 个 fork 测试未设 `FORK_RPC`
 时跳过），`forge test` 全绿。覆盖每个 `external` / `public` 函数和每条文档化
 的 error 路径。
 
@@ -630,8 +658,10 @@ AgenticID.iTransferFrom(from, to, tokenId, proofs[])
 | `UpgradeVerifiedFeedbackFrom1_2_0.t.sol` | 3 | VerifiedFeedbackRegistry 从 1.2.0 升到 1.3.0，即 test 与 mainnet 的升级路径（升级前 impl = 冻结的 1.2.0 源码 `test/mocks/VerifiedFeedbackRegistryV1_2_0.sol`）：namespace 固定字段、owner 槽和每个章的记录逐字不变，追加的层哈希读出为零；升级前签的 v1 proof 升级后仍能验过，之后 v2 proof 也能验过 |
 | `UpgradeGovernance.t.sol` | 7 | AgenticID + TEEDataVerifier 从冻结的 1.1.0 源码（及其在 `test/mocks/v1_1_0/` 的冻结基类）经 1 天 Timelock（仿 mainnet 的延时、owner 作 proposer、开放执行）分别升到 1.4.0 和 1.2.0，事先把白名单复制进一个 TrustRegistry：seal 绑定 / iData / URI / metadata / 白名单 / verifier / oracle / nonce 均保留；升级后两步 ownership、零地址校验与 seal 地址唯一性生效；1.1.0 格式的转让 proof 被拒、token 绑定的通过；只升级其中一个会让非 seal 转让全部失败；升级前的 seal 作为其源 agent 的克隆 seal 会被 CloneGate 拒绝 |
 | `UpgradeAgenticID.t.sol` | 12 | AgenticID 从冻结的 1.3.0 源码（`test/mocks/AgenticIDV1_3_0.sol`，其链接库和接口在 `test/mocks/v1_3_0/`）按 test / dev / mainnet 的形态升到 1.4.0：`script/TrustMigration.sol` 读入 1.3.0 的事件，只复制当前受信的内容（已绑定的 attestor 和 CloneGate、实例绑定模式、已登记的镜像哈希且保持顺序；不含已移除、不起作用或绑定已过时的 attestor）；它的核对能发现遗漏、保留集合之外的镜像哈希，以及——把注册表自己的日志也算作候选时——只在注册表上受信的 attestor；`IMAGES` 只保留列出的哈希，拒绝 AgenticID 没登记的哈希；`ScheduleUpgrade.s.sol` 拒绝读取另一个注册表、注册表没有代码或 owner 不符的实现；升级让所有信任读取一起切换，agent 和 seal 保留，新的信任变更只写进注册表；升级后的核对证明保留的哈希仍在名单上；空注册表什么都不信任；回滚到 1.3.0 恢复它自己的名单 |
-| `CloneGate.t.sol` | 21 | policy 模式克隆卫星合约：setCloneAuthorizer 门禁 / cloneFrom 正常路径 + 全部 revert（attestor、无/拒绝/自身 revert 的 authorizer、arity、sealId、复用源 seal、暂停）/ 转让时按 owner-at-set 失效 / lineage |
-| `StandardCloneAuthorizer.t.sol` | 10 | 官方按买家开关的克隆 policy：仅卖家可 grant/revoke、按 agent 隔离、转让后 grant 失效且收回后复活、经 gate 克隆 |
+| `CloneGate.t.sol` | 25 | 克隆卫星合约：setCloneAuthorizer 门禁 / cloneFrom 正常路径 + 全部 revert（attestor、无/拒绝/自身 revert 的 authorizer、arity、sealId、复用源 seal、暂停）/ 源的现任 owner 不经政策即可克隆（前任 owner 不行；数据与 seal 检查照旧）/ 转让时按 owner-at-set 失效 / lineage |
+| `CloneGateMerge.t.sol` | 12 | `mergeAllowed`：无来源、同一 owner 无需政策、其他 owner 看政策、克隆体或来源换手、声明了 `canMerge` 时优先问它（含参数）、政策 revert / 格式不对 / 无代码时拒绝；`recordCloneSource`：补记 + 事件、仅受信 attestor、不覆盖、拒绝来源 0 / 自身 / 不存在的 token |
+| `StandardCloneAuthorizer.t.sol` | 13 | 官方按买家开关的克隆 policy：仅卖家可 grant/revoke、按 agent 隔离、转让后 grant 失效且收回后复活、经 gate 克隆；`canMerge` 跟随克隆体 owner 的 grant、ERC-165、克隆体换手时经 gate 的合并判定 |
+| `UpgradeCloneGate.t.sol` | 1 | CloneGate 经 Timelock 从 1.1.0 升到 1.2.0（升级前 impl = `test/mocks/` 里冻结的 1.1.0 源码）：政策与血统保留；经冻结的 StandardCloneAuthorizer 1.0.0 判定合并（`canClone` 回退）；升级后的 gate 上补记与 owner 克隆 |
 | `Eip170Size.t.sol` | 1 | 每个上链 impl 都在 EIP-170 运行时字节码上限内 |
 | `InitializerGuard.t.sol` | 3 | proxy + impl 都不可 reinit |
 | `StorageLayout.t.sol` | 3 | 每个 ERC-7201 槽常量（含 TrustRegistry 的）与其 namespace 推导一致（+ BaseDataVerifier 有意为之的字面量）；OZ `Ownable2Step` 槽固定且与我们所有槽不相交 |
