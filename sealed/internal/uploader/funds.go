@@ -56,3 +56,17 @@ func (u *Uploader) FundsFor(ctx context.Context, applyErr error) (WalletFunds, e
 	}
 	return WalletFunds{Address: addr, Balance: balance, Need: new(big.Int).Mul(price, big.NewInt(gas))}, nil
 }
+
+// Short reports whether the wallet holds less than the step needs.
+func (f WalletFunds) Short() bool {
+	return f.Balance != nil && f.Need != nil && f.Balance.Cmp(f.Need) < 0
+}
+
+// FormatOG writes a wei amount in OG: two decimals, four under 0.01.
+func FormatOG(wei *big.Int) string {
+	og := new(big.Float).Quo(new(big.Float).SetInt(wei), big.NewFloat(1e18))
+	if og.Sign() > 0 && og.Cmp(big.NewFloat(0.01)) < 0 {
+		return og.Text('f', 4)
+	}
+	return og.Text('f', 2)
+}

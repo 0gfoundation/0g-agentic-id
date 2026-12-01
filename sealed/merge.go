@@ -71,6 +71,7 @@ func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed frame
 			}
 			return upload.ApplyWith(ctx, w.Read(ctx), up)
 		},
+		Funds: upload.FundsFor,
 	})
 	sealedProxy.SetMergeRecord(framework.StatePath(ownerMergesFile))
 	sealedProxy.SetMerge(svc)

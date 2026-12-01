@@ -247,7 +247,13 @@ func (w *world) deps() Deps {
 // run starts a merge on a new service and waits for its end.
 func (w *world) run() Status {
 	w.t.Helper()
-	svc := New(w.deps())
+	return w.runWith(w.deps())
+}
+
+// runWith is run with deps adjusted by the test.
+func (w *world) runWith(deps Deps) Status {
+	w.t.Helper()
+	svc := New(deps)
 	if _, err := svc.Start(); err != nil {
 		w.t.Fatal(err)
 	}
@@ -778,6 +784,62 @@ func TestMerge_FailedCommitPutsTheFilesBack(t *testing.T) {
 	}
 	if got := w.files.snapshot(); !equalMaps(got, before) {
 		t.Fatalf("files not put back:\n%v\nwant\n%v", got, before)
+	}
+}
+
+// A seal wallet short of gas is not retried (each retry would pay for the
+// storage uploads again): one attempt, the files put back, and the reason
+// says what the wallet holds and needs.
+func TestMerge_ShortWalletIsNotRetried(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		err   error
+		funds *uploader.WalletFunds
+		want  []string
+	}{
+		{"the node's answer to the update", errors.New("uploader.Apply: chain.Update: send tx: insufficient funds for gas * price + value: have 1415032742203586654 want 2589146000009062011"), nil,
+			[]string{"has 1.42 OG", "about 2.59 OG", "top it up", "put back"}},
+		{"a storage submit the wallet cannot pay", errors.New("uploader.Apply: upload skills/: 0g-storage upload: execution reverted"),
+			&uploader.WalletFunds{Address: common.HexToAddress("0x00000000000000000000000000000000000000a1"), Balance: big.NewInt(1e17), Need: big.NewInt(9e17)},
+			[]string{"0x00000000000000000000000000000000000000A1 has 0.10 OG", "about 0.90 OG", "put back"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, theirs, ours := scenario(t)
+			w := newWorld(t, base, theirs, ours)
+			w.commitErr = tc.err
+			before := w.files.snapshot()
+			deps := w.deps()
+			if tc.funds != nil {
+				deps.Funds = func(context.Context, error) (uploader.WalletFunds, error) { return *tc.funds, nil }
+			}
+			st := w.runWith(deps)
+			if st.State != StateFailed || w.commitN != 1 {
+				t.Fatalf("status %+v, commits %d", st, w.commitN)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(st.Reason, want) {
+					t.Fatalf("reason %q lacks %q", st.Reason, want)
+				}
+			}
+			if got := w.files.snapshot(); !equalMaps(got, before) {
+				t.Fatalf("files not put back:\n%v\nwant\n%v", got, before)
+			}
+		})
+	}
+}
+
+// A wallet that holds enough is retried as any other failure.
+func TestMerge_FundedWalletIsRetried(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	w.commitErr = errors.New("uploader.Apply: upload skills/: 0g-storage upload: execution reverted")
+	deps := w.deps()
+	deps.Funds = func(context.Context, error) (uploader.WalletFunds, error) {
+		return uploader.WalletFunds{Balance: big.NewInt(9e18), Need: big.NewInt(9e17)}, nil
+	}
+	st := w.runWith(deps)
+	if st.State != StateFailed || w.commitN != 1+len(commitRetries) || strings.Contains(st.Reason, "top it up") {
+		t.Fatalf("status %+v, commits %d", st, w.commitN)
 	}
 }
 

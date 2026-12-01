@@ -525,7 +525,10 @@ applying   在 watcher.Exclusive 里:计划里的单元之后变过 → failed,�
            提交出错时(交易可能已经发出:"wait mined"),每次重试前、放回任何文件前
            都先查链:克隆的 `upstream` 条目已写着新记录的 source 和 digest → 已上链,
            committed;否则重试两次，仍失败且链上没有新记录 → 已写的单元放回去,
-           failed;链读不到 → 合并后的文件留在盘上,failed
+           failed;链读不到 → 合并后的文件留在盘上,failed。seal 钱包的 gas 不够
+           (节点答 "insufficient funds",或 uploader.FundsFor 算出不够)时不重试
+           (每次重试都要再付一遍上传的钱):已写的单元放回去，原因里写明钱包有多少、
+           大约需要多少
 committed | nothing-new | failed
 ```
 

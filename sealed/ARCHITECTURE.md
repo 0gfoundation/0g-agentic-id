@@ -606,7 +606,10 @@ applying   inside watcher.Exclusive: a planned unit that changed since → faile
            `upstream` entry naming the new record's source and digest → it landed,
            committed; otherwise retried twice, and still failing with no new record
            on chain → the written units are put back, failed; a chain that cannot
-           be read → the merged files stay, failed
+           be read → the merged files stay, failed. A seal wallet short of gas
+           (the node's "insufficient funds", or uploader.FundsFor) is not retried
+           (each attempt pays for the uploads again): the units are put back and
+           the reason says what the wallet holds and needs
 committed | nothing-new | failed
 ```
 

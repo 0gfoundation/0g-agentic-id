@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -69,6 +70,9 @@ type Deps struct {
 	// transaction (uploader.ApplyWith over watcher.Read). It is called inside
 	// Exclusive.
 	Commit func(ctx context.Context, up *uploader.UpstreamCommit) error
+	// Funds reads the seal wallet against the step a failed commit stopped
+	// at (uploader.FundsFor). nil: a failure is judged by its error alone.
+	Funds func(ctx context.Context, commitErr error) (uploader.WalletFunds, error)
 }
 
 // ErrBusy is Start's answer while a merge runs.
@@ -628,13 +632,19 @@ func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader
 	// naming the new record means the commit landed, and nothing is retried
 	// or put back. The files go back only when the chain shows the record
 	// is not there; when the chain cannot be read, they stay.
+	//
+	// A seal wallet short of gas is not retried: every attempt uploads the
+	// changed roles again (storage submits the wallet pays for) before the
+	// update fails the same way. The owner tops the wallet up and runs the
+	// merge again.
 	var err error
 	for i := 0; ; i++ {
 		if err = s.deps.Commit(ctx, record); err == nil {
 			return nil
 		}
 		logger.Logf("merge %s: commit: %v", s.mergeID(), err)
-		if i < len(commitRetries) {
+		short := s.walletShort(ctx, err)
+		if short == "" && i < len(commitRetries) {
 			time.Sleep(commitRetries[i])
 		}
 		landed, cerr := s.recordOnChain(ctx, record)
@@ -644,12 +654,44 @@ func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader
 		case landed:
 			logger.Logf("merge %s: the commit landed after all (the clone's upstream entry names the new record)", s.mergeID())
 			return nil
+		case short != "":
+			rollback()
+			return fmt.Errorf("commit: %s; top it up and run merge again (the clone's files were put back)", short)
 		case i >= len(commitRetries):
 			rollback()
 			return fmt.Errorf("commit: %w (the clone's files were put back)", err)
 		}
 		logger.Logf("merge %s: the new record is not on chain; trying the commit again", s.mergeID())
 	}
+}
+
+// haveWant is the node's answer to a transaction the sender cannot pay for.
+var haveWant = regexp.MustCompile(`insufficient funds for gas \* price \+ value: have (\d+) want (\d+)`)
+
+// walletShort says, as the owner should read it, that the seal wallet cannot
+// pay for the commit that failed with err; "" when it can or it cannot be
+// told. The node's "have … want …" is taken for the update transaction
+// only: the storage client's names the blob's storage fee, not the gas
+// (commitretry.go, fundsShortfall).
+func (s *Service) walletShort(ctx context.Context, err error) string {
+	msg := err.Error()
+	if m := haveWant.FindStringSubmatch(msg); m != nil && strings.Contains(msg, "chain.Update") {
+		have, _ := new(big.Int).SetString(m[1], 10)
+		want, _ := new(big.Int).SetString(m[2], 10)
+		return fmt.Sprintf("the agent's wallet has %s OG, about %s OG is needed for the commit transaction", uploader.FormatOG(have), uploader.FormatOG(want))
+	}
+	if s.deps.Funds != nil {
+		fctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		f, ferr := s.deps.Funds(fctx, err)
+		cancel()
+		if ferr == nil && f.Short() {
+			return fmt.Sprintf("the agent's wallet %s has %s OG, about %s OG is needed for its next transaction", f.Address.Hex(), uploader.FormatOG(f.Balance), uploader.FormatOG(f.Need))
+		}
+	}
+	if strings.Contains(msg, "insufficient funds") {
+		return fmt.Sprintf("the agent's wallet cannot pay for the commit (%v)", err)
+	}
+	return ""
 }
 
 // recordOnChain reports whether the clone's upstream entry on chain names
