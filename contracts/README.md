@@ -537,8 +537,9 @@ cloning.
 `ClonedFrom(source, clone, to, caller)`. Before CloneGate 1.2.0 the attestor's
 owner mode minted through `registerWithSeal` directly and left no lineage; a
 trusted attestor records such a clone's source once with
-`recordCloneSource(source, clone, to, caller)` (same event; a recorded source is
-never overwritten). `cloneSourceOf` returns 0 for "no source", so agent 0 cannot
+`recordCloneSource(source, clone, to, caller)` (same event, with `to` = the
+clone's owner when recorded and `caller` = 0 when the attestor did not record
+the initiator; a recorded source is never overwritten). `cloneSourceOf` returns 0 for "no source", so agent 0 cannot
 be a recorded source; the deployed AgenticIDs hold no agent 0.
 
 ### Upstream merge verdict: `mergeAllowed`

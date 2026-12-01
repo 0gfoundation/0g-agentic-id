@@ -1,0 +1,260 @@
+//! POST /merge/keys — a clone's sealed asks for its source's current data
+//! keys before an upstream merge (docs/clone-merge.md).
+//!
+//! A clone already holds the keys of the roles its source had at clone time
+//! (each role keeps one data key across versions). A role the source added
+//! later has a key the clone lacks; this route hands the clone every current
+//! source key, re-sealed to the clone's agentSeal, so a merge can decrypt the
+//! source's versions.
+//!
+//! Gate: CloneGate `mergeAllowed(clone)` read live — the same verdict the
+//! clone's sealed checks before it pulls. The caller proves it is the clone's
+//! sealed with an agentSeal signature (`auth::merge`); the keys come back
+//! sealed to that agentSeal, so only the clone's sealed can open them.
+
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use alloy::primitives::Bytes;
+use attestor_shared::{
+    auth::merge::verify_merge_keys_request, MergeKeyEntry, MergeKeysRequest, MergeKeysResponse,
+};
+use axum::extract::State;
+use axum::Json;
+use chrono::Utc;
+
+pub async fn handle_keys(
+    State(state): State<AppState>,
+    Json(req): Json<MergeKeysRequest>,
+) -> ApiResult<Json<MergeKeysResponse>> {
+    let clone = state
+        .deployments
+        .get(req.seal_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("unknown seal_id"))?;
+    verify_merge_keys_request(
+        &req,
+        clone.agent_seal_addr,
+        Utc::now().timestamp(),
+        state.crypto.as_ref(),
+    )
+    .map_err(|e| ApiError::unauthorized(format!("agent_seal_signature: {e}")))?;
+    let clone_agent_id = clone
+        .agent_id
+        .ok_or_else(|| ApiError::bad_request("clone is not minted yet"))?;
+
+    let (source_agent_id, allowed) = state
+        .chain
+        .merge_allowed(clone_agent_id)
+        .await
+        .map_err(|e| ApiError::unavailable(format!("mergeAllowed: {e}")))?;
+    if source_agent_id.is_zero() {
+        return Err(ApiError::bad_request("agent has no recorded clone source"));
+    }
+    if !allowed {
+        return Err(ApiError::forbidden(
+            "merge not allowed: the source owner's clone policy does not include this clone's owner",
+        ));
+    }
+
+    let source = state
+        .deployments
+        .get_by_agent_id(source_agent_id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found("the clone's source is not an agent of this attestor")
+        })?;
+    let idatas = state
+        .chain
+        .intelligent_datas_of(source_agent_id)
+        .await
+        .map_err(|e| ApiError::unavailable(format!("intelligent_datas_of: {e}")))?;
+    let sealed = state
+        .chain
+        .sealed_keys_of(source_agent_id)
+        .await
+        .map_err(|e| ApiError::unavailable(format!("sealed_keys_of: {e}")))?;
+    if idatas.len() != sealed.len() {
+        return Err(ApiError::internal(format!(
+            "source iData/sealedKeys length mismatch ({} vs {})",
+            idatas.len(),
+            sealed.len()
+        )));
+    }
+
+    let source_kp = state.crypto.derive_agent_seal(source.seal_id).await?;
+    let clone_kp = state.crypto.derive_agent_seal(req.seal_id).await?;
+    if clone_kp.address != clone.agent_seal_addr {
+        return Err(ApiError::internal("clone agentSeal derivation mismatch"));
+    }
+    let mut entries = Vec::with_capacity(idatas.len());
+    for (d, sk) in idatas.into_iter().zip(sealed.iter()) {
+        let data_key = state
+            .crypto
+            .ecies_decrypt(sk, &source_kp.priv_key)
+            .map_err(|e| ApiError::internal(format!("unseal source key: {e}")))?;
+        let resealed = state
+            .crypto
+            .ecies_encrypt(&data_key, &clone_kp.pub_key)
+            .map_err(|e| ApiError::internal(format!("seal to clone: {e}")))?;
+        entries.push(MergeKeyEntry {
+            data_description: d.description,
+            data_hash: d.data_hash,
+            sealed_key: Bytes::from(resealed),
+        });
+    }
+    tracing::info!(
+        clone = %clone_agent_id,
+        source = %source_agent_id,
+        entries = entries.len(),
+        "merge keys: source keys re-sealed to the clone"
+    );
+    Ok(Json(MergeKeysResponse {
+        source_agent_id,
+        entries,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::{B256, U256};
+    use alloy::signers::local::PrivateKeySigner;
+    use alloy::signers::SignerSync;
+    use attestor_shared::auth::merge::canonical_message;
+    use attestor_shared::crypto::RealCrypto;
+    use attestor_shared::mocks::{
+        deployment_fixture, InMemoryDeploymentRepo, InMemoryEventBus, InMemoryIdempotencyStore,
+        InMemoryJobQueue, MockChain, MockSandbox,
+    };
+    use attestor_shared::{AgentSealKeyPair, CryptoModule, IntelligentData};
+    use axum::http::StatusCode;
+    use std::sync::Arc;
+
+    const SOURCE_SEAL: B256 = B256::repeat_byte(0xaa);
+    const CLONE_SEAL: B256 = B256::repeat_byte(0xbb);
+    const DATA_KEY: [u8; 32] = [0x9u8; 32];
+
+    struct Setup {
+        state: AppState,
+        chain: Arc<MockChain>,
+        clone_kp: AgentSealKeyPair,
+    }
+
+    /// Source agent 5 (one iData entry whose key is DATA_KEY) and its clone,
+    /// agent 6.
+    async fn setup() -> Setup {
+        let crypto = Arc::new(RealCrypto::new_for_test([0u8; 32]));
+        let chain = Arc::new(MockChain::new());
+        let deployments = Arc::new(InMemoryDeploymentRepo::new());
+        let source_kp = crypto.derive_agent_seal(SOURCE_SEAL).await.unwrap();
+        let clone_kp = crypto.derive_agent_seal(CLONE_SEAL).await.unwrap();
+
+        let mut source = deployment_fixture(SOURCE_SEAL);
+        source.agent_seal_addr = source_kp.address;
+        source.agent_id = Some(U256::from(5u64));
+        deployments.seed(source);
+        let mut clone = deployment_fixture(CLONE_SEAL);
+        clone.agent_seal_addr = clone_kp.address;
+        clone.agent_id = Some(U256::from(6u64));
+        deployments.seed(clone);
+
+        let sealed = crypto.ecies_encrypt(&DATA_KEY, &source_kp.pub_key).unwrap();
+        chain.seed_idata(
+            vec![IntelligentData {
+                description: r#"{"role":"skills"}"#.into(),
+                data_hash: B256::repeat_byte(0x33),
+            }],
+            vec![Bytes::from(sealed)],
+        );
+
+        let state = AppState {
+            providers: Arc::new(
+                attestor_shared::provider_registry::MemoryProviderRegistry::default(),
+            ),
+            cfg: super::super::clone::tests::test_config(),
+            crypto,
+            chain: chain.clone(),
+            sandbox: Arc::new(MockSandbox),
+            deployments,
+            credentials: attestor_shared::credentials_repo::in_memory(),
+            notify: None,
+            idempotency: Arc::new(InMemoryIdempotencyStore::new()),
+            jobs: Arc::new(InMemoryJobQueue::new()),
+            events: Arc::new(InMemoryEventBus::new()),
+        };
+        Setup {
+            state,
+            chain,
+            clone_kp,
+        }
+    }
+
+    fn request(signer_priv: &[u8; 32]) -> MergeKeysRequest {
+        let signer = PrivateKeySigner::from_slice(signer_priv).unwrap();
+        let mut req = MergeKeysRequest {
+            seal_id: CLONE_SEAL,
+            timestamp: Utc::now().timestamp(),
+            agent_seal_signature: Bytes::new(),
+        };
+        let digest = alloy::primitives::keccak256(canonical_message(&req).as_bytes());
+        req.agent_seal_signature =
+            Bytes::from(signer.sign_hash_sync(&digest).unwrap().as_bytes().to_vec());
+        req
+    }
+
+    async fn call(s: &Setup, req: MergeKeysRequest) -> ApiResult<Json<MergeKeysResponse>> {
+        handle_keys(State(s.state.clone()), Json(req)).await
+    }
+
+    #[tokio::test]
+    async fn allowed_clone_gets_the_source_keys_sealed_to_it() {
+        let s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+
+        let Json(resp) = call(&s, request(&s.clone_kp.priv_key)).await.unwrap();
+        assert_eq!(resp.source_agent_id, U256::from(5u64));
+        assert_eq!(resp.entries.len(), 1);
+        assert_eq!(resp.entries[0].data_description, r#"{"role":"skills"}"#);
+        assert_eq!(resp.entries[0].data_hash, B256::repeat_byte(0x33));
+        let key = s
+            .state
+            .crypto
+            .ecies_decrypt(&resp.entries[0].sealed_key, &s.clone_kp.priv_key)
+            .unwrap();
+        assert_eq!(
+            key,
+            DATA_KEY.to_vec(),
+            "the clone's seal opens the source key"
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_when_the_policy_says_no_or_there_is_no_source() {
+        let s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), false));
+        let e = call(&s, request(&s.clone_kp.priv_key)).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::FORBIDDEN);
+
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::ZERO, false));
+        let e = call(&s, request(&s.clone_kp.priv_key)).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::BAD_REQUEST);
+
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = None; // the read fails
+        let e = call(&s, request(&s.clone_kp.priv_key)).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn refused_unless_the_clone_seal_signed() {
+        let s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        let other = [0x77u8; 32];
+        let e = call(&s, request(&other)).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+
+        let mut stale = request(&s.clone_kp.priv_key);
+        stale.timestamp -= 3_600;
+        let e = call(&s, stale).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+    }
+}

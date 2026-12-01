@@ -2,6 +2,7 @@
 //! lifecycle actions.
 
 mod jobs;
+mod lineage;
 mod sweep;
 
 use attestor_shared::{
@@ -185,6 +186,29 @@ async fn main() -> anyhow::Result<()> {
             pool.clone(),
         ),
     };
+
+    // Lineage backfill for owner-mode clones minted before CloneGate 1.2.0
+    // (docs/clone-merge.md): runs at every start, does nothing before the
+    // gate is 1.2.0 or once every clone has its source.
+    {
+        let chain = ctx.chain.clone();
+        let deployments = ctx.deployments.clone();
+        tokio::spawn(async move {
+            match lineage::backfill_clone_lineage(chain.as_ref(), deployments.as_ref()).await {
+                Ok(None) => tracing::info!(
+                    "clone lineage backfill: CloneGate before 1.2.0 or not configured, nothing to do"
+                ),
+                Ok(Some(r)) => tracing::info!(
+                    recorded = r.recorded,
+                    already = r.already,
+                    skipped = r.skipped,
+                    failed = r.failed,
+                    "clone lineage backfill finished"
+                ),
+                Err(e) => tracing::error!(error = %e, "clone lineage backfill failed"),
+            }
+        });
+    }
 
     // background sweep task — four responsibilities, same 60s tick:
     //  (a) job-queue retention (delete done/failed older than threshold)

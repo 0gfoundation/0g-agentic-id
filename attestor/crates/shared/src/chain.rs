@@ -81,18 +81,33 @@ sol!(
     }
 );
 
-// CloneGate (contracts/src/CloneGate.sol) — the policy-mode cloning SATELLITE
-// of AgenticID (the core contract sits at the EIP-170 bytecode ceiling, so
-// clone policy + lineage live in this companion). Inline interface: only the
-// two calls the attestor makes.
+// CloneGate (contracts/src/CloneGate.sol) — the cloning SATELLITE of
+// AgenticID (the core contract sits at the EIP-170 bytecode ceiling, so clone
+// policy, lineage and the upstream-merge verdict live in this companion).
+// Inline interface: only the calls the attestor makes.
 sol!(
     #[sol(rpc)]
     interface ICloneGate {
+        function VERSION() external view returns (string memory);
         function cloneAuthorizerOf(uint256 tokenId) external view returns (address);
+        function cloneSourceOf(uint256 agentId) external view returns (uint256);
+        function mergeAllowed(uint256 cloneAgentId) external view returns (uint256 sourceAgentId, bool allowed);
         function cloneFrom(uint256 sourceAgentId, address to, bytes32[] calldata dataHashes, bytes[] calldata sealedKeys, address newAgentSeal, bytes32 newSealId, address caller, bytes calldata authData) external returns (uint256 agentId);
+        function recordCloneSource(uint256 sourceAgentId, uint256 cloneAgentId, address to, address caller) external;
         event ClonedFrom(uint256 indexed sourceAgentId, uint256 indexed newAgentId, address indexed to, address caller);
     }
 );
+
+/// Whether a CloneGate `VERSION()` lets the source's current owner clone
+/// without a policy and offers `mergeAllowed` / `recordCloneSource` (1.2.0
+/// and later). An unparsable version answers false.
+pub fn clone_gate_has_owner_path(version: &str) -> bool {
+    let mut parts = version.trim().split('.').map(|p| p.parse::<u64>());
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (1, 2),
+        _ => false,
+    }
+}
 
 // TrustRegistry (contracts/src/TrustRegistry.sol), found through AgenticID's
 // `trustRegistry()` — only the list read: the attestor checks the sealed
@@ -769,6 +784,77 @@ where
         }
     }
 
+    async fn clone_gate_version(&self) -> anyhow::Result<Option<String>> {
+        let Some(gate) = self.clone_gate else {
+            return Ok(None);
+        };
+        let c = ICloneGate::new(gate, self.provider.clone());
+        Ok(Some(c.VERSION().call().await?._0))
+    }
+
+    async fn clone_source_of(&self, agent_id: AgentId) -> anyhow::Result<AgentId> {
+        let gate = self.clone_gate.ok_or_else(|| {
+            anyhow::anyhow!("clone gate not configured (ATTESTOR_CLONE_GATE_ADDR unset)")
+        })?;
+        let c = ICloneGate::new(gate, self.provider.clone());
+        Ok(c.cloneSourceOf(agent_id).call().await?._0)
+    }
+
+    async fn merge_allowed(&self, clone_agent_id: AgentId) -> anyhow::Result<(AgentId, bool)> {
+        let gate = self.clone_gate.ok_or_else(|| {
+            anyhow::anyhow!("clone gate not configured (ATTESTOR_CLONE_GATE_ADDR unset)")
+        })?;
+        let c = ICloneGate::new(gate, self.provider.clone());
+        let r = c.mergeAllowed(clone_agent_id).call().await?;
+        Ok((r.sourceAgentId, r.allowed))
+    }
+
+    async fn record_clone_source(
+        &self,
+        source_agent_id: AgentId,
+        clone_agent_id: AgentId,
+        to: Address,
+        caller: Address,
+    ) -> anyhow::Result<TxHash> {
+        let gate = self.clone_gate.ok_or_else(|| {
+            anyhow::anyhow!("clone gate not configured (ATTESTOR_CLONE_GATE_ADDR unset)")
+        })?;
+        let call_data = ICloneGate::recordCloneSourceCall {
+            sourceAgentId: source_agent_id,
+            cloneAgentId: clone_agent_id,
+            to,
+            caller,
+        }
+        .abi_encode();
+        let mut tx = TransactionRequest::default()
+            .with_from(self.sender)
+            .with_to(gate)
+            .with_input(call_data);
+        let gas = self.provider.estimate_gas(&tx).await.map_err(decode_err)? as u128;
+        let gas_limit = (gas * GAS_LIMIT_BUFFER_NUMERATOR) / GAS_LIMIT_BUFFER_DENOMINATOR;
+        tx.set_gas_limit(gas_limit);
+        tx.set_max_priority_fee_per_gas(self.priority_fee_wei);
+        tx.set_max_fee_per_gas(self.max_fee_wei);
+        tracing::info!(
+            gas_limit,
+            source = %source_agent_id,
+            clone = %clone_agent_id,
+            "alloy: sending recordCloneSource (lineage backfill)"
+        );
+        let pending = crate::nonce_submit::with_nonce_lock(
+            &self.submit_pool,
+            self.sender.as_slice(),
+            "recordCloneSource",
+            crate::nonce_submit::SUBMIT_TIMEOUT,
+            || async {
+                let _guard = self.submit_lock.lock().await;
+                self.provider.send_transaction(tx).await.map_err(decode_err)
+            },
+        )
+        .await?;
+        Ok(*pending.tx_hash())
+    }
+
     async fn clone_from(&self, params: CloneFromParams) -> anyhow::Result<TxHash> {
         // Encode the call and construct the tx request from scratch — same
         // explicit-gas pattern as register_with_seal (mempool tip-cap quirk,
@@ -803,7 +889,8 @@ where
             gas_limit,
             authorizer = %params.authorizer,
             source = %params.source_agent_id,
-            "alloy: sending cloneFrom (policy-gated mint)"
+            caller = %params.caller,
+            "alloy: sending cloneFrom"
         );
 
         let pending = crate::nonce_submit::with_nonce_lock(
@@ -993,6 +1080,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clone_gate_owner_path_starts_at_1_2_0() {
+        assert!(!clone_gate_has_owner_path("1.1.0"));
+        assert!(!clone_gate_has_owner_path("1.0.1"));
+        assert!(clone_gate_has_owner_path("1.2.0"));
+        assert!(clone_gate_has_owner_path("1.10.0"));
+        assert!(clone_gate_has_owner_path("2.0.0"));
+        assert!(!clone_gate_has_owner_path(""));
+        assert!(!clone_gate_has_owner_path("v1.2.0"));
+    }
 
     #[tokio::test]
     async fn rpc_deadline_bounds_a_real_silent_http_peer() {

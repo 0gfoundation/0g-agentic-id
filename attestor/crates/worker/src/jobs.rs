@@ -2165,18 +2165,47 @@ async fn handle_clone(
     // live above, re-sealed just now) must match on-chain storage at mint
     // time or the tx reverts (stale re-seal → clean failure).
     let data_hashes: Vec<B256> = idatas.iter().map(|d| d.data_hash).collect();
+    // Owner mode mints through CloneGate when the gate has the owner path
+    // (1.2.0+: the source's current owner needs no policy, and the clone
+    // gets lineage); otherwise — no gate, an older gate, or a legacy job
+    // without the signer — through registerWithSeal, and the lineage
+    // backfill records the source later.
     match authorization {
-        JobCloneAuth::Owner => {
-            let mint_params = MintParams {
-                to: target_owner,
-                agent_uri: String::new(),
-                metadata: Vec::new(),
-                intelligent_datas: idatas,
-                sealed_keys,
-                agent_seal: new_kp.address,
-                seal_id: new_seal_id,
+        JobCloneAuth::Owner | JobCloneAuth::OwnerSigned { .. } => {
+            let signer = match authorization {
+                JobCloneAuth::OwnerSigned { signer } if owner_clone_through_gate(ctx).await => {
+                    Some(signer)
+                }
+                _ => None,
             };
-            run_mint_track(ctx, new_seal_id, mint_params).await?;
+            match signer {
+                Some(caller) => {
+                    let clone_params = CloneFromParams {
+                        source_agent_id,
+                        to: target_owner,
+                        data_hashes,
+                        sealed_keys,
+                        agent_seal: new_kp.address,
+                        seal_id: new_seal_id,
+                        caller,
+                        authorizer: Address::ZERO,
+                        auth_data: Bytes::new(),
+                    };
+                    run_clone_from_track(ctx, new_seal_id, clone_params).await?;
+                }
+                None => {
+                    let mint_params = MintParams {
+                        to: target_owner,
+                        agent_uri: String::new(),
+                        metadata: Vec::new(),
+                        intelligent_datas: idatas,
+                        sealed_keys,
+                        agent_seal: new_kp.address,
+                        seal_id: new_seal_id,
+                    };
+                    run_mint_track(ctx, new_seal_id, mint_params).await?;
+                }
+            }
         }
         JobCloneAuth::Contract {
             authorizer,
@@ -2205,7 +2234,24 @@ async fn handle_clone(
     Ok(())
 }
 
-/// Contract-mode clone mint: submit AgenticID `cloneFrom` and drive the mint
+/// Whether owner-mode clones mint through CloneGate `cloneFrom`: a gate is
+/// configured and its `VERSION()` has the owner path (1.2.0+). When the read
+/// fails the clone still mints, through `registerWithSeal` — the owner's
+/// signature was verified at the route either way, and the lineage backfill
+/// records the source later.
+async fn owner_clone_through_gate(ctx: &Ctx) -> bool {
+    match ctx.chain.clone_gate_version().await {
+        Ok(Some(v)) => attestor_shared::chain::clone_gate_has_owner_path(&v),
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(error = %e, "clone: CloneGate VERSION() unreadable; owner clone mints through registerWithSeal");
+            false
+        }
+    }
+}
+
+/// Clone mint through CloneGate `cloneFrom` (owner mode on a 1.2.0+ gate, and
+/// contract mode): submit it and drive the mint
 /// stage machine, mirroring `run_mint_track`'s transitions. The tx reverts
 /// (policy deny / authorizer cleared / dataHash mismatch) surface as
 /// `mint_stage = Failed` with the decoded revert reason — the clone is not
@@ -4531,6 +4577,79 @@ mod tests {
         let clone = t.deployments.get(new_seal).await.unwrap().unwrap();
         assert_eq!(clone.phase, DeploymentPhase::Offline, "clone lands Offline");
         assert!(clone.agent_id.is_some(), "clone must be minted");
+    }
+
+    /// Owner-mode clone of a minted source (agent 5) by `signer` to
+    /// `target`, against a gate whose `VERSION()` is `gate_version`.
+    async fn run_owner_signed_clone(gate_version: Option<&str>) -> (TestCtx, Address, Address) {
+        let t = make_test_ctx();
+        *t.chain.clone_gate.version.lock().unwrap() = gate_version.map(str::to_string);
+        let source_seal = B256::repeat_byte(0x11);
+        let new_seal = B256::repeat_byte(0x22);
+        let signer = Address::from([0x5a; 20]);
+        let target = Address::from([0xbb; 20]);
+        let source_kp = t.ctx.crypto.derive_agent_seal(source_seal).await.unwrap();
+        let new_kp = t.ctx.crypto.derive_agent_seal(new_seal).await.unwrap();
+        let sealed = t
+            .ctx
+            .crypto
+            .ecies_encrypt(&[0x9u8; 32], &source_kp.pub_key)
+            .unwrap();
+        t.chain.seed_idata(
+            vec![IntelligentData {
+                description: "{}".into(),
+                data_hash: B256::repeat_byte(0x33),
+            }],
+            vec![Bytes::from(sealed)],
+        );
+        seed_deployment(
+            &t.deployments,
+            source_seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(5u64)),
+            None,
+        );
+        seed_fresh_row(&t.deployments, new_seal, new_kp.address, target);
+        handle_clone(
+            &t.ctx,
+            new_seal,
+            source_seal,
+            target,
+            "Sage".into(),
+            "d".into(),
+            None,
+            JobCloneAuth::OwnerSigned { signer },
+        )
+        .await
+        .expect("owner clone must succeed");
+        (t, signer, target)
+    }
+
+    #[tokio::test]
+    async fn handle_clone_owner_signed_mints_through_a_1_2_gate() {
+        // CloneGate 1.2.0: the source's current owner clones through
+        // cloneFrom (caller = the verified signer, no policy) and the clone
+        // gets lineage.
+        let (t, signer, target) = run_owner_signed_clone(Some("1.2.0")).await;
+        let p = t.chain.last_clone_from.lock().unwrap().clone().unwrap();
+        assert_eq!(p.source_agent_id, U256::from(5u64));
+        assert_eq!(p.to, target);
+        assert_eq!(p.caller, signer, "caller = the source owner who signed");
+        assert_eq!(p.authorizer, Address::ZERO);
+        assert!(p.auth_data.is_empty());
+        assert!(t.chain.last_register.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn handle_clone_owner_signed_uses_register_before_1_2_or_without_a_gate() {
+        for version in [Some("1.1.0"), None] {
+            let (t, _, target) = run_owner_signed_clone(version).await;
+            assert!(t.chain.last_clone_from.lock().unwrap().is_none(), "{version:?}");
+            let (to, _, _) = t.chain.last_register.lock().unwrap().clone().unwrap();
+            assert_eq!(to, target, "{version:?}");
+        }
     }
 
     #[tokio::test]

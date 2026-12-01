@@ -241,6 +241,12 @@ defense-in-depth).
   in one of two authorization modes (issue #133):
   - **Owner mode** — the source's current owner signs a
     `AgenticID.Clone.v1` intent (EIP-191), verified against live `ownerOf`.
+    The worker mints via `CloneGate.cloneFrom` with `caller` = that owner
+    (CloneGate 1.2.0 allows the source's current owner without a policy and
+    records lineage); against an older gate or with none configured, via
+    `registerWithSeal`. At every start the worker records, through
+    `recordCloneSource`, the source of earlier owner-mode clones that have
+    none (nothing before the gate is 1.2.0).
   - **Contract mode** (marketplace fork) — the BUYER signs a
     `AgenticID.CloneContract.v1` intent whose canonical binds
     `keccak256(auth_data)` and the authorizer address; the attestor reads the
@@ -250,7 +256,8 @@ defense-in-depth).
     registerWithSeal; it must be on the trusted-attestor allowlist). The
     source owner opts in per token via `CloneGate.setCloneAuthorizer`
     (auto-invalidated when the token changes owner; `cloneSourceOf` lineage
-    survives). Set `ATTESTOR_CLONE_GATE_ADDR`; unset = contract mode off.
+    survives). Set `ATTESTOR_CLONE_GATE_ADDR`; unset = contract mode and
+    upstream-merge keys (`POST /merge/keys`) off.
 - **Non-seal agent** = a data blob. Plain transfers stay disabled; ownership moves
   only via proof-gated `iTransferFrom` (re-encrypts `dataKey` to the buyer);
   `iCloneFrom` works as before.

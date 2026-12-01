@@ -246,8 +246,10 @@ contract CloneGate is Initializable, ReentrancyGuardUpgradeable {
     ///         overwritten. Emits the same `ClonedFrom` as a gate clone.
     /// @param sourceAgentId the agent the clone was forked from
     /// @param cloneAgentId  the clone
-    /// @param to            the wallet the clone was minted to
-    /// @param caller        the wallet that initiated the clone
+    /// @param to            the clone's owner as the attestor records it
+    ///                      (its owner when recorded)
+    /// @param caller        the wallet that initiated the clone; 0 when the
+    ///                      attestor did not record it
     function recordCloneSource(
         uint256 sourceAgentId,
         uint256 cloneAgentId,

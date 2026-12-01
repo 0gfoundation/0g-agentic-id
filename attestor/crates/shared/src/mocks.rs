@@ -253,6 +253,8 @@ pub struct MockChain {
     can_clone_verdict: Mutex<Option<bool>>,
     /// Last `clone_from` params (recorder for worker-test assertions).
     pub last_clone_from: Mutex<Option<CloneFromParams>>,
+    /// CloneGate 1.2.0 knobs (clone upstream merge).
+    pub clone_gate: MockCloneGate,
     /// What `identity_registry_of` answers: `Some(addr)` = the registry's
     /// getIdentityRegistry(); `None` (default) = the read fails.
     identity_registry: Mutex<Option<Address>>,
@@ -349,6 +351,7 @@ impl MockChain {
             authorizer: Mutex::new(Address::ZERO),
             can_clone_verdict: Mutex::new(None),
             last_clone_from: Mutex::new(None),
+            clone_gate: MockCloneGate::default(),
             identity_registry: Mutex::new(None),
             trust_registry: Mutex::new(None),
             trust_registry_failure: AtomicBool::new(false),
@@ -670,6 +673,40 @@ impl ChainClient for MockChain {
                 block_number: 0,
                 success: true,
                 agent_id: Some(agent_id),
+            },
+        );
+        Ok(tx_hash)
+    }
+
+    async fn clone_gate_version(&self) -> anyhow::Result<Option<String>> {
+        Ok(self.clone_gate.version.lock().unwrap().clone())
+    }
+
+    async fn clone_source_of(&self, agent_id: AgentId) -> anyhow::Result<AgentId> {
+        Ok(self.clone_gate.source_of(agent_id))
+    }
+
+    async fn merge_allowed(&self, _clone_agent_id: AgentId) -> anyhow::Result<(AgentId, bool)> {
+        self.clone_gate.merge()
+    }
+
+    async fn record_clone_source(
+        &self,
+        source_agent_id: AgentId,
+        clone_agent_id: AgentId,
+        to: Address,
+        caller: Address,
+    ) -> anyhow::Result<TxHash> {
+        self.clone_gate
+            .record(source_agent_id, clone_agent_id, to, caller);
+        let tx_hash = self.next_tx_hash();
+        self.tx_to_receipt.lock().unwrap().insert(
+            tx_hash,
+            ReceiptSummary {
+                tx_hash,
+                block_number: 0,
+                success: true,
+                agent_id: None,
             },
         );
         Ok(tx_hash)
@@ -1027,6 +1064,78 @@ impl SandboxClient for ConfigurableSandbox {
 //   - `register_calls`: counter so tests can assert mint did/didn't run.
 //   - `register_fails`: toggle to error out the mint submit path.
 
+/// A not-yet-minted deployment row with every optional field empty, for
+/// tests that only care about a few fields.
+pub fn deployment_fixture(seal_id: SealId) -> Deployment {
+    let now = chrono::Utc::now();
+    Deployment {
+        seal_id,
+        agent_seal_addr: Address::ZERO,
+        owner: Address::ZERO,
+        agent_id: None,
+        agent_uri: String::new(),
+        agent_card: serde_json::Value::Object(Default::default()),
+        i_data: Vec::new(),
+        framework: None,
+        clone_params: None,
+        phase: DeploymentPhase::Deploying,
+        storage_stage: StageStatus::NotStarted,
+        mint_stage: StageStatus::NotStarted,
+        container_stage: StageStatus::NotStarted,
+        sandbox_id: None,
+        provisioned_at: None,
+        container_record: None,
+        provision_deadline: None,
+        last_provision_error: None,
+        last_provision_error_at: None,
+        container_status: None,
+        settings: None,
+        settings_last_good: None,
+        settings_version: 0,
+        settings_confirmed_version: 0,
+        settings_attempts: 0,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+/// CloneGate 1.2.0 knobs shared by the mock chains (clone upstream merge):
+/// `VERSION()`, recorded lineage, the `mergeAllowed` verdict and a recorder
+/// for `recordCloneSource`.
+#[derive(Default)]
+pub struct MockCloneGate {
+    /// `clone_gate_version` answer; None = no gate configured.
+    pub version: Mutex<Option<String>>,
+    /// `clone_source_of` answers (missing = 0).
+    pub sources: Mutex<HashMap<AgentId, AgentId>>,
+    /// `merge_allowed` answer; None = the call fails.
+    pub merge_verdict: Mutex<Option<(AgentId, bool)>>,
+    /// Every `record_clone_source` call: (source, clone, to, caller).
+    pub recorded: Mutex<Vec<(AgentId, AgentId, Address, Address)>>,
+}
+
+impl MockCloneGate {
+    fn source_of(&self, clone: AgentId) -> AgentId {
+        self.sources
+            .lock()
+            .unwrap()
+            .get(&clone)
+            .copied()
+            .unwrap_or(U256::ZERO)
+    }
+    fn merge(&self) -> anyhow::Result<(AgentId, bool)> {
+        (*self.merge_verdict.lock().unwrap())
+            .ok_or_else(|| anyhow::anyhow!("mock: mergeAllowed call fails"))
+    }
+    fn record(&self, source: AgentId, clone: AgentId, to: Address, caller: Address) {
+        self.sources.lock().unwrap().insert(clone, source);
+        self.recorded
+            .lock()
+            .unwrap()
+            .push((source, clone, to, caller));
+    }
+}
+
 pub struct ConfigurableChain {
     pub seal_to_agent: Mutex<HashMap<SealId, AgentId>>,
     pub register_calls: AtomicU64,
@@ -1054,6 +1163,8 @@ pub struct ConfigurableChain {
     can_clone_verdict: Mutex<Option<bool>>,
     /// Last `clone_from` params (worker-test assertions).
     pub last_clone_from: Mutex<Option<CloneFromParams>>,
+    /// CloneGate 1.2.0 knobs (clone upstream merge).
+    pub clone_gate: MockCloneGate,
 }
 
 impl ConfigurableChain {
@@ -1076,6 +1187,7 @@ impl ConfigurableChain {
             authorizer: Mutex::new(Address::ZERO),
             can_clone_verdict: Mutex::new(None),
             last_clone_from: Mutex::new(None),
+            clone_gate: MockCloneGate::default(),
         }
     }
 
@@ -1248,6 +1360,40 @@ impl ChainClient for ConfigurableChain {
                 block_number: 0,
                 success: true,
                 agent_id: Some(agent_id),
+            },
+        );
+        Ok(tx_hash)
+    }
+
+    async fn clone_gate_version(&self) -> anyhow::Result<Option<String>> {
+        Ok(self.clone_gate.version.lock().unwrap().clone())
+    }
+
+    async fn clone_source_of(&self, agent_id: AgentId) -> anyhow::Result<AgentId> {
+        Ok(self.clone_gate.source_of(agent_id))
+    }
+
+    async fn merge_allowed(&self, _clone_agent_id: AgentId) -> anyhow::Result<(AgentId, bool)> {
+        self.clone_gate.merge()
+    }
+
+    async fn record_clone_source(
+        &self,
+        source_agent_id: AgentId,
+        clone_agent_id: AgentId,
+        to: Address,
+        caller: Address,
+    ) -> anyhow::Result<TxHash> {
+        self.clone_gate
+            .record(source_agent_id, clone_agent_id, to, caller);
+        let tx_hash = self.next_tx_hash();
+        self.receipts.lock().unwrap().insert(
+            tx_hash,
+            ReceiptSummary {
+                tx_hash,
+                block_number: 0,
+                success: true,
+                agent_id: None,
             },
         );
         Ok(tx_hash)

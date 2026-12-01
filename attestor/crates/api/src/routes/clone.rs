@@ -16,10 +16,12 @@
 //!   clears the authorizer cannot mint past the owner's intent.
 //!
 //! Both modes then take the same path: the worker re-seals each iData
-//! `data_key` to the clone's new agentSeal and mints (`registerWithSeal`
-//! for owner mode, policy-gated `cloneFrom` for contract mode) — the clone
-//! lands Offline for `target_owner` to bring online later (their sandbox,
-//! their billing).
+//! `data_key` to the clone's new agentSeal and mints through CloneGate
+//! `cloneFrom` — owner mode with `caller` = the verified signer (CloneGate
+//! 1.2.0 allows the source's current owner without a policy and records
+//! lineage; an older or absent gate falls back to `registerWithSeal`),
+//! contract mode policy-gated. The clone lands Offline for `target_owner` to
+//! bring online later (their sandbox, their billing).
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -94,7 +96,7 @@ pub async fn handle(
             verify_clone_signature(&req, owner, state.crypto.as_ref())
                 .map_err(|e| ApiError::unauthorized(format!("owner_signature: {e}")))?;
             billing_party = owner;
-            job_authorization = JobCloneAuth::Owner;
+            job_authorization = JobCloneAuth::OwnerSigned { signer: owner };
         }
         Some(attestor_shared::CloneAuthorization::Contract { auth_data, .. }) => {
             // ── contract mode (marketplace fork, issue #133) ──────────────
@@ -169,7 +171,7 @@ pub async fn handle(
     tracing::info!(
         source_agent_id = %req.source_agent_id,
         target_owner = %req.target_owner,
-        mode = if matches!(job_authorization, JobCloneAuth::Owner) { "owner" } else { "contract" },
+        mode = if matches!(job_authorization, JobCloneAuth::Contract { .. }) { "contract" } else { "owner" },
         key = %req.idempotency_key,
         "clone request"
     );
@@ -185,7 +187,7 @@ pub async fn handle(
     // exact same request (replay, incl. by a relayer) still hits the same
     // entry.
     let idem_store_key = match &job_authorization {
-        JobCloneAuth::Owner => req.idempotency_key.clone(),
+        JobCloneAuth::Owner | JobCloneAuth::OwnerSigned { .. } => req.idempotency_key.clone(),
         JobCloneAuth::Contract {
             authorizer,
             auth_data,
@@ -308,7 +310,7 @@ fn subscribe_url(state: &AppState, seal_id: SealId) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use alloy::primitives::{Address, Bytes, B256, U256};
     use alloy::signers::local::PrivateKeySigner;
@@ -329,7 +331,7 @@ mod tests {
     use chrono::Utc;
     use std::sync::Arc;
 
-    fn test_config() -> Config {
+    pub(crate) fn test_config() -> Config {
         Config {
             chain_rpc: "http://localhost:0".into(),
             chain_id: 1,

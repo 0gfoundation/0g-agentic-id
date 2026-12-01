@@ -68,8 +68,9 @@ So sealed enforces `mergeAllowed` before it decrypts any upstream version, and
 no key rotation is needed.
 
 A role the upstream added after the clone has a key the clone lacks. The
-attestor re-seals that key to the clone's seal after the same `mergeAllowed`
-check. The upstream does not need to be online.
+clone's sealed calls the attestor's `POST /merge/keys`: after the same
+`mergeAllowed` check the attestor re-seals the source's current keys to the
+clone's seal. The upstream does not need to be online.
 
 ## Merge flow
 
@@ -98,7 +99,9 @@ Code applies the first two cases. The agent reviews every upstream change for
 safety and merges the files both sides changed.
 
 - **The `upstream` item.** A new iData item of the clone: the source agentId,
-  the source version last merged (its full iData hash list) and the block.
+  the source version last merged (its full iData hash list) and the block. Its
+  description on chain names the source and a digest of that version, so an
+  app sees from the chain alone whether the upstream has moved on.
 - **Base.** The source version last merged, read from the `upstream` item. A
   clone that has never merged uses its own iData at mint: the mint event
   (`ITransferred`) carries those hashes, which are the source's at clone time.
@@ -115,7 +118,7 @@ safety and merges the files both sides changed.
 | Component | Change |
 |---|---|
 | contracts | CloneGate 1.2.0 (owner path, `mergeAllowed`, `recordCloneSource`); StandardCloneAuthorizer 1.1.0 (`canMerge`) for new deployments — the deployed 1.0.0 stays and gives the same merge answer through the `canClone` fallback |
-| attestor | owner-mode clones through `cloneFrom`; lineage backfill; key re-seal for roles added upstream; upstream-update notices |
+| attestor | owner-mode clones through `cloneFrom`; lineage backfill at every worker start (nothing before CloneGate 1.2.0); `POST /merge/keys`: the source's current keys re-sealed to the clone when `mergeAllowed` says yes |
 | sealed | `upstream` item; merge check; pending area and change list; merge commit |
 | 0g-harness | merge background task; keeping an upstream memory item's `trusted_by` |
-| SDK / CLI | `merge` command; "upstream has a newer version" |
+| SDK / CLI | `merge` command; "upstream has a newer version", from the source's iData on chain against the clone's `upstream` item |

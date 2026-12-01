@@ -824,6 +824,20 @@ mod tests {
     }
 
     #[test]
+    fn clone_auth_owner_signed_roundtrips_and_legacy_owner_still_parses() {
+        let signed = JobCloneAuth::OwnerSigned {
+            signer: Address::from([7u8; 20]),
+        };
+        let json = serde_json::to_string(&signed).unwrap();
+        assert_eq!(serde_json::from_str::<JobCloneAuth>(&json).unwrap(), signed);
+        // Rows and jobs written before the signer was recorded.
+        assert_eq!(
+            serde_json::from_str::<JobCloneAuth>(r#""Owner""#).unwrap(),
+            JobCloneAuth::Owner
+        );
+    }
+
+    #[test]
     fn job_payload_clone_serde_legacy_without_authorization_defaults_to_owner() {
         // Jobs serialized by a pre-#133 attestor (no `authorization` field)
         // must keep deserializing as owner-mode clones.
@@ -1490,6 +1504,34 @@ pub struct MintParams {
 /// seal) and submits the result; on chain the owner-configured
 /// `ICloneAuthorizer` is consulted ATOMICALLY with the mint, so a deny or a
 /// stale-data revert rolls the whole tx back (no verify-mint race).
+/// `POST /merge/keys` — a clone's sealed asks for its source's current data
+/// keys before an upstream merge (docs/clone-merge.md). Authenticated by the
+/// clone's agentSeal over `MergeKeys.v1:0x<seal>:<timestamp>` (raw keccak,
+/// like `/status`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeKeysRequest {
+    /// The clone's seal.
+    pub seal_id: SealId,
+    /// Unix seconds; refused outside ±`MERGE_KEYS_MAX_SKEW_SECS`.
+    pub timestamp: i64,
+    pub agent_seal_signature: Bytes,
+}
+
+/// One of the source's current iData entries with its data key sealed to the
+/// clone's agentSeal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MergeKeyEntry {
+    pub data_description: String,
+    pub data_hash: B256,
+    pub sealed_key: Bytes,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergeKeysResponse {
+    pub source_agent_id: AgentId,
+    pub entries: Vec<MergeKeyEntry>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CloneFromParams {
     /// Source token being forked.
@@ -1730,16 +1772,26 @@ pub struct AbandonedStages {
 
 /// Mint-path selector carried on `JobPayload::Clone` (issue #133).
 ///
-/// - `Owner` — the original path: `registerWithSeal` with re-sealed keys.
-///   Authorization was the source owner's EIP-191 signature, verified at the
-///   route; nothing further to check at mint time.
-/// - `Contract` — the marketplace path: mint via AgenticID `cloneFrom`, whose
+/// - `OwnerSigned` — owner mode: the source owner's EIP-191 signature,
+///   verified at the route against live `ownerOf`. Mints through CloneGate
+///   `cloneFrom` with `caller = signer` (CloneGate 1.2.0 allows the source's
+///   current owner without a policy and records lineage); against an older
+///   gate, or with no gate configured, through `registerWithSeal`.
+/// - `Owner` — LEGACY(pre-clone-merge): owner mode accepted before the
+///   signer was recorded. Mints through `registerWithSeal`, no lineage (the
+///   lineage backfill records it later).
+/// - `Contract` — the marketplace path: mint via CloneGate `cloneFrom`, whose
 ///   on-chain policy consult is ATOMIC with the mint (the authoritative
 ///   gate; the route's eth_call pre-check was UX only). Carries the policy
 ///   context so the mint tx can bind `caller` + `auth_data`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum JobCloneAuth {
     Owner,
+    OwnerSigned {
+        /// The source owner who signed the owner-mode request (proven at the
+        /// route against live `ownerOf`).
+        signer: Address,
+    },
     Contract {
         /// The authorizer read live from `cloneAuthorizerOf(source)` at the
         /// route (recorded for the mint + audit trail).

@@ -488,7 +488,8 @@ trusted attestor（它经 `registerWithSeal` 铸造）；AgenticID 暂停即克�
 `ClonedFrom(source, clone, to, caller)`。CloneGate 1.2.0 之前，attestor 的
 owner 模式直接走 `registerWithSeal` 铸造，没有留下血统；受信 attestor 用
 `recordCloneSource(source, clone, to, caller)` 为这类克隆补记一次来源（同一个
-事件；已记录的来源永不覆盖）。`cloneSourceOf` 用 0 表示"无来源"，所以 0 号 agent
+事件，`to` 是补记时克隆体的 owner，attestor 没记下发起人时 `caller` 为 0；已记录的
+来源永不覆盖）。`cloneSourceOf` 用 0 表示"无来源"，所以 0 号 agent
 不能作为记录的来源；已部署的 AgenticID 上没有 0 号 agent。
 
 ### 上游合并判定：`mergeAllowed`
