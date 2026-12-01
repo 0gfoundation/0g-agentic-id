@@ -61,7 +61,9 @@ func (a *Adapter) CreateTask(ctx context.Context, spec framework.TaskSpec) error
 
 // Task implements framework.TaskRunner: GET /v1/tasks/{id}. The summary is
 // the latest run's report_complete record: its headline, its summary and
-// what it says was not done.
+// what it lists as not done (0g-harness outcome-tools: notDone is a list).
+// The report is read field by field and leniently: a field shaped otherwise
+// is left out of the summary, never makes the task's state unreadable.
 func (a *Adapter) Task(ctx context.Context, id string) (framework.TaskState, error) {
 	status, raw, err := a.taskCall(ctx, http.MethodGet, tasksBridgeURL+"/"+url.PathEscape(id), nil)
 	if err != nil {
@@ -74,12 +76,8 @@ func (a *Adapter) Task(ctx context.Context, id string) (framework.TaskState, err
 		State   string `json:"state"`
 		Reason  string `json:"reason"`
 		Outcome []struct {
-			Tool      string `json:"tool"`
-			Arguments struct {
-				Headline string `json:"headline"`
-				Summary  string `json:"summary"`
-				NotDone  string `json:"notDone"`
-			} `json:"arguments"`
+			Tool      string                     `json:"tool"`
+			Arguments map[string]json.RawMessage `json:"arguments"`
 		} `json:"outcome"`
 	}
 	if err := json.Unmarshal(raw, &t); err != nil || t.State == "" {
@@ -87,21 +85,50 @@ func (a *Adapter) Task(ctx context.Context, id string) (framework.TaskState, err
 	}
 	out := framework.TaskState{State: t.State, Reason: t.Reason}
 	for i := len(t.Outcome) - 1; i >= 0; i-- {
-		if r := t.Outcome[i]; r.Tool == "report_complete" {
-			var parts []string
-			for _, p := range []string{r.Arguments.Headline, r.Arguments.Summary} {
-				if p = strings.TrimSpace(p); p != "" {
-					parts = append(parts, p)
-				}
-			}
-			if nd := strings.TrimSpace(r.Arguments.NotDone); nd != "" {
-				parts = append(parts, "Not done: "+nd)
-			}
-			out.Summary = strings.Join(parts, "\n\n")
-			break
+		r := t.Outcome[i]
+		if r.Tool != "report_complete" {
+			continue
 		}
+		var parts []string
+		for _, k := range []string{"headline", "summary"} {
+			if p := strings.Join(reportText(r.Arguments[k]), "\n"); p != "" {
+				parts = append(parts, p)
+			}
+		}
+		switch nd := reportText(r.Arguments["notDone"]); len(nd) {
+		case 0:
+		case 1:
+			parts = append(parts, "Not done: "+nd[0])
+		default:
+			parts = append(parts, "Not done:\n- "+strings.Join(nd, "\n- "))
+		}
+		out.Summary = strings.Join(parts, "\n\n")
+		break
 	}
 	return out, nil
+}
+
+// reportText reads one report field: a string, or a list of strings, as its
+// non-blank lines. Anything else reads as nothing.
+func reportText(raw json.RawMessage) []string {
+	var one string
+	if json.Unmarshal(raw, &one) == nil {
+		if one = strings.TrimSpace(one); one != "" {
+			return []string{one}
+		}
+		return nil
+	}
+	var many []string
+	if json.Unmarshal(raw, &many) != nil {
+		return nil
+	}
+	var out []string
+	for _, s := range many {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // ArchiveTask implements framework.TaskRunner: POST /v1/tasks/{id}/archive.

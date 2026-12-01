@@ -78,11 +78,14 @@ func TestCreateTask_TakenIDIsTheSameTaskOtherRefusalsFail(t *testing.T) {
 
 func TestTask_ReadsStateAndTheReport(t *testing.T) {
 	var path string
+	// A report_complete record as 0g-harness records it (src/outcome-tools.mjs):
+	// notDone and verify are lists, howVerified a bullet string.
 	stubTasks(t, func(w http.ResponseWriter, r *http.Request) {
 		path = r.URL.Path
 		_, _ = w.Write([]byte(`{"id":"task-m","state":"done","outcome":[
 			{"tool":"raise_question","arguments":{"question":"?"}},
-			{"tool":"report_complete","arguments":{"headline":"Merged 3 skills","summary":"Took two, merged one.","notDone":"Refused tool.sh"}}]}`))
+			{"tool":"report_complete","arguments":{"headline":"Merged 3 skills","summary":"Took two, merged one.",
+			 "howVerified":"- read result/skills","notDone":["Refused tool.sh"],"verify":["skills/a"]}}]}`))
 	})
 	a := New()
 	a.bridgeToken = "tok"
@@ -95,6 +98,29 @@ func TestTask_ReadsStateAndTheReport(t *testing.T) {
 	}
 	if st.Summary != "Merged 3 skills\n\nTook two, merged one.\n\nNot done: Refused tool.sh" {
 		t.Fatalf("summary = %q", st.Summary)
+	}
+}
+
+func TestTask_AnyReportShapeKeepsTheStateReadable(t *testing.T) {
+	cases := []struct{ args, want string }{
+		{`{"headline":"H","summary":"S","notDone":[]}`, "H\n\nS"},
+		{`{"headline":"H","summary":"S","notDone":["a"," ","b"]}`, "H\n\nS\n\nNot done:\n- a\n- b"},
+		{`{"headline":"H","summary":"S","notDone":"left x"}`, "H\n\nS\n\nNot done: left x"},
+		{`{"headline":7,"summary":{"x":1},"notDone":[1,2]}`, ""},
+		{`{}`, ""},
+	}
+	for _, c := range cases {
+		body := `{"id":"task-m","state":"done","outcome":[{"tool":"report_complete","arguments":` + c.args + `}]}`
+		stubTasks(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(body)) })
+		a := New()
+		a.bridgeToken = "tok"
+		st, err := a.Task(context.Background(), "task-m")
+		if err != nil {
+			t.Fatalf("%s: %v", c.args, err)
+		}
+		if st.State != "done" || st.Summary != c.want {
+			t.Fatalf("%s: state %q summary %q, want %q", c.args, st.State, st.Summary, c.want)
+		}
 	}
 }
 
