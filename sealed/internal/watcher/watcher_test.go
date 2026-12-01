@@ -228,3 +228,46 @@ func TestWatcher_DoneClosesAfterRunReturns(t *testing.T) {
 		t.Fatal("Done did not close after Stop")
 	}
 }
+
+// Exclusive holds ticks off: none runs (and no OnDrift fires) while f runs,
+// and Read inside it returns what a tick would read.
+func TestWatcher_ExclusiveHoldsTicksOff(t *testing.T) {
+	a := &fakeAdapter{dims: []string{"config"}}
+	ag := state.New()
+	ag.SeedChainSnapshot("config", sha256Hex([]byte("chain")), "0xroot")
+	var fired int32
+	w := New(a, ag, Config{
+		Interval: 2 * time.Millisecond,
+		OnDrift:  func(map[string][]byte, []string) { atomic.AddInt32(&fired, 1) },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx)
+
+	w.Exclusive(func() {
+		before := atomic.LoadInt32(&a.calls)
+		time.Sleep(40 * time.Millisecond)
+		if got := atomic.LoadInt32(&a.calls); got != before {
+			t.Errorf("a tick read %d times during Exclusive", got-before)
+		}
+		firedBefore := atomic.LoadInt32(&fired)
+		pt := w.Read(context.Background())
+		if string(pt["config"]) != "initial" {
+			t.Errorf("Read = %q", pt)
+		}
+		time.Sleep(20 * time.Millisecond)
+		if atomic.LoadInt32(&fired) != firedBefore {
+			t.Errorf("OnDrift fired during Exclusive")
+		}
+	})
+	if ag.CurrentEntry("config").ContentHash != sha256Hex([]byte("initial")) {
+		t.Errorf("Read did not advance currentSnapshot")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&fired) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if atomic.LoadInt32(&fired) == 0 {
+		t.Fatal("ticks did not resume after Exclusive")
+	}
+}

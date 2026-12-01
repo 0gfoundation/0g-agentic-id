@@ -148,6 +148,15 @@ set to run (`../../LAYERS.md` §5.3). A boot keeps the persona
 its last commit, as long as the chain still holds what this container last
 committed (`../../LAYERS.md` §3).
 
+sealed also uses the task route itself, for a clone's upstream merge
+(`tasks.go`, `framework.TaskRunner`; `../../ARCHITECTURE.md` §5, *Upstream
+merge*): it creates the task `task-merge-<merge_id>` with its workspace at
+`~/tasks/merge-<merge_id>` and the outcome tools `raise_question` and
+`report_complete`, reads it until done, failed or archived, and archives it
+when sealed restarted during the merge. `RemoveEntry` (`framework.EntryRemover`)
+deletes one merged unit: a skill or memory file or skill directory, or the
+persona back to empty.
+
 ## Current composition
 
 **Mounted:**

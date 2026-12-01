@@ -13,6 +13,7 @@
 //	POST /_seal/claim   - take the single-driver seat (owner-signed)
 //	POST /_seal/clear   - wipe the persisted conversation + restart (owner-signed)
 //	POST /_seal/compact - compact the persisted conversation in place (owner-signed)
+//	GET/POST /_seal/merge - upstream merge status / start one (owner-signed; merge.go)
 //	*    /              - reverse proxy (returns 503 until armed): agent-registered
 //	                      /api/* services (signed) and framework-declared routes
 //	                      (never signed); any other path 404s
@@ -105,6 +106,8 @@ type Server struct {
 	compact compactState
 	// restart is /_seal/restart (ownerrestart.go).
 	restart ownerRestart
+	// merge is /_seal/merge (merge.go).
+	merge mergeRoute
 
 	// Stateful-door conversation binding (framework.ConversationSession),
 	// wired by main.go only for adapters that hold the conversation
@@ -372,6 +375,7 @@ func (s *Server) Listen() {
 	mux.HandleFunc("/_seal/clear", s.handleClear)
 	mux.HandleFunc("/_seal/compact", s.handleCompact)
 	mux.HandleFunc("/_seal/restart", s.handleOwnerRestart)
+	mux.HandleFunc("/_seal/merge", s.handleMerge)
 	mux.HandleFunc("/_seal/credentials", s.handleCredentials)
 	mux.HandleFunc("/_seal/credentials/pending", s.handleCredentialPending)
 	mux.HandleFunc("/_seal/credentials/decide", s.handleCredentialDecide)

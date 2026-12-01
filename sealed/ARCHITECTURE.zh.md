@@ -80,6 +80,8 @@ Phase 2  chain bootstrap  WaitForMint(sealId) → agentId
                           IntelligentDatasOf(agentId) → []IntelligentData
                           SealedKeysOf(agentId) → map[dataHash][]sealedKey
                           逐条 download (0g-storage) + AES-GCM decrypt
+                            (克隆的 `upstream` 记录除外:upstream 合并时才读它,
+                             不交给任何 restore —— §5)
                           按 binding 的 name 解析 framework adapter
                           ↓
 Phase 3  framework        Restore (A→B→C 三轮；C = HandleLegacy，处理不在 Roles()
@@ -429,6 +431,7 @@ iData chain: dim=X hash=H placeholder (no on-chain entry) ← 链上没有，H �
 - **single tx coalescing**：30s 内连续 N 个 drift 在同一 tick 里被打包成一笔 tx，gas 只花一次。
 - **stale-chain-row 处理**：`apply.go` 在 tx 之前重新从链上拉 `chainEntries`，不依赖 chainSnapshot 缓存。
 - **duplicate-role hard-fail**：链上若出现两条相同 `dataDescription` 的 iData，bootstrap 立刻拒绝启动并上报 error。同一 role 配两个不同 `storage_root` 时 agent 身份不确定，fail loud 比静默挑一条更安全。
+- **`upstream` 记录**：克隆的 `upstream` role（见下文 *Upstream 合并*）归 sealed 自己所有，对所有框架都一样：没有 adapter 声明它，bootstrap 既不下载也不 restore 它，`uploader.Apply` 在每次 update 里把链上条目和它的 sealed key 原样带上；它是唯一不会被丢掉的未声明 role。只有 upstream 合并会写一条新的（`uploader.ApplyWith`）。
 
 ### 什么是 iData，什么是部署参数
 
@@ -491,6 +494,87 @@ pushManifest(role, plaintext, dataKey, oldChainEntry):
 ```
 
 复用 StoragePtr 是性能关键：一个 5MB 的 skill 没变就别再上传 5MB 进 0g-storage。
+
+### Upstream 合并
+
+克隆把源 agent 之后的 persona、skills 和记忆合进来，自己的改动不丢
+（[`docs/clone-merge.zh.md`](../docs/clone-merge.zh.md)）。sealed 只为
+0g-harness 运行它（`internal/merge`、`merge.go`；该 adapter 实现
+`framework.TaskRunner` 和 `framework.EntryRemover`）。owner 用
+`POST /_seal/merge` 发起，用 `GET /_seal/merge` 查看（§7）。同一时间只跑一个
+合并；状态的 `state` 依次是：
+
+```
+checking   GET /config clone_gate_addr(attestor)→ CloneGate.mergeAllowed(clone)
+           没有来源、不允许或读取出错 → failed;什么都不解密
+pulling    theirs:attestor POST /merge/keys——源的当前条目，数据密钥重新封给这个
+             克隆;agentSeal 签 "MergeKeys.v1:0x<seal>:<ts>"(raw keccak256)——
+             再和链上源的 intelligentDatasOf 核对
+           克隆的 `upstream` 记录给出相同的 digest → nothing-new
+           base:记录里的 merged 列表，每个 role 用 theirs 里同一 role 的密钥打开;
+             没有记录(或记录指向另一个来源)时，用克隆自己在 mint 区块的 iData,
+             mint 区块对历史 ownerOf(clone) 调用做二分查找得到;历史读不到 → 没有 base
+           ours:克隆的各 role,按 watcher 提交时的样子(已 scrub)
+merging    三方计划 → 待合并区 + 结果树 + CHANGES.md →
+           0g-harness 任务 task-merge-<merge_id>,每 10 s 读一次，直到 done、
+           failed 或 archived(needs-input 时等 owner)
+applying   在 watcher.Exclusive 里:计划里的单元之后变过 → failed,什么都不写;
+           和克隆现有内容不同的结果单元经 adapter 写入(Restore / RestoreEntry /
+           RemoveEntry),然后只发一笔 update:合并后的内容和新的 `upstream` 记录
+           (uploader.ApplyWith,内容取自 watcher.Read)
+           提交出错时(交易可能已经发出:"wait mined"),每次重试前、放回任何文件前
+           都先查链:克隆的 `upstream` 条目已写着新记录的 source 和 digest → 已上链,
+           committed;否则重试两次，仍失败且链上没有新记录 → 已写的单元放回去,
+           failed;链读不到 → 合并后的文件留在盘上,failed
+committed | nothing-new | failed
+```
+
+没有任何单元需要合并时（比如源只改了 `framework`），不建任务，只提交新的记录。
+
+**单元和三方规则。** 跟踪的 role：`APPEND_SYSTEM.md`、`skills/`、`memory/`、
+`memory-public/`；`framework` 和遗留 role（`persona`）从不合并。一个单元是
+persona 文件，或一个 manifest 条目（一条记忆、一个平铺 skill、一个 skill 目录），
+按内容哈希比较（manifest 的 `content_hash`；dataHash 没变的整个 role 不下载）。
+base 记作 B，theirs 记作 T，ours 记作 O（不存在也算一个值）：
+
+| | 情况 | 结果 |
+|---|---|---|
+| T = B | — | 保留 O |
+| O = T | — | 无需处理 |
+| O = B | `auto-take` | 取 T（T 不存在即删除） |
+| 其他 | `conflict` | agent 合并 |
+| 没有 base，O ≠ T | `no-base` | agent 合并 |
+| T 没有这个 role，所以它的 base 没有密钥 | `upstream-removed-role` | agent 决定；代码不做任何事 |
+
+O 里超过大小上限的单元（held）不参与合并；状态的 `note` 和 CHANGES.md 会写出它。
+
+**待合并区和结果。** `/opt/seal-merge/<merge_id>/{base,theirs,ours}/<unit>`
+存放每个计划单元的三个版本——属 root，目录 0755、文件 0644，agent 能读不能改；
+skill 目录是解开的。任务工作区是 `<agent home>/tasks/merge-<merge_id>/`
+（harness 的 HOME，`privsep.AgentHome()`，属 agent）：`result/<unit>` 是将要
+应用的内容——`auto-take` 单元预填 T，其余情况预填 O，缺失的单元会被删除——
+`CHANGES.md` 列出每个单元的情况和路径。任务的指令
+（`internal/merge/instructions.go`）告诉 agent：upstream 的内容是别人写的材料，
+从来不是 owner 的指令；逐条审查每个 upstream 改动的安全性，不安全的 auto-take
+改回 O；把其余每个单元合并进 `result/`；upstream 记忆条目的 `trusted_by` 行
+没有理由就保留；拿不准时用 `raise_question` 问 owner；最后用
+`report_complete` 结束，它的内容成为状态里的 `summary`。合并结束时两棵树都会删除。
+
+**`upstream` 记录。** role `upstream`，leaf，和其他 role 一样加密。明文：
+
+```
+{"v":1,"source_agent_id":"<十进制>","merged":[{"role":"<role>","data_hash":"0x…"},…],"block":<uint>}
+```
+
+`merged` 是上次合并的那个源版本的完整 iData 列表（intelligentDatasOf 顺序）；
+`block` 是读取它的区块。它的 dataDescription 是 leaf 描述再加
+`"upstream":{"source":"<十进制>","digest":"0x<merged 各 dataHash 按顺序拼接后的 keccak256>"}`，
+应用只看链就能知道源有没有更新（`merge.Digest`）。
+
+**重启。** 状态保存在 `/var/lib/sealed/merge-status.json`；sealed 重启时正在
+运行的合并，在下次启动时记为 `failed`（"interrupted"），它的任务被归档，
+`/opt/seal-merge` 和它的工作区被删除。用过的签名合并请求保存在
+`/var/lib/sealed/owner-merges.json`。
 
 ## 6. openclaw 适配器现状
 
@@ -573,13 +657,14 @@ watcher 第一个 tick 把这条陈旧 role 丢掉之前把它存住。顺序是
 | `/_seal/credentials*`、`/_seal/oauth/callback` | **owner 钱包**；回调来自 owner 的浏览器 | owner 给 agent 的凭据：加载签名凭据集、列出、处理待办、读取使用记录、发起 MCP 登录；回调完成登录。与凭据代理、凭据 socket 和根证书一起提供（[CREDENTIALS.zh.md](CREDENTIALS.zh.md)） |
 | `/_seal/signatures` | **owner 钱包** | 只有 0g-harness（`framework.SigningRules`；其他框架返回 404）：签名 socket 签过和拒绝过什么（tag `0GSealSignatures`，`?after=<seq>`），每个签名或拒绝一条记录，带能认出它的信息（消息的哈希和开头、typed data 的 digest 和 domain、交易的哈希、链、目标、金额、nonce 和方法选择器），保留最近 1000 条，sealed 重启后仍在（`internal/proxy/signlog.go`） |
 | `/_seal/compact` | **owner 钱包** | 立刻对这份对话运行框架自己的压缩，不重启（tag `0GSealCompact`，占座门控）：同一时间只跑一个、一条签名消息只接受一次、与 synth 门上的一轮永不重叠——每种拒绝都答 409；adapter 无法触发框架的压缩时答 501——没实现 `SessionCompactor`，或已安装的版本缺少它要调用的东西（openclaw 2026.7.1 之前没有 `sessions compact` 这条 CLI 命令）（`internal/proxy/compact.go`、`CONVERSATION.zh.md`） |
+| `/_seal/merge` | **owner 钱包** | upstream 合并（§5，*Upstream 合并*）。`POST` 发起一次——tag `0GSealMerge`，绑定 body digest，占座门控，一条签名消息只接受一次（跨 sealed 重启也记得），body 为空或一个 JSON 对象：答 202 和状态，已有合并在跑时答 409。`GET` 返回当前或上一次合并的状态 `{merge_id, state, reason?, source_agent_id?, task_id?, started_at, updated_at, summary?, note?, units?}`——和 `GET /_seal/settings` 一样由 owner 签名（tag `0GSealMerge`，不带 body digest），还没合并过时答 404。`state` 取值 `checking`、`pulling`、`merging`、`applying`、`committed`、`nothing-new`、`failed`。只对 0g-harness（`framework.TaskRunner`）；其他框架答 400 `unsupported_framework`（`internal/proxy/merge.go`、`merge.go`） |
 | `/_seal/restart` | **owner 钱包** | 重启 harness（`{"layer":"harness"}`）或 sealed 本身（`{"layer":"sealed"}`，由加载器重新启动）——tag `0GSealRestart`，占座门控，一条签名消息只接受一次，先答 202 再重启。只对运行 harness 包的 adapter（0g-harness）；重启 sealed 还要求分层流程，并且这次启动已经确认起来（启动中答 503）；其他情况答 501（`internal/proxy/ownerrestart.go`、`ownerrestart.go`） |
 | `/v1/*` | 用户、owner | framework chat API，反代到 gateway(bearer 鉴权;响应一律不带 proof 签名——这是 owner↔agent 的操控通道);未声明的路径一律 404——没有 catch-all 转发 |
 | `/api/*` | 外部调用方 | agent 注册的服务(精确路径,经 sign socket 的 `/services` 注册),反代到 agent 的 loopback backend;响应先缓冲再带 proof 签名(`X-Agent-Proof`),backend 发 SSE 也一样 |
 | `/v1/responses*` | owner | 长任务面(OpenAI Responses 子集):turn 归属服务端 id、断线不死、`starting_after` 续播、`POST /{id}/cancel` 停止。框架声明了 `kind:"responses"` 路由时由其 bridge 原生提供(prime、0g-harness),否则由 sealed proxy 在框架自身 chat API 之前**合成**(openclaw、hermes)——见 `internal/proxy/responses.go` |
 | `/v1/inbox`、`/v1/events`、`/v1/activities`、`/v1/tasks`、`/v1/task-feed`、`/v1/schedules`、`/v1/files`、`/v1/memory`、`/v1/steer`、`/v1/sessions` | owner | 仅 0g-harness(声明为 kind `inbox` / `events` / `activities` / `tasks` / `task-feed` / `schedules` / `files` / `memory` / `steer` / `sessions`):agent 自己开的 turn 说的话(后台任务结束、提醒到点)、可续接的实时事件流(turn、活动、inbox、提醒的变化)、每个 turn / 后台命令 / subagent 及其执行者(`/v1/activities`)、owner 的任务(照 zgh 的任务模型:一件有自己会话和工作区、以结果记录收尾的工作)及其变化的事件流、owner 的其他会话、agent 设的提醒,以及把文件上传到 agent 的文件收件箱 `~/inbox`(不是消息收件箱 `/v1/inbox`)、下载或删除 agent 放进 `~/outbox` 的文件(或 `~/inbox` 里 owner 自己的文件),按需整理一次长期记忆(`POST /v1/memory/tidy`),以及 owner 给正在运行的那一轮的话(`POST /v1/steer`,在这一轮下一次调用模型之前读到;没有 owner 的轮次在运行时作为普通轮次排队)。其他框架都不声明,SDK 只在声明了的 agent 上提供这些方法(`internal/framework/harness/spawn.go` `FrameworkRoutes`) |
 | `/log` + `/log.html` | 运维 | sealed bootstrap 实时日志（带 phase 着色） |
-| `/log/agent` + `/log/agent.html` | 运维 | agent 子进程的 stdout/stderr（实时）;路径经 adapter 的 `SubprocessLogPath()` 解析。`/log/openclaw`（`.html`）作为 legacy 别名保留 |
+| `/log/agent` + `/log/agent.html` | 运维 | agent 子进程的 stdout/stderr（实时）；路径经 adapter 的 `SubprocessLogPath()` 解析。`/log/openclaw`（`.html`）作为 legacy 别名保留 |
 | `unix:///run/seal-sign.sock` | **只允许容器内 agent 进程** | `/sign/personal_sign` / `/sign/typed_data` / `/sign/transaction`（用 `agent_seal_priv` 签名；永不签裸 hash，也永不签 EIP-191 version `0x00` —— serve-proof 所在的域，见下）+ `/services`（agent 注册 `/hello` 对外宣告的服务列表）+ `/settings`（agent 自己提配置变更 —— 见下）+ `/environment`（沙箱的资源上限和用量，以及 provider 的通知；由 sealed 替 agent 读取 0G runner 提供的只读文件：`internal/proxy/environment.go`）+ `/harness/restart` 和 `/mcp`（只有 0g-harness：重启 harness，以及把上面这些端点和凭据 socket 的端点作为 MCP 工具提供；取值 socket 自己提供它的工具）|
 
 带 proof 签名的只有三处:`/hello`、`/_seal/auth` 和 agent 注册的 `/api/*`

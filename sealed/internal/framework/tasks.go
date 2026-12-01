@@ -1,0 +1,56 @@
+package framework
+
+import "context"
+
+// TaskRunner is implemented by adapters whose framework runs owner tasks in
+// the background: a piece of work with its own session and workspace, ended
+// by an outcome the agent records (0g-harness /v1/tasks). sealed hands an
+// upstream merge to the agent this way (internal/merge).
+type TaskRunner interface {
+	// TaskHome is the directory every task workspace must lie below (the
+	// framework process's HOME).
+	TaskHome() string
+	// CreateTask creates the task. Creating a task whose id is taken by
+	// that same task again is not an error.
+	CreateTask(ctx context.Context, spec TaskSpec) error
+	// Task reports where the task stands.
+	Task(ctx context.Context, id string) (TaskState, error)
+	// ArchiveTask stops the task and closes its records.
+	ArchiveTask(ctx context.Context, id string) error
+}
+
+// TaskSpec is one task for TaskRunner.CreateTask.
+type TaskSpec struct {
+	ID    string
+	Title string
+	// Workspace is the task's working directory, an existing directory
+	// below TaskHome.
+	Workspace string
+	// Instructions are added to the task agent's system prompt.
+	Instructions string
+	// Prompt is the task's first input.
+	Prompt string
+	// OutcomeTools names the outcome tools the agent may record with.
+	OutcomeTools []string
+	// Metadata is kept with the task.
+	Metadata map[string]string
+}
+
+// TaskState is what TaskRunner.Task reports.
+type TaskState struct {
+	// State is queued, working, idle, needs-input, done, failed or archived.
+	State string
+	// Reason qualifies failed (error, interrupted).
+	Reason string
+	// Summary is the done outcome's report, when the task has one.
+	Summary string
+}
+
+// EntryRemover is implemented by adapters that can remove one tracked unit
+// from disk: a manifest role's entry by its path, or a leaf role's content
+// (path "", back to the role's default). An upstream merge applies a
+// deletion through it (internal/merge); a unit that is already gone is not
+// an error.
+type EntryRemover interface {
+	RemoveEntry(ctx context.Context, role, path string) error
+}

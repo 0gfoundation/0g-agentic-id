@@ -1,0 +1,960 @@
+package merge
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"seal-verify/internal/chain"
+	"seal-verify/internal/dataplane"
+	"seal-verify/internal/framework"
+	"seal-verify/internal/manifest"
+	"seal-verify/internal/uploader"
+)
+
+const (
+	cloneID  = 6
+	sourceID = 5
+	testIdx  = "https://indexer.test"
+)
+
+// ── the world: a source, its clone, the chain, storage and the attestor ──
+
+type agentState struct {
+	entries []chain.IntelligentData
+	keys    [][]byte
+}
+
+// contents is one version of the tracked roles (and the framework role).
+type contents struct {
+	fw      string
+	persona string
+	roles   map[string]map[string][]byte // manifest role → path → content
+}
+
+type world struct {
+	t  *testing.T
+	mu sync.Mutex
+
+	blobs    map[[32]byte][]byte
+	roleKeys map[string][]byte
+
+	clonePriv *ecdsa.PrivateKey
+	clonePub  []byte
+	sourcePub []byte
+
+	clone, cloneAtMint, source agentState
+
+	allowed        bool
+	sourceAnswered int64
+	checkErr       error
+	gate           common.Address
+	head, mint     uint64
+	historyErr     error
+	keysCalls      int
+
+	files *fakeFiles
+	tasks *fakeTasks
+
+	commits   []*uploader.UpstreamCommit
+	commitErr error
+	// landOnError: a failing commit's transaction lands anyway (an error
+	// after it was sent, "wait mined").
+	landOnError bool
+	// readErrAfterCommit: once a commit failed, reading the clone's iData
+	// fails with this.
+	readErrAfterCommit error
+	cloneReadErr       error
+	commitN            int
+	atCommit           map[string]string // the clone's files when the commit ran
+	exclusive          int
+}
+
+func newWorld(t *testing.T, base, theirs, ours contents) *world {
+	t.Helper()
+	prevState, prevRoot, prevPoll, prevRetries := framework.StateDir, PendingRoot, pollEvery, commitRetries
+	framework.StateDir = t.TempDir()
+	PendingRoot = filepath.Join(t.TempDir(), "seal-merge")
+	pollEvery, commitRetries = time.Millisecond, []time.Duration{time.Millisecond}
+	t.Cleanup(func() {
+		framework.StateDir, PendingRoot, pollEvery, commitRetries = prevState, prevRoot, prevPoll, prevRetries
+	})
+
+	cp, _ := crypto.GenerateKey()
+	sp, _ := crypto.GenerateKey()
+	w := &world{
+		t:              t,
+		blobs:          map[[32]byte][]byte{},
+		roleKeys:       map[string][]byte{},
+		clonePriv:      cp,
+		clonePub:       crypto.CompressPubkey(&cp.PublicKey),
+		sourcePub:      crypto.CompressPubkey(&sp.PublicKey),
+		allowed:        true,
+		sourceAnswered: sourceID,
+		gate:           common.HexToAddress("0x00000000000000000000000000000000000000c1"),
+		head:           1000,
+		mint:           400,
+		files:          newFakeFiles(ours),
+		tasks:          &fakeTasks{home: t.TempDir(), state: framework.TaskState{State: "done", Summary: "merged it"}},
+	}
+	w.cloneAtMint = w.version(base, w.clonePub)
+	w.clone = w.cloneAtMint
+	w.source = w.version(theirs, w.sourcePub)
+	return w
+}
+
+func (w *world) key(role string) []byte {
+	if k, ok := w.roleKeys[role]; ok {
+		return k
+	}
+	k, _ := dataplane.NewDataKey()
+	w.roleKeys[role] = k
+	return k
+}
+
+func (w *world) put(role string, pt []byte) [32]byte {
+	ct, err := dataplane.Encrypt(pt, w.key(role))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	root := sha256.Sum256(ct)
+	w.blobs[root] = ct
+	return root
+}
+
+func desc(role string, root [32]byte) string { return descRef(role, root, nil) }
+
+// descRef is desc with the upstream record's source and digest, as the
+// uploader writes it.
+func descRef(role string, root [32]byte, up *uploader.UpstreamCommit) string {
+	d := map[string]any{"role": role, "storage_ptr": map[string]any{"root_hash": hashHex(root), "indexer": testIdx, "size": 1}, "encryption": "AES-GCM-256"}
+	if up != nil {
+		d["upstream"] = map[string]string{"source": up.Source, "digest": up.Digest}
+	}
+	b, _ := json.Marshal(d)
+	return string(b)
+}
+
+// version commits c as an agent's iData, its data keys sealed to pub. The
+// clone and its source share each role's data key, as a clone does.
+func (w *world) version(c contents, pub []byte) agentState {
+	var s agentState
+	add := func(role string, root [32]byte) {
+		s.entries = append(s.entries, chain.IntelligentData{DataDescription: desc(role, root), DataHash: root})
+		sk, err := dataplane.SealDataKey(w.key(role), pub)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		s.keys = append(s.keys, sk)
+	}
+	fw := c.fw
+	if fw == "" {
+		fw = "fw"
+	}
+	add("framework", w.put("framework", []byte(fw)))
+	if c.persona != "" {
+		add(leafRole, w.put(leafRole, []byte(c.persona)))
+	}
+	for _, role := range TrackedRoles[1:] {
+		entries, ok := c.roles[role]
+		if !ok {
+			continue
+		}
+		m := manifest.New()
+		for path, content := range entries {
+			kind := manifest.EntryFile
+			if isDirUnit(path) {
+				kind = manifest.EntryDir
+			}
+			root := w.put(role, content)
+			m.Entries = append(m.Entries, manifest.Entry{Path: path, Kind: kind, ContentHash: manifest.HashHex(content), Size: len(content),
+				StoragePtr: manifest.StoragePtr{RootHash: hashHex(root), Size: 1}})
+		}
+		pt, _ := m.Marshal()
+		add(role, w.put(role, pt))
+	}
+	return s
+}
+
+func (w *world) deps() Deps {
+	return Deps{
+		Chain:    fakeChain{w},
+		Attestor: fakeAttestor{w},
+		Blobs: func(_ context.Context, root [32]byte, indexer string) ([]byte, error) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if indexer != testIdx {
+				return nil, fmt.Errorf("indexer %q", indexer)
+			}
+			b, ok := w.blobs[root]
+			if !ok {
+				return nil, fmt.Errorf("no blob %s", hashHex(root))
+			}
+			return b, nil
+		},
+		CloneID:         big.NewInt(cloneID),
+		SealPriv:        crypto.FromECDSA(w.clonePriv),
+		FallbackIndexer: testIdx,
+		Committed:       w.files,
+		Files:           w.files,
+		Tasks:           w.tasks,
+		Exclusive: func(f func()) {
+			w.mu.Lock()
+			w.exclusive++
+			w.mu.Unlock()
+			f()
+		},
+		Commit: func(_ context.Context, up *uploader.UpstreamCommit) error {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.commitN++
+			// The clone's chain carries the record once the update lands.
+			land := func() {
+				root := w.put(uploader.UpstreamRole, up.Plaintext)
+				sk, _ := dataplane.SealDataKey(w.key(uploader.UpstreamRole), w.clonePub)
+				w.clone = agentState{entries: []chain.IntelligentData{{DataDescription: descRef(uploader.UpstreamRole, root, up), DataHash: root}}, keys: [][]byte{sk}}
+			}
+			if w.commitErr != nil {
+				if w.landOnError {
+					land()
+				}
+				if w.readErrAfterCommit != nil {
+					w.cloneReadErr = w.readErrAfterCommit
+				}
+				return w.commitErr
+			}
+			w.commits = append(w.commits, up)
+			w.atCommit = w.files.snapshot()
+			land()
+			return nil
+		},
+	}
+}
+
+// run starts a merge on a new service and waits for its end.
+func (w *world) run() Status {
+	w.t.Helper()
+	svc := New(w.deps())
+	if _, err := svc.Start(); err != nil {
+		w.t.Fatal(err)
+	}
+	return waitEnd(w.t, svc)
+}
+
+func waitEnd(t *testing.T, svc *Service) Status {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if st, _ := svc.Last(); st.State.Terminal() {
+			return st
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	st, _ := svc.Last()
+	t.Fatalf("merge did not end: %+v", st)
+	return st
+}
+
+type fakeChain struct{ w *world }
+
+func (c fakeChain) MergeAllowed(_ context.Context, gate common.Address, id *big.Int) (*big.Int, bool, error) {
+	if gate != c.w.gate || id.Int64() != cloneID {
+		return nil, false, fmt.Errorf("asked %s about %s", gate.Hex(), id)
+	}
+	if c.w.checkErr != nil {
+		return nil, false, c.w.checkErr
+	}
+	return big.NewInt(c.w.sourceAnswered), c.w.allowed, nil
+}
+
+func (c fakeChain) state(id *big.Int, block *big.Int) agentState {
+	c.w.mu.Lock()
+	defer c.w.mu.Unlock()
+	switch {
+	case id.Int64() == sourceID:
+		return c.w.source
+	case block != nil && block.Uint64() < c.w.head:
+		if block.Uint64() != c.w.mint {
+			c.w.t.Errorf("clone read at block %d, the mint is %d", block, c.w.mint)
+		}
+		return c.w.cloneAtMint
+	}
+	return c.w.clone
+}
+
+func (c fakeChain) IntelligentDatasOf(_ context.Context, id *big.Int) ([]chain.IntelligentData, error) {
+	c.w.mu.Lock()
+	err := c.w.cloneReadErr
+	c.w.mu.Unlock()
+	if err != nil && id.Int64() == cloneID {
+		return nil, err
+	}
+	return c.state(id, nil).entries, nil
+}
+
+func (c fakeChain) SealedKeysOf(_ context.Context, id *big.Int) (map[[32]byte][]byte, error) {
+	s := c.state(id, nil)
+	out := map[[32]byte][]byte{}
+	for i, e := range s.entries {
+		out[e.DataHash] = s.keys[i]
+	}
+	return out, nil
+}
+
+func (c fakeChain) BlockNumber(context.Context) (uint64, error) { return c.w.head, nil }
+
+func (c fakeChain) TokenExistsAt(_ context.Context, id *big.Int, block uint64) (bool, error) {
+	if c.w.historyErr != nil {
+		return false, c.w.historyErr
+	}
+	return block >= c.w.mint, nil
+}
+
+func (c fakeChain) IntelligentDatasOfAt(_ context.Context, id, block *big.Int) ([]chain.IntelligentData, error) {
+	return c.state(id, block).entries, nil
+}
+
+func (c fakeChain) SealedKeysListAt(_ context.Context, id, block *big.Int) ([][]byte, error) {
+	return c.state(id, block).keys, nil
+}
+
+type fakeAttestor struct{ w *world }
+
+func (a fakeAttestor) CloneGate(context.Context) (common.Address, error) { return a.w.gate, nil }
+
+// MergeKeys re-seals the source's keys to the clone, as the attestor does.
+func (a fakeAttestor) MergeKeys(context.Context) (*KeysAnswer, error) {
+	w := a.w
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.keysCalls++
+	ans := &KeysAnswer{Source: big.NewInt(sourceID)}
+	for _, e := range w.source.entries {
+		role, _ := descriptionOf(e.DataDescription, "")
+		sk, err := dataplane.SealDataKey(w.key(role), w.clonePub)
+		if err != nil {
+			return nil, err
+		}
+		ans.Entries = append(ans.Entries, KeyEntry{Description: e.DataDescription, DataHash: e.DataHash, SealedKey: sk})
+	}
+	return ans, nil
+}
+
+// fakeFiles is the clone's tracked roles in memory, as the adapter reads
+// and writes them.
+type fakeFiles struct {
+	framework.Framework // only the methods below are used
+	mu                  sync.Mutex
+	persona             []byte
+	roles               map[string]map[string][]byte
+}
+
+func newFakeFiles(c contents) *fakeFiles {
+	f := &fakeFiles{persona: []byte(c.persona), roles: map[string]map[string][]byte{}}
+	for _, role := range TrackedRoles[1:] {
+		f.roles[role] = map[string][]byte{}
+		for p, v := range c.roles[role] {
+			f.roles[role][p] = v
+		}
+	}
+	return f
+}
+
+func (f *fakeFiles) Roles() []framework.RoleSpec {
+	return []framework.RoleSpec{{Name: "framework"}, {Name: leafRole}, {Name: "skills/", Shape: framework.DirectoryManifest},
+		{Name: "memory/", Shape: framework.DirectoryManifest}, {Name: "memory-public/", Shape: framework.DirectoryManifest}}
+}
+
+func (f *fakeFiles) EvolutionFor(_ context.Context, role string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch role {
+	case "framework":
+		return []byte("fw"), nil
+	case leafRole:
+		if len(f.persona) == 0 {
+			return nil, nil
+		}
+		return append([]byte(nil), f.persona...), nil
+	}
+	m := manifest.New()
+	for p, c := range f.roles[role] {
+		kind := manifest.EntryFile
+		if isDirUnit(p) {
+			kind = manifest.EntryDir
+		}
+		if string(c) == heldContent {
+			m.Entries = append(m.Entries, manifest.Held(p, kind))
+			continue
+		}
+		m.Entries = append(m.Entries, manifest.Entry{Path: p, Kind: kind, ContentHash: manifest.HashHex(c), Size: len(c)})
+	}
+	return m.Marshal()
+}
+
+// heldContent stands for a file over its size limit (manifest.Held).
+const heldContent = "<held>"
+
+func (f *fakeFiles) LoadEntry(_ context.Context, role, path string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.roles[role][path]
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	return append([]byte(nil), c...), nil
+}
+
+func (f *fakeFiles) Restore(_ context.Context, role string, pt []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if role != leafRole {
+		return fmt.Errorf("Restore(%s)", role)
+	}
+	f.persona = append([]byte(nil), pt...)
+	return nil
+}
+
+func (f *fakeFiles) RestoreEntry(_ context.Context, role, path string, pt []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.roles[role][path] = append([]byte(nil), pt...)
+	return nil
+}
+
+func (f *fakeFiles) RemoveEntry(_ context.Context, role, path string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if role == leafRole {
+		f.persona = nil
+		return nil
+	}
+	delete(f.roles[role], path)
+	return nil
+}
+
+func (f *fakeFiles) set(role, path, content string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if role == leafRole {
+		f.persona = []byte(content)
+		return
+	}
+	f.roles[role][path] = []byte(content)
+}
+
+// snapshot is every unit as role/path → content.
+func (f *fakeFiles) snapshot() map[string]string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]string{}
+	if len(f.persona) > 0 {
+		out[leafRole] = string(f.persona)
+	}
+	for role, m := range f.roles {
+		for p, c := range m {
+			out[role+p] = string(c)
+		}
+	}
+	return out
+}
+
+type fakeTasks struct {
+	mu        sync.Mutex
+	home      string
+	created   []framework.TaskSpec
+	agent     func(framework.TaskSpec) // the agent's work, at the first read
+	ran       bool
+	state     framework.TaskState
+	release   chan struct{} // when set, the task is working until closed
+	archived  []string
+	createErr error
+}
+
+func (k *fakeTasks) TaskHome() string { return k.home }
+
+func (k *fakeTasks) CreateTask(_ context.Context, spec framework.TaskSpec) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.createErr != nil {
+		return k.createErr
+	}
+	k.created = append(k.created, spec)
+	return nil
+}
+
+func (k *fakeTasks) Task(_ context.Context, id string) (framework.TaskState, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.release != nil {
+		select {
+		case <-k.release:
+		default:
+			return framework.TaskState{State: "working"}, nil
+		}
+	}
+	if !k.ran {
+		k.ran = true
+		if k.agent != nil {
+			k.agent(k.created[len(k.created)-1])
+		}
+	}
+	return k.state, nil
+}
+
+func (k *fakeTasks) ArchiveTask(_ context.Context, id string) error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.archived = append(k.archived, id)
+	return nil
+}
+
+// skillDir packs a skill directory as the manifest packs it.
+func skillDir(t *testing.T, files map[string]string) []byte {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := manifest.PackDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// ── scenario ──
+
+// scenario: the clone was minted with base; since then the source changed
+// the persona, a skill, a memory, added a skill and public memory; the
+// clone changed the same skill and a memory of its own and added a skill.
+func scenario(t *testing.T) (base, theirs, ours contents) {
+	d0 := skillDir(t, map[string]string{"SKILL.md": "# d\n"})
+	base = contents{persona: "P0", roles: map[string]map[string][]byte{
+		"skills/": {"a.md": []byte("A0"), "d/": d0},
+		"memory/": {"m.md": []byte("M0"), "keep.md": []byte("K0")},
+	}}
+	theirs = contents{persona: "P1", roles: map[string]map[string][]byte{
+		"skills/":        {"a.md": []byte("A1"), "d/": d0, "n.md": []byte("N1")},
+		"memory/":        {"m.md": []byte("M1"), "keep.md": []byte("K0")},
+		"memory-public/": {"pub.md": []byte("U1")},
+	}}
+	ours = contents{persona: "P0", roles: map[string]map[string][]byte{
+		"skills/": {"a.md": []byte("A-ours"), "d/": d0, "o.md": []byte("O")},
+		"memory/": {"m.md": []byte("M0"), "keep.md": []byte("K-ours")},
+	}}
+	return
+}
+
+// The full path: auto-takes and a conflict staged, the agent merges the
+// conflict, the result is written and committed with the record in one
+// commit; the next merge finds nothing new.
+func TestMerge_FirstMergeFromTheMintBlock(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	var staged []string
+	w.tasks.agent = func(spec framework.TaskSpec) {
+		id := spec.Metadata["merge_id"]
+		l := newLayout(id, w.tasks.home)
+		if spec.ID != "task-merge-"+id || spec.Workspace != l.workspace || spec.Metadata["kind"] != "upstream-merge" ||
+			spec.Instructions != taskInstructions || len(spec.OutcomeTools) != 2 {
+			t.Errorf("task spec %+v", spec)
+		}
+		changes, err := os.ReadFile(l.changes())
+		if err != nil {
+			t.Errorf("CHANGES.md: %v", err)
+		}
+		staged = append(staged, string(changes))
+		// The three copies of the conflict, and the auto-take's result.
+		for p, want := range map[string]string{
+			l.side(sideBase, "skills/", "a.md"):            "A0",
+			l.side(sideTheirs, "skills/", "a.md"):          "A1",
+			l.side(sideOurs, "skills/", "a.md"):            "A-ours",
+			l.result("skills/", "a.md"):                    "A-ours",
+			l.result("memory/", "m.md"):                    "M1",
+			l.result(leafRole, ""):                         "P1",
+			l.side(sideTheirs, "memory-public/", "pub.md"): "U1",
+		} {
+			if b, err := os.ReadFile(p); err != nil || string(b) != want {
+				t.Errorf("%s = %q, %v; want %q", p, b, err, want)
+			}
+		}
+		// No base copy for a unit absent at base.
+		if _, err := os.Lstat(l.side(sideBase, "skills/", "n.md")); !os.IsNotExist(err) {
+			t.Errorf("base copy of a new unit: %v", err)
+		}
+		checkReadOnly(t, l.pending)
+		// The agent merges the conflict.
+		if err := os.WriteFile(l.result("skills/", "a.md"), []byte("A-merged"), 0o644); err != nil {
+			t.Error(err)
+		}
+	}
+
+	st := w.run()
+	if st.State != StateCommitted || st.SourceAgentID != "5" || st.Summary != "merged it" || st.TaskID == "" {
+		t.Fatalf("status %+v", st)
+	}
+	if st.Units == nil || st.Units.Auto != 4 || st.Units.Agent != 1 {
+		t.Fatalf("units %+v", st.Units)
+	}
+	if len(staged) != 1 {
+		t.Fatal("the task never ran")
+	}
+	for _, want := range []string{"skills/a.md (conflict)", ". APPEND_SYSTEM.md (auto-take)", "skills/n.md (auto-take)", "memory/m.md (auto-take)", "memory-public/pub.md (auto-take)"} {
+		if !strings.Contains(staged[0], want) {
+			t.Errorf("CHANGES.md lacks %q:\n%s", want, staged[0])
+		}
+	}
+	if strings.Contains(staged[0], "keep.md") || strings.Contains(staged[0], "skills/o.md") || strings.Contains(staged[0], "skills/d") {
+		t.Errorf("CHANGES.md lists a unit that needs nothing:\n%s", staged[0])
+	}
+
+	want := map[string]string{
+		leafRole: "P1", "skills/a.md": "A-merged", "skills/n.md": "N1", "skills/o.md": "O", "skills/d/": string(base.roles["skills/"]["d/"]),
+		"memory/m.md": "M1", "memory/keep.md": "K-ours", "memory-public/pub.md": "U1",
+	}
+	if got := w.files.snapshot(); !equalMaps(got, want) {
+		t.Fatalf("files after the merge:\n%v\nwant\n%v", got, want)
+	}
+	if w.commitN != 1 || w.exclusive != 1 || !equalMaps(w.atCommit, want) {
+		t.Fatalf("commits %d, exclusive %d, files at commit %v", w.commitN, w.exclusive, w.atCommit)
+	}
+	up := w.commits[0]
+	rec, err := DecodeRecord(up.Plaintext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hashes [][32]byte
+	for _, e := range w.source.entries {
+		hashes = append(hashes, e.DataHash)
+	}
+	if rec.SourceAgentID != "5" || rec.Block != w.head || len(rec.Merged) != len(w.source.entries) ||
+		up.Source != "5" || up.Digest != DigestHex(hashes) || rec.Merged[0].Role != "framework" {
+		t.Fatalf("record %+v, commit source %s digest %s", rec, up.Source, up.Digest)
+	}
+	// The pending area and the workspace are gone.
+	if _, err := os.Lstat(filepath.Join(PendingRoot, st.MergeID)); !os.IsNotExist(err) {
+		t.Fatalf("pending area left: %v", err)
+	}
+	if _, err := os.Lstat(newLayout(st.MergeID, w.tasks.home).workspace); !os.IsNotExist(err) {
+		t.Fatalf("workspace left: %v", err)
+	}
+
+	// Again, the source unchanged: nothing new, nothing committed.
+	st = w.run()
+	if st.State != StateNothingNew || w.commitN != 1 || len(w.tasks.created) != 1 {
+		t.Fatalf("second merge: %+v (commits %d, tasks %d)", st, w.commitN, len(w.tasks.created))
+	}
+}
+
+// A later merge's base is the record: the persona the clone took is not a
+// conflict, and a role the upstream dropped is left for the agent.
+func TestMerge_BaseFromTheRecordAndARemovedRole(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	if st := w.run(); st.State != StateCommitted {
+		t.Fatalf("first merge: %+v", st)
+	}
+	// The source changes its persona again and drops public memory.
+	theirs.persona = "P2"
+	delete(theirs.roles, "memory-public/")
+	w.source = w.version(theirs, w.sourcePub)
+	w.tasks.ran = false
+	var changes string
+	w.tasks.agent = func(spec framework.TaskSpec) {
+		b, _ := os.ReadFile(newLayout(spec.Metadata["merge_id"], w.tasks.home).changes())
+		changes = string(b)
+	}
+	st := w.run()
+	if st.State != StateCommitted || st.Units == nil || st.Units.Auto != 1 || st.Units.Agent != 1 {
+		t.Fatalf("status %+v units %+v", st, st.Units)
+	}
+	if !strings.Contains(changes, "memory-public/pub.md (upstream-removed-role)") || !strings.Contains(changes, ". APPEND_SYSTEM.md (auto-take)") {
+		t.Fatalf("CHANGES.md:\n%s", changes)
+	}
+	if !strings.Contains(st.Note, "no longer has memory-public/") {
+		t.Fatalf("note %q", st.Note)
+	}
+	got := w.files.snapshot()
+	if got[leafRole] != "P2" || got["memory-public/pub.md"] != "U1" || got["skills/a.md"] != "A-ours" {
+		t.Fatalf("files %v", got)
+	}
+	if w.commitN != 2 {
+		t.Fatalf("commits %d", w.commitN)
+	}
+}
+
+// Without the clone's data at its mint there is no base: every differing
+// unit goes to the agent, the note says so, and results left as the
+// clone's are not written.
+func TestMerge_NoBaseWhenHistoryIsUnreadable(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	w.historyErr = errors.New("missing trie node")
+	var prompt string
+	w.tasks.agent = func(spec framework.TaskSpec) { prompt = spec.Prompt }
+	before := w.files.snapshot()
+	st := w.run()
+	if st.State != StateCommitted || st.Units.Auto != 0 || st.Units.Agent == 0 {
+		t.Fatalf("status %+v units %+v", st, st.Units)
+	}
+	if !strings.Contains(st.Note, "missing trie node") || !strings.Contains(prompt, "no base") {
+		t.Fatalf("note %q, prompt %q", st.Note, prompt)
+	}
+	if got := w.files.snapshot(); !equalMaps(got, before) {
+		t.Fatalf("files changed: %v", got)
+	}
+	if w.commitN != 1 {
+		t.Fatalf("commits %d: the record still moves", w.commitN)
+	}
+}
+
+// Check refusals stop before anything is pulled or decrypted.
+func TestMerge_RefusedAtTheCheck(t *testing.T) {
+	for name, set := range map[string]func(*world){
+		"not allowed": func(w *world) { w.allowed = false },
+		"no source":   func(w *world) { w.sourceAnswered = 0 },
+		"read fails":  func(w *world) { w.checkErr = errors.New("rpc down") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			base, theirs, ours := scenario(t)
+			w := newWorld(t, base, theirs, ours)
+			set(w)
+			st := w.run()
+			if st.State != StateFailed || st.Reason == "" {
+				t.Fatalf("status %+v", st)
+			}
+			if w.keysCalls != 0 || w.commitN != 0 || len(w.tasks.created) != 0 {
+				t.Fatalf("keys %d, commits %d, tasks %d", w.keysCalls, w.commitN, len(w.tasks.created))
+			}
+		})
+	}
+}
+
+// A unit the clone changed while the agent merged refuses the merge before
+// anything is written.
+func TestMerge_ChangedDuringTheMergeWritesNothing(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	w.tasks.agent = func(framework.TaskSpec) { w.files.set("memory/", "m.md", "M-live") }
+	st := w.run()
+	if st.State != StateFailed || st.Reason != errChanged.Error() {
+		t.Fatalf("status %+v", st)
+	}
+	got := w.files.snapshot()
+	if got[leafRole] != "P0" || got["skills/n.md"] != "" || w.commitN != 0 {
+		t.Fatalf("files %v, commits %d", got, w.commitN)
+	}
+}
+
+// A commit that keeps failing, with the chain showing no new record, puts
+// the written units back.
+func TestMerge_FailedCommitPutsTheFilesBack(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	w.commitErr = errors.New("chain.Update: wait mined: context deadline exceeded")
+	before := w.files.snapshot()
+	st := w.run()
+	if st.State != StateFailed || !strings.Contains(st.Reason, "wait mined") || !strings.Contains(st.Reason, "put back") {
+		t.Fatalf("status %+v", st)
+	}
+	if w.commitN != 1+len(commitRetries) {
+		t.Fatalf("commit tried %d times", w.commitN)
+	}
+	if got := w.files.snapshot(); !equalMaps(got, before) {
+		t.Fatalf("files not put back:\n%v\nwant\n%v", got, before)
+	}
+}
+
+// An upstream change outside the tracked roles needs no task: only the
+// record moves.
+func TestMerge_NothingToMergeMovesTheRecord(t *testing.T) {
+	base, _, _ := scenario(t)
+	theirs := base
+	theirs.fw = "fw-2"
+	w := newWorld(t, base, theirs, base)
+	st := w.run()
+	if st.State != StateCommitted || len(w.tasks.created) != 0 || w.commitN != 1 || !strings.Contains(st.Summary, "nothing") {
+		t.Fatalf("status %+v, tasks %d, commits %d", st, len(w.tasks.created), w.commitN)
+	}
+}
+
+func TestMerge_TaskThatDoesNotFinish(t *testing.T) {
+	for _, tc := range []struct {
+		state framework.TaskState
+		want  string
+	}{
+		{framework.TaskState{State: "failed", Reason: "interrupted"}, "failed (interrupted)"},
+		{framework.TaskState{State: "archived"}, "archived"},
+	} {
+		base, theirs, ours := scenario(t)
+		w := newWorld(t, base, theirs, ours)
+		w.tasks.state = tc.state
+		st := w.run()
+		if st.State != StateFailed || !strings.Contains(st.Reason, tc.want) || w.commitN != 0 {
+			t.Fatalf("%s: status %+v, commits %d", tc.state.State, st, w.commitN)
+		}
+	}
+}
+
+// One merge at a time; a merge running when sealed restarts is failed at
+// the next start, its task archived and its files removed.
+func TestMerge_BusyAndInterrupted(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	w.tasks.release = make(chan struct{})
+	svc := New(w.deps())
+	first, err := svc.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Wait for the task.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if st, _ := svc.Last(); st.State == StateMerging {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("never reached merging")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	st, err := svc.Start()
+	if !errors.Is(err, ErrBusy) || st.MergeID != first.MergeID {
+		t.Fatalf("second start: %+v, %v", st, err)
+	}
+	l := newLayout(first.MergeID, w.tasks.home)
+	if _, err := os.Stat(l.pending); err != nil {
+		t.Fatalf("pending area: %v", err)
+	}
+
+	// sealed restarts: a new service over the same state directory.
+	again := New(w.deps())
+	last, ok := again.Last()
+	if !ok || last.State != StateFailed || !strings.Contains(last.Reason, "interrupted") || last.MergeID != first.MergeID {
+		t.Fatalf("after a restart: %+v", last)
+	}
+	for _, p := range []string{l.pending, l.workspace} {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s left (%v)", p, err)
+		}
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		w.tasks.mu.Lock()
+		n := len(w.tasks.archived)
+		w.tasks.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the interrupted task was not archived")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// The first service's task ends; its files are gone, so it fails.
+	w.tasks.mu.Lock()
+	w.tasks.state = framework.TaskState{State: "archived"}
+	w.tasks.mu.Unlock()
+	close(w.tasks.release)
+	if st := waitEnd(t, svc); st.State != StateFailed {
+		t.Fatalf("the first merge ended %+v", st)
+	}
+}
+
+func equalMaps(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+// A unit whose clone copy is over its size limit is left out of the merge,
+// and the note says so.
+func TestMerge_HeldUnitIsNotMerged(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	ours.roles["memory/"]["m.md"] = []byte(heldContent)
+	w := newWorld(t, base, theirs, ours)
+	var changes string
+	w.tasks.agent = func(spec framework.TaskSpec) {
+		b, _ := os.ReadFile(newLayout(spec.Metadata["merge_id"], w.tasks.home).changes())
+		changes = string(b)
+	}
+	st := w.run()
+	if st.State != StateCommitted || !strings.Contains(st.Note, "memory/m.md") {
+		t.Fatalf("status %+v", st)
+	}
+	if strings.Contains(changes, "memory/m.md (") || !strings.Contains(changes, "## Not merged") {
+		t.Fatalf("CHANGES.md:\n%s", changes)
+	}
+	if got := w.files.snapshot()["memory/m.md"]; got != heldContent {
+		t.Fatalf("held unit written: %q", got)
+	}
+}
+
+// A commit error after the transaction was sent, whose transaction landed:
+// the chain's upstream entry names the new record, so the merge is
+// committed, nothing is retried and the merged files stay.
+func TestMerge_CommitErrorButTheRecordLanded(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	w.commitErr = errors.New("chain.Update: wait mined: context deadline exceeded")
+	w.landOnError = true
+	st := w.run()
+	if st.State != StateCommitted || st.Reason != "" {
+		t.Fatalf("status %+v", st)
+	}
+	if w.commitN != 1 {
+		t.Fatalf("commit tried %d times, want once", w.commitN)
+	}
+	got := w.files.snapshot()
+	if got[leafRole] != "P1" || got["memory/m.md"] != "M1" || got["skills/n.md"] != "N1" || got["memory-public/pub.md"] != "U1" {
+		t.Fatalf("merged files not kept: %v", got)
+	}
+	// The record the chain holds is this merge's: the next merge finds
+	// nothing new.
+	w.commitErr, w.landOnError = nil, false
+	if st := w.run(); st.State != StateNothingNew {
+		t.Fatalf("next merge: %+v", st)
+	}
+}
+
+// A commit error with a chain that cannot be read: whether it landed is
+// unknown, so nothing is put back or retried, and the merge is failed
+// saying so.
+func TestMerge_CommitErrorWithTheChainUnreadableKeepsTheFiles(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	w.commitErr = errors.New("chain.Update: wait mined: connection reset")
+	w.readErrAfterCommit = errors.New("rpc down")
+	st := w.run()
+	if st.State != StateFailed || !strings.Contains(st.Reason, "could not be read") || !strings.Contains(st.Reason, "stay on disk") {
+		t.Fatalf("status %+v", st)
+	}
+	if w.commitN != 1 {
+		t.Fatalf("commit tried %d times, want once", w.commitN)
+	}
+	if got := w.files.snapshot(); got[leafRole] != "P1" || got["memory/m.md"] != "M1" {
+		t.Fatalf("files were put back: %v", got)
+	}
+}
