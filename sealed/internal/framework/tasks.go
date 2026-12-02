@@ -34,6 +34,12 @@ type TaskSpec struct {
 	OutcomeTools []string
 	// Metadata is kept with the task.
 	Metadata map[string]string
+	// NoMemoryWrites: the task keeps no memories. Its agent has no memory
+	// tools and nothing is extracted from its conversation into long-term
+	// memory (0g-harness `memory_writes: false`). For work on content from
+	// someone other than the owner. A runner that cannot keep memory writes
+	// off refuses the task.
+	NoMemoryWrites bool
 }
 
 // TaskState is what TaskRunner.Task reports.

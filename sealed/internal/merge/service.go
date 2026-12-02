@@ -387,6 +387,9 @@ func (s *Service) merge(ctx context.Context, id string, l layout) outcome {
 			Prompt:       taskPrompt(source.String(), l, counts, note),
 			OutcomeTools: []string{"raise_question", "report_complete"},
 			Metadata:     map[string]string{"kind": "upstream-merge", "merge_id": id},
+			// The task reads the upstream's content: nothing of it may reach
+			// the clone's memory except through this merge's apply.
+			NoMemoryWrites: true,
 		})
 		if err != nil {
 			return failed("create the merge task: %v", err)

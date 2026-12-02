@@ -76,6 +76,62 @@ func TestCreateTask_TakenIDIsTheSameTaskOtherRefusalsFail(t *testing.T) {
 	}
 }
 
+// A task that keeps no memories is asked for with memory_writes false, and
+// refused (and stopped) when the harness shows it keeping memories: a
+// harness from before memory_writes, or a task of that id made without it.
+func TestCreateTask_NoMemoryWritesIsKeptOrRefused(t *testing.T) {
+	var got map[string]any
+	var status int
+	var answer string
+	var archived []string
+	stubTasks(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/archive") {
+			archived = append(archived, r.URL.Path)
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		got = nil
+		_ = json.Unmarshal(b, &got)
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(answer))
+	})
+	a := New()
+	a.bridgeToken = "tok"
+	spec := framework.TaskSpec{ID: "task-merge-1", NoMemoryWrites: true}
+	for _, c := range []struct {
+		status  int
+		answer  string
+		refused bool
+	}{
+		{http.StatusCreated, `{"id":"task-merge-1","memory_writes":false}`, false},
+		{http.StatusConflict, `{"error":{"code":"id-taken"},"task":{"id":"task-merge-1","memory_writes":false}}`, false},
+		{http.StatusCreated, `{"id":"task-merge-1","state":"queued"}`, true},
+		{http.StatusCreated, `{"id":"task-merge-1","memory_writes":true}`, true},
+		{http.StatusConflict, `{"error":{"code":"id-taken"},"task":{"id":"task-merge-1"}}`, true},
+	} {
+		status, answer, archived = c.status, c.answer, nil
+		err := a.CreateTask(context.Background(), spec)
+		if v, ok := got["memory_writes"]; !ok || v != false {
+			t.Fatalf("%s: body = %v; want memory_writes false", c.answer, got)
+		}
+		switch {
+		case c.refused && (err == nil || !strings.Contains(err.Error(), "keeps no memories") || len(archived) != 1):
+			t.Errorf("%s: err %v, archived %v; want refused and stopped", c.answer, err, archived)
+		case !c.refused && (err != nil || len(archived) != 0):
+			t.Errorf("%s: err %v, archived %v", c.answer, err, archived)
+		}
+	}
+	// A task that may keep memories is asked for without the field.
+	status, answer = http.StatusCreated, `{"id":"task-x"}`
+	if err := a.CreateTask(context.Background(), framework.TaskSpec{ID: "task-x"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["memory_writes"]; ok {
+		t.Fatalf("body = %v; want no memory_writes", got)
+	}
+}
+
 func TestTask_ReadsStateAndTheReport(t *testing.T) {
 	var path string
 	// A report_complete record as 0g-harness records it (src/outcome-tools.mjs):

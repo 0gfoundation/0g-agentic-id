@@ -601,7 +601,7 @@ func TestMerge_FirstMergeFromTheMintBlock(t *testing.T) {
 		id := spec.Metadata["merge_id"]
 		l := newLayout(id, w.tasks.home)
 		if spec.ID != "task-merge-"+id || spec.Workspace != l.workspace || spec.Metadata["kind"] != "upstream-merge" ||
-			spec.Instructions != taskInstructions || len(spec.OutcomeTools) != 2 {
+			spec.Instructions != taskInstructions || len(spec.OutcomeTools) != 2 || !spec.NoMemoryWrites {
 			t.Errorf("task spec %+v", spec)
 		}
 		changes, err := os.ReadFile(l.changes())

@@ -117,6 +117,11 @@ safety and merges the files both sides changed.
 - **Cost.** Before the commit, its cost (the storage uploads and the update)
   is checked against the agent's wallet; a wallet that cannot pay it puts
   the files back before anything is spent, and says how much is needed.
+- **No memory from the merge task.** The merge task keeps no memories
+  (0g-harness `memory_writes: false`): its agent has no memory tools, and
+  nothing is extracted from its conversation into memory. Upstream content
+  reaches the clone's memory only through the merge's commit. On a harness
+  without `memory_writes` the merge fails and the task is stopped.
 - **Pending area.** Lives in the sandbox. A recreated sandbox loses it; the
   `upstream` item only moves at commit, so the next merge pulls again.
 - **The agent decides.** Whether upstream content is safe, how to merge a file
@@ -132,5 +137,5 @@ safety and merges the files both sides changed.
 | contracts | CloneGate 1.2.0 (owner path, `mergeAllowed`, `recordCloneSource`); StandardCloneAuthorizer 1.1.0 (`canMerge`) for new deployments — the deployed 1.0.0 stays and gives the same merge answer through the `canClone` fallback |
 | attestor | owner-mode clones through `cloneFrom`; lineage backfill at worker start and then every hour (nothing before CloneGate 1.2.0); `POST /merge/keys`: the source's current keys re-sealed to the clone when `mergeAllowed` says yes |
 | sealed | `upstream` item; merge check; pending area and change list; merge commit |
-| 0g-harness | merge background task; keeping an upstream memory item's `trusted_by` |
+| 0g-harness | merge background task; tasks that keep no memories (`memory_writes: false`); keeping an upstream memory item's `trusted_by` |
 | SDK / CLI | `mergeUpstream`, `upstreamMergeStatus`, `upstreamOf`; the CLI's `/merge [status]` in an agent's session; "upstream has a newer version" on entering a clone's session, from the source's iData on chain against the clone's `upstream` item (a clone that never merged: against its own iData at mint) |

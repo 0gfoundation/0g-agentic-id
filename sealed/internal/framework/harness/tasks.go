@@ -48,17 +48,49 @@ func (a *Adapter) CreateTask(ctx context.Context, spec framework.TaskSpec) error
 		"outcome_tools": spec.OutcomeTools,
 		"metadata":      spec.Metadata,
 	}
+	if spec.NoMemoryWrites {
+		body["memory_writes"] = false
+	}
 	status, raw, err := a.taskCall(ctx, http.MethodPost, tasksBridgeURL, body)
 	if err != nil {
 		return fmt.Errorf("harness.CreateTask: %w", err)
 	}
-	if status == http.StatusCreated || status == http.StatusOK {
-		return nil
+	var view []byte
+	switch {
+	case status == http.StatusCreated || status == http.StatusOK:
+		view = raw
+	case status == http.StatusConflict && taskErrorCode(raw) == "id-taken":
+		var taken struct {
+			Task json.RawMessage `json:"task"`
+		}
+		_ = json.Unmarshal(raw, &taken)
+		view = taken.Task
+	default:
+		return fmt.Errorf("harness.CreateTask: harness answered %d: %s", status, taskErrorDetail(raw))
 	}
-	if status == http.StatusConflict && taskErrorCode(raw) == "id-taken" {
-		return nil
+	if spec.NoMemoryWrites && !keepsNoMemory(view) {
+		// A harness from before memory_writes took it as a task that keeps
+		// memories, and may have started it: stop it.
+		err := fmt.Errorf("harness.CreateTask: this harness cannot run a task that keeps no memories (memory_writes); it needs a newer 0g-harness")
+		if aerr := a.ArchiveTask(ctx, spec.ID); aerr != nil {
+			return fmt.Errorf("%w; stopping the task it created: %v", err, aerr)
+		}
+		return err
 	}
-	return fmt.Errorf("harness.CreateTask: harness answered %d: %s", status, taskErrorDetail(raw))
+	return nil
+}
+
+// keepsNoMemory reports whether a task as the harness shows it keeps no
+// memories (`memory_writes: false`). A harness from before memory_writes
+// shows no such field: its tasks keep memories.
+func keepsNoMemory(view []byte) bool {
+	var t struct {
+		MemoryWrites *bool `json:"memory_writes"`
+	}
+	if err := json.Unmarshal(view, &t); err != nil {
+		return false
+	}
+	return t.MemoryWrites != nil && !*t.MemoryWrites
 }
 
 // Task implements framework.TaskRunner: GET /v1/tasks/{id}. The summary is

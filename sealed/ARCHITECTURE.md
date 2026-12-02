@@ -595,7 +595,10 @@ pulling    theirs: attestor POST /merge/keys — the source's current entries, d
              ownerOf(clone) calls; history that cannot be read → no base
            ours: the clone's roles as the watcher commits them (scrubbed)
 merging    three-way plan → pending area + result tree + CHANGES.md →
-           0g-harness task task-merge-<merge_id>, read every 10 s until done,
+           0g-harness task task-merge-<merge_id> that keeps no memories
+           (memory_writes false: no memory tools, no extraction from its
+           conversation; a harness that shows it keeping memories → archived,
+           failed), read every 10 s until done,
            failed or archived (needs-input waits for the owner); a task at rest
            with no report (idle: the owner cancelled it, or the run ended without
            one) is archived, failed

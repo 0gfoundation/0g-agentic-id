@@ -517,7 +517,9 @@ pulling    theirs:attestor POST /merge/keys——源的当前条目，数据密�
              mint 区块对历史 ownerOf(clone) 调用做二分查找得到;历史读不到 → 没有 base
            ours:克隆的各 role,按 watcher 提交时的样子(已 scrub)
 merging    三方计划 → 待合并区 + 结果树 + CHANGES.md →
-           0g-harness 任务 task-merge-<merge_id>,每 10 s 读一次，直到 done、
+           0g-harness 任务 task-merge-<merge_id>,不留记忆(memory_writes false:
+           没有记忆工具，对话不被提取进记忆;harness 显示它会留记忆 → 归档,
+           failed),每 10 s 读一次，直到 done、
            failed 或 archived(needs-input 时等 owner);任务没交报告就停下(idle:
            owner 取消了，或者这次运行没记结果)→ 归档,failed
 applying   在 watcher.Exclusive 里:计划里的单元之后变过 → failed,什么都不写，原因里

@@ -94,6 +94,9 @@ seal）。seal 私钥只在 sealed 手里，agent 以另一个用户运行，读
   正在工作（有任务、回合或命令在跑）就不重启，总结里提示运行 `/restart harness`。
 - **费用。** 提交前先按 agent 钱包核对这次提交的费用（存储上传加链上更新）；付不起就
   把文件放回去，什么都不花，并写明大约需要多少。
+- **合并任务不留记忆。** 合并任务不写记忆（0g-harness `memory_writes: false`）：它的
+  agent 没有记忆工具，它的对话也不会被提取进记忆。上游内容只能经合并的提交进入克隆的
+  记忆。harness 不支持 `memory_writes` 时，合并失败，任务被停下。
 - **待处理区。** 放在沙盒里。沙盒重建后就没了；`upstream` 项只在提交时更新，所以下次
   合并会重新拉取。
 - **由 agent 判断。** 上游内容是否安全、两边都改了的文件怎么合、要不要问主人、合进来的
@@ -107,5 +110,5 @@ seal）。seal 私钥只在 sealed 手里，agent 以另一个用户运行，读
 | 合约 | CloneGate 1.2.0（主人路径、`mergeAllowed`、`recordCloneSource`）；StandardCloneAuthorizer 1.1.0（`canMerge`）用于新部署——已部署的 1.0.0 继续用，经 `canClone` 回退给出同样的合并答案 |
 | attestor | 主人模式克隆改走 `cloneFrom`；worker 启动时和之后每小时补记血统（CloneGate 1.2.0 之前不做）；`POST /merge/keys`：`mergeAllowed` 同意时把来源当前的钥匙重新封给克隆体 |
 | sealed | `upstream` 项；合并检查；待处理区和改动清单；合并提交 |
-| 0g-harness | 合并后台任务；保留上游记忆条目的 `trusted_by` |
+| 0g-harness | 合并后台任务；不留记忆的任务（`memory_writes: false`）；保留上游记忆条目的 `trusted_by` |
 | SDK / CLI | `mergeUpstream`、`upstreamMergeStatus`、`upstreamOf`；CLI 在 agent 会话里的 `/merge [status]`；进入克隆体的会话时，对比来源链上的 iData 和克隆体的 `upstream` 项（从没合并过的克隆体：和它铸造时的 iData 比），显示"上游有新版本" |
