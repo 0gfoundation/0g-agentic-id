@@ -133,4 +133,4 @@ safety and merges the files both sides changed.
 | attestor | owner-mode clones through `cloneFrom`; lineage backfill at worker start and then every hour (nothing before CloneGate 1.2.0); `POST /merge/keys`: the source's current keys re-sealed to the clone when `mergeAllowed` says yes |
 | sealed | `upstream` item; merge check; pending area and change list; merge commit |
 | 0g-harness | merge background task; keeping an upstream memory item's `trusted_by` |
-| SDK / CLI | `mergeUpstream`, `upstreamMergeStatus`, `upstreamOf`; the CLI's `/merge [status]` in an agent's session; "upstream has a newer version" on entering a clone's session, from the source's iData on chain against the clone's `upstream` item |
+| SDK / CLI | `mergeUpstream`, `upstreamMergeStatus`, `upstreamOf`; the CLI's `/merge [status]` in an agent's session; "upstream has a newer version" on entering a clone's session, from the source's iData on chain against the clone's `upstream` item (a clone that never merged: against its own iData at mint) |

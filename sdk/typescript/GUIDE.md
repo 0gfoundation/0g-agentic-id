@@ -184,10 +184,13 @@ const cl = await ag.agent.clone({ sourceAgentId: agentId, targetOwner: newOwner 
 await ag.agent.upstreamOf(cl.agentId);   // the clone minted above
 // → { sourceAgentId: 7n, mergeAllowed: true, sourceDigest: '0x…', mergedDigest: '0x…', hasUpdate: true }
 //   sourceAgentId null: not a clone, or no CloneGate here; mergeAllowed null: a
-//   CloneGate before 1.2.0, which cannot tell; mergedDigest and hasUpdate null:
-//   never merged from this source. Both digests are upstreamDigest(hashes):
-//   keccak256 of the source's intelligentDatasOf dataHashes concatenated in
-//   order. The merge itself runs in the clone's container (mergeUpstream, below).
+//   CloneGate before 1.2.0, which cannot tell; mergedDigest null: never merged
+//   from this source — hasUpdate then compares with the clone's own iData at
+//   its mint (the source's at clone time, read from chain history once per
+//   process), null when the RPC serves no history. Digests are
+//   upstreamDigest(hashes): keccak256 of the intelligentDatasOf dataHashes
+//   concatenated in order. The merge itself runs in the clone's container
+//   (mergeUpstream, below).
 
 // idempotencyKey is optional on deploy/clone — the SDK generates one per call. Pass
 // your own STABLE key to make a retry dedupe server-side (same key → the attestor
@@ -866,8 +869,9 @@ const [latest] = await ag.agent.releases();   // newest first
   // one, null before any merge on this container: { mergeId, state, reason?,
   // sourceAgentId?, taskId?, summary?, note?, units?: { auto, agent },
   // startedAt, updatedAt }, state checking → pulling → merging → applying →
-  // committed | nothing-new | failed. 409: a merge already runs (its status
-  // under `merge` in the body), a reused signature, or a displaced window;
+  // committed | nothing-new | failed. 409: a merge already runs (the thrown
+  // error's message ends with the agent's answer, whose `merge` is the
+  // running merge's status), a reused signature, or a displaced window;
   // 400 unsupported_framework: not 0g-harness; 404: a runtime from before
   // upstream merge.
 

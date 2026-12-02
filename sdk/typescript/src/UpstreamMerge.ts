@@ -134,8 +134,10 @@ export function upstreamRecordOf(entries: ReadonlyArray<{ dataDescription: strin
  *   - `sourceDigest`: the digest of the source's current iData (a clone only);
  *   - `mergedDigest`: the digest of the source version the clone merged last;
  *     null when it never merged from this source;
- *   - `hasUpdate`: the source has a version the clone has not merged; null
- *     when the clone never merged (unknown).
+ *   - `hasUpdate`: the source has a version the clone has not merged: its
+ *     current digest differs from the one last merged, or, for a clone that
+ *     never merged, from its own iData at its mint (the source's at clone
+ *     time); null when that cannot be read (an RPC without chain history).
  */
 export interface UpstreamInfo {
   sourceAgentId: bigint | null;
@@ -143,4 +145,21 @@ export interface UpstreamInfo {
   sourceDigest?: Hash;
   mergedDigest: Hash | null;
   hasUpdate: boolean | null;
+}
+
+/**
+ * The earliest block in [0, head] at which `exists` holds, by binary search:
+ * false before the token's mint block and true from it on (sealed's
+ * merge.FindMintBlock). The token must exist at head.
+ */
+export async function findMintBlock(head: bigint, exists: (block: bigint) => Promise<boolean>): Promise<bigint> {
+  if (!(await exists(head))) throw new Error(`the token does not exist at block ${head}`);
+  let lo = 0n;
+  let hi = head;
+  while (lo < hi) {
+    const mid = lo + (hi - lo) / 2n;
+    if (await exists(mid)) hi = mid;
+    else lo = mid + 1n;
+  }
+  return hi;
 }

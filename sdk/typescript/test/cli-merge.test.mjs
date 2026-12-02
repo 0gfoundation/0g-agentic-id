@@ -227,6 +227,8 @@ test('mergeErrorLine: the container\'s refusals in plain words, with what to typ
     'merge refused: this signed request was already used; sign a fresh one to merge again');
   assert.equal(mergeErrorLine(e('mergeUpstream: HTTP 500: merge failed to start: disk full ')), 'merge failed to start: disk full');
   assert.equal(mergeErrorLine(e('mergeUpstream: HTTP 502: bad gateway')), 'merge failed to start: bad gateway (HTTP 502)');
+  assert.equal(mergeErrorLine(e('upstreamMergeStatus: HTTP 401: signature too old ')),
+    'merge status could not be read: signature too old (HTTP 401)', 'a status read is not a start');
   assert.equal(mergeErrorLine(e('fetch failed')), 'merge: fetch failed');
   // A chain read's viem error: its short message, not the request dump.
   const viemLike = Object.assign(new Error('HTTP request failed.\n\nURL: http://127.0.0.1/rpc\nRequest body: {}'), { shortMessage: 'HTTP request failed.' });

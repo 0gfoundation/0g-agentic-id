@@ -108,4 +108,4 @@ seal）。seal 私钥只在 sealed 手里，agent 以另一个用户运行，读
 | attestor | 主人模式克隆改走 `cloneFrom`；worker 启动时和之后每小时补记血统（CloneGate 1.2.0 之前不做）；`POST /merge/keys`：`mergeAllowed` 同意时把来源当前的钥匙重新封给克隆体 |
 | sealed | `upstream` 项；合并检查；待处理区和改动清单；合并提交 |
 | 0g-harness | 合并后台任务；保留上游记忆条目的 `trusted_by` |
-| SDK / CLI | `mergeUpstream`、`upstreamMergeStatus`、`upstreamOf`；CLI 在 agent 会话里的 `/merge [status]`；进入克隆体的会话时，对比来源链上的 iData 和克隆体的 `upstream` 项，显示"上游有新版本" |
+| SDK / CLI | `mergeUpstream`、`upstreamMergeStatus`、`upstreamOf`；CLI 在 agent 会话里的 `/merge [status]`；进入克隆体的会话时，对比来源链上的 iData 和克隆体的 `upstream` 项（从没合并过的克隆体：和它铸造时的 iData 比），显示"上游有新版本" |

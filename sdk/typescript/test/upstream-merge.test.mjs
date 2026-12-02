@@ -26,6 +26,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 
 import { AgenticIDClient, cloneGateAbi, mergeEnded, mergeStatusOf, upstreamDigest, upstreamRecordOf } from '../dist/index.js';
 import { AgentApi } from '../dist/AgenticID.js';
+import { findMintBlock } from '../dist/UpstreamMerge.js';
 
 const ACCOUNT = privateKeyToAccount(`0x${'42'.repeat(32)}`);
 const SEAL = `0x${'7d'.repeat(32)}`;
@@ -92,17 +93,39 @@ const OLDER = upstreamDigest([h32(1)]);
 /**
  * An AgentApi over a stub chain. `gate`: 'new' (mergeAllowed), 'old' (it
  * reverts), or null (no CloneGate). `source`: the clone's recorded source.
- * `record`: the clone's upstream entry, or none.
+ * `record`: the clone's upstream entry, or none. `atMint`: the clone's
+ * dataHashes at its mint block (MINT_BLOCK, head HEAD), or none: the RPC
+ * serves no history.
  */
-function apiOver({ gate = 'new', source = SOURCE, allowed = true, record }) {
+const HEAD = 1000n;
+const MINT_BLOCK = 377n;
+let chainIds = 0;
+function apiOver({ gate = 'new', source = SOURCE, allowed = true, record, atMint }) {
   const calls = [];
   const cloneEntries = [{ dataDescription: desc('framework'), dataHash: h32(9) }];
   if (record) cloneEntries.push({ dataDescription: desc('upstream', { upstream: record }), dataHash: h32(8) });
   const ctx = {
+    // A chain of its own per stub: the mint digest is kept per chain.
+    chain: { id: ++chainIds },
     addresses: { agenticID: AGENTIC_ID, cloneGate: gate ? GATE : ZERO },
     publicClient: {
-      readContract: async ({ address, abi, functionName, args }) => {
+      getBlockNumber: async () => {
+        if (!atMint) throw new Error('history not served');
+        return HEAD;
+      },
+      readContract: async ({ address, abi, functionName, args, blockNumber }) => {
         calls.push(functionName);
+        if (blockNumber !== undefined) {
+          if (!atMint) throw new Error('missing trie node');
+          if (functionName === 'ownerOf' && args[0] === CLONE) {
+            if (blockNumber < MINT_BLOCK) throw new ExecutionRevertedError({ message: 'execution reverted' });
+            return '0x000000000000000000000000000000000000beef';
+          }
+          if (functionName === 'intelligentDatasOf' && args[0] === CLONE && blockNumber === MINT_BLOCK) {
+            return atMint.map((h, i) => ({ dataDescription: desc(`r${i}`), dataHash: h }));
+          }
+          throw new Error(`unstubbed read at ${blockNumber}: ${functionName}(${args})`);
+        }
         if (address === GATE) {
           assert.equal(abi, cloneGateAbi);
           if (functionName === 'mergeAllowed') {
@@ -135,7 +158,7 @@ test('upstreamOf: not a clone — no source, the gate\'s verdict, no iData read'
   assert.deepEqual(o.calls, ['mergeAllowed']);
 });
 
-test('upstreamOf: a clone that never merged — the source\'s digest, nothing merged, update unknown', async () => {
+test('upstreamOf: a clone that never merged, with an RPC serving no history — update unknown', async () => {
   assert.deepEqual(await upstreamOf(apiOver({})), {
     sourceAgentId: SOURCE, mergeAllowed: true, sourceDigest: VECTOR_12, mergedDigest: null, hasUpdate: null,
   });
@@ -143,6 +166,25 @@ test('upstreamOf: a clone that never merged — the source\'s digest, nothing me
   const inherited = await upstreamOf(apiOver({ record: { source: '3', digest: VECTOR_12 } }));
   assert.equal(inherited.mergedDigest, null);
   assert.equal(inherited.hasUpdate, null);
+});
+
+test('upstreamOf: a clone that never merged is compared with its iData at its mint', async () => {
+  const same = await upstreamOf(apiOver({ atMint: SOURCE_NOW }));
+  assert.deepEqual(same, { sourceAgentId: SOURCE, mergeAllowed: true, sourceDigest: VECTOR_12, mergedDigest: null, hasUpdate: false });
+  const moved = apiOver({ atMint: [h32(1)] });
+  assert.equal((await upstreamOf(moved)).hasUpdate, true, 'the source changed since the clone');
+  // The mint is found by binary search, and kept: a second read does not search again.
+  const searched = moved.calls.filter((c) => c === 'ownerOf').length;
+  assert.ok(searched > 0 && searched <= 12, `${searched} ownerOf reads for a head of ${HEAD}`);
+  await upstreamOf(moved);
+  assert.equal(moved.calls.filter((c) => c === 'ownerOf').length, searched);
+});
+
+test('findMintBlock: the earliest block the token exists at', async () => {
+  for (const mint of [0n, 1n, 377n, 999n, 1000n]) {
+    assert.equal(await findMintBlock(1000n, async (b) => b >= mint), mint);
+  }
+  await assert.rejects(findMintBlock(1000n, async () => false), /does not exist/);
 });
 
 test('upstreamOf: merged and up to date, or a newer version out', async () => {

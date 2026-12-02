@@ -15,6 +15,10 @@ import { agenticIDAbi, cloneGateAbi, standardCloneAuthorizerAbi } from './abi';
 import { RECEIPT_WAIT } from './constants';
 import { requireWallet, type Ctx } from './context';
 import { isContractRevert } from './viemErrors';
+import { findMintBlock, upstreamDigest } from './UpstreamMerge';
+
+/** Agents' iData digests at their mint block (AgenticIDClient.mintDigest), per chain, contract and agent. */
+const mintDigests = new Map<string, Hash>();
 
 export interface IntelligentDataResult {
   dataDescription: string;
@@ -102,6 +106,53 @@ export class AgenticIDClient {
       address: this.address, abi: agenticIDAbi, functionName: 'intelligentDatasOf', args: [tokenId],
     })) as readonly { dataDescription: string; dataHash: Hash }[];
     return result.map((d) => ({ dataDescription: d.dataDescription, dataHash: d.dataHash }));
+  }
+
+  /** intelligentDatasOf as of `blockNumber` (needs an RPC that serves chain history). */
+  async intelligentDatasOfAt(tokenId: bigint, blockNumber: bigint): Promise<IntelligentDataResult[]> {
+    const result = (await this.ctx.publicClient.readContract({
+      address: this.address, abi: agenticIDAbi, functionName: 'intelligentDatasOf', args: [tokenId], blockNumber,
+    })) as readonly { dataDescription: string; dataHash: Hash }[];
+    return result.map((d) => ({ dataDescription: d.dataDescription, dataHash: d.dataHash }));
+  }
+
+  /** Whether the token existed at `blockNumber`: ownerOf answers there, a revert means not yet. */
+  async existsAt(tokenId: bigint, blockNumber: bigint): Promise<boolean> {
+    try {
+      await this.ctx.publicClient.readContract({
+        address: this.address, abi: agenticIDAbi, functionName: 'ownerOf', args: [tokenId], blockNumber,
+      });
+      return true;
+    } catch (e) {
+      if (isContractRevert(e)) return false;
+      throw e;
+    }
+  }
+
+  async blockNumber(): Promise<bigint> {
+    return this.ctx.publicClient.getBlockNumber();
+  }
+
+  /**
+   * The digest ({@link upstreamDigest}) of an agent's iData at its mint
+   * block — for a clone, its source's at clone time — read from chain
+   * history; null when the RPC cannot serve it. Kept for the process: it
+   * never changes.
+   */
+  async mintDigest(agentId: bigint): Promise<Hash | null> {
+    const key = `${this.ctx.chain?.id ?? 0}:${this.address}:${agentId}`;
+    const known = mintDigests.get(key);
+    if (known !== undefined) return known;
+    try {
+      const head = await this.blockNumber();
+      const mint = await findMintBlock(head, (b) => this.existsAt(agentId, b));
+      const atMint = await this.intelligentDatasOfAt(agentId, mint);
+      const digest = upstreamDigest(atMint.map((d) => d.dataHash)).toLowerCase() as Hash;
+      mintDigests.set(key, digest);
+      return digest;
+    } catch {
+      return null;
+    }
   }
 
   async sealedKeysOf(tokenId: bigint): Promise<`0x${string}`[]> {

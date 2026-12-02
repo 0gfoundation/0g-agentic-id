@@ -473,7 +473,9 @@ export class AgentApi {
    * merged. The last compares the digest of the source's current iData
    * ({@link upstreamDigest}) with the one the clone's `upstream` entry names;
    * an entry naming another source (inherited from the clone's own source)
-   * counts as never merged. Not a clone, or no CloneGate in this
+   * counts as never merged, and a clone that never merged compares with its
+   * own iData at its mint (read from chain history once per process; null
+   * when the RPC has none). Not a clone, or no CloneGate in this
    * environment: `sourceAgentId` null. On a gate older than 1.2.0 (no
    * `mergeAllowed`) the source is read with `cloneSourceOf` and
    * `mergeAllowed` is null. Start a merge with {@link mergeUpstream}.
@@ -489,12 +491,13 @@ export class AgentApi {
     const record = upstreamRecordOf(mine);
     const mergedDigest = record && record.source === source ? record.digest : null;
     const sourceDigest = upstreamDigest(theirs.map((d) => d.dataHash));
+    const base = mergedDigest ?? (await this.id.mintDigest(agentId));
     return {
       sourceAgentId: source,
       mergeAllowed,
       sourceDigest,
       mergedDigest,
-      hasUpdate: mergedDigest ? mergedDigest !== sourceDigest.toLowerCase() : null,
+      hasUpdate: base ? base !== sourceDigest.toLowerCase() : null,
     };
   }
 

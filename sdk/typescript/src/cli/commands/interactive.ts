@@ -5194,10 +5194,11 @@ async function mergeCommand(
     restore?.(true);
     irq.streaming = null;
   }
+  // A merge was started or followed: it may commit (here or later, in the
+  // background), so the upstream is read again next time.
+  if (end.how !== 'ended' || end.status.state !== 'failed') rememberUpstream(key, null);
   switch (end.how) {
     case 'ended':
-      // The upstream entry moved (or the merge found nothing new): read it again next time.
-      if (end.status.state !== 'failed') rememberUpstream(key, null);
       break;
     case 'needs-you':
       out(`the agent has a question about the merge — /tasks show ${cleanCell(end.taskId)} reads it, /tasks input ${cleanCell(end.taskId)} <answer> answers it; /merge follows the merge again\n`);

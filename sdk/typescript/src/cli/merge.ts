@@ -168,6 +168,8 @@ export function mergeErrorLine(e: unknown, framework?: string): string {
   if (status === 409) return `merge refused: ${why || 'conflict'}`;
   // sealed's own 500 already says so: "merge failed to start: …".
   if (/^merge failed/i.test(why)) return why;
+  // Reading the status is not starting a merge.
+  if (/^upstreamMergeStatus:/.test(msg)) return `merge status could not be read: ${why || 'no reason given'} (HTTP ${status})`;
   return `merge failed to start: ${why || 'no reason given'} (HTTP ${status})`;
 }
 
