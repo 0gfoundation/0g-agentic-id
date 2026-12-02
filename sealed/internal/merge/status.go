@@ -45,6 +45,9 @@ type Status struct {
 	// Units counts the plan's units: those code decided (auto-take) and
 	// those the agent decides.
 	Units *UnitCounts `json:"units,omitempty"`
+	// Deferred names the units a committed merge left for the owner: the
+	// clone kept its own version, and the next merge brings them back.
+	Deferred []string `json:"deferred,omitempty"`
 }
 
 // UnitCounts counts a plan's units.

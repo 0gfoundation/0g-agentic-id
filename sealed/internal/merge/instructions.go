@@ -54,9 +54,18 @@ What to do:
 4. Change only result/. Do not edit your live files (~/.dsh/...) for these
    units while this task runs: if one changes before you finish, the whole
    merge is refused and has to be run again.
-5. When you are unsure about a change, ask your owner with raise_question.
-6. Finish with report_complete: say what you took, what you merged and what
-   you refused, and why.`
+5. When you are unsure about a change, ask your owner with raise_question
+   and wait for the answer.
+6. A unit you cannot decide (your owner has not answered, or you could not
+   ask) you leave for your owner: write its name as CHANGES.md heads it
+   (for example memory/MEMORY.md) on a line of its own in DEFERRED in your
+   working directory. The clone keeps its own version of a unit left so,
+   whatever result/ holds, and the next merge brings it back. A unit
+   CHANGES.md marks "left for your owner by the last merge" came back that
+   way: decide it now if your owner has answered, or leave it again.
+7. Finish with report_complete once every unit is merged in result/ or
+   named in DEFERRED: say what you took, what you merged, what you refused
+   and what you left for your owner, and why.`
 
 // taskPrompt is the merge task's first input: what this merge is, and where
 // its list of units is.
@@ -88,7 +97,11 @@ func changesDoc(id, sourceID string, l layout, units []Unit, note string, held [
 	b.WriteString("- upstream-removed-role: the upstream no longer has this role at all; result/ holds yours. Keep it or delete it.\n\n")
 	b.WriteString("A path marked (absent) does not exist on that side. A unit missing from result/ is deleted when the merge is applied.\n\n")
 	for i, u := range units {
-		fmt.Fprintf(&b, "## %d. %s (%s)\n\n", i+1, docText(unitName(u.Role, u.Path)), u.Case)
+		mark := string(u.Case)
+		if u.Again {
+			mark += ", left for your owner by the last merge"
+		}
+		fmt.Fprintf(&b, "## %d. %s (%s)\n\n", i+1, docText(unitName(u.Role, u.Path)), mark)
 		line := func(label, side, hash string) {
 			p := docText(l.side(side, u.Role, u.Path))
 			if hash == "" {

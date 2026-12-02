@@ -38,6 +38,18 @@ type agentState struct {
 	keys    [][]byte
 }
 
+// index is the position of role's entry.
+func (a agentState) index(t *testing.T, role string) int {
+	t.Helper()
+	for i, e := range a.entries {
+		if r, _ := descriptionOf(e.DataDescription, ""); r == role {
+			return i
+		}
+	}
+	t.Fatalf("no %s entry", role)
+	return -1
+}
+
 // contents is one version of the tracked roles (and the framework role).
 type contents struct {
 	fw      string
@@ -152,7 +164,14 @@ func desc(role string, root [32]byte) string { return descRef(role, root, nil) }
 func descRef(role string, root [32]byte, up *uploader.UpstreamCommit) string {
 	d := map[string]any{"role": role, "storage_ptr": map[string]any{"root_hash": hashHex(root), "indexer": testIdx, "size": 1}, "encryption": "AES-GCM-256"}
 	if up != nil {
-		d["upstream"] = map[string]string{"source": up.Source, "digest": up.Digest}
+		ref := map[string]any{"source": up.Source, "digest": up.Digest}
+		if up.Merge != "" {
+			ref["merge"] = up.Merge
+		}
+		if up.Deferred > 0 {
+			ref["deferred"] = up.Deferred
+		}
+		d["upstream"] = ref
 	}
 	b, _ := json.Marshal(d)
 	return string(b)
@@ -1106,5 +1125,134 @@ func TestMerge_AnswerWithEveryRolesKey(t *testing.T) {
 	st := w.run()
 	if st.State != StateCommitted || w.commitN != 1 || w.keysCalls != 1 {
 		t.Fatalf("status %+v, commits %d, key reads %d", st, w.commitN, w.keysCalls)
+	}
+}
+
+// A unit the agent names in DEFERRED keeps the clone's version whatever
+// result/ holds, the rest is applied, and the record keeps the unit with its
+// base; the next merge, the source unchanged, brings it back against that
+// base, and once merged nothing is left.
+func TestMerge_ALeftUnitComesBack(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	w.tasks.agent = func(spec framework.TaskSpec) {
+		l := newLayout(spec.Metadata["merge_id"], w.tasks.home)
+		// Written, then left for the owner: not applied.
+		if err := os.WriteFile(l.result("skills/", "a.md"), []byte("A-undecided"), 0o644); err != nil {
+			t.Error(err)
+		}
+		if err := os.WriteFile(l.deferred(), []byte("# for the owner\nskills/a.md (conflict)\nskills/zz.md\n"), 0o644); err != nil {
+			t.Error(err)
+		}
+	}
+	st := w.run()
+	if st.State != StateCommitted || len(st.Deferred) != 1 || st.Deferred[0] != "skills/a.md" {
+		t.Fatalf("status %+v", st)
+	}
+	for _, want := range []string{"Left for you", "skills/a.md", "DEFERRED names what is not a unit of this merge, ignored: skills/zz.md."} {
+		if !strings.Contains(st.Summary, want) {
+			t.Errorf("summary %q lacks %q", st.Summary, want)
+		}
+	}
+	got := w.files.snapshot()
+	if got["skills/a.md"] != "A-ours" || got["memory/m.md"] != "M1" || got[leafRole] != "P1" {
+		t.Fatalf("files after the merge: %v", got)
+	}
+	up := w.commits[0]
+	rec, err := DecodeRecord(up.Plaintext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseSkills := hashHex(w.cloneAtMint.entries[w.cloneAtMint.index(t, "skills/")].DataHash)
+	if up.Merge != st.MergeID || rec.MergeID != st.MergeID || up.Deferred != 1 || len(rec.Deferred) != 1 ||
+		rec.Deferred[0] != (DeferredUnit{Role: "skills/", Path: "a.md", Base: baseSkills}) {
+		t.Fatalf("record %+v, commit merge %q deferred %d", rec, up.Merge, up.Deferred)
+	}
+
+	// The source unchanged: the left unit comes back, against its old base.
+	w.tasks.ran = false
+	var changes string
+	w.tasks.agent = func(spec framework.TaskSpec) {
+		l := newLayout(spec.Metadata["merge_id"], w.tasks.home)
+		b, _ := os.ReadFile(l.changes())
+		changes = string(b)
+		for p, want := range map[string]string{
+			l.side(sideBase, "skills/", "a.md"):   "A0",
+			l.side(sideTheirs, "skills/", "a.md"): "A1",
+			l.side(sideOurs, "skills/", "a.md"):   "A-ours",
+		} {
+			if b, err := os.ReadFile(p); err != nil || string(b) != want {
+				t.Errorf("%s = %q, %v; want %q", p, b, err, want)
+			}
+		}
+		if err := os.WriteFile(l.result("skills/", "a.md"), []byte("A-merged"), 0o644); err != nil {
+			t.Error(err)
+		}
+	}
+	st = w.run()
+	if st.State != StateCommitted || len(st.Deferred) != 0 || st.Units == nil || st.Units.Agent != 1 || st.Units.Auto != 0 {
+		t.Fatalf("second merge: %+v", st)
+	}
+	if !strings.Contains(changes, "skills/a.md (conflict, left for your owner by the last merge)") {
+		t.Errorf("CHANGES.md:\n%s", changes)
+	}
+	if got := w.files.snapshot(); got["skills/a.md"] != "A-merged" {
+		t.Fatalf("files after the second merge: %v", got)
+	}
+	rec, err = DecodeRecord(w.commits[1].Plaintext)
+	if err != nil || len(rec.Deferred) != 0 || w.commits[1].Deferred != 0 {
+		t.Fatalf("second record %+v, %v", rec, err)
+	}
+	// Nothing left, nothing new.
+	if st = w.run(); st.State != StateNothingNew {
+		t.Fatalf("third merge: %+v", st)
+	}
+}
+
+// A report with work not done and no DEFERRED leaves every unit for the
+// agent it did not change, and the next merge brings them back.
+func TestMerge_NotDoneLeavesTheUnchangedUnits(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	w.tasks.state = framework.TaskState{State: "done", Summary: "blocked", NotDone: []string{"skills/a.md: waiting for the owner"}}
+	st := w.run()
+	if st.State != StateCommitted || len(st.Deferred) != 1 || st.Deferred[0] != "skills/a.md" ||
+		!strings.Contains(st.Summary, "DEFERRED names nothing") {
+		t.Fatalf("status %+v", st)
+	}
+	if got := w.files.snapshot(); got["skills/a.md"] != "A-ours" || got["memory/m.md"] != "M1" {
+		t.Fatalf("files: %v", got)
+	}
+	w.tasks.ran = false
+	w.tasks.state = framework.TaskState{State: "done", Summary: "kept mine"}
+	st = w.run()
+	if st.State != StateCommitted || st.Units == nil || st.Units.Agent != 1 || len(st.Deferred) != 0 {
+		t.Fatalf("second merge: %+v", st)
+	}
+}
+
+// A commit of the clone's version again (to take up the units left last
+// time) is told from the last one by its merge id.
+func TestRecordOnChain_TellsMergesApart(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	svc := New(w.deps())
+	up := &uploader.UpstreamCommit{Plaintext: []byte("{}"), Source: "5", Digest: "0x01", Merge: "m1"}
+	root := w.put(uploader.UpstreamRole, up.Plaintext)
+	w.clone = agentState{entries: []chain.IntelligentData{{DataDescription: descRef(uploader.UpstreamRole, root, up), DataHash: root}}}
+	for _, c := range []struct {
+		merge string
+		want  bool
+	}{{"m1", true}, {"m2", false}, {"", true}} {
+		got, err := svc.recordOnChain(context.Background(), &uploader.UpstreamCommit{Source: "5", Digest: "0x01", Merge: c.merge})
+		if err != nil || got != c.want {
+			t.Errorf("merge %q: %v, %v; want %v", c.merge, got, err, c.want)
+		}
+	}
+	// An entry from before merge ids matches on source and digest.
+	old := &uploader.UpstreamCommit{Source: "5", Digest: "0x01"}
+	w.clone = agentState{entries: []chain.IntelligentData{{DataDescription: descRef(uploader.UpstreamRole, root, old), DataHash: root}}}
+	if got, _ := svc.recordOnChain(context.Background(), &uploader.UpstreamCommit{Source: "5", Digest: "0x01", Merge: "m2"}); !got {
+		t.Error("an entry without a merge id did not match")
 	}
 }

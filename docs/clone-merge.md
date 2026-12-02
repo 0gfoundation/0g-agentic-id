@@ -78,14 +78,16 @@ nothing). The upstream does not need to be online.
 
 ```
 1. start    the clone's owner starts a merge (CLI `/merge`); the app shows
-            when the upstream has a newer version
+            when the upstream has a newer version, or when units the last
+            merge left for the owner still wait
 2. check    the clone's sealed reads mergeAllowed(clone) on chain; no → stop
 3. pull     base version + the upstream's current version → decrypt into a
             read-only pending area in the sandbox
 4. merge    three-way, file by file (below); the agent runs as a background
             task and gives the owner a summary
 5. commit   one update transaction: merged content + the `upstream` item
-            moved to the upstream version just merged
+            moved to the upstream version just merged, naming the units
+            left for the owner
 ```
 
 **Three-way, file by file.** Three copies of each file: base (the upstream
@@ -101,9 +103,11 @@ Code applies the first two cases. The agent reviews every upstream change for
 safety and merges the files both sides changed.
 
 - **The `upstream` item.** A new iData item of the clone: the source agentId,
-  the source version last merged (its full iData hash list) and the block. Its
-  description on chain names the source and a digest of that version, so an
-  app sees from the chain alone whether the upstream has moved on.
+  the source version last merged (its full iData hash list), the block, the
+  merge's id, and the units that merge left for the owner. Its description on
+  chain names the source, a digest of that version, the merge's id and how
+  many units wait, so an app sees from the chain alone whether the upstream
+  has moved on and whether anything waits for the owner.
 - **Base.** The source version last merged, read from the `upstream` item. A
   clone that has never merged, or whose `upstream` item cannot be read, uses
   its own iData at its mint block, read from chain history (the mint block is
@@ -124,6 +128,14 @@ safety and merges the files both sides changed.
   without `memory_writes` the merge fails and the task is stopped.
 - **Pending area.** Lives in the sandbox. A recreated sandbox loses it; the
   `upstream` item only moves at commit, so the next merge pulls again.
+- **Left for the owner.** A unit the agent cannot decide (the owner has not
+  answered, or it could not ask) it leaves for the owner, naming it in
+  `DEFERRED` in its workspace. When its report lists work not done and
+  `DEFERRED` names nothing, every unit for the agent that it left as the
+  clone's own is left for the owner. A unit left so keeps the clone's own
+  version; the rest of the merge is committed. The `upstream` item keeps
+  each with the base it had, so the next merge plans it against that base
+  again (also when the upstream has not changed since) until it is decided.
 - **The agent decides.** Whether upstream content is safe, how to merge a file
   both sides changed, whether to ask the owner, and which `trusted_by` merged
   memory carries are the agent's judgment. Upstream content is material
@@ -138,4 +150,4 @@ safety and merges the files both sides changed.
 | attestor | owner-mode clones through `cloneFrom`; lineage backfill at worker start and then every hour (nothing before CloneGate 1.2.0); `POST /merge/keys`: the source's current keys of the tracked roles re-sealed to the clone's current runtime when `mergeAllowed` says yes |
 | sealed | `upstream` item; merge check; pending area and change list; merge commit |
 | 0g-harness | merge background task; tasks that keep no memories (`memory_writes: false`); keeping an upstream memory item's `trusted_by` |
-| SDK / CLI | `mergeUpstream`, `upstreamMergeStatus`, `upstreamOf`; the CLI's `/merge [status]` in an agent's session; "upstream has a newer version" on entering a clone's session, from the source's iData on chain against the clone's `upstream` item (a clone that never merged: against its own iData at mint) |
+| SDK / CLI | `mergeUpstream`, `upstreamMergeStatus`, `upstreamOf`; the CLI's `/merge [status]` in an agent's session; "upstream has a newer version", or how many units still wait for the owner, on entering a clone's session, from the source's iData on chain against the clone's `upstream` item (a clone that never merged: against its own iData at mint) |

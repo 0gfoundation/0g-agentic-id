@@ -470,7 +470,8 @@ export class AgentApi {
    * A clone's upstream from the chain alone — no container needed
    * (docs/clone-merge.md): its source, whether CloneGate lets its current
    * owner merge, and whether the source has a version the clone has not
-   * merged. The last compares the digest of the source's current iData
+   * merged, and how many units the last merge left for the owner. The
+   * update check compares the digest of the source's current iData
    * ({@link upstreamDigest}) with the one the clone's `upstream` entry names;
    * an entry naming another source (inherited from the clone's own source)
    * counts as never merged, and a clone that never merged compares with its
@@ -481,7 +482,7 @@ export class AgentApi {
    * `mergeAllowed` is null. Start a merge with {@link mergeUpstream}.
    */
   async upstreamOf(agentId: bigint): Promise<UpstreamInfo> {
-    const none: UpstreamInfo = { sourceAgentId: null, mergeAllowed: null, mergedDigest: null, hasUpdate: null };
+    const none: UpstreamInfo = { sourceAgentId: null, mergeAllowed: null, mergedDigest: null, hasUpdate: null, deferred: 0 };
     if (!this.id.hasCloneGate()) return none;
     const verdict = await this.id.mergeAllowed(agentId);
     const mergeAllowed = verdict ? verdict.allowed : null;
@@ -490,6 +491,7 @@ export class AgentApi {
     const [mine, theirs] = await Promise.all([this.id.intelligentDatasOf(agentId), this.id.intelligentDatasOf(source)]);
     const record = upstreamRecordOf(mine);
     const mergedDigest = record && record.source === source ? record.digest : null;
+    const deferred = record && record.source === source ? record.deferred : 0;
     const sourceDigest = upstreamDigest(theirs.map((d) => d.dataHash));
     const base = mergedDigest ?? (await this.id.mintDigest(agentId));
     return {
@@ -498,6 +500,7 @@ export class AgentApi {
       sourceDigest,
       mergedDigest,
       hasUpdate: base ? base !== sourceDigest.toLowerCase() : null,
+      deferred,
     };
   }
 

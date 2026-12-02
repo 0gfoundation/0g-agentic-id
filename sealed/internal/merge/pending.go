@@ -54,6 +54,10 @@ func (l layout) resultRoot() string { return filepath.Join(l.workspace, "result"
 
 func (l layout) changes() string { return filepath.Join(l.workspace, "CHANGES.md") }
 
+// deferred is DEFERRED: the units the agent leaves for the owner, one per
+// line (service.go, deferredUnits).
+func (l layout) deferred() string { return filepath.Join(l.workspace, "DEFERRED") }
+
 // writeUnit writes one unit's content at dst: a skill directory's archive
 // unpacked into the directory dst, anything else as the file dst. New files
 // and directories take the owner of the directory they are made in

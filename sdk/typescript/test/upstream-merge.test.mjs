@@ -57,7 +57,11 @@ test('upstreamRecordOf: the upstream entry\'s source and digest; none without a 
     { dataDescription: 'persona', dataHash: h32(2) },
     { dataDescription: desc('upstream', { upstream: { source: '7', digest: upper } }), dataHash: h32(3) },
   ];
-  assert.deepEqual(upstreamRecordOf(entries), { source: 7n, digest: VECTOR_12 });
+  assert.deepEqual(upstreamRecordOf(entries), { source: 7n, digest: VECTOR_12, deferred: 0 });
+  // The units the last merge left for the owner: a positive count, else 0.
+  const left = (deferred) => upstreamRecordOf([{ dataDescription: desc('upstream', { upstream: { source: '7', digest: VECTOR_12, merge: 'ab', deferred } }) }]).deferred;
+  assert.equal(left(2), 2);
+  for (const bad of [0, -1, 1.5, '2', null]) assert.equal(left(bad), 0, JSON.stringify(bad));
   assert.equal(upstreamRecordOf(entries.slice(0, 2)), null, 'no upstream entry');
   for (const bad of [{ source: '0x7', digest: VECTOR_12 }, { source: '07', digest: VECTOR_12 }, { source: '7', digest: '0x12' }, undefined]) {
     assert.equal(upstreamRecordOf([{ dataDescription: desc('upstream', bad ? { upstream: bad } : {}) }]), null, JSON.stringify(bad));
@@ -75,6 +79,10 @@ test('mergeStatusOf: the container\'s status in the SDK\'s casing; null when it 
   });
   assert.deepEqual(mergeStatusOf({ merge_id: 'x', state: 'failed', reason: 'no', started_at: 1, updated_at: 2 }),
     { mergeId: 'x', state: 'failed', reason: 'no', startedAt: 1, updatedAt: 2 });
+  // The units a commit left for the owner: names only.
+  assert.deepEqual(mergeStatusOf({ merge_id: 'x', state: 'committed', started_at: 1, updated_at: 2, deferred: ['memory/a.md', 3, '', 'APPEND_SYSTEM.md'] }).deferred,
+    ['memory/a.md', 'APPEND_SYSTEM.md']);
+  assert.equal(mergeStatusOf({ merge_id: 'x', state: 'committed', started_at: 1, updated_at: 2, deferred: [] }).deferred, undefined);
   assert.equal(mergeStatusOf({ state: 'checking' }), null);
   assert.equal(mergeStatusOf({ merge_id: 'x' }), null);
   assert.equal(mergeStatusOf(null), null);
@@ -148,19 +156,19 @@ const upstreamOf = (o) => AgentApi.prototype.upstreamOf.call(o.api, CLONE);
 
 test('upstreamOf: no CloneGate in the environment — nothing read, nothing known', async () => {
   const o = apiOver({ gate: null });
-  assert.deepEqual(await upstreamOf(o), { sourceAgentId: null, mergeAllowed: null, mergedDigest: null, hasUpdate: null });
+  assert.deepEqual(await upstreamOf(o), { sourceAgentId: null, mergeAllowed: null, mergedDigest: null, hasUpdate: null, deferred: 0 });
   assert.deepEqual(o.calls, []);
 });
 
 test('upstreamOf: not a clone — no source, the gate\'s verdict, no iData read', async () => {
   const o = apiOver({ source: 0n });
-  assert.deepEqual(await upstreamOf(o), { sourceAgentId: null, mergeAllowed: false, mergedDigest: null, hasUpdate: null });
+  assert.deepEqual(await upstreamOf(o), { sourceAgentId: null, mergeAllowed: false, mergedDigest: null, hasUpdate: null, deferred: 0 });
   assert.deepEqual(o.calls, ['mergeAllowed']);
 });
 
 test('upstreamOf: a clone that never merged, with an RPC serving no history — update unknown', async () => {
   assert.deepEqual(await upstreamOf(apiOver({})), {
-    sourceAgentId: SOURCE, mergeAllowed: true, sourceDigest: VECTOR_12, mergedDigest: null, hasUpdate: null,
+    sourceAgentId: SOURCE, mergeAllowed: true, sourceDigest: VECTOR_12, mergedDigest: null, hasUpdate: null, deferred: 0,
   });
   // A record inherited from the clone's own source's merges names another agent: never merged from this one.
   const inherited = await upstreamOf(apiOver({ record: { source: '3', digest: VECTOR_12 } }));
@@ -170,7 +178,7 @@ test('upstreamOf: a clone that never merged, with an RPC serving no history — 
 
 test('upstreamOf: a clone that never merged is compared with its iData at its mint', async () => {
   const same = await upstreamOf(apiOver({ atMint: SOURCE_NOW }));
-  assert.deepEqual(same, { sourceAgentId: SOURCE, mergeAllowed: true, sourceDigest: VECTOR_12, mergedDigest: null, hasUpdate: false });
+  assert.deepEqual(same, { sourceAgentId: SOURCE, mergeAllowed: true, sourceDigest: VECTOR_12, mergedDigest: null, hasUpdate: false, deferred: 0 });
   const moved = apiOver({ atMint: [h32(1)] });
   assert.equal((await upstreamOf(moved)).hasUpdate, true, 'the source changed since the clone');
   // The mint is found by binary search, and kept: a second read does not search again.
@@ -187,19 +195,27 @@ test('findMintBlock: the earliest block the token exists at', async () => {
   await assert.rejects(findMintBlock(1000n, async () => false), /does not exist/);
 });
 
+test('upstreamOf: the units the last merge from this source left for the owner', async () => {
+  const left = await upstreamOf(apiOver({ record: { source: '7', digest: VECTOR_12, merge: 'ab', deferred: 2 } }));
+  assert.deepEqual(left, { sourceAgentId: SOURCE, mergeAllowed: true, sourceDigest: VECTOR_12, mergedDigest: VECTOR_12, hasUpdate: false, deferred: 2 });
+  // Left by merges from another source: not this one's.
+  const inherited = await upstreamOf(apiOver({ record: { source: '3', digest: VECTOR_12, deferred: 2 } }));
+  assert.equal(inherited.deferred, 0);
+});
+
 test('upstreamOf: merged and up to date, or a newer version out', async () => {
   const current = await upstreamOf(apiOver({ record: { source: '7', digest: VECTOR_12 } }));
-  assert.deepEqual(current, { sourceAgentId: SOURCE, mergeAllowed: true, sourceDigest: VECTOR_12, mergedDigest: VECTOR_12, hasUpdate: false });
+  assert.deepEqual(current, { sourceAgentId: SOURCE, mergeAllowed: true, sourceDigest: VECTOR_12, mergedDigest: VECTOR_12, hasUpdate: false, deferred: 0 });
   const behind = await upstreamOf(apiOver({ record: { source: '7', digest: OLDER }, allowed: false }));
-  assert.deepEqual(behind, { sourceAgentId: SOURCE, mergeAllowed: false, sourceDigest: VECTOR_12, mergedDigest: OLDER, hasUpdate: true });
+  assert.deepEqual(behind, { sourceAgentId: SOURCE, mergeAllowed: false, sourceDigest: VECTOR_12, mergedDigest: OLDER, hasUpdate: true, deferred: 0 });
 });
 
 test('upstreamOf: a gate before 1.2.0 — mergeAllowed reverts, the source comes from cloneSourceOf, the verdict is unknown', async () => {
   const o = apiOver({ gate: 'old', record: { source: '7', digest: OLDER } });
-  assert.deepEqual(await upstreamOf(o), { sourceAgentId: SOURCE, mergeAllowed: null, sourceDigest: VECTOR_12, mergedDigest: OLDER, hasUpdate: true });
+  assert.deepEqual(await upstreamOf(o), { sourceAgentId: SOURCE, mergeAllowed: null, sourceDigest: VECTOR_12, mergedDigest: OLDER, hasUpdate: true, deferred: 0 });
   assert.deepEqual(o.calls.slice(0, 2), ['mergeAllowed', 'cloneSourceOf']);
   const plain = apiOver({ gate: 'old', source: 0n });
-  assert.deepEqual(await upstreamOf(plain), { sourceAgentId: null, mergeAllowed: null, mergedDigest: null, hasUpdate: null });
+  assert.deepEqual(await upstreamOf(plain), { sourceAgentId: null, mergeAllowed: null, mergedDigest: null, hasUpdate: null, deferred: 0 });
 });
 
 test('upstreamOf: a read that fails without a revert is an error, not an old gate', async () => {

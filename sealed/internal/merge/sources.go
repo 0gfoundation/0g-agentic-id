@@ -46,6 +46,9 @@ type baseVersion struct {
 	fromMint bool
 	refs     map[string]*roleRef // tracked roles; a role missing was absent
 	note     string
+	// again are the units the last merge left for the owner, by role: each
+	// is planned against its own base.
+	again map[string][]DeferredUnit
 }
 
 func isTracked(role string) bool {
@@ -210,13 +213,17 @@ func (s *Service) readRecord(ctx context.Context) (rec *Record, note string, err
 
 // baseOf is the base version: the record's merged list (each role opened
 // with the key of the same role in theirs: a role keeps its data key across
-// versions), or — no record — the clone's own iData at its mint block,
+// versions) and the units it left for the owner, or — no record — the
+// clone's own iData at its mint block,
 // whose keys are sealed to the clone. Historical reads that fail leave no
 // base, which note says.
 func (s *Service) baseOf(ctx context.Context, rec *Record, tv *theirsVersion) baseVersion {
 	d := s.deps
 	if rec != nil {
-		b := baseVersion{known: true, refs: map[string]*roleRef{}}
+		b := baseVersion{known: true, refs: map[string]*roleRef{}, again: map[string][]DeferredUnit{}}
+		for _, du := range rec.Deferred {
+			b.again[du.Role] = append(b.again[du.Role], du)
+		}
 		for _, m := range rec.Merged {
 			if !isTracked(m.Role) {
 				continue

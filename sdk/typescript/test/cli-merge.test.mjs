@@ -62,6 +62,8 @@ test('mergeEndLines: the summary and note of a commit, nothing new, the reason o
     '  kept your persona',
     'note: memory has no base.',
   ]);
+  assert.deepEqual(mergeEndLines(st('committed', { deferred: ['APPEND_SYSTEM.md'] }))[0],
+    "merged upstream agent 7's version and committed it on chain — 1 item left for you, kept as yours for now (the next /merge brings it back)");
   assert.deepEqual(mergeEndLines(st('nothing-new', { summary: "the clone already has source agent 7's current version" })), [
     "nothing new: the clone already has source agent 7's current version",
   ]);
@@ -155,10 +157,10 @@ test('followMerge: lost when the container no longer reports the merge, another 
 
 // ── /merge status and the entry notice ──
 
-const info = (extra) => ({ sourceAgentId: 7n, mergeAllowed: true, sourceDigest: '0x01', mergedDigest: '0x02', hasUpdate: true, ...extra });
+const info = (extra) => ({ sourceAgentId: 7n, mergeAllowed: true, sourceDigest: '0x01', mergedDigest: '0x02', hasUpdate: true, deferred: 0, ...extra });
 
 test('upstreamStatusLine: not a clone, a newer version, merged, never merged, not allowed', () => {
-  assert.equal(upstreamStatusLine({ sourceAgentId: null, mergeAllowed: false, mergedDigest: null, hasUpdate: null }, '42'),
+  assert.equal(upstreamStatusLine({ sourceAgentId: null, mergeAllowed: false, mergedDigest: null, hasUpdate: null, deferred: 0 }, '42'),
     'agent 42 is not a clone — it has no upstream to merge from');
   assert.equal(upstreamStatusLine(info({}), '42'), 'upstream    agent 7 — a newer version is out; /merge takes it in');
   assert.equal(upstreamStatusLine(info({ hasUpdate: false }), '42'), 'upstream    agent 7 — its current version is merged');
@@ -166,6 +168,11 @@ test('upstreamStatusLine: not a clone, a newer version, merged, never merged, no
   assert.equal(upstreamStatusLine(info({ mergeAllowed: false }), '42'), 'upstream    agent 7 — its clone policy does not let you merge from it (its owner decides)');
   // A gate that cannot tell (before 1.2.0): the version alone.
   assert.equal(upstreamStatusLine(info({ mergeAllowed: null }), '42'), 'upstream    agent 7 — a newer version is out; /merge takes it in');
+  // Units the last merge left for the owner.
+  assert.equal(upstreamStatusLine(info({ hasUpdate: false, deferred: 1 }), '42'),
+    'upstream    agent 7 — its current version is merged; 1 item from the last merge still waits for your decision; /merge takes them up');
+  assert.equal(upstreamStatusLine(info({ deferred: 2 }), '42'),
+    'upstream    agent 7 — a newer version is out; 2 items from the last merge still wait for your decision; /merge takes it in');
 });
 
 test('mergeStatusLines: a running merge with its task; an ended one with how it ended', () => {
@@ -186,7 +193,11 @@ test('upstreamNotice: one line, only for a clone with a newer version it may mer
   assert.equal(upstreamNotice(info({ hasUpdate: false })), null);
   assert.equal(upstreamNotice(info({ mergedDigest: null, hasUpdate: null })), null, 'never merged: unknown, so nothing said');
   assert.equal(upstreamNotice(info({ mergeAllowed: false })), null, 'not allowed: nothing to type');
-  assert.equal(upstreamNotice({ sourceAgentId: null, mergeAllowed: null, mergedDigest: null, hasUpdate: null }), null);
+  assert.equal(upstreamNotice({ sourceAgentId: null, mergeAllowed: null, mergedDigest: null, hasUpdate: null, deferred: 0 }), null);
+  // Units the last merge left for the owner, with nothing newer: said too.
+  assert.equal(upstreamNotice(info({ hasUpdate: false, deferred: 1 })), "1 item from upstream agent 7's last merge still waits for your decision — type /merge to take it up");
+  assert.equal(upstreamNotice(info({ hasUpdate: false, deferred: 3 })), "3 items from upstream agent 7's last merge still wait for your decision — type /merge to take them up");
+  assert.equal(upstreamNotice(info({ hasUpdate: false, deferred: 3, mergeAllowed: false })), null);
 });
 
 test('cachedUpstream: read once per agent in a CLI run; a failed read is not kept; rememberUpstream replaces or drops it', async () => {

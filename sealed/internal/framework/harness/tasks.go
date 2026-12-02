@@ -129,7 +129,9 @@ func (a *Adapter) Task(ctx context.Context, id string) (framework.TaskState, err
 				parts = append(parts, p)
 			}
 		}
-		switch nd := reportText(r.Arguments["notDone"]); len(nd) {
+		nd := reportText(r.Arguments["notDone"])
+		out.NotDone = nd
+		switch len(nd) {
 		case 0:
 		case 1:
 			parts = append(parts, "Not done: "+nd[0])

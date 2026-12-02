@@ -182,7 +182,9 @@ const cl = await ag.agent.clone({ sourceAgentId: agentId, targetOwner: newOwner 
 // source's later persona, skills and memory without losing its own changes.
 // What the chain alone says, no container needed:
 await ag.agent.upstreamOf(cl.agentId);   // the clone minted above
-// → { sourceAgentId: 7n, mergeAllowed: true, sourceDigest: '0x…', mergedDigest: '0x…', hasUpdate: true }
+// → { sourceAgentId: 7n, mergeAllowed: true, sourceDigest: '0x…', mergedDigest: '0x…', hasUpdate: true, deferred: 0 }
+//   deferred: units the last merge from this source left for the owner (the
+//   clone kept its own version; the next merge brings them back).
 //   sourceAgentId null: not a clone, or no CloneGate here; mergeAllowed null: a
 //   CloneGate before 1.2.0, which cannot tell; mergedDigest null: never merged
 //   from this source — hasUpdate then compares with the clone's own iData at
@@ -868,7 +870,8 @@ const [latest] = await ag.agent.releases();   // newest first
   // `ag.agent.upstreamMergeStatus(base, agentId)` reads the current or last
   // one, null before any merge on this container: { mergeId, state, reason?,
   // sourceAgentId?, taskId?, summary?, note?, units?: { auto, agent },
-  // startedAt, updatedAt }, state checking → pulling → merging → applying →
+  // deferred? (the units a committed merge left for the owner), startedAt,
+  // updatedAt }, state checking → pulling → merging → applying →
   // committed | nothing-new | failed. 409: a merge already runs (the thrown
   // error's message ends with the agent's answer, whose `merge` is the
   // running merge's status), a reused signature, or a displaced window;

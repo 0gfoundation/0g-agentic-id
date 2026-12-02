@@ -65,11 +65,13 @@ seal）。seal 私钥只在 sealed 手里，agent 以另一个用户运行，读
 ## 合并流程
 
 ```
-1. 发起   克隆体的主人发起合并（CLI `/merge`）；上游有新版本时 app 会提示
+1. 发起   克隆体的主人发起合并（CLI `/merge`）；上游有新版本，或者上次合并留给主人的
+         项还没定时，app 会提示
 2. 检查   克隆体的 sealed 读链上的 mergeAllowed(克隆体)；否 → 停止
 3. 拉取   基准版本 + 上游当前版本 → 解密到沙盒里只读的待处理区
 4. 合并   按文件三方合并（见下）；agent 作为后台任务运行，给主人一份总结
-5. 提交   一笔 update 交易：合并后的内容 + 把 `upstream` 项更新到这次合到的上游版本
+5. 提交   一笔 update 交易：合并后的内容 + 把 `upstream` 项更新到这次合到的上游版本，
+         并写明留给主人的项
 ```
 
 **按文件三方合并。** 每个文件有三份：基准（上次合到的上游版本）、上游的新版本、
@@ -84,8 +86,9 @@ seal）。seal 私钥只在 sealed 手里，agent 以另一个用户运行，读
 前两种由代码直接处理。agent 对上游的每一处改动做安全检查，并合并两边都改了的文件。
 
 - **`upstream` 项。** 克隆体新增的一个 iData 项：来源 agentId、上次合到的来源版本
-  （完整的 iData hash 列表）和区块号。它在链上的描述写明来源和这个版本的摘要，app 只读链
-  就能知道上游有没有新版本。
+  （完整的 iData hash 列表）、区块号、这次合并的 id，以及这次合并留给主人的项。它在链上
+  的描述写明来源、这个版本的摘要、合并 id 和还有几项没定，app 只读链就能知道上游有没有
+  新版本、有没有等主人决定的项。
 - **基准。** 上次合到的来源版本，从 `upstream` 项读取。从没合并过、或者 `upstream` 项
   读不出来的克隆体，用自己在铸造区块的 iData，从链的历史状态读取（铸造区块按历史
   `ownerOf` 二分查找得到）；这些 hash 就是克隆时来源的 hash。RPC 不提供历史状态时没有
@@ -99,6 +102,11 @@ seal）。seal 私钥只在 sealed 手里，agent 以另一个用户运行，读
   记忆。harness 不支持 `memory_writes` 时，合并失败，任务被停下。
 - **待处理区。** 放在沙盒里。沙盒重建后就没了；`upstream` 项只在提交时更新，所以下次
   合并会重新拉取。
+- **留给主人。** agent 定不下来的项（主人还没回答，或者没问成），写进工作目录里的
+  `DEFERRED`，留给主人。报告里列了没做完的事、而 `DEFERRED` 什么都没写时，agent 没改动
+  （仍是克隆体自己版本）的那些待合并项都留给主人。留给主人的项保留克隆体自己的版本，其余
+  照常提交。`upstream` 项记下每一项当时的基准，下次合并按这个基准重新比较（上游之后没变也
+  一样），直到定下来为止。
 - **由 agent 判断。** 上游内容是否安全、两边都改了的文件怎么合、要不要问主人、合进来的
   记忆记谁担保（`trusted_by`），都由 agent 判断。上游内容是别人写的材料，不是主人的指令。sealed 里
   的授权检查是唯一的硬性检查。
@@ -111,4 +119,4 @@ seal）。seal 私钥只在 sealed 手里，agent 以另一个用户运行，读
 | attestor | 主人模式克隆改走 `cloneFrom`；worker 启动时和之后每小时补记血统（CloneGate 1.2.0 之前不做）；`POST /merge/keys`：`mergeAllowed` 同意时把来源当前跟踪的那几项的钥匙重新封给克隆体当前的运行环境 |
 | sealed | `upstream` 项；合并检查；待处理区和改动清单；合并提交 |
 | 0g-harness | 合并后台任务；不留记忆的任务（`memory_writes: false`）；保留上游记忆条目的 `trusted_by` |
-| SDK / CLI | `mergeUpstream`、`upstreamMergeStatus`、`upstreamOf`；CLI 在 agent 会话里的 `/merge [status]`；进入克隆体的会话时，对比来源链上的 iData 和克隆体的 `upstream` 项（从没合并过的克隆体：和它铸造时的 iData 比），显示"上游有新版本" |
+| SDK / CLI | `mergeUpstream`、`upstreamMergeStatus`、`upstreamOf`；CLI 在 agent 会话里的 `/merge [status]`；进入克隆体的会话时，对比来源链上的 iData 和克隆体的 `upstream` 项（从没合并过的克隆体：和它铸造时的 iData 比），显示"上游有新版本"，或者还有几项等主人决定 |

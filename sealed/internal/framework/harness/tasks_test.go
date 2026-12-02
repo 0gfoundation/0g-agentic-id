@@ -155,15 +155,21 @@ func TestTask_ReadsStateAndTheReport(t *testing.T) {
 	if st.Summary != "Merged 3 skills\n\nTook two, merged one.\n\nNot done: Refused tool.sh" {
 		t.Fatalf("summary = %q", st.Summary)
 	}
+	if len(st.NotDone) != 1 || st.NotDone[0] != "Refused tool.sh" {
+		t.Fatalf("not done = %q", st.NotDone)
+	}
 }
 
 func TestTask_AnyReportShapeKeepsTheStateReadable(t *testing.T) {
-	cases := []struct{ args, want string }{
-		{`{"headline":"H","summary":"S","notDone":[]}`, "H\n\nS"},
-		{`{"headline":"H","summary":"S","notDone":["a"," ","b"]}`, "H\n\nS\n\nNot done:\n- a\n- b"},
-		{`{"headline":"H","summary":"S","notDone":"left x"}`, "H\n\nS\n\nNot done: left x"},
-		{`{"headline":7,"summary":{"x":1},"notDone":[1,2]}`, ""},
-		{`{}`, ""},
+	cases := []struct {
+		args, want string
+		notDone    int
+	}{
+		{`{"headline":"H","summary":"S","notDone":[]}`, "H\n\nS", 0},
+		{`{"headline":"H","summary":"S","notDone":["a"," ","b"]}`, "H\n\nS\n\nNot done:\n- a\n- b", 2},
+		{`{"headline":"H","summary":"S","notDone":"left x"}`, "H\n\nS\n\nNot done: left x", 1},
+		{`{"headline":7,"summary":{"x":1},"notDone":[1,2]}`, "", 0},
+		{`{}`, "", 0},
 	}
 	for _, c := range cases {
 		body := `{"id":"task-m","state":"done","outcome":[{"tool":"report_complete","arguments":` + c.args + `}]}`
@@ -174,8 +180,8 @@ func TestTask_AnyReportShapeKeepsTheStateReadable(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", c.args, err)
 		}
-		if st.State != "done" || st.Summary != c.want {
-			t.Fatalf("%s: state %q summary %q, want %q", c.args, st.State, st.Summary, c.want)
+		if st.State != "done" || st.Summary != c.want || len(st.NotDone) != c.notDone {
+			t.Fatalf("%s: state %q summary %q not done %q, want %q and %d", c.args, st.State, st.Summary, st.NotDone, c.want, c.notDone)
 		}
 	}
 }

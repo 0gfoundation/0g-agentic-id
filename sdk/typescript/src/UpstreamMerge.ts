@@ -29,7 +29,10 @@ export function mergeEnded(state: string): boolean {
  * merge failed; `summary` is the merge task's report (written by the agent:
  * clean it before printing it) or what a merge with nothing for the agent
  * did; `note` what the merge could not use; `units` how many units code took
- * as they are (`auto`) and how many the agent merges (`agent`). Times are
+ * as they are (`auto`) and how many the agent merges (`agent`); `deferred`
+ * the units a committed merge left for the owner (the clone kept its own
+ * version; the next merge brings them back: names written by sealed from
+ * the agent's DEFERRED, clean them before printing). Times are
  * unix seconds. A runtime newer than this SDK may report a state it does not
  * name; it is passed on as it is.
  */
@@ -45,6 +48,7 @@ export interface MergeStatus {
   summary?: string;
   note?: string;
   units?: { auto: number; agent: number };
+  deferred?: string[];
 }
 
 function str(v: unknown): string | undefined {
@@ -80,6 +84,10 @@ export function mergeStatusOf(raw: unknown): MergeStatus | null {
   if (note) st.note = note;
   const u = r.units as { auto?: unknown; agent?: unknown } | null | undefined;
   if (u && typeof u === 'object') st.units = { auto: num(u.auto), agent: num(u.agent) };
+  if (Array.isArray(r.deferred)) {
+    const left = r.deferred.filter((x): x is string => typeof x === 'string' && x.length > 0);
+    if (left.length) st.deferred = left;
+  }
   return st;
 }
 
@@ -103,13 +111,16 @@ export function upstreamDigest(dataHashes: readonly Hash[]): Hash {
 
 /**
  * What a clone's `upstream` iData entry says on chain: the source it last
- * merged from and the digest of that version (lowercase). Null when the
- * clone has no such entry, or none that parses. The entry's dataDescription:
- * `{"role":"upstream", …, "upstream":{"source":"<decimal>","digest":"0x…"}}`.
+ * merged from, the digest of that version (lowercase), and how many units
+ * that merge left for the owner (`deferred`, 0 when it names none). Null
+ * when the clone has no such entry, or none that parses. The entry's
+ * dataDescription: `{"role":"upstream", …, "upstream":{"source":"<decimal>",
+ * "digest":"0x…","merge":"<id>","deferred":<n>}}` (merge and deferred left
+ * out when empty).
  */
-export function upstreamRecordOf(entries: ReadonlyArray<{ dataDescription: string }>): { source: bigint; digest: Hash } | null {
+export function upstreamRecordOf(entries: ReadonlyArray<{ dataDescription: string }>): { source: bigint; digest: Hash; deferred: number } | null {
   for (const e of entries) {
-    let d: { role?: unknown; upstream?: { source?: unknown; digest?: unknown } } | null;
+    let d: { role?: unknown; upstream?: { source?: unknown; digest?: unknown; deferred?: unknown } } | null;
     try {
       d = JSON.parse(e.dataDescription) as typeof d;
     } catch {
@@ -119,7 +130,9 @@ export function upstreamRecordOf(entries: ReadonlyArray<{ dataDescription: strin
     const source = decimalId(d.upstream?.source);
     const digest = d.upstream?.digest;
     if (source === undefined || typeof digest !== 'string' || !HASH32.test(digest)) return null;
-    return { source, digest: digest.toLowerCase() as Hash };
+    const left = d.upstream?.deferred;
+    const deferred = typeof left === 'number' && Number.isSafeInteger(left) && left > 0 ? left : 0;
+    return { source, digest: digest.toLowerCase() as Hash, deferred };
   }
   return null;
 }
@@ -137,7 +150,10 @@ export function upstreamRecordOf(entries: ReadonlyArray<{ dataDescription: strin
  *   - `hasUpdate`: the source has a version the clone has not merged: its
  *     current digest differs from the one last merged, or, for a clone that
  *     never merged, from its own iData at its mint (the source's at clone
- *     time); null when that cannot be read (an RPC without chain history).
+ *     time); null when that cannot be read (an RPC without chain history);
+ *   - `deferred`: how many units the last merge from this source left for
+ *     the owner (the clone kept its own version; `/merge` brings them back);
+ *     0 when none, or when it never merged from this source.
  */
 export interface UpstreamInfo {
   sourceAgentId: bigint | null;
@@ -145,6 +161,7 @@ export interface UpstreamInfo {
   sourceDigest?: Hash;
   mergedDigest: Hash | null;
   hasUpdate: boolean | null;
+  deferred: number;
 }
 
 /**

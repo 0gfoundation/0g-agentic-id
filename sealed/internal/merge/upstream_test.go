@@ -20,7 +20,7 @@ func h32(b byte) [32]byte {
 
 func TestRecordRoundTrip(t *testing.T) {
 	merged := []MergedItem{{Role: "framework", DataHash: hashHex(h32(1))}, {Role: "skills/", DataHash: hashHex(h32(2))}}
-	r := NewRecord(big.NewInt(5), merged, 1234)
+	r := NewRecord(big.NewInt(5), merged, 1234, "", nil)
 	b, err := r.Encode()
 	if err != nil {
 		t.Fatal(err)
@@ -38,7 +38,7 @@ func TestRecordRoundTrip(t *testing.T) {
 		t.Fatalf("decoded %+v", back)
 	}
 	// An empty list encodes as [], not null.
-	b, err = NewRecord(big.NewInt(9), nil, 0).Encode()
+	b, err = NewRecord(big.NewInt(9), nil, 0, "", nil).Encode()
 	if err != nil || !strings.Contains(string(b), `"merged":[]`) {
 		t.Fatalf("empty: %s, %v", b, err)
 	}
@@ -90,7 +90,7 @@ func TestDigest(t *testing.T) {
 // names.
 func TestRecordCommit(t *testing.T) {
 	merged := []MergedItem{{Role: "a", DataHash: hashHex(h32(3))}, {Role: "b", DataHash: hashHex(h32(4))}}
-	up, err := NewRecord(big.NewInt(77), merged, 9).Commit()
+	up, err := NewRecord(big.NewInt(77), merged, 9, "", nil).Commit()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,5 +129,41 @@ func TestFindMintBlock(t *testing.T) {
 	})
 	if !errors.Is(err, boom) {
 		t.Fatalf("err = %v, want the read error", err)
+	}
+}
+
+// A record keeps its merge id and the units left for the owner; a unit of a
+// role the merge never takes, a path that does not fit its role, or a base
+// that is not a dataHash is refused.
+func TestRecord_DeferredUnits(t *testing.T) {
+	h := "0x" + strings.Repeat("ab", 32)
+	left := []DeferredUnit{{Role: leafRole, Base: h}, {Role: "memory/", Path: "a.md"}, {Role: "skills/", Path: "s/", NoBase: true}}
+	r := NewRecord(big.NewInt(5), nil, 7, "m1", left)
+	b, err := r.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := DecodeRecord(b)
+	if err != nil || back.MergeID != "m1" || len(back.Deferred) != 3 || back.Deferred[0] != left[0] || back.Deferred[2] != left[2] {
+		t.Fatalf("decoded %+v, %v", back, err)
+	}
+	up, err := r.Commit()
+	if err != nil || up.Merge != "m1" || up.Deferred != 3 {
+		t.Fatalf("commit %+v, %v", up, err)
+	}
+	// A record without them decodes with none.
+	if r, err := DecodeRecord([]byte(`{"v":1,"source_agent_id":"5","merged":[],"block":1}`)); err != nil || r.MergeID != "" || r.Deferred != nil {
+		t.Fatalf("old record %+v, %v", r, err)
+	}
+	for _, bad := range []DeferredUnit{
+		{Role: "framework", Path: ""},
+		{Role: leafRole, Path: "x"},
+		{Role: "memory/", Path: ""},
+		{Role: "memory/", Path: "a.md", Base: "0x12"},
+		{Role: "memory/", Path: "a.md", Base: h, NoBase: true},
+	} {
+		if _, err := NewRecord(big.NewInt(5), nil, 7, "m1", []DeferredUnit{bad}).Encode(); err == nil {
+			t.Errorf("%+v accepted", bad)
+		}
 	}
 }

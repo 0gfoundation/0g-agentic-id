@@ -49,20 +49,39 @@ type MergedItem struct {
 // Record is the plaintext of the clone's `upstream` iData item
 // (uploader.UpstreamRole):
 //
-//	{"v":1,"source_agent_id":"<decimal>","merged":[{"role","data_hash"},…],"block":<uint>}
+//	{"v":1,"source_agent_id":"<decimal>","merged":[{"role","data_hash"},…],"block":<uint>,
+//	 "merge_id":"<id>","deferred":[{"role","path","base","no_base"},…]}
 //
 // Merged is the source's full iData list of the version last merged, and
-// Block the chain block that version was read at.
+// Block the chain block that version was read at. MergeID names the merge
+// that wrote it. Deferred lists the units that merge left for the owner:
+// the clone kept its own version of each, and the next merge plans each
+// against the base it had then, so it comes back. merge_id and deferred
+// are left out when empty; a record without them defers nothing.
 type Record struct {
-	V             int          `json:"v"`
-	SourceAgentID string       `json:"source_agent_id"`
-	Merged        []MergedItem `json:"merged"`
-	Block         uint64       `json:"block"`
+	V             int            `json:"v"`
+	SourceAgentID string         `json:"source_agent_id"`
+	Merged        []MergedItem   `json:"merged"`
+	Block         uint64         `json:"block"`
+	MergeID       string         `json:"merge_id,omitempty"`
+	Deferred      []DeferredUnit `json:"deferred,omitempty"`
 }
 
-// NewRecord is the record of merging source's version merged, read at block.
-func NewRecord(source *big.Int, merged []MergedItem, block uint64) Record {
-	return Record{V: recordVersion, SourceAgentID: source.String(), Merged: merged, Block: block}
+// DeferredUnit is a unit a merge left for the owner, with where its base
+// is: the dataHash of the role blob holding it (Base; the unit absent from
+// that blob was absent at base), the role absent at base (Base empty), or
+// no base at all (NoBase).
+type DeferredUnit struct {
+	Role   string `json:"role"`
+	Path   string `json:"path"`
+	Base   string `json:"base,omitempty"` // 0x + 64 hex
+	NoBase bool   `json:"no_base,omitempty"`
+}
+
+// NewRecord is the record of merging source's version merged, read at block,
+// by merge mergeID, which left deferred for the owner.
+func NewRecord(source *big.Int, merged []MergedItem, block uint64, mergeID string, deferred []DeferredUnit) Record {
+	return Record{V: recordVersion, SourceAgentID: source.String(), Merged: merged, Block: block, MergeID: mergeID, Deferred: deferred}
 }
 
 // Encode returns the record's plaintext.
@@ -103,6 +122,22 @@ func (r Record) validate() error {
 			return fmt.Errorf("upstream record: merged[%d]: %w", i, err)
 		}
 	}
+	for i, d := range r.Deferred {
+		if !isTracked(d.Role) {
+			return fmt.Errorf("upstream record: deferred[%d]: %q is not a merged role", i, d.Role)
+		}
+		if (d.Role == leafRole) != (d.Path == "") {
+			return fmt.Errorf("upstream record: deferred[%d]: path %q does not fit role %s", i, d.Path, d.Role)
+		}
+		if d.Base != "" {
+			if d.NoBase {
+				return fmt.Errorf("upstream record: deferred[%d]: a base and no base", i)
+			}
+			if _, err := parseHash(d.Base); err != nil {
+				return fmt.Errorf("upstream record: deferred[%d]: %w", i, err)
+			}
+		}
+	}
 	return nil
 }
 
@@ -130,7 +165,7 @@ func (r Record) Commit() (*uploader.UpstreamCommit, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &uploader.UpstreamCommit{Plaintext: b, Source: r.SourceAgentID, Digest: DigestHex(hashes)}, nil
+	return &uploader.UpstreamCommit{Plaintext: b, Source: r.SourceAgentID, Digest: DigestHex(hashes), Merge: r.MergeID, Deferred: len(r.Deferred)}, nil
 }
 
 // Digest is keccak256 of the dataHashes concatenated in order: what the

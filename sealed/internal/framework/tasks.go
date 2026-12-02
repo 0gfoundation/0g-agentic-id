@@ -50,6 +50,8 @@ type TaskState struct {
 	Reason string
 	// Summary is the done outcome's report, when the task has one.
 	Summary string
+	// NotDone is what that report lists as not done.
+	NotDone []string
 }
 
 // EntryRemover is implemented by adapters that can remove one tracked unit

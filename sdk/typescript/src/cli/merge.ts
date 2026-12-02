@@ -33,7 +33,8 @@ function mergingLine(st: MergeStatus): string {
 export function mergeEndLines(st: MergeStatus): string[] {
   switch (st.state) {
     case 'committed': {
-      const lines = [`merged ${upstreamName(st)}'s version and committed it on chain`];
+      const left = st.deferred?.length ?? 0;
+      const lines = [`merged ${upstreamName(st)}'s version and committed it on chain${left ? ` — ${itemCount(left)} left for you, kept as yours for now (the next /merge brings ${left === 1 ? 'it' : 'them'} back)` : ''}`];
       if (st.summary) lines.push(...cleanStream(st.summary).trim().split('\n').map((l) => `  ${l}`));
       if (st.note) lines.push(`note: ${cleanCell(st.note)}`);
       return lines;
@@ -96,9 +97,15 @@ export function upstreamStatusLine(info: UpstreamInfo, agentId: string): string 
   if (info.sourceAgentId === null) return `agent ${cleanCell(agentId)} is not a clone — it has no upstream to merge from`;
   const head = `upstream    agent ${info.sourceAgentId}`;
   if (info.mergeAllowed === false) return `${head} — its clone policy does not let you merge from it (its owner decides)`;
-  if (info.hasUpdate === true) return `${head} — a newer version is out; /merge takes it in`;
-  if (info.hasUpdate === false) return `${head} — its current version is merged`;
+  const left = info.deferred > 0 ? `; ${itemCount(info.deferred)} from the last merge still wait${info.deferred === 1 ? 's' : ''} for your decision` : '';
+  if (info.hasUpdate === true) return `${head} — a newer version is out${left}; /merge takes it in`;
+  if (info.hasUpdate === false) return `${head} — its current version is merged${left}${left ? '; /merge takes them up' : ''}`;
   return `${head} — never merged; /merge takes in its current version`;
+}
+
+/** "1 item", "3 items". */
+function itemCount(n: number): string {
+  return `${n} item${n === 1 ? '' : 's'}`;
 }
 
 /** The container's last merge, for `/merge status`. Exported for the tests. */
@@ -120,8 +127,12 @@ export function mergeStatusLines(st: MergeStatus, nowSec: number): string[] {
  * policy does not let the owner merge. Exported for the tests.
  */
 export function upstreamNotice(info: UpstreamInfo): string | null {
-  if (info.sourceAgentId === null || info.hasUpdate !== true || info.mergeAllowed === false) return null;
-  return `upstream agent ${info.sourceAgentId} has a newer version — type /merge to take it in`;
+  if (info.sourceAgentId === null || info.mergeAllowed === false) return null;
+  if (info.hasUpdate === true) return `upstream agent ${info.sourceAgentId} has a newer version — type /merge to take it in`;
+  if (info.deferred > 0) {
+    return `${itemCount(info.deferred)} from upstream agent ${info.sourceAgentId}'s last merge still wait${info.deferred === 1 ? 's' : ''} for your decision — type /merge to take ${info.deferred === 1 ? 'it' : 'them'} up`;
+  }
+  return null;
 }
 
 /**

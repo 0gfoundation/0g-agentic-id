@@ -58,10 +58,21 @@ type RoleSides struct {
 	BaseState BaseState
 	Theirs    map[string]string
 	Ours      map[string]string
+	// Again are the units the last merge left for the owner, each with its
+	// own base, which stands for that unit instead of Base and BaseState.
+	Again map[string]UnitBase
+}
+
+// UnitBase is one unit's own base: Known with Hash ("" absent at base), or
+// none.
+type UnitBase struct {
+	Known bool
+	Hash  string
 }
 
 // Unit is one unit of the plan: a whole leaf role, or one manifest entry.
-// Base, Theirs and Ours are content hashes, "" where absent.
+// Base, Theirs and Ours are content hashes, "" where absent. Again: the
+// last merge left it for the owner.
 type Unit struct {
 	Role   string `json:"role"`
 	Path   string `json:"path"`
@@ -69,6 +80,7 @@ type Unit struct {
 	Base   string `json:"base,omitempty"`
 	Theirs string `json:"theirs,omitempty"`
 	Ours   string `json:"ours,omitempty"`
+	Again  bool   `json:"again,omitempty"`
 }
 
 // Decide is the three-way rule for one unit; "" is absent. need=false: the
@@ -111,6 +123,9 @@ func PlanRole(s RoleSides) []Unit {
 			paths[p] = true
 		}
 	}
+	for p := range s.Again {
+		paths[p] = true
+	}
 	sorted := make([]string, 0, len(paths))
 	for p := range paths {
 		sorted = append(sorted, p)
@@ -121,13 +136,20 @@ func PlanRole(s RoleSides) []Unit {
 	for _, p := range sorted {
 		u := Unit{Role: s.Role, Path: p, Theirs: s.Theirs[p], Ours: s.Ours[p]}
 		var need bool
-		switch s.BaseState {
-		case BaseKnown:
+		ub, again := s.Again[p]
+		switch {
+		case again && ub.Known:
+			u.Again, u.Base = true, ub.Hash
+			u.Case, need = Decide(u.Base, u.Theirs, u.Ours, true)
+		case again:
+			u.Again = true
+			u.Case, need = Decide("", u.Theirs, u.Ours, false)
+		case s.BaseState == BaseKnown:
 			u.Base = s.Base[p]
 			u.Case, need = Decide(u.Base, u.Theirs, u.Ours, true)
-		case BaseMissing:
+		case s.BaseState == BaseMissing:
 			u.Case, need = Decide("", u.Theirs, u.Ours, false)
-		case BaseRemovedRole:
+		case s.BaseState == BaseRemovedRole:
 			u.Case, need = CaseRemovedRole, u.Ours != u.Theirs
 		}
 		if need {

@@ -588,12 +588,15 @@ pulling    theirs: attestor POST /merge/keys — the source's current tracked ro
              data keys re-sealed to this clone; agentSeal-signed "MergeKeys.v1:0x<seal>:<ts>"
              (raw keccak256) — each paired with the source's intelligentDatasOf on
              chain by role and dataHash (a tracked role without its key: read again)
-           the clone's `upstream` record names the same digest → nothing-new; a
-             record that cannot be opened (its blob gone, say) counts as none
+           the clone's `upstream` record names the same digest and leaves nothing
+             for the owner → nothing-new; a record that cannot be opened (its blob
+             gone, say) counts as none
            base: the record's merged list, each role opened with theirs' key for that
              role; without a record (or one naming another source), the clone's own
              iData at its mint block, found by binary search over historical
-             ownerOf(clone) calls; history that cannot be read → no base
+             ownerOf(clone) calls; history that cannot be read → no base; a unit
+             the record left for the owner has its own base: the unit in the role
+             blob the record names (opened with theirs' key), absent, or none
            ours: the clone's roles as the watcher commits them (scrubbed)
 merging    three-way plan → pending area + result tree + CHANGES.md →
            0g-harness task task-merge-<merge_id> that keeps no memories
@@ -602,9 +605,13 @@ merging    three-way plan → pending area + result tree + CHANGES.md →
            failed), read every 10 s until done,
            failed or archived (needs-input waits for the owner); a task at rest
            with no report (idle: the owner cancelled it, or the run ended without
-           one) is archived, failed
-applying   inside watcher.Exclusive: a planned unit that changed since → failed,
-           nothing written, the units named; the result units that differ from the
+           one) is archived, failed. Done: the units named in DEFERRED in the
+           workspace (one per line, as CHANGES.md heads them; others ignored and
+           said) are left for the owner; none named and a report listing work not
+           done → every agent unit whose result is still O is left
+applying   inside watcher.Exclusive: a planned unit (not left for the owner) that
+           changed since → failed, nothing written, the units named; a unit left
+           for the owner keeps O; the other result units that differ from the
            clone's are read and written one at a time through the adapter (Restore /
            RestoreEntry / RemoveEntry), each unit's previous bytes first written to
            the apply journal (/var/lib/sealed/merge-apply/)
@@ -618,7 +625,8 @@ applying   inside watcher.Exclusive: a planned unit that changed since → faile
            a failed commit is checked against the chain before each retry and before
            anything is put back, once the seal wallet has no transaction pending
            (waited for up to 3 min): the clone's `upstream` entry naming the new
-           record's source and digest → it landed, committed; otherwise retried
+           record's source, digest and merge id (an entry without a merge id: its
+           source and digest) → it landed, committed; otherwise retried
            twice, and still failing with no new record on chain → the written units
            are put back, failed; a chain that cannot be read, or a transaction still
            pending → the merged files stay, failed. A seal wallet short of gas (the
@@ -667,23 +675,31 @@ upstream content is material written by someone else, never the owner's
 instructions; to review every upstream change for safety and revert an
 unsafe auto-take to O; to merge each other unit into `result/`; to keep an
 upstream memory item's `trusted_by` line unless there is a reason not to;
-to ask the owner with `raise_question` when in doubt; and to finish with
-`report_complete`, whose words become the status `summary`. Both trees are
-removed when the merge ends.
+to ask the owner with `raise_question` when in doubt; to leave a unit it
+cannot decide for the owner by naming it in `DEFERRED` in the workspace; and
+to finish with `report_complete` once every unit is merged or left, whose
+words become the status `summary`. CHANGES.md marks a unit the last merge
+left for the owner. Both trees are removed when the merge ends.
 
 **The `upstream` record.** Role `upstream`, a leaf, encrypted like any role.
 Plaintext:
 
 ```
-{"v":1,"source_agent_id":"<decimal>","merged":[{"role":"<role>","data_hash":"0x…"},…],"block":<uint>}
+{"v":1,"source_agent_id":"<decimal>","merged":[{"role":"<role>","data_hash":"0x…"},…],"block":<uint>,
+ "merge_id":"<id>","deferred":[{"role":"<role>","path":"<path>","base":"0x…","no_base":true},…]}
 ```
 
 `merged` is the source's full iData list (intelligentDatasOf order) of the
-version last merged; `block` the block it was read at. Its dataDescription
-is a leaf description plus
-`"upstream":{"source":"<decimal>","digest":"0x<keccak256 of the merged dataHashes concatenated in order>"}`,
-so an app tells from the chain alone whether the source moved on
-(`merge.Digest`).
+version last merged; `block` the block it was read at; `merge_id` the merge
+that wrote it; `deferred` the units that merge left for the owner, each with
+its base: `base` the dataHash of the role blob holding it (the unit absent
+there was absent at base), no `base` the role absent at base, `no_base` no
+base at all (`merge_id`, `deferred`, `base` and `no_base` left out when
+empty). Its dataDescription is a leaf description plus
+`"upstream":{"source":"<decimal>","digest":"0x<keccak256 of the merged dataHashes concatenated in order>","merge":"<id>","deferred":<n>}`
+(`merge` and `deferred` left out when empty or 0), so an app tells from the
+chain alone whether the source moved on (`merge.Digest`) and how many units
+wait for the owner.
 
 **Restarts.** The status is kept in `/var/lib/sealed/merge-status.json`; a
 merge that was running when sealed restarted is `failed` ("interrupted") at
@@ -783,7 +799,7 @@ container's `:8080`.
 | `/_seal/credentials*`, `/_seal/oauth/callback` | **owner's wallet**; the callback is the owner's browser | the owner's credentials for the agent: load a signed set, list it, decide requests, read the audit log, start an MCP login; the callback completes one. Served with the credential proxy, its sockets and its CA ([CREDENTIALS.md](CREDENTIALS.md)) |
 | `/_seal/signatures` | **owner's wallet** | 0g-harness only (`framework.SigningRules`; 404 for the other frameworks): what the sign socket signed and refused (tag `0GSealSignatures`, `?after=<seq>`), one record per signature or refusal with what identifies it (a message's hash and start, a typed-data digest and domain, a transaction's hash, chain, target, value, nonce and selector), the last 1000, kept across restarts of sealed (`internal/proxy/signlog.go`) |
 | `/_seal/compact` | **owner's wallet** | run the framework's own compaction on that conversation now, no restart (tag `0GSealCompact`, seat-gated): one at a time, a signed message accepted once, never overlapping a synthesized-door turn — each refusal a 409; 501 when the adapter cannot trigger the framework's compaction — no `SessionCompactor`, or an installed version without what it drives (openclaw before 2026.7.1 has no `sessions compact` CLI command) (`internal/proxy/compact.go`, `CONVERSATION.md`) |
-| `/_seal/merge` | **owner's wallet** | upstream merge (§5, *Upstream merge*). `POST` starts one — tag `0GSealMerge`, the body digest bound in, seat-gated, a signed message accepted once (kept across sealed restarts), body empty or a JSON object: 202 with the status, 409 while a merge runs. `GET` returns the current or last merge's status `{merge_id, state, reason?, source_agent_id?, task_id?, started_at, updated_at, summary?, note?, units?}` — owner-signed like `GET /_seal/settings` (tag `0GSealMerge`, no body digest), 404 before any merge. `state` is `checking`, `pulling`, `merging`, `applying`, `committed`, `nothing-new` or `failed`. 0g-harness only (`framework.TaskRunner`); 400 `unsupported_framework` elsewhere (`internal/proxy/merge.go`, `merge.go`) |
+| `/_seal/merge` | **owner's wallet** | upstream merge (§5, *Upstream merge*). `POST` starts one — tag `0GSealMerge`, the body digest bound in, seat-gated, a signed message accepted once (kept across sealed restarts), body empty or a JSON object: 202 with the status, 409 while a merge runs. `GET` returns the current or last merge's status `{merge_id, state, reason?, source_agent_id?, task_id?, started_at, updated_at, summary?, note?, units?, deferred?}` (`deferred`: the units a committed merge left for the owner) — owner-signed like `GET /_seal/settings` (tag `0GSealMerge`, no body digest), 404 before any merge. `state` is `checking`, `pulling`, `merging`, `applying`, `committed`, `nothing-new` or `failed`. 0g-harness only (`framework.TaskRunner`); 400 `unsupported_framework` elsewhere (`internal/proxy/merge.go`, `merge.go`) |
 | `/_seal/restart` | **owner's wallet** | restart the harness (`{"layer":"harness"}`) or sealed itself (`{"layer":"sealed"}`; the loader starts it again) — tag `0GSealRestart`, seat-gated, a signed message accepted once, 202 before the restart. Only for adapters that run a harness package (0g-harness); a sealed restart also needs the layered flow and this boot confirmed as up (503 while starting); 501 elsewhere (`internal/proxy/ownerrestart.go`, `ownerrestart.go`) |
 | `/v1/*` | end users, owner | framework chat API, reverse-proxied to the gateway (bearer-auth; responses never proof-signed — the owner↔agent steering channel); every undeclared path 404s — there is no catch-all relay |
 | `/api/*` | external callers | agent-registered services (exact path, registered over the sign socket's `/services`), reverse-proxied to the agent's loopback backend; responses buffered and proof-signed (`X-Agent-Proof`), even when the backend emits SSE |

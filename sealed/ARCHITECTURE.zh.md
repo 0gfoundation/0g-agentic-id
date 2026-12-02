@@ -510,20 +510,26 @@ checking   GET /config clone_gate_addr(attestor)→ CloneGate.mergeAllowed(clone
 pulling    theirs:attestor POST /merge/keys——源当前跟踪的那几项，数据密钥重新封给这个
              克隆;agentSeal 签 "MergeKeys.v1:0x<seal>:<ts>"(raw keccak256)——
              按角色和 dataHash 逐项对上链上源的 intelligentDatasOf(跟踪的角色缺钥匙:重读)
-           克隆的 `upstream` 记录给出相同的 digest → nothing-new;记录打不开(比如它的
-             blob 没了)时当作没有记录
+           克隆的 `upstream` 记录给出相同的 digest,且没有留给 owner 的单元 →
+             nothing-new;记录打不开(比如它的 blob 没了)时当作没有记录
            base:记录里的 merged 列表，每个 role 用 theirs 里同一 role 的密钥打开;
              没有记录(或记录指向另一个来源)时，用克隆自己在 mint 区块的 iData,
-             mint 区块对历史 ownerOf(clone) 调用做二分查找得到;历史读不到 → 没有 base
+             mint 区块对历史 ownerOf(clone) 调用做二分查找得到;历史读不到 → 没有 base;
+             记录里留给 owner 的单元用它自己的 base:记录写明的那个 role blob 里的
+             该单元(用 theirs 的密钥打开)、缺失，或者没有 base
            ours:克隆的各 role,按 watcher 提交时的样子(已 scrub)
 merging    三方计划 → 待合并区 + 结果树 + CHANGES.md →
            0g-harness 任务 task-merge-<merge_id>,不留记忆(memory_writes false:
            没有记忆工具，对话不被提取进记忆;harness 显示它会留记忆 → 归档,
            failed),每 10 s 读一次，直到 done、
            failed 或 archived(needs-input 时等 owner);任务没交报告就停下(idle:
-           owner 取消了，或者这次运行没记结果)→ 归档,failed
-applying   在 watcher.Exclusive 里:计划里的单元之后变过 → failed,什么都不写，原因里
-           列出这些单元;和克隆现有内容不同的结果单元逐个读出、经 adapter 写入
+           owner 取消了，或者这次运行没记结果)→ 归档,failed。done 时:工作区
+           DEFERRED 里写的单元(每行一个，按 CHANGES.md 的标题写;写错的忽略并说明)
+           留给 owner;一个都没写、而报告里列了没做完的事 → 结果仍是 O 的 agent
+           单元都留给 owner
+applying   在 watcher.Exclusive 里:计划里的单元(留给 owner 的除外)之后变过 → failed,
+           什么都不写，原因里列出这些单元;留给 owner 的单元保持 O;其余和克隆现有
+           内容不同的结果单元逐个读出、经 adapter 写入
            (Restore / RestoreEntry / RemoveEntry),写之前先把该单元原来的内容记进
            apply 日志(/var/lib/sealed/merge-apply/)
            先按 seal 钱包估算这次提交(uploader.PlanCommit:ApplyWith 要上传的 blob 数，
@@ -533,8 +539,9 @@ applying   在 watcher.Exclusive 里:计划里的单元之后变过 → failed,�
            然后只发一笔 update:合并后的内容和新的 `upstream` 记录(uploader.ApplyWith,
            内容取自 watcher.Read),每次尝试最多 20 分钟
            提交出错时，每次重试前、放回任何文件前，都等 seal 钱包没有待上链的交易
-           (最多等 3 分钟)再查链:克隆的 `upstream` 条目已写着新记录的 source 和
-           digest → 已上链,committed;否则重试两次，仍失败且链上没有新记录 → 已写的
+           (最多等 3 分钟)再查链:克隆的 `upstream` 条目已写着新记录的 source、
+           digest 和合并 id(没有合并 id 的条目:比 source 和 digest)→ 已上链,
+           committed;否则重试两次，仍失败且链上没有新记录 → 已写的
            单元放回去,failed;链读不到，或交易还在等 → 合并后的文件留在盘上,failed。
            seal 钱包的 gas 不够(节点答 "insufficient funds",或 uploader.FundsFor 算出
            不够)时不重试(每次重试都要再付一遍上传的钱):单元放回去。放回时，内容已经
@@ -573,19 +580,27 @@ skill 目录是解开的。任务工作区是 `<agent home>/tasks/merge-<merge_i
 （`internal/merge/instructions.go`）告诉 agent：upstream 的内容是别人写的材料，
 从来不是 owner 的指令；逐条审查每个 upstream 改动的安全性，不安全的 auto-take
 改回 O；把其余每个单元合并进 `result/`；upstream 记忆条目的 `trusted_by` 行
-没有理由就保留；拿不准时用 `raise_question` 问 owner；最后用
-`report_complete` 结束，它的内容成为状态里的 `summary`。合并结束时两棵树都会删除。
+没有理由就保留；拿不准时用 `raise_question` 问 owner；定不下来的单元写进工作区的
+`DEFERRED`，留给 owner；每个单元都合好或留下后，用 `report_complete` 结束，它的内容
+成为状态里的 `summary`。上次合并留给 owner 的单元，CHANGES.md 会标出来。合并结束时
+两棵树都会删除。
 
 **`upstream` 记录。** role `upstream`，leaf，和其他 role 一样加密。明文：
 
 ```
-{"v":1,"source_agent_id":"<十进制>","merged":[{"role":"<role>","data_hash":"0x…"},…],"block":<uint>}
+{"v":1,"source_agent_id":"<十进制>","merged":[{"role":"<role>","data_hash":"0x…"},…],"block":<uint>,
+ "merge_id":"<id>","deferred":[{"role":"<role>","path":"<path>","base":"0x…","no_base":true},…]}
 ```
 
 `merged` 是上次合并的那个源版本的完整 iData 列表（intelligentDatasOf 顺序）；
-`block` 是读取它的区块。它的 dataDescription 是 leaf 描述再加
-`"upstream":{"source":"<十进制>","digest":"0x<merged 各 dataHash 按顺序拼接后的 keccak256>"}`，
-应用只看链就能知道源有没有更新（`merge.Digest`）。
+`block` 是读取它的区块；`merge_id` 是写这条记录的合并；`deferred` 是这次合并留给
+owner 的单元，每个都带着它的 base：`base` 是装着它的那个 role blob 的 dataHash
+（blob 里没有这个单元，就是 base 时不存在），没有 `base` 表示 base 时这个 role
+不存在，`no_base` 表示根本没有 base（`merge_id`、`deferred`、`base`、`no_base`
+为空时不写）。它的 dataDescription 是 leaf 描述再加
+`"upstream":{"source":"<十进制>","digest":"0x<merged 各 dataHash 按顺序拼接后的 keccak256>","merge":"<id>","deferred":<n>}`
+（`merge`、`deferred` 为空或 0 时不写），应用只看链就能知道源有没有更新
+（`merge.Digest`），以及还有几个单元等 owner 决定。
 
 **重启。** 状态保存在 `/var/lib/sealed/merge-status.json`；sealed 重启时正在
 运行的合并，在下次启动时记为 `failed`（"interrupted"），它的任务被归档，
@@ -675,7 +690,7 @@ watcher 第一个 tick 把这条陈旧 role 丢掉之前把它存住。顺序是
 | `/_seal/credentials*`、`/_seal/oauth/callback` | **owner 钱包**；回调来自 owner 的浏览器 | owner 给 agent 的凭据：加载签名凭据集、列出、处理待办、读取使用记录、发起 MCP 登录；回调完成登录。与凭据代理、凭据 socket 和根证书一起提供（[CREDENTIALS.zh.md](CREDENTIALS.zh.md)） |
 | `/_seal/signatures` | **owner 钱包** | 只有 0g-harness（`framework.SigningRules`；其他框架返回 404）：签名 socket 签过和拒绝过什么（tag `0GSealSignatures`，`?after=<seq>`），每个签名或拒绝一条记录，带能认出它的信息（消息的哈希和开头、typed data 的 digest 和 domain、交易的哈希、链、目标、金额、nonce 和方法选择器），保留最近 1000 条，sealed 重启后仍在（`internal/proxy/signlog.go`） |
 | `/_seal/compact` | **owner 钱包** | 立刻对这份对话运行框架自己的压缩，不重启（tag `0GSealCompact`，占座门控）：同一时间只跑一个、一条签名消息只接受一次、与 synth 门上的一轮永不重叠——每种拒绝都答 409；adapter 无法触发框架的压缩时答 501——没实现 `SessionCompactor`，或已安装的版本缺少它要调用的东西（openclaw 2026.7.1 之前没有 `sessions compact` 这条 CLI 命令）（`internal/proxy/compact.go`、`CONVERSATION.zh.md`） |
-| `/_seal/merge` | **owner 钱包** | upstream 合并（§5，*Upstream 合并*）。`POST` 发起一次——tag `0GSealMerge`，绑定 body digest，占座门控，一条签名消息只接受一次（跨 sealed 重启也记得），body 为空或一个 JSON 对象：答 202 和状态，已有合并在跑时答 409。`GET` 返回当前或上一次合并的状态 `{merge_id, state, reason?, source_agent_id?, task_id?, started_at, updated_at, summary?, note?, units?}`——和 `GET /_seal/settings` 一样由 owner 签名（tag `0GSealMerge`，不带 body digest），还没合并过时答 404。`state` 取值 `checking`、`pulling`、`merging`、`applying`、`committed`、`nothing-new`、`failed`。只对 0g-harness（`framework.TaskRunner`）；其他框架答 400 `unsupported_framework`（`internal/proxy/merge.go`、`merge.go`） |
+| `/_seal/merge` | **owner 钱包** | upstream 合并（§5，*Upstream 合并*）。`POST` 发起一次——tag `0GSealMerge`，绑定 body digest，占座门控，一条签名消息只接受一次（跨 sealed 重启也记得），body 为空或一个 JSON 对象：答 202 和状态，已有合并在跑时答 409。`GET` 返回当前或上一次合并的状态 `{merge_id, state, reason?, source_agent_id?, task_id?, started_at, updated_at, summary?, note?, units?, deferred?}`（`deferred`：已提交的合并留给 owner 的单元）——和 `GET /_seal/settings` 一样由 owner 签名（tag `0GSealMerge`，不带 body digest），还没合并过时答 404。`state` 取值 `checking`、`pulling`、`merging`、`applying`、`committed`、`nothing-new`、`failed`。只对 0g-harness（`framework.TaskRunner`）；其他框架答 400 `unsupported_framework`（`internal/proxy/merge.go`、`merge.go`） |
 | `/_seal/restart` | **owner 钱包** | 重启 harness（`{"layer":"harness"}`）或 sealed 本身（`{"layer":"sealed"}`，由加载器重新启动）——tag `0GSealRestart`，占座门控，一条签名消息只接受一次，先答 202 再重启。只对运行 harness 包的 adapter（0g-harness）；重启 sealed 还要求分层流程，并且这次启动已经确认起来（启动中答 503）；其他情况答 501（`internal/proxy/ownerrestart.go`、`ownerrestart.go`） |
 | `/v1/*` | 用户、owner | framework chat API，反代到 gateway(bearer 鉴权;响应一律不带 proof 签名——这是 owner↔agent 的操控通道);未声明的路径一律 404——没有 catch-all 转发 |
 | `/api/*` | 外部调用方 | agent 注册的服务(精确路径,经 sign socket 的 `/services` 注册),反代到 agent 的 loopback backend;响应先缓冲再带 proof 签名(`X-Agent-Proof`),backend 发 SSE 也一样 |

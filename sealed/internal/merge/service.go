@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"math/big"
 	"regexp"
 	"sort"
@@ -240,6 +242,10 @@ type outcome struct {
 	state   State
 	reason  string
 	summary string
+	// notDone is what the task's report lists as not done.
+	notDone []string
+	// deferred names the units the merge left for the owner.
+	deferred []string
 }
 
 func failed(format string, args ...any) outcome {
@@ -266,6 +272,7 @@ func (s *Service) run(id string, l layout) {
 	if out.summary != "" {
 		st.Summary = out.summary
 	}
+	st.Deferred = out.deferred
 	st.UpdatedAt = now().Unix()
 	s.running = false
 	saveStatus(s.last)
@@ -284,6 +291,15 @@ type plan struct {
 	notes  []string
 	theirs map[string]*opened
 	base   map[string]*opened
+	// unitBase is the base blob of a unit the last merge left for the
+	// owner, by unitName, when it is not its role's base.
+	unitBase map[string]*opened
+	// origin is where each unit's base is, by unitName: what the record
+	// keeps of a unit left for the owner.
+	origin map[string]DeferredUnit
+	// carry are units the last merge left for the owner that this one does
+	// not plan (the clone's copy is over its size limit): they stay left.
+	carry []DeferredUnit
 }
 
 func (p *plan) counts() UnitCounts {
@@ -339,7 +355,7 @@ func (s *Service) merge(ctx context.Context, id string, l layout) outcome {
 		notes = append(notes, fmt.Sprintf("The clone's upstream record names agent %s, not its source %s, so the merge starts from the clone's data at its mint.", rec.SourceAgentID, source))
 		rec = nil
 	}
-	if rec != nil {
+	if rec != nil && len(rec.Deferred) == 0 {
 		if hashes, err := rec.Hashes(); err == nil && Digest(hashes) == Digest(tv.hashes) {
 			return outcome{state: StateNothingNew, summary: fmt.Sprintf("the clone already has source agent %s's current version", source)}
 		}
@@ -362,13 +378,10 @@ func (s *Service) merge(ctx context.Context, id string, l layout) outcome {
 	note := strings.Join(p.notes, " ")
 	counts := p.counts()
 	s.update(func(x *Status) { x.Units, x.Note = &counts, note })
-	record, err := NewRecord(source, tv.items, tv.block).Commit()
-	if err != nil {
-		return failed("record: %v", err)
-	}
 
 	// ── merge ──
 	summary := fmt.Sprintf("nothing in the persona, skills or memory needed merging; the upstream record now names source agent %s's current version", source)
+	var keep map[string]bool
 	if len(p.units) > 0 {
 		if err := s.stage(ctx, id, source.String(), l, p, note); err != nil {
 			if errors.Is(err, errChanged) {
@@ -399,13 +412,23 @@ func (s *Service) merge(ctx context.Context, id string, l layout) outcome {
 			return out
 		}
 		summary = out.summary
+		var keepNote string
+		keep, keepNote = s.deferredUnits(l, p, out.notDone)
+		if keepNote != "" {
+			summary = strings.TrimSpace(summary + "\n\n" + keepNote)
+		}
+	}
+	deferred, deferredNames := p.left(keep)
+	record, err := NewRecord(source, tv.items, tv.block, id, deferred).Commit()
+	if err != nil {
+		return failed("record: %v", err)
 	}
 
 	// ── apply ──
 	s.setState(StateApplying)
 	var res applied
 	var applyErr error
-	d.Exclusive(func() { res, applyErr = s.apply(outer, l, p, record) })
+	d.Exclusive(func() { res, applyErr = s.apply(outer, l, p, record, keep) })
 	if applyErr != nil {
 		if errors.Is(applyErr, errChanged) {
 			return failed("%v", applyErr)
@@ -415,16 +438,27 @@ func (s *Service) merge(ctx context.Context, id string, l layout) outcome {
 	if res.persona {
 		summary = strings.TrimSpace(summary + "\n\n" + s.takePersona(outer))
 	}
-	return outcome{state: StateCommitted, summary: summary}
+	if len(deferredNames) > 0 {
+		summary = strings.TrimSpace(summary + "\n\n" + fmt.Sprintf("Left for you, the clone's own version kept for now: %s. The next merge brings them back.", strings.Join(deferredNames, ", ")))
+	}
+	return outcome{state: StateCommitted, summary: summary, deferred: deferredNames}
 }
 
-// plan builds the three-way plan of every tracked role.
+// plan builds the three-way plan of every tracked role. A unit the last
+// merge left for the owner is planned against the base it had then, so it
+// comes back until it is decided; its role is planned even when the
+// upstream did not change it since.
 func (s *Service) plan(ctx context.Context, tv *theirsVersion, base baseVersion) (*plan, error) {
-	p := &plan{theirs: map[string]*opened{}, base: map[string]*opened{}}
+	p := &plan{theirs: map[string]*opened{}, base: map[string]*opened{}, unitBase: map[string]*opened{}, origin: map[string]DeferredUnit{}}
+	blobs := map[[32]byte]*opened{} // the old base blobs of units planned again
 	for _, role := range TrackedRoles {
 		tRef := tv.refs[role]
+		again := base.again[role]
 		sides := RoleSides{Role: role, Base: map[string]string{}, Theirs: map[string]string{}}
 		var bRef *roleRef
+		sameAsTheirs := false
+		// Where this role's units have their base, for the record.
+		origin := DeferredUnit{Role: role, NoBase: true}
 		switch {
 		case !base.known:
 			sides.BaseState = BaseMissing
@@ -432,11 +466,20 @@ func (s *Service) plan(ctx context.Context, tv *theirsVersion, base baseVersion)
 			bRef = base.refs[role]
 			switch {
 			case bRef == nil && tRef == nil:
-				continue // absent at base and now: the upstream did not change it
+				if len(again) == 0 {
+					continue // absent at base and now: the upstream did not change it
+				}
+				sides.BaseState, origin = BaseKnown, DeferredUnit{Role: role}
 			case bRef == nil:
 				sides.BaseState = BaseKnown // the role had nothing at base
+				origin = DeferredUnit{Role: role}
 			case tRef != nil && tRef.DataHash == bRef.DataHash:
-				continue // the upstream did not change the role
+				if len(again) == 0 {
+					continue // the upstream did not change the role
+				}
+				// The base is theirs, read once theirs is open.
+				sides.BaseState, sameAsTheirs = BaseKnown, true
+				origin = DeferredUnit{Role: role, Base: hashHex(bRef.DataHash)}
 			case bRef.Key == nil && tRef == nil && !base.fromMint:
 				sides.BaseState = BaseRemovedRole
 			case bRef.Key == nil:
@@ -450,6 +493,7 @@ func (s *Service) plan(ctx context.Context, tv *theirsVersion, base baseVersion)
 					break
 				}
 				sides.Base, p.base[role] = o.units, o
+				origin = DeferredUnit{Role: role, Base: hashHex(bRef.DataHash)}
 			}
 		}
 		if sides.BaseState == BaseRemovedRole {
@@ -461,18 +505,41 @@ func (s *Service) plan(ctx context.Context, tv *theirsVersion, base baseVersion)
 				return nil, fmt.Errorf("source %s: %w", role, err)
 			}
 			sides.Theirs, p.theirs[role] = o.units, o
+			if sameAsTheirs {
+				sides.Base, p.base[role] = maps.Clone(o.units), o
+			}
 		}
 		ours, held, err := s.oursUnits(ctx, role)
 		if errors.Is(err, errTooLargeRole) {
 			p.held = append(p.held, unitName(role, ""))
+			p.carry = append(p.carry, again...)
 			continue
 		}
 		if err != nil {
 			return nil, fmt.Errorf("read the clone's %s: %w", role, err)
 		}
 		sides.Ours = ours
+		// The units the last merge left for the owner, each with its base.
+		againOrigin := map[string]DeferredUnit{}
+		if len(again) > 0 {
+			sides.Again = map[string]UnitBase{}
+			for _, du := range again {
+				ub, o, note := s.againBase(ctx, du, tRef, bRef, blobs)
+				if note != "" {
+					p.notes = append(p.notes, note)
+				}
+				sides.Again[du.Path], againOrigin[du.Path] = ub, du
+				if o != nil {
+					p.unitBase[unitName(role, du.Path)] = o
+				}
+			}
+		}
 		var heldPaths []string
 		for path := range held {
+			if du, ok := againOrigin[path]; ok {
+				p.carry = append(p.carry, du)
+				delete(sides.Again, path)
+			}
 			if sides.Theirs[path] != sides.Base[path] || sides.BaseState != BaseKnown {
 				heldPaths = append(heldPaths, unitName(role, path))
 			}
@@ -481,9 +548,151 @@ func (s *Service) plan(ctx context.Context, tv *theirsVersion, base baseVersion)
 		}
 		sort.Strings(heldPaths)
 		p.held = append(p.held, heldPaths...)
-		p.units = append(p.units, PlanRole(sides)...)
+		units := PlanRole(sides)
+		for _, u := range units {
+			o := origin
+			if u.Again {
+				o = againOrigin[u.Path]
+			}
+			o.Path = u.Path
+			p.origin[unitName(role, u.Path)] = o
+		}
+		p.units = append(p.units, units...)
 	}
 	return p, nil
+}
+
+// againBase is the base of a unit the last merge left for the owner: the
+// unit in the role blob the record names, opened with the role's key in
+// theirs (a role keeps its data key across versions; blobs is the cache of
+// those opened); absent when the role had nothing then; none when it had
+// no base, or when that blob cannot be opened now (note says so).
+func (s *Service) againBase(ctx context.Context, du DeferredUnit, tRef, bRef *roleRef, blobs map[[32]byte]*opened) (UnitBase, *opened, string) {
+	switch {
+	case du.NoBase:
+		return UnitBase{}, nil, ""
+	case du.Base == "":
+		return UnitBase{Known: true}, nil, ""
+	}
+	h, _ := parseHash(du.Base) // validated by DecodeRecord
+	if o := blobs[h]; o != nil {
+		return UnitBase{Known: true, Hash: o.units[du.Path]}, o, ""
+	}
+	name := unitName(du.Role, du.Path)
+	var key []byte
+	indexer := s.deps.FallbackIndexer
+	for _, r := range []*roleRef{tRef, bRef} {
+		if r != nil && r.Key != nil {
+			key, indexer = r.Key, r.Indexer
+			break
+		}
+	}
+	if key == nil {
+		return UnitBase{}, nil, fmt.Sprintf("%s, left for the owner last time, has no base now (no key for its role), so it is for the agent as a unit without one.", name)
+	}
+	o, err := s.open(ctx, &roleRef{Role: du.Role, DataHash: h, Key: key, Indexer: indexer})
+	if err != nil {
+		return UnitBase{}, nil, fmt.Sprintf("%s, left for the owner last time, has no base now (%v), so it is for the agent as a unit without one.", name, err)
+	}
+	blobs[h] = o
+	return UnitBase{Known: true, Hash: o.units[du.Path]}, o, ""
+}
+
+// left is what the record keeps of the units left for the owner: those in
+// keep, in plan order, and those carried from the last merge, with their
+// names for the owner.
+func (p *plan) left(keep map[string]bool) ([]DeferredUnit, []string) {
+	var out []DeferredUnit
+	var names []string
+	for _, u := range p.units {
+		name := unitName(u.Role, u.Path)
+		if keep[name] {
+			out = append(out, p.origin[name])
+			names = append(names, name)
+		}
+	}
+	for _, du := range p.carry {
+		out = append(out, du)
+		names = append(names, unitName(du.Role, du.Path))
+	}
+	return out, names
+}
+
+// deferredFileLimit bounds DEFERRED.
+const deferredFileLimit = 64 << 10
+
+// deferredUnits reads which units the agent left for the owner: the units
+// DEFERRED in its workspace names, one per line as CHANGES.md names them.
+// A task that reports work not done and names none there leaves every unit
+// for the agent whose result is still the clone's own version. The note
+// says what was read otherwise than named.
+func (s *Service) deferredUnits(l layout, p *plan, notDone []string) (keep map[string]bool, note string) {
+	byName := map[string]Unit{}
+	for _, u := range p.units {
+		byName[unitName(u.Role, u.Path)] = u
+	}
+	keep = map[string]bool{}
+	var notes, unknown []string
+	b, err := readDeferredFile(l.deferred())
+	if err != nil {
+		notes = append(notes, fmt.Sprintf("DEFERRED could not be read (%v).", err))
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
+		if name == "" || strings.HasPrefix(name, "#") {
+			continue
+		}
+		// "memory/a.md (conflict)", as CHANGES.md heads it, names the unit too.
+		if i := strings.LastIndex(name, " ("); i > 0 && strings.HasSuffix(name, ")") {
+			name = name[:i]
+		}
+		if _, ok := byName[name]; ok {
+			keep[name] = true
+		} else {
+			unknown = append(unknown, name)
+		}
+	}
+	if len(unknown) > 0 {
+		notes = append(notes, fmt.Sprintf("DEFERRED names what is not a unit of this merge, ignored: %s.", strings.Join(unknown, ", ")))
+	}
+	if len(keep) == 0 && len(notDone) > 0 {
+		for _, u := range p.units {
+			if !u.Case.ForAgent() {
+				continue
+			}
+			content, present, err := readUnit(l.result(u.Role, u.Path), u.Role, u.Path)
+			if err != nil {
+				continue // the apply reads it again and says what is wrong
+			}
+			got := ""
+			if present {
+				got = manifest.HashHex(content)
+			}
+			if got == u.Ours {
+				keep[unitName(u.Role, u.Path)] = true
+			}
+		}
+		if len(keep) > 0 {
+			notes = append(notes, "The report lists work not done and DEFERRED names nothing, so every unit the agent left as the clone's own is left for you.")
+		}
+	}
+	return keep, strings.Join(notes, " ")
+}
+
+// readDeferredFile reads DEFERRED from the agent-writable workspace,
+// through internal/privsep (no link followed); nothing when it is absent.
+func readDeferredFile(path string) ([]byte, error) {
+	fi, err := privsep.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return privsep.ReadFile(path, deferredFileLimit)
 }
 
 // stage writes the pending area (each unit's base, theirs and ours copies,
@@ -504,8 +713,12 @@ func (s *Service) stage(ctx context.Context, id, sourceID string, l layout, p *p
 	for _, u := range p.units {
 		var theirs, ours []byte
 		var err error
-		if u.Base != "" && p.base[u.Role] != nil {
-			b, err := s.unitContent(ctx, p.base[u.Role], u.Path)
+		baseBlob := p.unitBase[unitName(u.Role, u.Path)]
+		if baseBlob == nil {
+			baseBlob = p.base[u.Role]
+		}
+		if u.Base != "" && baseBlob != nil {
+			b, err := s.unitContent(ctx, baseBlob, u.Path)
 			if err != nil {
 				return fmt.Errorf("base: %w", err)
 			}
@@ -571,7 +784,7 @@ func (s *Service) wait(ctx context.Context, taskID string) (outcome, bool) {
 			failingSince, lastErr = time.Time{}, ""
 			switch st.State {
 			case "done":
-				return outcome{summary: st.Summary}, true
+				return outcome{summary: st.Summary, notDone: st.NotDone}, true
 			case "failed":
 				reason := st.Reason
 				if reason == "" {
@@ -652,8 +865,8 @@ type applied struct {
 //     before anything is uploaded.
 //   - A commit that fails (after its retries) puts the written units back,
 //     unless the chain shows the new record landed (settled).
-func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader.UpstreamCommit) (applied, error) {
-	changed, err := s.changedSincePlan(ctx, p)
+func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader.UpstreamCommit, keep map[string]bool) (applied, error) {
+	changed, err := s.changedSincePlan(ctx, p, keep)
 	if err != nil {
 		return applied{}, err
 	}
@@ -666,6 +879,9 @@ func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader
 	}
 	var res applied
 	for _, u := range p.units {
+		if keep[unitName(u.Role, u.Path)] {
+			continue // left for the owner: the clone keeps its version
+		}
 		content, present, err := readUnit(l.result(u.Role, u.Path), u.Role, u.Path)
 		if err != nil {
 			s.putBack(ctx, j)
@@ -710,11 +926,15 @@ func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader
 }
 
 // changedSincePlan names the units whose content on disk is no longer what
-// the plan read as the clone's.
-func (s *Service) changedSincePlan(ctx context.Context, p *plan) ([]string, error) {
+// the plan read as the clone's; the units left for the owner (keep) are not
+// written, so their changes do not count.
+func (s *Service) changedSincePlan(ctx context.Context, p *plan, keep map[string]bool) ([]string, error) {
 	current := map[string]map[string]string{}
 	var changed []string
 	for _, u := range p.units {
+		if keep[unitName(u.Role, u.Path)] {
+			continue
+		}
 		units, ok := current[u.Role]
 		if !ok {
 			var err error
@@ -903,7 +1123,7 @@ func (s *Service) recoverApply(ctx context.Context) (landed bool, note string) {
 		j.remove()
 		return false, ""
 	}
-	record := &uploader.UpstreamCommit{Source: j.Source, Digest: j.Digest}
+	record := &uploader.UpstreamCommit{Source: j.Source, Digest: j.Digest, Merge: j.MergeID}
 	var cerr error
 	for attempt := 0; attempt < recoverReads; attempt++ {
 		landed, cerr = s.settled(ctx, record)
@@ -957,10 +1177,11 @@ func (s *Service) walletShort(ctx context.Context, err error) string {
 }
 
 // recordOnChain reports whether the clone's upstream entry on chain names
-// record: its dataDescription's upstream source and digest
-// (uploader.UpstreamCommit). Every merge commits a record of a version the
-// clone did not have (an equal digest ends the merge as nothing-new), so a
-// match is this merge's commit.
+// record: its dataDescription's upstream source, digest and merge id
+// (uploader.UpstreamCommit). A merge of the version the clone already has
+// (to take up the units the last one left for the owner) carries the same
+// source and digest, so the merge id tells the two apart; an entry without
+// one was written before merges had ids, and matches on source and digest.
 func (s *Service) recordOnChain(ctx context.Context, record *uploader.UpstreamCommit) (bool, error) {
 	entries, err := s.deps.Chain.IntelligentDatasOf(ctx, s.deps.CloneID)
 	if err != nil {
@@ -972,12 +1193,14 @@ func (s *Service) recordOnChain(ctx context.Context, record *uploader.UpstreamCo
 			Upstream *struct {
 				Source string `json:"source"`
 				Digest string `json:"digest"`
+				Merge  string `json:"merge"`
 			} `json:"upstream"`
 		}
 		if json.Unmarshal([]byte(e.DataDescription), &d) != nil || d.Role != uploader.UpstreamRole || d.Upstream == nil {
 			continue
 		}
-		if d.Upstream.Source == record.Source && strings.EqualFold(d.Upstream.Digest, record.Digest) {
+		if d.Upstream.Source == record.Source && strings.EqualFold(d.Upstream.Digest, record.Digest) &&
+			(d.Upstream.Merge == "" || record.Merge == "" || d.Upstream.Merge == record.Merge) {
 			return true, nil
 		}
 	}

@@ -129,3 +129,33 @@ func TestUnitRel(t *testing.T) {
 		t.Fatal("ForAgent")
 	}
 }
+
+// A unit the last merge left for the owner is planned against its own base,
+// whatever the role's base is, and drops out once both sides agree.
+func TestPlanRole_UnitsLeftLastTime(t *testing.T) {
+	got := PlanRole(RoleSides{
+		Role:   "memory/",
+		Base:   map[string]string{"a.md": "T", "b.md": "T", "c.md": "x", "d.md": "D"},
+		Theirs: map[string]string{"a.md": "T", "b.md": "T", "c.md": "x", "d.md": "D"},
+		Ours:   map[string]string{"a.md": "O", "b.md": "O", "c.md": "y", "d.md": "D"},
+		Again: map[string]UnitBase{
+			"a.md": {Known: true, Hash: "A0"}, // conflict against its old base
+			"b.md": {Known: true},             // absent at its base: both created it
+			"c.md": {},                        // no base
+			"d.md": {Known: true, Hash: "D0"}, // both agree now
+		},
+	})
+	want := []Unit{
+		{Role: "memory/", Path: "a.md", Case: CaseConflict, Base: "A0", Theirs: "T", Ours: "O", Again: true},
+		{Role: "memory/", Path: "b.md", Case: CaseConflict, Theirs: "T", Ours: "O", Again: true},
+		{Role: "memory/", Path: "c.md", Case: CaseNoBase, Theirs: "x", Ours: "y", Again: true},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %+v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("unit %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
