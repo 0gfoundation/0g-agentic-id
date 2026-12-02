@@ -54,3 +54,11 @@ type TaskState struct {
 type EntryRemover interface {
 	RemoveEntry(ctx context.Context, role, path string) error
 }
+
+// BusyReporter is a framework that can tell whether it is working now, so
+// a restart sealed starts on its own does not cut work off.
+type BusyReporter interface {
+	// Busy reports whether a task runs or any turn, background command or
+	// subagent is in progress.
+	Busy(ctx context.Context) (bool, error)
+}

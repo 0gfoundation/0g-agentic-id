@@ -81,16 +81,23 @@ type world struct {
 	commitN            int
 	atCommit           map[string]string // the clone's files when the commit ran
 	exclusive          int
+	// pendingReads: how many HasPendingTx reads still answer pending;
+	// pendingForever: every read does.
+	pendingReads   int
+	pendingForever bool
 }
 
 func newWorld(t *testing.T, base, theirs, ours contents) *world {
 	t.Helper()
 	prevState, prevRoot, prevPoll, prevRetries := framework.StateDir, PendingRoot, pollEvery, commitRetries
+	prevWait, prevPendingPoll, prevPause := pendingWait, pendingPoll, recoverPause
 	framework.StateDir = t.TempDir()
 	PendingRoot = filepath.Join(t.TempDir(), "seal-merge")
 	pollEvery, commitRetries = time.Millisecond, []time.Duration{time.Millisecond}
+	pendingWait, pendingPoll, recoverPause = 50*time.Millisecond, time.Millisecond, time.Millisecond
 	t.Cleanup(func() {
 		framework.StateDir, PendingRoot, pollEvery, commitRetries = prevState, prevRoot, prevPoll, prevRetries
+		pendingWait, pendingPoll, recoverPause = prevWait, prevPendingPoll, prevPause
 	})
 
 	cp, _ := crypto.GenerateKey()
@@ -321,6 +328,22 @@ func (c fakeChain) SealedKeysOf(_ context.Context, id *big.Int) (map[[32]byte][]
 }
 
 func (c fakeChain) BlockNumber(context.Context) (uint64, error) { return c.w.head, nil }
+
+func (c fakeChain) HasPendingTx(_ context.Context, addr common.Address) (bool, error) {
+	c.w.mu.Lock()
+	defer c.w.mu.Unlock()
+	if want := crypto.PubkeyToAddress(c.w.clonePriv.PublicKey); addr != want {
+		return false, fmt.Errorf("asked about %s, not the seal wallet %s", addr.Hex(), want.Hex())
+	}
+	if c.w.pendingForever {
+		return true, nil
+	}
+	if c.w.pendingReads > 0 {
+		c.w.pendingReads--
+		return true, nil
+	}
+	return false, nil
+}
 
 func (c fakeChain) TokenExistsAt(_ context.Context, id *big.Int, block uint64) (bool, error) {
 	if c.w.historyErr != nil {
@@ -612,8 +635,11 @@ func TestMerge_FirstMergeFromTheMintBlock(t *testing.T) {
 	}
 
 	st := w.run()
-	if st.State != StateCommitted || st.SourceAgentID != "5" || st.Summary != "merged it" || st.TaskID == "" {
+	if st.State != StateCommitted || st.SourceAgentID != "5" || !strings.HasPrefix(st.Summary, "merged it") || st.TaskID == "" {
 		t.Fatalf("status %+v", st)
+	}
+	if !strings.Contains(st.Summary, "persona takes effect when the agent's runtime next starts") {
+		t.Errorf("summary %q: the persona changed with no harness restart wired; want it said", st.Summary)
 	}
 	if st.Units == nil || st.Units.Auto != 4 || st.Units.Agent != 1 {
 		t.Fatalf("units %+v", st.Units)
@@ -759,8 +785,8 @@ func TestMerge_ChangedDuringTheMergeWritesNothing(t *testing.T) {
 	w := newWorld(t, base, theirs, ours)
 	w.tasks.agent = func(framework.TaskSpec) { w.files.set("memory/", "m.md", "M-live") }
 	st := w.run()
-	if st.State != StateFailed || st.Reason != errChanged.Error() {
-		t.Fatalf("status %+v", st)
+	if st.State != StateFailed || !strings.HasPrefix(st.Reason, errChanged.Error()) || !strings.Contains(st.Reason, "memory/m.md") {
+		t.Fatalf("status %+v; want the changed unit named", st)
 	}
 	got := w.files.snapshot()
 	if got[leafRole] != "P0" || got["skills/n.md"] != "" || w.commitN != 0 {

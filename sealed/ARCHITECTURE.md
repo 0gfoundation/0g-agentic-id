@@ -587,7 +587,8 @@ checking   GET /config clone_gate_addr (attestor) → CloneGate.mergeAllowed(clo
 pulling    theirs: attestor POST /merge/keys — the source's current entries, data keys
              re-sealed to this clone; agentSeal-signed "MergeKeys.v1:0x<seal>:<ts>"
              (raw keccak256) — checked against the source's intelligentDatasOf on chain
-           the clone's `upstream` record names the same digest → nothing-new
+           the clone's `upstream` record names the same digest → nothing-new; a
+             record that cannot be opened (its blob gone, say) counts as none
            base: the record's merged list, each role opened with theirs' key for that
              role; without a record (or one naming another source), the clone's own
              iData at its mint block, found by binary search over historical
@@ -595,21 +596,35 @@ pulling    theirs: attestor POST /merge/keys — the source's current entries, d
            ours: the clone's roles as the watcher commits them (scrubbed)
 merging    three-way plan → pending area + result tree + CHANGES.md →
            0g-harness task task-merge-<merge_id>, read every 10 s until done,
-           failed or archived (needs-input waits for the owner)
+           failed or archived (needs-input waits for the owner); a task at rest
+           with no report (idle: the owner cancelled it, or the run ended without
+           one) is archived, failed
 applying   inside watcher.Exclusive: a planned unit that changed since → failed,
-           nothing written; the result units that differ from the clone's are
-           written through the adapter (Restore / RestoreEntry / RemoveEntry), then
-           ONE update: the merged content and the new `upstream` record
-           (uploader.ApplyWith over watcher.Read)
-           a failed commit (it may have been sent: "wait mined") is checked against
-           the chain before each retry and before anything is put back: the clone's
-           `upstream` entry naming the new record's source and digest → it landed,
-           committed; otherwise retried twice, and still failing with no new record
-           on chain → the written units are put back, failed; a chain that cannot
-           be read → the merged files stay, failed. A seal wallet short of gas
-           (the node's "insufficient funds", or uploader.FundsFor) is not retried
-           (each attempt pays for the uploads again): the units are put back and
-           the reason says what the wallet holds and needs
+           nothing written, the units named; the result units that differ from the
+           clone's are read and written one at a time through the adapter (Restore /
+           RestoreEntry / RemoveEntry), each unit's previous bytes first written to
+           the apply journal (/var/lib/sealed/merge-apply/)
+           the commit is planned against the seal wallet (uploader.PlanCommit: the
+           blobs ApplyWith would upload, what earlier attempts uploaded counted out;
+           CommitFunds: × StorageSubmitGas, plus UpdateGasFor(entries), at the gas
+           price now): a wallet that cannot pay it → the units are put back before
+           anything is uploaded, failed, the reason says what it holds and needs
+           then ONE update: the merged content and the new `upstream` record
+           (uploader.ApplyWith over watcher.Read), each attempt bounded by 20 min
+           a failed commit is checked against the chain before each retry and before
+           anything is put back, once the seal wallet has no transaction pending
+           (waited for up to 3 min): the clone's `upstream` entry naming the new
+           record's source and digest → it landed, committed; otherwise retried
+           twice, and still failing with no new record on chain → the written units
+           are put back, failed; a chain that cannot be read, or a transaction still
+           pending → the merged files stay, failed. A seal wallet short of gas (the
+           node's "insufficient funds", or uploader.FundsFor) is not retried (each
+           attempt pays for the uploads again): the units are put back. Putting back
+           leaves a unit that no longer holds what the merge wrote (the agent's
+           memory upkeep wrote it since)
+           a committed merge that changed the persona restarts the harness (it reads
+           the persona only at start) unless it is working (a task queued or
+           working, a turn, command or subagent active); the summary says which
 committed | nothing-new | failed
 ```
 
@@ -669,8 +684,12 @@ so an app tells from the chain alone whether the source moved on
 **Restarts.** The status is kept in `/var/lib/sealed/merge-status.json`; a
 merge that was running when sealed restarted is `failed` ("interrupted") at
 the next start, its task archived, and `/opt/seal-merge` and its workspace
-removed. The signed merge requests used are kept in
-`/var/lib/sealed/owner-merges.json`.
+removed. An apply journal left behind is settled before the watcher starts:
+the commit landed (the clone's `upstream` entry names its record) → the
+merged files stay and the merge is `committed`; it did not → its units are
+put back; that cannot be read → the files stay. The signed merge requests
+are kept in `/var/lib/sealed/owner-merges.json`; one refused while a merge
+runs is used too.
 
 ## 6. openclaw adapter, as it stands
 

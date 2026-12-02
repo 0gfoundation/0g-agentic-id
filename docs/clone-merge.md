@@ -105,8 +105,18 @@ safety and merges the files both sides changed.
   description on chain names the source and a digest of that version, so an
   app sees from the chain alone whether the upstream has moved on.
 - **Base.** The source version last merged, read from the `upstream` item. A
-  clone that has never merged uses its own iData at mint: the mint event
-  (`ITransferred`) carries those hashes, which are the source's at clone time.
+  clone that has never merged, or whose `upstream` item cannot be read, uses
+  its own iData at its mint block, read from chain history (the mint block is
+  found by binary search over historical `ownerOf`); those hashes are the
+  source's at clone time. An RPC without history gives no base: every file
+  that differs then goes to the agent.
+- **Persona.** The harness reads the persona only when it starts. A merge
+  that changed it restarts the harness after the commit, unless the harness is
+  working (a task, a turn, a command); the summary then says to run
+  `/restart harness`.
+- **Cost.** Before the commit, its cost (the storage uploads and the update)
+  is checked against the agent's wallet; a wallet that cannot pay it puts
+  the files back before anything is spent, and says how much is needed.
 - **Pending area.** Lives in the sandbox. A recreated sandbox loses it; the
   `upstream` item only moves at commit, so the next merge pulls again.
 - **The agent decides.** Whether upstream content is safe, how to merge a file

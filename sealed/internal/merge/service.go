@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/chain"
 	"seal-verify/internal/framework"
@@ -33,6 +34,8 @@ type Chain interface {
 	TokenExistsAt(ctx context.Context, tokenID *big.Int, block uint64) (bool, error)
 	IntelligentDatasOfAt(ctx context.Context, agentID, block *big.Int) ([]chain.IntelligentData, error)
 	SealedKeysListAt(ctx context.Context, tokenID, block *big.Int) ([][]byte, error)
+	// HasPendingTx: addr has a transaction the node holds unmined.
+	HasPendingTx(ctx context.Context, addr common.Address) (bool, error)
 }
 
 // Blobs downloads one ciphertext from 0g-storage (dataplane.Download).
@@ -73,6 +76,15 @@ type Deps struct {
 	// Funds reads the seal wallet against the step a failed commit stopped
 	// at (uploader.FundsFor). nil: a failure is judged by its error alone.
 	Funds func(ctx context.Context, commitErr error) (uploader.WalletFunds, error)
+	// PlanFunds plans the commit Commit would make now with up against the
+	// seal wallet (uploader.PlanCommit + CommitFunds). Called inside
+	// Exclusive. nil: no plan, the commit is tried.
+	PlanFunds func(ctx context.Context, up *uploader.UpstreamCommit) (uploader.WalletFunds, uploader.CommitPlan, error)
+	// RestartHarness restarts the framework process (the harness reads its
+	// persona only at start); Busy reports whether it is working now. nil
+	// RestartHarness: a merged persona waits for the next start.
+	RestartHarness func(ctx context.Context) error
+	Busy           func(ctx context.Context) (bool, error)
 }
 
 // ErrBusy is Start's answer while a merge runs.
@@ -91,11 +103,24 @@ var (
 	// the commit runs as the watcher's does: each storage upload and chain
 	// call bounds itself.
 	pullTimeout = 30 * time.Minute
-	now         = time.Now
+	// commitTimeout bounds one commit attempt (its uploads and the update
+	// mined), so a transaction the node dropped does not hold the merge.
+	commitTimeout = 20 * time.Minute
+	// pendingWait is how long a failed commit waits for a transaction of
+	// the seal wallet the node still holds, polling every pendingPoll.
+	pendingWait = 3 * time.Minute
+	pendingPoll = 10 * time.Second
+	// planTimeout bounds planning the commit's cost.
+	planTimeout = 2 * time.Minute
+	// recoverReads chain reads, recoverPause apart, settle an apply a
+	// previous sealed left.
+	recoverReads = 3
+	recoverPause = 5 * time.Second
+	now          = time.Now
 )
 
 // errChanged is a merge refused because a unit changed under it.
-var errChanged = errors.New("files changed during the merge; run merge again")
+var errChanged = errors.New("the clone's files changed during the merge (the agent or its memory upkeep wrote them); run merge again")
 
 // Service runs one upstream merge at a time and keeps the last one's
 // status.
@@ -113,12 +138,22 @@ type Service struct {
 // is marked failed, its task archived and every merge's files removed.
 func New(deps Deps) *Service {
 	s := &Service{deps: deps}
+	rctx, cancel := context.WithTimeout(context.Background(), time.Duration(recoverReads)*(pendingWait+recoverPause+time.Minute))
+	landed, recovered := s.recoverApply(rctx)
+	cancel()
 	p, ok := loadStatus()
 	if ok {
 		s.last, s.have = p, true
 		if st := p.Status; !st.State.Terminal() {
 			s.last.Status.State = StateFailed
 			s.last.Status.Reason = fmt.Sprintf("interrupted: sealed restarted while the merge was %s; run merge again", st.State)
+			if recovered != "" {
+				s.last.Status.Reason = fmt.Sprintf("interrupted: sealed restarted while the merge was %s, and %s; run merge again", st.State, recovered)
+			}
+			if landed {
+				s.last.Status.State, s.last.Status.Reason = StateCommitted, ""
+				s.last.Status.Summary = strings.TrimSpace(s.last.Status.Summary + "\n\nThe commit landed while sealed restarted.")
+			}
 			s.last.Status.UpdatedAt = now().Unix()
 			saveStatus(s.last)
 			logger.Logf("merge %s: interrupted by a restart of sealed (it was %s)", st.MergeID, st.State)
@@ -365,13 +400,17 @@ func (s *Service) merge(ctx context.Context, id string, l layout) outcome {
 
 	// ── apply ──
 	s.setState(StateApplying)
+	var res applied
 	var applyErr error
-	d.Exclusive(func() { applyErr = s.apply(outer, l, p, record) })
+	d.Exclusive(func() { res, applyErr = s.apply(outer, l, p, record) })
 	if applyErr != nil {
 		if errors.Is(applyErr, errChanged) {
 			return failed("%v", applyErr)
 		}
 		return failed("apply: %v", applyErr)
+	}
+	if res.persona {
+		summary = strings.TrimSpace(summary + "\n\n" + s.takePersona(outer))
 	}
 	return outcome{state: StateCommitted, summary: summary}
 }
@@ -538,6 +577,11 @@ func (s *Service) wait(ctx context.Context, taskID string) (outcome, bool) {
 				return failed("the merge task failed (%s)", reason), false
 			case "archived":
 				return failed("the merge task was archived before it finished"), false
+			case "idle":
+				// The run ended with no outcome recorded (the harness
+				// reminds the agent once), or the owner cancelled it.
+				s.archiveTask(taskID)
+				return failed("the merge task ended without a report (cancelled, or the agent's run ended without recording one); run merge again"), false
 			}
 		}
 		select {
@@ -548,47 +592,81 @@ func (s *Service) wait(ctx context.Context, taskID string) (outcome, bool) {
 	}
 }
 
-// liveWrite is one unit the apply step writes, with what it replaces.
-type liveWrite struct {
-	u           Unit
-	content     []byte
-	present     bool
-	prev        []byte
-	prevPresent bool
+// archiveTask archives a merge task that ends the merge without a report.
+func (s *Service) archiveTask(id string) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := s.deps.Tasks.ArchiveTask(ctx, id); err != nil {
+		logger.Logf("merge: archive the merge task %s: %v", id, err)
+	}
+}
+
+// takePersona restarts the harness after a merge that changed the persona:
+// the harness reads its persona only at start. A harness at work (a task,
+// a turn, a command or a subagent) is not cut off; the note then says how
+// the persona takes effect.
+func (s *Service) takePersona(ctx context.Context) string {
+	if s.deps.RestartHarness == nil {
+		return "The merged persona takes effect when the agent's runtime next starts."
+	}
+	if s.deps.Busy != nil {
+		bctx, cancel := context.WithTimeout(ctx, time.Minute)
+		busy, err := s.deps.Busy(bctx)
+		cancel()
+		if err != nil || busy {
+			if err != nil {
+				logger.Logf("merge %s: is the harness working: %v", s.mergeID(), err)
+			}
+			return "The merged persona takes effect at the next harness restart (/restart harness): the harness was working, so it was not restarted now."
+		}
+	}
+	if err := s.deps.RestartHarness(ctx); err != nil {
+		logger.Logf("merge %s: restart the harness for the merged persona: %v", s.mergeID(), err)
+		return fmt.Sprintf("The harness could not be restarted to take the merged persona (%v); /restart harness takes it.", err)
+	}
+	logger.Logf("merge %s: the harness restarted to take the merged persona", s.mergeID())
+	return "The harness was restarted to take the merged persona."
+}
+
+// applied is what an apply changed that matters after it.
+type applied struct {
+	// persona: the persona was written (the harness reads it only at
+	// start).
+	persona bool
 }
 
 // apply writes the result units that differ from the clone's into its live
 // role directories and commits them with the new upstream record in one
-// update. Called inside Exclusive. A unit that changed since the plan
-// refuses the whole merge before anything is written; a commit that fails
-// (after its retries) puts the written units back, unless the chain shows
-// the new record landed (recordOnChain).
-func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader.UpstreamCommit) error {
-	current := map[string]map[string]string{}
-	for _, u := range p.units {
-		if _, ok := current[u.Role]; ok {
-			continue
-		}
-		units, _, err := s.oursUnits(ctx, u.Role)
-		if err != nil {
-			if errors.Is(err, errTooLargeRole) {
-				return errChanged
-			}
-			return fmt.Errorf("read the clone's %s: %w", u.Role, err)
-		}
-		current[u.Role] = units
+// update. Called inside Exclusive.
+//   - A unit that changed since the plan refuses the whole merge before
+//     anything is written.
+//   - Units are read from result/ and written one at a time; what each held
+//     before goes to the apply journal first (journal.go), so the units can
+//     be put back, also by the next sealed when this one stops before the
+//     end (Recover).
+//   - Before the commit, its cost is planned against the seal wallet
+//     (Deps.PlanFunds): a wallet that cannot pay it puts the units back
+//     before anything is uploaded.
+//   - A commit that fails (after its retries) puts the written units back,
+//     unless the chain shows the new record landed (settled).
+func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader.UpstreamCommit) (applied, error) {
+	changed, err := s.changedSincePlan(ctx, p)
+	if err != nil {
+		return applied{}, err
 	}
-	for _, u := range p.units {
-		if current[u.Role][u.Path] != u.Ours {
-			return errChanged
-		}
+	if len(changed) > 0 {
+		return applied{}, fmt.Errorf("%w (%s)", errChanged, strings.Join(changed, ", "))
 	}
-
-	var writes []*liveWrite
+	j, err := openJournal(s.mergeID(), record.Source, record.Digest)
+	if err != nil {
+		return applied{}, fmt.Errorf("start the apply journal: %w", err)
+	}
+	var res applied
 	for _, u := range p.units {
 		content, present, err := readUnit(l.result(u.Role, u.Path), u.Role, u.Path)
 		if err != nil {
-			return fmt.Errorf("result %s: %w", unitRel(u.Role, u.Path), err)
+			s.putBack(ctx, j)
+			return applied{}, fmt.Errorf("result %s: %w", unitRel(u.Role, u.Path), err)
 		}
 		got := ""
 		if present {
@@ -597,49 +675,79 @@ func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader
 		if got == u.Ours {
 			continue
 		}
-		writes = append(writes, &liveWrite{u: u, content: content, present: present})
-	}
-
-	var done []*liveWrite
-	rollback := func() {
-		for i := len(done) - 1; i >= 0; i-- {
-			w := done[i]
-			if err := s.writeLive(ctx, w.u, w.prev, w.prevPresent); err != nil {
-				logger.Logf("merge: put back %s: %v", unitRel(w.u.Role, w.u.Path), err)
+		var prev []byte
+		if u.Ours != "" {
+			if prev, err = s.rawContent(ctx, u.Role, u.Path); err != nil {
+				s.putBack(ctx, j)
+				return applied{}, fmt.Errorf("read the clone's %s: %w", unitRel(u.Role, u.Path), err)
 			}
 		}
+		if err := j.add(u, prev, u.Ours != "", got); err != nil {
+			s.putBack(ctx, j)
+			return applied{}, fmt.Errorf("apply journal: %w", err)
+		}
+		if err := s.writeLive(ctx, u, content, present); err != nil {
+			s.putBack(ctx, j)
+			return applied{}, fmt.Errorf("write %s: %w", unitRel(u.Role, u.Path), err)
+		}
+		if u.Role == leafRole {
+			res.persona = true
+		}
 	}
-	for _, w := range writes {
-		if w.u.Ours != "" {
-			prev, err := s.rawContent(ctx, w.u.Role, w.u.Path)
+	logger.Logf("merge %s: %d unit(s) written; committing", s.mergeID(), len(j.Entries))
+
+	if short := s.cannotPay(ctx, record); short != "" {
+		s.putBack(ctx, j)
+		return applied{}, fmt.Errorf("commit: %s; top it up and run merge again (the clone's files were put back)", short)
+	}
+	if err := s.commit(ctx, record, j); err != nil {
+		return applied{}, err
+	}
+	return res, nil
+}
+
+// changedSincePlan names the units whose content on disk is no longer what
+// the plan read as the clone's.
+func (s *Service) changedSincePlan(ctx context.Context, p *plan) ([]string, error) {
+	current := map[string]map[string]string{}
+	var changed []string
+	for _, u := range p.units {
+		units, ok := current[u.Role]
+		if !ok {
+			var err error
+			units, _, err = s.oursUnits(ctx, u.Role)
+			if errors.Is(err, errTooLargeRole) {
+				return []string{unitName(u.Role, "")}, nil
+			}
 			if err != nil {
-				rollback()
-				return fmt.Errorf("read the clone's %s: %w", unitRel(w.u.Role, w.u.Path), err)
+				return nil, fmt.Errorf("read the clone's %s: %w", u.Role, err)
 			}
-			w.prev, w.prevPresent = prev, true
+			current[u.Role] = units
 		}
-		if err := s.writeLive(ctx, w.u, w.content, w.present); err != nil {
-			rollback()
-			return fmt.Errorf("write %s: %w", unitRel(w.u.Role, w.u.Path), err)
+		if units[u.Path] != u.Ours {
+			changed = append(changed, unitName(u.Role, u.Path))
 		}
-		done = append(done, w)
 	}
-	logger.Logf("merge %s: %d unit(s) written; committing", s.mergeID(), len(done))
+	return changed, nil
+}
 
-	// A commit error can come after the transaction was sent ("wait mined"),
-	// and the transaction may still land. So before each retry and before
-	// putting the files back, the chain is asked: the clone's upstream entry
-	// naming the new record means the commit landed, and nothing is retried
-	// or put back. The files go back only when the chain shows the record
-	// is not there; when the chain cannot be read, they stay.
-	//
-	// A seal wallet short of gas is not retried: every attempt uploads the
-	// changed roles again (storage submits the wallet pays for) before the
-	// update fails the same way. The owner tops the wallet up and runs the
-	// merge again.
+// commit commits the written units with the record. A commit error can come
+// after the transaction was sent, and the transaction may still land; so
+// before each retry and before putting the files back the chain is asked,
+// once the seal wallet has no transaction pending (settled). The files go
+// back only when the chain shows the record is not there; when that cannot
+// be told, they stay. A seal wallet short of gas is not retried: every
+// attempt uploads the changed roles again (storage submits the wallet pays
+// for) before the update fails the same way. Each attempt is bounded
+// (commitTimeout), so a transaction the node dropped does not hold the merge.
+func (s *Service) commit(ctx context.Context, record *uploader.UpstreamCommit, j *journal) error {
 	var err error
 	for i := 0; ; i++ {
-		if err = s.deps.Commit(ctx, record); err == nil {
+		cctx, cancel := context.WithTimeout(ctx, commitTimeout)
+		err = s.deps.Commit(cctx, record)
+		cancel()
+		if err == nil {
+			j.remove()
 			return nil
 		}
 		logger.Logf("merge %s: commit: %v", s.mergeID(), err)
@@ -647,22 +755,173 @@ func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader
 		if short == "" && i < len(commitRetries) {
 			time.Sleep(commitRetries[i])
 		}
-		landed, cerr := s.recordOnChain(ctx, record)
+		landed, cerr := s.settled(ctx, record)
 		switch {
 		case cerr != nil:
+			j.remove()
 			return fmt.Errorf("commit: %w; whether it landed could not be read (%v), so the merged files stay on disk", err, cerr)
 		case landed:
+			j.remove()
 			logger.Logf("merge %s: the commit landed after all (the clone's upstream entry names the new record)", s.mergeID())
 			return nil
 		case short != "":
-			rollback()
+			s.putBack(ctx, j)
 			return fmt.Errorf("commit: %s; top it up and run merge again (the clone's files were put back)", short)
 		case i >= len(commitRetries):
-			rollback()
+			s.putBack(ctx, j)
 			return fmt.Errorf("commit: %w (the clone's files were put back)", err)
 		}
 		logger.Logf("merge %s: the new record is not on chain; trying the commit again", s.mergeID())
 	}
+}
+
+// settled reads whether the record landed, once the seal wallet has no
+// transaction the node holds unmined (at most pendingWait): such a
+// transaction may still land, and putting the files back before it does
+// would leave the chain with the merged content and the disk without it.
+func (s *Service) settled(ctx context.Context, record *uploader.UpstreamCommit) (bool, error) {
+	addr, err := s.sealAddress()
+	if err != nil {
+		return false, err
+	}
+	deadline := now().Add(pendingWait)
+	for {
+		pending, err := s.deps.Chain.HasPendingTx(ctx, addr)
+		if err != nil {
+			return false, err
+		}
+		if !pending {
+			break
+		}
+		if !now().Before(deadline) {
+			return false, fmt.Errorf("a transaction of the agent's wallet is still pending after %s", pendingWait)
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(pendingPoll):
+		}
+	}
+	return s.recordOnChain(ctx, record)
+}
+
+func (s *Service) sealAddress() (common.Address, error) {
+	priv, err := crypto.ToECDSA(s.deps.SealPriv)
+	if err != nil {
+		return common.Address{}, err
+	}
+	return crypto.PubkeyToAddress(priv.PublicKey), nil
+}
+
+// putBack writes back what each unit of the journal held before the apply,
+// the last written first, and ends the journal. A unit that no longer holds
+// what the apply wrote was written again since (the agent's memory upkeep,
+// say) and is left as it is.
+func (s *Service) putBack(ctx context.Context, j *journal) {
+	for i := len(j.Entries) - 1; i >= 0; i-- {
+		e := j.Entries[i]
+		name := unitName(e.Role, e.Path)
+		cur, err := s.liveHash(ctx, e.unit())
+		if err != nil {
+			logger.Logf("merge: put back %s: read it: %v; left as it is", name, err)
+			continue
+		}
+		if cur != e.Wrote {
+			logger.Logf("merge: put back %s: written again after the merge wrote it; left as it is", name)
+			continue
+		}
+		prev, err := j.prev(e)
+		if err != nil {
+			logger.Logf("merge: put back %s: %v", name, err)
+			continue
+		}
+		if err := s.writeLive(ctx, e.unit(), prev, e.PrevPresent); err != nil {
+			logger.Logf("merge: put back %s: %v", name, err)
+		}
+	}
+	j.remove()
+}
+
+// liveHash is the hash of one of the clone's units as it is on disk
+// (unscrubbed), "" when it is absent.
+func (s *Service) liveHash(ctx context.Context, u Unit) (string, error) {
+	b, err := s.rawContent(ctx, u.Role, u.Path)
+	if isNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if u.Path == "" && len(b) == 0 {
+		return "", nil
+	}
+	return manifest.HashHex(b), nil
+}
+
+// cannotPay plans the commit against the seal wallet (Deps.PlanFunds): what
+// the owner reads when the wallet cannot pay it; "" when it can, or when the
+// plan could not be made (the commit's own answer then stands).
+func (s *Service) cannotPay(ctx context.Context, record *uploader.UpstreamCommit) string {
+	if s.deps.PlanFunds == nil {
+		return ""
+	}
+	pctx, cancel := context.WithTimeout(ctx, planTimeout)
+	defer cancel()
+	f, p, err := s.deps.PlanFunds(pctx, record)
+	if err != nil {
+		logger.Logf("merge %s: plan the commit's cost: %v", s.mergeID(), err)
+		return ""
+	}
+	if !f.Short() {
+		return ""
+	}
+	return fmt.Sprintf("the agent's wallet %s has %s OG, about %s OG is needed for the commit (%d storage upload(s) and the update)",
+		f.Address.Hex(), uploader.FormatOG(f.Balance), uploader.FormatOG(f.Need), p.Uploads)
+}
+
+// Recover finishes an apply a previous sealed left unended (its journal is
+// there): when the clone's upstream entry on chain names the journal's
+// record, the commit landed and the merged files stay; otherwise the units
+// are put back. When that cannot be told, the files stay, as for a commit
+// whose landing could not be read. main.go runs it before the watcher
+// starts, so nothing half-merged is committed. Returns what the merge
+// status should say.
+func (s *Service) recoverApply(ctx context.Context) (landed bool, note string) {
+	j, ok, err := loadJournal()
+	if err != nil {
+		logger.Logf("merge: %v; the files stay as they are", err)
+		_ = privsep.RemoveAll(framework.StatePath(journalDir))
+		return false, "the files it had written stay as they are (its journal was unreadable)"
+	}
+	if !ok {
+		return false, ""
+	}
+	if len(j.Entries) == 0 {
+		j.remove()
+		return false, ""
+	}
+	record := &uploader.UpstreamCommit{Source: j.Source, Digest: j.Digest}
+	var cerr error
+	for attempt := 0; attempt < recoverReads; attempt++ {
+		landed, cerr = s.settled(ctx, record)
+		if cerr == nil {
+			break
+		}
+		time.Sleep(recoverPause)
+	}
+	switch {
+	case cerr != nil:
+		j.remove()
+		logger.Logf("merge %s: whether the commit landed could not be read (%v); the files it wrote stay", j.MergeID, cerr)
+		return false, "whether its commit landed could not be read, so the files it had written stay"
+	case landed:
+		j.remove()
+		logger.Logf("merge %s: the commit landed before the restart", j.MergeID)
+		return true, ""
+	}
+	s.putBack(ctx, j)
+	logger.Logf("merge %s: the commit did not land; the files it wrote were put back", j.MergeID)
+	return false, "the files it had written were put back"
 }
 
 // haveWant is the node's answer to a transaction the sender cannot pay for.

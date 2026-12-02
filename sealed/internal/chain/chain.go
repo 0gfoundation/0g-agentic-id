@@ -355,6 +355,20 @@ func (c *Client) BalanceAndGasPrice(ctx context.Context, addr common.Address) (*
 	return balance, price, nil
 }
 
+// HasPendingTx reports whether addr has a transaction the node holds but
+// has not mined: its pending nonce is past its mined one.
+func (c *Client) HasPendingTx(ctx context.Context, addr common.Address) (bool, error) {
+	pending, err := c.eth.PendingNonceAt(ctx, addr)
+	if err != nil {
+		return false, fmt.Errorf("pending nonce of %s: %w", addr.Hex(), err)
+	}
+	mined, err := c.eth.NonceAt(ctx, addr, nil)
+	if err != nil {
+		return false, fmt.Errorf("nonce of %s: %w", addr.Hex(), err)
+	}
+	return pending > mined, nil
+}
+
 // TrustRegistry reads AgenticID.trustRegistry(): the contract that holds the
 // deployer's trust decisions, the code lists among them. An AgenticID before
 // 1.4.0 has no such function; that, and the zero address, are errors.

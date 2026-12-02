@@ -2,7 +2,9 @@ package merge
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // taskInstructions is added to the merge task agent's system prompt (the
@@ -77,7 +79,7 @@ func changesDoc(id, sourceID string, l layout, units []Unit, note string, held [
 	fmt.Fprintf(&b, "# Upstream merge %s\n\n", id)
 	fmt.Fprintf(&b, "Upstream agent: %s\n\n", sourceID)
 	if note != "" {
-		fmt.Fprintf(&b, "Note: %s\n\n", note)
+		fmt.Fprintf(&b, "Note: %s\n\n", docText(note))
 	}
 	b.WriteString("Cases:\n\n")
 	b.WriteString("- auto-take: you never changed it; result/ holds the upstream's version (absent: deleted). Review it.\n")
@@ -86,9 +88,9 @@ func changesDoc(id, sourceID string, l layout, units []Unit, note string, held [
 	b.WriteString("- upstream-removed-role: the upstream no longer has this role at all; result/ holds yours. Keep it or delete it.\n\n")
 	b.WriteString("A path marked (absent) does not exist on that side. A unit missing from result/ is deleted when the merge is applied.\n\n")
 	for i, u := range units {
-		fmt.Fprintf(&b, "## %d. %s (%s)\n\n", i+1, unitName(u.Role, u.Path), u.Case)
+		fmt.Fprintf(&b, "## %d. %s (%s)\n\n", i+1, docText(unitName(u.Role, u.Path)), u.Case)
 		line := func(label, side, hash string) {
-			p := l.side(side, u.Role, u.Path)
+			p := docText(l.side(side, u.Role, u.Path))
 			if hash == "" {
 				fmt.Fprintf(&b, "- %s: %s (absent)\n", label, p)
 			} else {
@@ -106,15 +108,26 @@ func changesDoc(id, sourceID string, l layout, units []Unit, note string, held [
 		if u.Case == CaseTake {
 			prefill = "the upstream's"
 		}
-		fmt.Fprintf(&b, "- result: %s (filled with %s)\n\n", l.result(u.Role, u.Path), prefill)
+		fmt.Fprintf(&b, "- result: %s (filled with %s)\n\n", docText(l.result(u.Role, u.Path)), prefill)
 	}
 	if len(held) > 0 {
 		b.WriteString("## Not merged\n\n")
 		b.WriteString("Your copy of these is over its size limit, so they keep your version and are not part of this merge:\n\n")
 		for _, h := range held {
-			fmt.Fprintf(&b, "- %s\n", h)
+			fmt.Fprintf(&b, "- %s\n", docText(h))
 		}
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// docText is text from the upstream (a file name, a note naming one) as
+// CHANGES.md writes it: control characters escaped, so a name cannot start
+// a line of its own and pass as sealed's.
+func docText(t string) string {
+	if !strings.ContainsFunc(t, unicode.IsControl) {
+		return t
+	}
+	q := strconv.Quote(t)
+	return q[1 : len(q)-1]
 }

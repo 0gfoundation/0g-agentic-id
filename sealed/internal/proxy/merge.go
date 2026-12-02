@@ -140,10 +140,10 @@ func (s *Server) handleMerge(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "this signed request was already used; sign a fresh one to merge again", http.StatusConflict)
 			return
 		}
+		// Used once whatever Start answers: a request refused while a merge
+		// ran must not start another one later.
+		s.merge.once.keep(usedKey, now)
 		st, err := runner.Start()
-		if err == nil {
-			s.merge.once.keep(usedKey, now)
-		}
 		s.merge.mu.Unlock()
 
 		switch {

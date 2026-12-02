@@ -105,9 +105,21 @@ func TestMerge_StartsOncePerSignedRequest(t *testing.T) {
 
 	// A merge running: 409 with its status.
 	m.busy = true
-	w = serveMerge(s, mergeReq(sign, http.MethodPost, "0GSealMerge", "{}"))
+	refused := mergeReq(sign, http.MethodPost, "0GSealMerge", "{}")
+	w = serveMerge(s, refused)
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "merge_in_progress") || !strings.Contains(w.Body.String(), `"running"`) {
 		t.Fatalf("busy: HTTP %d: %s", w.Code, w.Body.String())
+	}
+
+	// The refused request, sent again once the merge ended, starts nothing:
+	// it was used.
+	m.busy = false
+	replay := mergeReq(sign, http.MethodPost, "0GSealMerge", "{}")
+	replay.Header.Set("X-Auth-Message", refused.Header.Get("X-Auth-Message"))
+	replay.Header.Set("X-Auth-Signature", refused.Header.Get("X-Auth-Signature"))
+	starts := m.starts
+	if w := serveMerge(s, replay); w.Code != http.StatusConflict || m.starts != starts {
+		t.Fatalf("replay of a refused request: HTTP %d, starts %d → %d", w.Code, starts, m.starts)
 	}
 }
 

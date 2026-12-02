@@ -510,25 +510,36 @@ checking   GET /config clone_gate_addr(attestor)→ CloneGate.mergeAllowed(clone
 pulling    theirs:attestor POST /merge/keys——源的当前条目，数据密钥重新封给这个
              克隆;agentSeal 签 "MergeKeys.v1:0x<seal>:<ts>"(raw keccak256)——
              再和链上源的 intelligentDatasOf 核对
-           克隆的 `upstream` 记录给出相同的 digest → nothing-new
+           克隆的 `upstream` 记录给出相同的 digest → nothing-new;记录打不开(比如它的
+             blob 没了)时当作没有记录
            base:记录里的 merged 列表，每个 role 用 theirs 里同一 role 的密钥打开;
              没有记录(或记录指向另一个来源)时，用克隆自己在 mint 区块的 iData,
              mint 区块对历史 ownerOf(clone) 调用做二分查找得到;历史读不到 → 没有 base
            ours:克隆的各 role,按 watcher 提交时的样子(已 scrub)
 merging    三方计划 → 待合并区 + 结果树 + CHANGES.md →
            0g-harness 任务 task-merge-<merge_id>,每 10 s 读一次，直到 done、
-           failed 或 archived(needs-input 时等 owner)
-applying   在 watcher.Exclusive 里:计划里的单元之后变过 → failed,什么都不写;
-           和克隆现有内容不同的结果单元经 adapter 写入(Restore / RestoreEntry /
-           RemoveEntry),然后只发一笔 update:合并后的内容和新的 `upstream` 记录
-           (uploader.ApplyWith,内容取自 watcher.Read)
-           提交出错时(交易可能已经发出:"wait mined"),每次重试前、放回任何文件前
-           都先查链:克隆的 `upstream` 条目已写着新记录的 source 和 digest → 已上链,
-           committed;否则重试两次，仍失败且链上没有新记录 → 已写的单元放回去,
-           failed;链读不到 → 合并后的文件留在盘上,failed。seal 钱包的 gas 不够
-           (节点答 "insufficient funds",或 uploader.FundsFor 算出不够)时不重试
-           (每次重试都要再付一遍上传的钱):已写的单元放回去，原因里写明钱包有多少、
-           大约需要多少
+           failed 或 archived(needs-input 时等 owner);任务没交报告就停下(idle:
+           owner 取消了，或者这次运行没记结果)→ 归档,failed
+applying   在 watcher.Exclusive 里:计划里的单元之后变过 → failed,什么都不写，原因里
+           列出这些单元;和克隆现有内容不同的结果单元逐个读出、经 adapter 写入
+           (Restore / RestoreEntry / RemoveEntry),写之前先把该单元原来的内容记进
+           apply 日志(/var/lib/sealed/merge-apply/)
+           先按 seal 钱包估算这次提交(uploader.PlanCommit:ApplyWith 要上传的 blob 数，
+           之前几次尝试已上传的不算;CommitFunds:× StorageSubmitGas,加上
+           UpdateGasFor(条目数),按当前 gas 价格):钱包付不起 → 什么都不上传，单元放回去,
+           failed,原因里写明钱包有多少、大约需要多少
+           然后只发一笔 update:合并后的内容和新的 `upstream` 记录(uploader.ApplyWith,
+           内容取自 watcher.Read),每次尝试最多 20 分钟
+           提交出错时，每次重试前、放回任何文件前，都等 seal 钱包没有待上链的交易
+           (最多等 3 分钟)再查链:克隆的 `upstream` 条目已写着新记录的 source 和
+           digest → 已上链,committed;否则重试两次，仍失败且链上没有新记录 → 已写的
+           单元放回去,failed;链读不到，或交易还在等 → 合并后的文件留在盘上,failed。
+           seal 钱包的 gas 不够(节点答 "insufficient funds",或 uploader.FundsFor 算出
+           不够)时不重试(每次重试都要再付一遍上传的钱):单元放回去。放回时，内容已经
+           不是合并写入的那份的单元(之后被 agent 的记忆整理写过)保持原样
+           合并改了 persona 并已提交时，harness 不在工作就重启它(它只在启动时读
+           persona);在工作(有任务排队或在跑，有回合、命令或子 agent 在进行)就不重启,
+           summary 里写明是哪种
 committed | nothing-new | failed
 ```
 
@@ -576,8 +587,10 @@ skill 目录是解开的。任务工作区是 `<agent home>/tasks/merge-<merge_i
 
 **重启。** 状态保存在 `/var/lib/sealed/merge-status.json`；sealed 重启时正在
 运行的合并，在下次启动时记为 `failed`（"interrupted"），它的任务被归档，
-`/opt/seal-merge` 和它的工作区被删除。用过的签名合并请求保存在
-`/var/lib/sealed/owner-merges.json`。
+`/opt/seal-merge` 和它的工作区被删除。留下的 apply 日志在 watcher 启动前处理：
+提交已上链（克隆的 `upstream` 条目写着它的记录）→ 合并后的文件保留，合并记为
+`committed`；没上链 → 它写过的单元放回去；读不到 → 文件保留。签名合并请求保存在
+`/var/lib/sealed/owner-merges.json`；合并进行中被拒的请求也算用过。
 
 ## 6. openclaw 适配器现状
 

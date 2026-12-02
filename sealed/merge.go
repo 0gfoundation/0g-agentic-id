@@ -42,8 +42,14 @@ func isUpstreamRecord(desc string) bool {
 // startMerges installs the merge service on the proxy when the adapter can
 // run it. committed is the scrubbed view the watcher commits (the merge's
 // "ours").
+//
+// It runs before the watcher starts: building the service finishes an apply
+// a previous sealed left unended (merge.Service.recoverApply), and nothing
+// half-merged may be committed before. restartHarness is the framework
+// restart (nil when the framework has none).
 func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed framework.Framework, res *chainBootstrapResult,
-	agentSealPriv []byte, upload *uploader.Uploader, w *watcher.Watcher, sealedProxy *proxy.Server) {
+	agentSealPriv []byte, upload *uploader.Uploader, w *watcher.Watcher, sealedProxy *proxy.Server,
+	restartHarness func(context.Context) error) {
 	tasks, ok := any(adapter).(framework.TaskRunner)
 	if !ok {
 		return
@@ -52,7 +58,7 @@ func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed frame
 	if !ok || res.client == nil || res.agentID == nil {
 		return
 	}
-	svc := merge.New(merge.Deps{
+	deps := merge.Deps{
 		Chain:    res.client,
 		Attestor: merge.HTTPAttestor{URL: cfg.AttestorURL, SealID: cfg.Attestation.SealID, Priv: agentSealPriv},
 		Blobs: func(ctx context.Context, root [32]byte, indexer string) ([]byte, error) {
@@ -72,7 +78,20 @@ func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed frame
 			return upload.ApplyWith(ctx, w.Read(ctx), up)
 		},
 		Funds: upload.FundsFor,
-	})
+		PlanFunds: func(ctx context.Context, up *uploader.UpstreamCommit) (uploader.WalletFunds, uploader.CommitPlan, error) {
+			p, err := upload.PlanCommit(ctx, w.Read(ctx), up)
+			if err != nil {
+				return uploader.WalletFunds{}, p, err
+			}
+			f, err := upload.CommitFunds(ctx, p)
+			return f, p, err
+		},
+		RestartHarness: restartHarness,
+	}
+	if b, ok := any(adapter).(framework.BusyReporter); ok {
+		deps.Busy = b.Busy
+	}
+	svc := merge.New(deps)
 	sealedProxy.SetMergeRecord(framework.StatePath(ownerMergesFile))
 	sealedProxy.SetMerge(svc)
 }

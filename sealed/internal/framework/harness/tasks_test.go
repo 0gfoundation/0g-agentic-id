@@ -183,3 +183,47 @@ func TestRemoveEntry(t *testing.T) {
 		t.Fatal("the framework role was removable")
 	}
 }
+
+func TestBusy_AskTasksAndActivities(t *testing.T) {
+	srv := httptest.NewServer(nil)
+	t.Cleanup(srv.Close)
+	var tasks, activities string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("state") != "queued,working" || r.Header.Get("Authorization") != "Bearer tok" {
+			t.Errorf("tasks asked %s", r.URL.RawQuery)
+		}
+		_, _ = w.Write([]byte(tasks))
+	})
+	mux.HandleFunc("/v1/activities", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("status") != "active" {
+			t.Errorf("activities asked %s", r.URL.RawQuery)
+		}
+		_, _ = w.Write([]byte(activities))
+	})
+	srv.Config.Handler = mux
+	prevT, prevA := tasksBridgeURL, activitiesBridgeURL
+	tasksBridgeURL, activitiesBridgeURL = srv.URL+"/v1/tasks", srv.URL+"/v1/activities"
+	t.Cleanup(func() { tasksBridgeURL, activitiesBridgeURL = prevT, prevA })
+
+	a := New()
+	a.bridgeToken = "tok"
+	for _, tc := range []struct {
+		tasks, activities string
+		want              bool
+	}{
+		{`{"object":"list","data":[]}`, `{"object":"list","data":[]}`, false},
+		{`{"object":"list","data":[{"id":"task-1"}]}`, `{"object":"list","data":[]}`, true},
+		{`{"object":"list","data":[]}`, `{"object":"list","data":[{"id":"resp_1"}]}`, true},
+	} {
+		tasks, activities = tc.tasks, tc.activities
+		got, err := a.Busy(context.Background())
+		if err != nil || got != tc.want {
+			t.Errorf("tasks %s, activities %s: busy %v (%v); want %v", tc.tasks, tc.activities, got, err, tc.want)
+		}
+	}
+	tasks = `not json`
+	if _, err := a.Busy(context.Background()); err == nil {
+		t.Error("an unreadable answer reported an answer")
+	}
+}

@@ -24,6 +24,8 @@ import (
 // a stub.
 var tasksBridgeURL = fmt.Sprintf("http://127.0.0.1:%d/v1/tasks", bridgePort)
 
+var activitiesBridgeURL = fmt.Sprintf("http://127.0.0.1:%d/v1/activities", bridgePort)
+
 // taskHTTPTimeout bounds one call to the task route.
 const taskHTTPTimeout = 30 * time.Second
 
@@ -129,6 +131,34 @@ func reportText(raw json.RawMessage) []string {
 		}
 	}
 	return out
+}
+
+// Busy implements framework.BusyReporter: a task queued or working
+// (GET /v1/tasks?state=queued,working), or any turn, background command or
+// subagent queued or in progress (GET /v1/activities?status=active).
+func (a *Adapter) Busy(ctx context.Context) (bool, error) {
+	for _, target := range []string{
+		tasksBridgeURL + "?state=queued,working&limit=1",
+		activitiesBridgeURL + "?status=active&limit=1",
+	} {
+		status, raw, err := a.taskCall(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			return false, fmt.Errorf("harness.Busy: %w", err)
+		}
+		if status != http.StatusOK {
+			return false, fmt.Errorf("harness.Busy: harness answered %d: %s", status, taskErrorDetail(raw))
+		}
+		var list struct {
+			Data []json.RawMessage `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return false, fmt.Errorf("harness.Busy: %w", err)
+		}
+		if len(list.Data) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ArchiveTask implements framework.TaskRunner: POST /v1/tasks/{id}/archive.

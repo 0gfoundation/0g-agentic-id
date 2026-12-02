@@ -1543,10 +1543,15 @@ func startAgent(
 				cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
 		},
 	})
-	go w.Run(watchCtx)
 	// The owner's upstream merge (POST /_seal/merge; merge.go): adapters
-	// whose framework runs owner tasks.
-	startMerges(cfg, adapter, idata, res, agentSealPriv, upload, w, sealedProxy)
+	// whose framework runs owner tasks. Before the watcher runs: it first
+	// finishes an apply a previous sealed left unended.
+	var restartHarness func(context.Context) error
+	if isLayeredRuntime {
+		restartHarness = mgr.Reload
+	}
+	startMerges(cfg, adapter, idata, res, agentSealPriv, upload, w, sealedProxy, restartHarness)
+	go w.Run(watchCtx)
 	// A stop (shutdown.go) stops the agent before sealed exits. What the
 	// agent changed since its last commit stays on disk for the next boot
 	// (synced.go).

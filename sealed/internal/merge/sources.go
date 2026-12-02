@@ -9,6 +9,7 @@ import (
 
 	"seal-verify/internal/chain"
 	"seal-verify/internal/dataplane"
+	"seal-verify/internal/logger"
 	"seal-verify/internal/manifest"
 	"seal-verify/internal/uploader"
 )
@@ -162,21 +163,28 @@ func (s *Service) readRecord(ctx context.Context) (rec *Record, note string, err
 	if err != nil {
 		return nil, "", fmt.Errorf("read the clone's sealed keys: %w", err)
 	}
+	// A record that cannot be opened (its blob gone from storage, say) is
+	// no reason never to merge again: the merge starts from the clone's
+	// data at its mint, and its commit writes a new record.
+	unreadable := func(err error) (*Record, string, error) {
+		logger.Logf("merge: the clone's upstream record is unreadable: %v", err)
+		return nil, fmt.Sprintf("The clone's upstream record is unreadable (%v), so the merge starts from the clone's data at its mint.", err), nil
+	}
 	sealed, ok := keys[entry.DataHash]
 	if !ok {
-		return nil, "", errors.New("the clone's upstream record has no sealed key")
+		return unreadable(errors.New("it has no sealed key"))
 	}
 	key, err := dataplane.UnsealDataKey(sealed, d.SealPriv)
 	if err != nil {
-		return nil, "", fmt.Errorf("open the clone's upstream record key: %w", err)
+		return unreadable(fmt.Errorf("open its key: %w", err))
 	}
 	pt, err := s.download(ctx, &roleRef{Role: uploader.UpstreamRole, DataHash: entry.DataHash, Key: key, Indexer: indexer})
 	if err != nil {
-		return nil, "", fmt.Errorf("read the clone's upstream record: %w", err)
+		return unreadable(err)
 	}
 	r, err := DecodeRecord(pt)
 	if err != nil {
-		return nil, fmt.Sprintf("The clone's upstream record is unreadable (%v), so the merge starts from the clone's data at its mint.", err), nil
+		return unreadable(err)
 	}
 	return &r, "", nil
 }
