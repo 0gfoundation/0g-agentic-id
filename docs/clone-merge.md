@@ -135,7 +135,7 @@ safety and merges the files both sides changed.
 | Component | Change |
 |---|---|
 | contracts | CloneGate 1.2.0 (owner path, `mergeAllowed`, `recordCloneSource`); StandardCloneAuthorizer 1.1.0 (`canMerge`) for new deployments — the deployed 1.0.0 stays and gives the same merge answer through the `canClone` fallback |
-| attestor | owner-mode clones through `cloneFrom`; lineage backfill at worker start and then every hour (nothing before CloneGate 1.2.0); `POST /merge/keys`: the source's current keys re-sealed to the clone when `mergeAllowed` says yes |
+| attestor | owner-mode clones through `cloneFrom`; lineage backfill at worker start and then every hour (nothing before CloneGate 1.2.0); `POST /merge/keys`: the source's current keys of the tracked roles re-sealed to the clone's current runtime when `mergeAllowed` says yes |
 | sealed | `upstream` item; merge check; pending area and change list; merge commit |
 | 0g-harness | merge background task; tasks that keep no memories (`memory_writes: false`); keeping an upstream memory item's `trusted_by` |
 | SDK / CLI | `mergeUpstream`, `upstreamMergeStatus`, `upstreamOf`; the CLI's `/merge [status]` in an agent's session; "upstream has a newer version" on entering a clone's session, from the source's iData on chain against the clone's `upstream` item (a clone that never merged: against its own iData at mint) |

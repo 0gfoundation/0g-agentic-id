@@ -65,6 +65,9 @@ type world struct {
 	head, mint     uint64
 	historyErr     error
 	keysCalls      int
+	// allRoleKeys: the attestor hands out every role's key, as one from
+	// before it handed out the tracked roles' only.
+	allRoleKeys bool
 
 	files *fakeFiles
 	tasks *fakeTasks
@@ -364,7 +367,8 @@ type fakeAttestor struct{ w *world }
 
 func (a fakeAttestor) CloneGate(context.Context) (common.Address, error) { return a.w.gate, nil }
 
-// MergeKeys re-seals the source's keys to the clone, as the attestor does.
+// MergeKeys re-seals the source's keys to the clone, as the attestor does:
+// the tracked roles' only (every role's with allRoleKeys).
 func (a fakeAttestor) MergeKeys(context.Context) (*KeysAnswer, error) {
 	w := a.w
 	w.mu.Lock()
@@ -373,6 +377,9 @@ func (a fakeAttestor) MergeKeys(context.Context) (*KeysAnswer, error) {
 	ans := &KeysAnswer{Source: big.NewInt(sourceID)}
 	for _, e := range w.source.entries {
 		role, _ := descriptionOf(e.DataDescription, "")
+		if !isTracked(role) && !w.allRoleKeys {
+			continue
+		}
 		sk, err := dataplane.SealDataKey(w.key(role), w.clonePub)
 		if err != nil {
 			return nil, err
@@ -1044,5 +1051,60 @@ func TestMerge_CommitErrorWithTheChainUnreadableKeepsTheFiles(t *testing.T) {
 	}
 	if got := w.files.snapshot(); got[leafRole] != "P1" || got["memory/m.md"] != "M1" {
 		t.Fatalf("files were put back: %v", got)
+	}
+}
+
+// The attestor's answer is paired with the chain by role and dataHash: the
+// tracked roles' keys alone (this attestor), or every role's (an older
+// one); a tracked role without its key, or an entry the chain does not hold
+// as named, is a source that moved between the reads.
+func TestKeysFor(t *testing.T) {
+	desc := func(role string) string { return `{"role":"` + role + `"}` }
+	h := func(b byte) (x [32]byte) { x[0] = b; return }
+	live := []chain.IntelligentData{
+		{DataDescription: desc("framework"), DataHash: h(1)},
+		{DataDescription: desc(leafRole), DataHash: h(2)},
+		{DataDescription: desc("memory/"), DataHash: h(3)},
+		{DataDescription: desc(uploader.UpstreamRole), DataHash: h(4)},
+	}
+	k := func(role string, hash [32]byte, key string) KeyEntry {
+		return KeyEntry{Description: desc(role), DataHash: hash, SealedKey: []byte(key)}
+	}
+	for _, c := range []struct {
+		name string
+		ans  []KeyEntry
+		want map[int]string // nil: not paired
+	}{
+		{"tracked roles only", []KeyEntry{k(leafRole, h(2), "p"), k("memory/", h(3), "m")}, map[int]string{1: "p", 2: "m"}},
+		{"every role", []KeyEntry{k("framework", h(1), "f"), k(leafRole, h(2), "p"), k("memory/", h(3), "m"), k(uploader.UpstreamRole, h(4), "u")}, map[int]string{0: "f", 1: "p", 2: "m", 3: "u"}},
+		{"another order", []KeyEntry{k("memory/", h(3), "m"), k(leafRole, h(2), "p")}, map[int]string{1: "p", 2: "m"}},
+		{"a tracked role without its key", []KeyEntry{k(leafRole, h(2), "p")}, nil},
+		{"another dataHash", []KeyEntry{k(leafRole, h(9), "p"), k("memory/", h(3), "m")}, nil},
+		{"a role the chain does not hold", []KeyEntry{k(leafRole, h(2), "p"), k("memory/", h(3), "m"), k("skills/", h(5), "s")}, nil},
+	} {
+		got, ok := keysFor(c.ans, live)
+		if ok != (c.want != nil) {
+			t.Errorf("%s: ok %v", c.name, ok)
+			continue
+		}
+		if len(got) != len(c.want) {
+			t.Errorf("%s: keys %v, want %v", c.name, got, c.want)
+		}
+		for i, key := range c.want {
+			if string(got[i]) != key {
+				t.Errorf("%s: key %d = %q, want %q", c.name, i, got[i], key)
+			}
+		}
+	}
+}
+
+// An older attestor's answer, every role's key, still merges.
+func TestMerge_AnswerWithEveryRolesKey(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	w.allRoleKeys = true
+	st := w.run()
+	if st.State != StateCommitted || w.commitN != 1 || w.keysCalls != 1 {
+		t.Fatalf("status %+v, commits %d, key reads %d", st, w.commitN, w.keysCalls)
 	}
 }

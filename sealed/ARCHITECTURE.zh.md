@@ -507,9 +507,9 @@ pushManifest(role, plaintext, dataKey, oldChainEntry):
 ```
 checking   GET /config clone_gate_addr(attestor)→ CloneGate.mergeAllowed(clone)
            没有来源、不允许或读取出错 → failed;什么都不解密
-pulling    theirs:attestor POST /merge/keys——源的当前条目，数据密钥重新封给这个
+pulling    theirs:attestor POST /merge/keys——源当前跟踪的那几项，数据密钥重新封给这个
              克隆;agentSeal 签 "MergeKeys.v1:0x<seal>:<ts>"(raw keccak256)——
-             再和链上源的 intelligentDatasOf 核对
+             按角色和 dataHash 逐项对上链上源的 intelligentDatasOf(跟踪的角色缺钥匙:重读)
            克隆的 `upstream` 记录给出相同的 digest → nothing-new;记录打不开(比如它的
              blob 没了)时当作没有记录
            base:记录里的 merged 列表，每个 role 用 theirs 里同一 role 的密钥打开;

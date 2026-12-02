@@ -101,7 +101,8 @@ func (s *Service) fetchTheirs(ctx context.Context, source *big.Int) (*theirsVers
 				return nil, fmt.Errorf("read source agent %s's iData: %w", source, err)
 			}
 		}
-		if !sameEntries(ans.Entries, live) {
+		sealedKeys, ok := keysFor(ans.Entries, live)
+		if !ok {
 			lastErr = fmt.Errorf("source agent %s's iData changed while it was read; run merge again", source)
 			continue
 		}
@@ -113,7 +114,7 @@ func (s *Service) fetchTheirs(ctx context.Context, source *big.Int) (*theirsVers
 			if !isTracked(role) {
 				continue
 			}
-			key, err := dataplane.UnsealDataKey(ans.Entries[i].SealedKey, d.SealPriv)
+			key, err := dataplane.UnsealDataKey(sealedKeys[i], d.SealPriv)
 			if err != nil {
 				return nil, fmt.Errorf("open the source's %s key: %w", role, err)
 			}
@@ -124,20 +125,38 @@ func (s *Service) fetchTheirs(ctx context.Context, source *big.Int) (*theirsVers
 	return nil, lastErr
 }
 
-// sameEntries reports whether the attestor's entries are the chain's, role
-// and dataHash, in order.
-func sameEntries(ans []KeyEntry, live []chain.IntelligentData) bool {
-	if len(ans) != len(live) {
-		return false
+// keysFor pairs the attestor's entries with the source's iData on chain:
+// the sealed key of each entry it names, by that entry's index in live. The
+// attestor hands out the tracked roles' keys only (one from before that
+// hands out every role's). Every entry it names must be on chain with the
+// same role and dataHash, and every tracked role on chain must come with
+// its key; ok is false otherwise (the source committed between the reads).
+func keysFor(ans []KeyEntry, live []chain.IntelligentData) (keys map[int][]byte, ok bool) {
+	type entry struct {
+		role string
+		hash [32]byte
 	}
-	for i := range ans {
-		ar, _ := descriptionOf(ans[i].Description, "")
-		lr, _ := descriptionOf(live[i].DataDescription, "")
-		if ans[i].DataHash != live[i].DataHash || ar != lr {
-			return false
+	onChain := make(map[entry]int, len(live))
+	for i, e := range live {
+		role, _ := descriptionOf(e.DataDescription, "")
+		onChain[entry{role, e.DataHash}] = i
+	}
+	keys = make(map[int][]byte, len(ans))
+	for _, a := range ans {
+		role, _ := descriptionOf(a.Description, "")
+		i, found := onChain[entry{role, a.DataHash}]
+		if !found {
+			return nil, false
+		}
+		keys[i] = a.SealedKey
+	}
+	for i, e := range live {
+		role, _ := descriptionOf(e.DataDescription, "")
+		if _, has := keys[i]; isTracked(role) && !has {
+			return nil, false
 		}
 	}
-	return true
+	return keys, true
 }
 
 // readRecord reads the clone's upstream record from chain: nil when there

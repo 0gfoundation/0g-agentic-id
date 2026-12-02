@@ -584,9 +584,10 @@ starts it with `POST /_seal/merge` and reads it with `GET /_seal/merge`
 ```
 checking   GET /config clone_gate_addr (attestor) → CloneGate.mergeAllowed(clone)
            no source, not allowed, or a read error → failed; nothing is decrypted
-pulling    theirs: attestor POST /merge/keys — the source's current entries, data keys
-             re-sealed to this clone; agentSeal-signed "MergeKeys.v1:0x<seal>:<ts>"
-             (raw keccak256) — checked against the source's intelligentDatasOf on chain
+pulling    theirs: attestor POST /merge/keys — the source's current tracked roles,
+             data keys re-sealed to this clone; agentSeal-signed "MergeKeys.v1:0x<seal>:<ts>"
+             (raw keccak256) — each paired with the source's intelligentDatasOf on
+             chain by role and dataHash (a tracked role without its key: read again)
            the clone's `upstream` record names the same digest → nothing-new; a
              record that cannot be opened (its blob gone, say) counts as none
            base: the record's merged list, each role opened with theirs' key for that
