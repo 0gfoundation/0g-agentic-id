@@ -244,8 +244,8 @@ defense-in-depth).
     The worker mints via `CloneGate.cloneFrom` with `caller` = that owner
     (CloneGate 1.2.0 allows the source's current owner without a policy and
     records lineage); against an older gate or with none configured, via
-    `registerWithSeal`. At every start the worker records, through
-    `recordCloneSource`, the source of earlier owner-mode clones that have
+    `registerWithSeal`. At start and then every hour the worker records,
+    through `recordCloneSource`, the source of owner-mode clones that have
     none (nothing before the gate is 1.2.0).
   - **Contract mode** (marketplace fork) — the BUYER signs a
     `AgenticID.CloneContract.v1` intent whose canonical binds

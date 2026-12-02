@@ -187,25 +187,37 @@ async fn main() -> anyhow::Result<()> {
         ),
     };
 
-    // Lineage backfill for owner-mode clones minted before CloneGate 1.2.0
-    // (docs/clone-merge.md): runs at every start, does nothing before the
-    // gate is 1.2.0 or once every clone has its source.
+    // Lineage backfill for owner-mode clones without a recorded source
+    // (docs/clone-merge.md): at start and then every hour, so a gate
+    // upgraded after this start, a failed record and a clone minted through
+    // registerWithSeal are all picked up. Nothing is done before the gate is
+    // 1.2.0; once every clone has its source a run only reads.
     {
         let chain = ctx.chain.clone();
         let deployments = ctx.deployments.clone();
         tokio::spawn(async move {
-            match lineage::backfill_clone_lineage(chain.as_ref(), deployments.as_ref()).await {
-                Ok(None) => tracing::info!(
-                    "clone lineage backfill: CloneGate before 1.2.0 or not configured, nothing to do"
-                ),
-                Ok(Some(r)) => tracing::info!(
-                    recorded = r.recorded,
-                    already = r.already,
-                    skipped = r.skipped,
-                    failed = r.failed,
-                    "clone lineage backfill finished"
-                ),
-                Err(e) => tracing::error!(error = %e, "clone lineage backfill failed"),
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                every.tick().await;
+                match lineage::backfill_clone_lineage(chain.as_ref(), deployments.as_ref()).await
+                {
+                    Ok(None) => tracing::debug!(
+                        "clone lineage backfill: CloneGate before 1.2.0 or not configured, nothing to do"
+                    ),
+                    Ok(Some(r)) if r.recorded == 0 && r.failed == 0 => tracing::debug!(
+                        already = r.already,
+                        skipped = r.skipped,
+                        "clone lineage backfill: nothing to record"
+                    ),
+                    Ok(Some(r)) => tracing::info!(
+                        recorded = r.recorded,
+                        already = r.already,
+                        skipped = r.skipped,
+                        failed = r.failed,
+                        "clone lineage backfill finished"
+                    ),
+                    Err(e) => tracing::error!(error = %e, "clone lineage backfill failed"),
+                }
             }
         });
     }

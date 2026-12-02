@@ -2,9 +2,10 @@
 //!
 //! Before CloneGate 1.2.0 the owner mode minted clones through
 //! `registerWithSeal`, which records no source; a clone without a recorded
-//! source cannot merge its upstream. At every start the worker records each
-//! such clone's source through `CloneGate.recordCloneSource`. Before the gate
-//! is 1.2.0 it does nothing; once every clone has its source it only reads.
+//! source cannot merge its upstream. At start and then every hour the worker
+//! records each such clone's source through `CloneGate.recordCloneSource`.
+//! Before the gate is 1.2.0 it does nothing; once every clone has its source
+//! it only reads.
 //!
 //! Which clones: every deployment row carrying an owner-mode clone recipe
 //! (`clone_params`, written since issue #147) that is minted, whose source
@@ -52,9 +53,13 @@ pub async fn backfill_clone_lineage(
         let Some(params) = &d.clone_params else {
             continue;
         };
-        let caller = match &params.authorization {
+        let caller = match params
+            .authorization
+            .clone()
+            .with_owner_signer(params.owner_signer)
+        {
             JobCloneAuth::Owner => Address::ZERO,
-            JobCloneAuth::OwnerSigned { signer } => *signer,
+            JobCloneAuth::OwnerSigned { signer } => signer,
             JobCloneAuth::Contract { .. } => continue,
         };
         let (Some(clone_id), Some(Some(source_id))) =
@@ -125,6 +130,7 @@ mod tests {
             description: String::new(),
             image: None,
             authorization,
+            owner_signer: None,
         });
         d
     }

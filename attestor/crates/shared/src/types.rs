@@ -780,6 +780,7 @@ mod tests {
                 description: String::new(),
                 image: None,
                 authorization: JobCloneAuth::default(),
+                owner_signer: None,
             },
         ];
         for job in jobs {
@@ -801,6 +802,7 @@ mod tests {
             description: "d".into(),
             image: None,
             authorization: JobCloneAuth::Owner,
+            owner_signer: None,
         };
         let json = serde_json::to_string(&p).unwrap();
         let back: JobPayload = serde_json::from_str(&json).unwrap();
@@ -821,6 +823,59 @@ mod tests {
             }
             other => panic!("expected Clone, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_owner_clone_with_its_signer_is_read_by_an_attestor_from_before_the_merge() {
+        // The shape an attestor from before the clone merge parses: owner and
+        // contract modes only, no owner_signer.
+        #[allow(dead_code)]
+        #[derive(Deserialize)]
+        enum OldAuth {
+            Owner,
+            Contract {
+                authorizer: Address,
+                auth_data: Bytes,
+                caller: Address,
+            },
+        }
+        #[allow(dead_code)]
+        #[derive(Deserialize)]
+        struct OldRecipe {
+            source_seal_id: SealId,
+            name: String,
+            description: String,
+            #[serde(default)]
+            image: Option<String>,
+            #[serde(default = "old_owner")]
+            authorization: OldAuth,
+        }
+        fn old_owner() -> OldAuth {
+            OldAuth::Owner
+        }
+        let signer = Address::from([7u8; 20]);
+        let recipe = CloneRetryParams {
+            source_seal_id: B256::repeat_byte(2),
+            name: "Sage".into(),
+            description: "d".into(),
+            image: None,
+            authorization: JobCloneAuth::Owner,
+            owner_signer: Some(signer),
+        };
+        let json = serde_json::to_value(&recipe).unwrap();
+        assert!(!json.to_string().contains("OwnerSigned"));
+        let old: OldRecipe = serde_json::from_value(json.clone()).unwrap();
+        assert!(matches!(old.authorization, OldAuth::Owner));
+        let back: CloneRetryParams = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            back.authorization.with_owner_signer(back.owner_signer),
+            JobCloneAuth::OwnerSigned { signer }
+        );
+        assert_eq!(
+            JobCloneAuth::Owner.with_owner_signer(None),
+            JobCloneAuth::Owner,
+            "no signer recorded: legacy owner mode"
+        );
     }
 
     #[test]
@@ -930,6 +985,7 @@ mod tests {
                     description: "d".into(),
                     image: None,
                     authorization: JobCloneAuth::Owner,
+                    owner_signer: None,
                 },
                 None,
             ),
@@ -1681,6 +1737,9 @@ pub enum JobPayload {
         /// Defaults to owner mode for pre-existing serialized jobs.
         #[serde(default)]
         authorization: JobCloneAuth,
+        /// Owner mode: the source owner who signed (`JobCloneAuth::with_owner_signer`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_signer: Option<Address>,
     },
 }
 
@@ -1772,14 +1831,19 @@ pub struct AbandonedStages {
 
 /// Mint-path selector carried on `JobPayload::Clone` (issue #133).
 ///
-/// - `OwnerSigned` — owner mode: the source owner's EIP-191 signature,
-///   verified at the route against live `ownerOf`. Mints through CloneGate
-///   `cloneFrom` with `caller = signer` (CloneGate 1.2.0 allows the source's
-///   current owner without a policy and records lineage); against an older
-///   gate, or with no gate configured, through `registerWithSeal`.
-/// - `Owner` — LEGACY(pre-clone-merge): owner mode accepted before the
-///   signer was recorded. Mints through `registerWithSeal`, no lineage (the
-///   lineage backfill records it later).
+/// - `Owner` — owner mode: the source owner's EIP-191 signature, verified at
+///   the route against live `ownerOf`. The signer travels beside it, in the
+///   job's and the recipe's `owner_signer`, so an attestor from before the
+///   clone merge still reads the job and the row (as plain owner mode).
+/// - `OwnerSigned` — owner mode with its signer, the form the worker acts on
+///   (`with_owner_signer`): mints through CloneGate `cloneFrom` with
+///   `caller = signer` (CloneGate 1.2.0 allows the source's current owner
+///   without a policy and records lineage); against an older gate, or with no
+///   gate configured, through `registerWithSeal`. Never written: the dev
+///   test image of 2026-12-01 wrote it, and those rows are still read.
+///   `Owner` without a signer (accepted before the signer was recorded)
+///   mints through `registerWithSeal`, no lineage (the lineage backfill
+///   records it later).
 /// - `Contract` — the marketplace path: mint via CloneGate `cloneFrom`, whose
 ///   on-chain policy consult is ATOMIC with the mint (the authoritative
 ///   gate; the route's eth_call pre-check was UX only). Carries the policy
@@ -1804,6 +1868,17 @@ pub enum JobCloneAuth {
     },
 }
 
+impl JobCloneAuth {
+    /// The form the worker acts on: `Owner` with the signer carried beside it
+    /// becomes `OwnerSigned`; anything else stays as it is.
+    pub fn with_owner_signer(self, owner_signer: Option<Address>) -> Self {
+        match (self, owner_signer) {
+            (Self::Owner, Some(signer)) => Self::OwnerSigned { signer },
+            (other, _) => other,
+        }
+    }
+}
+
 impl Default for JobCloneAuth {
     fn default() -> Self {
         Self::Owner
@@ -1824,4 +1899,7 @@ pub struct CloneRetryParams {
     pub image: Option<String>,
     #[serde(default)]
     pub authorization: JobCloneAuth,
+    /// Owner mode: the source owner who signed (`JobCloneAuth::with_owner_signer`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_signer: Option<Address>,
 }

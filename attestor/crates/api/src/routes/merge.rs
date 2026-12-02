@@ -9,8 +9,10 @@
 //!
 //! Gate: CloneGate `mergeAllowed(clone)` read live — the same verdict the
 //! clone's sealed checks before it pulls. The caller proves it is the clone's
-//! sealed with an agentSeal signature (`auth::merge`); the keys come back
-//! sealed to that agentSeal, so only the clone's sealed can open them.
+//! sealed with an agentSeal signature (`auth::merge`) from the runtime the
+//! attestor holds current for the clone (`status::current_runtime`); the keys
+//! come back sealed to that agentSeal, so only the clone's sealed can open
+//! them. Only the roles a merge takes are handed out.
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -38,6 +40,19 @@ pub async fn handle_keys(
         state.crypto.as_ref(),
     )
     .map_err(|e| ApiError::unauthorized(format!("agent_seal_signature: {e}")))?;
+    // Every container ever spawned for the seal holds its agentSeal key:
+    // only the runtime current for the clone's owner gets keys.
+    match super::status::current_runtime(&state, &clone).await? {
+        super::status::RuntimeCheck::Current => {}
+        super::status::RuntimeCheck::NoSandbox => {
+            return Err(ApiError::forbidden(
+                "no sandbox on record for this seal: not the clone's current runtime",
+            ))
+        }
+        super::status::RuntimeCheck::RevokedBoot => {
+            return Err(ApiError::forbidden("the clone's boot was revoked"))
+        }
+    }
     let clone_agent_id = clone
         .agent_id
         .ok_or_else(|| ApiError::bad_request("clone is not minted yet"))?;
@@ -88,6 +103,11 @@ pub async fn handle_keys(
     }
     let mut entries = Vec::with_capacity(idatas.len());
     for (d, sk) in idatas.into_iter().zip(sealed.iter()) {
+        // Only the roles a merge takes; the framework and legacy config
+        // roles (which can hold the source owner's settings) stay out.
+        if !is_merged_role(&d.description) {
+            continue;
+        }
         let data_key = state
             .crypto
             .ecies_decrypt(sk, &source_kp.priv_key)
@@ -112,6 +132,16 @@ pub async fn handle_keys(
         source_agent_id,
         entries,
     }))
+}
+
+/// The roles an upstream merge takes (sealed `merge.TrackedRoles`).
+const MERGED_ROLES: [&str; 4] = ["APPEND_SYSTEM.md", "skills/", "memory/", "memory-public/"];
+
+fn is_merged_role(description: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(description)
+        .ok()
+        .and_then(|v| v.get("role").and_then(|r| r.as_str()).map(str::to_owned))
+        .is_some_and(|role| MERGED_ROLES.contains(&role.as_str()))
 }
 
 #[cfg(test)]
@@ -156,15 +186,22 @@ mod tests {
         let mut clone = deployment_fixture(CLONE_SEAL);
         clone.agent_seal_addr = clone_kp.address;
         clone.agent_id = Some(U256::from(6u64));
+        clone.sandbox_id = Some("sbx-clone".into());
         deployments.seed(clone);
 
         let sealed = crypto.ecies_encrypt(&DATA_KEY, &source_kp.pub_key).unwrap();
         chain.seed_idata(
-            vec![IntelligentData {
-                description: r#"{"role":"skills"}"#.into(),
-                data_hash: B256::repeat_byte(0x33),
-            }],
-            vec![Bytes::from(sealed)],
+            vec![
+                IntelligentData {
+                    description: r#"{"role":"skills/"}"#.into(),
+                    data_hash: B256::repeat_byte(0x33),
+                },
+                IntelligentData {
+                    description: r#"{"role":"config.yaml"}"#.into(),
+                    data_hash: B256::repeat_byte(0x44),
+                },
+            ],
+            vec![Bytes::from(sealed.clone()), Bytes::from(sealed)],
         );
 
         let state = AppState {
@@ -213,8 +250,8 @@ mod tests {
 
         let Json(resp) = call(&s, request(&s.clone_kp.priv_key)).await.unwrap();
         assert_eq!(resp.source_agent_id, U256::from(5u64));
-        assert_eq!(resp.entries.len(), 1);
-        assert_eq!(resp.entries[0].data_description, r#"{"role":"skills"}"#);
+        assert_eq!(resp.entries.len(), 1, "config roles are not handed out");
+        assert_eq!(resp.entries[0].data_description, r#"{"role":"skills/"}"#);
         assert_eq!(resp.entries[0].data_hash, B256::repeat_byte(0x33));
         let key = s
             .state
@@ -256,5 +293,24 @@ mod tests {
         stale.timestamp -= 3_600;
         let e = call(&s, stale).await.unwrap_err();
         assert_eq!(e.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn refused_to_a_runtime_that_is_not_current() {
+        let s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+
+        // No sandbox on record: a ghost container signed.
+        let mut ghost = s.state.deployments.get(CLONE_SEAL).await.unwrap().unwrap();
+        ghost.sandbox_id = None;
+        let deployments = Arc::new(InMemoryDeploymentRepo::new());
+        deployments.seed(s.state.deployments.get(SOURCE_SEAL).await.unwrap().unwrap());
+        deployments.seed(ghost);
+        let mut state = s.state.clone();
+        state.deployments = deployments;
+        let e = handle_keys(State(state), Json(request(&s.clone_kp.priv_key)))
+            .await
+            .unwrap_err();
+        assert_eq!(e.status, StatusCode::FORBIDDEN);
     }
 }

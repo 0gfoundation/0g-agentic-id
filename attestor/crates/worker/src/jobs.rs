@@ -12,10 +12,10 @@ use attestor_shared::{
     oss::OssClient,
     runtime_creates::{PendingRuntimeCreate, RuntimeCreateRepo},
     sandbox::{envelope_names_sandbox, SandboxError, NOT_CURRENT_SANDBOX},
-    AgentId, ChainClient, CloneFromParams, CloneRetryParams, Config, CryptoModule, DeploymentRepo,
-    EventBus, IDataArtifact, IDataInput, IntelligentData, JobCloneAuth, JobId, JobPayload,
-    JobQueue, MintParams, ReapCause, ReapedJob, SandboxClient, SandboxEnvelope, SealId,
-    StageStatus, StorageClient, StorageRoot, WsEvent,
+    AgentId, AgentSealKeyPair, ChainClient, CloneFromParams, CloneRetryParams, Config,
+    CryptoModule, DeploymentRepo, EventBus, IDataArtifact, IDataInput, IntelligentData,
+    JobCloneAuth, JobId, JobPayload, JobQueue, MintParams, ReapCause, ReapedJob, SandboxClient,
+    SandboxEnvelope, SealId, StageStatus, StorageClient, StorageRoot, WsEvent,
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use std::sync::Arc;
@@ -1029,6 +1029,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             description,
             image,
             authorization,
+            owner_signer,
         } => {
             handle_clone(
                 ctx,
@@ -1038,7 +1039,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 name,
                 description,
                 image,
-                authorization,
+                authorization.with_owner_signer(owner_signer),
             )
             .await
         }
@@ -1181,7 +1182,7 @@ async fn handle_resume_deploy(
                 cp.name,
                 cp.description,
                 cp.image,
-                cp.authorization,
+                cp.authorization.with_owner_signer(cp.owner_signer),
             )
             .await;
         }
@@ -2074,6 +2075,138 @@ async fn handle_clone(
         .agent_id
         .ok_or_else(|| anyhow::anyhow!("clone: source is not minted"))?;
 
+    let new_kp = ctx.crypto.derive_agent_seal(new_seal_id).await?;
+    let (idatas, sealed_keys) =
+        read_and_reseal(ctx, new_seal_id, source_agent_id, source_seal_id, &new_kp).await?;
+
+    // Stub card (UI/recovery fallback); run_phase2 overwrites it with the full
+    // AgentCard. The clone's iData is authoritative on chain — we deliberately
+    // do NOT persist an i_data snapshot in the clone's deployment row.
+    let stub_card = serde_json::json!({
+        "name": name,
+        "description": description,
+        "image": image,
+    });
+    ctx.deployments
+        .set_agent_uri_and_card(new_seal_id, String::new(), stub_card)
+        .await?;
+
+    // Storage reuses the source's on-chain roots — nothing to upload, so mark
+    // Confirmed directly (no run_storage_track).
+    let now = Utc::now();
+    ctx.deployments
+        .set_storage_stage(new_seal_id, StageStatus::Confirmed { at: now })
+        .await?;
+    ctx.events
+        .publish(WsEvent::StorageConfirmed {
+            seal_id: new_seal_id,
+        })
+        .await?;
+
+    // Mint the clone to the target owner. Owner mode: the source's CURRENT
+    // on-chain iData (descriptions + dataHashes) with keys re-sealed to the
+    // clone's agentSeal, via registerWithSeal. Contract mode: the same
+    // artifacts via the policy-gated cloneFrom — the on-chain authorizer
+    // consult is atomic with the mint, and the dataHashes we submit (read
+    // live above, re-sealed just now) must match on-chain storage at mint
+    // time or the tx reverts (stale re-seal → clean failure).
+    // Owner mode mints through CloneGate when the gate has the owner path
+    // (1.2.0+: the source's current owner needs no policy, and the clone
+    // gets lineage); otherwise — no gate, an older gate, or a legacy job
+    // without the signer — through registerWithSeal, and the lineage
+    // backfill records the source later.
+    match authorization {
+        JobCloneAuth::Owner | JobCloneAuth::OwnerSigned { .. } => {
+            let signer = match authorization {
+                JobCloneAuth::OwnerSigned { signer } if owner_clone_through_gate(ctx).await => {
+                    Some(signer)
+                }
+                _ => None,
+            };
+            match signer {
+                Some(caller) => {
+                    let (idatas, sealed_keys) = fresh_for_clone_from(
+                        ctx,
+                        new_seal_id,
+                        source_agent_id,
+                        source_seal_id,
+                        &new_kp,
+                        (idatas, sealed_keys),
+                    )
+                    .await?;
+                    let clone_params = CloneFromParams {
+                        source_agent_id,
+                        to: target_owner,
+                        data_hashes: idatas.iter().map(|d| d.data_hash).collect(),
+                        sealed_keys,
+                        agent_seal: new_kp.address,
+                        seal_id: new_seal_id,
+                        caller,
+                        authorizer: Address::ZERO,
+                        auth_data: Bytes::new(),
+                    };
+                    run_clone_from_track(ctx, new_seal_id, clone_params).await?;
+                }
+                None => {
+                    let mint_params = MintParams {
+                        to: target_owner,
+                        agent_uri: String::new(),
+                        metadata: Vec::new(),
+                        intelligent_datas: idatas,
+                        sealed_keys,
+                        agent_seal: new_kp.address,
+                        seal_id: new_seal_id,
+                    };
+                    run_mint_track(ctx, new_seal_id, mint_params).await?;
+                }
+            }
+        }
+        JobCloneAuth::Contract {
+            authorizer,
+            auth_data,
+            caller,
+        } => {
+            let (idatas, sealed_keys) = fresh_for_clone_from(
+                ctx,
+                new_seal_id,
+                source_agent_id,
+                source_seal_id,
+                &new_kp,
+                (idatas, sealed_keys),
+            )
+            .await?;
+            let clone_params = CloneFromParams {
+                source_agent_id,
+                to: target_owner,
+                data_hashes: idatas.iter().map(|d| d.data_hash).collect(),
+                sealed_keys,
+                agent_seal: new_kp.address,
+                seal_id: new_seal_id,
+                caller,
+                authorizer,
+                auth_data,
+            };
+            run_clone_from_track(ctx, new_seal_id, clone_params).await?;
+        }
+    }
+
+    // Identity finalize (card + setAgentURI, empty url). Container never
+    // runs → clone lands Offline; target owner brings it online later.
+    run_phase2(ctx, new_seal_id, &name, &description, image.as_deref()).await?;
+
+    Ok(())
+}
+
+/// The source's current iData and sealed keys read from chain, with every
+/// data key re-sealed to the clone's agentSeal. A re-seal failure marks the
+/// clone's mint failed.
+async fn read_and_reseal(
+    ctx: &Ctx,
+    new_seal_id: SealId,
+    source_agent_id: AgentId,
+    source_seal_id: SealId,
+    new_kp: &AgentSealKeyPair,
+) -> anyhow::Result<(Vec<IntelligentData>, Vec<Bytes>)> {
     // Read the AUTHORITATIVE current iData + sealed keys from CHAIN — not the
     // attestor DB snapshot, which is frozen at deploy time and goes stale once
     // the agent evolves its iData on chain (0g-agentic-id#27). The clone must
@@ -2090,8 +2223,6 @@ async fn handle_clone(
             sealed.len()
         );
     }
-
-    let new_kp = ctx.crypto.derive_agent_seal(new_seal_id).await?;
 
     // Re-seal every dataKey from the source agentSeal to the clone's new
     // agentSeal (KMS re-derives the source priv to unseal). Storage roots and
@@ -2132,106 +2263,43 @@ async fn handle_clone(
             anyhow::bail!(reason);
         }
     };
+    Ok((idatas, sealed_keys))
+}
 
-    // Stub card (UI/recovery fallback); run_phase2 overwrites it with the full
-    // AgentCard. The clone's iData is authoritative on chain — we deliberately
-    // do NOT persist an i_data snapshot in the clone's deployment row.
-    let stub_card = serde_json::json!({
-        "name": name,
-        "description": description,
-        "image": image,
-    });
-    ctx.deployments
-        .set_agent_uri_and_card(new_seal_id, String::new(), stub_card)
-        .await?;
+/// How many times a cloneFrom mint re-reads the source when its iData moved
+/// since the read: CloneGate reverts a mint whose dataHashes are not the
+/// source's live ones, and an active source commits every few minutes.
+const CLONE_FROM_FRESH_READS: usize = 2;
 
-    // Storage reuses the source's on-chain roots — nothing to upload, so mark
-    // Confirmed directly (no run_storage_track).
-    let now = Utc::now();
-    ctx.deployments
-        .set_storage_stage(new_seal_id, StageStatus::Confirmed { at: now })
-        .await?;
-    ctx.events
-        .publish(WsEvent::StorageConfirmed {
-            seal_id: new_seal_id,
-        })
-        .await?;
-
-    // Mint the clone to the target owner. Owner mode: the source's CURRENT
-    // on-chain iData (descriptions + dataHashes) with keys re-sealed to the
-    // clone's agentSeal, via registerWithSeal. Contract mode: the same
-    // artifacts via the policy-gated cloneFrom — the on-chain authorizer
-    // consult is atomic with the mint, and the dataHashes we submit (read
-    // live above, re-sealed just now) must match on-chain storage at mint
-    // time or the tx reverts (stale re-seal → clean failure).
-    let data_hashes: Vec<B256> = idatas.iter().map(|d| d.data_hash).collect();
-    // Owner mode mints through CloneGate when the gate has the owner path
-    // (1.2.0+: the source's current owner needs no policy, and the clone
-    // gets lineage); otherwise — no gate, an older gate, or a legacy job
-    // without the signer — through registerWithSeal, and the lineage
-    // backfill records the source later.
-    match authorization {
-        JobCloneAuth::Owner | JobCloneAuth::OwnerSigned { .. } => {
-            let signer = match authorization {
-                JobCloneAuth::OwnerSigned { signer } if owner_clone_through_gate(ctx).await => {
-                    Some(signer)
-                }
-                _ => None,
-            };
-            match signer {
-                Some(caller) => {
-                    let clone_params = CloneFromParams {
-                        source_agent_id,
-                        to: target_owner,
-                        data_hashes,
-                        sealed_keys,
-                        agent_seal: new_kp.address,
-                        seal_id: new_seal_id,
-                        caller,
-                        authorizer: Address::ZERO,
-                        auth_data: Bytes::new(),
-                    };
-                    run_clone_from_track(ctx, new_seal_id, clone_params).await?;
-                }
-                None => {
-                    let mint_params = MintParams {
-                        to: target_owner,
-                        agent_uri: String::new(),
-                        metadata: Vec::new(),
-                        intelligent_datas: idatas,
-                        sealed_keys,
-                        agent_seal: new_kp.address,
-                        seal_id: new_seal_id,
-                    };
-                    run_mint_track(ctx, new_seal_id, mint_params).await?;
-                }
-            }
+/// Before a cloneFrom mint: when the source committed since `prepared` was
+/// read, read and re-seal again (at most CLONE_FROM_FRESH_READS times), so
+/// the mint carries the source's live dataHashes.
+async fn fresh_for_clone_from(
+    ctx: &Ctx,
+    new_seal_id: SealId,
+    source_agent_id: AgentId,
+    source_seal_id: SealId,
+    new_kp: &AgentSealKeyPair,
+    mut prepared: (Vec<IntelligentData>, Vec<Bytes>),
+) -> anyhow::Result<(Vec<IntelligentData>, Vec<Bytes>)> {
+    for _ in 0..CLONE_FROM_FRESH_READS {
+        let live = ctx.chain.intelligent_datas_of(source_agent_id).await?;
+        let same = live.len() == prepared.0.len()
+            && live
+                .iter()
+                .zip(&prepared.0)
+                .all(|(a, b)| a.data_hash == b.data_hash);
+        if same {
+            break;
         }
-        JobCloneAuth::Contract {
-            authorizer,
-            auth_data,
-            caller,
-        } => {
-            let clone_params = CloneFromParams {
-                source_agent_id,
-                to: target_owner,
-                data_hashes: data_hashes,
-                sealed_keys,
-                agent_seal: new_kp.address,
-                seal_id: new_seal_id,
-                caller,
-                authorizer,
-                auth_data,
-            };
-            run_clone_from_track(ctx, new_seal_id, clone_params).await?;
-        }
+        tracing::info!(
+            ?new_seal_id,
+            "clone: the source committed since it was read; reading it again"
+        );
+        prepared =
+            read_and_reseal(ctx, new_seal_id, source_agent_id, source_seal_id, new_kp).await?;
     }
-
-    // Identity finalize (card + setAgentURI, empty url). Container never
-    // runs → clone lands Offline; target owner brings it online later.
-    run_phase2(ctx, new_seal_id, &name, &description, image.as_deref()).await?;
-
-    Ok(())
+    Ok(prepared)
 }
 
 /// Whether owner-mode clones mint through CloneGate `cloneFrom`: a gate is
@@ -3293,6 +3361,7 @@ mod tests {
                 description: "d".into(),
                 image: None,
                 authorization,
+                owner_signer: None,
             }),
             phase: derive_phase(
                 &StageStatus::Confirmed { at: now },
@@ -4625,6 +4694,58 @@ mod tests {
         .await
         .expect("owner clone must succeed");
         (t, signer, target)
+    }
+
+    #[tokio::test]
+    async fn a_clone_from_mint_reads_the_source_again_when_it_moved() {
+        let t = make_test_ctx();
+        let source_seal = B256::repeat_byte(0x11);
+        let new_seal = B256::repeat_byte(0x22);
+        let source_kp = t.ctx.crypto.derive_agent_seal(source_seal).await.unwrap();
+        let new_kp = t.ctx.crypto.derive_agent_seal(new_seal).await.unwrap();
+        let sealed = t
+            .ctx
+            .crypto
+            .ecies_encrypt(&[0x9u8; 32], &source_kp.pub_key)
+            .unwrap();
+        // On chain now: the version the source committed after the read.
+        t.chain.seed_idata(
+            vec![IntelligentData {
+                description: "{}".into(),
+                data_hash: B256::repeat_byte(0x44),
+            }],
+            vec![Bytes::from(sealed.clone())],
+        );
+        let read_before = (
+            vec![IntelligentData {
+                description: "{}".into(),
+                data_hash: B256::repeat_byte(0x33),
+            }],
+            vec![Bytes::from(sealed)],
+        );
+        let (idatas, keys) = fresh_for_clone_from(
+            &t.ctx,
+            new_seal,
+            U256::from(5u64),
+            source_seal,
+            &new_kp,
+            read_before,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            idatas[0].data_hash,
+            B256::repeat_byte(0x44),
+            "the live version"
+        );
+        assert_eq!(
+            t.ctx
+                .crypto
+                .ecies_decrypt(&keys[0], &new_kp.priv_key)
+                .unwrap(),
+            vec![0x9u8; 32],
+            "re-sealed to the clone"
+        );
     }
 
     #[tokio::test]

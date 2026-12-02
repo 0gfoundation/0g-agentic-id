@@ -58,8 +58,9 @@ seal）。seal 私钥只在 sealed 手里，agent 以另一个用户运行，读
 任何上游版本前执行 `mergeAllowed`，不需要换钥匙。
 
 上游在克隆之后新加的项，克隆体没有对应的钥匙。克隆体的 sealed 调 attestor 的
-`POST /merge/keys`：attestor 做同样的 `mergeAllowed` 检查后，把来源当前的钥匙重新封给
-克隆体的 seal。上游不需要在线。
+`POST /merge/keys`：attestor 做同样的 `mergeAllowed` 检查后，把来源当前跟踪的那几项的
+钥匙重新封给克隆体的 seal，而且只给克隆体当前的运行环境（前任主人或已撤销的 operator
+留下的容器拿不到）。上游不需要在线。
 
 ## 合并流程
 
@@ -98,7 +99,7 @@ seal）。seal 私钥只在 sealed 手里，agent 以另一个用户运行，读
 | 部分 | 改动 |
 |---|---|
 | 合约 | CloneGate 1.2.0（主人路径、`mergeAllowed`、`recordCloneSource`）；StandardCloneAuthorizer 1.1.0（`canMerge`）用于新部署——已部署的 1.0.0 继续用，经 `canClone` 回退给出同样的合并答案 |
-| attestor | 主人模式克隆改走 `cloneFrom`；worker 每次启动时补记血统（CloneGate 1.2.0 之前不做）；`POST /merge/keys`：`mergeAllowed` 同意时把来源当前的钥匙重新封给克隆体 |
+| attestor | 主人模式克隆改走 `cloneFrom`；worker 启动时和之后每小时补记血统（CloneGate 1.2.0 之前不做）；`POST /merge/keys`：`mergeAllowed` 同意时把来源当前的钥匙重新封给克隆体 |
 | sealed | `upstream` 项；合并检查；待处理区和改动清单；合并提交 |
 | 0g-harness | 合并后台任务；保留上游记忆条目的 `trusted_by` |
 | SDK / CLI | `mergeUpstream`、`upstreamMergeStatus`、`upstreamOf`；CLI 在 agent 会话里的 `/merge [status]`；进入克隆体的会话时，对比来源链上的 iData 和克隆体的 `upstream` 项，显示"上游有新版本" |

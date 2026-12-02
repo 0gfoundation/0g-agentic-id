@@ -82,6 +82,8 @@ pub async fn handle(
     let billing_party;
     // Contract-mode policy context recorded onto the job (see header).
     let job_authorization;
+    // Owner mode: the source owner who signed, carried beside the mode.
+    let mut owner_signer: Option<alloy::primitives::Address> = None;
 
     match req.authorization.as_ref() {
         None => {
@@ -96,7 +98,8 @@ pub async fn handle(
             verify_clone_signature(&req, owner, state.crypto.as_ref())
                 .map_err(|e| ApiError::unauthorized(format!("owner_signature: {e}")))?;
             billing_party = owner;
-            job_authorization = JobCloneAuth::OwnerSigned { signer: owner };
+            job_authorization = JobCloneAuth::Owner;
+            owner_signer = Some(owner);
         }
         Some(attestor_shared::CloneAuthorization::Contract { auth_data, .. }) => {
             // ── contract mode (marketplace fork, issue #133) ──────────────
@@ -240,6 +243,7 @@ pub async fn handle(
             description: description.clone(),
             image: image.clone(),
             authorization: job_authorization.clone(),
+            owner_signer,
         }),
         phase: derive_phase(
             &StageStatus::NotStarted,
@@ -276,6 +280,7 @@ pub async fn handle(
             description,
             image,
             authorization: job_authorization,
+            owner_signer,
         })
         .await?;
     tracing::info!(?new_seal_id, "CloneJob enqueued");

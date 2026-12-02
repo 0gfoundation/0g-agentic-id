@@ -36,7 +36,7 @@ pub fn verify_merge_keys_request(
     now_unix: i64,
     crypto: &dyn CryptoModule,
 ) -> anyhow::Result<()> {
-    if (now_unix - req.timestamp).abs() > MERGE_KEYS_MAX_SKEW_SECS {
+    if now_unix.abs_diff(req.timestamp) > MERGE_KEYS_MAX_SKEW_SECS.unsigned_abs() {
         anyhow::bail!(
             "timestamp {} is more than {MERGE_KEYS_MAX_SKEW_SECS}s from the attestor clock",
             req.timestamp
@@ -114,6 +114,10 @@ mod tests {
             &crypto
         )
         .is_err());
+
+        let mut extreme = req.clone();
+        extreme.timestamp = i64::MIN;
+        assert!(verify_merge_keys_request(&extreme, signer.address(), 1_000, &crypto).is_err());
 
         let mut moved = req.clone();
         moved.seal_id = B256::repeat_byte(2);
