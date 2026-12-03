@@ -123,6 +123,48 @@ func TestMerge_AnApplyStoppedBeforeItsCommitGoesBack(t *testing.T) {
 	}
 }
 
+// A commit carrying the record alone (no unit written) cut off mid-way is
+// checked against the chain at the next start too: landed, the merge is
+// committed.
+func TestMerge_ARecordOnlyCommitCutOffIsSettled(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	// The agent keeps the clone's version of every unit: nothing is written.
+	w.tasks.agent = func(spec framework.TaskSpec) {
+		l := newLayout(spec.Metadata["merge_id"], w.tasks.home)
+		for _, u := range []struct{ role, path, content string }{
+			{leafRole, "", "P0"}, {"memory/", "m.md", "M0"},
+		} {
+			if err := os.WriteFile(l.result(u.role, u.path), []byte(u.content), 0o644); err != nil {
+				t.Error(err)
+			}
+		}
+		for _, p := range []string{l.result("skills/", "n.md"), l.result("memory-public/", "pub.md")} {
+			_ = os.Remove(p)
+		}
+	}
+	deps := w.deps()
+	commit := deps.Commit
+	deps.Commit = func(ctx context.Context, up *uploader.UpstreamCommit) error {
+		_ = commit(ctx, up)
+		panic("sealed stops here")
+	}
+	w.runWith(deps)
+	if !journalLeft() {
+		t.Fatal("no journal left by the cut-off commit")
+	}
+	ps, ok := loadStatus()
+	if !ok {
+		t.Fatal("no status saved")
+	}
+	ps.Status.State, ps.Status.Reason = StateApplying, ""
+	saveStatus(ps)
+	st, _ := New(w.deps()).Last()
+	if journalLeft() || st.State != StateCommitted {
+		t.Fatalf("journal left %v, status %+v; want committed", journalLeft(), st)
+	}
+}
+
 // A unit written again after the merge wrote it (the agent's memory upkeep)
 // is left as it is when the files go back.
 func TestMerge_PutBackLeavesAUnitWrittenAgain(t *testing.T) {

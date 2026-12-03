@@ -1206,7 +1206,7 @@ func (s *Service) recoverApply(ctx context.Context) (landed bool, note, personaN
 	if !ok {
 		return false, "", ""
 	}
-	if len(j.Entries) == 0 {
+	if len(j.Entries) == 0 && !j.Committing {
 		j.remove()
 		return false, "", ""
 	}
