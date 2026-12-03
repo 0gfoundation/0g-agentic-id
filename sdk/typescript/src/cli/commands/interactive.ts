@@ -942,7 +942,8 @@ const SPENDABLE_MIN_WEI = parseEther('0.1');
  * What can be spent is under the 0.1 OG a sandbox needs: how much of the
  * prepaid is owed or queued, when some is (else it is simply low).
  */
-export function spentAlert(prepaidWei: bigint | undefined, availableWei: bigint): string {
+export function spentAlert(prepaidWei: bigint | undefined, available: bigint): string {
+  const availableWei = available < 0n ? 0n : available; // owed beyond the prepaid: none of it can be spent
   const held = prepaidWei !== undefined && prepaidWei > availableWei ? prepaidWei - availableWei : 0n;
   if (held > 0n) return `the sandbox balance is spent (${availableWei > 0n ? `${cardOg(availableWei)} left; ` : ''}${prepaidWei! - held === 0n ? 'all' : cardOg(held)} of the ${cardOg(prepaidWei!)} prepaid owed or queued): sandboxes can be stopped — deposit`;
   return `the sandbox balance is under 0.1 OG (${cardOg(availableWei)}): sandboxes can be stopped — deposit`;
@@ -3466,6 +3467,11 @@ export function credentialsFor(provider: InferenceProvider, defs: ReadonlyArray<
  * cancelled; undefined where there is no view to pick in (the caller fills
  * in a default).
  */
+/** How many entries the picker's ticks write (subagentEntries): a stored model counts each of its entries. */
+export function subagentEntryCount(picked: Array<{ provider: string; model: string }>, stored: SubagentModel[] | null): number {
+  return picked.reduce((n, m) => n + Math.max(1, (stored ?? []).filter((s) => s.provider === m.provider && s.model === m.model).length), 0);
+}
+
 /**
  * The entries the picker's ticks write. A model the settings name already
  * keeps its entries as they are (the credential each names, several when
@@ -3529,6 +3535,12 @@ async function chooseSubagentModels(ag: AgenticID, sealId: `0x${string}`, doc: S
   });
   const picked = await subagentPicker(scr, { tabs, chosen, max: MAX_SUBAGENT_MODELS });
   if (!picked) return null;
+  // A model the settings name on several keys writes each of them: the cap counts entries.
+  const entries = subagentEntryCount(picked, stored);
+  if (entries > MAX_SUBAGENT_MODELS) {
+    say(`${entries} entries ticked (a model the settings name on several keys counts each): at most ${MAX_SUBAGENT_MODELS} — nothing written; untick some and run /settings subagents again\n`);
+    return null;
+  }
   // A model ticked that the settings name already keeps its entries as they
   // are (the credential each names, several when several do); a key for each
   // other provider of the rest.

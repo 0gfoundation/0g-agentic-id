@@ -46,6 +46,7 @@ test('the wallet card: who and where, the trust root, the balances and runway, w
   assert.equal(spentAlert(2n * OG, OG / 20n), 'the sandbox balance is spent (0.05 OG left; 1.95 OG of the 2 OG prepaid owed or queued): sandboxes can be stopped — deposit');
   assert.equal(spentAlert(OG / 20n, OG / 20n), 'the sandbox balance is under 0.1 OG (0.05 OG): sandboxes can be stopped — deposit');
   assert.equal(spentAlert(undefined, 0n), 'the sandbox balance is under 0.1 OG (0 OG): sandboxes can be stopped — deposit');
+  assert.equal(spentAlert(OG / 20n, -OG / 50n), 'the sandbox balance is spent (all of the 0.05 OG prepaid owed or queued): sandboxes can be stopped — deposit', 'owed beyond the prepaid');
   // Nothing running: no runway; a short one: said, with the way out.
   assert.equal(walletCardView({ host: 'h', wallet: W, ack: 'ok', modelKey: true, notices: [], data: { ...data, running: 0 } }).money, 'wallet 68.6 OG · prepaid 10.2 OG');
   c = walletCardView({ host: 'h', wallet: W, ack: 'MISSING — run `ack`', modelKey: false, notices: ['0.6.0 is out'], data: { ...data, prepaidWei: OG / 10n }, stale: true });

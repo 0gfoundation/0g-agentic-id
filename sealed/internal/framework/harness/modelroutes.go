@@ -222,6 +222,13 @@ const (
 	registryRetry = time.Minute
 )
 
+// registrySet says whether main set where to read the attestor's registry.
+func registrySet() bool {
+	registryCache.Lock()
+	defer registryCache.Unlock()
+	return providerRegistry != nil
+}
+
 func attestorRegistry(ctx context.Context) (*inference.Registry, error) {
 	registryCache.Lock()
 	defer registryCache.Unlock()
@@ -252,7 +259,7 @@ var resolveModel = func(ctx context.Context, provider, model, thinking string) (
 	if ep == nil {
 		ep, _ = inference.NativeEndpoint(provider)
 	}
-	if ep == nil && providerRegistry != nil {
+	if ep == nil && registrySet() {
 		reg, err := attestorRegistry(ctx)
 		if err != nil {
 			logger.Logf("harness: subagentModels: %s/%s: the attestor's provider registry could not be read: %v", provider, model, err)

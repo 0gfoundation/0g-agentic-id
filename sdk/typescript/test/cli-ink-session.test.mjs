@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InkEditor, INK_PROMPT, inkLoadError, loadInk, openInkScreen, textRows } from '../dist/cli/inkView.js';
 import { findDroppedFiles } from '../dist/cli/attach.js';
-import { activitySummary, choiceDrawer, credentialsFor, providerKeyArgs, subagentEntries, subagentPicker, droppedShown, lineQueue, sayer, steerable } from '../dist/cli/commands/interactive.js';
+import { activitySummary, choiceDrawer, credentialsFor, providerKeyArgs, subagentEntries, subagentEntryCount, subagentPicker, droppedShown, lineQueue, sayer, steerable } from '../dist/cli/commands/interactive.js';
 
 // Ink draws only its last frame where it thinks it runs in CI (is-in-ci).
 for (const k of Object.keys(process.env)) if (k === 'CI' || k === 'CONTINUOUS_INTEGRATION' || k.startsWith('CI_')) delete process.env[k];
@@ -1108,4 +1108,5 @@ test('what the subagent picker writes: entries the settings named stay as they w
     { provider: 'ghast', model: 'glm-5.3-flash', credential: 'ghast-subagents' },
   ]);
   assert.deepEqual(subagentEntries([], stored, '0g-compute', pay), [], 'nothing ticked: nothing written');
+  assert.equal(subagentEntryCount(picked, stored), 6, 'the model on two keys counts twice');
 });
