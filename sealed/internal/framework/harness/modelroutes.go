@@ -239,6 +239,9 @@ func attestorRegistry(ctx context.Context) (*inference.Registry, error) {
 	if !registryCache.at.IsZero() && time.Since(registryCache.at) < ttl {
 		return registryCache.reg, registryCache.err
 	}
+	if providerRegistry == nil {
+		return nil, fmt.Errorf("no provider registry is set")
+	}
 	reg, err := providerRegistry(ctx)
 	registryCache.reg, registryCache.err, registryCache.at = reg, err, time.Now()
 	return reg, err
