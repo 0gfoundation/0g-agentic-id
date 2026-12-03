@@ -163,7 +163,8 @@ release, and hands it to the loader only if it hashes to that name.
 
 Contents:
 - Debian and a pinned node; python3; a browser for the owner's agent
-  (Chromium and the Playwright MCP server, started by `sealed-browser-mcp`);
+  (Chromium, the Playwright MCP server and TigerVNC's X server, run by
+  `sealed-browser-mcp`, [images/harness/browser](images/harness/browser/README.md));
   `pdftotext` (poppler-utils) for the PDFs the owner uploads;
 - the tools sealed runs: git, procps, 0g-storage-client (the CLI at the
   version sealed's `go.mod` pinned when the image was built; a sealed version
@@ -1007,4 +1008,4 @@ top of that file).
 
 ## Hosted MCP programs
 
-The owner Harness can publish and supervise independent MCP programs through sealed's private service-management tools. See [MCP_SERVICES.md](MCP_SERVICES.md) for the manifest, isolation boundary, recovery and streaming proof policy. Owner settings `others.mcpServers` configure extra native DSH MCP connections; namespaces `seal` and `seal-reveal` are reserved. The image's browser is one of them, off until the owner adds `{"serverName":"browser","transport":"stdio","command":"sealed-browser-mcp"}`: the agent then gets browser tools (open, click, type, fill forms, read the page, screenshot). Chromium runs headless without its own process sandbox, which needs user namespaces the container does not grant, and its traffic goes through sealed's credential proxy: a `[[credential:<name>]]` placeholder typed into a page is filled only for the hosts and positions the owner allowed, and Chromium trusts the proxy's per-boot CA by its key alone.
+The owner Harness can publish and supervise independent MCP programs through sealed's private service-management tools. See [MCP_SERVICES.md](MCP_SERVICES.md) for the manifest, isolation boundary, recovery and streaming proof policy. Owner settings `others.mcpServers` configure extra native DSH MCP connections; namespaces `seal` and `seal-reveal` are reserved. The image's browser is one of them, off until the owner adds `{"serverName":"browser","transport":"stdio","command":"sealed-browser-mcp"}`: the agent then gets browser tools (open, click, type, fill forms, read the page, screenshot) and the owner a standby page, where a human check is handed to them box-only and the whole browser when they must drive it (a login with their own account, a payment). Chromium runs without its own process sandbox, which needs user namespaces the container does not grant, on an X display only the browser server reads, and its traffic goes through sealed's credential proxy: a `[[credential:<name>]]` placeholder typed into a page is filled only for the hosts and positions the owner allowed, and Chromium trusts the proxy's per-boot CA by its key alone. Its logins to the sites of the owner's web logins are kept in the credential set ([CREDENTIALS.md](CREDENTIALS.md#web-logins)). See [images/harness/browser](images/harness/browser/README.md).

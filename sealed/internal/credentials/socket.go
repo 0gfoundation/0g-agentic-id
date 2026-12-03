@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"seal-verify/internal/credproxy"
 )
 
@@ -97,6 +99,7 @@ func (s *Store) HarnessHandler() http.Handler {
 			Name   string `json:"name"`
 			Preset string `json:"preset,omitempty"`
 			URL    string `json:"url,omitempty"`
+			Site   string `json:"site,omitempty"`
 			Reason string `json:"reason"`
 		}
 		if e := readJSON(r, &in); e != nil {
@@ -110,12 +113,76 @@ func (s *Store) HarnessHandler() http.Handler {
 		if in.URL != "" {
 			params["url"] = in.URL
 		}
+		if in.Site != "" {
+			params["site"] = in.Site
+		}
 		p, e := s.Request(in.Op, in.Name, params, in.Reason)
 		if e != nil {
 			writeErr(w, e)
 			return
 		}
 		writeJSON(w, http.StatusAccepted, map[string]any{"auth_req_id": p.AuthReqID, "expires_at": p.ExpiresAt})
+	})
+	// The agent's browser saves a web login's state here, and answers an
+	// owner login with its standby link (or how it ended).
+	mux.HandleFunc("POST /credentials/browser", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Name    string          `json:"name"`
+			State   json.RawMessage `json:"state"`
+			Login   string          `json:"login,omitempty"`
+			Cleared []string        `json:"cleared,omitempty"`
+			// Renew: the site changed the login saved at Base (RenewBrowser).
+			Renew bool  `json:"renew,omitempty"`
+			Base  int64 `json:"base,omitempty"`
+		}
+		if e := readJSON(r, &in); e != nil {
+			writeErr(w, e)
+			return
+		}
+		var info *EntryInfo
+		var e *credproxy.Error
+		if in.Renew {
+			info, e = s.RenewBrowser(r.Context(), strings.TrimSpace(in.Name), in.State, in.Base)
+		} else {
+			info, e = s.SaveBrowser(r.Context(), strings.TrimSpace(in.Name), in.State, in.Login, in.Cleared)
+		}
+		if e != nil {
+			writeErr(w, e)
+			return
+		}
+		writeJSON(w, http.StatusOK, info)
+	})
+	// Whose agent this is: the browser keeps nothing of a previous owner's
+	// (its standby link, sandbox-only logins) across its own restarts.
+	mux.HandleFunc("GET /credentials/owner", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.Lock()
+		owner := s.owner
+		s.mu.Unlock()
+		if owner == (common.Address{}) {
+			writeErr(w, &credproxy.Error{Status: http.StatusServiceUnavailable, Code: "owner_unknown", Message: "the owner is not known yet"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"owner": owner.Hex()})
+	})
+	mux.HandleFunc("POST /credentials/browser/handoff", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Login string `json:"login"`
+			URL   string `json:"url,omitempty"`
+			Ended string `json:"ended,omitempty"`
+		}
+		if e := readJSON(r, &in); e != nil {
+			writeErr(w, e)
+			return
+		}
+		if (in.URL == "") == (in.Ended == "") {
+			writeErr(w, &credproxy.Error{Status: http.StatusBadRequest, Code: "bad_request", Message: "give url or ended"})
+			return
+		}
+		if e := s.BrowserHandoff(in.Login, in.URL, in.Ended); e != nil {
+			writeErr(w, e)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("DELETE /credentials/{name}", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.DeleteDerived(r.PathValue("name")); err != nil {

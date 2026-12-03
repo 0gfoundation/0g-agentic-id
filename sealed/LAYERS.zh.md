@@ -67,8 +67,8 @@
 ## 3. base 层
 
 内容：
-- Debian 和固定版本的 node；python3；给 owner 的 agent 用的浏览器（Chromium 和 Playwright MCP
-  服务器，由 `sealed-browser-mcp` 启动）；读 owner 上传的 PDF 用的 `pdftotext`（poppler-utils）；
+- Debian 和固定版本的 node；python3；给 owner 的 agent 用的浏览器（Chromium、Playwright MCP
+  服务器和 TigerVNC 的 X 服务器，由 `sealed-browser-mcp` 运行，见 [images/harness/browser](images/harness/browser/README.zh.md)）；读 owner 上传的 PDF 用的 `pdftotext`（poppler-utils）；
 - sealed 要用的工具：git、procps、0g-storage-client（编镜像时 sealed 的 `go.mod` 固定的那个版本；要用别的版本的 sealed，就要新镜像）；
 - 加载器。
 
@@ -399,4 +399,4 @@ ProvisionBoot.v2:0x<seal_id>:<generation>:<sha256(ticket) 十六进制>:<boot_id
 
 ## 托管 MCP 程序
 
-owner Harness 可以通过 sealed 的私有服务管理工具发布和托管独立 MCP 程序。[MCP_SERVICES.zh.md](MCP_SERVICES.zh.md) 说明 manifest、隔离边界、恢复与流式证明策略。owner 设置 `others.mcpServers` 配置额外的 DSH 原生 MCP 连接；`seal` 和 `seal-reveal` 是保留命名空间。镜像自带的浏览器也是其中一个，默认关闭，owner 加上 `{"serverName":"browser","transport":"stdio","command":"sealed-browser-mcp"}` 后，agent 就有浏览器工具（打开、点击、输入、填表、读取页面、截图）。Chromium 以无头方式运行，不开它自身的进程沙箱（需要容器没有给的 user namespace），流量经 sealed 的凭证代理：在页面里输入的 `[[credential:<名字>]]` 占位符只在 owner 允许的主机和位置上被填入，Chromium 只按公钥额外信任代理每次启动生成的 CA。
+owner Harness 可以通过 sealed 的私有服务管理工具发布和托管独立 MCP 程序。[MCP_SERVICES.zh.md](MCP_SERVICES.zh.md) 说明 manifest、隔离边界、恢复与流式证明策略。owner 设置 `others.mcpServers` 配置额外的 DSH 原生 MCP 连接；`seal` 和 `seal-reveal` 是保留命名空间。镜像自带的浏览器也是其中一个，默认关闭，owner 加上 `{"serverName":"browser","transport":"stdio","command":"sealed-browser-mcp"}` 后，agent 就有浏览器工具（打开、点击、输入、填表、读取页面、截图），owner 有一个待命页：人机验证只把验证框交给 owner，需要 owner 亲自操作时（用 owner 自己的账号登录、付款）交出整个浏览器。Chromium 不开它自身的进程沙箱（需要容器没有给的 user namespace），显示在只有浏览器服务读取的 X 显示上，流量经 sealed 的凭证代理：在页面里输入的 `[[credential:<名字>]]` 占位符只在 owner 允许的主机和位置上被填入，Chromium 只按公钥额外信任代理每次启动生成的 CA。它对 owner 的网页登录所列网站的登录状态保存在凭证集里（[CREDENTIALS.zh.md](CREDENTIALS.zh.md#网页登录)）。详见 [images/harness/browser](images/harness/browser/README.zh.md)。
