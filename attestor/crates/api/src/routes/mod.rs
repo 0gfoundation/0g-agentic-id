@@ -17,6 +17,7 @@ mod deploy;
 mod deployment;
 mod deployments;
 mod lifecycle_auth;
+mod merge;
 mod operator;
 mod preflight;
 mod probe;
@@ -100,6 +101,7 @@ pub fn router(state: AppState) -> Router {
         .route("/attestor-tls", get(attestor_tls::handle))
         .route("/probe", post(probe::handle))
         .route("/status", post(status::handle))
+        .route("/merge/keys", post(merge::handle_keys))
         // GET and POST alike are owner-gated: the settings document is the
         // owner's, so it is not in any public tier and this is the only way
         // to read it.

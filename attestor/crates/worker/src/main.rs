@@ -2,6 +2,7 @@
 //! lifecycle actions.
 
 mod jobs;
+mod lineage;
 mod sweep;
 
 use attestor_shared::{
@@ -185,6 +186,66 @@ async fn main() -> anyhow::Result<()> {
             pool.clone(),
         ),
     };
+
+    // Lineage backfill for owner-mode clones without a recorded source
+    // (docs/clone-merge.md): at start and then every hour, so a gate
+    // upgraded after this start, a failed record and a clone minted through
+    // registerWithSeal are all picked up. Nothing is done before the gate is
+    // 1.2.0; once every clone has its source a run only reads.
+    //
+    // One worker process runs it at a time (a Postgres advisory lock): the
+    // replicas share the clones and the attestor's wallet, and a second run
+    // would only send recordCloneSource transactions that revert.
+    {
+        let chain = ctx.chain.clone();
+        let deployments = ctx.deployments.clone();
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
+            // Clones found to have their source on chain: not read again.
+            let mut known = std::collections::HashSet::new();
+            loop {
+                every.tick().await;
+                let lock = match repo::try_session_lock(&pool, repo::LINEAGE_BACKFILL_LOCK_ID).await
+                {
+                    Ok(Some(lock)) => lock,
+                    Ok(None) => {
+                        tracing::debug!("clone lineage backfill: another worker is running it");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "clone lineage backfill: lock not taken; skipped this time");
+                        continue;
+                    }
+                };
+                let run = lineage::backfill_clone_lineage(
+                    chain.as_ref(),
+                    deployments.as_ref(),
+                    &mut known,
+                )
+                .await;
+                lock.release().await;
+                match run {
+                    Ok(None) => tracing::debug!(
+                        "clone lineage backfill: CloneGate before 1.2.0 or not configured, nothing to do"
+                    ),
+                    Ok(Some(r)) if r.recorded == 0 && r.failed == 0 => tracing::debug!(
+                        already = r.already,
+                        skipped = r.skipped,
+                        "clone lineage backfill: nothing to record"
+                    ),
+                    Ok(Some(r)) => tracing::info!(
+                        recorded = r.recorded,
+                        already = r.already,
+                        skipped = r.skipped,
+                        failed = r.failed,
+                        "clone lineage backfill finished"
+                    ),
+                    Err(e) => tracing::error!(error = %e, "clone lineage backfill failed"),
+                }
+            }
+        });
+    }
 
     // background sweep task — four responsibilities, same 60s tick:
     //  (a) job-queue retention (delete done/failed older than threshold)

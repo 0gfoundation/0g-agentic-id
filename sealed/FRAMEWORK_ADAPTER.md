@@ -157,8 +157,8 @@ What remains genuinely out-of-repo:
   crashloops). `main.go` asserts this at startup and fails loud, so in
   practice MonitorExit is mandatory.
 
-Optional capability interfaces (in `framework.go`; the core type-asserts
-and degrades gracefully when absent):
+Optional capability interfaces (in `framework.go` and `tasks.go`; the core
+type-asserts and degrades gracefully when absent):
 
 | Interface | Method | Consumed by | Without it |
 |---|---|---|---|
@@ -177,6 +177,8 @@ and degrades gracefully when absent):
 | `SigningRules` | `AppliesSigningRules() bool` | sign socket: refuses a transaction to AgenticID `update` / `updateAt` (the drift watcher's channel), and records every signature and refusal for the owner (`GET /_seal/signatures`). Set `RuntimeSnapshot.SigningRules` too, so the agent doc says so. Only 0g-harness | the socket signs within its three shapes and keeps no record; `/_seal/signatures` is 404 |
 | `RuntimeTools` | `ServesRuntimeTools() bool` | sign and reveal sockets: `POST /mcp` serves their endpoints (and the credential socket's) as MCP tools, which your framework registers from `tools/list` and calls back with `tools/call`. Set `RuntimeSnapshot.SealTools` too, so the agent doc names them. Only 0g-harness (its `seal-tools` plugin) | `/mcp` is 404 |
 | `LayeredRuntime` | `UseHarness(hash, dir)`, `HarnessHash()`, `InferenceTarget()` | bootstrap and `layered.go`: which harness package `Start` runs (the image ships none, so `Start` fails until one is set), switching packages by the version rule, and serve-proof v2 (`LAYERS.md` §5, §7). Only 0g-harness | the framework the image installed runs; serve-proofs stay v1 |
+| `TaskRunner` | `TaskHome()`, `CreateTask(ctx, spec)`, `Task(ctx, id)`, `ArchiveTask(ctx, id)` | the upstream merge (`internal/merge`, `POST /_seal/merge`): the merge runs as a background task of your framework, its workspace below `TaskHome()`, and is read until done, failed or archived. Only 0g-harness (its `/v1/tasks`) | `/_seal/merge` answers 400; the agent cannot merge its upstream |
+| `EntryRemover` | `RemoveEntry(ctx, role, path)` | the upstream merge's apply step: a unit the merge deletes — a manifest entry by its path, or a leaf role back to its default (path `""`). Needed with `TaskRunner` | no merge (as without `TaskRunner`) |
 
 Declare compile-time assertions for everything you implement
 (`var _ framework.VersionReconciler = (*Adapter)(nil)`) — silent non-implementation of an optional

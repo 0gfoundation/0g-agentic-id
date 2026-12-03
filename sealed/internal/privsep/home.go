@@ -21,7 +21,8 @@ package privsep
 // paths of the tools they run resolve inside that tree.) Tools keep their
 // per-user caches and configuration there (~/.npm, ~/.cache, ~/.config,
 // ~/.local, ~/.gitconfig, ...) and the agent's own files go there. Root
-// never reads anything under it. The
+// reads nothing under it but an upstream merge's result tree
+// (internal/merge), and that only through the helpers in fs.go. The
 // framework trees stay where the platform keeps them (/root/.openclaw,
 // /root/.hermes, ...: the paths are chain- and doc-visible), and each
 // adapter links its tree into the agent's home (LinkAgentHome), so the

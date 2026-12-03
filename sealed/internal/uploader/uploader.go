@@ -16,7 +16,10 @@
 //     blobs stay decipherable), mint fresh otherwise.
 //  4. Anything on chain whose role is outside adapter.Roles() (e.g. mint-
 //     only `persona` after bootstrap translation) is dropped — never
-//     visited in the per-role loop, never written into newDatas.
+//     visited in the per-role loop, never written into newDatas — except
+//     the clone's `upstream` record (upstream.go), which sealed owns: it is
+//     carried as it is on chain, or replaced by the one an upstream merge
+//     commits (ApplyWith).
 //  5. If newDatas equals current chainEntries → skip the tx.
 //  6. Otherwise chain.Update once with the full new arrays.
 //  7. agent.RecordChainUpload for every role whose state changed.
@@ -56,6 +59,8 @@ type onChainDescription struct {
 	// Commitments is set for adapters that declare plaintext commitments
 	// (commitments.go).
 	Commitments *commitments `json:"commitments,omitempty"`
+	// Upstream is set on the upstream record's entry only (upstream.go).
+	Upstream *upstreamRef `json:"upstream,omitempty"`
 }
 
 type storagePtr struct {

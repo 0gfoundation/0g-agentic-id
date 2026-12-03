@@ -1120,7 +1120,8 @@ export const feedbackBatcherAbi = [
  * The owner opts in with setCloneAuthorizer; the attestor mints through
  * cloneFrom, which consults the policy atomically. cloneAuthorizerOf returns
  * the EFFECTIVE authorizer: 0 when unset, cleared, or auto-invalidated by an
- * ownership transfer since it was set.
+ * ownership transfer since it was set. mergeAllowed (1.2.0) is a clone's
+ * upstream-merge verdict.
  */
 export const cloneGateAbi = [
   {"type":"error","name":"CloneGateNotTrustedAttestor","inputs":[]},
@@ -1151,6 +1152,18 @@ export const cloneGateAbi = [
     stateMutability: 'view',
     inputs: [{ name: 'agentId_', type: 'uint256' }],
     outputs: [{ name: '', type: 'uint256' }],
+  },
+  // CloneGate 1.2.0+: whether a clone may merge its source's newer versions
+  // (docs/clone-merge.md). An older gate has no such function: the call reverts.
+  {
+    type: 'function',
+    name: 'mergeAllowed',
+    stateMutability: 'view',
+    inputs: [{ name: 'cloneAgentId', type: 'uint256' }],
+    outputs: [
+      { name: 'sourceAgentId', type: 'uint256' },
+      { name: 'allowed', type: 'bool' },
+    ],
   },
   {
     type: 'function',

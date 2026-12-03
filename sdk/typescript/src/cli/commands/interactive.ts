@@ -45,13 +45,15 @@ import { parseDownloadName, renderFiles, saveDownload } from '../download';
 import { pandaLines, svgPixelLines } from '../logo';
 import { stepsCommand, toolTarget } from '../steps';
 import { thinkCommand } from '../think';
+import { cachedUpstream, followMerge, mergeErrorLine, mergeInProgressOf, mergeStatusLines, mergeStepWord, rememberUpstream, upstreamNotice, upstreamStatusLine, type MergeFollowEnd } from '../merge';
+import { mergeEnded, type MergeStatus } from '../../UpstreamMerge';
 import { listInferenceProviders, type InferenceProvider, changesProvider } from '../../Providers';
 import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePlan, applyResetInference, readDeploymentFacts, requiresProviderReset, deployWithInference } from '../inference';
 
 // Tab-completion candidates for the active REPL level (canonical names only —
 // aliases like link//unuse still work typed out but don't clutter the list).
 const L1_WORDS = ['list', 'use ', 'hello ', 'call ', 'rate ', 'deploy', 'start ', 'stop ', 'reset ', 'retry ', 'settings ', 'cred ', 'clone ', 'transfer ', 'authorizer ', 'grant ', 'revoke ', 'balance', 'deposit', 'withdraw', 'ack', 'login', 'whoami', 'status ', 'doctor', 'providers', 'releases', 'help', 'quit'];
-const L2_WORDS = ['/hello', '/balance', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/sessions', '/activities', '/tasks', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/back', '/help', '/quit'];
+const L2_WORDS = ['/hello', '/balance', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/merge', '/sessions', '/activities', '/tasks', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/back', '/help', '/quit'];
 let activeCompletions: string[] = L1_WORDS;
 // First-argument completion per command (Tab after the command word).
 // Static lists inline; AGENT resolves to the ids seen in the latest
@@ -778,6 +780,7 @@ const L2_ARGS: Record<string, string[] | ((rest: string) => string[])> = {
   '/notices': ['all'],
   '/settings': ['provider=', 'model=', 'thinking=', 'others=', 'sealed=', 'harness='],
   '/restart': ['harness', 'sealed'],
+  '/merge': ['status'],
   '/cred': CRED_SUBS,
   '/files': ['inbox', 'auto', 'auto on', 'auto off'],
   // What the outbox held when /files listed it or a turn reported it.
@@ -1810,6 +1813,7 @@ export function readOnlyCommand(line: string): boolean {
     case '/tasks': return !arg || arg === 'list' || arg === 'all' || /^show \S+$/.test(arg);
     case '/agentlog': case '/startuplog': case '/signatures': return !arg || /^\d+$/.test(arg);
     case '/settings': return !arg || arg === 'versions';
+    case '/merge': return arg === 'status';
     case '/steps': case '/output': return true;
     default: return false;
   }
@@ -4872,7 +4876,7 @@ async function pickFramework(attestorUrl: string, ask: (q: string) => Promise<st
 // ── L2: session REPL ─────────────────────────────────────────────────────────
 
 const L2_HELP =
-  'chat, or: /hello /balance /topup /stop /start /reset /settings /cred /think /clear /compact /restart /sessions /activities /tasks /result /steps /output /cancel /inbox /schedules /attach /files /download /agentlog /startuplog /signatures /back /quit — Esc interrupts a turn (help: /help)';
+  'chat, or: /hello /balance /topup /stop /start /reset /settings /cred /think /clear /compact /restart /merge /sessions /activities /tasks /result /steps /output /cancel /inbox /schedules /attach /files /download /agentlog /startuplog /signatures /back /quit — Esc interrupts a turn (help: /help)';
 
 export const L2_HELP_FULL = `session commands
   <anything else>         chat with the agent — Esc or Ctrl-C interrupts the
@@ -4964,6 +4968,17 @@ export const L2_HELP_FULL = `session commands
                           the harness process (the conversation stays), or
                           sealed itself (the agent is away for about one
                           start); either picks up version changes. 0g-harness
+  /merge [status]         on a clone (0g-harness): take in what its upstream,
+                          the agent it was cloned from, changed since — its
+                          persona, skills and memory — without losing this
+                          agent's own changes. The agent merges what both
+                          sides changed as a task (its questions show up in
+                          /tasks); the result is committed on chain. Esc
+                          stops following, not the merge; /merge again
+                          follows it. status: the upstream's newest version
+                          against the one last merged, and the last merge.
+                          Entering a clone's session says when its upstream
+                          has a newer version
   /sessions               on 0g-harness: your sessions (* = the one chat goes
                           to). /sessions new [title] opens one and switches to
                           it; /sessions switch <#|id|title> switches (# from
@@ -5054,9 +5069,159 @@ export const L2_HELP_FULL = `session commands
   /back  (or /unuse)      return to the manager
   /quit                   exit`;
 
+/** The key a session's upstream read is kept under for this CLI run. */
+const upstreamKey = (s: Session): string => `${s.attestorUrl}|${s.agentId}`;
+
+/** A line that ticks above the prompt while a wait runs (TTY only): `clear`
+ *  before printing a line, `stop` at the end. */
+function waitTicker(label: () => string): { clear(): void; stop(): void } {
+  const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
+  let spin = 0;
+  let shown = false;
+  const clear = (): void => {
+    if (!shown) return;
+    if (activeInk) activeInk.status(null);
+    else term('\r\x1b[2K');
+    shown = false;
+  };
+  const timer = process.stdout.isTTY
+    ? setInterval(() => {
+        spin = (spin + 1) % SPIN.length;
+        const line = cleanCell(`${SPIN[spin]} ${label()}`);
+        if (activeInk) activeInk.status(line);
+        else term(`\r\x1b[2K  ${line}`);
+        shown = true;
+      }, 1000)
+    : null;
+  return { clear, stop: () => { if (timer) clearInterval(timer); clear(); } };
+}
+
+/**
+ * `/merge` and `/merge status` on the session's agent (docs/clone-merge.md).
+ * `/merge` checks on chain that the agent is a clone that may merge, starts a
+ * merge on its container (or follows the one already running) and follows it
+ * until it ends; Esc stops following, not the merge, and so does a question
+ * of the merge task (answered in /tasks). `/merge status` prints the chain's
+ * view of the upstream and the container's last merge.
+ */
+async function mergeCommand(
+  s: Session,
+  irq: Interrupt,
+  seat: (failure: string, reclaimedHint: string, leavesWhat?: string) => Promise<'reclaimed' | 'left' | null>,
+  statusOnly: boolean,
+): Promise<void> {
+  if (!/^\d+$/.test(s.agentId)) { out(`agent ${s.agentId} is not minted yet — it has no upstream\n`); return; }
+  const agentId = BigInt(s.agentId);
+  const key = upstreamKey(s);
+  const readUpstream = async () => {
+    const info = await s.ag.agent.upstreamOf(agentId);
+    rememberUpstream(key, info);
+    return info;
+  };
+  if (statusOnly) {
+    try {
+      const info = await readUpstream();
+      out(`${upstreamStatusLine(info, s.agentId)}\n`);
+      if (info.sourceAgentId === null) return;
+    } catch (e) {
+      out(`upstream    could not be read from chain (${cleanCell(plainError(e))})\n`);
+    }
+    if (!s.url) { out(`last merge  the agent is ${s.phase}; its container keeps the last merge — /start first\n`); return; }
+    try {
+      const st = await s.ag.agent.upstreamMergeStatus(s.url, agentId);
+      const lines = st ? mergeStatusLines(st, Date.now() / 1000) : ['last merge  none on this container — /merge starts one'];
+      for (const l of lines) out(`${l}\n`);
+    } catch (e) {
+      out(`${mergeErrorLine(e, s.framework)}\n`);
+    }
+    return;
+  }
+
+  if (s.framework && !isHarnessFramework(s.framework)) {
+    out(`upstream merge needs the 0g-harness framework; this agent runs ${cleanCell(s.framework)}\n`);
+    return;
+  }
+  // The chain says first whether there is anything to merge from: a read
+  // that fails leaves the decision to the container, which checks the same.
+  const info = await readUpstream().catch(() => null);
+  if (info?.sourceAgentId === null) { out(`agent ${s.agentId} is not a clone — it has no upstream to merge from\n`); return; }
+  if (info?.mergeAllowed === false) {
+    out(`upstream agent ${info.sourceAgentId}'s clone policy does not let you merge from it — its owner decides that\n`);
+    return;
+  }
+  if (!s.url) { out(`agent is ${s.phase} — a merge runs in the agent's container; /start first\n`); return; }
+
+  // A merge already under way (from here or another window): follow it.
+  let first: MergeStatus | null = null;
+  const last = await s.ag.agent.upstreamMergeStatus(s.url, agentId).catch(() => null);
+  if (last && !mergeEnded(last.state)) {
+    out('a merge is already running — following it\n');
+    first = last;
+  } else {
+    try {
+      first = await s.ag.agent.mergeUpstream(s.url, agentId, clientInstanceId);
+    } catch (e) {
+      // a merge is a seat-gated POST — a displaced 409 is a seat event
+      if (await routeTaskFailure(out, seat, e, '', 'retry /merge') !== 'raw') return;
+      first = mergeInProgressOf((e as Error).message);
+      if (!first) { out(`${mergeErrorLine(e, s.framework)}\n`); return; }
+      out('a merge is already running — following it\n');
+    }
+  }
+
+  const url = s.url;
+  const start: MergeStatus = first;
+  let cur = start;
+  const t0 = Date.now();
+  const ticker = waitTicker(() => `${mergeStepWord(cur)}… (${Math.floor((Date.now() - t0) / 1000)}s · Esc stops following, not the merge)`);
+  const ac = new AbortController();
+  irq.streaming = ac;
+  const restore = historyAside(activeRl);
+  let end: MergeFollowEnd;
+  try {
+    end = await duringWait(() => followMerge(start, {
+      read: async () => {
+        const st = await s.ag.agent.upstreamMergeStatus(url, agentId);
+        if (st) cur = st;
+        return st;
+      },
+      taskState: s.client?.getTask ? async (id) => (await s.client!.getTask!(id)).state : undefined,
+      print: (l) => { ticker.clear(); out(`${l}\n`); },
+      signal: ac.signal,
+    }));
+  } finally {
+    ticker.stop();
+    restore?.(true);
+    irq.streaming = null;
+  }
+  // A merge was started or followed: it may commit (here or later, in the
+  // background), so the upstream is read again next time.
+  if (end.how !== 'ended' || end.status.state !== 'failed') rememberUpstream(key, null);
+  switch (end.how) {
+    case 'ended':
+      break;
+    case 'needs-you':
+      out(`the agent has a question about the merge — /tasks show ${cleanCell(end.taskId)} reads it, /tasks input ${cleanCell(end.taskId)} <answer> answers it; /merge follows the merge again\n`);
+      break;
+    case 'stopped':
+      out('\n(stopped following — the merge goes on; /merge status shows where it stands, /merge follows it again)\n');
+      break;
+    case 'lost':
+      out(`lost track of the merge: ${end.why} — /merge status shows where it stands\n`);
+      break;
+  }
+}
+
 async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq: Interrupt, ctx: CommandContext): Promise<void> {
   setAgentAtHand(s.agentId, true); // cred/settings messages name /cred, /settings
   out(`\n${sessionHeader(s)}\n`);
+  // A clone whose upstream has a version it has not merged says so, once
+  // the session's prompt can take a notice (below): the chain is read once
+  // per agent and the answer kept for this CLI run; nothing on a read
+  // error, and nothing waits for it.
+  const upstreamRead = /^\d+$/.test(s.agentId) && (!s.framework || isHarnessFramework(s.framework))
+    ? cachedUpstream(upstreamKey(s), () => s.ag.agent.upstreamOf(BigInt(s.agentId)))
+    : null;
   // Low-gas heads-up WITH the entry card. It used to run detached and could
   // land mid-turn, reading like the agent said it (feedback.md F17) — so wait
   // for it, but bounded: advisory reads must not hold the prompt hostage.
@@ -5179,6 +5344,10 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     recount();
   };
   const inbox = makeInboxFeed((text, shown, count) => show(text, shown, { notices: count }));
+  void upstreamRead?.then((info) => {
+    const line = info && upstreamNotice(info);
+    if (line) show(`\n${line}\n`, () => undefined, {});
+  });
   // Under the Ink view the footer follows the phase while the agent is not
   // running: re-read quietly while the prompt is up (connecting once it runs).
   let phaseBusy = false;
@@ -5481,6 +5650,13 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           else if (status === 503) out(`not now: ${why} — try again in a moment\n`);
           else out(`restart failed: ${msg}\n`);
         }
+        continue;
+      }
+      if (line === '/merge' || line.startsWith('/merge ')) {
+        // A clone takes in what its upstream changed since (docs/clone-merge.md).
+        const arg = line.slice('/merge'.length).trim();
+        if (arg && arg !== 'status') { out('usage: /merge [status]\n'); continue; }
+        await mergeCommand(s, irq, displacedSeat, arg === 'status');
         continue;
       }
       if (line === '/agentlog' || line.startsWith('/agentlog ')) {

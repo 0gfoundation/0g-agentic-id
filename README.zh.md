@@ -409,8 +409,13 @@ attestor HTTP API 都藏在一个 config 对象后面；文中所有示例可直
 （身份注册 + 声誉）、AgenticID（AgentSeal 注册 + framework hash 白名单）、
 TEEDataVerifier（AccessProof + OwnershipProof 双签名校验）、NonceRegistry
 （统一防重放）的扩展点与依赖关系。详细讲三条主链路——`register` /
-`attestFeedback` / `iTransferFrom`——的链上流程与 ecrecover 验签逻辑，附带 290
-个 Foundry 测试（28 个测试套件）与部署 / 升级 / Etherscan verify 全套脚本。
+`attestFeedback` / `iTransferFrom`——的链上流程与 ecrecover 验签逻辑，附带 376
+个 Foundry 测试（35 个测试套件）与部署 / 升级 / Etherscan verify 全套脚本。
+
+**[`docs/clone-merge.zh.md`](docs/clone-merge.zh.md) — 克隆体合并上游更新**
+
+克隆体怎样持续接收来源后来的改动：跟踪哪些内容、带链上血统的统一克隆路径、谁能合并
+（来源主人的 clone policy，由 sealed 检查）、钥匙，以及克隆体的 agent 执行的合并流程。
 
 **[`docs/credentials.zh.md`](docs/credentials.zh.md) — 凭据管理：实现说明**
 
