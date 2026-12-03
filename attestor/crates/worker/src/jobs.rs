@@ -2396,6 +2396,11 @@ async fn run_clone_from_track(
     let submit = match ChainClient::clone_from(ctx.chain.as_ref(), params).await {
         Ok(tx) => tx,
         Err(e) => {
+            // The transaction may have gone out and minted after all.
+            if let Some(agent_id) = minted_already(ctx, seal_id).await {
+                record_clone_minted(ctx, seal_id, agent_id).await?;
+                return Ok(CloneFromOutcome::Minted);
+            }
             if retry_if_moved && source_moved(ctx, source_agent_id, &submitted).await {
                 return Ok(CloneFromOutcome::SourceMoved);
             }
@@ -2438,6 +2443,13 @@ async fn run_clone_from_track(
         .await?;
 
     let receipt = ctx.chain.wait_receipt(submit).await?;
+    if !receipt.success {
+        // An earlier attempt may have minted it (this one then reverts).
+        if let Some(agent_id) = minted_already(ctx, seal_id).await {
+            record_clone_minted(ctx, seal_id, agent_id).await?;
+            return Ok(CloneFromOutcome::Minted);
+        }
+    }
     if !receipt.success && retry_if_moved && source_moved(ctx, source_agent_id, &submitted).await {
         // The reverted transaction is not the clone's mint: a resume re-runs
         // the clone (handle_resume_deploy) instead of waiting on its receipt.
@@ -2469,6 +2481,22 @@ async fn run_clone_from_track(
     let agent_id = receipt
         .agent_id
         .ok_or_else(|| anyhow::anyhow!("cloneFrom receipt missing ClonedFrom event"))?;
+    record_clone_minted(ctx, seal_id, agent_id).await?;
+    Ok(CloneFromOutcome::Minted)
+}
+
+/// The agent id the seal is minted as on chain, if it is (None when it is
+/// not, or that cannot be read).
+async fn minted_already(ctx: &Ctx, seal_id: SealId) -> Option<AgentId> {
+    ctx.chain
+        .get_agent_id_by_seal_id(seal_id)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Records a clone's mint: the stage Confirmed, its agent id, the event.
+async fn record_clone_minted(ctx: &Ctx, seal_id: SealId, agent_id: AgentId) -> anyhow::Result<()> {
     let now = Utc::now();
     ctx.deployments
         .set_mint_stage(seal_id, StageStatus::Confirmed { at: now })
@@ -2477,7 +2505,7 @@ async fn run_clone_from_track(
     ctx.events
         .publish(WsEvent::MintConfirmed { seal_id, agent_id })
         .await?;
-    Ok(CloneFromOutcome::Minted)
+    Ok(())
 }
 
 /// Phase 2: build the canonical AgentCard, upload to OSS, write
@@ -4746,6 +4774,14 @@ mod tests {
         t.chain
             .clone_from_moved_mines
             .store(mined, Ordering::SeqCst);
+        run_owner_signed_clone_with(t, gate_version, source_moves).await
+    }
+
+    async fn run_owner_signed_clone_with(
+        t: TestCtx,
+        gate_version: Option<&str>,
+        source_moves: bool,
+    ) -> (TestCtx, Address, Address) {
         *t.chain.clone_gate.version.lock().unwrap() = gate_version.map(str::to_string);
         let source_seal = B256::repeat_byte(0x11);
         let new_seal = B256::repeat_byte(0x22);
@@ -4824,6 +4860,28 @@ mod tests {
                 vec![B256::repeat_byte(0x44)],
                 "mined={mined}"
             );
+        }
+        // Minted after all though the submission failed: recorded, not
+        // minted again.
+        {
+            let t = make_test_ctx();
+            t.chain
+                .clone_from_moved_minted
+                .store(true, Ordering::SeqCst);
+            let (t2, _, _) = run_owner_signed_clone_with(t, Some("1.2.0"), true).await;
+            assert_eq!(t2.chain.clone_from_calls.load(Ordering::SeqCst), 1);
+            let d = t2
+                .deployments
+                .get(B256::repeat_byte(0x22))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(d.mint_stage, StageStatus::Confirmed { .. }),
+                "{:?}",
+                d.mint_stage
+            );
+            assert!(d.agent_id.is_some());
         }
         let (t, _, target) = run_owner_signed_clone_moving(Some("1.2.0"), true).await;
         assert_eq!(t.chain.clone_from_calls.load(Ordering::SeqCst), 2);

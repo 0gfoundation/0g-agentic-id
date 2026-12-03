@@ -1179,6 +1179,9 @@ pub struct ConfigurableChain {
     /// submission, or mined and reverted when `clone_from_moved_mines`.
     pub clone_from_source_moves: Mutex<Option<(Vec<IntelligentData>, Vec<Bytes>)>>,
     pub clone_from_moved_mines: AtomicBool,
+    /// With `clone_from_source_moves`: the mint goes out and lands, and the
+    /// submission still answers an error (a timeout after the broadcast).
+    pub clone_from_moved_minted: AtomicBool,
     /// CloneGate 1.2.0 knobs (clone upstream merge).
     pub clone_gate: MockCloneGate,
 }
@@ -1206,6 +1209,7 @@ impl ConfigurableChain {
             clone_from_calls: AtomicU64::new(0),
             clone_from_source_moves: Mutex::new(None),
             clone_from_moved_mines: AtomicBool::new(false),
+            clone_from_moved_minted: AtomicBool::new(false),
             clone_gate: MockCloneGate::default(),
         }
     }
@@ -1368,6 +1372,15 @@ impl ChainClient for ConfigurableChain {
         self.clone_from_calls.fetch_add(1, Ordering::SeqCst);
         if let Some((idata, keys)) = self.clone_from_source_moves.lock().unwrap().take() {
             self.seed_idata(idata, keys);
+            if self.clone_from_moved_minted.load(Ordering::SeqCst) {
+                let agent_id = U256::from(self.next_agent_id.fetch_add(1, Ordering::SeqCst));
+                self.seal_to_agent
+                    .lock()
+                    .unwrap()
+                    .insert(params.seal_id, agent_id);
+                *self.last_clone_from.lock().unwrap() = Some(params);
+                anyhow::bail!("timed out waiting for the transaction");
+            }
             if !self.clone_from_moved_mines.load(Ordering::SeqCst) {
                 anyhow::bail!("execution reverted: CloneGateDataHashMismatch");
             }

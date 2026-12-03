@@ -948,6 +948,9 @@ export class AgentApi {
         ...(instanceId ? { 'X-Client-Instance': instanceId } : {}),
       },
       body,
+      // The container answers at once (the merge runs after); one that holds
+      // the connection does not hold the caller.
+      signal: AbortSignal.timeout(30_000),
     });
     if (!r.ok) throw new Error(`mergeUpstream: HTTP ${r.status}: ${plainText(await r.text())}`);
     const status = mergeStatusOf(await r.json().catch(() => null));

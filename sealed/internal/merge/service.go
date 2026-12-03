@@ -124,6 +124,11 @@ var (
 	now          = time.Now
 )
 
+// ErrOwnerChanged is a commit refused because the agent belongs to another
+// owner now (Deps.Commit returns it): no transaction was sent, and a retry
+// is refused the same way.
+var ErrOwnerChanged = errors.New("the agent now belongs to another owner; not committed")
+
 // errChanged is a merge refused because a unit changed under it.
 var errChanged = errors.New("the clone's files changed during the merge (the agent or its memory upkeep wrote them); run merge again")
 
@@ -424,10 +429,21 @@ func (s *Service) merge(ctx context.Context, id string, l layout) outcome {
 		}
 		summary = out.summary
 		var keepNote string
-		keep, keepNote = s.deferredUnits(l, p, out.notDone)
+		keep, keepNote = s.deferredUnits(outer, l, p, out.notDone)
 		if keepNote != "" {
 			summary = strings.TrimSpace(summary + "\n\n" + keepNote)
 		}
+	}
+	// The task may have waited days for the owner: the source's policy is
+	// asked again before anything is written.
+	cctx, ccancel := context.WithTimeout(outer, time.Minute)
+	_, stillAllowed, err := d.Chain.MergeAllowed(cctx, gate, d.CloneID)
+	ccancel()
+	if err != nil {
+		return failed("check before applying: %v", err)
+	}
+	if !stillAllowed {
+		return failed("merge not allowed any more: the clone policy of source agent %s no longer lets this clone's owner merge (CloneGate.mergeAllowed); nothing was written", source)
 	}
 	deferred, deferredNames := p.left(keep)
 	record, err := NewRecord(source, tv.items, tv.block, id, deferred).Commit()
@@ -638,7 +654,7 @@ const deferredFileLimit = 64 << 10
 // whose result is still the clone's own version (an auto-take the agent put
 // back included: it reverted it for its owner, not for good). The note says
 // what was read otherwise than named.
-func (s *Service) deferredUnits(l layout, p *plan, notDone []string) (keep map[string]bool, note string) {
+func (s *Service) deferredUnits(ctx context.Context, l layout, p *plan, notDone []string) (keep map[string]bool, note string) {
 	byName := map[string]Unit{}
 	for _, u := range p.units {
 		byName[unitName(u.Role, u.Path)] = u
@@ -680,7 +696,15 @@ func (s *Service) deferredUnits(l layout, p *plan, notDone []string) (keep map[s
 			if present {
 				got = manifest.HashHex(content)
 			}
-			if got == u.Ours {
+			// The clone's own: its committed copy (ours/), or its file as
+			// it is (a unit for the agent starts from that; it differs
+			// where the file holds a secret).
+			own := got == u.Ours
+			if !own && present && u.Ours != "" {
+				raw, err := s.rawContent(ctx, u.Role, u.Path)
+				own = err == nil && bytes.Equal(content, raw)
+			}
+			if own {
 				keep[unitName(u.Role, u.Path)] = true
 			}
 		}
@@ -1020,6 +1044,10 @@ func (s *Service) commit(ctx context.Context, record *uploader.UpstreamCommit, j
 			return nil
 		}
 		logger.Logf("merge %s: commit: %v", s.mergeID(), err)
+		if errors.Is(err, ErrOwnerChanged) {
+			s.putBack(ctx, j)
+			return fmt.Errorf("commit: %w (the clone's files were put back)", err)
+		}
 		short := s.walletShort(ctx, err)
 		retry := short == "" && i < len(commitRetries) && now().Add(commitRetries[i]).Before(deadline)
 		if retry {

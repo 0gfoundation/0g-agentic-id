@@ -1359,6 +1359,62 @@ func TestMerge_NeverMergedAndTheSourceUnchanged(t *testing.T) {
 	}
 }
 
+// The not-done fallback knows a unit holding a secret, left as the agent
+// found it (the file as it is, not its committed copy), as the clone's own:
+// it is left for the owner, not taken as decided.
+func TestMerge_NotDoneLeavesAnUntouchedUnitHoldingASecret(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	ours.roles["skills/"]["a.md"] = []byte("A-ours SECRET")
+	w := newWorld(t, base, theirs, ours)
+	w.tasks.state = framework.TaskState{State: "done", Summary: "undecided", NotDone: []string{"skills/a.md: waiting for the owner"}}
+	deps := w.deps()
+	deps.Committed = scrubbedFiles{w.files}
+	st := w.runWith(deps)
+	if st.State != StateCommitted || len(st.Deferred) != 1 || st.Deferred[0] != "skills/a.md" {
+		t.Fatalf("status %+v; want skills/a.md left for the owner", st)
+	}
+	if got := w.files.snapshot()["skills/a.md"]; got != "A-ours SECRET" {
+		t.Fatalf("file %q", got)
+	}
+}
+
+// The source's policy is asked again before anything is written: a grant
+// revoked while the task waited for the owner stops the merge.
+func TestMerge_ARevokedGrantStopsTheMergeBeforeItWrites(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	before := w.files.snapshot()
+	w.tasks.agent = func(framework.TaskSpec) { w.allowed = false }
+	st := w.run()
+	if st.State != StateFailed || !strings.Contains(st.Reason, "not allowed any more") {
+		t.Fatalf("status %+v", st)
+	}
+	if w.commitN != 0 || !equalMaps(w.files.snapshot(), before) {
+		t.Fatalf("%d commits, files %v", w.commitN, w.files.snapshot())
+	}
+}
+
+// A commit refused because the agent changed hands is not retried: the
+// files go back at once.
+func TestMerge_AnOwnerChangeIsNotRetried(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	before := w.files.snapshot()
+	calls := 0
+	deps := w.deps()
+	deps.Commit = func(context.Context, *uploader.UpstreamCommit) error {
+		calls++
+		return ErrOwnerChanged
+	}
+	st := w.runWith(deps)
+	if st.State != StateFailed || !strings.Contains(st.Reason, "another owner") || calls != 1 {
+		t.Fatalf("status %+v, %d commit calls", st, calls)
+	}
+	if !equalMaps(w.files.snapshot(), before) {
+		t.Fatalf("files not put back: %v", w.files.snapshot())
+	}
+}
+
 // A task that cannot be read for pollGiveUp ends the merge, and is archived
 // so it does not go on beside a next merge once its workspace is removed.
 func TestMerge_AnUnreadableTaskIsArchived(t *testing.T) {

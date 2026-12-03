@@ -14,7 +14,6 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 
 	"seal-verify/internal/config"
 	"seal-verify/internal/dataplane"
@@ -75,7 +74,7 @@ func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed frame
 		Exclusive:       w.Exclusive,
 		Commit: func(ctx context.Context, up *uploader.UpstreamCommit) error {
 			if sealedProxy.OwnerLocked() {
-				return errors.New("the agent now belongs to another owner; not committed")
+				return merge.ErrOwnerChanged
 			}
 			if err := upload.ApplyWith(ctx, w.Read(ctx), up); err != nil {
 				return err
