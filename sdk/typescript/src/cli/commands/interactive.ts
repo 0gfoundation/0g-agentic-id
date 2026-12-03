@@ -3467,6 +3467,21 @@ export function credentialsFor(provider: InferenceProvider, defs: ReadonlyArray<
  * cancelled; undefined where there is no view to pick in (the caller fills
  * in a default).
  */
+/**
+ * Said when a write changes the subagent models: a session already going
+ * keeps the list it started with (DSH records it once per session), so new
+ * sessions, tasks and a cleared main take the new one. Null otherwise.
+ */
+export function subagentModelsNote(current: SettingsDoc | null, next: SettingsDoc): string | null {
+  const list = (d: SettingsDoc | null): unknown => {
+    const o = d?.others;
+    return o && typeof o === 'object' && !Array.isArray(o) ? (o as Record<string, unknown>).subagentModels ?? null : null;
+  };
+  const after = list(next);
+  if (!Array.isArray(after) || !after.length || JSON.stringify(list(current)) === JSON.stringify(after)) return null;
+  return 'subagent models: new sessions (/sessions new) and tasks use these; a session already going, main included, keeps the models it started with (/clear starts main again with these)';
+}
+
 /** How many entries the picker's ticks write (subagentEntries): a stored model counts each of its entries. */
 export function subagentEntryCount(picked: Array<{ provider: string; model: string }>, stored: SubagentModel[] | null): number {
   return picked.reduce((n, m) => n + Math.max(1, (stored ?? []).filter((s) => s.provider === m.provider && s.model === m.model).length), 0);
@@ -5166,6 +5181,8 @@ async function settingsOp(
       ...(touchesModel(assignments) ? { onWarn: (w: string) => { busy.clear(); out(`⚠ ${w}\n`); } } : {}),
     }).finally(() => busy.stop());
     for (const l of renderSettings(next)) out(`  ${l}\n`);
+    const subNote = subagentModelsNote(current, next);
+    if (subNote) out(`${subNote}\n`);
     if (providerChanged) {
       completionProvider = next.provider ?? '0g-compute';
       chatModelIds = providerModelIds[completionProvider] ?? [];

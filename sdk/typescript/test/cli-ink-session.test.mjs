@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InkEditor, INK_PROMPT, inkLoadError, loadInk, openInkScreen, textRows } from '../dist/cli/inkView.js';
 import { findDroppedFiles } from '../dist/cli/attach.js';
-import { activitySummary, choiceDrawer, credentialsFor, providerKeyArgs, subagentEntries, subagentEntryCount, subagentPicker, droppedShown, lineQueue, sayer, steerable } from '../dist/cli/commands/interactive.js';
+import { activitySummary, choiceDrawer, credentialsFor, providerKeyArgs, subagentEntries, subagentEntryCount, subagentModelsNote, subagentPicker, droppedShown, lineQueue, sayer, steerable } from '../dist/cli/commands/interactive.js';
 
 // Ink draws only its last frame where it thinks it runs in CI (is-in-ci).
 for (const k of Object.keys(process.env)) if (k === 'CI' || k === 'CONTINUOUS_INTEGRATION' || k.startsWith('CI_')) delete process.env[k];
@@ -1109,4 +1109,14 @@ test('what the subagent picker writes: entries the settings named stay as they w
   ]);
   assert.deepEqual(subagentEntries([], stored, '0g-compute', pay), [], 'nothing ticked: nothing written');
   assert.equal(subagentEntryCount(picked, stored), 6, 'the model on two keys counts twice');
+});
+
+test('a write that changes the subagent models says which sessions take them', () => {
+  const doc = (models) => ({ provider: '0g-compute', model: 'glm-5.3', others: { subagents: true, ...(models ? { subagentModels: models } : {}) } });
+  const a = [{ provider: '0g-compute', model: 'glm-5.3-flash' }];
+  const b = [...a, { provider: 'ghast', model: 'glm-5.3-flash', credential: 'ghast-subagents' }];
+  assert.match(subagentModelsNote(doc(a), doc(b)), /new sessions .* keeps the models it started with .*\/clear/);
+  assert.match(subagentModelsNote(null, doc(a)), /new sessions/);
+  assert.equal(subagentModelsNote(doc(b), doc(b)), null, 'unchanged');
+  assert.equal(subagentModelsNote(doc(a), doc(null)), null, 'none named');
 });
