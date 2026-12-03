@@ -28,7 +28,8 @@ seal 绑定 agent 的每个克隆都经 `CloneGate.cloneFrom` 铸造（见
 
 两种 clone 模式检查相同（新 seal、数据与来源当前链上 iData 一致），链上血统也相同。
 CloneGate 1.2.0 之前用主人模式克隆出来的克隆体没有记录来源，由 attestor 用
-`recordCloneSource` 在主网和 testnet 上各补记一次。
+`recordCloneSource` 在主网和 testnet 上各补记一次。补记也会发出 `ClonedFrom`，但所在交易
+不铸造任何 token：只有同一笔交易里也铸造了 `newAgentId` 的 `ClonedFrom` 才是一次克隆。
 
 ## 谁能合并
 
@@ -119,7 +120,7 @@ seal）。seal 私钥只在 sealed 手里，agent 以另一个用户运行，读
 | 部分 | 改动 |
 |---|---|
 | 合约 | CloneGate 1.2.0（主人路径、`mergeAllowed`、`recordCloneSource`）；StandardCloneAuthorizer 1.1.0（`canMerge`）用于新部署——已部署的 1.0.0 继续用，经 `canClone` 回退给出同样的合并答案 |
-| attestor | 主人模式克隆改走 `cloneFrom`；worker 启动时和之后每小时补记血统（CloneGate 1.2.0 之前不做）；`POST /merge/keys`：`mergeAllowed` 同意时把来源当前跟踪的那几项的钥匙重新封给克隆体当前的运行环境 |
+| attestor | 主人模式克隆改走 `cloneFrom`（mint 时来源恰好又提交了，就重读、重新封装后再 mint）；worker 启动时和之后每小时补记血统，同一时间只有一个 worker 在做（CloneGate 1.2.0 之前不做）；`POST /merge/keys`：`mergeAllowed` 同意时把来源当前跟踪的那几项的钥匙重新封给克隆体当前的运行环境 |
 | sealed | `upstream` 项；合并检查；待处理区和改动清单；合并提交 |
 | 0g-harness | 合并后台任务；不留记忆的任务（`memory_writes: false`）；保留上游记忆条目的 `trusted_by` |
 | SDK / CLI | `mergeUpstream`、`upstreamMergeStatus`、`upstreamOf`；CLI 在 agent 会话里的 `/merge [status]`；进入克隆体的会话时，对比来源链上的 iData 和克隆体的 `upstream` 项（从没合并过的克隆体：和它铸造时的 iData 比），显示"上游有新版本"，或者还有几项等主人决定 |

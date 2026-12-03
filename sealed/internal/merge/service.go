@@ -105,8 +105,10 @@ var (
 	// the commit runs as the watcher's does: each storage upload and chain
 	// call bounds itself.
 	pullTimeout = 30 * time.Minute
-	// commitTimeout bounds one commit attempt (its uploads and the update
-	// mined), so a transaction the node dropped does not hold the merge.
+	// commitTimeout bounds the commit, every attempt and the waits between
+	// them (its uploads and the update mined), so a transaction the node
+	// dropped does not hold the merge — nor the watcher, which waits on the
+	// commit (watcher.Exclusive) — for longer.
 	commitTimeout = 20 * time.Minute
 	// pendingWait is how long a failed commit waits for a transaction of
 	// the seal wallet the node still holds, polling every pendingPoll.
@@ -779,6 +781,10 @@ func (s *Service) wait(ctx context.Context, taskID string) (outcome, bool) {
 				logger.Logf("merge: read task %s: %v", taskID, err)
 			}
 			if now().Sub(failingSince) >= pollGiveUp {
+				// Archived (when the harness answers that), so the task
+				// does not go on beside a next merge after its workspace
+				// is removed.
+				s.archiveTask(taskID)
 				return failed("the merge task could not be read for %s: %v", pollGiveUp, err), false
 			}
 		} else {
@@ -981,8 +987,9 @@ func (s *Service) changedSincePlan(ctx context.Context, p *plan, keep map[string
 // (commitTimeout), so a transaction the node dropped does not hold the merge.
 func (s *Service) commit(ctx context.Context, record *uploader.UpstreamCommit, j *journal) error {
 	var err error
+	deadline := now().Add(commitTimeout)
 	for i := 0; ; i++ {
-		cctx, cancel := context.WithTimeout(ctx, commitTimeout)
+		cctx, cancel := context.WithDeadline(ctx, deadline)
 		err = s.deps.Commit(cctx, record)
 		cancel()
 		if err == nil {
@@ -991,8 +998,13 @@ func (s *Service) commit(ctx context.Context, record *uploader.UpstreamCommit, j
 		}
 		logger.Logf("merge %s: commit: %v", s.mergeID(), err)
 		short := s.walletShort(ctx, err)
-		if short == "" && i < len(commitRetries) {
-			time.Sleep(commitRetries[i])
+		retry := short == "" && i < len(commitRetries) && now().Add(commitRetries[i]).Before(deadline)
+		if retry {
+			select {
+			case <-ctx.Done():
+				retry = false
+			case <-time.After(commitRetries[i]):
+			}
 		}
 		landed, cerr := s.settled(ctx, record)
 		switch {
@@ -1006,7 +1018,7 @@ func (s *Service) commit(ctx context.Context, record *uploader.UpstreamCommit, j
 		case short != "":
 			s.putBack(ctx, j)
 			return fmt.Errorf("commit: %s; top it up and run merge again (the clone's files were put back)", short)
-		case i >= len(commitRetries):
+		case !retry:
 			s.putBack(ctx, j)
 			return fmt.Errorf("commit: %w (the clone's files were put back)", err)
 		}

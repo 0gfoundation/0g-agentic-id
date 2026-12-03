@@ -165,6 +165,10 @@ test('upstreamStatusLine: not a clone, a newer version, merged, never merged, no
   assert.equal(upstreamStatusLine(info({}), '42'), 'upstream    agent 7 — a newer version is out; /merge takes it in');
   assert.equal(upstreamStatusLine(info({ hasUpdate: false }), '42'), 'upstream    agent 7 — its current version is merged');
   assert.equal(upstreamStatusLine(info({ mergedDigest: null, hasUpdate: null }), '42'), 'upstream    agent 7 — never merged; /merge takes in its current version');
+  // Never merged, compared with the version it was cloned from.
+  assert.equal(upstreamStatusLine(info({ mergedDigest: null, hasUpdate: false }), '42'), 'upstream    agent 7 — never merged; it still has the version it was cloned from');
+  assert.equal(upstreamStatusLine(info({ mergedDigest: null, hasUpdate: true }), '42'),
+    'upstream    agent 7 — never merged; a newer version than the one it was cloned from is out; /merge takes it in');
   assert.equal(upstreamStatusLine(info({ mergeAllowed: false }), '42'), 'upstream    agent 7 — its clone policy does not let you merge from it (its owner decides)');
   // A gate that cannot tell (before 1.2.0): the version alone.
   assert.equal(upstreamStatusLine(info({ mergeAllowed: null }), '42'), 'upstream    agent 7 — a newer version is out; /merge takes it in');

@@ -691,7 +691,8 @@ Plaintext:
 ```
 
 `merged` is the source's full iData list (intelligentDatasOf order) of the
-version last merged; `block` the block it was read at; `merge_id` the merge
+version last merged; `block` the block it was read at (0: read as the latest
+state of a node that could not serve that block); `merge_id` the merge
 that wrote it; `deferred` the units that merge left for the owner, each with
 its base: `base` the dataHash of the role blob holding it (the unit absent
 there was absent at base), no `base` the role absent at base, `no_base` no

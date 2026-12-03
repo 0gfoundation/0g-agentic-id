@@ -271,3 +271,32 @@ func TestWatcher_ExclusiveHoldsTicksOff(t *testing.T) {
 		t.Fatal("ticks did not resume after Exclusive")
 	}
 }
+
+// Hold taken before Run: no tick reads until release, then ticks run.
+func TestWatcher_HoldHoldsTheFirstTick(t *testing.T) {
+	a := &fakeAdapter{dims: []string{"config"}}
+	ag := state.New()
+	ag.SeedChainSnapshot("config", sha256Hex([]byte("chain")), "0xroot")
+	var fired int32
+	w := New(a, ag, Config{
+		Interval: 2 * time.Millisecond,
+		OnDrift:  func(map[string][]byte, []string) { atomic.AddInt32(&fired, 1) },
+	})
+	release := w.Hold()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx)
+	time.Sleep(40 * time.Millisecond)
+	if got := atomic.LoadInt32(&a.calls); got != 0 {
+		t.Fatalf("a tick read %d times while held", got)
+	}
+	release()
+	release() // a second call does nothing
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&fired) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if atomic.LoadInt32(&fired) == 0 {
+		t.Fatal("ticks did not run after release")
+	}
+}

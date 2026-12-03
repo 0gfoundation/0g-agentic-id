@@ -96,20 +96,26 @@ func (s *Service) fetchTheirs(ctx context.Context, source *big.Int) (*theirsVers
 		if err != nil {
 			return nil, fmt.Errorf("block number: %w", err)
 		}
+		block := head
 		live, err := d.Chain.IntelligentDatasOfAt(ctx, source, new(big.Int).SetUint64(head))
 		if err != nil {
 			// A node behind the one that answered the block number: the
-			// latest state, still read after it.
+			// latest state, still read after it, at a block not known
+			// (the record says 0).
 			if live, err = d.Chain.IntelligentDatasOf(ctx, source); err != nil {
 				return nil, fmt.Errorf("read source agent %s's iData: %w", source, err)
 			}
+			block = 0
 		}
-		sealedKeys, ok := keysFor(ans.Entries, live)
+		sealedKeys, missing, ok := keysFor(ans.Entries, live)
 		if !ok {
 			lastErr = fmt.Errorf("source agent %s's iData changed while it was read; run merge again", source)
+			if missing != "" {
+				lastErr = fmt.Errorf("the attestor gave no key for source agent %s's %s (added since it answered, or not in the attestor's list of merged roles); run merge again", source, missing)
+			}
 			continue
 		}
-		tv := &theirsVersion{refs: map[string]*roleRef{}, block: head}
+		tv := &theirsVersion{refs: map[string]*roleRef{}, block: block}
 		for i, e := range live {
 			role, indexer := descriptionOf(e.DataDescription, d.FallbackIndexer)
 			tv.items = append(tv.items, MergedItem{Role: role, DataHash: hashHex(e.DataHash)})
@@ -134,7 +140,10 @@ func (s *Service) fetchTheirs(ctx context.Context, source *big.Int) (*theirsVers
 // hands out every role's). Every entry it names must be on chain with the
 // same role and dataHash, and every tracked role on chain must come with
 // its key; ok is false otherwise (the source committed between the reads).
-func keysFor(ans []KeyEntry, live []chain.IntelligentData) (keys map[int][]byte, ok bool) {
+// missing names a tracked role on chain the answer has no key for: the
+// source added it between the reads, or the attestor's list of merged roles
+// (attestor routes/merge.rs MERGED_ROLES) lacks a role TrackedRoles has.
+func keysFor(ans []KeyEntry, live []chain.IntelligentData) (keys map[int][]byte, missing string, ok bool) {
 	type entry struct {
 		role string
 		hash [32]byte
@@ -149,17 +158,17 @@ func keysFor(ans []KeyEntry, live []chain.IntelligentData) (keys map[int][]byte,
 		role, _ := descriptionOf(a.Description, "")
 		i, found := onChain[entry{role, a.DataHash}]
 		if !found {
-			return nil, false
+			return nil, "", false
 		}
 		keys[i] = a.SealedKey
 	}
 	for i, e := range live {
 		role, _ := descriptionOf(e.DataDescription, "")
 		if _, has := keys[i]; isTracked(role) && !has {
-			return nil, false
+			return nil, role, false
 		}
 	}
-	return keys, true
+	return keys, "", true
 }
 
 // readRecord reads the clone's upstream record from chain: nil when there

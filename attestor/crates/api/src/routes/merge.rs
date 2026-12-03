@@ -134,7 +134,10 @@ pub async fn handle_keys(
     }))
 }
 
-/// The roles an upstream merge takes (sealed `merge.TrackedRoles`).
+/// The roles an upstream merge takes. A copy of sealed `merge.TrackedRoles`:
+/// change both together. sealed needs a key for every tracked role the
+/// source holds; one missing here fails every merge of a source holding it
+/// ("the attestor gave no key for … <role>").
 const MERGED_ROLES: [&str; 4] = ["APPEND_SYSTEM.md", "skills/", "memory/", "memory-public/"];
 
 fn is_merged_role(description: &str) -> bool {

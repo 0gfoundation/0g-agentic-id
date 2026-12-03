@@ -103,7 +103,11 @@ contract CloneGate is Initializable, ReentrancyGuardUpgradeable {
 
     /// @notice A clone was minted through the gate (pairs with the ITransferred
     ///         mint event AgenticID emits from registerWithSeal), or the source
-    ///         of an earlier clone was recorded (recordCloneSource).
+    ///         of an earlier clone was recorded (recordCloneSource). A recorded
+    ///         source has no mint in its transaction: `to` is the clone's owner
+    ///         when recorded and `caller` 0 when the attestor did not keep it,
+    ///         so an indexer counting clones counts the ClonedFrom events whose
+    ///         transaction also mints `newAgentId`.
     event ClonedFrom(uint256 indexed sourceAgentId, uint256 indexed newAgentId, address indexed to, address caller);
 
     /// @dev The policy plus the owner whose intent it expresses — the config

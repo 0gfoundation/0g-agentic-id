@@ -593,7 +593,7 @@ skill 目录是解开的。任务工作区是 `<agent home>/tasks/merge-<merge_i
 ```
 
 `merged` 是上次合并的那个源版本的完整 iData 列表（intelligentDatasOf 顺序）；
-`block` 是读取它的区块；`merge_id` 是写这条记录的合并；`deferred` 是这次合并留给
+`block` 是读取它的区块（0：节点读不了那个区块，读的是它的最新状态）；`merge_id` 是写这条记录的合并；`deferred` 是这次合并留给
 owner 的单元，每个都带着它的 base：`base` 是装着它的那个 role blob 的 dataHash
 （blob 里没有这个单元，就是 base 时不存在），没有 `base` 表示 base 时这个 role
 不存在，`no_base` 表示根本没有 base（`merge_id`、`deferred`、`base`、`no_base`

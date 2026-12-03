@@ -95,6 +95,16 @@ func (w *Watcher) Exclusive(f func()) {
 	f()
 }
 
+// Hold holds ticks off from now until release is called, like Exclusive
+// for work that runs elsewhere: taken before Run starts, the first tick
+// waits for it. Boot settles a merge apply a previous sealed left unended
+// this way (main.go), beside the rest of the boot.
+func (w *Watcher) Hold() (release func()) {
+	w.tickMu.Lock()
+	var once sync.Once
+	return func() { once.Do(w.tickMu.Unlock) }
+}
+
 // Read reads every role as a tick does, advances currentSnapshot, and
 // returns the plaintexts: what a commit made now writes (uploader.Apply). A
 // role whose read fails is left out, so its committed version stands. Call

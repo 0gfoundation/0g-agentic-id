@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	"seal-verify/internal/report"
+)
 
 // Only the upstream record is left out of the boot restore; a legacy role
 // still goes to HandleLegacy.
@@ -16,5 +21,27 @@ func TestIsUpstreamRecord(t *testing.T) {
 		if got := isUpstreamRecord(desc); got != want {
 			t.Errorf("isUpstreamRecord(%s) = %v", desc, got)
 		}
+	}
+}
+
+// An upstream merge's commit carries all drift, so the ticks after it see
+// none: it clears what failed watcher commits left (merge.go Commit).
+func TestCommitSucceededClearsFailures(t *testing.T) {
+	prevFailures, prevRetry, prevStatus := consecutiveApplyFailures, commitRetry, currentStatus
+	t.Cleanup(func() { consecutiveApplyFailures, commitRetry, currentStatus = prevFailures, prevRetry, prevStatus })
+	commitRetry = &commitBackoff{}
+	currentStatus = &runtimeStatus{level: "running"}
+	now := time.Now()
+	commitRetry.Failed(now, "c")
+	consecutiveApplyFailures = 6
+	currentStatus.Set("error", "agent data not committed")
+
+	commitSucceeded("", nil, "", report.NewBinding(""))
+
+	if wait, _ := commitRetry.Wait(now, "c"); wait != 0 || consecutiveApplyFailures != 0 {
+		t.Fatalf("backoff %s, failures %d; want both cleared", wait, consecutiveApplyFailures)
+	}
+	if level, _ := currentStatus.Get(); level != "running" {
+		t.Fatalf("status %q; want running", level)
 	}
 }

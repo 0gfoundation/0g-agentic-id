@@ -2125,27 +2125,27 @@ async fn handle_clone(
             };
             match signer {
                 Some(caller) => {
-                    let (idatas, sealed_keys) = fresh_for_clone_from(
+                    let agent_seal = new_kp.address;
+                    mint_clone_from(
                         ctx,
                         new_seal_id,
                         source_agent_id,
                         source_seal_id,
                         &new_kp,
                         (idatas, sealed_keys),
+                        |data_hashes, sealed_keys| CloneFromParams {
+                            source_agent_id,
+                            to: target_owner,
+                            data_hashes,
+                            sealed_keys,
+                            agent_seal,
+                            seal_id: new_seal_id,
+                            caller,
+                            authorizer: Address::ZERO,
+                            auth_data: Bytes::new(),
+                        },
                     )
                     .await?;
-                    let clone_params = CloneFromParams {
-                        source_agent_id,
-                        to: target_owner,
-                        data_hashes: idatas.iter().map(|d| d.data_hash).collect(),
-                        sealed_keys,
-                        agent_seal: new_kp.address,
-                        seal_id: new_seal_id,
-                        caller,
-                        authorizer: Address::ZERO,
-                        auth_data: Bytes::new(),
-                    };
-                    run_clone_from_track(ctx, new_seal_id, clone_params).await?;
                 }
                 None => {
                     let mint_params = MintParams {
@@ -2166,27 +2166,27 @@ async fn handle_clone(
             auth_data,
             caller,
         } => {
-            let (idatas, sealed_keys) = fresh_for_clone_from(
+            let agent_seal = new_kp.address;
+            mint_clone_from(
                 ctx,
                 new_seal_id,
                 source_agent_id,
                 source_seal_id,
                 &new_kp,
                 (idatas, sealed_keys),
+                |data_hashes, sealed_keys| CloneFromParams {
+                    source_agent_id,
+                    to: target_owner,
+                    data_hashes,
+                    sealed_keys,
+                    agent_seal,
+                    seal_id: new_seal_id,
+                    caller,
+                    authorizer,
+                    auth_data: auth_data.clone(),
+                },
             )
             .await?;
-            let clone_params = CloneFromParams {
-                source_agent_id,
-                to: target_owner,
-                data_hashes: idatas.iter().map(|d| d.data_hash).collect(),
-                sealed_keys,
-                agent_seal: new_kp.address,
-                seal_id: new_seal_id,
-                caller,
-                authorizer,
-                auth_data,
-            };
-            run_clone_from_track(ctx, new_seal_id, clone_params).await?;
         }
     }
 
@@ -2266,6 +2266,76 @@ async fn read_and_reseal(
     Ok((idatas, sealed_keys))
 }
 
+/// How many cloneFrom mints a clone makes when the source committed under
+/// the mint (between the last read and the transaction): CloneGate reverts
+/// a mint whose dataHashes are not the source's live ones.
+const CLONE_FROM_ATTEMPTS: usize = 3;
+
+/// What one cloneFrom mint came to.
+enum CloneFromOutcome {
+    Minted,
+    /// The mint failed and the source's live dataHashes are no longer the
+    /// ones it carried: read, re-seal and mint again.
+    SourceMoved,
+}
+
+/// Mints a clone through cloneFrom from `prepared` (the source's iData and
+/// its keys re-sealed to the clone), reading and re-sealing again when the
+/// source moved before the mint (fresh_for_clone_from) or under it (at most
+/// CLONE_FROM_ATTEMPTS mints). `params` builds each mint from the dataHashes
+/// and the re-sealed keys.
+async fn mint_clone_from(
+    ctx: &Ctx,
+    new_seal_id: SealId,
+    source_agent_id: AgentId,
+    source_seal_id: SealId,
+    new_kp: &AgentSealKeyPair,
+    mut prepared: (Vec<IntelligentData>, Vec<Bytes>),
+    params: impl Fn(Vec<B256>, Vec<Bytes>) -> CloneFromParams,
+) -> anyhow::Result<()> {
+    for attempt in 1..=CLONE_FROM_ATTEMPTS {
+        prepared = fresh_for_clone_from(
+            ctx,
+            new_seal_id,
+            source_agent_id,
+            source_seal_id,
+            new_kp,
+            prepared,
+        )
+        .await?;
+        let data_hashes = prepared.0.iter().map(|d| d.data_hash).collect();
+        let retry = attempt < CLONE_FROM_ATTEMPTS;
+        match run_clone_from_track(
+            ctx,
+            new_seal_id,
+            params(data_hashes, prepared.1.clone()),
+            retry,
+        )
+        .await?
+        {
+            CloneFromOutcome::Minted => return Ok(()),
+            CloneFromOutcome::SourceMoved => tracing::info!(
+                ?new_seal_id,
+                attempt,
+                "clone: the source committed under the mint; reading it again"
+            ),
+        }
+    }
+    anyhow::bail!("clone: the source kept committing under the mint")
+}
+
+/// Whether the source's live dataHashes are no longer `submitted` (false
+/// when they cannot be read: the failure then stands).
+async fn source_moved(ctx: &Ctx, source_agent_id: AgentId, submitted: &[B256]) -> bool {
+    match ctx.chain.intelligent_datas_of(source_agent_id).await {
+        Ok(live) => {
+            live.len() != submitted.len()
+                || live.iter().zip(submitted).any(|(a, b)| a.data_hash != *b)
+        }
+        Err(_) => false,
+    }
+}
+
 /// How many times a cloneFrom mint re-reads the source when its iData moved
 /// since the read: CloneGate reverts a mint whose dataHashes are not the
 /// source's live ones, and an active source commits every few minutes.
@@ -2323,17 +2393,24 @@ async fn owner_clone_through_gate(ctx: &Ctx) -> bool {
 /// stage machine, mirroring `run_mint_track`'s transitions. The tx reverts
 /// (policy deny / authorizer cleared / dataHash mismatch) surface as
 /// `mint_stage = Failed` with the decoded revert reason — the clone is not
-/// minted, fail-closed by construction.
+/// minted, fail-closed by construction. With `retry_if_moved`, a failure
+/// while the source's live dataHashes are no longer the submitted ones is
+/// `SourceMoved` instead (mint_clone_from reads and mints again).
 async fn run_clone_from_track(
     ctx: &Ctx,
     seal_id: SealId,
     params: CloneFromParams,
-) -> anyhow::Result<()> {
+    retry_if_moved: bool,
+) -> anyhow::Result<CloneFromOutcome> {
+    let (source_agent_id, submitted) = (params.source_agent_id, params.data_hashes.clone());
     // NB: explicit trait call — a bare `ctx.chain.clone_from(...)` would
     // resolve to `Clone::clone_from` on the Arc wrapper, not the chain method.
     let submit = match ChainClient::clone_from(ctx.chain.as_ref(), params).await {
         Ok(tx) => tx,
         Err(e) => {
+            if retry_if_moved && source_moved(ctx, source_agent_id, &submitted).await {
+                return Ok(CloneFromOutcome::SourceMoved);
+            }
             let now = Utc::now();
             let reason = format!("cloneFrom submit: {e}");
             ctx.deployments
@@ -2373,6 +2450,9 @@ async fn run_clone_from_track(
         .await?;
 
     let receipt = ctx.chain.wait_receipt(submit).await?;
+    if !receipt.success && retry_if_moved && source_moved(ctx, source_agent_id, &submitted).await {
+        return Ok(CloneFromOutcome::SourceMoved);
+    }
     if !receipt.success {
         let now = Utc::now();
         let reason = "cloneFrom reverted on chain".to_string();
@@ -2404,7 +2484,7 @@ async fn run_clone_from_track(
     ctx.events
         .publish(WsEvent::MintConfirmed { seal_id, agent_id })
         .await?;
-    Ok(())
+    Ok(CloneFromOutcome::Minted)
 }
 
 /// Phase 2: build the canonical AgentCard, upload to OSS, write
@@ -4651,6 +4731,15 @@ mod tests {
     /// Owner-mode clone of a minted source (agent 5) by `signer` to
     /// `target`, against a gate whose `VERSION()` is `gate_version`.
     async fn run_owner_signed_clone(gate_version: Option<&str>) -> (TestCtx, Address, Address) {
+        run_owner_signed_clone_moving(gate_version, false).await
+    }
+
+    /// `source_moves`: the source commits under the first cloneFrom mint
+    /// (its dataHash becomes 0x44), so that mint fails as the gate's check.
+    async fn run_owner_signed_clone_moving(
+        gate_version: Option<&str>,
+        source_moves: bool,
+    ) -> (TestCtx, Address, Address) {
         let t = make_test_ctx();
         *t.chain.clone_gate.version.lock().unwrap() = gate_version.map(str::to_string);
         let source_seal = B256::repeat_byte(0x11);
@@ -4681,6 +4770,20 @@ mod tests {
             None,
         );
         seed_fresh_row(&t.deployments, new_seal, new_kp.address, target);
+        if source_moves {
+            let sealed = t
+                .ctx
+                .crypto
+                .ecies_encrypt(&[0x8u8; 32], &source_kp.pub_key)
+                .unwrap();
+            *t.chain.clone_from_source_moves.lock().unwrap() = Some((
+                vec![IntelligentData {
+                    description: "{}".into(),
+                    data_hash: B256::repeat_byte(0x44),
+                }],
+                vec![Bytes::from(sealed)],
+            ));
+        }
         handle_clone(
             &t.ctx,
             new_seal,
@@ -4694,6 +4797,47 @@ mod tests {
         .await
         .expect("owner clone must succeed");
         (t, signer, target)
+    }
+
+    #[tokio::test]
+    async fn a_clone_from_mint_the_source_moved_under_is_made_again() {
+        // The source commits between the last read and the mint: the gate's
+        // dataHash check fails it, and the worker reads, re-seals and mints
+        // again instead of failing the clone.
+        let (t, _, target) = run_owner_signed_clone_moving(Some("1.2.0"), true).await;
+        assert_eq!(t.chain.clone_from_calls.load(Ordering::SeqCst), 2);
+        let p = t.chain.last_clone_from.lock().unwrap().clone().unwrap();
+        assert_eq!(p.to, target);
+        assert_eq!(
+            p.data_hashes,
+            vec![B256::repeat_byte(0x44)],
+            "the live version"
+        );
+        let new_kp = t
+            .ctx
+            .crypto
+            .derive_agent_seal(B256::repeat_byte(0x22))
+            .await
+            .unwrap();
+        assert_eq!(
+            t.ctx
+                .crypto
+                .ecies_decrypt(&p.sealed_keys[0], &new_kp.priv_key)
+                .unwrap(),
+            vec![0x8u8; 32],
+            "the live key, re-sealed to the clone"
+        );
+        let d = t
+            .deployments
+            .get(B256::repeat_byte(0x22))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(d.mint_stage, StageStatus::Confirmed { .. }),
+            "{:?}",
+            d.mint_stage
+        );
     }
 
     #[tokio::test]
@@ -5117,7 +5261,7 @@ mod tests {
             data_hashes: vec![B256::repeat_byte(1)],
             sealed_keys: vec![Bytes::from_static(b"sealed")],
             agent_seal, seal_id: seal, caller: owner, authorizer, auth_data: Bytes::new(),
-        }).await.expect_err("first clone receipt read must fail after successful submission");
+        }, false).await.err().expect("first clone receipt read must fail after successful submission");
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         let tx_hash = match d.mint_stage {
             StageStatus::Submitted { tx_hash: Some(hash), .. } => hash,

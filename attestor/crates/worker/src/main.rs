@@ -192,15 +192,37 @@ async fn main() -> anyhow::Result<()> {
     // upgraded after this start, a failed record and a clone minted through
     // registerWithSeal are all picked up. Nothing is done before the gate is
     // 1.2.0; once every clone has its source a run only reads.
+    //
+    // One worker process runs it at a time (a Postgres advisory lock): the
+    // replicas share the clones and the attestor's wallet, and a second run
+    // would only send recordCloneSource transactions that revert.
     {
         let chain = ctx.chain.clone();
         let deployments = ctx.deployments.clone();
+        let pool = pool.clone();
         tokio::spawn(async move {
             let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
             loop {
                 every.tick().await;
-                match lineage::backfill_clone_lineage(chain.as_ref(), deployments.as_ref()).await
-                {
+                let lock =
+                    match repo::try_xact_lock(&pool, repo::LINEAGE_BACKFILL_LOCK_ID).await {
+                        Ok(Some(lock)) => lock,
+                        Ok(None) => {
+                            tracing::debug!(
+                                "clone lineage backfill: another worker is running it"
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "clone lineage backfill: lock not taken; skipped this time");
+                            continue;
+                        }
+                    };
+                let run =
+                    lineage::backfill_clone_lineage(chain.as_ref(), deployments.as_ref()).await;
+                // Ending the transaction releases the lock.
+                let _ = lock.rollback().await;
+                match run {
                     Ok(None) => tracing::debug!(
                         "clone lineage backfill: CloneGate before 1.2.0 or not configured, nothing to do"
                     ),

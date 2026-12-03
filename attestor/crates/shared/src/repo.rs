@@ -19,6 +19,26 @@ use std::sync::Arc;
 /// needs to be unique within this app's Postgres instance.
 const SCHEMA_BOOTSTRAP_LOCK_ID: i64 = 0x4154_5445_5354_5452; // "ATTESTR"
 
+/// Advisory lock id of the clone lineage backfill (worker `lineage.rs`):
+/// one worker process runs it at a time.
+pub const LINEAGE_BACKFILL_LOCK_ID: i64 = 0x4154_5445_4c49_4e45; // "ATTELINE"
+
+/// Takes the transaction-scoped advisory lock `id` when no other process
+/// holds it: `Some(tx)` holds it until `tx` ends (commit, rollback or drop
+/// — so it never stays behind on a pooled connection), `None` when another
+/// process holds it. For work that must run in one process at a time.
+pub async fn try_xact_lock(
+    pool: &PgPool,
+    id: i64,
+) -> anyhow::Result<Option<Transaction<'static, Postgres>>> {
+    let mut tx = pool.begin().await?;
+    let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok(got.then_some(tx))
+}
+
 /// Connect + bootstrap schema.
 /// Uses `raw_sql` so multi-statement `schema.sql` isn't prepared as a single
 /// statement (Postgres rejects that with "cannot insert multiple commands
@@ -1952,6 +1972,33 @@ mod settings_retry_tests {
             if url.contains('?') { '&' } else { '?' },
             hex::encode(rand::random::<[u8; 8]>())
         )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_try_xact_lock_lets_one_process_in_at_a_time() {
+        // Two pools stand for two worker processes.
+        let a = connect(&test_database_url()).await.unwrap();
+        let b = connect(&test_database_url()).await.unwrap();
+        let held = try_xact_lock(&a, LINEAGE_BACKFILL_LOCK_ID).await.unwrap();
+        assert!(held.is_some(), "the first takes it");
+        assert!(
+            try_xact_lock(&b, LINEAGE_BACKFILL_LOCK_ID)
+                .await
+                .unwrap()
+                .is_none(),
+            "the second does not while the first holds it"
+        );
+        drop(held); // the transaction ends: rolled back, the lock released
+        let mut again = None;
+        for _ in 0..50 {
+            again = try_xact_lock(&b, LINEAGE_BACKFILL_LOCK_ID).await.unwrap();
+            if again.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(again.is_some(), "free again once the holder's transaction ended");
     }
 
     #[tokio::test]

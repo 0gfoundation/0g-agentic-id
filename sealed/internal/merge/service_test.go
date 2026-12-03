@@ -538,6 +538,7 @@ type fakeTasks struct {
 	release   chan struct{} // when set, the task is working until closed
 	archived  []string
 	createErr error
+	readErr   error // every Task read fails with it
 }
 
 func (k *fakeTasks) TaskHome() string { return k.home }
@@ -555,6 +556,9 @@ func (k *fakeTasks) CreateTask(_ context.Context, spec framework.TaskSpec) error
 func (k *fakeTasks) Task(_ context.Context, id string) (framework.TaskState, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.readErr != nil {
+		return framework.TaskState{}, k.readErr
+	}
 	if k.release != nil {
 		select {
 		case <-k.release:
@@ -1102,10 +1106,13 @@ func TestKeysFor(t *testing.T) {
 		{"another dataHash", []KeyEntry{k(leafRole, h(9), "p"), k("memory/", h(3), "m")}, nil},
 		{"a role the chain does not hold", []KeyEntry{k(leafRole, h(2), "p"), k("memory/", h(3), "m"), k("skills/", h(5), "s")}, nil},
 	} {
-		got, ok := keysFor(c.ans, live)
+		got, missing, ok := keysFor(c.ans, live)
 		if ok != (c.want != nil) {
 			t.Errorf("%s: ok %v", c.name, ok)
 			continue
+		}
+		if wantMissing := map[string]string{"a tracked role without its key": "memory/"}[c.name]; missing != wantMissing {
+			t.Errorf("%s: missing %q, want %q", c.name, missing, wantMissing)
 		}
 		if len(got) != len(c.want) {
 			t.Errorf("%s: keys %v, want %v", c.name, got, c.want)
@@ -1229,6 +1236,25 @@ func TestMerge_NotDoneLeavesTheUnchangedUnits(t *testing.T) {
 	st = w.run()
 	if st.State != StateCommitted || st.Units == nil || st.Units.Agent != 1 || len(st.Deferred) != 0 {
 		t.Fatalf("second merge: %+v", st)
+	}
+}
+
+// A task that cannot be read for pollGiveUp ends the merge, and is archived
+// so it does not go on beside a next merge once its workspace is removed.
+func TestMerge_AnUnreadableTaskIsArchived(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	before := w.files.snapshot()
+	prev := pollGiveUp
+	pollGiveUp = 5 * time.Millisecond
+	t.Cleanup(func() { pollGiveUp = prev })
+	w.tasks.readErr = errors.New("connection refused")
+	st := w.run()
+	if st.State != StateFailed || !strings.Contains(st.Reason, "could not be read") {
+		t.Fatalf("status %+v", st)
+	}
+	if len(w.tasks.archived) != 1 || w.tasks.archived[0] != st.TaskID || w.commitN != 0 || !equalMaps(w.files.snapshot(), before) {
+		t.Fatalf("archived %v, %d commits", w.tasks.archived, w.commitN)
 	}
 }
 

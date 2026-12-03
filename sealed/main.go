@@ -1544,13 +1544,21 @@ func startAgent(
 		},
 	})
 	// The owner's upstream merge (POST /_seal/merge; merge.go): adapters
-	// whose framework runs owner tasks. Before the watcher runs: it first
-	// finishes an apply a previous sealed left unended.
+	// whose framework runs owner tasks. Building it first finishes an apply
+	// a previous sealed left unended, which can wait minutes on the chain:
+	// it runs beside the rest of the boot (the status report, the stop, the
+	// heartbeat) while holding the watcher, whose first tick waits for it,
+	// so nothing half-merged is committed. /_seal/merge answers 503 until
+	// it is installed.
 	var restartHarness func(context.Context) error
 	if isLayeredRuntime {
 		restartHarness = mgr.Reload
 	}
-	startMerges(cfg, adapter, idata, res, agentSealPriv, upload, w, sealedProxy, restartHarness)
+	releaseWatcher := w.Hold()
+	go func() {
+		defer releaseWatcher()
+		startMerges(cfg, adapter, idata, res, agentSealPriv, upload, w, sealedProxy, restartHarness)
+	}()
 	go w.Run(watchCtx)
 	// A stop (shutdown.go) stops the agent before sealed exits. What the
 	// agent changed since its last commit stays on disk for the next boot
@@ -1733,6 +1741,15 @@ func handleDrift(
 		}
 		return
 	}
+	commitSucceeded(attestorURL, agentSealPriv, sealID, binding)
+}
+
+// commitSucceeded clears what failed commits left: the retry backoff, the
+// failure count and a warning / error status. A watcher commit calls it, and
+// an upstream merge's commit (merge.go), which carries all drift too, so the
+// ticks after it see none and would not clear them. Called under the
+// watcher's tick lock (a tick, or watcher.Exclusive).
+func commitSucceeded(attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding) {
 	commitRetry.Succeeded()
 	consecutiveApplyFailures = 0
 	// Success: if we were previously in warning / error, push a "running"

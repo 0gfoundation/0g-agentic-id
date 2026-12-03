@@ -32,7 +32,9 @@ owner or buyer signs → attestor verifies, re-seals the data keys → CloneGate
 Both clone modes get the same checks (fresh seal, data matching the source's
 live iData) and the same on-chain lineage. Clones minted before CloneGate 1.2.0
 through the owner mode have no recorded source; the attestor records it once
-with `recordCloneSource` on mainnet and testnet.
+with `recordCloneSource` on mainnet and testnet. Recording emits `ClonedFrom`
+too, in a transaction that mints nothing: a clone mint is a `ClonedFrom`
+whose transaction also mints `newAgentId`.
 
 ## Who may merge
 
@@ -152,7 +154,7 @@ safety and merges the files both sides changed.
 | Component | Change |
 |---|---|
 | contracts | CloneGate 1.2.0 (owner path, `mergeAllowed`, `recordCloneSource`); StandardCloneAuthorizer 1.1.0 (`canMerge`) for new deployments — the deployed 1.0.0 stays and gives the same merge answer through the `canClone` fallback |
-| attestor | owner-mode clones through `cloneFrom`; lineage backfill at worker start and then every hour (nothing before CloneGate 1.2.0); `POST /merge/keys`: the source's current keys of the tracked roles re-sealed to the clone's current runtime when `mergeAllowed` says yes |
+| attestor | owner-mode clones through `cloneFrom` (minted again, re-read and re-sealed, when the source commits under the mint); lineage backfill at worker start and then every hour, one worker at a time (nothing before CloneGate 1.2.0); `POST /merge/keys`: the source's current keys of the tracked roles re-sealed to the clone's current runtime when `mergeAllowed` says yes |
 | sealed | `upstream` item; merge check; pending area and change list; merge commit |
 | 0g-harness | merge background task; tasks that keep no memories (`memory_writes: false`); keeping an upstream memory item's `trusted_by` |
 | SDK / CLI | `mergeUpstream`, `upstreamMergeStatus`, `upstreamOf`; the CLI's `/merge [status]` in an agent's session; "upstream has a newer version", or how many units still wait for the owner, on entering a clone's session, from the source's iData on chain against the clone's `upstream` item (a clone that never merged: against its own iData at mint) |

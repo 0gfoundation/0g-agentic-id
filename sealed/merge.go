@@ -43,10 +43,11 @@ func isUpstreamRecord(desc string) bool {
 // run it. committed is the scrubbed view the watcher commits (the merge's
 // "ours").
 //
-// It runs before the watcher starts: building the service finishes an apply
-// a previous sealed left unended (merge.Service.recoverApply), and nothing
-// half-merged may be committed before. It runs after the framework started,
-// so a persona the recovery puts back restarts the harness (restartHarness). restartHarness is the framework
+// It runs while the watcher is held (main.go: watcher.Hold before Run):
+// building the service finishes an apply a previous sealed left unended
+// (merge.Service.recoverApply), and nothing half-merged may be committed
+// before. It runs after the framework started, so a persona the recovery
+// puts back restarts the harness (restartHarness). restartHarness is the framework
 // restart (nil when the framework has none).
 func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed framework.Framework, res *chainBootstrapResult,
 	agentSealPriv []byte, upload *uploader.Uploader, w *watcher.Watcher, sealedProxy *proxy.Server,
@@ -76,7 +77,11 @@ func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed frame
 			if sealedProxy.OwnerLocked() {
 				return errors.New("the agent now belongs to another owner; not committed")
 			}
-			return upload.ApplyWith(ctx, w.Read(ctx), up)
+			if err := upload.ApplyWith(ctx, w.Read(ctx), up); err != nil {
+				return err
+			}
+			commitSucceeded(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
+			return nil
 		},
 		Funds: upload.FundsFor,
 		PlanFunds: func(ctx context.Context, up *uploader.UpstreamCommit) (uploader.WalletFunds, uploader.CommitPlan, error) {

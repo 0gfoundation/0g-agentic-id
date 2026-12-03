@@ -97,6 +97,9 @@ export function upstreamStatusLine(info: UpstreamInfo, agentId: string): string 
   if (info.sourceAgentId === null) return `agent ${cleanCell(agentId)} is not a clone — it has no upstream to merge from`;
   const head = `upstream    agent ${info.sourceAgentId}`;
   if (info.mergeAllowed === false) return `${head} — its clone policy does not let you merge from it (its owner decides)`;
+  // Never merged: the clone is compared with the version it was cloned from.
+  if (info.mergedDigest === null && info.hasUpdate === true) return `${head} — never merged; a newer version than the one it was cloned from is out; /merge takes it in`;
+  if (info.mergedDigest === null && info.hasUpdate === false) return `${head} — never merged; it still has the version it was cloned from`;
   const left = info.deferred > 0 ? `; ${itemCount(info.deferred)} from the last merge still wait${info.deferred === 1 ? 's' : ''} for your decision` : '';
   if (info.hasUpdate === true) return `${head} — a newer version is out${left}; /merge takes it in`;
   if (info.hasUpdate === false) return `${head} — its current version is merged${left}${left ? '; /merge takes them up' : ''}`;

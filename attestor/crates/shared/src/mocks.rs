@@ -1163,6 +1163,12 @@ pub struct ConfigurableChain {
     can_clone_verdict: Mutex<Option<bool>>,
     /// Last `clone_from` params (worker-test assertions).
     pub last_clone_from: Mutex<Option<CloneFromParams>>,
+    /// `clone_from` calls made.
+    pub clone_from_calls: AtomicU64,
+    /// When set, the next `clone_from` finds the source moved: the source's
+    /// iData becomes this (as a commit landing between the read and the
+    /// mint) and the call fails as CloneGate's data-hash check does.
+    pub clone_from_source_moves: Mutex<Option<(Vec<IntelligentData>, Vec<Bytes>)>>,
     /// CloneGate 1.2.0 knobs (clone upstream merge).
     pub clone_gate: MockCloneGate,
 }
@@ -1187,6 +1193,8 @@ impl ConfigurableChain {
             authorizer: Mutex::new(Address::ZERO),
             can_clone_verdict: Mutex::new(None),
             last_clone_from: Mutex::new(None),
+            clone_from_calls: AtomicU64::new(0),
+            clone_from_source_moves: Mutex::new(None),
             clone_gate: MockCloneGate::default(),
         }
     }
@@ -1346,6 +1354,11 @@ impl ChainClient for ConfigurableChain {
     }
 
     async fn clone_from(&self, params: CloneFromParams) -> anyhow::Result<TxHash> {
+        self.clone_from_calls.fetch_add(1, Ordering::SeqCst);
+        if let Some((idata, keys)) = self.clone_from_source_moves.lock().unwrap().take() {
+            self.seed_idata(idata, keys);
+            anyhow::bail!("execution reverted: CloneGateDataHashMismatch");
+        }
         let agent_id = U256::from(self.next_agent_id.fetch_add(1, Ordering::SeqCst));
         self.seal_to_agent
             .lock()

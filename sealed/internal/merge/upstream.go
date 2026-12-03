@@ -53,7 +53,8 @@ type MergedItem struct {
 //	 "merge_id":"<id>","deferred":[{"role","path","base","no_base"},…]}
 //
 // Merged is the source's full iData list of the version last merged, and
-// Block the chain block that version was read at. MergeID names the merge
+// Block the chain block that version was read at (0: read as the latest
+// state of a node that could not serve that block). MergeID names the merge
 // that wrote it. Deferred lists the units that merge left for the owner:
 // the clone kept its own version of each, and the next merge plans each
 // against the base it had then, so it comes back. merge_id and deferred
