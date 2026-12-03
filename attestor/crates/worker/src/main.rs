@@ -204,24 +204,21 @@ async fn main() -> anyhow::Result<()> {
             let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
             loop {
                 every.tick().await;
-                let lock =
-                    match repo::try_xact_lock(&pool, repo::LINEAGE_BACKFILL_LOCK_ID).await {
-                        Ok(Some(lock)) => lock,
-                        Ok(None) => {
-                            tracing::debug!(
-                                "clone lineage backfill: another worker is running it"
-                            );
-                            continue;
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "clone lineage backfill: lock not taken; skipped this time");
-                            continue;
-                        }
-                    };
+                let lock = match repo::try_session_lock(&pool, repo::LINEAGE_BACKFILL_LOCK_ID).await
+                {
+                    Ok(Some(lock)) => lock,
+                    Ok(None) => {
+                        tracing::debug!("clone lineage backfill: another worker is running it");
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "clone lineage backfill: lock not taken; skipped this time");
+                        continue;
+                    }
+                };
                 let run =
                     lineage::backfill_clone_lineage(chain.as_ref(), deployments.as_ref()).await;
-                // Ending the transaction releases the lock.
-                let _ = lock.rollback().await;
+                lock.release().await;
                 match run {
                     Ok(None) => tracing::debug!(
                         "clone lineage backfill: CloneGate before 1.2.0 or not configured, nothing to do"

@@ -34,8 +34,8 @@ type opened struct {
 
 // theirsVersion is the source's current iData.
 type theirsVersion struct {
-	items  []MergedItem // every entry, in order: the record's merged
-	hashes [][32]byte
+	items  []MergedItem        // every entry, in order: the record's merged
+	hashes [][32]byte          // the tracked roles' dataHashes, in order (Digest)
 	refs   map[string]*roleRef // tracked roles
 	block  uint64
 }
@@ -119,10 +119,10 @@ func (s *Service) fetchTheirs(ctx context.Context, source *big.Int) (*theirsVers
 		for i, e := range live {
 			role, indexer := descriptionOf(e.DataDescription, d.FallbackIndexer)
 			tv.items = append(tv.items, MergedItem{Role: role, DataHash: hashHex(e.DataHash)})
-			tv.hashes = append(tv.hashes, e.DataHash)
 			if !isTracked(role) {
 				continue
 			}
+			tv.hashes = append(tv.hashes, e.DataHash)
 			key, err := dataplane.UnsealDataKey(sealedKeys[i], d.SealPriv)
 			if err != nil {
 				return nil, fmt.Errorf("open the source's %s key: %w", role, err)

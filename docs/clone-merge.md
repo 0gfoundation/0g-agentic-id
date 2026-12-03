@@ -107,9 +107,10 @@ safety and merges the files both sides changed.
 - **The `upstream` item.** A new iData item of the clone: the source agentId,
   the source version last merged (its full iData hash list), the block, the
   merge's id, and the units that merge left for the owner. Its description on
-  chain names the source, a digest of that version, the merge's id and how
-  many units wait, so an app sees from the chain alone whether the upstream
-  has moved on and whether anything waits for the owner.
+  chain names the source, a digest of that version (of the roles a merge
+  takes: persona, skills, memory), the merge's id and how many units wait, so
+  an app sees from the chain alone whether the upstream has moved on in what a
+  merge takes and whether anything waits for the owner.
 - **Base.** The source version last merged, read from the `upstream` item. A
   clone that has never merged, or whose `upstream` item cannot be read, uses
   its own iData at its mint block, read from chain history (the mint block is

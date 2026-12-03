@@ -1,6 +1,7 @@
 package merge
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/sha256"
@@ -702,9 +703,11 @@ func TestMerge_FirstMergeFromTheMintBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var hashes [][32]byte
+	var hashes [][32]byte // the tracked roles' (Digest)
 	for _, e := range w.source.entries {
-		hashes = append(hashes, e.DataHash)
+		if role, _ := descriptionOf(e.DataDescription, ""); isTracked(role) {
+			hashes = append(hashes, e.DataHash)
+		}
 	}
 	if rec.SourceAgentID != "5" || rec.Block != w.head || len(rec.Merged) != len(w.source.entries) ||
 		up.Source != "5" || up.Digest != DigestHex(hashes) || rec.Merged[0].Role != "framework" {
@@ -722,6 +725,13 @@ func TestMerge_FirstMergeFromTheMintBlock(t *testing.T) {
 	st = w.run()
 	if st.State != StateNothingNew || w.commitN != 1 || len(w.tasks.created) != 1 {
 		t.Fatalf("second merge: %+v (commits %d, tasks %d)", st, w.commitN, len(w.tasks.created))
+	}
+	// The source changed only a role a merge does not take (its framework):
+	// nothing new either.
+	w.source.entries[w.source.index(t, "framework")].DataHash[0] ^= 0xff
+	st = w.run()
+	if st.State != StateNothingNew || w.commitN != 1 || len(w.tasks.created) != 1 {
+		t.Fatalf("framework-only change: %+v (commits %d, tasks %d)", st, w.commitN, len(w.tasks.created))
 	}
 }
 
@@ -1136,6 +1146,34 @@ func TestMerge_AnswerWithEveryRolesKey(t *testing.T) {
 	}
 }
 
+// A unit whose own name ends in parentheses is named in DEFERRED as it is;
+// the case label CHANGES.md adds after it is taken off as well.
+func TestMerge_DeferredNamesEndingInParentheses(t *testing.T) {
+	for _, line := range []string{"memory/plan (v2)", "memory/plan (v2) (conflict)"} {
+		base, theirs, ours := scenario(t)
+		base.roles["memory/"]["plan (v2)"] = []byte("PL0")
+		theirs.roles["memory/"]["plan (v2)"] = []byte("PL1")
+		ours.roles["memory/"]["plan (v2)"] = []byte("PL-ours")
+		w := newWorld(t, base, theirs, ours)
+		w.tasks.agent = func(spec framework.TaskSpec) {
+			l := newLayout(spec.Metadata["merge_id"], w.tasks.home)
+			if err := os.WriteFile(l.result("memory/", "plan (v2)"), []byte("PL-merged"), 0o644); err != nil {
+				t.Error(err)
+			}
+			if err := os.WriteFile(l.deferred(), []byte(line+"\n"), 0o644); err != nil {
+				t.Error(err)
+			}
+		}
+		st := w.run()
+		if st.State != StateCommitted || len(st.Deferred) != 1 || st.Deferred[0] != "memory/plan (v2)" {
+			t.Fatalf("%q: status %+v", line, st)
+		}
+		if got := w.files.snapshot()["memory/plan (v2)"]; got != "PL-ours" {
+			t.Fatalf("%q: file %q; want the clone's own version kept", line, got)
+		}
+	}
+}
+
 // A unit the agent names in DEFERRED keeps the clone's version whatever
 // result/ holds, the rest is applied, and the record keeps the unit with its
 // base; the next merge, the source unchanged, brings it back against that
@@ -1236,6 +1274,71 @@ func TestMerge_NotDoneLeavesTheUnchangedUnits(t *testing.T) {
 	st = w.run()
 	if st.State != StateCommitted || st.Units == nil || st.Units.Agent != 1 || len(st.Deferred) != 0 {
 		t.Fatalf("second merge: %+v", st)
+	}
+}
+
+// scrubbedFiles is the committed view of fakeFiles (scrub.Wrap): every
+// "SECRET" a file holds is a stand-in there.
+type scrubbedFiles struct{ *fakeFiles }
+
+func scrubbed(b []byte) []byte { return bytes.ReplaceAll(b, []byte("SECRET"), []byte("[redacted]")) }
+
+func (f scrubbedFiles) EvolutionFor(ctx context.Context, role string) ([]byte, error) {
+	if role == leafRole || role == "framework" {
+		b, err := f.fakeFiles.EvolutionFor(ctx, role)
+		return scrubbed(b), err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := manifest.New()
+	for p, c := range f.roles[role] {
+		kind := manifest.EntryFile
+		if isDirUnit(p) {
+			kind = manifest.EntryDir
+		}
+		m.Entries = append(m.Entries, manifest.Entry{Path: p, Kind: kind, ContentHash: manifest.HashHex(scrubbed(c)), Size: len(scrubbed(c))})
+	}
+	return m.Marshal()
+}
+
+func (f scrubbedFiles) LoadEntry(ctx context.Context, role, path string) ([]byte, error) {
+	b, err := f.fakeFiles.LoadEntry(ctx, role, path)
+	return scrubbed(b), err
+}
+
+// A unit for the agent starts from the file as it is, not its committed
+// copy: a secret the clone's file holds (a stand-in in the commit) stays in
+// the file when the agent merges around it, and a unit the agent left as it
+// was is not written at all.
+func TestMerge_AMergedUnitKeepsTheSecretItsFileHolds(t *testing.T) {
+	for _, edit := range []bool{true, false} {
+		base, theirs, ours := scenario(t)
+		ours.roles["skills/"]["a.md"] = []byte("A-ours SECRET")
+		w := newWorld(t, base, theirs, ours)
+		var prefilled string
+		w.tasks.agent = func(spec framework.TaskSpec) {
+			l := newLayout(spec.Metadata["merge_id"], w.tasks.home)
+			b, err := os.ReadFile(l.result("skills/", "a.md"))
+			if err != nil {
+				t.Error(err)
+			}
+			prefilled = string(b)
+			if edit {
+				if err := os.WriteFile(l.result("skills/", "a.md"), append(b, []byte(" +A1")...), 0o644); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		deps := w.deps()
+		deps.Committed = scrubbedFiles{w.files}
+		st := w.runWith(deps)
+		if st.State != StateCommitted {
+			t.Fatalf("edit=%v: status %+v", edit, st)
+		}
+		want := map[bool]string{true: "A-ours SECRET +A1", false: "A-ours SECRET"}[edit]
+		if prefilled != "A-ours SECRET" || w.files.snapshot()["skills/a.md"] != want {
+			t.Fatalf("edit=%v: prefilled %q, file %q; want %q", edit, prefilled, w.files.snapshot()["skills/a.md"], want)
+		}
 	}
 }
 

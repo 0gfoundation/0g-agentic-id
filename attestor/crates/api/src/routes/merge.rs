@@ -78,16 +78,42 @@ pub async fn handle_keys(
         .ok_or_else(|| {
             ApiError::not_found("the clone's source is not an agent of this attestor")
         })?;
-    let idatas = state
-        .chain
-        .intelligent_datas_of(source_agent_id)
-        .await
-        .map_err(|e| ApiError::unavailable(format!("intelligent_datas_of: {e}")))?;
-    let sealed = state
-        .chain
-        .sealed_keys_of(source_agent_id)
-        .await
-        .map_err(|e| ApiError::unavailable(format!("sealed_keys_of: {e}")))?;
+    // The source's iData and keys as one version. They are two reads, paired
+    // by index: a commit between them could pair one role's description
+    // with another role's key. So the iData is read again after the keys,
+    // and the pair is kept only when both iData reads agree.
+    let mut reads = 0;
+    let (idatas, sealed) = loop {
+        reads += 1;
+        let before = state
+            .chain
+            .intelligent_datas_of(source_agent_id)
+            .await
+            .map_err(|e| ApiError::unavailable(format!("intelligent_datas_of: {e}")))?;
+        let sealed = state
+            .chain
+            .sealed_keys_of(source_agent_id)
+            .await
+            .map_err(|e| ApiError::unavailable(format!("sealed_keys_of: {e}")))?;
+        let after = state
+            .chain
+            .intelligent_datas_of(source_agent_id)
+            .await
+            .map_err(|e| ApiError::unavailable(format!("intelligent_datas_of: {e}")))?;
+        let same = before.len() == after.len()
+            && before
+                .iter()
+                .zip(&after)
+                .all(|(a, b)| a.data_hash == b.data_hash && a.description == b.description);
+        if same {
+            break (after, sealed);
+        }
+        if reads >= MERGE_KEYS_READS {
+            return Err(ApiError::unavailable(
+                "the source agent committed while its keys were read; try again",
+            ));
+        }
+    };
     if idatas.len() != sealed.len() {
         return Err(ApiError::internal(format!(
             "source iData/sealedKeys length mismatch ({} vs {})",
@@ -134,8 +160,12 @@ pub async fn handle_keys(
     }))
 }
 
-/// The roles an upstream merge takes. A copy of sealed `merge.TrackedRoles`:
-/// change both together. sealed needs a key for every tracked role the
+/// How many times /merge/keys reads the source's iData and keys when the
+/// source commits between the reads.
+const MERGE_KEYS_READS: usize = 3;
+
+/// The roles an upstream merge takes. A copy of sealed `merge.TrackedRoles`
+/// (the SDK's `MERGED_ROLES` is another): change all of them together. sealed needs a key for every tracked role the
 /// source holds; one missing here fails every merge of a source holding it
 /// ("the attestor gave no key for … <role>").
 const MERGED_ROLES: [&str; 4] = ["APPEND_SYSTEM.md", "skills/", "memory/", "memory-public/"];
@@ -266,6 +296,40 @@ mod tests {
             DATA_KEY.to_vec(),
             "the clone's seal opens the source key"
         );
+    }
+
+    #[tokio::test]
+    async fn a_source_commit_between_the_reads_is_read_again() {
+        // The source commits right after its keys are read: the first pair
+        // of reads does not agree and is dropped, the next one is used.
+        let s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        let source_kp = s.state.crypto.derive_agent_seal(SOURCE_SEAL).await.unwrap();
+        let moved = s
+            .state
+            .crypto
+            .ecies_encrypt(&[0x7u8; 32], &source_kp.pub_key)
+            .unwrap();
+        *s.chain.sealed_keys_read_moves_source.lock().unwrap() = Some((
+            vec![IntelligentData {
+                description: r#"{"role":"skills/"}"#.into(),
+                data_hash: B256::repeat_byte(0x55),
+            }],
+            vec![Bytes::from(moved)],
+        ));
+        let Json(resp) = call(&s, request(&s.clone_kp.priv_key)).await.unwrap();
+        assert_eq!(resp.entries.len(), 1);
+        assert_eq!(
+            resp.entries[0].data_hash,
+            B256::repeat_byte(0x55),
+            "the version after the commit"
+        );
+        let key = s
+            .state
+            .crypto
+            .ecies_decrypt(&resp.entries[0].sealed_key, &s.clone_kp.priv_key)
+            .unwrap();
+        assert_eq!(key, vec![0x7u8; 32], "its own key, not the one read before");
     }
 
     #[tokio::test]

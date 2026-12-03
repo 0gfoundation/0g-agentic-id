@@ -24,7 +24,7 @@ import { createHash } from 'node:crypto';
 import { ExecutionRevertedError, keccak256, recoverMessageAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
-import { AgenticIDClient, cloneGateAbi, mergeEnded, mergeStatusOf, upstreamDigest, upstreamRecordOf } from '../dist/index.js';
+import { AgenticIDClient, MERGED_ROLES, cloneGateAbi, mergeEnded, mergeStatusOf, mergedRoleHashes, upstreamDigest, upstreamRecordOf } from '../dist/index.js';
 import { AgentApi } from '../dist/AgenticID.js';
 import { findMintBlock } from '../dist/UpstreamMerge.js';
 
@@ -95,7 +95,13 @@ test('mergeStatusOf: the container\'s status in the SDK\'s casing; null when it 
 
 const CLONE = 42n;
 const SOURCE = 7n;
-const SOURCE_NOW = [h32(1), h32(2)]; // the source's current iData → VECTOR_12
+const SOURCE_NOW = [h32(1), h32(2)]; // the source's merged roles now → VECTOR_12
+// The merged roles the hashes above are; a framework entry with them is not part of a version.
+const ROLES = ['APPEND_SYSTEM.md', 'skills/'];
+const version = (hashes, framework) => [
+  { dataDescription: desc('framework'), dataHash: framework },
+  ...hashes.map((h, i) => ({ dataDescription: desc(ROLES[i]), dataHash: h })),
+];
 const OLDER = upstreamDigest([h32(1)]);
 
 /**
@@ -118,6 +124,7 @@ function apiOver({ gate = 'new', source = SOURCE, allowed = true, record, atMint
     addresses: { agenticID: AGENTIC_ID, cloneGate: gate ? GATE : ZERO },
     publicClient: {
       getBlockNumber: async () => {
+        calls.push('getBlockNumber');
         if (!atMint) throw new Error('history not served');
         return HEAD;
       },
@@ -130,7 +137,7 @@ function apiOver({ gate = 'new', source = SOURCE, allowed = true, record, atMint
             return '0x000000000000000000000000000000000000beef';
           }
           if (functionName === 'intelligentDatasOf' && args[0] === CLONE && blockNumber === MINT_BLOCK) {
-            return atMint.map((h, i) => ({ dataDescription: desc(`r${i}`), dataHash: h }));
+            return version(atMint, h32(0xa));
           }
           throw new Error(`unstubbed read at ${blockNumber}: ${functionName}(${args})`);
         }
@@ -144,7 +151,7 @@ function apiOver({ gate = 'new', source = SOURCE, allowed = true, record, atMint
         }
         if (address === AGENTIC_ID && functionName === 'intelligentDatasOf') {
           if (args[0] === CLONE) return cloneEntries;
-          if (args[0] === SOURCE) return SOURCE_NOW.map((h, i) => ({ dataDescription: desc(`r${i}`), dataHash: h }));
+          if (args[0] === SOURCE) return version(SOURCE_NOW, h32(0xb));
         }
         throw new Error(`unstubbed read: ${functionName}(${args})`);
       },
@@ -174,6 +181,27 @@ test('upstreamOf: a clone that never merged, with an RPC serving no history — 
   const inherited = await upstreamOf(apiOver({ record: { source: '3', digest: VECTOR_12 } }));
   assert.equal(inherited.mergedDigest, null);
   assert.equal(inherited.hasUpdate, null);
+});
+
+test('mergedRoleHashes: the merged roles\' entries, in order; other roles and unreadable descriptions left out', () => {
+  const entries = [
+    { dataDescription: desc('framework'), dataHash: h32(9) },
+    { dataDescription: desc('APPEND_SYSTEM.md'), dataHash: h32(1) },
+    { dataDescription: desc('upstream'), dataHash: h32(8) },
+    { dataDescription: 'not json', dataHash: h32(7) },
+    { dataDescription: desc('memory/'), dataHash: h32(2) },
+  ];
+  assert.deepEqual(mergedRoleHashes(entries), [h32(1), h32(2)]);
+  assert.deepEqual([...MERGED_ROLES], ['APPEND_SYSTEM.md', 'skills/', 'memory/', 'memory-public/'], 'sealed merge.TrackedRoles');
+});
+
+test('upstreamOf: a source whose framework moved has no newer version; a failed history read is not repeated at once', async () => {
+  const o = apiOver({ record: { source: '7', digest: VECTOR_12 } });
+  assert.equal((await upstreamOf(o)).hasUpdate, false, 'its framework (0xb) is not part of the version');
+  const noHistory = apiOver({});
+  await upstreamOf(noHistory);
+  await upstreamOf(noHistory);
+  assert.equal(noHistory.calls.filter((c) => c === 'getBlockNumber').length, 1, 'tried once, then remembered');
 });
 
 test('upstreamOf: a clone that never merged is compared with its iData at its mint', async () => {

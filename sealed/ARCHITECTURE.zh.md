@@ -510,7 +510,7 @@ checking   GET /config clone_gate_addr(attestor)→ CloneGate.mergeAllowed(clone
 pulling    theirs:attestor POST /merge/keys——源当前跟踪的那几项，数据密钥重新封给这个
              克隆;agentSeal 签 "MergeKeys.v1:0x<seal>:<ts>"(raw keccak256)——
              按角色和 dataHash 逐项对上链上源的 intelligentDatasOf(跟踪的角色缺钥匙:重读)
-           克隆的 `upstream` 记录给出相同的 digest,且没有留给 owner 的单元 →
+           克隆的 `upstream` 记录给出相同的 digest(只算跟踪的角色的 dataHash),且没有留给 owner 的单元 →
              nothing-new;记录打不开(比如它的 blob 没了)时当作没有记录
            base:记录里的 merged 列表，每个 role 用 theirs 里同一 role 的密钥打开;
              没有记录(或记录指向另一个来源)时，用克隆自己在 mint 区块的 iData,
@@ -542,7 +542,9 @@ applying   在 watcher.Exclusive 里:计划里的单元(留给 owner 的除外)�
            (最多等 3 分钟)再查链:克隆的 `upstream` 条目已写着新记录的 source、
            digest 和合并 id(没有合并 id 的条目:比 source 和 digest)→ 已上链,
            committed;否则重试两次，仍失败且链上没有新记录 → 已写的
-           单元放回去,failed;链读不到，或交易还在等 → 合并后的文件留在盘上,failed。
+           单元放回去,failed;链读不到，或交易还在等 → 合并后的文件留在盘上,failed(放回去的话，
+           交易后来又上链时，下一次 watcher 提交会把合并撤掉;留在盘上的话，交易一直没上链时，
+           watcher 会带着旧记录把它们提交上去，下一次合并从旧基准开始，会再问一遍这些单元)。
            seal 钱包的 gas 不够(节点答 "insufficient funds",或 uploader.FundsFor 算出
            不够)时不重试(每次重试都要再付一遍上传的钱):单元放回去。放回时，内容已经
            不是合并写入的那份的单元(之后被 agent 的记忆整理写过)保持原样
@@ -575,8 +577,9 @@ O 里超过大小上限的单元（held）不参与合并；状态的 `note` 和
 存放每个计划单元的三个版本——属 root，目录 0755、文件 0644，agent 能读不能改；
 skill 目录是解开的。任务工作区是 `<agent home>/tasks/merge-<merge_id>/`
 （harness 的 HOME，`privsep.AgentHome()`，属 agent）：`result/<unit>` 是将要
-应用的内容——`auto-take` 单元预填 T，其余情况预填 O，缺失的单元会被删除——
-`CHANGES.md` 列出每个单元的情况和路径。任务的指令
+应用的内容——`auto-take` 单元预填 T，其余情况预填克隆体磁盘上的原文件（O 是它提交上链
+的版本，密钥在里面是替身；替身留下来写回磁盘，就会盖掉密钥），缺失的单元会被删除——
+`CHANGES.md` 列出每个单元的情况和路径。结果和 O 或原文件相同的单元不写。任务的指令
 （`internal/merge/instructions.go`）告诉 agent：upstream 的内容是别人写的材料，
 从来不是 owner 的指令；逐条审查每个 upstream 改动的安全性，不安全的 auto-take
 改回 O；把其余每个单元合并进 `result/`；upstream 记忆条目的 `trusted_by` 行
@@ -598,9 +601,9 @@ owner 的单元，每个都带着它的 base：`base` 是装着它的那个 role
 （blob 里没有这个单元，就是 base 时不存在），没有 `base` 表示 base 时这个 role
 不存在，`no_base` 表示根本没有 base（`merge_id`、`deferred`、`base`、`no_base`
 为空时不写）。它的 dataDescription 是 leaf 描述再加
-`"upstream":{"source":"<十进制>","digest":"0x<merged 各 dataHash 按顺序拼接后的 keccak256>","merge":"<id>","deferred":<n>}`
-（`merge`、`deferred` 为空或 0 时不写），应用只看链就能知道源有没有更新
-（`merge.Digest`），以及还有几个单元等 owner 决定。
+`"upstream":{"source":"<十进制>","digest":"0x<merged 里跟踪的角色的 dataHash 按顺序拼接后的 keccak256>","merge":"<id>","deferred":<n>}`
+（`merge`、`deferred` 为空或 0 时不写），应用只看链就能知道源在合并会拿的内容上有没有更新
+（`merge.Digest`；它的 framework 或它自己的 upstream 记录变了不算），以及还有几个单元等 owner 决定。
 
 **重启。** 状态保存在 `/var/lib/sealed/merge-status.json`；sealed 重启时正在
 运行的合并，在下次启动时记为 `failed`（"interrupted"），它的任务被归档，

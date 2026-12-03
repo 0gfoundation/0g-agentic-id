@@ -39,7 +39,7 @@ import { SecretEnvRefusedError, type SecretEnvMode } from './secretEnv';
 import { assertOperatorComputeOptions, type OperatorOptions, type OperatorState } from './Operators';
 import { ServeSession, captureProof, proofFromResponse, parseServeProofHeader, type TaskExchange } from './ServeSession';
 import { listedHashes, trustRegistryOf } from './TrustRegistry';
-import { mergeStatusOf, upstreamDigest, upstreamRecordOf, type MergeStatus, type UpstreamInfo } from './UpstreamMerge';
+import { mergeStatusOf, mergedRoleHashes, upstreamDigest, upstreamRecordOf, type MergeStatus, type UpstreamInfo } from './UpstreamMerge';
 import { agentMigrationOf, fetchReleases, type AgentMigration, type ReleaseNotice } from './Releases';
 import { buildCtx, requireWallet, type AgenticIDConfig, type Ctx } from './context';
 import { makeAgentClient, type AgentClient, type AgentServiceEntry, type AgentRoute } from './AgentClient';
@@ -492,7 +492,7 @@ export class AgentApi {
     const record = upstreamRecordOf(mine);
     const mergedDigest = record && record.source === source ? record.digest : null;
     const deferred = record && record.source === source ? record.deferred : 0;
-    const sourceDigest = upstreamDigest(theirs.map((d) => d.dataHash));
+    const sourceDigest = upstreamDigest(mergedRoleHashes(theirs));
     const base = mergedDigest ?? (await this.id.mintDigest(agentId));
     return {
       sourceAgentId: source,

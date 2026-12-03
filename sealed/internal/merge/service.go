@@ -1,6 +1,7 @@
 package merge
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -648,9 +649,12 @@ func (s *Service) deferredUnits(l layout, p *plan, notDone []string) (keep map[s
 		if name == "" || strings.HasPrefix(name, "#") {
 			continue
 		}
-		// "memory/a.md (conflict)", as CHANGES.md heads it, names the unit too.
-		if i := strings.LastIndex(name, " ("); i > 0 && strings.HasSuffix(name, ")") {
-			name = name[:i]
+		// "memory/a.md (conflict)", as CHANGES.md heads it, names the unit
+		// too — unless the whole line is a unit's name ("memory/plan (v2)").
+		if _, whole := byName[name]; !whole {
+			if i := strings.LastIndex(name, " ("); i > 0 && strings.HasSuffix(name, ")") {
+				name = name[:i]
+			}
 		}
 		if _, ok := byName[name]; ok {
 			keep[name] = true
@@ -751,6 +755,14 @@ func (s *Service) stage(ctx context.Context, id, sourceID string, l layout, p *p
 		prefill, present := ours, u.Ours != ""
 		if u.Case == CaseTake {
 			prefill, present = theirs, u.Theirs != ""
+		} else if present {
+			// The clone's own version as the file holds it: ours is its
+			// committed copy, where a secret is a stand-in (scrub), and a
+			// stand-in the agent kept would be written over the secret.
+			// The commit scrubs it again.
+			if prefill, err = s.rawContent(ctx, u.Role, u.Path); err != nil {
+				return fmt.Errorf("ours: %w", err)
+			}
 		}
 		if present {
 			if err := writeUnit(l.result(u.Role, u.Path), u.Path, prefill); err != nil {
@@ -913,15 +925,17 @@ func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader
 		if present {
 			got = manifest.HashHex(content)
 		}
-		if got == u.Ours {
-			continue
-		}
 		var prev []byte
 		if u.Ours != "" {
 			if prev, err = s.rawContent(ctx, u.Role, u.Path); err != nil {
 				s.putBack(ctx, j)
 				return applied{}, fmt.Errorf("read the clone's %s: %w", unitRel(u.Role, u.Path), err)
 			}
+		}
+		// Unchanged: the committed copy (ours/) or the file as it is (the
+		// prefill of a unit for the agent).
+		if got == u.Ours || (present && u.Ours != "" && bytes.Equal(content, prev)) {
+			continue
 		}
 		if err := j.add(u, prev, u.Ours != "", got); err != nil {
 			s.putBack(ctx, j)

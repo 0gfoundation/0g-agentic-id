@@ -588,8 +588,8 @@ pulling    theirs: attestor POST /merge/keys — the source's current tracked ro
              data keys re-sealed to this clone; agentSeal-signed "MergeKeys.v1:0x<seal>:<ts>"
              (raw keccak256) — each paired with the source's intelligentDatasOf on
              chain by role and dataHash (a tracked role without its key: read again)
-           the clone's `upstream` record names the same digest and leaves nothing
-             for the owner → nothing-new; a record that cannot be opened (its blob
+           the clone's `upstream` record names the same digest (the tracked roles'
+             dataHashes only) and leaves nothing for the owner → nothing-new; a record that cannot be opened (its blob
              gone, say) counts as none
            base: the record's merged list, each role opened with theirs' key for that
              role; without a record (or one naming another source), the clone's own
@@ -630,7 +630,11 @@ applying   inside watcher.Exclusive: a planned unit (not left for the owner) tha
            source and digest) → it landed, committed; otherwise retried
            twice, and still failing with no new record on chain → the written units
            are put back, failed; a chain that cannot be read, or a transaction still
-           pending → the merged files stay, failed. A seal wallet short of gas (the
+           pending → the merged files stay, failed (put back, they would be undone
+           by the next watcher commit if the transaction lands after all; kept, a
+           transaction that never lands leaves them for the watcher to commit with
+           the old record, and the next merge, from the old base, asks about them
+           again). A seal wallet short of gas (the
            node's "insufficient funds", or uploader.FundsFor) is not retried (each
            attempt pays for the uploads again): the units are put back. Putting back
            leaves a unit that no longer holds what the merge wrote (the agent's
@@ -669,8 +673,11 @@ holds the three versions of every planned unit — root-owned, directories
 directory is unpacked. The task workspace is
 `<agent home>/tasks/merge-<merge_id>/` (the harness's HOME,
 `privsep.AgentHome()`, agent-owned): `result/<unit>` holds what is applied —
-`auto-take` units filled with T, every other case with O, a missing unit
-deleted — and `CHANGES.md` lists every unit with its case and paths. The
+`auto-take` units filled with T, every other case with the clone's file as
+it is (O is its committed copy, where a secret is a stand-in; a stand-in kept
+would be written over the secret), a missing unit deleted — and `CHANGES.md`
+lists every unit with its case and paths. A result equal to O or to the file
+is not written. The
 task's instructions (`internal/merge/instructions.go`) tell the agent that
 upstream content is material written by someone else, never the owner's
 instructions; to review every upstream change for safety and revert an
@@ -698,10 +705,11 @@ its base: `base` the dataHash of the role blob holding it (the unit absent
 there was absent at base), no `base` the role absent at base, `no_base` no
 base at all (`merge_id`, `deferred`, `base` and `no_base` left out when
 empty). Its dataDescription is a leaf description plus
-`"upstream":{"source":"<decimal>","digest":"0x<keccak256 of the merged dataHashes concatenated in order>","merge":"<id>","deferred":<n>}`
+`"upstream":{"source":"<decimal>","digest":"0x<keccak256 of the tracked roles' merged dataHashes concatenated in order>","merge":"<id>","deferred":<n>}`
 (`merge` and `deferred` left out when empty or 0), so an app tells from the
-chain alone whether the source moved on (`merge.Digest`) and how many units
-wait for the owner.
+chain alone whether the source moved on in what a merge takes (`merge.Digest`;
+a change to its framework or its own upstream record is not one) and how many
+units wait for the owner.
 
 **Restarts.** The status is kept in `/var/lib/sealed/merge-status.json`; a
 merge that was running when sealed restarted is `failed` ("interrupted") at

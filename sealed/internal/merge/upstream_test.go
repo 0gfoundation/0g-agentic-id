@@ -89,7 +89,8 @@ func TestDigest(t *testing.T) {
 // The record's commit carries the source and the digest its description
 // names.
 func TestRecordCommit(t *testing.T) {
-	merged := []MergedItem{{Role: "a", DataHash: hashHex(h32(3))}, {Role: "b", DataHash: hashHex(h32(4))}}
+	// The digest covers the tracked roles only: the framework is left out.
+	merged := []MergedItem{{Role: leafRole, DataHash: hashHex(h32(3))}, {Role: "framework", DataHash: hashHex(h32(5))}, {Role: "memory/", DataHash: hashHex(h32(4))}}
 	up, err := NewRecord(big.NewInt(77), merged, 9, "", nil).Commit()
 	if err != nil {
 		t.Fatal(err)

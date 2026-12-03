@@ -15,10 +15,13 @@ import { agenticIDAbi, cloneGateAbi, standardCloneAuthorizerAbi } from './abi';
 import { RECEIPT_WAIT } from './constants';
 import { requireWallet, type Ctx } from './context';
 import { isContractRevert } from './viemErrors';
-import { findMintBlock, upstreamDigest } from './UpstreamMerge';
+import { findMintBlock, mergedRoleHashes, upstreamDigest } from './UpstreamMerge';
 
 /** Agents' iData digests at their mint block (AgenticIDClient.mintDigest), per chain, contract and agent. */
 const mintDigests = new Map<string, Hash>();
+/** When a mint digest could not be read, per key: not tried again for MINT_DIGEST_RETRY_MS. */
+const mintDigestFailures = new Map<string, number>();
+const MINT_DIGEST_RETRY_MS = 10 * 60_000;
 
 export interface IntelligentDataResult {
   dataDescription: string;
@@ -137,20 +140,26 @@ export class AgenticIDClient {
    * The digest ({@link upstreamDigest}) of an agent's iData at its mint
    * block — for a clone, its source's at clone time — read from chain
    * history; null when the RPC cannot serve it. Kept for the process: it
-   * never changes.
+   * never changes. A read that failed is not tried again for ten minutes
+   * (an RPC without history fails the same way, after a head read and a
+   * search), so a session entry does not pay for it each time.
    */
   async mintDigest(agentId: bigint): Promise<Hash | null> {
     const key = `${this.ctx.chain?.id ?? 0}:${this.address}:${agentId}`;
     const known = mintDigests.get(key);
     if (known !== undefined) return known;
+    const failed = mintDigestFailures.get(key);
+    if (failed !== undefined && Date.now() - failed < MINT_DIGEST_RETRY_MS) return null;
     try {
       const head = await this.blockNumber();
       const mint = await findMintBlock(head, (b) => this.existsAt(agentId, b));
       const atMint = await this.intelligentDatasOfAt(agentId, mint);
-      const digest = upstreamDigest(atMint.map((d) => d.dataHash)).toLowerCase() as Hash;
+      const digest = upstreamDigest(mergedRoleHashes(atMint)).toLowerCase() as Hash;
       mintDigests.set(key, digest);
+      mintDigestFailures.delete(key);
       return digest;
     } catch {
+      mintDigestFailures.set(key, Date.now());
       return null;
     }
   }

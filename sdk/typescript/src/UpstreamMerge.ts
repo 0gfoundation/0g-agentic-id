@@ -97,10 +97,37 @@ export const UPSTREAM_ROLE = 'upstream';
 const HASH32 = /^0x[0-9a-fA-F]{64}$/;
 
 /**
+ * The roles an upstream merge takes — a copy of sealed's `merge.TrackedRoles`
+ * (change both together). An upstream version is these roles' entries only:
+ * a source that changed another role (its framework, its own upstream
+ * record) has nothing new for its clones.
+ */
+export const MERGED_ROLES: readonly string[] = ['APPEND_SYSTEM.md', 'skills/', 'memory/', 'memory-public/'];
+
+/**
+ * The dataHashes of the {@link MERGED_ROLES} entries of an iData list, in
+ * order: what {@link upstreamDigest} takes.
+ */
+export function mergedRoleHashes(entries: ReadonlyArray<{ dataDescription: string; dataHash: Hash }>): Hash[] {
+  return entries.filter((e) => MERGED_ROLES.includes(roleOf(e.dataDescription))).map((e) => e.dataHash);
+}
+
+/** An iData entry's role from its dataDescription JSON; '' when it has none. */
+function roleOf(description: string): string {
+  try {
+    const d = JSON.parse(description) as { role?: unknown } | null;
+    return d && typeof d.role === 'string' ? d.role : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
  * keccak256 of the dataHashes concatenated in order (32 bytes each): the
  * digest of one iData version, as a clone's upstream record names the source
- * version it merged last. Pass the source's `intelligentDatasOf` hashes, in
- * order, to compare its current version with that record.
+ * version it merged last. Pass the source's merged-role hashes
+ * ({@link mergedRoleHashes} of its `intelligentDatasOf`), in order, to
+ * compare its current version with that record.
  */
 export function upstreamDigest(dataHashes: readonly Hash[]): Hash {
   for (const h of dataHashes) {

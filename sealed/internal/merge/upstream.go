@@ -142,10 +142,14 @@ func (r Record) validate() error {
 	return nil
 }
 
-// Hashes returns the merged dataHashes, in order.
+// Hashes returns the merged dataHashes of the tracked roles, in order (what
+// Digest is taken over).
 func (r Record) Hashes() ([][32]byte, error) {
 	out := make([][32]byte, 0, len(r.Merged))
 	for _, m := range r.Merged {
+		if !isTracked(m.Role) {
+			continue
+		}
 		h, err := parseHash(m.DataHash)
 		if err != nil {
 			return nil, err
@@ -169,9 +173,12 @@ func (r Record) Commit() (*uploader.UpstreamCommit, error) {
 	return &uploader.UpstreamCommit{Plaintext: b, Source: r.SourceAgentID, Digest: DigestHex(hashes), Merge: r.MergeID, Deferred: len(r.Deferred)}, nil
 }
 
-// Digest is keccak256 of the dataHashes concatenated in order: what the
-// upstream entry's dataDescription names, so an app compares it with the
-// source's live intelligentDatasOf to see whether the source moved on.
+// Digest is keccak256 of the dataHashes concatenated in order — of the
+// tracked roles' entries only (TrackedRoles), in intelligentDatasOf order:
+// what the upstream entry's dataDescription names, so an app compares it
+// with the source's live iData to see whether the source moved on in what a
+// merge takes. A source that changed only other roles (its framework, its
+// own upstream record) has nothing new.
 func Digest(hashes [][32]byte) [32]byte {
 	buf := make([]byte, 0, 32*len(hashes))
 	for _, h := range hashes {

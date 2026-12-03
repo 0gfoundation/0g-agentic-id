@@ -2451,6 +2451,11 @@ async fn run_clone_from_track(
 
     let receipt = ctx.chain.wait_receipt(submit).await?;
     if !receipt.success && retry_if_moved && source_moved(ctx, source_agent_id, &submitted).await {
+        // The reverted transaction is not the clone's mint: a resume re-runs
+        // the clone (handle_resume_deploy) instead of waiting on its receipt.
+        ctx.deployments
+            .set_mint_stage(seal_id, StageStatus::NotStarted)
+            .await?;
         return Ok(CloneFromOutcome::SourceMoved);
     }
     if !receipt.success {
@@ -4735,12 +4740,24 @@ mod tests {
     }
 
     /// `source_moves`: the source commits under the first cloneFrom mint
-    /// (its dataHash becomes 0x44), so that mint fails as the gate's check.
+    /// (its dataHash becomes 0x44), so that mint fails as the gate's check
+    /// (`mined`: it is mined and reverts, rather than failing to submit).
     async fn run_owner_signed_clone_moving(
         gate_version: Option<&str>,
         source_moves: bool,
     ) -> (TestCtx, Address, Address) {
+        run_owner_signed_clone_moving_mined(gate_version, source_moves, false).await
+    }
+
+    async fn run_owner_signed_clone_moving_mined(
+        gate_version: Option<&str>,
+        source_moves: bool,
+        mined: bool,
+    ) -> (TestCtx, Address, Address) {
         let t = make_test_ctx();
+        t.chain
+            .clone_from_moved_mines
+            .store(mined, Ordering::SeqCst);
         *t.chain.clone_gate.version.lock().unwrap() = gate_version.map(str::to_string);
         let source_seal = B256::repeat_byte(0x11);
         let new_seal = B256::repeat_byte(0x22);
@@ -4802,8 +4819,24 @@ mod tests {
     #[tokio::test]
     async fn a_clone_from_mint_the_source_moved_under_is_made_again() {
         // The source commits between the last read and the mint: the gate's
-        // dataHash check fails it, and the worker reads, re-seals and mints
-        // again instead of failing the clone.
+        // dataHash check fails it (at submission, or mined and reverted), and
+        // the worker reads, re-seals and mints again instead of failing.
+        for mined in [false, true] {
+            let (t, _, target) =
+                run_owner_signed_clone_moving_mined(Some("1.2.0"), true, mined).await;
+            assert_eq!(
+                t.chain.clone_from_calls.load(Ordering::SeqCst),
+                2,
+                "mined={mined}"
+            );
+            let p = t.chain.last_clone_from.lock().unwrap().clone().unwrap();
+            assert_eq!(p.to, target);
+            assert_eq!(
+                p.data_hashes,
+                vec![B256::repeat_byte(0x44)],
+                "mined={mined}"
+            );
+        }
         let (t, _, target) = run_owner_signed_clone_moving(Some("1.2.0"), true).await;
         assert_eq!(t.chain.clone_from_calls.load(Ordering::SeqCst), 2);
         let p = t.chain.last_clone_from.lock().unwrap().clone().unwrap();

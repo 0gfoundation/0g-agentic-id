@@ -1554,12 +1554,6 @@ pub struct MintParams {
     pub seal_id: SealId,
 }
 
-/// Policy-mode clone mint parameters (issue #133) — mirrors AgenticID
-/// `cloneFrom`'s calldata. The attestor performs the TEE re-seal off-chain
-/// (fresh agentSeal derivation, decrypt + re-encrypt under the clone's new
-/// seal) and submits the result; on chain the owner-configured
-/// `ICloneAuthorizer` is consulted ATOMICALLY with the mint, so a deny or a
-/// stale-data revert rolls the whole tx back (no verify-mint race).
 /// `POST /merge/keys` — a clone's sealed asks for its source's current data
 /// keys before an upstream merge (docs/clone-merge.md). Authenticated by the
 /// clone's agentSeal over `MergeKeys.v1:0x<seal>:<timestamp>` (raw keccak,
@@ -1588,6 +1582,12 @@ pub struct MergeKeysResponse {
     pub entries: Vec<MergeKeyEntry>,
 }
 
+/// Clone mint parameters (policy mode, issue #133; owner mode on CloneGate
+/// 1.2.0+) — mirrors AgenticID `cloneFrom`'s calldata. The attestor performs the TEE re-seal off-chain
+/// (fresh agentSeal derivation, decrypt + re-encrypt under the clone's new
+/// seal) and submits the result; on chain the owner-configured
+/// `ICloneAuthorizer` is consulted ATOMICALLY with the mint, so a deny or a
+/// stale-data revert rolls the whole tx back (no verify-mint race).
 #[derive(Debug, Clone)]
 pub struct CloneFromParams {
     /// Source token being forked.
