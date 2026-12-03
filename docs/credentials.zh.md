@@ -91,7 +91,7 @@ agent 可以提出三种请求：交出某个值、新增一个凭据（指定�
   - 回调落在 agent 自己的地址上，token 只在 sealed 里；
   - 连上后，agent 用 `Authorization: Bearer [[credential:<名字>]]` 访问这个服务器。
 - **网页登录**：agent 的浏览器对某个网站的登录状态，重启、换新 sandbox 后都还在。
-  - `cred <agent> connect <名字> site=supabase.com` 用你自己的账号替 agent 登录。你电脑上会打开一个浏览器（Chrome、Chromium、Edge 或 Brave），用的是全新的空配置，不是你平时的那个，也没有程序连着它，所以登录页（包括 Google 的）把它当作普通浏览器；你在里面登录，再回到 CLI 按回车。该网站的登录状态（该网站的 cookie 和存储里与登录有关的项，最多 16 KiB）加密给 agent，只有 agent 的 sealed 能解开，之后 agent 的浏览器就有了这个登录。你的密码留在你的电脑上，别的网站的登录（比如用 Google 登录时 Google 的）也留下：它们只在那个窗口里，窗口的配置随后删除。
+  - `cred <agent> connect <名字> site=supabase.com` 用你自己的账号替 agent 登录。你电脑上会打开一个浏览器（Chrome、Chromium、Edge 或 Brave），用的是全新的空配置，不是你平时的那个，也没有程序连着它，所以登录页（包括 Google 的）把它当作普通浏览器；你在里面登录，再回到 CLI 按回车。该网站的登录状态（浏览器会发给该网站的 cookie，和存储里与登录有关的项，最多 16 KiB）加密给 agent，只有 agent 的 sealed 能解开，之后 agent 的浏览器就有了这个登录。你的密码留在你的电脑上，别的网站的登录（比如用 Google 登录时 Google 的）也留下：它们只在那个窗口里，窗口的配置随后删除。
   - 有的网站不接受搬到另一台电脑上的登录（agent 的 sandbox 地址不同、浏览器也不同）。这类网站就在 agent 自己的浏览器里登录：加 `remote=yes`（这里找不到浏览器，或用 `--json` 时也是这样），agent 的整个浏览器在待命页上交给你，停在该网站的一个标签页；你登录后点 Done。这次登录期间别的网站设下的 cookie，会在 Done 之后从 agent 的浏览器里清掉，agent 不会因此登录着你的 Google 账号。真要把某个身份提供方本身交给 agent，就把它写成 site。
   - 用自己账号登录的 agent（比如用它自己的邮箱，你只在它的待命页上帮它过人机验证）会自己向你申请网页登录。你批准后，agent 用 `browser_session_save <名字>` 把登录状态存进去。
   - 登录状态 agent 是拿得到的：cookie 就在它的浏览器里。只有在允许 agent 像你一样使用这个账号时才交出去；服务有 MCP 连接时优先用 MCP。不要把你的邮箱交给 agent：邮箱能重置其他所有密码。

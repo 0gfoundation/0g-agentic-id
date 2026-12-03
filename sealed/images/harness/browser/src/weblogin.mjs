@@ -25,7 +25,7 @@ import { join } from 'node:path'
 import { cdp } from './cdp.mjs'
 import { answerLogin, credAvailable, events, ownerOf, revealLogin, saveLogin, webLogins } from './cred.mjs'
 import { ensureOwnerLink, finish, handoff, live, ownerChanged, startFull } from './owner.mjs'
-import { allCookies, captureState, covers, deleteCookies, dropWebLogin, filterState, forgetSessions, forgetSites, installState, renewedState, restoreCookies, setWebLogin, stateFileCookies, webLoginGeneration, webLoginNames, webLoginState } from './sessions.mjs'
+import { allCookies, captureState, coversCookie, deleteCookies, dropWebLogin, filterState, forgetSessions, forgetSites, installState, renewedState, restoreCookies, setWebLogin, stateFileCookies, webLoginGeneration, webLoginNames, webLoginState } from './sessions.mjs'
 
 let callTool = null
 export const setToolCaller = (f) => { callTool = f }
@@ -50,11 +50,12 @@ export async function loadWebLogins() {
 
 // Whose agent this is, kept in STATE_DIR: what this server keeps across its
 // own restarts (the standby link, sandbox-only logins) is a previous owner's
-// when the owner changed while it was not running. -> 'same' | 'changed' | 'unknown'.
+// when the owner changed while it was not running. -> 'same' | 'changed' |
+// 'unknown' (none was kept) | 'unreadable' (sealed did not say; ask again).
 const OWNER_FILE = join(STATE_DIR, 'owner')
 export async function checkOwner() {
   const now = await ownerOf().catch(() => null)
-  if (!now) return 'unknown'
+  if (!now) return 'unreadable'
   let was = ''; try { was = readFileSync(OWNER_FILE, 'utf8').trim() } catch {}
   try { writeFileSync(OWNER_FILE, now, { mode: 0o600 }) } catch {}
   if (was === now) return 'same'
@@ -147,7 +148,7 @@ async function ownerLogin(ev) {
       let cleared = []
       try {
         const now = await allCookies()
-        const scope = (ck) => siteToo || !covers(sites, ck.domain)
+        const scope = (ck) => siteToo || !coversCookie(sites, ck.domain)
         const nowKeys = new Set(now.map(cookieKey))
         const changed = now.filter((ck) => before.get(cookieKey(ck))?.value !== ck.value && scope(ck))
         cleared = await deleteCookies(changed.filter((ck) => !before.has(cookieKey(ck))))
@@ -201,7 +202,7 @@ export async function startWebLogins() {
           if (live() && h.login?.name === e.name) { h.forgotten = true; finish(h, 'declined', 'the web login was disconnected') }
           if (webLoginState(e.name)) {
             const w = dropWebLogin(e.name)
-            const hosts = await forgetSites(w.sites)
+            const hosts = await forgetSites(w.sites, (w.state?.origins || []).map((o) => o.origin))
             log(`web login ${e.name} disconnected: the browser forgot it${hosts.length ? ` (${hosts.join(', ')})` : ''}`)
           }
         } else if (e.type === 'cleared') {

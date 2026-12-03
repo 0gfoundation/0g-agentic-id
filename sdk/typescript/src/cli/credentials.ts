@@ -1312,6 +1312,13 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       const item = pickPending(await cred.pending(sealId, { agentUrl: base }), rest[0]);
       // Approving the agent's request for a web login adds it: the agent then saves its own login into it.
       if (sub === 'approve' && item.op === 'add' && typeof item.params?.site === 'string') {
+        // An entry of that name already there is not replaced by an approval.
+        const stored = (await cred.get(sealId)).definitions.find((d) => d.name === item.name);
+        if (stored) {
+          throw new CliError('BAD_FLAG', `the agent asks to add ${item.name} for ${item.params.site}, but ${item.name} already exists${stored.browser ? ` (a web login for ${stored.browser.sites.join(', ')})` : ''}: approving would replace it`, {
+            remedy: `to change it yourself: ${agentCmd('cred', `set ${item.name} site=${item.params.site}`)}; otherwise ${agentCmd('cred', `deny ${item.auth_req_id}`)}`,
+          });
+        }
         return webSetOp(cred, sealId, [item.name, `site=${item.params.site}`], io, { agentUrl: base });
       }
       if (sub === 'approve' && item.op !== 'reveal') {

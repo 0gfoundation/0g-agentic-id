@@ -137,7 +137,7 @@ func harnessTools() []sealmcp.Tool {
 func revealTools() []sealmcp.Tool {
 	return []sealmcp.Tool{{
 		Name: "seal_credential_reveal",
-		Description: "Get a credential's value itself, for a tool that cannot take a placeholder. Unless your owner allowed it in advance, the answer is 403 authorization_pending with an auth_req_id: " +
+		Description: "Get a credential's value itself, for a tool that cannot take a placeholder. A web login's saved login comes at once (your browser installs it by itself; you rarely need this). Unless your owner allowed it in advance, the answer for any other entry is 403 authorization_pending with an auth_req_id: " +
 			"your owner decides in their own session; end your turn, and when you are told they approved, call again (an approval is used once). 403 access_denied means they refused. " +
 			"Pass the value only to the tool that needs it: never print it, log it, write it to a file or to memory, or put it in a reply. `reason` is shown to your owner as your words.",
 		Schema: object(map[string]any{

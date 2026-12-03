@@ -155,6 +155,14 @@ test('cli: approve on the agent\'s request for a web login adds it', async () =>
   assert.match(lines[0], /^added the web login e2b for e2b\.dev$/);
 });
 
+test('cli: approve does not replace an entry of the name the agent asks to add', async () => {
+  const a = cliAgent({ defs: [JSON.parse(SUPABASE_DEF)] });
+  a.ag.credentials.pending = async () => [{ auth_req_id: 'r1', op: 'add', name: 'supabase', status: 'pending', params: { site: 'other.com' }, reason: 'mine' }];
+  await assert.rejects(credOp(a.ag, SEAL_ID, ['approve'], io([]), 'https://agent.example'),
+    (err) => /already exists \(a web login for supabase\.com\): approving would replace it/.test(err.message) && /deny r1/.test(err.remedy));
+  assert.equal(a.puts.length, 0, 'nothing written');
+});
+
 test('pending: the agent\'s request for a web login is answered with approve', () => {
   const lines = renderPending([{ auth_req_id: '0x' + 'ab'.repeat(32), op: 'add', name: 'web-databricks', status: 'pending', params: { site: 'databricks.com' }, expires_at: 1900000000 }]);
   assert.ok(lines.some((l) => /^ {2}answer: .*cred .*approve 0xabababab {3}\(or deny\)$/.test(l)), lines.join('\n'));

@@ -55,6 +55,7 @@ export const TOOLS = {
     },
   },
   browser_session_save: {
+    lock: true,
     description: 'Save this browser\'s login to a site under a name, so that every new browser context starts logged in to it. Call it right after a successful login, on a page of that site. When your owner has given you a web login of that name (seal_credentials lists it, use "browser"), sealed keeps it: it survives restarts and new sandboxes. Otherwise it is kept in this sandbox only. Values are never shown; the reply lists counts only.',
     inputSchema: { type: 'object', properties: { name: { type: 'string', description: 'Lowercase name for this login, e.g. "supabase" (a web login\'s name, when you have one)' }, domains: { type: 'array', items: { type: 'string' }, description: 'For a sandbox-only save: cookie domains to keep (default: the page\'s site, e.g. supabase.com). A web login keeps its own sites.' } }, required: ['name'] },
     async run({ name, domains }) {

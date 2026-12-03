@@ -102,6 +102,18 @@ export const coversSite = (sites: string[], host: string): boolean => {
   return sites.some((s) => h === s || h.endsWith('.' + s));
 };
 
+/**
+ * Whether the browser sends a cookie of domain to one of sites: one of a site
+ * or a host under it, or a domain cookie of a parent of a site (a login kept
+ * on .slack.com for app.slack.com), never of a bare top-level name (as the
+ * agent's browser and sealed decide).
+ */
+export const coversCookie = (sites: string[], domain: string): boolean => {
+  const d = String(domain || '').toLowerCase().replace(/\.$/, '');
+  if (coversSite(sites, d)) return true;
+  return d.startsWith('.') && d.slice(1).includes('.') && sites.some((s) => s.endsWith(d));
+};
+
 /** The local login this computer can do: a browser, and a Node with WebSocket (22 or newer). */
 export function defaultLocalLogin(): LocalLogin | undefined {
   const b = findBrowser();
@@ -183,7 +195,22 @@ export async function openBrowser(b: LocalBrowser, url: string): Promise<LocalLo
     }
     return !existsSync(profile);
   };
-  try { await start([url], true); } catch (e) { await quit(); await removeProfile(); throw e; }
+  // The CLI ended mid-login (Ctrl-C, a kill): no browser of this profile, with
+  // its DevTools port, outlives it, and the profile (it holds the logins) goes.
+  const abandon = (): void => {
+    for (const pid of mainPids(profile, child)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+    if (process.env.AGENTIC_BROWSER_KEEP_PROFILE !== '1') { try { rmSync(profile, { recursive: true, force: true }); } catch { /* left */ } }
+  };
+  const onSignal = (sig: NodeJS.Signals): void => {
+    abandon();
+    // Nobody else handles it: it ends the CLI as it would have.
+    if (process.listenerCount(sig) === 1) { release(); process.kill(process.pid, sig); }
+  };
+  const SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  const release = (): void => { process.removeListener('exit', abandon); for (const s of SIGNALS) process.removeListener(s, onSignal); };
+  process.on('exit', abandon);
+  for (const s of SIGNALS) process.on(s, onSignal);
+  try { await start([url], true); } catch (e) { release(); await quit(); await removeProfile(); throw e; }
   return {
     label: b.name,
     capture: async (sites) => {
@@ -211,6 +238,7 @@ export async function openBrowser(b: LocalBrowser, url: string): Promise<LocalLo
     },
     reopen: async () => { await start(['--restore-last-session'], true); },
     close: async () => {
+      release();
       await quit();
       // AGENTIC_BROWSER_KEEP_PROFILE=1: left in place to look into (it holds the logins: delete it after).
       if (process.env.AGENTIC_BROWSER_KEEP_PROFILE === '1') { process.stderr.write(`kept the browser profile: ${profile}\n`); return; }
@@ -285,7 +313,7 @@ async function readStorage(d: Pick<DevTools, 'call' | 'on'>, origin: string): Pr
 export async function captureLogin(d: Pick<DevTools, 'call' | 'on'>, sites: string[]): Promise<LoginState> {
   const { cookies } = await d.call('Storage.getCookies') as { cookies: { name: string; value: string; domain: string; path: string; expires: number; session?: boolean; httpOnly: boolean; secure: boolean; sameSite?: string }[] };
   const out: LoginState = {
-    cookies: cookies.filter((c) => coversSite(sites, c.domain)).map((c) => ({
+    cookies: cookies.filter((c) => coversCookie(sites, c.domain)).map((c) => ({
       name: c.name, value: c.value, domain: c.domain, path: c.path, expires: c.session ? -1 : c.expires,
       httpOnly: c.httpOnly, secure: c.secure, sameSite: c.sameSite === 'Strict' || c.sameSite === 'None' ? c.sameSite : 'Lax',
     })),
@@ -329,7 +357,7 @@ const size = (o: unknown) => Buffer.byteLength(JSON.stringify(o));
  * (HttpOnly, or named like a login) are over the cap.
  */
 export function filterLoginState(state: LoginState, sites: string[], max = LOGIN_MAX): { state: LoginState; dropped: string[]; bytes: number } {
-  let cookies = state.cookies.filter((c) => c.name && coversSite(sites, c.domain)); // a nameless cookie is no login (sealed takes none)
+  let cookies = state.cookies.filter((c) => c.name && coversCookie(sites, c.domain)); // a nameless cookie is no login (sealed takes none)
   type Item = { origin: string; name: string; value: string; auth: boolean };
   const items: Item[] = [];
   for (const o of state.origins) {

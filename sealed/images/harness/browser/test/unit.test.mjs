@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { rfbFilter, wsAccept, wsFrame, wsReader } from '../src/rfb.mjs'
 import { SUSPECT_TEXT, labelOf, pageKey, providerOf, regionOf, suspectShows } from '../src/checks.mjs'
 import { abiString, agentIdFromProofHeader, snapshotRow } from '../src/identity.mjs'
-import { SAVED_MAX, covers, filterState, renewedState } from '../src/sessions.mjs'
+import { SAVED_MAX, covers, coversCookie, filterState, renewedState } from '../src/sessions.mjs'
 import { deadline, readLink, writeLink } from '../src/owner.mjs'
 import { currentTabUrl, pickAgentPage } from '../src/cdp.mjs'
 import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -184,6 +184,24 @@ test('saved logins: a site covers its subdomains, nothing else', () => {
   assert.ok(!covers(['supabase.com'], 'supabase.co'))
 })
 
+test('saved logins: a cookie the browser sends to a site, a parent\'s domain cookie too, never a bare top-level one', () => {
+  assert.ok(coversCookie(['app.slack.com'], '.slack.com'), 'Slack keeps its login on .slack.com')
+  assert.ok(coversCookie(['app.slack.com'], 'app.slack.com'))
+  assert.ok(coversCookie(['app.slack.com'], '.api.app.slack.com'))
+  assert.ok(!coversCookie(['app.slack.com'], 'slack.com'), 'a parent\'s host-only cookie never reaches app.slack.com')
+  assert.ok(!coversCookie(['app.slack.com'], '.com'))
+  assert.ok(!coversCookie(['app.slack.com'], '.evilslack.com'))
+  assert.ok(!coversCookie(['supabase.com'], '.google.com'))
+  // Over the cap, an HttpOnly cookie named like an analytics one is no analytics cookie: it stays.
+  const big = 'x'.repeat(3000)
+  const cookies = [
+    { name: 'sentrysid', value: 's'.repeat(40), domain: 'sentry.io', path: '/', httpOnly: true, expires: -1 },
+    ...[1, 2, 3, 4, 5, 6].map((i) => ({ name: `_ga_${i}`, value: big, domain: '.sentry.io', path: '/', httpOnly: false, expires: 2e9 })),
+  ]
+  const f = filterState({ cookies, origins: [] }, ['sentry.io'])
+  assert.ok(f.state.cookies.some((c) => c.name === 'sentrysid'), 'kept: ' + f.dropped.join(' '))
+})
+
 test('lookalikes: an element is named by its first class, an SVG one too, else its id or tag', () => {
   const el = (cls, id = '', tag = 'DIV') => ({ getAttribute: (n) => (n === 'class' ? cls : null), className: { baseVal: cls }, id, tagName: tag })
   assert.equal(labelOf(el('captcha-icon big')), 'captcha-icon') // an SVG element: className is an object
@@ -237,7 +255,7 @@ test('websocket: a frame over the cap is not buffered: it closes the stream', ()
 })
 
 test('renewing a saved login: only when what is a login changed', () => {
-  const ck = (name, value, expires = 1900000000) => ({ name, value, domain: '.supabase.com', path: '/', expires, httpOnly: true, secure: true, sameSite: 'Lax' })
+  const ck = (name, value, expires = 1900000000) => ({ name, value, domain: '.supabase.com', path: '/', expires, httpOnly: !name.startsWith('_dd'), secure: true, sameSite: 'Lax' }) // Datadog's _dd_s is set by the page's script
   const saved = { cookies: [ck('sb-refresh', 'r1'), ck('_dd_s', 'x1')], origins: [{ origin: 'https://supabase.com', localStorage: [{ name: 'sb-auth', value: 't1' }] }, { origin: 'https://app.supabase.com', localStorage: [{ name: 'token', value: 'a1' }] }] }
   const now = Date.now()
   assert.equal(renewedState(saved, saved, now, now), null, 'nothing changed')
@@ -257,6 +275,9 @@ test('renewing a saved login: only when what is a login changed', () => {
   const longer = { ...saved, cookies: [ck('sb-refresh', 'r1', 1900000000 + 2 * 86400), ck('_dd_s', 'x1')] }
   assert.equal(renewedState(saved, longer, now, now - 3600 * 1000), null)
   assert.ok(renewedState(saved, longer, now, now - 7 * 3600 * 1000))
+  // An HttpOnly cookie named like an analytics one is the server's: its change counts.
+  const sentry = { cookies: [{ ...ck('sentrysid', 's1'), domain: 'sentry.io' }], origins: [] }
+  assert.ok(renewedState(sentry, { ...sentry, cookies: [{ ...ck('sentrysid', 's2'), domain: 'sentry.io' }] }, now, now))
 })
 
 // Agent 636, 2026-11-30: a CodeSandbox sign-up opened a page beside the agent's

@@ -124,6 +124,27 @@ func siteCovers(sites []string, host string) bool {
 	return false
 }
 
+// cookieCovers reports whether a cookie of domain (a leading dot for a
+// domain cookie) is one the browser sends to one of sites: a cookie of a
+// site or of a host under it, or a domain cookie of a parent of a site (a
+// login kept on .slack.com for app.slack.com), never of a bare top-level
+// name.
+func cookieCovers(sites []string, domain string) bool {
+	h := strings.TrimSuffix(strings.ToLower(domain), ".")
+	if siteCovers(sites, h) {
+		return true
+	}
+	if !strings.HasPrefix(h, ".") || !strings.Contains(h[1:], ".") {
+		return false
+	}
+	for _, s := range sites {
+		if strings.HasSuffix(s, h) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkBrowserEntry checks a web login definition: its sites and nothing
 // the proxy would act on. The login lives in writebacks, so it must allow
 // them.
@@ -182,6 +203,34 @@ func checkBrowserState(sites []string, raw json.RawMessage) error {
 			return fmt.Errorf("the login state holds %q; it holds cookies and origins only", k)
 		}
 	}
+	// Go reads a field whatever the case of its key, the browser's
+	// JavaScript only as spelled: what is checked here must be what the
+	// browser installs.
+	var shape struct {
+		Cookies []map[string]json.RawMessage `json:"cookies"`
+		Origins []map[string]json.RawMessage `json:"origins"`
+	}
+	if json.Unmarshal(raw, &shape) != nil {
+		return errors.New("the login state is not a browser storage state")
+	}
+	for _, c := range shape.Cookies {
+		if err := spelled(c, "name", "value", "domain", "path", "expires", "secure", "sameSite"); err != nil {
+			return err
+		}
+	}
+	for _, o := range shape.Origins {
+		if err := spelled(o, "origin", "localStorage"); err != nil {
+			return err
+		}
+		var items []map[string]json.RawMessage
+		if ls, ok := o["localStorage"]; ok && json.Unmarshal(ls, &items) == nil {
+			for _, it := range items {
+				if err := spelled(it, "name", "value"); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	if len(st.Cookies) == 0 && len(st.Origins) == 0 {
 		return errors.New("the login state is empty")
 	}
@@ -199,13 +248,26 @@ func checkBrowserState(sites []string, raw json.RawMessage) error {
 	return nil
 }
 
+// spelled refuses an object holding a key that a case-insensitive reader
+// takes for one of fields but that is not spelled so.
+func spelled(obj map[string]json.RawMessage, fields ...string) error {
+	for k := range obj {
+		for _, f := range fields {
+			if k != f && strings.EqualFold(k, f) {
+				return fmt.Errorf("the login state holds %q where %q is meant", k, f)
+			}
+		}
+	}
+	return nil
+}
+
 // checkCookie checks one cookie of a login state: its domain a host name
 // of the login's sites (a leading dot for a domain cookie), and name, value,
 // path and attributes as a browser takes them, so that the browser can put
 // every saved cookie back.
 func checkCookie(sites []string, name, value, domain, path string, secure bool, sameSite string) error {
 	host := strings.TrimPrefix(domain, ".")
-	if n, ok := normalizeSite(host); !ok || n != host || !siteCovers(sites, host) {
+	if n, ok := normalizeSite(host); !ok || n != host || !cookieCovers(sites, domain) {
 		return fmt.Errorf("a cookie for %q is not one of this login's sites", domain)
 	}
 	switch {
@@ -351,17 +413,17 @@ func (s *Store) SaveBrowser(ctx context.Context, name string, state json.RawMess
 	if err := s.ensureOwner(ctx); err != nil {
 		return nil, err
 	}
-	return s.saveBrowser(ctx, name, state, browserSaved, 0, func(gen uint64) (bool, *credproxy.Error) {
+	return s.saveBrowser(ctx, name, state, browserSaved, 0, func(gen uint64) (bool, func(), *credproxy.Error) {
 		if login == "" {
-			return false, nil
+			return false, nil, nil
 		}
 		// A save naming an owner login that is over (ended, expired, or for
-		// another entry) is refused, not kept as the agent's.
+		// another entry) is refused, not kept as the agent's. The login ends
+		// once the save is kept: a refused one (too large) can be saved again.
 		if a := s.browserLogins[login]; a != nil && a.name == name && a.gen == gen && !s.now().After(a.expires) {
-			delete(s.browserLogins, login)
-			return true, nil
+			return true, func() { delete(s.browserLogins, login) }, nil
 		}
-		return false, &credproxy.Error{Status: http.StatusConflict, Code: "login_over", Message: "that owner login is over; nothing saved"}
+		return false, nil, &credproxy.Error{Status: http.StatusConflict, Code: "login_over", Message: "that owner login is over; nothing saved"}
 	}, cleared)
 }
 
@@ -376,7 +438,7 @@ func (s *Store) RenewBrowser(ctx context.Context, name string, state json.RawMes
 	if err := s.ensureOwner(ctx); err != nil {
 		return nil, err
 	}
-	return s.saveBrowser(ctx, name, state, browserRenewed, base, func(uint64) (bool, *credproxy.Error) { return false, nil }, nil)
+	return s.saveBrowser(ctx, name, state, browserRenewed, base, func(uint64) (bool, func(), *credproxy.Error) { return false, nil, nil }, nil)
 }
 
 // PutBrowserLogin keeps the owner's own login to a web login's sites, made
@@ -397,7 +459,7 @@ func (s *Store) PutBrowserLogin(ctx context.Context, name string, sealed []byte)
 	if err != nil {
 		return nil, &credproxy.Error{Status: http.StatusBadRequest, Code: "bad_request", Message: "the login is not this owner's, sealed to this agent for " + name + ": " + err.Error()}
 	}
-	info, cerr := s.saveBrowser(ctx, name, json.RawMessage(pt), browserPushed, 0, func(uint64) (bool, *credproxy.Error) { return true, nil }, nil)
+	info, cerr := s.saveBrowser(ctx, name, json.RawMessage(pt), browserPushed, 0, func(uint64) (bool, func(), *credproxy.Error) { return true, nil, nil }, nil)
 	if cerr != nil {
 		return nil, cerr
 	}
@@ -419,7 +481,7 @@ const (
 // for the entry and the browser installs it; a renewed one (of the login
 // saved at base) keeps when and by whom it was logged in, and needs that
 // login saved still.
-func (s *Store) saveBrowser(ctx context.Context, name string, state json.RawMessage, kind browserSaveKind, base int64, byOwner func(gen uint64) (bool, *credproxy.Error), cleared []string) (*EntryInfo, *credproxy.Error) {
+func (s *Store) saveBrowser(ctx context.Context, name string, state json.RawMessage, kind browserSaveKind, base int64, byOwner func(gen uint64) (bool, func(), *credproxy.Error), cleared []string) (*EntryInfo, *credproxy.Error) {
 	pushed := kind == browserPushed
 	// Only a defined entry gets a lock: names the owner never defined
 	// leave nothing behind.
@@ -452,7 +514,7 @@ func (s *Store) saveBrowser(ctx context.Context, name string, state json.RawMess
 	}
 	s.mu.Lock()
 	by := "agent"
-	owners, cerr := byOwner(gen)
+	owners, consume, cerr := byOwner(gen)
 	if cerr != nil {
 		s.mu.Unlock()
 		return nil, cerr
@@ -461,6 +523,11 @@ func (s *Store) saveBrowser(ctx context.Context, name string, state json.RawMess
 		by = "owner"
 	}
 	savedAt, renewedAt := s.now().Unix(), int64(0)
+	// A new login is always later than the one it replaces, by a second at
+	// least: a renew names the login it renewed by its saved_at.
+	if prev, ok := parseBrowserState(s.values[name]); ok && kind != browserRenewed && savedAt <= prev.SavedAt {
+		savedAt = prev.SavedAt + 1
+	}
 	if kind == browserRenewed {
 		prev, ok := parseBrowserState(s.values[name])
 		if !ok {
@@ -473,15 +540,19 @@ func (s *Store) saveBrowser(ctx context.Context, name string, state json.RawMess
 		}
 		by, savedAt, renewedAt = prev.By, prev.SavedAt, s.now().Unix()
 	}
-	// The owner login waiting for this entry ends with the owner's own push.
-	login := ""
+	// The owner login waiting for this entry ends with the owner's own push,
+	// once it is kept.
+	var logins []string
 	if pushed {
 		for id, a := range s.browserLogins {
 			if a.name == name && a.gen == gen {
-				login = id
-				delete(s.browserLogins, id)
+				logins = append(logins, id)
 			}
 		}
+	}
+	login := ""
+	if len(logins) > 0 {
+		login = logins[0]
 	}
 	s.mu.Unlock()
 	value := marshalValue(browserState{V: 1, Type: "browser_login", SavedAt: savedAt, By: by, State: state, RenewedAt: renewedAt})
@@ -493,6 +564,14 @@ func (s *Store) saveBrowser(ctx context.Context, name string, state json.RawMess
 	if !applied {
 		return nil, &credproxy.Error{Status: http.StatusConflict, Code: "changed", Message: "the entry changed while the login was saved; save it again"}
 	}
+	s.mu.Lock()
+	if consume != nil {
+		consume()
+	}
+	for _, id := range logins {
+		delete(s.browserLogins, id)
+	}
+	s.mu.Unlock()
 	result := "saved after the owner's login"
 	switch {
 	case pushed:

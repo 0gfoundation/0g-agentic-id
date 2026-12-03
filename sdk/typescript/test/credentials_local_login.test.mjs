@@ -3,7 +3,7 @@
 // that sends it to the agent's browser on its standby link.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { captureLogin, coversSite, filterLoginState, findBrowser } from '../dist/cli/localBrowser.js';
+import { captureLogin, coversCookie, coversSite, filterLoginState, findBrowser } from '../dist/cli/localBrowser.js';
 import { credOp } from '../dist/cli/credentials.js';
 
 const SEAL_ID = '0x0fb3604de692a0a2ceae1d9e655d0dc28a8a81340534df4ba5c9a66a375f7c8f';
@@ -215,4 +215,13 @@ test('cli: connect remote=yes, a browser that cannot open, a link off the agent\
   assert.ok(t.lines[0].startsWith('Not logging in in a browser on this computer (no browser on this computer)') && /^Open this link/.test(t.lines[1]), t.lines.join('\n'));
   t = setup({ captures: [] });
   await assert.rejects(t.run(['connect', 'supabase', 'site=supabase.com', 'remote=maybe']), (err) => err.code === 'BAD_FLAG' && /remote= takes yes or no/.test(err.message));
+});
+
+test('coversCookie: a cookie the browser sends to a site, a parent\'s domain cookie too, never a bare top-level one (as sealed and the agent\'s browser)', () => {
+  assert.ok(coversCookie(['app.slack.com'], '.slack.com'));
+  assert.ok(coversCookie(['app.slack.com'], 'app.slack.com'));
+  assert.ok(!coversCookie(['app.slack.com'], 'slack.com'), 'a parent\'s host-only cookie');
+  assert.ok(!coversCookie(['app.slack.com'], '.com'));
+  assert.ok(!coversCookie(['app.slack.com'], '.evilslack.com'));
+  assert.ok(!coversCookie(['supabase.com'], '.google.com'));
 });

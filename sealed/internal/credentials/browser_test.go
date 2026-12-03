@@ -111,6 +111,36 @@ func TestWebLoginDefinitionChecks(t *testing.T) {
 // A web login: listed awaiting its login, never served by the proxy; the
 // browser saves it, sealed writes it back bound to the sites, and the next
 // boot starts from it.
+// What a login state may hold for app.slack.com: cookies the browser sends
+// there (its own, its hosts', a parent's domain cookie), the localStorage of
+// its own pages; and every checked key spelled as the browser reads it.
+func TestWebLoginStateScope(t *testing.T) {
+	sites := []string{"app.slack.com"}
+	for _, ok := range []string{
+		`{"cookies":[{"name":"d","value":"x","domain":".slack.com","httpOnly":true}]}`,
+		`{"cookies":[{"name":"d","value":"x","domain":"app.slack.com"}]}`,
+		`{"cookies":[{"name":"d","value":"x","domain":".api.app.slack.com"}]}`,
+		`{"origins":[{"origin":"https://app.slack.com","localStorage":[{"name":"a","value":"b"}]}]}`,
+	} {
+		if err := checkBrowserState(sites, json.RawMessage(ok)); err != nil {
+			t.Fatalf("refused %s: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{
+		`{"cookies":[{"name":"d","value":"x","domain":"slack.com"}]}`, // a parent's host-only cookie never reaches app.slack.com
+		`{"cookies":[{"name":"d","value":"x","domain":".com"}]}`,
+		`{"cookies":[{"name":"d","value":"x","domain":".evilslack.com"}]}`,
+		`{"cookies":[{"name":"d","value":"x","domain":".google.com","Domain":".slack.com"}]}`,
+		`{"origins":[{"origin":"https://evil.example","Origin":"https://app.slack.com","localStorage":[]}]}`,
+		`{"origins":[{"origin":"https://slack.com","localStorage":[]}]}`,
+		`{"origins":[{"origin":"https://app.slack.com","localStorage":[{"name":"a","value":"b","Name":"c"}]}]}`,
+	} {
+		if err := checkBrowserState(sites, json.RawMessage(bad)); err == nil {
+			t.Fatalf("took %s", bad)
+		}
+	}
+}
+
 func TestWebLoginSaveRevealAndReload(t *testing.T) {
 	f := newFixture(t)
 	wbs := &wbLog{}
@@ -293,6 +323,11 @@ func TestWebLoginOwnerHandoff(t *testing.T) {
 		t.Fatal("a second link was taken")
 	}
 	state := `{"cookies":[{"name":"neon_session","value":"s","domain":"console.neon.tech"}]}`
+	// A save refused (too large) leaves the owner's login on: it can be saved again.
+	big := `{"cookies":[{"name":"neon_session","value":"` + strings.Repeat("x", 20000) + `","domain":"console.neon.tech"}]}`
+	if _, cerr := s.SaveBrowser(ctx, "neon", json.RawMessage(big), ev.Login, nil); cerr == nil || cerr.Code != "too_large" {
+		t.Fatalf("an oversized owner save: %v", cerr)
+	}
 	info, cerr := s.SaveBrowser(ctx, "neon", json.RawMessage(state), ev.Login, []string{"accounts.google.com", "bad host", ".github.com"})
 	if cerr != nil || info.SavedBy != "owner" {
 		t.Fatalf("the owner's save: %+v %v", info, cerr)
@@ -548,6 +583,15 @@ func TestWebLoginRenew(t *testing.T) {
 	}
 	if renews != 1 {
 		t.Fatalf("renews listed %d times in the owner's log; counted once", renews)
+	}
+	// A login saved in the same second as the one before it is still later:
+	// a renew of the earlier one does not land on it.
+	again, err := s.PutBrowserLogin(ctx, "supabase", ct)
+	if err != nil || again.LoggedInAt <= pushed.LoggedInAt {
+		t.Fatalf("a second login in the same second: %+v %v (before %d)", again, err, pushed.LoggedInAt)
+	}
+	if _, cerr := s.RenewBrowser(ctx, "supabase", json.RawMessage(rotated), pushed.LoggedInAt); cerr == nil || cerr.Code != "changed" {
+		t.Fatalf("a renew of the replaced login was taken: %v", cerr)
 	}
 }
 

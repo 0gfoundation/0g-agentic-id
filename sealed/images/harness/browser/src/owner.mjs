@@ -4,7 +4,7 @@
 // over box-only, or the whole browser. Also the page's HTTP and VNC server.
 //
 // PROTOTYPE: the link is a bearer token; the product checks the owner's signature.
-import { randomBytes } from 'node:crypto'
+import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
@@ -232,7 +232,8 @@ async function ensureServer() {
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   port = server.address().port
 }
-const tokenOk = (url) => linkLive() && url.searchParams.get('t') === link.token
+const sameToken = (a, b) => { const x = Buffer.from(String(a ?? '')); const y = Buffer.from(String(b ?? '')); return x.length === y.length && timingSafeEqual(x, y) }
+const tokenOk = (url) => linkLive() && !!link.token && sameToken(url.searchParams.get('t'), link.token)
 
 function pageHtml() {
   const cfg = JSON.stringify({ agent: agentInfo(), vnc: VNC }).replace(/</g, '\\u003c')
@@ -301,9 +302,13 @@ function pushState() {
 function onEvents(req, sock, head) {
   sock.write(['HTTP/1.1 101 Switching Protocols', 'Upgrade: websocket', 'Connection: Upgrade', `Sec-WebSocket-Accept: ${wsAccept(req.headers['sec-websocket-key'])}`, '', ''].join('\r\n'))
   listeners.add(sock); link.lastSeen = Date.now()
-  const ping = setInterval(() => { useLink(); try { sock.write(wsFrame(Buffer.alloc(0), 0x9)) } catch {} }, 20000)
+  // A page that answers no ping for a minute (a laptop asleep, a dropped
+  // network) is no longer the owner watching: its socket goes.
+  let heard = Date.now()
+  const ping = setInterval(() => { if (Date.now() - heard > 60000) return close(); useLink(); try { sock.write(wsFrame(Buffer.alloc(0), 0x9)) } catch {} }, 20000)
   const close = () => { clearInterval(ping); if (listeners.delete(sock)) link.lastSeen = Date.now(); sock.destroy() }
   const feed = wsReader((op, payload) => {
+    heard = Date.now()
     if (op === 0x8) { close(); return false }
     if (op === 0x9) sock.write(wsFrame(payload, 0xA))
   })
@@ -317,6 +322,9 @@ function onEvents(req, sock, head) {
 const viewers = new Set()
 export function closeViewers() { for (const v of [...viewers]) v.close() }
 function onUpgrade(req, sock, head) {
+  // Node drops its own listener on an upgrade: a reset before this socket
+  // is handled (or after it is refused) must not end the server.
+  sock.on('error', () => {})
   const url = new URL(req.url, 'http://x')
   if (url.pathname === ROUTE + '/events' && tokenOk(url) && /websocket/i.test(req.headers.upgrade || '') && req.headers['sec-websocket-key']) return onEvents(req, sock, head)
   if (url.pathname !== ROUTE + '/ws' || !VNC || !tokenOk(url) || !live() || !/websocket/i.test(req.headers.upgrade || '') || !req.headers['sec-websocket-key']) {

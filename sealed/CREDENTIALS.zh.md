@@ -87,16 +87,16 @@ Entry(string name,bytes32 defHash)
 
 | 路由 | |
 |---|---|
-| `GET /credentials` | 条目列表：`name`、`description`、`source`（`owner` 或 `derived`）、`use`、`hosts`、`positions`、`signer`、`expires_at`、`logged_in_at`（登录条目；网页登录为保存登录状态的时间）、`allow_reveal`、`placeholder`（网页登录为空）；owner 还没完成登录的登录条目、还没保存登录状态的网页登录带 `status: awaiting_login`，暂时不能用；网页登录还有 `sites`、`saved_by`（`owner` 或 `agent`）和 `login_ended`（owner 上一次在待命页上的登录没保存就结束时，是怎么结束的） |
+| `GET /credentials` | 条目列表：`name`、`description`、`source`（`owner` 或 `derived`）、`use`、`hosts`、`positions`、`signer`、`expires_at`、`logged_in_at`（登录条目；网页登录为保存登录状态的时间）、`allow_reveal`、`placeholder`（网页登录为空）；owner 还没完成登录的登录条目、还没保存登录状态的网页登录带 `status: awaiting_login`，暂时不能用；网页登录还有 `sites`、`saved_by`（`owner` 或 `agent`）、`renewed_at`（浏览器最近一次更新它的登录状态的时间）和 `login_ended`（owner 上一次在待命页上的登录没保存就结束时，是怎么结束的） |
 | `GET /credentials/git?host=` | git helper 的应答：该域名下允许 Basic 的条目的 `username=…` 和 `password=[[credential:…]]`；没有则 404 |
 | `POST /credentials/token` | `{name, params}`：执行条目的换 token 模板，返回换出的条目 |
 | `POST /credentials/sign` | `{name, personal_sign \| typed_data \| transaction}`：用钱包条目签名 |
 | `POST /credentials/request` | `{op: "add" \| "login", name, preset?, url?, site?, reason}`：向 owner 申请（`site`：要新增的网页登录）；202 `{auth_req_id, expires_at}` |
-| `POST /credentials/browser` | `{name, state, login?, cleared?, renew?}`：浏览器保存或更新网页登录（见下文）；返回 `GET /credentials` 里那样的条目 |
+| `POST /credentials/browser` | `{name, state, login?, cleared?, renew?, base?}`：浏览器保存或更新网页登录（见下文）；返回 `GET /credentials` 里那样的条目 |
 | `GET /credentials/owner` | `{owner}`：这个 agent 属于谁（sealed 还不知道时返回 503），浏览器借此在自己重启时也不留前一个 owner 的东西 |
 | `POST /credentials/browser/handoff` | `{login, url \| ended}`：浏览器用它的待命页链接回应 owner 登录，或说明登录没保存就结束了 |
 | `DELETE /credentials/{name}` | 删除换出的条目（owner 的条目由 owner 管理） |
-| `GET /events?after=&wait=` | 长轮询：`entry_added`、`entry_removed`、`pending_opened`、`pending_decided`、`cleared`、`writeback_failed`，以及 `browser_login`（`login`、`sites`：要浏览器回应的 owner 登录） |
+| `GET /events?after=&wait=` | 长轮询：`entry_added`、`entry_removed`、`pending_opened`、`pending_decided`、`cleared`、`writeback_failed`，`browser_login`（`login`、`sites`：要浏览器回应的 owner 登录），以及 `browser_saved`（`login`、`sites`：owner 在自己浏览器里完成的登录，由浏览器装上） |
 
 等待 owner 的申请有上限：同时最多 32 条（超出返回 429 `too_many_requests`），理由最多 512 个字符且只占一行（超出部分截掉；控制字符、格式字符、行分隔符以及普通空格以外的空白字符换成空格），参数最多 4 个、每个最多 512 个字符（`url` 为 2048，且必须是不含 userinfo 的普通 https URL；`site` 只用于新增申请，必须是域名），不能含控制字符、格式字符、行分隔符或普通空格以外的空白字符。这些参数以 agent 的名义展示给 owner；申请的 facts 只包含 sealed 自己知道的事实。sealed 自己发起的申请（需要重新登录）不计入 32 条。
 
@@ -179,7 +179,7 @@ agent 在 MCP 配置中给该服务器加请求头 `Authorization: Bearer [[cred
 
 网页登录带 `browser: {sites}`、`use: browser` 和 `writeback: true`，不带任何让代理起作用的东西：没有 owner 的值、域名、位置、模板、签名方式或交出设置（否则跳过）；可以有说明和过期时间。网站是至少两段的小写域名（不带协议、端口、路径或通配符），包括它的子域名；1 到 8 个，不能重复。它的值是 agent 的浏览器对这些网站的登录状态，`{"v":1,"type":"browser_login","saved_at","by","state"}`，和所有值一样最多 16 KiB，其中 `state` 是只含这些网站的 `cookies` 和 `origins`（这些网站 https 页面的 localStorage）的 Playwright storage state。
 
-- **保存。** 浏览器用 `POST /credentials/browser` 保存登录状态：sealed 检查条目、状态和大小，保存并写回。状态里，每个 cookie 的域名都是所列网站下的主机名（域 cookie 以点开头），名字、值、路径和属性都是浏览器能装回去的（SameSite=None 和 `__Secure-` 的 cookie 必须 Secure；`__Host-` 的必须 Secure、只属于该主机、路径为 `/`）；每个 origin 都是所列网站下的 https origin。agent 用同样的方式保存它自己的登录（它自己登录的，比如用它自己的邮箱）；只有结束下面 owner 登录的那次保存，`by` 才是 `owner`（指明的 owner 登录已经结束的保存会被拒绝，409 `login_over`）。owner 拿着浏览器期间的保存也算 agent 的：浏览器本来就是 agent 的。网站改了已保存的登录时（轮换了 token、续了会话），浏览器也会更新它：每 5 分钟和停止前各查一次，免得重启后又拿回网站已经换掉的那份。`renew: true` 加上 `base`（被更新那次登录的 `saved_at`）不算新登录：`saved_at`（登录时间）和 `by` 不变，`renewed_at` 记下更新时间；那次登录必须还在（否则 409 `no_login`，已被更新的登录取代时为 `changed`），在 owner 的日志里只计数、不逐条列出。浏览器不会把登录更新成缺少已保存 cookie 或登录项的状态（网站已经退出登录）：这时保留原来存的登录。
+- **保存。** 浏览器用 `POST /credentials/browser` 保存登录状态：sealed 检查条目、状态和大小，保存并写回。状态里，每个 cookie 都是浏览器会发给所列网站的：域名是所列网站或它下面的主机名；域 cookie（以点开头）也可以是所列网站的上级域名（`app.slack.com` 的 `.slack.com`；不能是单独的顶级域名），名字、值、路径和属性都是浏览器能装回去的（SameSite=None 和 `__Secure-` 的 cookie 必须 Secure；`__Host-` 的必须 Secure、只属于该主机、路径为 `/`）；每个 origin 都是所列网站下的 https origin；检查读的字段只按浏览器 JavaScript 的拼写认（`domain` 旁边再有个 `Domain` 会被拒绝）。被拒绝的保存（比如太大）不会用掉它指明的 owner 登录，可以再保存一次。新的登录总比它替换掉的那次晚（两次落在同一秒时晚一秒），所以更新只会对上它更新的那次登录。agent 用同样的方式保存它自己的登录（它自己登录的，比如用它自己的邮箱）；只有结束下面 owner 登录的那次保存，`by` 才是 `owner`（指明的 owner 登录已经结束的保存会被拒绝，409 `login_over`）。owner 拿着浏览器期间的保存也算 agent 的：浏览器本来就是 agent 的。网站改了已保存的登录时（轮换了 token、续了会话），浏览器也会更新它：每 5 分钟和停止前各查一次，免得重启后又拿回网站已经换掉的那份。`renew: true` 加上 `base`（被更新那次登录的 `saved_at`）不算新登录：`saved_at`（登录时间）和 `by` 不变，`renewed_at` 记下更新时间；那次登录必须还在（否则 409 `no_login`，已被更新的登录取代时为 `changed`），在 owner 的日志里只计数、不逐条列出。浏览器不会把登录更新成缺少已保存 cookie 或登录项的状态（网站已经退出登录）：这时保留原来存的登录。
 - **owner 登录。** 对网页登录调用 `POST /_seal/credentials/login {name}`，会给浏览器发一个 `browser_login` 事件；浏览器用它的待命页链接回应（`POST /credentials/browser/handoff`），sealed 只接受这个 agent 公开 origin 上的待命页（`/api/browser-live`）链接，并把它作为 `{authorize_url}` 返回给 owner（20 秒内没有浏览器回应，或浏览器现在无法交出自己时返回 503）。owner 在待命页上拿到整个浏览器，停在第一个网站的一个标签页，登录后点 Done；浏览器保存所列网站的登录状态，再关掉这个标签页。不管 owner 登录怎样结束，浏览器都会撤销这期间对别的网站 cookie 的改动（身份提供方的会被清掉）；没有点 Done 就结束时（放弃、超时、期间条目被断开），所有 cookie 都恢复成登录前的样子，包括所列网站的。页面上的 Done 和放弃都会指明是哪一次交接。owner 也可以在自己的电脑上登录：客户端在那台电脑上打开一个浏览器，把它对这些网站的登录状态发到 `POST /_seal/credentials/browser {name, value}`（owner 签名），状态用凭据值的信封加密给这个 agent、绑定该条目，路上谁也读不到；sealed 解开后按保存的规则检查，作为 owner 的保存下来（`by: owner`），结束该条目正在等待的 owner 登录，并发出 `browser_saved`，浏览器收到后装上它，并像点了 Done 一样结束交接。owner 登录等 30 分钟；没保存就结束的登录，浏览器会报告（`login_ended`）。
 - **开机。** binding 对得上的写回就是条目的值；断开，或者为别的网站保存的登录，都会让它回到等待登录。浏览器启动时取出每条网页登录，每个新的浏览器上下文都带着它们。
 - **断开。** `POST /_seal/credentials/disconnect {name}` 忘掉登录状态、把这一点写回，并发出 `entry_removed`，浏览器收到后删掉这些网站的 cookie；网站那边的会话不会结束（`note` 会说明）。然后客户端删除条目。

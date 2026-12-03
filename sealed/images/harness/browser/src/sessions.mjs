@@ -26,6 +26,15 @@ const AUTH_ITEM_MAX = 8 * 1024
 const OTHER_ITEM_MAX = 1024
 
 export const covers = (sites, host) => { const h = String(host || '').toLowerCase().replace(/^\./, '').replace(/\.$/, ''); return sites.some((s) => h === s || h.endsWith('.' + s)) }
+// A cookie the browser sends to one of sites: one of a site or a host under
+// it, or a domain cookie of a parent of a site (a login kept on .slack.com for
+// app.slack.com), never of a bare top-level name. sealed checks the same
+// (credentials/browser.go cookieCovers).
+export const coversCookie = (sites, domain) => {
+  const d = String(domain || '').toLowerCase().replace(/\.$/, '')
+  if (covers(sites, d)) return true
+  return d.startsWith('.') && d.slice(1).includes('.') && sites.some((s) => s.endsWith(d))
+}
 const size = (o) => Buffer.byteLength(JSON.stringify(o))
 
 // A saved login as the live browser has it now (both filtered), or null
@@ -39,7 +48,8 @@ const size = (o) => Buffer.byteLength(JSON.stringify(o))
 // (the site logged out, or the live browser lost it): the saved login stays.
 const cookieKey = (c) => `${c.name}\u0000${c.domain}\u0000${c.path}`
 const BY_ITSELF = /^(__cf_bm|_cfuvid|cf_clearance|__cflb|AWSALB|AWSALBCORS|AWSALBTG|AWSALBTGCORS|AWSELB|ak_bmsc|bm_sv|bm_mi|bm_sz|incap_ses_|visid_incap_|nlbi_|ARRAffinity|ARRAffinitySameSite|SERVERID|JSESSIONID_LB)/i
-const matters = (c) => !NOISE.test(c.name) && !BY_ITSELF.test(c.name)
+// An HttpOnly cookie is the server's, whatever its name (sentrysid is Sentry's own login).
+const matters = (c) => !BY_ITSELF.test(c.name) && (c.httpOnly || !NOISE.test(c.name))
 export function renewedState(saved, live, now = Date.now(), savedAtMs = 0) {
   const live_ = new Map(live.origins.map((o) => [o.origin, o]))
   const liveCookies = new Set(live.cookies.map(cookieKey))
@@ -70,7 +80,7 @@ export function renewedState(saved, live, now = Date.now(), savedAtMs = 0) {
 // named like a login always stay.
 const lifeOf = (c) => (c.expires > 0 ? c.expires : 0)
 export function filterState(state, sites, max = SAVED_MAX) {
-  let cookies = (state.cookies || []).filter((c) => c.name && covers(sites, c.domain)) // a nameless cookie is no login (sealed takes none)
+  let cookies = (state.cookies || []).filter((c) => c.name && coversCookie(sites, c.domain)) // a nameless cookie is no login (sealed takes none)
   const items = [] // { origin, name, value, auth }
   for (const o of state.origins || []) {
     let host; try { const u = new URL(o.origin); if (u.protocol !== 'https:') continue; host = u.hostname } catch { continue }
@@ -91,7 +101,7 @@ export function filterState(state, sites, max = SAVED_MAX) {
   let out = build()
   if (size(out) > max) {
     const bigFirst = (a, b) => b.value.length - a.value.length
-    const noise = (c) => NOISE.test(c.name) || BY_ITSELF.test(c.name)
+    const noise = (c) => BY_ITSELF.test(c.name) || (!c.httpOnly && NOISE.test(c.name))
     const queue = [
       ...cookies.filter(noise).sort(bigFirst).map((cookie) => ({ cookie })),
       ...keep.filter((it) => !it.auth).sort(bigFirst).map((item) => ({ item })),
@@ -163,7 +173,7 @@ export async function allCookies() {
 // localStorage of every open page on them.
 export async function captureState(sites) {
   const c = await cdp(); const p = await c.page()
-  const cookies = (await allCookies()).filter((ck) => covers(sites, ck.domain)).map(asStateCookie)
+  const cookies = (await allCookies()).filter((ck) => coversCookie(sites, ck.domain)).map(asStateCookie)
   const origins = new Map()
   for (const t of p.targetInfos.filter((t) => t.type === 'page')) {
     let u; try { u = new URL(t.url) } catch { continue }
@@ -218,9 +228,19 @@ export async function deleteCookies(list) {
   return [...new Set(list.map((ck) => ck.domain.replace(/^\./, '')))]
 }
 
-// The live browser forgets its login to sites (a web login disconnected).
-export async function forgetSites(sites) {
-  try { return await deleteCookies((await allCookies()).filter((ck) => covers(sites, ck.domain))) } catch { return [] } // no browser open: nothing to forget
+// The live browser forgets its login to sites (a web login disconnected):
+// their cookies, and the localStorage of `origins` (the login's) and of every
+// page of the sites open now.
+export async function forgetSites(sites, origins = []) {
+  let hosts
+  try { hosts = await deleteCookies((await allCookies()).filter((ck) => coversCookie(sites, ck.domain))) } catch { return [] } // no browser open: nothing to forget
+  try {
+    const c = await cdp(); const p = await c.page()
+    const all = new Set(origins.filter((o) => { try { const u = new URL(o); return u.protocol === 'https:' && covers(sites, u.hostname) } catch { return false } }))
+    for (const t of p.targetInfos.filter((t) => t.type === 'page')) { try { const u = new URL(t.url); if (u.protocol === 'https:' && covers(sites, u.hostname)) all.add(u.origin) } catch {} }
+    for (const origin of all) await c.call('Storage.clearDataForOrigin', { origin, storageTypes: 'local_storage' }).catch(() => {})
+  } catch {}
+  return hosts
 }
 
 // ---- sandbox-only saves ------------------------------------------------------------

@@ -35,7 +35,11 @@ export function relay(child, { tools, locked, afterAction, onCall, onResult = as
     if (msg.method === 'tools/call') {
       onCall?.()
       const { name, arguments: a } = msg.params || {}
-      if (tools[name]) {
+      if (typeof name === 'string' && Object.hasOwn(tools, name)) {
+        // One that captures the browser's state waits out a hand-off as the
+        // browser's own tools do (an owner's login is theirs until Done).
+        const held = tools[name].lock ? locked() : null
+        if (held) { send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: held }], isError: true } }); return }
         tools[name].run(a || {}).then(
           (text) => send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text }] } }),
           (err) => send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: `Error: ${err.message}` }], isError: true } }))
