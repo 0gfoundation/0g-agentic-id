@@ -525,8 +525,8 @@ merging    三方计划 → 待合并区 + 结果树 + CHANGES.md →
            failed 或 archived(needs-input 时等 owner);任务没交报告就停下(idle:
            owner 取消了，或者这次运行没记结果)→ 归档,failed。done 时:工作区
            DEFERRED 里写的单元(每行一个，按 CHANGES.md 的标题写;写错的忽略并说明)
-           留给 owner;一个都没写、而报告里列了没做完的事 → 结果仍是 O 的 agent
-           单元都留给 owner
+           留给 owner;一个都没写、而报告里列了没做完的事 → 结果仍是 O 的单元
+           (包括被改回去的自动采用单元)都留给 owner
 applying   在 watcher.Exclusive 里:计划里的单元(留给 owner 的除外)之后变过 → failed,
            什么都不写，原因里列出这些单元;留给 owner 的单元保持 O;其余和克隆现有
            内容不同的结果单元逐个读出、经 adapter 写入

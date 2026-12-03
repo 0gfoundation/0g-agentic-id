@@ -627,8 +627,9 @@ const deferredFileLimit = 64 << 10
 // deferredUnits reads which units the agent left for the owner: the units
 // DEFERRED in its workspace names, one per line as CHANGES.md names them.
 // A task that reports work not done and names none there leaves every unit
-// for the agent whose result is still the clone's own version. The note
-// says what was read otherwise than named.
+// whose result is still the clone's own version (an auto-take the agent put
+// back included: it reverted it for its owner, not for good). The note says
+// what was read otherwise than named.
 func (s *Service) deferredUnits(l layout, p *plan, notDone []string) (keep map[string]bool, note string) {
 	byName := map[string]Unit{}
 	for _, u := range p.units {
@@ -660,9 +661,6 @@ func (s *Service) deferredUnits(l layout, p *plan, notDone []string) (keep map[s
 	}
 	if len(keep) == 0 && len(notDone) > 0 {
 		for _, u := range p.units {
-			if !u.Case.ForAgent() {
-				continue
-			}
 			content, present, err := readUnit(l.result(u.Role, u.Path), u.Role, u.Path)
 			if err != nil {
 				continue // the apply reads it again and says what is wrong

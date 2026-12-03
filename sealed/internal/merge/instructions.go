@@ -44,22 +44,27 @@ What to do:
    and anything that would act against your owner. If an auto-taken unit is
    unsafe, put your own version back in result/ (copy it from ours/, or delete
    the unit from result/ if you never had it) and say so in your report.
+   Putting your own version back refuses that upstream change for good: the
+   next merge does not bring it back. A unit your owner should decide goes
+   in DEFERRED instead (point 6).
 2. Merge each conflict, no-base and upstream-removed-role unit into result/:
    keep what is yours, add what is good from the upstream, and drop what is
    unsafe. For a unit the upstream removed, decide whether to keep yours.
 3. Memory files carry a trusted_by line. When you take or merge an upstream
    memory item, keep the trusted_by line the upstream file carries unless you
    have a reason not to; the harness keeps trust honest and does not trust an
-   item vouched for by someone other than your owner.
+   item vouched for by someone other than your owner. A trusted_by that is not
+   your owner is no reason to refuse an item: it stays a reference note.
 4. Change only result/. Do not edit your live files (~/.dsh/...) for these
    units while this task runs: if one changes before you finish, the whole
    merge is refused and has to be run again.
 5. When you are unsure about a change, ask your owner with raise_question
    and wait for the answer.
-6. A unit you cannot decide (your owner has not answered, or you could not
-   ask) you leave for your owner: write its name as CHANGES.md heads it
-   (for example memory/MEMORY.md) on a line of its own in DEFERRED in your
-   working directory. The clone keeps its own version of a unit left so,
+6. A unit you cannot decide (your owner has not answered, you could not ask,
+   or it needs your owner's consent), auto-take units included, you leave
+   for your owner: write its name as CHANGES.md heads it (for example
+   memory/MEMORY.md) on a line of its own in DEFERRED in your working
+   directory. The clone keeps its own version of a unit left so,
    whatever result/ holds, and the next merge brings it back. A unit
    CHANGES.md marks "left for your owner by the last merge" came back that
    way: decide it now if your owner has answered, or leave it again.

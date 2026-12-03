@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -1228,6 +1229,36 @@ func TestMerge_NotDoneLeavesTheUnchangedUnits(t *testing.T) {
 	st = w.run()
 	if st.State != StateCommitted || st.Units == nil || st.Units.Agent != 1 || len(st.Deferred) != 0 {
 		t.Fatalf("second merge: %+v", st)
+	}
+}
+
+// Auto-take units the agent put back to the clone's own version, with work
+// reported not done and nothing named in DEFERRED, are left for the owner
+// too (seen live: a model reverted every auto-take "for the owner's
+// consent" and the changes were lost); the auto-takes it kept go in.
+func TestMerge_NotDoneLeavesRevertedAutoTakes(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	w.tasks.agent = func(spec framework.TaskSpec) {
+		l := newLayout(spec.Metadata["merge_id"], w.tasks.home)
+		for _, f := range []struct{ path, content string }{
+			{l.result(leafRole, ""), "P0"},
+			{l.result("memory/", "m.md"), "M0"},
+		} {
+			if err := os.WriteFile(f.path, []byte(f.content), 0o644); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	w.tasks.state = framework.TaskState{State: "done", Summary: "kept mine", NotDone: []string{"the persona and m.md need my owner's consent"}}
+	st := w.run()
+	sort.Strings(st.Deferred)
+	if st.State != StateCommitted || strings.Join(st.Deferred, ",") != "APPEND_SYSTEM.md,memory/m.md,skills/a.md" {
+		t.Fatalf("status %+v; want the persona, m.md and the conflict left", st)
+	}
+	got := w.files.snapshot()
+	if got[leafRole] != "P0" || got["memory/m.md"] != "M0" || got["skills/a.md"] != "A-ours" || got["skills/n.md"] != "N1" || got["memory-public/pub.md"] != "U1" {
+		t.Fatalf("files %v; want the left units as the clone had them, the other auto-takes taken", got)
 	}
 }
 

@@ -608,7 +608,8 @@ merging    three-way plan → pending area + result tree + CHANGES.md →
            one) is archived, failed. Done: the units named in DEFERRED in the
            workspace (one per line, as CHANGES.md heads them; others ignored and
            said) are left for the owner; none named and a report listing work not
-           done → every agent unit whose result is still O is left
+           done → every unit whose result is still O (an auto-take put back
+           included) is left
 applying   inside watcher.Exclusive: a planned unit (not left for the owner) that
            changed since → failed, nothing written, the units named; a unit left
            for the owner keeps O; the other result units that differ from the

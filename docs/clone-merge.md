@@ -131,10 +131,13 @@ safety and merges the files both sides changed.
 - **Pending area.** Lives in the sandbox. A recreated sandbox loses it; the
   `upstream` item only moves at commit, so the next merge pulls again.
 - **Left for the owner.** A unit the agent cannot decide (the owner has not
-  answered, or it could not ask) it leaves for the owner, naming it in
-  `DEFERRED` in its workspace. When its report lists work not done and
-  `DEFERRED` names nothing, every unit for the agent that it left as the
-  clone's own is left for the owner. A unit left so keeps the clone's own
+  answered, it could not ask, or the unit needs the owner's consent),
+  auto-take units included, it leaves for the owner, naming it in
+  `DEFERRED` in its workspace. Putting the clone's own version back without
+  naming the unit refuses that upstream change for good. When its report
+  lists work not done and `DEFERRED` names nothing, every unit whose result
+  is the clone's own version (an auto-take it put back included) is left for
+  the owner. A unit left so keeps the clone's own
   version; the rest of the merge is committed. The `upstream` item keeps
   each with the base it had, so the next merge plans it against that base
   again (also when the upstream has not changed since) until it is decided.
