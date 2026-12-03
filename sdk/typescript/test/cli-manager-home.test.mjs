@@ -4,7 +4,7 @@
 // the one-shot commands' lines, routed into the view while it is up.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { accountRunway, agentCardView, quietMinutes, agentRow, homeRows, managerHelpFor, managerHelpShort, readOnlyCommand, sessionHelpShort, sortAgents, walletCardView } from '../dist/cli/commands/interactive.js';
+import { accountRunway, agentCardView, quietMinutes, agentRow, homeRows, managerHelpFor, managerHelpShort, readOnlyCommand, sessionHelpShort, sortAgents, spentAlert, walletCardView } from '../dist/cli/commands/interactive.js';
 import { note, print, setHumanSink } from '../dist/cli/envelope.js';
 
 const OG = 10n ** 18n;
@@ -41,7 +41,11 @@ test('the wallet card: who and where, the trust root, the balances and runway, w
   assert.equal(c.money, 'wallet 68.6 OG · prepaid 10.2 OG (available 3 OG) ≈ 4 h');
   c = walletCardView({ host: 'dev.example', wallet: W, ack: 'ok', modelKey: true, notices: [], data: { ...data, availableWei: 0n } });
   assert.equal(c.money, 'wallet 68.6 OG · prepaid 10.2 OG (available 0 OG) ≈ 0 min');
-  assert.deepEqual(c.alerts, ['the sandbox balance is spent (all of the prepaid is owed or queued): sandboxes can be stopped — deposit']);
+  assert.deepEqual(c.alerts, ['the sandbox balance is spent (all of the 10.2 OG prepaid owed or queued): sandboxes can be stopped — deposit']);
+  // Part owed, a little left; nothing owed but low: each said as it is.
+  assert.equal(spentAlert(2n * OG, OG / 20n), 'the sandbox balance is spent (0.05 OG left; 1.95 OG of the 2 OG prepaid owed or queued): sandboxes can be stopped — deposit');
+  assert.equal(spentAlert(OG / 20n, OG / 20n), 'the sandbox balance is under 0.1 OG (0.05 OG): sandboxes can be stopped — deposit');
+  assert.equal(spentAlert(undefined, 0n), 'the sandbox balance is under 0.1 OG (0 OG): sandboxes can be stopped — deposit');
   // Nothing running: no runway; a short one: said, with the way out.
   assert.equal(walletCardView({ host: 'h', wallet: W, ack: 'ok', modelKey: true, notices: [], data: { ...data, running: 0 } }).money, 'wallet 68.6 OG · prepaid 10.2 OG');
   c = walletCardView({ host: 'h', wallet: W, ack: 'MISSING — run `ack`', modelKey: false, notices: ['0.6.0 is out'], data: { ...data, prepaidWei: OG / 10n }, stale: true });

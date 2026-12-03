@@ -694,7 +694,7 @@ export function agentCardView(c: { agentId: string; phase: string; failure?: str
     d.prepaidWei != null ? `prepaid ${cardOg(d.prepaidWei)}${d.availableWei != null && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${d.runwayMin != null ? ` ≈ ${runwayText(d.runwayMin)}` : ''}` : '',
   ].filter(Boolean).join(' · ');
   const alerts: string[] = [];
-  if (d.availableWei != null && d.availableWei < SPENDABLE_MIN_WEI) alerts.push(`the sandbox balance is spent (${d.prepaidWei != null ? `${cardOg(d.prepaidWei)} prepaid, ` : ''}all owed or queued): sandboxes can be stopped — deposit`);
+  if (d.availableWei != null && d.availableWei < SPENDABLE_MIN_WEI) alerts.push(spentAlert(d.prepaidWei ?? undefined, d.availableWei));
   if (c.stale) alerts.push('attestor unreachable');
   if (!running && c.failure && c.phase !== 'failed') alerts.push(`last error: ${c.failure}`);
   const low = d.gasWei != null && d.gasWei < LOW_GAS_WEI;
@@ -938,6 +938,15 @@ async function availableBalance(ag: AgenticID): Promise<bigint | null> {
 
 /** Below this the provider refuses to create or start a sandbox (the deploy preflight's minimum). */
 const SPENDABLE_MIN_WEI = parseEther('0.1');
+/**
+ * What can be spent is under the 0.1 OG a sandbox needs: how much of the
+ * prepaid is owed or queued, when some is (else it is simply low).
+ */
+export function spentAlert(prepaidWei: bigint | undefined, availableWei: bigint): string {
+  const held = prepaidWei !== undefined && prepaidWei > availableWei ? prepaidWei - availableWei : 0n;
+  if (held > 0n) return `the sandbox balance is spent (${availableWei > 0n ? `${cardOg(availableWei)} left; ` : ''}${prepaidWei! - held === 0n ? 'all' : cardOg(held)} of the ${cardOg(prepaidWei!)} prepaid owed or queued): sandboxes can be stopped — deposit`;
+  return `the sandbox balance is under 0.1 OG (${cardOg(availableWei)}): sandboxes can be stopped — deposit`;
+}
 // The session's agent, for `/cred …` completion.
 let sessionSealId: string | null = null;
 /** Entry names for completion: of `agent` (L1), or of the session's agent. */
@@ -3457,6 +3466,24 @@ export function credentialsFor(provider: InferenceProvider, defs: ReadonlyArray<
  * cancelled; undefined where there is no view to pick in (the caller fills
  * in a default).
  */
+/**
+ * The entries the picker's ticks write. A model the settings name already
+ * keeps its entries as they are (the credential each names, several when
+ * several do); a new one on the main provider is paid with the model key;
+ * one on another provider with the key `pay` names for it, left out without.
+ */
+export function subagentEntries(picked: Array<{ provider: string; model: string }>, stored: SubagentModel[] | null, main: string, pay: Map<string, string | null>): SubagentModel[] {
+  const out: SubagentModel[] = [];
+  for (const m of picked) {
+    const k = (stored ?? []).filter((s) => s.provider === m.provider && s.model === m.model);
+    if (k.length) { out.push(...k); continue; }
+    if (m.provider === main) { out.push({ provider: m.provider, model: m.model }); continue; }
+    const c = pay.get(m.provider);
+    if (c) out.push({ provider: m.provider, model: m.model, credential: c });
+  }
+  return out;
+}
+
 async function chooseSubagentModels(ag: AgenticID, sealId: `0x${string}`, doc: SettingsDoc, ask: (q: string) => Promise<string>, agentUrl?: string): Promise<SubagentModel[] | null | undefined> {
   const scr = activeInk;
   if (!scr || outRedirect) return undefined;
@@ -3470,12 +3497,8 @@ async function chooseSubagentModels(ag: AgenticID, sealId: `0x${string}`, doc: S
   try {
     providers = await ag.agent.refreshProviders().catch(() => knownProviders);
     if (!providers.some((p) => p.id === main)) providers = [...providers, { id: main, name: main, formats: [] } as InferenceProvider];
-    // Only providers sealed can route a subagent to: the ones built into it
-    // (sealed internal/inference/providers.json, the SDK's copy) and the
-    // agent's own. One the attestor published later (ghast) it knows no
-    // endpoint for, and leaves out ("not offered").
-    const routable = new Set([main, ...listInferenceProviders().map((p) => p.id)]);
-    providers = providers.filter((p) => routable.has(p.id));
+    // The attestor's providers: sealed resolves a subagent's provider through
+    // the image's built-in registry, else through the attestor's signed one.
     providers = [...providers.filter((p) => p.id === main), ...providers.filter((p) => p.id !== main)];
     [models, defs] = await Promise.all([
       Promise.all(providers.map((p) => (p.modelCatalog
@@ -3490,10 +3513,10 @@ async function chooseSubagentModels(ag: AgenticID, sealId: `0x${string}`, doc: S
     ? ((doc.others as Record<string, unknown>).subagentModels as SubagentModel[]) : null;
   const mainIdx = providers.findIndex((p) => p.id === main);
   const sibling = models[mainIdx] ? subagentSibling(doc.model, main, models[mainIdx]!.map((id) => ({ id, chat: true, tools: true }))) : null;
-  // What the settings name on a provider with no tab here (sealed could not route it) is not carried on.
+  // What the settings name on a provider the attestor does not list is not carried on.
   const chosen = (stored ?? (sibling ? [{ provider: main, model: sibling }] : [])).filter((m) => providers.some((p) => p.id === m.provider));
   const dropped = (stored ?? []).filter((m) => !providers.some((p) => p.id === m.provider));
-  if (dropped.length) say(`${dropped.map((m) => `${m.provider}/${m.model}`).join(', ')}: the agent's runtime cannot route a subagent to ${dropped.length === 1 ? 'that provider' : 'those providers'} (only ${[...new Set(providers.map((p) => p.id))].join(', ')}), so ${dropped.length === 1 ? 'it is' : 'they are'} left out\n`);
+  if (dropped.length) say(`${dropped.map((m) => `${m.provider}/${m.model}`).join(', ')}: ${dropped.length === 1 ? 'a provider' : 'providers'} the attestor does not list (only ${[...new Set(providers.map((p) => p.id))].join(', ')}), so ${dropped.length === 1 ? 'it is' : 'they are'} left out\n`);
   const tabs: PickerTab[] = providers.map((p, i) => {
     const keys = p.id === main ? [] : credentialsFor(p, defs);
     return {
@@ -3506,10 +3529,13 @@ async function chooseSubagentModels(ag: AgenticID, sealId: `0x${string}`, doc: S
   });
   const picked = await subagentPicker(scr, { tabs, chosen, max: MAX_SUBAGENT_MODELS });
   if (!picked) return null;
-  // A key for each other provider ticked.
+  // A model ticked that the settings name already keeps its entries as they
+  // are (the credential each names, several when several do); a key for each
+  // other provider of the rest.
+  const kept = (m: { provider: string; model: string }) => (stored ?? []).some((s) => s.provider === m.provider && s.model === m.model);
   const out: SubagentModel[] = [];
   const pay = new Map<string, string | null>();
-  for (const p of [...new Set(picked.map((m) => m.provider))]) {
+  for (const p of [...new Set(picked.filter((m) => !kept(m)).map((m) => m.provider))]) {
     if (p === main) continue;
     const def = providers.find((x) => x.id === p)!;
     const before = stored?.find((m) => m.provider === p && m.credential)?.credential;
@@ -3542,11 +3568,7 @@ async function chooseSubagentModels(ag: AgenticID, sealId: `0x${string}`, doc: S
       pay.set(p, null);
     }
   }
-  for (const m of picked) {
-    if (m.provider === main) { out.push({ provider: m.provider, model: m.model }); continue; }
-    const c = pay.get(m.provider);
-    if (c) out.push({ provider: m.provider, model: m.model, credential: c });
-  }
+  out.push(...subagentEntries(picked, stored, main, pay));
   // Some left out for want of a key: nothing written without the owner's word.
   const left = picked.filter((m) => !out.some((o) => o.provider === m.provider && o.model === m.model));
   if (left.length) {
@@ -3990,7 +4012,7 @@ export function walletCardView(o: { host: string; wallet: string | null; ack: st
   }
   const alerts: string[] = [];
   if (o.stale) alerts.push('the attestor did not answer — balances as last read');
-  if (d.availableWei !== undefined && d.availableWei < SPENDABLE_MIN_WEI) alerts.push('the sandbox balance is spent (all of the prepaid is owed or queued): sandboxes can be stopped — deposit');
+  if (d.availableWei !== undefined && d.availableWei < SPENDABLE_MIN_WEI) alerts.push(spentAlert(d.prepaidWei, d.availableWei));
   else if (runwayMin !== null && runwayMin < 120) alerts.push(`the prepaid balance lasts about ${runwayText(runwayMin)} more at this rate — deposit`);
   if (o.wallet && o.host && !o.modelKey) alerts.push('no model key — login adds one (deploy and reset need it)');
   alerts.push(...o.notices);
