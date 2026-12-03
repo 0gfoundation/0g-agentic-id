@@ -51,6 +51,21 @@ type baseVersion struct {
 	again map[string][]DeferredUnit
 }
 
+// sameRefs reports whether two versions hold the same tracked roles with the
+// same dataHashes.
+func sameRefs(a, b map[string]*roleRef) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for role, r := range a {
+		o, ok := b[role]
+		if !ok || o.DataHash != r.DataHash {
+			return false
+		}
+	}
+	return true
+}
+
 func isTracked(role string) bool {
 	for _, r := range TrackedRoles {
 		if r == role {

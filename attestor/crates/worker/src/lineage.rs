@@ -20,7 +20,7 @@
 
 use alloy::primitives::Address;
 use attestor_shared::{AgentId, ChainClient, DeploymentRepo, JobCloneAuth, SealId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BackfillReport {
@@ -35,10 +35,14 @@ pub struct BackfillReport {
 }
 
 /// `None` when there is no gate or it is older than 1.2.0 (no
-/// `recordCloneSource`): nothing is read or sent.
+/// `recordCloneSource`): nothing is read or sent. `known` holds the clones
+/// found or made to have their source on chain: kept by the caller across
+/// runs, so a later run reads the chain only for the clones still without
+/// one (a recorded source is never cleared).
 pub async fn backfill_clone_lineage(
     chain: &dyn ChainClient,
     deployments: &dyn DeploymentRepo,
+    known: &mut HashSet<AgentId>,
 ) -> anyhow::Result<Option<BackfillReport>> {
     match chain.clone_gate_version().await? {
         Some(v) if attestor_shared::chain::clone_gate_has_owner_path(&v) => {}
@@ -68,9 +72,13 @@ pub async fn backfill_clone_lineage(
             report.skipped += 1;
             continue;
         };
-
+        if known.contains(&clone_id) {
+            report.already += 1;
+            continue;
+        }
         match chain.clone_source_of(clone_id).await {
             Ok(recorded) if !recorded.is_zero() => {
+                known.insert(clone_id);
                 report.already += 1;
                 continue;
             }
@@ -99,6 +107,7 @@ pub async fn backfill_clone_lineage(
         match outcome {
             Ok(true) => {
                 tracing::info!(clone = %clone_id, source = %source_id, "lineage backfill: source recorded");
+                known.insert(clone_id);
                 report.recorded += 1;
             }
             Ok(false) => {
@@ -171,7 +180,8 @@ mod tests {
             .unwrap()
             .insert(U256::from(12u64), U256::from(10u64)); // already has lineage
 
-        let report = backfill_clone_lineage(&chain, &repo)
+        let mut known = HashSet::new();
+        let report = backfill_clone_lineage(&chain, &repo, &mut known)
             .await
             .unwrap()
             .unwrap();
@@ -191,12 +201,21 @@ mod tests {
         assert_eq!(caller, Address::ZERO, "legacy job: signer not recorded");
 
         // A second run finds nothing left to record.
-        let again = backfill_clone_lineage(&chain, &repo)
+        let again = backfill_clone_lineage(&chain, &repo, &mut HashSet::new())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(again.recorded, 0);
         assert_eq!(again.already, 2);
+
+        // With the clones known from the first run, the chain is not read
+        // for them again (were it read, the cleared map would be noticed).
+        chain.clone_gate.sources.lock().unwrap().clear();
+        let cached = backfill_clone_lineage(&chain, &repo, &mut known)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((cached.recorded, cached.already), (0, 2));
     }
 
     #[tokio::test]
@@ -207,7 +226,12 @@ mod tests {
         repo.seed(row(2, Some(11), Some((1, JobCloneAuth::Owner))));
         for version in [Some("1.1.0"), None] {
             *chain.clone_gate.version.lock().unwrap() = version.map(str::to_string);
-            assert_eq!(backfill_clone_lineage(&chain, &repo).await.unwrap(), None);
+            assert_eq!(
+                backfill_clone_lineage(&chain, &repo, &mut HashSet::new())
+                    .await
+                    .unwrap(),
+                None
+            );
         }
         assert!(chain.clone_gate.recorded.lock().unwrap().is_empty());
     }

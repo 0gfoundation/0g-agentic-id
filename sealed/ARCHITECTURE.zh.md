@@ -511,7 +511,8 @@ pulling    theirs:attestor POST /merge/keys——源当前跟踪的那几项，�
              克隆;agentSeal 签 "MergeKeys.v1:0x<seal>:<ts>"(raw keccak256)——
              按角色和 dataHash 逐项对上链上源的 intelligentDatasOf(跟踪的角色缺钥匙:重读)
            克隆的 `upstream` 记录给出相同的 digest(只算跟踪的角色的 dataHash),且没有留给 owner 的单元 →
-             nothing-new;记录打不开(比如它的 blob 没了)时当作没有记录
+             nothing-new;从没合并过的克隆，源的跟踪角色还是铸造时那些 → 也是 nothing-new
+             (不提交记录);记录打不开(比如它的 blob 没了)时当作没有记录
            base:记录里的 merged 列表，每个 role 用 theirs 里同一 role 的密钥打开;
              没有记录(或记录指向另一个来源)时，用克隆自己在 mint 区块的 iData,
              mint 区块对历史 ownerOf(clone) 调用做二分查找得到;历史读不到 → 没有 base;
@@ -607,8 +608,9 @@ owner 的单元，每个都带着它的 base：`base` 是装着它的那个 role
 
 **重启。** 状态保存在 `/var/lib/sealed/merge-status.json`；sealed 重启时正在
 运行的合并，在下次启动时记为 `failed`（"interrupted"），它的任务被归档，
-`/opt/seal-merge` 和它的工作区被删除。留下的 apply 日志在 watcher 启动前处理：
-提交已上链（克隆的 `upstream` 条目写着它的记录）→ 合并后的文件保留，合并记为
+`/opt/seal-merge` 和它的工作区被删除。留下的 apply 日志在 watcher 被挂起时处理（watcher
+的第一次检查要等它处理完；停机请求仍能让 watcher 退出）：提交还没开始就被停 → 写过的单元
+直接放回去，不用问链；否则提交已上链（克隆的 `upstream` 条目写着它的记录）→ 合并后的文件保留，合并记为
 `committed`；没上链 → 它写过的单元放回去，其中有人设时重启 harness（harness 在处理
 日志之前就已启动，读的是合并后的人设；harness 正在工作时不重启，状态里提示运行
 `/restart harness`）；读不到 → 文件保留。签名合并请求保存在

@@ -202,6 +202,8 @@ async fn main() -> anyhow::Result<()> {
         let pool = pool.clone();
         tokio::spawn(async move {
             let mut every = tokio::time::interval(std::time::Duration::from_secs(3600));
+            // Clones found to have their source on chain: not read again.
+            let mut known = std::collections::HashSet::new();
             loop {
                 every.tick().await;
                 let lock = match repo::try_session_lock(&pool, repo::LINEAGE_BACKFILL_LOCK_ID).await
@@ -216,8 +218,12 @@ async fn main() -> anyhow::Result<()> {
                         continue;
                     }
                 };
-                let run =
-                    lineage::backfill_clone_lineage(chain.as_ref(), deployments.as_ref()).await;
+                let run = lineage::backfill_clone_lineage(
+                    chain.as_ref(),
+                    deployments.as_ref(),
+                    &mut known,
+                )
+                .await;
                 lock.release().await;
                 match run {
                     Ok(None) => tracing::debug!(

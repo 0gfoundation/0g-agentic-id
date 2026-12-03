@@ -370,6 +370,11 @@ func (s *Service) merge(ctx context.Context, id string, l layout) outcome {
 	if base.note != "" {
 		notes = append(notes, base.note)
 	}
+	// Never merged, and the source's tracked roles are still what the clone
+	// was minted with: nothing to take, and no record worth paying for.
+	if rec == nil && base.known && base.fromMint && sameRefs(base.refs, tv.refs) {
+		return outcome{state: StateNothingNew, summary: fmt.Sprintf("the clone still has source agent %s's version it was cloned with", source)}
+	}
 	p, err := s.plan(ctx, tv, base)
 	if err != nil {
 		if errors.Is(err, errChanged) {
@@ -955,6 +960,10 @@ func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader
 		s.putBack(ctx, j)
 		return applied{}, fmt.Errorf("commit: %s; top it up and run merge again (the clone's files were put back)", short)
 	}
+	if err := j.committing(); err != nil {
+		s.putBack(ctx, j)
+		return applied{}, fmt.Errorf("apply journal: %w", err)
+	}
 	if err := s.commit(ctx, record, j); err != nil {
 		return applied{}, err
 	}
@@ -1150,10 +1159,11 @@ func (s *Service) cannotPay(ctx context.Context, record *uploader.UpstreamCommit
 }
 
 // Recover finishes an apply a previous sealed left unended (its journal is
-// there): when the clone's upstream entry on chain names the journal's
-// record, the commit landed and the merged files stay; otherwise the units
-// are put back. When that cannot be told, the files stay, as for a commit
-// whose landing could not be read. main.go runs it before the watcher
+// there). Stopped before its commit started, the units go back: no
+// transaction can be out. After: when the clone's upstream entry on chain
+// names the journal's record, the commit landed and the merged files stay;
+// otherwise the units are put back. When that cannot be told, the files
+// stay, as for a commit whose landing could not be read. main.go runs it before the watcher
 // starts, so nothing half-merged is committed — but after the framework
 // started, so a harness that read a merged persona the units put back has
 // it in its prompt: the harness is restarted then (personaNote says so).
@@ -1171,6 +1181,16 @@ func (s *Service) recoverApply(ctx context.Context) (landed bool, note, personaN
 	if len(j.Entries) == 0 {
 		j.remove()
 		return false, "", ""
+	}
+	if !j.Committing {
+		// Stopped while writing the units: no transaction can be out, so
+		// they go back without asking the chain.
+		persona := s.putBack(ctx, j)
+		logger.Logf("merge %s: stopped before its commit; the files it wrote were put back", j.MergeID)
+		if persona {
+			personaNote = s.restartForPersona(ctx, "the persona as it was before the merge")
+		}
+		return false, "the files it had written were put back", personaNote
 	}
 	record := &uploader.UpstreamCommit{Source: j.Source, Digest: j.Digest, Merge: j.MergeID}
 	var cerr error

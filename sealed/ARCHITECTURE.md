@@ -589,7 +589,9 @@ pulling    theirs: attestor POST /merge/keys — the source's current tracked ro
              (raw keccak256) — each paired with the source's intelligentDatasOf on
              chain by role and dataHash (a tracked role without its key: read again)
            the clone's `upstream` record names the same digest (the tracked roles'
-             dataHashes only) and leaves nothing for the owner → nothing-new; a record that cannot be opened (its blob
+             dataHashes only) and leaves nothing for the owner → nothing-new;
+             a clone that never merged whose source still has the tracked roles
+             it was minted with → nothing-new too (no record committed); a record that cannot be opened (its blob
              gone, say) counts as none
            base: the record's merged list, each role opened with theirs' key for that
              role; without a record (or one naming another source), the clone's own
@@ -714,8 +716,10 @@ units wait for the owner.
 **Restarts.** The status is kept in `/var/lib/sealed/merge-status.json`; a
 merge that was running when sealed restarted is `failed` ("interrupted") at
 the next start, its task archived, and `/opt/seal-merge` and its workspace
-removed. An apply journal left behind is settled before the watcher starts:
-the commit landed (the clone's `upstream` entry names its record) → the
+removed. An apply journal left behind is settled while the watcher is held
+(its first tick waits; a stop still ends it): stopped before the commit
+started → its units are put back, the chain not asked; otherwise the commit
+landed (the clone's `upstream` entry names its record) → the
 merged files stay and the merge is `committed`; it did not → its units are
 put back, and when the persona was one of them the harness is restarted (it
 started before the journal was settled and read the merged persona; it is

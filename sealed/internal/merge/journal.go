@@ -34,6 +34,9 @@ type journal struct {
 	Source  string         `json:"source"`
 	Digest  string         `json:"digest"`
 	Entries []journalEntry `json:"entries"`
+	// Committing: the commit started, so a transaction may be out. Before
+	// it, none can be: the units go back without asking the chain.
+	Committing bool `json:"committing,omitempty"`
 
 	dir string
 }
@@ -78,6 +81,13 @@ func (j *journal) add(u Unit, prev []byte, prevPresent bool, wrote string) error
 		}
 	}
 	j.Entries = append(j.Entries, e)
+	return j.save()
+}
+
+// committing records, before the commit starts, that a transaction may be
+// out from now on.
+func (j *journal) committing() error {
+	j.Committing = true
 	return j.save()
 }
 

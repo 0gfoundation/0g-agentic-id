@@ -102,6 +102,8 @@ type world struct {
 	// pendingForever: every read does.
 	pendingReads   int
 	pendingForever bool
+	// chainDown: the pending-transaction read fails.
+	chainDown bool
 }
 
 func newWorld(t *testing.T, base, theirs, ours contents) *world {
@@ -358,6 +360,9 @@ func (c fakeChain) HasPendingTx(_ context.Context, addr common.Address) (bool, e
 	defer c.w.mu.Unlock()
 	if want := crypto.PubkeyToAddress(c.w.clonePriv.PublicKey); addr != want {
 		return false, fmt.Errorf("asked about %s, not the seal wallet %s", addr.Hex(), want.Hex())
+	}
+	if c.w.chainDown {
+		return false, errors.New("rpc down")
 	}
 	if c.w.pendingForever {
 		return true, nil
@@ -1339,6 +1344,18 @@ func TestMerge_AMergedUnitKeepsTheSecretItsFileHolds(t *testing.T) {
 		if prefilled != "A-ours SECRET" || w.files.snapshot()["skills/a.md"] != want {
 			t.Fatalf("edit=%v: prefilled %q, file %q; want %q", edit, prefilled, w.files.snapshot()["skills/a.md"], want)
 		}
+	}
+}
+
+// A clone that never merged, whose source still holds what the clone was
+// minted with (the same dataHashes), has nothing new: no task, no commit.
+func TestMerge_NeverMergedAndTheSourceUnchanged(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	w.source.entries = append([]chain.IntelligentData(nil), w.cloneAtMint.entries...)
+	st := w.run()
+	if st.State != StateNothingNew || w.commitN != 0 || len(w.tasks.created) != 0 {
+		t.Fatalf("status %+v (commits %d, tasks %d)", st, w.commitN, len(w.tasks.created))
 	}
 }
 

@@ -300,3 +300,25 @@ func TestWatcher_HoldHoldsTheFirstTick(t *testing.T) {
 		t.Fatal("ticks did not run after release")
 	}
 }
+
+// A stop while the watcher is held (a merge's commit, the boot settling an
+// apply) ends Run without waiting for the hold.
+func TestWatcher_AStopEndsRunWhileHeld(t *testing.T) {
+	a := &fakeAdapter{dims: []string{"config"}}
+	ag := state.New()
+	ag.SeedChainSnapshot("config", sha256Hex([]byte("chain")), "0xroot")
+	w := New(a, ag, Config{Interval: 2 * time.Millisecond})
+	release := w.Hold()
+	defer release()
+	go w.Run(context.Background())
+	time.Sleep(20 * time.Millisecond) // a tick is waiting on the hold
+	w.Stop()
+	select {
+	case <-w.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return while held")
+	}
+	if got := atomic.LoadInt32(&a.calls); got != 0 {
+		t.Fatalf("a tick read %d times while held", got)
+	}
+}

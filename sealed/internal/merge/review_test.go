@@ -71,6 +71,58 @@ func TestMerge_AnApplyCutOffIsSettledAtTheNextStart(t *testing.T) {
 	}
 }
 
+// writesThenStops is the adapter of a sealed that is killed while the apply
+// writes its units: the first write lands, the next one never returns.
+type writesThenStops struct {
+	*fakeFiles
+	writes int
+}
+
+func (f *writesThenStops) write() {
+	if f.writes++; f.writes > 1 {
+		panic("sealed stops here")
+	}
+}
+
+func (f *writesThenStops) Restore(ctx context.Context, role string, pt []byte) error {
+	f.write()
+	return f.fakeFiles.Restore(ctx, role, pt)
+}
+
+func (f *writesThenStops) RestoreEntry(ctx context.Context, role, path string, pt []byte) error {
+	f.write()
+	return f.fakeFiles.RestoreEntry(ctx, role, path, pt)
+}
+
+// An apply stopped before its commit started is put back at the next start
+// without asking the chain — no transaction can be out — even when the
+// chain cannot be read.
+func TestMerge_AnApplyStoppedBeforeItsCommitGoesBack(t *testing.T) {
+	base, theirs, ours := scenario(t)
+	w := newWorld(t, base, theirs, ours)
+	before := w.files.snapshot()
+	deps := w.deps()
+	deps.Files = &writesThenStops{fakeFiles: w.files}
+	w.runWith(deps)
+	if !journalLeft() {
+		t.Fatal("no journal left by the stopped apply")
+	}
+	ps, ok := loadStatus()
+	if !ok {
+		t.Fatal("no status saved")
+	}
+	ps.Status.State, ps.Status.Reason = StateApplying, ""
+	saveStatus(ps)
+	w.chainDown = true
+	st, _ := New(w.deps()).Last()
+	if journalLeft() || !equalMaps(w.files.snapshot(), before) || !strings.Contains(st.Reason, "put back") {
+		t.Fatalf("journal left %v, files %v (want %v), reason %q", journalLeft(), w.files.snapshot(), before, st.Reason)
+	}
+	if w.commitN != 0 {
+		t.Fatalf("%d commits", w.commitN)
+	}
+}
+
 // A unit written again after the merge wrote it (the agent's memory upkeep)
 // is left as it is when the files go back.
 func TestMerge_PutBackLeavesAUnitWrittenAgain(t *testing.T) {

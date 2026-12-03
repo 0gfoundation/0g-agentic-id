@@ -127,6 +127,9 @@ func New(adapter framework.Framework, agent *state.Agent, cfg Config) *Watcher {
 	}
 }
 
+// holdPoll is how often a tick held off by Exclusive or Hold looks again.
+const holdPoll = 200 * time.Millisecond
+
 // Run blocks until ctx is cancelled or Stop is called. Spawn it in a
 // goroutine; main.go does this once after the agent is up. Call it once.
 func (w *Watcher) Run(ctx context.Context) {
@@ -181,7 +184,18 @@ func (w *Watcher) dimsToPoll() []string {
 //
 // One summary log line per tick — drift roles marked with `!`.
 func (w *Watcher) tick(ctx context.Context) {
-	w.tickMu.Lock()
+	// Held off (Exclusive, Hold: a merge's apply and commit, or the boot
+	// settling one), the tick waits — but not past a stop, so Run returns
+	// and a shutdown does not wait out its budget on a held watcher.
+	for !w.tickMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.stopCh:
+			return
+		case <-time.After(holdPoll):
+		}
+	}
 	defer w.tickMu.Unlock()
 	plaintexts, results := w.read(ctx)
 

@@ -2336,40 +2336,28 @@ async fn source_moved(ctx: &Ctx, source_agent_id: AgentId, submitted: &[B256]) -
     }
 }
 
-/// How many times a cloneFrom mint re-reads the source when its iData moved
-/// since the read: CloneGate reverts a mint whose dataHashes are not the
-/// source's live ones, and an active source commits every few minutes.
-const CLONE_FROM_FRESH_READS: usize = 2;
-
 /// Before a cloneFrom mint: when the source committed since `prepared` was
-/// read, read and re-seal again (at most CLONE_FROM_FRESH_READS times), so
-/// the mint carries the source's live dataHashes.
+/// read, read and re-seal it again, so the mint carries the source's live
+/// dataHashes (CloneGate reverts a mint whose dataHashes are not the
+/// source's live ones). A commit after this check is mint_clone_from's to
+/// handle: it mints again.
 async fn fresh_for_clone_from(
     ctx: &Ctx,
     new_seal_id: SealId,
     source_agent_id: AgentId,
     source_seal_id: SealId,
     new_kp: &AgentSealKeyPair,
-    mut prepared: (Vec<IntelligentData>, Vec<Bytes>),
+    prepared: (Vec<IntelligentData>, Vec<Bytes>),
 ) -> anyhow::Result<(Vec<IntelligentData>, Vec<Bytes>)> {
-    for _ in 0..CLONE_FROM_FRESH_READS {
-        let live = ctx.chain.intelligent_datas_of(source_agent_id).await?;
-        let same = live.len() == prepared.0.len()
-            && live
-                .iter()
-                .zip(&prepared.0)
-                .all(|(a, b)| a.data_hash == b.data_hash);
-        if same {
-            break;
-        }
-        tracing::info!(
-            ?new_seal_id,
-            "clone: the source committed since it was read; reading it again"
-        );
-        prepared =
-            read_and_reseal(ctx, new_seal_id, source_agent_id, source_seal_id, new_kp).await?;
+    let submitted: Vec<B256> = prepared.0.iter().map(|d| d.data_hash).collect();
+    if !source_moved(ctx, source_agent_id, &submitted).await {
+        return Ok(prepared);
     }
-    Ok(prepared)
+    tracing::info!(
+        ?new_seal_id,
+        "clone: the source committed since it was read; reading it again"
+    );
+    read_and_reseal(ctx, new_seal_id, source_agent_id, source_seal_id, new_kp).await
 }
 
 /// Whether owner-mode clones mint through CloneGate `cloneFrom`: a gate is
