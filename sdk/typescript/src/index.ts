@@ -83,12 +83,15 @@ export {
   credentialPlaintext,
   modelKeyName,
   MODEL_KEY_PREFIX,
+  webLoginSite,
+  MAX_WEB_LOGIN_SITES,
   CREDENTIALS_DOMAIN_NAME,
   CREDENTIALS_DOMAIN_VERSION,
 } from './Credentials';
 export type {
   CredentialSigner,
   CredentialMCP,
+  CredentialBrowser,
   CredentialInput,
   CredentialDefinition,
   CredentialDocument,

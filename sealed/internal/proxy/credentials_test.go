@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"seal-verify/internal/credentials"
+	"seal-verify/internal/credproxy"
 	"seal-verify/internal/state"
 )
 
@@ -26,6 +28,7 @@ type fakeCredentials struct {
 	loginRedirect string
 	logins        []string
 	observed      []common.Address
+	pushed        map[string][]byte
 }
 
 func (f *fakeCredentials) BeginOwnerLookup() credentials.OwnerLookup {
@@ -65,6 +68,16 @@ func (f *fakeCredentials) StartLogin(_ context.Context, name, redirect string) (
 	f.loginRedirect = redirect
 	f.logins = append(f.logins, name)
 	return "https://auth.example/authorize?state=s1", nil
+}
+func (f *fakeCredentials) PutBrowserLogin(_ context.Context, name string, sealed []byte) (*credentials.EntryInfo, error) {
+	if name != "supabase" {
+		return nil, &credproxy.Error{Status: http.StatusNotFound, Code: "unknown_entry", Message: "no web login named " + name}
+	}
+	if f.pushed == nil {
+		f.pushed = map[string][]byte{}
+	}
+	f.pushed[name] = sealed
+	return &credentials.EntryInfo{Name: name, Use: "browser", LoggedInAt: 1794220000, SavedBy: "owner"}, nil
 }
 func (f *fakeCredentials) Disconnect(_ context.Context, name string) (bool, string, error) {
 	if name == "moving" {
@@ -299,6 +312,34 @@ func TestProxy_ScrubsCredentialValuesFromAgentResponses(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "[[credential:github]]") {
 		t.Fatalf("body %s", w.Body.String())
+	}
+}
+
+func TestCredentialBrowserRoute(t *testing.T) {
+	sign, owner := mustKey(t)
+	s, f := credServer(t, owner)
+	body := `{"name":"supabase","value":"` + base64.StdEncoding.EncodeToString([]byte("sealed-bytes")) + `"}`
+	w := httptest.NewRecorder()
+	s.handleCredentialBrowser(w, credReq(sign, http.MethodPost, "/_seal/credentials/browser", "0GSealCredBrowser", body))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"saved_by":"owner"`) || string(f.pushed["supabase"]) != "sealed-bytes" {
+		t.Fatalf("HTTP %d: %s (%q)", w.Code, w.Body.String(), f.pushed["supabase"])
+	}
+	// Only the owner sends one; the store's refusals keep their status and code.
+	other, _ := mustKey(t)
+	w = httptest.NewRecorder()
+	s.handleCredentialBrowser(w, credReq(other, http.MethodPost, "/_seal/credentials/browser", "0GSealCredBrowser", body))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("HTTP %d for a stranger", w.Code)
+	}
+	w = httptest.NewRecorder()
+	s.handleCredentialBrowser(w, credReq(sign, http.MethodPost, "/_seal/credentials/browser", "0GSealCredBrowser", `{"name":"neon","value":"eA=="}`))
+	if w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "unknown_entry") {
+		t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	s.handleCredentialBrowser(w, credReq(sign, http.MethodPost, "/_seal/credentials/browser", "0GSealCredBrowser", `{"name":"supabase","value":"not base64!"}`))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("HTTP %d for a value that is not base64", w.Code)
 	}
 }
 

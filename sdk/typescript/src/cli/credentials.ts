@@ -21,6 +21,9 @@ import {
   modelKeyName,
   type ModelKeyInUse,
   type CredentialMCP,
+  type CredentialBrowser,
+  MAX_WEB_LOGIN_SITES,
+  webLoginSite,
   type CredentialSigner,
   type CredentialDefinition,
   type CredentialInput,
@@ -33,6 +36,7 @@ import { pickModelKey, type KeyPrompt } from './modelkey';
 import { createInterface } from 'node:readline';
 import { emitOk } from './envelope';
 import { loadModelKeyMarks, recordModelKeyMark } from './config';
+import { defaultLocalLogin, endLogin, filterLoginState, findBrowser, type LocalLogin } from './localBrowser';
 
 /** The keys `cred <agent> set <name>` takes. */
 export const CRED_KEYS = [
@@ -40,6 +44,8 @@ export const CRED_KEYS = [
   'token_url', 'client_id', 'client_secret', 'scope', 'api_host',
 ] as const;
 
+const WEB_SET_USAGE = 'cred <agent> set <name> site=<domain>[,<domain>…] [desc=…] [expires=<YYYY-MM-DD|unix>]';
+const WEB_CONNECT_USAGE = 'cred <agent> connect <name> site=<domain>[,<domain>…] [remote=yes]   (a web login already defined: just its name)';
 const SET_USAGE =
   "cred <agent> set <name> [preset=<name>] [host=a.example,b.example] [header='Authorization: Bearer {v}'] [basic=<user>] [query=<param>] [body=<field>] [path=yes] [use=inject|token_only|sign] [signer=<json>] [token=<json>] [writeback=yes|no] [reveal=yes|no] [expires=<YYYY-MM-DD|unix>] [desc=…]";
 
@@ -68,7 +74,15 @@ export const CRED_USAGE = `usage:
                                        remove a model key
   cred <agent> connect <name> [<mcp-url>] [client_id=… client_secret_entry=… scope=a,b]
                                        connect an MCP server to the agent (you log in through a link); sealed keeps the tokens
-  cred <agent> disconnect <name>       revoke that connection at the server (when it offers that) and remove it
+  ${WEB_CONNECT_USAGE}
+                                       log the agent in to these sites with your own account (a web login: its browser
+                                       keeps the login across restarts): a browser opens on this computer with a new
+                                       empty profile, you log in there and press Enter; the agent gets the login, never
+                                       the password. remote=yes, or no browser here: log in in the agent's own browser
+                                       on its standby page and press Done. (An agent that logs in with its own account
+                                       asks for a web login itself: approve it.)
+  cred <agent> disconnect <name>       revoke that connection at the server (when it offers that) and remove it;
+                                       for a web login, the agent's browser forgets the login
   cred <agent> reveal <name> on|off    let the agent read the value itself without asking each time
   cred <agent> pending                 requests waiting for you
   cred <agent> approve [<id>]          approve one request once (an id prefix; none when only one waits)
@@ -213,6 +227,33 @@ function usage(message: string, remedy = SET_USAGE): CliError {
 }
 
 const CONNECT_USAGE = 'cred <agent> connect <name> [<mcp-url>] [client_id=… client_secret_entry=… scope=a,b]   (a connection already defined: just its name)';
+
+/** `site=a.com,b.com` → the sites, checked as sealed checks them. */
+function parseSites(raw: string, remedy: string): string[] {
+  const sites = raw.split(',').map((x) => x.trim()).filter(Boolean);
+  const out = sites.map((x) => webLoginSite(x));
+  const bad = sites.filter((_, i) => !out[i]);
+  if (!sites.length || bad.length) throw usage(`site= takes domain names such as supabase.com${bad.length ? `, not "${bad.join(', ')}"` : ''}`, remedy);
+  const uniq = [...new Set(out as string[])];
+  if (uniq.length > MAX_WEB_LOGIN_SITES) throw usage(`a web login names at most ${MAX_WEB_LOGIN_SITES} sites`, remedy);
+  return uniq;
+}
+
+/** A web login's options: site=, desc=, expires=. */
+function parseWebArgs(args: string[], remedy: string, base?: CredentialInput): CredentialInput & { browser: CredentialBrowser } {
+  let sites = base?.browser?.sites;
+  let description = base?.description;
+  let expiresAt = base?.expiresAt;
+  for (const arg of args) {
+    const [k, v = ''] = arg.split(/=(.*)/s);
+    if (k === 'site') sites = parseSites(v, remedy);
+    else if (k === 'desc') description = v || undefined;
+    else if (k === 'expires') expiresAt = v ? parseExpiry(v) : undefined;
+    else throw usage(`a web login takes site=, desc= and expires=, not "${arg}"`, remedy);
+  }
+  if (!sites?.length) throw usage('a web login needs site=<domain>', remedy);
+  return { name: base?.name ?? '', hosts: [], positions: [], browser: { sites }, description: description ?? `Web login: ${sites.join(', ')}`, expiresAt };
+}
 
 function yesNo(key: string, raw: string): boolean {
   if (/^(yes|on|true|1)$/i.test(raw)) return true;
@@ -488,7 +529,7 @@ function dateText(unix: number): string {
 }
 
 /** A login entry's state as the running agent has it; null when the agent cannot be asked. */
-export type LoginStates = Record<string, { loggedInAt?: number; awaiting?: boolean }> | null;
+export type LoginStates = Record<string, { loggedInAt?: number; awaiting?: boolean; savedBy?: string; loginEnded?: string; renewedAt?: number }> | null;
 
 /**
  * What the running agent says about its model key: `null` when it cannot be
@@ -510,6 +551,20 @@ export function renderCredentials(defs: CredentialDefinition[], version: number,
   const lines: string[] = forAgent.length || keys.length ? [] : ['no credentials'];
   for (const d of forAgent) {
     if (lines.length) lines.push('');
+    if (d.browser) {
+      lines.push(`${d.name}  →  web login${d.description ? `   ${d.description}` : ''}`);
+      lines.push(`  sites      ${d.browser.sites.join(', ')}`);
+      if (d.expires_at) lines.push(`  expires ${dateText(d.expires_at)}`);
+      if (logins !== undefined) {
+        const st = logins?.[d.name];
+        lines.push(`  logged in  ${
+          logins === null ? 'unknown — the agent is not running'
+            : st?.loggedInAt ? `${dateText(st.loggedInAt)}${st.savedBy === 'owner' ? ' (by you)' : st.savedBy === 'agent' ? ' (saved by the agent)' : ''}${st.renewedAt ? `; renewed by the agent's browser ${dateText(st.renewedAt)}` : ''}`
+              : `not yet — the agent saves its own login, or ${agentCmd('cred', `connect ${d.name}`)}${st?.loginEnded ? ` (your last login there: ${st.loginEnded})` : ''}`
+        }`);
+      }
+      continue;
+    }
     lines.push(`${d.name}  →  [[credential:${d.name}]]${d.description ? `   ${d.description}` : ''}`);
     lines.push(`  hosts      ${d.hosts.join(', ') || '—'}`);
     lines.push(`  positions  ${d.positions.map(positionText).join(' · ') || '—'}`);
@@ -562,10 +617,10 @@ function renderModelKeys(keys: CredentialDefinition[], model: ModelKeyState | un
 async function modelKeyState(cred: AgenticID['credentials'], sealId: Hash, at?: { agentUrl: string }): Promise<{ state: ModelKeyState; logins: LoginStates }> {
   const loaded = await cred.loaded(sealId, at).catch(() => undefined);
   if (!loaded) return { state: null, logins: null };
-  const logins: Record<string, { loggedInAt?: number; awaiting?: boolean }> = {};
+  const logins: Record<string, { loggedInAt?: number; awaiting?: boolean; savedBy?: string; loginEnded?: string; renewedAt?: number }> = {};
   for (const e of Array.isArray(loaded.entries) ? loaded.entries : []) {
-    if (e.status === 'awaiting_login') logins[e.name] = { awaiting: true };
-    else if (e.logged_in_at) logins[e.name] = { loggedInAt: e.logged_in_at };
+    if (e.status === 'awaiting_login') logins[e.name] = { awaiting: true, ...(e.login_ended ? { loginEnded: e.login_ended } : {}) };
+    else if (e.logged_in_at) logins[e.name] = { loggedInAt: e.logged_in_at, ...(e.saved_by ? { savedBy: e.saved_by } : {}), ...(e.renewed_at ? { renewedAt: e.renewed_at } : {}) };
   }
   return { state: loaded.model ?? 'old', logins };
 }
@@ -768,6 +823,8 @@ function factLines(p: PendingCredentialRequest): string[] {
 
 function answerHint(p: PendingCredentialRequest): string {
   if (p.op === 'login') return `${agentCmd('cred', `connect ${p.name} ${printable(p.params?.url ?? '<mcp-url>')}`)}   (or deny)`;
+  // A web login the agent asks for is added by approving it (the agent then saves its own login into it).
+  if (p.op === 'add' && p.params?.site) return `${agentCmd('cred', `approve ${printable(p.auth_req_id.slice(0, 10))}`)}   (or deny)`;
   if (p.op === 'add') return `${agentCmd('cred', `set ${p.name}${p.params?.preset ? ` preset=${printable(p.params.preset)}` : ' …'}`)}   (or deny)`;
   return agentCmd('cred', 'approve | deny');
 }
@@ -812,6 +869,25 @@ export interface CredIO {
   keyPrompt?: KeyPrompt;
   /** Runs a stretch that asks nothing, a wait (the shell sets its keyboard aside meanwhile). */
   quiet?<T>(f: () => Promise<T>): Promise<T>;
+  /**
+   * The owner's own browser for a web login's `connect`: by default one found
+   * on this computer, when a person is at the terminal; null: none (the
+   * agent's standby page).
+   */
+  local?: LocalLogin | null;
+}
+
+/**
+ * The local login a connect uses, or why there is none: none for `--json` or
+ * an operation that does not wait (nothing said), off a terminal, or with no
+ * browser here.
+ */
+function localLoginOf(io: CredIO): { local?: LocalLogin; why?: string } {
+  if (io.json || !io.wait) return {};
+  if (io.local !== undefined) return io.local ? { local: io.local } : { why: 'no browser on this computer' };
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return { why: 'not run in a terminal, so nobody here to log in' };
+  const local = defaultLocalLogin();
+  return local ? { local } : { why: findBrowser() ? 'it needs Node 22 or newer' : 'no Chrome, Chromium, Edge or Brave found on this computer (AGENTIC_BROWSER names one)' };
 }
 
 /** io.quiet, or the stretch as it is. */
@@ -867,8 +943,13 @@ function conflict(e: unknown): never {
 
 /** `disconnect` (and `rm` of a connection): revoke at the server when it can be, then remove. */
 async function disconnectOp(cred: AgenticID['credentials'], sealId: Hash, name: string, io: CredIO, at?: { agentUrl: string }): Promise<void> {
+  const web = !!(await cred.get(sealId)).definitions.find((d) => d.name === name)?.browser;
   const out = await cred.disconnect(sealId, name, at).catch(conflict);
   if (io.json) return emitOk({ sealId, version: out.version, disconnected: name, revoked: out.revoked, changed: !!out.changed, note: out.note ?? null, pushWarning: out.pushWarning ?? null });
+  if (web) {
+    io.out(`disconnected ${name}; ${out.forgotten ? (out.note ?? 'the agent\'s browser forgets the login') : `the running agent did not take it (${out.note ?? 'unknown'}); removing the entry ends it at the next boot`}`);
+    return;
+  }
   io.out(`disconnected ${name}; ${out.changed ? out.note : out.revoked ? 'its tokens are revoked at the server' : `not revoked at the server: ${out.note ?? 'unknown'}`}`);
   if (out.pushWarning) {
     io.out(`the running agent did not take it: ${out.pushWarning}`);
@@ -894,6 +975,203 @@ function pickPending(list: PendingCredentialRequest[], raw: string | undefined):
     });
   }
   return hits[0];
+}
+
+/** `set <name> site=…`: define (or change) a web login; it takes no value. */
+async function webSetOp(cred: AgenticID['credentials'], sealId: Hash, rest: string[], io: CredIO, at?: { agentUrl: string }): Promise<void> {
+  const name = checkCredName(rest[0], WEB_SET_USAGE);
+  const cur = await cred.get(sealId);
+  const stored = cur.definitions.find((d) => d.name === name);
+  if (stored && !stored.browser) throw new CliError('BAD_FLAG', `${name} is already a credential that is not a web login`, { remedy: `pick another name, or ${agentCmd('cred', `rm ${name}`)}` });
+  const entry = { ...parseWebArgs(rest.slice(1), WEB_SET_USAGE, stored ? inputOf(stored) : undefined), name };
+  const others = cur.definitions.filter((d) => d.name !== name).map(inputOf);
+  const out = await cred.put(sealId, [...others, entry], { baseVersion: cur.version, ...at }).catch(conflict);
+  if (io.json) return emitOk({ sealId, version: out.version, name, sites: entry.browser.sites, applied: out.applied, pushWarning: out.pushWarning ?? null });
+  const kept = stored && JSON.stringify([...stored.browser!.sites].sort()) === JSON.stringify([...entry.browser.sites].sort());
+  io.out(`${stored ? 'changed' : 'added'} the web login ${name} for ${entry.browser.sites.join(', ')}${stored && !kept ? ' (other sites: its saved login no longer stands)' : ''}`);
+  io.out(`  the agent saves its own login into it (browser_session_save ${name}); to log it in with your own account: ${agentCmd('cred', `connect ${name}`)}`);
+  if (out.pushWarning) io.out(`stored, but not applied to the running agent: ${out.pushWarning} — it applies on the next boot`);
+  else io.out(out.applied ? 'applied to the running agent' : 'saved for the next start');
+}
+
+/**
+ * `connect <name> site=…` (or a web login's name alone): define the web
+ * login if needed, then hand the agent's browser to the owner on its
+ * standby page, and wait for the login to be saved.
+ */
+async function webConnectOp(
+  cred: AgenticID['credentials'], sealId: Hash, name: string, args: string[],
+  cur: Awaited<ReturnType<AgenticID['credentials']['get']>>, io: CredIO, agentUrl?: string,
+): Promise<void> {
+  const stored = cur.definitions.find((d) => d.name === name);
+  if (stored && !stored.browser) throw new CliError('BAD_FLAG', `${name} is already a credential that is not a web login`, { remedy: `pick another name, or ${agentCmd('cred', `rm ${name}`)}` });
+  const remoteArg = args.find((a) => a.startsWith('remote='));
+  if (remoteArg && !/^remote=(yes|no)$/.test(remoteArg)) throw usage('remote= takes yes or no', WEB_CONNECT_USAGE);
+  const remote = remoteArg === 'remote=yes';
+  const want = { ...parseWebArgs(args.filter((a) => !a.startsWith('remote=')), WEB_CONNECT_USAGE, stored ? inputOf(stored) : undefined), name };
+  const base = agentUrl ?? (await cred.agentUrl(sealId));
+  const same = !!stored && JSON.stringify(definitionOf(inputOf(stored), '' as Hash)) === JSON.stringify(definitionOf(want, '' as Hash));
+  if (!same) {
+    const others = cur.definitions.filter((d) => d.name !== name).map(inputOf);
+    const out = await cred.put(sealId, [...others, want], { baseVersion: cur.version, agentUrl: base }).catch(conflict);
+    if (out.pushWarning) {
+      throw new CliError('UNKNOWN', `the web login is stored, but the running agent did not take it: ${out.pushWarning}`, {
+        remedy: 'start the agent, then run the same connect command again',
+      });
+    }
+  }
+  const before = (await cred.loaded(sealId, { agentUrl: base }).catch(() => undefined))?.entries.find((e) => e.name === name);
+  const { standbyUrl } = await cred.loginInBrowser(sealId, name, { agentUrl: base }).catch((e: unknown) => {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (/HTTP 503\b/.test(msg)) {
+      const kept = same ? '' : ` (${name} is stored; the agent can still save its own login into it)`;
+      const why = /cannot hand itself over now \(([^)]*)\)/.exec(msg)?.[1];
+      if (why) {
+        throw new CliError('UNKNOWN', `the agent's browser cannot hand itself over now (${why === 'busy' ? 'it is with you already: a human check or another hand-off' : printable(why)})${kept}`, {
+          remedy: 'finish what is on the standby page, then run the same connect command again',
+        });
+      }
+      throw new CliError('UNKNOWN', `the agent's browser did not answer${kept}`, {
+        remedy: 'turn the browser on in the agent\'s settings (others.mcpServers, the "browser" server), then run the same connect command again',
+      });
+    }
+    // An image from before web logins: the entry is not one it knows.
+    if (/HTTP 404\b/.test(msg)) {
+      throw new CliError('RUNTIME_TOO_OLD', `this agent's runtime has no web logins yet — it comes with a newer image (${name} stays defined)`, {
+        remedy: lifecycleTo('reset', 'move it to the current image, then connect again'),
+      });
+    }
+    throw e;
+  });
+  const sites = want.browser.sites.join(', ');
+  if (io.json) return emitOk({ sealId, name, sites: want.browser.sites, standbyUrl });
+  const { local, why } = remote ? {} : localLoginOf(io);
+  // The login goes only to this agent's own page (sealed takes no other link either).
+  if (local && new URL(standbyUrl).origin === new URL(base).origin) {
+    const done = await webLocalLogin(local, { cred, sealId, base, name, sites: want.browser.sites, standbyUrl, before, io });
+    if (done) return;
+  } else if (why) io.out(`Not logging in in a browser on this computer (${why}): in the agent's own browser instead.`);
+  io.out(`Open this link: the agent's browser is handed to you. Log in to ${sites} there, then press Done (20 minutes):`);
+  io.out('');
+  io.out(`  ${printable(standbyUrl)}`);
+  io.out('');
+  io.out('Only the login (cookies, and the site\'s storage) is kept, never your password. The agent then uses this login as its own.');
+  if (!io.wait) {
+    io.out(`When you have pressed Done, \`${agentCmd('cred')}\` lists ${name} as logged in.`);
+    return;
+  }
+  io.out(`waiting for the login (${io.signal ? 'Ctrl-C or Esc' : 'Ctrl-C'} stops waiting, not the hand-off)…`);
+  return quietOf(io)(async () => {
+    for (const deadline = Date.now() + 20 * 60_000; Date.now() < deadline; ) {
+      await new Promise<void>((r) => {
+        if (io.signal?.aborted) return r();
+        const t = setTimeout(r, 3000);
+        io.signal?.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true });
+      });
+      if (io.signal?.aborted) {
+        io.out(`stopped waiting; the hand-off goes on, and ${agentCmd('cred')} shows ${name} logged in once you press Done`);
+        return;
+      }
+      const now = (await cred.loaded(sealId, { agentUrl: base }).catch(() => undefined))?.entries.find((e) => e.name === name);
+      // The owner's login (an agent's own save meanwhile is not it; a renewal keeps the login time).
+      if (now?.logged_in_at && now.logged_in_at !== before?.logged_in_at && now.saved_by === 'owner') {
+        io.out(`logged in: the agent's browser keeps its login to ${sites}`);
+        return;
+      }
+      if (now?.login_ended && now.login_ended !== before?.login_ended) {
+        io.out(`the hand-off ended without a login (${printable(now.login_ended)}); start again with the same command`);
+        return;
+      }
+    }
+    io.out('not completed within 20 minutes; start again with the same command');
+  });
+}
+
+/**
+ * A web login's `connect` in the owner's own browser: open it at the site
+ * with a new empty profile, wait for the owner's Enter, read the login of the
+ * sites, keep what a login is (as the agent's browser keeps its own saves),
+ * seal it to the agent and send it to sealed on the owner-signed route
+ * (sealed saves it as the owner's; the agent's browser installs it and its
+ * login hand-off, on meanwhile so the owner may log in there instead, ends),
+ * close the window. -> false when this cannot be done here (no browser, or
+ * an agent from before logins sent this way): the caller offers the standby
+ * page.
+ */
+async function webLocalLogin(local: LocalLogin, a: {
+  cred: AgenticID['credentials']; sealId: Hash; base: string; name: string; sites: string[]; standbyUrl: string;
+  before?: { logged_in_at?: number }; io: CredIO;
+}): Promise<boolean> {
+  const { io, sites } = a;
+  const list = sites.join(', ');
+  let w;
+  try { w = await local.open(`https://${sites[0]}/`); } catch (e) {
+    io.out(`could not open a browser on this computer (${printable(e instanceof Error ? e.message : String(e))}); log in in the agent's own browser instead.`);
+    return false;
+  }
+  // Until the login is saved, handed back, or left to the agent's page, a way
+  // out of here (Ctrl-C, an error) gives the agent its browser back too.
+  let settled = false;
+  try {
+    io.out(`A ${printable(w.label)} window opened on this computer with a new empty profile (not your usual browser): log in to ${list} there, then come back here and press Enter.`);
+    io.out('On Enter the window closes, opens again for a moment to read the login, and closes.');
+    io.out(`Only the login of ${list} (its cookies and storage) goes to the agent, never your password; other sites' logins (Google's, if you log in with Google) stay in that window and are deleted with it.`);
+    io.out(`If logging in there does not work, log in in the agent's own browser instead and press Done there (20 minutes): ${printable(a.standbyUrl)}`);
+    for (;;) {
+      const answer = (await io.secret('press Enter when you are logged in (q, Enter: cancel): ')).trim().toLowerCase();
+      if (answer === 'q') {
+        settled = true;
+        await endLogin(a.standbyUrl, a.name);
+        io.out('cancelled: nothing was sent, and the agent has its browser back');
+        return true;
+      }
+      // Logged in on the agent's own page meanwhile (Done there)? A new login of the owner's,
+      // not the agent's save nor a renewal (which keeps the login time).
+      const now = (await a.cred.loaded(a.sealId, { agentUrl: a.base }).catch(() => undefined))?.entries.find((e) => e.name === a.name);
+      if (now?.logged_in_at && now.logged_in_at !== a.before?.logged_in_at && now.saved_by === 'owner') {
+        settled = true;
+        io.out(`logged in: the agent's browser keeps its login to ${list}`);
+        return true;
+      }
+      let captured;
+      try { captured = await w.capture(sites); } catch (e) {
+        // The agent's own browser stays handed over for the owner: that way, then.
+        settled = true;
+        io.out(`could not read the login from that window (${printable(e instanceof Error ? e.message : String(e))}); log in in the agent's own browser instead.`);
+        return false;
+      }
+      const { state: raw, forced } = captured;
+      if (forced) io.out('(the browser did not close by itself within 30 s and was ended: a login of the last moments may be missing)');
+      const f = filterLoginState(raw, sites);
+      const keys = f.state.origins.reduce((n, o) => n + o.localStorage.length, 0);
+      if (!f.state.cookies.length && !keys) {
+        io.out(`nothing of ${list} in that window yet: it opens again, log in there first`);
+        await w.reopen();
+        continue;
+      }
+      try {
+        await a.cred.saveBrowserLogin(a.sealId, a.name, f.state, { agentUrl: a.base });
+      } catch (e) {
+        const { status, code, message } = e as { status?: number; code?: string; message?: string };
+        if (status === 400) { io.out(`not taken: ${printable(message ?? '')}; the window opens again`); await w.reopen(); continue; }
+        // An agent from before logins sent this way has no such route: its own browser then.
+        if ((status === 404 || status === 405) && !code) {
+          settled = true;
+          io.out('this agent takes no login from your computer yet (an older image): log in in its own browser instead.');
+          return false;
+        }
+        throw new CliError('UNKNOWN', `the agent did not take the login: ${printable(message ?? String(e))}`, { remedy: 'start again with the same command' });
+      }
+      settled = true;
+      const dropped = f.dropped.length ? `; left out ${f.dropped.length} storage items that do not look like a login or are too big` : '';
+      io.out(`logged in: the agent's browser keeps its login to ${list} (${f.state.cookies.length} cookies, ${keys} storage items${dropped}; sent sealed to the agent)`);
+      return true;
+    }
+  } finally {
+    const left = await w.close().catch(() => undefined);
+    if (left) io.out(`the window's profile could not be deleted: delete ${printable(left)} yourself (it holds the logins made in it)`);
+    if (!settled) await endLogin(a.standbyUrl, a.name);
+  }
 }
 
 /**
@@ -939,7 +1217,7 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       // Whether a login entry's login is done, and which model key is in
       // use, is the running agent's to say.
       const { state, logins } = await modelKeyState(cred, sealId, at);
-      const shownLogins = cur.definitions.some((d) => d.mcp) ? logins : undefined;
+      const shownLogins = cur.definitions.some((d) => d.mcp || d.browser) ? logins : undefined;
       if (io.json) {
         return emitOk({ sealId, version: cur.version, ownerEpoch: cur.ownerEpoch, credentials: cur.definitions,
           ...(shownLogins !== undefined ? { logins: shownLogins } : {}), modelInUse: state === 'old' ? null : state });
@@ -952,6 +1230,7 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
         const cur = await cred.get(sealId);
         return modelSetOp(ag, sealId, await modelProviderOf(ag, sealId, rest[0], rest.slice(1), cur.definitions), cur.definitions, io, at);
       }
+      if (rest.slice(1).some((a) => a.startsWith('site='))) return webSetOp(cred, sealId, rest, io, at);
       // Grammar first, before anything is read or signed.
       const name = checkCredName(rest[0]);
       const patch = parseCredArgs(rest.slice(1));
@@ -990,8 +1269,9 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       const cur = await cred.get(sealId);
       const def = cur.definitions.find((d) => d.name === name);
       if (!def) throw new CliError('BAD_FLAG', `no credential named ${name}`, { remedy: 'cred <agent>' });
-      // A connection is revoked at its server first, as `disconnect` does.
-      if (def.mcp) return disconnectOp(cred, sealId, name, io, at);
+      // A connection is revoked at its server first, as `disconnect` does;
+      // a web login is forgotten by the agent's browser first.
+      if (def.mcp || def.browser) return disconnectOp(cred, sealId, name, io, at);
       const out = await cred.remove(sealId, name, at).catch(conflict);
       if (io.json) return emitOk({ sealId, version: out.version, removed: name, pushWarning: out.pushWarning ?? null });
       io.out(`removed ${name}. Revoke it at its provider too: removing it here does not.`);
@@ -1002,7 +1282,7 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       const [name] = rest;
       if (!name) throw new CliError('BAD_FLAG', 'missing <name>', { remedy: 'cred <agent> disconnect <name>' });
       const def = (await cred.get(sealId)).definitions.find((d) => d.name === name);
-      if (!def?.mcp) throw new CliError('BAD_FLAG', def ? `${name} is not a connection; remove it with rm` : `no connection named ${name}`, { remedy: def ? `cred <agent> rm ${name}` : 'cred <agent>' });
+      if (!def?.mcp && !def?.browser) throw new CliError('BAD_FLAG', def ? `${name} is not a connection; remove it with rm` : `no connection named ${name}`, { remedy: def ? `cred <agent> rm ${name}` : 'cred <agent>' });
       return disconnectOp(cred, sealId, name, io, at);
     }
     case 'reveal': {
@@ -1030,6 +1310,10 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
     case 'deny': {
       const base = agentUrl ?? (await cred.agentUrl(sealId));
       const item = pickPending(await cred.pending(sealId, { agentUrl: base }), rest[0]);
+      // Approving the agent's request for a web login adds it: the agent then saves its own login into it.
+      if (sub === 'approve' && item.op === 'add' && typeof item.params?.site === 'string') {
+        return webSetOp(cred, sealId, [item.name, `site=${item.params.site}`], io, { agentUrl: base });
+      }
       if (sub === 'approve' && item.op !== 'reveal') {
         // Adding a credential or connecting is done, not approved.
         throw new CliError('BAD_FLAG', `a request to ${item.op} ${item.name} is answered by doing it`, {
@@ -1048,6 +1332,9 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       const name = checkCredName(rest[0], CONNECT_USAGE);
       const cur = await cred.get(sealId);
       const stored = cur.definitions.find((d) => d.name === name);
+      if (rest.slice(1).some((a) => a.startsWith('site=')) || (stored?.browser && rest.slice(1).every((a) => a.startsWith('remote=')))) {
+        return webConnectOp(cred, sealId, name, rest.slice(1), cur, io, agentUrl);
+      }
       // An existing connection is connected again as it is defined: with no
       // url, or its own url and no options, its client and scopes are kept.
       const mcpUrl = rest[1] ?? stored?.mcp?.url;
@@ -1191,7 +1478,8 @@ export async function answerPending(
       // The agent's words first, so that what follows them, up to the
       // prompt, is the CLI's own.
       if (p.reason) io.out(`the agent says: ${printable(JSON.stringify(p.reason))}`);
-      io.out(`⚑ the agent asks to ${p.op === 'reveal' ? `read the value of ${p.name}` : p.op === 'login' ? `be connected to ${printable(p.params?.url ?? 'an MCP server')} as ${p.name}` : `get a credential named ${p.name}`}`);
+      io.out(`⚑ the agent asks to ${p.op === 'reveal' ? `read the value of ${p.name}` : p.op === 'login' ? `be connected to ${printable(p.params?.url ?? 'an MCP server')} as ${p.name}`
+        : p.op === 'add' && p.params?.site ? `keep its browser's login to ${printable(p.params.site)} across restarts, as the web login ${p.name}` : `get a credential named ${p.name}`}`);
       for (const l of factLines(p)) io.out(l);
       const later = (): void => {
         opts.later.add(p.auth_req_id);
@@ -1227,7 +1515,15 @@ export async function answerPending(
           else later();
           continue;
         }
-        const a = (await io.ask(`  add ${p.name}? [s] set it now  [n] refuse  [Enter] later: `)).trim().toLowerCase();
+        const site = p.params?.site;
+        const a = (await io.ask(site
+          ? `  add the web login ${p.name} for ${printable(site)}? [s] add it (the agent saves its own login)  [c] add it and log in yourself now  [n] refuse  [Enter] later: `
+          : `  add ${p.name}? [s] set it now  [n] refuse  [Enter] later: `)).trim().toLowerCase();
+        if (site && (a === 's' || a === 'c') && !(await cred.get(sealId)).definitions.some((d) => d.name === p.name)) {
+          await credOp(ag, sealId, [a === 's' ? 'set' : 'connect', p.name, `site=${site}`], { ...io, wait: a === 'c' ? io.wait : false }, opts.agentUrl);
+          tell.push(`[cred] I added the web login ${p.name} for ${site}${a === 'c' ? ' and logged you in there' : '; save your login into it with browser_session_save'}.`);
+          continue;
+        }
         // Checked again as the answer comes: an entry set meanwhile is not
         // the agent's request to change.
         if (a === 's' && (await cred.get(sealId)).definitions.some((d) => d.name === p.name)) {

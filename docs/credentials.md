@@ -90,9 +90,15 @@ The agent can ask for three things: a value handed over, a new credential (namin
   - sealed finds the server's authorization server, registers with it and makes a login link; the owner consents in the browser.
   - The callback lands on the agent's own URL, so the tokens stay in sealed.
   - The agent then reaches the server with `Authorization: Bearer [[credential:<name>]]`.
+- **Web logins:** the agent's browser keeps its login to a site across restarts and new sandboxes.
+  - `cred <agent> connect <name> site=supabase.com` logs it in with your own account. A browser opens on your computer (Chrome, Chromium, Edge or Brave) with a new empty profile, not your usual one, and nothing attached to it, so sign-in pages (Google's too) take it as a normal browser; you log in there and press Enter in the CLI. The site's login (its cookies and the login items of its storage, at most 16 KiB) goes sealed to the agent, so only the agent's sealed reads it; the agent's browser then has it. Your password stays on your computer, and so do other sites' logins (Google's, when you log in with Google): they stay in that window, whose profile is deleted.
+  - Some sites do not take a login moved to another computer (the agent's sandbox has another address and another browser). For those, log in in the agent's own browser: with `remote=yes` (also when no browser is found here, or with `--json`) the agent's whole browser is handed to you on its standby page, on a tab at the site; you log in and press Done. Cookies another site set during that login are cleared from the agent's browser after Done, so the agent is not left logged in to your Google account. To give the agent an identity provider itself, name it as the site.
+  - An agent that logs in with its own account (its own mailbox, say; you answer only the human checks on its standby page) asks you for a web login itself. Approve it, and the agent saves its login into it with `browser_session_save <name>`.
+  - The agent has the login: its browser holds the cookies. Hand over a site's account only when the agent may use it as you would; prefer an MCP connection when the service has one. Never give the agent your mailbox: it resets every other password.
+  - `cred <agent> disconnect <name>` makes the agent's browser forget the login and removes the entry; the session at the site stays until you sign it out there.
 - **Writebacks.**
-  - A value sealed obtains itself (a login's tokens, a rotated refresh token) is encrypted and stored back at the attestor, signed with the agent's key so the attestor cannot alter it.
-  - Each writeback carries a fingerprint of what it stands for: the hash of the owner's value, or the login's server, client and scopes.
+  - A value sealed obtains itself (a login's tokens, a rotated refresh token, a web login) is encrypted and stored back at the attestor, signed with the agent's key so the attestor cannot alter it.
+  - Each writeback carries a fingerprint of what it stands for: the hash of the owner's value, the login's server, client and scopes, or a web login's sites.
   - At the next boot, sealed computes the fingerprint again from the current set and keeps the writeback when they match. Editing a description or another entry keeps a login; a new value or another server ends it.
 - **Disconnecting:** `cred <agent> disconnect <name>`. When the server offers it, sealed first asks it to revoke the tokens (RFC 7009); then the entry is removed.
 
@@ -128,7 +134,7 @@ The key the agent calls its model with is kept in the credential set too, one en
   - Revoke a removed key at its provider too.
 - **Not covered.**
   - Within a key's own permissions, the agent may use it as it likes. Set the permissions when you create the key at the provider.
-  - Tools that ignore the proxy or pin certificates, non-HTTP protocols and browser sessions need a value handed over.
+  - Tools that ignore the proxy or pin certificates, and non-HTTP protocols, need a value handed over. A web login's state is the agent's browser's: the agent has it.
   - A new token returned by an ordinary API call reaches the agent as returned, except for well-known token formats, which are masked; use a token-request template to obtain one.
   - A value handed to the agent can end up in its memory or files and go with the agent to a new owner.
   - Masking responses is best effort.
@@ -142,7 +148,8 @@ The key the agent calls its model with is kept in the credential set too, one en
 0g-agentdna cred <agent> set model [provider=<id>]  set the agent's model key (default: its settings' provider)
 0g-agentdna cred <agent> rm model [provider=<id>]   remove a model key
 0g-agentdna cred <agent> connect <name> <mcp-url>   connect an MCP server
-0g-agentdna cred <agent> disconnect <name>          disconnect, asking the server to revoke
+0g-agentdna cred <agent> connect <name> site=<domain>  log the agent in to a site with your account (in a browser here)
+0g-agentdna cred <agent> disconnect <name>          disconnect, asking the server to revoke (a web login: forget it)
 0g-agentdna cred <agent> reveal <name> on|off       let the agent read the value without asking
 0g-agentdna cred <agent> pending                    requests waiting for you
 0g-agentdna cred <agent> approve|deny [<id>]        approve once / refuse
