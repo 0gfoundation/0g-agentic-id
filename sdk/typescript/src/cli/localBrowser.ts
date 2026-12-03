@@ -106,7 +106,8 @@ export const coversSite = (sites: string[], host: string): boolean => {
  * Whether the browser sends a cookie of domain to one of sites: one of a site
  * or a host under it, or a domain cookie of a parent of a site (a login kept
  * on .slack.com for app.slack.com), never of a bare top-level name (as the
- * agent's browser and sealed decide).
+ * agent's browser and sealed decide; a browser keeps no cookie on a public
+ * suffix, so what it hands over has none).
  */
 export const coversCookie = (sites: string[], domain: string): boolean => {
   const d = String(domain || '').toLowerCase().replace(/\.$/, '');
@@ -201,10 +202,12 @@ export async function openBrowser(b: LocalBrowser, url: string): Promise<LocalLo
     for (const pid of mainPids(profile, child)) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
     if (process.env.AGENTIC_BROWSER_KEEP_PROFILE !== '1') { try { rmSync(profile, { recursive: true, force: true }); } catch { /* left */ } }
   };
+  // Then the signal goes on as if this were not listening: to the CLI's own
+  // handlers (Ink's signal-exit) or, with none, its default (the CLI ends).
   const onSignal = (sig: NodeJS.Signals): void => {
     abandon();
-    // Nobody else handles it: it ends the CLI as it would have.
-    if (process.listenerCount(sig) === 1) { release(); process.kill(process.pid, sig); }
+    release();
+    process.kill(process.pid, sig);
   };
   const SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
   const release = (): void => { process.removeListener('exit', abandon); for (const s of SIGNALS) process.removeListener(s, onSignal); };

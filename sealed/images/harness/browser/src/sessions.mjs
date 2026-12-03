@@ -230,15 +230,21 @@ export async function deleteCookies(list) {
 
 // The live browser forgets its login to sites (a web login disconnected):
 // their cookies, and the localStorage of `origins` (the login's) and of every
-// page of the sites open now.
-export async function forgetSites(sites, origins = []) {
+// page of the sites open now. A parent's domain cookie that `keep` (the
+// sites of the other saved logins) also takes stays, and so does storage of
+// their origins: their logins go on.
+export async function forgetSites(sites, origins = [], keep = []) {
+  const gone = (d) => covers(sites, d) || (coversCookie(sites, d) && !coversCookie(keep, d))
   let hosts
-  try { hosts = await deleteCookies((await allCookies()).filter((ck) => coversCookie(sites, ck.domain))) } catch { return [] } // no browser open: nothing to forget
+  try { hosts = await deleteCookies((await allCookies()).filter((ck) => gone(ck.domain))) } catch { return [] } // no browser open: nothing to forget
   try {
     const c = await cdp(); const p = await c.page()
-    const all = new Set(origins.filter((o) => { try { const u = new URL(o); return u.protocol === 'https:' && covers(sites, u.hostname) } catch { return false } }))
-    for (const t of p.targetInfos.filter((t) => t.type === 'page')) { try { const u = new URL(t.url); if (u.protocol === 'https:' && covers(sites, u.hostname)) all.add(u.origin) } catch {} }
-    for (const origin of all) await c.call('Storage.clearDataForOrigin', { origin, storageTypes: 'local_storage' }).catch(() => {})
+    const ours = (host) => covers(sites, host) && !covers(keep, host)
+    const all = new Set(origins.filter((o) => { try { const u = new URL(o); return u.protocol === 'https:' && ours(u.hostname) } catch { return false } }))
+    for (const t of p.targetInfos.filter((t) => t.type === 'page')) { try { const u = new URL(t.url); if (u.protocol === 'https:' && ours(u.hostname)) all.add(u.origin) } catch {} }
+    // On the page's session: the browser's own connection cannot reach the
+    // storage of Playwright's context (an internal error).
+    for (const origin of all) await c.call('Storage.clearDataForOrigin', { origin, storageTypes: 'local_storage' }, p.sessionId).catch(() => {})
   } catch {}
   return hosts
 }

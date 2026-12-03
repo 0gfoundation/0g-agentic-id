@@ -16,6 +16,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
+	"golang.org/x/net/publicsuffix"
 
 	"seal-verify/internal/credproxy"
 )
@@ -127,14 +128,18 @@ func siteCovers(sites []string, host string) bool {
 // cookieCovers reports whether a cookie of domain (a leading dot for a
 // domain cookie) is one the browser sends to one of sites: a cookie of a
 // site or of a host under it, or a domain cookie of a parent of a site (a
-// login kept on .slack.com for app.slack.com), never of a bare top-level
-// name.
+// login kept on .slack.com for app.slack.com), never of a public suffix
+// (.com, .co.uk, .github.io: a browser keeps none there, and a state the
+// agent hands in must not either).
 func cookieCovers(sites []string, domain string) bool {
 	h := strings.TrimSuffix(strings.ToLower(domain), ".")
 	if siteCovers(sites, h) {
 		return true
 	}
 	if !strings.HasPrefix(h, ".") || !strings.Contains(h[1:], ".") {
+		return false
+	}
+	if ps, _ := publicsuffix.PublicSuffix(h[1:]); ps == h[1:] {
 		return false
 	}
 	for _, s := range sites {

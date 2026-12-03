@@ -126,10 +126,15 @@ func TestWebLoginStateScope(t *testing.T) {
 			t.Fatalf("refused %s: %v", ok, err)
 		}
 	}
+	// A public suffix is no parent a login takes, however many labels it has.
+	if cookieCovers([]string{"example.co.uk"}, ".co.uk") || cookieCovers([]string{"me.github.io"}, ".github.io") || !cookieCovers([]string{"shop.example.co.uk"}, ".example.co.uk") {
+		t.Fatal("public suffixes")
+	}
 	for _, bad := range []string{
 		`{"cookies":[{"name":"d","value":"x","domain":"slack.com"}]}`, // a parent's host-only cookie never reaches app.slack.com
 		`{"cookies":[{"name":"d","value":"x","domain":".com"}]}`,
 		`{"cookies":[{"name":"d","value":"x","domain":".evilslack.com"}]}`,
+		`{"cookies":[{"name":"d","value":"x","domain":".slack.com.co.uk"}]}`,
 		`{"cookies":[{"name":"d","value":"x","domain":".google.com","Domain":".slack.com"}]}`,
 		`{"origins":[{"origin":"https://evil.example","Origin":"https://app.slack.com","localStorage":[]}]}`,
 		`{"origins":[{"origin":"https://slack.com","localStorage":[]}]}`,
