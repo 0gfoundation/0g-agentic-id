@@ -26,11 +26,11 @@ test('liveActivityText: a tool call with its target; other labels as before', ()
   assert.equal(liveActivityText('thinking'), 'thinking');
 });
 
-test('activityDetail: the tool fields of a live event, single-line', () => {
-  assert.deepEqual(activityDetail({ type: 'response.activity', label: 'tool/call bash', tool: 'bash', call_id: 'c1', arguments: { text: '{"command":"ls"}', chars: 1200, truncated: true } }),
-    { tool: 'bash', callId: 'c1', arguments: { text: '{"command":"ls"}', chars: 1200, truncated: true } });
-  assert.deepEqual(activityDetail({ label: 'tool/result', tool: 'bash', call_id: 'c1', result: { is_error: true, text: 'line 1\nline 2', chars: 13 } }),
-    { tool: 'bash', callId: 'c1', result: { is_error: true, text: 'line 1 line 2', chars: 13 } });
+test('activityDetail: the tool fields of a live event; arguments on one line, a result with its line breaks (the transcript shows its first lines)', () => {
+  assert.deepEqual(activityDetail({ type: 'response.activity', label: 'tool/call bash', tool: 'bash', call_id: 'c1', arguments: { text: '{"command":"ls"}\n', chars: 1200, truncated: true } }),
+    { tool: 'bash', callId: 'c1', arguments: { text: '{"command":"ls"} ', chars: 1200, truncated: true } });
+  assert.deepEqual(activityDetail({ label: 'tool/result', tool: 'bash', call_id: 'c1', result: { is_error: true, text: 'line 1\u001b[31m\r\nline 2\u0007', chars: 13 } }),
+    { tool: 'bash', callId: 'c1', result: { is_error: true, text: 'line 1\nline 2 ', chars: 13 } });
   assert.equal(activityDetail({ label: 'thinking' }), undefined);
 });
 

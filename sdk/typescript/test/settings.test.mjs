@@ -499,3 +499,55 @@ test('pushSettingsToContainer: the signature covers the body, not just the calle
   const signer = await recoverMessageAddress({ message: seen.msg, signature: seen.sig });
   assert.equal(signer.toLowerCase(), account.address.toLowerCase());
 });
+
+test('subagents turned on with no models named: the main model\'s fast sibling is offered; a model change carries it along; what the owner named stays', async () => {
+  const { fillSubagentModels, subagentSibling } = await import('../dist/cli/settings.js');
+  const cat = [
+    { id: 'glm-5.3', chat: true, tools: true }, { id: 'glm-5.3-flash', chat: true, tools: true },
+    { id: 'gpt-5.4', chat: true, tools: true }, { id: 'gpt-5.4-mini', chat: true, tools: true },
+    { id: 'deepseek-v4.1', chat: true, tools: true }, { id: 'deepseek-v4.1-flash', chat: true, tools: false },
+    { id: 'claude-opus-4.8', chat: true, tools: true },
+  ];
+  const caps = async () => cat;
+  assert.equal(subagentSibling('glm-5.3', '0g-compute', cat), 'glm-5.3-flash');
+  assert.equal(subagentSibling('gpt-5.4', '0g-compute', cat), 'gpt-5.4-mini');
+  assert.equal(subagentSibling('claude-opus-4.8', '0g-compute', cat), 'glm-5.3-flash', 'no sibling: the provider\'s fallback');
+  assert.equal(subagentSibling('deepseek-v4.1', '0g-compute', cat), 'glm-5.3-flash', 'a sibling without tool use is no helper');
+  assert.equal(subagentSibling('glm-5.3-flash', '0g-compute', cat), null, 'never the main model itself');
+  assert.equal(subagentSibling('x', 'openai', cat), null);
+
+  // Turned on: filled in, said.
+  const cur = { provider: '0g-compute', model: 'glm-5.3', others: { webTools: true } };
+  let next = { ...cur, others: { webTools: true, subagents: true } };
+  assert.match(await fillSubagentModels(cur, next, caps), /helpers may also run on glm-5\.3-flash/);
+  assert.deepEqual(next.others.subagentModels, [{ provider: '0g-compute', model: 'glm-5.3-flash' }]);
+  assert.deepEqual(cur.others, { webTools: true }, 'the stored document is not touched');
+  // Named by the owner (an empty list too): left as written.
+  next = { ...cur, others: { subagents: true, subagentModels: [] } };
+  assert.equal(await fillSubagentModels(cur, next, caps), null);
+  assert.deepEqual(next.others.subagentModels, []);
+  // Already on: a later write leaves it alone.
+  const on = { ...cur, others: { subagents: true, subagentModels: [{ provider: '0g-compute', model: 'glm-5.3-flash' }] } };
+  next = { ...on, thinking: 'high' };
+  assert.equal(await fillSubagentModels(on, next, caps), null);
+  // The model changes: the list filled in follows it; none to follow, it goes.
+  next = { ...on, model: 'gpt-5.4' };
+  assert.equal(await fillSubagentModels(on, next, caps), 'subagentModels follows the model: glm-5.3-flash → gpt-5.4-mini');
+  assert.deepEqual(next.others.subagentModels, [{ provider: '0g-compute', model: 'gpt-5.4-mini' }]);
+  // What the owner chose otherwise stays: another model, a credential, a default, two of them.
+  for (const others of [
+    { subagents: true, subagentModels: [{ provider: '0g-compute', model: 'claude-opus-4.8' }] },
+    { subagents: true, subagentModels: [{ provider: '0g-compute', model: 'glm-5.3-flash', credential: 'mine' }] },
+    { subagents: true, subagentModels: [{ provider: '0g-compute', model: 'glm-5.3-flash' }], subagentDefault: { provider: '0g-compute', model: 'glm-5.3-flash' } },
+    { subagents: true, subagentModels: [{ provider: '0g-compute', model: 'glm-5.3-flash' }, { provider: '0g-compute', model: 'gpt-5.4-mini' }] },
+  ]) {
+    const was = { ...cur, others };
+    next = { ...was, model: 'gpt-5.4' };
+    assert.equal(await fillSubagentModels(was, next, caps), null, JSON.stringify(others));
+    assert.equal(next.others, others);
+  }
+  // An unreadable catalog: nothing filled in, nothing refused.
+  next = { ...cur, others: { subagents: true } };
+  assert.equal(await fillSubagentModels(cur, next, async () => { throw new Error('down'); }), null);
+  assert.equal(next.others.subagentModels, undefined);
+});

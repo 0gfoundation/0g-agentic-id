@@ -177,14 +177,44 @@ type routePlan struct {
 	defaultRoute *routeRef
 }
 
+// providerRegistry reads the attestor's latest accepted provider registry
+// (inference.LoadRemoteRegistry: signed, its acceptance digest checked
+// against the attestor's /config), set by main once the chain is known; nil
+// before that and in the tests. It gives subagents the providers the
+// attestor published after this image was built (ghast), as it gives the
+// main model the ones its key is bound to.
+var providerRegistry func(ctx context.Context) (*inference.Registry, error)
+
+// SetProviderRegistry sets where resolveModel reads providers this image
+// does not carry.
+func SetProviderRegistry(f func(ctx context.Context) (*inference.Registry, error)) {
+	providerRegistry = f
+}
+
 // resolveModel is the platform's view of one more model: its endpoint and
-// facts, resolved as the main model's are, with the main model's reasoning
-// preference.
+// facts, with the main model's reasoning preference. The providers built
+// into this image first (and the native ones); a provider it does not carry
+// from the attestor's signed registry (providerRegistry). Paying for it is
+// still the owner credential's, which is filled in only on the hosts the
+// owner allowed (keySource.reach), whatever the registry names.
 var resolveModel = func(ctx context.Context, provider, model, thinking string) (settings.Resolved, *inference.Endpoint) {
-	r := settings.Resolve(ctx, settings.Doc{Provider: provider, Model: model, Thinking: thinking}, "")
+	d := settings.Doc{Provider: provider, Model: model, Thinking: thinking}
+	r := settings.Resolve(ctx, d, "")
 	ep := r.Endpoint
 	if ep == nil {
 		ep, _ = inference.NativeEndpoint(provider)
+	}
+	if ep == nil && providerRegistry != nil {
+		reg, err := providerRegistry(ctx)
+		if err != nil {
+			logger.Logf("harness: subagentModels: %s/%s: the attestor's provider registry could not be read: %v", provider, model, err)
+			return r, nil
+		}
+		facts, rep, err := reg.Resolve(ctx, provider, model)
+		if err == nil && rep != nil {
+			logger.Logf("harness: subagentModels: %s/%s: provider %s from the attestor's provider registry", provider, model, provider)
+			return settings.Resolved{Doc: d, Facts: facts, Endpoint: rep}, rep
+		}
 	}
 	return r, ep
 }

@@ -14,12 +14,13 @@
  */
 
 import * as readline from 'node:readline';
+import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { SDK_VERSION } from '../../constants';
 import { parseEther, keccak256, isAddress, type Address } from 'viem';
 import type { AgenticID } from '../../AgenticID';
-import type { AgentActivityDetail, AgentClient, AgentInboxMessage, AgentSession, AgentSchedule, AgentActivityInfo, AgentActivityStop, HarnessTask, HarnessTaskRecord, HarnessTaskSummary, ChatImage, ChatMessage, ChatNotice, SteerState } from '../../AgentClient';
+import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, AgentSession, AgentSessionMessage, AgentSessionMessages, AgentSchedule, AgentActivityInfo, AgentActivityStop, HarnessTask, HarnessTaskRecord, HarnessTaskSummary, ChatImage, ChatMessage, ChatNotice, SteerState } from '../../AgentClient';
 import type { ServeProof, SignatureRecord, TaskReveal } from '../../types';
 import { taskHashOf, requestUriCandidates } from '../../taskHash';
 import { buildClient, probeAttestor } from '../sdk';
@@ -28,6 +29,7 @@ import { CliError, cancelled, cmdStep, currentSurface, isCancelled, setAgentAtHa
 import { requireAttestorUrl } from '../env';
 import { ogAmount, parseOgAmount, explainError } from '../plain';
 import { fitHelp, termWidth, didYouMean } from '../textfit';
+import { setHumanSink } from '../envelope';
 import { run as doctorCommand } from './doctor';
 import { run as statusCommand } from './status';
 import { run as providersCommand } from './providers';
@@ -35,23 +37,25 @@ import { run as releasesCommand } from './releases';
 import { dueReleaseNotice } from '../releaseNotice';
 import { loadKey, saveKey, normalizeKey, saveApiKey, loadApiKey, loadConfig, saveConfig, configPaths } from '../config';
 import { parseAgentRef, refMatchesSeal, type AgentRef } from '../ref';
-import { applyAssignments, assertModelFitsFramework, assertModelPresent, touchesModel, assertSubagentDefaultOffered, assertOthersFitFramework, assertVersionsFitFramework, frameworkNeedsToolModels, isHarnessFramework, renderListedVersions, renderSettings, renderVersionsLine, settingsArgs } from '../settings';
+import { MAX_SUBAGENT_MODELS, subagentSibling, applyAssignments, fillSubagentModels, assertModelFitsFramework, assertModelPresent, touchesModel, assertSubagentDefaultOffered, assertOthersFitFramework, assertVersionsFitFramework, frameworkNeedsToolModels, isHarnessFramework, renderListedVersions, renderSettings, renderVersionsLine, settingsArgs } from '../settings';
 import { answerPending, cachedCredNames, CRED_KEYS, CRED_PRESETS, credOp, credOwnerOp, ensureModelKey } from '../credentials';
 import { mayGoKeyless, pickModelKey, replKeyPrompt, resetModelKey } from '../modelkey';
 import { SettingsConflictError, THINKING_LEVELS, type SettingsDoc, type ThinkingLevel } from '../../Settings';
 import { splitHead, tokenize } from '../tokenize';
 import { completePath, describeStaged, findDroppedFiles, prepareAttachments, stageDropped, stageFile, type Staged } from '../attach';
-import { parseDownloadName, renderFiles, saveDownload } from '../download';
+import { parseDownloadName, renderFiles, saveDownload, size } from '../download';
 import { pandaLines, svgPixelLines } from '../logo';
 import { stepsCommand, toolTarget } from '../steps';
 import { thinkCommand } from '../think';
 import { listInferenceProviders, type InferenceProvider, changesProvider } from '../../Providers';
+import { MODEL_KEY_PREFIX } from '../../Credentials';
+import { elapsedText, pickTurnWord, stepTokens, tokensText } from '../turnWords';
 import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePlan, applyResetInference, readDeploymentFacts, requiresProviderReset, deployWithInference } from '../inference';
 
 // Tab-completion candidates for the active REPL level (canonical names only —
 // aliases like link//unuse still work typed out but don't clutter the list).
 const L1_WORDS = ['list', 'use ', 'hello ', 'call ', 'rate ', 'deploy', 'start ', 'stop ', 'reset ', 'retry ', 'settings ', 'cred ', 'clone ', 'transfer ', 'authorizer ', 'grant ', 'revoke ', 'balance', 'deposit', 'withdraw', 'ack', 'login', 'whoami', 'status ', 'doctor', 'providers', 'releases', 'help', 'quit'];
-const L2_WORDS = ['/hello', '/balance', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/sessions', '/activities', '/tasks', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/back', '/help', '/quit'];
+const L2_WORDS = ['/hello', '/balance', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/sessions', '/activities', '/tasks', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/use', '/back', '/help', '/quit'];
 let activeCompletions: string[] = L1_WORDS;
 // First-argument completion per command (Tab after the command word).
 // Static lists inline; AGENT resolves to the ids seen in the latest
@@ -63,20 +67,20 @@ const clientInstanceId = (globalThis.crypto?.randomUUID?.() ?? `cli-${Date.now()
 
 /** The ONE money block both layers print (review: the two layers used to
  *  render different lines from different sources — same wallet, two answers).
- *  prepaid = the chain number; AVAILABLE = the provider's effective view and
+ *  prepaid = the chain number; available = the provider's effective view and
  *  is ALWAYS shown ("couldn't check" ≠ "nothing owed"). */
 type EffBalance = Awaited<ReturnType<AgenticID['getEffectiveBalance']>>;
 function moneyBlock(prepaidWei: bigint | null, eff: EffBalance | null, effErr: string | null): void {
-  say(`prepaid balance   : ${prepaidWei == null ? '(unreadable)' : og(prepaidWei)}\n`);
+  say(`prepaid         ${prepaidWei == null ? '(unreadable)' : og(prepaidWei)}\n`);
   if (eff && eff.availableWei < eff.balanceWei) {
-    if (eff.outstandingDebtWei > 0n) say(`outstanding debt  : ${og(eff.outstandingDebtWei)}  (parked; settles from deposits first)\n`);
-    if (eff.pendingSettlementWei > 0n) say(`pending settles   : ${og(eff.pendingSettlementWei)}  (queued fees, deducted over the next cycles)\n`);
-    if (eff.reservedWei > 0n) say(`reserved          : ${og(eff.reservedWei)}\n`);
-    say(`AVAILABLE         : ${og(eff.availableWei)}  ← what deploy/start can actually spend\n`);
+    if (eff.outstandingDebtWei > 0n) say(`  debt          ${og(eff.outstandingDebtWei)} (parked; settles from deposits first)\n`);
+    if (eff.pendingSettlementWei > 0n) say(`  queued fees   ${og(eff.pendingSettlementWei)} (deducted over the next cycles)\n`);
+    if (eff.reservedWei > 0n) say(`  reserved      ${og(eff.reservedWei)}\n`);
+    say(`  available     ${og(eff.availableWei)} — what deploy and start can spend\n`);
   } else if (eff) {
-    say(`AVAILABLE         : ${og(eff.availableWei)}  (nothing owed or queued off-chain)\n`);
+    say(`  available     ${og(eff.availableWei)} (nothing owed or queued)\n`);
   } else {
-    say(`AVAILABLE         : (unknown: ${effErr ? explainError(effErr).message : 'no answer'} — the chain number above may be optimistic)\n`);
+    say(`  available     unknown (${effErr ? explainError(effErr).message : 'no answer'}) — the prepaid number may be optimistic\n`);
   }
 }
 
@@ -492,7 +496,7 @@ export function agoText(atMs: number, nowMs: number): string {
  * orders them).
  */
 export function sessionCompletions(list: readonly AgentSession[], rest = '', shown?: readonly ShownSession[] | null): string[] {
-  if (!rest.startsWith('switch ')) return ['list', 'new ', 'fork ', 'default', 'switch '];
+  if (!rest.startsWith('switch ')) return ['list', 'new ', 'fork ', 'main', 'switch '];
   // After `switch `: the sessions, numbered as the list the owner last saw.
   return (shown ?? shownSessions(list)).map((x, i) => `switch ${i + 1} ${x.title}`);
 }
@@ -502,7 +506,8 @@ export interface ShownSession { id: string; title: string }
 
 /** A session's title as the list prints it, on one line. */
 function sessionTitle(x: AgentSession): string {
-  const title = x.title?.trim() ? cleanCell(x.title).replace(/\s+/g, ' ') : x.kind === 'owner' ? 'owner chat' : '(untitled)';
+  // The default session is `main` here, whatever the harness calls it.
+  const title = x.id === 'owner-chat' ? 'main conversation' : x.title?.trim() ? cleanCell(x.title).replace(/\s+/g, ' ') : '(untitled)';
   return x.kind === 'task' ? `[task] ${title}` : title;
 }
 
@@ -516,9 +521,12 @@ export function orderSessions(list: readonly AgentSession[]): AgentSession[] {
   return [...list].sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0));
 }
 
-/** A session's id as the list shows it: owner-chat whole, others their first 13 characters (`sess-5d25f787`). */
+/** The owner's default session as the shell names it: `owner-chat` on the wire, `main` on screen. */
+export const MAIN_SESSION = 'main';
+
+/** A session's id as the list shows it: owner-chat as `main`, others their first 13 characters (`sess-5d25f787`). */
 export function shortSessionId(id: string): string {
-  return id === 'owner-chat' ? id : id.slice(0, 13);
+  return id === 'owner-chat' ? MAIN_SESSION : id.slice(0, 13);
 }
 
 /**
@@ -538,6 +546,180 @@ export function renderSessionList(list: readonly AgentSession[], current: string
     title.forEach((t, j) => lines.push(`${j ? ' '.repeat(head.length) : head}${t}`));
   });
   return lines;
+}
+
+/** The most messages of a session's conversation the shell reads back. */
+export const CONVERSATION_MAX = 2000;
+/** Messages per request while reading one back (the harness's most), and the most text of each. */
+const CONVERSATION_PAGE = 200;
+const CONVERSATION_TEXT = 65536;
+
+/**
+ * A session's conversation, oldest first, read back page by page from the
+ * newest (at most `max` messages; `capped`: older ones were left). null when
+ * the agent's runtime cannot read one back (an older 0g-harness or sealed).
+ * Exported for the tests.
+ */
+export async function readConversation(
+  c: Pick<AgentClient, 'sessionMessages'>, id: string, max = CONVERSATION_MAX,
+): Promise<{ data: AgentSessionMessage[]; capped: boolean } | null> {
+  let data: AgentSessionMessage[] = [];
+  let before: number | undefined;
+  let capped = false;
+  for (;;) {
+    const page = await c.sessionMessages!(id, { limit: CONVERSATION_PAGE, ...(before !== undefined ? { before } : {}), maxChars: CONVERSATION_TEXT, tools: true });
+    if (!page) {
+      if (before === undefined) return null;
+      break;
+    }
+    data = [...page.data, ...data];
+    if (!page.has_more || !page.data.length) break;
+    if (data.length >= max) { capped = true; break; }
+    before = page.data[0].seq;
+  }
+  if (data.length > max) { data = data.slice(-max); capped = true; }
+  return { data, capped };
+}
+
+/** One part of a conversation as the shell prints it (showConversation): a tool call carries `call`. */
+export type ConversationRow = { kind: 'rule' | 'note' | 'owner' | 'answer' | 'tool' | 'failed'; text: string; call?: ToolCallView };
+
+/**
+ * A session's conversation as the shell prints it on a new screen: a rule
+ * naming the session, how many messages and when the last was, then every
+ * message whole (owner rows: a message, its lines unwrapped; answer rows:
+ * the agent's text, Markdown as written) and each tool call where it was
+ * made. `failed`: the session's failed turns (their activity records: when
+ * each started, its error), each said where it ended, after the owner's
+ * message it did not answer (within 5 s of it, the turn left without text).
+ * `conv` null: the rule alone. The text is the agent's: cleaned here.
+ * Exported for the tests.
+ */
+export function conversationRows(conv: { data: readonly AgentSessionMessage[]; capped: boolean } | null, o: { title: string; width: number; nowMs: number; failed?: ReadonlyArray<{ at: number; error: string }> }): ConversationRow[] {
+  const w = Number.isFinite(o.width) ? Math.max(30, Math.min(o.width, 110)) : Infinity;
+  const rule = (label: string): string => { const t = `── ${label} `; return Number.isFinite(w) ? t + '─'.repeat(Math.max(3, w - textCols(t))) : `${t}──`; };
+  if (!conv) return [{ kind: 'rule', text: rule(o.title) }];
+  // The messages counted: what the owner wrote and the agent answered, not its tool calls.
+  const said = conv.data.filter((m) => m.role !== 'tool');
+  const n = said.length;
+  if (!n) return [{ kind: 'rule', text: rule(`${o.title} · nothing said yet`) }];
+  const last = said[n - 1];
+  const when = last.at ? ` · last ${agoText(last.at * 1000, o.nowMs)}` : '';
+  const rows: ConversationRow[] = [{ kind: 'rule', text: rule(`${o.title} · ${n}${conv.capped ? '+' : ''} message${n === 1 ? '' : 's'}${when}`) }];
+  if (conv.capped) rows.push({ kind: 'note', text: `(earlier messages not shown: only the last ${n})` });
+  // The owner's messages a failed turn left unanswered, and that turn's error.
+  const failedFor = new Map<number, string>();
+  if (o.failed?.length) {
+    const answered = new Set(conv.data.filter((m) => m.role === 'assistant' && m.turn !== undefined).map((m) => m.turn));
+    const used = new Set<number>();
+    for (const m of conv.data) {
+      if (m.role !== 'user' || !m.at || (m.turn !== undefined && answered.has(m.turn))) continue;
+      const k = o.failed.findIndex((f, i) => !used.has(i) && Math.abs(f.at - m.at!) <= 5);
+      if (k >= 0) { used.add(k); failedFor.set(m.seq, o.failed[k].error); }
+    }
+  }
+  let failing: string | null = null;
+  const endTurn = (): void => { if (failing !== null) rows.push({ kind: 'failed', text: failureText(failing) }); failing = null; };
+  for (const m of conv.data) {
+    if (m.role === 'user') endTurn();
+    if (m.role === 'tool') {
+      rows.push({ kind: 'tool', text: '', call: { tool: m.tool, args: m.arguments?.text, result: m.result ?? null } });
+      continue;
+    }
+    const lines = cleanStream(m.text).split('\n');
+    while (lines.length > 1 && !lines[lines.length - 1].trim()) lines.pop();
+    if (m.truncated) lines.push(`… (${m.chars} characters in all)`);
+    if (m.role === 'user') {
+      if (m.images) lines[lines.length - 1] += `${lines[lines.length - 1] ? ' ' : ''}[${m.images === 1 ? 'an image' : `${m.images} images`}]`;
+      rows.push({ kind: 'owner', text: lines.join('\n') });
+      failing = failedFor.get(m.seq) ?? null;
+    } else {
+      rows.push({ kind: 'answer', text: lines.join('\n') });
+    }
+  }
+  endTurn();
+  return rows;
+}
+
+/** A failed turn read back: the red mark, what failed, wrapped under it. Exported for the tests. */
+export function failedRows(text: string, paint: { width: number; colors: boolean }): string[] {
+  const red = (t: string): string => (paint.colors ? `\u001b[31m${t}\u001b[0m` : t);
+  return wrapProse(cleanCell(text), Math.max(10, paint.width - 2)).map((l, i) => `${i ? '  ' : `${red('⏺')} `}${red(l)}`);
+}
+
+/** The agentSeal wallet below this is low: the agent's commits may fail. */
+const LOW_GAS_WEI = parseEther('0.005');
+
+/** What the agent's card shows besides the phase: read on entering the agent and every minute after (readCard). */
+export interface AgentCardData {
+  name?: string | null;
+  /** The agentSeal wallet's balance: the gas of the agent's commits. */
+  gasWei?: bigint | null;
+  /** The owner's prepaid sandbox balance, what of it can still be spent (less what is owed or queued), and how long that lasts. */
+  prepaidWei?: bigint | null;
+  availableWei?: bigint | null;
+  runwayMin?: number | null;
+  /** The container's last warning report, and when it was made. */
+  warning?: string | null;
+  warningAt?: string;
+}
+
+/** An amount of OG as short as the card shows it: `0 OG`, `0.042 OG`, `18.6 OG`. Exported for the tests. */
+export function cardOg(wei: bigint): string {
+  if (wei === 0n) return '0 OG';
+  const v = Number(wei) / 1e18;
+  if (v < 0.001) return '<0.001 OG';
+  const t = v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v >= 1 ? v.toFixed(2) : v.toFixed(3);
+  return `${t.includes('.') ? t.replace(/\.?0+$/, '') : t} OG`;
+}
+
+/** Minutes of runway in a word: `45 min`, `77 h`, `12 d`. Exported for the tests. */
+export function runwayText(min: number): string {
+  if (min < 60) return `${Math.max(0, Math.round(min))} min`;
+  if (min < 48 * 60) return `${Math.round(min / 60)} h`;
+  return `${Math.round(min / 1440)} d`;
+}
+
+/**
+ * The agent's card (inkView.ts InkCard): who it is, its status, its money,
+ * and what needs the owner: the attestor out of reach, the container's last
+ * error or warning, a wallet too low for its commits (one line with a
+ * warning about that wallet). Exported for the tests.
+ */
+export function agentCardView(c: { agentId: string; phase: string; failure?: string; stale?: boolean; card?: AgentCardData; now?: number }): InkCard {
+  const d = c.card ?? {};
+  const running = c.phase === 'running';
+  const money = [
+    d.gasWei != null ? `wallet ${cardOg(d.gasWei)}` : '',
+    d.prepaidWei != null ? `prepaid ${cardOg(d.prepaidWei)}${d.availableWei != null && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${d.runwayMin != null ? ` ≈ ${runwayText(d.runwayMin)}` : ''}` : '',
+  ].filter(Boolean).join(' · ');
+  const alerts: string[] = [];
+  if (d.availableWei != null && d.availableWei < SPENDABLE_MIN_WEI) alerts.push(`the sandbox balance is spent (${d.prepaidWei != null ? `${cardOg(d.prepaidWei)} prepaid, ` : ''}all owed or queued): sandboxes can be stopped — deposit`);
+  if (c.stale) alerts.push('attestor unreachable');
+  if (!running && c.failure && c.phase !== 'failed') alerts.push(`last error: ${c.failure}`);
+  const low = d.gasWei != null && d.gasWei < LOW_GAS_WEI;
+  const lowLine = 'agent wallet low — its commits to chain may fail; /topup';
+  if (d.warning) {
+    // The container's last report can be older than the balance read: a
+    // wallet topped up since clears it at the agent's next commit.
+    const had = /(\d+(?:\.\d+)?) OG/.exec(d.warning)?.[1];
+    const topped = !!had && d.gasWei != null && Number(d.gasWei) / 1e18 > Number(had) + 1e-9;
+    const aboutWallet = /wallet/i.test(d.warning);
+    // The way out first: a long report is cut at the card's edge.
+    alerts.push(topped ? `topped up since; clears at its next commit · ${d.warning}` : low && aboutWallet ? `agent wallet ${cardOg(d.gasWei!)} — /topup · ${d.warning}` : d.warning);
+    if (low && !aboutWallet) alerts.push(lowLine);
+  } else if (low) {
+    alerts.push(lowLine);
+  }
+  // Running, but its container has not reported past its heartbeat: said before the attestor calls it stopped.
+  const quiet = quietMinutes(c.phase, d.warningAt, c.now);
+  return {
+    title: d.name ? `${d.name} · agent ${c.agentId}` : `agent ${c.agentId}`,
+    status: quiet !== null ? `running · no report for ${quiet} min` : running ? 'running' : phaseNote(c.phase, c.failure) || c.phase,
+    tone: quiet !== null ? 'warn' : running ? 'ok' : c.phase === 'deploying' ? 'warn' : c.phase === 'stopped' ? 'idle' : 'bad',
+    money: money || 'balances not read yet',
+    alerts,
+  };
 }
 
 /**
@@ -730,6 +912,32 @@ const rememberAgentIds = (rows: Array<{ agentId?: unknown; sealId?: string }>): 
   if (ids.length) knownAgentIds = [...new Set(ids)];
   for (const r of rows) if (r.sealId && r.agentId !== undefined && r.agentId !== null) knownSeals.set(String(r.agentId), r.sealId);
 };
+/** How many of the owner's agents run, as their listing last read says (noteRunning): the cards' runway. */
+let runningNow: number | null = null;
+/** The owner's own listing read (not the public one): how many run. */
+function noteRunning(rows: ReadonlyArray<{ phase: string }>): void {
+  runningNow = rows.filter((r) => r.phase === 'running').length;
+}
+/**
+ * About how long the prepaid balance lasts the owner's agents running now
+ * (one, when none runs): the same on the manager's card and an agent's.
+ * Exported for the tests.
+ */
+export function accountRunway(rc: { prepaidBalanceWei: bigint | null; costPerMinWei: bigint; estimatedRunwayMinutes: number | null }, running: number | null = runningNow, availableWei: bigint | null = null): number | null {
+  // What can be spent (the provider's available balance: the prepaid less
+  // what is owed or queued) when known, else the prepaid balance.
+  const spendable = availableWei ?? rc.prepaidBalanceWei;
+  if (spendable == null || rc.costPerMinWei <= 0n) return rc.estimatedRunwayMinutes;
+  return Number(spendable / (rc.costPerMinWei * BigInt(Math.max(1, running ?? 1))));
+}
+
+/** The prepaid balance the sandboxes can still spend (attestor effective balance), null when unreadable. */
+async function availableBalance(ag: AgenticID): Promise<bigint | null> {
+  return ag.getEffectiveBalance().then((e) => e.availableWei, () => null);
+}
+
+/** Below this the provider refuses to create or start a sandbox (the deploy preflight's minimum). */
+const SPENDABLE_MIN_WEI = parseEther('0.1');
 // The session's agent, for `/cred …` completion.
 let sessionSealId: string | null = null;
 /** Entry names for completion: of `agent` (L1), or of the session's agent. */
@@ -767,9 +975,12 @@ const L1_ARGS: Record<string, string[] | (() => string[])> = {
   retry: AGENT, clone: AGENT, transfer: AGENT, call: AGENT, rate: AGENT,
   grant: AGENT, revoke: AGENT, authorizer: AGENT, settings: AGENT,
   cred: () => [...AGENT(), 'pending', 'notify ', 'presets'],
-  list: ['--mine'],
+  list: ['--all', '--running', '--all --running'],
+  help: () => ['all', ...L1_WORDS.map((w) => w.trim())],
 };
 const L2_ARGS: Record<string, string[] | ((rest: string) => string[])> = {
+  '/use': () => AGENT(),
+  '/help': () => ['all', ...L2_WORDS],
   '/hello': ['full'],
   '/think': ['low', 'high', 'max', 'default'],
   '/reset': ['pick'],
@@ -856,7 +1067,7 @@ export function completeCred(words: string[], names: string[], providers: string
 const SETTING_KEYS = ['provider=', 'model=', 'thinking=', 'others=', 'sealed=', 'harness=', 'versions'];
 const TAIL_ARGS: Record<string, string[]> = {
   'settings': SETTING_KEYS,  // L1: settings <agent> k=v k=v …
-  '/settings': SETTING_KEYS, // L2: /settings k=v k=v …
+  '/settings': [...SETTING_KEYS, 'subagents'], // L2: /settings k=v k=v …, /settings subagents (the picker)
 };
 
 // completeTail finishes the word being typed in a k=v run: key names, and
@@ -1011,7 +1222,8 @@ export function printAbovePrompt(
 import type { CommandContext } from '../types';
 import { cellText, cleanCell, cleanStream, listCells, listHeader, listLayout, ownerColumnWidth, sealToAgentMap, type ListLayout } from './cells';
 import { CONT_PROMPT, LiveTurn, PlainTurn, fitRow, liveKeys, textCols, wrapProse, wrapText, wrapWords, type LiveInput, type LiveState, type TurnView } from '../livePrompt';
-import { INK_PROMPT, MIN_COLS, MIN_ROWS, inkLoadError, loadInk, openInkScreen, type InkScreen, type Key as InkKey } from '../inkView';
+import { INK_PROMPT, pushScreen, MIN_COLS, MIN_ROWS, inkLoadError, loadInk, openInkScreen, type InkCard, type InkScreen, type Key as InkKey } from '../inkView';
+import { ownerRows, replyRows, toolRows, type ToolCallView } from '../transcript';
 import { OUTBOX_POLL_MS, makeOutboxSync, renderOutboxEvent, supportsHyperlinks, tildePath, type OutboxSync } from '../outboxSync';
 
 /**
@@ -1080,6 +1292,8 @@ const og = (wei: bigint | null | undefined): string => (wei == null ? 'n/a' : `$
  *  if any other than a prompt, and says whether it did. */
 type Ask = ((q: string) => Promise<string>) & {
   fresh?: (q: string) => Promise<string>;
+  /** A question that only what is entered after it is shown answers (a secret to paste): nothing typed ahead is taken, and stays queued; a paste is an answer. */
+  afterShown?: (q: string) => Promise<string>;
   main?: (q: string) => Promise<string>;
   message?: (q: string) => Promise<Entry>;
   cancel?: () => boolean;
@@ -1218,7 +1432,7 @@ export function lineQueue(
   type Kind = 'q' | 'main' | 'message';
   const pending: Entry[] = [];
   const waiters: Array<{ res: (e: Entry) => void; rej: (e: Error) => void; kind: Kind; q: string; first: string }> = [];
-  const edit = rl as { line?: unknown; cursor?: unknown; prevRows?: unknown; history?: unknown };
+  const edit = rl as { line?: unknown; cursor?: unknown; prevRows?: unknown; history?: unknown; expand?: (t: string) => string };
   // readline keeps keys typed so far as the line being edited (and would
   // show them after the next question, ready for Enter), and its offset from
   // the last redraw (which would move that question up over lines printed
@@ -1228,7 +1442,8 @@ export function lineQueue(
     if (typeof edit.cursor === 'number') edit.cursor = 0;
     if (typeof edit.prevRows === 'number') edit.prevRows = 0;
   };
-  const editLine = (): string => (typeof edit.line === 'string' ? edit.line : '');
+  // What is typed, a file's token in it (the Ink view's `[Image #1]`) back to its path.
+  const editLine = (): string => (typeof edit.line === 'string' ? (typeof edit.expand === 'function' ? edit.expand(edit.line) : edit.line) : '');
 
   let draft: string[] = []; // a message's lines before its last Enter
   let draftPasted = false;
@@ -1254,6 +1469,8 @@ export function lineQueue(
     }
     const refused = accepts(w, e);
     if (refused) {
+      // Not an answer, and maybe a secret pasted in the wrong place: out of ↑ too.
+      if (Array.isArray(edit.history) && (edit.history as string[])[0] === e.text) (edit.history as string[]).shift();
       say(`  (${refused}: type it)\n`);
       rl.setPrompt(w.q);
       rl.prompt();
@@ -1407,7 +1624,7 @@ export function lineQueue(
   // A message being written when a question comes (put back after Esc,
   // say): out of the box while the question is asked, back at the next prompt.
   let stashed: { draft: string[]; line: string; pasted: boolean; touched: boolean } | null = null;
-  const wait = (q: string, kind: Kind): Promise<Entry> => {
+  const wait = (q: string, kind: Kind, fresh = false): Promise<Entry> => {
     const first = q;
     if (kind === 'q' && multiline()) {
       if (draft.length || editLine()) {
@@ -1428,6 +1645,9 @@ export function lineQueue(
     // What was entered during a turn answers no question asked after it (on
     // a terminal): it waits for the prompt. What was typed ahead otherwise does.
     const next = (): Entry | undefined => {
+      // A secret's question takes nothing typed ahead (an Enter pressed while
+      // it was not up yet would answer it empty): it stays for the prompt.
+      if (fresh) return undefined;
       if (kind !== 'q' || !multiline()) return pending.shift();
       const at = pending.findIndex((e) => !e.during);
       return at < 0 ? undefined : pending.splice(at, 1)[0];
@@ -1473,6 +1693,7 @@ export function lineQueue(
     }));
   };
   const ask: Ask = (q: string): Promise<string> => wait(q, 'q').then((e) => e.text);
+  ask.afterShown = (q: string): Promise<string> => wait(q, 'q', true).then((e) => e.text);
   ask.main = (q: string): Promise<string> => wait(q, 'main').then((e) => e.text);
   ask.message = (q: string): Promise<Entry> => wait(q, 'message');
   ask.whileBusy = (take) => { busy = take; };
@@ -1632,6 +1853,128 @@ const out = (s: string): void => term(termWrap(cleanStream(s)));
 /** The shell's own whole lines: `out` already wraps them between words. */
 const say = out;
 
+/** The session chat goes to as the shell names it: `main`, or the session's title (its short id without one). */
+function sessionName(s: Session): string {
+  if (!s.sessionId) return MAIN_SESSION;
+  return s.sessionTitle ? cleanCell(s.sessionTitle) : shortSessionId(s.sessionId);
+}
+
+/** Ctrl-O in the view: the session's files drawer (null outside a session). */
+let onCtrlO: (() => void) | null = null;
+
+/** Agents entered in this run: from the second one on, each comes on a new screen. */
+let agentsEntered = 0;
+
+/** A new screen (another session's or agent's conversation follows): what the
+ *  screen held goes up into the scrollback, which keeps it. Not when the
+ *  output is not a terminal. */
+function newScreen(): void {
+  if (activeInk) activeInk.clearScreen();
+  else if (process.stdout.isTTY && !outRedirect) process.stdout.write(pushScreen(process.stdout.rows));
+}
+
+/** A dim line of the shell's own: a rule, a note. */
+function dimLine(text: string): void {
+  if (activeInk) { activeInk.dim(text); return; }
+  if (!process.env.NO_COLOR && process.stdout.isTTY) term(`\u001b[2m${cleanStream(text)}\u001b[22m\n`);
+  else out(`${text}\n`);
+}
+
+/** The owner's message of a conversation read back: as the transcript shows one sent now, whole. */
+function ownerLine(text: string): void {
+  if (activeInk) { activeInk.owner(text, true); return; }
+  blockLines(ownerRows(text, plainPaint()));
+}
+
+/** How the plain prompt draws the transcript's blocks: the terminal's width, colours on a terminal. */
+function plainPaint(): { width: number; colors: boolean } {
+  const w = wrapWidth();
+  return { width: Number.isFinite(w) ? w : 10_000, colors: !process.env.NO_COLOR && !!process.stdout.isTTY };
+}
+
+/** Rows of a block of the transcript (a message, a reply, a tool call), a blank row before them. */
+function blockLines(rows: readonly string[]): void {
+  if (activeInk) { activeInk.block(rows); return; }
+  if (!rows.length) return;
+  if (plainPaint().colors) term(`\n${rows.join('\n')}\n`);
+  else out(`\n${rows.join('\n')}\n`);
+}
+
+/**
+ * The conversation of the session chat goes to, whole (conversationRows):
+ * on entering an agent and on a new screen after a session switch. A rule
+ * alone when the agent is not running or its runtime cannot read one back;
+ * a line saying why when the read fails.
+ */
+async function showConversation(s: Session): Promise<void> {
+  const c = s.client;
+  const title = sessionName(s);
+  const width = wrapWidth();
+  const rule = (conv: Parameters<typeof conversationRows>[0]): void => { for (const r of conversationRows(conv, { title, width, nowMs: Date.now() })) dimLine(r.text); };
+  if (s.phase !== 'running' || !c?.sessionMessages) { rule(null); return; }
+  const id = s.sessionId ?? 'owner-chat';
+  activeInk?.status('loading the conversation…');
+  let conv: Awaited<ReturnType<typeof readConversation>>;
+  // The session's failed turns (0g-harness activity records), said where each
+  // ended; none when they cannot be read.
+  const failed = c.activities
+    ? Promise.race([
+      c.activities({ status: 'failed', limit: 200 }).then((list) => list
+        .filter((a) => a.type === 'turn' && (a.session ?? 'owner-chat') === id && typeof a.error === 'string')
+        .map((a) => ({ at: a.started_at ?? a.created_at, error: a.error as string })), () => []),
+      new Promise<Array<{ at: number; error: string }>>((r) => setTimeout(() => r([]), 5000).unref()),
+    ])
+    : Promise.resolve([]);
+  try {
+    conv = await Promise.race([
+      readConversation(c, id),
+      new Promise<never>((_, no) => setTimeout(() => no(new Error('the agent did not answer in time')), 20_000).unref()),
+    ]);
+  } catch (e) {
+    rule(null);
+    out(`(the conversation could not be read: ${(e as Error).message})\n`);
+    return;
+  } finally {
+    activeInk?.status(null);
+  }
+  const paint = activeInk ? { width: activeInk.rowWidth(), colors: !process.env.NO_COLOR } : plainPaint();
+  for (const r of conversationRows(conv, { title, width, nowMs: Date.now(), failed: await failed })) {
+    if (r.kind === 'rule' || r.kind === 'note') dimLine(r.text);
+    else if (r.kind === 'owner') ownerLine(r.text);
+    else if (r.kind === 'tool') blockLines(toolRows(r.call ?? {}, paint));
+    else if (r.kind === 'failed') blockLines(failedRows(r.text, paint));
+    else blockLines(replyRows(r.text, paint));
+  }
+}
+
+/** The agent's card read again: its balances and the container's last warning (each left as it was when its read fails). */
+async function readCard(s: Session): Promise<void> {
+  if (!/^\d+$/.test(s.agentId)) return;
+  const [rc, mine] = await Promise.all([
+    s.ag.agent.runtimeCosts(BigInt(s.agentId)).catch(() => null),
+    s.ag.agent.listMyDeployments().then((rs) => { noteRunning(rs); return rs.find((r) => r.sealId === s.sealId) ?? null; }).catch(() => undefined),
+  ]);
+  const card = (s.card ??= {});
+  const avail = rc ? await availableBalance(s.ag) : null;
+  if (rc) { card.gasWei = rc.sealGasWei; card.prepaidWei = rc.prepaidBalanceWei; card.availableWei = avail; card.runwayMin = accountRunway(rc, undefined, avail); }
+  if (mine !== undefined) { card.warning = mine ? warningOf(mine.containerStatus) : null; card.warningAt = mine?.containerStatus?.at; }
+}
+
+/** The card in the transcript, where no view pins it (the plain prompt): one line, and what needs the owner. */
+function printCardPlain(s: Session): void {
+  const v = agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card });
+  out(`● ${v.title} · ${v.status} · ${v.money}\n`);
+  for (const a of v.alerts) out(`⚠ ${a}\n`);
+}
+
+/** A session switch: a new screen with that session's conversation (and, at the plain prompt, the agent's card under it). */
+async function sessionScreen(s: Session, note?: string): Promise<void> {
+  newScreen();
+  await showConversation(s);
+  if (note) out(`${note}\n`);
+  if (!activeInk) printCardPlain(s);
+}
+
 /** The width the shell wraps to on a terminal (its own less one); unbounded
  *  otherwise (textfit.termWidth, shared with the one-shot commands). */
 const wrapWidth = (): number => termWidth() ?? Infinity;
@@ -1734,6 +2077,10 @@ interface Session {
   failure?: string;
   /** The last refresh could not reach the attestor. */
   stale?: boolean;
+  /** The agent's card besides its phase (agentCardView): balances, the container's last warning. */
+  card?: AgentCardData;
+  /** The agent's pixel avatar, for the entry card at the plain prompt. */
+  avatar?: string[] | null;
 }
 
 /** What a session's turns need from its prompt. */
@@ -1802,7 +2149,8 @@ export function readOnlyCommand(line: string): boolean {
   const [cmd, ...rest] = line.trim().split(/\s+/);
   const arg = rest.join(' ');
   switch (cmd) {
-    case '/help': case '/activities': case '/schedules': case '/balance': case '/think': return !arg;
+    case '/help': return true;
+    case '/activities': case '/schedules': case '/balance': case '/think': return !arg;
     case '/hello': return !arg || arg === 'full';
     case '/inbox': case '/notices': return !arg || arg === 'all';
     case '/files': return !arg || arg === 'inbox' || arg === 'outbox';
@@ -2040,6 +2388,8 @@ function sessionLabel(s: Session): string {
  *  it: a status line may come first, and a turn with no text shows none. */
 /** Exported for the tests. */
 export function sayer(view: TurnView): (text: string) => void {
+  // The Ink view draws the reply itself (Markdown after `⏺ `, marked again after lines between).
+  if (view.reply) return (text) => { if (text) view.reply!(text); };
   let said = false;
   let seen = 0;
   return (text) => {
@@ -2075,6 +2425,36 @@ const TOOL_TEXT: Record<string, string> = {
   job_output: 'checking a background job',
   job_list: 'checking background jobs',
 };
+
+/**
+ * A turn's output tokens while it runs: its steps (0g-harness `/steps`) read
+ * every 5 s once its id is known, the sum said to `say` (`↓ 10.9k tokens`).
+ * Nothing on a runtime without steps; a failed read keeps the last figure.
+ */
+function tokenMeter(client: AgentClient | undefined, say: (text: string) => void): { start(id: string): void; stop(): void } {
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let busy = false;
+  return {
+    start(id: string): void {
+      if (timer || !client?.activitySteps || !process.stdout.isTTY) return;
+      const read = (): void => {
+        if (busy) return;
+        busy = true;
+        client.activitySteps!(id, { maxChars: 1 })
+          .then((t) => { const n = stepTokens(t.steps ?? []); if (n > 0) say(tokensText(n)); }, () => undefined)
+          .finally(() => { busy = false; });
+      };
+      timer = setInterval(read, 5000);
+      timer.unref?.();
+    },
+    stop(): void { if (timer) clearInterval(timer); timer = null; },
+  };
+}
+
+/** What the status row says for an activity: the turn's word while the model thinks or writes, else what it does. */
+function statusWord(doing: string, word: string): string {
+  return doing === 'thinking' || doing === 'writing' || doing === 'replying' ? word : doing;
+}
 
 /** What the agent is doing, in plain words, from an activity label as the
  *  frameworks report it ("tool/call bash", "tool_execution_start — bash",
@@ -2179,7 +2559,7 @@ async function chatInSession(s: Session, line: string, irq: Interrupt, busy?: (v
   const client = s.client!;
   let sent = line;
   if (s.attached?.length) {
-    if (s.attached.some((a) => !!a.image)) { out('images go with owner-chat messages only — /sessions default, or /attach clear\n'); return; }
+    if (s.attached.some((a) => !!a.image)) { out('images go with messages to the main session only — /sessions main, or /attach clear\n'); return; }
     try {
       ({ text: sent } = await prepareAttachments(s.attached, line, client, (a) => out(`uploaded ${cleanCell(a.name)}\n`)));
     } catch (e) {
@@ -2206,16 +2586,20 @@ async function chatInSession(s: Session, line: string, irq: Interrupt, busy?: (v
   const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
   let spin = 0;
   let doing: string | null = 'replying';
+  const word = view.word ?? pickTurnWord();
+  let tokens = '';
+  const meter = tokenMeter(client, (t) => { tokens = t; view.tokens?.(t); paint(); });
+  meter.start(r.id);
   const paint = (): void => {
     if (!doing) return;
     spin = (spin + 1) % SPIN.length;
-    view.status(`${SPIN[spin]} ${doing}… (${Math.floor((Date.now() - t0) / 1000)}s${view.stopHint ?? (view.live ? '' : ' · esc to interrupt')})`);
+    view.status(`${SPIN[spin]} ${statusWord(doing, word)}… (${elapsedText(Date.now() - t0)}${tokens ? ` · ${tokens}` : ''}${view.stopHint ?? (view.live ? '' : ' · esc to interrupt')})`);
   };
   const ticker = process.stdout.isTTY ? setInterval(paint, 1000) : null;
   const onActivity = process.stdout.isTTY
     ? (label: string, detail?: AgentActivityDetail): void => {
         if (label.startsWith('turn/end')) { doing = null; view.status(null); return; }
-        view.activity?.(label);
+        view.activity?.(label, detail);
         doing = cleanCell(liveActivityText(label, detail));
         paint();
       }
@@ -2237,6 +2621,7 @@ async function chatInSession(s: Session, line: string, irq: Interrupt, busy?: (v
     }
   } finally {
     if (ticker) clearInterval(ticker);
+    meter.stop();
     view.end();
     irq.streaming = null;
     if (busy) activeAsk?.whileBusy?.(null);
@@ -2680,7 +3065,7 @@ function inkWanted(): boolean {
 }
 
 /** Put the Ink view up for a session; null when it is not wanted or cannot start (the readline prompt then). */
-async function openInk(agentId?: string): Promise<InkScreen<Ask> | null> {
+async function openInk(agentId?: string, manager = false): Promise<InkScreen<Ask> | null> {
   const io = shellIO;
   if (!io?.keys || activeInk || !inkWanted()) return null;
   const lib = await loadInk();
@@ -2702,6 +3087,8 @@ async function openInk(agentId?: string): Promise<InkScreen<Ask> | null> {
       onEscape: io.onEscape,
       summarize: activitySummary,
       ownerText: droppedShown,
+      dropped: (line: string) => findDroppedFiles(line),
+      onFiles: () => onCtrlO?.(),
       colors: !process.env.NO_COLOR,
     });
   } catch (e) {
@@ -2710,32 +3097,70 @@ async function openInk(agentId?: string): Promise<InkScreen<Ask> | null> {
   // What was typed ahead goes along; the history is the session's own
   // (per agent), apart from the manager's.
   for (const e of io.ask.drain?.() ?? []) screen.ask.later?.(e);
-  screen.editor.history = [...(agentId ? sessionHistories.get(agentId) ?? [] : [])];
+  // The manager's view takes readline's history (the manager's) and gives it back.
+  const rlHistory = (io.rl as unknown as { history?: string[] }).history;
+  screen.editor.history = [...(agentId ? sessionHistories.get(agentId) ?? [] : manager ? rlHistory ?? [] : [])];
   inkAgent = agentId;
+  inkManager = manager;
   inkEof = false;
   screen.editor.once('close', () => { inkEof = true; });
   for (const f of io.rlResize) process.stdout.off('resize', f);
   io.keys.use((s, key) => screen.key(s, key ?? {}));
   activeInk = screen;
   activeAsk = screen.ask;
+  // What the one-shot commands print (status, doctor, …) goes into the view's transcript.
+  setHumanSink((t) => out(t));
   return screen;
 }
 
 /** The agent whose session the Ink view is up for (its history goes back there). */
 let inkAgent: string | undefined;
+/** The Ink view is the manager's (its history is readline's). */
+let inkManager = false;
+
+/** The manager's framed view while it is up (managerRepl); an agent's session takes it down first. */
+let managerInk: InkScreen<Ask> | null = null;
+let managerTimer: ReturnType<typeof setInterval> | null = null;
+
+/** Put the manager's view up: on the session's first screen (`start`, what the shell printed goes up into the scrollback) or a new one; `tick` every minute while it is up (the card read again). */
+async function openManagerInk(mode: 'start' | 'clear', tick: () => void): Promise<void> {
+  if (managerInk) return;
+  const scr = await openInk(undefined, true);
+  if (!scr) return;
+  managerInk = scr;
+  if (mode === 'start') scr.startScreen(); else scr.clearScreen();
+  // The card's balances and agents, read again every minute while it is up.
+  managerTimer = setInterval(tick, CARD_POLL_MS);
+  managerTimer.unref?.();
+}
+
+/** Take the manager's view down (an agent entered, quit, the input closed). */
+async function closeManagerInk(): Promise<void> {
+  if (managerTimer) clearInterval(managerTimer);
+  managerTimer = null;
+  const scr = managerInk;
+  managerInk = null;
+  if (scr) await closeInk(scr);
+}
 
 /** Take the Ink view down and give the terminal back to readline. */
 async function closeInk(screen: InkScreen<Ask>): Promise<void> {
   if (activeInk !== screen) return;
   await screen.close();
   activeInk = null;
+  setHumanSink(null);
   const io = shellIO;
   if (!io) return;
   activeAsk = io.ask;
   for (const e of screen.ask.drain?.() ?? []) io.ask.later?.(e);
-  // The session's history stays the session's; the manager's is left as it was.
+  // The session's history stays the session's; the manager's goes back to readline.
   if (inkAgent) sessionHistories.set(inkAgent, [...screen.editor.history]);
+  if (inkManager) {
+    const h = (io.rl as unknown as { history?: string[] }).history;
+    if (Array.isArray(h)) h.splice(0, h.length, ...screen.editor.history);
+  }
   inkAgent = undefined;
+  inkManager = false;
   for (const f of io.rlResize) process.stdout.on('resize', f);
   io.keys?.use(null);
   (io.rl as unknown as { prevRows?: number }).prevRows = 0;
@@ -2745,6 +3170,8 @@ async function closeInk(screen: InkScreen<Ask>): Promise<void> {
 
 /** How often the Ink view re-reads the phase of an agent that is not running. */
 const PHASE_POLL_MS = 10_000;
+/** How often the Ink view reads the agent card's balances and warning again. */
+const CARD_POLL_MS = 60_000;
 
 /** The owner's message as the Ink view's transcript shows it: a file dragged
  *  in (attach.ts findDroppedFiles) by its name, `[image: cat.png]`, not its path. */
@@ -2767,13 +3194,366 @@ async function quitShell(code: number, closeRl = false): Promise<never> {
 
 /** A session, under the Ink view when it can be up (inkView.ts), else at readline's prompt. */
 async function enterSession(s: Session, ask: (q: string) => Promise<string>, irq: Interrupt, ctx: CommandContext): Promise<void> {
-  const ink = await openInk(s.agentId);
-  if (!ink) return sessionRepl(s, ask, irq, ctx);
-  try {
-    await sessionRepl(s, ink.ask, irq, ctx);
-  } finally {
-    await closeInk(ink);
+  // The manager's view goes down first: the session puts up its own.
+  if (managerInk) {
+    await closeManagerInk();
+    ask = shellIO?.ask ?? ask;
   }
+  // `/use <id>` leaves a session for another agent's: on to it, as `use` would.
+  for (let cur: Session | null = s; cur;) {
+    const ink = await openInk(cur.agentId);
+    if (!ink) await sessionRepl(cur, ask, irq, ctx);
+    else {
+      try {
+        await sessionRepl(cur, ink.ask, irq, ctx);
+      } finally {
+        await closeInk(ink);
+      }
+    }
+    const next = switchTo;
+    switchTo = null;
+    cur = null;
+    if (!next) break;
+    try {
+      cur = await attach(s.ag, requireAttestorUrl(ctx.env), next, ask);
+    } catch (e) {
+      if ((e as { code?: string }).code === 'ERR_USE_AFTER_CLOSE') throw e;
+      if (isCancelled(e)) out('cancelled\n');
+      else { const p = explainError(e); out(`error: ${p.message}${p.remedy ? `\n  → ${p.remedy}` : ''}\n`); }
+    }
+  }
+}
+
+/** The agent `/use` named in a session: entered once that session is left (enterSession). */
+let switchTo: string | null = null;
+
+/** One of the owner's deployment rows as the manager shows it. */
+function homeAgentOf(r: { agentId: bigint | null; sealId: string; phase: string; framework: string | null; name: string | null; containerStatus?: { at?: string } | null }): HomeAgent {
+  return { agentId: r.agentId, sealId: r.sealId, phase: r.phase, framework: r.framework, name: r.name, reportAt: r.containerStatus?.at ?? null };
+}
+
+/**
+ * The owner's agents in a drawer over the input (Ctrl-O at the manager, a
+ * bare `use` or `/use`): ↑↓, Enter takes one, Esc closes. Resolves to what
+ * `use` takes for it (its id, or its sealId before its mint), or null.
+ * `rows` is null while they are read; `here`: the agent the session is in.
+ */
+function agentDrawer(scr: InkScreen<Ask>, o: { rows: () => readonly HomeAgent[] | null; note: () => string; here?: string }): Promise<string | null> {
+  const listed = (): HomeAgent[] => sortAgents(o.rows() ?? []);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (id: string | null): void => { if (!done) { done = true; resolve(id); } };
+    scr.openDrawer({
+      title: 'your agents',
+      hint: '↑↓ · Enter enters · Esc',
+      items: () => listed().map((r) => ({
+        label: `${PHASE_MARK[r.phase]?.[0] ?? '○'} ${agentLabel(r)}  ${cleanCell(r.name ?? '')}`,
+        detail: `${cleanCell(r.framework ?? '-')} · ${cleanCell(r.phase)}${o.here && agentRef(r) === o.here ? ' · here' : ''}`,
+      })),
+      get empty() { return o.rows() ? 'no agents yet — deploy creates one' : ''; },
+      note: o.note,
+      pick: (i) => {
+        const r = listed()[i];
+        if (!r) return;
+        finish(agentRef(r));
+        scr.closeDrawer();
+      },
+      closed: () => finish(null),
+    });
+  });
+}
+
+/**
+ * A list to choose from, in a drawer under the Ink view (askChoice's options,
+ * the sessions, the tickets to rate): ↑↓, Enter takes the row, Esc closes.
+ * `start`: the row chosen when it opens. Resolves to the row's index, or
+ * null when it was closed. Exported for the tests.
+ */
+export function choiceDrawer(
+  scr: Pick<InkScreen<Ask>, 'openDrawer' | 'closeDrawer'>,
+  o: { title: string; hint?: string; rows: ReadonlyArray<{ label: string; detail?: string }>; start?: number; empty?: string },
+): Promise<number | null> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (i: number | null): void => { if (!done) { done = true; resolve(i); } };
+    scr.openDrawer({
+      title: o.title,
+      hint: o.hint ?? '↑↓ · Enter chooses · Esc',
+      items: () => o.rows,
+      ...(o.empty ? { empty: o.empty } : {}),
+      start: o.start ?? 0,
+      pick: (i) => { if (i < o.rows.length) { finish(i); scr.closeDrawer(); } },
+      closed: () => finish(null),
+    });
+  });
+}
+
+/** One provider's tab in the subagent model picker (subagentPicker). */
+export interface PickerTab {
+  provider: string;
+  /** The models it lists (chat with tool use); null: none known, a model id is typed (OpenAI, Anthropic). */
+  models: string[] | null;
+  /** The agent's own model, on its provider's tab: always offered, not ticked. */
+  main?: string;
+  /** What pays for it, on the bottom edge: `model key`, `key: my-openai`, `no key yet`. */
+  note?: string;
+}
+
+/** A subagent model as the settings name it. */
+export type SubagentModel = { provider: string; model: string; credential?: string };
+
+/**
+ * The subagent models in a drawer, a tab per provider (its title names them,
+ * the one shown in brackets, with how many are ticked): ←→ go between the
+ * providers, ↑↓ between the models, Space ticks or unticks one (at most
+ * `max` in all), typing filters the tab's models (on a tab with none listed
+ * it is the model id to add: Space or Enter adds it), Backspace takes a
+ * letter back, Enter is done, Esc cancels. The models ticked at first come
+ * first on their tab. Resolves to the ticked ones, or null when cancelled.
+ * Exported for the tests.
+ */
+export function subagentPicker(
+  scr: Pick<InkScreen<Ask>, 'openDrawer' | 'closeDrawer'>,
+  o: { tabs: readonly PickerTab[]; chosen: ReadonlyArray<{ provider: string; model: string }>; max: number },
+): Promise<Array<{ provider: string; model: string }> | null> {
+  const key = (p: string, m: string): string => `${p}\u0000${m}`;
+  const picked = new Map<string, { provider: string; model: string }>();
+  for (const c of o.chosen) if (picked.size < o.max) picked.set(key(c.provider, c.model), { provider: c.provider, model: c.model });
+  // Each tab's order, fixed when it opens: the ones ticked, then the rest.
+  const orders = o.tabs.map((t) => {
+    const ticked = o.chosen.filter((c) => c.provider === t.provider && c.model !== t.main).map((c) => c.model);
+    return [...new Set([...ticked, ...(t.models ?? []).filter((m) => m !== t.main)])];
+  });
+  let tab = 0;
+  let filter = '';
+  let said = '';
+  type Row = { model: string; kind: 'main' | 'model' | 'add' };
+  const rows = (): Row[] => {
+    const t = o.tabs[tab];
+    const f = filter.trim().toLowerCase();
+    const out: Row[] = [];
+    if (t.main && (!f || t.main.toLowerCase().includes(f))) out.push({ model: t.main, kind: 'main' });
+    for (const m of orders[tab]) if (!f || m.toLowerCase().includes(f)) out.push({ model: m, kind: 'model' });
+    const typed = filter.trim();
+    if (t.models === null && typed && !orders[tab].includes(typed) && typed !== t.main) out.push({ model: typed, kind: 'add' });
+    return out;
+  };
+  const count = (p: string): number => [...picked.values()].filter((c) => c.provider === p).length;
+  // The providers in a row, the one shown in brackets; too many for the
+  // width, those around it (‹ › say more are on that side).
+  const tabsRow = (w: number): string => {
+    const names = o.tabs.map((t, i) => { const n = count(t.provider); const name = `${t.provider}${n ? ` (${n})` : ''}`; return i === tab ? `[${name}]` : name; });
+    const all = names.join('  ');
+    if (textCols(all) <= w) return all;
+    let lo = tab;
+    let hi = tab;
+    const fits = (a: number, b: number): boolean => textCols(`${a > 0 ? '‹ ' : ''}${names.slice(a, b + 1).join('  ')}${b < names.length - 1 ? ' ›' : ''}`) <= w;
+    while (true) {
+      if (hi + 1 < names.length && fits(lo, hi + 1)) hi++;
+      else if (lo > 0 && fits(lo - 1, hi)) lo--;
+      else break;
+    }
+    return `${lo > 0 ? '‹ ' : ''}${names.slice(lo, hi + 1).join('  ')}${hi < names.length - 1 ? ' ›' : ''}`;
+  };
+  const tick = (r: Row | undefined): void => {
+    said = '';
+    if (!r || r.kind === 'main') { if (r) said = 'the agent\'s own model is always offered'; return; }
+    const p = o.tabs[tab].provider;
+    const k = key(p, r.model);
+    if (picked.has(k)) { picked.delete(k); return; }
+    if (picked.size >= o.max) { said = `at most ${o.max}`; return; }
+    if (r.kind === 'add') { orders[tab].push(r.model); filter = ''; }
+    picked.set(k, { provider: p, model: r.model });
+  };
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v: Array<{ provider: string; model: string }> | null): void => { if (!done) { done = true; resolve(v); } };
+    scr.openDrawer({
+      title: 'subagent models',
+      hint: '←→ ↑↓ · Space ticks · Enter done · Esc',
+      header: tabsRow,
+      items: () => rows().map((r) => r.kind === 'main'
+        ? { label: `    ${r.model}`, detail: 'its own model · always offered' }
+        : r.kind === 'add'
+          ? { label: `+ add ${r.model}`, detail: 'Space or Enter' }
+          : { label: `${picked.has(key(o.tabs[tab].provider, r.model)) ? '[x]' : '[ ]'} ${r.model}` }),
+      get empty() { return o.tabs[tab].models === null ? 'type a model id, then Space to add it' : 'no model matches'; },
+      note: () => [o.tabs[tab].note ?? '', filter ? `filter: ${filter}` : (o.tabs[tab].models?.length ?? 0) > 8 ? 'type to filter' : '', said].filter(Boolean).join(' · '),
+      key: (str, k, at) => {
+        const list = rows();
+        if (k.name === 'left' || k.name === 'right') {
+          tab = (tab + (k.name === 'left' ? -1 : 1) + o.tabs.length) % o.tabs.length;
+          filter = '';
+          said = '';
+          return { at: 0 };
+        }
+        if (k.name === 'space' || str === ' ') { tick(list[Math.min(at, list.length - 1)]); return true; }
+        if (k.name === 'return' || k.name === 'enter') {
+          const r = list[Math.min(at, list.length - 1)];
+          if (r?.kind === 'add') { tick(r); return true; }
+          finish([...picked.values()]);
+          scr.closeDrawer();
+          return true;
+        }
+        if (k.name === 'backspace') { filter = filter.slice(0, -1); return { at: 0 }; }
+        if (typeof str === 'string' && str.length === 1 && str > ' ' && !k.ctrl && !k.meta) { filter += str; return { at: 0 }; }
+        return false;
+      },
+      pick: () => undefined,
+      closed: () => finish(null),
+    });
+  });
+}
+
+/** Providers' model catalogs read in this run, for MODEL_CAPS_TTL_MS: the picker opens at once the second time. */
+const modelCapsCache = new Map<string, { at: number; caps: Array<{ id: string; chat: boolean; tools: boolean }> }>();
+const MODEL_CAPS_TTL_MS = 10 * 60_000;
+
+/** A provider's models with their capabilities: from the cache, else read (once more after a failure: the 0G router's catalog can take 9 s of the 10 s allowed). Rejects when both reads fail. */
+function cachedModelCaps(ag: AgenticID, provider: string): Promise<Array<{ id: string; chat: boolean; tools: boolean }>> {
+  const hit = modelCapsCache.get(provider);
+  if (hit && Date.now() - hit.at < MODEL_CAPS_TTL_MS) return Promise.resolve(hit.caps);
+  const read = (): Promise<Array<{ id: string; chat: boolean; tools: boolean }>> => ag.agent.listModelCaps({ provider });
+  return read().catch(() => read()).then((caps) => { modelCapsCache.set(provider, { at: Date.now(), caps }); return caps; });
+}
+
+/** The hosts a provider's key is used on: its preset's (credentials.ts), else its endpoints'. */
+function providerHosts(p: InferenceProvider): string[] {
+  const preset = CRED_PRESETS[p.id]?.hosts;
+  if (preset?.length) return preset;
+  return Object.values(p.endpoints ?? {}).flatMap((u) => { try { return u ? [new URL(u).hostname] : []; } catch { return []; } });
+}
+
+/**
+ * How to store a key that pays `provider`, as `cred set` arguments: its
+ * preset when there is one, else its endpoints' hosts with the header its
+ * wire format takes the key in (OpenAI's `Authorization: Bearer`,
+ * Anthropic's `x-api-key`). null: no host known. Exported for the tests.
+ */
+export function providerKeyArgs(p: InferenceProvider): { args: string[]; what: string; create?: string } | null {
+  const preset = CRED_PRESETS[p.id];
+  if (preset) return { args: [`preset=${p.id}`], what: preset.description, create: preset.create };
+  const hosts = providerHosts(p);
+  if (!hosts.length) return null;
+  const anthropic = p.formats.includes('anthropic') && !p.formats.includes('openai');
+  return { args: [`host=${hosts.join(',')}`, anthropic ? 'header=x-api-key: {v}' : 'header=Authorization: Bearer {v}'], what: `${p.name || p.id} API key` };
+}
+
+/** The owner credentials that can pay `provider`: ones filled into requests on its hosts. Exported for the tests. */
+export function credentialsFor(provider: InferenceProvider, defs: ReadonlyArray<{ name: string; hosts: string[]; use?: string }>): string[] {
+  const hosts = providerHosts(provider);
+  return defs.filter((d) => (d.use ?? 'inject') === 'inject' && !d.name.startsWith(MODEL_KEY_PREFIX) && d.hosts.some((h) => hosts.includes(h))).map((d) => d.name);
+}
+
+/**
+ * The subagent models chosen in the picker (subagentPicker) for the settings
+ * `doc`, under the Ink view: a tab per provider the attestor offers (the
+ * agent's own first), its models from the provider's catalog; ticked at
+ * first, the ones the settings name, else the main model's fast sibling
+ * (subagentSibling). Then a key for each other provider ticked: an owner
+ * credential that can pay it (asked which when several), else one stored
+ * now with the key the owner pastes (its preset's hosts); Enter leaves that
+ * provider out. Resolves to the list to write; null when the owner
+ * cancelled; undefined where there is no view to pick in (the caller fills
+ * in a default).
+ */
+async function chooseSubagentModels(ag: AgenticID, sealId: `0x${string}`, doc: SettingsDoc, ask: (q: string) => Promise<string>, agentUrl?: string): Promise<SubagentModel[] | null | undefined> {
+  const scr = activeInk;
+  if (!scr || outRedirect) return undefined;
+  const main = doc.provider ?? '0g-compute';
+  scr.status('reading the models and keys…');
+  let defs: Array<{ name: string; hosts: string[]; use?: string }> = [];
+  // Providers whose catalog could not be read (twice): their tab says so and takes a typed id.
+  const unread = new Set<string>();
+  let providers: InferenceProvider[];
+  let models: Array<string[] | null>;
+  try {
+    providers = await ag.agent.refreshProviders().catch(() => knownProviders);
+    if (!providers.some((p) => p.id === main)) providers = [...providers, { id: main, name: main, formats: [] } as InferenceProvider];
+    // Only providers sealed can route a subagent to: the ones built into it
+    // (sealed internal/inference/providers.json, the SDK's copy) and the
+    // agent's own. One the attestor published later (ghast) it knows no
+    // endpoint for, and leaves out ("not offered").
+    const routable = new Set([main, ...listInferenceProviders().map((p) => p.id)]);
+    providers = providers.filter((p) => routable.has(p.id));
+    providers = [...providers.filter((p) => p.id === main), ...providers.filter((p) => p.id !== main)];
+    [models, defs] = await Promise.all([
+      Promise.all(providers.map((p) => (p.modelCatalog
+        ? cachedModelCaps(ag, p.id).then((c) => c.filter((m) => m.chat && m.tools).map((m) => m.id), () => { unread.add(p.id); return null; })
+        : Promise.resolve(p.models?.length ? p.models.map((m) => m.id) : null)))),
+      ag.credentials.get(sealId).then((c) => c.definitions as typeof defs, () => []),
+    ]);
+  } finally {
+    scr.status(null);
+  }
+  const stored = Array.isArray((doc.others as Record<string, unknown> | undefined)?.subagentModels)
+    ? ((doc.others as Record<string, unknown>).subagentModels as SubagentModel[]) : null;
+  const mainIdx = providers.findIndex((p) => p.id === main);
+  const sibling = models[mainIdx] ? subagentSibling(doc.model, main, models[mainIdx]!.map((id) => ({ id, chat: true, tools: true }))) : null;
+  // What the settings name on a provider with no tab here (sealed could not route it) is not carried on.
+  const chosen = (stored ?? (sibling ? [{ provider: main, model: sibling }] : [])).filter((m) => providers.some((p) => p.id === m.provider));
+  const dropped = (stored ?? []).filter((m) => !providers.some((p) => p.id === m.provider));
+  if (dropped.length) say(`${dropped.map((m) => `${m.provider}/${m.model}`).join(', ')}: the agent's runtime cannot route a subagent to ${dropped.length === 1 ? 'that provider' : 'those providers'} (only ${[...new Set(providers.map((p) => p.id))].join(', ')}), so ${dropped.length === 1 ? 'it is' : 'they are'} left out\n`);
+  const tabs: PickerTab[] = providers.map((p, i) => {
+    const keys = p.id === main ? [] : credentialsFor(p, defs);
+    return {
+      provider: p.id,
+      models: models[i],
+      ...(p.id === main && doc.model ? { main: doc.model } : {}),
+      note: [p.id === main ? 'paid with the model key' : keys.length ? `key: ${keys.join(', ')}` : 'no key yet — asked after Enter',
+        unread.has(p.id) ? 'its model list could not be read — type a model id' : ''].filter(Boolean).join(' · '),
+    };
+  });
+  const picked = await subagentPicker(scr, { tabs, chosen, max: MAX_SUBAGENT_MODELS });
+  if (!picked) return null;
+  // A key for each other provider ticked.
+  const out: SubagentModel[] = [];
+  const pay = new Map<string, string | null>();
+  for (const p of [...new Set(picked.map((m) => m.provider))]) {
+    if (p === main) continue;
+    const def = providers.find((x) => x.id === p)!;
+    const before = stored?.find((m) => m.provider === p && m.credential)?.credential;
+    const fits = credentialsFor(def, defs);
+    if (before && fits.includes(before)) { pay.set(p, before); continue; }
+    if (fits.length === 1) { pay.set(p, fits[0]); continue; }
+    if (fits.length > 1) { pay.set(p, await askChoice(ask, `keys that pay ${p}`, `${p} key`, fits.map((id) => ({ id })), 0)); continue; }
+    const how = providerKeyArgs(def);
+    if (!how) {
+      say(`${p}: no key the subagents can use, and the provider registry names no host for it — its models are left out\n`);
+      pay.set(p, null);
+      continue;
+    }
+    let name = `${p}-subagents`;
+    for (let n = 2; defs.some((d) => d.name === name); n++) name = `${p}-subagents-${n}`;
+    try {
+      // What to paste is said when the prompt for it comes up (a failure before it asks nothing).
+      const io = credIO(ask);
+      const secret = io.secret;
+      io.secret = () => { say(`${p}: the subagents need a ${how.what}${how.create ? ` (get one at ${how.create})` : ''} — it is stored as the credential ${name}\n`); return secret(`${how.what} for the subagents (Enter skips ${p}, Ctrl-C cancels): `); };
+      await credOp(ag, sealId, ['set', name, ...how.args], io, agentUrl);
+      defs = [...defs, { name, hosts: providerHosts(def), use: 'inject' }];
+      pay.set(p, name);
+    } catch (e) {
+      if (isCancelled(e)) throw e;
+      const why = explainError(e).message;
+      // A set this SDK cannot read back (a web login, from a newer CLI): stored there, it is found here.
+      const unknown = /stored value is not the signed one|cannot be used/.test(why);
+      say(`${p}: no key stored — its models are left out (${why})${unknown ? `\n  the agent's credentials hold an entry this CLI cannot read (a web login): store the key with a CLI that has web logins — cred <agent> set ${name} ${how.args.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ')} — then /settings subagents finds it` : ''}\n`);
+      pay.set(p, null);
+    }
+  }
+  for (const m of picked) {
+    if (m.provider === main) { out.push({ provider: m.provider, model: m.model }); continue; }
+    const c = pay.get(m.provider);
+    if (c) out.push({ provider: m.provider, model: m.model, credential: c });
+  }
+  // Some left out for want of a key: nothing written without the owner's word.
+  const left = picked.filter((m) => !out.some((o) => o.provider === m.provider && o.model === m.model));
+  if (left.length) {
+    const rest = out.length ? out.map((m) => m.model).join(', ') : 'none (only the agent\'s own model)';
+    if (!(await askYesNo(ask, `${left.map((m) => `${m.provider}/${m.model}`).join(', ')} left out (no key). Write the rest — ${rest}? [y/N] `, false))) return null;
+  }
+  return out;
 }
 
 /** The shell ended from the Ink view (its last frame ends the line). */
@@ -2953,7 +3733,7 @@ function sealPrefixOf(sealId: string): string {
 // ── L1: manager REPL ─────────────────────────────────────────────────────────
 
 const L1_HELP =
-  'commands: list · use <id> · hello <id> [full] · call <id> · rate <id> · deploy · start/stop/reset <id> · settings <id> · cred <id> · status <id> · balance · deposit · withdraw · ack · login · whoami · doctor · providers · releases · help · quit';
+  'commands: list [--all] [--running] · use [id] · hello <id> [full] · call <id> · rate <id> · deploy · start/stop/reset <id> · settings <id> · cred <id> · status <id> · balance · deposit · withdraw · ack · login · whoami · doctor · providers · releases · help [command] · quit';
 
 /** A `·`-separated list wrapped to `width` between items, never inside one. */
 export function fitItems(text: string, width: number | undefined): string {
@@ -2970,8 +3750,13 @@ export function fitItems(text: string, width: number | undefined): string {
 }
 
 const L1_HELP_FULL = `manager commands
-  list                    agents on this attestor (* = owned by your wallet)
-  use <agentId|sealId>    enter YOUR agent's session — works in ANY phase
+  list [--all] [--running]
+                          your agents on this attestor, the running first; with
+                          --all every agent on it (* = owned by your wallet);
+                          with --running only the running ones
+  use [agentId|sealId]    enter YOUR agent's session — works in ANY phase;
+                          bare (or Ctrl-O at the framed prompt): pick one of
+                          your agents, ↑↓ and Enter
   hello <agentId|sealId> [full]
                           any agent's public /hello: identity, serve-proof
                           verification, its services one per line and its
@@ -3042,7 +3827,8 @@ const L1_HELP_FULL = `manager commands
                           key (Enter keeps the current value; secrets echo *)
   whoami                  show attestor / wallet / the providers with a model
                           key on this machine / ack status
-  help                    this text
+  help [command|all]      the commands by group; one command's entry; all of
+                          them
   quit                    exit (Ctrl-C twice also works)
 At a question a command asks (a value, an amount, a confirmation), Ctrl-C or
 Esc cancels it and the command.`;
@@ -3051,6 +3837,165 @@ Esc cancels it and the command.`;
  *  Exported for the tests. */
 export function managerHelp(width?: number): string {
   return fitHelp(L1_HELP_FULL, width);
+}
+
+/** The manager's commands by group, as `help` lists them. */
+const L1_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
+  ['agents', 'list [--all] [--running] · use [id] · status <id> · deploy · start/stop/reset <id> · retry <id> · settings <id> · cred <id> · clone <id> · transfer <id> <to>'],
+  ['others', 'hello <id> · call <id> · rate <id> · authorizer <id> · grant/revoke <id> <buyer>'],
+  ['money', 'balance · deposit · withdraw'],
+  ['setup', 'login · whoami · ack · doctor · providers · releases · quit'],
+];
+
+/** `help`: the commands by group, a group's commands wrapped under it, and how to read one command. Exported for the tests. */
+export function managerHelpShort(width?: number): string {
+  const w = width ?? 200;
+  const lines: string[] = [];
+  for (const [group, items] of L1_HELP_GROUPS) {
+    fitItems(items, Math.max(24, w - 10)).split('\n').forEach((l, i) => lines.push(`${i ? ' '.repeat(10) : `  ${group.padEnd(8)}`}${l.replace(/^ {2}/, '')}`));
+  }
+  lines.push('', fitItems('help <command>: what one does · help all: every command', w));
+  return lines.join('\n');
+}
+
+/** The entries of a full help text for one command (`list`, `/files`): its lines, or null. */
+function helpEntries(full: string, cmd: string): string | null {
+  const out: string[] = [];
+  let on = false;
+  for (const l of full.split('\n')) {
+    const head = /^ {2}(\S+)/.exec(l);
+    // `start/stop/reset` names three; a session command is named with or without its slash.
+    if (head) on = head[1].split(/(?<=\w)\//).some((w) => w === cmd || w === `/${cmd}` || `/${w}` === cmd);
+    else if (!/^ {3,}\S/.test(l)) on = false;
+    if (on) out.push(l);
+  }
+  return out.length ? out.join('\n') : null;
+}
+
+/** `help <command>`: that command's entry (entries) of the full text, null for none. Exported for the tests. */
+export function managerHelpFor(cmd: string, width?: number): string | null {
+  const e = helpEntries(L1_HELP_FULL, cmd);
+  return e ? fitHelp(e, width) : null;
+}
+
+/** A session's commands by group, as `/help` lists them. */
+const L2_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
+  ['chat', '/sessions · /think · /clear · /compact · /attach · /files · /download · /inbox'],
+  ['agent', '/hello · /settings · /cred · /balance · /topup · /start · /stop · /reset · /restart'],
+  ['work', '/activities · /tasks · /result · /steps · /output · /cancel · /schedules'],
+  ['logs', '/agentlog · /startuplog · /signatures'],
+  ['move', '/use [id] · /back · /quit'],
+];
+
+/** A session's `/help`: what typing does, the commands by group, and how to read one. Exported for the tests. */
+export function sessionHelpShort(width?: number): string {
+  const w = width ?? 200;
+  const lines = [fitItems('type to chat · Esc stops a turn · Enter during a turn steers it, Tab queues · Ctrl-O: the files the agent left', w), ''];
+  for (const [group, items] of L2_HELP_GROUPS) {
+    fitItems(items, Math.max(24, w - 10)).split('\n').forEach((l, i) => lines.push(`${i ? ' '.repeat(10) : `  ${group.padEnd(8)}`}${l.replace(/^ {2}/, '')}`));
+  }
+  lines.push('', fitItems('/help <command>: what one does · /help all: everything', w));
+  return lines.join('\n');
+}
+
+/** Rows of the manager's home: at most this many of the owner's agents. */
+const HOME_AGENTS = 8;
+
+/** One of the owner's agents as the manager shows it (the home, the Ctrl-O drawer). */
+export interface HomeAgent { agentId: bigint | string | null; sealId: string; phase: string; framework: string | null; name: string | null; /** Its container's last report to the attestor (ISO). */ reportAt?: string | null }
+
+/** A running agent whose container has not reported for longer than this is shown as quiet: sealed reports every 5 min (its heartbeat), and the attestor calls it stopped only after 15 min and a look at its sandbox. */
+const QUIET_AFTER_MS = 7 * 60_000;
+
+/** Minutes since a running agent's container last reported, once past QUIET_AFTER_MS; null otherwise. Exported for the tests. */
+export function quietMinutes(phase: string, reportAt: string | null | undefined, now: number = Date.now()): number | null {
+  if (phase !== 'running' || !reportAt) return null;
+  const at = Date.parse(reportAt);
+  if (!Number.isFinite(at) || now - at <= QUIET_AFTER_MS) return null;
+  return Math.floor((now - at) / 60_000);
+}
+
+/** An agent's phase as a mark and its colour (SGR). */
+const PHASE_MARK: Record<string, readonly [string, string]> = { running: ['●', '32'], deploying: ['●', '33'], failed: ['●', '31'], offline: ['○', '31'], stopped: ['○', '90'] };
+const PHASE_RANK: Record<string, number> = { running: 0, deploying: 1, failed: 2, stopped: 3, offline: 4 };
+
+/** What `use` takes for an agent: its id, or (before its mint) its sealId. */
+function agentRef(r: HomeAgent): string { return r.agentId != null ? String(r.agentId) : r.sealId; }
+/** What the manager shows for it: its id, or its sealId's start. */
+function agentLabel(r: HomeAgent): string { return r.agentId != null ? String(r.agentId) : `${r.sealId.slice(0, 10)}…`; }
+
+/** The owner's agents in the manager's order: running first, then deploying, failed, stopped, offline; the newest first within each. Exported for the tests. */
+export function sortAgents<T extends HomeAgent>(rows: readonly T[]): T[] {
+  const n = (r: HomeAgent): number => (r.agentId == null ? Number.MAX_SAFE_INTEGER : Number(r.agentId));
+  return [...rows].sort((a, b) => (PHASE_RANK[a.phase] ?? 5) - (PHASE_RANK[b.phase] ?? 5) || n(b) - n(a));
+}
+
+/** One agent on one row: its mark (coloured by phase), id, name, framework and phase. Exported for the tests. */
+export function agentRow(r: HomeAgent, o: { width: number; colors: boolean; idWidth?: number; now?: number }): string {
+  // Running, but its container has gone quiet: said, the mark in yellow.
+  const quiet = quietMinutes(r.phase, r.reportAt, o.now);
+  const [mark, color] = quiet !== null ? ['●', '33'] : PHASE_MARK[r.phase] ?? ['○', '90'];
+  const id = agentLabel(r);
+  const idW = Math.max(o.idWidth ?? 0, textCols(id));
+  const phase = quiet !== null ? `running · quiet ${quiet} min` : cleanCell(r.phase);
+  const pad = (t: string, w: number): string => t + ' '.repeat(Math.max(0, w - textCols(t)));
+  const nameW = Math.max(6, Math.min(28, o.width - (2 + idW + 2 + 2 + 11 + 2 + textCols(phase))));
+  const name = fitRow(cleanCell(r.name ?? '') || '(no name)', nameW);
+  return `${o.colors ? `\u001b[${color}m${mark}\u001b[0m` : mark} ${pad(id, idW)}  ${pad(name, nameW)}  ${pad(fitRow(cleanCell(r.framework ?? '-'), 11), 11)}  ${phase}`.replace(/ +$/, '');
+}
+
+/** The manager's home: the owner's agents, the running first, at most `max` of them, and how many more. Exported for the tests. */
+export function homeRows(rows: readonly HomeAgent[] | null, o: { width: number; colors: boolean; max: number }): string[] {
+  if (!rows) return ['your agents: could not read them — `list` tries again'];
+  if (!rows.length) return ['no agents yet — `deploy` creates one'];
+  const sorted = sortAgents(rows);
+  const shown = sorted.slice(0, o.max);
+  const running = rows.filter((r) => r.phase === 'running').length;
+  const idWidth = Math.max(...shown.map((r) => textCols(agentLabel(r))));
+  const head = `your agents (${rows.length}${running ? ` · ${running} running` : ''})`;
+  const out = [o.colors ? `\u001b[1m${head}\u001b[0m` : head, ...shown.map((r) => agentRow(r, { ...o, idWidth }))];
+  const more = rows.length - shown.length;
+  if (more > 0) out.push(o.colors ? `\u001b[2m… ${more} more — list\u001b[0m` : `… ${more} more — list`);
+  return out;
+}
+
+/** What the wallet's card shows besides who: read on start, after each command, every minute (managerRepl readMine). */
+export interface WalletCardData { nativeWei?: bigint; prepaidWei?: bigint; availableWei?: bigint; costPerMinWei?: bigint; running?: number; total?: number }
+
+/**
+ * The wallet's card, pinned at the manager's foot: the wallet and the
+ * attestor, whether the trust root is acknowledged, the wallet's balance and
+ * the prepaid sandbox balance with about how long it lasts the agents
+ * running now, and what needs the owner (a prepaid balance that runs out
+ * within 2 h, no model key, the notices). Exported for the tests.
+ */
+export function walletCardView(o: { host: string; wallet: string | null; ack: string; modelKey: boolean; notices: readonly string[]; data: WalletCardData; stale?: boolean }): InkCard {
+  const d = o.data;
+  const title = `${o.wallet ? `wallet ${o.wallet.slice(0, 6)}…${o.wallet.slice(-4)}` : 'no wallet'} · ${o.host || 'no attestor'}`;
+  let status = 'ready';
+  let tone: InkCard['tone'] = 'ok';
+  if (!o.host || !o.wallet) { status = 'login'; tone = 'warn'; }
+  else if (o.ack === 'ok') status = 'ack ok';
+  else if (/MISSING/.test(o.ack)) { status = 'trust root not acknowledged — ack'; tone = 'warn'; }
+  else if (o.ack) { status = `ack ${o.ack}`; tone = 'idle'; }
+  const money: string[] = [];
+  if (d.nativeWei !== undefined) money.push(`wallet ${cardOg(d.nativeWei)}`);
+  let runwayMin: number | null = null;
+  if (d.prepaidWei !== undefined) {
+    // What can be spent: the provider's available balance (the prepaid less what is owed or queued) when read.
+    const spendable = d.availableWei ?? d.prepaidWei;
+    const burn = (d.costPerMinWei ?? 0n) * BigInt(d.running ?? 0);
+    runwayMin = burn > 0n ? Number(spendable / burn) : null;
+    money.push(`prepaid ${cardOg(d.prepaidWei)}${d.availableWei !== undefined && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${runwayMin !== null ? ` ≈ ${runwayText(runwayMin)}` : ''}`);
+  }
+  const alerts: string[] = [];
+  if (o.stale) alerts.push('the attestor did not answer — balances as last read');
+  if (d.availableWei !== undefined && d.availableWei < SPENDABLE_MIN_WEI) alerts.push('the sandbox balance is spent (all of the prepaid is owed or queued): sandboxes can be stopped — deposit');
+  else if (runwayMin !== null && runwayMin < 120) alerts.push(`the prepaid balance lasts about ${runwayText(runwayMin)} more at this rate — deposit`);
+  if (o.wallet && o.host && !o.modelKey) alerts.push('no model key — login adds one (deploy and reset need it)');
+  alerts.push(...o.notices);
+  const none = o.wallet && o.host ? 'balances not read yet' : 'login sets the attestor and your owner key';
+  return { title, status, tone, money: money.join(' · ') || none, alerts };
 }
 
 async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<string>, irq: Interrupt): Promise<void> {
@@ -3074,9 +4019,50 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
   const hasApiKey = modelKey === 'set';
   const wallet = key ? await addressOf(key).catch(() => '(malformed key — run `login`)') : null;
   const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
-  // Pixel splash (the avatar generator's panda) when the terminal can show
-  // it; the plain box otherwise (pipes, NO_COLOR, dumb terminals).
-  if (process.stdout.isTTY && !process.env.NO_COLOR) {
+  // On a terminal that can show it, the manager is framed like an agent's
+  // session (inkView.ts): its home (the owner's agents) on a screen of its
+  // own, the wallet's card pinned above the input, the attestor on it
+  // (managerHome, walletCardView). Elsewhere (pipes, AGENTDNA_INK=off, a small
+  // terminal) the banner and readline's prompt, with the attestor in it.
+  const framed = inkWanted();
+  const host = (): string => hostOf(ctx.env.attestorUrl);
+  // The owner's agents and the wallet's balances, read for the home and the
+  // card: on start, after each command, every minute while the prompt is up.
+  const mine: { rows: HomeAgent[] | null; data: WalletCardData; readAt: number; stale: boolean; reading: Promise<void> | null } = { rows: null, data: {}, readAt: 0, stale: false, reading: null };
+  const readMine = (): Promise<void> => {
+    if (mine.reading) return mine.reading;
+    mine.reading = (async () => {
+      if (!(ctx.env.privateKey ?? loadKey()) || !ctx.env.attestorUrl) return;
+      try {
+        const ag = await withWallet(ctx);
+        const [rows, est, native, avail] = await Promise.all([
+          ag.agent.listMyDeployments(),
+          ag.agent.estimateCosts().catch(() => null),
+          ag.nativeBalance().catch(() => null),
+          availableBalance(ag),
+        ]);
+        rememberAgentIds(rows);
+        noteRunning(rows);
+        mine.rows = rows.map(homeAgentOf);
+        const running = rows.filter((r) => r.phase === 'running').length;
+        mine.data = { nativeWei: native ?? undefined, prepaidWei: est?.prepaidBalanceWei ?? undefined, availableWei: avail ?? undefined, costPerMinWei: est?.costPerMinWei, running, total: rows.length };
+        mine.stale = false;
+      } catch {
+        mine.stale = true;
+      } finally {
+        mine.readAt = Date.now();
+        mine.reading = null;
+        managerInk?.refresh();
+      }
+    })();
+    return mine.reading;
+  };
+  if (framed) {
+    await openManagerInk(agentsEntered > 0 ? 'clear' : 'start', () => { void readMine(); });
+    managerInk?.status('connecting…');
+  } else if (process.stdout.isTTY && !process.env.NO_COLOR) {
+    // Pixel splash (the avatar generator's panda) when the terminal can show
+    // it; the plain box otherwise (pipes, NO_COLOR, dumb terminals).
     const art = pandaLines();
     const caption = ['', '', '', '   \x1b[1m0G AgentDNA\x1b[0m', '   interactive shell', '', '', ''];
     say('\n');
@@ -3096,7 +4082,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
   // The update hint and the release notice print after the banner block,
   // not inside it; `out` wraps what the banner prints at the terminal's width.
   const notices: string[][] = [];
-  say(`  attestor   ${ctx.env.attestorUrl ?? '(unset)'}\n`);
+  if (!framed) say(`  attestor   ${ctx.env.attestorUrl ?? '(unset)'}\n`);
   {
     const started = Date.now();
     // Each way the read can fail says which: the attestor did not answer,
@@ -3125,14 +4111,18 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
     noticeAbort.abort();
     if (due) { notices.push(due.lines); due.shown(); }
   }
-  say(`  wallet     ${wallet ? (wallet.startsWith('0x') ? short(wallet) : wallet) : '(none)'}\n`);
-  say(`  model key  ${modelKey}\n`);
-  if (ack) say(`  ack        ${ack}\n`);
-  say('\n');
-  for (const lines of notices) {
-    for (const l of lines) say(`  ${l}\n`);
+  const walletText = wallet ? (wallet.startsWith('0x') ? short(wallet) : wallet) : '(none)';
+  // What the card says of the wallet and the model key: as `login` leaves them.
+  let cardWallet = wallet && wallet.startsWith('0x') ? wallet : null;
+  let cardModelKey = hasApiKey;
+  if (!framed) {
+    say(`  wallet     ${walletText}\n`);
+    say(`  model key  ${modelKey}\n`);
+    if (ack) say(`  ack        ${ack}\n`);
     say('\n');
   }
+  // On the card: the first line of each notice (the update hint, a release notice); printed whole below.
+  const cardNotices = notices.map((lines) => cleanCell(lines[0] ?? '').trim()).filter(Boolean);
   const hello = !ctx.env.attestorUrl || !key
     ? 'first run? type `login` — one guided setup for the attestor + keys'
     : !hasApiKey
@@ -3140,28 +4130,87 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       // configured user over an optional item (feedback.md F8).
       ? '`help` commands · `use <id>` chat · (no model key — `login` adds one when you deploy)'
       : '`help` commands · `use <id>` chat · Esc interrupts a turn';
-  say(`  ${hello}\n\n`);
+  /** The manager's view comes up (on start, back from an agent): the card, and the home on a screen of its own. */
+  const showHome = async (): Promise<void> => {
+    if (!managerInk) return;
+    const scr = managerInk;
+    scr.context = {
+      agent: () => 'manager',
+      counts: () => (mine.data.total !== undefined ? `${mine.data.running ?? 0} of ${mine.data.total} running` : ''),
+      card: () => walletCardView({ host: host(), wallet: cardWallet, ack, modelKey: cardModelKey, notices: cardNotices, data: mine.data, stale: mine.stale }),
+      keys: () => 'Tab completes · help · Ctrl-O picks an agent',
+    };
+    scr.status('reading your agents…');
+    await Promise.race([readMine(), new Promise((r) => setTimeout(r, 8000).unref())]);
+    scr.status(null);
+    const paint = { width: scr.rowWidth(), colors: !process.env.NO_COLOR };
+    const b = (t: string): string => (paint.colors ? `\u001b[1m${t}\u001b[0m` : t);
+    // Who and where (the wallet, the attestor, the trust root, a missing model key) are on the card.
+    scr.block([`${b('0G AgentDNA')} · interactive shell`]);
+    for (const lines of notices) scr.block(lines);
+    if (!ctx.env.attestorUrl || !key || !hasApiKey) scr.block([hello]);
+    else scr.block(homeRows(mine.rows, { ...paint, max: HOME_AGENTS }));
+  };
+  if (framed && managerInk) {
+    await showHome();
+  } else {
+    for (const lines of notices) {
+      for (const l of lines) say(`  ${l}\n`);
+      say('\n');
+    }
+    say(`  ${hello}\n\n`);
+  }
   // Prefill the completion id cache in the background: without it, `use
   // <Tab>` is dead until the first list/balance/agent op of the session.
   // Fire-and-forget — a slow attestor costs the completions, never the prompt.
   if (key && ctx.env.attestorUrl) {
-    withWallet(ctx).then((ag) => {
-      ag.agent.listMyDeployments().then(rememberAgentIds).catch(() => { /* completions only */ });
-      prefetchModelIds(ag); // so `model=<Tab>` has the catalog ready
-    }).catch(() => { /* completions only */ });
+    if (!framed) void readMine();
+    withWallet(ctx).then((ag) => prefetchModelIds(ag)).catch(() => { /* completions only */ });
   }
+  /** Your agents in a drawer over the input (Ctrl-O, a bare `use`): the one taken, or null. */
+  const pickAgent = (): Promise<string | null> => {
+    if (!managerInk) return Promise.resolve(null);
+    if (!mine.rows || Date.now() - mine.readAt > 10_000) void readMine();
+    return agentDrawer(managerInk, { rows: () => mine.rows, note: () => (mine.reading && !mine.rows ? 'reading…' : mine.stale ? 'the attestor did not answer' : '') });
+  };
   // While a command runs the keyboard is set aside (keysAside): a key typed
   // during a transaction or a wait is neither echoed into the output nor
   // kept as the start of the next command; a question the command asks
   // takes keys as usual. Given back before each prompt.
   let keysBackAtPrompt: (() => void) | null = null;
+  const baseAsk = ask;
   for (;;) {
     keysBackAtPrompt?.();
     keysBackAtPrompt = null;
     activeCompletions = L1_WORDS;
     activeArgs = L1_ARGS;
     sessionSealId = null;
-    const line = (await ((ask as Ask).main ?? ask)(`\n0g-agentdna [${hostOf(ctx.env.attestorUrl)}]> `)).trim();
+    // Back from an agent: the manager's view again, on a new screen.
+    if (framed && !managerInk) {
+      await openManagerInk('clear', () => { void readMine(); });
+      await showHome();
+    }
+    ask = managerInk?.ask ?? baseAsk;
+    // The card after a command (a deposit, a start): read again.
+    if (managerInk && Date.now() - mine.readAt > 3000) void readMine();
+    let line: string;
+    try {
+      if (managerInk) {
+        const scr = managerInk;
+        onCtrlO = () => { void pickAgent().then((id) => { if (id && managerInk === scr) scr.submit(`use ${id}`); }); };
+        line = (await scr.ask.message!(INK_PROMPT)).text.trim();
+      } else {
+        line = (await ((ask as Ask).main ?? ask)(`\n0g-agentdna [${host()}]> `)).trim();
+      }
+    } catch (e) {
+      // The input closed (Ctrl-D): the view goes first, the terminal is the shell's again.
+      await closeManagerInk();
+      throw e;
+    } finally {
+      onCtrlO = null;
+    }
+    // Under the framed view a bare Enter reads the card again (it shows the account).
+    if (!line && managerInk) { void readMine(); continue; }
     // Bare Enter refreshes the account status — the L1 analog of L2's
     // bare-Enter agent refresh.
     // Quote-aware, so a value with a space in it (`settings 286
@@ -3170,8 +4219,19 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
     setAgentAtHand(cmd === 'cred' || cmd === 'settings' ? args[0] ?? null : null);
     if (cmd !== 'quit' && cmd !== 'exit') keysBackAtPrompt = keysAside();
     try {
-      if (cmd === 'quit' || cmd === 'exit') return;
-      if (cmd === 'help') { say(`${managerHelp(termWidth())}\n`); continue; }
+      if (cmd === 'quit' || cmd === 'exit') { await closeManagerInk(); return; }
+      if (cmd === 'help') {
+        // By group; one command's entry; every one.
+        const topic = args[0];
+        const w = termWidth();
+        if (!topic) say(`${managerHelpShort(w)}\n`);
+        else if (topic === 'all') say(`${managerHelp(w)}\n`);
+        else {
+          const one = managerHelpFor(topic, w);
+          say(one ? `${one}\n` : `no command ${cleanCell(topic)} — \`help\` lists them\n`);
+        }
+        continue;
+      }
 
       if (cmd === 'login' || cmd === 'config') {
         // Guided setup. The attestor URL is required; the owner key is
@@ -3225,7 +4285,10 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
               ctx.env.privateKey = k;
               ctx.env.privateKeySource = 'file';
               saved.push('the owner key');
-              say(`  wallet ${await addressOf(k)}\n`);
+              cardWallet = await addressOf(k);
+              mine.rows = null;
+              mine.data = {};
+              say(`  wallet ${cardWallet}\n`);
               break;
             }
           }
@@ -3249,6 +4312,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             if (api) { saveApiKey(id, api); saved.push(`the ${id} key`); }
           }
           withKey = knownProviders.map((provider) => provider.id).filter((id) => configuredInferenceKey(id));
+          cardModelKey = withKey.length > 0;
           if (!only) {
             // New agents default to a provider there is a key for.
             if (withKey.length > 1) preferred = await pickInferenceProvider(ask, withKey.includes(preferred) ? preferred : withKey[0], withKey, 'default provider for new agents');
@@ -3296,15 +4360,16 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         rememberAgentIds(rows);
         const running = rows.filter((r) => r.phase === 'running').length;
         const burnPerMin = est.costPerMinWei * BigInt(running);
-        const runway = burnPerMin > 0n && est.prepaidBalanceWei != null ? Number(est.prepaidBalanceWei / burnPerMin) : null;
+        // On what can be spent (the available balance) when the provider says it.
+        const spendable = eff ? eff.availableWei : est.prepaidBalanceWei;
+        const runway = burnPerMin > 0n && spendable != null ? Number(spendable / burnPerMin) : null;
         moneyBlock(est.prepaidBalanceWei, eff, effErr);
         if (detail && detail.pendingRefund > 0n) {
-          say(`pending refund    : ${og(detail.pendingRefund)} (unlocks ${new Date(Number(detail.refundUnlockAt) * 1000).toLocaleString()} — claim with \`withdraw\`)\n`);
+          say(`pending refund  ${og(detail.pendingRefund)} (unlocks ${new Date(Number(detail.refundUnlockAt) * 1000).toLocaleString()} — claim with \`withdraw\`)\n`);
         }
-        say(`running agents    : ${running}  (× ${og(est.costPerMinWei)}/min each)\n`);
-        say(`burn rate         : ${og(burnPerMin)}/min\n`);
-        say(`runway            : ${runway == null ? (running === 0 ? '∞ (nothing running)' : 'n/a') : `~${runway} min`}\n`);
-        say('add funds with `deposit [amount OG]` · withdraw with `withdraw [amount OG]`\n');
+        say(`running         ${running} agent${running === 1 ? '' : 's'} × ${og(est.costPerMinWei)}/min = ${og(burnPerMin)}/min\n`);
+        say(`runway          ${runway == null ? (running === 0 ? 'nothing running' : 'n/a') : runway === 0 ? 'none — nothing left to spend; sandboxes can be stopped until you deposit' : `about ${runwayText(runway)}`}\n`);
+        say('`deposit [OG]` adds funds · `withdraw [OG]` takes them back\n');
         continue;
       }
 
@@ -3411,7 +4476,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             if (!dRes.ok) throw dRes.e;
             const d = dRes.r;
             const effNote = eff && eff.availableWei < eff.balanceWei
-              ? ` — AVAILABLE ${og(eff.availableWei)} (${og(eff.outstandingDebtWei + eff.pendingSettlementWei + eff.reservedWei)} owed/queued off-chain)`
+              ? ` — available ${og(eff.availableWei)} (${og(eff.outstandingDebtWei + eff.pendingSettlementWei + eff.reservedWei)} owed or queued)`
               : '';
             out(`balance     ${og(d.balance)} prepaid${d.pendingRefund > 0n ? ` (+${og(d.pendingRefund)} pending refund)` : ''}${effNote}\n`);
           } catch { /* serving not configured — skip the line */ }
@@ -3438,16 +4503,21 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       }
 
       if (cmd === 'list') {
-        // Public listing — no wallet needed. Minted rows carry owner (chain-
-        // public via ownerOf); "mine" marks still come from the owner-signed
-        // listing so unminted rows attribute correctly too.
-        const extra = args.filter((a) => a !== '--mine' && a !== 'mine');
+        // Your agents by default (the owner-signed listing, the running
+        // first); --all: the public listing, every agent on this attestor,
+        // yours marked. Minted rows carry owner (chain-public via ownerOf);
+        // "mine" marks still come from the owner-signed listing so unminted
+        // rows attribute correctly too. --mine is the default's old name.
+        // --running: of those, the running ones only.
+        const extra = args.filter((a) => !['--mine', 'mine', '--all', 'all', '--running', 'running'].includes(a));
         if (extra.length) {
           say(/^(?:\d+|0x[0-9a-fA-F]{8,64})$/.test(extra[0])
-            ? `usage: list [--mine] — one agent's details: status ${cleanCell(extra[0])}\n`
-            : 'usage: list [--mine]\n');
+            ? `usage: list [--all] [--running] — one agent's details: status ${cleanCell(extra[0])}\n`
+            : 'usage: list [--all] [--running]\n');
           continue;
         }
+        const runningOnly = args.includes('--running') || args.includes('running');
+        const isRunning = (r: { phase: string }): boolean => r.phase === 'running';
         let key = ctx.env.privateKey ?? loadKey() ?? undefined;
         let ag: AgenticID;
         try {
@@ -3460,8 +4530,9 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           key = undefined;
           ag = await clientFor(ctx, false);
         }
-        const mineOnly = args.includes('--mine') || args.includes('mine');
-        if (mineOnly && !key) { say('list --mine needs a wallet — run `login` first\n'); continue; }
+        let mineOnly = !(args.includes('--all') || args.includes('all'));
+        // No wallet: no agents of yours to list — every agent, said so.
+        if (mineOnly && !key) { say('(no owner key: every agent on this attestor — `login` to see yours)\n'); mineOnly = false; }
         // The two listings are independent — fetch them in parallel. The
         // owner-signed rows carry `owner` for UNMINTED rows too (the public
         // tier shows it only once minted); keyed by sealId for the table.
@@ -3478,20 +4549,31 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           if (mineOnly) { say('could not fetch your owner-signed listing — try again or check the attestor\n'); continue; }
           say('warning: owner listing unavailable — showing unmarked rows\n');
         }
-        const shown = mineOnly ? rows.filter((r) => mine?.has(r.sealId)) : rows;
-        if (!shown.length) { out(mineOnly ? 'no agents owned by this wallet here\n' : 'no agents on this attestor\n'); continue; }
+        const yours = mineOnly ? sortAgents(rows.filter((r) => mine?.has(r.sealId))) : rows;
+        const shown = runningOnly ? yours.filter(isRunning) : yours;
+        // What the view leaves out, to say under it: the running agents of
+        // others (with --running), every agent of others (without).
+        const others = mineOnly ? (runningOnly ? rows.filter(isRunning) : rows).length - shown.length : 0;
+        const otherNote = runningOnly ? `${others} running on this attestor, not yours — list --all --running` : `${others} on this attestor, not yours — list --all`;
+        if (!shown.length) {
+          if (!runningOnly) out(mineOnly ? `no agents owned by this wallet here${rows.length ? ` (${rows.length} on this attestor — list --all)` : ''}\n` : 'no agents on this attestor\n');
+          else if (mineOnly) out(`none of your agents is running${yours.length ? ` (${yours.length} of yours — list)` : ''}${others ? ` · ${otherNote}` : ''}\n`);
+          else out(`no agent is running on this attestor${rows.length ? ` (${rows.length} in all — list --all)` : ''}\n`);
+          continue;
+        }
         // From the full public listing, as in `list`: a --mine view must not
         // strip the annotation off a child whose parent it hides.
         const sealToAgent = sealToAgentMap(rows);
         // The owner tier carries owner and agentSeal for UNMINTED rows too.
         const merged = shown.map((r) => {
           const own = mine?.get(r.sealId);
-          return { row: { ...r, agentSeal: own?.agentSeal ?? r.agentSeal }, owner: own?.owner ?? r.owner, mark: own ? '*' : ' ' };
+          return { row: { ...r, agentSeal: own?.agentSeal ?? r.agentSeal }, owner: own?.owner ?? r.owner, mark: own && !mineOnly ? '*' : ' ' };
         });
         const layout = listLayout(termWidth(), 2, ownerColumnWidth(merged.map((m) => m.owner), sealToAgent));
         out(renderListHeader(layout));
         for (const m of merged) out(renderListRow(m.row, m.owner, m.mark, sealToAgent, layout));
-        if (mine && !mineOnly) say('(* = owned by your wallet · `list --mine` filters to them)\n');
+        if (mine && !mineOnly) say(`(* = owned by your wallet · \`${runningOnly ? 'list --running' : 'list'}\` alone lists only them)\n`);
+        else if (others > 0) say(`(${others} more ${otherNote.replace(/^\d+ /, '')})\n`);
         continue;
       }
 
@@ -3804,6 +4886,17 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         let ticket: SavedProof;
         if (tickets.length === 1) {
           ticket = tickets[0];
+        } else if (activeInk && !outRedirect) {
+          // Under the Ink view: in a drawer.
+          const i = await choiceDrawer(activeInk, {
+            title: `which interaction are you rating? (${tickets.length} tickets for agent ${row.agentId})`,
+            rows: tickets.map((e) => ({
+              label: `${cleanCell(e.task.method)} ${cleanCell(e.task.uri)}`,
+              detail: `${new Date(e.capturedAt * 1000).toLocaleTimeString()} · expires ${new Date(e.deadline * 1000).toLocaleTimeString()}`,
+            })),
+          });
+          if (i === null) { say('cancelled\n'); continue; }
+          ticket = tickets[i];
         } else {
           say(`you hold ${tickets.length} tickets for agent ${row.agentId}:\n`);
           tickets.forEach((e, i) => {
@@ -3872,9 +4965,21 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       }
 
       if (cmd === 'use' || cmd === 'link') {
-        if (!args[0]) { say('usage: use <agentId|sealId>\n'); continue; }
+        let ref = args[0];
+        if (!ref) {
+          // Bare: pick one of your agents (the framed view's drawer); at
+          // readline's prompt, your agents and the usage.
+          if (!managerInk) {
+            await readMine();
+            for (const r of homeRows(mine.rows, { ...plainPaint(), max: HOME_AGENTS })) term(`${r}\n`);
+            say('usage: use <agentId|sealId>\n');
+            continue;
+          }
+          ref = (await pickAgent()) ?? '';
+          if (!ref) continue;
+        }
         const ag = await withWallet(ctx);
-        const s = await attach(ag, requireAttestorUrl(ctx.env), args[0], ask);
+        const s = await attach(ag, requireAttestorUrl(ctx.env), ref, ask);
         await keysBack(() => enterSession(s, ask, irq, ctx)); // the session's keys are its own
         continue;
       }
@@ -3887,8 +4992,9 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         continue;
       }
 
+      // One line: the nearest command, and where the rest are.
       const near = didYouMean(cmd, L1_WORDS.map((w) => w.trim()));
-      say(`unknown command: ${cleanCell(cmd)}${near ? ` — did you mean \`${near}\`?` : ''}\n${fitItems(L1_HELP, termWidth() ?? 80)}\n`);
+      say(`unknown command: ${cleanCell(cmd)}${near ? ` — did you mean \`${near}\`?` : ''} · \`help\` lists the commands\n`);
     } catch (e) {
       // Keep the REPL alive on operational errors: one or two plain lines
       // and the remedy, never a raw HTTP body or a viem dump (plain.ts).
@@ -3988,6 +5094,18 @@ async function settingsOp(
   // A document with no model is the one the container hard-fails on and
   // last-known-good cannot cover — refuse before signing, and say so.
   assertModelPresent(next, current !== null);
+  // Subagents turned on with no models named: the owner picks them (the Ink
+  // view), else the main model's fast sibling; the agent picks among them
+  // and its own model per helper.
+  const nextOthers = next.others && typeof next.others === 'object' && !Array.isArray(next.others) ? next.others as Record<string, unknown> : null;
+  const wasOn = (current?.others as Record<string, unknown> | undefined)?.subagents === true;
+  if (ask && nextOthers?.subagents === true && !wasOn && !('subagentModels' in nextOthers)) {
+    const picked = await chooseSubagentModels(ag, sealId, next, ask, serveBase);
+    if (picked === null) { out('cancelled — nothing written\n'); return current; }
+    if (picked) next.others = { ...nextOthers, subagentModels: picked };
+  }
+  const filled = await fillSubagentModels(current, next, (provider) => ag.agent.listModelCaps({ provider }));
+  if (filled) out(`${filled}\n`);
   assertSubagentDefaultOffered(next);
   await assertModelFitsFramework(assignments, next, framework, (provider) => ag.agent.listModelCaps({ provider }));
   const providerChanged = changesProvider(current, next);
@@ -4416,7 +5534,8 @@ function askSecret(ask: (q: string) => Promise<string>, prompt: string): Promise
   // writes the answer to the transcript masked.
   const ink = activeInk;
   if (ink) {
-    return ink.secret(() => ask(prompt)).then((ans) => {
+    const afterShown = (ask as Ask).afterShown;
+    return ink.secret(() => (afterShown ? afterShown(prompt) : ask(prompt))).then((ans) => {
       const hist = ink.editor.history;
       for (let i = hist.length - 1; i >= 0; i--) if (ans && hist[i] === ans) hist.splice(i, 1);
       return ans;
@@ -4529,6 +5648,19 @@ export async function askChoice(
   options: ReadonlyArray<{ id: string; name?: string }>,
   defaultIndex: number,
 ): Promise<string> {
+  // Under the Ink view: in a drawer, the default chosen; Esc cancels the
+  // command, as at a question. What was chosen stays in the transcript.
+  if (activeInk && !outRedirect) {
+    const i = await choiceDrawer(activeInk, {
+      title: title.trim(),
+      hint: '↑↓ · Enter chooses · Esc cancels',
+      rows: options.map((o, k) => ({ label: o.id, detail: [o.name && o.name !== o.id ? o.name : '', k === defaultIndex ? 'default' : ''].filter(Boolean).join(' · ') })),
+      start: defaultIndex,
+    });
+    if (i === null) throw cancelled();
+    say(`${question}: ${options[i].id}\n`);
+    return options[i].id;
+  }
   say(`${title}:\n`);
   options.forEach((o, i) => say(`  ${i}. ${o.id}${o.name && o.name !== o.id ? ` (${o.name})` : ''}${i === defaultIndex ? '  (default)' : ''}\n`));
   for (;;) {
@@ -4767,20 +5899,17 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
     framework: row.framework ?? undefined,
   };
   if (row.phase === 'running' && row.url) await connectSession(s, row.url);
-  // Entry status card: the agent's own pixel avatar (the attestor renders
-  // it from the sealId — the exact image its AgentCard carries) beside
-  // phase / url / sealId / agentSeal gas. Avatar + gas fetch in parallel
-  // and each degrades to absence on failure.
+  // The agent's card: its own pixel avatar (the attestor renders it from the
+  // sealId — the exact image its AgentCard carries), its balances and the
+  // container's last report. Each read degrades to absence on failure.
   const wantArt = !!process.stdout.isTTY && !process.env.NO_COLOR;
-  const [art, gasWei, mine] = await Promise.all([
+  const [art, rc, mine] = await Promise.all([
     wantArt ? fetchAvatarLines(attestorUrl, row.sealId) : Promise.resolve(null),
-    /^\d+$/.test(agentId)
-      ? ag.agent.runtimeCosts(BigInt(agentId)).then((rc) => rc.sealGasWei).catch(() => null)
-      : Promise.resolve(null),
+    /^\d+$/.test(agentId) ? ag.agent.runtimeCosts(BigInt(agentId)).catch(() => null) : Promise.resolve(null),
     // Ownership up front, so owner-only commands can refuse plainly instead
     // of failing phase checks or bouncing off the attestor's auth later. The
     // owner's row also carries the container's last status report.
-    ag.agent.listMyDeployments().then((rs) => rs.find((r) => r.sealId === row.sealId) ?? false).catch(() => undefined),
+    ag.agent.listMyDeployments().then((rs) => { noteRunning(rs); return rs.find((r) => r.sealId === row.sealId) ?? false; }).catch(() => undefined),
   ]);
   // The session is the owner's cockpit — a foreign agent's public surface is
   // L1 `hello <id>`. Undetermined ownership (listing fetch failed) enters
@@ -4791,18 +5920,36 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
     });
   }
   // A running agent can still report a warning, e.g. its data not reaching
-  // chain because the agentSeal wallet cannot pay: say so where the owner
-  // looks first.
-  const warning = mine ? warningOf(mine.containerStatus) : null;
+  // chain because the agentSeal wallet cannot pay: the card says so.
+  const avail = rc ? await availableBalance(s.ag) : null;
+  s.card = {
+    name: row.name,
+    gasWei: rc ? rc.sealGasWei : null,
+    prepaidWei: rc ? rc.prepaidBalanceWei : null,
+    availableWei: avail,
+    runwayMin: rc ? accountRunway(rc, undefined, avail) : null,
+    warning: mine ? warningOf(mine.containerStatus) : null,
+    warningAt: mine ? mine.containerStatus?.at : undefined,
+  };
+  s.avatar = art;
   const connected = s.phase === 'running' && !!s.url;
   const failure = connected ? undefined : await failureReasonOf(attestorUrl, row.sealId);
   if (failure) s.failure = failure;
-  const fields = sessionCardFields({ agentId, name: row.name, phase: s.phase, sealId: row.sealId, gasWei, warning, connected, failure, warningAt: mine ? mine.containerStatus?.at : undefined });
+  setSurface('shell'); // a direct `0g-agentdna <agent>` is in the shell from here
+  return s;
+}
+
+/** The entry card at the plain prompt (no view pins the card there): the
+ *  avatar beside the agent's fields. */
+function printEntryCard(s: Session): void {
+  const d = s.card ?? {};
+  const connected = s.phase === 'running' && !!s.url;
+  const fields = sessionCardFields({ agentId: s.agentId, name: d.name, phase: s.phase, sealId: s.sealId, gasWei: d.gasWei ?? null, warning: d.warning ?? null, connected, failure: s.failure, warningAt: d.warningAt });
   out('\n');
   // On a terminal the fields wrap at words; beside the avatar while at least
   // 28 columns are left for them.
   const cols = process.stdout.isTTY ? (process.stdout.columns || 80) : Infinity;
-  const beside = art && cols - 22 >= 28 ? art : null;
+  const beside = s.avatar && cols - 22 >= 28 ? s.avatar : null;
   const cardRows = wrapCard(fields, beside ? cols - 22 : cols - 3);
   if (beside) {
     for (let i = 0; i < Math.max(beside.length, cardRows.length); i++) {
@@ -4815,8 +5962,6 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
     for (const f of cardRows) out(`  ${f}\n`);
   }
   out('\n');
-  setSurface('shell'); // a direct `0g-agentdna <agent>` is in the shell from here
-  return s;
 }
 
 /** The entry card's field lines, wrapped at words to `width` columns: a
@@ -4871,9 +6016,6 @@ async function pickFramework(attestorUrl: string, ask: (q: string) => Promise<st
 
 // ── L2: session REPL ─────────────────────────────────────────────────────────
 
-const L2_HELP =
-  'chat, or: /hello /balance /topup /stop /start /reset /settings /cred /think /clear /compact /restart /sessions /activities /tasks /result /steps /output /cancel /inbox /schedules /attach /files /download /agentlog /startuplog /signatures /back /quit — Esc interrupts a turn (help: /help)';
-
 export const L2_HELP_FULL = `session commands
   <anything else>         chat with the agent — Esc or Ctrl-C interrupts the
                           turn in flight (the runtime cancels server-side);
@@ -4887,7 +6029,7 @@ export const L2_HELP_FULL = `session commands
                           a status line above it saying what the agent does
                           and Esc to stop); the reply prints above it and
                           what you type stays on screen. Enter on 0g-harness
-                          owner-chat steers: the message goes into the turn,
+                          main session steers: the message goes into the turn,
                           read before its next model call ("waiting for the
                           agent" until then); not in the middle of a long
                           command. If the turn ends first, the agent answers
@@ -4903,11 +6045,23 @@ export const L2_HELP_FULL = `session commands
                           turn. AGENTDNA_INK=off keeps the plain prompt line
                           instead of the frame; AGENTDNA_LIVE_PROMPT=off
                           prints turns as a plain stream
+  (the card)              in the framed view the agent's card is pinned
+                          above the input: name, the session chat goes to,
+                          status, its wallet (gas for its commits) and the
+                          prepaid sandbox balance with about how long it
+                          lasts the agents running now, and what needs you
+                          (a low wallet, the runtime's last warning); read
+                          again every minute and after /topup. A session
+                          switch changes only the session's name on it;
+                          entering another agent brings its own
+  (on entering)           the conversation of the main session, whole (up to
+                          ${CONVERSATION_MAX} messages), above the prompt; scroll back to read
+                          it. Another agent comes on a new screen
   (status)                2 notices · 1 new file: notices waiting to print
                           and files the agent left that are not saved yet
-                          (at the status line's right, or in the prompt)
+                          (on the card, or in the prompt)
   (bare Enter)            refresh this agent's phase from the attestor (in
-                          the framed view its footer shows it)
+                          the framed view its card shows it)
   /hello [full]           identity, serve-proof verification, services one
                           per line, owner routes on one line by kind; full
                           prints every field of every service and route
@@ -4928,7 +6082,10 @@ export const L2_HELP_FULL = `session commands
                           next start. On 0g-harness, bare /settings says
                           which versions run; /settings versions lists the
                           ones the trust registry has, and sealed=<hash>
-                          harness=<hash> pin them
+                          harness=<hash> pin them. /settings subagents picks
+                          the models subagents may run on (a tab per
+                          provider; a key asked for where one is missing);
+                          turning subagents on with none named asks the same
   /cred [sub …]           this agent's credentials — same as \`cred <id>\` in
                           the manager: bare lists, set <name> [k=v …], rm,
                           connect, disconnect, reveal <name> on|off, pending,
@@ -4942,7 +6099,7 @@ export const L2_HELP_FULL = `session commands
                           reasoning depth for thinking models (glm etc.).
                           A running 0g-harness 0.2.1 or later whose model
                           takes a level: this CLI session's messages use it
-                          from the next one (owner-chat and other sessions),
+                          from the next one (main and other sessions),
                           with no signature and no restart; default goes
                           back to the saved level, /settings thinking=…
                           saves one. Otherwise: shorthand for /settings
@@ -4965,13 +6122,19 @@ export const L2_HELP_FULL = `session commands
                           sealed itself (the agent is away for about one
                           start); either picks up version changes. 0g-harness
   /sessions               on 0g-harness: your sessions (* = the one chat goes
-                          to). /sessions new [title] opens one and switches to
-                          it; /sessions switch <#|id|title> switches (# from
-                          the list, newest first); /sessions
-                          fork [id] copies a session's history into a new one;
-                          /sessions default goes back to owner-chat. Every
-                          session shares the agent's memory, skills and
-                          persona; only the conversation is its own
+                          to; main is the default one). /sessions new [title]
+                          opens one and switches to it; /sessions switch
+                          <#|id|title|main> switches (# from the list, newest
+                          first); /sessions fork [id] copies a session's
+                          conversation into a new one; /sessions main goes
+                          back to main. In the framed view a bare /sessions
+                          (or /sessions switch) picks one in a drawer (↑↓,
+                          Enter switches); /sessions list prints the list.
+                          A switch starts a new screen (the old one goes up
+                          into the scrollback) and prints that session's
+                          conversation, whole. Every session shares the
+                          agent's memory, skills and persona; only the
+                          conversation is its own
   /activities             on 0g-harness: everything that runs or ran on the
                           agent — your turns, the turns it opened itself,
                           background commands and subagents — with who did
@@ -5037,41 +6200,41 @@ export const L2_HELP_FULL = `session commands
                           together; a file: 25 MiB
   /files [inbox]          files the agent left for you, in its ~/outbox (or,
                           with inbox, files you sent, in its ~/inbox) —
-                          container-local, lost on a reset (0g-harness). On a
-                          terminal, new ones are saved to
-                          ~/agentdna/<agent>/outbox by themselves (checked
-                          when a turn ends and every 30 s; never over a
-                          different file; over 50 MiB: skipped and said so)
-  /files auto [on|off]    whether new files are saved by themselves (this
-                          CLI's setting, for every agent; on by default)
-  /download <name> [path] save one to the current directory (or path); never
+                          container-local, lost on a reset (0g-harness). In
+                          the framed view (and with Ctrl-O) they open in a
+                          drawer over the input: ↑↓ choose, Enter saves one
+                          to ~/agentdna/<agent>/outbox and takes it off the
+                          agent, Esc closes. New ones are counted on the card
+                          (checked when a turn ends and every 30 s)
+  /files auto [on|off]    whether new files are saved by themselves, each
+                          taken off the agent once saved (this CLI's setting,
+                          for every agent; off by default). Never over a
+                          different file; over 50 MiB: skipped and said so
+  /download <name> [path] save one to the current directory (or path) and,
+                          when the agent left it, take it off the agent; never
                           overwrites: a taken name gets -1, -2, … Names from
-                          your own files: inbox/<name>. At most 50 MiB
+                          your own files: inbox/<name> (kept there). At most
+                          50 MiB
   /agentlog [n]           agent process log, last n lines (owner-only)
   /signatures [n]         what the agent signed as itself and what the runtime
                           refused, last n (owner-only; 0g-harness)
   /startuplog [n]         sealed runtime startup log, last n lines
+  /use [id]               another of your agents, from here: this session is
+                          left and that one entered on a new screen, in its
+                          main session; bare: pick one (↑↓, Enter)
   /back  (or /unuse)      return to the manager
   /quit                   exit`;
 
 async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq: Interrupt, ctx: CommandContext): Promise<void> {
   setAgentAtHand(s.agentId, true); // cred/settings messages name /cred, /settings
-  out(`\n${sessionHeader(s)}\n`);
-  // Low-gas heads-up WITH the entry card. It used to run detached and could
-  // land mid-turn, reading like the agent said it (feedback.md F17) — so wait
-  // for it, but bounded: advisory reads must not hold the prompt hostage.
-  // A losing (slow) read must NOT print later mid-turn — that's the original
-  // F17 symptom through the back door (review F-A): gate on a window flag.
-  let advisoryWindowOpen = true;
-  await Promise.race([
-    s.ag.agent.runtimeCosts(BigInt(s.agentId)).then((rc) => {
-      if (advisoryWindowOpen && rc.sealGasWei < parseEther('0.005')) {
-        out(`⚠ agentSeal gas is ${og(rc.sealGasWei)} — evolution commits may fail; fund with /topup [og]\n`);
-      }
-    }),
-    new Promise<void>((r) => setTimeout(r, 2500).unref()),
-  ]).catch(() => { /* advisory only */ });
-  advisoryWindowOpen = false;
+  // The 0G router's model catalog, read ahead (it can take seconds): /settings subagents opens with it.
+  if (process.stdout.isTTY) void cachedModelCaps(s.ag, '0g-compute').catch(() => undefined);
+  // From the second agent entered on, each comes on a new screen; the first
+  // keeps what the shell printed, up in the scrollback (under the Ink view the
+  // screen starts empty, so the card and the input sit at its foot). Chat goes
+  // to its main session.
+  if (agentsEntered++ > 0) newScreen();
+  else activeInk?.startScreen();
   // Esc at the idle prompt = stop whatever this agent is doing server-side.
   // Throttled: hammering Esc must not queue N interrupts.
   // Displaced seat (occupancy.go): WeChat semantics — this window bows
@@ -5125,7 +6288,9 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   const terminal = !!activeRl?.terminal;
   // New files from the agent are saved by themselves (on a terminal, unless
   // /files auto off): checked when a turn ends and every 30 s.
-  let filesAuto = loadConfig().filesAuto !== 'off';
+  // Off unless the owner turned it on (/files auto on): the files drawer
+  // (Ctrl-O, /files) saves the ones the owner picks.
+  let filesAuto = loadConfig().filesAuto === 'on';
   const outbox: OutboxSync | null = terminal && /^\d+$/.test(s.agentId)
     ? makeOutboxSync({
         agentId: s.agentId,
@@ -5151,15 +6316,31 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   s.screen = screen;
   // Under the Ink view the counts are on its status row, the agent in its footer.
   // Its footer also says when the agent is not running, and the way out.
+  // The agent's card is pinned above the input (it holds the counts, the
+  // phase and the session's name then); the footer, the keys alone.
   if (activeInk) {
     activeInk.context = {
-      agent: () => `agent ${s.agentId}${sessionLabel(s)}`,
-      counts: () => promptStatus(counts()).replace(/^ · /, ''),
+      agent: () => `agent ${s.agentId} · ${sessionName(s)}`,
+      session: () => sessionName(s),
+      // Notices on the card; files as the footer's badge (Ctrl-O).
+      counts: () => promptStatus({ ...counts(), files: 0 }).replace(/^ · /, ''),
+      // Files waiting on the agent (what Ctrl-O lists), else the new ones counted.
+      files: () => outbox?.waiting() ?? counts().files,
       state: () => {
         const note = phaseNote(s.phase, s.failure);
         return s.stale ? `${note ? `${note} · ` : ''}attestor unreachable` : note;
       },
+      card: () => agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card }),
     };
+    activeInk.refresh();
+  }
+  // The conversation so far, whole; at the plain prompt the agent's card
+  // follows it (no view pins it there).
+  await showConversation(s);
+  if (!activeInk) {
+    printEntryCard(s);
+    out(`${sessionHeader(s)}\n`);
+    for (const a of agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card }).alerts) out(`⚠ ${a}\n`);
   }
   // What the prompt counts changed: the prompt on screen says so.
   const recount = (): void => {
@@ -5193,6 +6374,17 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       }, PHASE_POLL_MS)
     : null;
   phaseTimer?.unref();
+  // The card's balances and the container's last report, read again every
+  // minute under the view (the phase has its own reads).
+  let cardBusy = false;
+  const cardTimer = activeInk
+    ? setInterval(() => {
+        if (cardBusy) return;
+        cardBusy = true;
+        readCard(s).then(() => activeInk?.refresh(), () => undefined).finally(() => { cardBusy = false; });
+      }, CARD_POLL_MS)
+    : null;
+  cardTimer?.unref();
   // While the prompt is idle and the agent is believed running, its phase is
   // re-read now and then (one attestor read), so a stop made elsewhere shows
   // without a key press. Not during a turn or a command; slower after errors.
@@ -5258,6 +6450,56 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     }, () => undefined /* an agent without downloads, or unreachable: the next check */)
       .finally(() => { outboxChecking = false; });
   };
+  // The files drawer (Ctrl-O, /files under the view): what the agent left,
+  // newest first; Enter saves the chosen one to the agent's folder here and
+  // takes it off the agent; Esc closes it.
+  const openFiles = async (): Promise<void> => {
+    const view = activeInk;
+    if (!view || !outbox) return;
+    if (!s.client?.listFiles || !s.client.downloadFile) { printAbovePrompt('(this agent hands over no files: its framework has no files route — 0g-harness does)'); return; }
+    let files: AgentFile[] = [];
+    let note = 'reading them…';
+    let reading = true;
+    let busy = false;
+    view.openDrawer({
+      title: `files from agent ${s.agentId}`,
+      hint: '↑↓ · Enter saves · Esc',
+      // While the list is being read the note says so; then an empty one says it is empty.
+      get empty() { return reading ? '' : 'nothing from the agent yet'; },
+      items: () => files.map((f) => {
+        const at = Date.parse(f.mtime);
+        return { label: f.name, detail: `${size(f.bytes)} · ${Number.isFinite(at) ? agoText(at, Date.now()) : '-'}` };
+      }),
+      note: () => note,
+      pick: (i) => {
+        const f = files[i];
+        if (!f || busy) return;
+        busy = true;
+        note = `saving ${f.name}…`;
+        view.refresh();
+        outbox.save(f).then((path) => {
+          files = files.filter((x) => x !== f);
+          note = `saved to ${tildePath(path)}`;
+          savedHere.push(cleanCell(f.name));
+          printAbovePrompt(renderOutboxEvent({ kind: 'saved', name: f.name, bytes: f.bytes, path }, links).replace(/\n$/, ''));
+        }, (e: unknown) => {
+          note = `could not save ${f.name}: ${(e as Error).message}`;
+        }).finally(() => { busy = false; recount(); view.refresh(); });
+      },
+    });
+    try {
+      files = await s.client.listFiles('outbox');
+      outboxNames = files.map((f) => f.name);
+      outbox.listed(files);
+      note = '';
+    } catch (e) {
+      note = `could not read them: ${(e as Error).message}`;
+    }
+    reading = false;
+    recount();
+    view.refresh();
+  };
+  onCtrlO = () => { void openFiles(); };
   const outboxTimer = outbox ? setInterval(checkOutbox, OUTBOX_POLL_MS) : null;
   outboxTimer?.unref();
   checkOutbox();
@@ -5289,8 +6531,50 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     commands: {
     if (message) break commands;
     if (line === '/back' || line === '/unuse') { out('← back to manager\n'); return 'back'; }
+    if (line === '/use' || line.startsWith('/use ')) {
+      // Another of the owner's agents, from here: this session is left and
+      // that one entered on a new screen (enterSession). Checked first, so a
+      // wrong id is said here.
+      let ref = line.slice('/use'.length).trim();
+      try {
+        if (!ref) {
+          let rows: HomeAgent[] | null = null;
+          let failed = false;
+          const reading = s.ag.agent.listMyDeployments().then((r) => { rememberAgentIds(r); rows = r.map(homeAgentOf); activeInk?.refresh(); }, () => { failed = true; activeInk?.refresh(); });
+          if (!activeInk) {
+            await reading;
+            for (const r of homeRows(rows, { ...plainPaint(), max: HOME_AGENTS })) term(`${r}\n`);
+            out('usage: /use <agentId|sealId>\n');
+            continue;
+          }
+          ref = (await agentDrawer(activeInk, { rows: () => rows, note: () => (failed ? 'could not read your agents' : rows ? '' : 'reading…'), here: s.agentId })) ?? '';
+          if (!ref) continue;
+        }
+        const row = await myRow(s.ag, ref);
+        if (row.agentId === s.agentId) { out(`already in agent ${row.agentId}\n`); continue; }
+        switchTo = row.agentId;
+        return 'back';
+      } catch (e) {
+        if (isCancelled(e)) { out('cancelled\n'); continue; }
+        const p = explainError(e);
+        out(`error: ${p.message}${p.remedy ? `\n  → ${p.remedy}` : ''}\n`);
+        continue;
+      }
+    }
     if (line === '/quit' || line === '/exit') { await quitShell(0); }
-    if (line === '/help') { for (const l of helpRows(L2_HELP_FULL, wrapWidth())) out(`${l}\n`); continue; }
+    if (line === '/help' || line.startsWith('/help ')) {
+      // By group; one command's entry; everything.
+      const topic = line.slice('/help'.length).trim();
+      const w = wrapWidth();
+      if (!topic) out(`${sessionHelpShort(Number.isFinite(w) ? w : undefined)}\n`);
+      else if (topic === 'all') for (const l of helpRows(L2_HELP_FULL, w)) out(`${l}\n`);
+      else {
+        const e = helpEntries(L2_HELP_FULL, topic);
+        if (e) for (const l of helpRows(e, w)) out(`${l}\n`);
+        else out(`no command ${cleanCell(topic)} — \`/help\` lists them\n`);
+      }
+      continue;
+    }
 
     try {
       if (line === '/hello' || line.startsWith('/hello ')) {
@@ -5342,6 +6626,9 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           await s.ag.agent.waitForTransaction(tx);
           const rc = await s.ag.agent.runtimeCosts(BigInt(s.agentId)).catch(() => null);
           out(rc ? `confirmed — agentSeal gas now ${og(rc.sealGasWei)}\n` : 'confirmed\n');
+          // The card's balances follow at once.
+          if (rc) { const avail = await availableBalance(s.ag); Object.assign((s.card ??= {}), { gasWei: rc.sealGasWei, prepaidWei: rc.prepaidBalanceWei, availableWei: avail, runwayMin: accountRunway(rc, undefined, avail) }); }
+          activeInk?.refresh();
         });
         continue;
       }
@@ -5515,6 +6802,28 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           : `container refused /log (HTTP ${res.status}) — agent is ${s.phase}; /agentlog has the runtime log once it's up\n`);
         continue;
       }
+      if (line === '/settings subagents') {
+        // The subagent models, picked again (and subagents on with them).
+        const ag = await withWallet(ctx);
+        const url = await ownerRouteUrl(ag, s);
+        const { settings: cur } = await ag.agent.getSettings(s.sealId);
+        const others: Record<string, unknown> = { ...((cur?.others && typeof cur.others === 'object' && !Array.isArray(cur.others)) ? cur.others as Record<string, unknown> : {}), subagents: true };
+        let picked: SubagentModel[] | null | undefined;
+        try {
+          picked = await chooseSubagentModels(ag, s.sealId, { ...(cur ?? {}), others }, ask, url);
+        } catch (e) {
+          if (isCancelled(e)) { out('cancelled — nothing written\n'); continue; }
+          throw e;
+        }
+        if (picked === undefined) { out('/settings subagents picks in the framed view — elsewhere: /settings others=\'{"subagents":true,"subagentModels":[…]}\'\n'); continue; }
+        if (picked === null) { out('cancelled — nothing written\n'); continue; }
+        others.subagentModels = picked;
+        // A default no longer offered goes (sealed would ignore it).
+        const d = others.subagentDefault as { provider?: string; model?: string } | undefined;
+        if (d && !(d.provider === (cur?.provider ?? '0g-compute') && d.model === cur?.model) && !picked.some((m) => m.provider === d.provider && m.model === d.model)) delete others.subagentDefault;
+        await settingsOp(ag, s.sealId, [`others=${JSON.stringify(others)}`], url, s.framework, ask);
+        continue;
+      }
       if (line === '/settings' || line.startsWith('/settings ')) {
         // The owner's configuration document: which model this agent thinks
         // with, and how hard. Bare shows it; key=value writes it (merged).
@@ -5563,28 +6872,61 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         // an explicit outer quote while preserving ordinary title text.
         const quoted = /^(['"])[\s\S]*\1$/.test(rest);
         const arg = quoted ? tokenize(rest).join(' ') : rest.trim();
+        // Under the Ink view, bare (or `switch` without one): the sessions in
+        // a drawer, the one chat goes to chosen; Enter switches to the row.
+        // Not during a turn (its output goes under the reply): the list then.
+        if (activeInk && !outRedirect && (!sub || (sub === 'switch' && !arg))) {
+          const list = await s.client.sessions();
+          sessionsSeen = list;
+          sessionsShown = shownSessions(list);
+          const rows = orderSessions(list);
+          const here = s.sessionId ?? 'owner-chat';
+          const now = Date.now();
+          const i = await choiceDrawer(activeInk, {
+            title: 'sessions',
+            hint: '↑↓ · Enter switches · Esc',
+            rows: rows.map((x) => ({
+              label: x.id === 'owner-chat' ? MAIN_SESSION : sessionTitle(x),
+              detail: [x.updated_at ? agoText(x.updated_at > 1e12 ? x.updated_at : x.updated_at * 1000, now) : '', x.id === here ? 'here' : ''].filter(Boolean).join(' · '),
+            })),
+            start: Math.max(0, rows.findIndex((x) => x.id === here)),
+            empty: 'no sessions — /sessions new [title] opens one',
+          });
+          if (i === null) continue;
+          const hit = rows[i];
+          if (hit.id === here) continue;
+          s.sessionId = hit.id === 'owner-chat' ? undefined : hit.id; s.sessionTitle = hit.id === 'owner-chat' ? undefined : hit.title;
+          await sessionScreen(s);
+          continue;
+        }
         if (!sub || sub === 'list') {
           const list = await s.client.sessions();
           sessionsSeen = list;
           sessionsShown = shownSessions(list);
           for (const l of renderSessionList(list, s.sessionId ?? 'owner-chat', Date.now(), wrapWidth())) out(`${l}\n`);
-          out('/sessions switch <#|id|title> · new [title] · fork [id] · default\n');
+          out('/sessions switch <#|id|title> · new [title] · fork [id] · main\n');
           continue;
         }
         if (sub === 'new' || sub === 'fork') {
           const src = sub === 'fork' ? (arg || s.sessionId || 'owner-chat') : undefined;
           const made = await s.client.createSession!({ ...(sub === 'new' && arg ? { title: arg } : {}), ...(src ? { fork: src } : {}) });
-          s.sessionId = made.id; s.sessionTitle = made.title || (src ? `fork of ${src}` : '');
-          const short = cleanCell(shortSessionId(made.id));
-          out(`→ ${made.title ? `${cleanCell(made.title)} · ${short}` : src ? `a copy of ${src === 'owner-chat' ? 'owner-chat' : 'that session'} · ${short}` : `a new session · ${short} (titled by your first message)`}: chat now goes there\n`);
+          s.sessionId = made.id; s.sessionTitle = made.title || (src ? `fork of ${src === 'owner-chat' ? MAIN_SESSION : shortSessionId(src)}` : '');
+          // A new screen with it (a fork's copied conversation on it).
+          await sessionScreen(s, src
+            ? `(a copy of ${src === 'owner-chat' ? MAIN_SESSION : 'that session'}: chat now goes here)`
+            : made.title ? '(a new session: chat now goes here)' : '(a new session: chat now goes here; the agent titles it after your first message)');
           continue;
         }
-        if (sub === 'default') { s.sessionId = undefined; s.sessionTitle = undefined; out('→ owner-chat\n'); continue; }
+        // `main` (`default` before it) is the owner's default session, owner-chat.
+        if (sub === 'main' || sub === 'default') { s.sessionId = undefined; s.sessionTitle = undefined; await sessionScreen(s); continue; }
         if (sub === 'switch') {
           if (!arg) { out('usage: /sessions switch <#|id|title>\n'); continue; }
           const list = await s.client.sessions();
           sessionsSeen = list;
-          const picked = pickSession(list, arg, sessionsShown, quoted);
+          // `main` names the owner's default session (owner-chat) wherever it is in the list.
+          const picked: ReturnType<typeof pickSession> = !quoted && arg.toLowerCase() === MAIN_SESSION
+            ? { hit: list.find((x) => x.id === 'owner-chat') ?? { id: 'owner-chat', title: '' } as AgentSession }
+            : pickSession(list, arg, sessionsShown, quoted);
           let hit = picked.hit;
           if (picked.gone) { out(`#${picked.number} in the list you saw (${cleanCell(picked.gone.title)}) is gone — /sessions lists them again\n`); continue; }
           if (!hit && picked.number !== undefined && !sessionsShown) {
@@ -5598,11 +6940,11 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
             hit = list.find((x) => x.id === row.id);
           }
           if (!hit) { out(picked.number !== undefined ? `there is no #${picked.number} in the list you saw — /sessions lists them\n` : `no session matches ${cleanCell(arg)}\n`); continue; }
-          s.sessionId = hit.id === 'owner-chat' ? undefined : hit.id; s.sessionTitle = hit.title;
-          out(`→ ${hit.id === 'owner-chat' ? 'owner-chat' : hit.title ? cleanCell(hit.title) : shortSessionId(hit.id)}\n`);
+          s.sessionId = hit.id === 'owner-chat' ? undefined : hit.id; s.sessionTitle = hit.id === 'owner-chat' ? undefined : hit.title;
+          await sessionScreen(s);
           continue;
         }
-        out('usage: /sessions [list | switch <#|id|title> | new [title] | fork [id] | default]\n');
+        out('usage: /sessions [list | switch <#|id|title> | new [title] | fork [id] | main]\n');
         continue;
       }
       if ((line === '/tasks' || line.startsWith('/tasks ')) && s.client?.createTask) {
@@ -5784,9 +7126,9 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         view.write('agent> ');
         let stopped = false;
         try {
-          const onActivity = (label: string): void => {
+          const onActivity = (label: string, detail?: AgentActivityDetail): void => {
             if (label === 'steer received') readNote(view, steering?.read());
-            else view.activity?.(label);
+            else view.activity?.(label, detail);
           };
           for await (const delta of s.client.followTask(id, { signal: ac.signal, onActivity })) view.write(delta);
           view.end();
@@ -5981,12 +7323,12 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         if (to && to !== 'on' && to !== 'off') { out('usage: /files auto [on|off]\n'); continue; }
         if (to) {
           filesAuto = to === 'on';
-          saveConfig({ filesAuto: filesAuto ? undefined : 'off' });
+          saveConfig({ filesAuto: filesAuto ? 'on' : undefined });
         }
         const where = outbox ? tildePath(outbox.dir) : `~/agentdna/${cleanCell(s.agentId)}/outbox`;
         out(filesAuto
           ? `new files the agent leaves for you are saved to ${where} by themselves${terminal ? '' : ' (when the session runs on a terminal)'} — /files auto off stops that\n`
-          : 'new files the agent leaves for you are not saved by themselves: the prompt counts them, /files lists them, /download saves one — /files auto on saves them again\n');
+          : `new files the agent leaves for you are not saved by themselves: they are counted, ${activeInk ? 'Ctrl-O or /files opens them, Enter saves one to' : '/files lists them, /download <name> saves one to'} ${where} and takes it off the agent — /files auto on saves them by themselves\n`);
         if (to) checkOutbox();
         continue;
       }
@@ -5997,6 +7339,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           const which = line.slice('/files'.length).trim();
           if (which && which !== 'inbox' && which !== 'outbox') { out('usage: /files [inbox|auto [on|off]]\n'); continue; }
           const dir = which === 'inbox' ? 'inbox' : 'outbox';
+          // Under the view the agent's files open in the drawer.
+          if (dir === 'outbox' && activeInk && outbox) { await openFiles(); continue; }
           const files = await s.client.listFiles(dir);
           if (dir === 'outbox') {
             outboxNames = files.map((f) => f.name);
@@ -6010,7 +7354,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           }
           out(filesText(dir, false));
           for (const l of renderFiles(files)) out(`${cleanCell(l)}\n`);
-          out(`/download ${dir === 'inbox' ? 'inbox/' : ''}<name> saves one here${dir === 'outbox' && outbox && filesAuto ? ` · new ones are saved to ${tildePath(outbox.dir)} by themselves` : ''}\n`);
+          out(`/download ${dir === 'inbox' ? 'inbox/' : ''}<name> saves one here${dir === 'outbox' ? ' and takes it off the agent' : ''}${dir === 'outbox' && outbox && filesAuto ? ` · new ones are saved to ${tildePath(outbox.dir)} by themselves` : ''}\n`);
           continue;
         }
         const args = tokenize(line.slice('/download'.length).trim());
@@ -6027,7 +7371,14 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           throw new CliError('UNKNOWN', `no file ${name} in the agent's ${dir === 'inbox' ? 'inbox' : 'outbox'} — /files${dir === 'inbox' ? ' inbox' : ''} lists them`);
         }
         const saved = saveDownload(bytes, name, args[1]);
-        out(`saved ${cleanCell(name)} (${bytes.length} bytes) → ${cleanCell(tildePath(saved))}\n`);
+        // A file the agent left for the owner: saved, it comes off the agent's
+        // disk (only this revision: a newer one written since stays).
+        let gone = '';
+        if (dir === 'outbox' && s.client.acknowledgeFile) {
+          const r = await s.client.acknowledgeFile(name, createHash('sha256').update(bytes).digest('hex')).catch(() => null);
+          gone = r === 'deleted' ? ', taken off the agent' : r === 'changed' ? ' (the agent has a newer one, kept there)' : '';
+        }
+        out(`saved ${cleanCell(name)} (${bytes.length} bytes) → ${cleanCell(tildePath(saved))}${gone}\n`);
         continue;
       }
       if (line.startsWith('/')) {
@@ -6035,7 +7386,9 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         // copy): said so, not taken for a command.
         const first = line.split(/\s+/)[0];
         if (looksLikePath(first)) { out(`file not found: ${cleanCell(basename(first.replace(/\\(.)/g, '$1')))} — nothing sent\n`); continue; }
-        out(`unknown command ${cleanCell(first)}\n${wrapWords(L2_HELP, Math.max(40, (process.stdout.columns || 80) - 1)).join('\n')}\n`);
+        // One line: the nearest command, and where the rest are.
+        const near = didYouMean(first, L2_WORDS);
+        out(`unknown command: ${cleanCell(first)}${near ? ` — did you mean \`${near}\`?` : ''} · \`/help\` lists the commands\n`);
         continue;
       }
     } catch (e) {
@@ -6249,9 +7602,9 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       let stopped = false;
       let followFailed = false;
       try {
-        const onActivity = (label: string): void => {
+        const onActivity = (label: string, detail?: AgentActivityDetail): void => {
           if (label === 'steer received') readNote(view, steering?.read());
-          else view.activity?.(label);
+          else view.activity?.(label, detail);
         };
         for await (const delta of s.client.followTask(f.id, { signal: fac.signal, onActivity })) say(delta);
         view.end();
@@ -6438,15 +7791,18 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       let spin = 0;
       let status = 'thinking';
       let sawToolActivity = false;
+      // The turn's word (turnWords.ts) and its output tokens, read once its id is known.
+      const word = view.word ?? pickTurnWord();
+      let tokens = '';
       const clearActivity = (): void => view.status(null);
       const paintStatus = (): void => {
         if (!process.stdout.isTTY || ac.signal.aborted) return;
-        const secs = Math.floor((Date.now() - turnT0) / 1000);
         spin = (spin + 1) % SPIN.length;
         // Never over the agent's own partial line: break to a fresh one
         // first (the visual break marks where the status began).
-        view.status(`${SPIN[spin]} ${status}… (${secs}s${view.live ? (view.stopHint ?? '') : ' · esc to interrupt'})`, !!reply && !reply.endsWith('\n'));
+        view.status(`${SPIN[spin]} ${statusWord(status, word)}… (${elapsedText(Date.now() - turnT0)}${tokens ? ` · ${tokens}` : ''}${view.live ? (view.stopHint ?? '') : ' · esc to interrupt'})`, !!reply && !reply.endsWith('\n'));
       };
+      const meter = tokenMeter(s.client, (t) => { tokens = t; view.tokens?.(t); });
       // Steering (0g-harness, on a terminal): a message the owner finishes
       // while the turn runs goes into it, read before its next model call. A
       // command alone on its line never does (busyEntries); an empty Enter
@@ -6461,8 +7817,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
               readNote(view, steering?.read());
               return;
             }
-            // A view that sums up the turn's tool calls sees every label.
-            view.activity?.(label);
+            // A view that shows the turn's tool calls sees every label, and what the agent says of it.
+            view.activity?.(label, detail);
             // "did work this turn" detector, across bridges' label dialects:
             // 0g-harness "tool/call bash", prime "tool_execution_start — bash" /
             // "bash_command_start", hermes "tool/call web_search". Thinking
@@ -6504,7 +7860,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
               // Saved by themselves when the turn ends (checkOutbox), and said so then.
               if (!(outbox && filesAuto)) {
                 clearActivity();
-                view.note(`\n(the agent left ${n.outboxFiles.length === 1 ? 'a file' : 'files'} for you: ${n.outboxFiles.map(cleanCell).join(', ')} — /download <name> saves ${n.outboxFiles.length === 1 ? 'it' : 'one'} here)\n`);
+                view.note(`\n(the agent left ${n.outboxFiles.length === 1 ? 'a file' : 'files'} for you: ${n.outboxFiles.map(cleanCell).join(', ')} — ${activeInk ? 'Ctrl-O opens them' : `/download <name> saves ${n.outboxFiles.length === 1 ? 'it' : 'one'} here`})\n`);
               }
             }
           },
@@ -6513,6 +7869,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           onTask: (id: string): void => {
             s.currentTask = id;
             taskId = id;
+            meter.start(id);
             (s.tasks ??= []).push({ id, prompt: line.slice(0, 60), at: Date.now() });
           },
         };
@@ -6588,6 +7945,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         }
       } finally {
         if (ticker) clearInterval(ticker);
+        meter.stop();
         clearActivity();
         view.end();
         irq.streaming = null;
@@ -6651,6 +8009,9 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     inbox.stop();
     if (outboxTimer) clearInterval(outboxTimer);
     if (phaseTimer) clearInterval(phaseTimer);
+    if (cardTimer) clearInterval(cardTimer);
+    onCtrlO = null;
+    activeInk?.closeDrawer();
     if (phaseWatch) { clearTimeout(phaseWatch); phaseWatch = null; }
     s.screen = undefined;
   }

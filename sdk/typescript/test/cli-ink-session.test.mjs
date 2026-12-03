@@ -10,8 +10,9 @@ import * as readline from 'node:readline';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { InkEditor, INK_PROMPT, inkLoadError, loadInk, openInkScreen } from '../dist/cli/inkView.js';
-import { activitySummary, droppedShown, lineQueue, sayer, steerable } from '../dist/cli/commands/interactive.js';
+import { InkEditor, INK_PROMPT, inkLoadError, loadInk, openInkScreen, textRows } from '../dist/cli/inkView.js';
+import { findDroppedFiles } from '../dist/cli/attach.js';
+import { activitySummary, choiceDrawer, credentialsFor, providerKeyArgs, subagentPicker, droppedShown, lineQueue, sayer, steerable } from '../dist/cli/commands/interactive.js';
 
 // Ink draws only its last frame where it thinks it runs in CI (is-in-ci).
 for (const k of Object.keys(process.env)) if (k === 'CI' || k === 'CONTINUOUS_INTEGRATION' || k.startsWith('CI_')) delete process.env[k];
@@ -31,8 +32,10 @@ function termCols(cp) {
  * A terminal of `height` rows that scrolls: printable characters (wide ones
  * two columns, wrapping first when they do not fit), CR, LF, tabs, OSC
  * strings (skipped), SGR (ignored) and the CSI sequences Ink and readline
- * use: cursor up/down/left/right, column, erase below, erase line. `visible`
- * is the screen, `all` the scrollback and the screen.
+ * use: cursor up/down/left/right, column, erase below, erase line, erase
+ * the screen, erase the scrollback (Ink's own, on a frame taller than the
+ * screen), cursor home.
+ * `visible` is the screen, `all` the scrollback and the screen.
  */
 function vt(bytes, width, height) {
   const rows = [[]];
@@ -63,6 +66,9 @@ function vt(bytes, width, height) {
       else if (m[2] === 'D') c = Math.max(0, c - (n ?? 1));
       else if (m[2] === 'G') c = (n ?? 1) - 1;
       else if (m[2] === 'J' && (n ?? 0) === 0) { row(r).length = Math.min(row(r).length, c); rows.length = r + 1; }
+      else if (m[2] === 'J' && n === 2) { for (let k = top; k < rows.length; k++) rows[k] = []; }
+      else if (m[2] === 'J' && n === 3) { rows.splice(0, top); r -= top; top = 0; }
+      else if (m[2] === 'H') { r = top; c = 0; }
       else if (m[2] === 'K') { if (n === 2) rows[r] = []; else row(r).length = Math.min(row(r).length, c); }
       continue;
     }
@@ -89,7 +95,7 @@ function vt(bytes, width, height) {
 }
 
 /** A session view over a captured terminal, with the shell's line queue under it. */
-async function view({ cols = 60, rows = 16, complete, ownerText, counts = '' } = {}) {
+async function view({ cols = 60, rows = 16, complete, ownerText, counts = '', onFiles, dropped } = {}) {
   const lib = await loadInk();
   assert.ok(lib, `Ink loads (${inkLoadError()})`);
   let bytes = 'earlier output\n';
@@ -110,6 +116,8 @@ async function view({ cols = 60, rows = 16, complete, ownerText, counts = '' } =
     onEscape: () => { calls.escape++; },
     summarize: activitySummary,
     ownerText,
+    onFiles,
+    dropped,
   });
   scr.context = { agent: () => 'agent 625', counts: () => counts };
   // Keys as a terminal sends them, decoded as the shell decodes them.
@@ -122,9 +130,10 @@ async function view({ cols = 60, rows = 16, complete, ownerText, counts = '' } =
     ask: scr.ask,
     calls,
     type: async (s) => { input.write(s); await later(15); },
-    read: async () => { await settle(); return vt(bytes, cols, rows); },
+    read: async () => { await settle(); return vt(bytes, stdout.columns, stdout.rows); },
     bytes: () => bytes,
     rule: '─'.repeat(cols - 1),
+    resize: (c, r) => { stdout.columns = c; stdout.rows = r; stdout.emit('resize'); },
   };
 }
 
@@ -137,12 +146,12 @@ test('the box: a rule above and below the ❯ line, the footer under it; a sent 
   await v.type('\r');
   assert.deepEqual(await p, { text: 'hello there', multi: false, pasted: false });
   // No question is up any more: the footer names the agent only.
-  assert.deepEqual((await v.read()).shown, ['earlier output', '❯ hello there', v.rule, '❯', v.rule, 'agent 625']);
+  assert.deepEqual((await v.read()).shown, ['earlier output', '> hello there', v.rule, '❯', v.rule, 'agent 625']);
   // A bare Enter (the session's refresh) leaves nothing in the transcript.
   const bare = v.ask.message(INK_PROMPT);
   await v.type('\r');
   assert.equal((await bare).text, '');
-  assert.deepEqual((await v.read()).shown, ['earlier output', '❯ hello there', v.rule, '❯', v.rule, 'agent 625']);
+  assert.deepEqual((await v.read()).shown, ['earlier output', '> hello there', v.rule, '❯', v.rule, 'agent 625']);
   await v.scr.close();
 });
 
@@ -186,7 +195,11 @@ test('a turn: the status row says what the agent does and Esc, notices sit at it
   let s = await v.read();
   const at = s.shown.indexOf('agent> working on it');
   assert.deepEqual(s.shown.slice(at + 1, at + 4), ['❯ also count the tests  waiting for the agent', '❯ then write the changelog  next turn', '❯ /files  next turn']);
-  assert.match(s.shown[at + 4], /^. replying… \(\ds · Esc to stop\) +2 notices · 1 new file$/);
+  // The turn's word (turnWords.ts), its time; the token count once the shell has one.
+  assert.match(s.shown[at + 4], new RegExp(`^. ${t.word}… \\(\\ds · Esc to stop\\) +2 notices · 1 new file$`));
+  t.tokens('↓ 10.9k tokens');
+  s = await v.read();
+  assert.match(s.shown[at + 4], new RegExp(`^. ${t.word}… \\(\\ds · ↓ 10\\.9k tokens · Esc to stop\\) +2 notices`));
   assert.deepEqual(s.shown.slice(at + 5), [v.rule, '❯', v.rule, 'agent 625 · Esc stops · Enter steers · Tab queues · ↑ edits queued']);
   assert.deepEqual(steered, ['also count the tests']);
   assert.deepEqual(v.ask.queued().map((e) => e.text), ['then write the changelog', '/files']);
@@ -205,10 +218,34 @@ test('a turn: the status row says what the agent does and Esc, notices sit at it
   t.end();
   v.ask.whileBusy(null);
   s = await v.read();
-  assert.deepEqual(s.shown.slice(at, at + 3), ['agent> working on it', '❯ also count the tests', '❯ then write the changelog  next turn']);
+  // A blank row before it, as before every message.
+  assert.deepEqual(s.shown.slice(at, at + 4), ['agent> working on it', '', '> also count the tests', '❯ then write the changelog  next turn']);
   // No turn: the status row holds the counts alone, at its right.
-  assert.match(s.shown[at + 3], /^ {40,}2 notices · 1 new file$/);
+  assert.match(s.shown[at + 4], /^ {40,}2 notices · 1 new file$/);
   assert.equal(s.shown[s.shown.length - 1], 'agent 625 · ↑ edits queued');
+  await v.scr.close();
+});
+
+test('Claude Code\'s layout: the reply after ⏺, its Markdown drawn as it streams (the unfinished line in the region); each tool call once its result comes, ⏺ name(…) and ⎿ the result; a call with none when the turn ends', async () => {
+  const v = await view({ cols: 60, rows: 24 });
+  v.ask.message(INK_PROMPT);
+  const t = v.scr.turn();
+  const say = sayer(t);
+  say('\nLet me **check** the');
+  let s = await v.read();
+  assert.ok(s.shown.includes('⏺ Let me check the'), s.shown.join('\n'));
+  say(' tests.\n');
+  t.activity('tool/call bash', { tool: 'bash', callId: 'c1', arguments: { text: '{"command":"npm test"}', chars: 22 } });
+  t.activity('tool/call read', { tool: 'read', callId: 'c2', arguments: { text: '{"path":"a.md"}', chars: 15 } });
+  s = await v.read();
+  assert.ok(!s.all.some((l) => l.includes('bash(npm test)')), 'not before its result');
+  t.activity('tool/result bash', { tool: 'bash', callId: 'c1', result: { text: '42 passing\n1 failing', chars: 20, is_error: false } });
+  say('One test fails:\n\n- `parse` breaks on CRLF\n');
+  t.end();
+  s = await v.read();
+  assert.match(s.all.join('\n'), /⏺ Let me check the tests\.\n\n⏺ bash\(npm test\)\n {2}⎿ {2}42 passing\n {5}1 failing\n\n⏺ One test fails:\n\n {2}• parse breaks on CRLF\n\n⏺ read\(a\.md\)\n {2}⎿ {2}\(no result\)/);
+  // No summary line besides: every call is shown.
+  assert.ok(!s.all.some((l) => /^· /.test(l)), s.all.join('\n'));
   await v.scr.close();
 });
 
@@ -257,7 +294,7 @@ test('Esc goes to the shell; what was queued comes back to edit as one message a
   await v.type('\r');
   assert.deepEqual(await p, { text: 'first\nsecond', multi: true, pasted: false });
   s = await v.read();
-  assert.deepEqual(s.shown.slice(1, 3), ['❯ first', '  second']);
+  assert.deepEqual(s.shown.slice(1, 3), ['> first', '  second']);
   await v.scr.close();
 });
 
@@ -282,20 +319,47 @@ test('a bracketed paste keeps its newlines; a trailing \\ and Alt+Enter start a 
   await v.scr.close();
 });
 
-test('Tab completes as the shell\'s completer says, and lists the candidates under the box when it cannot choose', async () => {
-  const v = await view({ complete: (l) => [['/files', '/files auto'].filter((c) => c.startsWith(l)), l] });
-  v.ask.message(INK_PROMPT);
-  await v.type('/fi');
-  await v.type('\t');
+test('the candidates follow what is typed, none chosen; ↑↓ choose, Enter takes one and enters it, Tab completes then chooses, Esc closes them until the line changes', async () => {
+  const v = await view({ complete: (l) => [['/files', '/files auto', '/fork'].filter((c) => c.startsWith(l)), l] });
+  let p = v.ask.message(INK_PROMPT);
+  await v.type('/f');
   let s = await v.read();
-  assert.equal(s.shown[s.shown.length - 3], '❯ /files');
+  assert.match(s.shown.at(-1), /^\/files +\/files auto +\/fork$/);
+  assert.equal(s.shown.at(-2), 'agent 625 · ↑↓ chooses · Esc closes');
+  await v.type('i');
+  s = await v.read();
+  assert.match(s.shown.at(-1), /^\/files +\/files auto$/);
+  // Tab fills in what they share; again, with nothing to fill in, it chooses the first.
   await v.type('\t');
   s = await v.read();
-  assert.equal(s.shown.at(-2), 'agent 625 · Tab completes · /help');
-  assert.match(s.shown.at(-1), /^\/files +\/files auto$/);
-  await v.type(' ');
+  assert.equal(s.shown.at(-4), '❯ /files');
+  await v.type('\t');
   s = await v.read();
-  assert.deepEqual(s.shown.slice(-3), ['❯ /files', v.rule, 'agent 625 · Tab completes · /help']);
+  assert.equal(s.shown.at(-2), 'agent 625 · Enter takes it · Esc closes');
+  await v.type('\u001b[B');
+  await v.type('\r');
+  assert.deepEqual(await p, { text: '/files auto', multi: false, pasted: false });
+  // Nothing fits: no list; ↑ walks the history, not a list.
+  p = v.ask.message(INK_PROMPT);
+  await v.type('xyz');
+  s = await v.read();
+  assert.equal(s.shown.at(-1), 'agent 625 · Tab completes · /help');
+  // Esc closes the list (and stops nothing); the next key brings it back; the word itself typed in full, none.
+  await v.type('\u0015/f');
+  await v.type('\u001b');
+  await later(700);
+  s = await v.read();
+  assert.equal(s.shown.at(-1), 'agent 625 · Tab completes · /help');
+  assert.equal(v.calls.escape, 0);
+  await v.type('o');
+  s = await v.read();
+  assert.equal(s.shown.at(-1), '/fork');
+  await v.type('rk');
+  s = await v.read();
+  assert.equal(s.shown.at(-1), 'agent 625 · Tab completes · /help');
+  // Without one chosen, Enter enters the line as typed.
+  await v.type('\u0015/f\r');
+  assert.deepEqual(await p, { text: '/f', multi: false, pasted: false });
   await v.scr.close();
 });
 
@@ -461,7 +525,7 @@ test('a file dragged into the message shows by its name in the transcript', asyn
   // The message goes as typed; only the transcript names the file.
   assert.equal((await p).text, typed);
   const s = await v.read();
-  assert.equal(s.shown[1], '❯ [image: My Cat.png] what is this?');
+  assert.equal(s.shown[1], '> [image: My Cat.png] what is this?');
   await v.scr.close();
 });
 
@@ -473,7 +537,7 @@ test('Tab during a turn: a command is completed, as at the prompt; plain text wa
   await v.type('/ta');
   await v.type('\t');
   let s = await v.read();
-  assert.equal(s.shown[s.shown.length - 3], '❯ /tasks');
+  assert.equal(s.shown[s.shown.length - 4], '❯ /tasks');
   assert.deepEqual(v.ask.queued(), []);
   await v.type('\t');
   s = await v.read();
@@ -494,7 +558,7 @@ test('Esc puts back what was queued without blank lines; a command that waited r
   assert.deepEqual(await v.ask.message(INK_PROMPT), { text: '/tasks', multi: false, pasted: false });
   v.ask.message(INK_PROMPT);
   const s = await v.read();
-  assert.deepEqual(s.shown.slice(-5), ['❯ /tasks', v.rule, '❯ 我是谁你知道么', v.rule, 'agent 625 · Tab completes · /help']);
+  assert.deepEqual(s.shown.slice(-5), ['> /tasks', v.rule, '❯ 我是谁你知道么', v.rule, 'agent 625 · Tab completes · /help']);
   await v.scr.close();
 });
 
@@ -547,7 +611,7 @@ test('QA pass 1 (Ink): the footer, the waiting rows, Tab\'s candidates, a long p
   await v.type('/');
   await v.type('\t');
   s = await v.read();
-  const cand = s.shown.slice(s.shown.indexOf('agent 625 · stopped — /start · Tab completes · /help') + 1);
+  const cand = s.shown.slice(s.shown.indexOf('agent 625 · stopped — /start · Enter takes it · Esc closes') + 1);
   assert.ok(cand.length >= 2 && cand.length <= 3, cand.join('\n'));
   assert.match(cand.at(-1), /… \+\d+ more$/);
   await v.type('\u0015');
@@ -594,6 +658,43 @@ test('QA re-verify (Ink): Ctrl-U on a message of several lines clears all of it'
   await v.scr.close();
 });
 
+test('a file pasted or dragged in shows as [Image #N] in the box (another file [File #N]), goes as its path, and the transcript shows the token with the file under it; a path typed by hand stays', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ink-chip-'));
+  const png = join(dir, 'Screenshot 1.png');
+  const pdf = join(dir, 'notes.pdf');
+  writeFileSync(png, Buffer.from('89504e470d0a1a0a', 'hex'));
+  writeFileSync(pdf, 'x');
+  const v = await view({ cols: 100, ownerText: droppedShown, dropped: (l) => findDroppedFiles(l, [dir]) });
+  let p = v.ask.message(INK_PROMPT);
+  const esc = png.replace(/ /g, '\\ ');
+  await v.type(`\u001b[200~${esc}\u001b[201~`);
+  await later(50);
+  await v.type(' 尝试理解这个图片 ');
+  await v.type(`\u001b[200~${pdf}\u001b[201~`);
+  await later(50);
+  let s = await v.read();
+  assert.ok(s.shown.includes('❯ [Image #1] 尝试理解这个图片 [File #2]'), s.shown.join('\n'));
+  await v.type('\r');
+  assert.equal((await p).text, `${esc} 尝试理解这个图片 ${pdf}`);
+  s = await v.read();
+  const at = s.shown.indexOf('> [Image #1] 尝试理解这个图片 [File #2]');
+  assert.ok(at >= 0, s.shown.join('\n'));
+  assert.deepEqual(s.shown.slice(at + 1, at + 3), ['  ⎿  [Image #1] Screenshot 1.png', '     [File #2] notes.pdf']);
+  // Typed by hand, key by key: the path stays as typed; a later paste counts on from 3.
+  p = v.ask.message(INK_PROMPT);
+  await v.type(pdf);
+  s = await v.read();
+  assert.ok(s.shown.includes(`❯ ${pdf}`), s.shown.join('\n'));
+  await v.type(' ');
+  await v.type(`\u001b[200~${esc}\u001b[201~`);
+  await later(50);
+  s = await v.read();
+  assert.ok(s.shown.includes(`❯ ${pdf} [Image #3]`), s.shown.join('\n'));
+  await v.type('\r');
+  assert.equal((await p).text, `${pdf} ${esc}`);
+  await v.scr.close();
+});
+
 test('QA re-verify: a waiting message that starts with a dragged file is a message, so Esc puts it back', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'drag-'));
   const png = join(dir, 'cat.png');
@@ -603,7 +704,7 @@ test('QA re-verify: a waiting message that starts with a dragged file is a messa
   assert.equal(steerable({ text: '/nowhere/missing.png look', multi: false, pasted: false }), false);
 });
 
-test('integ QA (Ink): a line after the reply ends its line first; the agent\'s next text is marked again; Tab\'s list goes when the turn ends', async () => {
+test('integ QA (Ink): a line after the reply ends its line first; the agent\'s next text is marked again (⏺); Tab\'s list goes when the turn ends', async () => {
   const v = await view({ cols: 60, rows: 16, complete: () => [['1 owner chat', '2 第二个'], ''] });
   const t = v.scr.turn({ steers: true });
   const say = sayer(t);
@@ -616,7 +717,8 @@ test('integ QA (Ink): a line after the reply ends its line first; the agent\'s n
   t.end();
   s = await v.read();
   const text = s.all.join('\n');
-  assert.match(text, /agent> First part of the answer\n\/files\nfiles the agent left for you \(~\/outbox\):\nagent> Second part\./);
+  // The reply after ⏺; the lines put after it end it, and the agent's next text is a reply of its own, a blank row before it.
+  assert.match(text, /⏺ First part of the answer\n\/files\nfiles the agent left for you \(~\/outbox\):\n\n⏺ Second part\./);
   assert.ok(!s.shown.some((l) => l.includes('2 第二个')), 'the candidates are gone with the turn');
   await v.scr.close();
 });
@@ -632,4 +734,354 @@ test('integ QA (Ink): ↑ with nothing queued here asks the queue to take back w
   t.end();
   v.ask.held = null;
   await v.scr.close();
+});
+
+test('the agent card: pinned above the input with the session, its status, money, counts and alerts; the footer, the keys alone; one row on a short screen', async () => {
+  const card = { title: 'PM Expert · agent 636', status: 'running', tone: 'ok', money: 'wallet 0 OG · prepaid 18.6 OG ≈ 77 h', alerts: ['agent wallet low — /topup'] };
+  const v = await view({ cols: 60, rows: 20 });
+  let session = 'main';
+  v.scr.context = { agent: () => 'agent 636 · main', session: () => session, counts: () => '2 notices', card: () => card };
+  // No keys apply before the prompt: the footer row is there, blank, so the region keeps its height.
+  const before = await v.read();
+  v.ask.message(INK_PROMPT);
+  let s = await v.read();
+  assert.equal(s.row, before.row);
+  const at = s.shown.findIndex((l) => l.startsWith('╭─ '));
+  assert.ok(at >= 0, s.shown.join('\n'));
+  const [top, money, alert, bottom, rule1, input, rule2, footer] = s.shown.slice(at);
+  assert.match(top, /^╭─ PM Expert · agent 636 · main ─+ ● running ─╮$/);
+  assert.equal(top.length, 59);
+  assert.match(money, /^│ wallet 0 OG · prepaid 18\.6 OG ≈ 77 h +2 notices │$/);
+  assert.equal(money.length, 59);
+  assert.match(alert, /^│ ⚠ agent wallet low — \/topup +│$/);
+  assert.match(bottom, /^╰─+╯$/);
+  assert.deepEqual([rule1, input, rule2, footer], [v.rule, '❯', v.rule, 'Tab completes · /help']);
+  // The status row does not repeat the counts the card carries.
+  assert.ok(!s.shown.slice(0, at).some((l) => /2 notices/.test(l)));
+  // Too long a top edge: the agent's name is cut first, the session's kept; a very long one is cut past half the room.
+  card.title = 'A very long agent name that goes on · agent 636';
+  session = 'weekly plan';
+  v.scr.refresh();
+  s = await v.read();
+  assert.match(s.shown.find((l) => l.startsWith('╭─ ')), /^╭─ A very long agent name[^·]*… · weekly plan ─+ ● running ─╮$/);
+  session = 'a session title far longer than the card can hold';
+  v.scr.refresh();
+  s = await v.read();
+  const edge = s.shown.find((l) => l.startsWith('╭─ '));
+  assert.equal(edge.length, 59);
+  assert.match(edge, /^╭─ A very long[^·]*… · a session title[^·]*… ─+ ● running ─╮$/);
+  card.title = 'PM Expert · agent 636';
+  session = 'main';
+  await v.scr.close();
+
+  // A short screen: with a message waiting and a turn's status row, the card goes to one row.
+  const w = await view({ cols: 60, rows: 12 });
+  w.scr.context = { agent: () => 'agent 636 · main', session: () => 'main', counts: () => '', card: () => ({ ...card, alerts: ['one', 'two'] }) };
+  w.ask.later({ text: 'a queued message', multi: false, pasted: false });
+  const t = w.scr.turn();
+  s = await w.read();
+  assert.ok(!s.shown.some((l) => l.startsWith('╭─')), s.shown.join('\n'));
+  assert.ok(s.shown.some((l) => /^● PM Expert · agent 636 · main · running · wallet 0 OG/.test(l)), s.shown.join('\n'));
+  t.end();
+  await w.scr.close();
+});
+
+test('a new screen: what the screen held goes up into the scrollback, kept, no blank rows after it; the region drawn again at the foot, what follows written from the top', async () => {
+  const v = await view({ cols: 60, rows: 16 });
+  v.ask.message(INK_PROMPT);
+  v.scr.write('old session line\n');
+  let s = await v.read();
+  assert.ok(s.all.includes('old session line'));
+  v.scr.clearScreen();
+  s = await v.read();
+  assert.ok(!s.visible.some((l) => /earlier output|old session line/.test(l)), s.visible.join('\n'));
+  assert.deepEqual(s.all.slice(0, s.all.length - 16), ['earlier output', 'old session line']);
+  assert.deepEqual(s.visible.filter(Boolean), [v.rule, '❯', v.rule, 'agent 625 · Tab completes · /help']);
+  v.scr.write('new session line\n');
+  s = await v.read();
+  assert.equal(s.visible[0], 'new session line');
+  assert.deepEqual(s.all.slice(0, 3), ['earlier output', 'old session line', 'new session line']);
+  assert.ok(!v.bytes().includes('\u001b[3J'), 'the scrollback is never erased');
+  await v.scr.close();
+});
+
+test('the files drawer: Ctrl-O asks for it; in place of the input, ↑↓ choose, Enter takes the row, Esc closes; keys stay out of the box; a long list scrolls', async () => {
+  let asked = 0;
+  const v = await view({ cols: 60, rows: 24, onFiles: () => { asked++; } });
+  v.ask.message(INK_PROMPT);
+  await v.type('\u000f'); // Ctrl-O
+  assert.equal(asked, 1);
+  const picked = [];
+  let closed = 0;
+  let note = '';
+  let items = Array.from({ length: 12 }, (_, i) => ({ label: `file-${i + 1}.txt`, detail: `${i + 1} KB · 2 h ago` }));
+  v.scr.openDrawer({ title: 'files from agent 625', hint: '↑↓ · Enter saves · Esc', items: () => items, note: () => note, pick: (i) => { picked.push(i); note = `saved ${items[i].label}`; items = items.filter((_, k) => k !== i); }, closed: () => { closed++; } });
+  let s = await v.read();
+  const top = s.shown.findIndex((l) => l.startsWith('╭─ files from agent 625'));
+  assert.ok(top >= 0, s.shown.join('\n'));
+  assert.match(s.shown[top], /^╭─ files from agent 625 ─+ ↑↓ · Enter saves · Esc ╮$/);
+  assert.match(s.shown[top + 1], /^│ ▸ file-1\.txt +1 KB · 2 h ago │$/);
+  assert.match(s.shown[top + 8], /^│ {3}file-8\.txt/);
+  assert.match(s.shown[top + 9], /^╰─ 1–8 of 12 ─+╯$/);
+  assert.ok(!s.shown.includes('❯'), 'the input gives way to the drawer');
+  // Down past the window: it scrolls; Enter takes that row; typed letters go nowhere.
+  for (let i = 0; i < 9; i++) await v.type('\u001b[B');
+  await v.type('xyz');
+  await v.type('\r');
+  assert.deepEqual(picked, [9]);
+  s = await v.read();
+  assert.ok(s.shown.some((l) => /^╰─ saved file-10\.txt · \d+–\d+ of 11 ─+╯$/.test(l)), s.shown.join('\n'));
+  await v.type('\u001b');
+  await later(700); // a lone Esc is told apart from a sequence after readline's wait
+  s = await v.read();
+  assert.equal(closed, 1);
+  assert.equal(v.scr.drawerOpen, false);
+  assert.ok(s.shown.includes('❯'), s.shown.join('\n'));
+  assert.equal(v.scr.editor.line, '');
+  await v.scr.close();
+});
+
+test('a choice in a drawer: the start row chosen when it opens, ↑↓ move, Enter takes the row; Esc closes it with none', async () => {
+  const v = await view({ cols: 60, rows: 24 });
+  v.ask.message(INK_PROMPT);
+  const rows = [{ label: '0g-harness', detail: 'default' }, { label: 'openclaw' }, { label: 'hermes' }];
+  let p = choiceDrawer(v.scr, { title: 'frameworks', hint: '↑↓ · Enter chooses · Esc cancels', rows, start: 0 });
+  let s = await v.read();
+  const top = s.shown.findIndex((l) => l.startsWith('╭─ frameworks'));
+  assert.ok(top >= 0, s.shown.join('\n'));
+  assert.match(s.shown[top], /^╭─ frameworks ─+ ↑↓ · Enter chooses · Esc cancels ╮$/);
+  assert.match(s.shown[top + 1], /^│ ▸ 0g-harness +default │$/);
+  await v.type('\u001b[B');
+  await v.type('\u001b[B');
+  await v.type('\r');
+  assert.equal(await p, 2);
+  assert.equal(v.scr.drawerOpen, false);
+  // Opened on the row in use (the session chat goes to, say); Esc: none.
+  p = choiceDrawer(v.scr, { title: 'sessions', rows: [{ label: 'weekly plan' }, { label: 'main', detail: 'here' }], start: 1 });
+  s = await v.read();
+  assert.ok(s.shown.some((l) => /^│ ▸ main +here │$/.test(l)), s.shown.join('\n'));
+  await v.type('\u001b');
+  await later(700);
+  assert.equal(await p, null);
+  assert.ok((await v.read()).shown.includes('❯'));
+  await v.scr.close();
+});
+
+test('the subagent models: a tab per provider (←→), models (↑↓), Space ticks, typing filters, a typed id added where none are listed, Enter done, Esc none; at most max', async () => {
+  const v = await view({ cols: 80, rows: 30 });
+  v.ask.message(INK_PROMPT);
+  const tabs = [
+    { provider: '0g-compute', models: ['glm-5.3', 'glm-5.3-flash', 'qwen3.8-flash', 'deepseek-v4.1-flash'], main: 'glm-5.3', note: 'paid with the model key' },
+    { provider: 'openai', models: null, note: 'no key yet — asked after Enter' },
+    { provider: 'anthropic', models: null },
+  ];
+  let p = subagentPicker(v.scr, { tabs, chosen: [{ provider: '0g-compute', model: 'glm-5.3-flash' }], max: 8 });
+  let s = await v.read();
+  const top = s.shown.findIndex((l) => l.startsWith('╭─ subagent models ─'));
+  assert.ok(top >= 0, s.shown.join('\n'));
+  assert.match(s.shown[top], /─ ←→ ↑↓ · Space ticks · Enter done · Esc ╮$/);
+  assert.match(s.shown[top + 1], /^│ \[0g-compute \(1\)\] {2}openai {2}anthropic +│$/);
+  assert.match(s.shown[top + 2], /^│ ▸ {5}glm-5\.3 +its own model · always offered │$/);
+  assert.match(s.shown[top + 3], /^│ {3}\[x\] glm-5\.3-flash +│$/);
+  assert.match(s.shown[top + 4], /^│ {3}\[ \] qwen3\.8-flash +│$/);
+  assert.match(s.shown[top + 6], /^╰─ paid with the model key ─+╯$/);
+  // Space on the agent's own model: said, nothing ticked.
+  await v.type(' ');
+  s = await v.read();
+  assert.ok(s.shown.some((l) => l.includes('always offered ─')), s.shown.join('\n'));
+  await v.type('\u001b[B');
+  await v.type('\u001b[B');
+  await v.type(' ');
+  // Typing filters; Space ticks the row it leaves.
+  await v.type('deep');
+  s = await v.read();
+  assert.ok(s.shown.some((l) => /^│ ▸ \[ \] deepseek-v4\.1-flash +│$/.test(l)), s.shown.join('\n'));
+  assert.ok(!s.shown.some((l) => /qwen/.test(l)));
+  await v.type(' ');
+  // → openai: none listed; the id typed is added with Enter.
+  await v.type('\u001b[C');
+  s = await v.read();
+  assert.ok(s.shown.some((l) => /^│ 0g-compute \(3\) {2}\[openai\] {2}anthropic +│$/.test(l)), s.shown.join('\n'));
+  assert.ok(s.shown.some((l) => l.includes('type a model id, then Space to add it')));
+  await v.type('gpt-5.4-mini');
+  s = await v.read();
+  assert.ok(s.shown.some((l) => /^│ ▸ \+ add gpt-5\.4-mini +Space or Enter │$/.test(l)), s.shown.join('\n'));
+  await v.type('\r');
+  s = await v.read();
+  assert.ok(s.shown.some((l) => /^│ ▸ \[x\] gpt-5\.4-mini +│$/.test(l)), s.shown.join('\n'));
+  await v.type('\r');
+  assert.deepEqual(await p, [
+    { provider: '0g-compute', model: 'glm-5.3-flash' },
+    { provider: '0g-compute', model: 'qwen3.8-flash' },
+    { provider: '0g-compute', model: 'deepseek-v4.1-flash' },
+    { provider: 'openai', model: 'gpt-5.4-mini' },
+  ]);
+  assert.equal(v.scr.drawerOpen, false);
+  // At most max; Esc: none.
+  p = subagentPicker(v.scr, { tabs, chosen: [{ provider: '0g-compute', model: 'glm-5.3-flash' }], max: 1 });
+  await v.type('\u001b[B\u001b[B');
+  await v.type(' ');
+  s = await v.read();
+  assert.ok(s.shown.some((l) => l.includes('at most 1')), s.shown.join('\n'));
+  await v.type('\u001b');
+  await later(700);
+  assert.equal(await p, null);
+  await v.scr.close();
+});
+
+test('how a key for a provider is stored: its preset, else its hosts and the header its wire format takes', () => {
+  assert.deepEqual(providerKeyArgs({ id: 'openai', name: 'OpenAI', formats: ['openai'] }).args, ['preset=openai']);
+  assert.deepEqual(providerKeyArgs({ id: 'ghast', name: 'Ghast', formats: ['openai'], endpoints: { openai: 'https://router.ghast.trapezohe.ai/v1' } }),
+    { args: ['host=router.ghast.trapezohe.ai', 'header=Authorization: Bearer {v}'], what: 'Ghast API key' });
+  assert.deepEqual(providerKeyArgs({ id: 'claudeish', name: 'C', formats: ['anthropic'], endpoints: { anthropic: 'https://api.c.example' } }).args,
+    ['host=api.c.example', 'header=x-api-key: {v}']);
+  assert.equal(providerKeyArgs({ id: 'nowhere', name: 'N', formats: ['openai'] }), null);
+});
+
+test('the keys that can pay a provider: owner credentials on its hosts, not a model key, not a token request', () => {
+  const defs = [
+    { name: 'my-openai', hosts: ['api.openai.com'], use: 'inject' },
+    { name: 'model.openai', hosts: ['api.openai.com'], use: 'model' },
+    { name: 'oauth-openai', hosts: ['api.openai.com'], use: 'token_only' },
+    { name: 'gh', hosts: ['api.github.com'], use: 'inject' },
+  ];
+  assert.deepEqual(credentialsFor({ id: 'openai', name: 'OpenAI', formats: ['openai'] }, defs), ['my-openai']);
+  assert.deepEqual(credentialsFor({ id: 'anthropic', name: 'Anthropic', formats: ['anthropic'] }, defs), []);
+  assert.deepEqual(credentialsFor({ id: 'ghast', name: 'Ghast', formats: ['openai'], endpoints: { openai: 'https://api.github.com/v1' } }, defs), ['gh']);
+});
+
+test('files the agent left: a badge at the footer\'s right (⇣ N), the keys say Ctrl-O; none, no badge', async () => {
+  const card = { title: 'PM Expert · agent 636', status: 'running', tone: 'ok', money: 'wallet 1 OG', alerts: [] };
+  const v = await view({ cols: 60, rows: 20 });
+  let files = 3;
+  v.scr.context = { agent: () => 'agent 636 · main', session: () => 'main', counts: () => '', card: () => card, files: () => files };
+  v.ask.message(INK_PROMPT);
+  let s = await v.read();
+  assert.match(s.shown.at(-1), /^Tab completes · \/help · Ctrl-O files +⇣ 3$/);
+  files = 0;
+  v.scr.refresh();
+  s = await v.read();
+  assert.equal(s.shown.at(-1), 'Tab completes · /help');
+  await v.scr.close();
+});
+
+test('a paste refused at a yes/no question (a key pasted in the wrong place) stays out of ↑', async () => {
+  const v = await view({ cols: 80 });
+  const p = v.ask('Write the rest? [y/N] ');
+  await v.type('\u001b[200~sk-not-an-answer-123\r\u001b[201~');
+  await later(60);
+  assert.ok(!v.scr.editor.history.includes('sk-not-an-answer-123'), JSON.stringify(v.scr.editor.history));
+  const s = await v.read();
+  assert.ok(s.all.some((l) => l.includes('a paste does not answer a yes/no question')), s.all.join('\n'));
+  assert.ok(!s.all.some((l) => l.includes('sk-not-an-answer-123')), 'not left on the screen either');
+  await v.type('y\r');
+  assert.equal(await p, 'y');
+  await v.scr.close();
+});
+
+test('a secret\'s question takes nothing typed before it was shown (an Enter pressed meanwhile stays queued); a paste answers it', async () => {
+  const v = await view({ cols: 80 });
+  // An Enter pressed while nothing asked (the shell reading something): queued.
+  await v.type('\r');
+  const p = v.scr.secret(() => v.ask.afterShown('Ghast API key for the subagents (Enter skips ghast, Ctrl-C cancels): '));
+  const early = await Promise.race([p, later(300).then(() => 'still waiting')]);
+  assert.equal(early, 'still waiting', 'the queued Enter did not answer it');
+  await v.type('\u001b[200~sk-pasted-key\u001b[201~');
+  await v.type('\r');
+  assert.equal(await p, 'sk-pasted-key');
+  assert.equal(v.ask.queued().length, 1, 'the earlier Enter is still queued for the prompt');
+  const s = await v.read();
+  assert.ok(!s.all.some((l) => l.includes('sk-pasted-key')), 'shown masked');
+  await v.scr.close();
+});
+
+test('at the foot of the screen: the first screen sends what was above up into the scrollback; a short transcript leaves blank rows above the card; the region stays at the foot as text fills the screen, a turn comes and goes, the drawer opens and closes, and on a new screen', async () => {
+  const card = { title: 'PM Expert · agent 636', status: 'running', tone: 'ok', money: 'wallet 1 OG', alerts: [] };
+  const v = await view({ cols: 60, rows: 20 });
+  v.scr.context = { agent: () => 'agent 636 · main', session: () => 'main', counts: () => '', card: () => card };
+  v.ask.message(INK_PROMPT);
+  const foot = (s, footer = 'Tab completes · /help') => {
+    assert.equal(s.row, 19, `the cursor on the screen's last row:\n${s.visible.join('\n')}`);
+    assert.equal(s.visible[18], footer, s.visible.join('\n'));
+  };
+  v.scr.startScreen();
+  let s = await v.read();
+  foot(s);
+  // What the shell printed is the scrollback, with no blank rows after it; the screen holds only the region.
+  assert.deepEqual(s.all.slice(0, s.all.length - 20), ['earlier output']);
+  assert.ok(s.visible.slice(0, 12).every((l) => l === ''), s.visible.join('\n'));
+  assert.match(s.visible[12], /^╭─ PM Expert · agent 636 · main /);
+  // A short conversation: from the top of the screen, the card stays at the foot.
+  v.scr.write('one\ntwo\nthree\n');
+  s = await v.read();
+  assert.deepEqual(s.visible.slice(0, 4), ['one', 'two', 'three', '']);
+  foot(s);
+  // A turn's status row comes and goes.
+  const t = v.scr.turn();
+  s = await v.read();
+  assert.equal(s.row, 19);
+  t.end();
+  s = await v.read();
+  foot(s);
+  // More text than the screen holds: it scrolls, nothing lost, the region at the foot.
+  v.scr.write(Array.from({ length: 30 }, (_, i) => `line ${i + 1}\n`).join(''));
+  s = await v.read();
+  foot(s);
+  const at = s.all.indexOf('three');
+  assert.deepEqual(s.all.slice(at + 1, at + 31), Array.from({ length: 30 }, (_, i) => `line ${i + 1}`));
+  // The drawer is taller than the input; closed, the rows it took are blank above the card.
+  v.scr.openDrawer({ title: 'files', hint: 'Esc', items: () => Array.from({ length: 8 }, (_, i) => ({ label: `f${i}` })), pick: () => {} });
+  s = await v.read();
+  foot(s);
+  assert.match(s.visible[17], /^╰─/);
+  v.scr.closeDrawer();
+  s = await v.read();
+  foot(s);
+  // A new screen: from the top again, the region at the foot; the old one in the scrollback, right above it.
+  v.scr.clearScreen();
+  v.scr.write('new session line\n');
+  s = await v.read();
+  assert.ok(!s.visible.some((l) => /earlier output|line 30/.test(l)), s.visible.join('\n'));
+  assert.equal(s.visible[0], 'new session line');
+  assert.equal(s.all[s.all.indexOf('line 30') + 1], 'new session line');
+  assert.equal(s.all[0], 'earlier output');
+  foot(s);
+  await v.scr.close();
+});
+
+test('a resize, once it settles: the screen goes up into the scrollback and the transcript\'s last screenful is written again, the region at the foot', async () => {
+  const v = await view({ cols: 60, rows: 16 });
+  v.ask.message(INK_PROMPT);
+  v.scr.startScreen();
+  v.scr.write(Array.from({ length: 30 }, (_, i) => `line ${i + 1}\n`).join(''));
+  let s = await v.read();
+  const before = v.bytes().length;
+  // Narrower, then wider again before it settles: one redraw, for the size it ends at.
+  v.resize(50, 16);
+  await later(50);
+  v.resize(56, 18);
+  await later(400);
+  s = await v.read();
+  const after = v.bytes().slice(before);
+  assert.equal(after.split('\u001b[H\u001b[J').length - 1, 1, 'one new screen');
+  assert.ok(!after.includes('\u001b[3J'), 'the scrollback is never erased');
+  // The visible screen: the transcript's last lines, then the region at the foot.
+  assert.equal(s.visible.at(-2), 'agent 625 · Tab completes · /help', s.visible.join('\n'));
+  assert.equal(s.row, 17, 'the cursor on the last row');
+  assert.ok(s.visible.includes('line 30'), s.visible.join('\n'));
+  // The screen full: the region right under the last line, ruled at the new width.
+  assert.equal(s.visible[s.visible.indexOf('line 30') + 1], '─'.repeat(55));
+  assert.equal(s.visible[s.visible.indexOf('line 30') - 1], 'line 29');
+  await v.scr.close();
+});
+
+test('the rows text takes: a line each, a folded one more; escape sequences take none', () => {
+  assert.equal(textRows('', 10), 0);
+  assert.equal(textRows('a\nb\n', 10), 2);
+  assert.equal(textRows('ab', 10), 1);
+  assert.equal(textRows('\n\n', 10), 2);
+  assert.equal(textRows(`${'x'.repeat(10)}\n`, 10), 1);
+  assert.equal(textRows(`\u001b]8;;https://example.com\u0007${'x'.repeat(25)}\u001b]8;;\u0007\n`, 10), 3);
+  assert.equal(textRows('\u001b[100m❯ hi \u001b[49m\n', 10), 1);
+  assert.equal(textRows('中文中文中文\n', 10), 2);
 });
