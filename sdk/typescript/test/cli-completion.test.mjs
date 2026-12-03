@@ -22,9 +22,9 @@ test('L2 /settings model=glm-5.3 narrows to the match', () => {
   assert.deepEqual(hits, ['model=glm-5.3']);
 });
 
-test('L2 /settings bare offers the keys, and versions (the list to pin from)', () => {
+test('L2 /settings bare offers the keys, versions (the list to pin from) and subagents (the picker)', () => {
   const [hits] = completeLine('/settings ', L2);
-  assert.deepEqual(hits.sort(), ['harness=', 'model=', 'others=', 'provider=', 'sealed=', 'thinking=', 'versions'].sort());
+  assert.deepEqual(hits.sort(), ['harness=', 'model=', 'others=', 'provider=', 'sealed=', 'subagents', 'thinking=', 'versions'].sort());
   assert.deepEqual(completeLine('/settings ve', L2)[0], ['versions']);
 });
 
@@ -96,4 +96,9 @@ test('L1: after `cred <agent>` the second word completes the subcommand, not ano
   assert.ok(completeLine('cred 532 ', L1c)[0].includes('presets'));
   // Past the subcommand nothing is offered (names, ids, k=v are free-form).
   assert.deepEqual(completeLine('cred 532 approve 0x', L1c)[0], []);
+});
+
+test('/settings offers subagents (the picker) beside its keys', () => {
+  const [hits, word] = completeLine('/settings sub', { completions: [], args: {}, models: [] });
+  assert.deepEqual([hits, word], [['subagents'], 'sub']);
 });

@@ -2,17 +2,28 @@
  * The agent session on a terminal, drawn with Ink and laid out like Claude
  * Code's input area. From the bottom up:
  *
- *   agent 625 · Enter steers · Tab queues · ↑ takes back · Esc stops   (footer)
+ *   Esc stops · Enter steers · Tab queues                              (footer)
  *   ────────────────────────────────────────────────────────────────
  *   ❯ what the owner is typing█                                         (input)
  *   ────────────────────────────────────────────────────────────────
- *   ⠹ running a command… (14s · Esc to stop)        2 notices · 1 new file
+ *   ⠹ running a command… (14s · Esc to stop)                     (status row)
  *   ❯ a message sent during the turn  queued         (highlighted, waiting)
+ *   ╰──────────────────────────────────────────────────────────────╯
+ *   │ ⚠ what needs the owner                                       │
+ *   │ wallet 0.42 OG · prepaid 18.6 OG ≈ 77 h    2 notices · 1 new file │
+ *   ╭─ PM Expert · agent 636 · main ──────────────────── ● running ─╮  (the agent's card)
  *   the reply's line being written                    (the transcript's tail)
  *
- * and above all of that the transcript, which scrolls: the owner's messages
- * as `❯ text`, replies, command output, notices, one line per run of the
- * agent's tool calls (`ran 3 commands`).
+ * The card is the agent's (InkContext.card), the session chat goes to named
+ * after the agent on its top edge: a session switch changes that name and
+ * leaves the rest, an agent switch brings another card. Without one the
+ * footer names the agent and its state, and the status row carries the
+ * counts.
+ *
+ * Above all of that the transcript, which scrolls, laid out like Claude
+ * Code's (transcript.ts), a blank row between blocks: the owner's messages
+ * after `> `, the agent's text after `⏺ ` with its Markdown drawn, each tool
+ * call as `⏺ name(…)` with its result under `⎿`, command output, notices.
  *
  * Only the region below the transcript is Ink's: it is redrawn in place.
  * Transcript text is written through Ink's `useStdout().write` (Ink's
@@ -21,7 +32,15 @@
  * would cut it up) and the region is drawn again under it. Every row of the
  * region is cut to the terminal's width here, so its height is known and
  * kept below the screen's (Ink clears the whole terminal, scrollback too,
- * when its output is taller than the screen). Frames are at least
+ * when its output is taller than the screen).
+ *
+ * The region stays at the foot of the screen. Ink draws it where the text
+ * ends, so a session starts on a screen of its own (startScreen, clearScreen:
+ * what was on the screen goes up into the scrollback, never erased)
+ * and the rows each write of text takes are counted from there: while the
+ * transcript is shorter than the screen, blank rows at the region's top fill
+ * the rest, and when the region gets shorter (a drawer closed) blank rows take
+ * the place it gave up, between the transcript and the card. Frames are at least
  * {@link FRAME_MS} apart: Ink renders a change at once only when its last
  * render is more than 32 ms old, and writing transcript text redraws Ink's
  * last frame, which must be the current one.
@@ -35,8 +54,12 @@
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
+import { basename } from 'node:path';
 import { cleanCell, cleanStream } from './commands/cells';
-import { charCols, completeAt, fitRow, splitRows, wrapProse, wrapText, type TurnView } from './livePrompt';
+import { charCols, completeAt, fitRow, splitRows, wrapText, type TurnView } from './livePrompt';
+import type { AgentActivityDetail } from '../AgentClient';
+import { MarkdownText, ownerRows, toolRows, type ToolCallView } from './transcript';
+import { elapsedText, pickTurnWord } from './turnWords';
 
 /** The fewest milliseconds between two frames (Ink throttles at 32). */
 export const FRAME_MS = 40;
@@ -47,6 +70,15 @@ export const WAITING_AGENT = 'waiting for the agent';
 export const WAITING_TURN = 'next turn';
 /** The lines of a long message of the owner's that the transcript keeps. */
 const OWNER_LINES = 8;
+/**
+ * A new screen, what was on the old one kept in the scrollback: as many new
+ * lines as the screen has rows, less one, from where the text ends (the rows
+ * that held text scroll off, no more), then the screen erased, the cursor at
+ * its top. The scrollback itself is never erased.
+ */
+export function pushScreen(rows: number | undefined): string {
+  return `${'\n'.repeat(Math.max(0, (rows || 24) - 1))}\u001b[H\u001b[J`;
+}
 /** The fewest terminal rows and columns the view is drawn on (the shell's prompt serves smaller ones). */
 export const MIN_ROWS = 12;
 export const MIN_COLS = 30;
@@ -125,6 +157,8 @@ export class InkEditor extends EventEmitter {
   noHistory = false;
   /** Between a bracketed paste's start and end. */
   pasting = false;
+  /** Files pasted or dragged in, as the line shows them (`[Image #1]`): the path as it came. */
+  readonly chips = new Map<string, { raw: string; path: string }>();
   private shown = '';
   private hist = -1;
   private saved = '';
@@ -207,8 +241,14 @@ export class InkEditor extends EventEmitter {
     }
   }
 
+  /** `text` with each file's token (`[Image #1]`) back to its path as it came. */
+  expand(text: string): string {
+    if (!this.chips.size) return text;
+    return text.replace(CHIP, (t) => this.chips.get(t)?.raw ?? t);
+  }
+
   private enter(): void {
-    const l = this.line;
+    const l = this.expand(this.line);
     if (!this.noHistory && l.trim() && this.history[0] !== l) {
       this.history.unshift(l);
       if (this.history.length > HISTORY) this.history.pop();
@@ -317,6 +357,11 @@ export interface InkScreenOptions<A extends InkAsk> {
   summarize(labels: readonly string[]): string;
   /** How the owner's message reads in the transcript (a dropped file's path as its name). */
   ownerText?(text: string): string;
+  /** The local files in a line (attach.ts findDroppedFiles): a pasted or dragged-in path
+   *  shows as `[Image #1]` in the box and goes as the path. */
+  dropped?(line: string): Array<string | { path: string; raw: string }>;
+  /** Ctrl-O: the shell opens the agent's files (a drawer, openDrawer). */
+  onFiles?(): void;
   /** Styles (colours, dim) on; the cursor is drawn inverted regardless. */
   colors?: boolean;
   patchConsole?: boolean;
@@ -325,21 +370,110 @@ export interface InkScreenOptions<A extends InkAsk> {
 
 /** What the footer and the status row say about the session. */
 export interface InkContext {
-  /** e.g. `agent 625 [notes]`. */
+  /** e.g. `agent 625 · main`. */
   agent(): string;
   /** e.g. `2 notices · 1 new file`, '' for none. */
   counts(): string;
   /** The agent when it is not running, with the way out (`stopped — /start`); '' while it runs. */
   state?(): string;
+  /** The agent's card, pinned above the input; null or absent: none. */
+  card?(): InkCard | null;
+  /** The session chat goes to, named on the card after the agent (`main`, a session's title); absent: none (the manager). */
+  session?(): string;
+  /** The keys the footer names at an idle prompt; absent: `Tab completes · /help` (an agent's session). */
+  keys?(): string;
+  /** Files the agent left that are not saved yet: a badge at the footer's right (`⇣ 3`), Ctrl-O opens them. */
+  files?(): number;
 }
 
+/**
+ * The agent's card (interactive.ts agentCardView): who the agent is and
+ * how it stands, pinned above the input while the transcript scrolls. It is
+ * the agent's, not a session's: a session switch leaves it as it is.
+ */
+export interface InkCard {
+  /** e.g. `PM Expert · agent 636` (the session's name follows it, InkContext.session). */
+  title: string;
+  /** e.g. `running`, `stopped — /start`. */
+  status: string;
+  /** The status mark's colour. */
+  tone: 'ok' | 'warn' | 'bad' | 'idle';
+  /** e.g. `wallet 0.42 OG · prepaid 18.6 OG ≈ 77 h`. */
+  money: string;
+  /** What needs the owner, one line each, without the mark. */
+  alerts: readonly string[];
+}
+
+/**
+ * A list drawn in place of the input (the files the agent left): ↑↓ choose,
+ * Enter takes the chosen one, Esc (or Ctrl-C) closes it. The keys go to it
+ * alone while it is open.
+ */
+export interface InkDrawer {
+  /** On its top edge, e.g. `files from agent 636`. */
+  title: string;
+  /** Its keys, on the top edge's right, e.g. `↑↓ · Enter saves · Esc`. */
+  hint: string;
+  /** The rows: a name, and what follows it on the right. */
+  items(): ReadonlyArray<{ label: string; detail?: string }>;
+  /** What it says when there are no rows. */
+  empty?: string;
+  /** On its bottom edge: what is under way or what went wrong; '' for nothing. */
+  note?(): string;
+  /** Enter on row `i`. */
+  pick(i: number): void;
+  /** It was closed (Esc, Ctrl-C, or closeDrawer). */
+  closed?(): void;
+  /** The row chosen when it opens (a default, the one in use); 0 when absent. */
+  start?: number;
+  /** A row of its own under the top edge (tabs, say), at most `width` columns. */
+  header?(width: number): string;
+  /**
+   * Keys of its own, before the drawer's (↑↓, Enter, Esc): true when taken,
+   * or `{ at }` to take it and choose that row (a list that changed under
+   * it). `at`: the row chosen now.
+   */
+  key?(s: string | undefined, key: Key, at: number): boolean | { at: number };
+}
+
+/** How long the terminal's size must stay put before the screen is drawn anew. */
+const RESIZE_SETTLE_MS = 200;
+/** The most transcript text kept for that redraw. */
+const SCREEN_TEXT_MAX = 64 * 1024;
+
+/** A file's token in the box: `[Image #1]`, `[File #2]`. */
+const CHIP = /\[(?:Image|File) #\d+\]/g;
+const IMAGE_FILE = /\.(png|jpe?g|gif|webp)$/i;
+
+/** The most rows a drawer shows at once; it scrolls past that. */
+const DRAWER_ROWS = 8;
+
+/** The card's most alert rows; more are counted on the last. */
+const CARD_ALERTS = 2;
+/** The colour of the card's status mark. */
+const CARD_TONE: Record<InkCard['tone'], string> = { ok: 'green', warn: 'yellow', bad: 'red', idle: 'gray' };
+
 const CSI = /\u001b\[[0-?]*[ -/]*[@-~]|\u009b[0-?]*[ -/]*[@-~]/g;
+/** An OSC string (a link's start or end): no columns of its own. */
+const OSC = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
 
 /** The width of a row as this file measures it (erring wide). */
 function width(text: string): number {
   let w = 0;
   for (const ch of text) w += charCols(ch.codePointAt(0)!);
   return w;
+}
+
+/** The screen rows whole lines of transcript text take on a terminal `cols`
+ *  wide: one a line, more for one the terminal folds (a link written whole);
+ *  escape sequences take none. A last line without its end takes its row too. */
+export function textRows(text: string, cols: number): number {
+  if (!text) return 0;
+  const lines = text.split('\n');
+  if (lines[lines.length - 1] === '') lines.pop();
+  let n = 0;
+  for (const l of lines) n += Math.max(1, Math.ceil(width(l.replace(OSC, '').replace(CSI, '').replace(/\r/g, '')) / Math.max(1, cols)));
+  return n;
 }
 
 /**
@@ -384,9 +518,32 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   private pending = '';
   /** The transcript's unfinished line (a reply being written): in the region. */
   private tail = '';
+  /** The screen row (from 0) the region starts on, counted from the start of
+   *  the session's screen; null before that (the region is drawn where the
+   *  text ends, as Ink does). */
+  private top: number | null = null;
+  /** Written first at the next frame: a new screen (startScreen, clearScreen). */
+  private lead = '';
+  /** The agent's text being written (reply): its Markdown so far, and its unfinished line. */
+  private md: MarkdownText | null = null;
+  private mdLine = '';
+  /** The transcript's last row written is blank (or the screen is new): a block starts with no blank row before it. */
+  private lastBlank = true;
   private masked = false;
   private waitStatus: string | null = null;
   private completions: string[] | null = null;
+  /** Of the candidates: the one chosen with ↑↓ (-1: none yet), and what was typed that each would replace. */
+  private compAt = -1;
+  private compSub = '';
+  /** The line Esc closed the candidates on: they stay closed until it changes. */
+  private listOff: string | null = null;
+  /** The files pasted or dragged in so far: the next one's number. */
+  private chipN = 0;
+  /** Where the paste under way began in the line. */
+  private pasteFrom = 0;
+  private drawer: InkDrawer | null = null;
+  private drawerAt = 0;
+  private drawerTop = 0;
   private turnView: InkTurn | null = null;
   private inst: InkInstance | null = null;
   private writeOut: ((s: string) => void) | null = null;
@@ -401,7 +558,45 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   private readonly colors: boolean;
   private readonly h: InkLib['React']['createElement'];
   private readonly Grab: () => null;
-  private readonly onResize = (): void => this.schedule();
+  /**
+   * A size change: drawn at once (Ink draws too), and once it has stopped
+   * for RESIZE_SETTLE_MS, the screen drawn anew (redrawAfterResize).
+   */
+  private readonly onResize = (): void => {
+    this.schedule();
+    if (this.resizeTimer) clearTimeout(this.resizeTimer);
+    this.resizeTimer = setTimeout(() => this.redrawAfterResize(), RESIZE_SETTLE_MS);
+    this.resizeTimer.unref?.();
+  };
+  private resizeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The terminal's size the screen was last drawn for. */
+  private sizeWas = { cols: 0, rows: 0 };
+  /** The transcript written on this screen, its last SCREEN_TEXT_MAX characters: drawn again after a resize. */
+  private screenText = '';
+
+  /**
+   * After the terminal's size changed, a clean screen: the terminal folds the
+   * rows already drawn again at the new width, so Ink's region, rubbed out
+   * by its old row count, leaves pieces of itself behind. What the screen
+   * held goes up into the scrollback (pushScreen; never erased), then the
+   * transcript's last screenful is written again and the region at the foot.
+   */
+  private redrawAfterResize(): void {
+    this.resizeTimer = null;
+    if (this.done || !this.inst) return;
+    const cols = this.o.stdout.columns || 80;
+    const rows = this.o.stdout.rows || 24;
+    if (cols === this.sizeWas.cols && rows === this.sizeWas.rows) return;
+    this.sizeWas = { cols, rows };
+    const lines = this.screenText.split('\n');
+    const last = lines.pop() ?? '';
+    const tail = [...lines.slice(-rows), ...(last ? [last] : [])].join('\n') + (lines.length && !last ? '\n' : '');
+    this.screenText = '';
+    this.lead = pushScreen(rows);
+    this.top = 0;
+    this.pending = tail + this.pending;
+    this.schedule();
+  }
 
   constructor(private readonly o: InkScreenOptions<A>) {
     this.frameMs = Math.max(FRAME_MS, o.frameMs ?? FRAME_MS);
@@ -435,6 +630,7 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   /** Text for the transcript, cleaned by the caller (interactive.ts `out`). */
   write(s: string): void {
     if (!s) return;
+    this.endReply();
     const all = this.tail + s;
     const nl = all.lastIndexOf('\n');
     if (nl < 0) {
@@ -497,20 +693,83 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     this.note(text);
   }
 
-  /** The owner's message in the transcript: `❯ text`, highlighted. */
-  owner(text: string): void {
+  /** The owner's message in the transcript: `❯ text`, highlighted. `whole`:
+   *  every line of it (a conversation read back), not a long one's first. */
+  owner(text: string, whole = false): void {
     this.breakTail();
     this.breaks++;
-    let shown = text;
-    try { shown = this.o.ownerText?.(text) ?? text; } catch { /* as typed */ }
-    let lines = cleanStream(shown).split('\n');
-    // A long one (a big paste): its first lines and how many more.
-    if (lines.length > OWNER_LINES + 2) lines = [...lines.slice(0, OWNER_LINES), `… (+${lines.length - OWNER_LINES} more lines)`];
-    // Each line broken between words, its further rows under its text.
-    const rows = lines.flatMap((l) => wrapProse(l, Math.max(18, this.wrapCols() - 2)));
-    const [on, off] = this.colors ? ['\u001b[100m', '\u001b[49m'] : ['', ''];
-    this.pending += `${rows.map((l, i) => `${on}${i ? '  ' : INK_PROMPT}${l} ${off}`).join('\n')}\n`;
+    const shown = this.shownOwner(text);
+    // `> ` and the text, each line broken between words; a long one (a big
+    // paste): its first lines and how many more. Under it, each file it
+    // carries, `⎿  [Image #1] cat.png`, as Claude Code shows them.
+    this.gap();
+    const files = [...new Set(shown.match(CHIP) ?? [])].map((t) => ({ t, c: this.editor.chips.get(t) })).filter((x) => x.c);
+    const fileRows = files.map(({ t, c }, i) => fitRow(`  ${i ? '   ' : '⎿  '}${t} ${cleanCell(basename(c!.path))}`, this.wrapCols()));
+    this.putRows([...ownerRows(shown, { width: this.wrapCols(), colors: this.colors, ...(whole ? {} : { maxLines: OWNER_LINES }) }), ...fileRows.map((r) => (this.colors ? `\u001b[90m${r}\u001b[0m` : r))]);
     this.schedule();
+  }
+
+  /**
+   * The agent's text as it streams (InkTurn.reply): after `⏺ `, its
+   * Markdown drawn; whole lines go to the transcript, the unfinished one is
+   * drawn in the region until it ends. A reply begins with a blank row before
+   * it; lines put between (a tool call, a line after it) end it, and the
+   * agent's next text begins another.
+   */
+  reply(s: string): void {
+    if (!s) return;
+    if (!this.md) {
+      const t = s.replace(/^\n+/, '');
+      if (!t) return;
+      s = t;
+      this.breakTail();
+      this.gap();
+      this.md = new MarkdownText({ width: () => this.wrapCols(), colors: this.colors });
+      this.mdLine = '';
+    }
+    const lines = (this.mdLine + s).split('\n');
+    this.mdLine = lines.pop()!;
+    for (const l of lines) this.putRows(this.md.line(l));
+    this.schedule();
+  }
+
+  /** The reply being written ends here: its unfinished line, and a table held, go to the transcript. */
+  endReply(): void {
+    const md = this.md;
+    if (!md) return;
+    this.md = null;
+    if (this.mdLine) this.putRows(md.line(this.mdLine));
+    this.mdLine = '';
+    this.putRows(md.end());
+  }
+
+  /** Rows of a block of their own (a tool call, a reply read back): a blank row before them; the reply being written ends first. */
+  block(rows: readonly string[]): void {
+    this.breakTail();
+    this.breaks++;
+    this.gap();
+    this.putRows(rows);
+    this.schedule();
+  }
+
+  /** A tool call and what came back (InkTurn): `⏺ name(…)` and `⎿` its result, a block of its own. */
+  toolCall(c: ToolCallView): void {
+    this.block(toolRows(c, { width: this.wrapCols(), colors: this.colors }));
+  }
+
+  /** The width rows of the transcript are drawn to (the terminal's, less one). */
+  rowWidth(): number {
+    return this.wrapCols();
+  }
+
+  private putRows(rows: readonly string[]): void {
+    if (rows.length) this.pending += rows.map((r) => `${r}\n`).join('');
+  }
+
+  /** A blank row before a block, unless the transcript ends with one (or the screen is new). */
+  private gap(): void {
+    const blank = this.pending ? this.pending === '\n' || /\n\n$/.test(this.pending) : this.lastBlank;
+    if (!blank) this.pending += '\n';
   }
 
   /** A dim line (a run of tool calls) after what is written so far. */
@@ -521,8 +780,44 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     this.schedule();
   }
 
+  /**
+   * A new screen: what the screen held goes up into the scrollback (which
+   * keeps it: scroll back to read it), the screen starts empty and the region
+   * is drawn again at the foot (another session's or agent's conversation is
+   * written from the top). At the next frame, through Ink's own writer,
+   * which takes the region off first and draws it again after; transcript
+   * text not yet written belonged to the old screen and goes with it.
+   */
+  clearScreen(): void {
+    if (this.done || !this.inst) { this.o.stdout.write(pushScreen(this.o.stdout.rows)); return; }
+    this.pending = '';
+    this.tail = '';
+    this.md = null;
+    this.mdLine = '';
+    this.lead = pushScreen(this.o.stdout.rows);
+    this.top = 0;
+    this.lastBlank = true;
+    this.schedule();
+  }
+
+  /**
+   * The session's first screen, keeping what the shell printed: that goes
+   * up into the scrollback (as many new lines as the screen has rows, less
+   * one, from where the text ends: the rows that held text scroll off, no
+   * more), and the screen starts empty, the region at its foot.
+   */
+  startScreen(): void {
+    if (this.done || !this.inst) return;
+    this.endReply();
+    this.lead = pushScreen(this.o.stdout.rows);
+    this.top = 0;
+    this.lastBlank = !this.pending;
+    this.schedule();
+  }
+
   /** The line being written ends here. */
   breakTail(): void {
+    this.endReply();
     if (!this.tail) return;
     this.pending += `${wrapText(this.tail, this.wrapCols())}\n`;
     this.tail = '';
@@ -541,6 +836,57 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     this.schedule();
   }
 
+  /** Put a drawer in place of the input (another one open is closed first). */
+  openDrawer(d: InkDrawer): void {
+    if (this.drawer) this.closeDrawer();
+    this.drawer = d;
+    this.drawerAt = Math.max(0, Math.min(Math.floor(d.start ?? 0), d.items().length - 1));
+    this.drawerTop = 0;
+    this.completions = null;
+    this.schedule();
+  }
+
+  /** Close the drawer, if one is open; the input comes back. */
+  closeDrawer(): void {
+    const d = this.drawer;
+    if (!d) return;
+    this.drawer = null;
+    this.schedule();
+    try { d.closed?.(); } catch { /* the drawer is closed either way */ }
+  }
+
+  /** Whether a drawer is open. */
+  get drawerOpen(): boolean { return !!this.drawer; }
+
+  /** Put `text` in the box and send it, as if typed and Enter pressed (a row taken from a drawer). */
+  submit(text: string): void {
+    if (this.drawer) this.closeDrawer();
+    const e = this.editor;
+    e.line = text;
+    e.cursor = text.length;
+    this.key('\r', { name: 'return' });
+  }
+
+  /** The drawer's keys: its own first (InkDrawer.key); ↑↓ move, Enter takes the row, Esc and Ctrl-C close it. */
+  private drawerKey(s: string | undefined, key: Key): void {
+    const d = this.drawer!;
+    if (d.key && !(key.ctrl && key.name === 'c') && key.name !== 'escape') {
+      let r: boolean | { at: number } = false;
+      try { r = d.key(s, key, this.drawerAt); } catch { r = true; }
+      if (r) {
+        if (typeof r === 'object') this.drawerAt = Math.max(0, r.at);
+        this.schedule();
+        return;
+      }
+    }
+    const n = d.items().length;
+    if (key.name === 'escape' || (key.ctrl && key.name === 'c')) { this.closeDrawer(); return; }
+    if (key.name === 'up' || (key.ctrl && key.name === 'p')) this.drawerAt = Math.max(0, this.drawerAt - 1);
+    else if (key.name === 'down' || (key.ctrl && key.name === 'n')) this.drawerAt = Math.min(Math.max(0, n - 1), this.drawerAt + 1);
+    else if ((key.name === 'return' || key.name === 'enter') && n) { try { d.pick(Math.min(this.drawerAt, n - 1)); } catch { /* the drawer says what went wrong */ } }
+    this.schedule();
+  }
+
   /** A chat turn's view. `steers`: Enter puts a message into the turn. */
   turn(o: { steered?: () => readonly string[]; steers?: boolean; next?: () => readonly string[] } = {}): InkTurn {
     this.turnView?.end();
@@ -554,6 +900,7 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   /** @internal */
   endTurn(t: InkTurn): void {
     if (this.turnView === t) this.turnView = null;
+    this.endReply();
     // Tab's candidates were for what was typed during the turn.
     this.completions = null;
     this.schedule();
@@ -598,10 +945,45 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   /** One key of the session (the shell routes every keypress here while the view is up). */
   key(s: string | undefined, key: Key = {}): void {
     if (this.closing) return;
+    // An open drawer takes every key.
+    if (this.drawer) { this.drawerKey(s, key); return; }
+    if (key.ctrl && !key.meta && key.name === 'o' && this.o.onFiles) { this.o.onFiles(); this.schedule(); return; }
     const e = this.editor;
     const plain = !key.ctrl && !key.meta && !key.shift;
-    if (key.name !== 'tab') this.completions = null;
+    // The candidates listed under the box (they follow what is typed, see
+    // refreshList): ↑↓ choose one; Enter takes it, and enters the line when
+    // the candidate is whole (no space after it); Tab puts it in the line;
+    // Esc closes the list until the line changes. With none chosen, Enter
+    // enters the line as typed and Tab completes as readline does.
+    // (A lone Esc comes with `meta` set: readline's decoding.)
+    if (this.completions && !e.pasting && (!key.meta || key.name === 'escape')) {
+      const n = this.completions.length;
+      const back = key.name === 'up' || (key.ctrl && key.name === 'p') || (key.name === 'tab' && !!key.shift);
+      const fwd = key.name === 'down' || (key.ctrl && key.name === 'n');
+      if (back || fwd) {
+        this.compAt = back ? (this.compAt <= 0 ? n - 1 : this.compAt - 1) : (this.compAt + 1) % n;
+        this.schedule();
+        return;
+      }
+      const enter = key.name === 'return' || key.name === 'enter';
+      if ((enter || (key.name === 'tab' && !key.ctrl)) && this.compAt >= 0) {
+        const pick = this.completions[this.compAt];
+        this.completions = null;
+        this.compAt = -1;
+        e.replaceBefore(Math.min(this.compSub.length, e.cursor), pick);
+        if (enter && !pick.endsWith(' ')) { this.key('\r', { name: 'return' }); return; }
+        this.refreshList();
+        this.schedule();
+        return;
+      }
+      if (key.name === 'escape') { this.completions = null; this.compAt = -1; this.listOff = e.line; this.schedule(); return; }
+    }
+    const lineWas = e.line;
+    const cursorWas = e.cursor;
+    if (key.name === 'paste-start') this.pasteFrom = e.cursor;
     if (key.ctrl && key.name === 'c') {
+      this.completions = null;
+      this.compAt = -1;
       e.emit('keypress', s, key);
       this.o.onInterrupt();
       this.schedule();
@@ -612,7 +994,11 @@ export class InkScreen<A extends InkAsk = InkAsk> {
       // is a command, which it completes as at the prompt.
       const command = e.line.trimStart().startsWith('/') && !this.ask.drafting?.().length;
       if (this.turnView && !command) this.ask.queueEdit?.();
-      else this.complete();
+      else {
+        this.complete();
+        // Nothing to fill in, the candidates already listed: Tab chooses the first.
+        if (e.line === lineWas && this.completions) this.compAt = 0;
+      }
     } else if (key.name === 'backspace' && plain && !e.pasting && e.cursor === 0 && this.ask.unwind?.()) {
       // The line before comes back, joined.
     } else if (key.ctrl && !key.meta && key.name === 'u' && !e.pasting && this.ask.drafting?.().length && this.ask.clearBox?.()) {
@@ -624,9 +1010,79 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     } else {
       e.handle(s, key);
     }
+    // A paste ended (a file dragged in comes as one): the paths in what it put in, to tokens.
+    if (key.name === 'paste-end') this.chipFiles(this.pasteFrom <= e.cursor ? this.pasteFrom : 0, e.cursor);
+    else if (typeof s === 'string' && s.length > 1 && !key.name && !e.pasting && e.cursor > cursorWas) this.chipFiles(cursorWas, e.cursor);
+    // The candidates follow what is typed; ↑↓ that walk the history close them
+    // (a line recalled is no word being typed).
+    if (key.name === 'up' || key.name === 'down') { this.completions = null; this.compAt = -1; }
+    else if (key.name !== 'tab' && (e.line !== lineWas || e.cursor !== cursorWas)) this.refreshList();
     e.emit('keypress', s, key);
     if (key.name === 'escape') this.o.onEscape();
     this.schedule();
+  }
+
+  /**
+   * The local files in the line as tokens, as Claude Code shows them: a path
+   * that names an image `[Image #N]`, another file `[File #N]`, N counting
+   * up through the view's life; the editor keeps each path as it came and
+   * puts it back when the line is entered (InkEditor.expand). Only in what
+   * a paste put in, the line from `from` to `to`: a path typed by hand stays
+   * as typed.
+   */
+  private chipFiles(from: number, to: number): void {
+    const e = this.editor;
+    const seg = e.line.slice(from, to);
+    if (!this.o.dropped || !seg.trim()) return;
+    let parts: Array<string | { path: string; raw: string }>;
+    try { parts = this.o.dropped(seg); } catch { return; }
+    if (!parts.some((p) => typeof p !== 'string')) return;
+    const put = parts.map((p) => {
+      if (typeof p === 'string') return p;
+      const tok = `[${IMAGE_FILE.test(p.path) ? 'Image' : 'File'} #${++this.chipN}]`;
+      e.chips.set(tok, { raw: p.raw, path: p.path });
+      return tok;
+    }).join('');
+    const atEnd = e.cursor === to;
+    e.line = e.line.slice(0, from) + put + e.line.slice(to);
+    e.cursor = atEnd ? from + put.length : Math.min(e.cursor, e.line.length);
+  }
+
+  /** `text` with each file's path, as it came, as its token. */
+  private chipped(text: string): string {
+    let t = text;
+    for (const [tok, c] of this.editor.chips) if (t.includes(c.raw)) t = t.split(c.raw).join(tok);
+    return t;
+  }
+
+  /** The owner's text as the transcript shows it: each file's path as its token, then ownerText. */
+  private shownOwner(text: string): string {
+    const t = this.chipped(text);
+    try { return this.o.ownerText?.(t) ?? t; } catch { return t; }
+  }
+
+  /**
+   * The candidates for the word being typed, listed under the box as it is
+   * typed (none chosen: Enter still enters what was typed): the shell's
+   * completer's, those that start with that word, and not when the one left
+   * is the word itself. Not on an empty line, at a question, in a message of
+   * several lines, during a paste, or on the line Esc closed them on.
+   */
+  private refreshList(): void {
+    const e = this.editor;
+    const w = this.ask.waiting?.();
+    const before = e.line.slice(0, e.cursor);
+    this.compAt = -1;
+    if (this.listOff !== null && this.listOff !== e.line) this.listOff = null;
+    if (!before.trim() || e.pasting || this.masked || (w && w.kind !== 'message') || this.ask.drafting?.().length || this.listOff !== null) { this.completions = null; return; }
+    let hits: string[];
+    let sub: string;
+    try { [hits, sub] = this.o.complete(before); } catch { this.completions = null; return; }
+    sub = sub ?? '';
+    hits = (hits ?? []).filter((c) => !!c && c.startsWith(sub));
+    if (!hits.length || hits.every((c) => c.trimEnd() === sub.trimEnd())) { this.completions = null; return; }
+    this.completions = hits;
+    this.compSub = sub;
   }
 
   // As readline: the candidates' common start is filled in; when it adds
@@ -635,7 +1091,14 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     const e = this.editor;
     const r = completeAt(e.line, e.cursor, (before) => this.o.complete(before));
     if (r.line !== e.line) e.replaceBefore(e.cursor, r.line.slice(0, r.cursor));
-    if (r.list) this.completions = r.list;
+    if (r.list) {
+      // What each candidate replaces: the part of the word typed so far; only
+      // the candidates that start with it (readline's list shows them all).
+      try { this.compSub = this.o.complete(e.line.slice(0, e.cursor))[1] ?? ''; } catch { this.compSub = ''; }
+      const fit = r.list.filter((c) => !!c && c.startsWith(this.compSub));
+      this.completions = fit.length ? fit : null;
+      this.compAt = -1;
+    }
   }
 
   // ── frames ──
@@ -671,7 +1134,14 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     if (!this.inst) return;
     this.lastFrame = Date.now();
     const { tree, commit } = this.layout();
-    const text = this.pending + commit;
+    const body = this.pending + commit;
+    const text = this.lead + body;
+    // The transcript of this screen, for a redraw after a resize (a new screen starts it again).
+    if (this.lead) this.screenText = '';
+    if (body) this.screenText = (this.screenText + body).slice(-SCREEN_TEXT_MAX);
+    if (!this.sizeWas.cols) this.sizeWas = { cols: this.o.stdout.columns || 80, rows: this.o.stdout.rows || 24 };
+    if (body) this.lastBlank = body === '\n' || /\n\n$/.test(body);
+    this.lead = '';
     this.pending = '';
     try {
       this.inst.rerender(tree);
@@ -714,23 +1184,32 @@ export class InkScreen<A extends InkAsk = InkAsk> {
       ...(turn ? turn.next().map((text) => ({ text, how: WAITING_TURN })) : []),
     ];
     const shownWaiting = waiting.length > 4 ? [...waiting.slice(0, 3), { text: '', how: `… and ${waiting.length - 3} more` }] : waiting;
-    const named = (t: string): string => { try { return this.o.ownerText?.(t) ?? t; } catch { return t; } };
+    const named = (t: string): string => this.shownOwner(t);
     let waitRows = shownWaiting.map(({ text, how }) => {
       if (!text) return this.text({ dimColor: true }, `  ${how}`);
       const main = fitRow(`${INK_PROMPT}${cleanCell(oneLine(named(text)))} `, Math.max(8, cols - how.length - 2));
       return this.text(null, this.text({ backgroundColor: 'gray' }, main), this.text({ dimColor: true }, ` ${how}`));
     });
 
+    // The agent's card, pinned above the input when the session has one: the
+    // counts go on it then, the session's name after the agent's.
+    const card = this.context.card?.() ?? null;
+    const session = card ? cleanCell(this.context.session?.() ?? '') : '';
     // The status row: what the agent does (or what is awaited), and what waits for the owner.
     const counts = this.context.counts();
     const left = turn ? turn.statusLine() : this.waitStatus;
+    const rowCounts = card ? '' : counts;
     let statusRow: El | null = null;
-    if (left || counts) {
-      const room = Math.max(4, cols - (counts ? width(counts) + 2 : 0));
+    if (left || rowCounts) {
+      const room = Math.max(4, cols - (rowCounts ? width(rowCounts) + 2 : 0));
+      // The spinner and what the agent does, in the accent colour; the times after them dim.
+      const shown = left ? fitRow(left, room) : '';
+      const m = turn ? /^(\S+ [^(]*…)([\s\S]*)$/.exec(shown) : null;
       statusRow = this.h(this.o.lib.ink.Box, { width: cols, justifyContent: 'space-between' },
-        this.text(null, left ? fitRow(left, room) : ''),
-        this.text({ color: 'yellow' }, counts ? fitRow(counts, cols - 1) : ''));
+        m ? this.text(null, this.text({ color: 'magenta' }, m[1]), this.text({ dimColor: true }, m[2])) : this.text(null, shown),
+        this.text({ color: 'yellow' }, rowCounts ? fitRow(rowCounts, cols - 1) : ''));
     }
+    let cardRows: El[] = card ? this.cardRows(card, session, counts, cols) : [];
 
     // The input: the message's earlier lines, then the line with the cursor.
     const draft = this.ask.drafting?.() ?? [];
@@ -741,34 +1220,51 @@ export class InkScreen<A extends InkAsk = InkAsk> {
 
     const back = !w && waiting.some((x) => x.how === WAITING_TURN) ? ' · ↑ edits queued' : '';
     // Esc first: on a narrow screen what is cut is the end.
-    const hint = turn
+    const hint = this.completions
+      ? (this.compAt >= 0 ? 'Enter takes it · Esc closes' : '↑↓ chooses · Esc closes')
+      : turn
       ? `Esc stops · ${turn.steers ? 'Enter steers · Tab queues' : 'Enter queues'}${back}`
-      : asking ? 'Esc cancels' : w ? 'Tab completes · /help' : back.slice(3);
+      : asking ? 'Esc cancels' : w ? (this.context.keys?.() || 'Tab completes · /help') : back.slice(3);
     // While a wait is on the status row (a start, a reset), it says the phase.
     const state = this.waitStatus ? '' : this.context.state?.() ?? '';
-    const footer = [this.context.agent(), state, hint].filter(Boolean).join(' · ');
-    let footerRow: El | null = footer ? this.text({ dimColor: true }, fitRow(footer, cols)) : null;
-    let compRows: El[] = this.completions ? this.candidateRows(this.completions, cols).map((r) => this.text({ dimColor: true }, r)) : [];
+    // With the card up it says who the agent is, the session and how it
+    // stands; the footer, the keys alone (a blank row while none apply, so the
+    // region keeps its height).
+    const footer = (card ? [hint] : [this.context.agent(), state, hint]).filter(Boolean).join(' · ');
+    // Files waiting: a badge at its right, as Claude Code shows its background tasks.
+    const files = this.context.files?.() ?? 0;
+    const badge = files > 0 ? ` ⇣ ${files} ` : '';
+    const keysRoom = Math.max(4, cols - (badge ? width(badge) + 1 : 0));
+    let footerRow: El | null = badge
+      ? this.h(this.o.lib.ink.Box, { width: cols, justifyContent: 'space-between' },
+        this.text({ dimColor: true }, footer ? fitRow(`${footer} · Ctrl-O files`, keysRoom) : ' '),
+        this.text({ backgroundColor: 'magenta', color: 'white' }, badge))
+      : footer || card ? this.text({ dimColor: true }, footer ? fitRow(footer, cols) : ' ') : null;
+    let compRows: El[] = this.completions ? this.candidateRows(this.completions, cols, this.compAt) : [];
     const rule = this.text({ dimColor: true }, '─'.repeat(cols));
-    const count = (): number => waitRows.length + (statusRow ? 1 : 0) + 2 + draftShown.length + lineRows.length + (footerRow ? 1 : 0) + compRows.length;
+    // An open drawer stands in for the input and its rules.
+    const drawerRows = this.drawer ? this.drawerRows(this.drawer, cols, Math.max(1, Math.min(DRAWER_ROWS, height - 10))) : null;
+    if (drawerRows) compRows = [];
+    const count = (): number => cardRows.length + waitRows.length + (statusRow ? 1 : 0) + (drawerRows ? drawerRows.length : 2 + draftShown.length + lineRows.length) + (footerRow ? 1 : 0) + compRows.length;
     // A short screen: the least needed goes first, so the region stays below the screen's height.
     const budget = height - 2;
     if (count() > budget) compRows = compRows.slice(0, 1);
     if (count() > budget) compRows = [];
     if (count() > budget) waitRows = waitRows.slice(-1);
     if (count() > budget) draftShown = draftShown.length ? [`(${draft.length} earlier lines)`] : [];
+    if (card && count() > budget) cardRows = [this.cardLine(card, session, counts, cols)];
     if (count() > budget) footerRow = null;
     if (count() > budget) statusRow = null;
+    if (count() > budget) cardRows = [];
     const inputRows: El[] = [
-      ...draftShown.map((d, i) => this.text(null, fitRow(`${i === 0 ? first : '  '}${cleanCell(d)}`, cols))),
+      ...draftShown.map((d, i) => this.text(null, fitRow(`${i === 0 ? first : '  '}${cleanCell(this.chipped(d))}`, cols))),
       ...lineRows,
     ];
     const below: El[] = [
+      ...cardRows,
       ...waitRows,
       ...(statusRow ? [statusRow] : []),
-      rule,
-      ...inputRows,
-      rule,
+      ...(drawerRows ?? [rule, ...inputRows, rule]),
       ...(footerRow ? [footerRow] : []),
       ...compRows,
     ];
@@ -776,29 +1272,176 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     // The tail in what is left of the screen, wrapped between words; past
     // that, its first rows go to the transcript as they are shown.
     let commit = '';
-    let tailRows = this.tail ? wrapRows(this.tail, cols) : [];
     const room = Math.max(0, height - 1 - below.length);
-    if (tailRows.length > room) {
-      const head = tailRows.slice(0, tailRows.length - room);
-      commit = head.map((r) => `${r.text}\n`).join('');
-      this.tail = this.tail.slice(head[head.length - 1].end);
-      tailRows = tailRows.slice(head.length);
+    let tailRows: string[];
+    if (this.md) {
+      // The reply's unfinished line drawn as it stands, a table being held
+      // above it; taller than the room, the table is drawn for good, then the
+      // line's first rows go to the transcript and the rest goes on under them.
+      let held = this.md.held();
+      let part = this.mdLine ? this.md.partial(this.mdLine) : { rows: [], hang: 0 };
+      if (held.length && held.length + part.rows.length > room) {
+        commit += this.md.end().map((r) => `${r}\n`).join('');
+        held = [];
+        part = this.mdLine ? this.md.partial(this.mdLine) : { rows: [], hang: 0 };
+      }
+      if (part.rows.length > room) {
+        const k = part.rows.length - room;
+        commit += part.rows.slice(0, k).map((r) => `${r.text}\n`).join('');
+        this.mdLine = this.mdLine.slice(part.rows[k - 1].end).replace(/^ +/, '');
+        this.md.cut(part.hang);
+        part = { rows: part.rows.slice(k), hang: part.hang };
+      }
+      tailRows = [...held, ...part.rows.map((r) => r.text)];
+    } else {
+      let wrapped = this.tail ? wrapRows(this.tail, cols) : [];
+      if (wrapped.length > room) {
+        const head = wrapped.slice(0, wrapped.length - room);
+        commit = head.map((r) => `${r.text}\n`).join('');
+        this.tail = this.tail.slice(head[head.length - 1].end);
+        wrapped = wrapped.slice(head.length);
+      }
+      tailRows = wrapped.map((r) => r.text);
     }
-    return { tree: this.tree([...tailRows.map((r) => this.text(null, r.text)), ...below]), commit };
+    const rows = [...tailRows.map((t) => this.text(null, t)), ...below];
+
+    // At the foot of the screen: the text this frame writes moves the region
+    // down by its rows; blank rows at its top fill what is left above the
+    // cursor's row, the screen's last. Taller than that, the screen scrolls
+    // and the region ends at the foot by itself.
+    let pad = 0;
+    if (this.top !== null) {
+      const at = this.top + textRows(this.pending + commit, this.o.stdout.columns || 80);
+      pad = Math.max(0, height - 1 - at - rows.length);
+      this.top = Math.max(0, Math.min(at, height - 1 - rows.length - pad));
+    }
+    return { tree: this.tree([...(pad ? [this.h(this.o.lib.ink.Box, { height: pad })] : []), ...rows]), commit };
   }
 
-  /** Tab's candidates in columns, at most three rows (the last one says how many more). */
-  private candidateRows(list: readonly string[], cols: number): string[] {
-    const items = list.map((c) => cleanCell(c) || ' ');
+  /** The drawer as rows: a frame with its title and keys on the top edge, at most `max` rows of it (the chosen one highlighted, scrolled into view), its note on the bottom edge. */
+  private drawerRows(d: InkDrawer, cols: number, max: number): El[] {
+    const dim = { dimColor: true };
+    const inner = cols - 4;
+    const items = d.items();
+    if (this.drawerAt > items.length - 1) this.drawerAt = Math.max(0, items.length - 1);
+    if (this.drawerAt < this.drawerTop) this.drawerTop = this.drawerAt;
+    if (this.drawerAt >= this.drawerTop + max) this.drawerTop = this.drawerAt - max + 1;
+    this.drawerTop = Math.max(0, Math.min(this.drawerTop, Math.max(0, items.length - max)));
+    const edge = (left: string, right: string, open: string, close: string): El => {
+      let l = cleanCell(left);
+      const r = right ? ` ${cleanCell(right)} ` : '';
+      const room = Math.max(4, cols - width(r) - width(open) - width(close) - 3);
+      if (width(l) > room) l = fitRow(l, room);
+      const lead = l ? `${open}─ ` : `${open}─`;
+      const fill = Math.max(1, cols - width(lead) - width(l) - (l ? 1 : 0) - width(r) - width(close));
+      return this.text(null, this.text(dim, lead), this.text({ bold: true }, l), this.text(dim, `${l ? ' ' : ''}${'─'.repeat(fill)}`), r ? this.text(dim, r) : '', this.text(dim, close));
+    };
+    const rows: El[] = [edge(d.title, d.hint, '╭', '╮')];
+    if (d.header) {
+      let h = '';
+      try { h = fitRow(cleanCell(d.header(inner)), inner); } catch { /* none */ }
+      rows.push(this.text(null, this.text(dim, '│ '), this.text({ bold: true }, h), ' '.repeat(Math.max(0, inner - width(h))), this.text(dim, ' │')));
+    }
+    if (!items.length && d.empty !== '') {
+      const t = fitRow(cleanCell(d.empty ?? '(nothing here)'), inner);
+      rows.push(this.text(null, this.text(dim, '│ '), this.text(dim, t), ' '.repeat(Math.max(0, inner - width(t))), this.text(dim, ' │')));
+    }
+    items.slice(this.drawerTop, this.drawerTop + max).forEach((it, k) => {
+      const i = this.drawerTop + k;
+      const chosen = i === this.drawerAt;
+      const detail = it.detail ? cleanCell(it.detail) : '';
+      const room = Math.max(4, inner - 2 - (detail ? width(detail) + 2 : 0));
+      const label = fitRow(cleanCell(it.label), room);
+      const body = `${chosen ? '▸ ' : '  '}${label}${' '.repeat(Math.max(0, inner - 2 - width(label) - width(detail)))}${detail}`;
+      rows.push(this.text(null, this.text(dim, '│ '), this.text(chosen ? { inverse: true } : null, fitRow(body, inner)), ' '.repeat(Math.max(0, inner - width(body))), this.text(dim, ' │')));
+    });
+    const more = items.length > max ? `${this.drawerTop + 1}–${Math.min(items.length, this.drawerTop + max)} of ${items.length}` : '';
+    const note = [d.note?.() ?? '', more].filter(Boolean).join(' · ');
+    rows.push(edge(note, '', '╰', '╯'));
+    return rows;
+  }
+
+  /**
+   * The agent's card as rows: a frame with the agent, the session and the
+   * agent's status on the top edge, the money and the counts in it, then what
+   * needs the owner. Every row is `cols` wide, so the region's height stays
+   * known. Too long a top edge cuts the agent's name first: the session's is
+   * kept, cut only past half the room.
+   */
+  private cardRows(card: InkCard, session: string, counts: string, cols: number): El[] {
+    const dim = { dimColor: true };
+    const inner = cols - 4;
+    let status = cleanCell(card.status);
+    if (width(status) > cols - 20) status = fitRow(status, Math.max(4, cols - 20));
+    const right = ` ● ${status} ─╮`;
+    // `╭─ ` before the title, a space and at least one `─` after it.
+    const roomForTitle = Math.max(4, cols - width(right) - 5);
+    let title = cleanCell(card.title);
+    let sess = session;
+    if (sess && width(sess) > Math.max(4, Math.floor(roomForTitle / 2) - 3)) sess = fitRow(sess, Math.max(4, Math.floor(roomForTitle / 2) - 3));
+    const titleRoom = sess ? Math.max(4, roomForTitle - width(sess) - 3) : roomForTitle;
+    if (width(title) > titleRoom) title = fitRow(title, titleRoom);
+    const named = sess ? `${title} · ${sess}` : title;
+    const fill = Math.max(1, cols - width(`╭─ ${named} `) - width(right));
+    const top = this.text(null,
+      this.text(dim, '╭─ '), this.text({ bold: true }, title), ...(sess ? [this.text(dim, ' · '), sess] : []), this.text(dim, ` ${'─'.repeat(fill)}`),
+      this.text({ color: CARD_TONE[card.tone] }, ' ●'), ` ${status}`, this.text(dim, ' ─╮'));
+    const row = (parts: unknown[], used: number): El => this.text(null, this.text(dim, '│ '), ...parts, ' '.repeat(Math.max(0, inner - used)), this.text(dim, ' │'));
+    const money = cleanCell(card.money);
+    let moneyRow: El;
+    if (counts && width(money) + 2 + width(counts) <= inner) {
+      moneyRow = row([money, ' '.repeat(inner - width(money) - width(counts)), this.text({ color: 'yellow' }, counts)], inner);
+    } else {
+      const t = fitRow(counts ? `${money} · ${counts}` : money, inner);
+      moneyRow = row([t], width(t));
+    }
+    const alerts = card.alerts.map((a) => cleanCell(a)).filter(Boolean);
+    const shown = alerts.length > CARD_ALERTS ? [...alerts.slice(0, CARD_ALERTS - 1), `… and ${alerts.length - CARD_ALERTS + 1} more`] : alerts;
+    const alertRows = shown.map((a) => {
+      const t = fitRow(`⚠ ${a}`, inner);
+      return row([this.text({ color: 'yellow' }, t)], width(t));
+    });
+    return [top, moneyRow, ...alertRows, this.text(dim, `╰${'─'.repeat(cols - 2)}╯`)];
+  }
+
+  /** The card in one row, for a short screen. */
+  private cardLine(card: InkCard, session: string, counts: string, cols: number): El {
+    const parts = [card.title, session, card.status, card.money, ...(card.alerts.length ? [`⚠ ${card.alerts[0]}`] : []), ...(counts ? [counts] : [])]
+      .map((p) => cleanCell(p)).filter(Boolean);
+    return this.text(null, this.text({ color: CARD_TONE[card.tone] }, '● '), fitRow(parts.join(' · '), cols - 2));
+  }
+
+  /**
+   * Tab's candidates in columns, at most three rows; when more than fit, the
+   * last cell says how many are not shown. `at`: the one chosen with ↑↓,
+   * inverted, its page shown.
+   */
+  private candidateRows(list: readonly string[], cols: number, at = -1): El[] {
+    const items = list.map((c) => fitRow(cleanCell(c) || ' ', cols));
     const colW = Math.min(cols, Math.max(...items.map(width)) + 2);
     const per = Math.max(1, Math.floor(cols / colW));
-    const rows: string[] = [];
-    for (let i = 0; i < items.length && rows.length < 3; i += per) {
-      rows.push(fitRow(items.slice(i, i + per).map((c) => c + ' '.repeat(Math.max(0, colW - width(c)))).join('').trimEnd(), cols));
-    }
-    const shown = Math.min(items.length, per * 3);
-    if (shown < items.length) rows[2] = fitRow(`${rows[2].slice(0, Math.max(0, cols - 14))}… +${items.length - shown} more`, cols);
-    return rows;
+    const over = items.length > per * 3;
+    const page = over ? Math.max(1, per * 3 - 1) : items.length;
+    const start = at >= 0 ? Math.floor(at / page) * page : 0;
+    const win = items.slice(start, start + page);
+    const dim = { dimColor: true };
+    const rows: Array<Array<{ text: string; hi: boolean }>> = [];
+    win.forEach((c, k) => { (rows[Math.floor(k / per)] ??= []).push({ text: c, hi: start + k === at }); });
+    if (over) (rows[Math.min(2, Math.floor(win.length / per))] ??= []).push({ text: `… +${items.length - win.length} more`, hi: false });
+    return rows.map((cells) => {
+      let used = 0;
+      const parts: El[] = [];
+      cells.forEach((c, k) => {
+        const last = k === cells.length - 1;
+        const t = fitRow(c.text, Math.max(1, cols - used));
+        const pad = last ? '' : ' '.repeat(Math.max(0, Math.min(colW, cols - used) - width(t)));
+        if (used >= cols) return;
+        parts.push(c.hi ? this.text({ inverse: true }, t) : this.text(dim, t));
+        if (pad) parts.push(this.text(dim, pad));
+        used += width(t) + pad.length;
+      });
+      return this.text(null, ...parts);
+    });
   }
 
   /** The line being edited after `prefix`, in rows, the cursor inverted; at most `max` rows, around the cursor. */
@@ -829,10 +1472,12 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   closeNow(): void {
     if (this.done || !this.inst) return;
     this.closing = true;
+    this.endReply();
     this.hidden = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     this.o.stdout.off('resize', this.onResize);
+    if (this.resizeTimer) clearTimeout(this.resizeTimer);
     try {
       this.inst.clear();
       if (this.pending || this.tail) this.o.stdout.write(this.pending + (this.tail ? `${this.tail}\n` : ''));
@@ -849,7 +1494,9 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     if (this.closing) return;
     this.closing = true;
     this.turnView?.end();
+    this.endReply();
     this.o.stdout.off('resize', this.onResize);
+    if (this.resizeTimer) clearTimeout(this.resizeTimer);
     if (!this.inst) { this.done = true; this.schedule(); return; }
     // No other frame from here: the last one hides the region and writes
     // what is pending, drawn at once (more than Ink's 32 ms after the one
@@ -870,19 +1517,30 @@ export class InkScreen<A extends InkAsk = InkAsk> {
 }
 
 /**
- * A chat turn under the Ink view: the reply goes to the transcript (its
- * unfinished line drawn just above the region), the status row says what
- * the agent does, and all tool calls become one dim line when the turn ends.
+ * A chat turn under the Ink view: the reply goes to the transcript as
+ * Markdown after `⏺ ` (its unfinished line drawn just above the region), the
+ * status row says what the agent does, and each tool call goes to the
+ * transcript once its result comes, `⏺ name(…)` with the result under `⎿`
+ * (0g-harness says which call a result is of). Tool calls a framework reports
+ * by name alone become one dim line when the turn ends.
  */
 export class InkTurn implements TurnView {
   readonly live = true;
   /** Added to the status line's time (interactive.ts paintStatus). */
   readonly stopHint = ' · Esc to stop';
   private statusText: string | null = null;
+  /** Every activity label of the turn (the status row's summary). */
   private labels: string[] = [];
+  /** Tool calls reported by name alone (the dim line at the end). */
+  private unshown: string[] = [];
+  /** Tool calls under way, by id: written when their result comes. */
+  private readonly calls = new Map<string, ToolCallView>();
   private ended = false;
   private spin = 0;
   private readonly t0 = Date.now();
+  /** This turn's word (turnWords.ts), and its output tokens so far. */
+  readonly word = pickTurnWord();
+  private tokenText = '';
   private readonly tick: ReturnType<typeof setInterval>;
 
   constructor(private readonly screen: InkScreen, readonly steered: () => readonly string[], readonly steers: boolean, readonly next: () => readonly string[] = () => []) {
@@ -895,6 +1553,13 @@ export class InkTurn implements TurnView {
     const t = cleanStream(s);
     if (!t) return;
     this.screen.write(t);
+  }
+
+  /** The agent's text: Markdown after `⏺ ` (InkScreen.reply). */
+  reply(s: string): void {
+    if (this.ended) return;
+    const t = cleanStream(s);
+    if (t) this.screen.reply(t);
   }
 
   note(text: string): void {
@@ -913,6 +1578,12 @@ export class InkTurn implements TurnView {
   /** Lines that came between the reply's text (TurnView.breaks). */
   get breaks(): number { return this.screen.breaks; }
 
+  tokens(text: string): void {
+    if (text === this.tokenText) return;
+    this.tokenText = text;
+    this.screen.refresh();
+  }
+
   status(text: string | null): void {
     const t = text === null ? null : cleanCell(text);
     if (t === this.statusText) return;
@@ -920,9 +1591,22 @@ export class InkTurn implements TurnView {
     this.screen.refresh();
   }
 
-  /** An activity label as the stream reports it ("tool/call bash", "thinking"). */
-  activity(label: string): void {
-    if (!this.ended) { this.labels.push(label); this.screen.refresh(); }
+  /** An activity label as the stream reports it ("tool/call bash", "thinking"), and what the agent says of it. */
+  activity(label: string, detail?: AgentActivityDetail): void {
+    if (this.ended) return;
+    this.labels.push(label);
+    const l = label.trim();
+    const id = detail?.callId;
+    if (id && /^tool\/call\b/.test(l)) {
+      this.calls.set(id, { tool: detail?.tool ?? /^tool\/call\s+(\S+)/.exec(l)?.[1], args: detail?.arguments?.text });
+    } else if (id && /^tool\/result\b/.test(l) && this.calls.has(id)) {
+      const c = this.calls.get(id)!;
+      this.calls.delete(id);
+      this.screen.toolCall({ ...c, result: detail?.result ?? null });
+    } else if (/^tool\/call\s+\S/.test(l) || /tool_execution_start\s*[—-]\s*\S/.test(l)) {
+      this.unshown.push(label);
+    }
+    this.screen.refresh();
   }
 
   refresh(): void { this.screen.refresh(); }
@@ -939,15 +1623,18 @@ export class InkTurn implements TurnView {
   statusLine(): string {
     if (this.statusText) return this.statusText;
     const summary = this.screen.summarize(this.labels);
-    return `${SPIN[this.spin % SPIN.length]} ${summary ? `${summary} · ` : ''}replying… (${Math.floor((Date.now() - this.t0) / 1000)}s${this.stopHint})`;
+    return `${SPIN[this.spin % SPIN.length]} ${summary ? `${summary} · ` : ''}${this.word}… (${elapsedText(Date.now() - this.t0)}${this.tokenText ? ` · ${this.tokenText}` : ''}${this.stopHint})`;
   }
 
   private closeRun(): void {
-    if (!this.labels.length) return;
-    const sum = this.screen.summarize(this.labels);
+    // Calls whose result never came (the turn stopped): written without one.
+    for (const c of this.calls.values()) this.screen.toolCall({ ...c, result: null });
+    this.calls.clear();
     this.labels = [];
-    if (!sum) return;
-    this.screen.dim(`· ${sum}`);
+    if (!this.unshown.length) return;
+    const sum = this.screen.summarize(this.unshown);
+    this.unshown = [];
+    if (sum) this.screen.dim(`· ${sum}`);
   }
 }
 

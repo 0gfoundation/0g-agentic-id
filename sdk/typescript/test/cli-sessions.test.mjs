@@ -24,9 +24,9 @@ test('the listing numbers sessions newest first, with short ids and titles', () 
   assert.match(lines[0], /#\s+SESSION\s+STATE\s+ACTIVE\s+TITLE/);
   assert.match(lines[1], /^ {5}1 {2}sess-bbbbbbbb {2}running {2}just now {5}\[task\] nightly report$/);
   assert.match(lines[2], /^ {2}\* {2}2 {2}sess-5d25f787 {2}idle {5}3 min ago {4}\?$/);
-  assert.match(lines[3], /^ {5}3 {2}owner-chat {5}idle {5}10 min ago {3}owner chat$/);
+  assert.match(lines[3], /^ {5}3 {2}main {11}idle {5}10 min ago {3}main conversation$/);
   assert.match(lines[4], /^ {5}4 {2}sess-aaaaaaaa {2}stored {3}2 d ago {6}\(untitled\)$/);
-  assert.equal(shortSessionId('owner-chat'), 'owner-chat');
+  assert.equal(shortSessionId('owner-chat'), 'main');
   // At the terminal's width, a long title goes on under the TITLE column.
   const long = [{ id: 'sess-research-7f3a', kind: 'session', title: 'Research on TEE attestation formats', state: 'stored', created_at: 1, updated_at: (NOW - 3_600_000) / 1000 }];
   const narrow = renderSessionList(long, 'owner-chat', NOW, 70);
@@ -35,7 +35,7 @@ test('the listing numbers sessions newest first, with short ids and titles', () 
 
 test('switch by number in the list last shown, id, id prefix or title words', () => {
   const shown = shownSessions(list);
-  assert.deepEqual(shown.map((x) => x.title), ['[task] nightly report', '?', 'owner chat', '(untitled)']);
+  assert.deepEqual(shown.map((x) => x.title), ['[task] nightly report', '?', 'main conversation', '(untitled)']);
   assert.equal(pickSession(list, '3', shown).hit.id, 'owner-chat');
   assert.equal(pickSession(list, '2', shown).hit.id, 'sess-5d25f787-b0a9-4cf9-b8b5-3b5ef8bc3f6c');
   // What Tab adds after the number is ignored.
@@ -80,20 +80,20 @@ test('a number counts in the list the owner saw, not the order now', () => {
 });
 
 test('Tab after /sessions offers the subcommands; after `switch `, only the sessions, numbered with titles', () => {
-  assert.deepEqual(sessionCompletions(list, ''), ['list', 'new ', 'fork ', 'default', 'switch ']);
-  assert.deepEqual(sessionCompletions(list, 'switch '), ['switch 1 [task] nightly report', 'switch 2 ?', 'switch 3 owner chat', 'switch 4 (untitled)']);
+  assert.deepEqual(sessionCompletions(list, ''), ['list', 'new ', 'fork ', 'main', 'switch ']);
+  assert.deepEqual(sessionCompletions(list, 'switch '), ['switch 1 [task] nightly report', 'switch 2 ?', 'switch 3 main conversation', 'switch 4 (untitled)']);
   // Numbered as the list last shown.
-  const shown = [{ id: 'owner-chat', title: 'owner chat' }, { id: 'sess-x', title: '我最喜欢的颜色' }];
-  assert.deepEqual(sessionCompletions(list, 'switch ', shown), ['switch 1 owner chat', 'switch 2 我最喜欢的颜色']);
+  const shown = [{ id: 'owner-chat', title: 'main conversation' }, { id: 'sess-x', title: '我最喜欢的颜色' }];
+  assert.deepEqual(sessionCompletions(list, 'switch ', shown), ['switch 1 main conversation', 'switch 2 我最喜欢的颜色']);
   const state = { completions: ['/sessions'], args: { '/sessions': (rest) => sessionCompletions(list, rest) }, models: [] };
   // A command that fits alone gets a space after it.
   assert.deepEqual(completeLine('/sess', state), [['/sessions '], '/sess']);
-  assert.deepEqual(completeLine('/sessions ', state)[0], ['list', 'new ', 'fork ', 'default', 'switch ']);
+  assert.deepEqual(completeLine('/sessions ', state)[0], ['list', 'new ', 'fork ', 'main', 'switch ']);
   assert.deepEqual(completeLine('/sessions sw', state), [['switch '], 'sw']);
   // After `switch `: the sessions alone, the part after `switch ` offered and replaced.
-  assert.deepEqual(completeLine('/sessions switch ', state), [['1 [task] nightly report', '2 ?', '3 owner chat', '4 (untitled)'], '']);
-  assert.deepEqual(completeLine('/sessions switch 3', state), [['3 owner chat'], '3']);
-  assert.deepEqual(completeLine('/sessions d', state), [['default'], 'd']);
+  assert.deepEqual(completeLine('/sessions switch ', state), [['1 [task] nightly report', '2 ?', '3 main conversation', '4 (untitled)'], '']);
+  assert.deepEqual(completeLine('/sessions switch 3', state), [['3 main conversation'], '3']);
+  assert.deepEqual(completeLine('/sessions m', state), [['main'], 'm']);
   // A word that already ends with a space gets no second one (the manager's `use `).
   const l1 = { completions: ['use ', 'whoami', 'withdraw'], args: {}, models: [] };
   assert.deepEqual(completeLine('us', l1), [['use '], 'us']);

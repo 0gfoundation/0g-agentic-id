@@ -48,14 +48,26 @@ export function emitError(err: CliError, json: boolean): number {
   return err.exitCode;
 }
 
+/**
+ * Where human-facing lines go instead of stdout and stderr while the
+ * interactive shell's framed view is up (interactive.ts openInk): a write
+ * straight to the terminal would land under the view and be drawn over.
+ */
+let humanSink: ((text: string) => void) | null = null;
+export function setHumanSink(f: ((text: string) => void) | null): void {
+  humanSink = f;
+}
+
 /** Human-facing note/progress line — always stderr, never stdout; on a
  *  terminal, wrapped between words at its width (textfit.fitLines). */
 export function note(message: string): void {
+  if (humanSink) { humanSink(`${message}\n`); return; }
   process.stderr.write(fitLines(message, termWidth(process.stderr)) + '\n');
 }
 
 /** Human-mode data line (tables, check lists …) — stdout, non-JSON mode
  *  only; on a terminal, wrapped between words at its width. */
 export function print(line: string): void {
+  if (humanSink) { humanSink(`${line}\n`); return; }
   process.stdout.write(fitLines(line, termWidth()) + '\n');
 }

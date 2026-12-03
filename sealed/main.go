@@ -47,6 +47,7 @@ import (
 	"seal-verify/internal/credproxy"
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/framework/harness"
 	"seal-verify/internal/inference"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/manager"
@@ -954,6 +955,10 @@ func startAgent(
 		keys.loadPinned = func(ctx context.Context, c inference.ProviderCredential) (*inference.Registry, error) {
 			return inference.LoadPinnedRegistry(ctx, cfg.AttestorURL, chainID, cfg.ContractAddr, c)
 		}
+		// Subagents' providers this image does not carry: the attestor's latest accepted registry.
+		harness.SetProviderRegistry(func(ctx context.Context) (*inference.Registry, error) {
+			return inference.LoadRemoteRegistry(ctx, cfg.AttestorURL, chainID, cfg.ContractAddr)
+		})
 	}
 	// applied is the choice the framework was last rendered with.
 	var appliedMu sync.Mutex

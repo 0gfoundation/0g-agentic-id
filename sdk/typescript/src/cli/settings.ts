@@ -293,6 +293,71 @@ export function assertVersionsFitFramework(assignments: Assignment[], framework:
   );
 }
 
+/** A provider's subagent model when the main model has no fast sibling in its catalog. */
+const SUBAGENT_FALLBACK: Readonly<Record<string, string>> = { '0g-compute': 'glm-5.3-flash' };
+
+type ModelCaps = Array<{ id: string; chat: boolean; tools: boolean }>;
+
+/**
+ * The model a subagent runs on by default beside `model`: its fast sibling
+ * that the provider's catalog lists with tool use (`<model>-flash`, else
+ * `<model>-mini`), else the provider's fallback (glm-5.3-flash on
+ * 0g-compute) when listed with tool use; never the main model itself (the
+ * harness offers that anyway). null: none. Exported for the tests.
+ */
+export function subagentSibling(model: string | undefined, provider: string, caps: ModelCaps): string | null {
+  const able = new Map(caps.filter((m) => m.chat && m.tools).map((m) => [m.id.toLowerCase(), m.id]));
+  const main = (model ?? '').trim().toLowerCase();
+  for (const c of [`${main}-flash`, `${main}-mini`]) if (main && able.has(c)) return able.get(c)!;
+  const fallback = SUBAGENT_FALLBACK[provider]?.toLowerCase();
+  return fallback && fallback !== main && able.has(fallback) ? able.get(fallback)! : null;
+}
+
+/**
+ * The subagent models a write leaves the agent, filled in where the owner
+ * named none: a write that turns `subagents` on with no `subagentModels`
+ * gets the main model's sibling (subagentSibling); one that changes the main
+ * model, where the list is still the one filled in for the model before (its
+ * sibling, alone, and no `subagentDefault`), follows it. The main agent
+ * picks among them and its own model per helper (`list_subagent_models`).
+ * Sets `next.others`; returns what to tell the owner, or null when nothing
+ * was filled in (an unreadable catalog included). Exported for the tests.
+ */
+export async function fillSubagentModels(current: SettingsDoc | null, next: SettingsDoc, caps: (provider: string) => Promise<ModelCaps>): Promise<string | null> {
+  const o = next.others;
+  if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
+  const others = o as Record<string, unknown>;
+  if (others.subagents !== true) return null;
+  const provider = next.provider ?? '0g-compute';
+  const before = current?.others && typeof current.others === 'object' && !Array.isArray(current.others) ? current.others as Record<string, unknown> : null;
+  const listed = (p: string): Promise<ModelCaps | null> => caps(p).catch(() => null);
+  if (before?.subagents !== true && !('subagentModels' in others)) {
+    const cat = await listed(provider);
+    const pick = cat ? subagentSibling(next.model, provider, cat) : null;
+    if (!pick) return null;
+    next.others = { ...others, subagentModels: [{ provider, model: pick }] };
+    return `subagents on — helpers may also run on ${pick} (subagentModels; the agent picks per helper, its own model or this)`;
+  }
+  const oldProvider = current?.provider ?? '0g-compute';
+  if (before?.subagents === true && (current?.model !== next.model || oldProvider !== provider) && !('subagentDefault' in others)) {
+    const list = others.subagentModels;
+    if (!Array.isArray(list) || list.length !== 1) return null;
+    const only = list[0] as { provider?: string; model?: string; credential?: string };
+    const oldCat = await listed(oldProvider);
+    const was = oldCat ? subagentSibling(current?.model, oldProvider, oldCat) : null;
+    if (!was || only.provider !== oldProvider || only.model !== was || only.credential) return null;
+    const cat = provider === oldProvider ? oldCat : await listed(provider);
+    const pick = cat ? subagentSibling(next.model, provider, cat) : null;
+    if (pick === was && provider === oldProvider) return null;
+    const rest = { ...others };
+    if (pick) rest.subagentModels = [{ provider, model: pick }];
+    else delete rest.subagentModels;
+    next.others = rest;
+    return pick ? `subagentModels follows the model: ${was} → ${pick}` : `subagentModels: ${was} dropped with the model (no fast sibling for ${next.model})`;
+  }
+  return null;
+}
+
 /** Merge assignments onto the stored document, producing the document to write. */
 export function applyAssignments(base: SettingsDoc | null, assignments: Assignment[]): SettingsDoc {
   const doc: SettingsDoc = { ...(base ?? {}) };

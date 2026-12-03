@@ -717,8 +717,10 @@ func (a *Adapter) FrameworkRoutes() []framework.Route {
 		route("/v1/steer", "steer", "A message from the owner, added to the reply the agent is working on.",
 			post("/v1/steer"), get("/v1/steer/{id}")),
 		// The owner's other conversations (zgh-style sessions): each its own
-		// history, all sharing persona, skills, memory and credentials.
+		// history, all sharing persona, skills, memory and credentials. A
+		// session's messages are its conversation read back as the owner had
+		// it.
 		route("/v1/sessions", "sessions", "The owner's other conversations with the agent.",
-			get("/v1/sessions"), post("/v1/sessions"), get("/v1/sessions/{id}"), post("/v1/sessions/{id}/prompt"), get("/v1/sessions/{id}/events"), post("/v1/sessions/{id}/cancel")),
+			get("/v1/sessions"), post("/v1/sessions"), get("/v1/sessions/{id}"), post("/v1/sessions/{id}/prompt"), get("/v1/sessions/{id}/events"), get("/v1/sessions/{id}/messages"), post("/v1/sessions/{id}/cancel")),
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"seal-verify/internal/credentials"
 	"seal-verify/internal/credproxy"
@@ -84,6 +86,16 @@ func (k keySource) reach(provider, credential, base string) (upstream, value, wh
 	default:
 		return "", "", fmt.Sprintf("the model key is for %s, so %s needs a credential (name it with \"credential\")", k.mainProvider, provider)
 	}
+}
+
+// unpayable is why an entry cannot be paid whatever its endpoint, "" when
+// that depends on the endpoint (reach decides).
+func (k keySource) unpayable(provider, credential string) string {
+	if strings.HasPrefix(credential, credentials.ModelKeyPrefix) || (credential == "" && provider != k.mainProvider) || (credential != "" && k.proxy == "") {
+		_, _, why := k.reach(provider, credential, "https://endpoint.invalid/v1")
+		return why
+	}
+	return ""
 }
 
 // v1Path is path (starting /) under base: an OpenAI-wire base ends in /v1, an
@@ -177,16 +189,92 @@ type routePlan struct {
 	defaultRoute *routeRef
 }
 
+// providerRegistry reads the attestor's latest accepted provider registry
+// (inference.LoadRemoteRegistry: signed, its acceptance digest checked
+// against the attestor's /config), set by main once the chain is known; nil
+// before that and in the tests. It gives subagents the providers the
+// attestor published after this image was built (ghast), as it gives the
+// main model the ones its key is bound to.
+var providerRegistry func(ctx context.Context) (*inference.Registry, error)
+
+// SetProviderRegistry sets where resolveModel reads providers this image
+// does not carry.
+func SetProviderRegistry(f func(ctx context.Context) (*inference.Registry, error)) {
+	registryCache.Lock()
+	defer registryCache.Unlock()
+	providerRegistry = f
+	registryCache.reg, registryCache.err, registryCache.at = nil, nil, time.Time{}
+}
+
+// registryCache keeps the attestor's registry between Starts (boot, a crash
+// restart and a settings push each plan the routes again, entry by entry):
+// read at most once per registryTTL, once per registryRetry after a failed
+// read, one read at a time.
+var registryCache struct {
+	sync.Mutex
+	reg *inference.Registry
+	err error
+	at  time.Time
+}
+
+const (
+	registryTTL   = 10 * time.Minute
+	registryRetry = time.Minute
+)
+
+// registrySet says whether main set where to read the attestor's registry.
+func registrySet() bool {
+	registryCache.Lock()
+	defer registryCache.Unlock()
+	return providerRegistry != nil
+}
+
+func attestorRegistry(ctx context.Context) (*inference.Registry, error) {
+	registryCache.Lock()
+	defer registryCache.Unlock()
+	ttl := registryTTL
+	if registryCache.err != nil {
+		ttl = registryRetry
+	}
+	if !registryCache.at.IsZero() && time.Since(registryCache.at) < ttl {
+		return registryCache.reg, registryCache.err
+	}
+	if providerRegistry == nil {
+		return nil, fmt.Errorf("no provider registry is set")
+	}
+	reg, err := providerRegistry(ctx)
+	registryCache.reg, registryCache.err, registryCache.at = reg, err, time.Now()
+	return reg, err
+}
+
 // resolveModel is the platform's view of one more model: its endpoint and
-// facts, resolved as the main model's are, with the main model's reasoning
-// preference.
-var resolveModel = func(ctx context.Context, provider, model, thinking string) (settings.Resolved, *inference.Endpoint) {
-	r := settings.Resolve(ctx, settings.Doc{Provider: provider, Model: model, Thinking: thinking}, "")
+// facts, with the main model's reasoning preference, and whether the
+// endpoint is the attestor's registry's. The providers built into this image
+// first (and the native ones); a provider it does not carry from the
+// attestor's signed registry (providerRegistry, its latest version). Paying
+// for it is still the owner credential's, which is filled in only on the
+// hosts the owner allowed (keySource.reach), whatever the registry names;
+// the model key goes there only on the main model's host (planRoutes).
+var resolveModel = func(ctx context.Context, provider, model, thinking string) (settings.Resolved, *inference.Endpoint, bool) {
+	d := settings.Doc{Provider: provider, Model: model, Thinking: thinking}
+	r := settings.Resolve(ctx, d, "")
 	ep := r.Endpoint
 	if ep == nil {
 		ep, _ = inference.NativeEndpoint(provider)
 	}
-	return r, ep
+	if ep == nil && registrySet() {
+		reg, err := attestorRegistry(ctx)
+		if err != nil {
+			logger.Logf("harness: subagentModels: %s/%s: the attestor's provider registry could not be read: %v", provider, model, err)
+			return r, nil, false
+		}
+		facts, rep, err := reg.Resolve(ctx, provider, model)
+		if err == nil && rep != nil {
+			logger.Logf("harness: subagentModels: %s/%s: provider %s from the attestor's provider registry", provider, model, provider)
+			return settings.Resolved{Doc: d, Facts: facts, Endpoint: rep}, rep, true
+		}
+	}
+	return r, ep, false
 }
 
 // planRoutes turns others.subagentModels into routes. mainRouteBase is the
@@ -204,9 +292,22 @@ func planRoutes(ctx context.Context, k harnessKnobs, keys keySource, main settin
 		if m.Provider == main.Provider && m.Model == main.Model && m.CredName == "" {
 			continue // the main model is always offered
 		}
-		res, ep := resolveModel(ctx, m.Provider, m.Model, main.Thinking)
+		// Refused whatever its endpoint: said before any endpoint is looked
+		// up (the attestor's registry may be slow or down).
+		if why := keys.unpayable(m.Provider, m.CredName); why != "" {
+			logger.Logf("harness: subagentModels: %s/%s not offered: %s", m.Provider, m.Model, why)
+			continue
+		}
+		res, ep, fromRegistry := resolveModel(ctx, m.Provider, m.Model, main.Thinking)
 		if ep == nil {
 			logger.Logf("harness: subagentModels: %s/%s not offered: sealed knows no endpoint for provider %s", m.Provider, m.Model, m.Provider)
+			continue
+		}
+		// The model key, which reach may hand on as it is: an endpoint from
+		// the attestor's latest registry (not the version the main model's
+		// key is pinned to) gets it only on the main model's host.
+		if fromRegistry && m.CredName == "" && m.Provider == keys.mainProvider && hostOf(ep.BaseURL) != keys.mainHost {
+			logger.Logf("harness: subagentModels: %s/%s not offered: the attestor's latest provider registry puts %s on %s, not on %s where the model key is used (name an owner credential for it)", m.Provider, m.Model, m.Provider, hostOf(ep.BaseURL), keys.mainHost)
 			continue
 		}
 		om := offeredModel{Model: m.Model, API: wireAPI(ep.Format), MaxTokens: res.RequestMaxTokens(), source: m.Provider}
