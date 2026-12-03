@@ -25,7 +25,7 @@ import { join } from 'node:path'
 import { cdp } from './cdp.mjs'
 import { answerLogin, credAvailable, events, ownerOf, revealLogin, saveLogin, webLogins } from './cred.mjs'
 import { ensureOwnerLink, finish, handoff, live, ownerChanged, startFull } from './owner.mjs'
-import { allCookies, captureState, coversCookie, deleteCookies, dropWebLogin, filterState, forgetSessions, forgetSites, installState, listSessions, renewedState, restoreCookies, setWebLogin, stateFileCookies, webLoginGeneration, webLoginNames, webLoginState } from './sessions.mjs'
+import { allCookies, captureState, coversCookie, deleteCookies, dropWebLogin, filterState, forgetSessions, forgetSites, installState, renewedState, restoreCookies, setWebLogin, stateFileCookies, webLoginGeneration, webLoginNames, webLoginState } from './sessions.mjs'
 
 let callTool = null
 export const setToolCaller = (f) => { callTool = f }
@@ -202,7 +202,8 @@ export async function startWebLogins() {
           if (live() && h.login?.name === e.name) { h.forgotten = true; finish(h, 'declined', 'the web login was disconnected') }
           if (webLoginState(e.name)) {
             const w = dropWebLogin(e.name)
-            const keep = [...webLoginNames().flatMap((n) => webLoginState(n)?.sites || []), ...listSessions().flatMap((s) => (Array.isArray(s.site) ? s.site : []))]
+            // The owner's other web logins (sites they defined; a sandbox-only save's are the agent's pick).
+            const keep = webLoginNames().flatMap((n) => webLoginState(n)?.sites || [])
             const hosts = await forgetSites(w.sites, (w.state?.origins || []).map((o) => o.origin), keep)
             log(`web login ${e.name} disconnected: the browser forgot it${hosts.length ? ` (${hosts.join(', ')})` : ''}`)
           }
