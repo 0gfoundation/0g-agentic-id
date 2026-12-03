@@ -39,15 +39,34 @@ func TestMerge_AnApplyCutOffIsSettledAtTheNextStart(t *testing.T) {
 		if !journalLeft() {
 			t.Fatalf("landed=%v: no journal left by the cut-off apply", landed)
 		}
-		New(w.deps()) // the next sealed
+		// A killed sealed leaves the status as it was (the test's panic is
+		// recovered and recorded as a failure instead).
+		ps, ok := loadStatus()
+		if !ok {
+			t.Fatalf("landed=%v: no status saved", landed)
+		}
+		ps.Status.State, ps.Status.Reason = StateApplying, ""
+		saveStatus(ps)
+		// The next sealed starts the framework before it builds the service,
+		// so the harness read the merged persona: putting it back restarts
+		// the harness; a landed commit keeps it and restarts nothing.
+		restarts := 0
+		next := w.deps()
+		next.RestartHarness = func(context.Context) error { restarts++; return nil }
+		next.Busy = func(context.Context) (bool, error) { return false, nil }
+		st, _ := New(next).Last()
 		got := w.files.snapshot()
 		switch {
 		case journalLeft():
 			t.Errorf("landed=%v: the journal is still there", landed)
 		case !landed && !equalMaps(got, before):
 			t.Errorf("not landed: files not put back:\n%v\nwant\n%v", got, before)
+		case !landed && (restarts != 1 || !strings.Contains(st.Reason, "put back") || !strings.Contains(st.Reason, "harness was restarted to take the persona as it was before the merge")):
+			t.Errorf("not landed: %d restarts, reason %q; want one restart, said", restarts, st.Reason)
 		case landed && (got[leafRole] != "P1" || got["memory/m.md"] != "M1"):
 			t.Errorf("landed: merged files not kept: %v", got)
+		case landed && (restarts != 0 || st.State != StateCommitted):
+			t.Errorf("landed: %d restarts, status %+v; want none, committed", restarts, st)
 		}
 	}
 }

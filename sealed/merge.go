@@ -45,7 +45,8 @@ func isUpstreamRecord(desc string) bool {
 //
 // It runs before the watcher starts: building the service finishes an apply
 // a previous sealed left unended (merge.Service.recoverApply), and nothing
-// half-merged may be committed before. restartHarness is the framework
+// half-merged may be committed before. It runs after the framework started,
+// so a persona the recovery puts back restarts the harness (restartHarness). restartHarness is the framework
 // restart (nil when the framework has none).
 func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed framework.Framework, res *chainBootstrapResult,
 	agentSealPriv []byte, upload *uploader.Uploader, w *watcher.Watcher, sealedProxy *proxy.Server,

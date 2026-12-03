@@ -117,7 +117,9 @@ safety and merges the files both sides changed.
 - **Persona.** The harness reads the persona only when it starts. A merge
   that changed it restarts the harness after the commit, unless the harness is
   working (a task, a turn, a command); the summary then says to run
-  `/restart harness`.
+  `/restart harness`. A sealed restart during the commit starts the harness
+  on the merged files; when the next start puts them back (the commit did
+  not land), the harness is restarted the same way to take the persona back.
 - **Cost.** Before the commit, its cost (the storage uploads and the update)
   is checked against the agent's wallet; a wallet that cannot pay it puts
   the files back before anything is spent, and says how much is needed.

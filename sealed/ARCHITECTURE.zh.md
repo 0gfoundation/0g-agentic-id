@@ -606,7 +606,9 @@ owner 的单元，每个都带着它的 base：`base` 是装着它的那个 role
 运行的合并，在下次启动时记为 `failed`（"interrupted"），它的任务被归档，
 `/opt/seal-merge` 和它的工作区被删除。留下的 apply 日志在 watcher 启动前处理：
 提交已上链（克隆的 `upstream` 条目写着它的记录）→ 合并后的文件保留，合并记为
-`committed`；没上链 → 它写过的单元放回去；读不到 → 文件保留。签名合并请求保存在
+`committed`；没上链 → 它写过的单元放回去，其中有人设时重启 harness（harness 在处理
+日志之前就已启动，读的是合并后的人设；harness 正在工作时不重启，状态里提示运行
+`/restart harness`）；读不到 → 文件保留。签名合并请求保存在
 `/var/lib/sealed/owner-merges.json`；合并进行中被拒的请求也算用过。
 
 ## 6. openclaw 适配器现状

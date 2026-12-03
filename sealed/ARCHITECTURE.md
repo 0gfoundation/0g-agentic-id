@@ -707,7 +707,10 @@ the next start, its task archived, and `/opt/seal-merge` and its workspace
 removed. An apply journal left behind is settled before the watcher starts:
 the commit landed (the clone's `upstream` entry names its record) → the
 merged files stay and the merge is `committed`; it did not → its units are
-put back; that cannot be read → the files stay. The signed merge requests
+put back, and when the persona was one of them the harness is restarted (it
+started before the journal was settled and read the merged persona; it is
+not restarted while it works, and the status then says to run
+`/restart harness`); that cannot be read → the files stay. The signed merge requests
 are kept in `/var/lib/sealed/owner-merges.json`; one refused while a merge
 runs is used too.
 

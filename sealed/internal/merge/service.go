@@ -141,7 +141,7 @@ type Service struct {
 func New(deps Deps) *Service {
 	s := &Service{deps: deps}
 	rctx, cancel := context.WithTimeout(context.Background(), time.Duration(recoverReads)*(pendingWait+recoverPause+time.Minute))
-	landed, recovered := s.recoverApply(rctx)
+	landed, recovered, personaNote := s.recoverApply(rctx)
 	cancel()
 	p, ok := loadStatus()
 	if ok {
@@ -151,6 +151,9 @@ func New(deps Deps) *Service {
 			s.last.Status.Reason = fmt.Sprintf("interrupted: sealed restarted while the merge was %s; run merge again", st.State)
 			if recovered != "" {
 				s.last.Status.Reason = fmt.Sprintf("interrupted: sealed restarted while the merge was %s, and %s; run merge again", st.State, recovered)
+			}
+			if personaNote != "" {
+				s.last.Status.Reason += ". " + personaNote
 			}
 			if landed {
 				s.last.Status.State, s.last.Status.Reason = StateCommitted, ""
@@ -822,8 +825,15 @@ func (s *Service) archiveTask(id string) {
 // a turn, a command or a subagent) is not cut off; the note then says how
 // the persona takes effect.
 func (s *Service) takePersona(ctx context.Context) string {
+	return s.restartForPersona(ctx, "the merged persona")
+}
+
+// restartForPersona restarts the harness, which reads the persona only at
+// start, so that it takes `what` (the persona now on disk), when it is at
+// rest; it returns what happened, as the owner should read it.
+func (s *Service) restartForPersona(ctx context.Context, what string) string {
 	if s.deps.RestartHarness == nil {
-		return "The merged persona takes effect when the agent's runtime next starts."
+		return fmt.Sprintf("%s takes effect when the agent's runtime next starts.", upperFirst(what))
 	}
 	if s.deps.Busy != nil {
 		bctx, cancel := context.WithTimeout(ctx, time.Minute)
@@ -833,15 +843,23 @@ func (s *Service) takePersona(ctx context.Context) string {
 			if err != nil {
 				logger.Logf("merge %s: is the harness working: %v", s.mergeID(), err)
 			}
-			return "The merged persona takes effect at the next harness restart (/restart harness): the harness was working, so it was not restarted now."
+			return fmt.Sprintf("%s takes effect at the next harness restart (/restart harness): the harness was working, so it was not restarted now.", upperFirst(what))
 		}
 	}
 	if err := s.deps.RestartHarness(ctx); err != nil {
-		logger.Logf("merge %s: restart the harness for the merged persona: %v", s.mergeID(), err)
-		return fmt.Sprintf("The harness could not be restarted to take the merged persona (%v); /restart harness takes it.", err)
+		logger.Logf("merge %s: restart the harness for %s: %v", s.mergeID(), what, err)
+		return fmt.Sprintf("The harness could not be restarted to take %s (%v); /restart harness takes it.", what, err)
 	}
-	logger.Logf("merge %s: the harness restarted to take the merged persona", s.mergeID())
-	return "The harness was restarted to take the merged persona."
+	logger.Logf("merge %s: the harness restarted to take %s", s.mergeID(), what)
+	return fmt.Sprintf("The harness was restarted to take %s.", what)
+}
+
+// upperFirst capitalizes the first letter of an ASCII phrase.
+func upperFirst(p string) string {
+	if p == "" || p[0] < 'a' || p[0] > 'z' {
+		return p
+	}
+	return string(p[0]-'a'+'A') + p[1:]
 }
 
 // applied is what an apply changed that matters after it.
@@ -1040,7 +1058,7 @@ func (s *Service) sealAddress() (common.Address, error) {
 // the last written first, and ends the journal. A unit that no longer holds
 // what the apply wrote was written again since (the agent's memory upkeep,
 // say) and is left as it is.
-func (s *Service) putBack(ctx context.Context, j *journal) {
+func (s *Service) putBack(ctx context.Context, j *journal) (persona bool) {
 	for i := len(j.Entries) - 1; i >= 0; i-- {
 		e := j.Entries[i]
 		name := unitName(e.Role, e.Path)
@@ -1060,9 +1078,14 @@ func (s *Service) putBack(ctx context.Context, j *journal) {
 		}
 		if err := s.writeLive(ctx, e.unit(), prev, e.PrevPresent); err != nil {
 			logger.Logf("merge: put back %s: %v", name, err)
+			continue
+		}
+		if e.Role == leafRole {
+			persona = true
 		}
 	}
 	j.remove()
+	return persona
 }
 
 // liveHash is the hash of one of the clone's units as it is on disk
@@ -1107,21 +1130,23 @@ func (s *Service) cannotPay(ctx context.Context, record *uploader.UpstreamCommit
 // record, the commit landed and the merged files stay; otherwise the units
 // are put back. When that cannot be told, the files stay, as for a commit
 // whose landing could not be read. main.go runs it before the watcher
-// starts, so nothing half-merged is committed. Returns what the merge
-// status should say.
-func (s *Service) recoverApply(ctx context.Context) (landed bool, note string) {
+// starts, so nothing half-merged is committed — but after the framework
+// started, so a harness that read a merged persona the units put back has
+// it in its prompt: the harness is restarted then (personaNote says so).
+// Returns what the merge status should say.
+func (s *Service) recoverApply(ctx context.Context) (landed bool, note, personaNote string) {
 	j, ok, err := loadJournal()
 	if err != nil {
 		logger.Logf("merge: %v; the files stay as they are", err)
 		_ = privsep.RemoveAll(framework.StatePath(journalDir))
-		return false, "the files it had written stay as they are (its journal was unreadable)"
+		return false, "the files it had written stay as they are (its journal was unreadable)", ""
 	}
 	if !ok {
-		return false, ""
+		return false, "", ""
 	}
 	if len(j.Entries) == 0 {
 		j.remove()
-		return false, ""
+		return false, "", ""
 	}
 	record := &uploader.UpstreamCommit{Source: j.Source, Digest: j.Digest, Merge: j.MergeID}
 	var cerr error
@@ -1136,15 +1161,18 @@ func (s *Service) recoverApply(ctx context.Context) (landed bool, note string) {
 	case cerr != nil:
 		j.remove()
 		logger.Logf("merge %s: whether the commit landed could not be read (%v); the files it wrote stay", j.MergeID, cerr)
-		return false, "whether its commit landed could not be read, so the files it had written stay"
+		return false, "whether its commit landed could not be read, so the files it had written stay", ""
 	case landed:
 		j.remove()
 		logger.Logf("merge %s: the commit landed before the restart", j.MergeID)
-		return true, ""
+		return true, "", ""
 	}
-	s.putBack(ctx, j)
+	persona := s.putBack(ctx, j)
 	logger.Logf("merge %s: the commit did not land; the files it wrote were put back", j.MergeID)
-	return false, "the files it had written were put back"
+	if persona {
+		personaNote = s.restartForPersona(ctx, "the persona as it was before the merge")
+	}
+	return false, "the files it had written were put back", personaNote
 }
 
 // haveWant is the node's answer to a transaction the sender cannot pay for.
