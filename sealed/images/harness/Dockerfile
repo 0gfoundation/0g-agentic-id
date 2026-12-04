@@ -7,8 +7,8 @@
 # The image is base and the loader (cmd/loader) only: debian-slim, node,
 # python3 (an interpreter hosted MCP services may name; sealed's network
 # adapter for it is built into sealed), a browser for the owner's agent
-# (Chromium, the Playwright MCP server and sealed-browser-mcp, which the owner
-# turns on in the agent's settings), ca-certificates (chain RPC + 0G storage +
+# (Chromium, the Playwright MCP server, TigerVNC and sealed-browser-mcp, which
+# the owner turns on in the agent's settings), ca-certificates (chain RPC + 0G storage +
 # router TLS), git and procps (the adapter's orphan sweep), poppler-utils
 # (pdftotext, for uploaded PDFs), 0g-storage-client, and /loader. It carries no sealed program and no harness package
 # (sealed/LAYERS.md §2): the loader reads the trust registry's sealed list on
@@ -207,22 +207,30 @@ RUN curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-l
  && node --version && npm --version
 
 # The owner's agent's browser, off until the owner lists it in the agent's
-# settings (others.mcpServers, see images/harness/browser-mcp.mjs): Debian's
+# settings (others.mcpServers, see images/harness/browser/README.md): Debian's
 # Chromium with Latin and CJK fonts, the Playwright MCP server at a pinned
 # version (its playwright and playwright-core are pinned exactly by it; no
-# browser download, it drives /usr/bin/chromium), and sealed-browser-mcp,
-# which starts it headless behind sealed's credential proxy. Root's, like the
-# rest of /usr: the agent can run them, not change them.
+# browser download, it drives /usr/bin/chromium), TigerVNC's X server (the
+# screen the owner's standby page streams, on loopback), and
+# sealed-browser-mcp (images/harness/browser), which runs them behind
+# sealed's credential proxy and hands human checks and logins to the owner.
+# Root's, like the rest of /usr: the agent can run them, not change them.
 ARG PLAYWRIGHT_MCP_VERSION=0.0.84
 RUN apt-get update \
- && apt-get install -y --no-install-recommends chromium fonts-liberation fonts-noto-cjk \
+ && apt-get install -y --no-install-recommends chromium fonts-liberation fonts-noto-cjk tigervnc-standalone-server \
  && rm -rf /var/lib/apt/lists/* \
  && chromium --version \
+ && test -x /usr/bin/Xtigervnc && command -v xkbcomp \
  && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g --no-fund --no-audit "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" \
  && test "$(node -p "require('/usr/local/lib/node_modules/@playwright/mcp/package.json').version")" = "${PLAYWRIGHT_MCP_VERSION}" \
  && command -v playwright-mcp
-COPY images/harness/browser-mcp.mjs /usr/local/bin/sealed-browser-mcp
-RUN chown root:root /usr/local/bin/sealed-browser-mcp && chmod 0755 /usr/local/bin/sealed-browser-mcp
+COPY images/harness/browser/src /usr/local/lib/sealed-browser-mcp/src
+COPY images/harness/browser/ui /usr/local/lib/sealed-browser-mcp/ui
+COPY images/harness/browser/vendor /usr/local/lib/sealed-browser-mcp/vendor
+RUN chown -R root:root /usr/local/lib/sealed-browser-mcp \
+ && chmod -R u=rwX,go=rX /usr/local/lib/sealed-browser-mcp \
+ && chmod 0755 /usr/local/lib/sealed-browser-mcp/src/main.mjs \
+ && ln -s /usr/local/lib/sealed-browser-mcp/src/main.mjs /usr/local/bin/sealed-browser-mcp
 
 # Where sealed installs the harness packages it runs:
 # /opt/0g-harness/<sha256 of the package>/, root's, directories 0755 and

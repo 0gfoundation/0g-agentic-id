@@ -123,6 +123,10 @@ pub struct DefinitionView {
     pub writeback: bool,
     #[serde(default)]
     pub mcp: Option<serde_json::Value>,
+    /// A web login: the agent's browser saves its login to these sites
+    /// (writebacks); it has no value of the owner's.
+    #[serde(default)]
+    pub browser: Option<serde_json::Value>,
 }
 
 fn hash32(s: &str) -> anyhow::Result<B256> {
@@ -231,7 +235,7 @@ pub fn validate_document(
         );
         if def.value_hash.is_empty() {
             anyhow::ensure!(
-                def.mcp.is_some(),
+                def.mcp.is_some() || def.browser.is_some(),
                 "definition of {:?} has no value hash",
                 entry.name
             );
@@ -269,11 +273,13 @@ pub fn writeback_message(
     )
 }
 
-/// A binding as sealed writes it: `value:0x<64 hex>` or `mcp:0x<64 hex>`.
+/// A binding as sealed writes it: `value:0x<64 hex>`, `mcp:0x<64 hex>` or
+/// `browser:0x<64 hex>` (a web login's sites).
 fn valid_binding(b: &str) -> bool {
     let hex = b
         .strip_prefix("value:0x")
-        .or_else(|| b.strip_prefix("mcp:0x"));
+        .or_else(|| b.strip_prefix("mcp:0x"))
+        .or_else(|| b.strip_prefix("browser:0x"));
     matches!(hex, Some(h) if h.len() == 64 && h.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
 }
 
@@ -529,6 +535,66 @@ mod tests {
             validate_document(&extra, &expect(owner.address(), 0, 0)).is_err(),
             "unsigned extra value"
         );
+    }
+
+    /// A definition with no value hash: only a login entry (mcp) or a web
+    /// login (browser) has none.
+    fn valueless_doc(owner: &PrivateKeySigner, def: serde_json::Value) -> Document {
+        let raw = serde_json::to_vec(&def).unwrap();
+        let set = SetWire {
+            seal_id: SEAL.into(),
+            owner_epoch: 0,
+            version: 1,
+            entries: vec![SetEntry {
+                name: "w".into(),
+                def_hash: format!("{}", keccak256(&raw)),
+            }],
+        };
+        let digest = set.signing_hash(16602, contract()).unwrap();
+        let sig = owner.sign_hash_sync(&digest).unwrap();
+        Document {
+            set,
+            signature: format!("0x{}", hex::encode(sig.as_bytes())),
+            defs: [("w".to_string(), b64e(&raw))].into(),
+            values: BTreeMap::new(),
+            writebacks: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn web_login_needs_no_value() {
+        let owner = PrivateKeySigner::random();
+        let web = serde_json::json!({"v":1,"name":"w","hosts":[],"positions":[],"use":"browser","value_hash":"","writeback":true,"browser":{"sites":["supabase.com"]}});
+        let defs = validate_document(&valueless_doc(&owner, web), &expect(owner.address(), 0, 0)).unwrap();
+        assert!(defs["w"].browser.is_some() && defs["w"].writeback);
+        let plain = serde_json::json!({"v":1,"name":"w","hosts":[],"value_hash":""});
+        assert!(
+            validate_document(&valueless_doc(&owner, plain), &expect(owner.address(), 0, 0)).is_err(),
+            "neither a login nor a web login"
+        );
+    }
+
+    #[test]
+    fn web_login_writeback_binding() {
+        let seal_key = PrivateKeySigner::random();
+        let seal_id = B256::from_str(SEAL).unwrap();
+        let ct = b"login state".to_vec();
+        for (binding, ok) in [
+            ("browser:0xab00000000000000000000000000000000000000000000000000000000000001", true),
+            ("browser:0xAB00000000000000000000000000000000000000000000000000000000000001", false),
+            ("browser:0xab", false),
+            ("browsers:0xab00000000000000000000000000000000000000000000000000000000000001", false),
+        ] {
+            let msg = writeback_message(seal_id, "w", binding, "0xboot", &ct);
+            let sig = seal_key.sign_hash_sync(&keccak256(msg.as_bytes())).unwrap();
+            let w = Writeback {
+                ciphertext: b64e(&ct),
+                binding: binding.into(),
+                boot_id: "0xboot".into(),
+                signature: format!("0x{}", hex::encode(sig.as_bytes())),
+            };
+            assert_eq!(verify_writeback(seal_id, "w", &w, seal_key.address()).is_ok(), ok, "{binding}");
+        }
     }
 
     #[test]

@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f5f5f3" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0a0a0b" media="(prefers-color-scheme: dark)">
+<title>Agent standby</title>
+<style>{{CSS}}</style>
+</head>
+<body>
+<script id="cfg" type="application/json">{{CONFIG}}</script>
+<nav class="topbar">
+  <span class="who"><span class="av"><img id="navimg" alt="" hidden><span id="navmark">0G</span></span><b id="navname"></b><span class="crumb" id="crumb"></span></span>
+  <span class="live" id="live"><i></i><span id="livetext"></span></span>
+</nav>
+<main class="page view-idle" id="page" data-state="idle">
+  <header class="ask">
+    <div class="bot" id="bot">
+      <div class="pfp" id="pfp"><img id="pfpimg" alt="" hidden><span class="pfp-mark" id="pfpmark">0G</span></div>
+      <span class="mood" id="mood" aria-hidden="true"></span>
+      <div class="idcard" id="idcard" hidden><span id="agentno"></span></div>
+    </div>
+    <div class="bubble" role="status" aria-live="polite">
+      <p class="eyebrow" id="eyebrow"></p>
+      <h1 id="title"></h1>
+      <p class="body" id="body"></p>
+      <div class="alerts idle-only"><button class="primary" id="alerts" type="button"></button><span class="on" id="alertson" hidden></span></div>
+      <p class="lastline idle-only" id="lastline" hidden></p>
+    </div>
+  </header>
+
+  <section class="card" id="card">
+    <div class="chrome">
+      <span class="host"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span id="hostname"></span></span>
+      <span class="label"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/></svg><span id="label"></span></span>
+      <div class="fullbar"><span class="hint" id="kbhint"></span><button class="done-btn" id="done" type="button"></button></div>
+    </div>
+    <div class="stage">
+      <div class="vf">
+        <div class="frame" id="frame">
+          <div id="screen"></div>
+          <textarea class="kb" id="kb" rows="1" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" tabindex="-1"></textarea>
+          <div class="skel"><span class="dots"><i></i><i></i><i></i></span><button class="reload" id="reload" type="button"></button></div>
+        </div>
+      </div>
+    </div>
+    <div class="row">
+      <span class="status"><span class="dot"></span><span id="status"></span></span>
+      <span class="end"><span class="wait" id="wait"></span><button class="ghost" id="notnow" type="button"></button></span>
+    </div>
+  </section>
+
+  <footer class="foot" id="foot">
+    <p class="note"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 5 6v5c0 4.5 3 8.4 7 10 4-1.6 7-5.5 7-10V6l-7-3Z"/></svg><span id="note"></span></p>
+  </footer>
+
+  <div class="ident" id="ident" hidden></div>
+</main>
+<canvas id="confetti" aria-hidden="true"></canvas>
+<script type="module">{{RFB}}</script>
+<script type="module">{{JS}}</script>
+</body>
+</html>

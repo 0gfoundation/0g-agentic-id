@@ -378,6 +378,7 @@ func (s *Server) Listen() {
 	mux.HandleFunc("/_seal/credentials/audit", s.handleCredentialAudit)
 	mux.HandleFunc("/_seal/credentials/login", s.handleCredentialLogin)
 	mux.HandleFunc("/_seal/credentials/disconnect", s.handleCredentialDisconnect)
+	mux.HandleFunc("/_seal/credentials/browser", s.handleCredentialBrowser)
 	mux.HandleFunc("/_seal/oauth/callback", s.handleOAuthCallback)
 	mux.HandleFunc("/_seal/signatures", s.handleSignatures)
 	mux.HandleFunc("/", s.handleProxy)
