@@ -3,10 +3,8 @@
 use alloy::primitives::Address;
 
 /// A deployable framework + the sealed image that carries its runtime.
-/// `image` omitted → the framework runs on the default `sandbox_snapshot`
-/// (openclaw); non-default runtimes (hermes = Python/uv, prime-agent) ship
-/// as SEPARATE images (see sealed/images/). Served by GET /config so the SDK
-/// resolves the right image per framework at deploy time.
+/// `image` omitted → the framework runs on the default `sandbox_snapshot`.
+/// Served by GET /config so the SDK resolves the image at deploy time.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Framework {
     pub name: String,
