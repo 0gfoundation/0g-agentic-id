@@ -663,7 +663,7 @@ pub(crate) mod tests {
             cli_notes: String::new(),
             releases_file: String::new(),
             frameworks: vec![attestor_shared::Framework {
-                name: "openclaw".into(),
+                name: "0g-harness".into(),
                 image: None,
             }],
             tapp_socket: None,

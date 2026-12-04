@@ -67,7 +67,7 @@ below; circle back here whenever you hit an unfamiliar term elsewhere.
 |---|---|---|
 | **Sealed Sandbox** | Agent TEE / sealed container / sealed runtime container | A single agent's TEE-protected container instance. Holds `agent_seal_priv`, runs the framework, signs X-Agent-Proof. Product and user-facing docs say `Sealed Sandbox`; contract and protocol descriptions more often use `Agent TEE` (emphasizing the cryptographic identity inside the TEE) |
 | **iData** | IntelligentData / functional data | The agent's "personality": model, memory, config, skills. `iData` is the short form; `IntelligentData` is the contract struct name |
-| **`sealed` runtime** | sealed binary / agent runtime | The Go binary under `sealed/`. Runs inside a Sealed Sandbox, wraps openclaw, exposes :8080, and provides the sign socket. **Note:** `sealed` (the binary) and `Sealed Sandbox` (the container instance) live at different abstraction layers |
+| **`sealed` runtime** | sealed binary / agent runtime | The Go binary under `sealed/`. Runs inside a Sealed Sandbox, runs the agent's framework (0g-harness), exposes :8080, and provides the sign socket. **Note:** `sealed` (the binary) and `Sealed Sandbox` (the container instance) live at different abstraction layers |
 
 ### Easily confused similar names
 
@@ -525,7 +525,9 @@ The internal architecture of the sealed container. Covers the 5-phase boot
 dual `chainSnapshot` vs `currentSnapshot` drift detection, the
 "evolution = on-chain commit" data flow (watcher 30s tick → uploader
 wholesale `chain.Update`), the leaf vs DirectoryManifest iData shapes, and
-the framework adapter abstraction (today openclaw is the only one wired in).
+the framework adapter abstraction (every agent runs on 0g-harness; agents of the
+retired openclaw, hermes and prime-agent are converted at their first boot on it,
+[`docs/framework-migration.md`](docs/framework-migration.md)).
 
 **[`sealed/FRAMEWORK_ADAPTER.md`](sealed/FRAMEWORK_ADAPTER.md) — the framework adapter contract**
 

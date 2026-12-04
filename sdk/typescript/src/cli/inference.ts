@@ -12,17 +12,16 @@ import {
 /** Deploy using the current registry's routing requirements. Called after
  * the wizard's prompts/preflight so an edited compute route is rechecked. */
 export async function deployWithInference(ag: AgenticID, params: {
-  name: string; framework: string; provider: string; model: string;
+  name: string; provider: string; model: string;
   provision: boolean; apiKey?: string;
 }) {
   const definition = (await ag.agent.refreshProviders()).find((p) => p.id === params.provider);
   if (!definition) throw new CliError('INFERENCE_PROVIDER_UNSUPPORTED', `unknown provider: ${params.provider}`);
   const mintFirst = requiresMintFirst(definition);
-  await ag.agent.assertProviderSupported(params.provider, { framework: params.framework });
+  await ag.agent.assertProviderSupported(params.provider);
   const deployment = await ag.agent.deploy({
     name: params.name,
     description: 'deployed from 0g-agentdna',
-    framework: params.framework,
     inference: { provider: params.provider, model: params.model },
     ...(params.provision && !mintFirst ? { sandbox: { apiKey: params.apiKey } } : {}),
   });
@@ -40,7 +39,7 @@ export async function deployWithInference(ag: AgenticID, params: {
     await ag.agent.setSettings(deployment.sealId, { provider: params.provider, model: params.model }, { baseVersion: 0 });
   }
   if (mintFirst && params.provision) await ag.agent.start(deployment.sealId, {
-    provider: params.provider, framework: params.framework, apiKey: params.apiKey, secretEnv: 'sealed',
+    provider: params.provider, apiKey: params.apiKey, secretEnv: 'sealed',
   });
   return { deployment, agentId: String((mint as { agentId?: unknown }).agentId ?? mint) };
 }

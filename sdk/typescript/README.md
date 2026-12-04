@@ -74,7 +74,6 @@ import { parseEther } from 'viem';
 const params = {
   name: 'Sage',
   description: 'a helpful agent',
-  framework: 'openclaw',                                 // a name from GET /config's frameworks[]; SDK resolves its sealed image
   inference: { provider: '0g-compute', model: 'claude-sonnet-5' },   // optional (see listModels())
   sandbox: { apiKey: process.env.AGENT_API_KEY },        // sealedImage optional — pass only to pin a specific image
 };

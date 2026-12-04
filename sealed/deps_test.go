@@ -69,11 +69,14 @@ func TestLinkedPackages_Reviewed(t *testing.T) {
 	}
 }
 
-// The 0g-harness image's sealed links no other framework's adapter.
+// The 0g-harness image's sealed links no other framework's adapter. Packages
+// of the 0g-harness adapter's own tree (its converter of retired frameworks'
+// roles, internal/framework/harness/legacy) are not another adapter.
 func TestHarnessOnlyBuild_LinksNoOtherAdapter(t *testing.T) {
 	var adapters []string
 	for _, p := range goListDeps(t, `{{.ImportPath}}`, "harnessonly") {
-		if strings.HasPrefix(p, "seal-verify/internal/framework/") && p != "seal-verify/internal/framework/conformance" {
+		if strings.HasPrefix(p, "seal-verify/internal/framework/") && p != "seal-verify/internal/framework/conformance" &&
+			!strings.HasPrefix(p, "seal-verify/internal/framework/harness/") {
 			adapters = append(adapters, p)
 		}
 	}

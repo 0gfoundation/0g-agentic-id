@@ -114,8 +114,6 @@ import { parseEther } from 'viem';
 const params = {
   name: 'Sage',
   description: 'a helpful agent',
-  framework: 'openclaw',                           // must be a name GET /config's frameworks[] advertises.
-                                                   // the SDK resolves this framework's sealed image from /config — you don't pass one.
   inference: { provider: '0g-compute', model: 'claude-sonnet-5' },   // which model; optional, defaults to 0g-compute/0gm-1.0-35b-a3b.
                                                    // registered providers: ag.agent.listProviders(); models: ag.agent.listModels({ provider })
                                                    // first to see the router's live catalog before picking `model`.
@@ -238,8 +236,9 @@ await ag.agent.start(sealId, { apiKey });   // owner: resume the mapped sandbox,
                                             // A failed resume never implicitly creates
                                             // another paid sandbox; use reset explicitly.
                                             // apiKey: see "The model key" below.
-await ag.agent.reset(sealId, { apiKey });   // recreate an EXISTING container: re-read iData
-                                            // from chain, reselect the framework adapter.
+await ag.agent.reset(sealId, { apiKey });   // recreate an EXISTING container on 0g-harness:
+                                            // re-read iData from chain (an agent on a
+                                            // retired framework is converted).
                                             // sealedImage optional.
 // A booting agent with no settings document uses the model pinned in its minted
 // persona, which leaves the chain at its first commit. So OWNER start and reset of an
@@ -530,22 +529,16 @@ await ag.waitForTransaction(tx);   // now getBalance() sees the new value
 
 ## The runtime image, framework, and iData shapes
 
-The `sealedImage` is the sealed runtime image bundling a framework's adapter
-(0g-sandbox's own wire field for it is still called `snapshot`). Frameworks
-whose runtime isn't in the default image ship their own — openclaw runs on the
-default `sandbox_snapshot`, hermes on a Python/uv image. **You don't pass it at
-deploy** (nor at `reset`/`retry`): at deploy the SDK resolves the right image
-for your `framework` from `GET /config`'s `frameworks[]` (each entry
-`{ name, image? }`; no image → the default snapshot). With your own `iData`,
-the framework is the one its `role: 'framework'` binding names, and a
-`framework` that names another one is refused. For an EXISTING agent,
-`reset`/`start`/`retry` need neither — the SDK reads the framework off the
-agent's own deployment row and resolves the same way (an unreadable row, or
-a framework `/config.frameworks[]` does not list, refuses rather than
-guessing the default). Pass `framework` only to override
-the row, and `sandbox.sealedImage` (or `sealedImage` on reset/retry) only to
-pin a specific image. Which frameworks are live is whatever
-`/config.frameworks[]` advertises.
+Every agent runs on one framework, 0g-harness (`AGENT_FRAMEWORK`). The
+`sealedImage` is the sealed runtime image that carries it (0g-sandbox's own
+wire field for it is still called `snapshot`). **You don't pass it** at deploy,
+`reset`, a first `start` or `retry`: the SDK signs the image `GET /config`'s
+`frameworks[]` declares for 0g-harness (`{ name, image? }`; no image → the
+default `sandbox_snapshot`), and refuses an attestor whose list does not offer
+it. Pass `sandbox.sealedImage` (or `sealedImage` on reset/start/retry) only to
+pin a specific image. An agent minted on a retired framework (openclaw,
+hermes, prime-agent) is converted to 0g-harness at the first boot of such a
+create ([framework migration](../../docs/framework-migration.md)).
 
 **The shape of iData**: an array of `{ role, plaintext, extra }` entries —
 `role` labels what the entry is for, `plaintext` is the content itself.
@@ -557,9 +550,10 @@ what gets encrypted and minted on chain; the attestor adds/removes nothing.
 
 ```ts
 iData: [
-  // Entry 1 — REQUIRED: the framework binding. Version-less resolves to the
-  //           image's validated openclaw release; a whitelisted pin is honored.
-  { role: 'framework', plaintext: { name: 'openclaw', schema_version: 1 }, extra: {} },
+  // Entry 1 — REQUIRED: the framework binding, naming 0g-harness (another
+  //           name is refused before signing). Version-less resolves to the
+  //           image's validated release; a whitelisted pin is honored.
+  { role: 'framework', plaintext: { name: '0g-harness', schema_version: 1 }, extra: {} },
   // Entry 2 — the persona seed; the runtime translates it into the framework's
   //           own config. system_prompt is your agent's character; inference
   //           picks the provider/model ('anthropic' | 'openai' | '0g-compute').
@@ -570,7 +564,7 @@ iData: [
 ]
 ```
 
-> The walkthrough's `framework` + `inference` + `name`/`description` are the
+> The walkthrough's `inference` + `name`/`description` are the
 > **shortcut inputs** to this default iData — the SDK feeds them to
 > `defaultIData()` to build these two entries. Hand-write the full `iData`
 > array only when you need to deviate (a third data entry, a custom role,
@@ -579,22 +573,15 @@ iData: [
 **persona is a one-shot seed, not durable data**: framework + persona above
 are the MINT input; once running, the sealed runtime translates persona
 into the framework's own config and keeps sealing entries under ITS OWN
-role names (openclaw: `framework` / `openclaw.json` / `workspace/`; on-chain
+role names (0g-harness: `framework` / `APPEND_SYSTEM.md` / `skills/` /
+`memory/` / `memory-public/`; on-chain
 Update replaces the whole array). Matching `role === 'persona'` against a
 live agent's `intelligentDatasOf` will find nothing.
 
 **What the attestor does NOT check**: beyond the framework *name* (must be
-in `/config.frameworks[]`), deploy iData content is unvalidated by design —
-minting is the owner's freedom; whether the content actually boots is the
-**sealed runtime's contract**. Each framework runs on the sealed image
-`/config.frameworks[]` declares for it (openclaw = the default snapshot,
-hermes = its own Python/uv image); at **deploy** the SDK resolves that image
-from `framework` (or from your own iData's framework binding), so you don't
-pass one. **reset**/**start**/**retry** on an
-existing agent resolve it from the agent's own deployment row, so a bare call
-is enough (`framework` overrides the row; `sealedImage` pins a specific
-image). Pick with `framework`;
-the name must be in `/config.frameworks[]`. openclaw's persona seed supports
+in `/config.frameworks[]`, which lists 0g-harness), deploy iData content is
+unvalidated by design — minting is the owner's freedom; whether the content
+actually boots is the **sealed runtime's contract**. The persona seed supports
 `inference.provider` of `anthropic`, `openai`, or `0g-compute` (the 0G
 router). The registry also supports additional managed providers; see
 [providers](./PROVIDERS.md) for credential binding and image rollout.
@@ -624,8 +611,8 @@ any other provider's key. `ag.credentials.setModelKey(sealId, provider,
 apiKey)` sets or replaces it at any time (three signatures, a fourth to
 push it to the running agent). Without a key, 0g-harness on 0g-compute
 boots and its model calls fail until one is set; with no key for the
-provider in the set, the CLI asks for one for every other framework and
-provider, and the SDK refuses a create without one for a provider other
+provider in the set, the CLI asks for one for every other provider, and
+the SDK refuses a create without one for a provider other
 than 0g-compute.
 
 While older images are in use, the key also travels with the request:
@@ -647,7 +634,7 @@ legacy plaintext and v1 credentials belong only to compute. Non-compute
 built-in providers require v2 owner/provider binding; dynamic routes require
 v3 owner/provider/route binding and an exact image capability advertisement; plaintext downgrade is refused. Deploy those agents
 without `sandbox`, persist the provider/model settings, then
-`start(sealId, { provider, apiKey, framework })` after mint.
+`start(sealId, { provider, apiKey })` after mint.
 
 **When your app supplies the key and the user signs.** Sealing in the
 browser still means the key reaches the user's browser. Seal it on your

@@ -64,7 +64,7 @@ export function requestOnly(opts: ModelKeyLifecycleOpts): boolean {
  */
 export async function requestSecretEnv(
   attestor: AttestorClient,
-  p: { sealId: `0x${string}`; owner: `0x${string}`; apiKey: string; provider: string; framework?: string; sealedImage?: string },
+  p: { sealId: `0x${string}`; owner: `0x${string}`; apiKey: string; provider: string; sealedImage?: string },
 ): Promise<string | undefined> {
   try {
     return await attestor.sealApiKey(p);

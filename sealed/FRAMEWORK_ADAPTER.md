@@ -82,8 +82,11 @@ components hold only the interface (or a narrow subset of it) and need
   agent's minted identity decides which framework interprets its iData,
   not deploy config. The `AGENT_FRAMEWORK` env is only the fallback for
   chains without a binding (local dev); when both exist and disagree,
-  the binding wins and a warning is logged. Adding your adapter to the
-  binary is one registration line in `main.go`.
+  the binding wins and a warning is logged. A binding naming a retired
+  framework the build does not carry (openclaw, hermes, prime-agent)
+  selects 0g-harness, which converts the agent's roles at that boot
+  (`docs/framework-migration.md`). Adding your adapter to the binary is
+  one registration line in `main.go`.
 - **Per-framework behaviours** are optional capability interfaces the
   core type-asserts and degrades without (§2.2): version reconcile,
   subprocess log page, settle delay, legacy settings recovery. (Service

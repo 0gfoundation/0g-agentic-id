@@ -746,12 +746,12 @@ export class CredentialsApi {
    * The value is bound, as every value in the set, to `owner`, the agent, the
    * chain and the entry `model.<provider>`; once the agent is minted, `owner`
    * must be its on-chain owner (a {@link SecretEnvRefusedError} otherwise).
-   * LEGACY(model-key): `framework` / `sealedImage` matter only for the
-   * request copy older images read (`secretEnv`), and go with it.
+   * LEGACY(model-key): `sealedImage` matters only for the request copy older
+   * images read (`secretEnv`), and goes with it.
    */
   async sealModelKey(
     sealId: Hash,
-    opts: { owner: Address; apiKey: string; provider?: string; framework?: string; sealedImage?: string },
+    opts: { owner: Address; apiKey: string; provider?: string; sealedImage?: string },
   ): Promise<SealedModelKey> {
     const seal = sealId.toLowerCase() as Hash;
     const provider = opts.provider ?? '0g-compute';
@@ -761,7 +761,7 @@ export class CredentialsApi {
     const owner = getAddress(opts.owner);
     const pubkey = hexToBytes(await this.attestor.agentSealPubkeyFor(seal, owner, 'sealModelKey'));
     const value = b64(eciesEncrypt(pubkey, toBytes(credentialPlaintext({ owner, sealId: seal, chainId: this.ctx.chain.id, name, value: apiKey }))));
-    const secretEnv = await requestSecretEnv(this.attestor, { sealId: seal, owner, apiKey, provider, framework: opts.framework, sealedImage: opts.sealedImage });
+    const secretEnv = await requestSecretEnv(this.attestor, { sealId: seal, owner, apiKey, provider, sealedImage: opts.sealedImage });
     return { v: 1, sealId: seal, owner, provider, value, ...(secretEnv ? { secretEnv } : {}) };
   }
 

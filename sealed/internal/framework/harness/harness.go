@@ -83,6 +83,7 @@ import (
 	"sync"
 
 	"seal-verify/internal/framework"
+	"seal-verify/internal/framework/harness/legacy"
 	"seal-verify/internal/inferproxy"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/manifest"
@@ -261,7 +262,8 @@ func (a *Adapter) Restore(ctx context.Context, role string, plaintext []byte) er
 // restoreFramework composes the binding. A binding naming a DIFFERENT
 // framework fails loud: selection and adapter disagree about what this agent
 // is, and booting anyway would forge identity (FRAMEWORK_ADAPTER.md §3). The
-// old name is this framework (legacyFrameworkName): the composed binding names
+// old name is this framework (legacyFrameworkName), and a retired framework's
+// agent is converted to this one (package legacy): the composed binding names
 // frameworkName, and the drift watcher commits it. An empty/absent
 // package_version resolves to whitelistMax, because version knowledge lives
 // with the code that validates versions, not with attestor.
@@ -278,6 +280,14 @@ func (a *Adapter) restoreFramework(plaintext []byte) error {
 			logger.Logf("harness.Restore[framework]: binding names %q, the old name of %q; the next commit rewrites it",
 				got.Name, frameworkName)
 		default:
+			// LEGACY(framework-migration): an agent of a retired framework
+			// runs here, its roles converted at this boot (package legacy);
+			// the next commit rewrites the binding.
+			if legacy.Retired(got.Name) {
+				logger.Logf("harness.Restore[framework]: binding names the retired framework %q; this boot converts the agent and the next commit rewrites it",
+					got.Name)
+				break
+			}
 			return fmt.Errorf("harness.Restore[framework]: binding names %q, this adapter is %q — refusing to forge identity", got.Name, frameworkName)
 		}
 		if got.SchemaVersion != 0 {

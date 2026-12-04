@@ -22,6 +22,13 @@ agentSeal's gas like every commit). A stopped agent is rewritten when it next
 boots. The attestor renames `dsh` in its deployment records when it starts
 (`attestor/crates/shared/src/schema.sql`).
 
+An agent bound to a retired framework (openclaw, hermes, prime-agent) boots on
+this adapter too: bootstrap restores the roles this adapter shares with it
+(`framework`, `APPEND_SYSTEM.md`, `skills/`) and converts the rest into its
+persona, memory and skills (`legacy/`); its first commit records it as
+`0g-harness`. What goes where, and what a failed conversion does:
+`docs/framework-migration.md`.
+
 ## Where the composition lives
 
 In 0g-harness (`src/composition.mjs`), in code. 0g-harness is the process this

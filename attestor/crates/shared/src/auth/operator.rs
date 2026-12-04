@@ -172,7 +172,9 @@ pub fn validate_operator_snapshot(
     payload: &serde_json::Value,
 ) -> anyhow::Result<()> {
     validate_operator_payload(payload)?;
-    let framework = framework.ok_or_else(|| {
+    // LEGACY(framework-migration): an agent recorded on a retired framework
+    // is created on 0g-harness.
+    let framework = crate::retired_frameworks::created_on(framework).ok_or_else(|| {
         anyhow::anyhow!("operator provisioning requires the agent's recorded framework")
     })?;
     let entry = cfg

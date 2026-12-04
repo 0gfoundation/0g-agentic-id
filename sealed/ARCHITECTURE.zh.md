@@ -322,7 +322,11 @@ type Framework interface {
 解密完 iData 后,`main.resolveAdapter` 经 `framework.Get` 查注册表选出
 (每个打包进二进制的 adapter 在自己的 `New()` 里自注册)。
 `AGENT_FRAMEWORK` env 只是链上无 binding 时的 fallback(本地 dev);
-两者不一致时 binding 赢。
+两者不一致时 binding 赢。binding(没有 binding 时是默认的 `openclaw`)
+指向本次编译未打包的已下线框架(openclaw、hermes、prime-agent)时,
+选 0g-harness,Phase C 把 agent 的 role 转成 0g-harness 的
+(`legacy_migration.go`、`internal/framework/harness/legacy`;
+`docs/framework-migration.zh.md`)。
 
 （`framework.Reloadable` 声明了可选热重载钩子，但目前没有消费方；
 `manager.Reload` 永远走 Stop + Start。）

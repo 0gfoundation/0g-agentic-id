@@ -519,6 +519,7 @@ func resolveAdapter(entries []decryptedEntry, envName string) (manager.Adapter, 
 		logger.Logf("warn: AGENT_FRAMEWORK=%q disagrees with on-chain binding %q — binding wins", envName, bindingName)
 	}
 	name, source := pickFrameworkName(bindingName, envName)
+	name, source = retiredFrameworkRunsOn(name, source)
 
 	fw, err := framework.Get(name)
 	if err != nil {
@@ -795,7 +796,8 @@ func startAgent(
 	// mint-only `persona`) — fire HandleLegacy to translate their content
 	// into path-driven on-disk artifacts. Runs AFTER all declared-role
 	// Restores so legacy translation reliably overwrites any defaults
-	// Phase B may have written.
+	// Phase B may have written. The roles of a retired framework are
+	// converted first (legacy_migration.go).
 	seen := map[string]bool{}
 	for i := range res.entries {
 		role := res.entries[i].Role
@@ -905,9 +907,13 @@ func startAgent(
 
 	// Phase C. The upstream record never reaches an adapter (chainBootstrap
 	// leaves it out; it is skipped here too).
+	converted, err := convertRetiredFramework(ctx, adapter, res.entries, cfg.Framework)
+	if err != nil {
+		return err
+	}
 	for i := range res.entries {
 		role := res.entries[i].Role
-		if declared[role] || role == uploader.UpstreamRole {
+		if declared[role] || converted[role] || role == uploader.UpstreamRole {
 			continue
 		}
 		if err := adapter.HandleLegacy(ctx, role, res.entries[i].Plaintext); err != nil {
@@ -1863,24 +1869,34 @@ func restoreManifestEntries(
 		return fmt.Errorf("parse manifest: %w", err)
 	}
 	for _, entry := range m.Entries {
-		rootHex := entry.StoragePtr.RootHash
-		if rootHex == "" {
-			return fmt.Errorf("entry %q has empty storage_ptr.root_hash", entry.Path)
-		}
-		ct, err := dataplane.Download(ctx, rootHex, indexer)
+		pt, err := loadManifestEntry(ctx, entry, dataKey, indexer)
 		if err != nil {
-			// Storage is outside this sealed version (layered.go).
-			return transient(fmt.Errorf("download entry %q: %w", entry.Path, err))
-		}
-		pt, err := dataplane.Decrypt(ct, dataKey)
-		if err != nil {
-			return fmt.Errorf("decrypt entry %q: %w", entry.Path, err)
+			return err
 		}
 		if err := adapter.RestoreEntry(ctx, role, entry.Path, pt); err != nil {
 			return fmt.Errorf("RestoreEntry %q: %w", entry.Path, err)
 		}
 	}
 	return nil
+}
+
+// loadManifestEntry downloads one manifest entry's blob and decrypts it with
+// its role's data_key.
+func loadManifestEntry(ctx context.Context, entry manifest.Entry, dataKey []byte, indexer string) ([]byte, error) {
+	rootHex := entry.StoragePtr.RootHash
+	if rootHex == "" {
+		return nil, fmt.Errorf("entry %q has empty storage_ptr.root_hash", entry.Path)
+	}
+	ct, err := dataplane.Download(ctx, rootHex, indexer)
+	if err != nil {
+		// Storage is outside this sealed version (layered.go).
+		return nil, transient(fmt.Errorf("download entry %q: %w", entry.Path, err))
+	}
+	pt, err := dataplane.Decrypt(ct, dataKey)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt entry %q: %w", entry.Path, err)
+	}
+	return pt, nil
 }
 
 // liveSettings is the owner document currently in force, shared between the

@@ -8,6 +8,8 @@
 
 框架名是 `0g-harness`:链上 `framework` binding 里的名字、attestor 的 `ATTESTOR_FRAMEWORKS` 和部署记录里的名字,都是它。旧名是 `dsh`。binding 写着 `dsh` 的 agent 照样用本适配器启动,它的 binding 由 agent 的第一次提交改写成 `0g-harness`(`framework` role 和其他 role 一样受漂移监控,这次提交和其他提交一样花 agentSeal 的 gas)。停着的 agent 下次启动时改写。attestor 启动时把部署记录里的 `dsh` 改名(`attestor/crates/shared/src/schema.sql`)。
 
+绑定已下线框架(openclaw、hermes、prime-agent)的 agent 也用本适配器启动:bootstrap 原样恢复它和本适配器同名的 role(`framework`、`APPEND_SYSTEM.md`、`skills/`),其余的转换成人设、记忆和技能(`legacy/`);它的第一次提交把它记为 `0g-harness`。数据去哪里、转换失败会怎样:`docs/framework-migration.zh.md`。
+
 ## 组合放在哪
 
 放在 0g-harness(`src/composition.mjs`)里,用代码写死。0g-harness 就是本适配器启动的那个进程。

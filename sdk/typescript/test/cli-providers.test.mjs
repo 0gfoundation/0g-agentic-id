@@ -34,7 +34,7 @@ test('deploy wizard binds changed compute routes after mint and keeps legacy com
     },credentials:{
       setModelKey:async(...args)=>{calls.push(['cred',...args]);return {version:1};},
     }};
-    const result=await deployWithInference(ag,{name:'test',framework:'openclaw',provider:selected.id,model:'model',provision,...(provision?{apiKey:'test-private-key'}:{})});
+    const result=await deployWithInference(ag,{name:'test',provider:selected.id,model:'model',provision,...(provision?{apiKey:'test-private-key'}:{})});
     assert.equal(result.agentId,'42');
     if (kind==='builtin') {
       // The key rides the create request and, once minted, also goes into the
@@ -53,7 +53,7 @@ test('deploy wizard binds changed compute routes after mint and keeps legacy com
       assert.equal(calls[0][1].sandbox,undefined);
       assert.ok(!JSON.stringify(calls[0][1]).includes('test-private-key'));
       assert.deepEqual(calls[2].slice(1),[seal,{provider:selected.id,model:'model'},{baseVersion:0}]);
-      if (provision) assert.deepEqual(calls[3].slice(1),[seal,{provider:selected.id,framework:'openclaw',apiKey:'test-private-key',secretEnv:'sealed'}]);
+      if (provision) assert.deepEqual(calls[3].slice(1),[seal,{provider:selected.id,apiKey:'test-private-key',secretEnv:'sealed'}]);
     }
   }
 });

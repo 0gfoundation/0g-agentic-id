@@ -94,7 +94,6 @@ export interface ModelKeyLifecycleOpts {
    *  (`model.0g-compute`), whatever the agent's settings name: pass the
    *  provider for any other provider's key. A `sealedModelKey` names its own. */
   provider?: string;
-  framework?: string;
   sealedImage?: string;
   apiKey?: string;
   /** The model key sealed for this owner on an integrator's server
@@ -597,7 +596,7 @@ export class AgentApi {
 
   getProviderRegistry() { return this.attestor.getProviderRegistry(); }
 
-  assertProviderSupported(provider: string, options: { sealId?: Hash; framework?: string; sealedImage?: string } = {}): Promise<void> {
+  assertProviderSupported(provider: string, options: { sealId?: Hash; sealedImage?: string } = {}): Promise<void> {
     return this.attestor.assertProviderSupported(provider, options);
   }
 
@@ -1361,18 +1360,15 @@ export class AgentApi {
   start(sealId: Hash, opts?: ModelKeyLifecycleOpts): Promise<void>;
   async start(sealId: Hash, arg?: string | ModelKeyLifecycleOpts): Promise<void> {
     if (typeof arg === 'string') return this.attestor.lifecycle('start', { sealId, sandboxId: arg });
-    // `framework` resolves the right sealed image for a first provision (a
-    // mint-only hermes/prime agent otherwise boots the default snapshot) —
-    // same resolution deploy/reset use. (review #154 opportunity)
     return this.attestor.lifecycle('start', { sealId, resolveSandbox: true,
-      provider: arg?.provider ?? arg?.sealedModelKey?.provider, framework: arg?.framework, sealedImage: arg?.sealedImage,
+      provider: arg?.provider ?? arg?.sealedModelKey?.provider, sealedImage: arg?.sealedImage,
       ...requestKey(arg ?? {}), operatorOptions: arg ?? {},
       prepareModelKey: () => this.modelKeyPlan(sealId, arg ?? {}, true) });
   }
   /**
    * Reset (recreate) an agent's container, preserving its on-chain
-   * identity — a fresh boot that re-reads iData from chain and reselects
-   * the framework adapter from the binding. An operator needs the owner's
+   * identity — a fresh boot on the 0g-harness image that re-reads iData from
+   * chain; an agent minted on a retired framework is converted at that boot. An operator needs the owner's
    * `allowRecreate` permission and cannot supply model or credential changes. The new
    * container takes its model key from the agent's credential set at boot:
    * a key held there needs no `apiKey`. A given `apiKey` (or
@@ -1393,7 +1389,7 @@ export class AgentApi {
    */
   async reset(sealId: Hash, opts?: ModelKeyLifecycleOpts): Promise<void> {
     return this.attestor.lifecycle('reset', { sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider,
-      framework: opts?.framework, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}),
+      sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}),
       operatorOptions: opts ?? {},
       prepareModelKey: () => this.modelKeyPlan(sealId, opts ?? {}, true) });
   }
@@ -1480,7 +1476,7 @@ export class AgentApi {
    * Requires the attestor to advertise `secret_env_scheme`. Refusals throw
    * {@link SecretEnvRefusedError}.
    */
-  sealApiKey(sealId: Hash, opts: { owner: Address; apiKey: string; provider?: string; framework?: string; sealedImage?: string }): Promise<string> {
+  sealApiKey(sealId: Hash, opts: { owner: Address; apiKey: string; provider?: string; sealedImage?: string }): Promise<string> {
     return this.attestor.sealApiKey({ sealId, ...opts });
   }
 
@@ -1498,7 +1494,7 @@ export class AgentApi {
    */
   async retry(sealId: Hash, opts?: ModelKeyLifecycleOpts): Promise<void> {
     const key = await this.modelKeyPlan(sealId, opts ?? {});
-    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, framework: opts?.framework, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key });
+    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key });
   }
 
   /**
