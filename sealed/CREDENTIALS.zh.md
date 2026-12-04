@@ -113,11 +113,11 @@ Entry(string name,bytes32 defHash)
 
 owner 推送的模型 key 立即生效。sealed 为框架保管着 key（见下文）并且只有 key 变了（同一家服务、同一路由）时，就地替换，框架不重启；其他情况下，sealed 用新 key 渲染框架的设置并重启框架，和推送设置时一样。不是设置所选那家的 key 只保存，不使用。设置所选的 key 用不了时（删掉了正在用的 key 而这家没有别的 key，或者读不到它绑定的注册表版本），sealed 让框架停下，不让它继续用 owner 已经不选的 key；之后自动重试，间隔逐步拉长到每 10 分钟一次，owner 再推送也会立即应用。每次框架启动前，sealed 先释放它为上一个进程保管的 key，新进程需要时再重新保管。推送设置切换 provider 时，要有新那家的 key 才接受（否则返回 409 `CREDENTIAL_PROVIDER_MISMATCH`）。`GET /_seal/credentials` 说明框架正在用哪个 key（框架换上之后才更新）：`model: {provider, source, value_hash?, issue?, deploy_provider?}`，`source` 为 `credentials`（凭据集里的条目，带它的 `value_hash`）、`deploy`（创建/重置时交的 key）或 `none`；`issue` 说明设置所选的 key 为什么没在用；`deploy_provider` 是创建/重置时交的 key 所属的服务（这个 key 可用时才有），切换到这家服务不需要在凭据集里加 key。owner 的使用记录会记下每次启动加载的模型 key，以及运行期间每次设置或删除（`model`）。
 
-key 的去向：对**走平台路由的模型（0g-compute）上的 0g-harness**由 sealed 保管：它成为条目 `sealed:inference`，只以 `Authorization: Bearer {v}` 或 `x-api-key: {v}` 填写，只发往路由的域名。0g-harness 拿到的是 `SEAL_MODEL_API_KEY=[[credential:sealed:inference]]`，`SEAL_MODEL_BASE_URL` 是经代理显式形式访问的路由地址，因此它和它运行的任何工具都读不到 key。这个条目不能交出。owner 变更时和其他条目一起清掉，之后框架重启也不会再保管它：0g-harness 在没有 key 的情况下启动，直到新 owner reset 这个 agent。adapter 通过 `RuntimeContext.CredHold` 做到这一点。
+key 的去向：只要 sealed 知道设置里这家服务的地址，就由 sealed 保管——走平台路由的模型（0g-compute）用服务列表里的地址，`openai` 和 `anthropic` 用官方地址（`inference.NativeEndpoint`）：它成为条目 `sealed:inference`，只以 `Authorization: Bearer {v}` 或 `x-api-key: {v}` 填写，只发往那个地址的域名。0g-harness 通过 sealed 的推理路由调用模型，拿到的是占位 key `sealed-inference-route` 和路由地址，因此它和它运行的任何工具都读不到 key。这个条目不能交出。owner 变更时和其他条目一起清掉，之后框架重启也不会再保管它：0g-harness 在没有 key 的情况下启动，直到新 owner reset 这个 agent。adapter 通过 `RuntimeContext.CredHold` 做到这一点。
 
-其他情况下框架仍然直接拿到 key，它的工具也能读到：使用框架内置 provider（`openai`、`anthropic`）的 0g-harness，openclaw 和 hermes（`OPENAI_API_KEY` / `ANTHROPIC_API_KEY`；hermes 还会写进自己的配置文件），以及 prime（`SEAL_MODEL_API_KEY`）。
+只有 sealed 不知道地址的服务，0g-harness 才直接拿到 key（`SEAL_MODEL_API_KEY`），它的工具也能读到。
 
-完全没有模型 key 时，0g-harness、openclaw 和 prime 照常启动，调模型时失败，直到 owner 设置 key；走平台路由模型的 hermes 没有 key 起不来（`hermes/spawn.go`）。创建或重置能不能不带 key，由客户端决定：凭据集里没有这家的 key 时，CLI 只允许用 0g-compute 的 0g-harness 不带 key；SDK 只在服务不是 0g-compute、凭据集里也没有这家的 key 时拒绝。
+完全没有模型 key 时，0g-harness 照常启动，调模型时失败，直到 owner 设置 key。创建或重置能不能不带 key，由客户端决定：凭据集里没有这家的 key 时，CLI 只允许用 0g-compute 的 0g-harness 不带 key；SDK 只在服务不是 0g-compute、凭据集里也没有这家的 key 时拒绝。
 
 ## 换 token 与轮换
 
@@ -218,7 +218,7 @@ SDK 为 `ag.credentials`（`sdk/typescript/src/Credentials.ts`）；CLI 为 `0g-
 
 ## 范围之外
 
-- **响应与上链数据。** 经 `:8080` 转发的 HTTP 响应（已注册的服务、框架路由、事件流、合成的 `/v1/responses` 及其保存的结果、`/hello` 的服务列表）在计算 serve-proof 之前去掉 sealed 持有的每个值（名字里含值的响应头整个丢弃，不分大小写）；对升级请求返回的非 `101` 响应和其他响应一样处理（trailer 也一样），接受了的 WebSocket 升级原样转发。框架对压缩上下文（`/_seal/compact`）的说明，在 owner 或公开日志看到之前也会去掉这些值。模型分段流式输出的值，在保存的结果中会被去掉，在流式输出的各段中不会。sealed 上链的内容同样去掉这些值（leaf 角色、manifest 中的文件、目录归档里的文件），所有框架都一样；之后，sealed 不持有但格式可识别的秘密，在上链的副本里换成 `[redacted:<类型>]`，不论是否持有凭据：PEM 私钥块，代理在响应里遮盖的 token 格式（GitHub、GitLab、Slack、Stripe、`sk-` 密钥、Google、Hugging Face、Notion、npm）以及 AWS access key id，JWT，紧挨着表明它是密钥的词的 64 位十六进制值（单独的哈希不算），以及 BIP39 助记词（12 个以上词表中的词，通过校验和或前面有表明它是助记词的词）。只处理文本：含 NUL 字节或不是合法 UTF-8 的文件按原样上链。磁盘上的文件保留 agent 写的内容，所以 reset 后恢复的是替换后的内容。漂移判断也基于去掉之后的内容。从 sealed 删除的值（新凭据集不再包含、owner 变更）仍会被去掉，但不再代填，直到 sealed 重启（owner 条目和 sealed 条目的最近 1024 个值，另外换出条目的最近 1024 个值；每个名字最多 32 个）。
+- **响应与上链数据。** 经 `:8080` 转发的 HTTP 响应（已注册的服务、框架路由、事件流、`/hello` 的服务列表）在计算 serve-proof 之前去掉 sealed 持有的每个值（名字里含值的响应头整个丢弃，不分大小写）；对升级请求返回的非 `101` 响应和其他响应一样处理（trailer 也一样），接受了的 WebSocket 升级原样转发。框架对压缩上下文（`/_seal/compact`）的说明，在 owner 或公开日志看到之前也会去掉这些值。模型分段流式输出的值，在整段读取时会被去掉（保存的回复，`GET /v1/responses/{id}`），在流式输出的各段中不会。sealed 上链的内容同样去掉这些值（leaf 角色、manifest 中的文件、目录归档里的文件），所有框架都一样；之后，sealed 不持有但格式可识别的秘密，在上链的副本里换成 `[redacted:<类型>]`，不论是否持有凭据：PEM 私钥块，代理在响应里遮盖的 token 格式（GitHub、GitLab、Slack、Stripe、`sk-` 密钥、Google、Hugging Face、Notion、npm）以及 AWS access key id，JWT，紧挨着表明它是密钥的词的 64 位十六进制值（单独的哈希不算），以及 BIP39 助记词（12 个以上词表中的词，通过校验和或前面有表明它是助记词的词）。只处理文本：含 NUL 字节或不是合法 UTF-8 的文件按原样上链。磁盘上的文件保留 agent 写的内容，所以 reset 后恢复的是替换后的内容。漂移判断也基于去掉之后的内容。从 sealed 删除的值（新凭据集不再包含、owner 变更）仍会被去掉，但不再代填，直到 sealed 重启（owner 条目和 sealed 条目的最近 1024 个值，另外换出条目的最近 1024 个值；每个名字最多 32 个）。
 - **不经过代理的工具。** 不认 `HTTPS_PROXY` 或钉死证书的工具会带着占位符直连目标并失败；可以改用显式形式，或使用交出的值。
 - **普通 API 返回的 token。** 普通 API 调用（不是换 token）返回的 token 原样到达 agent；如果它属于代理遮盖的常见格式，agent 拿到的是 `[[redacted]]`，无法使用，要拿这类 token 需用换 token。
 - **不限制用途。** 在密钥本身的权限范围内，agent 可以做任何事，包括派生新密钥、用签名条目签任意内容。

@@ -15,8 +15,7 @@ import (
 // Exercises the whole state/identity half without the harness installed at all — the
 // invariants the watcher would turn into infinite re-upload loops in
 // production are pure functions of disk state (FRAMEWORK_ADAPTER.md §13
-// point 5). The "framework" role has no fixture here, same as every other
-// bundled adapter: it is still exercised by the Defaults round-trip.
+// point 5).
 func TestConformance(t *testing.T) {
 	conformance.Run(t, conformance.Config{
 		New: func(t *testing.T) framework.Framework {

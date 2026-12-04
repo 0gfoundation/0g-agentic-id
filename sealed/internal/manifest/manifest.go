@@ -1,5 +1,5 @@
 // Package manifest defines the on-chain plaintext shape for
-// directory-shaped roles (e.g. workspace/, workspace/skills/) and
+// directory-shaped roles (e.g. skills/, memory/) and
 // helpers for content hashing + deterministic packaging.
 //
 // A leaf role's iData points directly to a single encrypted blob

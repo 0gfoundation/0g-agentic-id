@@ -120,7 +120,6 @@ func TestHarnessServiceIngressFailsClosed(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true; w.WriteHeader(200) }))
 	defer backend.Close()
 	s, _ := armedProxy(t, backend.URL, testValidator)
-	s.strictServices = true // Selected harness, even when manager initialization failed.
 	s.fwRoutes = append(s.fwRoutes, framework.Route{Prefix: "/api/", Kind: "service"})
 	out := httptest.NewRecorder()
 	s.handleProxy(out, httptest.NewRequest("POST", "/api/mcp/job", nil))

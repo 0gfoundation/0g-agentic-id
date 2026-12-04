@@ -5,8 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"seal-verify/internal/framework"
 )
 
 // HandleLegacy["persona"] is the mandatory protocol seed translation
@@ -71,83 +69,13 @@ func TestHandleLegacy_UnknownRoleIsLoggedNotErrored(t *testing.T) {
 	}
 }
 
-// A binding naming a different framework must fail loud (FRAMEWORK_ADAPTER.md
-// §3) — booting anyway would forge identity.
-func TestRestoreFramework_ForeignBindingRejected(t *testing.T) {
-	a := New()
-	dshHome = t.TempDir()
-	err := a.Restore(context.Background(), "framework", []byte(`{"name":"claude-code","package_version":"2026.6.2","schema_version":1}`))
-	if err == nil {
-		t.Fatal("Restore[framework] with a foreign binding name must fail, got nil error")
-	}
-}
-
-// LEGACY(framework-migration): an agent bound to a retired framework boots on
-// this adapter (its roles converted by package legacy), and its binding comes
-// out under this framework's name, which the first commit writes on chain.
-func TestRestoreFramework_RetiredBindingBootsAndIsRewritten(t *testing.T) {
-	for _, name := range []string{"openclaw", "hermes", "prime-agent"} {
-		a := New()
-		dshHome = t.TempDir()
-		old := []byte(`{"name":"` + name + `","package_version":"2026.6.2","schema_version":1}`)
-		if err := a.Restore(context.Background(), "framework", old); err != nil {
-			t.Fatalf("Restore[framework] of a %s binding: %v", name, err)
+// 0g-harness declares no framework role: the binding an agent was minted
+// with is left out of its next commit.
+func TestRoles_NoFrameworkRole(t *testing.T) {
+	for _, r := range New().Roles() {
+		if r.Name == "framework" {
+			t.Fatal("0g-harness declares the framework role")
 		}
-		got, err := a.EvolutionFor(context.Background(), "framework")
-		if err != nil {
-			t.Fatal(err)
-		}
-		want := `{"name":"0g-harness","package_version":"` + whitelistMax() + `","schema_version":1}`
-		if string(got) != want {
-			t.Fatalf("%s: binding after restore = %s, want %s", name, got, want)
-		}
-	}
-}
-
-// An empty/absent package_version resolves to whitelistMax — attestor mints
-// version-less bindings (FRAMEWORK_ADAPTER.md §3.1).
-func TestRestoreFramework_EmptyVersionResolvesToWhitelistMax(t *testing.T) {
-	a := New()
-	dshHome = t.TempDir()
-	if err := a.Restore(context.Background(), "framework", []byte(`{"name":"0g-harness","schema_version":1}`)); err != nil {
-		t.Fatalf("Restore[framework]: %v", err)
-	}
-	if a.binding.PackageVersion != whitelistMax() {
-		t.Errorf("binding.PackageVersion = %q, want whitelistMax() = %q", a.binding.PackageVersion, whitelistMax())
-	}
-}
-
-// An agent minted under the old name boots on this adapter, and its binding
-// comes out under the new name: the framework role is drift-watched, so what
-// EvolutionFor returns here is what the agent's first commit writes on chain.
-// Its pinned DSH version is not a harness version and resolves to
-// whitelistMax the same way.
-func TestRestoreFramework_OldNameBootsAndIsRewritten(t *testing.T) {
-	a := New()
-	dshHome = t.TempDir()
-
-	fw, err := framework.Get("dsh")
-	if err != nil {
-		t.Fatalf("framework.Get(\"dsh\"): %v — an agent minted under the old name would not boot", err)
-	}
-	if fw != framework.Framework(a) || fw.Name() != "0g-harness" {
-		t.Fatalf("the old name selects %v (%q), want this adapter", fw, fw.Name())
-	}
-
-	old := []byte(`{"name":"dsh","package_version":"0.1.1-rc.2","schema_version":1}`)
-	if err := a.Restore(context.Background(), "framework", old); err != nil {
-		t.Fatalf("Restore[framework] of an old-name binding: %v", err)
-	}
-	got, err := a.EvolutionFor(context.Background(), "framework")
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := `{"name":"0g-harness","package_version":"` + whitelistMax() + `","schema_version":1}`
-	if string(got) != want {
-		t.Errorf("binding after an old-name restore = %s, want %s", got, want)
-	}
-	if string(got) == string(old) {
-		t.Error("the binding did not change, so no commit would rewrite the chain")
 	}
 }
 

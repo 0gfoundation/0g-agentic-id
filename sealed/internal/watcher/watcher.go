@@ -165,8 +165,7 @@ func (w *Watcher) Done() <-chan struct{} {
 
 // dimsToPoll returns the role names this watcher should poll on every
 // tick — exactly the role set the adapter declares (path-driven; see
-// sealed/ARCHITECTURE.zh.md §6). "framework" is included by adapter.Roles(),
-// not prepended separately, since it's just one role among others now.
+// sealed/ARCHITECTURE.zh.md §6).
 func (w *Watcher) dimsToPoll() []string {
 	roles := w.adapter.Roles()
 	out := make([]string, 0, len(roles))

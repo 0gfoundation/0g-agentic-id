@@ -15,7 +15,7 @@ import (
 	"seal-verify/internal/settings"
 )
 
-// The owner's configuration channel, 0g-harness half (CONFIG_SURFACE.md §9).
+// The owner's configuration channel, 0g-harness half (CONFIG_SURFACE.md §6).
 //
 // THIS FRAMEWORK HAS NO CONFIG FILE TO RENDER INTO, deliberately. DSH's own
 // settings file ($DSH_HOME/settings.yaml) is served by
@@ -487,8 +487,8 @@ func settingsEnv(s settings.Resolved, k harnessKnobs) []string {
 	//                    knows nothing, so it CLAIMS nothing: no variable, and
 	//                    no invented floor either. There is no third rendering
 	//                    available — this environment is built from scratch at
-	//                    every spawn, so unlike openclaw's config file there is
-	//                    no previous value here to leave standing — but there
+	//                    every spawn, so there is no previous value here to
+	//                    leave standing — but there
 	//                    is a third DECISION, and it is "do not state what we
 	//                    cannot know". Inventing "low" out of an outage is the
 	//                    400 above; the harness's silence instead leaves the

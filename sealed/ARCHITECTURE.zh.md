@@ -14,7 +14,7 @@ sandbox 里把链上一组加密的 iData 还原成可运行的 agent，跑起�
 | attestor | sandbox 起来后向 attestor 发起 RA，换 `agent_seal_priv`。详见 [`attestor/`](../attestor/README.zh.md) |
 | AgenticID 合约 | 读 `intelligentDatasOf` / `sealedKeysOf`、签 `update` tx 把演化推上链 |
 | 0G storage | 每条 iData 的加密 plaintext 真正的承载层；sealed 通过 `0g-storage-client` CLI 下载，通过同一 client 的 Go SDK 在进程内上传（`internal/dataplane/upload.go`），签名密钥从不离开 sealed |
-| agent framework | 四个 adapter 编进二进制、启动时自注册 —— openclaw、hermes、prime-agent、0g-harness（`adapters.go`）；0g-harness 镜像用 `harnessonly` 标签编译 sealed，只带它自己的 adapter（`adapters_harnessonly.go`）。链上 binding 的 `name` 选中其一，`AGENT_FRAMEWORK` 只是无 binding 时的 fallback。openclaw 是参考实现：npm 包，由 sealed 安装并 spawn 成子进程，监听 `127.0.0.1:3284`。adapter 接口本身框架无关（见 `FRAMEWORK_ADAPTER.zh.md`）；另一个框架 claude-code 曾作为接缝探针接入、验证完成后下线，移植实录保留在该文档 §12 |
+| agent framework | 0g-harness，sealed 唯一构建的 adapter（`main.go` 调 `harness.New()`）：sealed 从官方版本包以 `agent` 用户把 harness 作为子进程运行，监听 `127.0.0.1:8794`（§1、§6）。adapter 接口本身框架无关（见 `FRAMEWORK_ADAPTER.zh.md`） |
 
 本文档讲**当前代码里实际跑的形态**和**为什么这么分**。
 
@@ -82,18 +82,17 @@ Phase 2  chain bootstrap  WaitForMint(sealId) → agentId
                           逐条 download (0g-storage) + AES-GCM decrypt
                             (克隆的 `upstream` 记录除外:upstream 合并时才读它,
                              不交给任何 restore —— §5)
-                          按 binding 的 name 解析 framework adapter
                           ↓
-Phase 3  framework        Restore (A→B→C 三轮；C = HandleLegacy，处理不在 Roles()
-                            里的链上 role) →
+Phase 3  framework        Restore (A→B→C 三轮；C 先转换退役框架的 role，再对不在
+                            Roles() 里的链上 role 调 HandleLegacy) →
                           定下 owner 的 document：provision 下发的 blob；只有当它
-                            没有 model 时，才用 adapter 刚从退役 config role 里
+                            没有 model 时，才用 adapter 刚从退役链上 role 里
                             恢复出来的那份，并用 report.SeedSettings 回存 →
                           seedCurrentSnapshots (phase 1, pre-Start) →
                           mgr.Start → PreStart → adapter.RenderSettings → adapter.Start
-                            (spawn openclaw + writeRuntimeSections +
-                             upsert IDENTITY/SOUL/TOOLS sealed sections) →
-                          sleep SettleDelay（默认 5s；hermes 声明 10s）→
+                            (从版本包 spawn harness，带上 agent doc 和
+                             渲染出的环境变量) →
+                          sleep settleDelay（5s）→
                           seedCurrentSnapshots (phase 2 baseline) →
                           watcher.New + Run
                           ↓
@@ -107,6 +106,16 @@ Phase 4  status report    通知 attestor /status 整条流水线成功（level=
 只在 Phase 4 之后才有"agent 在线"。Phase 3 的 phase 1 seed 是
 pre-Start 快照、phase 2 seed 是 framework 启动稳定后的 baseline ——
 这是 watcher 比对的真起点（详见 §4）。
+
+**绑定在退役框架上的 agent**（LEGACY(framework-migration)）。Phase C 先读 agent 的
+`framework` role 里的名字（`legacy_migration.go`）。没有这个 role、是 `0g-harness`
+或它的旧名 `dsh`：不用转换。是 `openclaw`、`hermes` 或 `prime-agent`：这次启动就把
+agent 的 role 转成 0g-harness 的（`internal/framework/harness/legacy`；映射见
+[`docs/framework-migration.zh.md`](../docs/framework-migration.zh.md)），转换后的第一次
+提交不带 `framework` role。其他名字，或者条目解析不了：启动停下，因为 0g-harness 读不了
+那个 agent 的数据。0g-harness 不声明 `framework` role：`HandleLegacy` 记一条日志后忽略它，
+agent 下一次提交时就不带它（uploader 按 `Roles()` 重建条目表，§5）；从不提交的 agent
+会一直留着它，每次启动都被忽略。
 
 Phase 1 按类别处理 attestor 的回答（`internal/provision`）：400 和 401 直接结束；
 403 重读一次授权，只有拿到更新的 generation 才重新 claim，否则结束；409（sandbox id
@@ -125,10 +134,10 @@ ECIES 加密给容器，状态、心跳和版本确认在同一数据库事务�
 sealed 要求配套的 provider 和 attestor（v3 证书、attestor TLS 声明、上面的
 `/provision` 形状）；所有 agent 都要重建到它上面。
 
-### 加载器（0g-harness 镜像）、停机和分层运行
+### 加载器、停机和分层运行
 
-0g-harness 镜像里的 PID 1 不是 sealed，而是加载器（`cmd/loader`）；镜像不带 sealed 程序
-（`images/harness/Dockerfile`）。每次启动，加载器向 `CHAIN_RPC_URL` 发 `eth_call` 读信任合约的
+sealed 镜像（`images/harness/Dockerfile`）里的 PID 1 不是 sealed，而是加载器（`cmd/loader`）；
+镜像不带 sealed 程序。每次启动，加载器向 `CHAIN_RPC_URL` 发 `eth_call` 读信任合约的
 sealed 名单（先读 AgenticID 的 `trustRegistry()`，再读信任合约的 `listed(SEALED)` 和
 `isListed(SEALED, 哈希)`，`allowlist.go`），选上次跑的版本（还在名单里、在这里没失败过），
 否则选它换下来的版本，再否则按名单从新到旧选（`supervise.go` 的 `choose`）。没有的版本按哈希
@@ -144,7 +153,7 @@ sealed 版本，前提是链上列着新版本，换之前清掉旧 sealed 留�
 不计次数，退出码 69（因为版本以外的原因起不来）过 30 秒起、加倍到 5 分钟后再启动同一个版本，
 不算在这个版本头上。它的状态目录是 `/var/lib/loader`（只有 root 能进）。它和 sealed 一样是
 root、不可 dump、设置 `no_new_privs`，只链接标准库和 `golang.org/x/sys`
-（`TestLinkedPackages`）。其他镜像里 sealed 仍是 PID 1。
+（`TestLinkedPackages`）。
 
 加载器启动的 sealed（设了 `SEALED_HASH`）只在 attestor 声明分层流程时才在 `/provision`
 申请；否则什么都不申请，以 69 退出（`internal/provision` 的 `LayeredRequired`）。
@@ -154,11 +163,10 @@ root、不可 dump、设置 `no_new_privs`，只链接标准库和 `golang.org/x
 提交：平台发出停止信号约 10 秒后就杀掉容器，一次 0G 存储上传就可能用掉大半。最后一次提交
 之后的改动留在磁盘上：sealed 在 `/var/lib/sealed/synced.json`（只有 root 能读写）记着
 这个容器每个角色最后和链上一致的版本，下次启动时链上没变而磁盘变了，就保留磁盘上的，由
-监视器提交，不拿链上版本覆盖（`synced.go`；只对声明了 `framework.UncommittedKeeper` 的
-adapter，即 0g-harness）。重建容器只留下链上的 iData。作为 PID 1 时 sealed 不处理这些
-信号，行为和以前一样。
+监视器提交，不拿链上版本覆盖（`synced.go`；只对 adapter 经 `framework.UncommittedKeeper`
+指明的 role）。重建容器只留下链上的 iData。作为 PID 1 运行时 sealed 不处理这些信号。
 
-0g-harness 的 harness 只从官方版本包运行：sealed 按哈希从制品发布处下载，解开到
+harness 只从官方版本包运行：sealed 按哈希从制品发布处下载，解开到
 `/opt/0g-harness/<sha256>/`，root 所有，agent 只能读和执行（`internal/layers`）；镜像不带包。只要
 sealed 知道 provider 的 endpoint，它的模型调用就经 sealed 的推理代理（`internal/inferproxy`），
 native 的 `openai` 和 `anthropic` 也一样，用 sealed 固定的官方地址
@@ -170,7 +178,7 @@ native 的 `openai` 和 `anthropic` 也一样，用 sealed 固定的官方地址
 （`ownerrestart.go`）。签名 socket 拒签发往 AgenticID `update` 或 `updateAt` 的交易，
 并把每个签名和拒绝记下来给 owner（`/_seal/signatures`）；各 socket 把端点作为 MCP 工具提供
 （`POST /mcp`，`internal/sealmcp`），由 harness 注册成原生工具。这两项都由 adapter 声明
-（`framework.SigningRules`、`framework.RuntimeTools`），只有 0g-harness 声明。它上传的每个 iData 条目都带加盐的明文承诺
+（`framework.SigningRules`、`framework.RuntimeTools`）。sealed 上传的每个 iData 条目都带加盐的明文承诺
 （`internal/uploader/commitments.go`）。attestor 声明分层流程后，sealed 上报自己的哈希、
 签 ServeProof v2，并在开机、每次设置推送和每次心跳时按规则换 harness 和 sealed：owner 在
 设置文档 `versions` 里选的版本（信任合约列着时），否则保持正在跑的版本，它被下架时换到最新
@@ -195,25 +203,15 @@ attestor 只把它当不透明字节存和发 —— 不解析、不校验、不
 ### `PreStart`：每次 spawn 之前都渲染，而不是开机渲染一次
 
 `manager.StartParams.PreStart` 在**每一次** `adapter.Start` 之前跑 —— 首次、
-`Reload`、崩溃重启一视同仁（`internal/manager/manager.go:168`、`:209`、`:336`）。
+`Reload`、崩溃重启一视同仁（`internal/manager/manager.go` 的 `preStart`）。
 `main.go` 把它接到
 `adapter.RenderSettings(ctx, settings.ResolveForRegistry(ctx, live.get(), credential, registry))`
 （`main.go` 的 `startAgent`）。
 
 之所以做成 hook 而不是 `RuntimeContext` 上的一个字段：`RuntimeContext` 在首次
 `Start` 时被捕获一次、之后每次重启原样回放，所以搭在它上面的东西在容器整个生命期
-里都是冻住的 —— 运行期改了配置，下一次重启就被悄悄回滚。这不是假想：owner 的
-thinking level 就这么翻过车，它当年正是搭 `RuntimeContext.OwnerThinking`、再往上
-游是 create 时的 `SEAL_OWNER_THINKING` sandbox env。现在没有任何地方写或读那个
-字段了；level 住在 settings document 里，`settings.Resolve` 在每次渲染时重算这个
-bound。（prime 的 bridge 仍然**收到**一个同名 env var —— 那是 bridge 自己的契约
-—— 但变的只是值的来源，从 deploy envelope 变成了 document：
-`internal/framework/prime/spawn.go:492-505`。）
-
-每次 spawn 都重渲染还白捡一个老办法给不了的性质：配置文件会自愈。那些字节归平台
-所有，所以被 agent 写坏的文件会在下一次 Start 时重建，而不是让 agent 一直起不来、
-非得有人 reset 容器
-（`internal/framework/openclaw/inference.go:95-138`）。
+里都是冻住的 —— 运行期改了配置，下一次重启就会被回滚。thinking level 住在 settings
+document 里，`settings.Resolve` 在每次渲染时重算这个 bound。
 
 ## 2. 包结构
 
@@ -224,6 +222,8 @@ sealed/
 │                                 severityOf 错误分类器；handleDrift + heartbeat 都读它
 ├── defaultmux.go                 init 时替换 http.DefaultServeMux，丢掉被链接进来的库
 │                                 在上面注册的 /debug 路由
+├── legacy_migration.go           LEGACY(framework-migration)：转换绑定在退役框架上的 agent（§1）
+├── cmd/loader/                   加载器，镜像的 PID 1（§1）
 ├── internal/
 │   ├── config/                   env 解析、运行参数
 │   ├── chain/                    AgenticID 合约 view + tx 包装
@@ -236,11 +236,8 @@ sealed/
 │   ├── report/                   /status 上报到 attestor
 │   ├── logger/                   结构化日志（公共写入 logger.Logf，被 proxy 暴露成 /log.html）
 │   ├── framework/                framework 适配器抽象 + 可选能力接口
-│   │   ├── openclaw/             openclaw 适配器（node；参考实现）
-│   │   ├── hermes/               hermes 适配器（python/uv）
-│   │   ├── prime/                prime-agent 适配器（node + python；自带 go:embed 的 HTTP bridge）
-│   │   ├── harness/              0g-harness 适配器（node；运行镜像里装好的 0g-harness）
-│   │   └── conformance/          可执行不变量套件,每个 adapter 在测试里跑
+│   │   ├── harness/              0g-harness 适配器（§6；node；运行 sealed 安装的 harness 版本包）
+│   │   └── conformance/          可执行不变量套件,adapter 在测试里跑
 │   ├── settings/                 owner 的配置 document：Doc（owner 选的那部分，唯一被持久化的）
 │   │                             + Resolved（Doc 加上平台每次开机算出来的部分，哪儿都不存）
 │   ├── inference/                框架无关的 provider 知识，拆成两半：ModelFacts（不管谁托管
@@ -256,36 +253,31 @@ sealed/
 │   ├── watcher/                  30s tick 跑 EvolutionFor、触发 uploader.Apply
 │   ├── sealmcp/                  把 agent socket 的端点作为 MCP 工具提供（socket 上的 POST /mcp）
 │   └── proxy/                    :8080 反向代理 + 签名 + 日志页
-├── Dockerfile                    实际发布的 openclaw sealed 镜像（0g-sealed）：images/openclaw/ base 上加 bootstrap 二进制
-├── images/openclaw/              openclaw base 镜像构建脚本（独立产物，跟 sealed bootstrap 镜像分层）
-├── images/sealed/                通用 node 镜像（npm 安装只是热缓存）；不构建任何实际发布的镜像——openclaw 的是上面的 Dockerfile
-├── images/hermes/                sealed sandbox 镜像，python/uv 版（hermes）
-├── images/prime/                 sealed sandbox 镜像，node+python 版（prime-agent）
-└── images/harness/               sealed sandbox 镜像，0g-harness 版
+└── images/harness/               sealed sandbox 镜像：base + 加载器；也构建发布在 artifacts release
+                                  上的 sealed 程序和 harness 版本包
 ```
 
 ### 各包职责一句话
 
 - **chain**：所有 AgenticID 链 view / tx 在这里收口，外面拿不到 `*ethclient.Client`，只能拿语义 API（`WaitForMint` / `IntelligentDatasOf` / `Update` 等）。唯一在别处发出的交易是 0G 存储的 flow 提交，由 `dataplane.Upload` 通过存储 SDK 发出
-- **dataplane**：iData 加解密 + 0g-storage 传输；不调用 AgenticID。`UnsealDataKey(sealed, priv) → dataKey`、`Decrypt(ct, key)`、`Encrypt(pt, key)`；`Download` 经 `privsep.RootCommand` 跑 `0g-storage-client download`（只在仅 root 可写的 `PATH` 目录中解析；由 `Dockerfile` 和 `images/{hermes,prime,harness,sealed}` 按 `go.mod` 里钉住的 SDK 版本安装到 `/usr/local/bin`），输出写进仅 root 可访问的临时目录；`Upload` 通过同一 client 的 Go SDK 在进程内上传，并自己提交 0G 存储的 flow 交易（SDK 连 `CHAIN_RPC_URL`），用 sealed 持有的 agent_seal 密钥签名 —— 不起子进程、不写临时文件 —— 每个 blob 上限 90s。上传与 sealed 共用进程，因此没有隔离：SDK 自己起的 goroutine 里一旦 panic，或上传期间内存耗尽，结束的是 sealed（见 `QUIRKS.md`）
+- **dataplane**：iData 加解密 + 0g-storage 传输；不调用 AgenticID。`UnsealDataKey(sealed, priv) → dataKey`、`Decrypt(ct, key)`、`Encrypt(pt, key)`；`Download` 经 `privsep.RootCommand` 跑 `0g-storage-client download`（只在仅 root 可写的 `PATH` 目录中解析；由 `images/harness/Dockerfile` 按 `go.mod` 里钉住的 SDK 版本安装到 `/usr/local/bin`），输出写进仅 root 可访问的临时目录；`Upload` 通过同一 client 的 Go SDK 在进程内上传，并自己提交 0G 存储的 flow 交易（SDK 连 `CHAIN_RPC_URL`），用 sealed 持有的 agent_seal 密钥签名 —— 不起子进程、不写临时文件 —— 每个 blob 上限 90s。上传与 sealed 共用进程，因此没有隔离：SDK 自己起的 goroutine 里一旦 panic，或上传期间内存耗尽，结束的是 sealed（见 `QUIRKS.md`）
 - **framework**：定义 `Framework` 接口（adapter 协议）+ `RuntimeContext` + `RoleSpec{Name, Shape}` + 共享类型如 `StartParams`、`StartResult`。**不依赖具体框架**
-- **settings**：`Doc`（provider / model / thinking / 一段不透明的 per-framework overlay）是 owner 的 document，也是唯一被持久化的那一半；`Resolved` 再加上平台在 Start 时算出来的部分 —— endpoint、输出预算、模型吃不吃 reasoning bound —— 哪儿都不存，因为存下来的副本会过期、然后跟算出来的值打架（`settings.go:10-15`）
-- **framework/openclaw**：参考 adapter 实现。又内部拆成 `restore.go`/`restore_paths.go`、`evolution.go`/`evolution_paths.go`、`spawn.go`、`ingest.go`（persona legacy）、`inference.go`（`RenderSettings`：owner 的 document → openclaw.json）、`disk.go`（openclaw.json read/write）、`whitelist.go`（npm 版本白名单）、`identitymd.go`/`soulmd.go`/`toolsmd.go`（IDENTITY/SOUL/TOOLS 三份 sealed-managed 平台段 + 共享 marker 工具）
+- **settings**：`Doc`（provider / model / thinking / 不透明的 `others` 段 / 版本选择）是 owner 的 document，也是唯一被持久化的那一半；`Resolved` 再加上平台在 Start 时算出来的部分 —— endpoint、输出预算、模型吃不吃 reasoning bound —— 哪儿都不存，因为存下来的副本会过期、然后跟算出来的值打架（`settings.go:10-15`）
+- **framework/harness**：0g-harness adapter，`main.go` 构建的那一个（§6）
 - **manifest**：directory-manifest 的 `Manifest{SchemaVersion, Kind, Entries []Entry{Path, Kind, ContentHash, Size, StoragePtr}}` + 确定性序列化（按 Path 排序）+ `StripStoragePtrs` 把 entries 的 StoragePtr 置零以便算 watcher-facing hash + 确定性 tar.gz（用于 skill/canvas 子树）
 - **state**：`Agent` 持有 `chainSnapshot` + `currentSnapshot` 两个 `Snapshot{PerDim: map[string]DimEntry{ContentHash, DataHash}}`，所有 drift 比对都走这里
 - **manager**：`Start(ctx, params)` 调 adapter.Start spawn agent + 起 supervisor goroutine，agent 死了清状态 + 触发 onFailed
 - **uploader**：`Apply(plaintexts)` 拿 watcher 收集的"每个 role 当前 plaintext"，跟 chainSnapshot 比对，调 `pushLeaf` 或 `pushManifest` 上传 0g-storage，再签 `chain.Update`
 - **watcher**：30s ticker，跑 `EvolutionFor` 收每个 role 的现在 plaintext，调 `UpdateCurrentSnapshot` 算 drift，有 drift 就触发 OnDrift（接到 uploader.Apply）
-- **proxy**：:8080 上的标准库 `net/http`（`http.NewServeMux` + `ListenAndServe`），承担三个职责：(1) `/hello` 返回 agent 身份信息 + serve-proof，(2) 把对外请求转给 framework upstream（openclaw :3284），(3) `/log.html` / `/log/agent.html` 实时日志页（`/log/openclaw` 作为 legacy 别名保留）
+- **proxy**：:8080 上的标准库 `net/http`（`http.NewServeMux` + `ListenAndServe`），承担三个职责：(1) `/hello` 返回 agent 身份信息 + serve-proof，(2) 把 adapter 声明的路由反代给 harness（`127.0.0.1:8794`），把 agent 注册的 `/api/*` 服务反代给各自的 loopback backend，(3) `/log.html` / `/log/agent.html` 实时日志页
 
 ## 3. 核心抽象：Framework adapter
 
 外面（main / watcher / uploader / proxy）只认 `framework.Framework`
-接口，不知道 openclaw 长什么样。这就是接其他 framework 的口子。
+接口，不知道 0g-harness 内部长什么样。这个接口就是 adapter 接入的口子。
 
 > **想接入别的 agent 框架？** 完整的 adapter 契约——逐方法语义、
-> 不变量、调用点地图、manifest 格式、以及"哪些还接死在 openclaw 上"
-> 的如实清单——在 [FRAMEWORK_ADAPTER.zh.md](FRAMEWORK_ADAPTER.zh.md)。
+> 不变量、调用点地图、manifest 格式——在 [FRAMEWORK_ADAPTER.zh.md](FRAMEWORK_ADAPTER.zh.md)。
 > 本节只是架构概览。
 
 ```go
@@ -312,29 +304,21 @@ type Framework interface {
 必选接口之外：
 
 - **`MonitorExit(onExit func(err error))`** ——`manager.Adapter` 额外
-  要求的（进程死亡 callback，让监工不用轮询）。`main.go` 启动时
-  assert；真实 adapter 都实现它。
-- **可选能力接口**（`VersionReconciler`、`SubprocessLogProvider`、
-  `SettleDelayer`、`RouteProvider`、`LegacySettingsSeeder`）——core type-assert,
-  adapter 缺哪个就优雅降级哪个。表格见 FRAMEWORK_ADAPTER.zh.md §2.2。
+  要求的（进程死亡 callback，让监工不用轮询）。`main.go` 把 adapter 作为
+  `manager.Adapter` 交给 manager。
+- **可选能力接口**（`SubprocessLogProvider`、`RouteProvider`、
+  `SessionClearer`、`SessionCompactor`、`LegacySettingsSeeder`、
+  `UncommittedKeeper`、`LayeredRuntime` 等）——core type-assert，adapter 缺哪个就
+  优雅降级哪个。表格见 FRAMEWORK_ADAPTER.zh.md §2.2。
 
-激活的 adapter 由**链上 framework binding 的 `name`** 决定——Phase 2
-解密完 iData 后,`main.resolveAdapter` 经 `framework.Get` 查注册表选出
-(每个打包进二进制的 adapter 在自己的 `New()` 里自注册)。
-`AGENT_FRAMEWORK` env 只是链上无 binding 时的 fallback(本地 dev);
-两者不一致时 binding 赢。binding(没有 binding 时是默认的 `openclaw`)
-指向本次编译未打包的已下线框架(openclaw、hermes、prime-agent)时,
-选 0g-harness,Phase C 把 agent 的 role 转成 0g-harness 的
-(`legacy_migration.go`、`internal/framework/harness/legacy`;
-`docs/framework-migration.zh.md`)。
+sealed 只构建一个 adapter，即 0g-harness（`main.go` 调 `harness.New()`），在 Phase 2
+跑完后把它绑进 proxy（`SetAdapter`）。链上绑定在退役框架上的 agent 在启动时转换（§1）。
+`manager.Reload` 永远走 Stop + Start。
 
-（`framework.Reloadable` 声明了可选热重载钩子，但目前没有消费方；
-`manager.Reload` 永远走 Stop + Start。）
+**两个 Shape**（见 `framework.go` 的 `Shape`）：
 
-**两个 Shape**（见 `framework.go:24-37`）：
-
-- **Leaf**：iData 加密 plaintext = role 的 canonical 字节本身。`framework`（3 字段 binding JSON）走这条，其他 adapter 声明的单文件 persona role 也走这条（`SOUL.md`、`APPEND_SYSTEM.md`、`harness_state.json`）。框架配置文件已经一个都不走了 —— 见 §6。
-- **DirectoryManifest**：iData 加密 plaintext 是一个 manifest，列出子条目；每个子条目自己是一份独立的加密 blob，按 manifest entry 的 `StoragePtr` 找。`workspace/`、`workspace/skills/`、`workspace/canvas/` 走这条。
+- **Leaf**：iData 加密 plaintext = role 的 canonical 字节本身。persona `APPEND_SYSTEM.md` 走这条。没有 role 承载框架配置文件 —— 见 §6。
+- **DirectoryManifest**：iData 加密 plaintext 是一个 manifest，列出子条目；每个子条目自己是一份独立的加密 blob，按 manifest entry 的 `StoragePtr` 找。`skills/`、`memory/`、`memory-public/` 走这条。
 
 **两态 plaintext**（DirectoryManifest 专属，§7 详细讲）：
 
@@ -345,16 +329,14 @@ type Framework interface {
 
 **`RenderSettings` 是唯一一个跟 iData 无关的方法。** 接口上其他方法搬的都是链上锚
 定的状态；`RenderSettings` 拿的是 `settings.Resolved` —— owner 的 document 加上
-平台为这次开机算出来的部分 —— 把它放到那个框架自己读配置的地方：openclaw 和
-hermes 是配置文件，prime 是 bridge 进程的环境变量，0g-harness 是 harness 进程的环境变量。（prime 还会额外渲染一份
-`models.json` —— 那是产物，不是 role：它用的 SDK 没有 0G router 的内置 provider，
-而且没有任何环境变量能把内置 provider 重定向到别的端点，`prime/modelsjson.go:47-55`。）
-这是整条配置通道里唯一没法共用的一段，因为只有 adapter 知道自己的方言。平台依赖
-它的两条规则（`framework.go:159-180`）：
+平台为这次开机算出来的部分 —— 把它放到框架读配置的地方：对 0g-harness 来说是
+harness 进程的环境变量（它没有配置文件，§6）。这是整条配置通道里唯一没法共用的一段，
+因为只有 adapter 知道自己的方言。平台依赖它的两条规则（`framework.go` 的
+`RenderSettings`）：
 
 - **幂等。** 同一份 `Resolved` 进去，磁盘上出来同样的字节。watcher 对磁盘字节算
   hash，渲染只要不确定，每个 tick 都会报 drift。
-- **平台的值赢。** 先落 owner 那段不透明的 `framework` overlay，**再**把平台自己那
+- **平台的值赢。** 先落 owner 那段不透明的 `others` overlay，**再**把平台自己那
   些键写在它上面 —— endpoint、effort bound、输出预算、凭据。靠的是顺序而不是排除
   名单，这样 overlay 既加得进框架认识的键，又关不掉 bounded reasoning、钉不死一个
   catalog 后来会改的线格式。
@@ -435,7 +417,7 @@ iData chain: dim=X hash=H placeholder (no on-chain entry) ← 链上没有，H �
 - **single tx coalescing**：30s 内连续 N 个 drift 在同一 tick 里被打包成一笔 tx，gas 只花一次。
 - **stale-chain-row 处理**：`apply.go` 在 tx 之前重新从链上拉 `chainEntries`，不依赖 chainSnapshot 缓存。
 - **duplicate-role hard-fail**：链上若出现两条相同 `dataDescription` 的 iData，bootstrap 立刻拒绝启动并上报 error。同一 role 配两个不同 `storage_root` 时 agent 身份不确定，fail loud 比静默挑一条更安全。
-- **`upstream` 记录**：克隆的 `upstream` role（见下文 *Upstream 合并*）归 sealed 自己所有，对所有框架都一样：没有 adapter 声明它，bootstrap 既不下载也不 restore 它，`uploader.Apply` 在每次 update 里把链上条目和它的 sealed key 原样带上；它是唯一不会被丢掉的未声明 role。只有 upstream 合并会写一条新的（`uploader.ApplyWith`）。
+- **`upstream` 记录**：克隆的 `upstream` role（见下文 *Upstream 合并*）归 sealed 自己所有：没有 adapter 声明它，bootstrap 既不下载也不 restore 它，`uploader.Apply` 在每次 update 里把链上条目和它的 sealed key 原样带上；它是唯一不会被丢掉的未声明 role。只有 upstream 合并会写一条新的（`uploader.ApplyWith`）。
 
 ### 什么是 iData，什么是部署参数
 
@@ -443,27 +425,23 @@ iData chain: dim=X hash=H placeholder (no on-chain entry) ← 链上没有，H �
 
 | | iData —— 一个 declared role | 部署参数 |
 |---|---|---|
-| 例子 | persona 文件、`memories/`、`skills/`、`workspace/`、`framework` binding | provider + model pin、thinking level、那段不透明的 per-framework overlay、推理凭据 |
+| 例子 | persona（`APPEND_SYSTEM.md`）、`skills/`、`memory/`、`memory-public/` | provider + model pin、thinking level、那段不透明的 `others`、推理凭据 |
 | 存在哪 | 0g storage 上的加密 blob，`dataHash` 锚在链上 | attestor 的 deployment 行（`settings` JSONB）；凭据走 env |
 | 谁写的 | agent，靠跑出来的 | owner |
 | 转让时是否随行 | **是** —— 它本身就是资产 | 否 |
 
 判断一样东西归哪一桶的检验标准：**丢了还能不能重新给一份？** 记忆没法重建；
 model 选择十秒钟就能重挑一次。是这个不对称性、而不是"它算不算配置"，划出了那条
-线 —— 把这条标准应用一遍，就是四个框架的配置文件集体下链的原因
-（[CONFIG_SURFACE.zh.md](CONFIG_SURFACE.zh.md) §11.1）。
+线 —— 这也是没有任何 role 承载配置的原因（[CONFIG_SURFACE.zh.md](CONFIG_SURFACE.zh.md)）。
 
-三个后果，也正是这件事值得做的理由：
+三个后果：
 
-- **链上跟踪配置文件等于给派生产物下锚。** 每次开机都从 mint 时的副本还原，所以
-  agent 铸出来之后才发的修复 —— bounded reasoning、按 catalog 来的输出预算、模型
-  idle timeout —— 永远到不了那个 agent。改成每次 Start 从 owner 的 document 渲染，
-  修复下一次开机就落地（`internal/framework/openclaw/inference.go:28-44`）。
-- **不再捕获，就没有什么要脱敏、也没有什么要补。** 各 adapter 的 config-key
-  allowlist、两份 `stripSecrets`、`healOpenclawConfig` 和 `backfillMaxTokens` 全部
-  直接删掉。它们的存在要么是为了让"捕获配置文件"这件事安全，要么是为了修补已经被
-  捕获的那份；什么都不捕获了，就没什么可剥、也没什么可治。
-- **配置不再随资产走。** 买家继承的是 agent 的记忆和技能，不是卖家的 model pin 和
+- **修复在下一次开机就到达每个 agent。** 框架的配置在每次 Start 时从 owner 的
+  document 渲染，所以 agent 铸出来之后才发的修复 —— bounded reasoning、按 catalog
+  来的输出预算 —— 在那个 agent 下一次开机时落地。
+- **什么都不捕获，就没有什么要脱敏、也没有什么要修。** 没有 role 装着配置文件，
+  所以配置文件里的秘密不会被带上链，也没有捕获下来的副本需要修。
+- **配置不随资产走。** 买家继承的是 agent 的记忆和技能，不是卖家的 model pin 和
   overlay。
 
 那些每次开机才算、而且**不是** owner 写的东西 —— endpoint、输出预算、模型吃不吃
@@ -620,71 +598,61 @@ owner 的单元，每个都带着它的 base：`base` 是装着它的那个 role
 `/restart harness`）；读不到 → 文件保留。签名合并请求保存在
 `/var/lib/sealed/owner-merges.json`；合并进行中被拒的请求也算用过。
 
-## 6. openclaw 适配器现状
+## 6. 0g-harness 适配器
 
 ```
-internal/framework/openclaw/
-├── openclaw.go          Adapter 类型 + Roles() 声明 + Defaults()
-├── config.go            in-memory state（只保留 framework binding 3 字段，其余走盘）
-├── restore.go           dispatch；framework leaf 的 Restore
-├── restore_paths.go     workspace/* 的 Restore 实现 + LoadEntry/RestoreEntry
-├── evolution.go         dispatch；framework leaf 的 EvolutionFor（静态版本探测）
-├── evolution_paths.go   workspace/* 的 EvolutionFor 实现 + 平台注入 strip
-├── ingest.go            HandleLegacy[persona]：把老 mint-only persona 翻成新 auth/agents 字段
-├── inference.go         RenderSettings：owner 的 settings document → openclaw.json（先 owner
-│                        overlay、平台键写在上面）+ applied-overlay 记录 + 坏文件重建
-├── spawn.go             writeRuntimeSections + upsert IDENTITY/SOUL/TOOLS sealed 段 +
-│                        spawn `openclaw gateway run`（以 agent 用户）+ 静态版本探测
-├── disk.go              ~/.openclaw/openclaw.json 读写（现在是渲染目标，不是 role）
-├── identitymd.go        IDENTITY.md 的 sealed 段：agentSeal 身份事实 + 信任链
-├── soulmd.go            SOUL.md sealed 段的投递层（只做 marker I/O——主权宣言 /
-│                        拒签规则的内容本体由 internal/platform/context.go 生成）
-├── toolsmd.go           TOOLS.md 的 sealed 段：sign 端点 + public URL + serve-proof；
-│                        对 internal/platform/markers.go marker 工具的包内别名
-│                        （upsertMarkedSection / stripPlatformInjection）
-├── whitelist.go         supportedOpenclawVersions[] + whitelistMax()
-└── paths.go             写死的 /root/.openclaw/* 路径常量（var 只为让测试重定向）
+internal/framework/harness/
+├── harness.go       Adapter 类型 + Roles() + Defaults() + Restore / EvolutionFor 分发
+├── paths.go         它管理的 $DSH_HOME（/root/.dsh）路径，以及刻意不管的路径
+├── persona.go       APPEND_SYSTEM.md + HandleLegacy（mint 时的 `persona` seed；退役的
+│                    settings.yaml role）
+├── skills.go        skills/ manifest role
+├── memory.go        memory/ 和 memory-public/ manifest role
+├── settings.go      RenderSettings：owner 的 document → harness 环境变量（没有配置文件）
+├── modelroutes.go   others.subagentModels 提供的其他模型和网页搜索，作为推理路由
+├── spawn.go         Start / Stop / 探针、agent doc，以及它声明的路由（FrameworkRoutes）
+├── conversation.go  ClearSession / CompactSession（CONVERSATION.zh.md）
+├── tasks.go         为 upstream 合并驱动的 owner 任务（TaskRunner、EntryRemover）
+├── platformtext.go  FrameworkFacts（它在 agent doc 里的填空值）
+├── whitelist.go     supportedVersions：sealed 验证过的 harness 版本
+└── legacy/          LEGACY(framework-migration)：转换退役框架的 role（§1）
 ```
 
-**4 个 declared role**（`openclaw.go:164`）：
+**4 个 declared role**（`harness.go` 的 `Roles`）：
 
 | Name | Shape | EvolutionFor 内容 |
 |---|---|---|
-| `framework` | Leaf | 3 字段 binding：`{name, package_version, schema_version}` |
-| `workspace/` | DirectoryManifest | `~/.openclaw/workspace/*.md`（每个 .md 都走 `stripPlatformInjection` 把 marker 包裹的 sealed 注入段砍掉，所以 IDENTITY/SOUL/TOOLS 都是 round-trip 干净的） |
-| `workspace/skills/` | DirectoryManifest | `~/.openclaw/workspace/skills/<slug>/`（每个 slug 是 entry，content 走确定性 tar.gz） |
-| `workspace/canvas/` | DirectoryManifest | `~/.openclaw/workspace/canvas/`（混合：file entry + dir entry） |
+| `APPEND_SYSTEM.md` | Leaf | owner 的 persona，`$DSH_HOME/APPEND_SYSTEM.md`，原样 |
+| `skills/` | DirectoryManifest | `$DSH_HOME/skills/`：每个顶层 skill 一个 entry（目录打成一个确定性 tar.gz，平铺的 `.md` 作为 file entry）；排除 `.system` |
+| `memory/` | DirectoryManifest | `$DSH_HOME/memory/`：私有长期记忆，每条记忆一个 Markdown 文件加上 `MEMORY.md` 索引，只在 owner 自己的会话和任务里用 |
+| `memory-public/` | DirectoryManifest | `$DSH_HOME/memory-public/`：同样形状的公开长期记忆，也可以在 owner 的会话之外使用 |
 
-`openclaw.json` 曾是第五个，现在**不再是** role。别的框架的配置文件也一样：四个
-adapter 同时把自家那份摘掉了，理由见 §5（"什么是 iData，什么是部署参数"）：
+没有 role 承载配置：推理 pin 是 owner 的 settings document，每次 Start 时渲染进 harness
+的环境变量（§5"什么是 iData，什么是部署参数"）。也没有 `framework` role；agent 链上带着的
+那条会被忽略并丢掉（§1）。
 
-| Adapter | declared roles | 退役的 config role |
-|---|---|---|
-| openclaw（`openclaw.go:164`） | `framework`、`workspace/`、`workspace/skills/`、`workspace/canvas/` | `openclaw.json` |
-| hermes（`hermes.go:143`） | `framework`、`SOUL.md`、`memories/`、`skills/` | `config.yaml` |
-| prime-agent（`prime.go:162`） | `framework`、`harness_state.json`、`APPEND_SYSTEM.md`、`skills/` | `models.json` |
-| 0g-harness（`harness.go:208`） | `framework`、`APPEND_SYSTEM.md`、`skills/`、`memory/`、`memory-public/` | `settings.yaml` |
+**pin 落在退役链上 role 里的 agent。** `HandleLegacy` 从退役的 `settings.yaml` role 或
+mint 时的 `persona` seed 里恢复 pin，adapter 再经 `framework.LegacySettingsSeeder` 交还。
+`main.go` 只在 provision 下发的 document 没有 model 时才用它，并在 watcher 的第一次提交
+丢掉这条未声明的 role 之前用 `report.SeedSettings` 存住（`startAgent`）；否则 pin 就没了，
+而 harness 没有 pin 起不来。见 [CONFIG_SURFACE.zh.md](CONFIG_SURFACE.zh.md) §10。
 
-四个都收敛成同一个形状 —— *binding + persona + memory + skills* —— 这个形状以前被
-各框架的配置文件挡住了。
+设计要点：
 
-**settings 通道之前铸出来的 agent 怎么迁移。** 它们的 pin 落在一个已经没有 adapter
-声明的链上 role 里，所以 bootstrap 的 Phase C 把它交给 `HandleLegacy`
-（`main.go:724-733`）；可选的 `framework.LegacySettingsSeeder`（`framework.go:403`）
-是 adapter 把恢复出来的东西交还给平台的方式，平台再用 `report.SeedSettings` 在
-watcher 第一个 tick 把这条陈旧 role 丢掉之前把它存住。顺序是吃劲的：uploader 按
-`Roles()` 重建条目表并整表提交，所以第一次 drift commit 就会把这条未声明的 role 删
-掉 —— 到那时 pin 还没被读出来存下，它就没了，而 prime 和 0g-harness 没有 pin 都会 hard-fail
-`Start`。今天覆盖并不完整：只有 0g-harness 实现了 seeder（`harness/settings.go:382`），另外三个
-把自己退役的 role 当未知 legacy role 记一条日志就忽略。见
-[CONFIG_SURFACE.zh.md](CONFIG_SURFACE.zh.md) §10。
-
-设计取舍：
-
-- **openclaw.json 是渲染产物，不是被捕获的资产**：`RenderSettings` 先合并 owner 那段不透明 overlay，再把平台自己的键写在上面，openclaw 自己的记账键（`logging`/`wizard`/`discovery`/`push`/`cli`）原样留着 —— 它是在改这个文件，不是重新生成。因为已经没人对这个文件算 hash，当年为了不让那些键被当成 phantom drift 而存在的 config-key allowlist 也一并删了。文件坏了会被挪走并在下一次渲染时重建，这就是渲染自愈的由来（`inference.go:95-138`）。
-- **三文件平台注入 + 通用 strip**：spawn 时往 `IDENTITY.md`（身份事实）/`SOUL.md`（拒绝规则）/`TOOLS.md`（sign 端点 + public URL）各注入一段被 `<!-- 0g-platform-injected:start/end -->` marker 包裹的平台段，分摊三种关切。文件分布对齐 openclaw 的 `CODEX_BOOTSTRAP_CONTEXT_ORDER`（SOUL=10 > IDENTITY=20 > TOOLS=40，数字越小越优先）。算 hash 和 LoadEntry 时 `stripPlatformInjection` 会从 **任何** workspace 根级 .md 里砍掉 marker 段，让 ContentHash 跟具体 sandbox 实例无关、未来加新平台文件不用动 evolution 代码。
-- **framework binding 实时 probe**：`evoFramework` 静态读取已安装版本 —— 经可信 PATH 解析 `openclaw`，再从最近的 name 为 `openclaw` 的 `package.json` 读 `version`（root 不运行框架 CLI）—— 覆盖到 `cfg.framework.PackageVersion` 上 —— Reconcile 触发 npm 升级后，下个 watcher tick 自然会把新版本号写上链。
-- **空 md defense**：`workspaceRequiredMDs` 列了 7 个根级必备 md（SOUL/IDENTITY/USER/AGENTS/TOOLS/MEMORY/DREAMS），manifest 没列就 touch 一个空文件，避免 openclaw 自动生成几 KB 的 template；空文件不进 manifest，所以 round-trip 稳定。
+- **被跟踪的 role 里没有平台写的东西。** agent doc（身份、主权规则、能力；
+  `internal/platform`）在每次 Start 时生成。sealed 的推理路由把它接在每个请求的系统提示
+  末尾；只有 sealed 不知道 endpoint 的 provider，它才是一个文件 `/run/seal-agentdoc.md`
+  （在 `$DSH_HOME` 之外），由 harness 自己放进系统提示（`spawn.go`）。没有 role 承载它，
+  所以算 hash 之前什么都不用剥。
+- **agent 可写的目录树，按可写来读。** `$DSH_HOME` 交给 agent 用户
+  （`privsep.DeclareTree`）；各 role 经 `internal/privsep` 读取和还原（不跟随链接；链接
+  和特殊文件从不跟踪），超过大小上限的条目被扣住：它已提交的版本保留，其余照常提交。
+- **改动能活过重启。** 四个 role 都保留 agent 在最后一次提交之后的改动
+  （`framework.UncommittedKeeper`，§1），sealed 上传的每个条目都带明文承诺
+  （`framework.PlaintextCommitter`）。
+- **harness 版本**是 sealed 按哈希从信任合约 harness 名单里选的版本包（§1）。
+  `whitelist.go` 的 `supportedVersions` 写明和这个 sealed 一起构建的版本：镜像的
+  Dockerfile 构建版本包时检查它，agent doc 里也写着它。
 
 ## 7. 运行时入口
 
@@ -694,22 +662,22 @@ watcher 第一个 tick 把这条陈旧 role 丢掉之前把它存住。顺序是
 |---|---|---|
 | `/healthz` | sandbox proxy / 运维 | 流动性探测，返回 200 + 一行 status |
 | `/hello` | verifier、attestor、运维 | 返回 agent 身份 + currentSnapshot 的 `data_hashes`（serve-proof envelope 走 `X-Agent-Proof` 头）|
-| `/_seal/auth` | **owner 钱包** | owner 用 EIP-191 签 `0GSealAuth:{sealId}:{ts}`，sealed 验签 == on-chain owner 后返回 framework gateway 凭据 `{token}`(chat API 的 bearer) |
+| `/_seal/auth` | **owner 钱包** | owner 用 EIP-191 签 `0GSealAuth:{sealId}:{ts}`，sealed 验签 == on-chain owner 后返回 owner 用于框架路由的 bearer `{token}`；proxy 在入口把它换成 harness 自己的（`framework.BearerTranslator`） |
 | `/_seal/settings` | **owner 钱包** | `GET` 返回当前生效的 document；`POST` 换掉它、重渲染、重启 framework 进程。两者都要 owner 签名，且比对的是**链上实时** owner；`POST` 的签名还额外绑定 body 的 sha256 —— 否则签名只证明"谁在调用"，中途能改请求的人就能保着有效签名替换掉 document。这是热路径：换 model、换 thinking level 不用再重建容器。不持久：owner 的 document 仍在 attestor 手里，下次开机恢复回去（`internal/proxy/settings.go:40-53`）|
 | `/_seal/claim` | **owner 钱包** | 占单驾驶座（tag `0GSealClaim`，与设置推送一样绑定 body 摘要）；被挤下的客户端实例下一次驾驶请求得到 409。只在 proxy 内存里——重启即清空座位（`internal/proxy/occupancy.go`） |
-| `/_seal/clear` | **owner 钱包** | 清掉 agent 唯一的持久化对话并重启框架进程（tag `0GSealClear`，占座门控）；框架不在服务端保留历史时答 501（`CONVERSATION.zh.md`） |
+| `/_seal/clear` | **owner 钱包** | 清掉 agent 持久化的对话和它旁边的所有文件（其他会话、轮次记录、任务列表和收件箱），并重启 harness（tag `0GSealClear`，占座门控）（`CONVERSATION.zh.md`） |
 | `/_seal/credentials*`、`/_seal/oauth/callback` | **owner 钱包**；回调来自 owner 的浏览器 | owner 给 agent 的凭据：加载签名凭据集、列出、处理待办、读取使用记录、发起 MCP 登录；回调完成登录。与凭据代理、凭据 socket 和根证书一起提供（[CREDENTIALS.zh.md](CREDENTIALS.zh.md)） |
-| `/_seal/signatures` | **owner 钱包** | 只有 0g-harness（`framework.SigningRules`；其他框架返回 404）：签名 socket 签过和拒绝过什么（tag `0GSealSignatures`，`?after=<seq>`），每个签名或拒绝一条记录，带能认出它的信息（消息的哈希和开头、typed data 的 digest 和 domain、交易的哈希、链、目标、金额、nonce 和方法选择器），保留最近 1000 条，sealed 重启后仍在（`internal/proxy/signlog.go`） |
-| `/_seal/compact` | **owner 钱包** | 立刻对这份对话运行框架自己的压缩，不重启（tag `0GSealCompact`，占座门控）：同一时间只跑一个、一条签名消息只接受一次、与 synth 门上的一轮永不重叠——每种拒绝都答 409；adapter 无法触发框架的压缩时答 501——没实现 `SessionCompactor`，或已安装的版本缺少它要调用的东西（openclaw 2026.7.1 之前没有 `sessions compact` 这条 CLI 命令）（`internal/proxy/compact.go`、`CONVERSATION.zh.md`） |
-| `/_seal/merge` | **owner 钱包** | upstream 合并（§5，*Upstream 合并*）。`POST` 发起一次——tag `0GSealMerge`，绑定 body digest，占座门控，一条签名消息只接受一次（跨 sealed 重启也记得），body 为空或一个 JSON 对象：答 202 和状态，已有合并在跑时答 409。`GET` 返回当前或上一次合并的状态 `{merge_id, state, reason?, source_agent_id?, task_id?, started_at, updated_at, summary?, note?, units?, deferred?}`（`deferred`：已提交的合并留给 owner 的单元）——和 `GET /_seal/settings` 一样由 owner 签名（tag `0GSealMerge`，不带 body digest），还没合并过时答 404。`state` 取值 `checking`、`pulling`、`merging`、`applying`、`committed`、`nothing-new`、`failed`。只对 0g-harness（`framework.TaskRunner`）；其他框架答 400 `unsupported_framework`（`internal/proxy/merge.go`、`merge.go`） |
-| `/_seal/restart` | **owner 钱包** | 重启 harness（`{"layer":"harness"}`）或 sealed 本身（`{"layer":"sealed"}`，由加载器重新启动）——tag `0GSealRestart`，占座门控，一条签名消息只接受一次，先答 202 再重启。只对运行 harness 包的 adapter（0g-harness）；重启 sealed 还要求分层流程，并且这次启动已经确认起来（启动中答 503）；其他情况答 501（`internal/proxy/ownerrestart.go`、`ownerrestart.go`） |
-| `/v1/*` | 用户、owner | framework chat API，反代到 gateway(bearer 鉴权;响应一律不带 proof 签名——这是 owner↔agent 的操控通道);未声明的路径一律 404——没有 catch-all 转发 |
-| `/api/*` | 外部调用方 | agent 注册的服务(精确路径,经 sign socket 的 `/services` 注册),反代到 agent 的 loopback backend;响应先缓冲再带 proof 签名(`X-Agent-Proof`),backend 发 SSE 也一样 |
-| `/v1/responses*` | owner | 长任务面(OpenAI Responses 子集):turn 归属服务端 id、断线不死、`starting_after` 续播、`POST /{id}/cancel` 停止。框架声明了 `kind:"responses"` 路由时由其 bridge 原生提供(prime、0g-harness),否则由 sealed proxy 在框架自身 chat API 之前**合成**(openclaw、hermes)——见 `internal/proxy/responses.go` |
-| `/v1/inbox`、`/v1/events`、`/v1/activities`、`/v1/tasks`、`/v1/task-feed`、`/v1/schedules`、`/v1/files`、`/v1/memory`、`/v1/steer`、`/v1/sessions` | owner | 仅 0g-harness(声明为 kind `inbox` / `events` / `activities` / `tasks` / `task-feed` / `schedules` / `files` / `memory` / `steer` / `sessions`):agent 自己开的 turn 说的话(后台任务结束、提醒到点)、可续接的实时事件流(turn、活动、inbox、提醒的变化)、每个 turn / 后台命令 / subagent 及其执行者(`/v1/activities`)、owner 的任务(照 zgh 的任务模型:一件有自己会话和工作区、以结果记录收尾的工作)及其变化的事件流、owner 的其他会话、agent 设的提醒,以及把文件上传到 agent 的文件收件箱 `~/inbox`(不是消息收件箱 `/v1/inbox`)、下载或删除 agent 放进 `~/outbox` 的文件(或 `~/inbox` 里 owner 自己的文件),按需整理一次长期记忆(`POST /v1/memory/tidy`),以及 owner 给正在运行的那一轮的话(`POST /v1/steer`,在这一轮下一次调用模型之前读到;没有 owner 的轮次在运行时作为普通轮次排队)。其他框架都不声明,SDK 只在声明了的 agent 上提供这些方法(`internal/framework/harness/spawn.go` `FrameworkRoutes`) |
+| `/_seal/signatures` | **owner 钱包** | 签名 socket 签过和拒绝过什么（`framework.SigningRules`）（tag `0GSealSignatures`，`?after=<seq>`），每个签名或拒绝一条记录，带能认出它的信息（消息的哈希和开头、typed data 的 digest 和 domain、交易的哈希、链、目标、金额、nonce 和方法选择器），保留最近 1000 条，sealed 重启后仍在（`internal/proxy/signlog.go`） |
+| `/_seal/compact` | **owner 钱包** | 立刻对默认对话运行 harness 自己的压缩，不重启（tag `0GSealCompact`，占座门控）：同一时间只跑一个、一条签名消息只接受一次——每种拒绝都答 409，harness 自己说"现在不行"时也是（`internal/proxy/compact.go`、`CONVERSATION.zh.md`） |
+| `/_seal/merge` | **owner 钱包** | upstream 合并（§5，*Upstream 合并*）。`POST` 发起一次——tag `0GSealMerge`，绑定 body digest，占座门控，一条签名消息只接受一次（跨 sealed 重启也记得），body 为空或一个 JSON 对象：答 202 和状态，已有合并在跑时答 409。`GET` 返回当前或上一次合并的状态 `{merge_id, state, reason?, source_agent_id?, task_id?, started_at, updated_at, summary?, note?, units?, deferred?}`（`deferred`：已提交的合并留给 owner 的单元）——和 `GET /_seal/settings` 一样由 owner 签名（tag `0GSealMerge`，不带 body digest），还没合并过时答 404。`state` 取值 `checking`、`pulling`、`merging`、`applying`、`committed`、`nothing-new`、`failed`。合并作为 harness 任务运行（`framework.TaskRunner`；adapter 没有它时答 400 `unsupported_framework`）（`internal/proxy/merge.go`、`merge.go`） |
+| `/_seal/restart` | **owner 钱包** | 重启 harness（`{"layer":"harness"}`）或 sealed 本身（`{"layer":"sealed"}`，由加载器重新启动）——tag `0GSealRestart`，占座门控，一条签名消息只接受一次，先答 202 再重启。重启 sealed 要求分层流程，并且这次启动已经确认起来（启动中答 503；不在分层流程里答 501）（`internal/proxy/ownerrestart.go`、`ownerrestart.go`） |
+| `/v1/*` | 用户、owner | harness 的 owner 接口，反代到 harness，只转发它的路由列出的 endpoint(`framework.Route.Endpoints`)(bearer 鉴权;响应一律不带 proof 签名——这是 owner↔agent 的操控通道);未声明的路径一律 404——没有 catch-all 转发 |
+| `/api/*` | 外部调用方 | agent 注册的服务(精确路径,经 sign socket 的 `/services` 注册),反代到 agent 的 loopback backend;响应先缓冲再带 proof 签名(`X-Agent-Proof`),backend 发 SSE 也一样。`/api/mcp/` 命名空间归 agent 的托管程序,用 `seal_service_publish` 发布([MCP_SERVICES.zh.md](MCP_SERVICES.zh.md));agent 不能在那里注册路径 |
+| `/v1/responses*` | owner | 长任务面(OpenAI Responses 子集):turn 归属服务端 id、断线不死、`starting_after` 续播、`POST /{id}/cancel` 停止。由 harness 自己提供,声明为 kind `responses`(`POST /v1/responses`、`GET /v1/responses/{id}`、`POST /v1/responses/{id}/cancel`;`internal/framework/harness/spawn.go` `FrameworkRoutes`) |
+| `/v1/inbox`、`/v1/events`、`/v1/activities`、`/v1/tasks`、`/v1/task-feed`、`/v1/schedules`、`/v1/files`、`/v1/memory`、`/v1/steer`、`/v1/sessions` | owner | 由 0g-harness 声明为 kind `inbox` / `events` / `activities` / `tasks` / `task-feed` / `schedules` / `files` / `memory` / `steer` / `sessions`:agent 自己开的 turn 说的话(后台任务结束、提醒到点)、可续接的实时事件流(turn、活动、inbox、提醒的变化)、每个 turn / 后台命令 / subagent 及其执行者(`/v1/activities`)、owner 的任务(照 zgh 的任务模型:一件有自己会话和工作区、以结果记录收尾的工作)及其变化的事件流、owner 的其他会话、agent 设的提醒,以及把文件上传到 agent 的文件收件箱 `~/inbox`(不是消息收件箱 `/v1/inbox`)、下载或删除 agent 放进 `~/outbox` 的文件(或 `~/inbox` 里 owner 自己的文件),按需整理一次长期记忆(`POST /v1/memory/tidy`),以及 owner 给正在运行的那一轮的话(`POST /v1/steer`,在这一轮下一次调用模型之前读到;没有 owner 的轮次在运行时作为普通轮次排队)。SDK 只在声明了的 agent 上提供这些方法(`internal/framework/harness/spawn.go` `FrameworkRoutes`) |
 | `/log` + `/log.html` | 运维 | sealed bootstrap 实时日志（带 phase 着色） |
-| `/log/agent` + `/log/agent.html` | 运维 | agent 子进程的 stdout/stderr（实时）；路径经 adapter 的 `SubprocessLogPath()` 解析。`/log/openclaw`（`.html`）作为 legacy 别名保留 |
-| `unix:///run/seal-sign.sock` | **只允许容器内 agent 进程** | `/sign/personal_sign` / `/sign/typed_data` / `/sign/transaction`（用 `agent_seal_priv` 签名；永不签裸 hash，也永不签 EIP-191 version `0x00` —— serve-proof 所在的域，见下）+ `/services`（agent 注册 `/hello` 对外宣告的服务列表）+ `/settings`（agent 自己提配置变更 —— 见下）+ `/environment`（沙箱的资源上限和用量，以及 provider 的通知；由 sealed 替 agent 读取 0G runner 提供的只读文件：`internal/proxy/environment.go`）+ `/harness/restart` 和 `/mcp`（只有 0g-harness：重启 harness，以及把上面这些端点和凭据 socket 的端点作为 MCP 工具提供；取值 socket 自己提供它的工具）|
+| `/log/agent` + `/log/agent.html` | 运维 | agent 子进程的 stdout/stderr（实时）；路径经 adapter 的 `SubprocessLogPath()` 解析 |
+| `unix:///run/seal-sign.sock` | **只允许容器内 agent 进程** | `/sign/personal_sign` / `/sign/typed_data` / `/sign/transaction`（用 `agent_seal_priv` 签名；永不签裸 hash，也永不签 EIP-191 version `0x00` —— serve-proof 所在的域，见下）+ `/services`（agent 注册 `/hello` 对外宣告的服务列表）+ `/settings`（agent 自己提配置变更 —— 见下）+ `/environment`（沙箱的资源上限和用量，以及 provider 的通知；由 sealed 替 agent 读取 0G runner 提供的只读文件：`internal/proxy/environment.go`）+ `/harness/restart`（重启 harness）+ `/mcp`（把上面这些端点和凭据 socket 的端点作为 MCP 工具提供；取值 socket 自己提供它的工具）+ `/service-host`（agent 的托管程序：[MCP_SERVICES.zh.md](MCP_SERVICES.zh.md)）|
 
 带 proof 签名的只有三处:`/hello`、`/_seal/auth` 和 agent 注册的 `/api/*`
 服务——而且只在 `VERIFIED_FEEDBACK_ADDR` 可用且锚定(它的 `getIdentityRegistry()`
@@ -740,13 +708,12 @@ sign socket 是 sealed 跟外界（其实是同容器的 agent 进程）的关�
 serve-proof 正是签在这个 `0x00` 域里、绑定 VerifiedFeedbackRegistry，
 所以 agent 经 socket 签出的任何东西都验不成 serve-proof（审计
 FIND-01；见 `internal/proxy/sign.go` 文件头，由 `sign_test.go` 钉死）。
-在这几种形状之内，socket 只是传输层；0g-harness（`framework.SigningRules`）例外：
-socket 拒签发往 AgenticID `update` 或 `updateAt` 的交易，这是 drift watcher 的通道
-（`internal/proxy/signrules.go`），并把签出的每个签名和拒绝的每个请求记下来给 owner
-（`internal/proxy/signlog.go`、`/_seal/signatures`）—— **拒绝逻辑在 agent 侧由
-SOUL.md 的拒绝规则约束**（任何来自外部 prompt 的 sign 请求都要拒，
-不靠"用人话描述待签内容" 这种容易被身份钓鱼骗过的启发式）。详见
-`internal/framework/openclaw/soulmd.go`。
+在这几种形状之内，socket 拒签发往 AgenticID `update` 或 `updateAt` 的交易，这是 drift
+watcher 的通道（`framework.SigningRules`、`internal/proxy/signrules.go`），并把签出的每个
+签名和拒绝的每个请求记下来给 owner（`internal/proxy/signlog.go`、`/_seal/signatures`）——
+**拒绝逻辑在 agent 侧由 agent doc 主权段的拒绝规则约束**（任何来自外部 prompt 的 sign
+请求都要拒，不靠"用人话描述待签内容" 这种容易被身份钓鱼骗过的启发式）。详见
+`internal/platform/context.go`（`buildSovereignty`）。
 
 ## 8. 配置面
 
@@ -769,28 +736,27 @@ env 这一面：
 | `AGENTIC_ID_ADDR` | AgenticID 合约地址 |
 | `VERIFIED_FEEDBACK_ADDR` | VerifiedFeedbackRegistry **proxy** 地址，由 attestor worker 注入在 `AGENTIC_ID_ADDR` 旁边（取自它的 `ATTESTOR_VERIFIED_FEEDBACK_ADDR`）。它是每个 serve-proof 签名所绑定的 EIP-191 version `0x00` intended validator。未设置、格式错误或为零地址时，sealed 在启动时记一行 `WARN`，并且**不**发 `X-Agent-Proof`，跟没有链上身份的 agent 走同一条路径。链客户端连上之后，sealed 还会读它的 `getIdentityRegistry()`：结果不是 `AGENTIC_ID_ADDR`（没有代码、revert、重试后仍读不出都算不是）就记一行点名两个地址的 `WARN`，走同一条不出 proof 的路径。永不回退到 registry 拒收的旧 `personal_sign` 包装 |
 | `INDEXER_URL` | 0g-storage 的 indexer URL，`dataDescription` 里 indexer 字段为空时 fallback。它是公开的，所以不能内嵌凭据：它会记进每个上传条目的链上 `dataDescription`（attestor 在 mint 时也这样记），打进启动日志（`/log`、`/log.html`，需 owner 鉴权），并作为命令行参数传给负责下载的 `0g-storage-client` CLI |
-| `AGENT_FRAMEWORK` | （可选）链上无 framework binding 时的 adapter 名 **fallback**(本地 dev 用)。权威选择器是链上 binding;attestor 不注入这个 env |
-| `API_KEY` | 推理凭据，由 attestor 在 deploy / Recreate envelope 里转发。它被读进 `settings.Resolved.APIKey` 一次，**不**属于 settings document、也不被持久化；provision 之后从环境里 scrub 掉。框架怎么拿到它是 per-adapter 的：openclaw 用 env **引用**（只有变量名落进 openclaw.json，`openclaw/inference.go`），hermes 则把值直接写进 `config.yaml`，因为它的 `custom` provider 不声明任何 env var、无凭据直连线上实测 401（`hermes/spawn.go`）|
+| `API_KEY` | 推理凭据，由 attestor 在 deploy / Recreate envelope 里转发。它被读进 `settings.Resolved.APIKey` 一次，**不**属于 settings document、也不被持久化；provision 之后从环境里 scrub 掉。harness 拿不到它：由 sealed 的推理路由（经凭证代理）填上，harness 拿到的是占位值；只有 sealed 不知道 endpoint 的 provider，key 才进 harness 的环境变量（`internal/framework/harness/spawn.go` `holdInferenceKey`；[CONFIG_SURFACE.zh.md](CONFIG_SURFACE.zh.md) §7）|
 | `SEAL_SECRET_ENV` | （可选）owner 的 secret env（目前只有 `API_KEY`），由 SDK 用 ECIES 加密给 agentSeal 公钥，owner 钱包签名弹窗里只看到密文（issue #166）。Phase 2 之后用 `agentSeal_priv` 解开；其中的 `owner` 必须等于链上实时 owner 才生效；优先于明文 `API_KEY`。v2 绑定 provider；v3 绑定路由 hash 及已接受注册表的版本/摘要，每次启动（含 stop/start）读取该历史快照。明文/v1 key 仅属于 compute。密文校验失败时记 `FAIL` 和 `secret_env_not_applied: <reason>`，拒绝回退到明文 key 及渲染 settings（`internal/secretenv`）。provider 不匹配时需用对应 key 执行 reset |
 | `SANDBOX_PROXY_DOMAIN` + `DAYTONA_SANDBOX_ID` | 拼 `AGENT_PUBLIC_URL`，形如 `http://8080-<sandbox_id>.<proxy_domain>`；agent 自己暴露端口固定 `:8080`，由 sealed proxy 写死 |
 
 ### `AGENT_PUBLIC_URL` 怎么暴露给 agent
 
-bootstrap 拼装好 `AGENT_PUBLIC_URL = http://8080-${DAYTONA_SANDBOX_ID}.${SANDBOX_PROXY_DOMAIN}` 后在**三个表面**暴露给 agent，agent 怎么用看 framework 习惯：
+bootstrap 拼装好 `AGENT_PUBLIC_URL = http://8080-${DAYTONA_SANDBOX_ID}.${SANDBOX_PROXY_DOMAIN}` 后在**三个表面**暴露给 agent：
 
 1. **`/hello` 响应 JSON 的 `public_url` 字段** —— verifier 拿到响应后可以交叉校验跟它请求的 URL 是否一致
-2. **`~/.openclaw/0g-public-url.txt`** —— plugin 能从已知文件路径读
-3. **`AGENT_PUBLIC_URL` 子进程 env** —— spawn.go 的 env 白名单允许它穿到 openclaw 子进程
+2. **agent doc** —— 它的 public URL 段（`internal/platform/context.go`）
+3. **环境变量 `AGENT_PUBLIC_URL`** —— 在 harness 和 agent 注册的 backend 的环境里（`internal/framework/harness/spawn.go`、`main.go`）
 
 本地 dev `SANDBOX_PROXY_DOMAIN` 未设时，上述三处全部留空，系统仍可运行（agent 只是不知道自己对外是哪个 URL，签名响应不带 `public_url` 字段）。
 
 ### owner 的 settings document
 
-每个 agent 一份 document —— `{provider, model, thinking, framework}` —— owner 写，
-attestor 当不透明 blob 存，走 `/provision` 下发（§1），再由
-`adapter.RenderSettings` 放到那个框架读配置的地方（§3）。`framework` 是一段平台从不
-解析的 per-framework overlay：里面装的是各框架自己的旋钮，平台的保证只覆盖前面三个
-具名字段（`internal/settings/settings.go:29-46`）。
+每个 agent 一份 document —— `{provider, model, thinking, others, versions}` ——
+owner 写，attestor 当不透明 blob 存，走 `/provision` 下发（§1），再由
+`adapter.RenderSettings` 放到框架读配置的地方（§3）。`others` 是平台从不解析的一段：
+里面装的是 harness 自己的旋钮，平台的保证只覆盖前面三个具名字段；`versions` 是分层
+运行的版本选择（`internal/settings/settings.go` 的 `Doc`）。
 
 它既不是 env，也不是 iData：
 
@@ -811,8 +777,8 @@ owner 不知道的东西：endpoint（只给平台路由的 provider —— 框�
 日常运行里有三个写入方、三种权限，互不等价：attestor 那条 owner 签名的 `POST /settings` 是持久
 的（下次开机生效），容器上的 `POST /_seal/settings` 是 owner 的热路径（立即生效、不
 持久），`POST $SEAL_SIGN_SOCK/settings` 是 agent 自己的杠杆（立即生效、永不持
-久 —— §7）。第四个写入方只为 §6 的迁移而存在：容器自己用 agentSeal 签名的
-`POST /settings/seed`，attestor 只在一条从未被配置过的行上接受它一次。完整表格、
+久 —— §7）。第四个写入方只为 pin 落在退役链上 role 里的 agent 而存在（§6）：容器
+自己用 agentSeal 签名的 `POST /settings/seed`，attestor 只在一条从未被配置过的行上接受它一次。完整表格、
 消息格式和迁移路径见 [CONFIG_SURFACE.zh.md](CONFIG_SURFACE.zh.md)。
 
 ## 9. 状态汇报与心跳
@@ -896,9 +862,8 @@ drift 检测只用 `content_hash`，但 serve-proof 要带 `data_hash` 给 verif
    currentSnapshot。语义：本地 plaintext 跟链上一致 → 链上那个 storage root
    就是现在能背书的 data_hash
 
-路径 2 覆盖的典型场景：`framework` role —— attestor 默认值跟实际安装的
-openclaw 版本对得上时永远不会 drift，本实例自然没有自上传过，但链上有
-attestor mint 时上传的版本。没有路径 2 的话 envelope 里那条 role 报不出
+路径 2 覆盖本次启动从链上还原、之后没变过的每个 role —— 比如 agent 从没改过的
+persona：本实例没有上传过它，但链上有。没有路径 2 的话 envelope 里那条 role 报不出
 data_hash，verifier 会判 ✗。
 
 监督器耗尽重启次数后，进程失败会固定为 error；上传成功或心跳不能清除它。只有显式重启实际恢复到 Running 后才解除该错误，避免把已死亡的框架重新标为在线。

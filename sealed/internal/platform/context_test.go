@@ -34,7 +34,7 @@ func TestBuild_NoFrameworkNouns(t *testing.T) {
 	all := strings.Join([]string{pc.Identity, pc.Sovereignty, pc.Capabilities, pc.Constraints, pc.Runtime}, "\n")
 
 	for _, banned := range []string{
-		"openclaw", "OpenClaw", // the framework itself
+		"openclaw", "OpenClaw", // a framework name
 		"~/.",                                // any framework home-dir layout
 		"npm ",                               // any framework's package manager
 		"SOUL.md", "TOOLS.md", "IDENTITY.md", // openclaw's injected file names

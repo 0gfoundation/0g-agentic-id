@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 
 	"seal-verify/internal/framework"
 	"seal-verify/internal/framework/harness/legacy"
@@ -10,34 +12,39 @@ import (
 	"seal-verify/internal/manifest"
 )
 
-// LEGACY(framework-migration): an agent bound to a retired framework
+// LEGACY(framework-migration): an agent minted on a retired framework
 // (openclaw, hermes, prime-agent) runs on 0g-harness, and its first boot there
 // converts its roles (internal/framework/harness/legacy). This file goes with
 // that package.
 
-// retiredFrameworkRunsOn names the framework that runs an agent bound to
-// name: 0g-harness for a retired framework this build does not carry, name
-// otherwise.
-func retiredFrameworkRunsOn(name, source string) (string, string) {
-	if !legacy.Retired(name) {
-		return name, source
+// convertRetiredFramework reads the framework an agent was minted on from its
+// framework role and, when that is a retired one, converts the agent's roles
+// and returns the roles it converted. Without a framework role, a retired
+// framework's own roles name it (legacy.FrameworkOf). A role naming 0g-harness
+// or its old name dsh, or no framework at all, needs nothing: 0g-harness
+// declares no framework role, so the agent's next commit leaves it out. A role
+// naming any other framework stops the boot, as 0g-harness cannot read that
+// agent's data. An error stops the boot before anything is committed, so the
+// chain keeps the old roles.
+func convertRetiredFramework(ctx context.Context, adapter framework.Framework, entries []decryptedEntry) (map[string]bool, error) {
+	from, err := bindingFrameworkName(entries)
+	if err != nil {
+		return nil, err
 	}
-	if _, err := framework.Get(name); err == nil {
-		return name, source
+	if from == "" {
+		names := make([]string, 0, len(entries))
+		for i := range entries {
+			names = append(names, entries[i].Role)
+		}
+		if from, err = legacy.FrameworkOf(names); err != nil {
+			return nil, err
+		}
 	}
-	logger.Logf("framework %q (from %s) is retired: the agent runs on %s, and this boot converts its data", name, source, legacy.To)
-	return legacy.To, source + ", retired framework converted"
-}
-
-// convertRetiredFramework converts the roles of an agent bound to a retired
-// framework when this boot runs it on 0g-harness, and returns the roles it
-// converted. envName is AGENT_FRAMEWORK, which names the framework of a chain
-// without a binding (as in resolveAdapter). An error stops the boot before
-// anything is committed, so the chain keeps the old roles.
-func convertRetiredFramework(ctx context.Context, adapter framework.Framework, entries []decryptedEntry, envName string) (map[string]bool, error) {
-	from, _ := pickFrameworkName(bindingFrameworkName(entries), envName)
-	if !legacy.Retired(from) || adapter.Name() != legacy.To {
+	switch {
+	case from == "" || from == legacy.To || from == "dsh":
 		return nil, nil
+	case !legacy.Retired(from):
+		return nil, fmt.Errorf("the agent was minted on framework %q, which %s cannot run", from, legacy.To)
 	}
 	to, ok := adapter.(legacy.Target)
 	if !ok {
@@ -59,6 +66,22 @@ func convertRetiredFramework(ctx context.Context, adapter framework.Framework, e
 	if err != nil {
 		return nil, err
 	}
-	logger.Logf("OK   converted from %s: %d roles; the first commit records the agent as %s", from, len(converted), legacy.To)
+	logger.Logf("OK   converted from %s: %d roles; the first commit leaves the framework role out", from, len(converted))
 	return converted, nil
+}
+
+// bindingFrameworkName is the name in the agent's framework role, "" when it
+// has none.
+func bindingFrameworkName(entries []decryptedEntry) (string, error) {
+	e := findEntry(entries, "framework")
+	if e == nil {
+		return "", nil
+	}
+	var b struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(e.Plaintext, &b); err != nil {
+		return "", fmt.Errorf("framework role: %w", err)
+	}
+	return strings.TrimSpace(b.Name), nil
 }

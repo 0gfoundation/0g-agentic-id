@@ -10,8 +10,7 @@ package main
 // last commit stays on disk instead: the next boot of the same container
 // keeps it and the watcher commits it (synced.go, framework.UncommittedKeeper).
 //
-// Only a sealed that is not PID 1 handles these signals. The images where
-// sealed is PID 1 (openclaw, hermes, prime-agent) keep their behaviour.
+// Only a sealed that is not PID 1 handles these signals.
 
 import (
 	"context"

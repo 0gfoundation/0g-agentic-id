@@ -17,7 +17,7 @@
 
 ### sealed
 
-- **内容**：sealed 程序，含全部 adapter、平台说明、doctrine、provider 注册表，以及限制托管程序的 launcher（sealed 以 launcher 模式运行自己的可执行文件：`sealed/isolation/README.zh.md`）。
+- **内容**：sealed 程序，含 0g-harness adapter、平台说明、doctrine、provider 注册表，以及限制托管程序的 launcher（sealed 以 launcher 模式运行自己的可执行文件：`sealed/isolation/README.zh.md`）。
 - **职能**：中立层。保管 agent 和 owner 彼此不能拿到的东西（身份私钥、数据密钥、owner 托付的凭证、聊天令牌）；掌握入口、推理、出站、签名四个通道；执行不能交给 harness 的规则（4.3）；跟踪和上传 iData；签 ServeProof。
 - **谁定**：项目方。
 - **加载和校验**：base 不带 sealed。加载器从信任合约的 sealed 名单里选一个版本（第 3 节），按哈希从公开的制品发布处下载（第 10 节）；换版本时，由正在运行的 sealed 在链上确认目标版本在名单里，下载后交给加载器。加载器每次执行 sealed 之前，都核对它的哈希，并在链上查它在不在这张名单里。attestor 每次下发私钥前复查。
@@ -44,14 +44,14 @@
 
 ### 数据层：人设、技能、记忆
 
-- **内容**：人设、技能，以后还有记忆（0g-harness 现在还没有记忆角色）。都是 iData 角色。
+- **内容**：人设（`APPEND_SYSTEM.md`）、技能（`skills/`）和记忆（`memory/`、`memory-public/`）。都是 iData 角色。
 - **职能**：agent 是谁、会什么、记得什么。由模型读取，决定 agent 的行为。和 harness diff 的区别：diff 是会执行的代码，数据层是给模型读的内容。
 - **谁定**：mint 时 owner 给初始值，之后由 agent 自己写；owner 想改，经聊天让 agent 改。
 - **加载和校验**：sealed 从链上恢复、解密到磁盘，harness 读取。不设白名单，完整性靠链上的 `dataHash`。
 - **进 ServeProof**：照旧经 `dataHashes`（密文根哈希）。验证方按它找到链上条目，再读条目里加盐的明文承诺（7.1）。
 - **更新**：变动最频繁。检测器每 30 秒把变化提交上链（提交失败时退避重试，最长 30 分钟一次）；什么时候生效由 harness 决定，比如人设在 harness 启动时读入。
 
-本文的全部改动只用于 0g-harness，包括分层、sealed 和 harness 名单、ServeProof v2、不许导出的规则和服务字段上限。openclaw、hermes 和 prime-agent 继续用现在的单一镜像，ServeProof 和行为都不变（兼容要求见第 8 节）。四个框架共用的只有信任合约：它接管 AgenticID 原有的 attestor 名单和镜像名单，内容和行为不变（第 10 节）。
+本文的内容都针对 0g-harness，所有 agent 都跑在它上面。信任合约还接管 AgenticID 原有的 attestor 名单和镜像名单，内容和行为不变（第 10 节）。
 
 ## 2. 信任链
 
@@ -150,7 +150,7 @@ harness 里同类的插件可以保留，但只算方便，不算边界。
 - diff：0g-harness 的 adapter 把 `harness/` 定义为跟踪角色，记基于哪个官方版本，以及相对它的修改。磁盘上的工作目录是完整源码，sealed 上链时算出 diff。diff 为空时没有这个条目，和其他空角色一样。进不进跟踪，由 sealed 的定义决定。
 - diff 和 `skills/` 一样是目录角色，沿用目录清单：每个改动的文件一个条目、一个内容块，删掉的文件记删除标记，上传按条目增量进行。区别在粒度：`skills/` 一个技能目录打成一个条目，清单只收一级条目；diff 要细到文件，条目路径可以带子目录（如 `src/http.mjs`），清单要放宽这一点。停在一级目录的话，改一行就把整个 `src/` 当成修改，官方版本更新时会把官方对 `src/` 里其他文件的改动盖掉。
 - 依赖目录不进 iData。0g-harness 的依赖在本地装出来约 165 MB，而一个顶层子目录会被当成一个条目整体上传。
-- `framework` 角色只用来记绑定的是哪个框架。harness 跑哪个版本以官方版本为准，不看它里面的 `package_version`。
+- 0g-harness 不声明 `framework` 角色。harness 跑哪个版本以官方版本为准（5.3）。
 - 初始：mint 时 diff 为空，没有 harness 条目；跑名单里最新登记的官方版本（5.3）。harness 条目用不用由 sealed 运行时决定，不在 mint 时决定：attestor 不检查 iData 内容，第一步的 sealed 不读 harness 条目。
 - 支不支持自更新，看 sealed 是否把 harness 源码纳入跟踪，跟 harness 有没有"改自己"的功能无关。不跟踪，就没有 diff：sealed 只用官方版本建只读运行目录，agent 在别处写的代码不会被加载。跟踪，才有交给 agent 用户的工作目录和 diff。第一步不跟踪（第 8 节）；以后是否跟踪见第 9 节第 5 条。
 - 升级官方版本不需要新 base：依赖都在官方版本包里。只有 base 换了 node 版本，才要配套重编官方版本。
@@ -208,7 +208,7 @@ owner 怎么都拿不到的，是 agent 身份私钥和数据密钥：owner 不�
 
 ## 7. ServeProof
 
-0g-harness 的 agent 签 ServeProof v2，其他三个框架照旧签 v1。分层流程下，0g-harness 的 agent 只签 v2，否则不签：harness 还没启动时没有可写的层，就不出证明。v2 在 v1 的字段之外，把各层分开放：
+加载器镜像的容器签 ServeProof v2，不带加载器的镜像的容器签 v1（第 8 节）。分层流程下，0g-harness 的 agent 只签 v2，否则不签：harness 还没启动时没有可写的层，就不出证明。v2 在 v1 的字段之外，把各层分开放：
 
 | 字段 | 内容 |
 |---|---|
@@ -296,7 +296,7 @@ salt(root) = HMAC-SHA256(数据密钥, "AgentDNA.Commitment.v1" ‖ 0x00 ‖ 角
 - iData 两个方向都能读：新 sealed 读旧条目，没有明文承诺的在下次上传时补上；旧 sealed 解析条目描述时忽略多出来的字段，agent 退回旧镜像也能恢复。
 - SDK、attestor 控制台和 `verify-agent.sh` 按证明自己的版本选 v1 或 v2 来验，不按框架判断：迁移期间，同是 0g-harness 的 agent，两种证明都会有。
 - 现有 agent 在下一次重建时迁到新镜像（3.2）。部署者把旧镜像哈希移出白名单，就是强制迁移。人设、技能和设置不变；对话和任何一次重建一样会清掉。
-- `framework` 角色照旧写；旧名 `dsh` 的迁移照旧。
+- 0g-harness 不写 `framework` 角色：agent 的下一次提交不再带上它身上的这个条目。
 
 ### 镜像需要什么
 
@@ -312,7 +312,7 @@ salt(root) = HMAC-SHA256(数据密钥, "AgentDNA.Commitment.v1" ‖ 0x00 ‖ 角
 
 harness 只跑官方版本，原来写在 harness 里的规则都还在，所以中立代理不必和第一步同一个版本发布：
 - 推理代理覆盖所有 provider：sealed 在本机回环端口开推理代理，作为 harness 的模型地址；每个请求按 owner 设置的模型名转发到 owner 的路由（0G Compute 用注册表里的地址，openai、anthropic 用写在 sealed 里的官方地址，第 7 节），key 由凭证代理在出去时代填，harness 拿到的 key 是个占位值；只放行 chat/completions、messages、responses 和模型列表这几类调用，按精确路径，还放行 owner 选的搜索服务的网页搜索（`web/search`）；owner 给子 agent 提供的其他模型是同一代理上的命名路由，各有自己的 key 和模型；
-- doctrine 由推理代理注入：平台说明（含 doctrine）放在每个模型请求的系统提示末尾，sealed 不再给 0g-harness 写 `/run` 下的平台说明文件；
+- doctrine 由推理代理注入：平台说明（含 doctrine）放在每个模型请求的系统提示末尾；只有 sealed 不知道地址的服务（harness 直接调用它）才把说明写到 `/run` 下的文件；
 - 令牌不交给 harness：owner 经 `/_seal/auth` 拿到的令牌和 harness 校验的令牌是两个，proxy 在入口核对 owner 的令牌，换成 harness 的再转发；
 - 0g-harness 的路由逐条列出：方法加路径，按 harness 协议第 1 版，清单以外的请求返回 404；
 - 服务字段加长度上限：描述 280 字节，输入示例 2048 字节；
@@ -334,15 +334,6 @@ harness 只跑官方版本，原来写在 harness 里的规则都还在，所以
 
 在这之前，sealed 是否跟踪 harness 源码，决定了有没有 diff（第 9 节第 5 条）。
 
-### 不影响其他三个框架
-
-四个框架是四个独立镜像，每个镜像里的 sealed 都由同一份源码编译：0g-harness 镜像的只带它自己的 adapter（编译标签 `harnessonly`），其他三个的带全部四个。attestor、SDK、attestor 控制台和 `verify-agent.sh` 也由四个框架共用。所以其他三个框架不受影响，前提是：
-- 第一步的推理代理、doctrine 注入、令牌、逐条路由、不许导出的规则和服务字段上限、签名 socket 的规则和记录、运行时的工具，以及 ServeProof v2，都由 adapter 声明才生效，只有 0g-harness 的 adapter 声明；
-- ServeProof v1 的格式和验证照旧，注册合约的旧入口不变；
-- attestor 只对上报了 sealed 哈希的容器查 sealed 名单，只有带加载器的 0g-harness 镜像会上报；其他镜像照旧只查镜像哈希；
-- AgenticID 升级后，名单的管理函数在信任合约上，名单内容原样搬过去；只读函数和其他函数的行为不变；
-- sealed 程序既能由加载器启动，也能自己作为 PID 1 启动。
-
 ## 9. 待定
 
 1. 推理路由是否只允许平台路由，好让 owner 无法从自己的 provider 账号看到请求内容。0G 路由是否向 key 持有人展示请求内容，尚未核实。
@@ -353,7 +344,7 @@ harness 只跑官方版本，原来写在 harness 里的规则都还在，所以
 
 ## 10. sealed 和 attestor、合约之间的接口
 
-下面这些只对报上 sealed 哈希的容器生效，也就是带加载器的 0g-harness 镜像；信任合约例外，它接管的 attestor 名单和镜像名单四个框架共用。
+下面这些只对报上 sealed 哈希的容器生效，也就是带加载器的 0g-harness 镜像；信任合约例外，它接管的 attestor 名单和镜像名单对每个容器都适用。
 
 **开机询问**（`GET /provision?seal_id=…`）的回答在 `generation`、`certificate_required` 之外加 `layered`。`true` 表示 attestor 支持新流程：收 sealed 哈希并对信任合约的 sealed 名单核对，注册合约有带版本号的入口。链上已有信任合约（AgenticID 的 `trustRegistry()` 不为零）时，新版 attestor 回答 `true`。加载器启动的 sealed 只在收到 `true` 后申请：收到 `false` 就不发开机请求，以版本以外原因的退出码（69）退出，加载器过一阵再启动它。
 
@@ -395,7 +386,7 @@ ProvisionBoot.v2:0x<seal_id>:<generation>:<sha256(ticket) 十六进制>:<boot_id
 
 **harness 官方版本包**：装好的 0g-harness 包目录打成 gzip tar（名字排序、属主 0、时间 0、硬链接存成文件、gzip 不带时间），包名是它的 sha256。只能有目录、普通文件和不指向包外的链接。`sealed/images/harness/Dockerfile` 的 `harness-package` 阶段在镜像自己的 base 和 node 上产出它。
 
-**官方 sealed 程序**：带 `harnessonly` 标签编译的 sealed 程序，以它的 sha256 命名。`sealed/images/harness/Dockerfile` 的 `bootstrap-builder` 阶段产出它（导出命令写在该文件开头）。
+**官方 sealed 程序**：sealed 程序，以它的 sha256 命名。`sealed/images/harness/Dockerfile` 的 `bootstrap-builder` 阶段产出它（导出命令写在该文件开头）。
 
 ## 托管 MCP 程序
 

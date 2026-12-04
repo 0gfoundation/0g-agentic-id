@@ -151,11 +151,9 @@ func removeScratch(dir string) {
 // (1s, 2s, 4s, ..., capped 60s) for up to 10 attempts.
 //
 // The 0g-storage-client CLI is what sealed runs for downloads only (no key
-// involved; uploads run in-process, upload.go). The images that build it
-// (sealed/Dockerfile, images/{hermes,prime,harness,sealed}) install it at
-// /usr/local/bin, root-owned, at the SDK version pinned in sealed/go.mod;
-// the base image images/openclaw does not carry it, so an image built from
-// it alone fails every download. It runs through
+// involved; uploads run in-process, upload.go). The image
+// (images/harness) installs it at /usr/local/bin, root-owned, at the SDK
+// version pinned in sealed/go.mod. It runs through
 // privsep.RootCommand, which resolves it only in root-only PATH directories
 // and gives it a fixed environment.
 //

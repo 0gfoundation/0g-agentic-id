@@ -168,10 +168,9 @@ outer limits still apply. Workers end at EOF, terminate, timeout
 request worker; a detached job survives its submitting HTTP connection and is
 managed by the coordinator.
 
-For 0g-harness/dsh, `/api/mcp/` is reserved for hosted services and cannot fall
-back to a legacy backend, including when hosting is unavailable. Other legacy
-`/api/*` routes and registration remain usable. Other adapters retain their
-legacy route behavior, including their own `/api/mcp/...` registrations.
+`/api/mcp/` is reserved for hosted services and cannot fall back to a legacy
+backend, including when hosting is unavailable. Other legacy `/api/*` routes
+and registration remain usable.
 Providers may separately configure ports at sandbox creation; publication grants
 no such authority.
 

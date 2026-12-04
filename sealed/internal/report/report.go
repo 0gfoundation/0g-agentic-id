@@ -159,7 +159,7 @@ func Status(attestorURL string, agentSealPriv []byte, sealID, status, errorDetai
 // adapter recovers the pin from the old chain entry once, on the first boot of
 // the new image (bootstrap Phase C → HandleLegacy). Without this call the pin
 // would live only in the running container and vanish the next time the
-// sandbox was recreated — two adapters hard-fail startup without one, so that
+// sandbox was recreated — 0g-harness hard-fails startup without one, so that
 // agent would come up offline.
 //
 // It is signed with the agentSeal, not the owner key, because no owner is

@@ -120,7 +120,6 @@ export default {model,persona:'Use check_access to perform the task.',cwd:proces
 		t.Fatal(err)
 	}
 	s, _ := armedProxy(t, "http://localhost", testValidator)
-	s.strictServices = true // This fixture selects the hosting adapter without bootstrapping it.
 	s.SetServiceHost(host)
 	front := httptest.NewServer(http.HandlerFunc(s.handleProxy))
 	defer front.Close()

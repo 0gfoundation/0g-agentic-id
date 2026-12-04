@@ -74,24 +74,19 @@ type Server struct {
 	agent     *state.Agent
 	publicURL string // sandbox's externally-reachable URL prefix; empty in dev
 
-	// The adapter is late-bound: sealed selects it from the on-chain
-	// framework binding (end of Phase 2), which happens AFTER this server
+	// The adapter is late-bound: main hands it over after the chain
+	// bootstrap (end of Phase 2), which happens AFTER this server
 	// must already be listening (/healthz + /log stay reachable while the
 	// chain scan is in flight). Until SetAdapter runs, adapter-backed
 	// endpoints degrade: /_seal/auth 503s, /hello omits services,
 	// /log/agent reports unavailable.
-	mu             sync.RWMutex
-	adapter        framework.Framework
-	agentLogPath   string         // adapter's subprocess log file; empty renders "not available"
-	services       []ServiceEntry // agent-registered external services (see services.go); nil until first POST /services
-	serviceHost    *servicehost.Manager
-	keeper         agentServiceKeeper // keeps the agent's interfaces across restarts (agentservices.go)
-	strictServices bool
-	fwRoutes       []framework.Route // framework-declared routes (see framework.RouteProvider); nil ⇒ every framework path 404s
-
-	// synth backs the synthesized /v1/responses surface (responses.go) for
-	// adapters that don't serve one natively.
-	synth *synthHub
+	mu           sync.RWMutex
+	adapter      framework.Framework
+	agentLogPath string         // adapter's subprocess log file; empty renders "not available"
+	services     []ServiceEntry // agent-registered external services (see services.go); nil until first POST /services
+	serviceHost  *servicehost.Manager
+	keeper       agentServiceKeeper // keeps the agent's interfaces across restarts (agentservices.go)
+	fwRoutes     []framework.Route  // framework-declared routes (see framework.RouteProvider); nil ⇒ every framework path 404s
 
 	readSettings        SettingsReader
 	credentials         CredentialService
@@ -109,18 +104,7 @@ type Server struct {
 	// merge is /_seal/merge (merge.go).
 	merge mergeRoute
 
-	// Stateful-door conversation binding (framework.ConversationSession),
-	// wired by main.go only for adapters that hold the conversation
-	// server-side. Applied ONLY to the synthesized responses door's upstream
-	// calls — the transparent /v1/chat/completions door stays stateless.
-	conversationHeaders func() map[string]string
-	observeConversation func(sent map[string]string, resp http.Header)
-	// conversationHistory, when set, replaces CLIENT-sent history on the
-	// stateful door: prior turns come from the adapter (none when the harness
-	// replays its own session), the client's input supplies only the current
-	// turn.
-	conversationHistory func(ctx context.Context) ([]ConversationTurn, error)
-	applySession        SessionSettingsApplier
+	applySession SessionSettingsApplier
 
 	// seat is the single active owner client (see occupancy.go).
 	seat occupantSeat
@@ -210,7 +194,7 @@ func (s *Server) SetLiveOwner(r OwnerResolver) {
 // The framework adapter is attached later via SetAdapter, once the chain
 // bootstrap has resolved which framework this agent is.
 func New(agent *state.Agent, publicURL string) *Server {
-	return &Server{agent: agent, publicURL: publicURL, synth: newSynthHub()}
+	return &Server{agent: agent, publicURL: publicURL}
 }
 
 // SetAdapter late-binds the resolved framework adapter and derives the
@@ -221,12 +205,12 @@ func New(agent *state.Agent, publicURL string) *Server {
 //     catch-all proxy forwards (everything else 404s — fail-closed). Framework
 //     routes are never signed; only agent-registered /api/* services are.
 //
-// Called once by main after the on-chain framework binding names the
-// adapter. Handlers read under the lock.
+// Called once by main after the chain bootstrap (Phase 2). Handlers read
+// under the lock.
 //
-// Service exposure is no longer per-adapter: agents register services
-// with sealed over POST $SEAL_SIGN_SOCK/services (see services.go), and
-// /hello is built from that registry — no framework-designated manifest.
+// Agents register services with sealed over POST $SEAL_SIGN_SOCK/services
+// (see services.go), and /hello is built from that registry — no
+// framework-designated manifest.
 func (s *Server) SetAdapter(fw framework.Framework) {
 	agentLogPath := ""
 	if p, ok := fw.(framework.SubprocessLogProvider); ok {
@@ -240,7 +224,6 @@ func (s *Server) SetAdapter(fw framework.Framework) {
 	s.adapter = fw
 	s.agentLogPath = agentLogPath
 	s.fwRoutes = fwRoutes
-	s.strictServices = fw.Name() == "0g-harness" || fw.Name() == "dsh"
 	s.mu.Unlock()
 	if len(fwRoutes) == 0 {
 		logger.Logf("proxy: adapter %q declares no routes; only agent /api/* services are reachable (all other paths 404)", fw.Name())
@@ -297,37 +280,14 @@ func (s *Server) translateBearer(r *http.Request) bool {
 func (s *Server) frameworkRoutesForHello() []report.Route {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]report.Route, 0, len(s.fwRoutes)+1)
-	native := false
-	hasChat := false
+	out := make([]report.Route, 0, len(s.fwRoutes))
 	for _, rt := range s.fwRoutes {
-		if rt.Kind == "responses" {
-			native = true
-		}
-		if strings.HasPrefix("/v1/chat/completions", rt.Prefix) {
-			hasChat = true
-		}
 		out = append(out, report.Route{
 			Prefix:      rt.Prefix,
 			Kind:        rt.Kind,
 			Auth:        rt.Auth,
 			Signed:      false,
 			Description: rt.Description,
-		})
-	}
-	// Advertise the synthesized long-task surface (responses.go) when the
-	// adapter has a chat route but no native Responses one — the SDK picks
-	// its transport off this kind.
-	if hasChat && !native {
-		out = append(out, report.Route{
-			Prefix: "/v1/responses",
-			Kind:   "responses",
-			Auth:   "bearer",
-			Signed: false,
-			// The same sentence as the native ones (prime, 0g-harness): /hello
-			// is public and says what the route is for; how it works is
-			// responses.go and ARCHITECTURE.md's route table.
-			Description: "The same chat, with replies that keep running when the connection drops.",
 		})
 	}
 	return out
@@ -694,7 +654,7 @@ func (s *Server) resolveOwner(ctx context.Context, cached string) (string, bool)
 }
 
 // handleAuth hands the framework-specific control-UI credential (e.g. the
-// openclaw gateway token) to a verified owner. Validates an owner EIP-191
+// 0g-harness owner bearer token) to a verified owner. Validates an owner EIP-191
 // signature (tag "0GSealAuth", audience-bound — see verifyOwnerSig / issue #62)
 // and confirms the recovered signer equals the on-chain NFT owner cached at
 // bootstrap.
@@ -746,7 +706,9 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 // ── Catch-all reverse proxy ─────────────────────────────────────────────────
 
 func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
-	if managedServicePath(r.URL.Path) && s.isolatedServicePolicy() {
+	// Isolated service hosting owns the managed namespace: a failed host
+	// bootstrap keeps it closed, while the agent's other API routes remain.
+	if managedServicePath(r.URL.Path) {
 		if _, audit := r.URL.Query()["sealed-release"]; audit {
 			s.handleServiceRelease(w, r)
 			return
@@ -774,21 +736,6 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// log reads, stream re-attach) and headerless callers pass untouched —
 	// reading never steals the seat, and the check protects mutation only.
 	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/") && !s.occupancyGate(w, r) {
-		return
-	}
-
-	// Long-task surface: when the adapter serves no native Responses route
-	// (openclaw, hermes — see responses.go for why theirs don't qualify), the
-	// proxy synthesizes /v1/responses* in front of the framework's own
-	// chat/completions. Checked before route matching: the adapters' declared
-	// "/v1/" prefix would otherwise forward these paths to a server that
-	// 404s them or gives them connection-coupled semantics.
-	if strings.HasPrefix(r.URL.Path, "/v1/responses") && !s.nativeResponsesDeclared() {
-		chatUpstream := upstream
-		if rt, ok := s.matchFrameworkRoute("/v1/chat/completions"); ok && rt.Backend != "" {
-			chatUpstream = rt.Backend
-		}
-		s.handleSynthResponses(w, r, chatUpstream)
 		return
 	}
 
