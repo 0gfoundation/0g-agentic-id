@@ -410,7 +410,8 @@ test('shell: an agent without an agentId shows its sealId prefix and is not star
   const att = await mockAttestor();
   try {
     const r = await run([], { AGENTIC_ATTESTOR_URL: att.url, AGENTIC_PRIVATE_KEY: KEY }, 'list\nstart 0x0025786d4d\nreset 0x0025786d4d\nuse 0x0025786d4d\nquit\n');
-    assert.match(r.stdout, /^\* 0x0025786d4d\s+deploying/m, r.stdout);
+    // `list` lists yours alone: no ownership marks; the running first.
+    assert.match(r.stdout, /^ {2}42 +running[^\n]*\n {2}0x0025786d4d\s+deploying/m, r.stdout);
     assert.match(r.stdout, /> start 0x0025786d4d\nagent 0x0025786d4d is still deploying — `list` shows when it is up/);
     assert.match(r.stdout, /> reset 0x0025786d4d\nagent 0x0025786d4d is still deploying — `list` shows when it is up/);
     assert.match(r.stdout, /error: agent 0x0025786d4d has no agentId yet — it is still being minted/);
@@ -428,12 +429,11 @@ test('shell: list with no or no-answer attestor says that, without the ownership
   assert.match(down.stdout, /ack +\(the attestor did not answer\)/, 'the banner says which read failed');
 });
 
-test('shell: an unknown word guesses the command and the list wraps at 80', async () => {
-  const r = await run([], {}, 'lsit\nquit\n');
-  assert.match(r.stdout, /unknown command: lsit — did you mean `list`\?/);
-  const block = r.stdout.slice(r.stdout.indexOf('unknown command'));
-  assert.ok(block.split('\n').every((l) => cps(l) <= 80), block);
-  assert.match(block, /doctor · providers · releases/);
+test('shell: an unknown word guesses the command, on one line', async () => {
+  const r = await run([], {}, 'lsit\nzzzzzz\nquit\n');
+  assert.match(r.stdout, /unknown command: lsit — did you mean `list`\? · `help` lists the commands\n/);
+  assert.match(r.stdout, /unknown command: zzzzzz · `help` lists the commands\n/);
+  assert.doesNotMatch(r.stdout, /doctor · providers · releases/, 'not every command again');
 });
 
 test('shell: login checks the URL and the key before saving them, and asks again', async () => {

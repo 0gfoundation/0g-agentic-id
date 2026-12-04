@@ -20,6 +20,7 @@
  */
 import type * as readline from 'node:readline';
 import type { Writable } from 'node:stream';
+import type { AgentActivityDetail } from '../AgentClient';
 import { cleanCell, cleanStream } from './commands/cells';
 
 /** The prompt of a message's next line. */
@@ -47,8 +48,14 @@ export interface TurnView {
   refresh(): void;
   /** Said after the status line's time (` · Esc to stop`) by a view whose prompt does not say it. */
   readonly stopHint?: string;
-  /** An activity label of the turn ("tool/call bash"), for a view that sums up the turn's tool calls. */
-  activity?(label: string): void;
+  /** An activity label of the turn ("tool/call bash") and what the agent says of it (0g-harness: the call's id, arguments, result), for a view that shows the turn's tool calls. */
+  activity?(label: string, detail?: AgentActivityDetail): void;
+  /** The agent's text, for a view that lays it out itself (the Ink view: Markdown after `⏺ `); without it the reply goes through write() after `agent> `. */
+  reply?(text: string): void;
+  /** The word this turn's status row shows while the model thinks or writes (turnWords.ts), for a view that has one. */
+  readonly word?: string;
+  /** The output tokens written so far (`↓ 10.9k tokens`), for a view that says them on its own status row. */
+  tokens?(text: string): void;
   /** The turn is over: the region and its prompt go, the reply's unfinished
    *  line is left as written (no line break). */
   end(): void;

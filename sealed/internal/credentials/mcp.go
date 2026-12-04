@@ -124,6 +124,18 @@ func (s *Store) StartLogin(ctx context.Context, name, redirectURI string) (strin
 		return "", loginErr("%s", cerr.Message)
 	}
 	s.mu.Lock()
+	web := s.defs[name] != nil && s.defs[name].Browser != nil
+	s.mu.Unlock()
+	if web {
+		// A web login: the owner logs in in the agent's browser, on its
+		// standby page, which is on this agent's public origin.
+		u, err := url.Parse(redirectURI)
+		if err != nil || u.Host == "" {
+			return "", loginErr("this agent has no public address for the standby page")
+		}
+		return s.startBrowserLogin(ctx, name, u.Scheme+"://"+u.Host)
+	}
+	s.mu.Lock()
 	def, gen := s.defs[name], s.gen
 	s.mu.Unlock()
 	if def == nil || def.MCP == nil {
@@ -496,6 +508,10 @@ func (s *Store) Disconnect(ctx context.Context, name string) (revoked bool, note
 	s.mu.Lock()
 	def, raw, owner, gen := s.defs[name], s.values[name], s.owner, s.gen
 	s.mu.Unlock()
+	if def != nil && def.Browser != nil {
+		note, err := s.disconnectBrowser(ctx, name, def, raw, owner, gen)
+		return false, note, err
+	}
 	if def == nil || def.MCP == nil {
 		return false, "", loginErr("no login entry named %q", name)
 	}
@@ -836,6 +852,11 @@ func resourceMetadataParam(h string) string {
 // usableValue is what an entry's value is to everything but the login code:
 // a login entry's access token, not its stored login state.
 func usableValue(def *Definition, raw []byte) []byte {
+	if def != nil && def.Browser != nil {
+		// The browser's login state is the browser's (Reveal): no template
+		// or client secret stands for it.
+		return nil
+	}
 	if def == nil || def.MCP == nil {
 		return raw
 	}

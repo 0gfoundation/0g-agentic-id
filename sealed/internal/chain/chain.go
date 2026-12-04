@@ -148,11 +148,18 @@ func (c *Client) GetAgentIdBySealId(ctx context.Context, sealID32 [32]byte) (*bi
 
 // IntelligentDatasOf reads the agent's iData array.
 func (c *Client) IntelligentDatasOf(ctx context.Context, agentID *big.Int) ([]IntelligentData, error) {
+	return c.IntelligentDatasOfAt(ctx, agentID, nil)
+}
+
+// IntelligentDatasOfAt reads the agent's iData array as it was at block (nil:
+// the latest block). A block in the past needs a node that keeps that
+// block's state.
+func (c *Client) IntelligentDatasOfAt(ctx context.Context, agentID, block *big.Int) ([]IntelligentData, error) {
 	data, err := c.abi.Pack("intelligentDatasOf", agentID)
 	if err != nil {
 		return nil, err
 	}
-	out, err := c.eth.CallContract(ctx, ethereum.CallMsg{To: &c.contract, Data: data}, nil)
+	out, err := c.eth.CallContract(ctx, ethereum.CallMsg{To: &c.contract, Data: data}, block)
 	if err != nil {
 		return nil, err
 	}
@@ -190,21 +197,9 @@ func (c *Client) OwnerOf(ctx context.Context, agentID *big.Int) (common.Address,
 // for legacy callers that prefer the lookup shape; ordering can be
 // recovered from intelligentDatasOf if needed.
 func (c *Client) SealedKeysOf(ctx context.Context, tokenID *big.Int) (map[[32]byte][]byte, error) {
-	data, err := c.abi.Pack("sealedKeysOf", tokenID)
+	keys, err := c.SealedKeysListAt(ctx, tokenID, nil)
 	if err != nil {
-		return nil, fmt.Errorf("pack sealedKeysOf: %w", err)
-	}
-	out, err := c.eth.CallContract(ctx, ethereum.CallMsg{To: &c.contract, Data: data}, nil)
-	if err != nil {
-		return nil, fmt.Errorf("call sealedKeysOf: %w", err)
-	}
-	res, err := c.abi.Unpack("sealedKeysOf", out)
-	if err != nil || len(res) == 0 {
-		return nil, fmt.Errorf("unpack sealedKeysOf: %v", err)
-	}
-	keys, ok := res[0].([][]byte)
-	if !ok {
-		return nil, fmt.Errorf("sealedKeysOf return type: %T", res[0])
+		return nil, err
 	}
 
 	// Pair positionally with intelligentDatasOf to produce the lookup map.
@@ -220,6 +215,29 @@ func (c *Client) SealedKeysOf(ctx context.Context, tokenID *big.Int) (map[[32]by
 		result[e.DataHash] = keys[i]
 	}
 	return result, nil
+}
+
+// SealedKeysListAt reads sealedKeysOf(tokenID) as it was at block (nil: the
+// latest block), positionally: element i pairs with intelligentDatasOf[i]
+// read at the same block.
+func (c *Client) SealedKeysListAt(ctx context.Context, tokenID, block *big.Int) ([][]byte, error) {
+	data, err := c.abi.Pack("sealedKeysOf", tokenID)
+	if err != nil {
+		return nil, fmt.Errorf("pack sealedKeysOf: %w", err)
+	}
+	out, err := c.eth.CallContract(ctx, ethereum.CallMsg{To: &c.contract, Data: data}, block)
+	if err != nil {
+		return nil, fmt.Errorf("call sealedKeysOf: %w", err)
+	}
+	res, err := c.abi.Unpack("sealedKeysOf", out)
+	if err != nil || len(res) == 0 {
+		return nil, fmt.Errorf("unpack sealedKeysOf: %v", err)
+	}
+	keys, ok := res[0].([][]byte)
+	if !ok {
+		return nil, fmt.Errorf("sealedKeysOf return type: %T", res[0])
+	}
+	return keys, nil
 }
 
 // Update calls AgenticID.update(tokenId, newDatas, sealedKeys) using
@@ -335,6 +353,20 @@ func (c *Client) BalanceAndGasPrice(ctx context.Context, addr common.Address) (*
 		return nil, nil, fmt.Errorf("suggest gas price: %w", err)
 	}
 	return balance, price, nil
+}
+
+// HasPendingTx reports whether addr has a transaction the node holds but
+// has not mined: its pending nonce is past its mined one.
+func (c *Client) HasPendingTx(ctx context.Context, addr common.Address) (bool, error) {
+	pending, err := c.eth.PendingNonceAt(ctx, addr)
+	if err != nil {
+		return false, fmt.Errorf("pending nonce of %s: %w", addr.Hex(), err)
+	}
+	mined, err := c.eth.NonceAt(ctx, addr, nil)
+	if err != nil {
+		return false, fmt.Errorf("nonce of %s: %w", addr.Hex(), err)
+	}
+	return pending > mined, nil
 }
 
 // TrustRegistry reads AgenticID.trustRegistry(): the contract that holds the

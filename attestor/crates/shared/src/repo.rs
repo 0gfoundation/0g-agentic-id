@@ -19,6 +19,44 @@ use std::sync::Arc;
 /// needs to be unique within this app's Postgres instance.
 const SCHEMA_BOOTSTRAP_LOCK_ID: i64 = 0x4154_5445_5354_5452; // "ATTESTR"
 
+/// Advisory lock id of the clone lineage backfill (worker `lineage.rs`):
+/// one worker process runs it at a time.
+pub const LINEAGE_BACKFILL_LOCK_ID: i64 = 0x4154_5445_4c49_4e45; // "ATTELINE"
+
+/// A session advisory lock held on a connection of its own, detached from
+/// the pool: no transaction stays open while it is held, and no pooled
+/// connection is kept from other work. `release` ends it; so does the
+/// connection closing (the lock dropped, the process gone).
+pub struct SessionLock {
+    conn: sqlx::PgConnection,
+    id: i64,
+}
+
+impl SessionLock {
+    pub async fn release(mut self) {
+        let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(self.id)
+            .execute(&mut self.conn)
+            .await;
+        let _ = sqlx::Connection::close(self.conn).await;
+    }
+}
+
+/// Takes the session advisory lock `id` when no other process holds it
+/// (`None` when one does). For work that must run in one process at a time.
+pub async fn try_session_lock(pool: &PgPool, id: i64) -> anyhow::Result<Option<SessionLock>> {
+    let mut conn = pool.acquire().await?.detach();
+    let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        .bind(id)
+        .fetch_one(&mut conn)
+        .await?;
+    if !got {
+        let _ = sqlx::Connection::close(conn).await;
+        return Ok(None);
+    }
+    Ok(Some(SessionLock { conn, id }))
+}
+
 /// Connect + bootstrap schema.
 /// Uses `raw_sql` so multi-statement `schema.sql` isn't prepared as a single
 /// statement (Postgres rejects that with "cannot insert multiple commands
@@ -1952,6 +1990,47 @@ mod settings_retry_tests {
             if url.contains('?') { '&' } else { '?' },
             hex::encode(rand::random::<[u8; 8]>())
         )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_try_session_lock_lets_one_process_in_at_a_time() {
+        // Two pools stand for two worker processes.
+        let a = connect(&test_database_url()).await.unwrap();
+        let b = connect(&test_database_url()).await.unwrap();
+        let held = try_session_lock(&a, LINEAGE_BACKFILL_LOCK_ID)
+            .await
+            .unwrap()
+            .expect("the first takes it");
+        assert!(
+            try_session_lock(&b, LINEAGE_BACKFILL_LOCK_ID)
+                .await
+                .unwrap()
+                .is_none(),
+            "the second does not while the first holds it"
+        );
+        held.release().await;
+        let again = try_session_lock(&b, LINEAGE_BACKFILL_LOCK_ID)
+            .await
+            .unwrap();
+        assert!(again.is_some(), "free again once released");
+        // A holder that goes away without releasing (its connection closes)
+        // frees it too.
+        drop(again);
+        let mut after_drop = None;
+        for _ in 0..50 {
+            after_drop = try_session_lock(&a, LINEAGE_BACKFILL_LOCK_ID)
+                .await
+                .unwrap();
+            if after_drop.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            after_drop.is_some(),
+            "free again once the holder's connection closed"
+        );
     }
 
     #[tokio::test]

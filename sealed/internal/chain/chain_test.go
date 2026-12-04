@@ -18,6 +18,7 @@ import (
 type rpcStub struct {
 	code    string // eth_getCode result
 	call    string // eth_call result ("" ⇒ revert error)
+	callErr string // eth_call fails with this message (not a revert) when set
 	gotCall json.RawMessage
 }
 
@@ -38,7 +39,9 @@ func (s *rpcStub) serve(t *testing.T) string {
 			resp["result"] = s.code
 		case "eth_call":
 			s.gotCall = req.Params[0]
-			if s.call == "" {
+			if s.callErr != "" {
+				resp["error"] = map[string]any{"code": -32000, "message": s.callErr}
+			} else if s.call == "" {
 				resp["error"] = map[string]any{"code": 3, "message": "execution reverted"}
 			} else {
 				resp["result"] = s.call

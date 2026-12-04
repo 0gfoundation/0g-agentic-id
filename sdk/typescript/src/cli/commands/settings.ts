@@ -26,7 +26,7 @@ import { explainError } from '../plain';
 import { emitOk, note, print } from '../envelope';
 import { parseAgentRef, type AgentRef } from '../ref';
 import {
-  VERSION_KEYS, applyAssignments, assertModelFitsFramework, touchesModel, assertModelPresent, assertSubagentDefaultOffered, assertOthersFitFramework, assertVersionsFitFramework,
+  VERSION_KEYS, applyAssignments, fillSubagentModels, assertModelFitsFramework, touchesModel, assertModelPresent, assertSubagentDefaultOffered, assertOthersFitFramework, assertVersionsFitFramework,
   isHarnessFramework, renderListedVersions, renderSettings, renderVersionsLine, settingsArgs,
 } from '../settings';
 import { SettingsConflictError } from '../../Settings';
@@ -128,6 +128,9 @@ export async function run(ctx: CommandContext): Promise<void> {
   // container cannot boot from and last-known-good cannot cover; a model
   // that cannot call tools fails every turn of a tool-driven framework.
   assertModelPresent(next, current !== null);
+  // Subagents turned on with no models named: the main model's fast sibling, which the agent may pick per helper.
+  const filled = await fillSubagentModels(current, next, (provider) => ag.agent.listModelCaps({ provider }));
+  if (filled) note(filled);
   assertSubagentDefaultOffered(next);
   await assertModelFitsFramework(assignments, next, await frameworkOf(ctx.env.attestorUrl, sealId), (provider) => ag.agent.listModelCaps({ provider }));
   const base = await runningServeBase(ctx.env.attestorUrl, sealId);

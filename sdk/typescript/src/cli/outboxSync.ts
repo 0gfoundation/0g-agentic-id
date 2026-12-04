@@ -55,6 +55,15 @@ export interface OutboxSync {
   unseen(): number;
   /** `/files` listed these: not new any more. */
   listed(files: readonly AgentFile[]): void;
+  /** Files on the agent's outbox at the last check (saved ones are taken off it): what the files drawer lists. */
+  waiting(): number;
+  /**
+   * Save this one now (the owner chose it in the files drawer) to {@link dir}
+   * and take it off the agent's disk once the copy here is what the listing
+   * described. Resolves to where it is; rejects with why it could not be
+   * saved (too large, the download failed).
+   */
+  save(f: AgentFile): Promise<string>;
   /** The recorded path of the most recently saved revision, if its bytes still match. */
   savedPath(name: string): string | undefined;
   /** Where files are saved. */
@@ -81,6 +90,7 @@ export function makeOutboxSync(o: {
   const reported = new Set<string>();
   const shown = new Set<string>();
   let unseen: AgentFile[] = [];
+  let onAgent = 0;
   let running: Promise<OutboxEvent[]> | null = null;
   let canRemove = !!o.remove;
   const now = o.now ?? Date.now;
@@ -113,8 +123,27 @@ export function makeOutboxSync(o: {
     } catch { failed(key); }
   }
 
+  /** Download `f`, keep it in `dir` (an identical copy there is reused), record it, and remove it from the agent when what came down is what the listing described. */
+  async function saveOne(f: AgentFile): Promise<{ path: string; fresh: boolean; got: number }> {
+    const bytes = await o.download(f.name);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    mkdirSync(dir, { recursive: true });
+    const have = sameFile(dir, f.name, bytes.length, sha256);
+    const path = have ?? saveDownload(bytes, f.name, dir);
+    const saved = { bytes: bytes.length, mtime: f.mtime, sha256, path };
+    // Persist the receipt before acknowledging. A failed write leaves the
+    // remote available and the next check can reuse the local bytes.
+    writeIndex(indexFile, f.name, saved);
+    index[f.name] = saved;
+    // The owner has it: take it off the agent's disk, unless what came
+    // down is not what the listing described (it changed meanwhile).
+    if (bytes.length === f.bytes && (!f.sha256 || f.sha256 === sha256)) await removeSaved(f);
+    return { path, fresh: !have, got: bytes.length };
+  }
+
   async function run(): Promise<OutboxEvent[]> {
-    const files = (await o.list()).reverse(); // oldest first
+    const files = [...(await o.list())].reverse(); // oldest first (a copy: the caller's listing stays as it was)
+    onAgent = files.length;
     const present = new Set(files.map(version));
     for (const key of reported) if (!present.has(key)) reported.delete(key);
     for (const key of shown) if (!present.has(key)) shown.delete(key);
@@ -138,21 +167,9 @@ export function makeOutboxSync(o: {
         continue;
       }
       try {
-        const bytes = await o.download(f.name);
-        const sha256 = createHash('sha256').update(bytes).digest('hex');
-        mkdirSync(dir, { recursive: true });
-        const have = sameFile(dir, f.name, bytes.length, sha256);
-        const path = have ?? saveDownload(bytes, f.name, dir);
-        const saved = { bytes: bytes.length, mtime: f.mtime, sha256, path };
-        // Persist the receipt before acknowledging. A failed write leaves the
-        // remote available and the next check can reuse the local bytes.
-        writeIndex(indexFile, f.name, saved);
-        index[f.name] = saved;
+        const { path, fresh, got } = await saveOne(f);
         retries.delete(key);
-        if (!have) events.push({ kind: 'saved', name: f.name, bytes: bytes.length, path });
-        // The owner has it: take it off the agent's disk, unless what came
-        // down is not what the listing described (it changed meanwhile).
-        if (bytes.length === f.bytes && (!f.sha256 || f.sha256 === sha256)) await removeSaved(f);
+        if (fresh) events.push({ kind: 'saved', name: f.name, bytes: got, path });
       } catch (e) {
         failed(key);
         if (!reported.has(version(f))) events.push({ kind: 'failed', name: f.name, bytes: f.bytes, error: (e as Error).message });
@@ -169,8 +186,17 @@ export function makeOutboxSync(o: {
       return running;
     },
     unseen: () => unseen.filter((f) => !shown.has(version(f))).length,
+    waiting: () => onAgent,
     listed(files) {
       for (const f of files) shown.add(version(f));
+    },
+    async save(f) {
+      if (f.bytes > DOWNLOAD_MAX_BYTES) throw new Error(`too large to download here (${f.bytes} bytes)`);
+      const { path } = await saveOne(f);
+      onAgent = Math.max(0, onAgent - 1);
+      shown.add(version(f));
+      unseen = unseen.filter((x) => version(x) !== version(f));
+      return path;
     },
     savedPath(name) {
       return verifiedPath(dir, readIndex(indexFile)[name]);

@@ -18,6 +18,9 @@ import (
 // retired framework's roles converted (Phase C). What EvolutionFor returns
 // afterwards is what the agent's first commit writes on chain.
 
+// The converter writes through this adapter (sealed legacy_migration.go).
+var _ legacy.Target = (*Adapter)(nil)
+
 type convRole struct {
 	name  string
 	leaf  string

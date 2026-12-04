@@ -45,6 +45,8 @@ harness 做三件事:
 
 harness 可以请 sealed 重启它(签名 socket 上的 `POST /harness/restart`):sealed 停掉进程,再从它当前要运行的包启动(`../../LAYERS.zh.md` §5.3)。启动时,agent 在上次提交之后改过的人设(`APPEND_SYSTEM.md`)、`skills/`、`memory/` 和 `memory-public/` 会保留,前提是链上仍是这个容器上次提交的内容(`../../LAYERS.zh.md` §3)。
 
+sealed 自己也用任务路由,做克隆的 upstream 合并(`tasks.go`,`framework.TaskRunner`;`../../ARCHITECTURE.zh.md` §5,*Upstream 合并*):它创建任务 `task-merge-<merge_id>`,工作区在 `~/tasks/merge-<merge_id>`,结果工具是 `raise_question` 和 `report_complete`;不写记忆;一直读到 done、failed 或 archived(needs-input 时等 owner 回答)。以下情况把任务归档、合并记为失败:任务停在 idle 却没有报告(owner 取消了，或这次运行没交报告就结束了)、30 分钟读不到任务、合并途中 sealed 重启过。`RemoveEntry`(`framework.EntryRemover`)删除一个合并单元:一个 skill 或记忆文件、一个 skill 目录,或把人设恢复为空。
+
 ## 当前组合
 
 **挂了这些:**

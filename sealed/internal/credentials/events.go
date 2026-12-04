@@ -14,7 +14,15 @@ type Event struct {
 	Name      string `json:"name,omitempty"`
 	AuthReqID string `json:"auth_req_id,omitempty"`
 	Status    string `json:"status,omitempty"`
-	Time      int64  `json:"ts"`
+	// Login and Sites: a "browser_login" event asks the agent's browser to
+	// hand itself to the owner for a login to these sites; it answers with
+	// its standby link (POST /credentials/browser/handoff). A
+	// "browser_saved" event says the owner sent a login from their own
+	// browser: the browser reveals and installs it, and ends the hand-off
+	// of that owner login (Login, when one was waiting).
+	Login string   `json:"login,omitempty"`
+	Sites []string `json:"sites,omitempty"`
+	Time  int64    `json:"ts"`
 }
 
 const eventKeep = 256

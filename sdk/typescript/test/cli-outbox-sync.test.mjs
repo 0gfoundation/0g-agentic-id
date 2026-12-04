@@ -295,3 +295,30 @@ test('a saved outbox file is removed from the agent, once it matches; an older r
   assert.equal(tries, 1);
   for (const h of [home, home2, home3]) rmSync(h, { recursive: true, force: true });
 });
+
+test('the files drawer saves the chosen one with saving off: to the agent folder, off the agent, not counted again; too large refused', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'outbox-pick-'));
+  const body = new TextEncoder().encode('chosen body');
+  const digest = createHash('sha256').update(body).digest('hex');
+  const files = [
+    { name: 'chosen.txt', bytes: body.length, mtime: '2026-12-02T10:00:00Z', sha256: digest },
+    { name: 'huge.bin', bytes: DOWNLOAD_MAX_BYTES + 1, mtime: '2026-12-02T10:01:00Z' },
+  ];
+  const removed = [];
+  const sync = makeOutboxSync({
+    agentId: '625', home,
+    list: async () => files,
+    download: async () => body,
+    auto: () => false,
+    remove: async (name, d) => { removed.push([name, d]); return 'deleted'; },
+  });
+  await sync.check();
+  assert.equal(sync.unseen(), 2);
+  const path = await sync.save(files[0]);
+  assert.equal(path, join(home, 'agentdna', '625', 'outbox', 'chosen.txt'));
+  assert.equal(readFileSync(path, 'utf8'), 'chosen body');
+  assert.deepEqual(removed, [['chosen.txt', digest]]);
+  assert.equal(sync.unseen(), 1);
+  await assert.rejects(sync.save(files[1]), /too large/);
+  rmSync(home, { recursive: true, force: true });
+});

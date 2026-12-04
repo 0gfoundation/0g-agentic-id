@@ -70,6 +70,7 @@ mime
 mime/multipart
 net
 net/http
+net/http/cookiejar
 net/http/httptrace
 net/http/httputil
 net/http/pprof

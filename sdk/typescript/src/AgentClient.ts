@@ -42,18 +42,20 @@ export function plainText(s: string): string {
 export function activityDetail(ev: unknown): AgentActivityDetail | undefined {
   if (!ev || typeof ev !== 'object') return undefined;
   const e = ev as Record<string, unknown>;
-  const text = (v: unknown): AgentStepText | undefined => {
+  // A result keeps its line breaks (each line cleaned); arguments are one line.
+  const text = (v: unknown, lines = false): AgentStepText | undefined => {
     if (!v || typeof v !== 'object') return undefined;
     const t = v as { text?: unknown; chars?: unknown; truncated?: unknown };
     if (typeof t.text !== 'string') return undefined;
-    return { text: plainText(t.text), chars: typeof t.chars === 'number' ? t.chars : t.text.length, ...(t.truncated === true ? { truncated: true as const } : {}) };
+    const clean = lines ? t.text.replace(/\r\n?/g, '\n').split('\n').map(plainText).join('\n') : plainText(t.text);
+    return { text: clean, chars: typeof t.chars === 'number' ? t.chars : t.text.length, ...(t.truncated === true ? { truncated: true as const } : {}) };
   };
   const d: AgentActivityDetail = {};
   if (typeof e.tool === 'string') d.tool = plainText(e.tool);
   if (typeof e.call_id === 'string') d.callId = plainText(e.call_id);
   const args = text(e.arguments);
   if (args) d.arguments = args;
-  const r = text(e.result);
+  const r = text(e.result, true);
   if (r) d.result = { ...r, is_error: (e.result as { is_error?: unknown }).is_error === true };
   return Object.keys(d).length ? d : undefined;
 }
@@ -237,6 +239,36 @@ export interface AgentSession {
   created_at: number;
   updated_at: number;
   forked_from?: string;
+}
+
+/** One message of a session's conversation ({@link AgentClient.sessionMessages}). */
+export interface AgentSessionMessage {
+  /** Its place in the session's log: page back with `before`. */
+  seq: number;
+  /** user: a message the owner wrote; assistant: a turn's answer (the last text it wrote; with `tools`, every text it wrote); tool: one of its tool calls (with `tools`). */
+  role: 'user' | 'assistant' | 'tool';
+  /** When it was written, unix seconds. */
+  at?: number;
+  turn?: number;
+  /** Its text, control characters removed (line breaks kept), cut at `maxChars`; '' for a tool call. */
+  text: string;
+  /** The whole text's length; `truncated` when `text` is cut. */
+  chars: number;
+  truncated?: boolean;
+  /** Images the owner's message carried. */
+  images?: number;
+  /** A tool call: the tool, its arguments as the agent wrote them, and what came back (none yet: no `result`); each cut short. */
+  tool?: string;
+  arguments?: AgentStepText;
+  result?: AgentStepText & { is_error: boolean };
+}
+
+/** A page of a session's conversation, oldest first ({@link AgentClient.sessionMessages}). */
+export interface AgentSessionMessages {
+  session: string;
+  data: AgentSessionMessage[];
+  /** Older messages exist: ask again with `before` = the first one's `seq`. */
+  has_more: boolean;
 }
 
 /** What {@link AgentClient.promptSession} did with a message. */
@@ -840,6 +872,19 @@ export interface AgentClient {
   promptSession?(id: string, text: string, opts?: { mode?: 'next' | 'steer'; thinking?: 'low' | 'high' | 'max' }): Promise<SessionPromptResult>;
   /** Stop a session's running turn. Present with {@link sessions}. */
   cancelSession?(id: string): Promise<{ cancelled: string | null; session: string }>;
+  /**
+   * A session's conversation so far, from its log on the agent's disk: what
+   * the owner wrote and each turn's answer, oldest first: the newest `limit`
+   * (20 by default, at most 200), before seq `before` when given, each text
+   * cut at `maxChars` (4000 by default). The harness's own notes and the
+   * turns the agent opened itself are not in it. With `tools`, the turns'
+   * tool calls are in it too, each where it was made (role `tool`: its
+   * arguments and result cut short, as a live activity event has them), and
+   * every text the agent wrote between them (an older 0g-harness leaves
+   * them out). `null` from a runtime without the route (0g-harness before
+   * session messages). Present with {@link sessions}.
+   */
+  sessionMessages?(id: string, opts?: { limit?: number; before?: number; maxChars?: number; tools?: boolean }): Promise<AgentSessionMessages | null>;
   /**
    * Hand the agent a task (0g-harness, zgh's task model): it runs in a
    * session and workspace of its own and ends each run with an outcome
@@ -1759,6 +1804,46 @@ export function makeAgentClient(params: {
     client.createSession = async (opts = {}) => clean(await postJSON<AgentSession>('createSession', sessionsBase, opts));
     client.promptSession = (id, text, opts = {}) => postJSON<SessionPromptResult>('promptSession', `${sid(id)}/prompt`, { text, ...(opts.mode ? { mode: opts.mode } : {}), ...(opts.thinking ? { reasoning_effort: opts.thinking } : {}) });
     client.cancelSession = (id) => postJSON<{ cancelled: string | null; session: string }>('cancelSession', `${sid(id)}/cancel`);
+    client.sessionMessages = async (id, opts = {}) => {
+      const q = new URLSearchParams();
+      if (opts.limit !== undefined) q.set('limit', String(opts.limit));
+      if (opts.before !== undefined) q.set('before', String(opts.before));
+      if (opts.maxChars !== undefined) q.set('max_chars', String(opts.maxChars));
+      if (opts.tools) q.set('tools', '1');
+      const qs = q.toString();
+      const r = await doFetch(`${sid(id)}/messages${qs ? `?${qs}` : ''}`);
+      const text = await r.text();
+      // An older runtime does not have it: an older 0g-harness answers its
+      // catch-all 404 ("no route for …"), an older sealed its own ("404 page
+      // not found", the path not among the endpoints it forwards).
+      if (r.status === 404 && /no route|404 page not found/i.test(text)) return null;
+      if (!r.ok) throw new Error(`sessionMessages: HTTP ${r.status}: ${plainText(text)}`);
+      const j = JSON.parse(text) as { session?: string; data?: AgentSessionMessage[]; has_more?: boolean };
+      const lines = (t: unknown): string => String(t ?? '').replace(/\r\n?/g, '\n').split('\n').map(plainText).join('\n');
+      return {
+        session: typeof j.session === 'string' ? j.session : id,
+        has_more: !!j.has_more,
+        data: (Array.isArray(j.data) ? j.data : [])
+          .filter((m) => m && (m.role === 'user' || m.role === 'assistant' || m.role === 'tool') && typeof m.seq === 'number')
+          .map((m) => {
+            const field = (v: unknown, keep: boolean): AgentStepText | undefined => {
+              if (!v || typeof v !== 'object' || typeof (v as AgentStepText).text !== 'string') return undefined;
+              const t = v as AgentStepText;
+              return { text: keep ? lines(t.text) : plainText(t.text), chars: typeof t.chars === 'number' ? t.chars : t.text.length, ...(t.truncated ? { truncated: true as const } : {}) };
+            };
+            if (m.role !== 'tool') return { ...m, text: lines(m.text) };
+            const args = field(m.arguments, false);
+            const res = field(m.result, true);
+            return {
+              seq: m.seq, role: 'tool' as const, text: '', chars: 0,
+              ...(typeof m.at === 'number' ? { at: m.at } : {}), ...(typeof m.turn === 'number' ? { turn: m.turn } : {}),
+              ...(typeof m.tool === 'string' ? { tool: plainText(m.tool) } : {}),
+              ...(args ? { arguments: args } : {}),
+              ...(res ? { result: { ...res, is_error: (m.result as { is_error?: unknown }).is_error === true } } : {}),
+            };
+          }),
+      };
+    };
   }
 
   // zgh-style tasks: /v1/tasks with the `task-feed` kind beside it (an older
