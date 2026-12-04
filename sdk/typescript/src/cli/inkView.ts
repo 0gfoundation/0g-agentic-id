@@ -506,6 +506,10 @@ function oneLine(text: string): string {
   return lines.length > 1 ? `${lines[0]} (+${lines.length - 1} line${lines.length === 2 ? '' : 's'})` : lines[0];
 }
 
+/** The mark before the first row of the shell's text under a command, and the indent of its other rows (Claude Code's layout). */
+const SYS_MARK = '  ⎿  ';
+const SYS_INDENT = '     ';
+
 /**
  * The Ink session view: the transcript's writer, the region below it, and
  * the keys. One per session; {@link close} hands the terminal back.
@@ -529,6 +533,22 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   private mdLine = '';
   /** The transcript's last row written is blank (or the screen is new): a block starts with no blank row before it. */
   private lastBlank = true;
+  /**
+   * The shell's own text (a command's output, a notice) as Claude Code lays
+   * out a command's output: `⎿` before the first line of a run, the rest
+   * five columns in. A run lasts while only the shell's text is written, and
+   * ends at the owner's next line, the agent's text or a tool call, and when
+   * the prompt is back (endRun).
+   */
+  private sysOn = false;
+  /** The first row of the run is still to come (it carries the `⎿`). */
+  private sysFirst = false;
+  /** The run's own indent, two columns when its first line has them: taken off its lines. */
+  private sysStrip = 0;
+  /** The last line is a command the owner typed: its output starts right under it. */
+  private afterCmd = false;
+  /** Every line the owner enters is a command (the manager's view), not only a `/` line. */
+  commandLines = false;
   private masked = false;
   private waitStatus: string | null = null;
   private completions: string[] | null = null;
@@ -630,14 +650,16 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   /** Text for the transcript, cleaned by the caller (interactive.ts `out`). */
   write(s: string): void {
     if (!s) return;
+    // Closed: to the terminal as it is.
+    if (this.done) { this.o.stdout.write(s); return; }
     this.endReply();
     const all = this.tail + s;
     const nl = all.lastIndexOf('\n');
     if (nl < 0) {
       this.tail = all;
     } else {
-      // Finished lines stay in the scrollback: broken between words.
-      this.pending += wrapText(all.slice(0, nl + 1), this.wrapCols());
+      // Finished lines stay in the scrollback: broken between words, under `⎿`.
+      this.sysWrite(all.slice(0, nl + 1));
       this.tail = all.slice(nl + 1);
     }
     this.schedule();
@@ -658,7 +680,7 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     const text = s.replace(CSI, '').replace(/\r/g, '');
     if (!cleanStream(text)) return;
     if (/\u001b\]/.test(text) && !this.tail && text.endsWith('\n')) {
-      this.pending += text;
+      this.sysWrite(text, false);
       this.schedule();
       return;
     }
@@ -668,16 +690,60 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   /** A block for the transcript now, after the line being written (printAbovePrompt). */
   print(text: string): void {
     this.breakTail();
-    let t = text.replace(CSI, '').replace(/\r/g, '').replace(/^\n+/, '');
+    const t = text.replace(CSI, '').replace(/\r/g, '').replace(/^\n+/, '');
     if (!t) return;
     // Broken between words, unless it carries a link (the shell's own sequence).
-    if (!/\u001b/.test(t)) t = wrapText(t, this.wrapCols());
-    this.pending += t.endsWith('\n') ? t : `${t}\n`;
+    this.sysWrite(t.endsWith('\n') ? t : `${t}\n`, !/\u001b/.test(t));
     this.schedule();
+  }
+
+  /** The prompt is back: what the shell writes from here on starts a run of its own. */
+  endRun(): void {
+    this.sysOn = false;
+    this.afterCmd = false;
+  }
+
+  /**
+   * Whole lines of the shell's text (each ending in a newline) into the
+   * transcript, under `⎿`: a run starts at its first line with text (after
+   * a blank row, unless right under the owner's command); its lines are
+   * broken between words to fit beside the mark (`wrap`; not a line that
+   * carries a link); a line that starts `error:` or `✗` is red, `⚠` yellow.
+   */
+  private sysWrite(text: string, wrap = true): void {
+    const lines = text.split('\n');
+    lines.pop();
+    const w = Math.max(20, this.wrapCols() - SYS_INDENT.length);
+    for (const line of lines) {
+      if (!this.sysOn) {
+        if (!line.trim()) continue;
+        if (!this.afterCmd) this.gap();
+        this.sysOn = true;
+        this.sysFirst = true;
+        this.afterCmd = false;
+        this.sysStrip = line.startsWith('  ') ? 2 : 0;
+      }
+      const own = this.sysStrip && line.startsWith('  ') ? line.slice(this.sysStrip) : line;
+      const rows = own.trim() ? (wrap ? wrapText(own, w).split('\n') : [own]) : [''];
+      for (const r of rows) {
+        if (!r) { this.pending += '\n'; continue; }
+        const lead = this.sysFirst ? (this.colors ? `  \u001b[2m⎿\u001b[22m  ` : SYS_MARK) : SYS_INDENT;
+        this.sysFirst = false;
+        const tone = !this.colors ? null : /^(error:|✗)/i.test(own) ? '31' : own.startsWith('⚠') ? '33' : null;
+        this.pending += tone ? `${lead}\u001b[${tone}m${r}\u001b[39m\n` : `${lead}${r}\n`;
+      }
+    }
+  }
+
+  /** Another kind of text comes into the transcript: the shell's run ends. */
+  private otherText(command = false): void {
+    this.sysOn = false;
+    this.afterCmd = command;
   }
 
   /** A whole line above the line being written (a turn's note). */
   note(text: string): void {
+    this.otherText();
     this.pending += `${/\u001b/.test(text) ? text : wrapText(text, this.wrapCols())}\n`;
     this.schedule();
   }
@@ -697,6 +763,9 @@ export class InkScreen<A extends InkAsk = InkAsk> {
    *  every line of it (a conversation read back), not a long one's first. */
   owner(text: string, whole = false): void {
     this.breakTail();
+    // A command: a `/` line in a session, any line in the manager (commandLines).
+    const command = !whole && !text.includes('\n') && (this.commandLines ? /\S/.test(text) : /^\/\S/.test(text));
+    this.otherText(command);
     this.breaks++;
     const shown = this.shownOwner(text);
     // `> ` and the text, each line broken between words; a long one (a big
@@ -705,7 +774,7 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     this.gap();
     const files = [...new Set(shown.match(CHIP) ?? [])].map((t) => ({ t, c: this.editor.chips.get(t) })).filter((x) => x.c);
     const fileRows = files.map(({ t, c }, i) => fitRow(`  ${i ? '   ' : '⎿  '}${t} ${cleanCell(basename(c!.path))}`, this.wrapCols()));
-    this.putRows([...ownerRows(shown, { width: this.wrapCols(), colors: this.colors, ...(whole ? {} : { maxLines: OWNER_LINES }) }), ...fileRows.map((r) => (this.colors ? `\u001b[90m${r}\u001b[0m` : r))]);
+    this.putRows([...ownerRows(shown, { width: this.wrapCols(), colors: this.colors, command, ...(whole ? {} : { maxLines: OWNER_LINES }) }), ...fileRows.map((r) => (this.colors ? `\u001b[90m${r}\u001b[0m` : r))]);
     this.schedule();
   }
 
@@ -723,6 +792,7 @@ export class InkScreen<A extends InkAsk = InkAsk> {
       if (!t) return;
       s = t;
       this.breakTail();
+      this.otherText();
       this.gap();
       this.md = new MarkdownText({ width: () => this.wrapCols(), colors: this.colors });
       this.mdLine = '';
@@ -746,6 +816,7 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   /** Rows of a block of their own (a tool call, a reply read back): a blank row before them; the reply being written ends first. */
   block(rows: readonly string[]): void {
     this.breakTail();
+    this.otherText();
     this.breaks++;
     this.gap();
     this.putRows(rows);
@@ -775,6 +846,7 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   /** A dim line (a run of tool calls) after what is written so far. */
   dim(text: string): void {
     this.breakTail();
+    this.otherText();
     const [on, off] = this.colors ? ['\u001b[2m', '\u001b[22m'] : ['', ''];
     this.pending += `${on}${fitRow(cleanCell(text), Math.max(20, (this.o.stdout.columns || 80) - 1))}${off}\n`;
     this.schedule();
@@ -794,6 +866,7 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     this.tail = '';
     this.md = null;
     this.mdLine = '';
+    this.otherText();
     this.lead = pushScreen(this.o.stdout.rows);
     this.top = 0;
     this.lastBlank = true;
@@ -819,7 +892,7 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   breakTail(): void {
     this.endReply();
     if (!this.tail) return;
-    this.pending += `${wrapText(this.tail, this.wrapCols())}\n`;
+    this.sysWrite(`${this.tail}\n`);
     this.tail = '';
   }
 
@@ -936,7 +1009,7 @@ export class InkScreen<A extends InkAsk = InkAsk> {
 
   private questionLine(q: string, text: string): void {
     this.breakTail();
-    this.pending += `${cleanStream(q.replace(/^\n+/, ''))}${cleanStream(text)}\n`;
+    this.sysWrite(`${cleanStream(q.replace(/^\n+/, ''))}${cleanStream(text)}\n`);
     this.schedule();
   }
 
@@ -1166,9 +1239,10 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   /** The region's rows, bottom part first measured, and the tail rows that no longer fit (to the transcript). */
   private layout(): { tree: El; commit: string } {
     if (this.hidden) {
-      const commit = this.tail ? `${this.tail}\n` : '';
+      // Closing: the shell's line being written ends, under `⎿` as the rest.
+      if (this.tail) this.sysWrite(`${this.tail}\n`);
       this.tail = '';
-      return { tree: this.tree(), commit };
+      return { tree: this.tree(), commit: '' };
     }
     const cols = Math.max(20, (this.o.stdout.columns || 80) - 1);
     const height = Math.max(MIN_ROWS, this.o.stdout.rows || 24);
@@ -1294,14 +1368,15 @@ export class InkScreen<A extends InkAsk = InkAsk> {
       }
       tailRows = [...held, ...part.rows.map((r) => r.text)];
     } else {
-      let wrapped = this.tail ? wrapRows(this.tail, cols) : [];
+      // The shell's line being written, laid out as it will be under `⎿`.
+      let wrapped = this.tail ? wrapRows(this.tail, Math.max(20, cols - SYS_INDENT.length)) : [];
       if (wrapped.length > room) {
         const head = wrapped.slice(0, wrapped.length - room);
-        commit = head.map((r) => `${r.text}\n`).join('');
+        this.sysWrite(head.map((r) => `${r.text}\n`).join(''), false);
         this.tail = this.tail.slice(head[head.length - 1].end);
         wrapped = wrapped.slice(head.length);
       }
-      tailRows = wrapped.map((r) => r.text);
+      tailRows = wrapped.map((r, i) => `${i === 0 && !(this.sysOn && !this.sysFirst) ? SYS_MARK : SYS_INDENT}${r.text}`);
     }
     const rows = [...tailRows.map((t) => this.text(null, t)), ...below];
 
@@ -1480,7 +1555,8 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     if (this.resizeTimer) clearTimeout(this.resizeTimer);
     try {
       this.inst.clear();
-      if (this.pending || this.tail) this.o.stdout.write(this.pending + (this.tail ? `${this.tail}\n` : ''));
+      if (this.tail) this.sysWrite(`${this.tail}\n`);
+      if (this.pending) this.o.stdout.write(this.pending);
       this.pending = '';
       this.tail = '';
       this.inst.unmount();

@@ -434,11 +434,12 @@ export function replyRows(text: string, o: { width: number; colors: boolean }): 
 }
 
 /** The owner's message as the transcript shows it: `> ` (gray), the text under it. `maxLines`: a long one's first lines and how many more. */
-export function ownerRows(text: string, o: { width: number; colors: boolean; maxLines?: number }): string[] {
+export function ownerRows(text: string, o: { width: number; colors: boolean; maxLines?: number; command?: boolean }): string[] {
   let lines = cleanStream(text).split('\n');
   if (o.maxLines && lines.length > o.maxLines + 2) lines = [...lines.slice(0, o.maxLines), `… (+${lines.length - o.maxLines} more lines)`];
   const rows = lines.flatMap((l) => wrapProse(l, Math.max(18, o.width - 2)));
-  return rows.map((l, i) => `${i ? '  ' : paint(OWNER_MARK, ST.gray, o.colors)}${l}`.replace(/ +$/, ''));
+  // A command the owner typed: its name stands out from a message (bold cyan).
+  return rows.map((l, i) => `${i ? '  ' : paint(OWNER_MARK, ST.gray, o.colors)}${i === 0 && o.command ? l.replace(/^\S+/, (w) => paint(w, `${ST.bold};${ST.code}`, o.colors)) : l}`.replace(/ +$/, ''));
 }
 
 /** A tool call as the transcript shows it: its tool, what it works on, its result (null: none came). */

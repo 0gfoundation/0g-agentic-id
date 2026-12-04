@@ -95,7 +95,7 @@ function vt(bytes, width, height) {
 }
 
 /** A session view over a captured terminal, with the shell's line queue under it. */
-async function view({ cols = 60, rows = 16, complete, ownerText, counts = '', onFiles, dropped } = {}) {
+async function view({ cols = 60, rows = 16, complete, ownerText, counts = '', onFiles, dropped, colors = false } = {}) {
   const lib = await loadInk();
   assert.ok(lib, `Ink loads (${inkLoadError()})`);
   let bytes = 'earlier output\n';
@@ -108,7 +108,7 @@ async function view({ cols = 60, rows = 16, complete, ownerText, counts = '', on
     stdout,
     stderr: stdout,
     patchConsole: false,
-    colors: false,
+    colors,
     // The queue's own notes into the transcript (the shell's output is the view there).
     makeAsk: (editor, echo) => lineQueue(editor, () => true, editor, { boxed: true, echo, say: (t) => scr.write(t) }),
     complete: complete ?? (() => [[], '']),
@@ -158,12 +158,85 @@ test('the box: a rule above and below the ❯ line, the footer under it; a sent 
 test('the transcript: whole lines scroll above the region, the line being written sits just above it', async () => {
   const v = await view();
   v.scr.write('agent> The repo has');
-  assert.deepEqual((await v.read()).shown, ['earlier output', 'agent> The repo has', v.rule, '❯', v.rule, 'agent 625']);
+  // The shell's text, laid out as Claude Code lays out a command's output: `⎿` before its first line, the rest five columns in.
+  assert.deepEqual((await v.read()).shown, ['earlier output', '  ⎿  agent> The repo has', v.rule, '❯', v.rule, 'agent 625']);
   v.scr.write(' four parts:\n- contracts\n- att');
-  assert.deepEqual((await v.read()).shown.slice(0, 4), ['earlier output', 'agent> The repo has four parts:', '- contracts', '- att']);
+  assert.deepEqual((await v.read()).shown.slice(0, 4), ['earlier output', '  ⎿  agent> The repo has four parts:', '     - contracts', '     - att']);
   v.scr.write('estor\n');
-  assert.deepEqual((await v.read()).shown, ['earlier output', 'agent> The repo has four parts:', '- contracts', '- attestor', v.rule, '❯', v.rule, 'agent 625']);
+  assert.deepEqual((await v.read()).shown, ['earlier output', '  ⎿  agent> The repo has four parts:', '     - contracts', '     - attestor', v.rule, '❯', v.rule, 'agent 625']);
   await v.scr.close();
+});
+
+test('the shell\'s own text as Claude Code lays out a command\'s output: right under the command after ⎿, the rest five columns in; at the prompt again a notice is a run of its own', async () => {
+  const v = await view({ cols: 80, rows: 24 });
+  let p = v.ask.message(INK_PROMPT);
+  await v.type('/settings\r');
+  await p;
+  v.scr.write('  provider   0g-compute\n  model      glm-5.3\n  versions   pinned: sealed 0xf711d3ae…\n');
+  // The prompt is back (interactive.ts): what comes now is not /settings' output.
+  v.scr.endRun();
+  v.scr.print('saved drawer-a.txt → ~/agentdna/636/outbox/drawer-a.txt');
+  p = v.ask.message(INK_PROMPT);
+  await v.type('/cred set ghast-subagents\r');
+  await p;
+  const q = v.scr.secret(() => v.ask('ghast-subagents value (Enter keeps the stored one, Ctrl-C cancels): '));
+  await v.type('k3y\r');
+  await q;
+  v.scr.write('changed ghast-subagents\napplied to the running agent\n');
+  v.scr.endRun();
+  p = v.ask.message(INK_PROMPT);
+  await v.type('what changed?\r');
+  await p;
+  v.scr.reply('Nothing yet.\n');
+  v.scr.endReply();
+  const s = await v.read();
+  assert.deepEqual(s.shown.slice(1, 17), [
+    '> /settings',
+    '  ⎿  provider   0g-compute',
+    '     model      glm-5.3',
+    '     versions   pinned: sealed 0xf711d3ae…',
+    '',
+    '  ⎿  saved drawer-a.txt → ~/agentdna/636/outbox/drawer-a.txt',
+    '',
+    '> /cred set ghast-subagents',
+    '  ⎿  ghast-subagents value (Enter keeps the stored one, Ctrl-C cancels): ***',
+    '     changed ghast-subagents',
+    '     applied to the running agent',
+    '',
+    '> what changed?',
+    '',
+    '⏺ Nothing yet.',
+    v.rule,
+  ]);
+  await v.scr.close();
+});
+
+test('colours: the command\'s name bold cyan, a message plain; the ⎿ dim; a line of output that starts error: red, ⚠ yellow; in the manager every line is a command', async () => {
+  const v = await view({ cols: 70, colors: true });
+  let p = v.ask.message(INK_PROMPT);
+  await v.type('/cred set x\r');
+  await p;
+  v.scr.write('error: no credential named x\n⚠ the agent is stopped\nfine\n');
+  p = v.ask.message(INK_PROMPT);
+  await v.type('/cred is a word here\nand more\r');
+  await p;
+  await v.read();
+  const b = v.bytes();
+  assert.ok(b.includes('\u001b[1;36m/cred\u001b[0m set x'), 'the command\'s name');
+  assert.ok(b.includes('  \u001b[2m⎿\u001b[22m  \u001b[31merror: no credential named x\u001b[39m'), 'an error under the mark, red');
+  assert.ok(b.includes('     \u001b[33m⚠ the agent is stopped\u001b[39m'), 'a warning, yellow');
+  assert.ok(b.includes('     fine\n'), 'the rest as written');
+  await v.scr.close();
+  // The manager: `list` is a command, its output right under it.
+  const m = await view({ cols: 60 });
+  m.scr.commandLines = true;
+  p = m.ask.message(INK_PROMPT);
+  await m.type('list\r');
+  await p;
+  m.scr.write('your agents (1 · 1 running)\n● 636  PM Expert\n');
+  const s = await m.read();
+  assert.deepEqual(s.shown.slice(1, 4), ['> list', '  ⎿  your agents (1 · 1 running)', '     ● 636  PM Expert']);
+  await m.scr.close();
 });
 
 test('a line being written that is taller than the room left goes to the transcript row by row; the region stays on screen', async () => {
@@ -193,7 +266,7 @@ test('a turn: the status row says what the agent does and Esc, notices sit at it
   await v.type('/files');
   await v.type('\r');
   let s = await v.read();
-  const at = s.shown.indexOf('agent> working on it');
+  const at = s.shown.indexOf('  ⎿  agent> working on it');
   assert.deepEqual(s.shown.slice(at + 1, at + 4), ['❯ also count the tests  waiting for the agent', '❯ then write the changelog  next turn', '❯ /files  next turn']);
   // The turn's word (turnWords.ts), its time; the token count once the shell has one.
   assert.match(s.shown[at + 4], new RegExp(`^. ${t.word}… \\(\\ds · Esc to stop\\) +2 notices · 1 new file$`));
@@ -219,7 +292,7 @@ test('a turn: the status row says what the agent does and Esc, notices sit at it
   v.ask.whileBusy(null);
   s = await v.read();
   // A blank row before it, as before every message.
-  assert.deepEqual(s.shown.slice(at, at + 4), ['agent> working on it', '', '> also count the tests', '❯ then write the changelog  next turn']);
+  assert.deepEqual(s.shown.slice(at, at + 4), ['  ⎿  agent> working on it', '', '> also count the tests', '❯ then write the changelog  next turn']);
   // No turn: the status row holds the counts alone, at its right.
   assert.match(s.shown[at + 4], /^ {40,}2 notices · 1 new file$/);
   assert.equal(s.shown[s.shown.length - 1], 'agent 625 · ↑ edits queued');
@@ -261,7 +334,7 @@ test('tool calls: one summary per turn despite interleaved text; thinking alone 
   t.end();
   v.scr.write('\n');
   const s = await v.read();
-  assert.deepEqual(s.shown.slice(1, 4), ['agent> Two commands and a file.', 'More text', '· ran 2 commands, read a file, searched the web']);
+  assert.deepEqual(s.shown.slice(1, 4), ['  ⎿  agent> Two commands and a file.', '     More text', '· ran 2 commands, read a file, searched the web']);
   await v.scr.close();
 });
 
@@ -395,7 +468,7 @@ test('a secret shows as stars, goes to the transcript as stars, and never reache
   await v.type('\r');
   assert.equal(await p, 'sk-live-123');
   s = await v.read();
-  assert.ok(s.shown.includes('  api key: ***********'));
+  assert.ok(s.shown.includes('  ⎿  api key: ***********'), s.shown.join('\n'));
   assert.ok(!v.bytes().includes('sk-live'));
   assert.ok(!v.scr.editor.history.includes('sk-live-123'));
   await v.scr.close();
@@ -407,11 +480,11 @@ test('a yes/no question: a typed answer answers it, a paste does not', async () 
   await v.type('\u001b[200~y\u001b[201~');
   await v.type('\r');
   let s = await v.read();
-  assert.ok(s.shown.includes('  (a paste does not answer a yes/no question: type it)'));
+  assert.ok(s.shown.includes('  ⎿  (a paste does not answer a yes/no question: type it)'), s.shown.join('\n'));
   await v.type('y\r');
   assert.equal(await p, 'y');
   s = await v.read();
-  assert.ok(s.shown.includes('proceed? [y/N] y'));
+  assert.ok(s.shown.includes('     proceed? [y/N] y'), s.shown.join('\n'));
   await v.scr.close();
 });
 
@@ -465,7 +538,7 @@ test('output with escape sequences: cursor moves are dropped, an OSC 8 link in a
   v.scr.raw(link);
   const s = await v.read();
   assert.ok(v.bytes().includes(link));
-  assert.deepEqual(s.shown.slice(0, 2), ['earlier output', 'saved a.txt → ~/a.txt']);
+  assert.deepEqual(s.shown.slice(0, 2), ['earlier output', '  ⎿  saved a.txt → ~/a.txt']);
   assert.ok(!v.bytes().includes('\u001b[!p'));
   await v.scr.close();
 });
@@ -490,7 +563,7 @@ test('closing takes the region off the screen; the transcript stays and the line
   await v.read();
   await v.scr.close();
   const s = vt(v.bytes(), 60, 16);
-  assert.deepEqual(s.shown, ['earlier output', 'agent> done']);
+  assert.deepEqual(s.shown, ['earlier output', '  ⎿  agent> done']);
   assert.equal(s.row, 2); // the next output starts on its own line
   // Written after closing: straight to the terminal.
   v.scr.write('later\n');
@@ -503,7 +576,7 @@ test('closing takes the region off the screen; the transcript stays and the line
   w.scr.write('← back to manager\n');
   await w.scr.close();
   const t = vt(w.bytes(), 60, 16);
-  assert.deepEqual(t.shown, ['earlier output', '← back to manager']);
+  assert.deepEqual(t.shown, ['earlier output', '  ⎿  ← back to manager']);
   assert.equal(t.row, 2);
 });
 
@@ -590,7 +663,8 @@ test('QA pass 1 (Ink): a reply line too tall for the room goes to the scrollback
   const committed = s.all.slice(1, s.all.indexOf(v.rule) - 0).filter((l) => l && !l.startsWith('─'));
   // Every row written for good ends at a word's end.
   for (const l of committed.slice(0, -3)) assert.match(l, /(^|\s)\S+$/, l);
-  for (const l of committed) assert.doesNotMatch(l, /^\s/, `no leading space: "${l}"`);
+  // Each row under the mark or five columns in, then the text: no space of its own before it.
+  for (const l of committed) assert.match(l, /^( {2}⎿ {2}| {5})\S/, `no leading space of its own: "${l}"`);
   await v.scr.close();
 });
 
@@ -631,7 +705,7 @@ test('QA pass 1 (Ink): closeNow takes the region off at once (SIGTERM)', async (
   v.scr.write('last words');
   v.scr.closeNow();
   const s = vt(v.bytes(), 60, 16);
-  assert.deepEqual(s.shown, ['earlier output', 'last words']);
+  assert.deepEqual(s.shown, ['earlier output', '  ⎿  last words']);
 });
 
 test('QA re-verify (Ink): a whole line written at once breaks between words; a long token stays whole', async () => {
@@ -640,8 +714,8 @@ test('QA re-verify (Ink): a whole line written at once breaks between words; a l
   v.scr.write(`see https://example.com/${'x'.repeat(70)} done\n`);
   const s = await v.read();
   const text = s.all.join('\n');
-  assert.match(text, /agent> Step one: the sealed runtime starts in five strict\nphases — attest, provision, chain bootstrap, framework\n/);
-  assert.match(v.bytes(), /see\nhttps:\/\/example\.com\/x{70}\ndone\n/, 'the URL is written whole, for the terminal to fold');
+  assert.match(text, / {2}⎿ {2}agent> Step one: the sealed runtime starts in five\n {5}strict phases — attest, provision, chain bootstrap,\n/);
+  assert.match(v.bytes(), / {5}see\n {5}https:\/\/example\.com\/x{70}\n {5}done\n/, 'the URL is written whole, for the terminal to fold');
   await v.scr.close();
 });
 
@@ -791,16 +865,16 @@ test('a new screen: what the screen held goes up into the scrollback, kept, no b
   v.ask.message(INK_PROMPT);
   v.scr.write('old session line\n');
   let s = await v.read();
-  assert.ok(s.all.includes('old session line'));
+  assert.ok(s.all.includes('  ⎿  old session line'));
   v.scr.clearScreen();
   s = await v.read();
   assert.ok(!s.visible.some((l) => /earlier output|old session line/.test(l)), s.visible.join('\n'));
-  assert.deepEqual(s.all.slice(0, s.all.length - 16), ['earlier output', 'old session line']);
+  assert.deepEqual(s.all.slice(0, s.all.length - 16), ['earlier output', '  ⎿  old session line']);
   assert.deepEqual(s.visible.filter(Boolean), [v.rule, '❯', v.rule, 'agent 625 · Tab completes · /help']);
   v.scr.write('new session line\n');
   s = await v.read();
-  assert.equal(s.visible[0], 'new session line');
-  assert.deepEqual(s.all.slice(0, 3), ['earlier output', 'old session line', 'new session line']);
+  assert.equal(s.visible[0], '  ⎿  new session line');
+  assert.deepEqual(s.all.slice(0, 3), ['earlier output', '  ⎿  old session line', '  ⎿  new session line']);
   assert.ok(!v.bytes().includes('\u001b[3J'), 'the scrollback is never erased');
   await v.scr.close();
 });
@@ -1014,7 +1088,7 @@ test('at the foot of the screen: the first screen sends what was above up into t
   // A short conversation: from the top of the screen, the card stays at the foot.
   v.scr.write('one\ntwo\nthree\n');
   s = await v.read();
-  assert.deepEqual(s.visible.slice(0, 4), ['one', 'two', 'three', '']);
+  assert.deepEqual(s.visible.slice(0, 4), ['  ⎿  one', '     two', '     three', '']);
   foot(s);
   // A turn's status row comes and goes.
   const t = v.scr.turn();
@@ -1027,8 +1101,8 @@ test('at the foot of the screen: the first screen sends what was above up into t
   v.scr.write(Array.from({ length: 30 }, (_, i) => `line ${i + 1}\n`).join(''));
   s = await v.read();
   foot(s);
-  const at = s.all.indexOf('three');
-  assert.deepEqual(s.all.slice(at + 1, at + 31), Array.from({ length: 30 }, (_, i) => `line ${i + 1}`));
+  const at = s.all.indexOf('     three');
+  assert.deepEqual(s.all.slice(at + 1, at + 31), Array.from({ length: 30 }, (_, i) => `     line ${i + 1}`));
   // The drawer is taller than the input; closed, the rows it took are blank above the card.
   v.scr.openDrawer({ title: 'files', hint: 'Esc', items: () => Array.from({ length: 8 }, (_, i) => ({ label: `f${i}` })), pick: () => {} });
   s = await v.read();
@@ -1042,8 +1116,8 @@ test('at the foot of the screen: the first screen sends what was above up into t
   v.scr.write('new session line\n');
   s = await v.read();
   assert.ok(!s.visible.some((l) => /earlier output|line 30/.test(l)), s.visible.join('\n'));
-  assert.equal(s.visible[0], 'new session line');
-  assert.equal(s.all[s.all.indexOf('line 30') + 1], 'new session line');
+  assert.equal(s.visible[0], '  ⎿  new session line');
+  assert.equal(s.all[s.all.indexOf('     line 30') + 1], '  ⎿  new session line');
   assert.equal(s.all[0], 'earlier output');
   foot(s);
   await v.scr.close();
@@ -1068,10 +1142,10 @@ test('a resize, once it settles: the screen goes up into the scrollback and the 
   // The visible screen: the transcript's last lines, then the region at the foot.
   assert.equal(s.visible.at(-2), 'agent 625 · Tab completes · /help', s.visible.join('\n'));
   assert.equal(s.row, 17, 'the cursor on the last row');
-  assert.ok(s.visible.includes('line 30'), s.visible.join('\n'));
+  assert.ok(s.visible.includes('     line 30'), s.visible.join('\n'));
   // The screen full: the region right under the last line, ruled at the new width.
-  assert.equal(s.visible[s.visible.indexOf('line 30') + 1], '─'.repeat(55));
-  assert.equal(s.visible[s.visible.indexOf('line 30') - 1], 'line 29');
+  assert.equal(s.visible[s.visible.indexOf('     line 30') + 1], '─'.repeat(55));
+  assert.equal(s.visible[s.visible.indexOf('     line 30') - 1], '     line 29');
   await v.scr.close();
 });
 

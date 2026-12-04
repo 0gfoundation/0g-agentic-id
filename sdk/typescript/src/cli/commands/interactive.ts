@@ -3142,6 +3142,8 @@ async function openManagerInk(mode: 'start' | 'clear', tick: () => void): Promis
   const scr = await openInk(undefined, true);
   if (!scr) return;
   managerInk = scr;
+  // Every line typed at the manager is a command: its output goes under it.
+  scr.commandLines = true;
   if (mode === 'start') scr.startScreen(); else scr.clearScreen();
   // The card's balances and agents, read again every minute while it is up.
   managerTimer = setInterval(tick, CARD_POLL_MS);
@@ -4251,6 +4253,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       if (managerInk) {
         const scr = managerInk;
         onCtrlO = () => { void pickAgent().then((id) => { if (id && managerInk === scr) scr.submit(`use ${id}`); }); };
+        scr.endRun();
         line = (await scr.ask.message!(INK_PROMPT)).text.trim();
       } else {
         line = (await ((ask as Ask).main ?? ask)(`\n0g-agentdna [${host()}]> `)).trim();
@@ -7350,14 +7353,15 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const view = openTurn(s, () => steering?.texts ?? [], !!(s.client.steer && process.stdin.isTTY), () => steering?.next ?? []);
         steering = makeSteering(view, after);
         if (process.stdin.isTTY) { (ask as Ask).whileBusy?.(busyEntries(view, steering)); (ask as Ask).held = steering?.held ?? null; }
-        view.write('agent> ');
+        // The agent's text: under the Ink view drawn as a reply (`⏺`), else after `agent> `.
+        const say = sayer(view);
         let stopped = false;
         try {
           const onActivity = (label: string, detail?: AgentActivityDetail): void => {
             if (label === 'steer received') readNote(view, steering?.read());
             else view.activity?.(label, detail);
           };
-          for await (const delta of s.client.followTask(id, { signal: ac.signal, onActivity })) view.write(delta);
+          for await (const delta of s.client.followTask(id, { signal: ac.signal, onActivity })) say(delta);
           view.end();
           out('\n');
         } catch (e) {
@@ -7645,7 +7649,13 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       } finally {
         outRedirect = null;
       }
-      const block = `${activeInk ? INK_PROMPT : ''}${line}\n${cleanStream(text)}`;
+      // Under the Ink view: the command as the owner's line, its output under it (`⎿`).
+      if (activeInk) {
+        activeInk.owner(line);
+        if (text) activeInk.print(cleanStream(text));
+        return;
+      }
+      const block = `${line}\n${cleanStream(text)}`;
       if (atPrompt) printAbovePrompt(block);
       // Below what the reply has written so far: its line ends there.
       else if (view.after) view.after(block);
@@ -7925,6 +7935,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       // What arrived while credential requests were looked at, too.
       flushHeld();
       atPrompt = true;
+      // The prompt is back: a notice from here on is not the last command's output.
+      activeInk?.endRun();
       try {
         const q = activeInk ? INK_PROMPT : `\n${screen.prompt(false)}`;
         const entry = (ask as Ask).message ? await (ask as Ask).message!(q) : { text: await ((ask as Ask).main ?? ask)(q), multi: false, pasted: false };

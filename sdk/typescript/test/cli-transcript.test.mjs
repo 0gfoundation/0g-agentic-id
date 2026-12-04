@@ -108,6 +108,9 @@ test('a tool call: ⏺ name(what it works on), the first lines of its result und
 test('the owner\'s message: `> ` (gray), its rows under it; a long one cut to its first lines', () => {
   assert.deepEqual(ownerRows('find three sandboxes\nand rank them', plain), ['> find three sandboxes', '  and rank them']);
   assert.equal(ownerRows('hi', { width: 60, colors: true })[0], `${SGR('90', '> ')}hi`);
+  // A command the owner typed: its name bold cyan, its arguments plain.
+  assert.equal(ownerRows('/settings model=glm-5.3', { width: 60, colors: true, command: true })[0], `${SGR('90', '> ')}${SGR('1;36', '/settings')} model=glm-5.3`);
+  assert.equal(ownerRows('/settings', { width: 60, colors: false, command: true })[0], '> /settings');
   const long = Array.from({ length: 20 }, (_, i) => `l${i}`).join('\n');
   const rows = ownerRows(long, { ...plain, maxLines: 8 });
   assert.equal(rows.length, 9);
