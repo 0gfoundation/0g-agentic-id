@@ -76,9 +76,31 @@ func TestHandleLegacy_UnknownRoleIsLoggedNotErrored(t *testing.T) {
 func TestRestoreFramework_ForeignBindingRejected(t *testing.T) {
 	a := New()
 	dshHome = t.TempDir()
-	err := a.Restore(context.Background(), "framework", []byte(`{"name":"openclaw","package_version":"2026.6.2","schema_version":1}`))
+	err := a.Restore(context.Background(), "framework", []byte(`{"name":"claude-code","package_version":"2026.6.2","schema_version":1}`))
 	if err == nil {
 		t.Fatal("Restore[framework] with a foreign binding name must fail, got nil error")
+	}
+}
+
+// LEGACY(framework-migration): an agent bound to a retired framework boots on
+// this adapter (its roles converted by package legacy), and its binding comes
+// out under this framework's name, which the first commit writes on chain.
+func TestRestoreFramework_RetiredBindingBootsAndIsRewritten(t *testing.T) {
+	for _, name := range []string{"openclaw", "hermes", "prime-agent"} {
+		a := New()
+		dshHome = t.TempDir()
+		old := []byte(`{"name":"` + name + `","package_version":"2026.6.2","schema_version":1}`)
+		if err := a.Restore(context.Background(), "framework", old); err != nil {
+			t.Fatalf("Restore[framework] of a %s binding: %v", name, err)
+		}
+		got, err := a.EvolutionFor(context.Background(), "framework")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := `{"name":"0g-harness","package_version":"` + whitelistMax() + `","schema_version":1}`
+		if string(got) != want {
+			t.Fatalf("%s: binding after restore = %s, want %s", name, got, want)
+		}
 	}
 }
 

@@ -73,8 +73,10 @@ sealed 的五个组件各自通过一个窄切面消费它:
   `name`** 选出激活的那个——决定"哪个框架解释这份 iData"的是 agent
   被 mint 的身份,不是部署配置。`AGENT_FRAMEWORK` env 只是链上无
   binding 时的 fallback(本地 dev);两者都在且不一致时 binding 赢,
-  记一条 warning。把你的 adapter 加进二进制只需在 `main.go` 加一行
-  注册。
+  记一条 warning。binding 指向本次编译未打包的已下线框架(openclaw、
+  hermes、prime-agent)时选 0g-harness,由它在这次启动时转换 agent 的
+  role(`docs/framework-migration.zh.md`)。把你的 adapter 加进二进制只需
+  在 `main.go` 加一行注册。
 - **框架相关行为** 走可选能力接口(§2.2),core type-assert 后优雅
   降级:版本回正、子进程日志页、settle 延迟、legacy settings 回收。
 - **按运行时分镜像**(不是按框架):`images/sealed/` 带 node,

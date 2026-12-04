@@ -384,7 +384,12 @@ The active adapter is selected by the **on-chain framework binding's
 `name`** once Phase 2 has decrypted the iData (every bundled adapter
 self-registers in its `New()`; `main.resolveAdapter` looks the name up
 via `framework.Get`). The `AGENT_FRAMEWORK` env is only the fallback for
-chains without a binding (local dev); the binding wins on disagreement.
+chains without a binding (local dev); the binding wins on disagreement. A
+binding (or, with none, the default `openclaw`) that names a retired
+framework this build does not carry (openclaw, hermes, prime-agent) selects
+0g-harness, and Phase C converts the agent's roles to 0g-harness's
+(`legacy_migration.go`, `internal/framework/harness/legacy`;
+`docs/framework-migration.md`).
 
 (`framework.Reloadable` is declared as an optional hot-reload hook but
 has no consumer yet; `manager.Reload` always does Stop + Start.)

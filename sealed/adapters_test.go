@@ -18,3 +18,14 @@ func TestRegisterAdapters_Default(t *testing.T) {
 		}
 	}
 }
+
+// LEGACY(framework-migration): a build that carries a retired framework's
+// adapter runs its agents on it, unconverted.
+func TestRetiredFrameworkRunsOnItsAdapterWhereBuilt(t *testing.T) {
+	registerAdapters()
+	for _, name := range []string{"openclaw", "hermes", "prime-agent"} {
+		if got, _ := retiredFrameworkRunsOn(name, "test"); got != name {
+			t.Errorf("%s runs on %s in the default build", name, got)
+		}
+	}
+}
