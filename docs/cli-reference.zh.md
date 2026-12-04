@@ -145,11 +145,11 @@ banner 写明 attestor、钱包、是否设置了模型 key，以及信任根 ac
 |---|---|
 | `list` | 列与 `0g-agentdna list` 相同，适应终端宽度（归 agent 所有的 agent 标 `⇄ #<agentId>`；还没有 agentId 的 agent 显示 sealId 前缀）；`*` 标出你钱包名下的 agent。`list --mine`：只列你的 |
 | `use <agentId\|sealId>` | 进入 agent 的会话（任何 phase）。还没有 agentId 的 agent（仍在 mint，或部署在 mint 之前停下）被拒绝（`AGENT_NOT_READY`，退出码 3）：mint 之后 `list` 会显示它的 agentId，失败的用 `retry <prefix>` 继续 |
-| `deploy` | 向导：依次选框架 → provider → 模型，每项用列出的编号或名字选（Enter 取默认值；其他输入会重新询问）；异步部署。只 mint 的部署最后给出 agentId 和让它上线的 `reset <id>` |
+| `deploy` | 向导：依次选 provider → 模型，每项用列出的编号或名字选（Enter 取默认值；其他输入会重新询问）；异步部署。只 mint 的部署最后给出 agentId 和让它上线的 `reset <id>` |
 | `hello <id> [full]` | 访问任意 agent 的公开 `/hello`：身份和 serve-proof 检查，它的服务每行一个（说明按终端宽度截断），以及它的 owner 路由，按 kind 列在一行里，例如 `owner API (bearer): chat, responses, inbox, …`；`full` 打印每个服务和每条路由的所有字段。配置了钱包时，存下一张评分票据 |
 | `call <id> [path] [json-body]` | 调用 agent 注册的公开服务；不带参数的 `call` 列出它的服务；响应会存下票据 |
 | `rate <id> [score] [/endpoint]` | 用一张票据在链上评分：**没有交互，就不能评分** |
-| `start` / `stop` / `reset` / `retry <id>` | 容器生命周期（owner 签名；链上身份不变）。`start` 和 `reset` 拒绝仍在部署的 agent，以及还没有 agentId 的 agent（用 `retry` 继续）；`reset <id> pick` 像部署向导那样询问框架。对没有配置文档的 agent 做 `reset` 时，如果 mint 时 pin 的模型可能已经不在（克隆出的 agent，或之前 provision 过的 agent），会在 reset 的提问之后，先存下默认 pin `provider=0g-compute model=0gm-1.0-35b-a3b`；从未启动过的只 mint 的 agent 保留 mint 时选的模型（部署向导的只 mint 路径也把这个选择存为配置文档）。`start` 和 `reset` 等待自己的结果：attestor 的 worker 接手请求之前显示 `queued`，agent 之前的状态或失败不会结束等待。创建或重置时按 `cred <agent> set model` 的方式要模型 key（0g-compute 上的 0g-harness agent 可以不给：在提示处按 Enter），把它存进 agent 的凭据集，并且在旧镜像还在使用期间，也随请求一起发出；凭据集里已有这个 provider 的 key 时，reset 不提问，并把本机的 key 一起发出给旧镜像用（本机没有时会问你要；Enter 跳过，在这里给的 key 也会替换凭据集里那把） |
+| `start` / `stop` / `reset` / `retry <id>` | 容器生命周期（owner 签名；链上身份不变）。`start` 和 `reset` 拒绝仍在部署的 agent，以及还没有 agentId 的 agent（用 `retry` 继续）；新容器一律运行 0g-harness：reset 一个记录在已下线框架（openclaw、hermes、prime-agent）上的 agent 时，会提示这次把它迁到 0g-harness，新容器第一次启动时转换它的数据（`docs/framework-migration.zh.md`）。对没有配置文档的 agent 做 `reset` 时，如果 mint 时 pin 的模型可能已经不在（克隆出的 agent，或之前 provision 过的 agent），会在 reset 的提问之后，先存下默认 pin `provider=0g-compute model=0gm-1.0-35b-a3b`；从未启动过的只 mint 的 agent 保留 mint 时选的模型（部署向导的只 mint 路径也把这个选择存为配置文档）。`start` 和 `reset` 等待自己的结果：attestor 的 worker 接手请求之前显示 `queued`，agent 之前的状态或失败不会结束等待。创建或重置时按 `cred <agent> set model` 的方式要模型 key（0g-compute 上的 0g-harness agent 可以不给：在提示处按 Enter），把它存进 agent 的凭据集，并且在旧镜像还在使用期间，也随请求一起发出；凭据集里已有这个 provider 的 key 时，reset 不提问，并把本机的 key 一起发出给旧镜像用（本机没有时会问你要；Enter 跳过，在这里给的 key 也会替换凭据集里那把） |
 | `clone` / `transfer` / `grant` / `revoke` / `authorizer` | 克隆、转让、克隆授权管理 |
 | `settings <id> [k=v …]` | 与同名子命令语义相同 |
 | `cred <id> [sub …]`、`cred pending`、`cred notify` | 与同名子命令语义相同；`login` 打印链接后直接返回，不等待 |
@@ -171,7 +171,7 @@ banner 写明 attestor、钱包、是否设置了模型 key，以及信任根 ac
 
 在 0g-harness agent 上，agent 主动说的话（**通知**：后台任务结束、提醒到点）一到就打印在提示符上方（在命令或对话的一轮进行中时，等到下一个提示符），你不在时收到的内容在你进入会话时打印；`/inbox`（或 `/notices`）列出未读的通知，`/inbox all` 列出全部。会话在终端上运行时，agent 放在 `~/outbox` 里留给你的**文件**会自动保存到 `~/agentdna/<agentId>/outbox/<name>`：每一轮结束时和每 30 秒检查一次，保存后显示 `saved report.pdf → ~/agentdna/286/outbox/report.pdf`；终端支持 OSC 8 超链接时（iTerm2 3.1 及更高版本、WezTerm、VS Code、Ghostty、kitty、Windows Terminal、Konsole、Alacritty，以及 GNOME Terminal 等基于 VTE 的终端；设置了 `FORCE_HYPERLINK=1` 或 `0` 时由它决定），路径是可点击的 `file://` 链接。已有同名的不同文件时从不覆盖（新文件加 `-1`、`-2`……），同一个文件不会保存两次（`~/agentdna/<agentId>/outbox-saved.json` 记录保存过什么），超过 50 MiB 下载上限的文件跳过，并说明这一点。保存下来的文件大小（以及列出了哈希时的哈希）与 outbox 里的一致后，它会从 agent 的 outbox 里删除（`DELETE /v1/files/outbox/<name>`）；运行时没有删除路由的 agent 保留这些文件，由它自己的保留策略清理。`/files auto off` 对所有 agent 关闭这项功能（`/files auto on` 重新打开，不带参数的 `/files auto` 显示当前是开还是关）；关闭后，提示符统计新文件，`/files` 和 `/download` 照常可用。agent 记录的框架是其他框架时，`/settings others=…` 拒绝 0g-harness 的开关（`toolJobs`、`subagents`、`schedule`、`maxParallelToolCalls`、`modelImages`、`memoryExtract`、`memoryExtractMinMessages`、`memoryInlineBytes`、`memoryRecall`、`memoryTidy`、`webTools`、`webSearch`、`subagentModels`、`subagentDefault`）。它还在签名前检查 `webSearch`、`subagentModels` 和 `subagentDefault` 的格式，并拒绝既不是 agent 的模型、也不在它的 `subagentModels` 里的 `subagentDefault`（各项的作用见 sealed 的 `harness/README.zh.md`）。
 
-`/reset` 和对话模型选择器所用的框架**由你**从 attestor 的列表里选，从不猜测。
+所有 agent 都在 0g-harness 上部署和 reset；对话模型选择器发送 agent 部署行记录的框架。
 
 ### 评分票据罐
 
