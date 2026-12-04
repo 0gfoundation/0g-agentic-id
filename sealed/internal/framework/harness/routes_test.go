@@ -100,6 +100,8 @@ func TestFrameworkRoutesListTheProtocolEndpoints(t *testing.T) {
 		{"/v1/sessions", "GET", "/v1/sessions/sess-1/events"},
 		{"/v1/sessions", "POST", "/v1/sessions/session-0b6e2c1a-5f3d-4b8e-9c21-7a4d0e9f1b23/prompt"},
 		{"/v1/sessions", "POST", "/v1/sessions/sess-1/cancel"},
+		{"/v1/sessions", "GET", "/v1/sessions/owner-chat/messages"},
+		{"/v1/sessions", "GET", "/v1/sessions/sess-1/messages"},
 		{"/v1/", "OPTIONS", "/v1/chat/completions"},
 	}
 	for _, f := range forwarded {
@@ -135,6 +137,8 @@ func TestFrameworkRoutesListTheProtocolEndpoints(t *testing.T) {
 		{"/v1/files", "DELETE", "/v1/files/outbox/a/b"},
 		{"/v1/files", "POST", "/v1/files/inbox/report.pdf/ack"},
 		{"/v1/files", "DELETE", "/v1/files/outbox/report.pdf/ack"},
+		{"/v1/sessions", "POST", "/v1/sessions/sess-1/messages"},
+		{"/v1/sessions", "GET", "/v1/sessions/a/b/messages"},
 	}
 	for _, f := range refused {
 		if ok, _ := routes[f.prefix].Allows(f.method, f.path); ok {
