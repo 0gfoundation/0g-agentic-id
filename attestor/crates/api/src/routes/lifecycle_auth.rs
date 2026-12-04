@@ -119,7 +119,10 @@ pub(super) fn validate_operator_create(
     if principal.actor == principal.owner {
         return Ok(());
     }
-    if framework.is_some_and(|fw| deployment.framework.as_deref() != Some(fw)) {
+    // LEGACY(framework-migration): an agent recorded on a retired framework is
+    // created on 0g-harness, which is no change of framework.
+    let recorded = attestor_shared::retired_frameworks::created_on(deployment.framework.as_deref());
+    if framework.is_some_and(|fw| recorded != Some(fw)) {
         return Err(ApiError::forbidden(
             "an operator cannot change the agent's framework",
         ));

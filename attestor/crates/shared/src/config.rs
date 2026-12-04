@@ -186,10 +186,9 @@ pub struct Config {
     pub releases_file: String,
     /// Sandbox snapshot identifier the attestor instantiates new agent
     /// containers from (passed into the sandbox `create` envelope's
-    /// `snapshot` field). Bumping this points new deploys at a newer
-    /// sealed-runtime image without code changes. One universal image
-    /// serves every framework — which framework runs is decided by the
-    /// agent's on-chain binding, not the image.
+    /// `snapshot` field) when the framework entry names no image of its own.
+    /// Bumping this points new deploys at a newer sealed-runtime image
+    /// without code changes.
     pub sandbox_snapshot: String,
 
     /// Public-port allowlist injected into every sandbox `create` body as
@@ -204,15 +203,10 @@ pub struct Config {
     /// provider runs the 0g-daytona fork images.
     pub sandbox_public_ports: Vec<u16>,
 
-    /// Frameworks deploys may select, each with the sealed image that
-    /// carries its runtime. Frameworks whose runtime isn't in the default
-    /// `sandbox_snapshot` ship as separate images (hermes = Python/uv,
-    /// prime-agent — see sealed/images/); `image` omitted → default snapshot
-    /// (openclaw). The attestor's ONLY framework knowledge: names validated
-    /// pre-mint at the deploy edge, the whole list served by GET /config so
-    /// the SDK resolves the right image per framework at deploy time. Keep
-    /// names + images in sync with what sealed actually ships (a name/image
-    /// sealed doesn't know mints a bricked agent).
+    /// The framework agents run on, with the sealed image that carries its
+    /// runtime: `0g-harness` (sealed/images/harness); `image` omitted →
+    /// `sandbox_snapshot`. The name is validated pre-mint at the deploy edge,
+    /// and the list is served by GET /config so the SDK finds the image.
     pub frameworks: Vec<Framework>,
 
     /// EIP-1559 priority fee (tip, gwei) set on every attestor-sent tx.
@@ -355,7 +349,7 @@ impl Config {
                         .collect()
                 })
                 .unwrap_or_default(),
-            // `ATTESTOR_FRAMEWORKS=openclaw,hermes:0g-sealed-hermes` — `name[:image]`
+            // `ATTESTOR_FRAMEWORKS=0g-harness:0g-sealed-harness` — `name[:image]`
             // per entry; legacy `ATTESTOR_SUPPORTED_FRAMEWORKS` (names only) is a
             // fallback so a not-yet-migrated deployment keeps working.
             frameworks: parse_frameworks(
@@ -455,8 +449,7 @@ fn runtime_capabilities(default_image: &str, frameworks: &[Framework]) -> Vec<In
     }
     for framework in frameworks {
         let formats: &[&str] = match framework.name.as_str() {
-            "hermes" => &["openai"],
-            "openclaw" | "prime-agent" | "0g-harness" => &["openai", "anthropic"],
+            "0g-harness" => &["openai", "anthropic"],
             _ => continue,
         };
         let image = framework.image.as_deref().unwrap_or(default_image);
@@ -504,21 +497,32 @@ fn parse_opt_addr(key: &str, raw: Option<&str>) -> anyhow::Result<Option<Address
     }
 }
 
-/// Parse the `ATTESTOR_FRAMEWORKS` value: a comma list of `name[:image]`
-/// entries. `image` omitted → `None` (caller falls back to sandbox_snapshot).
-/// Empty / `None` → `[openclaw]` (an empty list would reject every deploy).
 /// Framework names sealed ships an adapter for.
-const KNOWN_FRAMEWORKS: [&str; 4] = ["openclaw", "hermes", "prime-agent", "0g-harness"];
+const KNOWN_FRAMEWORKS: [&str; 1] = ["0g-harness"];
 
-/// Parse `ATTESTOR_FRAMEWORKS`. `dsh` is refused: startup renames every `dsh`
-/// row to `0g-harness` (schema.sql), so a configuration still advertising
-/// `dsh` would no longer match those agents and would point new ones at the
-/// old image. A name sealed has no adapter for is logged.
+/// Parse `ATTESTOR_FRAMEWORKS`: a comma list of `name[:image]` entries.
+/// `image` omitted → `None` (caller falls back to sandbox_snapshot). Empty /
+/// `None` → `[0g-harness]` (an empty list would reject every deploy). `dsh`
+/// is refused: startup renames every `dsh` row to `0g-harness` (schema.sql),
+/// so a configuration still advertising `dsh` would no longer match those
+/// agents and would point new ones at the old image. A retired framework is
+/// refused: its agents are created on 0g-harness. A name sealed has no
+/// adapter for is logged.
 fn parse_frameworks(raw: Option<String>) -> anyhow::Result<Vec<Framework>> {
     let frameworks = parse_framework_entries(raw);
     if frameworks.iter().any(|f| f.name == "dsh") {
         anyhow::bail!(
             "ATTESTOR_FRAMEWORKS names `dsh`, which is now `0g-harness`: rename the entry and point it at the 0g-harness image"
+        );
+    }
+    // LEGACY(framework-migration)
+    if let Some(f) = frameworks
+        .iter()
+        .find(|f| crate::retired_frameworks::is_retired(&f.name))
+    {
+        anyhow::bail!(
+            "ATTESTOR_FRAMEWORKS names `{}`, a retired framework: its agents are created on 0g-harness, so list `0g-harness:<its image>` alone",
+            f.name
         );
     }
     for framework in &frameworks {
@@ -552,7 +556,7 @@ fn parse_framework_entries(raw: Option<String>) -> Vec<Framework> {
         .unwrap_or_default();
     if parsed.is_empty() {
         vec![Framework {
-            name: "openclaw".to_string(),
+            name: "0g-harness".to_string(),
             image: None,
         }]
     } else {
@@ -566,28 +570,20 @@ mod tests {
 
     #[test]
     fn capabilities_follow_the_release_and_configured_framework_images() {
-        let frameworks = parse_frameworks(Some(
-            "openclaw,hermes:hermes-new,prime-agent:prime-new,0g-harness:harness-new".into(),
-        )).unwrap();
-        let caps = runtime_capabilities("openclaw-new", &frameworks);
-        assert_eq!(caps.len(), 4);
+        let frameworks = parse_frameworks(Some("0g-harness:harness-new".into())).unwrap();
+        let caps = runtime_capabilities("default-new", &frameworks);
+        assert_eq!(caps.len(), 2);
         for capability in &caps {
             assert_eq!(capability.secret_env_versions, vec![1, 2, 3]);
             assert!(capability.providers.contains(&"openai".to_string()));
-            let expected = if capability.image == "hermes-new" {
-                vec!["openai"]
-            } else {
-                vec!["openai", "anthropic"]
-            };
-            assert_eq!(capability.formats, expected);
+            assert_eq!(capability.formats, vec!["openai", "anthropic"]);
         }
     }
 
     #[test]
     fn capabilities_do_not_advertise_unknown_images_or_protocols() {
-        let frameworks = parse_frameworks(Some(
-            "future:unknown-image,openclaw:shared,hermes:shared".into(),
-        )).unwrap();
+        let frameworks =
+            parse_frameworks(Some("future:unknown-image,0g-harness:shared".into())).unwrap();
         let caps = runtime_capabilities("default", &frameworks);
         assert!(!caps.iter().any(|cap| cap.image == "unknown-image"));
         assert_eq!(
@@ -595,7 +591,7 @@ mod tests {
                 .find(|cap| cap.image == "shared")
                 .unwrap()
                 .formats,
-            vec!["openai"]
+            vec!["openai", "anthropic"]
         );
     }
 
@@ -644,43 +640,43 @@ mod tests {
 
     #[test]
     fn parse_frameworks_name_and_image() {
-        let fws = parse_frameworks(Some(
-            "openclaw, hermes:0g-sealed-hermes ,prime:0g-sealed-prime".to_string(),
-        )).unwrap();
-        assert_eq!(fws.len(), 3);
-        assert_eq!(fws[0].name, "openclaw");
+        let fws = parse_frameworks(Some(" 0g-harness:0g-sealed-harness ".to_string())).unwrap();
+        assert_eq!(fws.len(), 1);
+        assert_eq!(fws[0].name, "0g-harness");
+        assert_eq!(fws[0].image.as_deref(), Some("0g-sealed-harness"));
+        let fws = parse_frameworks(Some("0g-harness".to_string())).unwrap();
         assert_eq!(fws[0].image, None); // no image → default snapshot
-        assert_eq!(fws[1].name, "hermes");
-        assert_eq!(fws[1].image.as_deref(), Some("0g-sealed-hermes"));
-        assert_eq!(fws[2].image.as_deref(), Some("0g-sealed-prime"));
     }
 
     #[test]
     fn parse_frameworks_refuses_the_old_harness_name() {
-        let err = parse_frameworks(Some("openclaw,dsh:0g-sealed-dsh".into())).unwrap_err();
+        let err = parse_frameworks(Some("dsh:0g-sealed-dsh".into())).unwrap_err();
         assert!(err.to_string().contains("0g-harness"), "{err}");
-        let fws = parse_frameworks(Some("openclaw,0g-harness:0g-sealed-harness".into())).unwrap();
-        assert_eq!(fws[1].name, "0g-harness");
     }
 
+    // LEGACY(framework-migration)
     #[test]
-    fn parse_frameworks_empty_or_none_defaults_openclaw() {
-        for raw in [None, Some(String::new()), Some("  ,  ".to_string())] {
-            let fws = parse_frameworks(raw).unwrap();
-            assert_eq!(fws.len(), 1);
-            assert_eq!(fws[0].name, "openclaw");
-            assert_eq!(fws[0].image, None);
+    fn parse_frameworks_refuses_a_retired_framework() {
+        for raw in [
+            "openclaw",
+            "0g-harness:h,hermes:0g-sealed-hermes",
+            "prime-agent:p",
+        ] {
+            let err = parse_frameworks(Some(raw.into())).unwrap_err().to_string();
+            assert!(
+                err.contains("retired") && err.contains("0g-harness"),
+                "{raw}: {err}"
+            );
         }
     }
 
     #[test]
-    fn parse_frameworks_legacy_names_only_still_works() {
-        // legacy ATTESTOR_SUPPORTED_FRAMEWORKS value shape (no images)
-        let fws = parse_frameworks(Some("openclaw,hermes".to_string())).unwrap();
-        assert_eq!(
-            fws.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
-            vec!["openclaw", "hermes"]
-        );
-        assert!(fws.iter().all(|f| f.image.is_none()));
+    fn parse_frameworks_empty_or_none_defaults_0g_harness() {
+        for raw in [None, Some(String::new()), Some("  ,  ".to_string())] {
+            let fws = parse_frameworks(raw).unwrap();
+            assert_eq!(fws.len(), 1);
+            assert_eq!(fws[0].name, "0g-harness");
+            assert_eq!(fws[0].image, None);
+        }
     }
 }
