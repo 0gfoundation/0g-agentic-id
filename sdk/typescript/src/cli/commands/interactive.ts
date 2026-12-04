@@ -36,7 +36,7 @@ import { run as statusCommand } from './status';
 import { run as providersCommand } from './providers';
 import { run as releasesCommand } from './releases';
 import { dueReleaseNotice } from '../releaseNotice';
-import { loadKey, saveKey, normalizeKey, saveApiKey, loadApiKey, loadConfig, saveConfig, configPaths } from '../config';
+import { loadKey, saveKey, normalizeKey, saveApiKey, loadConfig, saveConfig, configPaths } from '../config';
 import { parseAgentRef, refMatchesSeal, type AgentRef } from '../ref';
 import { MAX_SUBAGENT_MODELS, subagentSibling, applyAssignments, fillSubagentModels, assertModelFitsFramework, assertModelPresent, touchesModel, assertSubagentDefaultOffered, assertOthersFitFramework, assertVersionsFitFramework, frameworkNeedsToolModels, isHarnessFramework, renderListedVersions, renderSettings, renderVersionsLine, settingsArgs } from '../settings';
 import { answerPending, cachedCredNames, CRED_KEYS, CRED_PRESETS, credOp, credOwnerOp, ensureModelKey } from '../credentials';
@@ -1241,17 +1241,23 @@ import { ownerRows, replyRows, toolRows, type ToolCallView } from '../transcript
 import { OUTBOX_POLL_MS, makeOutboxSync, renderOutboxEvent, supportsHyperlinks, tildePath, type OutboxSync } from '../outboxSync';
 
 /**
- * whoami's providers: the ones this machine has a model key for (`login`
- * saved them; `hasKey` reads that store, never a value), the default for new
- * agents first — marked when it has no key — then the others in registry
- * order. The platform's whole list is the `providers` command; an agent's own
- * keys are `cred <agent>`. Exported for the tests.
+ * The providers rows of whoami and login: one row per provider the platform
+ * lists, in registry order — `<id>  key set` or `<id>  no key` (`hasKey`
+ * never returns a value) — with `(default)` after the one deploy offers
+ * first: the configured default, else the first listed, as
+ * pickInferenceProvider falls back. An agent's own keys are `cred <agent>`.
+ * Exported for the tests.
  */
-export function configuredProvidersText(dflt: string, ids: readonly string[], hasKey: (id: string) => boolean): string {
-  const others = ids.filter((id) => id !== dflt && hasKey(id));
-  const own = hasKey(dflt);
-  if (!own && !others.length) return 'none — run login';
-  return [`${dflt} (new agents${own ? '' : ', no key'})`, ...others].join(', ');
+export function providerKeyRows(dflt: string, ids: readonly string[], hasKey: (id: string) => boolean): string[] {
+  const marked = ids.includes(dflt) ? dflt : ids[0];
+  const names = ids.map((id) => (id === marked ? `${id} (default)` : id));
+  const w = Math.max(0, ...names.map((n) => n.length)) + 2;
+  return names.map((n, i) => n.padEnd(w) + (hasKey(ids[i]) ? 'key set' : 'no key'));
+}
+
+/** `rows` under a `label` column `width` wide: the label on the first row, the rest aligned under it. */
+function labelled(label: string, width: number, rows: readonly string[]): string[] {
+  return rows.length ? rows.map((r, i) => (i ? ''.padEnd(width) : label.padEnd(width)) + r) : [label.padEnd(width) + '(none listed)'];
 }
 
 /** Every column, OWNER 24 wide: the REPL listing's layout when no terminal
@@ -4387,8 +4393,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         say(`saved to ${configPaths().dir} (credentials chmod 600)\n`);
         say(`  attestor    ${ctx.env.attestorUrl ?? '(unset)'}\n`);
         say(`  owner key   ${ctx.env.privateKey ?? loadKey() ? 'set' : '(none — needed to manage your agents)'}\n`);
-        say(`  model keys  ${withKey.join(', ') || '(none — creating or resetting an agent asks for one)'}\n`);
-        say(`  new agents  ${preferred}\n`);
+        for (const row of labelled('providers', 12, providerKeyRows(preferred, knownProviders.map((p) => p.id), (id) => !!configuredInferenceKey(id)))) say(`  ${row}\n`);
         // Re-seed the startup-time caches that were filled from the OLD
         // attestor or wallet: without this, Tab completion keeps offering the
         // previous environment's (or wallet's — listMyDeployments is
@@ -4507,13 +4512,21 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
 
 
       if (cmd === 'whoami') {
+        // The platform's provider list as of now: the startup refresh is
+        // fire-and-forget and may not have landed. Unreachable → the cached
+        // list (the trust root line reports the attestor).
+        const listed = ctx.env.attestorUrl
+          ? buildClient(ctx.env).then((c) => c.agent.refreshProviders()).then((p) => { knownProviders = p; }, () => undefined)
+          : Promise.resolve();
         out(`attestor    ${ctx.env.attestorUrl ?? '(unset — run `login`)'}\n`);
         const key = ctx.env.privateKey ?? loadKey() ?? undefined;
         out(`wallet      ${key ? await addressOf(key).catch(() => '(malformed key — run `login`)') : '(no key — run `login`)'}\n`);
-        // The providers this machine has a model key for (login saved them),
-        // the default for new agents first. Never a key's value.
+        // Every provider the platform lists and whether this machine has a
+        // model key for it as deploy finds one (an environment variable
+        // counts). Never a key's value.
+        await listed;
         const dflt = loadConfig().inferenceProvider ?? '0g-compute';
-        out(`providers   ${configuredProvidersText(dflt, knownProviders.map((p) => p.id), (id) => !!loadApiKey(id))}\n`);
+        for (const row of labelled('providers', 12, providerKeyRows(dflt, knownProviders.map((p) => p.id), (id) => !!configuredInferenceKey(id)))) out(`${row}\n`);
         if (key && ctx.env.attestorUrl) {
           // The three status reads are independent — fetch them in parallel
           // (they were serial: 2.9s measured; parallel is bounded by the

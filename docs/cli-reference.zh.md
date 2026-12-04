@@ -160,7 +160,7 @@ banner 写明 attestor、钱包、是否设置了模型 key，以及信任根 ac
 | `ack` | 确认 TEE 信任根（deploy/start/reset 时隐式完成） |
 | `login [provider]` | 引导式设置：attestor URL（必填；没设置就一直再问）→ owner 私钥（管理你的 agent 需要它）→ 平台列出的每个 provider 的模型 key（可选；Enter 保留已设的 key，或跳过未设的）→ 新 agent 的默认 provider（多于一个 provider 有 key 时才问）→ 已设置内容的汇总。每个回答保存前都会检查：URL 必须是 `/config` 有应答的 attestor，owner 私钥必须是 64 个十六进制字符（会显示钱包地址）；不对就再问。Ctrl-C 或 Esc 不保存当前这一步；之前完成的步骤保持已保存，取消时会说明是哪些。在模型 key 这一步 attestor 不应答时，按内置的 provider 列表询问。输入 key 时回显 `*`。`login <provider>` 只问这个 provider 的 key。其他各步首先提供的就是这些 key（见 `cred <agent> set model`） |
 | `status <id>` / `doctor` / `providers` / `releases` | 即一次性命令，在提示符下运行 |
-| `whoami` / `help` / `quit` | `whoami`：attestor、你的钱包、本机配置的 provider（即 `login` 为其保存了模型 key 的那些，新 agent 的默认 provider 排在最前；默认 provider 没有 key 时显示 `0g-compute (new agents, no key)`；一个都没有时显示 `none — run login`；从不显示 key 的值）、是否已确认信任根，以及预付费余额。平台完整的 provider 列表用 `providers` 命令查看；agent 自己的 key 用 `cred <agent>` 查看（会话里是 `/cred`）。`help` 按分组列出命令；`help <命令>` 打印一条命令的说明，`help all` 打印全部说明，都适应终端宽度（不足 80 列时，每条说明换行显示在命令下方）。在提示符处按 Ctrl-C 会提示再按一次退出；按两次 Ctrl-C，或按 Ctrl-D，退出 |
+| `whoami` / `help` / `quit` | `whoami`：attestor、你的钱包、provider（平台列出的每个 provider 一行，`key set` 或 `no key` 表示本机有没有 deploy 能找到的这个 provider 的模型 key（`login` 保存的，或环境变量设置的；从不显示 key 的值），deploy 默认选的那个后面标 `(default)`）、是否已确认信任根，以及预付费余额。`login` 结束时的汇总也显示同样的 provider 行。agent 自己的 key 用 `cred <agent>` 查看（会话里是 `/cred`）。`help` 按分组列出命令；`help <命令>` 打印一条命令的说明，`help all` 打印全部说明，都适应终端宽度（不足 80 列时，每条说明换行显示在命令下方）。在提示符处按 Ctrl-C 会提示再按一次退出；按两次 Ctrl-C，或按 Ctrl-D，退出 |
 
 ### 会话层（`agent 286 ›` 提示符）
 
