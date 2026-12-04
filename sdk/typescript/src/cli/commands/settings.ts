@@ -91,6 +91,7 @@ export async function run(ctx: CommandContext): Promise<void> {
     // A 0g-harness agent can be pinned to versions the trust registry lists:
     // the show says which it runs on one line, `versions` lists them all.
     // Advisory: no registry, or an unreadable one, shows nothing.
+    // LEGACY(framework-migration): the framework test; a retired framework has no versions.
     const framework = await frameworkOf(ctx.env.attestorUrl, sealId);
     const harness = isHarnessFramework(framework);
     const listed = harness ? await ag.agent.listedVersions().catch(() => null) : null;
@@ -99,6 +100,7 @@ export async function run(ctx: CommandContext): Promise<void> {
       return;
     }
     if (versionsView) {
+      // LEGACY(framework-migration): an agent on a retired framework.
       if (!harness) print(`this agent runs ${framework ?? 'another framework'} — only a 0g-harness agent has versions to pick`);
       else if (!listed) print('the trust registry could not be read — no versions to show');
       else for (const line of renderListedVersions(listed, current?.versions)) print(line);
@@ -112,6 +114,7 @@ export async function run(ctx: CommandContext): Promise<void> {
     return;
   }
 
+  // LEGACY(framework-migration): the whole check below, for an agent on a retired framework.
   // Before anything is signed: a 0g-harness switch in others=, or a version
   // pick, for an agent that runs another framework does nothing there, or
   // worse (cli/settings.ts).
@@ -132,6 +135,7 @@ export async function run(ctx: CommandContext): Promise<void> {
   const filled = await fillSubagentModels(current, next, (provider) => ag.agent.listModelCaps({ provider }));
   if (filled) note(filled);
   assertSubagentDefaultOffered(next);
+  // LEGACY(framework-migration): the framework argument (hermes needs no tool model).
   await assertModelFitsFramework(assignments, next, await frameworkOf(ctx.env.attestorUrl, sealId), (provider) => ag.agent.listModelCaps({ provider }));
   const base = await runningServeBase(ctx.env.attestorUrl, sealId);
   // The agent takes a provider switch only with a key for the new provider
@@ -202,6 +206,7 @@ export async function run(ctx: CommandContext): Promise<void> {
         // ANSWERED and refused; a bare fetch failure (no HTTP status) means
         // it was unreachable.
         rejected = /HTTP \d/.test(e instanceof Error ? e.message : String(e));
+        // LEGACY(framework-migration): the hermes example in the refusal message.
         const w = rejected
           ? `stored, but the running container REFUSED it: ${msg} — a refused document does not boot, so the agent keeps its current configuration until you store one it accepts (e.g. an openai-format model for hermes)`
           : `stored, but the running container was unreachable: ${msg} — it applies on the next boot`;
@@ -230,6 +235,7 @@ export async function run(ctx: CommandContext): Promise<void> {
  * The framework the deployment row records, or undefined when it cannot be
  * read (a legacy row, an unreachable attestor): the check it feeds then lets
  * the write through.
+ * LEGACY(framework-migration): read only for the retired-framework checks.
  */
 async function frameworkOf(attestorUrl: string | undefined, sealId: string): Promise<string | undefined> {
   if (!attestorUrl) return undefined;

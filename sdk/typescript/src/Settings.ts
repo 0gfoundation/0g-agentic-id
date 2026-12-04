@@ -78,9 +78,8 @@ export interface SettingsDoc {
   /**
    * Everything beyond the three named settings: the running framework's OWN
    * knobs, passed through opaquely. Named `others` and not `framework`
-   * because a live drill showed the obvious reading of that word — choosing
-   * WHICH framework runs — is exactly what this field cannot do (the
-   * framework binding is minted identity). The platform neither parses nor
+   * because it does not choose which framework runs (every agent runs
+   * 0g-harness). The platform neither parses nor
    * validates the contents, nor promises they survive a framework upgrade. Any
    * JSON value. `undefined`/`null` omits the section entirely.
    */

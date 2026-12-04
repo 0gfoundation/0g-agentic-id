@@ -276,6 +276,7 @@ export async function routeTaskFailure(
  * (stopping only the newest would leave an older running turn alive;
  * 0g-harness and prime serialize turns, so a queued one is waiting on the
  * running one).
+ * LEGACY(framework-migration): the prime mention.
  * Statuses arrive live from the agent; "unknown" (evicted or agent
  * restarted, 404) counts as not in flight — cancelling an unknown record
  * would claim to stop something nobody can see. Exported for the tests:
@@ -2074,7 +2075,7 @@ interface Session {
    *  /think sets it on its own: the session's level, the saved one unchanged.
    *  Elsewhere it is an echo of the level /think last wrote to the settings
    *  document (prime takes it per message too), set only after that write
-   *  landed. */
+   *  landed. LEGACY(framework-migration): the prime mention. */
   thinking?: 'low' | 'high' | 'max';
   /** Task id of the chat turn currently in flight (responses transport). */
   currentTask?: string | null;
@@ -3244,8 +3245,8 @@ async function enterSession(s: Session, ask: (q: string) => Promise<string>, irq
 let switchTo: string | null = null;
 
 /** One of the owner's deployment rows as the manager shows it. */
-function homeAgentOf(r: { agentId: bigint | null; sealId: string; phase: string; framework: string | null; name: string | null; containerStatus?: { at?: string } | null }): HomeAgent {
-  return { agentId: r.agentId, sealId: r.sealId, phase: r.phase, framework: r.framework, name: r.name, reportAt: r.containerStatus?.at ?? null };
+function homeAgentOf(r: { agentId: bigint | null; sealId: string; phase: string; name: string | null; containerStatus?: { at?: string } | null }): HomeAgent {
+  return { agentId: r.agentId, sealId: r.sealId, phase: r.phase, name: r.name, reportAt: r.containerStatus?.at ?? null };
 }
 
 /**
@@ -3264,7 +3265,7 @@ function agentDrawer(scr: InkScreen<Ask>, o: { rows: () => readonly HomeAgent[] 
       hint: '↑↓ · Enter enters · Esc',
       items: () => listed().map((r) => ({
         label: `${PHASE_MARK[r.phase]?.[0] ?? '○'} ${agentLabel(r)}  ${cleanCell(r.name ?? '')}`,
-        detail: `${cleanCell(r.framework ?? '-')} · ${cleanCell(r.phase)}${o.here && agentRef(r) === o.here ? ' · here' : ''}`,
+        detail: `${cleanCell(r.phase)}${o.here && agentRef(r) === o.here ? ' · here' : ''}`,
       })),
       get empty() { return o.rows() ? 'no agents yet — deploy creates one' : ''; },
       note: o.note,
@@ -3804,6 +3805,7 @@ export function fitItems(text: string, width: number | undefined): string {
   return rows.join('\n');
 }
 
+// LEGACY(framework-migration): the reset entry's "retired framework" clause.
 const L1_HELP_FULL = `manager commands
   list [--all] [--running]
                           your agents on this attestor, the running first; with
@@ -3957,7 +3959,7 @@ export function sessionHelpShort(width?: number): string {
 const HOME_AGENTS = 8;
 
 /** One of the owner's agents as the manager shows it (the home, the Ctrl-O drawer). */
-export interface HomeAgent { agentId: bigint | string | null; sealId: string; phase: string; framework: string | null; name: string | null; /** Its container's last report to the attestor (ISO). */ reportAt?: string | null }
+export interface HomeAgent { agentId: bigint | string | null; sealId: string; phase: string; name: string | null; /** Its container's last report to the attestor (ISO). */ reportAt?: string | null }
 
 /** A running agent whose container has not reported for longer than this is shown as quiet: sealed reports every 5 min (its heartbeat), and the attestor calls it stopped only after 15 min and a look at its sandbox. */
 const QUIET_AFTER_MS = 7 * 60_000;
@@ -3985,7 +3987,7 @@ export function sortAgents<T extends HomeAgent>(rows: readonly T[]): T[] {
   return [...rows].sort((a, b) => (PHASE_RANK[a.phase] ?? 5) - (PHASE_RANK[b.phase] ?? 5) || n(b) - n(a));
 }
 
-/** One agent on one row: its mark (coloured by phase), id, name, framework and phase. Exported for the tests. */
+/** One agent on one row: its mark (coloured by phase), id, name and phase. Exported for the tests. */
 export function agentRow(r: HomeAgent, o: { width: number; colors: boolean; idWidth?: number; now?: number }): string {
   // Running, but its container has gone quiet: said, the mark in yellow.
   const quiet = quietMinutes(r.phase, r.reportAt, o.now);
@@ -3994,9 +3996,9 @@ export function agentRow(r: HomeAgent, o: { width: number; colors: boolean; idWi
   const idW = Math.max(o.idWidth ?? 0, textCols(id));
   const phase = quiet !== null ? `running · quiet ${quiet} min` : cleanCell(r.phase);
   const pad = (t: string, w: number): string => t + ' '.repeat(Math.max(0, w - textCols(t)));
-  const nameW = Math.max(6, Math.min(28, o.width - (2 + idW + 2 + 2 + 11 + 2 + textCols(phase))));
+  const nameW = Math.max(6, Math.min(28, o.width - (2 + idW + 2 + 2 + textCols(phase))));
   const name = fitRow(cleanCell(r.name ?? '') || '(no name)', nameW);
-  return `${o.colors ? `\u001b[${color}m${mark}\u001b[0m` : mark} ${pad(id, idW)}  ${pad(name, nameW)}  ${pad(fitRow(cleanCell(r.framework ?? '-'), 11), 11)}  ${phase}`.replace(/ +$/, '');
+  return `${o.colors ? `\u001b[${color}m${mark}\u001b[0m` : mark} ${pad(id, idW)}  ${pad(name, nameW)}  ${phase}`.replace(/ +$/, '');
 }
 
 /** The manager's home: the owner's agents, the running first, at most `max` of them, and how many more. Exported for the tests. */
@@ -4669,6 +4671,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         }
         // reset — every agent runs on 0g-harness; one on a retired framework
         // is converted at the boot this reset starts.
+        // LEGACY(framework-migration): the retired-framework note.
         say(retiredFrameworkNote(row.framework));
         const plan = await resetInferencePlan(ag, row.sealId, await readDeploymentFacts(attestorUrl, row.sealId));
         const provider = plan.provider;
@@ -5111,6 +5114,7 @@ function progressLine(label: string): { stop(): void; clear(): void } {
   };
 }
 
+// LEGACY(framework-migration): `framework` serves only the retired-framework checks.
 async function settingsOp(
   ag: AgenticID, sealId: `0x${string}`, args: string[], serveBase?: string, framework?: string | null, ask?: (q: string) => Promise<string>,
   versionsCmd = '/settings versions',
@@ -5118,6 +5122,7 @@ async function settingsOp(
   // `versions` alone lists the versions to pick from; anything else is
   // assignments (throws CliError on a bad key/level).
   const { versions: versionsView, assignments } = settingsArgs(args);
+  // LEGACY(framework-migration): refusals for an agent on a retired framework.
   assertOthersFitFramework(assignments, framework);
   assertVersionsFitFramework(assignments, framework);
   const { settings: current, version } = await ag.agent.getSettings(sealId);
@@ -5125,9 +5130,11 @@ async function settingsOp(
     // The versions a 0g-harness agent can be pinned to: which it runs on one
     // line, all of them with `versions`. Advisory: a chain without a trust
     // registry, or an unreadable one, just shows nothing.
+    // LEGACY(framework-migration): the framework test; a retired framework has no versions.
     const harness = isHarnessFramework(framework);
     const listed = harness ? await ag.agent.listedVersions().catch(() => null) : null;
     if (versionsView) {
+      // LEGACY(framework-migration): an agent on a retired framework.
       if (!harness) out(`this agent runs ${framework ?? 'another framework'} — only a 0g-harness agent has versions to pick\n`);
       else if (!listed) out('the trust registry could not be read — no versions to show\n');
       else for (const l of renderListedVersions(listed, current?.versions)) out(`  ${l}\n`);
@@ -5156,6 +5163,7 @@ async function settingsOp(
   const filled = await fillSubagentModels(current, next, (provider) => ag.agent.listModelCaps({ provider }));
   if (filled) out(`${filled}\n`);
   assertSubagentDefaultOffered(next);
+  // LEGACY(framework-migration): the framework argument (hermes needs no tool model).
   await assertModelFitsFramework(assignments, next, framework, (provider) => ag.agent.listModelCaps({ provider }));
   const providerChanged = changesProvider(current, next);
   // The agent takes the switch only with a key for the new provider in its
@@ -5797,6 +5805,7 @@ async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<strin
   return true;
 }
 
+// LEGACY(framework-migration): re-exported for the tests.
 export { frameworkNeedsToolModels } from '../settings';
 
 async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string) => Promise<string>, ctx: CommandContext, irq: Interrupt): Promise<Session | null> {
@@ -5813,6 +5822,7 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   await ag.agent.assertProviderSupported(provider);
   const caps = await ag.agent.listModelCaps({ provider });
   const models = caps.filter((model) => model.chat)
+    // LEGACY(framework-migration): the framework test, always true for 0g-harness.
     .filter((model) => !frameworkNeedsToolModels(framework) || model.tools)
     .map((model) => model.id);
   let model: string;
@@ -6051,6 +6061,8 @@ export function retiredFrameworkNote(framework: string | null | undefined): stri
 
 // ── L2: session REPL ─────────────────────────────────────────────────────────
 
+// LEGACY(framework-migration): "on another framework" in chat, the /reset "retired
+// framework" clause, prime in /think and /cancel, openclaw in /compact.
 export const L2_HELP_FULL = `session commands
   <anything else>         chat with the agent — Esc or Ctrl-C interrupts the
                           turn in flight (the runtime cancels server-side);
@@ -6339,6 +6351,7 @@ async function mergeCommand(
     return;
   }
 
+  // LEGACY(framework-migration): an agent on a retired framework.
   if (s.framework && !isHarnessFramework(s.framework)) {
     out(`upstream merge needs the 0g-harness framework; this agent runs ${cleanCell(s.framework)}\n`);
     return;
@@ -6428,6 +6441,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   // the session's prompt can take a notice (below): the chain is read once
   // per agent and the answer kept for this CLI run; nothing on a read
   // error, and nothing waits for it.
+  // LEGACY(framework-migration): the framework test.
   const upstreamRead = /^\d+$/.test(s.agentId) && (!s.framework || isHarnessFramework(s.framework))
     ? cachedUpstream(upstreamKey(s), () => s.ag.agent.upstreamOf(BigInt(s.agentId)))
     : null;
@@ -6867,6 +6881,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       if (line === '/reset') {
         // Every agent runs on 0g-harness; one on a retired framework is
         // converted at the boot this reset starts.
+        // LEGACY(framework-migration): the retired-framework note.
         out(retiredFrameworkNote(s.framework));
         const plan = await resetInferencePlan(s.ag, s.sealId, await readDeploymentFacts(s.attestorUrl, s.sealId));
         const provider = plan.provider;
@@ -6926,6 +6941,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           const cause = (e as { cause?: { code?: string } }).cause?.code ?? '';
           // The agent's own 500 ("compact failed: …") is a final outcome.
           const failed = msg.match(/^compactConversation: HTTP 500: (compact failed: [\s\S]*)$/);
+          // LEGACY(framework-migration): the reason is openclaw's (before 2026.7.1).
           // A 501 that names a reason (an older framework version) shows it.
           const why = msg.match(/^compactConversation: HTTP 501: [^(]*\(([\s\S]*)\)\s*$/)?.[1]?.split(': ').pop()?.trim();
           // Sent, but no answer: this side gave up waiting (Node's fetch, after
@@ -6935,6 +6951,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           // connection that never opened, where nothing started.
           const unanswered = status === 502 || status === 504 ||
             ['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET', 'ECONNRESET'].includes(cause);
+          // LEGACY(framework-migration): 501 comes from hermes, prime-agent and openclaw
+          // before 2026.7.1.
           if (status === 501) out(`this agent's framework${s.framework ? ` (${s.framework})` : ''} does not support /compact${why ? ` (${why})` : ' yet'} — /clear starts fresh instead\n`);
           else if (status === 409) out(`compact refused: ${msg.replace(/^compactConversation: HTTP 409: /, '').trim()}\n`);
           else if (failed) out(`${failed[1].trim()}\n`);
@@ -7052,6 +7070,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         await thinkCommand(tokenize(line)[1], {
           perMessage: s.phase === 'running' && (await s.client?.features?.({ refresh: true }).catch(() => null))?.turn_effort === true,
           session: s,
+          // LEGACY(framework-migration): for the prime-agent note.
           framework: s.framework,
           readSaved: async () => (await (await wallet()).agent.getSettings(s.sealId)).settings?.thinking as string | undefined,
           writeSaved: async (level) => { const w = await wallet(); return (await settingsOp(w, s.sealId, [`thinking=${level}`], await ownerRouteUrl(w, s)))?.thinking as string | undefined; },
@@ -7063,6 +7082,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         if (!s.client?.sessions) {
           out(s.phase !== 'running'
             ? `agent is ${s.phase} — /start or /reset to connect\n`
+            // LEGACY(framework-migration): the framework test.
             : s.framework === '0g-harness' || s.framework === 'dsh'
               ? '(this runtime does not expose sessions — update the agent runtime)\n'
               : '(sessions are available on 0g-harness)\n');
@@ -7416,6 +7436,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           // A brake stops everything in flight, newest first — stopping only
           // the newest would leave an older running turn alive (0g-harness and
           // prime serialize turns, so a queued one is waiting on the running one).
+          // LEGACY(framework-migration): the prime mention.
           const inFlight = inFlightIds(rows);
           if (!inFlight.length) { out(`nothing in flight from this session — ${s.client.activities ? '/activities' : '/tasks'} to list; a finished task cannot be cancelled\n`); continue; }
           if (s.client?.cancelTask) {
@@ -7460,6 +7481,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           // NOT silently interrupt "whatever is running" instead — but on
           // 0g-harness and prime the agent-wide interrupt DOES stop the running turn,
           // so point there instead of claiming nothing can be done.
+          // LEGACY(framework-migration): the prime mention.
           out(s.client?.interrupt
             ? '(this agent image has no per-task cancel — the bridge interrupt stops the current running turn; try /cancel with no id)\n'
             : '(this agent image has no task-level cancel — on agents without the task surface turns stop when the connection drops)\n');
@@ -7968,6 +7990,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       s.attached = [];
     }
     messages.push({ role: 'user', content: sent });
+    // LEGACY(framework-migration): openclaw's selector, sent below.
     // `model` is a per-framework selector some gateways require (openclaw
     // does; 0g-harness and the prime bridge ignore it). Sent when the row
     // names the framework.
@@ -8029,6 +8052,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
             }
             // A view that shows the turn's tool calls sees every label, and what the agent says of it.
             view.activity?.(label, detail);
+            // LEGACY(framework-migration): the prime and hermes dialects.
             // "did work this turn" detector, across bridges' label dialects:
             // 0g-harness "tool/call bash", prime "tool_execution_start — bash" /
             // "bash_command_start", hermes "tool/call web_search". Thinking
@@ -8053,6 +8077,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         : null;
       try {
         const opts = {
+          // LEGACY(framework-migration): openclaw's `model` selector.
           ...(s.framework ? { model: s.framework } : {}),
           ...(s.thinking ? { thinking: s.thinking } : {}),
           signal: ac.signal,
@@ -8101,6 +8126,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           // responses transport that survival is the FEATURE). Cancel by task
           // id when we have one (works on all four frameworks), else fall
           // back to the bridge-wide /v1/interrupt.
+          // LEGACY(framework-migration): "all four frameworks".
           const stopped: { aborted: boolean; note?: string } | null | undefined =
             s.currentTask && s.client.cancelTask
               ? await s.client.cancelTask(s.currentTask).then(
@@ -8108,6 +8134,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
                   () => null,
                 )
               : await s.client.interrupt?.().catch(() => null);
+          // LEGACY(framework-migration): the `disconnects` note test, for openclaw/hermes.
           // No /v1/interrupt endpoint (openclaw/hermes serve their own /v1
           // directly): both stop the turn on client disconnect — openclaw via
           // watchClientDisconnect→AbortController, hermes via its abandoned-SSE

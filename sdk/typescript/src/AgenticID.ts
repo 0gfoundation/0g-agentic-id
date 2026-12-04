@@ -852,6 +852,7 @@ export class AgentApi {
    * `instanceId` when the caller participates in the single-driver seat:
    * compaction is a driving action and is refused (409) from a displaced
    * window.
+   * LEGACY(framework-migration): the openclaw parts (its ~20K tokens, its 501).
    */
   async compactConversation(base: string, agentId: bigint, instanceId?: string): Promise<{ note?: string }> {
     const { walletClient, account } = requireWallet(this.ctx);
@@ -1368,7 +1369,8 @@ export class AgentApi {
   /**
    * Reset (recreate) an agent's container, preserving its on-chain
    * identity — a fresh boot on the 0g-harness image that re-reads iData from
-   * chain; an agent minted on a retired framework is converted at that boot. An operator needs the owner's
+   * chain; an agent minted on a retired framework is converted at that boot
+   * (LEGACY(framework-migration)). An operator needs the owner's
    * `allowRecreate` permission and cannot supply model or credential changes. The new
    * container takes its model key from the agent's credential set at boot:
    * a key held there needs no `apiKey`. A given `apiKey` (or

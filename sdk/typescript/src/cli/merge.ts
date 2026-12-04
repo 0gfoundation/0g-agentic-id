@@ -157,6 +157,7 @@ export function mergeInProgressOf(message: string): MergeStatus | null {
 /**
  * A failed `/merge` or `/merge status` request in plain words, with what to
  * type next. `framework` is the agent's, when known. Exported for the tests.
+ * LEGACY(framework-migration): `framework` serves only the unsupported_framework line.
  */
 export function mergeErrorLine(e: unknown, framework?: string): string {
   const err = e as { shortMessage?: string; message?: string } | null | undefined;
@@ -174,6 +175,7 @@ export function mergeErrorLine(e: unknown, framework?: string): string {
     if (typeof text === 'string') why = text;
   } catch { /* plain text */ }
   why = cleanCell(why);
+  // LEGACY(framework-migration): an agent on a retired framework.
   if (status === 400 && code === 'unsupported_framework') {
     return `upstream merge needs the 0g-harness framework${framework ? `; this agent runs ${cleanCell(framework)}` : ''}`;
   }

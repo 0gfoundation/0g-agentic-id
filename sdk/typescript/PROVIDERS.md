@@ -31,8 +31,8 @@ the attestor TEE signing key, the owner of an agent, or the sandbox's admin list
 Missing/unregistered Tapp configuration or RPC failure refuses publication.
 
 `GET /config` derives image capabilities from this release and its configured
-framework/snapshot names. Hermes advertises managed OpenAI only; the other
-bundled adapters advertise managed OpenAI and Anthropic. Native wiring and
+framework/snapshot names: the 0g-harness image advertises managed OpenAI and
+Anthropic. Native wiring and
 credential versions are also declared automatically. Explicit unknown images
 are not advertised. The deployment contract is one uniform release, not a mix
 of old and new configured runtime images.
