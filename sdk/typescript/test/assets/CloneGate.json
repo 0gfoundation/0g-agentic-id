@@ -137,6 +137,58 @@
  },
  {
   "type": "function",
+  "name": "mergeAllowed",
+  "inputs": [
+   {
+    "name": "cloneAgentId",
+    "type": "uint256",
+    "internalType": "uint256"
+   }
+  ],
+  "outputs": [
+   {
+    "name": "sourceAgentId",
+    "type": "uint256",
+    "internalType": "uint256"
+   },
+   {
+    "name": "allowed",
+    "type": "bool",
+    "internalType": "bool"
+   }
+  ],
+  "stateMutability": "view"
+ },
+ {
+  "type": "function",
+  "name": "recordCloneSource",
+  "inputs": [
+   {
+    "name": "sourceAgentId",
+    "type": "uint256",
+    "internalType": "uint256"
+   },
+   {
+    "name": "cloneAgentId",
+    "type": "uint256",
+    "internalType": "uint256"
+   },
+   {
+    "name": "to",
+    "type": "address",
+    "internalType": "address"
+   },
+   {
+    "name": "caller",
+    "type": "address",
+    "internalType": "address"
+   }
+  ],
+  "outputs": [],
+  "stateMutability": "nonpayable"
+ },
+ {
+  "type": "function",
   "name": "setCloneAuthorizer",
   "inputs": [
    {
@@ -272,6 +324,38 @@
     "name": "authorizer",
     "type": "address",
     "internalType": "address"
+   }
+  ]
+ },
+ {
+  "type": "error",
+  "name": "CloneGateInvalidLineage",
+  "inputs": [
+   {
+    "name": "sourceAgentId",
+    "type": "uint256",
+    "internalType": "uint256"
+   },
+   {
+    "name": "cloneAgentId",
+    "type": "uint256",
+    "internalType": "uint256"
+   }
+  ]
+ },
+ {
+  "type": "error",
+  "name": "CloneGateLineageAlreadySet",
+  "inputs": [
+   {
+    "name": "cloneAgentId",
+    "type": "uint256",
+    "internalType": "uint256"
+   },
+   {
+    "name": "sourceAgentId",
+    "type": "uint256",
+    "internalType": "uint256"
    }
   ]
  },

@@ -643,6 +643,13 @@ func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte,
 	entries := make([]decryptedEntry, 0, len(iDatas))
 	allOK := true
 	for i, d := range iDatas {
+		// A clone's upstream record is sealed's own (uploader.UpstreamRole):
+		// no adapter restores it, and an upstream merge reads it from chain
+		// when it runs (internal/merge). The uploader carries it as it is.
+		if isUpstreamRecord(d.DataDescription) {
+			logger.Logf("bootstrap[%d] role=%q: the clone's upstream record; read when merging, not restored", i, uploader.UpstreamRole)
+			continue
+		}
 		sealed, ok := sealedKeys[d.DataHash]
 		if !ok {
 			logger.Logf("FAIL bootstrap[%d]: no sealedKey for dataHash 0x%s", i, hex.EncodeToString(d.DataHash[:]))
@@ -896,10 +903,11 @@ func startAgent(
 		logger.Logf("iData entry %q absent on chain — Restored to defaults; will appear on chain when disk diverges", r.Name)
 	}
 
-	// Phase C
+	// Phase C. The upstream record never reaches an adapter (chainBootstrap
+	// leaves it out; it is skipped here too).
 	for i := range res.entries {
 		role := res.entries[i].Role
-		if declared[role] {
+		if declared[role] || role == uploader.UpstreamRole {
 			continue
 		}
 		if err := adapter.HandleLegacy(ctx, role, res.entries[i].Plaintext); err != nil {
@@ -1540,6 +1548,22 @@ func startAgent(
 				cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
 		},
 	})
+	// The owner's upstream merge (POST /_seal/merge; merge.go): adapters
+	// whose framework runs owner tasks. Building it first finishes an apply
+	// a previous sealed left unended, which can wait minutes on the chain:
+	// it runs beside the rest of the boot (the status report, the stop, the
+	// heartbeat) while holding the watcher, whose first tick waits for it,
+	// so nothing half-merged is committed. /_seal/merge answers 503 until
+	// it is installed.
+	var restartHarness func(context.Context) error
+	if isLayeredRuntime {
+		restartHarness = mgr.Reload
+	}
+	releaseWatcher := w.Hold()
+	go func() {
+		defer releaseWatcher()
+		startMerges(cfg, adapter, idata, res, agentSealPriv, upload, w, sealedProxy, restartHarness)
+	}()
 	go w.Run(watchCtx)
 	// A stop (shutdown.go) stops the agent before sealed exits. What the
 	// agent changed since its last commit stays on disk for the next boot
@@ -1722,6 +1746,15 @@ func handleDrift(
 		}
 		return
 	}
+	commitSucceeded(attestorURL, agentSealPriv, sealID, binding)
+}
+
+// commitSucceeded clears what failed commits left: the retry backoff, the
+// failure count and a warning / error status. A watcher commit calls it, and
+// an upstream merge's commit (merge.go), which carries all drift too, so the
+// ticks after it see none and would not clear them. Called under the
+// watcher's tick lock (a tick, or watcher.Exclusive).
+func commitSucceeded(attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding) {
 	commitRetry.Succeeded()
 	consecutiveApplyFailures = 0
 	// Success: if we were previously in warning / error, push a "running"

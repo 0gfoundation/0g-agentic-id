@@ -131,8 +131,8 @@ sealed 的五个组件各自通过一个窄切面消费它:
   `main.go` 启动时就 assert 并 fail loud,所以实践中 MonitorExit 是
   必选项。
 
-可选能力接口(定义在 `framework.go`;core type-assert,缺失时优雅
-降级):
+可选能力接口(定义在 `framework.go` 和 `tasks.go`;core type-assert,
+缺失时优雅降级):
 
 | 接口 | 方法 | 消费方 | 缺失时 |
 |---|---|---|---|
@@ -151,6 +151,8 @@ sealed 的五个组件各自通过一个窄切面消费它:
 | `SigningRules` | `AppliesSigningRules() bool` | 签名 socket:拒签发往 AgenticID `update` / `updateAt` 的交易(drift watcher 的通道),并把每个签名和拒绝记下来给 owner(`GET /_seal/signatures`)。同时设置 `RuntimeSnapshot.SigningRules`,让 agent 文档写明。只有 0g-harness | socket 在三种格式内照签,不做记录;`/_seal/signatures` 返回 404 |
 | `RuntimeTools` | `ServesRuntimeTools() bool` | 签名 socket 和交出 socket:`POST /mcp` 把它们的端点(以及凭据 socket 的端点)作为 MCP 工具提供,由你的框架从 `tools/list` 注册、用 `tools/call` 回调。同时设置 `RuntimeSnapshot.SealTools`,让 agent 文档列出它们。只有 0g-harness(它的 `seal-tools` 插件) | `/mcp` 返回 404 |
 | `LayeredRuntime` | `UseHarness(hash, dir)`、`HarnessHash()`、`InferenceTarget()` | bootstrap 和 `layered.go`:`Start` 运行哪个 harness 包(镜像不带包,没设定时 `Start` 失败)、按版本规则换包,以及 serve-proof v2(`LAYERS.zh.md` §5、§7)。只有 0g-harness | 运行镜像安装的框架;serve-proof 仍是 v1 |
+| `TaskRunner` | `TaskHome()`、`CreateTask(ctx, spec)`、`Task(ctx, id)`、`ArchiveTask(ctx, id)` | upstream 合并(`internal/merge`,`POST /_seal/merge`):合并作为你的框架的一个后台 task 运行,工作区在 `TaskHome()` 之下,一直读到 done、failed 或 archived。只有 0g-harness(它的 `/v1/tasks`) | `/_seal/merge` 答 400;agent 无法合并它的 upstream |
+| `EntryRemover` | `RemoveEntry(ctx, role, path)` | upstream 合并的应用一步:合并要删的单元——按路径删一个 manifest 条目,或把 leaf role 恢复成默认值(path 为 `""`)。与 `TaskRunner` 一起才有用 | 不能合并(与没有 `TaskRunner` 相同) |
 
 实现了哪个就写哪个的编译期断言(`var _ framework.VersionReconciler = (*Adapter)(nil)`)——可选接口
 悄悄没实现 = 功能悄悄关闭。

@@ -72,12 +72,46 @@ type Watcher struct {
 	// finished, OnDrift included.
 	doneCh chan struct{}
 
+	// tickMu is held for a whole tick, OnDrift included, and by Exclusive,
+	// so a commit made outside the watcher never interleaves with one of
+	// its ticks. lastErr is guarded by it.
+	tickMu sync.Mutex
+
 	// lastErr is the EvolutionFor error last logged per role. A role can
 	// fail the same way on every tick for as long as its cause lasts (a
 	// leaf role's file over its size limit keeps the role at its committed
 	// version until the agent shrinks it), so the error is logged when it
 	// first appears or changes, and its clearing is logged once.
 	lastErr map[string]string
+}
+
+// Exclusive runs f while no tick runs: one in progress finishes first, and
+// none starts until f returns. An upstream merge commits through it
+// (internal/merge), so its update and the watcher's never interleave, and
+// the next tick reads what the merge left. f may call Read.
+func (w *Watcher) Exclusive(f func()) {
+	w.tickMu.Lock()
+	defer w.tickMu.Unlock()
+	f()
+}
+
+// Hold holds ticks off from now until release is called, like Exclusive
+// for work that runs elsewhere: taken before Run starts, the first tick
+// waits for it. Boot settles a merge apply a previous sealed left unended
+// this way (main.go), beside the rest of the boot.
+func (w *Watcher) Hold() (release func()) {
+	w.tickMu.Lock()
+	var once sync.Once
+	return func() { once.Do(w.tickMu.Unlock) }
+}
+
+// Read reads every role as a tick does, advances currentSnapshot, and
+// returns the plaintexts: what a commit made now writes (uploader.Apply). A
+// role whose read fails is left out, so its committed version stands. Call
+// it inside Exclusive.
+func (w *Watcher) Read(ctx context.Context) map[string][]byte {
+	plaintexts, _ := w.read(ctx)
+	return plaintexts
 }
 
 // New constructs a Watcher. cfg is normalized to defaults internally.
@@ -92,6 +126,9 @@ func New(adapter framework.Framework, agent *state.Agent, cfg Config) *Watcher {
 		lastErr: map[string]string{},
 	}
 }
+
+// holdPoll is how often a tick held off by Exclusive or Hold looks again.
+const holdPoll = 200 * time.Millisecond
 
 // Run blocks until ctx is cancelled or Stop is called. Spawn it in a
 // goroutine; main.go does this once after the agent is up. Call it once.
@@ -147,12 +184,56 @@ func (w *Watcher) dimsToPoll() []string {
 //
 // One summary log line per tick — drift roles marked with `!`.
 func (w *Watcher) tick(ctx context.Context) {
-	type dimResult struct {
-		dim     string
-		hash    string
-		size    int
-		drifted bool
+	// Held off (Exclusive, Hold: a merge's apply and commit, or the boot
+	// settling one), the tick waits — but not past a stop, so Run returns
+	// and a shutdown does not wait out its budget on a held watcher.
+	for !w.tickMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.stopCh:
+			return
+		case <-time.After(holdPoll):
+		}
 	}
+	defer w.tickMu.Unlock()
+	plaintexts, results := w.read(ctx)
+
+	var parts []string
+	var driftedRoles []string
+	for _, r := range results {
+		marker := ""
+		if r.drifted {
+			marker = "!"
+			driftedRoles = append(driftedRoles, r.dim)
+		}
+		parts = append(parts, fmt.Sprintf("%s%s=%s/%dB", marker, r.dim, r.hash[:8], r.size))
+	}
+	if len(driftedRoles) > 0 {
+		logger.Logf("watcher: tick -- %d drifted: %s", len(driftedRoles), strings.Join(parts, " "))
+	} else {
+		logger.Logf("watcher: tick -- stable: %s", strings.Join(parts, " "))
+	}
+
+	// Single dispatch after logging so the summary always lands even if
+	// the callback panics.
+	if w.cfg.OnDrift != nil && len(driftedRoles) > 0 {
+		w.cfg.OnDrift(plaintexts, driftedRoles)
+	}
+}
+
+// dimResult is one role's read in a tick.
+type dimResult struct {
+	dim     string
+	hash    string
+	size    int
+	drifted bool
+}
+
+// read reads every declared role through EvolutionFor, advances
+// currentSnapshot, and returns the plaintexts and the per-role results.
+// Caller holds tickMu.
+func (w *Watcher) read(ctx context.Context) (map[string][]byte, []dimResult) {
 	results := make([]dimResult, 0, 5)
 	plaintexts := make(map[string][]byte, 5)
 
@@ -178,28 +259,7 @@ func (w *Watcher) tick(ctx context.Context) {
 		results = append(results, dimResult{dim, hash, len(bytes), drifted})
 		plaintexts[dim] = bytes
 	}
-
-	var parts []string
-	var driftedRoles []string
-	for _, r := range results {
-		marker := ""
-		if r.drifted {
-			marker = "!"
-			driftedRoles = append(driftedRoles, r.dim)
-		}
-		parts = append(parts, fmt.Sprintf("%s%s=%s/%dB", marker, r.dim, r.hash[:8], r.size))
-	}
-	if len(driftedRoles) > 0 {
-		logger.Logf("watcher: tick -- %d drifted: %s", len(driftedRoles), strings.Join(parts, " "))
-	} else {
-		logger.Logf("watcher: tick -- stable: %s", strings.Join(parts, " "))
-	}
-
-	// Single dispatch after logging so the summary always lands even if
-	// the callback panics.
-	if w.cfg.OnDrift != nil && len(driftedRoles) > 0 {
-		w.cfg.OnDrift(plaintexts, driftedRoles)
-	}
+	return plaintexts, results
 }
 
 func sha256Hex(b []byte) string {

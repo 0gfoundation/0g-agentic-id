@@ -149,9 +149,11 @@ pub struct Config {
     /// atomic. Advertise ONLY on 7702-enabled chains: the SDK treats its
     /// presence as "the atomic path works here". Discovery-only.
     pub feedback_batcher_addr: Option<Address>,
-    /// CloneGate — policy-mode cloning satellite of AgenticID (issue #133).
-    /// The attestor CALLS this one (contract-mode /clone mints through it);
-    /// unset = contract-mode cloning disabled, owner-mode unaffected.
+    /// CloneGate — the cloning satellite of AgenticID (issue #133). The
+    /// attestor CALLS this one: contract-mode /clone mints through it, so do
+    /// owner-mode clones once it is 1.2.0+, and `/merge/keys` reads its
+    /// `mergeAllowed`. Unset = contract-mode cloning and merge keys disabled;
+    /// owner-mode clones mint through registerWithSeal.
     pub clone_gate_addr: Option<Address>,
     /// StandardCloneAuthorizer — the OFFICIAL stock clone policy. Discovery
     /// only (the attestor never calls it): publishers' tooling resolves

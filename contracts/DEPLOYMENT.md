@@ -241,6 +241,12 @@ defense-in-depth).
   in one of two authorization modes (issue #133):
   - **Owner mode** — the source's current owner signs a
     `AgenticID.Clone.v1` intent (EIP-191), verified against live `ownerOf`.
+    The worker mints via `CloneGate.cloneFrom` with `caller` = that owner
+    (CloneGate 1.2.0 allows the source's current owner without a policy and
+    records lineage); against an older gate or with none configured, via
+    `registerWithSeal`. At start and then every hour the worker records,
+    through `recordCloneSource`, the source of owner-mode clones that have
+    none (nothing before the gate is 1.2.0).
   - **Contract mode** (marketplace fork) — the BUYER signs a
     `AgenticID.CloneContract.v1` intent whose canonical binds
     `keccak256(auth_data)` and the authorizer address; the attestor reads the
@@ -250,7 +256,8 @@ defense-in-depth).
     registerWithSeal; it must be on the trusted-attestor allowlist). The
     source owner opts in per token via `CloneGate.setCloneAuthorizer`
     (auto-invalidated when the token changes owner; `cloneSourceOf` lineage
-    survives). Set `ATTESTOR_CLONE_GATE_ADDR`; unset = contract mode off.
+    survives). Set `ATTESTOR_CLONE_GATE_ADDR`; unset = contract mode and
+    upstream-merge keys (`POST /merge/keys`) off.
 - **Non-seal agent** = a data blob. Plain transfers stay disabled; ownership moves
   only via proof-gated `iTransferFrom` (re-encrypts `dataKey` to the buyer);
   `iCloneFrom` works as before.
@@ -762,6 +769,22 @@ version's beacon upgrade executed, or when the proxy was deployed at it):
 
 Changelog:
 
+- **CloneGate 1.2.0 (to be deployed) + StandardCloneAuthorizer 1.1.0 (source
+  only)** — one clone path and the upstream-merge verdict
+  ([`docs/clone-merge.md`](../docs/clone-merge.md)). CloneGate: `cloneFrom`
+  allows a `caller` who is the source's current owner without consulting the
+  policy, so the attestor's owner-mode clones mint through the gate and get
+  lineage and `ClonedFrom`; `mergeAllowed(clone)` answers whether a clone may
+  merge its source's newer iData (same owner, else the source's policy —
+  `canMerge` when announced through ERC-165, else `canClone`);
+  `recordCloneSource` lets a trusted attestor record, once, the source of a
+  clone minted before 1.2.0 (same event). Minor per UPGRADING.md (new
+  functions and errors, no storage change; `UpgradeCloneGate.t.sol` upgrades
+  the frozen 1.1.0). StandardCloneAuthorizer 1.1.0 adds `canMerge` (the clone
+  owner's grant), ERC-165 and `VERSION`; fresh deployments (`Deploy.s.sol`,
+  `DeployCloneGate.s.sol`) get it. The existing environments keep their
+  StandardCloneAuthorizer 1.0.0 and its grants: it gives the same merge answer
+  through CloneGate's `canClone` fallback.
 - **TrustRegistry 1.1.0 — dev beacon-upgraded 2026-11-13 (upgrade block
   65339219) and handed to the dev Timelock (block 65339465; §6.2); test
   deployed at 1.1.0 on 2026-11-19 (block 66429864) and handed to the test
