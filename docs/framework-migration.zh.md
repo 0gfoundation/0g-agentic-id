@@ -2,7 +2,7 @@
 
 [English](framework-migration.md)
 
-所有 agent 都跑在 0g-harness 上。openclaw、hermes、prime-agent 已下线：deploy、reset、start 都不再为它们创建容器。在这三个框架上 mint 的 agent 保留身份和数据：它第一次在 0g-harness 镜像上启动时，sealed 把它的 iData 转成 0g-harness 的 role，第一次提交后链上记录它是 0g-harness agent。
+所有 agent 都跑在 0g-harness 上。openclaw、hermes、prime-agent 已下线：deploy、reset、start 都不再为它们创建容器。在这三个框架上 mint 的 agent 保留身份和数据：它第一次在 0g-harness 镜像上启动时，sealed 把它的 iData 转成 0g-harness 的 role。sealed 只带 0g-harness 一个 adapter，本仓库不构建已下线框架的镜像。
 
 ## 什么时候转换
 
@@ -10,7 +10,7 @@
 
 ## 数据去哪里
 
-sealed 对 0g-harness 同名的 role（`framework`、`APPEND_SYSTEM.md`、`skills/`）原样恢复，其余的由转换器转换（`sealed/internal/framework/harness/legacy`）：
+agent 的 `framework` role 写着它的数据来自哪个框架；sealed 读取它（`sealed/legacy_migration.go`），对 0g-harness 同名的 role（`APPEND_SYSTEM.md`、`skills/`）原样恢复，其余的由转换器转换（`sealed/internal/framework/harness/legacy`）：
 
 | 旧 role 和文件 | 在 0g-harness 里 |
 |---|---|
@@ -22,7 +22,11 @@ sealed 对 0g-harness 同名的 role（`framework`、`APPEND_SYSTEM.md`、`skill
 
 转换出的记忆不带 `trusted_by`：harness 把它算作当前 owner 的并补上标记。另有一条记忆 `legacy-<框架>.md`，告诉 agent 它原来的人设、记忆、技能和文件现在在哪里。
 
-不转换的：mint 种子（`persona`）和旧的配置 role（`openclaw.json`、`config.yaml`、`models.json`、`settings.yaml`）。它们存的是设置，不是 agent 的数据；种子照常由 0g-harness 自己的 `HandleLegacy` 处理，模型由 owner 的设置文档决定。对话记录不是 iData：它留在旧容器的磁盘上，不迁移。
+不转换的：`framework` role、mint 种子（`persona`）和旧的配置 role（`openclaw.json`、`config.yaml`、`models.json`、`settings.yaml`）。它们存的是设置，不是 agent 的数据；种子照常由 0g-harness 自己的 `HandleLegacy` 处理，模型由 owner 的设置文档决定。0g-harness 不声明这些 role，所以转换后的第一次提交不带它们。对话记录不是 iData：它留在旧容器的磁盘上，不迁移。
+
+## 其他 agent 的 `framework` role
+
+0g-harness 不声明 `framework` role。带着一条写 `0g-harness`（或旧名 `dsh`）的 `framework` role 的 agent 照常启动：这条 role 被忽略，agent 下一次提交时不再带它。写着其他框架名、或者解析不了的 `framework` role 会让启动失败：0g-harness 读不了那个 agent 的数据。没有 `framework` role、但 iData 里有某个已下线框架独有的 role 的 agent（openclaw 的 `workspace/`、`workspace/skills/`、`workspace/canvas/`、`openclaw.json`；hermes 的 `SOUL.md`、`memories/`、`config.yaml`；prime-agent 的 `harness_state.json`、`models.json`），按那个框架转换；同时有两家独有 role 的会让启动失败（`legacy.FrameworkOf`）。
 
 ## 转换失败时
 
@@ -30,10 +34,10 @@ sealed 对 0g-harness 同名的 role（`framework`、`APPEND_SYSTEM.md`、`skill
 
 ## 平台其他部分
 
-- attestor：`ATTESTOR_FRAMEWORKS` 只列 `0g-harness`，默认也是它；列了已下线的框架名会启动失败。operator 为记录在已下线框架上的 agent 新建容器时，用 0g-harness 的镜像（`shared/src/retired_frameworks.rs`）。
-- SDK：`defaultIData` 绑定 0g-harness，deploy 拒绝绑定其他框架的 iData；每次新建都签 0g-harness 镜像，`framework` 参数已去掉。
-- CLI：deploy 向导和 `reset` 不再问框架；reset 一个已下线框架上的 agent 时会提示这次会把它迁到 0g-harness。
+- attestor：`ATTESTOR_FRAMEWORKS` 只列 `0g-harness`，默认也是它；列了已下线的框架名会启动失败。deploy 的 iData 不需要 `framework` role；写着 attestor 不提供的框架名的会被拒绝。operator 为记录在已下线框架上的 agent 新建容器时，用 0g-harness 的镜像（`shared/src/retired_frameworks.rs`）。
+- SDK：`defaultIData` 只有 `persona` 种子，deploy 拒绝 `framework` role 写着其他框架的 iData；每次新建都签 0g-harness 镜像，`framework` 参数已去掉。
+- CLI：deploy 向导和 `reset` 不再问框架，列表也不显示框架；reset 一个已下线框架上的 agent 时会提示这次会把它迁到 0g-harness。
 
 ## 移除
 
-等所有链上都没有绑定已下线框架的 agent 后，删除 `sealed/internal/framework/harness/legacy`、`sealed/legacy_migration.go`、`attestor/crates/shared/src/retired_frameworks.rs`，以及所有 `LEGACY(framework-migration)` 标记（`git grep -n 'LEGACY(framework-migration)'`）。转换后的数据在 0g-harness 自己的 role 里，不受影响。
+等所有链上都没有绑定已下线框架的 agent 后，删除 `sealed/internal/framework/harness/legacy`、`sealed/legacy_migration.go` 及其测试、`attestor/crates/shared/src/retired_frameworks.rs`，以及所有 `LEGACY(framework-migration)` 标记（`git grep -n 'LEGACY(framework-migration)'`），其中包括 SDK 和 attestor 对 iData `framework` role 的检查，以及 SDK、CLI 里给还在旧容器上的 agent 用的分支。之后 `framework` role 就是普通的未声明 role：启动时被忽略，下一次提交时不再带它。转换后的数据在 0g-harness 自己的 role 里，不受影响。

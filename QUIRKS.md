@@ -250,9 +250,8 @@ deliberate:
   serves only its own muxes and also replaces the default mux at start
   (`sealed/defaultmux.go`), so those routes are never served from the process that
   holds the key.
-- That pin is also the CLI's: the `storage-builder` stage of every image that builds
-  it (`sealed/Dockerfile`, `images/{hermes,prime,harness,sealed}`; the base image
-  `images/openclaw` has none) reads the version from
+- That pin is also the CLI's: the image's `storage-builder` stage
+  (`sealed/images/harness/Dockerfile`) reads the version from
   `sealed/go.mod` (`go list -m`) and `go install`s the CLI at it, so downloads and
   uploads always move together (and a rebuilt image no longer picks up whatever
   upstream `main` is). A `replace` of the module in `go.mod` would split them (the
@@ -291,7 +290,7 @@ deliberate:
   query), the function has already filled that slot and returned, so the goroutine
   blocks for good (`contract/contract.go:276` at the pinned version), keeping some
   tens of kilobytes. The CLI exited after every upload; sealed runs for the
-  container's life (as PID 1, or under the loader in the 0g-harness image), retries a
+  container's life (under the loader), retries a
   failed upload on every drift tick, and the SDK makes up to three submissions per
   upload. `dataplane.Upload` therefore caps the SDK's live submit goroutines at 64:
   it refuses an upload over 2 MiB that could take them past that (`admitUpload`),
@@ -310,8 +309,8 @@ deliberate:
   recovers none in the goroutines it starts (its non-test sources at the pinned
   version contain no `recover()`). A panic in one of those goroutines (a fatal log
   there included), or memory exhausted during an upload, therefore ends sealed,
-  and with it the agent (as PID 1, the container too; in the 0g-harness image
-  the loader starts sealed again, at most 5 times in 10 minutes). This is the trade accepted to
+  and with it the agent (the loader starts sealed again, at most 5 times in
+  10 minutes). This is the trade accepted to
   keep the key in one process.
 
 ### 0g-sandbox billing rejects random keys
@@ -319,23 +318,6 @@ deliberate:
 The sandbox billing path checks that the signer's wallet has an on-chain balance
 (a rough sanity check), so a randomly generated, unfunded keypair calling the
 sandbox API is rejected. E2E tests need a funded wallet.
-
-### sealed adapter version probes must be swappable package-level vars
-
-Adapters live-probe the installed framework version inside
-`EvolutionFor("framework")` (per-adapter). The probe is a static read, not a
-CLI run — root runs no framework CLI: openclaw resolves `openclaw` through the
-trusted PATH and reads `version` from the nearest `package.json` named
-`openclaw`; hermes reads `__release_date__` from the checkout's
-`hermes_cli/__init__.py`. Dev machines plausibly have these frameworks
-actually installed — the probe
-result overrides the version in the restored binding and makes
-round-trip tests environment-dependent (the conformance suite blew up on
-its very first run, on a mac with openclaw 2026.3.8 installed).
-
-Rule: write the probe as a package-level `var probeXxx = func(...)` and
-stub it to return `""` in tests. New adapters copy openclaw's
-`probeOpenclawVersion` pattern.
 
 ### The 0G router's self-hosted glm-5.3 backends do not take the `developer` role
 
@@ -350,12 +332,10 @@ compute confirmed (2026-10-19) that Tencent's and 0G's self-hosted backends do
 not support the role, and is changing the broker to map `developer` →
 `system` for every client.
 
-Workaround, per adapter that speaks the OpenAI dialect to the router: tell the
-framework the model has no `developer` role, so its system prompt goes out as
-`system` — 0g-harness `compat.supportsDeveloperRole: false` (its `src/composition.mjs`),
-openclaw `supportsDeveloperRole: false` in the rendered model `compat`
-(`openclaw/inference.go`), prime the same flag in `models.json`
-(`prime/modelsjson.go`). The flags stay correct after the broker change.
+Workaround: tell the framework the model has no `developer` role, so its
+system prompt goes out as `system` — 0g-harness
+`compat.supportsDeveloperRole: false` (its `src/composition.mjs`). The flag
+stays correct after the broker change.
 
 ### Marker injection/strip must be lossless — don't reintroduce newline normalization
 
@@ -372,153 +352,29 @@ The current wire format is lossless: the separator (exactly one `\n`)
 belongs to the section, owner bytes are preserved verbatim, and
 `StripInjected(UpsertMarkedSection(x)) == x` holds strictly. Before
 touching this code, run the conformance + injection round-trip tests
-(`sealed/internal/framework/openclaw/conformance_test.go`,
+(`sealed/internal/framework/harness/conformance_test.go`,
 `sealed/internal/platform/markers_test.go`).
 
 ### Image toolchains must be root-owned all the way up (tarball uids)
 
 sealed resolves every command it runs by name — as root (`RootCommand`:
-npm, git, uv, 0g-storage-client) and as the agent (`AgentCommand`,
-`Sweep`: the framework CLI, node, pkill) — only through PATH directories
+0g-storage-client) and as the agent (`AgentCommand`, `Sweep`: node,
+pkill) — only through PATH directories
 whose whole resolved path is owned by root and writable by nobody else, and
 the resolved binary must be root-owned too (`privsep.LookPath`). Release
 tarballs record their build user's uid (node's: 1001), and GNU tar run as
 root restores it by default, onto `/usr/local/bin` and `/usr/local/lib`
-themselves when extracting there; nvm does the same under `/root/.nvm`. An
-image built that way boots, then fails at first Start with `"npm" not found
-in a root-only PATH directory` (and `Sweep` quietly stops working).
+themselves when extracting there. An image built that way boots, then fails
+at first Start with `"node" not found in a root-only PATH directory` (and
+`Sweep` quietly stops working).
 
-The workarounds are deliberate: the prime and 0g-harness images extract node with
-`tar --no-same-owner`; the openclaw images `chown -h 0:0` the nvm and
-`/usr/local` trees after install. Every image then runs a check near its
-end that walks each command sealed needs, and its PATH directory, up to `/`
+The workaround is deliberate: the image (`sealed/images/harness/Dockerfile`)
+extracts node with `tar --no-same-owner`, then runs a check near its end
+that walks each command sealed needs, and its PATH directory, up to `/`
 and fails the build if anything on the way is not root-owned or is group-
 or other-writable. The boot log also lists the PATH entries `LookPath`
 rejected (`privsep: PATH entry not used ...`). Don't drop the check to make
 a build pass; fix the ownership instead.
-
-### openclaw must be told where its tree is (`OPENCLAW_STATE_DIR`, `OPENCLAW_HOME`)
-
-The agent runs with `HOME=/home/agent`, and its framework tree stays at
-`/root/.openclaw`, linked into the agent's home as `~/.openclaw`
-(`privsep.LinkAgentHome`). Left to resolve its paths from `HOME`, openclaw
-goes through that symlink, and its exec tool — the agent's shell, package
-installs, git — then fails on every call: before every gateway-host
-command it writes its approvals file, and it refuses any symlinked
-directory between its home and that file ("Refusing to traverse symlink in
-exec approvals path"). Chat and the write tool keep working, so a
-chat-only check passes. The default agent's workspace has the same
-problem: openclaw derives it as `<home>/.openclaw/workspace`, and its
-symlink-guarded appends under the workspace (memory host events, audit
-logs) fail ("Refusing to append under must not traverse symlinked
-directory"). Resolving through the link also lets a missing or replaced
-link point the gateway at another tree, one without the config and token
-sealed renders, or at a fresh, untracked workspace.
-
-openclaw takes these paths from two variables, and which one depends on
-the version:
-
-| path | 2026.5.6, 2026.5.7 | 2026.7.1 |
-|---|---|---|
-| state directory (config, sessions, other agents' `workspace-<id>`) | `OPENCLAW_STATE_DIR`, else `<home>/.openclaw` | same |
-| exec approvals (`exec-approvals.json`) | `<home>/.openclaw`, always — `OPENCLAW_STATE_DIR` is not read for it | `OPENCLAW_STATE_DIR`, else `<home>/.openclaw` |
-| default agent's workspace | `agents.defaults.workspace`, else `<home>/.openclaw/workspace` | same (also `OPENCLAW_WORKSPACE_DIR`) |
-| a leading `~` in path-valued `openclaw.json` keys (any key ending in `dir`, `path`, `paths`, `file`, `root` or `workspace`, plugins' own config included), in the paths given to the `image`, `pdf`, `image_generate`, `music_generate` and `video_generate` tools, and in `<home>/.config/openclaw/gateway.env` | `<home>` | same |
-| a leading `~` in the read/write/edit tools' paths, and in every program the exec tool runs | `HOME` | same |
-| the default locations some bundled plugins derive from `os.homedir()`: memory-wiki's vault (`~/.openclaw/wiki/main`), the file-transfer audit log (`~/.openclaw/audit`), memory-lancedb's database (`~/.openclaw/memory/lancedb`), voice-call's store (`~/.openclaw/voice-calls`) | `HOME`, through the `~/.openclaw` link, which their writes follow | `HOME`, through the link; memory-wiki's log and the file-transfer audit log are appended with a symlink-refusing append, which fails there |
-
-where `<home>` is `OPENCLAW_HOME`, else `HOME`. So `OPENCLAW_STATE_DIR`
-alone leaves 2026.5.x's exec tool broken and the default workspace behind
-the link on every version.
-
-The workaround is deliberate: the gateway and the config validator get
-both `OPENCLAW_STATE_DIR=/root/.openclaw` and `OPENCLAW_HOME=/root`
-(`stateEnv` in `sealed/internal/framework/openclaw/spawn.go`), and
-everything the gateway starts inherits them. With `OPENCLAW_HOME=/root`,
-`<home>/.openclaw` is the tree itself, so every path above but the plugin
-defaults resolves exactly as it did when `HOME` was `/root`, on every
-whitelisted version
-(`TestEveryWhitelistedVersionReachesItsExecApprovalsWithoutTheLink` keeps
-the table, and must gain a row for a newly whitelisted version; check a new
-version's bundled plugins for `os.homedir()` too). `HOME` stays the agent's
-own: openclaw's read/write/edit tools and every program its exec tool runs
-expand `~` from `HOME`, not `OPENCLAW_HOME`.
-
-The plugin defaults are the exception: those plugins take their default
-locations from `os.homedir()`, which is `HOME`, whatever `OPENCLAW_HOME`
-says, so they reach the tree through the link. On 2026.7.1 memory-wiki
-then cannot initialise its default vault or log any wiki operation, and
-the file-transfer audit records are dropped (`[file-transfer:audit]
-append failed` on the gateway's stderr). memory-wiki's vault has a key, so
-the render gives an enabled memory-wiki without a vault path the absolute
-`/root/.openclaw/wiki/main` (`applyMemoryWikiVault`; a value in
-`openclaw.json` is expanded from `OPENCLAW_HOME`, so an explicit
-`~/.openclaw/...` works too). The file-transfer audit log has none, so on
-2026.7.1 it is not written under this layout; the plugin's tools act on
-paired nodes, which a sealed container does not have. memory-lancedb and
-voice-call do not use that append, and have settings for their locations
-(`dbPath`, `store`) should one be needed. So the link is more than the
-agent's convenience for these plugins: keep it.
-
-The trade-off is the `~` rows of the table: everywhere else openclaw core
-expands a leading `~`, it now means `/root`, not `/home/agent`. That
-is fine below `~/.openclaw` (the tree), but `~/x` for anything else names
-`/root/x`, which is root's (`root:root 0711`), so openclaw cannot create
-it and the agent cannot list it: an agent whose workspace is `~/x` fails
-every turn with `EACCES`, a `~/x` image path is not found, and a
-`~/.config/openclaw/gateway.env` the agent writes in its own home is never
-read. When `HOME` was `/root` (and the agent owned it) both meanings were
-the same writable place, and on a container upgraded in place
-`ReclaimHome` has moved what the agent made at `/root/x` to
-`/home/agent/x`. The same holds for an absolute `/root/x`, which is what
-openclaw's own CLI stores when it is given a `~` path (`openclaw agents add
---workspace ~/x` records `/root/x`; it did so while `HOME` was `/root`
-too). So: the render rewrites a `~/x` or `/root/x` the owner's overlay
-gives `agents.defaults.workspace` or an `agents.list[]` entry's
-`workspace` or `agentDir` (outside `~/.openclaw`) to `/home/agent/x`
-(`homeRelativeOverlayPaths`), logs any other such value it finds in
-`openclaw.json` with where `ReclaimHome` put its content
-(`logRootHomePaths`; the agent's own edits are left as they are, and the
-log line is bounded however large they are), and openclaw's
-`FrameworkFacts` tell the agent to use absolute `/home/agent/...` or
-`~/.openclaw/...` paths in `openclaw.json` and with the media tools. Do not "fix" this by dropping `OPENCLAW_HOME`, which
-brings back the link problems above. Do not pin
-`agents.defaults.workspace` in the rendered config instead: openclaw takes
-that key as the base directory of every listed agent without a workspace of
-its own, which would move them all into the default agent's tracked
-workspace. Keep the link (the agent is told `~/.openclaw/...` paths), but
-don't drop either variable to "simplify" the environment.
-
-### openclaw 2026.5.x rejects `diagnostics.stuckSessionAbortMs`
-
-The render writes a stuck-session watchdog headroom
-(`diagnostics.stuckSessionAbortMs = 900000`) so a thinking model is not
-killed as stalled; 2026.7.1 accepts the key, but 2026.5.6 and 2026.5.7
-reject it (`diagnostics: Unrecognized key: "stuckSessionAbortMs"`) in
-`openclaw config validate` and at gateway start alike, so a config with it
-never boots there. The render therefore writes the key only for versions
-whose schema has it (`stuckSessionWatchdogSince`), for the version the next
-Start runs (the pin before the first Start, the installed one after it),
-and removes it for the others; those run with openclaw's own stuck-session
-default. `TestRenderWatchdogOnlyForVersionsThatAcceptIt` holds a row per
-whitelisted version: check a newly whitelisted version's schema before
-adding its row.
-
-### hermes delivers `MEDIA:` files only from the agent's home, `/tmp` and its caches
-
-The hermes gateway runs with `HOME=/home/agent` and
-`HERMES_HOME=/root/.hermes`. Before it attaches a `MEDIA:` file to a reply
-it resolves the path's links and refuses anything under a denylisted
-prefix, `/root` among them, unless that prefix is the running user's own
-`HOME` (`validate_media_delivery_path`, `gateway/platforms/base.py`); only
-its cache directories (`~/.hermes/cache/images/` and the like) are
-allowlisted ahead of the denylist. So a file the agent writes elsewhere
-under `~/.hermes` — a chart in a skill directory — is not delivered, while
-one in `/home/agent` or `/tmp` is; when `HOME` was `/root` both were. The
-agent doc says so (hermes `FrameworkFacts`). Do not "fix" this with
-`HERMES_MEDIA_ALLOW_DIRS=/root/.hermes`: allowed roots are checked before
-the denylist, so that would also make the credential files under
-`~/.hermes` deliverable.
 
 ### The preview gateway's nginx buffers streams unless the response says not to
 
@@ -528,9 +384,9 @@ block keeps nginx's default `proxy_buffering on`. A buffered stream arrives
 only when a buffer fills or the stream ends. Measured on dev (2026-10-30): a
 49-delta reply arrived in one burst when the turn ended, and `/v1/events`,
 which never ends, delivered nothing, not even its headers, for a minute. So
-every SSE response sealed relays or synthesizes carries
+every SSE response sealed relays carries
 `X-Accel-Buffering: no`, which nginx honors per response
-(`internal/proxy/proxy.go` `streamRelay`, `internal/proxy/responses.go`), and
+(`internal/proxy/proxy.go` `streamRelay`), and
 0g-harness sets it on its own streams (`src/http.mjs` `openSSE`). Do not drop
 the header because a stream looks fine end to end: a finite stream hides the
 buffering, and only a live view (the CLI's notices, live typing) shows it.

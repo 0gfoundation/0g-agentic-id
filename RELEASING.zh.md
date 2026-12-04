@@ -6,7 +6,7 @@ English: [RELEASING.md](RELEASING.md).
 
 ## 1. dev 上准备好
 
-- 这个版本要带的东西都已合入 `dev`，并在 dev 的默认镜像上实测过：agent 是 reset 到 attestor 默认快照上测的，不是按 agent 指定的测试快照。发版带的就是这些框架镜像（§3）。
+- 这个版本要带的东西都已合入 `dev`，并在 dev 的默认镜像上实测过：agent 是 reset 到 attestor 默认快照上测的，不是按 agent 指定的测试快照。发版带的就是这个镜像（§3）。
 
 ## 2. 发版 PR（合入 `dev`）
 
@@ -18,7 +18,7 @@ English: [RELEASING.md](RELEASING.md).
 - **发布说明**：写好 [`CHANGELOG.md`](CHANGELOG.md) 里这个版本的一节，并去掉标题里的 `(unreleased)`。第一行是 owner 在 CLI 里看到的一句话摘要。
 - **各环境的日期和镜像**：在 `releases/testnet.json` 和 `releases/mainnet.json` 里给这个版本写上：
   - `published_at`：不早于它的镜像在该环境成为默认的时刻；
-  - `migrate`：它替换掉的镜像（每个框架一条），以及每个镜像过渡期的结束时间 `until`。测试网至少 14 天，主网至少 30 天。
+  - `migrate`：它替换掉的镜像，每条写明框架和该镜像过渡期的结束时间 `until`。测试网至少 14 天，主网至少 30 天。
 
   见 attestor README 的[发布通知](attestor/README.zh.md#发布通知)。
 - **合约**（这个版本改了合约时）：按 [`contracts/UPGRADING.md`](contracts/UPGRADING.md) §1 提高每个改过的实现的 `VERSION`。
@@ -29,16 +29,16 @@ English: [RELEASING.md](RELEASING.md).
 
 ## 3. 镜像和标签
 
-- **框架镜像**：发版带的是在 dev 上作为默认镜像实测过的那些框架镜像（`sealed/images/*`，见 §1），不重新构建。标签 `v<版本>` 标记代码。
+- **镜像**：发版带的是在 dev 上作为默认镜像实测过的那个镜像（`sealed/images/harness/Dockerfile`，见 §1），不重新构建。标签 `v<版本>` 标记代码。
 - **attestor 镜像**：从 `v<版本>` 的干净检出构建，推到镜像仓库。它带着版本号：`/config` 里的 `attestor_version` 就是它。
-- **包**：这些框架镜像带的 sealed 程序和 harness 包是 `artifacts` 发布（release）的附件，各以自己的 sha256 命名（见 [`sealed/LAYERS.zh.md`](sealed/LAYERS.zh.md) 的"下载"）。它们在构建这些镜像时发布；harness 包按 Dockerfile 开头的说明，从构建镜像时的 `harness-package` 阶段取出。
-- **记录**：在部署记录里写明每个框架镜像的 digest 对应哪个构建提交，以及它的 sealed 和 harness 哈希；再记下从标签构建的 attestor 镜像的 digest。
+- **包**：在这个镜像上运行的 sealed 程序和 harness 包是 `artifacts` 发布（release）的附件，各以自己的 sha256 命名（见 [`sealed/LAYERS.zh.md`](sealed/LAYERS.zh.md) 的"下载"）。它们在构建这个镜像时发布；harness 包按 Dockerfile 开头的说明，从构建镜像时的 `harness-package` 阶段取出。
+- **记录**：在部署记录里写明镜像的 digest 对应哪个构建提交，以及它的 sealed 和 harness 哈希；再记下从标签构建的 attestor 镜像的 digest。
 
 ## 4. 逐个环境（先测试网，再主网）
 
 1. **合约**（这个版本改了合约时）：通过该环境的 Timelock 排期并执行 beacon 升级（`contracts/UPGRADING.md` §2）。主网要等一天，要提前排期。新地址记进 `contracts/DEPLOYMENT.md` §6。
 2. **信任列表**：在新镜像成为默认之前，通过 Timelock 把新镜像、sealed 和 harness 的哈希加进 TrustRegistry（`contracts/script/TrustRegistryCalls.s.sol`；[`contracts/README.md`](contracts/README.md)）。已经在列表上的哈希会让 `list` 回滚，所以一批里只放新的。
-3. **快照**：把发版的框架镜像（§3）导入为该环境的沙箱快照。
+3. **快照**：把发版的镜像（§3）导入为该环境的沙箱快照。
 4. **attestor**：
    - 部署新的 attestor 镜像。
    - 把 `ATTESTOR_FRAMEWORKS` / `ATTESTOR_SANDBOX_SNAPSHOT` 指向新快照。
@@ -54,7 +54,7 @@ English: [RELEASING.md](RELEASING.md).
    - 设好 `ATTESTOR_CLI_LATEST`，再写一行 `ATTESTOR_CLI_NOTES`，写明过渡期的结束日期和要 reset。发布通知出现之前的旧版 CLI 只显示这一行。
    - 重启 attestor，并重新确认信任根。
 5. **CLI**：按[发布顺序](sdk/typescript/MIGRATION.zh.md)发布 `@0gfoundation/0g-agentdna` 和它的兼容包。还有网络在跑上一个版本时用 `next` 标签；所有网络都换到这个版本后，再把 `latest` 指过来。
-6. **冒烟测试**：每个框架各 reset 一个 agent 到默认版本（不指定快照），然后跑 `attestor/scripts/verify-agent.sh`，看 `/hello`（它会列出已上架的哈希），再聊一句。
+6. **冒烟测试**：reset 一个 agent 到默认版本（不指定快照），然后跑 `attestor/scripts/verify-agent.sh`，看 `/hello`（它会列出已上架的哈希），再聊一句。
 
 ## 5. 过渡期
 
