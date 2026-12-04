@@ -135,10 +135,13 @@ export async function storeDefaultSettings(
   }
 }
 
+/** The framework every agent runs on. An agent minted on a retired one
+ *  (openclaw, hermes, prime-agent) is converted to it at its first boot on
+ *  its image (sealed internal/framework/harness/legacy). */
+export const AGENT_FRAMEWORK = '0g-harness';
+
 /** Inputs for {@link defaultIData}. */
 export interface DefaultIDataParams {
-  /** Framework name for the binding; default "openclaw". */
-  framework?: string;
   name: string;
   description: string;
   /** Persona inference pin; default 0g-compute/0gm-1.0-35b-a3b (the 0G router's own model). */
@@ -162,7 +165,7 @@ export function defaultIData(p: DefaultIDataParams): IDataInput[] {
   return [
     {
       role: 'framework',
-      plaintext: { name: p.framework ?? 'openclaw', schema_version: 1 },
+      plaintext: { name: AGENT_FRAMEWORK, schema_version: 1 },
       extra: {},
     },
     {
@@ -198,25 +201,12 @@ export interface DeployParams {
    * The agent's complete iData, exactly as it will be encrypted and
    * minted — WYSIWYS: the bytes you sign here are the bytes that get
    * sealed; the attestor synthesizes nothing. Must include a
-   * `role="framework"` binding (`{name, schema_version}`). Omit (or pass
-   * empty) and the SDK builds `defaultIData()` for you from
-   * name/description/framework/inference below.
+   * `role="framework"` binding naming {@link AGENT_FRAMEWORK}
+   * (`{name, schema_version}`); another name is refused before anything is
+   * signed. Omit (or pass empty) and the SDK builds `defaultIData()` for you
+   * from name/description/inference below.
    */
   iData?: IDataInput[];
-  /**
-   * Agent-framework name for the SDK-built default iData ("openclaw"
-   * default). Must be one of the names your attestor's `GET /config`
-   * advertises in `frameworks[]` — the attestor rejects unsupported names
-   * pre-mint. The SDK also resolves this framework's sealed image from
-   * `frameworks[]` when you don't pass `sandbox.sealedImage`, so you never
-   * need to know a framework's image. CLIENT-SIDE for the binding: it feeds
-   * `defaultIData()` when `iData` is omitted — the on-chain binding inside
-   * i_data is the single source of truth (validated against `GET /config`'s
-   * `frameworks[]` before mint). With your own `iData`, the image follows
-   * that iData's `role="framework"` binding; you may omit this, and a value
-   * that names another framework is refused before anything is signed.
-   */
-  framework?: string;
   /** Inference pin for the SDK-built default persona (defaults to
    *  0g-compute/0gm-1.0-35b-a3b). Ignored when you pass your own `iData`. */
   inference?: { provider: string; model: string };
@@ -638,7 +628,7 @@ export class AttestorClient {
     } catch (e) {
       throw new Error(
         `cannot read /deployment/${sealId} to ${purpose} (${errMsg(e)}); ` +
-          "retry, or pass `framework` (or `sealedImage`) explicitly",
+          'retry',
       );
     }
   }
@@ -656,50 +646,26 @@ export class AttestorClient {
   }
 
   /**
-   * Resolve the sealed image name: an explicit value wins; otherwise the
-   * image `GET /config` declares for `framework` (frameworks whose runtime
-   * isn't in the default snapshot — hermes etc. — carry their own image);
-   * failing that, the default `sandbox_snapshot`. So a caller who passes a
-   * `framework` never needs to know its image. An empty snapshot in the
-   * create envelope makes the provider fail ("sealed containers require an
-   * image or snapshot"), so /config is the source of truth.
+   * The sealed image a new container runs: an explicit value wins; otherwise
+   * the image `GET /config` declares for {@link AGENT_FRAMEWORK}, the
+   * framework every agent runs on (an agent minted on a retired framework is
+   * converted at its first boot there); failing an image of its own, the
+   * default `sandbox_snapshot`. An attestor whose `frameworks[]` does not
+   * offer it has no image for any agent, so that refuses. An empty snapshot
+   * in the create envelope makes the provider fail ("sealed containers
+   * require an image or snapshot"), so /config is the source of truth.
    */
-  private async resolveSealedImage(
-    explicit?: string,
-    framework?: string,
-    sealId?: `0x${string}`,
-    row?: { framework?: unknown },
-  ): Promise<string> {
+  private async resolveSealedImage(explicit?: string): Promise<string> {
     if (explicit) return explicit;
-    let fw = framework;
-    // An existing agent already knows what it is: its deployment row records
-    // the framework. Without this read, a bare reset/start/retry of a
-    // hermes/prime/0g-harness agent fell back to the DEFAULT (openclaw) image
-    // and booted a container without its framework installed (observed live,
-    // agent 452) — the CLI wizard papered over it by asking; the SDK is the
-    // right place for the lookup. An UNREADABLE row refuses rather than
-    // falling through: silently choosing the default image re-creates the
-    // exact bug this lookup exists to prevent, and the subsequent POST goes
-    // to the same attestor anyway. A row without a framework (a legacy or
-    // never-provisioned agent) still gets the default — that is data, not a
-    // failed read.
-    if (!fw && sealId) {
-      const known = row ?? (await this.deploymentRow(sealId, 'pick the sealed image'));
-      fw = typeof known.framework === 'string' ? known.framework : undefined;
-    }
-    // Rides the instance's memoized /config (review #154 N3a) — this was the
-    // one remaining uncached fetch on the deploy/reset/first-start path.
+    // Rides the instance's memoized /config (review #154 N3a).
     const cfg: any = await this.attestorConfig();
-    if (fw && Array.isArray(cfg?.frameworks)) {
-      const entry = cfg.frameworks.find((f: any) => f?.name === fw);
-      // A framework this attestor does not offer has no image here. The
-      // default snapshot belongs to another framework, and booting the agent
-      // on it fails only once the container is up, so refuse instead.
+    if (Array.isArray(cfg?.frameworks)) {
+      const entry = cfg.frameworks.find((f: any) => f?.name === AGENT_FRAMEWORK);
       if (!entry) {
         const offered = cfg.frameworks.map((f: any) => f?.name).filter(Boolean).join(', ');
         throw new Error(
-          `framework "${fw}" is not offered by this attestor (GET /config frameworks: ${offered || 'none'}); ` +
-            'pass `framework` (or `sealedImage`) explicitly, or ask the operator to configure it',
+          `this attestor does not offer ${AGENT_FRAMEWORK} (GET /config frameworks: ${offered || 'none'}); ` +
+            'pass `sealedImage` explicitly, or ask the operator to configure it',
         );
       }
       if (entry.image) return entry.image;
@@ -778,7 +744,7 @@ export class AttestorClient {
     const changed = !builtin || routeHash(builtin) !== routeHash(definition);
     if (changed && !sealId) throw new SecretEnvRefusedError('sealed_needs_agent', SEALED_NEEDS_AGENT);
     const cfg = await this.attestorConfig();
-    const snapshot = image ?? (sealId ? await this.resolveSealedImage(undefined, undefined, sealId) : undefined);
+    const snapshot = image ?? (sealId ? await this.resolveSealedImage() : undefined);
     const capable = cfg.inference_capabilities?.some((entry) => entry.image === snapshot && entry.secret_env_versions.includes(3)
       && (definition.native ? entry.providers.includes(provider) : definition.formats.every((format) => entry.formats?.includes(format))));
     if (changed && !capable) throw new SecretEnvRefusedError('provider_binding_unsupported', `image ${snapshot || '(unknown)'} does not support dynamic provider routes for ${provider}`);
@@ -806,13 +772,13 @@ export class AttestorClient {
    *  action: the image's capabilities the attestor advertises. Whether the
    *  request copy of a key can be sealed (`secret_env_scheme`) is not part of
    *  it; {@link keyEnv} checks that for the copy it builds. */
-  async assertProviderSupported(provider: string, options: { sealId?: `0x${string}`; framework?: string; sealedImage?: string } = {}): Promise<void> {
+  async assertProviderSupported(provider: string, options: { sealId?: `0x${string}`; sealedImage?: string } = {}): Promise<void> {
     const definition = await this.providerDefinition(provider);
     const builtin = listInferenceProviders().find((entry) => entry.id === provider);
     const changed = !builtin || routeHash(builtin) !== routeHash(definition);
     if (provider === '0g-compute' && !changed) return;
     const cfg = await this.attestorConfig({ fresh: true });
-    const image = await this.resolveSealedImage(options.sealedImage, options.framework, options.sealId);
+    const image = await this.resolveSealedImage(options.sealedImage);
     const capabilities = Array.isArray(cfg.inference_capabilities) ? cfg.inference_capabilities : [];
     const supported = !!image && capabilities.some((entry) =>
       entry.image === image && (
@@ -891,13 +857,13 @@ export class AttestorClient {
    * does. Throws {@link SecretEnvRefusedError}; returns the base64 value for
    * `env.SEAL_SECRET_ENV`.
    */
-  async sealApiKey(params: { sealId: `0x${string}`; owner: Address; apiKey: string; provider?: string; framework?: string; sealedImage?: string }): Promise<string> {
+  async sealApiKey(params: { sealId: `0x${string}`; owner: Address; apiKey: string; provider?: string; sealedImage?: string }): Promise<string> {
     if (!params.apiKey) throw new SecretEnvRefusedError('invalid_input', 'sealApiKey: apiKey is required');
     if (!isAddress(params.owner)) throw new SecretEnvRefusedError('invalid_input', 'sealApiKey: owner is not an address');
     await this.requireSecretEnvScheme('sealApiKey');
     const provider = params.provider ?? '0g-compute';
     await this.assertProviderSupported(provider, params);
-    const image = await this.resolveSealedImage(params.sealedImage, params.framework, params.sealId);
+    const image = await this.resolveSealedImage(params.sealedImage);
     const boundRoute = await this.credentialRoute(provider, image, params.sealId);
     const pubkey = await this.agentSealPubkeyFor(params.sealId, params.owner, 'sealApiKey');
     return sealSecretEnv(pubkey, params.owner, { API_KEY: params.apiKey }, boundRoute || provider !== '0g-compute' ? provider : undefined, boundRoute?.hash, boundRoute?.registry);
@@ -1111,8 +1077,8 @@ export class AttestorClient {
   }
 
   /** Sandbox "create" envelope for deploy (relayed to the provider). */
-  private async sandboxEnvelope(sandbox: NonNullable<DeployParams['sandbox']>, ttlSec: number, framework?: string) {
-    const snapshot = await this.resolveSealedImage(sandbox.sealedImage, framework);
+  private async sandboxEnvelope(sandbox: NonNullable<DeployParams['sandbox']>, ttlSec: number) {
+    const snapshot = await this.resolveSealedImage(sandbox.sealedImage);
     return this.signEnvelope(
       'create',
       sandbox.resourceId ?? '',
@@ -1152,13 +1118,9 @@ export class AttestorClient {
       sandboxId?: string;
       /** Resolve the current mapping inside this request, without a second deployment read. */
       resolveSandbox?: boolean;
-      /** Framework name for `reset`/first `start` — the SDK resolves its
-       *  sealed image from GET /config's frameworks[] (same as deploy), so a
-       *  non-default framework doesn't need `sealedImage` passed. */
-      framework?: string;
       /** The sealed runtime image name (0g-sandbox's own field is called
-       *  `snapshot`; only relevant for `reset`). Explicit wins over the
-       *  framework-resolved image. */
+       *  `snapshot`; only relevant for a create). Explicit wins over the
+       *  0g-harness image GET /config declares. */
       sealedImage?: string;
       /** LEGACY(model-key): the model key sent with the request, for images
        *  that read only that (`AgentApi` stores it in the credential set).
@@ -1189,9 +1151,7 @@ export class AttestorClient {
   ): Promise<void> {
     // Resolve identity and deployment once for this call. Never reuse a grant
     // across calls; API and worker still revalidate at their own boundaries.
-    const deploymentPurpose = op === 'stop' ? 'resolve the sandbox'
-      : (op === 'reset' || !params.sandboxId) && !params.sealedImage && !params.framework
-        ? "pick the sealed image and check the agent's settings" : "check the agent's settings";
+    const deploymentPurpose = op === 'stop' ? 'resolve the sandbox' : "check the agent's settings";
     const [authority, row] = await Promise.all([
       this.runtimeAuthority(params.sealId),
       op !== 'stop' || (params.resolveSandbox && !params.sandboxId)
@@ -1234,7 +1194,7 @@ export class AttestorClient {
     let resourceId = sandboxId ?? '';
     let payload: Record<string, unknown> = {};
     if (create) {
-      const snapshot = await this.resolveSealedImage(params.sealedImage, params.framework, params.sealId, row);
+      const snapshot = await this.resolveSealedImage(params.sealedImage);
       action = 'create';
       resourceId = '';
       payload = {
@@ -1273,10 +1233,10 @@ export class AttestorClient {
     const res = await fetch(`${this.baseUrl()}${path}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      // `framework` rides along so the attestor can keep the row's recorded
-      // framework in sync when a reset switches harness (review #154 F1) —
-      // optional; old attestors ignore unknown fields.
-      body: JSON.stringify({ seal_id: params.sealId, owner: authority.owner, sandbox_envelope: envelope, ...(params.framework ? { framework: params.framework } : {}) }),
+      // A create names the framework the new container runs, which the
+      // attestor records on the agent's row: an agent recorded on a retired
+      // framework is converted at this boot.
+      body: JSON.stringify({ seal_id: params.sealId, owner: authority.owner, sandbox_envelope: envelope, ...(create ? { framework: AGENT_FRAMEWORK } : {}) }),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
@@ -1456,9 +1416,6 @@ export class AttestorClient {
    */
   async retry(params: {
     sealId: `0x${string}`;
-    /** Framework name — resolves the sealed image from /config's frameworks[]
-     *  (same as deploy) when `sealedImage` isn't given. */
-    framework?: string;
     sealedImage?: string;
     /** LEGACY(model-key): the model key sent with the request; see
      *  {@link lifecycle}'s `apiKey`. */
@@ -1482,7 +1439,7 @@ export class AttestorClient {
     }
     const { account } = requireWallet(this.ctx);
     const body: Record<string, unknown> = { seal_id: params.sealId, owner: account.address };
-    const snapshot = await this.resolveSealedImage(params.sealedImage, params.framework, params.sealId);
+    const snapshot = await this.resolveSealedImage(params.sealedImage);
     // LEGACY(model-key): the request copy; a key in the set reaches the
     // container through /provision.
     const env = requestKey
@@ -1529,24 +1486,20 @@ export class AttestorClient {
     const source = params.iData?.length
       ? params.iData
       : defaultIData({
-          framework: params.framework,
           name: params.name,
           description: params.description,
           inference: params.inference,
         });
     const iData = source.map((d) => ({ role: d.role, plaintext: d.plaintext, extra: d.extra ?? {} }));
-    // The create envelope's image follows the framework the agent is minted
-    // with: a caller's own iData binds it, and the default snapshot belongs
-    // to openclaw, so signing it for a hermes binding would boot the agent
-    // on an image without its runtime.
-    const bound = params.iData?.length ? iDataFramework(params.iData) : undefined;
-    if (bound && params.framework && params.framework !== bound) {
+    // Every agent runs on AGENT_FRAMEWORK, the image the create envelope
+    // names: an iData bound to another framework is refused before anything
+    // is signed.
+    const bound = iDataFramework(iData);
+    if (bound !== AGENT_FRAMEWORK) {
       throw new Error(
-        `framework "${params.framework}" disagrees with the iData's framework binding "${bound}"; ` +
-          'omit `framework` or bind the same name',
+        `the iData's framework binding names ${bound ? `"${bound}"` : 'no framework'}; every agent runs on ${AGENT_FRAMEWORK}`,
       );
     }
-    const framework = bound ?? params.framework;
 
     // Owner canonical — must match CanonicalDeploy (order is irrelevant; the
     // attestor deserializes then re-checks each field).
@@ -1565,7 +1518,7 @@ export class AttestorClient {
     // Provision only when a sandbox is given; omit it → mint-only deploy
     // (attestor mints, no container — the agent lands Offline).
     const sandbox_envelope = params.sandbox
-      ? await this.sandboxEnvelope(params.sandbox, params.envelopeTtlSec ?? 180, framework)
+      ? await this.sandboxEnvelope(params.sandbox, params.envelopeTtlSec ?? 180)
       : undefined;
 
     return this.post('/deploy', {

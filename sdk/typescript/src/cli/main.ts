@@ -65,7 +65,7 @@ INTERACTIVE SHELL (default — no command)
     deploy               new-agent wizard, then chat
     start/stop/reset <id>
                          lifecycle without entering the session (reset
-                         asks the framework + key)
+                         asks the key)
     settings <id> [k=v]  show/change the agent's configuration document
     balance              prepaid balance + burn rate
     deposit [og]         fund the prepaid balance
@@ -86,9 +86,7 @@ INTERACTIVE SHELL (default — no command)
                          /start or /reset wait). Slash: /hello [full]
                          /balance /topup [og] /stop /start /reset
                          /settings [k=v] /agentlog [n] /startuplog [n]
-                         /back (or /unuse) /quit. The framework (for
-                         /reset and the chat model selector) is picked by
-                         you, never guessed.
+                         /back (or /unuse) /quit.
                          Config persists to ~/.config/0g-agentdna
                          (config.json + credentials at 0600); AGENTIC_*
                          env vars always override the files.

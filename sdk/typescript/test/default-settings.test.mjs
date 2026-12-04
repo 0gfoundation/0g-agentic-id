@@ -161,7 +161,7 @@ test('a refused call writes nothing and signs nothing', async () => {
   // An unreadable row refuses rather than guessing.
   await withAttestor({ row: 503 }, async ({ c, log, signed }) => {
     await assert.rejects(
-      c.lifecycle('reset', { sealId: SEAL, apiKey: 'sk-test', framework: 'openclaw', secretEnv: 'plaintext' }),
+      c.lifecycle('reset', { sealId: SEAL, apiKey: 'sk-test', secretEnv: 'plaintext' }),
       /cannot read \/deployment\/.*check the agent's settings/,
     );
     assert.deepEqual(posts(log), []);

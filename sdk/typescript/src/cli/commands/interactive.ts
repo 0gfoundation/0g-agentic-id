@@ -22,6 +22,7 @@ import type { AgenticID } from '../../AgenticID';
 import type { AgentActivityDetail, AgentClient, AgentInboxMessage, AgentSession, AgentSchedule, AgentActivityInfo, AgentActivityStop, HarnessTask, HarnessTaskRecord, HarnessTaskSummary, ChatImage, ChatMessage, ChatNotice, SteerState } from '../../AgentClient';
 import type { ServeProof, SignatureRecord, TaskReveal } from '../../types';
 import { taskHashOf, requestUriCandidates } from '../../taskHash';
+import { AGENT_FRAMEWORK } from '../../AttestorClient';
 import { buildClient, probeAttestor } from '../sdk';
 import { saveProof, listProofs, removeProof, toServeProof, ticketDisposition, ticketRedeemable, type SavedProof } from '../proofs';
 import { CliError, cancelled, cmdStep, currentSurface, isCancelled, setAgentAtHand, setSurface, shellStep, shellTo } from '../errors';
@@ -772,7 +773,6 @@ const L1_ARGS: Record<string, string[] | (() => string[])> = {
 const L2_ARGS: Record<string, string[] | ((rest: string) => string[])> = {
   '/hello': ['full'],
   '/think': ['low', 'high', 'max', 'default'],
-  '/reset': ['pick'],
   '/cancel': ['all'],
   '/inbox': ['all'],
   '/notices': ['all'],
@@ -2985,11 +2985,11 @@ const L1_HELP_FULL = `manager commands
                           Spends a ticket banked by call/hello (<1h) — no
                           interaction, no rating; picks among multiple
                           tickets; owners cannot rate their own agents
-  deploy                  new-agent wizard (framework + model), then chat
+  deploy                  new-agent wizard (model), then chat
   start <id>              start a stopped agent
   stop <id>               stop a running agent
-  reset <id>              recreate an agent's container (uses the recorded
-                          framework — 'reset <id> pick' to change; uses the
+  reset <id>              recreate an agent's container on 0g-harness (one
+                          on a retired framework is converted; uses the
                           stored key from \`login\`)
   retry <id|sealId>       resume a FAILED deploy/clone under the same identity
                           (re-runs the failed on-chain stages; reset after)
@@ -3529,25 +3529,18 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           if (r) out(`running — enter with: use ${row.agentId}\n`);
           continue;
         }
-        // reset — the row remembers its framework; ask only when unknown
-        // (legacy rows). `reset <id> pick` forces the menu to change harness.
-        const forcePick = args[1] === 'pick';
-        let framework: string;
-        if (row.framework && !forcePick) {
-          framework = row.framework;
-          say(`framework: ${framework} (recorded — \`reset ${args[0]} pick\` to change)\n`);
-        } else {
-          framework = await pickFramework(attestorUrl, ask, row.framework ?? undefined);
-        }
+        // reset — every agent runs on 0g-harness; one on a retired framework
+        // is converted at the boot this reset starts.
+        say(retiredFrameworkNote(row.framework));
         const plan = await resetInferencePlan(ag, row.sealId, await readDeploymentFacts(attestorUrl, row.sealId));
         const provider = plan.provider;
-        await ag.agent.assertProviderSupported(provider, { sealId: row.sealId, framework });
-        const key = await resetModelKey(ag.credentials, row.sealId, provider, framework, keyPrompt(ask));
+        await ag.agent.assertProviderSupported(provider, { sealId: row.sealId });
+        const key = await resetModelKey(ag.credentials, row.sealId, provider, keyPrompt(ask));
         if (!(await ensureOwnerReady(ag, ask))) { say('reset cancelled — prepaid balance too low\n'); continue; }
         await applyResetInference(ag, row.sealId, plan, out);
-        say(`resetting agent ${row.agentId} as ${framework}…\n`);
+        say(`resetting agent ${row.agentId}…\n`);
         const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
-        await ag.agent.reset(row.sealId, { provider, framework, ...key, onWarn: (w) => say(`⚠ ${w}\n`) });
+        await ag.agent.reset(row.sealId, { provider, ...key, onWarn: (w) => say(`⚠ ${w}\n`) });
         const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline);
         if (r) {
           await ag.credentials.resyncModelKey(row.sealId, { agentUrl: r.url }).catch(() => undefined);
@@ -4617,30 +4610,20 @@ async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<strin
 export { frameworkNeedsToolModels } from '../settings';
 
 async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string) => Promise<string>, ctx: CommandContext, irq: Interrupt): Promise<Session | null> {
-  const cfg = (await fetch(`${attestorUrl}/config`, { signal: AbortSignal.timeout(10_000) })
-    .then((r) => r.json())
-    .catch(() => ({}))) as { frameworks?: { name: string }[] };
-  const fws = (cfg.frameworks ?? []).map((f) => f.name);
-  let framework = '0g-harness';
+  const framework = AGENT_FRAMEWORK;
   say('\n');
-  if (fws.length) {
-    framework = await askChoice(ask, 'frameworks', 'framework', fws.map((id) => ({ id })), Math.max(0, fws.indexOf('0g-harness')));
-  } else {
-    say('framework: 0g-harness (this attestor lists no others)\n');
-  }
 
-  // Only offer models the chosen framework can actually run: chatbots only
-  // (the router also lists image/audio models), and function-calling models
-  // for the tool-driven frameworks — a chat-only model deploys "successfully"
-  // and then fails EVERY turn, with no way to fix it in-CLI (feedback.md F14).
+  // Only offer models the agent can actually run: chatbots only (the router
+  // also lists image/audio models), and function-calling ones — a chat-only
+  // model deploys "successfully" and then fails EVERY turn, with no way to
+  // fix it in-CLI (feedback.md F14).
   knownProviders = await ag.agent.refreshProviders();
   const provider = await pickInferenceProvider(ask, loadConfig().inferenceProvider ?? '0g-compute');
   const definition = knownProviders.find((entry) => entry.id === provider)!;
-  await ag.agent.assertProviderSupported(provider, { framework });
+  await ag.agent.assertProviderSupported(provider);
   const caps = await ag.agent.listModelCaps({ provider });
   const models = caps.filter((model) => model.chat)
     .filter((model) => !frameworkNeedsToolModels(framework) || model.tools)
-    .filter((model) => framework !== 'hermes' || definition.native || model.formats.includes('openai') || (!model.formats.length && !model.id.startsWith('claude')))
     .map((model) => model.id);
   let model: string;
   if (!models.length && !definition.modelCatalog) {
@@ -4659,10 +4642,10 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   // container is actually provisioned, so skip both in mint-only mode.
   const provision = !(await ask('bring it online now (start a container)? [Y/n]: ')).trim().toLowerCase().startsWith('n');
 
-  const apiKey = provision ? (await pickModelKey(provider, keyPrompt(ask), { optional: mayGoKeyless(framework, provider) })) ?? undefined : undefined;
+  const apiKey = provision ? (await pickModelKey(provider, keyPrompt(ask), { optional: mayGoKeyless(provider) })) ?? undefined : undefined;
   if (provision && !(await ensureOwnerReady(ag, ask))) throw new CliError('WALLET_REQUIRED', 'deploy cancelled — prepaid balance too low', { remedy: 'run `deposit`, then `deploy` again' });
   say(`\ndeploying ${name} (${framework} · ${model})${provision ? '' : ' — mint only'}…\n`);
-  const { deployment: dep, agentId } = await deployWithInference(ag, { name, framework, provider, model, provision, apiKey });
+  const { deployment: dep, agentId } = await deployWithInference(ag, { name, provider, model, provision, apiKey });
   if (!provision) {
     say(`minted agentId ${agentId} — offline (no container). Bring it online with: reset ${agentId}\n`);
     return null;
@@ -4855,18 +4838,12 @@ async function failureReasonOf(attestorUrl: string, sealId: `0x${string}`): Prom
   }
 }
 
-/** Numbered framework picker from /config — the user chooses; never guess.
- *  (The deployment row records the framework post-#154; this picker is the fallback for legacy rows and explicit switches.) */
-async function pickFramework(attestorUrl: string, ask: (q: string) => Promise<string>, current?: string): Promise<string> {
-  const cfg = (await fetch(`${attestorUrl}/config`, { signal: AbortSignal.timeout(10_000) })
-    .then((r) => r.json())
-    .catch(() => ({}))) as { frameworks?: { name: string }[] };
-  const fws = (cfg.frameworks ?? []).map((f) => f.name);
-  if (!fws.length) {
-    say(`framework: ${current ?? 'openclaw'} (this attestor lists no others)\n`);
-    return current ?? 'openclaw';
-  }
-  return askChoice(ask, 'frameworks', 'framework', fws.map((id) => ({ id })), Math.max(0, current ? fws.indexOf(current) : 0));
+/** LEGACY(framework-migration): what a reset does to an agent on a retired
+ *  framework, as one line; '' for any other agent. */
+export function retiredFrameworkNote(framework: string | null | undefined): string {
+  if (!framework || framework === AGENT_FRAMEWORK || framework === 'dsh') return '';
+  return `this agent runs on ${framework}, which is retired: the reset moves it to ${AGENT_FRAMEWORK}, ` +
+    'keeping its persona, memory, skills and files (other files are kept in its skills as legacy-' + framework + ')\n';
 }
 
 // ── L2: session REPL ─────────────────────────────────────────────────────────
@@ -4916,8 +4893,8 @@ export const L2_HELP_FULL = `session commands
                           much; Enter cancels)
   /start                  start (only from stopped)
   /stop                   stop the running container
-  /reset                  recreate the container (uses the recorded framework;
-                          /reset pick to choose another; asks the key; also
+  /reset                  recreate the container on 0g-harness (one on a
+                          retired framework is converted; asks the key; also
                           clears the local chat history)
   /settings [k=v …]       the owner's configuration document: which model
                           this agent thinks with, and how hard. Bare shows it;
@@ -5377,25 +5354,20 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         await connectSession(s, r.url);
         out('running — type to chat\n'); continue;
       }
-      if (line === '/reset' || line === '/reset pick') {
-        // Known framework (the attestor row remembers it, or this session
-        // already picked one): use it without asking — changing harness on
-        // reset is the rare case, and '/reset pick' forces the menu for it.
-        // Unknown (legacy rows): menu as before.
-        if (s.framework && line !== '/reset pick') {
-          out(`framework: ${s.framework} (recorded — use /reset pick to change)\n`);
-        } else {
-          s.framework = await pickFramework(s.attestorUrl, ask, s.framework);
-        }
+      if (line === '/reset') {
+        // Every agent runs on 0g-harness; one on a retired framework is
+        // converted at the boot this reset starts.
+        out(retiredFrameworkNote(s.framework));
         const plan = await resetInferencePlan(s.ag, s.sealId, await readDeploymentFacts(s.attestorUrl, s.sealId));
         const provider = plan.provider;
-        await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId, framework: s.framework });
-        const key = await resetModelKey(s.ag.credentials, s.sealId, provider, s.framework, keyPrompt(ask));
+        await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId });
+        const key = await resetModelKey(s.ag.credentials, s.sealId, provider, keyPrompt(ask));
         if (!(await ensureOwnerReady(s.ag, ask))) { out('reset cancelled — prepaid balance too low\n'); continue; }
         await applyResetInference(s.ag, s.sealId, plan, out);
-        out(`resetting as ${s.framework}…\n`);
+        out('resetting…\n');
         const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
-        await s.ag.agent.reset(s.sealId, { provider, framework: s.framework, ...key, onWarn: (w) => out(`⚠ ${w}\n`) });
+        await s.ag.agent.reset(s.sealId, { provider, ...key, onWarn: (w) => out(`⚠ ${w}\n`) });
+        s.framework = AGENT_FRAMEWORK;
         const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline);
         if (!r) continue;
         await s.ag.credentials.resyncModelKey(s.sealId, { agentUrl: r.url }).catch(() => undefined);
@@ -6405,9 +6377,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     }
     messages.push({ role: 'user', content: sent });
     // `model` is a per-framework selector some gateways require (openclaw
-    // does; 0g-harness and the prime bridge ignore it). Send it when known, omit it
-    // otherwise — and only if the framework rejects that, ask once and retry.
-    let retriedWithPick = false;
+    // does; 0g-harness and the prime bridge ignore it). Sent when the row
+    // names the framework.
     // The turns that answer messages inserted into this one and not read
     // (or taken as a new message), followed here once this turn ends.
     const after: FollowUp[] = [];
@@ -6601,12 +6572,6 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       if (failure && /without any output/.test(failure)) {
         const empty = await emptyTurnText(s.client, taskId);
         if (empty) { out(`${reply ? '\n' : ''}${empty}`); failure = null; }
-      }
-      if (failure && !s.framework && !retriedWithPick) {
-        out(`\n(chat failed: ${cleanCell(failure)})\nthis framework may need a model selector — pick it:\n`);
-        s.framework = await pickFramework(s.attestorUrl, ask);
-        retriedWithPick = true;
-        continue; // retry the same user message once with the selector
       }
       // A turn that ran tools but produced no text is WORK, not failure —
       // 0g-harness agents legitimately end tool-only turns silently. Say what
