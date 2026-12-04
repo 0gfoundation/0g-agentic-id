@@ -5,15 +5,14 @@
 // Node without global WebCrypto) or wire-format drift against the API.
 //
 // Usage:
-//   OWNER_PRIV=0x… ATTESTOR_URL=http://… [FRAMEWORK=openclaw] \
-//   [FULL=1 API_KEY=…] node scripts/smoke.cjs
+//   OWNER_PRIV=0x… ATTESTOR_URL=http://… [FULL=1 API_KEY=…] node scripts/smoke.cjs
 //
-// Default: negative-path only (unsupported framework → 400) — exercises
+// Default: negative-path only (an empty description → 400) — exercises
 // canonical building, signing, and the deploy gate WITHOUT minting.
 // FULL=1 additionally runs a real deploy (mints an agent, spends gas +
 // sandbox balance) and waits for the on-chain mint.
 'use strict';
-const { AgenticID, defaultIData } = require('../dist/index.js');
+const { AgenticID } = require('../dist/index.js');
 
 const need = (k) => { const v = process.env[k]; if (!v) { console.error(`set ${k}`); process.exit(2); } return v; };
 const OWNER_PRIV = need('OWNER_PRIV');
@@ -36,17 +35,13 @@ const ATTESTOR_URL = need('ATTESTOR_URL');
   });
   const sandbox = { sealedImage: cfg.sandbox_snapshot, apiKey: process.env.API_KEY ?? 'sk-smoke-dummy' };
 
-  // Negative: unsupported binding must 400 at the pre-mint gate.
+  // Negative: a deploy without a description must 400 at the pre-mint gate.
   try {
-    await ai.agent.deploy({
-      name: 'smoke-neg', description: 'x',
-      iData: defaultIData({ framework: '__smoke_unsupported__', name: 'smoke-neg', description: 'x' }),
-      sandbox,
-    });
-    console.error('NEG FAIL: unsupported framework accepted'); process.exit(1);
+    await ai.agent.deploy({ name: 'smoke-neg', description: ' ', sandbox });
+    console.error('NEG FAIL: a deploy without a description was accepted'); process.exit(1);
   } catch (e) {
     const m = String(e.message ?? e);
-    if (!m.includes('unsupported framework')) { console.error('NEG unexpected:', m.slice(0, 160)); process.exit(1); }
+    if (!m.includes('description is required')) { console.error('NEG unexpected:', m.slice(0, 160)); process.exit(1); }
     console.log('NEG OK:', m.slice(0, 110));
   }
 
@@ -54,7 +49,6 @@ const ATTESTOR_URL = need('ATTESTOR_URL');
 
   const r = await ai.agent.deploy({
     name: 'smoke-full', description: 'sdk smoke full deploy',
-    framework: process.env.FRAMEWORK ?? 'openclaw',
     sandbox,
   }, { wait: 'running', timeoutMs: 300000 });
   console.log('FULL OK: sealId=%s agentId=%s', r.sealId, r.agentId);

@@ -149,25 +149,12 @@ export interface DefaultIDataParams {
 }
 
 /**
- * The canonical two-entry default iData — the same shape the attestor
- * used to synthesize server-side before the WYSIWYS API change:
- *
- *   - a VERSION-LESS framework binding `{name, schema_version}` (the
- *     sealed adapter resolves the missing version to its validated
- *     whitelistMax), and
- *   - the `persona` protocol seed `{system_prompt, inference}` that every
- *     adapter translates into its own config (FRAMEWORK_ADAPTER.md §5.4).
- *
- * Owners sign these exact bytes: defaults are now part of the signed
- * content rather than a server-side template.
+ * The default iData: the `persona` seed `{system_prompt, inference}`, which
+ * 0g-harness takes at the agent's first boot (FRAMEWORK_ADAPTER.md §5.4).
+ * Owners sign these exact bytes.
  */
 export function defaultIData(p: DefaultIDataParams): IDataInput[] {
   return [
-    {
-      role: 'framework',
-      plaintext: { name: AGENT_FRAMEWORK, schema_version: 1 },
-      extra: {},
-    },
     {
       role: 'persona',
       plaintext: {
@@ -179,12 +166,14 @@ export function defaultIData(p: DefaultIDataParams): IDataInput[] {
   ];
 }
 
-/** The name in an iData's `role="framework"` binding, as the attestor reads
- *  it (`plaintext.name`, trimmed); undefined when there is none. */
+/** LEGACY(framework-migration): the name in an iData's `role="framework"`
+ *  entry (`plaintext.name`, trimmed); undefined when there is no such entry,
+ *  '' when its name is missing or empty. */
 function iDataFramework(iData: IDataInput[]): string | undefined {
-  const binding = iData.find((entry) => entry.role === 'framework')?.plaintext as { name?: unknown } | undefined;
-  const name = typeof binding?.name === 'string' ? binding.name.trim() : '';
-  return name || undefined;
+  const entry = iData.find((d) => d.role === 'framework');
+  if (!entry) return undefined;
+  const name = (entry.plaintext as { name?: unknown } | undefined)?.name;
+  return typeof name === 'string' ? name.trim() : '';
 }
 
 export interface DeployParams {
@@ -200,11 +189,10 @@ export interface DeployParams {
   /**
    * The agent's complete iData, exactly as it will be encrypted and
    * minted — WYSIWYS: the bytes you sign here are the bytes that get
-   * sealed; the attestor synthesizes nothing. Must include a
-   * `role="framework"` binding naming {@link AGENT_FRAMEWORK}
-   * (`{name, schema_version}`); another name is refused before anything is
-   * signed. Omit (or pass empty) and the SDK builds `defaultIData()` for you
-   * from name/description/inference below.
+   * sealed; the attestor synthesizes nothing. A `role="framework"` entry
+   * naming a framework other than {@link AGENT_FRAMEWORK} is refused before
+   * anything is signed. Omit (or pass empty) and the SDK builds
+   * `defaultIData()` for you from name/description/inference below.
    */
   iData?: IDataInput[];
   /** Inference pin for the SDK-built default persona (defaults to
@@ -1491,14 +1479,13 @@ export class AttestorClient {
           inference: params.inference,
         });
     const iData = source.map((d) => ({ role: d.role, plaintext: d.plaintext, extra: d.extra ?? {} }));
-    // Every agent runs on AGENT_FRAMEWORK, the image the create envelope
-    // names: an iData bound to another framework is refused before anything
-    // is signed.
+    // LEGACY(framework-migration): sealed reads a framework entry to convert
+    // an agent minted on a retired framework and refuses to boot one naming
+    // any other, so an iData naming another framework is refused before
+    // anything is signed.
     const bound = iDataFramework(iData);
-    if (bound !== AGENT_FRAMEWORK) {
-      throw new Error(
-        `the iData's framework binding names ${bound ? `"${bound}"` : 'no framework'}; every agent runs on ${AGENT_FRAMEWORK}`,
-      );
+    if (bound !== undefined && bound !== AGENT_FRAMEWORK) {
+      throw new Error(`the iData's framework entry names ${bound ? `"${bound}"` : 'no framework'}; every agent runs on ${AGENT_FRAMEWORK}`);
     }
 
     // Owner canonical — must match CanonicalDeploy (order is irrelevant; the

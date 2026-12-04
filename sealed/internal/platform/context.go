@@ -5,11 +5,11 @@
 // about itself: identity facts, sovereignty rules, capability mechanics,
 // runtime constraints, and a per-boot snapshot of the environment.
 //
-// Framework adapters (e.g. internal/framework/openclaw) consume a
-// PlatformContext and map its sections to framework-specific files
-// (SOUL.md, IDENTITY.md, TOOLS.md for openclaw). The mapping — which
-// section goes to which file, in what format — lives in the adapter
-// layer. The content itself lives here.
+// The framework adapter (internal/framework/harness) consumes a
+// PlatformContext and maps its sections to what its framework reads
+// (0g-harness: one agent doc in its system prompt). The mapping — which
+// section goes where, in what format — lives in the adapter layer. The
+// content itself lives here.
 //
 // SCOPE: this package speaks ONLY about the platform — doctrine (what
 // the agent must refuse) and platform mechanics (signing socket,
@@ -36,7 +36,7 @@ import (
 type RuntimeSnapshot struct {
 	SealedVersion    string // git short hash of sealed binary
 	FrameworkVersion string // probed from the running framework
-	WhitelistMax     string // version sealed reconciles to
+	WhitelistMax     string // the harness version built beside this sealed
 	AgentSeal        string // 0x-prefixed address
 	AgentID          string // on-chain AgenticID token ID (decimal); empty if not yet resolved
 	Owner            string // 0x-prefixed owner address; empty if unknown
@@ -82,7 +82,7 @@ type PlatformContext struct {
 	Identity     string // agentSeal facts + trust chain
 	Sovereignty  string // refusal rules, principal-agent framing, intrusion detection
 	Capabilities string // signing endpoints, public URL, service exposure
-	Constraints  string // version whitelist, config allowlist, drift behavior
+	Constraints  string // framework version, config allowlist
 	Runtime      string // per-boot snapshot table (dynamic per Start)
 }
 

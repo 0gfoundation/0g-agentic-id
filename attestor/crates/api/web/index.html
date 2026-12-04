@@ -3024,12 +3024,8 @@ window.submitDeploy = async function () {
 
     // WYSIWYS: the attestor synthesizes nothing — this form builds the
     // complete iData the owner signs, and those exact bytes get encrypted
-    // and minted. Two entries, same shape the SDK's defaultIData() emits:
-    // a version-less framework binding naming 0g-harness, the framework
-    // every agent runs on (the sealed adapter resolves the missing
-    // package_version to its validated whitelistMax), and the persona
-    // protocol seed the adapter translates into its own config.
-    const framework = AGENT_FRAMEWORK;
+    // and minted. The same shape the SDK's defaultIData() emits: the
+    // persona seed 0g-harness takes at the agent's first boot.
     // Its sealed image (sealedSnapshot), resolved before any wallet prompt
     // so a refusal costs no signature.
     const snapshot = sealedSnapshot();
@@ -3041,11 +3037,6 @@ window.submitDeploy = async function () {
     const systemPrompt = customPrompt ? (customPrompt.endsWith('\n') ? customPrompt : customPrompt + '\n')
                                       : `You are ${name}. ${description}\n`;
     const iData = [
-      {
-        role: 'framework',
-        plaintext: { name: framework, schema_version: 1 },
-        extra: {},
-      },
       {
         role: 'persona',
         plaintext: {

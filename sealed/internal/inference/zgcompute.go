@@ -2,18 +2,13 @@
 // providers — today that means 0g-compute's router: its endpoints, which
 // wire format each model speaks, and which env var carries the key.
 //
-// This knowledge used to live inside individual framework adapters and
-// drifted between them (the openclaw adapter kept routing every 0g model
-// through the OpenAI endpoint after the router started serving Claude
-// models on the Anthropic-format endpoint only — deploys went green and
-// first inference 400'd). The split is the same one internal/platform
-// makes for context injection:
+// The split is the same one internal/platform makes for context injection:
 //
 //   - WHAT the provider offers (endpoints, formats, model metadata) is
 //     platform knowledge → this package, once.
-//   - HOW a framework is configured to speak to an endpoint (openclaw's
-//     models.providers dialect, claude code's env block) is the
-//     adapter's job — that part is irreducibly per-framework.
+//   - HOW a framework is configured to speak to an endpoint (0g-harness's
+//     environment, settings.go) is the adapter's job — that part is
+//     irreducibly per-framework.
 package inference
 
 import (
@@ -59,10 +54,9 @@ func SetCatalogURLForTest(u string) (restore func()) {
 // reasoning-effort bound. Every provider needs these applied — a native
 // Anthropic model reasons without bound exactly like a routed one does.
 //
-// Keeping them separate from Endpoint is load-bearing. They used to share
-// one struct behind a single `provider == "0g-compute"` check, so choosing a
-// native provider silently skipped the bound as well as the endpoint wiring
-// (the hermes and 0g-harness adapters both did this).
+// Keeping them separate from Endpoint is load-bearing: behind a single
+// `provider == "0g-compute"` check, choosing a native provider would skip
+// the bound as well as the endpoint wiring.
 type ModelFacts struct {
 	ContextWindow int
 	MaxTokens     int

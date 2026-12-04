@@ -692,7 +692,8 @@ export interface AgentClient {
      *  bridge honors it, and 0g-harness 0.2.1 or later (`features()` lists
      *  `turn_effort`) runs that turn at it and the next at
      *  the saved level; other frameworks ignore it (their level is the
-     *  settings document's `thinking`). */
+     *  settings document's `thinking`). LEGACY(framework-migration): the prime
+     *  bridge and the other frameworks. */
     thinking?: 'low' | 'high' | 'max';
     /** Fires once with the server-side task id, as soon as the agent assigns
      *  one. Only on the responses transport (see {@link AgentClient.task}):
@@ -969,6 +970,8 @@ async function* iterSseChunks(
   try {
 
   function* parseFrame(frame: string): Generator<Record<string, unknown>> {
+    // LEGACY(framework-migration): the hermes example; the task streams below use
+    // named events too.
     // Named SSE events matter: hermes streams turn activity as
     // "event: hermes.tool.progress" frames on the same chat stream. Track the
     // event name within the frame and attach it to the parsed payload as
@@ -1223,6 +1226,7 @@ export function makeAgentClient(params: {
   // stream:true so the reply flows as SSE — a reasoning turn can take minutes,
   // and a buffered reply sends no bytes until it finishes, so an idle-timeout
   // hop in front of the agent (e.g. a load balancer, ~60s) would cut it.
+  // LEGACY(framework-migration): the openclaw selector this note describes.
   // The `model` field is the framework's own selector, NOT an LLM name — e.g.
   // openclaw requires "openclaw" (or "openclaw/<agentId>"); the LLM is fixed at
   // deploy. There's no framework-agnostic default (/hello doesn't declare it),
@@ -1262,6 +1266,7 @@ export function makeAgentClient(params: {
     const path = `${chat.prefix}chat/completions`;
 
     client.interrupt = async () => {
+      // LEGACY(framework-migration): the prime, openclaw and hermes parts of this note.
       // 0g-harness and the prime bridge expose a real endpoint; call it. openclaw/hermes
       // serve /v1 themselves (404 here) and both stop the turn when the
       // client disconnects — LAB- and live-verified for openclaw (the run
@@ -1276,10 +1281,13 @@ export function makeAgentClient(params: {
           const j = (await r.json()) as { aborted?: boolean; note?: string };
           return { aborted: !!j.aborted, note: j.note };
         }
+        // LEGACY(framework-migration): openclaw/hermes have no interrupt route.
         if (r.status === 404) return { aborted: false, note: 'no bridge endpoint — this framework stops its turn when the stream disconnects' };
         throw new Error(`interrupt: HTTP ${r.status}: ${plainText(await r.text())}`);
       } catch (e) {
         if ((e as Error).message.startsWith('interrupt:')) throw e;
+        // LEGACY(framework-migration): the note describes openclaw/hermes; a 0g-harness
+        // turn goes on after a disconnect.
         return { aborted: false, note: 'interrupt transport failed — this framework stops its turn when the stream disconnects' };
       }
     };
@@ -1342,6 +1350,7 @@ export function makeAgentClient(params: {
         if (now - lastThinkingAt > 2000) { lastThinkingAt = now; opts!.onActivity!('thinking'); }
       };
       for await (const chunk of iterSseChunks(r.body, onComment)) {
+        // LEGACY(framework-migration): hermes's named activity events.
         // hermes streams turn activity as NAMED SSE events on the chat stream
         // (event: hermes.tool.progress / tool.started / tool.completed / …).
         // Route them to onActivity — they are progress, not reply content.
@@ -1357,6 +1366,7 @@ export function makeAgentClient(params: {
         }
         const e = (chunk as { error?: { message?: string } | string }).error;
         if (e) streamErr = typeof e === 'string' ? e : e.message ?? JSON.stringify(e);
+        // LEGACY(framework-migration): openclaw's tool-call deltas.
         // OpenAI-standard tool-call deltas (openclaw emits these when the
         // agent invokes a tool mid-turn): narrate, nothing to yield.
         if (opts?.onActivity) {
@@ -1382,6 +1392,7 @@ export function makeAgentClient(params: {
 
   // ── Responses transport (the long-task surface) ──────────────────────────
   //
+  // LEGACY(framework-migration): the prime, openclaw and hermes parts of this note.
   // When the agent declares a `kind: "responses"` route (the prime bridge and
   // 0g-harness natively; openclaw/hermes via the sealed proxy's synthesized
   // layer), a turn is owned by a server-side response id, not by the HTTP
@@ -1400,6 +1411,7 @@ export function makeAgentClient(params: {
       return (await r.json()) as AgentTask;
     };
 
+    // LEGACY(framework-migration): the `_thinking` label, hermes's.
     // Normalize activity labels across serving layers: hermes narrates its
     // reasoning phase as tool_name "_thinking" many times a second — collapse
     // to the throttled "thinking" label the callers already understand.

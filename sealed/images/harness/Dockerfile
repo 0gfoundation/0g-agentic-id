@@ -93,10 +93,7 @@ RUN V=$(go list -m -f '{{.Version}}' github.com/0gfoundation/0g-storage-client) 
 
 # Stage 2 — the sealed program and the loader. Only the loader goes into the
 # image; the sealed program is exported and published (see the top of this
-# file), and the loader downloads it by hash. sealed is built with the
-# harnessonly tag: the 0g-harness adapter is the only one in it
-# (adapters_harnessonly.go); the other frameworks' images build it without
-# the tag, and run it as PID 1.
+# file), and the loader downloads it by hash.
 FROM golang:1.24-alpine AS bootstrap-builder
 WORKDIR /app
 COPY go.mod go.sum ./
@@ -104,7 +101,7 @@ RUN go mod download
 COPY *.go ./
 COPY internal/ ./internal/
 COPY cmd/ ./cmd/
-RUN CGO_ENABLED=0 GOOS=linux go build -tags harnessonly -ldflags="-s -w" -o bootstrap . \
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o bootstrap . \
  && CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o loader ./cmd/loader \
  && echo "sealed program sha256 $(sha256sum bootstrap | cut -d' ' -f1)"
 
@@ -125,9 +122,9 @@ RUN CGO_ENABLED=0 GOOS=linux go build -tags harnessonly -ldflags="-s -w" -o boot
 # (@0gfoundation/0g-harness@<version>).
 #
 # The build then checks the one thing the package must agree on with the
-# sealed binary: its 0g-harness version is the version whitelist.go records in
-# every 0g-harness agent's chain-tracked framework role (its last entry,
-# whitelistMax). A mismatch fails the build, not a boot.
+# sealed binary: its 0g-harness version is the last entry whitelist.go records
+# (whitelistMax, the version the agent doc names). A mismatch fails the build,
+# not a boot.
 #
 # The package is the installed directory as a deterministic tar (names
 # sorted, owner 0, mtime 0, hard links stored as files, gzip without a
@@ -150,7 +147,7 @@ RUN npm install -g --no-fund --no-audit "${HARNESS_REF}" \
  && test -f "$H/bin/0g-harness.mjs" \
  && GOT="$(node -p "require('$H/package.json').version")" \
  && WANT="$(sed -n '/supportedVersions = \[\]string{/,/^}/p' /tmp/harness-whitelist.go | grep -oE '"[^"]+"' | tail -1 | tr -d '"')" \
- && if [ -z "$WANT" ] || [ "$GOT" != "$WANT" ]; then echo "installed 0g-harness $GOT but whitelist.go records $WANT in the framework role" >&2; exit 1; fi \
+ && if [ -z "$WANT" ] || [ "$GOT" != "$WANT" ]; then echo "installed 0g-harness $GOT but whitelist.go records $WANT" >&2; exit 1; fi \
  && echo "packaging 0g-harness $GOT with DSH $(node -p "require('$H/node_modules/@deepseek-ai/dsh-agent/package.json').version")" \
  && if [ -n "$(find "$H" ! -type d ! -type f ! -type l)" ]; then echo "the package holds an entry that is not a directory, file or link" >&2; exit 1; fi \
  && if [ -n "$(find "$H" -type l -lname '/*')" ]; then echo "the package holds a link with an absolute target" >&2; exit 1; fi \

@@ -15,19 +15,19 @@ test('the order: running, deploying, failed, stopped, offline; the newest first 
   assert.deepEqual(sortAgents(rows).map((r) => r.name), ['c', 'b', 'e', 'f', 'a', 'd']);
 });
 
-test('the home: how many and how many run, a row each (mark, id, name, framework, phase), the rest counted', () => {
+test('the home: how many and how many run, a row each (mark, id, name, phase), the rest counted', () => {
   const rows = Array.from({ length: 11 }, (_, i) => agent(600 + i, i < 2 ? 'running' : 'stopped', `agent ${i}`));
   const out = homeRows(rows, { width: 80, colors: false, max: 8 });
   assert.equal(out[0], 'your agents (11 · 2 running)');
-  assert.equal(out[1], '● 601  agent 1                       0g-harness   running');
-  assert.equal(out[3], '○ 610  agent 10                      0g-harness   stopped');
+  assert.equal(out[1], '● 601  agent 1                       running');
+  assert.equal(out[3], '○ 610  agent 10                      stopped');
   assert.equal(out.length, 10);
   assert.equal(out[9], '… 3 more — list');
   assert.deepEqual(homeRows([], { width: 80, colors: false, max: 8 }), ['no agents yet — `deploy` creates one']);
   assert.match(homeRows(null, { width: 80, colors: false, max: 8 })[0], /could not read them/);
   // Colours: the mark by phase; an unminted one by its sealId's start; a long name cut.
-  assert.equal(agentRow(agent(636, 'running', 'x'), { width: 80, colors: true }), '\u001b[32m●\u001b[0m 636  x                             0g-harness   running');
-  assert.match(agentRow(agent(null, 'deploying', 'y'.repeat(60)), { width: 60, colors: false }), /^● 0xabababab…  y+… +0g-harness   deploying$/);
+  assert.equal(agentRow(agent(636, 'running', 'x'), { width: 80, colors: true }), '\u001b[32m●\u001b[0m 636  x                             running');
+  assert.match(agentRow(agent(null, 'deploying', 'y'.repeat(60)), { width: 60, colors: false }), /^● 0xabababab…  y+… +deploying$/);
   assert.ok([...agentRow(agent(1, 'stopped', 'z'.repeat(80)), { width: 60, colors: false })].length <= 60);
 });
 
@@ -108,7 +108,7 @@ test('a running agent gone quiet (no report past its 5-min heartbeat and 2 more)
   assert.equal(quietMinutes('stopped', '2026-12-03T06:56:48Z', now), null);
   assert.equal(quietMinutes('running', null, now), null);
   const r = { ...agent(645, 'running', 'integ'), reportAt: '2026-12-03T06:56:48Z' };
-  assert.equal(agentRow(r, { width: 80, colors: false, now }), '● 645  integ                         0g-harness   running · quiet 19 min');
+  assert.equal(agentRow(r, { width: 80, colors: false, now }), '● 645  integ                         running · quiet 19 min');
   assert.match(agentRow(r, { width: 80, colors: true, now }), /^\u001b\[33m●/);
   const card = agentCardView({ agentId: '636', phase: 'running', card: { warningAt: '2026-12-03T06:56:55Z' }, now });
   assert.deepEqual([card.status, card.tone], ['running · no report for 19 min', 'warn']);

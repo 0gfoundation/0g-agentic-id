@@ -105,7 +105,7 @@ const buyer = '0xBbBb...';   // the address leaving feedback — whatever wallet
 
 ## `ag.agent` — lifecycle + reads
 
-> **What iData is**: the encrypted content minted on chain for an agent — its persona, framework binding, etc. You don't hand-write it to deploy: give `name` / `description` / `inference` and the SDK calls `defaultIData()` to assemble the standard two entries (a framework binding + a persona). Pass your own `iData` for full control (shape in [The runtime image, framework, and iData shapes](#the-runtime-image-framework-and-idata-shapes)). The walkthrough below uses the convenient default path.
+> **What iData is**: the encrypted content minted on chain for an agent — its persona, skills, memory, etc. You don't hand-write it to deploy: give `name` / `description` / `inference` and the SDK calls `defaultIData()` to assemble the default entry (the persona seed). Pass your own `iData` for full control (shape in [The runtime image, framework, and iData shapes](#the-runtime-image-framework-and-idata-shapes)). The walkthrough below uses the convenient default path.
 
 ```ts
 import { parseEther } from 'viem';
@@ -542,21 +542,19 @@ create ([framework migration](../../docs/framework-migration.md)).
 
 **The shape of iData**: an array of `{ role, plaintext, extra }` entries —
 `role` labels what the entry is for, `plaintext` is the content itself.
-Deploy assembles two for you by default (the example below is exactly what
-`defaultIData()` produces): a `framework` binding telling the runtime which
-framework to run, and a `persona` carrying the character + model choice.
+Deploy assembles one for you by default (the example below is exactly what
+`defaultIData()` produces): a `persona` carrying the character + model
+choice. It needs no `framework` entry; LEGACY(framework-migration): an iData
+whose `framework` entry names a framework other than 0g-harness is refused
+before signing.
 WYSIWYS (What You Sign Is What You Seal): the iData you sign is byte-for-byte
 what gets encrypted and minted on chain; the attestor adds/removes nothing.
 
 ```ts
 iData: [
-  // Entry 1 — REQUIRED: the framework binding, naming 0g-harness (another
-  //           name is refused before signing). Version-less resolves to the
-  //           image's validated release; a whitelisted pin is honored.
-  { role: 'framework', plaintext: { name: '0g-harness', schema_version: 1 }, extra: {} },
-  // Entry 2 — the persona seed; the runtime translates it into the framework's
-  //           own config. system_prompt is your agent's character; inference
-  //           picks the provider/model ('anthropic' | 'openai' | '0g-compute').
+  // The persona seed; the runtime translates it into the framework's own
+  // config. system_prompt is your agent's character; inference picks the
+  // provider/model ('anthropic' | 'openai' | '0g-compute').
   { role: 'persona', plaintext: {
       system_prompt: 'You are …\n',
       inference: { provider: '0g-compute', model: 'claude-sonnet-5' },
@@ -566,21 +564,22 @@ iData: [
 
 > The walkthrough's `inference` + `name`/`description` are the
 > **shortcut inputs** to this default iData — the SDK feeds them to
-> `defaultIData()` to build these two entries. Hand-write the full `iData`
+> `defaultIData()` to build this entry. Hand-write the full `iData`
 > array only when you need to deviate (a third data entry, a custom role,
 > hand-tuned plaintext).
 
-**persona is a one-shot seed, not durable data**: framework + persona above
-are the MINT input; once running, the sealed runtime translates persona
-into the framework's own config and keeps sealing entries under ITS OWN
-role names (0g-harness: `framework` / `APPEND_SYSTEM.md` / `skills/` /
-`memory/` / `memory-public/`; on-chain
+**persona is a one-shot seed, not durable data**: the persona above is the
+MINT input; once running, the sealed runtime translates persona into the
+framework's own config and keeps sealing entries under ITS OWN role names
+(0g-harness: `APPEND_SYSTEM.md` / `skills/` / `memory/` /
+`memory-public/`; on-chain
 Update replaces the whole array). Matching `role === 'persona'` against a
 live agent's `intelligentDatasOf` will find nothing.
 
-**What the attestor does NOT check**: beyond the framework *name* (must be
-in `/config.frameworks[]`, which lists 0g-harness), deploy iData content is
-unvalidated by design — minting is the owner's freedom; whether the content
+**What the attestor does NOT check**: deploy iData content is unvalidated
+by design (LEGACY(framework-migration): a `framework` entry, when present,
+must appear once and name a framework in `/config.frameworks[]`, which lists
+0g-harness) — minting is the owner's freedom; whether the content
 actually boots is the **sealed runtime's contract**. The persona seed supports
 `inference.provider` of `anthropic`, `openai`, or `0g-compute` (the 0G
 router). The registry also supports additional managed providers; see
@@ -782,10 +781,8 @@ const [latest] = await ag.agent.releases();   // newest first
     `{ prefix, kind?, auth?, signed, description? }`, e.g. a `kind:"chat"` API
     at `/v1/` (auth `bearer`). `auth` tells you how to present the owner token;
     `signed` says whether responses on that route carry an `X-Agent-Proof`;
-    `description` is one plain sentence on what the route is for. Every
-    shipped framework declares a `chat` route, and `/hello` lists a
-    `responses` route next to it (the runtime serves one where the framework
-    does not); prime adds `activity`, 0g-harness `tasks`, `inbox`, `files`
+    `description` is one plain sentence on what the route is for. 0g-harness
+    declares `chat` and `responses` routes, plus `tasks`, `inbox`, `files`
     and more. A framework could declare a UI route, but none currently do.
 
 - **`ag.agent.client(agentId)`** — one handle (`AgentClient`) for every caller.
@@ -823,17 +820,17 @@ const [latest] = await ag.agent.releases();   // newest first
   const agent = await ag.agent.client(agentId);
   // agent.routes / agent.services — the declared surface (same as /hello)
 
-  // THE CONVERSATION IS SERVER-HELD (CONVERSATION.md): on every bundled
-  // framework the agent persists its one conversation in the container and
-  // resumes it across framework restarts — a client may send only the
+  // THE CONVERSATION IS SERVER-HELD (CONVERSATION.md): the agent persists
+  // its one conversation in the container and resumes it across framework
+  // restarts — a client may send only the
   // current turn on the stateful responses door, and history it does send
   // there is ignored where the store supplies it. The raw chat route below
-  // stays stateless (send full messages[]) for standard-client interop.
+  // takes an OpenAI-shaped messages[] and reads only its newest user message.
   // `ag.agent.clearConversation(base, agentId)` (CLI `/clear`) wipes it
   // without a reset; chain-tracked memory is untouched.
   // `ag.agent.compactConversation(base, agentId)` (CLI `/compact`) keeps it
-  // but has the framework summarize the older part now (0g-harness, openclaw from
-  // 2026.7.1; other frameworks answer 501). One or more model calls — it can
+  // but has the framework summarize the older part now (a runtime without
+  // compaction answers 501). One or more model calls — it can
   // take minutes, longer than Node's fetch waits for an answer (300s); the
   // compaction finishes anyway, and the runtime log has the outcome. HTTP 409
   // is "not now", nothing changed (a compaction or a turn already running, the
@@ -879,17 +876,16 @@ const [latest] = await ag.agent.releases();   // newest first
   // the owner↔agent steering channel and is NOT signed (no `X-Agent-Proof`) —
   // reputation comes from the agent's own `/api/*` services, not from talking
   // to your own agent.
-  // `model` is the FRAMEWORK's own selector, not an LLM name (the LLM is fixed
-  // at deploy). openclaw requires "openclaw" (or "openclaw/<agentId>"); pass the
-  // framework you deployed. Omit it and the framework may reject the request.
+  // `model` is the framework's own selector, not an LLM name; 0g-harness
+  // ignores it, so leave it out.
   if (agent.chat) {
-    const { choices } = await agent.chat([{ role: 'user', content: 'What can you do?' }], { model: 'openclaw' });
+    const { choices } = await agent.chat([{ role: 'user', content: 'What can you do?' }]);
     // choices[0].message.content — a real inference reply
   }
 
   // Live-typing variant — same conditions as chat; yields each content delta:
   if (agent.chatStream) {
-    for await (const delta of agent.chatStream([{ role: 'user', content: 'Hi' }], { model: 'openclaw' }))
+    for await (const delta of agent.chatStream([{ role: 'user', content: 'Hi' }]))
       process.stdout.write(delta);
   }
 
@@ -932,29 +928,22 @@ const [latest] = await ag.agent.releases();   // newest first
   if (proof) { /* verify it, or submit it as on-chain feedback */ }
   ```
 
-openclaw token lifecycle: generated at the container's first boot, stable
-across restarts (the chat session stays authenticated), no expiry, rotates
-only when the container is recreated — `reset()` is the revocation lever.
+One behavioural difference worth knowing before you build a chat UI: the
+`/v1/chat/completions` of **0g-harness** is OpenAI-*shaped* but not
+stateless. The harness keeps the conversation and reads only the **newest
+user message** of the `messages` array you send
+([CONVERSATION.md](../../sealed/CONVERSATION.md), invariant 6). So `chat()`
+and `chatStream()` work unchanged, but re-sending an edited history does not
+rewind or branch the conversation.
 
-One behavioural difference worth knowing before you build a chat UI on
-**prime-agent**: its `/v1/chat/completions` is OpenAI-*shaped* but not
-stateless. The framework has no HTTP surface of its own, so sealed bridges to
-its SDK, and the conversation lives in that server-side session — the bridge
-reads only the **last user message** of the `messages` array you send. So
-`chat()` and `chatStream()` work unchanged, but re-sending an edited history
-does not rewind or branch the conversation the way it does against openclaw or
-hermes (which are real OpenAI-compatible servers). Turns are also serialized
-per agent, since one SDK session is one conversation.
-
-**0g-harness** is stateful in the same way, and its agents also work on their own.
+**0g-harness** agents also work on their own.
 With the owner's `toolJobs`, `subagents` or `schedule` switches on (the
 settings document's `others`), a 0g-harness agent runs commands and read-only
 subagents in the background and sets itself reminders. When one finishes or
 comes due while the agent is idle, the agent opens a turn that no message
 asked for, and its words go to the agent's inbox. The handle exposes that
 surface. Each method is present only when `/hello` declares its kind
-(`inbox`, `events`, `tasks`, `schedules`; the other frameworks declare none)
-and the handle holds the owner key:
+(`inbox`, `events`, `tasks`, `schedules`) and the handle holds the owner key:
 
 ```ts
 const box = await agent.inbox!();      // { data, unread, read_through, cursor }: unread messages, oldest first
@@ -1176,7 +1165,7 @@ For the old CLI update path and automatic local-config migration, see
 
 ### Interactive shell
 
-Two levels. The **manager** (`0g-agentdna>`): `list` (the same columns as `0g-agentdna list`, fitted to the terminal, `⇄ #<agentId>` on agent-owned agents, an agent without an agentId yet shown by its sealId prefix, `*` marks your wallet's agents), `use <agentId|sealId>` (enter an agent's session in **any** phase; an agent still being minted is entered once it has its agentId), `hello <id> [full]` (any agent's public /hello: identity, proof check, services one per line and owner routes on one line by kind; `full` prints every field — with a wallet configured it also banks a rating ticket), `call <id> [path [json-body]]` (use an agent's registered public service as a client; bare `call <id>` lists its services; the response banks a rating ticket), `rate <id> [score] [/endpoint]` (rate an agent on-chain, spending a ticket banked by call/hello — no interaction, no rating; owners cannot rate their own agents), `deploy` (framework → provider → model wizard, defaulting to 0g-harness when offered: a listed number or name, anything else asked again), `start`/`stop`/`reset <id>` (not on an agent still deploying), `settings <id> [key=value …]` (show or change the agent's configuration document), `balance` / `deposit [og]` / `withdraw [og]` (prepaid sandbox account; an amount is checked before any transaction, a bare `deposit`/`withdraw` asks for it with no default — Enter cancels — and `withdraw <og>` asks before restarting a pending refund's time lock), `ack`, `status <id>` / `doctor` / `providers` / `releases` (the one-shot commands), `login [provider]` (guided setup: attestor URL → owner key → each provider's model key → the default provider for new agents; each answer is checked before it is saved and asked again when wrong, Enter keeps the current value, keys echo `*`), `whoami` (bare Enter does the same), `quit`. Errors are one or two plain lines with a remedy typed at that prompt.
+Two levels. The **manager** (`0g-agentdna>`): `list` (the same columns as `0g-agentdna list`, fitted to the terminal, `⇄ #<agentId>` on agent-owned agents, an agent without an agentId yet shown by its sealId prefix, `*` marks your wallet's agents), `use <agentId|sealId>` (enter an agent's session in **any** phase; an agent still being minted is entered once it has its agentId), `hello <id> [full]` (any agent's public /hello: identity, proof check, services one per line and owner routes on one line by kind; `full` prints every field — with a wallet configured it also banks a rating ticket), `call <id> [path [json-body]]` (use an agent's registered public service as a client; bare `call <id>` lists its services; the response banks a rating ticket), `rate <id> [score] [/endpoint]` (rate an agent on-chain, spending a ticket banked by call/hello — no interaction, no rating; owners cannot rate their own agents), `deploy` (provider → model wizard: a listed number or name, anything else asked again), `start`/`stop`/`reset <id>` (not on an agent still deploying), `settings <id> [key=value …]` (show or change the agent's configuration document), `balance` / `deposit [og]` / `withdraw [og]` (prepaid sandbox account; an amount is checked before any transaction, a bare `deposit`/`withdraw` asks for it with no default — Enter cancels — and `withdraw <og>` asks before restarting a pending refund's time lock), `ack`, `status <id>` / `doctor` / `providers` / `releases` (the one-shot commands), `login [provider]` (guided setup: attestor URL → owner key → each provider's model key → the default provider for new agents; each answer is checked before it is saved and asked again when wrong, Enter keeps the current value, keys echo `*`), `whoami` (bare Enter does the same), `quit`. Errors are one or two plain lines with a remedy typed at that prompt.
 
 The **session** (`agent 286 ›`): type to chat — **Esc / Ctrl-C interrupts the turn in flight** (the runtime cancels server-side on every bundled framework) and also cancels a `/start`//`/reset` wait. A message can span lines: a multiline paste stays one message (shown as pasted, sent with the next Enter); a single slash command stays a command when pasted, including when only its arguments are pasted or it ends in a newline, and a line ending in `\` or Option/Alt+Enter goes on to a new line; Backspace at the start of a line joins it to the line before, and Ctrl-C or Esc with text in the box clears it, all its lines. On a terminal the session is drawn with Ink like Claude Code's input area: the `❯ ` input line between two rules at the bottom, a footer under it (it also says when the agent is not running, and the way out: `stopped — /start`; a bare Enter re-reads the phase and prints nothing), a status line above it during a turn (`⠹ running a command… (14s · Esc to stop)`, with `2 notices · 1 new file` at its right), the messages sent during the turn waiting above that, and the transcript scrolling above all of it — your messages as `❯ text`, replies, command output, notices, and one summary line per turn for the agent's tool calls (`· ran 3 commands, read a file`); what you type stays in the box and can be edited while the agent replies. `AGENTDNA_INK=off`, a terminal under 30 columns or 12 rows, CI, or an `ink` package that does not load keep readline's prompt line, which stays on screen during a turn (`agent 286 (replying, Esc stops) › `) with the reply printing above it. On a 0g-harness agent a message you finish while the agent is working goes into the running turn of owner-chat (`agent.steer(text)` over `POST /v1/steer`): the agent reads it before the turn's next model call — shown as waiting for the agent until then (in the framed view it then moves into the transcript as your message; at readline's prompt `waiting for the agent: …`, then `↳ read by the agent: …`) — not in the middle of a long command; if the turn ends first, the agent answers it in the turn after (several such messages may be answered together) and the CLI follows it; an empty Enter waits for the next turn, and Esc stops the turn, the turns that would answer what was inserted and not read with it; those messages, and the ones queued, come back to be edited as one (a command that waited runs next, on its own). Which inserted messages come back is what the agent says after the stop: the ones it dropped (0g-harness drops them with the turn); one it read just before the stop prints as read; one an older 0g-harness still holds — it gives those to its next turn — is listed under `(not put back — …)` and stays out of the box, so it is not sent twice. A command alone on its line during a turn never goes to the agent: one that only reads (`/files`, `/tasks`, `/inbox`, `/hello`, …) runs at once, any other when the turn ends; Tab completes it. A turn that ends with no text because the model's output budget ran out says so (`no answer: …`); a failed turn says in one line whether the model service failed, the model is overloaded (try again for both), or what the error says (with `/agentlog`). Tab queues what you typed instead (shown as next turn, sent as your next message when the turn ends; Esc puts it back to edit, without blank lines), and ↑ on an empty prompt takes the newest queued entry back to edit. Option+Enter needs the Option key to send Meta: in macOS Terminal, Settings → Profiles → Keyboard → "Use Option as Meta key"; in iTerm2, Profiles → Keys → Left Option key: Esc+. Other questions take one line: several pasted lines are not their answer, and a paste does not answer a yes/no question or one that signs. Piped input stays one line per command. Slash commands: `/hello [full]` `/balance` `/topup [og]` `/stop` `/start` `/reset` `/settings [key=value …|versions]` `/think [level]` `/clear` (wipe the agent's conversation and start fresh — chain-tracked memory is untouched, unlike `/reset`) `/compact` (keep the conversation but have the framework summarize its older part now — 0g-harness, and openclaw 2026.7.1 or later; one or more model calls, can take minutes) `/restart harness|sealed` (0g-harness: restart one layer of the runtime in place) `/activities` `/tasks` `/result [id]` `/steps [id|task-…] [full]` `/output <id>` `/cancel [id|all]` `/inbox [all]` `/schedules` `/attach [path …|clear]` (0g-harness: files and images for your next message — an image goes with it, any other file is uploaded to the agent's file inbox `~/inbox` first and the message names its path) `/files [inbox]` (0g-harness: the files the agent left for you in its `~/outbox`; with `inbox`, the ones you sent) `/download <name> [path]` (0g-harness: save one locally, never over an existing file) `/agentlog [n]` `/startuplog [n]` `/back` (alias `/unuse`) `/quit`. The framework (used by `/reset` and the chat model selector) is picked by you from the attestor's list — never guessed. On a 0g-harness agent, what the agent says on its own (a notice: a background job finished, a reminder came due) prints above the prompt as it arrives, and what came while you were away prints when you enter (`/inbox` or `/notices` lists them); files it leaves in its `~/outbox` are saved by themselves to `~/agentdna/<agentId>/outbox` on a terminal and, on runtimes with revision acknowledgements, removed from the agent's outbox once that version is verified (`/files auto off` stops that), and the status line (or, at readline's prompt, the prompt) counts what waits (`2 notices · 1 new file`); `/activities` lists every turn, background command and subagent with who did it, `/cancel <id>` stops any of them and `/cancel all` everything running. On the other frameworks `/inbox` and `/schedules` say the agent has none.
 

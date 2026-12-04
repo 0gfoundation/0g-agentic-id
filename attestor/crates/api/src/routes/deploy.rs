@@ -28,19 +28,12 @@ pub async fn handle(
         return Err(ApiError::bad_request("description is required"));
     }
     // WYSIWYS: `i_data` IS the minted content — the attestor synthesizes
-    // nothing. The single source of truth for "which framework" is the
-    // binding inside it, checked HERE because the attestor needs one
-    // unambiguous, supported name to serve the deploy (whether the
-    // content boots is sealed's contract — see i_data_validate).
-    // Frontend pickers and the SDK read the same supported list from
-    // GET /config; this is the enforcing copy. Everything else in
-    // i_data is opaque owner content.
+    // nothing and reads only the framework the agent runs on for its
+    // deployment row (whether the content boots is sealed's contract — see
+    // i_data_validate). Everything else in i_data is opaque owner content.
     let framework =
-        attestor_shared::i_data_validate::validate_framework_binding(
-            &req.i_data,
-            &state.cfg.framework_names(),
-        )
-        .map_err(ApiError::bad_request)?;
+        attestor_shared::i_data_validate::deploy_framework(&req.i_data, &state.cfg.framework_names())
+            .map_err(ApiError::bad_request)?;
 
     // Owner authorization: verify EIP-191 signature over the canonical
     // deploy payload AND that every outer field matches what was signed.

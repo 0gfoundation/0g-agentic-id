@@ -202,6 +202,8 @@ export function assertSubagentDefaultOffered(next: SettingsDoc): void {
  * deployment rows and `/config` (sealed reads the old name the same way,
  * `legacyFrameworkName`). The AgenticID 1.3 `dsh` adapter reads `toolJobs` and
  * `maxParallelToolCalls` and ignores `others` keys it does not know.
+ * LEGACY(framework-migration): tells 0g-harness (or its old name `dsh`) from a
+ * retired framework.
  */
 export function isHarnessFramework(framework: string | null | undefined): boolean {
   return framework === '0g-harness' || framework === 'dsh';
@@ -212,6 +214,8 @@ export function isHarnessFramework(framework: string | null | undefined): boolea
  * call tools: the tool-driven frameworks, the harness under either of its
  * names (`dsh` on a network still on AgenticID 1.3, see `isHarnessFramework`).
  * The deploy wizard offers such a framework only models with tool use.
+ * LEGACY(framework-migration): false only for hermes (or an unknown name); true
+ * for every 0g-harness agent.
  */
 export function frameworkNeedsToolModels(framework: string): boolean {
   return framework === 'openclaw' || framework === 'prime-agent' || isHarnessFramework(framework);
@@ -237,6 +241,7 @@ export async function assertModelFitsFramework(
   caps: (provider: string) => Promise<Array<{ id: string; chat: boolean; tools: boolean }>>,
 ): Promise<void> {
   const model = next.model?.trim();
+  // LEGACY(framework-migration): the framework test (hermes needs no tool model).
   if (!model || !framework || !frameworkNeedsToolModels(framework)) return;
   if (!touchesModel(assignments)) return;
   const listed = await caps(next.provider ?? '0g-compute').catch(() => null);
@@ -257,6 +262,7 @@ export async function assertModelFitsFramework(
  * `others` section, the owner's other keys with it. An unknown framework (a
  * legacy row) is not refused: nothing says the write is wrong, and neither is
  * `dsh`, the harness's name on a network that still runs AgenticID 1.3.
+ * LEGACY(framework-migration): refuses only an agent on a retired framework.
  */
 export function assertOthersFitFramework(assignments: Assignment[], framework: string | null | undefined): void {
   if (!framework || isHarnessFramework(framework)) return;
@@ -281,6 +287,7 @@ export function assertOthersFitFramework(assignments: Assignment[], framework: s
  * anything is signed: only the 0g-harness image's layered runtime reads
  * `versions`, so elsewhere a pick would be stored and silently do nothing.
  * An unknown framework (a legacy row) is not refused.
+ * LEGACY(framework-migration): refuses only an agent on a retired framework.
  */
 export function assertVersionsFitFramework(assignments: Assignment[], framework: string | null | undefined): void {
   if (!framework || isHarnessFramework(framework)) return;
@@ -391,6 +398,8 @@ export function applyAssignments(base: SettingsDoc | null, assignments: Assignme
  * `hadStored` distinguishes the two ways to get here, because the fix differs:
  * with no stored document the user has to say which model to pin, while
  * clearing `model=` out of an existing one is simply not a thing to do.
+ * LEGACY(framework-migration): the "two adapters" here and in the messages
+ * below are 0g-harness and prime-agent.
  */
 export function assertModelPresent(next: SettingsDoc, hadStored: boolean): void {
   if (next.model?.trim()) return;

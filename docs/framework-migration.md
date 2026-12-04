@@ -2,7 +2,7 @@
 
 [中文](framework-migration.zh.md)
 
-Every agent runs on 0g-harness. openclaw, hermes and prime-agent are retired: no deploy, reset or start creates a container of theirs. An agent minted on one of them keeps its identity and its data; at its first boot on the 0g-harness image, sealed converts its iData into 0g-harness's roles, and its first commit records it as a 0g-harness agent.
+Every agent runs on 0g-harness. openclaw, hermes and prime-agent are retired: no deploy, reset or start creates a container of theirs. An agent minted on one of them keeps its identity and its data; at its first boot on the 0g-harness image, sealed converts its iData into 0g-harness's roles. sealed carries the 0g-harness adapter alone, and this repository builds no image of the retired frameworks.
 
 ## When an agent is converted
 
@@ -10,7 +10,7 @@ At the next create of its sandbox: a reset, a first start, or a retry. Every cre
 
 ## What goes where
 
-sealed restores the roles 0g-harness shares by name as they are (`framework`, `APPEND_SYSTEM.md`, `skills/`) and converts the rest (`sealed/internal/framework/harness/legacy`):
+The agent's `framework` role names the framework its data comes from; sealed reads it (`sealed/legacy_migration.go`), restores the roles 0g-harness shares by name as they are (`APPEND_SYSTEM.md`, `skills/`) and converts the rest (`sealed/internal/framework/harness/legacy`):
 
 | Old role and file | In 0g-harness |
 |---|---|
@@ -22,7 +22,11 @@ sealed restores the roles 0g-harness shares by name as they are (`framework`, `A
 
 A converted memory carries no `trusted_by`: the harness counts it as the current owner's and stamps it. One more memory, `legacy-<framework>.md`, tells the agent where its earlier persona, memory, skills and files are now.
 
-Not converted: the mint seed (`persona`) and the old config roles (`openclaw.json`, `config.yaml`, `models.json`, `settings.yaml`). They carry settings, not the agent's data; 0g-harness's own `HandleLegacy` takes the seed as for any agent, and the owner's settings document carries the model. The conversation is not iData: it stays on the old container's disk and does not move.
+Not converted: the `framework` role, the mint seed (`persona`) and the old config roles (`openclaw.json`, `config.yaml`, `models.json`, `settings.yaml`). They carry settings, not the agent's data; 0g-harness's own `HandleLegacy` takes the seed as for any agent, and the owner's settings document carries the model. 0g-harness declares none of them, so the conversion's first commit leaves them out. The conversation is not iData: it stays on the old container's disk and does not move.
+
+## The `framework` role of other agents
+
+0g-harness declares no `framework` role. An agent that carries one naming `0g-harness` (or its old name `dsh`) boots as it is: the role is ignored, and the agent's next commit leaves it out. A role naming any other framework, or one that does not parse, stops the boot: 0g-harness cannot read that agent's data. An agent with no `framework` role whose iData holds roles only one retired framework has (openclaw's `workspace/`, `workspace/skills/`, `workspace/canvas/`, `openclaw.json`; hermes's `SOUL.md`, `memories/`, `config.yaml`; prime-agent's `harness_state.json`, `models.json`) is converted as that framework; roles of two of them stop the boot (`legacy.FrameworkOf`).
 
 ## When a conversion fails
 
@@ -30,10 +34,10 @@ The converter reads every role and entry before it writes anything. A role or en
 
 ## The rest of the platform
 
-- attestor: `ATTESTOR_FRAMEWORKS` lists `0g-harness` alone, which is also the default; a retired name there is a startup error. An operator's create of an agent recorded on a retired framework names 0g-harness's image (`shared/src/retired_frameworks.rs`).
-- SDK: `defaultIData` binds 0g-harness and a deploy refuses an iData bound to another framework; every create signs 0g-harness's image and the `framework` arguments are gone.
-- CLI: the deploy wizard and `reset` ask no framework; a reset of an agent on a retired framework says it moves the agent to 0g-harness.
+- attestor: `ATTESTOR_FRAMEWORKS` lists `0g-harness` alone, which is also the default; a retired name there is a startup error. A deploy's iData needs no `framework` role; one that names a framework the attestor does not serve is refused. An operator's create of an agent recorded on a retired framework names 0g-harness's image (`shared/src/retired_frameworks.rs`).
+- SDK: `defaultIData` is the `persona` seed alone, and a deploy refuses an iData whose `framework` role names another framework; every create signs 0g-harness's image and the `framework` arguments are gone.
+- CLI: the deploy wizard and `reset` ask no framework, and the listings show none; a reset of an agent on a retired framework says it moves the agent to 0g-harness.
 
 ## Removal
 
-Once no agent on any chain is bound to a retired framework, delete `sealed/internal/framework/harness/legacy`, `sealed/legacy_migration.go`, `attestor/crates/shared/src/retired_frameworks.rs` and every `LEGACY(framework-migration)` mark (`git grep -n 'LEGACY(framework-migration)'`). The converted data lives in 0g-harness's own roles and stays.
+Once no agent on any chain is bound to a retired framework, delete `sealed/internal/framework/harness/legacy`, `sealed/legacy_migration.go` and its test, `attestor/crates/shared/src/retired_frameworks.rs` and every `LEGACY(framework-migration)` mark (`git grep -n 'LEGACY(framework-migration)'`), which includes the SDK's and the attestor's checks of an iData's `framework` role and the SDK's and CLI's branches for agents still on an old container. A `framework` role is then an undeclared role like any other: ignored at boot and left out of the next commit. The converted data lives in 0g-harness's own roles and stays.

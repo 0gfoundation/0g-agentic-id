@@ -87,23 +87,22 @@ dev 上通过发布测试计划的那几个：记下它们的 digest，并且只
 单向的，第一次线上 provision 发生在第 5 步，所以没有在 dev 上跑过的改动会在所有 agent 都已
 下线之后才第一次遇到线上 provider。
 
-1. **镜像。**为每个框架构建 sealed 镜像，注册为 provider snapshot，并把其镜像哈希
-   列入信任注册表（AgenticID 1.4.0 起在 TrustRegistry 上调
+1. **镜像。**构建 sealed 镜像（`sealed/images/harness/Dockerfile`），注册为 provider
+   snapshot，并把其镜像哈希列入信任注册表（AgenticID 1.4.0 起在 TrustRegistry 上调
    `list(keccak256("image"), <hash>)`，经拥有该注册表的本环境 Timelock 排期执行，
    mainnet 要等 1 天；更早的 AgenticID 上用 `addValidFrameworkHash`）。
-   0g-harness 镜像不带 sealed，也不带 harness 包：用它的 Dockerfile 构建这两样（导出命令
+   这个镜像不带 sealed，也不带 harness 包：用它的 Dockerfile 构建这两样（导出命令
    写在 `sealed/images/harness/Dockerfile` 开头），以各自的 sha256 命名附到
    `0gfoundation/0g-agentic-id` 的 `artifacts` 发布（release）上，并在这个镜像的任何容器
    启动之前列入它们的哈希（`keccak256("sealed")`、`keccak256("harness")`）：在那之前它
-   什么都不运行。检查：每个镜像的 `isValidFrameworkHash(<hash>)` 都返回 `true`，sealed 和
+   什么都不运行。检查：镜像的 `isValidFrameworkHash(<hash>)` 返回 `true`，sealed 和
    harness 哈希的 `isListed` 返回 `true`，且
    `https://github.com/0gfoundation/0g-agentic-id/releases/download/artifacts/<sha256>`
    能取到两个文件。
 2. **配置。**在第 4 步升级 attestor 之前，把 `ATTESTOR_SANDBOX_SNAPSHOT` 和
-   `ATTESTOR_FRAMEWORKS` 指向新的 snapshot，使用本版本发布的框架名。harness 框架现在叫
-   `0g-harness`：仍写着 `dsh` 的条目（testnet 上是 `dsh:0g-sealed-dsh`）会让 api、
-   worker 和 indexer 启动失败，需替换为 `0g-harness:<新的 0g-harness snapshot>`。检查：
-   升级后 `GET /config` 列出每个框架及其新 snapshot。
+   `ATTESTOR_FRAMEWORKS` 指向新的 snapshot（`ATTESTOR_FRAMEWORKS=0g-harness:<新的 snapshot>`）。
+   写着 `dsh`（testnet 上是 `dsh:0g-sealed-dsh`）或已下线框架的条目会让 api、worker 和
+   indexer 启动失败。检查：升级后 `GET /config` 列出 `0g-harness` 及其新 snapshot。
 3. **暂停并排空。**公告一个窗口，期间 owner 不部署也不 reset：provider 与 attestor
    版本不一致时 create 会失败，无论哪一方先升级。同一公告中说明：第 4 步 provider 升级时
    所有 agent 都会下线，并一直保持下线，直到 owner 在第 7 步之后 reset。按上文排空 job
@@ -117,13 +116,13 @@ dev 上通过发布测试计划的那几个：记下它们的 digest，并且只
    自检）。provider 报 `attestor instance requires explicit re-authorization` 说明它保存的
    attestor 实例已过期：先按 sandbox provider 的 `docs/APP_IDENTITY.md` 重新授权该实例
    再继续。
-5. **每个框架 reset 一个。**每个框架各 reset 一个 agent，等到 `running`。用 0.2.2 CLI，
+5. **reset 一个。**reset 一个 agent，等到 `running`。用 0.2.2 CLI，
    并用 owner 会用来 reset 的其他每个客户端各做一次：提供内嵌 console 时用 console
    （headless attestor，即 `ATTESTOR_CONSOLE_ENABLED=false`，不提供 console），以及任何
    web 前端。每个客户端各自构造 create 请求，请求必须带上 provider（`provider`，取自
-   `GET /config` 的 `sandbox_provider_addr`）和该 agent 框架的镜像（取自 `GET /config`
-   的 `frameworks[]`）。缺少 provider 时 worker 会拒绝 create（`owner envelope targets another provider`）；
-   用了其他框架的镜像时，该 agent 的框架无法启动。sealed 日志
+   `GET /config` 的 `sandbox_provider_addr`）和 0g-harness 的镜像（取自 `GET /config`
+   的 `frameworks[]`）。缺少 provider 时 worker 会拒绝 create（`owner envelope targets another provider`）。
+   sealed 日志
    出现 `attestor tls: statement accepted` 和 `OK   status reported`。被拒的 provision
    会出现在 api 日志里（`provision rejected`），也是该 agent 容器 stage 上的原因。
 6. **发布 SDK。**AgentDNA 0.4 的第一个 CLI 是 `@0gfoundation/0g-agentdna` 0.2.2（从 0.4.0 起，版本号跟随发布号）。npm 上已有的版本
@@ -178,7 +177,7 @@ dev 上通过发布测试计划的那几个：记下它们的 digest，并且只
 ]}
 ```
 
-- `migrate` 列出这个版本替换掉的镜像（每个框架一条），以及每个镜像过渡期的结束时间 `until`。在那之前，旧镜像上的 agent 照常运行；owner 会被提醒把它们 reset 到新镜像（人格、技能、设置和记忆保留，对话重新开始）。
+- `migrate` 列出这个版本替换掉的镜像，每条写明框架和该镜像过渡期的结束时间 `until`。在那之前，旧镜像上的 agent 照常运行；owner 会被提醒把它们 reset 到新镜像（人格、技能、设置和记忆保留，对话重新开始）。
 - `published_at` 不早于新镜像成为默认的时刻（`ATTESTOR_FRAMEWORKS` / `ATTESTOR_SANDBOX_SNAPSHOT`，attestor 启动时读取）：owner 看到通知去 reset，必须落到新镜像上。`published_at` 在未来的条目到时间才公开，所以可以提前写好。
 - `version` 由 1-64 个 `A-Z a-z 0-9 . _ + -` 组成，已发布的版本不能改名：邮件按 owner、版本和类型各发一次，改名会重发。
 - 过渡期主网至少 30 天，测试网至少 14 天，由部署方据此设定 `until`（attestor 不检查）。旧镜像不早于 `until` 下架。`urgent: true` 表示该镜像有安全问题，可能提前下架；提前下架时另发通知。同一个镜像被多个版本列出时，先看 urgent 的条目，再看最早的 `until`。
@@ -267,7 +266,7 @@ NFT owner 可以指定 operator，由 operator 创建、付费并启停自己的
 
 | 路径 | 干什么 | 鉴权 |
 |---|---|---|
-| `POST /deploy` | 用户部署 agent。sandbox envelope 的 `env` 含 `API_KEY` / `SEAL_SECRET_ENV` 以外的键时返回 `400` 并指出该键。带 `await_credentials: true`（与其余字段一起签名）时，等 agent 的凭据集存好再创建容器；没等到时，mint 完成 10 秒后创建，mint 失败则立即停止等待、不创建容器，最多等 60 秒：SDK 在部署被接受后立即把模型 key 存进凭据集，立即创建的容器会先于它启动 | owner EIP-191 + sandbox envelope EIP-191 |
+| `POST /deploy` | 用户部署 agent。`i_data` 不需要 `framework` 条目：部署行记下 `ATTESTOR_FRAMEWORKS` 的第一项（`deploy_framework`，`crates/shared/src/i_data_validate.rs`）；LEGACY(framework-migration)：带了这个条目时，它只能出现一次，并且要写本 attestor 提供的框架（否则 `400`）。sandbox envelope 的 `env` 含 `API_KEY` / `SEAL_SECRET_ENV` 以外的键时返回 `400` 并指出该键。带 `await_credentials: true`（与其余字段一起签名）时，等 agent 的凭据集存好再创建容器；没等到时，mint 完成 10 秒后创建，mint 失败则立即停止等待、不创建容器，最多等 60 秒：SDK 在部署被接受后立即把模型 key 存进凭据集，立即创建的容器会先于它启动 | owner EIP-191 + sandbox envelope EIP-191 |
 | `POST /clone` | 源 owner 为另一 owner 铸一个全新 agent，复用源的链上 iData（dataKey 重封给新 agentSeal）；落 Offline，由新 owner 自行上线。经 CloneGate `cloneFrom` 铸造，`caller` = 验过的 owner，克隆体的来源记在链上（CloneGate 1.2.0+；gate 较旧或未配置时走 `registerWithSeal`）。contract 模式（买家，由源的 clone policy 判断）也经 `cloneFrom` 铸造 | owner EIP-191，校验签名者 == **链上实时 `ownerOf(source)`**（非自声明 owner）；contract 模式：买家的意图 + 实时 policy |
 | `POST /start` / `/stop` / `/retry` / `/reset` | 启停 / 重试 / 重置。只有当前启动票据为其签发的 sandbox 才能 `start`（resume），否则返回 `409`：AgentDNA 0.4 之前创建的 sandbox（没有启动票据，或票据没有签发时间），以及 reset 的 create 失败后仍留在记录上的旧 sandbox，都无法 provision，需 reset。envelope 的 `resource_id` 不是该部署当前 sandbox 的 `start` 或 `stop` 同样返回 `409`（API 与 worker 都会检查），因此 reset 之前留存的 sandbox id 不会以该 agent 的名义被启动或停止。create envelope（reset、首次 provision 的 `start`、`retry`）的 `env` 含 `API_KEY` / `SEAL_SECRET_ENV` 以外的键时返回 `400` 并指出该键，不会排入任何任务 | owner 或已授权 operator 的 envelope；`/retry` 只接受当前 owner 签名的 create envelope（没有时返回 `401`，不看请求体里的 `owner` 字段；operator 被拒绝）。operator 重建需 `allow_recreate`；每个钱包控制自己的 sandbox |
 | `GET /operator` / `PUT /operator` | 读取公开授权摘要；owner 通过带版本的签名指定、更新或撤销 operator。每次授权更新都会撤销当前 boot，并排队清理旧 sandbox | GET 公开；PUT 校验实时 NFT owner 的 EIP-191 签名，见 [委托 API](./OPERATORS.zh.md) |
@@ -351,14 +350,14 @@ NFT owner 可以指定 operator，由 operator 创建、付费并启停自己的
 | `ATTESTOR_SANDBOX_ENDPOINT` | Dev-only locator; production uses the authorized on-chain HTTPS URL |
 | `ATTESTOR_SANDBOX_SNAPSHOT` | 实例化新 agent 用的 sealed runtime snapshot 名（升 image 时改这里）|
 | `ATTESTOR_SANDBOX_PUBLIC_PORTS` | 逗号分隔的公开端口白名单（0g-sandbox#57）。设置后 sandbox create 会带上 `publicPorts`，只有名单内端口对外可达，其余回落到 Daytona 认证。必须包含 agent 服务端口（8080）。留空 = 全端口公开——在 provider 切到 0g-daytona fork 镜像之前，这是唯一安全的取值 |
-| `ATTESTOR_SUPPORTED_FRAMEWORKS` | `ATTESTOR_FRAMEWORKS` 的旧版回退（只有名字）。`ATTESTOR_FRAMEWORKS` 写 agent 运行的框架 `0g-harness[:image]`（见 `.env.example`）——铸造前在 deploy 边缘校验，并经 `GET /config` 提供。不设/为空 = `0g-harness`。两者中出现 `dsh` 或已下线的 `openclaw`、`hermes`、`prime-agent` 都会让启动失败 |
+| `ATTESTOR_SUPPORTED_FRAMEWORKS` | `ATTESTOR_FRAMEWORKS` 的旧版回退（只有名字）。`ATTESTOR_FRAMEWORKS` 写 agent 运行的框架 `0g-harness[:image]`（见 `.env.example`）——记在每个新部署行上，并经 `GET /config` 提供。不设/为空 = `0g-harness`。两者中出现 `dsh` 或已下线的 `openclaw`、`hermes`、`prime-agent` 都会让启动失败 |
 | `ATTESTOR_SECRET_ENV_ENABLED` | 显式开启（`true`/`1`/`on`/`yes`）。开启后 `GET /config` 公布 `secret_env_scheme`，SDK 在 start/reset/retry 时把推理 key 加密给 agentSeal 公钥，而不是明文签进 envelope。只有当 `ATTESTOR_SANDBOX_SNAPSHOT` / `ATTESTOR_FRAMEWORKS` 里所有镜像都能读 `SEAL_SECRET_ENV` 时才开启。默认关闭 |
 | `ATTESTOR_PUBLIC_URL` | attestor 自己的外网 URL，注入到 sandbox 容器的 `ATTESTOR_URL`（去掉末尾 `/`）；要让容器能 POST `/provision` 和 `/status` 回来 |
 | `MOCK_SANDBOX` | dev mock 开关；`true` 时不真起容器、只 log |
 
 从把 harness 框架叫作 `dsh` 的版本升级时：在同一次升级里把 `ATTESTOR_FRAMEWORKS` 中的该项改名为 `0g-harness`，并指向 0g-harness 镜像。启动时会把所有 `dsh` 部署行改名为 `0g-harness`，并拒绝仍写着 `dsh` 的配置，两者不会不一致。
 
-从提供 openclaw、hermes 或 prime-agent 的版本升级时：在同一次升级里让 `ATTESTOR_FRAMEWORKS` 只列 `0g-harness:<它的镜像>`。这些框架的 agent 继续在自己的容器上运行，直到下一次新建容器（reset、首次 start、retry）：新容器跑 0g-harness 并转换它的数据（`docs/framework-migration.zh.md`）；`/reset` 和 `/start` 会在部署行上记下 `0g-harness`。operator 为这种 agent 新建容器时用 0g-harness 的镜像。
+LEGACY(framework-migration)：已下线框架（openclaw、hermes、prime-agent）上的 agent 继续在自己的容器上运行，直到下一次新建容器（reset、首次 start、retry）：新容器跑 0g-harness 并转换它的数据（`docs/framework-migration.zh.md`）；`/reset` 和 `/start` 会在部署行上记下 `0g-harness`（`crates/shared/src/retired_frameworks.rs`）。operator 为这种 agent 新建容器时用 0g-harness 的镜像。
 
 attestor 与已配置 sealed 镜像统一发布。`/config.inference_capabilities` 根据本版本及已有 framework/snapshot 配置自动生成，不另设能力 ENV。provider 运维写入由 `ATTESTOR_TAPP_REGISTRY_ADDR` 中 `ATTESTOR_APP_ID` 的实时 owner 授权，见 [上线流程](../sdk/typescript/PROVIDERS.zh.md)。
 

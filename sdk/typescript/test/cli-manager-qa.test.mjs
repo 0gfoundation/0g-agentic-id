@@ -209,13 +209,13 @@ test('listing layout: rows fit 80 and 50 columns, under their header, the unmint
     assert.match(lines[1], /^  0x0025786d4d /, 'unminted: the sealId prefix, not ?');
     assert.equal(lines[0].indexOf('wilbert'), header.indexOf('NAME'), 'NAME under its header');
   }
-  assert.ok(listLayout(80, 2, 14).framework && listLayout(80, 2, 14).owner, 'at 80: framework and owner show');
+  assert.ok(listLayout(80, 2, 14).owner, 'at 80: owner shows');
   assert.equal(listLayout(50, 2, 14).owner, false, 'at 50: owner gives way');
   // piped: every column, NAME as given (or cut where asked)
   const all = listLayout(undefined, 0, 24, 19);
-  assert.ok(all.agentSeal && all.framework && all.owner);
+  assert.ok(all.agentSeal && all.owner);
   assert.match(listCells(rows[0], owners[0], map, all), /wilbert the very …$/);
-  assert.match(listHeader(all), /^AGENTID\s+PHASE\s+FRAMEWORK\s+AGENTSEAL\s+OWNER\s+NAME$/);
+  assert.match(listHeader(all), /^AGENTID\s+PHASE\s+AGENTSEAL\s+OWNER\s+NAME$/);
 });
 
 test('release notice: in the shell it names `reset <agent>` and `releases` as typed there', () => {

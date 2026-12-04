@@ -80,7 +80,7 @@ npx @0gfoundation/0g-agentdna --help
 
 ### `list [--mine] [--phase <p>]`
 
-部署列表。公开层带 sealId，已 mint 的行还带 owner 和 agentSeal 地址（mint 之后两者在链上都是公开的）；`--mine` 加上只有 owner 能看的字段（`WHERE owner = $1`：归 agent 所有的下级 agent 不会出现在你自己的 `--mine` 里；嵌套关系只在公开列表里看得到）。结果为空时输出 `[]`，退出码 0；带 agent 参数会被拒绝（`BAD_FLAG`；看单个 agent 用 `status <agent>`）。人读输出显示 AGENTID/PHASE/FRAMEWORK/AGENTSEAL/OWNER/NAME（NAME 在最后，经过清理和截断：owner 控制的名字伪造不了行）；未 mint 的行在 AGENTID 格里显示 sealId 前缀（`0x` + 10 位十六进制，可以直接粘回来用），某行归另一个列出的 agent 所有时，OWNER 格标注 `⇄ #<agentId>`；sealId、url 和完整地址在 `--json` 里。在终端里，表格适应终端宽度：AGENTID、PHASE 和 NAME 总是显示，FRAMEWORK、OWNER、AGENTSEAL 按这个顺序加入，前提是 NAME 至少保留 10 列，并且任何一行都不会到达终端的最后一列；输出到管道时，所有列都显示，NAME 截到 18 个字符。
+部署列表。公开层带 sealId，已 mint 的行还带 owner 和 agentSeal 地址（mint 之后两者在链上都是公开的）；`--mine` 加上只有 owner 能看的字段（`WHERE owner = $1`：归 agent 所有的下级 agent 不会出现在你自己的 `--mine` 里；嵌套关系只在公开列表里看得到）。结果为空时输出 `[]`，退出码 0；带 agent 参数会被拒绝（`BAD_FLAG`；看单个 agent 用 `status <agent>`）。人读输出显示 AGENTID/PHASE/AGENTSEAL/OWNER/NAME（NAME 在最后，经过清理和截断：owner 控制的名字伪造不了行）；未 mint 的行在 AGENTID 格里显示 sealId 前缀（`0x` + 10 位十六进制，可以直接粘回来用），某行归另一个列出的 agent 所有时，OWNER 格标注 `⇄ #<agentId>`；sealId、url 和完整地址在 `--json` 里。在终端里，表格适应终端宽度：AGENTID、PHASE 和 NAME 总是显示，OWNER、AGENTSEAL 按这个顺序加入，前提是 NAME 至少保留 10 列，并且任何一行都不会到达终端的最后一列；输出到管道时，所有列都显示，NAME 截到 18 个字符。
 
 ### `settings <agent> [k=v …]`
 

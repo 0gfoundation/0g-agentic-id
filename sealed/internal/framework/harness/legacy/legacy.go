@@ -1,9 +1,10 @@
 // Package legacy converts an agent of a retired framework (openclaw, hermes,
 // prime-agent) to 0g-harness at its first boot on 0g-harness.
 //
-// The agent's iData still holds the old framework's roles. Bootstrap restores
-// the roles 0g-harness shares by name (framework, APPEND_SYSTEM.md, skills/)
-// as usual and hands every other role to Convert, which writes their content
+// The agent's iData still holds the old framework's roles; its framework role
+// names the framework (sealed's legacy_migration.go reads it). Bootstrap
+// restores the roles 0g-harness shares by name (APPEND_SYSTEM.md, skills/) as
+// usual and hands every other role to Convert, which writes their content
 // into 0g-harness's roles through the adapter:
 //
 //	persona   openclaw workspace/SOUL.md, hermes SOUL.md  →  APPEND_SYSTEM.md
@@ -17,10 +18,11 @@
 //	                                                unchanged, with a SKILL.md
 //
 // Nothing is dropped: a file with no 0g-harness counterpart is kept as it was
-// in the legacy skill. The framework's own config roles (openclaw.json,
-// config.yaml, models.json, settings.yaml) and the mint seed (persona) are not
-// the agent's data; 0g-harness's HandleLegacy takes the seed and recovers its
-// settings, as it does for any agent.
+// in the legacy skill. The framework role, the framework's own config roles
+// (openclaw.json, config.yaml, models.json, settings.yaml) and the mint seed
+// (persona) are not the agent's data; 0g-harness's HandleLegacy takes the seed
+// and recovers its settings, as it does for any agent, and the first commit
+// leaves them all out.
 //
 // Convert reads everything it needs before it writes anything: a role that
 // cannot be read, or a result over a size limit, fails the boot, so the first
@@ -29,9 +31,9 @@
 // tick, and that commit replaces the old roles on chain with 0g-harness's.
 // Running Convert again on the same roles writes the same content.
 //
-// LEGACY(framework-migration): this package and its call sites (sealed
-// main.go resolveAdapter and startAgent, harness.restoreFramework) go once no
-// agent on any chain is bound to a retired framework.
+// LEGACY(framework-migration): this package and its call site (sealed's
+// legacy_migration.go) go once no agent on any chain is bound to a retired
+// framework.
 package legacy
 
 import (
@@ -48,13 +50,47 @@ import (
 // To is the framework retired frameworks are converted to.
 const To = "0g-harness"
 
-// Retired reports whether name is the framework binding of a retired framework.
+// Retired reports whether name, from an agent's framework role, is a retired
+// framework.
 func Retired(name string) bool {
 	switch name {
 	case "openclaw", "hermes", "prime-agent":
 		return true
 	}
 	return false
+}
+
+// ownRoles are the roles only one retired framework has.
+var ownRoles = map[string]string{
+	"workspace/":         "openclaw",
+	"workspace/skills/":  "openclaw",
+	"workspace/canvas/":  "openclaw",
+	"openclaw.json":      "openclaw",
+	"SOUL.md":            "hermes",
+	"memories/":          "hermes",
+	"config.yaml":        "hermes",
+	"harness_state.json": "prime-agent",
+	"models.json":        "prime-agent",
+}
+
+// FrameworkOf names the retired framework whose own roles are among names,
+// "" when there are none. It recognises an agent whose framework role is not
+// on chain: a sealed that left a binding equal to its default out of a commit
+// left an openclaw agent without one. Roles of two retired frameworks are an
+// error: the agent's data cannot be read as either.
+func FrameworkOf(names []string) (string, error) {
+	found := ""
+	for _, n := range names {
+		fw, ok := ownRoles[n]
+		if !ok || fw == found {
+			continue
+		}
+		if found != "" {
+			return "", fmt.Errorf("the agent has roles of both %s and %s and no framework role", found, fw)
+		}
+		found = fw
+	}
+	return found, nil
 }
 
 // Role is one iData role of the agent, decrypted.
@@ -85,18 +121,18 @@ const (
 )
 
 var harnessRoles = map[string]bool{
-	"framework":      true,
 	rolePersona:      true,
 	roleSkills:       true,
 	roleMemory:       true,
 	"memory-public/": true,
 }
 
-// notData are roles that are not the agent's data: the mint seed and the
-// framework config roles, which carry settings (and, in an old commit, a
-// credential), not anything the agent wrote. 0g-harness's HandleLegacy takes
-// the seed and its own retired config role.
+// notData are roles that are not the agent's data: the framework role, the
+// mint seed and the framework config roles, which carry settings (and, in an
+// old commit, a credential), not anything the agent wrote. 0g-harness's
+// HandleLegacy takes the seed and its own retired config role.
 var notData = map[string]bool{
+	"framework":     true,
 	"persona":       true,
 	"settings.yaml": true,
 	"openclaw.json": true,
@@ -196,7 +232,7 @@ func planFor(ctx context.Context, from string, roles []Role) (*plan, error) {
 	sorted := append([]Role(nil), roles...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 	for _, r := range sorted {
-		if r.Name == "framework" || notData[r.Name] {
+		if notData[r.Name] {
 			continue
 		}
 		var err error

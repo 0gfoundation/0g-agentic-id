@@ -535,3 +535,27 @@ func TestMemoryFileNames(t *testing.T) {
 		t.Fatalf("safePath = %q", got)
 	}
 }
+
+// An agent without a framework role is recognised by a retired framework's
+// own roles; 0g-harness's roles and the shared ones name none, and roles of
+// two retired frameworks are refused.
+func TestFrameworkOf(t *testing.T) {
+	for _, c := range []struct {
+		names []string
+		want  string
+	}{
+		{[]string{"persona", "APPEND_SYSTEM.md", "skills/", "memory/", "memory-public/", "settings.yaml"}, ""},
+		{[]string{"persona", "workspace/", "workspace/skills/"}, "openclaw"},
+		{[]string{"openclaw.json"}, "openclaw"},
+		{[]string{"SOUL.md", "memories/", "skills/", "config.yaml"}, "hermes"},
+		{[]string{"APPEND_SYSTEM.md", "skills/", "harness_state.json", "models.json"}, "prime-agent"},
+	} {
+		got, err := FrameworkOf(c.names)
+		if err != nil || got != c.want {
+			t.Errorf("FrameworkOf(%v) = %q, %v; want %q", c.names, got, err, c.want)
+		}
+	}
+	if _, err := FrameworkOf([]string{"workspace/", "SOUL.md"}); err == nil {
+		t.Error("roles of openclaw and hermes named a framework")
+	}
+}

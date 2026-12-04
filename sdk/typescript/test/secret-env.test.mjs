@@ -654,22 +654,28 @@ test("a deploy signs 0g-harness's image, with the SDK's iData or the caller's", 
   await withAttestor({ config: HARNESS_CONFIG }, async (a) => {
     const { c, signed } = client(a.port);
     await c.deploy({ name: 'n', description: 'd', sandbox: { apiKey: KEY } });
-    assert.deepEqual(JSON.parse(signed[0]).i_data[0].plaintext, { name: '0g-harness', schema_version: 1 });
+    // The SDK's iData is the persona seed alone: no framework entry.
+    assert.deepEqual(JSON.parse(signed[0]).i_data.map((d) => d.role), ['persona']);
     assert.equal(JSON.parse(signed[1]).payload.snapshot, '0g-sealed-harness');
     await c.deploy({ name: 'n', description: 'd', iData: idataBound('0g-harness'), sandbox: { apiKey: KEY } });
     assert.equal(JSON.parse(signed[3]).payload.snapshot, '0g-sealed-harness');
   });
 });
 
-test('a deploy whose iData binds another framework is refused before signing', async () => {
+// LEGACY(framework-migration)
+test('a deploy whose iData names another framework is refused before signing', async () => {
   await withAttestor({ config: HARNESS_CONFIG }, async (a) => {
     const { c, signed } = client(a.port);
     for (const name of ['hermes', 'openclaw']) {
       await assert.rejects(
         c.deploy({ name: 'n', description: 'd', iData: idataBound(name), sandbox: { apiKey: KEY } }),
-        new RegExp(`binding names "${name}"; every agent runs on 0g-harness`),
+        new RegExp(`framework entry names "${name}"; every agent runs on 0g-harness`),
       );
     }
+    await assert.rejects(
+      c.deploy({ name: 'n', description: 'd', iData: idataBound(''), sandbox: { apiKey: KEY } }),
+      /framework entry names no framework; every agent runs on 0g-harness/,
+    );
     assert.equal(signed.length, 0, 'nothing was signed');
     assert.equal(a.posts.length, 0);
   });

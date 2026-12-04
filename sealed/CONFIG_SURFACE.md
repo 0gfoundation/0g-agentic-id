@@ -1,17 +1,11 @@
 # CONFIG_SURFACE.md
 
 The owner's configuration channel: **one document per agent**, authored by the
-owner, stored by attestor as an opaque blob, and placed by each framework
-adapter where its own framework reads it. This file is that channel's
+owner, stored by attestor as an opaque blob, and placed by the framework
+adapter where the framework reads it. This file is that channel's
 reference — what the document holds, who may write it, how it reaches a
 running container, what the platform computes instead of storing, and what
 happens when a document will not boot.
-
-It started life as a baseline snapshot of four adapters that each answered the
-same questions ("can the owner change the model?", "does the thinking level
-survive a transfer?") differently. That snapshot is kept, at §11, as history:
-it is the evidence every decision below is a response to, and none of the
-reasoning makes sense without it.
 
 Every claim here is sourced to a file:line. When behaviour changes, update
 this file in the same PR.
@@ -20,8 +14,7 @@ Chinese counterpart: [CONFIG_SURFACE.zh.md](CONFIG_SURFACE.zh.md).
 
 ## 1. The five questions, answered
 
-A setting is fully described only when all five are answered. Three of the
-five did not exist at all in the world of §11.
+A setting is fully described only when all five are answered.
 
 | Question | Why it cannot be dropped | Where it is answered now |
 |---|---|---|
@@ -29,7 +22,7 @@ five did not exist at all in the world of §11.
 | **Persistence** — durable / this-boot-only / never stored | Conflating "not tracked" with "must never be tracked" is how a key reaches chain | §4 (one column) and §7 (the credential, which has none) |
 | **Effect** — hot / harness restart / container rebuild | This is what decides whether a change needs a reset | §8 — every accepted change restarts the framework process, except one that changes only the version picks |
 | **Domain** — the legal values | Without it there is no validation, and an agent can write itself into a non-booting config | §2, `Doc.Validate` — deliberately thin, and §2 says why |
-| **Binding** — which file, which key, per framework | Where the value actually lands | §6, `RenderSettings` — the one step that stays per-framework |
+| **Binding** — where the framework reads it | Where the value actually lands | §6, `RenderSettings` — the one adapter-specific step |
 
 ## 2. The document
 
@@ -38,17 +31,17 @@ vocabulary:
 
 | Field | Meaning |
 |---|---|
-| `provider` | who serves the model. an ID from the signed platform registry (`GET /inference/providers`), seeded by `internal/inference/providers.json`; managed providers supply fixed endpoints; native providers use the framework's own wiring, except under 0g-harness, where sealed fixes their official endpoints (§3) |
+| `provider` | who serves the model. an ID from the signed platform registry (`GET /inference/providers`), seeded by `internal/inference/providers.json`; managed providers supply fixed endpoints; for the native `openai` and `anthropic` sealed fixes their official endpoints (§3) |
 | `model` | the model id, spelled the way that provider spells it |
 | `thinking` | the owner's reasoning-depth preference, one of `settings.Levels` = `{low, high, max}` (`settings.go:56`) |
-| `others` | everything beyond the three named settings: this framework's own knobs — `json.RawMessage`, opaque (`settings.go:45`). Formerly `framework`; a live drill showed owners read that name as "choose the framework", which is the one thing it cannot do (the framework binding is minted identity) — renamed |
-| `versions` | the layered runtime's version picks, `{sealed, harness}`, each a sha256 (`0x` + 64 hex). Only the 0g-harness image under the layered flow reads it, and a pick runs only while the trust registry lists it (LAYERS.md §10) |
+| `others` | everything beyond the three named settings: the harness's own knobs (§6) — `json.RawMessage`, opaque (`settings.go`, `Doc`). It cannot choose the framework: every agent runs 0g-harness |
+| `versions` | the layered runtime's version picks, `{sealed, harness}`, each a sha256 (`0x` + 64 hex). Only the layered flow reads it, and a pick runs only while the trust registry lists it (LAYERS.md §10) |
 
 `others` is opaque on purpose, and the opacity is load-bearing in three
 places at once: the platform does not parse it, attestor does not know it
 exists, and the SDK mirrors it as an untyped member. Widening the vocabulary —
-a new knob for one framework — is therefore a change in ONE adapter, not a
-schema migration across three codebases. The platform's guarantee covers the
+a new harness knob — is therefore a change in the adapter, not a schema
+migration across three codebases. The platform's guarantee covers the
 three named fields only; an overlay key is between the owner and that adapter,
 and is not promised to survive a framework upgrade.
 
@@ -63,10 +56,8 @@ nothing else.
 
 **Validation is deliberately thin** (`Doc.Validate`, `settings.go:102`):
 
-- a blank `model` is the only fatal error, because two adapters hard-fail
-  `Start` without a pin (`framework/prime/spawn.go:81`,
-  `framework/harness/spawn.go:65`) while the other two only warn and run modelless
-  (`framework/openclaw/spawn.go:65`, `framework/hermes/spawn.go:300`);
+- a blank `model` is the only fatal error, because the harness's `Start`
+  fails without a pin (`framework/harness/spawn.go`, `Start`);
 - `thinking` must be one of `Levels`, case-insensitively;
 - `others` must be valid JSON, and nothing more;
 - each `versions` pick must be `0x` + 64 hex.
@@ -109,12 +100,10 @@ The catalog is consulted by model id even for a native provider, because the
 same model is usually listed there too — so an effort bound can be applied
 off-router as well (`zgcompute.go:117-120`).
 
-**Why the split is not cosmetic.** Facts and endpoint used to share one struct
-behind a single `provider == "0g-compute"` check, so choosing a native
-provider silently skipped the reasoning bound along with the endpoint wiring.
-the hermes and 0g-harness adapters both shipped that bug (`zgcompute.go:62-65`,
-`framework/harness/settings.go:164-171`). Splitting them is why a native provider
-now still gets a bound, and there is a regression test for exactly that
+**Why the split is not cosmetic.** With facts and endpoint behind one
+`provider == "0g-compute"` check, choosing a native provider would skip the
+reasoning bound along with the endpoint wiring. Split, a native provider still
+gets a bound, and a regression test pins exactly that
 (`internal/settings/settings_test.go`,
 `TestNativeProviderStillGetsBoundedReasoning`).
 
@@ -141,9 +130,8 @@ result shape (`inferproxy` `websearch.go`); otherwise that path answers 404.
 The further models `others.subagentModels` offers are routes of the same
 proxy: one more model on the main route when it shares the main model's
 endpoint and key, else a named route under `/p/<id>` with its own upstream,
-key and models (`harness/modelroutes.go`). Only a provider sealed knows no endpoint of is still
-dialled by the harness itself. The other three frameworks keep their own
-wiring for native providers.
+key and models (`harness/modelroutes.go`). Only a provider sealed knows no
+endpoint of is dialled by the harness itself.
 
 
 Additional managed providers use only their own catalog/static metadata and declared
@@ -176,7 +164,7 @@ Two more rules fold in here:
 - a thinking-capable model with **no** owner preference still gets `low`,
   because an absent parameter is the unbounded case, not a neutral one;
 - an owner who **did** state a preference gets it applied even during an
-  outage. The level lands in the framework's own thinking knob, and every
+  outage. The level lands in the framework's own thinking knob, and the
   framework gates whether that reaches the wire on its own model metadata, so
   honouring a deliberate choice beats dropping it over an outage.
 
@@ -193,30 +181,26 @@ passes the choice through rather than second-guessing it
 `Resolved.PersistableMaxTokens()` (`settings.go:225`) returns the catalog's
 output budget, or `0` for "write nothing", gated on
 `ModelFacts.CatalogSourced`. The name heuristic's fallback is
-`inference.HeuristicOpenAIMaxTokens = 8192` (`zgcompute.go:160`); written to
-disk during a catalog outage it looks hand-set forever after and starves a
-reasoning model's shared thinking+reply budget into permanently empty
-replies — three ~6-minute turns with `textLen=0`, live on agent 404
-(`framework/prime/modelsjson.go:37-45`).
+`inference.HeuristicOpenAIMaxTokens = 8192` (`zgcompute.go`); persisted during
+a catalog outage it would look hand-set forever after and starve a reasoning
+model's shared thinking+reply budget into permanently empty replies.
 
-That incident is why `Resolved` is recomputed every boot and stored nowhere: a
-stored copy goes stale and then fights the computed value
-(`settings.go:11-15`).
+That is why `Resolved` is recomputed every boot and stored nowhere: a stored
+copy goes stale and then fights the computed value (`settings.go`, package
+doc).
 
-What adapters actually hand their framework is `Resolved.RequestMaxTokens()`
-(`settings.go:258`): `PersistableMaxTokens()` capped at
-`RequestOutputCeiling = 32768` (`settings.go:237`), same `0` for "write
+What the adapter hands the harness is `Resolved.RequestMaxTokens()`
+(`settings.go`): `PersistableMaxTokens()` capped at
+`RequestOutputCeiling = 32768` (`settings.go`), same `0` for "write
 nothing". The catalog's `max_completion_tokens` is a capability — the most one
-reply may ever be — not a per-request value, and every framework sends its
+reply may ever be — not a per-request value, and the harness sends its
 configured budget on every request. Where a server checks prompt + budget
 against the context window, the capability can take most of it: the router
 lists deepseek-v3 at 147456 of a 163840 window, which leaves 16,384 tokens for
-the conversation; capped, 131,072 (catalog, 2026-10-19). 32768 is also what
-pi-ai sent by default before the catalog budget was wired through, over twice
+the conversation; capped, 131,072 (catalog, 2026-10-19). 32768 is over twice
 the largest completion measured (~13.6K tokens, glm-5.3 at effort=max). On the
-wire: 0g-harness sends it as `max_completion_tokens`, openclaw and hermes as
-`max_tokens`; prime-agent's SDK clamps to 32000 whatever models.json says. One
-call sits lower still: 0g-harness's compaction summary (`/compact`) is capped at 16384
+wire, 0g-harness sends it as `max_completion_tokens`. One call sits lower
+still: 0g-harness's compaction summary (`/compact`) is capped at 16384
 (0g-harness `src/composition.mjs` `COMPACT_SUMMARY_MAX_TOKENS`; with no catalog budget, the
 engine's own 8192): it carries about a turn's input
 at the moment the history is longest, so wherever a server checks prompt +
@@ -224,14 +208,14 @@ budget against a limit, the smaller budget leaves it more room than a
 turn has; 16384 is 3x the largest summary measured (5,239 output tokens for a
 33.9K-token prompt at effort=max).
 
-The cap is not what fixed the HTTP 400 code `400001` that long glm-5.3
-conversations hit in 2026-10. Those requests had prompt + budget at ~196,608
-or more AND the system prompt in a `developer`-role message; replayed with
-that prompt as `system`, the same request went through 65 times out of 65
-(2026-10-16), and zg compute confirmed (2026-10-19) that Tencent's and 0G's
-self-hosted backends do not support the role. The fix is 0g-harness sending `system`
-(0g-harness `src/composition.mjs`, `compat.supportsDeveloperRole: false` — openclaw and prime
-already pinned it).
+0g-harness sends the system prompt as a `system`-role message, never
+`developer` (0g-harness `src/composition.mjs`,
+`compat.supportsDeveloperRole: false`): zg compute confirmed (2026-10-19) that
+Tencent's and 0G's self-hosted backends do not support the `developer` role.
+Long glm-5.3 conversations with that role and prompt + budget at ~196,608 or
+more failed with HTTP 400 code `400001`; the same requests with the prompt as
+`system` went through 65 times out of 65 (2026-10-16). The output cap does not
+decide this.
 
 ## 4. Where the document lives, and how it reaches a container
 
@@ -269,8 +253,7 @@ or to the container: the field is `skip_serializing`
 does not carry it, the owner tier of `/deployments` deliberately omits it
 (`routes/deployments.rs` (`OwnerDeployment`)), and `GET /settings` is owner-signed (§5).
 That matters because the opaque `others` section is owner-authored free
-text — nothing strips a literal credential an owner pastes into it
-(`framework/prime/modelsjson.go:62-68`).
+text — nothing strips a literal credential an owner pastes into it.
 
 **A settings blob that fails to decrypt is dropped, not fatal**
 (`internal/provision/provision.go:154-156`). An agent that boots unconfigured
@@ -282,7 +265,7 @@ chain that already authenticated that call; it does not re-check an owner
 signature over the document itself. The design note that proposed storing the
 owner's signature alongside the document, so the value would be
 self-authenticating rather than trusted because attestor says so, was **not
-built** (§12). The one signed-at-rest artifact in this area is the container's
+built** (§11). The one signed-at-rest artifact in this area is the container's
 own seed message (§10), and that one is signed by the agentSeal, not the
 owner.
 
@@ -402,10 +385,10 @@ itself by hand-editing its framework config
 fails, `main.go` re-renders the owner's, so a rejected attempt cannot leave the
 framework half-configured (`main.go:943-948`).
 
-## 6. Where each framework reads it — `RenderSettings`
+## 6. Where the framework reads it — `RenderSettings`
 
-`framework.Framework` gained exactly one method
-(`internal/framework/framework.go:180`):
+`framework.Framework` has one method for it
+(`internal/framework/framework.go`):
 
 ```go
 RenderSettings(ctx context.Context, s settings.Resolved) error
@@ -417,67 +400,47 @@ dialect. It runs before every `Start` and again on every accepted push, so a
 fix shipped after an agent was minted reaches that agent on its next boot
 instead of only at mint time.
 
-**Two rules the platform relies on** (`framework.go:169-179`):
+**Two rules the platform relies on** (`framework.go`, `RenderSettings`):
 
 1. **Idempotent.** Same `Resolved` in, same bytes on disk out. The watcher
-   hashes disk state every 30s (`internal/watcher/watcher.go:36`); a
+   hashes disk state every 30s (`internal/watcher/watcher.go`); a
    non-deterministic render would report drift on every tick.
-2. **Platform values win.** Apply the owner's opaque `framework` overlay
+2. **Platform values win.** Apply the owner's opaque `others` overlay
    FIRST, then write the platform-owned keys over it — endpoint, effort bound,
    output budget, and any credential or per-boot token. *Ordering, not an
    exclusion list*, is what keeps an overlay from disabling bounded reasoning
    or pinning a wire format the catalog later changes, and it keeps holding
    when a new platform key is added.
 
-| | where the document lands | overlay handling |
-|---|---|---|
-| openclaw (`openclaw/inference.go:69`) | `~/.openclaw/openclaw.json` | deep-merged at the top level; `gateway` dropped, because it carries a per-boot credential written at first Start and ordering cannot protect it; a `~/x` agent workspace or `agentDir` outside `~/.openclaw` rendered as `/home/agent/x`, because openclaw expands `~` there from `OPENCLAW_HOME=/root` (`homeRelativeOverlayPaths`; QUIRKS.md). On openclaw 2026.7.1 and later (the versions with `/compact`), three `agents.defaults.compaction` keys: `keepRecentTokens` is set to openclaw's own default (20000) — a manual compaction keeps its recent tail only while it is set — and `timeoutSeconds` to 600, as openclaw's default 180s would cut a slow `/compact` summary short, each unless openclaw.json already holds a positive whole number there (the owner's overlay, or an edit on disk); for a routed pin, `model` is set to the pin, so a compaction right after a model switch summarizes with the new model, unless the overlay names one. `session.reset` is set to `{mode: "idle"}` (never stale) unless openclaw.json already holds one (the overlay's, or an edit on disk) — openclaw's default starts a new session daily (`CONVERSATION.md`) |
-| hermes (`hermes/spawn.go:177`) | `~/.hermes/config.yaml` | deep-merged, then the platform keys written over it: `model.{default,provider,base_url,api_key}`, `agent.reasoning_effort`, and `model.max_tokens` when the catalog gives the budget; the three wiring keys are *cleared* when the document stops supplying them, or hermes would keep dialling the previous boot's endpoint with the previous boot's key; `model.max_tokens` is kept through an outage on the same model and removed when the model changes (unless the overlay sets it), or a switch to a model with a lower output limit fails every request |
-| prime-agent (`prime/modelsjson.go:144`) | `~/.prime/agent/models.json` **and** the bridge's environment | generic-JSON merge with the platform's keys over it on BOTH paths; no file at all for a framework built-in with no overlay, and a stale one is removed |
-| 0g-harness (`harness/settings.go:178`) | the harness process's environment only | a typed knob allowlist (`toolJobs`, `subagents`, `schedule`, `maxParallelToolCalls`); this framework has no config file to render into |
+0g-harness (`harness/settings.go`, `RenderSettings`) renders into the harness
+process's environment only, and reads `others` through a typed knob allowlist
+(`harnessKnobs`, `parseKnobs`: `toolJobs`, `subagents`, `schedule`,
+`maxParallelToolCalls`, `mcpServers`, the memory, web and subagent-model
+knobs; the table is in `internal/framework/harness/README.md`). It has no
+config file to render into, deliberately: DSH's own `settings.yaml` is served
+by `@deepseek-ai/dsh-settings-file`, which the harness does not mount, because
+its hot-reload would let an agent's edit inject an arbitrary
+`baseURL`/`apiKeyEnv` into a live process. Nothing writes or reads that file.
 
-0g-harness is the interesting case: DSH's own `settings.yaml` is served by
-`@deepseek-ai/dsh-settings-file`, which the harness deliberately does not mount
-because its hot-reload would let an agent edit inject an arbitrary
-`baseURL`/`apiKeyEnv` into a live process. The file survived as this adapter's
-own durable store for the pin; with the settings document as the pin's home it
-has no purpose left, so nothing writes it, nothing reads it, and the plugin is
-still unmounted (`harness/settings.go:15-34`).
+**An overlay must never be able to take the boot down.** `parseKnobs` is
+best-effort for every way an overlay can be wrong — wrong type, out of range,
+not an object at all — because `RenderSettings` runs from `PreStart` before
+EVERY spawn, so an error there is not a rejected push but an agent that will
+not boot, and it keeps not booting because the document that caused it is the
+one attestor stores. A rejected value falls back to the shipped default and
+says so in the log, and the knobs around it still apply.
 
-Three details worth carrying, because each is a scar:
-
-- **openclaw repairs a corrupt config instead of dying on it**
-  (`openclaw/inference.go:115`). A parse error used to be terminal and
-  self-perpetuating: `Start` refuses to run without a successful render, and
-  nothing repaired the file. The chain-tracked role used to do that repair
-  incidentally, by rewriting the file wholesale from chain every boot; now
-  that the render owns the file, the render owns the repair. The unreadable
-  bytes are set aside as `openclaw.json.corrupt`, not deleted.
-- **The overlay is deep-merged, never shallow-assigned** (`mergeInto`, in both
-  openclaw and hermes). A shallow assignment made an overlay carrying
-  `model: {temperature: 0.2}` replace the whole `model` section and blank the
-  pin. openclaw additionally deep-**copies** overlay values in: aliasing let
-  the platform's own keys be written through maps shared with the recorded
-  overlay, so the next boot's "withdraw removed overlay keys" pass withdrew
-  the platform's own reasoning bound (`openclaw/inference.go:357-364`).
-- **An overlay must never be able to take the boot down.** 0g-harness's `parseKnobs`
-  is best-effort for every way an overlay can be wrong — wrong type, out of
-  range, not an object at all — because `RenderSettings` runs from `PreStart`
-  before EVERY spawn, so an error there is not a rejected push but an agent
-  that will not boot, and it keeps not booting because the document that
-  caused it is the one attestor stores (`harness/settings.go:96-105`).
-
-0g-harness's knob set is an allowlist rather than a pass-through for one specific
+The knob set is an allowlist rather than a pass-through for one specific
 reason: `workspaceContext` is recognised and **refused**, because it feeds an
 agent-writable file (`~/.dsh/AGENTS.md`, carried by no role) into the system
 prompt. That is a platform-boundary move, not a composition preference, and an
-owner knob must not be able to make it (`harness/settings.go:46-57`).
+owner knob must not be able to make it (`harness/settings.go`, `harnessKnobs`).
 
 ## 7. The credential
 
-The inference API key is `Resolved.APIKey` (`settings.go:70`): it arrives in
+The inference API key is `Resolved.APIKey` (`settings.go`): it arrives in
 the container's environment, is never part of `Doc`, and is persisted nowhere.
-Since #167 it can arrive sealed: when the attestor advertises
+It can arrive sealed: when the attestor advertises
 `secret_env_scheme`, the SDK ships it as `SEAL_SECRET_ENV` — ECIES to the
 agentSeal public key, owner-bound — and `main.go` opens it after Phase 2,
 before any adapter runs (`internal/secretenv`). V2 plaintext binds a provider ID; v3 additionally binds the endpoint/protocol
@@ -491,23 +454,18 @@ takes the place of this key and is bound the same way. A hot provider change
 with no key for the new provider returns HTTP 409 `CREDENTIAL_PROVIDER_MISMATCH`
 before changing the live document; `cred <agent> set model provider=…` (or a
 reset with the key) supplies it.
-It still reaches each framework differently, and that is not tidiable — it is
-what each framework's client actually reads:
 
-| | how the key reaches the framework |
-|---|---|
-| openclaw | by reference: the config holds `{source: env, id: <VAR>}`, so only the variable NAME is on disk; `spawn.go` exports the value |
-| hermes | **literally, on disk**, in `model.api_key` — hermes's `custom` provider declares `env_vars=()` and reads the key only from `config.yaml`; injecting it via env produced a live 401 from the router, hermes having dialled it keyless (`hermes/spawn.go:165-172`) |
-| prime-agent | by reference: `models.json` holds `apiKey: "SEAL_MODEL_API_KEY"` (`prime/modelsjson.go:72`); the bridge env holds the value |
-| 0g-harness | not at all: sealed's inference route sets it on the endpoint's host (through the credential proxy when that holds it), and the harness's `SEAL_MODEL_API_KEY` is the placeholder `sealed-inference-route` (`harness/spawn.go` `holdInferenceKey`, `routedKeyPlaceholder`). Only for a provider sealed knows no endpoint of does the key go into the harness env — never into the deterministic, logged `settingsEnv` slice (`harness/settings.go` `settingsEnv`) |
+The harness does not hold the key: sealed's inference route sets it on the
+endpoint's host (through the credential proxy when that holds it), and the
+harness's `SEAL_MODEL_API_KEY` is the placeholder `sealed-inference-route`
+(`harness/spawn.go` `holdInferenceKey`, `routedKeyPlaceholder`). Only for a
+provider sealed knows no endpoint of does the key go into the harness
+environment — never into the deterministic, logged `settingsEnv` slice
+(`harness/settings.go` `settingsEnv`). No role holds a config file, so the
+key cannot ride to chain in one.
 
-hermes writing the key to disk needed a `stripSecrets` on the capture path
-while `config.yaml` was a chain role. Both `stripSecrets` implementations are
-gone with the roles: nothing captures those files any more, so the key cannot
-ride to chain and needs no strip on the way out (§11.1).
-
-Where the key rests *before* the container exists is unchanged by this work,
-and still worth stating precisely because a grep is misleading. There is no
+Where the key rests *before* the container exists is worth stating precisely,
+because a grep is misleading. There is no
 `api_key` column and the string appears nowhere in the attestor crates: the
 key rides inside the opaque `env` map of the owner-signed sandbox envelope
 (the SDK sets `env.API_KEY` in `sandboxEnv`,
@@ -533,38 +491,23 @@ only `versions` under the layered flow: it swaps the document in force and
 restarts nothing, and the version rule restarts only the layer it switches
 (`Doc.OnlyVersionsChanged`, LAYERS.md §3.1). Otherwise there is no ladder:
 
-- `manager.StartParams.PreStart` (`internal/manager/manager.go:122`) runs the
+- `manager.StartParams.PreStart` (`internal/manager/manager.go`) runs the
   render immediately before EVERY `adapter.Start` — the first one, a `Reload`,
   and a crash-restart alike. `main.go` points it at
   `adapter.RenderSettings(ctx, settings.ResolveForRegistry(ctx, live.get(), credential, registry))`.
 - Both push paths render and then call `manager.Reload`, which is Stop+Start.
-- `framework.Reloadable` is still declared and still consumed by nothing
-  (`framework.go:211`, `prime/prime.go:387`).
 - sealed never triggers a container rebuild: that costs money and is the
   owner's call.
 
 **Why `PreStart` and not `RuntimeContext`.** `RuntimeContext` is captured at
 the initial `Start` and replayed verbatim on every restart, so anything
 carried in it is frozen for the container's life and a change applied at
-runtime is silently reverted by the next crash-restart. That is exactly what
-happened to the owner's thinking level, which used to ride
-`RuntimeContext.OwnerThinking` (`manager.go:106-119`). Re-rendering on every
-spawn also makes the config file self-repairing: the platform owns those
-bytes, so a file the agent corrupted is rebuilt rather than leaving the agent
-unable to start until a container reset.
+runtime would be reverted by the next crash-restart.
 
-> `RuntimeContext.OwnerThinking` has been **deleted**; a comment at the spot
-> it occupied (`framework.go`, RuntimeContext) records why nothing like it may
-> return: anything carried in that struct is frozen at boot and replayed on
-> every restart.
-
-The prime bridge still reads an environment variable *named*
-`SEAL_OWNER_THINKING` (`prime/bridge/bridge.mjs:64`). That name is the
-bridge's own contract, and the bridge ships inside the sealed binary; only the
-SOURCE of the value changed, from the deploy-time sandbox env to the owner's
-document via `Resolved.Effort()` (`prime/spawn.go:348-360`, `:509`). prime's
-per-turn override (`prime/bridge/bridge.mjs:931`) is unchanged, and is still the only
-genuinely hot configuration change in the system.
+> `RuntimeContext` carries no thinking level; a comment at that spot
+> (`framework.go`, `RuntimeContext`) records why nothing like it may be added:
+> anything carried in that struct is frozen at boot and replayed on every
+> restart.
 
 ### 8.1 The single-driver seat
 
@@ -600,7 +543,7 @@ window finds out the moment it next speaks.**
 
 The dangerous combination is an owner pushing a document that prevents boot
 **and** the container being recreated, which wipes any copy the container
-kept. Two adapters hard-fail startup without a usable pin, so that pair would
+kept. The harness does not start without a usable pin, so that pair would
 take the agent offline with nothing to fall back to. Last-known-good therefore
 lives server-side, in three columns
 (`attestor/crates/shared/src/schema.sql:152,172,184`):
@@ -657,8 +600,8 @@ and documents pushed mid-run cannot bless new settings.
 A report without a receipt is refused, and sealed never sends one: it requires
 both the encrypted receipt and the boot ticket. This release changes the
 provider's certificate (v3), the attestor TLS statement and the `/provision`
-request together: deploy the provider, build the sealed images and add their
-hashes to `validFrameworkHashes`, then upgrade the attestor, and recreate every
+request together: deploy the provider, build the sealed image and add its
+hash to `validFrameworkHashes`, then upgrade the attestor, and recreate every
 agent (a restart replays the old container env). sealed needs no new operator
 environment variables.
 
@@ -692,21 +635,22 @@ its version and last-known-good stay unchanged. This lets reset recover after a
 provider switch without repeatedly serving the old provider fallback to the
 new credential. Automatic container reboots retain the fallback policy.
 
-## 10. Migration: agents minted before the channel
+## 10. Migration: a pin in a retired chain role
 
-An agent minted before the channel has its pin in a chain role no adapter
-declares any more. Bootstrap Phase C hands every chain entry whose role is
-outside `Roles()` to `HandleLegacy` (`main.go:724-733`), and the optional
-`framework.LegacySettingsSeeder` (`framework.go:403`) is how an adapter hands
-what it recovered back to the platform. `main.go:750-764` consults the seeder
+An agent can carry its pin in a chain role 0g-harness does not declare: the
+retired `settings.yaml` role, or the mint-time `persona` seed. Bootstrap
+Phase C hands every chain entry whose role is outside `Roles()` to
+`HandleLegacy` (`startAgent` in `main.go`), and the optional
+`framework.LegacySettingsSeeder` (`framework.go`) is how the adapter hands
+what it recovered back to the platform. `main.go` consults the seeder
 **only** when the provisioned document names no model — so a real document
 always outranks a recovery — and persists what it gets with
-`report.SeedSettings` (`internal/report/report.go:142`).
+`report.SeedSettings` (`internal/report`).
 
 The ordering is not incidental: the uploader rebuilds the chain entry list
 from `Roles()` and commits it wholesale, so the first drift commit drops the
-now-undeclared config role. If the pin has not been read out and persisted by
-then, it is gone.
+undeclared role. If the pin has not been read out and persisted by then, it
+is gone.
 
 `POST /settings/seed` is signed with the **agentSeal**, not an owner key,
 because no owner is present at boot. attestor therefore treats it as strictly
@@ -729,104 +673,25 @@ weaker than an owner write and guards it three ways
   and a replay before that can only plant the document the honest boot was
   about to plant anyway.
 
-**Coverage: all four adapters recover both legacy sources.** Each implements
-`LegacySettingsSeeder` and recovers the pin from its retired config role
-(openclaw `openclaw.json`, hermes `config.yaml`, prime `models.json`, 0g-harness
-`settings.yaml`) AND from the mint-time `persona` seed — the latter matters
-because attestor mints only `framework` + `persona`, so an agent that never
+**Both legacy sources.** 0g-harness recovers the pin from its retired config
+role `settings.yaml` (`handleLegacySettings`) AND from the mint-time `persona`
+seed (`seedFromPersona`) — the latter matters because an agent that never
 committed drift carries its pin in the seed and nowhere else. The two sources
 cannot coexist on a real chain (the drift commit that first writes the config
-role drops `persona` in the same wholesale array rebuild), but each adapter
-still ranks them explicitly (`legacySource` + `stashSeededPin`, one per
-adapter) so a hand-assembled chain gets a deterministic answer instead of a
-Phase C order coin flip. Half a pin (provider or model alone) recovers
+role drops `persona` in the same wholesale array rebuild), but the adapter
+still ranks them explicitly (`legacySource` + `stashSeededPin`) so a
+hand-assembled chain gets a deterministic answer instead of a Phase C order
+coin flip. A retired framework's own config role (`openclaw.json`,
+`config.yaml`, `models.json`) is not read for a pin: the conversion
+(LEGACY(framework-migration),
+[`docs/framework-migration.md`](../docs/framework-migration.md)) leaves it to
+`HandleLegacy`, which logs and ignores it. Half a pin (provider or model alone) recovers
 nothing: what comes back is persisted as the owner's document, and a stored
 half-document would fail every later boot while outranking the recovery each
 time. Nothing on either path may fail a boot — a malformed entry logs and
 leaves the agent on whatever document attestor already holds.
 
-## 11. Before: the four-framework baseline
-
-This is the world the channel replaced — kept because it is the evidence, and
-because the same four columns are the fastest way to see what the change
-bought. **Nothing in this section describes current behaviour.**
-
-| | openclaw | hermes | prime-agent | 0g-harness |
-|---|---|---|---|---|
-| Config file | `~/.openclaw/openclaw.json` | `~/.hermes/config.yaml` | `~/.prime/agent/models.json` | `~/.dsh/settings.yaml` |
-| Chain-tracked portion | top-level `agents`, `auth`, `models` only | top-level `approvals`, `model`, `terminal` only | whole file | whole file |
-| Allowlist source | `evolution_paths.go` | `restore_paths.go` | `modelsjson.go` (`evoModelsJSON`) | `settingsyaml.go` (`canonicalSettings`) — all four now deleted |
-| Wire encoding on chain | JSON | canonical JSON (YAML on disk) | canonical JSON | canonical JSON (YAML on disk) |
-| Model selection key | `agents.defaults.model.primary` (`"<provider>/<model>"`) | `model.provider` + `model.default` | `providers.<name>.models[].id` | `llm-pi-ai.providers.<name>.models[].id` |
-| Model on chain | yes | yes | yes | yes |
-| Thinking key | `agents.defaults.thinkingDefault` | `agent.reasoning_effort` | *(none — env only)* | *(none — env only)* |
-| **Thinking on chain** | **yes** (inside `agents`) | **no** (`agent` not in the allowlist) | **no** | **no** |
-| Thinking changeable at runtime | no — read at Start | no — read at Start | **yes, per request** | no — fixed at harness boot |
-| Owner's channel for the level | `SEAL_OWNER_THINKING` in the create-time sandbox env — changing it meant rebuilding the container | ← same | ← same | ← same |
-| API key | env reference | **literal, on disk**; stripped on capture | env *name* | env *name* + `stripSecrets` |
-| Declared roles | `framework`, **`openclaw.json`**, `workspace/`, `workspace/skills/`, `workspace/canvas/` | `framework`, **`config.yaml`**, `SOUL.md`, `memories/`, `skills/` | `framework`, `harness_state.json`, `APPEND_SYSTEM.md`, **`models.json`**, `skills/` | `framework`, `APPEND_SYSTEM.md`, **`settings.yaml`**, `skills/` |
-
-What that table exposed, and what became of it:
-
-1. **The same setting had different persistence across frameworks.** The
-   thinking level was chain-tracked on openclaw and env-only on the other
-   three, so an openclaw agent carried its level through a transfer while the
-   other three fell back to whatever the deploy env said. openclaw was the
-   outlier: a thinking level is owner-scoped, and owner-scoped state should not
-   convey across a transfer. **Resolved** by taking configuration off chain
-   rather than by adding it to the other three.
-2. **Hot-changeability was inconsistent and unabstracted.** prime could change
-   the level per request; the capability lived in its bridge, not in any
-   platform interface, so nothing else could use it. **Still true** (§8) — but
-   every framework now has an owner-facing hot path at the container, one
-   restart wide.
-3. **The model had no owner-facing input at all.** It was fixed at mint, and
-   the only way to change it afterwards was for the agent to hand-edit a
-   tracked config file — unvalidated, and only effective after a restart.
-   **Resolved** (§5).
-4. **Nothing validated an agent's config edit.** The reconciler captured drift
-   and anchored it, so a malformed edit was faithfully persisted and the next
-   boot restored the broken state. **Resolved structurally**: the agent's
-   channel does not persist, and the file is re-rendered every spawn.
-5. **Version-pin mutability differed by install strategy.** openclaw and
-   hermes install inside the container (a pin change is a harness restart);
-   prime and 0g-harness are baked into the image (a pin change is a new image, i.e. a
-   container rebuild). **Unchanged** — it has nothing to do with this channel.
-
-### 11.1 What left iData, and what was deleted with it
-
-| | Roles before | Roles now |
-|---|---|---|
-| openclaw | `framework`, `openclaw.json`, `workspace/`, `workspace/skills/`, `workspace/canvas/` | `framework`, `workspace/`, `workspace/skills/`, `workspace/canvas/` (`openclaw/openclaw.go:164`) |
-| hermes | `framework`, `config.yaml`, `SOUL.md`, `memories/`, `skills/` | `framework`, `SOUL.md`, `memories/`, `skills/` (`hermes/hermes.go:143`) |
-| prime-agent | `framework`, `harness_state.json`, `APPEND_SYSTEM.md`, `models.json`, `skills/` | `framework`, `harness_state.json`, `APPEND_SYSTEM.md`, `skills/` (`prime/prime.go:162`) |
-| 0g-harness | `framework`, `APPEND_SYSTEM.md`, `settings.yaml`, `skills/` | `framework`, `APPEND_SYSTEM.md`, `skills/`, `memory/`, `memory-public/` (`harness/harness.go:208`) |
-
-No config role anywhere. All four reduce to *reader + persona + memory +
-skills* — a shape the per-framework config files were hiding.
-
-Because those files are no longer captured, the machinery that existed to make
-capturing them safe is deleted outright: the per-adapter config-key
-allowlists, both `stripSecrets` implementations, `healOpenclawConfig` and
-`backfillMaxTokens`. The file is re-rendered every boot, so there is nothing
-to capture and nothing to retrofit; an agent editing one of those files is
-simply overwritten at the next render — no gate, no revert, no watcher.
-`healOpenclawConfig` in particular was a shape-recognition heuristic for
-repairing a mint-time copy, and re-rendering removed the copy it existed to
-repair (`openclaw/inference.go:28-44`).
-
-hermes's `approvals` and `terminal` left too, and not as collateral. They were
-labelled "agent self-tuning" but nothing in sealed ever wrote them, and inside
-an unattended TEE sandbox there is nobody for an approval policy to ask. They
-are owner knobs, so they now ride the opaque overlay like any other hermes key
-(`hermes/spawn.go:372-375`).
-
-The test for what belongs on chain, which this whole change is an application
-of: **can it be re-supplied if lost?** Memory cannot be reconstructed; a model
-choice takes ten seconds to re-pick. That asymmetry, not "is it
-configuration", is the line.
-
-## 12. Considered and dropped
+## 11. Considered and dropped
 
 Kept so the next person does not re-derive them. The first five all solved
 "configuration is on chain but should not convey"; taking configuration off
@@ -852,38 +717,23 @@ chain dissolved the problem they addressed.
   made a configuration change impossible to land while an agent was unhealthy.
   The attempt counter replaced it (§9).
 
-## 13. Open gaps
+## 12. Open gaps
 
-- ~~Migration coverage~~ — closed. All four adapters recover both legacy
-  sources (retired config role + mint-time persona seed), ranked, tested (§10).
 - ~~Agent-socket discoverability~~ — closed. Injected capabilities document
   the internal GET query and thinking-only POST, without an owner signature.
-- **There is still only one credential channel.** The single `API_KEY`
-  environment variable is it. An agent doing real work will need a second
-  credential — a paid API, a webhook secret — and has nowhere to put it, so it
-  will write it to a file; `memories/`, `skills/` and the persona files are all
-  tracked roles, so the credential is encrypted to 0g storage **and conveyed
-  to the next owner on transfer**. Nothing stops this, and the two
-  `stripSecrets` implementations that are now gone only ever guarded the two
-  config files anyway. Scrubbing is not the fix: a secret written in prose
-  ("my key is the sk- one") is not reliably detectable. The fix is to widen
-  the credential channel from one variable to a named map carried in the
-  owner-signed envelope and exported as env, so there is somewhere better than
-  memory to put it. The **transport** half of this
-  is now built: #167 seals the inference key to the agentSeal key
-  (`SEAL_SECRET_ENV`), so the wallet prompt, relays and the attestor's job
-  store see ciphertext — and the envelope's `env` is already a named map, the
-  natural place a second secret would ride. What remains open is the
-  **at-rest** half: §7 still puts the opened key in the framework process env
-  (openclaw/prime/0g-harness) or on disk in `config.yaml` (hermes), and for a
-  framework whose agent has shell or file reach, "process env only" is not a
-  confidentiality boundary. Use-without-seeing — the treatment #163's
-  connections design gives OAuth tokens — is the shape of that remaining fix,
-  and nothing gives the inference key that treatment yet. The agent doc should also state the mechanism plainly:
-  *what you write into memory transfers with the asset.* That is an
+- **What the agent writes transfers with the asset.** A secret the agent
+  writes into a tracked role — `memory/`, `memory-public/`, `skills/`, the
+  persona — is encrypted to 0g storage **and conveyed to the next owner on
+  transfer**. Scrubbing is not the fix: a secret written in prose ("my key is
+  the sk- one") is not reliably detectable. The owner's credentials, the
+  inference key included, have a channel that keeps the value in sealed (§7,
+  [CREDENTIALS.md](CREDENTIALS.md)); the exception is a provider sealed knows
+  no endpoint of, whose key is in the harness process's environment, and for
+  an agent with shell or file reach "process env only" is not a
+  confidentiality boundary. The agent doc should also state the mechanism
+  plainly: *what you write into memory transfers with the asset.* That is an
   observability fact, not a behavioural instruction.
 - **The owner's opaque overlay is unscanned free text.** An owner who pastes a
-  literal key into `framework` has put it in a plain JSONB column and, on
-  prime, into a file inside the container
-  (`prime/modelsjson.go:62-68`). Nothing strips it; the only protection is
-  that neither the column nor the file is public or chain-tracked (§4).
+  literal key into `others` has put it in a plain JSONB column. Nothing strips
+  it; the only protection is that the column is neither public nor
+  chain-tracked (§4).

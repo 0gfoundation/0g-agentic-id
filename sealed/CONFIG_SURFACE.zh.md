@@ -1,22 +1,17 @@
 # CONFIG_SURFACE.zh.md
 
 owner 的配置通道:**每个 agent 一份文档**,由 owner 撰写,attestor 以不透明 blob 的形式
-存储,再由各框架 adapter 放到自己框架实际读取的地方。本文是这条通道的参考:文档里有
+存储,再由框架 adapter 放到框架实际读取的地方。本文是这条通道的参考:文档里有
 什么、谁能写、它怎么到达运行中的容器、平台派生而非存储了哪些东西,以及一份文档起不来
 时会发生什么。
-
-它最初是四个 adapter 的**现状基线快照** —— 写它的原因是这四家对同样的问题("owner 能
-不能换模型?""思考档位转让后还在不在?")给出的答案并不一致。那份快照保留在 §11,作为
-历史:它是整套设计的证据,下面每一个决定都是对其中某一行的回应,脱开它就看不懂。
 
 每条结论都标注了 file:line 出处。行为变更时,请在同一个 PR 里更新本文。
 
 英文版:[CONFIG_SURFACE.md](CONFIG_SURFACE.md)。
 
-## 1. 五个问题,现在的答案
+## 1. 五个问题的答案
 
-一条配置只有五个问题都回答了才算描述完整。在 §11 的那个世界里,**五项里有三项完全
-不存在**。
+一条配置只有五个问题都回答了才算描述完整。
 
 | 问题 | 为什么不能省 | 现在在哪回答 |
 |---|---|---|
@@ -24,7 +19,7 @@ owner 的配置通道:**每个 agent 一份文档**,由 owner 撰写,attestor �
 | **持久性** —— 持久 / 仅本次启动 / 从不存储 | 把"不追踪"和"绝不可追踪"混为一谈,密钥就是这样上链的 | §4(一个列)与 §7(凭据,它没有列) |
 | **生效方式** —— hot / 重启 harness / 重建容器 | 决定一次修改要不要 reset | §8 —— 任何被接受的修改都会重启框架进程,只改版本选择的除外 |
 | **值域** —— 合法取值 | 没有它就没有校验,agent 能把自己写进一个起不来的配置 | §2 的 `Doc.Validate` —— 刻意做得很薄,§2 说明了理由 |
-| **绑定** —— 落到哪个文件的哪个键(按框架) | 值最终写在哪 | §6 的 `RenderSettings` —— 唯一仍然按框架区分的一步 |
+| **绑定** —— 框架从哪读它 | 值最终写在哪 | §6 的 `RenderSettings` —— 唯一由 adapter 决定的一步 |
 
 ## 2. 这份文档
 
@@ -32,15 +27,15 @@ owner 的配置通道:**每个 agent 一份文档**,由 owner 撰写,attestor �
 
 | 字段 | 含义 |
 |---|---|
-| `provider` | 谁来服务这个模型。取自签名平台注册表（`GET /inference/providers`）的 ID，`internal/inference/providers.json` 提供初始值；managed provider 使用固定 endpoint；native provider 使用框架自带接线，0g-harness 除外：它的 native provider 官方 endpoint 由 sealed 固定（§3） |
+| `provider` | 谁来服务这个模型。取自签名平台注册表（`GET /inference/providers`）的 ID，`internal/inference/providers.json` 提供初始值；managed provider 使用固定 endpoint；native 的 `openai` 和 `anthropic` 由 sealed 固定其官方 endpoint（§3） |
 | `model` | 模型 id,按该 provider 自己的拼法 |
 | `thinking` | owner 的推理深度偏好,取自 `settings.Levels` = `{low, high, max}`(`settings.go:56`) |
-| `others` | 三个具名设置之外的一切:该框架自己的旋钮 —— `json.RawMessage`,不透明(`settings.go:45`)。曾名 `framework`,真机演练里 owner 的第一反应是"能选框架?"——而这恰恰是它做不到的事(框架绑定是 mint 时的身份),故改名 |
-| `versions` | 分层运行时的版本选择 `{sealed, harness}`,各为一个 sha256(`0x` + 64 位十六进制)。只有分层流程下的 0g-harness 镜像读取它;选择只在信任注册表列着它时才运行(LAYERS.zh.md §10) |
+| `others` | 三个具名设置之外的一切:harness 自己的旋钮(§6)—— `json.RawMessage`,不透明(`settings.go` 的 `Doc`)。它不能选框架:每个 agent 都跑 0g-harness |
+| `versions` | 分层运行时的版本选择 `{sealed, harness}`,各为一个 sha256(`0x` + 64 位十六进制)。只有分层流程读取它;选择只在信任注册表列着它时才运行(LAYERS.zh.md §10) |
 
 `others` 的不透明是刻意的,而且同时在三处承重:平台不解析它,attestor 根本不知道它
-存在,SDK 也只把它映射成一个无类型成员。于是**扩充词汇表 ——** 给某一个框架加一个旋钮
-**—— 只是一个 adapter 的改动**,而不是横跨三个代码库的 schema 迁移。平台的保证只覆盖那
+存在,SDK 也只把它映射成一个无类型成员。于是**扩充词汇表 ——** 给 harness 加一个旋钮
+**—— 只是 adapter 的改动**,而不是横跨三个代码库的 schema 迁移。平台的保证只覆盖那
 三个具名字段;overlay 里的键是 owner 与那个 adapter 之间的事,并不承诺能扛过框架升级。
 
 可扩展性还往上多走一层:SDK 的 `SettingsDoc` 带索引签名,会把不认识的顶层字段原样透传,
@@ -51,9 +46,8 @@ owner 的配置通道:**每个 agent 一份文档**,由 owner 撰写,attestor �
 
 **校验刻意做得很薄**(`Doc.Validate`,`settings.go:102`):
 
-- `model` 为空是唯一的致命错误,因为有两家在缺 pin 时 `Start` 硬失败
-  (`framework/prime/spawn.go:81`、`framework/harness/spawn.go:65`),另两家只告警然后无模型
-  运行(`framework/openclaw/spawn.go:65`、`framework/hermes/spawn.go:300`);
+- `model` 为空是唯一的致命错误,因为 harness 缺 pin 时 `Start` 失败
+  (`framework/harness/spawn.go` 的 `Start`);
 - `thinking` 必须属于 `Levels`,大小写不敏感;
 - `others` 必须是合法 JSON,仅此而已;
 - `versions` 的每个选择必须是 `0x` + 64 位十六进制。
@@ -90,11 +84,9 @@ owner 的配置通道:**每个 agent 一份文档**,由 owner 撰写,attestor �
 即便是 native provider,也仍然按 model id 查一次 router 目录 —— 同一个模型通常也列在那
 里 —— 这样在 router 之外也能施加推理上界(`zgcompute.go:117-120`)。
 
-**这个拆分不是美化。**facts 与 endpoint 过去共用一个结构体、挂在同一个
-`provider == "0g-compute"` 判断后面,于是选了 native provider 就连**推理上界**一起被悄悄
-跳过了。hermes 与 0g-harness 的适配器都出过这个 bug(`zgcompute.go:62-65`、
-`framework/harness/settings.go:164-171`)。拆开它正是 native provider 今天仍然拿得到上界的
-原因,并且有专门的回归测试(`internal/settings/settings_test.go`,
+**这个拆分不是美化。**facts 与 endpoint 若挂在同一个 `provider == "0g-compute"` 判断
+后面,选了 native provider 就会连**推理上界**一起跳过。拆开之后 native provider 仍然拿得到
+上界,并且有专门的回归测试钉住这一点(`internal/settings/settings_test.go`,
 `TestNativeProviderStillGetsBoundedReasoning`)。
 
 **0g-harness：所有 provider 都经 sealed。**0g-harness 只通过 sealed 的推理代理调用模型
@@ -112,8 +104,7 @@ POST `chat/completions`、`messages`、`responses`，GET `models`，前面带不
 结果格式回答（`inferproxy` `websearch.go`）；否则这条路径返回 404。`others.subagentModels` 提供的
 其他模型是同一个代理上的路由：和主模型同 endpoint、同密钥的，由主路由多接一个模型；其余的各是
 `/p/<id>` 下的一条命名路由，有自己的上游、密钥和模型（`harness/modelroutes.go`）。
-只有 sealed 不知道 endpoint 的 provider 仍由 harness 自己拨。
-其他三个框架的 native provider 仍用框架自带接线。
+只有 sealed 不知道 endpoint 的 provider 由 harness 自己拨。
 
 
 新增 managed provider 只使用自己的目录、静态元数据及声明的默认协议，不继承
@@ -142,7 +133,7 @@ owner settings；见 [provider 扩展及上线](../sdk/typescript/PROVIDERS.zh.m
 - 目录标记为 thinking、但 owner **没有**表达偏好的模型,仍然会拿到 `low` —— 参数缺席
   是"无界",不是"中立";
 - owner **确实**表达了偏好时,即便目录故障也照样施加。档位落进框架自己的 thinking 旋钮,
-  而每个框架都会用自己的模型元数据决定它是否上线;**尊重一次明确的选择,好过因为一次
+  而框架会用自己的模型元数据决定它是否上线;**尊重一次明确的选择,好过因为一次
   故障把它丢掉。**
 
 `inference.NormalizeEffort`(`zgcompute.go:137`)是共用的归一:`medium`/`minimal` 降为
@@ -155,36 +146,32 @@ owner settings；见 [provider 扩展及上线](../sdk/typescript/PROVIDERS.zh.m
 
 `Resolved.PersistableMaxTokens()`(`settings.go:225`)返回目录给出的输出预算,或者 `0`
 表示"什么都别写",闸门是 `ModelFacts.CatalogSourced`。名字启发式的兜底值是
-`inference.HeuristicOpenAIMaxTokens = 8192`(`zgcompute.go:160`);在目录故障期间被写进
-磁盘,它此后看起来就永远像是手工设定的,把一个推理模型"思考+回复"的共享预算饿成永远
-空的回复 —— agent 404 线上实测,三次约 6 分钟的对话,`textLen=0`
-(`framework/prime/modelsjson.go:37-45`)。
+`inference.HeuristicOpenAIMaxTokens = 8192`(`zgcompute.go`);若在目录故障期间被存下来,
+它此后看起来就永远像是手工设定的,把一个推理模型"思考+回复"的共享预算饿成永远空的回复。
 
-那次事故就是 `Resolved` 每次启动重算、且哪儿都不存的原因:**存下来的副本会过时,然后
-与算出来的值互相打架**(`settings.go:11-15`)。
+这就是 `Resolved` 每次启动重算、且哪儿都不存的原因:**存下来的副本会过时,然后
+与算出来的值互相打架**(`settings.go` 的包注释)。
 
-适配器真正交给框架的是 `Resolved.RequestMaxTokens()`(`settings.go:258`):即
-`PersistableMaxTokens()` 封顶到 `RequestOutputCeiling = 32768`(`settings.go:237`),
+适配器真正交给 harness 的是 `Resolved.RequestMaxTokens()`(`settings.go`):即
+`PersistableMaxTokens()` 封顶到 `RequestOutputCeiling = 32768`(`settings.go`),
 同样以 `0` 表示"什么都别写"。目录里的 `max_completion_tokens` 是一种能力——单次回复
-最多能有多长——而不是每次请求该填的值,而每个框架都会在每次请求里带上它配置的预算。
+最多能有多长——而不是每次请求该填的值,而 harness 会在每次请求里带上它配置的预算。
 如果服务端按"prompt + 预算"对照上下文窗口做检查,这个能力值会占掉窗口的大半:路由
 目录里 deepseek-v3 的输出上限是 147456、窗口 163840,只给对话留 16,384 个 token;
-封顶后是 131,072(目录,2026-10-19)。32768 也是目录预算接进来之前 pi-ai 默认发的值,
-是实测最大单次输出(约 13.6K token,glm-5.3,effort=max)的两倍多。线上的字段:0g-harness 发
-`max_completion_tokens`,openclaw 和 hermes 发 `max_tokens`;prime-agent 的 SDK
-不管 models.json 写多少,都会压到 32000。还有一个调用压得更低:0g-harness 的压缩摘要
+封顶后是 131,072(目录,2026-10-19)。32768 是实测最大单次输出(约 13.6K token,
+glm-5.3,effort=max)的两倍多。线上的字段:0g-harness 发 `max_completion_tokens`。还有一个
+调用压得更低:0g-harness 的压缩摘要
 (`/compact`)封顶 16384(0g-harness `src/composition.mjs` 的 `COMPACT_SUMMARY_MAX_TOKENS`;目录没给
 预算时用引擎自己的 8192):它在历史最长
 的时候带着约一轮的输入,所以凡是服务端按"prompt + 预算"对照某个上限做检查的地方,更小
 的预算都给它留出比一轮更多的空间;16384 是实测最大摘要的 3 倍(effort=max 下 33.9K
 token 的 prompt 产出 5,239 个输出 token)。
 
-2026-10 长对话里 glm-5.3 遇到的 HTTP 400(code `400001`)不是靠这个封顶修好的。那些
-请求的"prompt + 预算"都在约 196,608 及以上,**并且** 系统提示是用 `developer`
-角色的消息发的;把这段提示改成 `system` 后重放同一个请求,65 次全部通过(2026-10-16),
-zg compute 也确认(2026-10-19)腾讯和 0G 自部署的后端不支持这个角色。真正的修复是 0g-harness
-发 `system`(0g-harness `src/composition.mjs`,`compat.supportsDeveloperRole: false`——openclaw 和
-prime 早已这样钉住)。
+0g-harness 用 `system` 角色的消息发系统提示,从不用 `developer`(0g-harness
+`src/composition.mjs`,`compat.supportsDeveloperRole: false`):zg compute 确认(2026-10-19)
+腾讯和 0G 自部署的后端不支持 `developer` 角色。带这个角色、"prompt + 预算"在约 196,608
+及以上的 glm-5.3 长对话以 HTTP 400(code `400001`)失败;同样的请求把提示改成 `system`,
+65 次全部通过(2026-10-16)。输出封顶不决定这件事。
 
 ## 4. 文档存在哪,怎么到达容器
 
@@ -214,14 +201,14 @@ create 时的 env,现在不再如此(`sdk/typescript/src/AttestorClient.ts` 的 
 `GET /deployment/:seal_id` 不带它,`/deployments` 的 owner 层也刻意省略它
 (`routes/deployments.rs` (`OwnerDeployment`)),而 `GET /settings` 需要 owner 签名(§5)。这一点重要,
 因为不透明的 `others` 段是 owner 自由撰写的文本 —— **owner 粘进去的字面密钥没有任何
-东西会剥掉**(`framework/prime/modelsjson.go:62-68`)。
+东西会剥掉**。
 
 **解密失败的 settings blob 会被记录并丢弃,而不是致命错误**
 (`internal/provision/provision.go:154-156`)。**无配置也能开机,好过拒绝开机。**
 
 **启动路径不校验 owner 签名。**容器从 `/provision` 响应里取走文档,凭的是那次调用本身
 已经完成的证明链,而不是对文档本身再验一次 owner 签名。那条"把 owner 对这次变更的签名
-一并存下,让值自带证明、而不是因为 attestor 这么说才可信"的设计草案**没有落地**(§12)。
+一并存下,让值自带证明、而不是因为 attestor 这么说才可信"的设计草案**没有落地**(§11)。
 这一带唯一带签名落库的东西是容器自己的 seed 消息(§10),而那是 agentSeal 签的,不是
 owner。
 
@@ -317,9 +304,9 @@ agent 问不到的部分不归它。
 砖了的(`internal/proxy/settings.go:120-129`)。如果 agent 那份文档渲染失败,`main.go`
 会把 owner 的重渲染回去,免得一次被拒的尝试留下半应用的框架配置(`main.go:943-948`)。
 
-## 6. 各框架在哪读它 —— `RenderSettings`
+## 6. 框架在哪读它 —— `RenderSettings`
 
-`framework.Framework` 只多了一个方法(`internal/framework/framework.go:180`):
+`framework.Framework` 有一个专门的方法(`internal/framework/framework.go`):
 
 ```go
 RenderSettings(ctx context.Context, s settings.Resolved) error
@@ -329,54 +316,38 @@ RenderSettings(ctx context.Context, s settings.Resolved) error
 知道自己的方言。它在每次 `Start` 之前、以及每次被接受的推送之后运行,于是**一个在 agent
 铸造之后才发布的修复,会在它下次开机时到达它**,而不是只停在 mint 时刻。
 
-**平台依赖的两条规则**(`framework.go:169-179`):
+**平台依赖的两条规则**(`framework.go` 的 `RenderSettings`):
 
 1. **幂等。**同样的 `Resolved` 进去,磁盘上同样的字节出来。watcher 每 30 秒哈希一次磁盘
-   状态(`internal/watcher/watcher.go:36`);不确定性的渲染会让每一个 tick 都报漂移。
+   状态(`internal/watcher/watcher.go`);不确定性的渲染会让每一个 tick 都报漂移。
 2. **平台的值胜出。**先铺 owner 那份不透明的 `others` overlay,**再**把平台自己的键
    写在它上面 —— endpoint、推理上界、输出预算,以及任何凭据或每次启动生成的 token。
    **是顺序、而不是排除清单**,在阻止 overlay 关掉有界推理、或钉死一个目录后来改掉的
    wire format;而且以后新增平台键时这条规则依然成立。
 
-| | 文档落到哪 | overlay 怎么处理 |
-|---|---|---|
-| openclaw(`openclaw/inference.go:69`) | `~/.openclaw/openclaw.json` | 顶层深合并;`gateway` 被丢弃 —— 它携带首次 Start 写入的每次启动凭据,顺序保护不了它;`~/.openclaw` 之外的 `~/x` agent workspace 或 `agentDir` 渲染为 `/home/agent/x` —— openclaw 在那里从 `OPENCLAW_HOME=/root` 展开 `~`(`homeRelativeOverlayPaths`;见 QUIRKS.md)。在 openclaw 2026.7.1 及以上(有 `/compact` 的版本)写三个 `agents.defaults.compaction` 键:`keepRecentTokens` 设为 openclaw 自己的默认值(20000)——手动压缩只有在它被设置时才保留最近的尾部——`timeoutSeconds` 设为 600,因为 openclaw 默认的 180 秒会把慢的 `/compact` 摘要截断,两者都是除非 openclaw.json 里那里已经是一个正整数(owner 的 overlay,或磁盘上的修改);对走路由的 pin,`model` 设为这个 pin,让换模型后马上做的压缩用新模型写摘要,除非 overlay 指定了模型。`session.reset` 设为 `{mode: "idle"}`(永不过期),除非 openclaw.json 里已经有一个(overlay 的,或磁盘上的修改)——openclaw 默认每天开一个新会话(`CONVERSATION.zh.md`) |
-| hermes(`hermes/spawn.go:177`) | `~/.hermes/config.yaml` | 深合并,再把平台键写在上面:`model.{default,provider,base_url,api_key}`、`agent.reasoning_effort`,以及目录给出预算时的 `model.max_tokens`;文档不再提供时,三个接线键会被**清除**,否则 hermes 会继续拿上一次启动的 key 去拨上一次启动的 endpoint;`model.max_tokens` 在同一模型遇目录故障时保留,模型变了就删除(除非 overlay 自己设了它),否则换到输出上限更低的模型后每个请求都会失败 |
-| prime-agent(`prime/modelsjson.go:144`) | `~/.prime/agent/models.json` **以及**桥的环境 | 泛型 JSON 合并,平台键在**两条路径上都**覆盖其上;框架内置 provider 且没有 overlay 时干脆不写文件,并删掉遗留的旧文件 |
-| 0g-harness(`harness/settings.go:178`) | 只有 harness 进程的环境 | 一份有类型的旋钮白名单(`toolJobs`、`subagents`、`schedule`、`maxParallelToolCalls`);这个框架根本没有配置文件可渲染 |
+0g-harness(`harness/settings.go` 的 `RenderSettings`)只渲染进 harness 进程的环境变量,
+并通过一份有类型的旋钮白名单读取 `others`(`harnessKnobs`、`parseKnobs`:`toolJobs`、
+`subagents`、`schedule`、`maxParallelToolCalls`、`mcpServers`,以及记忆、网页和子 agent
+模型相关的旋钮;完整表格在 `internal/framework/harness/README.zh.md`)。它刻意没有配置文件
+可渲染:DSH 自己的 `settings.yaml` 由 `@deepseek-ai/dsh-settings-file` 提供,而 harness
+不挂载它 —— 它的热加载会让 agent 的一次编辑当场往活进程里注入任意
+`baseURL`/`apiKeyEnv`。没有东西写它,也没有东西读它。
 
-0g-harness 是有意思的一个:DSH 自己的 `settings.yaml` 由 `@deepseek-ai/dsh-settings-file` 提供,
-而 harness **刻意不挂载**它 —— 它的热加载会让 agent 的一次编辑当场往活进程里注入任意
-`baseURL`/`apiKeyEnv`。这个文件后来是作为本 adapter 自己的 pin 持久化存储活下来的;
-有了 settings 文档做 pin 的归宿,它就没有用途了 —— 没有东西写它、没有东西读它,而那个
-插件依然没被挂载(`harness/settings.go:15-34`)。
+**overlay 绝不能有能力把开机搞挂。**`parseKnobs` 对 overlay 出错的每一种方式都尽力而为 ——
+类型不对、越界、根本不是对象 —— 因为 `RenderSettings` 是从 `PreStart` 在**每一次** spawn
+前跑的,所以这里报错不是"一次被拒的推送",而是**一个起不来的 agent**,而且会一直起不来,
+因为导致它的那份文档正是 attestor 存着的那份。被拒的值退回出厂默认值并在日志里说明,
+其余旋钮照常生效。
 
-有三处细节值得带着走,每一处都是一道疤:
-
-- **openclaw 会修复损坏的配置,而不是死在上面**(`openclaw/inference.go:115`)。解析错误
-  过去是终局且自我延续的:`Start` 在渲染不成功时拒绝运行,而没有任何东西会在下次开机
-  修好那个文件。过去那个上链角色顺带做了这件修复 —— 每次开机从链上整份重写;既然现在
-  渲染拥有这个文件,修复也归渲染。读不出来的字节被挪到
-  `openclaw.json.corrupt` 留存,而不是删掉。
-- **overlay 是深合并,绝不做浅层赋值**(openclaw 与 hermes 里的 `mergeInto`)。浅层赋值
-  曾让一个只带 `model: {temperature: 0.2}` 的 overlay 替换掉整个 `model` 段、把 pin 抹空。
-  openclaw 还额外把 overlay 的值**深拷贝**进来:别名共享曾让平台自己的键透过与"已应用
-  overlay 记录"共享的 map 被写入,于是下次开机那轮"撤回已删除的 overlay 键"把平台自己
-  的推理上界撤掉了(`openclaw/inference.go:357-364`)。
-- **overlay 绝不能有能力把开机搞挂。**0g-harness 的 `parseKnobs` 对 overlay 出错的每一种方式都
-  尽力而为 —— 类型不对、越界、根本不是对象 —— 因为 `RenderSettings` 是从 `PreStart` 在
-  **每一次** spawn 前跑的,所以这里报错不是"一次被拒的推送",而是**一个起不来的 agent**,
-  而且会一直起不来,因为导致它的那份文档正是 attestor 存着的那份
-  (`harness/settings.go:96-105`)。
-
-0g-harness 的旋钮集合是白名单而不是透传,原因很具体:`workspaceContext` 会被识别并**拒绝**,
+旋钮集合是白名单而不是透传,原因很具体:`workspaceContext` 会被识别并**拒绝**,
 因为它把一个 agent 可写、且不属于任何角色的文件(`~/.dsh/AGENTS.md`)喂进系统提示。
-那是**平台边界的动作,不是编排偏好**,owner 的旋钮不该能做这件事(`harness/settings.go:46-57`)。
+那是**平台边界的动作,不是编排偏好**,owner 的旋钮不该能做这件事(`harness/settings.go`
+的 `harnessKnobs`)。
 
 ## 7. 凭据
 
-推理 API key 是 `Resolved.APIKey`(`settings.go:70`):它从容器环境到来,从不属于 `Doc`,
-也不在任何地方持久化。自 #167 起它可以密文到达:attestor 声明 `secret_env_scheme` 时,
+推理 API key 是 `Resolved.APIKey`(`settings.go`):它从容器环境到来,从不属于 `Doc`,
+也不在任何地方持久化。它可以密文到达:attestor 声明 `secret_env_scheme` 时,
 SDK 把它装进 `SEAL_SECRET_ENV` —— 用 agentSeal 公钥 ECIES 加密、绑定 owner ——
 `main.go` 在 Phase 2 之后、任何 adapter 运行之前解开（`internal/secretenv`）。
 v2 明文绑定 provider ID；v3 还绑定 endpoint/协议的路由 hash，以及已接受注册表的
@@ -387,21 +358,15 @@ v2 明文绑定 provider ID；v3 还绑定 endpoint/协议的路由 hash，以�
 优先于这个 key，绑定方式相同。热更新切换 provider 而没有新那家的 key 时，在改动
 live document 前返回 HTTP 409 `CREDENTIAL_PROVIDER_MISMATCH`；用
 `cred <agent> set model provider=…`（或带 key 的 reset）补上。
-密钥到达各框架的方式依然不同，这是各框架
-客户端实际读取的地方:
 
-| | 密钥怎么到达框架 |
-|---|---|
-| openclaw | 引用式:配置里放 `{source: env, id: <VAR>}`,盘上只有变量**名**;`spawn.go` 把值导给子进程 |
-| hermes | **明文写在盘上**的 `model.api_key` —— hermes 的 `custom` provider 声明了 `env_vars=()`,只从 `config.yaml` 读密钥;用 env 注入曾导致 router 线上 401,hermes 是裸着拨过去的(`hermes/spawn.go:165-172`) |
-| prime-agent | 引用式:`models.json` 里放 `apiKey: "SEAL_MODEL_API_KEY"`(`prime/modelsjson.go:72`),值在桥的 env 里 |
-| 0g-harness | 根本不到达:sealed 的推理代理在 endpoint 的主机上设置密钥(凭据代理持有时经凭据代理),harness 的 `SEAL_MODEL_API_KEY` 是占位符 `sealed-inference-route`(`harness/spawn.go` `holdInferenceKey`、`routedKeyPlaceholder`)。只有 sealed 不知道 endpoint 的 provider,密钥才进 harness 的 env —— 也从不进那个确定性、会被记录的 `settingsEnv` 切片(`harness/settings.go` `settingsEnv`) |
+harness 不持有密钥:sealed 的推理代理在 endpoint 的主机上设置密钥(凭据代理持有时经凭据
+代理),harness 的 `SEAL_MODEL_API_KEY` 是占位符 `sealed-inference-route`
+(`harness/spawn.go` `holdInferenceKey`、`routedKeyPlaceholder`)。只有 sealed 不知道
+endpoint 的 provider,密钥才进 harness 的环境变量 —— 也从不进那个确定性、会被记录的
+`settingsEnv` 切片(`harness/settings.go` `settingsEnv`)。没有角色装着配置文件,所以密钥
+也不会搭着配置文件上链。
 
-`config.yaml` 还是上链角色的时候,hermes 把密钥写盘需要在捕获路径上加一道
-`stripSecrets`。两份 `stripSecrets` 都随角色一起没了:**现在没有任何东西会捕获这些文件,
-所以密钥上不了链,出口也不需要剥离**(§11.1)。
-
-容器存在**之前**密钥停在哪,本次改动并未触及,但仍值得精确说明,因为 grep 会误导。没有
+容器存在**之前**密钥停在哪,值得精确说明,因为 grep 会误导。没有
 `api_key` 这个列,这个字符串在 attestor 的 crate 里一次都不出现:密钥藏在 owner 签名的
 沙盒信封里那个不透明的 `env` map 中(SDK 在 `sandboxEnv` 里写 `env.API_KEY`,
 `sdk/typescript/src/AttestorClient.ts`),整个信封被克隆进部署 job 的 payload,job 行以明文
@@ -421,30 +386,18 @@ pending 时持有 payload:claim 时清空,所有在执行前就判 job 失败的
 不重启任何东西,由版本规则只重启它切换的那一层(`Doc.OnlyVersionsChanged`,LAYERS.zh.md §3.1)。
 除此之外没有阶梯:
 
-- `manager.StartParams.PreStart`(`internal/manager/manager.go:122`)在**每一次**
+- `manager.StartParams.PreStart`(`internal/manager/manager.go`)在**每一次**
   `adapter.Start` 之前立刻跑渲染 —— 首次、`Reload`、崩溃重启一视同仁。`main.go` 把它
   指向 `adapter.RenderSettings(ctx, settings.ResolveForRegistry(ctx, live.get(), credential, registry))`。
 - 两条推送路径都是先渲染再调 `manager.Reload`,而 Reload 就是 Stop+Start。
-- `framework.Reloadable` 依然只是声明、依然没有任何消费方
-  (`framework.go:211`、`prime/prime.go:387`)。
 - sealed 永远不自行触发容器重建:那要花钱,是 owner 的决定。
 
 **为什么用 `PreStart` 而不是 `RuntimeContext`。**`RuntimeContext` 在首次 `Start` 时被捕获,
 此后每次重启原样重放,所以**任何搭在它上面的东西都被冻结在容器的一生里**,运行期做的修改
-会被下一次崩溃重启静默还原。这正是 owner 思考档位曾经遭遇的事 —— 它过去就搭在
-`RuntimeContext.OwnerThinking` 上(`manager.go:106-119`)。每次 spawn 都重渲染还让配置
-文件**自我修复**:那些字节归平台所有,所以 agent 弄坏的文件会被重建,而不是让 agent 起
-不来、直到有人 reset 容器。
+会被下一次崩溃重启还原。
 
-> `RuntimeContext.OwnerThinking` 已**删除**;它原来的位置上留有一段注释
-> (`framework.go`,RuntimeContext),记录为什么不许再有同类字段回来:凡是放进这个
-> 结构体的东西都在开机时冻结、每次重启原样重放。
-
-prime 的桥仍然读一个**名叫** `SEAL_OWNER_THINKING` 的环境变量
-(`prime/bridge/bridge.mjs:64`)。那个名字是桥自己的契约,而桥是随 sealed 二进制一起发布
-的;变的只是**值的来源** —— 从部署时的沙盒 env 变成 owner 的文档,经由 `Resolved.Effort()`
-(`prime/spawn.go:348-360`、`:509`)。prime 的逐条消息覆盖(`prime/bridge/bridge.mjs:931`)没有变,
-它仍然是全系统唯一真正"热"的配置变更。
+> `RuntimeContext` 里没有思考档位;那个位置上的注释(`framework.go` 的 `RuntimeContext`)
+> 记录了为什么不许加同类字段:凡是放进这个结构体的东西都在开机时冻结、每次重启原样重放。
 
 ### 8.1 单驾驶座
 
@@ -470,7 +423,7 @@ settings,窗口 B 正聊着的 harness 就被重启 —— B 在途的那一轮�
 ## 9. 一份文档起不来时
 
 危险的组合是:owner 推了一份会阻止开机的文档,**并且**容器被重建 —— 重建会抹掉容器自己
-留的任何副本。有两家 adapter 在缺少可用 pin 时启动硬失败,所以这个组合会让 agent 下线
+留的任何副本。harness 缺少可用 pin 时起不来,所以这个组合会让 agent 下线
 且无处可退。因此 last-known-good 活在服务端,占三个列
 (`attestor/crates/shared/src/schema.sql:152,172,184`):
 
@@ -512,7 +465,7 @@ sealed 只有在使用下发的配置完成框架启动后，才在报告里附�
 
 不带凭据的报告会被拒绝，sealed 也从不发送：它要求加密的启动凭据和启动票据二者
 俱全。本版同时改变 provider 的证书（v3）、attestor TLS 声明和 `/provision` 请求：
-先部署 provider，再构建 sealed 镜像并把它们的 hash 加入 `validFrameworkHashes`，
+先部署 provider，再构建 sealed 镜像并把它的 hash 加入 `validFrameworkHashes`，
 然后升级 attestor，并重建所有 agent（重启会重放旧的容器 env）。sealed 无需新增运维
 环境变量。
 
@@ -538,17 +491,17 @@ owner 授权创建新容器时，也会重新尝试当前未确认版本。worke
 均不变。这样 provider 切换失败后，reset 可以重新尝试当前配置，而不会反复给
 新凭据下发旧 provider 的回退配置。容器自动重启仍遵循原有回退规则。
 
-## 10. 迁移:通道出现之前铸造的 agent
+## 10. 迁移:pin 落在退役链上角色里
 
-在通道出现之前铸造的 agent,它的 pin 存在一个**已经没有任何 adapter 声明**的上链角色里。
-Bootstrap 的 Phase C 会把每一个角色在 `Roles()` 之外的链上条目交给 `HandleLegacy`
-(`main.go:724-733`),而可选的 `framework.LegacySettingsSeeder`(`framework.go:403`)是
-adapter 把恢复出来的东西交还给平台的方式。`main.go:750-764` **仅在**下发的文档没有 model
-时才去问 seeder —— 所以真实文档永远压过恢复 —— 并用 `report.SeedSettings`
-(`internal/report/report.go:142`)把拿到的东西持久化。
+agent 的 pin 可能落在 0g-harness 不声明的上链角色里:退役的 `settings.yaml` 角色,或 mint
+时的 `persona` 种子。Bootstrap 的 Phase C 会把每一个角色在 `Roles()` 之外的链上条目交给
+`HandleLegacy`(`main.go` 的 `startAgent`),而可选的 `framework.LegacySettingsSeeder`
+(`framework.go`)是 adapter 把恢复出来的东西交还给平台的方式。`main.go` **仅在**下发的
+文档没有 model 时才去问 seeder —— 所以真实文档永远压过恢复 —— 并用 `report.SeedSettings`
+(`internal/report`)把拿到的东西持久化。
 
 这个顺序不是顺手的:uploader 会按 `Roles()` 重建链上条目列表并整份提交,所以**第一次漂移
-提交就会丢掉那个已不再声明的配置角色**。若届时 pin 还没被读出来并持久化,它就没了。
+提交就会丢掉那个未声明的角色**。若届时 pin 还没被读出来并持久化,它就没了。
 
 `POST /settings/seed` 由 **agentSeal** 而非 owner 密钥签名,因为开机时没有 owner 在场。
 attestor 因此把它当作严格弱于 owner 写入的东西,并加了三道闸
@@ -565,84 +518,20 @@ attestor 因此把它当作严格弱于 owner 写入的东西,并加了三道闸
   第一份文档,不管是谁发的,都会把这个能力花掉、直到这一行的生命终结;而在此之前的重放
   最多只能种下诚实开机本来就要种的那份。
 
-**覆盖:四家 adapter 两个遗留来源都能恢复。**每家都实现了
-`LegacySettingsSeeder`,既从各自退役的配置角色恢复 pin(openclaw `openclaw.json`、
-hermes `config.yaml`、prime `models.json`、0g-harness `settings.yaml`),也从 mint 时的
-`persona` 种子恢复——后者之所以必要,是因为 attestor 只 mint `framework` + `persona`
-两个角色,一个从未漂移过的 agent 的 pin 只存在于种子里。这两个来源在真实链上不可能
-共存(第一次写入配置角色的那笔漂移提交会整体重建数组、同时丢掉 `persona`),但每家
-仍然显式排位(各自的 `legacySource` + `stashSeededPin`),让手工拼装的链得到确定答案
-而不是 Phase C 顺序的掷硬币。半个 pin(只有 provider 或只有 model)什么都不恢复:
+**两个遗留来源。**0g-harness 既从它退役的配置角色 `settings.yaml` 恢复 pin
+(`handleLegacySettings`),也从 mint 时的 `persona` 种子恢复(`seedFromPersona`)——后者
+之所以必要,是因为一个从未漂移过的 agent 的 pin 只存在于种子里。这两个来源在真实链上不可能
+共存(第一次写入配置角色的那笔漂移提交会整体重建数组、同时丢掉 `persona`),但 adapter
+仍然显式排位(`legacySource` + `stashSeededPin`),让手工拼装的链得到确定答案
+而不是 Phase C 顺序的掷硬币。退役框架自己的配置角色(`openclaw.json`、`config.yaml`、
+`models.json`)不用来恢复 pin:转换(LEGACY(framework-migration),
+[`docs/framework-migration.zh.md`](../docs/framework-migration.zh.md))把它留给
+`HandleLegacy`,后者记一条日志后忽略它。半个 pin(只有 provider 或只有 model)什么都不恢复:
 恢复结果会被持久化为 owner 的文档,存下半个文档会让之后每次启动都失败、还每次都压过
 这条恢复路径。两条路径都不允许让启动失败——解析不了的条目只打日志,agent 继续用
 attestor 已存的文档。
 
-## 11. 之前:四家现状基线
-
-这是通道所取代的那个世界 —— 保留它,因为它是证据,也因为同样这四列是看清这次改动到底
-买到了什么最快的方式。**本节没有任何一句描述当前行为。**
-
-| | openclaw | hermes | prime-agent | 0g-harness |
-|---|---|---|---|---|
-| 配置文件 | `~/.openclaw/openclaw.json` | `~/.hermes/config.yaml` | `~/.prime/agent/models.json` | `~/.dsh/settings.yaml` |
-| 上链的部分 | 仅顶层 `agents`、`auth`、`models` | 仅顶层 `approvals`、`model`、`terminal` | 整个文件 | 整个文件 |
-| 白名单出处 | `evolution_paths.go` | `restore_paths.go` | `modelsjson.go`(`evoModelsJSON`) | `settingsyaml.go`(`canonicalSettings`)—— 四者现已全部删除 |
-| 上链编码 | JSON | canonical JSON(盘上是 YAML) | canonical JSON | canonical JSON(盘上是 YAML) |
-| 模型选择键 | `agents.defaults.model.primary`(`"<provider>/<model>"`) | `model.provider` + `model.default` | `providers.<name>.models[].id` | `llm-pi-ai.providers.<name>.models[].id` |
-| 模型上链 | 是 | 是 | 是 | 是 |
-| 思考档位键 | `agents.defaults.thinkingDefault` | `agent.reasoning_effort` | *(无 —— 仅环境变量)* | *(无 —— 仅环境变量)* |
-| **思考档位上链** | **是**(在 `agents` 内) | **否**(`agent` 不在白名单) | **否** | **否** |
-| 运行中可改档位 | 否 —— Start 时读取 | 否 —— Start 时读取 | **是,可逐条请求指定** | 否 —— harness 启动时固定 |
-| owner 改档位的通道 | create 时沙盒 env 里的 `SEAL_OWNER_THINKING` —— 改它必须重建容器 | ← 同左 | ← 同左 | ← 同左 |
-| API key | 环境变量引用 | **明文写在盘上**;捕获时剥离 | 环境变量*名* | 环境变量名 + `stripSecrets` |
-| 声明的角色 | `framework`、**`openclaw.json`**、`workspace/`、`workspace/skills/`、`workspace/canvas/` | `framework`、**`config.yaml`**、`SOUL.md`、`memories/`、`skills/` | `framework`、`harness_state.json`、`APPEND_SYSTEM.md`、**`models.json`**、`skills/` | `framework`、`APPEND_SYSTEM.md`、**`settings.yaml`**、`skills/` |
-
-这张表暴露出来的问题,以及它们的下场:
-
-1. **同一项设置在不同框架下持久性不同。**思考档位在 openclaw 上链,在另外三家仅存在于
-   环境变量,于是 openclaw 的 agent 转让后档位仍在,另外三家回落到部署时 env 给的值。
-   **openclaw 才是那个异类**:思考档位属于 owner,而 owner 范围的状态不该随转让继承。
-   **已解决** —— 做法是把配置移出链,而不是给另外三家补上。
-2. **热切能力不一致,且没有被抽象。**prime 能逐请求换档位;这个能力长在它的桥里,不在
-   任何平台接口上,别人无法复用。**依然如此**(§8)—— 但现在每个框架都有一条面向 owner
-   的容器热路径,代价只是一次重启。
-3. **模型完全没有面向 owner 的入口。**它在 mint 时定死,此后唯一的改法是 agent 手工编辑
-   被追踪的配置文件 —— 无校验,且要重启才生效。**已解决**(§5)。
-4. **没有任何东西校验 agent 的配置编辑。**reconciler 只负责捕获漂移并锚定,一次写坏的
-   编辑会被忠实持久化,下次启动又把坏状态恢复回来。**已从结构上解决**:agent 的通道不
-   持久化,而文件每次 spawn 都重渲染。
-5. **版本 pin 的可改性取决于安装方式。**openclaw 与 hermes 在容器内安装(改 pin = 重启
-   harness);prime 与 0g-harness 烤进镜像(改 pin = 换镜像 = 重建容器)。**未变** —— 它与这条
-   通道无关。
-
-### 11.1 iData 里少了什么,以及跟着被删掉的东西
-
-| | 之前的角色 | 现在的角色 |
-|---|---|---|
-| openclaw | `framework`、`openclaw.json`、`workspace/`、`workspace/skills/`、`workspace/canvas/` | `framework`、`workspace/`、`workspace/skills/`、`workspace/canvas/`(`openclaw/openclaw.go:164`) |
-| hermes | `framework`、`config.yaml`、`SOUL.md`、`memories/`、`skills/` | `framework`、`SOUL.md`、`memories/`、`skills/`(`hermes/hermes.go:143`) |
-| prime-agent | `framework`、`harness_state.json`、`APPEND_SYSTEM.md`、`models.json`、`skills/` | `framework`、`harness_state.json`、`APPEND_SYSTEM.md`、`skills/`(`prime/prime.go:162`) |
-| 0g-harness | `framework`、`APPEND_SYSTEM.md`、`settings.yaml`、`skills/` | `framework`、`APPEND_SYSTEM.md`、`skills/`、`memory/`、`memory-public/`(`harness/harness.go:208`) |
-
-**没有任何配置角色。**四家统一收敛成「读法 + 人格 + 记忆 + 技能」—— 这个共性以前被各家
-形状各异的配置文件盖住了。
-
-因为这些文件不再被捕获,当初为了"安全地捕获它们"而存在的机械也被整体删掉:各家的配置键
-白名单、两份 `stripSecrets`、`healOpenclawConfig`、`backfillMaxTokens`。文件每次开机重渲染,
-所以**没有东西可捕获,也没有东西需要补救**;agent 去编辑这些文件,下次渲染直接覆盖 ——
-不需要闸门、不需要回滚、不需要巡检。`healOpenclawConfig` 尤其如此:它是一套用来修复
-mint 时副本的形状识别启发式,而重渲染把它要修的那份副本一起取消了
-(`openclaw/inference.go:28-44`)。
-
-hermes 的 `approvals` 与 `terminal` 也一并离开,而且不是顺带。它们曾被标注为
-"agent self-tuning",但 sealed 从未写过它们,而在无人值守的 TEE 沙盒里,审批策略**没有
-人可以问**。它们是 owner 的旋钮,所以现在像任何 hermes 键一样搭那份不透明 overlay
-(`hermes/spawn.go:372-375`)。
-
-判断什么该上链的判据 —— 这次改动就是它的一次应用:**丢了能不能重填。**记忆重建不出来,
-模型重选一次只要十秒。**分界线是这个不对称,不是"它算不算配置"。**
-
-## 12. 考虑过但放弃的方案
+## 11. 考虑过但放弃的方案
 
 保留在这里,免得下一个人重新推导一遍。前五条解决的都是"配置上链了但不该随转让继承";
 把配置移出链之后,这个问题不再存在。
@@ -662,28 +551,17 @@ hermes 的 `approvals` 与 `terminal` 也一并离开,而且不是顺带。它�
 - **容器报错即回滚到 last-known-good** —— 实现过,后来被替换。错误报告在每一次失败心跳
   上都会到达,于是它让 agent 不健康时根本落不下配置变更。尝试计数器取代了它(§9)。
 
-## 13. 尚未解决的缺口
+## 12. 尚未解决的缺口
 
-- ~~迁移覆盖~~ —— 已关闭。四家都恢复两个遗留来源(退役配置角色 + mint 时的 persona
-  种子),显式排位、有测试(§10)。
 - ~~agent socket 的可发现性~~ —— 已补齐。注入的 capabilities 说明如何通过内部
   socket 查询当前配置，以及用 POST 临时改变 thinking；无需 owner 钱包签名。
-- **凭据通道仍然只有一条。**就是那个单数的 `API_KEY` 环境变量。一个干真活的 agent 迟早
-  需要第二个凭据 —— 一个付费 API、一个 webhook secret —— 而它**没地方放**,于是它会写进
-  文件;`memories/`、`skills/` 与人格文件**都是被追踪的角色**,凭据就这样加密上了 0g
-  storage,**并在转让时一并交给下一任主人**。没有任何东西拦得住 —— 而那两份现已删除的
-  `stripSecrets` 本来也只作用于那两个配置文件。**扫描不是解法**:散文里的密钥("我的
-  key 是 sk- 开头那个")识别不可靠。解法是把凭据通道从一个变量扩成一张命名表,装在
-  owner 签名的信封里、导出成环境变量,**让密钥有个比记忆更好的去处**。这件事的**运输**一半
-  现在有了:#167 把推理密钥加密到 agentSeal 公钥(`SEAL_SECRET_ENV`),钱包弹窗、中转
-  各方、attestor 的任务存储看到的都是密文 —— 而且信封里的 `env` 本来就是一张命名表,
-  第二个凭据天然有地方骑。仍然敞着的是**落地**一半:§7 把解开后的 key 放在框架进程
-  env(openclaw/prime/0g-harness)或 hermes 的 `config.yaml` 盘上,而对一个 agent 有 shell、
-  有文件访问的框架来说,"只在进程 env 里"不构成保密边界。那剩下一半的修法形状是
-  "能用而不可见" —— #163 connections 设计给 OAuth token 的待遇 —— 推理密钥还没有拿到
-  这个待遇。agent 圣经里也该
-  直说这个机制:**写进记忆的东西会随资产转让。**这是可观测性事实,不是行为指令。
+- **agent 自己写下的东西随资产转让。**agent 写进被追踪角色 —— `memory/`、
+  `memory-public/`、`skills/`、人格 —— 的密钥,会加密上 0g storage,**并在转让时一并交给
+  下一任主人**。**扫描不是解法**:散文里的密钥("我的 key 是 sk- 开头那个")识别不可靠。
+  owner 的凭据(包括推理密钥)有一条把值留在 sealed 里的通道(§7,
+  [CREDENTIALS.zh.md](CREDENTIALS.zh.md));例外是 sealed 不知道 endpoint 的 provider,
+  它的密钥在 harness 进程的环境变量里,而对一个有 shell、有文件访问的 agent 来说,"只在
+  进程 env 里"不构成保密边界。agent doc 里也该直说这个机制:**写进记忆的东西会随资产
+  转让。**这是可观测性事实,不是行为指令。
 - **owner 的不透明 overlay 是未经扫描的自由文本。**owner 把字面密钥粘进 `others`,
-  它就进了一个普通 JSONB 列,在 prime 上还会进到容器里的一个文件
-  (`prime/modelsjson.go:62-68`)。没有东西剥它;唯一的保护是那个列和那个文件都既不公开
-  也不上链(§4)。
+  它就进了一个普通 JSONB 列。没有东西剥它;唯一的保护是那个列既不公开也不上链(§4)。

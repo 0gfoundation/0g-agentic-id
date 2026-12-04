@@ -179,9 +179,8 @@ impl SandboxEnvelope {
 // `image`) live at the top level — they feed both the ERC-8004 metadata
 // entries and the off-chain AgentCard JSON (which the attestor uploads to
 // OSS and writes into ERC-721 `tokenURI`). Private runtime data lives in
-// `i_data`. v0 always overwrites the user's `i_data` with the OpenClaw
-// profile defaults (2 entries: `role="framework"` + `role="persona"`)
-// so there's always ≥1 IntelligentData on chain.
+// `i_data`, which the owner supplies whole (the SDK's default is the
+// `persona` seed alone), so there's always ≥1 IntelligentData on chain.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeployRequest {
     pub idempotency_key: String,
@@ -209,13 +208,11 @@ pub struct DeployRequest {
 
     /// The agent's complete iData, exactly as it will be encrypted and
     /// minted (WYSIWYS: what the owner signs is what gets sealed — the
-    /// attestor synthesizes NOTHING). Must contain a `role="framework"`
-    /// binding entry whose `name` is validated against
-    /// `Config.frameworks` (by name) before the irreversible mint; every
-    /// other role is opaque to the attestor. Clients that want the old
-    /// "just name + description" ergonomics use the SDK's
-    /// `defaultIData()` helper, which builds the same two entries the
-    /// server used to synthesize.
+    /// attestor synthesizes NOTHING). Every role is opaque to the attestor
+    /// except a `role="framework"` entry, which, when present, must name
+    /// the framework the deploy runs on (`i_data_validate::deploy_framework`,
+    /// LEGACY(framework-migration)). The SDK's `defaultIData()` builds the
+    /// `persona` seed from a name and description.
     #[serde(default)]
     pub i_data: Vec<IDataInput>,
 
@@ -1638,8 +1635,8 @@ pub enum JobPayload {
     Deploy {
         seal_id: SealId,
         owner: Address,
-        /// Complete, owner-signed iData — validated at the deploy edge
-        /// (framework binding present + supported); the worker encrypts
+        /// Complete, owner-signed iData — checked at the deploy edge
+        /// (`i_data_validate::deploy_framework`); the worker encrypts
         /// and mints it verbatim (WYSIWYS, no synthesis).
         i_data: Vec<IDataInput>,
         /// Public display fields propagated from `DeployRequest`. The worker

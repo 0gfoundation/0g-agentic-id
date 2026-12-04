@@ -5,8 +5,8 @@
 //
 //   • serve-proof / say-hi   — sayHi() fetches /hello, verifies the
 //                              X-Agent-Proof against chain
-//   • data tracking          — intelligentDatasOf() snapshot; the
-//                              framework binding must always be present
+//   • data tracking          — intelligentDatasOf() snapshot; no
+//                              framework role on chain
 //   • recovery / reload      — reset() recreates the container; the agent
 //                              must come back with the SAME identity and
 //                              the same on-chain iData (reads chain, not a
@@ -92,11 +92,11 @@ const roles = (idatas) => idatas.map((d) => { try { return JSON.parse(d.dataDesc
     !!proof?.validator && proof.validator.toLowerCase() === String(cfg.verified_feedback_addr).toLowerCase(),
     `envelope=${proof?.validator} config=${cfg.verified_feedback_addr}`);
 
-  // ── data tracking + binding-persistence invariant ─────────────────────
+  // ── data tracking ─────────────────────────────────────────────────────
   const before = await ai.agent.intelligentDatasOf(AGENT_ID);
   const rolesBefore = roles(before);
   check('iData tracking reads roles', rolesBefore.length > 0, rolesBefore.join(','));
-  check('framework binding present on chain', rolesBefore.includes('framework'),
+  check('no framework role on chain (0g-harness declares none)', !rolesBefore.includes('framework'),
     'roles=' + rolesBefore.join(','));
 
   // ── recovery / reload: reset → recreate → same identity, same iData ───
@@ -123,8 +123,6 @@ const roles = (idatas) => idatas.map((d) => { try { return JSON.parse(d.dataDesc
   check('same on-chain iData after reset (reloads chain, not stale)',
     JSON.stringify(rolesAfter) === JSON.stringify(rolesBefore),
     `before=[${rolesBefore}] after=[${rolesAfter}]`);
-  check('framework identity survives reset', rolesAfter.includes('framework'),
-    'roles=' + rolesAfter.join(','));
 
   // re-verify serve-proof after recreate (agentSeal identity preserved), from
   // the refreshed URL — and via the domain-aware verifyProof (see above).

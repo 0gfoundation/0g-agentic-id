@@ -102,8 +102,8 @@ func (s *Server) handleAgentLogHTML(w http.ResponseWriter, r *http.Request) {
 }
 
 // parseLine splits the leading timestamp prefix from the rest and picks
-// a CSS class for the body. Lines without a timestamp (e.g. openclaw's
-// own log) render with an empty ts column.
+// a CSS class for the body. Lines without a timestamp (e.g. the
+// framework's own log) render with an empty ts column.
 func parseLine(line string) hexLine {
 	var ts, body string
 	if m := tsPrefix.FindStringSubmatchIndex(line); m != nil {
@@ -204,8 +204,6 @@ func classifyLine(body string) string {
 		return "watcher"
 	case strings.HasPrefix(trim, "manager:"):
 		return "manager"
-	case strings.HasPrefix(trim, "openclaw"):
-		return "openclaw"
 	case strings.HasPrefix(trim, "bootstrap[") ||
 		strings.HasPrefix(trim, "bootstrap:") ||
 		strings.HasPrefix(trim, "ALL DONE"):
@@ -257,7 +255,6 @@ header .meta { color: var(--muted); font-size: 11px; font-family: var(--sans); f
 .row.drift .body { color: var(--p); }
 .row.watcher .body { color: var(--muted); }
 .row.manager .body { color: var(--orange); }
-.row.openclaw .body { color: var(--blue); }
 .row.boot .body { color: var(--text); font-family: var(--sans); font-weight: 600; }
 a.hex { color: var(--pd); text-decoration: none; border-bottom: 1px dashed oklch(72% 0.22 310 / 0.5); transition: background 120ms ease, border-color 120ms ease; padding: 0 1px; border-radius: 2px; }
 a.hex:hover { background: var(--pbg); border-bottom-color: var(--p); }

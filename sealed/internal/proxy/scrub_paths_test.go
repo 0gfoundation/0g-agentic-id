@@ -1,13 +1,10 @@
 package proxy
 
 import (
-	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"seal-verify/internal/state"
 )
@@ -36,39 +33,6 @@ func TestUpgradeHeadersDoNotSkipScrub(t *testing.T) {
 	s.handleProxy(w, r)
 	if strings.Contains(w.Body.String(), value) || strings.Contains(w.Header().Get("X-Debug"), value) {
 		t.Fatalf("HTTP %d: the value left unscrubbed: body %s, header %q", w.Code, w.Body.String(), w.Header().Get("X-Debug"))
-	}
-}
-
-// A value the model streams in two deltas is whole only in the stored
-// output_text of the synthesized /v1/responses, which is scrubbed as such.
-func TestSynthStoredResultScrubbedWhole(t *testing.T) {
-	const value = "ghp_the_value_itself_0123456789"
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", value[:12])
-		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", value[12:])
-		fmt.Fprint(w, "data: [DONE]\n\n")
-	}))
-	defer up.Close()
-	s := &Server{synth: newSynthHub(), adapter: &synthFakeAdapter{token: "tok"}}
-	s.SetScrubber(scrubValues{value})
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { s.handleSynthResponses(w, r, up.URL) }))
-	defer ts.Close()
-	resp, err := synthPost(t, ts.URL+"/v1/responses", "tok", `{"input":"hi"}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var snap map[string]any
-	_ = json.NewDecoder(resp.Body).Decode(&snap)
-	resp.Body.Close()
-	id, _ := snap["id"].(string)
-	deadline := time.Now().Add(5 * time.Second)
-	for snap["status"] != "completed" && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-		snap = synthGetJSON(t, ts.URL+"/v1/responses/"+id)
-	}
-	if out, _ := snap["output_text"].(string); strings.Contains(out, value) {
-		t.Fatalf("stored result holds the value: %q", out)
 	}
 }
 

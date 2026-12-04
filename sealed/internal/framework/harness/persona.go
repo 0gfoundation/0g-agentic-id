@@ -16,16 +16,15 @@ import (
 // role="APPEND_SYSTEM.md" — the owner persona, and the mint-time `persona`
 // seed's destination.
 //
-// DSH has no native "append this file to my system prompt" convention the
-// way prime-agent's DefaultResourceLoader does — its own `persona` concept is
-// a config VALUE inside the plugin composition (dsh-system-prompt's `persona`
-// field), which is per-boot platform structure the harness authors, not
-// agent-owned state. So this role's bytes reach the model through the
-// harness's own code: the persona slot it fills at boot from the file
-// SEAL_PERSONA_PATH names (spawn.go), the system prompt the sealed platform
-// doc also rides — never a file DSH itself reads. Consequence: like prime-agent's APPEND_SYSTEM.md, this
-// role needs no marker stripping, because nothing platform-authored ever
-// shares its bytes.
+// DSH has no native "append this file to my system prompt" convention — its
+// own `persona` concept is a config VALUE inside the plugin composition
+// (dsh-system-prompt's `persona` field), which is per-boot platform
+// structure the harness authors, not agent-owned state. So this role's
+// bytes reach the model through the harness's own code: the persona slot it
+// fills at boot from the file SEAL_PERSONA_PATH names (spawn.go), the system
+// prompt the sealed platform doc also rides — never a file DSH itself reads.
+// Consequence: this role needs no marker stripping, because nothing
+// platform-authored ever shares its bytes.
 
 // evoAppendSystem returns the persona file's bytes verbatim. Missing or empty
 // file → nil, matching Defaults so an absent persona produces no chain entry.
@@ -138,19 +137,15 @@ func (a *Adapter) handleLegacyPersona(plaintext []byte) error {
 
 // seedFromPersona REPORTS the mint-time pin to the platform
 // (framework.LegacySettingsSeeder → report.SeedSettings), closing the gap the
-// settings migration left: attestor mints exactly two iData roles, `framework`
-// and `persona`, so an agent minted before the channel that never committed
+// settings migration left: an agent minted before the channel that never committed
 // drift carries its pin HERE and nowhere else — the retired settings.yaml role
 // settings.go recovers from only exists on chain after a drift commit. For
 // 0g-harness an unrecovered pin is an outage, not a degradation: Start hard-fails without
 // one (spawn.go), and the pre-migration code booted these agents fine.
 //
-// The pin is deliberately NOT written into a settings.yaml on disk. It used to
-// be, and that translation was itself the fix for a live bug (prime-agent's
-// agent 271: the seed leaves the chain at the first drift commit and an
-// in-memory pin died with it) — but the durable home is the owner's document
-// now, and a second on-disk source of truth is the ambiguity that bug was
-// made of.
+// The pin is deliberately NOT written into a settings.yaml on disk: its
+// durable home is the owner's document, and a second on-disk source of truth
+// would make the two ambiguous.
 //
 // The provider is carried VERBATIM: the seed records what the owner picked
 // ("0g-compute" for a routed model), which is already the spelling
