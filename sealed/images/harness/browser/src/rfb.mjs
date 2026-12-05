@@ -35,8 +35,9 @@ export function wsReader(onFrame, max = 1 << 20) {
 }
 
 // Client-to-server RFB 3.8, read message by message while a box-only hand-off
-// is on: the pointer is clamped into the box and loses its wheel and extra
-// buttons, update requests are cut to the box (so no pixels outside it are
+// is on: the pointer is clamped into the box and keeps only its left button
+// (the right one opens Chromium's context menu, which acts on the whole tab;
+// the middle one pastes or opens links), update requests are cut to the box (so no pixels outside it are
 // ever sent), keys / clipboard / resizes are dropped, and anything this does
 // not know ends the stream. Only RFB 3.8 with no security, and no extended
 // mouse buttons (taken out of the encodings the client offers), so that its
@@ -99,7 +100,7 @@ export function rfbFilter(box, write, onInput = () => {}) {
         if (t === 4 || t === 5) onInput()
         if (t === 5) {
           const r = box().rect
-          m[1] &= 0x07
+          m[1] &= 0x01 // the left button alone
           m.writeUInt16BE(clamp(m.readUInt16BE(2), r.x, r.x + r.w - 1), 2); m.writeUInt16BE(clamp(m.readUInt16BE(4), r.y, r.y + r.h - 1), 4)
           write(m)
         } else if (t === 3) { sync(); write(request(m[1] === 1)) }

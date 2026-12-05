@@ -20,9 +20,22 @@ function signSock(method, path, body) {
 
 let ours = false
 // -> true when registered (false: no sign socket, the page is reachable only inside the sandbox).
+// Checked on every use and while the link lasts (owner.mjs): the agent's own
+// registration (seal_register_service) replaces the whole list and may leave
+// these out, so they are put back when any is missing; the others are kept.
 export async function registerServices(port, vnc) {
   const backend = `http://127.0.0.1:${port}`
-  const mine = [
+  const mine = ourServices(backend, vnc)
+  const cur = await signSock('GET', '/services')
+  if (!cur) return false
+  const listed = cur.services || []
+  if (mine.every((m) => listed.some((e) => e.path === m.path && e.method === m.method && e.backend === m.backend))) { ours = true; return true }
+  await signSock('POST', '/services', { services: [...listed.filter((e) => !e.path.startsWith(ROUTE)), ...mine] })
+  ours = true
+  return true
+}
+export function ourServices(backend, vnc) {
+  return [
     { path: ROUTE, method: 'GET', description: 'The owner\'s page for this agent\'s browser (standby, human checks, hand-offs)', backend },
     { path: ROUTE + '/state', method: 'GET', description: 'Owner\'s page state', backend },
     { path: ROUTE + '/input', method: 'POST', description: 'Owner\'s page input', backend },
@@ -30,11 +43,6 @@ export async function registerServices(port, vnc) {
     { path: ROUTE + '/events', method: 'GET', description: 'Owner\'s page events', backend },
     ...(vnc ? [{ path: ROUTE + '/ws', method: 'GET', description: 'Owner\'s page live view', backend }] : []),
   ]
-  const cur = await signSock('GET', '/services')
-  if (!cur) return false
-  await signSock('POST', '/services', { services: [...(cur.services || []).filter((e) => !e.path.startsWith(ROUTE)), ...mine] })
-  ours = true
-  return true
 }
 export async function unregisterServices() {
   if (!ours) return

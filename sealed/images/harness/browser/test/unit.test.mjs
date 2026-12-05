@@ -5,7 +5,7 @@ import { rfbFilter, wsAccept, wsFrame, wsReader } from '../src/rfb.mjs'
 import { SUSPECT_TEXT, labelOf, pageKey, providerOf, regionOf, suspectShows } from '../src/checks.mjs'
 import { abiString, agentIdFromProofHeader, snapshotRow } from '../src/identity.mjs'
 import { SAVED_MAX, covers, coversCookie, filterState, renewedState } from '../src/sessions.mjs'
-import { deadline, readLink, writeLink } from '../src/owner.mjs'
+import { clipAt, deadline, readLink, writeLink } from '../src/owner.mjs'
 import { currentTabUrl, pickAgentPage } from '../src/cdp.mjs'
 import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -31,6 +31,16 @@ test('rfb filter: handshake passes, pointer is clamped into the box and loses it
   assert.equal(out.length, 2)
   assert.deepEqual([out[0][1], out[0].readUInt16BE(2), out[0].readUInt16BE(4)], [1, 150, 220])
   assert.deepEqual([out[1][1], out[1].readUInt16BE(2), out[1].readUInt16BE(4)], [1, 399, 200]) // wheel bit gone, clamped to the box edge
+})
+test('rfb filter: the right and middle buttons never reach the browser', () => {
+  const { f, out } = filterWith({ x: 100, y: 200, w: 300, h: 80 })
+  f.push(hello); out.length = 0
+  f.push(Buffer.concat([pointer(0x04, 150, 220), pointer(0x02, 150, 220), pointer(0x07, 150, 220)]))
+  assert.deepEqual(out.map((m) => m[1]), [0, 0, 1])
+})
+test('a screenshot of a check on a scrolled page clips the box where the document has it', () => {
+  assert.deepEqual(clipAt({ x: 10, y: 20, w: 300, h: 80 }, { pageX: 0, pageY: 1200 }), { x: 10, y: 1220, width: 300, height: 80, scale: 1 })
+  assert.deepEqual(clipAt({ x: 10, y: 20, w: 300, h: 80 }, {}), { x: 10, y: 20, width: 300, height: 80, scale: 1 })
 })
 test('rfb filter: keys are dropped, update requests are cut to the box', () => {
   const { f, out } = filterWith({ x: 100, y: 200, w: 300, h: 80 })
