@@ -112,6 +112,17 @@ export function mergedRoleHashes(entries: ReadonlyArray<{ dataDescription: strin
   return entries.filter((e) => MERGED_ROLES.includes(roleOf(e.dataDescription))).map((e) => e.dataHash);
 }
 
+/** LEGACY(framework-migration): the roles only a retired framework has
+ *  (sealed legacy.FrameworkOf). */
+const RETIRED_FRAMEWORK_ROLES = ['workspace/', 'workspace/skills/', 'workspace/canvas/', 'openclaw.json', 'SOUL.md', 'memories/', 'config.yaml', 'harness_state.json', 'models.json'];
+
+/** LEGACY(framework-migration): whether these iData entries are an agent's on
+ *  a retired framework (openclaw, hermes, prime-agent): its own roles among
+ *  them. Such an agent at its mint is no base for its 0g-harness files. */
+export function mintedOnRetiredFramework(entries: ReadonlyArray<{ dataDescription: string }>): boolean {
+  return entries.some((e) => RETIRED_FRAMEWORK_ROLES.includes(roleOf(e.dataDescription)));
+}
+
 /** An iData entry's role from its dataDescription JSON; '' when it has none. */
 function roleOf(description: string): string {
   try {

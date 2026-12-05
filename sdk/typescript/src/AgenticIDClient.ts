@@ -15,10 +15,10 @@ import { agenticIDAbi, cloneGateAbi, standardCloneAuthorizerAbi } from './abi';
 import { RECEIPT_WAIT } from './constants';
 import { requireWallet, type Ctx } from './context';
 import { isContractRevert } from './viemErrors';
-import { findMintBlock, mergedRoleHashes, upstreamDigest } from './UpstreamMerge';
+import { findMintBlock, mergedRoleHashes, mintedOnRetiredFramework, upstreamDigest } from './UpstreamMerge';
 
 /** Agents' iData digests at their mint block (AgenticIDClient.mintDigest), per chain, contract and agent. */
-const mintDigests = new Map<string, Hash>();
+const mintDigests = new Map<string, Hash | null>();
 /** When a mint digest could not be read, per key: not tried again for MINT_DIGEST_RETRY_MS. */
 const mintDigestFailures = new Map<string, number>();
 const MINT_DIGEST_RETRY_MS = 10 * 60_000;
@@ -142,7 +142,10 @@ export class AgenticIDClient {
    * history; null when the RPC cannot serve it. Kept for the process: it
    * never changes. A read that failed is not tried again for ten minutes
    * (an RPC without history fails the same way, after a head read and a
-   * search), so a session entry does not pay for it each time.
+   * search), so a session entry does not pay for it each time. An agent
+   * minted on a retired framework (its roles at mint are openclaw's, hermes's
+   * or prime-agent's), converted to 0g-harness since, has none either: its
+   * 0g-harness files did not exist at its mint (null, kept).
    */
   async mintDigest(agentId: bigint): Promise<Hash | null> {
     const key = `${this.ctx.chain?.id ?? 0}:${this.address}:${agentId}`;
@@ -154,7 +157,7 @@ export class AgenticIDClient {
       const head = await this.blockNumber();
       const mint = await findMintBlock(head, (b) => this.existsAt(agentId, b));
       const atMint = await this.intelligentDatasOfAt(agentId, mint);
-      const digest = upstreamDigest(mergedRoleHashes(atMint)).toLowerCase() as Hash;
+      const digest = mintedOnRetiredFramework(atMint) ? null : (upstreamDigest(mergedRoleHashes(atMint)).toLowerCase() as Hash);
       mintDigests.set(key, digest);
       mintDigestFailures.delete(key);
       return digest;

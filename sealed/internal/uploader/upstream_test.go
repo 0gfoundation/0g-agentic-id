@@ -136,3 +136,50 @@ func TestApplyWith_FirstRecordAndRefusals(t *testing.T) {
 		t.Fatalf("upstream = %q", got)
 	}
 }
+
+// A merge whose commit's outcome is unknown has the commits after it carry
+// its record (CarryUpstream): the watcher's drift commit of the merged files
+// names the new record, not the one before the merge; once the chain names
+// it, commits carry the chain's entry again. A commit with a record of its
+// own drops the carried one.
+func TestApply_CarriesAPendingMergesRecord(t *testing.T) {
+	h := upstreamHarness(t)
+	ctx := context.Background()
+	digest := "0x" + string(bytes.Repeat([]byte("ef"), 32))
+	pending := &UpstreamCommit{Plaintext: []byte(`{"v":1,"merge":"m2"}`), Source: "9", Digest: digest, Merge: "m2"}
+	h.up.CarryUpstream(pending)
+
+	h.stubLeafRole("framework", []byte("fw-merged"))
+	if err := h.up.Apply(ctx, h.plaintexts()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if got := h.decryptRole(t, UpstreamRole); !bytes.Equal(got, pending.Plaintext) {
+		t.Fatalf("the drift commit named %q, not the pending merge's record", got)
+	}
+	carriedEntry := h.findRoleOnChain(t, UpstreamRole)
+	if !bytes.Contains([]byte(carriedEntry.DataDescription), []byte(`"merge":"m2"`)) {
+		t.Fatalf("description %s", carriedEntry.DataDescription)
+	}
+	// The chain names it now: the entry is carried as it is.
+	h.stubLeafRole("framework", []byte("fw-3"))
+	if err := h.up.Apply(ctx, h.plaintexts()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if h.findRoleOnChain(t, UpstreamRole) != carriedEntry {
+		t.Fatal("the upstream entry was rebuilt after the chain named it")
+	}
+	// A commit with a record of its own drops a carried one.
+	h.up.CarryUpstream(&UpstreamCommit{Plaintext: []byte(`{"v":1,"merge":"m3"}`), Source: "9", Digest: digest, Merge: "m3"})
+	own := &UpstreamCommit{Plaintext: []byte(`{"v":1,"merge":"m4"}`), Source: "9", Digest: digest, Merge: "m4"}
+	h.stubLeafRole("framework", []byte("fw-4"))
+	if err := h.up.ApplyWith(ctx, h.plaintexts(), own); err != nil {
+		t.Fatalf("ApplyWith: %v", err)
+	}
+	h.stubLeafRole("framework", []byte("fw-5"))
+	if err := h.up.Apply(ctx, h.plaintexts()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if got := h.decryptRole(t, UpstreamRole); !bytes.Equal(got, own.Plaintext) {
+		t.Fatalf("upstream = %q, want the last merge's record", got)
+	}
+}

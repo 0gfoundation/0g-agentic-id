@@ -91,6 +91,7 @@ func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed frame
 			f, err := upload.CommitFunds(ctx, p)
 			return f, p, err
 		},
+		Carry:          upload.CarryUpstream,
 		RestartHarness: restartHarness,
 	}
 	if b, ok := any(adapter).(framework.BusyReporter); ok {

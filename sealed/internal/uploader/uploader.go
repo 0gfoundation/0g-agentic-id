@@ -107,6 +107,11 @@ func rootOf(desc string) ([32]byte, error) {
 // once at startAgent time after bootstrap has resolved agentID + the chain
 // client is dialed; subsequent watcher ticks reuse it.
 type Uploader struct {
+	// carry is the upstream record commits carry until the chain names it
+	// (CarryUpstream).
+	carryMu sync.Mutex
+	carry   *UpstreamCommit
+
 	adapter       Adapter
 	agent         *state.Agent
 	chain         ChainClient

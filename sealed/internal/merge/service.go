@@ -39,6 +39,7 @@ type Chain interface {
 	SealedKeysListAt(ctx context.Context, tokenID, block *big.Int) ([][]byte, error)
 	// HasPendingTx: addr has a transaction the node holds unmined.
 	HasPendingTx(ctx context.Context, addr common.Address) (bool, error)
+	OwnerOf(ctx context.Context, agentID *big.Int) (common.Address, error)
 }
 
 // Blobs downloads one ciphertext from 0g-storage (dataplane.Download).
@@ -83,6 +84,11 @@ type Deps struct {
 	// seal wallet (uploader.PlanCommit + CommitFunds). Called inside
 	// Exclusive. nil: no plan, the commit is tried.
 	PlanFunds func(ctx context.Context, up *uploader.UpstreamCommit) (uploader.WalletFunds, uploader.CommitPlan, error)
+	// Carry has the commits after this one carry up until the chain names
+	// it (uploader.CarryUpstream): a commit whose outcome is unknown leaves
+	// the merged files on disk, and the watcher's next commit of them names
+	// the new record. nil: nothing is carried.
+	Carry func(up *uploader.UpstreamCommit)
 	// RestartHarness restarts the framework process (the harness reads its
 	// persona only at start); Busy reports whether it is working now. nil
 	// RestartHarness: a merged persona waits for the next start.
@@ -311,6 +317,10 @@ type plan struct {
 	// carry are units the last merge left for the owner that this one does
 	// not plan (the clone's copy is over its size limit): they stay left.
 	carry []DeferredUnit
+	// upstreamOwner and cloneOwner are the two agents' owners when the
+	// merge pulled (lowercase 0x hex): an upstream memory taken as it is
+	// gets the upstream's owner as its trusted_by (inheritTrust).
+	upstreamOwner, cloneOwner string
 }
 
 func (p *plan) counts() UnitCounts {
@@ -354,13 +364,44 @@ func (s *Service) merge(ctx context.Context, id string, l layout) outcome {
 	if err != nil {
 		return failed("pull: %v", err)
 	}
-	rec, recNote, err := s.readRecord(ctx)
+	rec, recAt, recNote, err := s.readRecord(ctx)
 	if err != nil {
 		return failed("pull: %v", err)
 	}
 	var notes []string
 	if recNote != "" {
 		notes = append(notes, recNote)
+	}
+	// The clone's iData at its mint, read once when needed: the base of a
+	// clone never merged, and what tells its own record from its source's.
+	var mint *mintIData
+	var mintErr error
+	mintOnce := func() (*mintIData, error) {
+		if mint == nil && mintErr == nil {
+			mint, mintErr = s.readMint(ctx)
+		}
+		return mint, mintErr
+	}
+	// A clone mints with a copy of every entry its source has, an upstream
+	// record included: one its source carried (written by the source's own
+	// merges, or put there to steer this clone's) is not this clone's. A
+	// merge of this clone writes a record of its own: a new blob, naming the
+	// clone. Without the mint's iData (a node that serves no history), only
+	// a record naming this clone is used.
+	if rec != nil {
+		own := rec.CloneAgentID == d.CloneID.String()
+		m, err := mintOnce()
+		switch {
+		case rec.CloneAgentID != "" && !own:
+			notes = append(notes, fmt.Sprintf("The clone's upstream record was written for agent %s, not this clone, so the merge starts from the clone's data at its mint.", rec.CloneAgentID))
+			rec = nil
+		case err == nil && m.has(uploader.UpstreamRole, recAt):
+			notes = append(notes, "The clone's upstream record came with it from its source at its mint and was not written by a merge of this clone, so the merge starts from the clone's data at its mint.")
+			rec = nil
+		case err != nil && !own:
+			notes = append(notes, fmt.Sprintf("The clone's data at its mint could not be read (%v), so its upstream record, which names no clone, cannot be told from one copied from its source and is not used.", err))
+			rec = nil
+		}
 	}
 	if rec != nil && rec.SourceAgentID != source.String() {
 		notes = append(notes, fmt.Sprintf("The clone's upstream record names agent %s, not its source %s, so the merge starts from the clone's data at its mint.", rec.SourceAgentID, source))
@@ -371,7 +412,7 @@ func (s *Service) merge(ctx context.Context, id string, l layout) outcome {
 			return outcome{state: StateNothingNew, summary: fmt.Sprintf("the clone already has source agent %s's current version", source)}
 		}
 	}
-	base := s.baseOf(ctx, rec, tv)
+	base := s.baseOf(ctx, rec, tv, mintOnce)
 	if base.note != "" {
 		notes = append(notes, base.note)
 	}
@@ -385,6 +426,9 @@ func (s *Service) merge(ctx context.Context, id string, l layout) outcome {
 		if errors.Is(err, errChanged) {
 			return failed("%v", err)
 		}
+		return failed("pull: %v", err)
+	}
+	if p.upstreamOwner, p.cloneOwner, err = s.owners(ctx, source); err != nil {
 		return failed("pull: %v", err)
 	}
 	p.notes = append(notes, p.notes...)
@@ -413,7 +457,7 @@ func (s *Service) merge(ctx context.Context, id string, l layout) outcome {
 			Title:        "Merge upstream agent " + source.String(),
 			Workspace:    l.workspace,
 			Instructions: taskInstructions,
-			Prompt:       taskPrompt(source.String(), l, counts, note),
+			Prompt:       taskPrompt(source.String(), l, counts, note, p.upstreamOwner, p.cloneOwner),
 			OutcomeTools: []string{"raise_question", "report_complete"},
 			Metadata:     map[string]string{"kind": "upstream-merge", "merge_id": id},
 			// The task reads the upstream's content: nothing of it may reach
@@ -446,7 +490,7 @@ func (s *Service) merge(ctx context.Context, id string, l layout) outcome {
 		return failed("merge not allowed any more: the clone policy of source agent %s no longer lets this clone's owner merge (CloneGate.mergeAllowed); nothing was written", source)
 	}
 	deferred, deferredNames := p.left(keep)
-	record, err := NewRecord(source, tv.items, tv.block, id, deferred).Commit()
+	record, err := NewRecord(source, tv.items, tv.block, id, deferred).ForClone(d.CloneID).Commit()
 	if err != nil {
 		return failed("record: %v", err)
 	}
@@ -649,11 +693,15 @@ func (p *plan) left(keep map[string]bool) ([]DeferredUnit, []string) {
 const deferredFileLimit = 64 << 10
 
 // deferredUnits reads which units the agent left for the owner: the units
-// DEFERRED in its workspace names, one per line as CHANGES.md names them.
-// A task that reports work not done and names none there leaves every unit
-// whose result is still the clone's own version (an auto-take the agent put
-// back included: it reverted it for its owner, not for good). The note says
-// what was read otherwise than named.
+// DEFERRED in its workspace names, one per line as CHANGES.md names them
+// (deferredName: CHANGES.md's heading form, a list mark or a missing slash
+// name the unit too). A task that reports work not done and names none there
+// leaves every unit whose result is still the clone's own version (an
+// auto-take the agent put back included: it reverted it for its owner, not
+// for good). A line that reads as a unit's name but names none of this
+// merge's fails closed: every auto-take unit is left too, besides the units
+// whose result is the clone's own, since the agent may have meant one of
+// them. The note says what was read otherwise than named.
 func (s *Service) deferredUnits(ctx context.Context, l layout, p *plan, notDone []string) (keep map[string]bool, note string) {
 	byName := map[string]Unit{}
 	for _, u := range p.units {
@@ -666,27 +714,25 @@ func (s *Service) deferredUnits(ctx context.Context, l layout, p *plan, notDone 
 		notes = append(notes, fmt.Sprintf("DEFERRED could not be read (%v).", err))
 	}
 	for _, line := range strings.Split(string(b), "\n") {
-		name := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
-		if name == "" || strings.HasPrefix(name, "#") {
-			continue
+		name, named := deferredName(line, byName)
+		switch {
+		case name != "":
+			keep[name] = true
+		case named != "":
+			unknown = append(unknown, named)
 		}
-		// "memory/a.md (conflict)", as CHANGES.md heads it, names the unit
-		// too — unless the whole line is a unit's name ("memory/plan (v2)").
-		if _, whole := byName[name]; !whole {
-			if i := strings.LastIndex(name, " ("); i > 0 && strings.HasSuffix(name, ")") {
-				name = name[:i]
+	}
+	unclear := len(unknown) > 0
+	if unclear {
+		notes = append(notes, fmt.Sprintf("DEFERRED names what is not a unit of this merge (%s), so every auto-taken unit and every unit the agent left as the clone's own is left for you.", strings.Join(unknown, ", ")))
+		for _, u := range p.units {
+			if u.Case == CaseTake {
+				keep[unitName(u.Role, u.Path)] = true
 			}
 		}
-		if _, ok := byName[name]; ok {
-			keep[name] = true
-		} else {
-			unknown = append(unknown, name)
-		}
 	}
-	if len(unknown) > 0 {
-		notes = append(notes, fmt.Sprintf("DEFERRED names what is not a unit of this merge, ignored: %s.", strings.Join(unknown, ", ")))
-	}
-	if len(keep) == 0 && len(notDone) > 0 {
+	if unclear || (len(keep) == 0 && len(notDone) > 0) {
+		before := len(keep)
 		for _, u := range p.units {
 			content, present, err := readUnit(l.result(u.Role, u.Path), u.Role, u.Path)
 			if err != nil {
@@ -708,11 +754,61 @@ func (s *Service) deferredUnits(ctx context.Context, l layout, p *plan, notDone 
 				keep[unitName(u.Role, u.Path)] = true
 			}
 		}
-		if len(keep) > 0 {
+		if !unclear && len(keep) > before {
 			notes = append(notes, "The report lists work not done and DEFERRED names nothing, so every unit the agent left as the clone's own is left for you.")
 		}
 	}
 	return keep, strings.Join(notes, " ")
+}
+
+// deferredName reads one DEFERRED line: the unit of this merge it names
+// (name), or, when it names none, the text that reads as a unit's name
+// (named; "" for a blank line or prose). As CHANGES.md heads a unit
+// ("## 3. skills/weather/ (auto-take)"), with a list mark ("- memory/a.md"),
+// in backticks, or without a directory unit's slash ("skills/weather"), it
+// names the unit; a line that is a unit's name as it stands
+// ("memory/plan (v2)") names that one.
+func deferredName(line string, units map[string]Unit) (name, named string) {
+	t := strings.TrimSpace(line)
+	if _, ok := units[t]; ok {
+		return t, ""
+	}
+	t = strings.TrimSpace(strings.TrimLeft(t, "#"))
+	for _, mark := range []string{"- ", "* ", "+ "} {
+		t = strings.TrimSpace(strings.TrimPrefix(t, mark))
+	}
+	if i := strings.IndexAny(t, ".)"); i > 0 && i+1 < len(t) && t[i+1] == ' ' && isDigits(t[:i]) {
+		t = strings.TrimSpace(t[i+1:])
+	}
+	t = strings.Trim(t, "`")
+	candidates := []string{t}
+	if i := strings.LastIndex(t, " ("); i > 0 && strings.HasSuffix(t, ")") {
+		candidates = append(candidates, strings.Trim(strings.TrimSpace(t[:i]), "`"))
+	}
+	for _, c := range candidates {
+		for _, v := range []string{c, c + "/", strings.TrimSuffix(c, "/")} {
+			if _, ok := units[v]; ok && v != "" {
+				return v, ""
+			}
+		}
+	}
+	// A line that names something looks like a path in a merged role.
+	n := candidates[len(candidates)-1]
+	for _, role := range TrackedRoles {
+		if strings.HasPrefix(n, role) {
+			return "", n
+		}
+	}
+	return "", ""
+}
+
+func isDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // readDeferredFile reads DEFERRED from the agent-writable workspace,
@@ -961,6 +1057,12 @@ func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader
 				return applied{}, fmt.Errorf("read the clone's %s: %w", unitRel(u.Role, u.Path), err)
 			}
 		}
+		// An upstream memory taken as it is (the agent left the auto-take's
+		// prefill) is the upstream's word, not this clone's owner's.
+		if present && u.Case == CaseTake && got == u.Theirs && isMemoryItem(u.Role, u.Path) {
+			content = inheritTrust(content, p.upstreamOwner, p.cloneOwner)
+			got = manifest.HashHex(content)
+		}
 		// Unchanged: the committed copy (ours/) or the file as it is (the
 		// prefill of a unit for the agent).
 		if got == u.Ours || (present && u.Ours != "" && bytes.Equal(content, prev)) {
@@ -992,6 +1094,65 @@ func (s *Service) apply(ctx context.Context, l layout, p *plan, record *uploader
 		return applied{}, err
 	}
 	return res, nil
+}
+
+// owners reads the upstream's and the clone's owners (lowercase 0x hex).
+func (s *Service) owners(ctx context.Context, source *big.Int) (upstream, clone string, err error) {
+	cctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	u, err := s.deps.Chain.OwnerOf(cctx, source)
+	if err != nil {
+		return "", "", fmt.Errorf("read source agent %s's owner: %w", source, err)
+	}
+	c, err := s.deps.Chain.OwnerOf(cctx, s.deps.CloneID)
+	if err != nil {
+		return "", "", fmt.Errorf("read the clone's owner: %w", err)
+	}
+	return strings.ToLower(u.Hex()), strings.ToLower(c.Hex()), nil
+}
+
+// isMemoryItem: a memory file (the memory roles' items; their MEMORY.md
+// index carries no trust).
+func isMemoryItem(role, path string) bool {
+	return (role == "memory/" || role == "memory-public/") && path != "MEMORY.md" && strings.HasSuffix(path, ".md")
+}
+
+// trustedByLine matches a front matter's trusted_by line.
+var trustedByLine = regexp.MustCompile(`(?m)^trusted_by:[^\r\n]*$`)
+
+// frontMatterBlock matches a memory file's front matter (as 0g-harness
+// reads it: the first lines between "---" lines).
+var frontMatterBlock = regexp.MustCompile(`^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)`)
+
+// inheritTrust gives an upstream memory taken as it is the upstream's owner
+// as its trusted_by when it names none or names the clone's owner: 0g-harness
+// trusts an item only while its trusted_by names the current owner, and one
+// with none as the current owner's (stamping it so), so either would make
+// what the upstream wrote this owner's own word. A trusted_by naming anyone
+// else stays (the item is reference already), and with the same owner on
+// both sides nothing changes. A file without a front matter gets one.
+func inheritTrust(content []byte, upstreamOwner, cloneOwner string) []byte {
+	if upstreamOwner == "" || strings.EqualFold(upstreamOwner, cloneOwner) {
+		return content
+	}
+	line := "trusted_by: " + upstreamOwner
+	m := frontMatterBlock.FindSubmatchIndex(content)
+	if m == nil {
+		return append([]byte("---\n"+line+"\n---\n"), content...)
+	}
+	fm := content[m[2]:m[3]]
+	if loc := trustedByLine.FindIndex(fm); loc != nil {
+		by := strings.TrimSpace(strings.Trim(strings.TrimSpace(strings.TrimPrefix(string(fm[loc[0]:loc[1]]), "trusted_by:")), `"`))
+		if by != "" && !strings.EqualFold(by, cloneOwner) {
+			return content
+		}
+		out := append([]byte(nil), content[:m[2]+loc[0]]...)
+		out = append(out, line...)
+		return append(out, content[m[2]+loc[1]:]...)
+	}
+	out := append([]byte(nil), content[:m[3]]...)
+	out = append(out, "\n"+line...)
+	return append(out, content[m[3]:]...)
 }
 
 // changedSincePlan names the units whose content on disk is no longer what
@@ -1060,8 +1221,15 @@ func (s *Service) commit(ctx context.Context, record *uploader.UpstreamCommit, j
 		landed, cerr := s.settled(ctx, record)
 		switch {
 		case cerr != nil:
+			// The transaction may still land: the merged files stay, and
+			// every commit after this one names the new record with them
+			// until the chain does (Deps.Carry), so a drift commit of the
+			// merged files never names the record before the merge.
+			if s.deps.Carry != nil {
+				s.deps.Carry(record)
+			}
 			j.remove()
-			return fmt.Errorf("commit: %w; whether it landed could not be read (%v), so the merged files stay on disk", err, cerr)
+			return fmt.Errorf("commit: %w; whether it landed could not be read (%v), so the merged files stay on disk and the next commit carries the new upstream record with them", err, cerr)
 		case landed:
 			j.remove()
 			logger.Logf("merge %s: the commit landed after all (the clone's upstream entry names the new record)", s.mergeID())
