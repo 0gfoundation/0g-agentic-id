@@ -331,6 +331,33 @@ func TestApply_DiskEqualsDefaults_OmitsFromChain(t *testing.T) {
 	}
 }
 
+// The framework binding equal to the adapter's default still goes on chain:
+// a sealed before 0.6.0 selects the adapter by it (keptAtDefault). The plan
+// counts its upload.
+func TestApply_FrameworkAtDefaultStaysOnChain(t *testing.T) {
+	h := newHarness(t, []framework.RoleSpec{
+		{Name: "framework", Shape: framework.Leaf},
+		{Name: "config", Shape: framework.Leaf},
+	})
+	binding := []byte(`{"name":"0g-harness","package_version":"0.2.2","schema_version":1}`)
+	h.adapter.defaults["framework"] = binding
+	h.stubLeafRole("framework", binding)
+	h.stubLeafRole("config", []byte("active-cfg"))
+	plan, err := h.up.PlanCommit(context.Background(), h.plaintexts(), nil)
+	if err != nil {
+		t.Fatalf("PlanCommit: %v", err)
+	}
+	if !plan.Send || plan.Uploads != 2 || plan.Entries != 2 {
+		t.Fatalf("plan = %+v, want both roles uploaded", plan)
+	}
+	if err := h.up.Apply(context.Background(), h.plaintexts()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if findEntry(h.chain.entries, "framework") == nil {
+		t.Fatal("the framework binding at its default value was left off chain")
+	}
+}
+
 // Legacy chain entry (role outside adapter.Roles()): wholesale replacement
 // naturally drops it on the next Apply. This is the persona → path-driven
 // migration path.

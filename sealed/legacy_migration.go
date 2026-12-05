@@ -21,8 +21,9 @@ import (
 // framework role and, when that is a retired one, converts the agent's roles
 // and returns the roles it converted. Without a framework role, a retired
 // framework's own roles name it (legacy.FrameworkOf). A role naming 0g-harness
-// or its old name dsh, or no framework at all, needs nothing: 0g-harness
-// declares no framework role, so the agent's next commit leaves it out. A role
+// or its old name dsh, or no framework at all, needs nothing. Whatever the
+// role named, the agent's next commit writes it naming 0g-harness (harness
+// binding.go). A role
 // naming any other framework stops the boot, as 0g-harness cannot read that
 // agent's data. An error stops the boot before anything is committed, so the
 // chain keeps the old roles.
@@ -66,7 +67,7 @@ func convertRetiredFramework(ctx context.Context, adapter framework.Framework, e
 	if err != nil {
 		return nil, err
 	}
-	logger.Logf("OK   converted from %s: %d roles; the first commit leaves the framework role out", from, len(converted))
+	logger.Logf("OK   converted from %s: %d roles; the first commit replaces them and writes the framework role naming %s", from, len(converted), legacy.To)
 	return converted, nil
 }
 

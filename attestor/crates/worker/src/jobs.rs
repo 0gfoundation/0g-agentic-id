@@ -1310,6 +1310,22 @@ async fn handle_resume_deploy(
                 ?seal_id,
                 "resume: container unhealthy, escalating to SandboxRecreate via attached envelope"
             );
+            // LEGACY(framework-migration): the fresh container runs 0g-harness
+            // (every create signs its image), which converts an agent recorded
+            // on a retired framework at this boot. The row records it, as
+            // /reset and /start do with the framework they carry.
+            if d
+                .framework
+                .as_deref()
+                .is_some_and(attestor_shared::retired_frameworks::is_retired)
+            {
+                ctx.deployments
+                    .set_framework(
+                        seal_id,
+                        attestor_shared::retired_frameworks::SUCCESSOR.to_string(),
+                    )
+                    .await?;
+            }
             return handle_sandbox_recreate(ctx, seal_id, env).await;
         }
         tracing::info!(
@@ -7632,6 +7648,35 @@ mod tests {
             matches!(d.container_stage, StageStatus::Submitted { .. }),
             "container stage must be Submitted after recreate"
         );
+    }
+
+    // LEGACY(framework-migration): a retry that creates a fresh container for
+    // an agent recorded on a retired framework records 0g-harness, which that
+    // container runs and converts the agent to.
+    #[tokio::test]
+    async fn resume_create_records_0g_harness_for_a_retired_framework() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            vec![artifact_with_ciphertext(0x76)],
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(43u64)),
+            None,
+        );
+        write_stub_card(&t.deployments, seal, "Sage");
+        t.deployments
+            .set_framework(seal, "openclaw".into())
+            .await
+            .unwrap();
+        handle_resume_deploy(&t.ctx, seal, Vec::new(), Some(dummy_envelope("create")))
+            .await
+            .expect("resume must Ok");
+        assert_eq!(t.sandbox.create_calls.load(Ordering::SeqCst), 1);
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert_eq!(d.framework.as_deref(), Some("0g-harness"));
     }
 
     // ── handle_sandbox_recreate phase-2 fallback ──────────────────────

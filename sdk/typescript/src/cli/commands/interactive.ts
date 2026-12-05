@@ -2673,6 +2673,17 @@ async function connectSession(s: Session, url: string): Promise<void> {
   }
 }
 
+/** LEGACY(framework-migration): the framework names GET /config offers
+ *  ([] when it cannot be read). */
+async function offeredFrameworks(attestorUrl: string): Promise<string[]> {
+  try {
+    const cfg = (await (await fetch(`${attestorUrl}/config`, { signal: AbortSignal.timeout(10_000) })).json()) as { frameworks?: { name?: unknown }[] };
+    return (cfg.frameworks ?? []).map((f) => f?.name).filter((n): n is string => typeof n === 'string');
+  } catch {
+    return [];
+  }
+}
+
 /** /config's sandbox_proxy_addr, fetched once per attestor (used to construct
  *  container URLs — the detail endpoint has no url field). */
 const proxyAddrCache = new Map<string, Promise<string | undefined>>();
@@ -4685,7 +4696,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         // reset — every agent runs on 0g-harness; one on a retired framework
         // is converted at the boot this reset starts.
         // LEGACY(framework-migration): the retired-framework note.
-        say(retiredFrameworkNote(row.framework));
+        say(retiredFrameworkNote(row.framework, await offeredFrameworks(attestorUrl)));
         const plan = await resetInferencePlan(ag, row.sealId, await readDeploymentFacts(attestorUrl, row.sealId));
         const provider = plan.provider;
         await ag.agent.assertProviderSupported(provider, { sealId: row.sealId });
@@ -6065,9 +6076,11 @@ async function failureReasonOf(attestorUrl: string, sealId: `0x${string}`): Prom
 }
 
 /** LEGACY(framework-migration): what a reset does to an agent on a retired
- *  framework, as one line; '' for any other agent. */
-export function retiredFrameworkNote(framework: string | null | undefined): string {
-  if (!framework || framework === AGENT_FRAMEWORK || framework === 'dsh') return '';
+ *  framework, as one line; '' for any other agent, and for one whose
+ *  framework the attestor still offers (`offered`, GET /config: an attestor
+ *  before 0.6.0, where the reset keeps the agent on it). */
+export function retiredFrameworkNote(framework: string | null | undefined, offered: readonly string[] = []): string {
+  if (!framework || framework === AGENT_FRAMEWORK || framework === 'dsh' || offered.includes(framework)) return '';
   return `this agent runs on ${framework}, which is retired: the reset moves it to ${AGENT_FRAMEWORK}, ` +
     'keeping its persona, memory, skills and files (other files are kept in its skills as legacy-' + framework + ')\n';
 }
@@ -6895,7 +6908,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         // Every agent runs on 0g-harness; one on a retired framework is
         // converted at the boot this reset starts.
         // LEGACY(framework-migration): the retired-framework note.
-        out(retiredFrameworkNote(s.framework));
+        out(retiredFrameworkNote(s.framework, await offeredFrameworks(s.attestorUrl)));
         const plan = await resetInferencePlan(s.ag, s.sealId, await readDeploymentFacts(s.attestorUrl, s.sealId));
         const provider = plan.provider;
         await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId });

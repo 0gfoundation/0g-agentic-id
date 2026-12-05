@@ -164,11 +164,12 @@ func TestConvertOpenclawThroughTheAdapter(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(skillsDir(), "legacy-openclaw", "SKILL.md")); err != nil {
 		t.Fatal(err)
 	}
-	// The framework role is not 0g-harness's: the first commit leaves it out.
-	for _, r := range a.Roles() {
-		if r.Name == "framework" {
-			t.Fatal("the framework role is declared, so the first commit would keep it")
-		}
+	// The first commit writes the framework role naming 0g-harness.
+	if err := a.Restore(context.Background(), "framework", []byte(`{"name":"openclaw","schema_version":1}`)); err != nil {
+		t.Fatal(err)
+	}
+	if fw, err := a.EvolutionFor(context.Background(), "framework"); err != nil || string(fw) != string(a.Defaults("framework")) {
+		t.Fatalf("framework role = %s, %v; want the 0g-harness binding", fw, err)
 	}
 }
 

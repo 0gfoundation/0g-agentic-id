@@ -4,7 +4,8 @@
 //! (sealed/internal/framework/harness/legacy), which happens at the next
 //! create of its sandbox (a reset, or a first start). Until then its
 //! deployment row names the framework its running container has; the create
-//! records 0g-harness (`/reset` and `/start` carry the framework).
+//! records 0g-harness (`/reset` and `/start` carry the framework; a `/retry`
+//! that creates a fresh container records it in the worker).
 //!
 //! Once no agent on any chain is bound to a retired framework, delete this
 //! module and every `LEGACY(framework-migration)` mark

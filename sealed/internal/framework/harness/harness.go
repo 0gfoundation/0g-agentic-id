@@ -19,6 +19,8 @@
 //
 // Role set:
 //
+//	framework       Leaf — the binding naming 0g-harness that a sealed
+//	                before 0.6.0 selects by (binding.go)
 //	APPEND_SYSTEM.md Leaf — owner persona, verbatim bytes (persona.go).
 //	                Injected by the harness into ctx.systemPrompt at boot,
 //	                NOT through any DSH-native config file — DSH's own
@@ -100,6 +102,10 @@ var (
 type Adapter struct {
 	mu sync.RWMutex
 
+	// binding is the framework role's plaintext the agent commits
+	// (binding.go).
+	binding []byte
+
 	// proc is the running harness process (nil before first Start / after
 	// Stop).
 	proc *harnessProc
@@ -170,6 +176,7 @@ func (a *Adapter) Version(ctx context.Context) (string, error) {
 
 func (a *Adapter) Roles() []framework.RoleSpec {
 	return []framework.RoleSpec{
+		{Name: frameworkRole, Shape: framework.Leaf},
 		{Name: "APPEND_SYSTEM.md", Shape: framework.Leaf},
 		{Name: "skills/", Shape: framework.DirectoryManifest},
 		{Name: "memory/", Shape: framework.DirectoryManifest},
@@ -180,6 +187,8 @@ func (a *Adapter) Roles() []framework.RoleSpec {
 // Defaults returns the canonical "empty/zero" plaintext for a role.
 func (a *Adapter) Defaults(role string) []byte {
 	switch role {
+	case frameworkRole:
+		return defaultBinding()
 	case "APPEND_SYSTEM.md":
 		return nil
 	case "skills/", "memory/", "memory-public/":
@@ -196,6 +205,8 @@ func (a *Adapter) Defaults(role string) []byte {
 // commute across roles and are idempotent per role.
 func (a *Adapter) Restore(ctx context.Context, role string, plaintext []byte) error {
 	switch role {
+	case frameworkRole:
+		return a.restoreFramework(plaintext)
 	case "APPEND_SYSTEM.md":
 		return a.restoreAppendSystem(plaintext)
 	case "skills/":
@@ -231,6 +242,8 @@ func (a *Adapter) restoreManifestDir(role, dir string, plaintext []byte) error {
 // EvolutionFor returns the role's canonical plaintext for drift detection.
 func (a *Adapter) EvolutionFor(ctx context.Context, role string) ([]byte, error) {
 	switch role {
+	case frameworkRole:
+		return a.evoFramework(), nil
 	case "APPEND_SYSTEM.md":
 		return a.evoAppendSystem()
 	case "skills/":
@@ -275,7 +288,7 @@ func (a *Adapter) CommitsPlaintext() bool { return true }
 
 // KeepsUncommitted: the persona, the skills and the memory are the agent's
 // own writing, so a boot keeps what it changed after its last commit
-// (framework.UncommittedKeeper).
+// (framework.UncommittedKeeper). The framework binding is not.
 func (a *Adapter) KeepsUncommitted(role string) bool {
 	return role == "APPEND_SYSTEM.md" || role == "skills/" || role == "memory/" || role == "memory-public/"
 }

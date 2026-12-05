@@ -149,12 +149,19 @@ export interface DefaultIDataParams {
 }
 
 /**
- * The default iData: the `persona` seed `{system_prompt, inference}`, which
- * 0g-harness takes at the agent's first boot (FRAMEWORK_ADAPTER.md §5.4).
- * Owners sign these exact bytes.
+ * The default iData: the `framework` binding naming {@link AGENT_FRAMEWORK},
+ * which a sealed before 0.6.0 selects the adapter by (an agent without one
+ * cannot boot there), and the `persona` seed `{system_prompt, inference}`,
+ * which 0g-harness takes at the agent's first boot (FRAMEWORK_ADAPTER.md
+ * §5.4). Owners sign these exact bytes.
  */
 export function defaultIData(p: DefaultIDataParams): IDataInput[] {
   return [
+    {
+      role: 'framework',
+      plaintext: { name: AGENT_FRAMEWORK, schema_version: 1 },
+      extra: {},
+    },
     {
       role: 'persona',
       plaintext: {
@@ -659,6 +666,31 @@ export class AttestorClient {
       if (entry.image) return entry.image;
     }
     return (cfg && cfg.sandbox_snapshot) || '';
+  }
+
+  /**
+   * LEGACY(framework-migration): the framework a new container of this agent
+   * runs, and its image. An attestor before 0.6.0 still offers the retired
+   * frameworks in `GET /config` (0.6.0 refuses them at startup), and the
+   * sealed it serves cannot convert an agent: an agent recorded there on a
+   * framework it still offers is created on that framework's image, as
+   * before 0.6.0. Otherwise every create runs {@link AGENT_FRAMEWORK}. The
+   * row is read only from such an attestor.
+   */
+  async createTarget(
+    sealId: `0x${string}`,
+    explicit?: string,
+    row?: Record<string, unknown>,
+  ): Promise<{ framework: string; image: string }> {
+    const cfg: any = await this.attestorConfig();
+    const offered: any[] = Array.isArray(cfg?.frameworks) ? cfg.frameworks : [];
+    if (offered.some((f) => f?.name && f.name !== AGENT_FRAMEWORK)) {
+      const r = row ?? (await this.deploymentRow(sealId, 'pick the image of its framework'));
+      const recorded = typeof r.framework === 'string' ? r.framework.trim() : '';
+      const entry = recorded && recorded !== AGENT_FRAMEWORK ? offered.find((f) => f?.name === recorded) : undefined;
+      if (entry) return { framework: recorded, image: explicit || entry.image || cfg.sandbox_snapshot || '' };
+    }
+    return { framework: AGENT_FRAMEWORK, image: await this.resolveSealedImage(explicit) };
   }
 
 
@@ -1181,8 +1213,11 @@ export class AttestorClient {
     let action: string = op;
     let resourceId = sandboxId ?? '';
     let payload: Record<string, unknown> = {};
+    let framework = AGENT_FRAMEWORK;
     if (create) {
-      const snapshot = await this.resolveSealedImage(params.sealedImage);
+      const target = await this.createTarget(params.sealId, params.sealedImage, row);
+      const snapshot = target.image;
+      framework = target.framework;
       action = 'create';
       resourceId = '';
       payload = {
@@ -1223,8 +1258,9 @@ export class AttestorClient {
       headers: { 'content-type': 'application/json' },
       // A create names the framework the new container runs, which the
       // attestor records on the agent's row: an agent recorded on a retired
-      // framework is converted at this boot.
-      body: JSON.stringify({ seal_id: params.sealId, owner: authority.owner, sandbox_envelope: envelope, ...(create ? { framework: AGENT_FRAMEWORK } : {}) }),
+      // framework is converted at this boot (from an attestor before 0.6.0
+      // it keeps its framework, createTarget).
+      body: JSON.stringify({ seal_id: params.sealId, owner: authority.owner, sandbox_envelope: envelope, ...(create ? { framework } : {}) }),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
@@ -1427,7 +1463,7 @@ export class AttestorClient {
     }
     const { account } = requireWallet(this.ctx);
     const body: Record<string, unknown> = { seal_id: params.sealId, owner: account.address };
-    const snapshot = await this.resolveSealedImage(params.sealedImage);
+    const { image: snapshot } = await this.createTarget(params.sealId, params.sealedImage);
     // LEGACY(model-key): the request copy; a key in the set reaches the
     // container through /provision.
     const env = requestKey
