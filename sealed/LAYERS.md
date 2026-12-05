@@ -391,8 +391,8 @@ boundaries.
   official changes to every other file in `src/`.
 - Dependencies are not in iData. 0g-harness's dependencies take about 165 MB
   installed, and a top-level subdirectory is uploaded as one entry.
-- 0g-harness declares no `framework` role. Which harness version runs is
-  decided by the official version (§5.3).
+- The `framework` role names 0g-harness and no version: which harness
+  version runs is decided by the official version (§5.3).
 - Initially: at mint the diff is empty and there is no harness entry; the
   agent runs the newest listed official version (§5.3). Whether a harness
   entry is used is decided by sealed when it runs, not at mint: the attestor
@@ -748,8 +748,9 @@ proofs that look the same.
 - Existing agents move to the new image at their next recreate (§3.2). A
   deployer who delists the old image hash forces the move. Persona, skills and
   settings carry over; the conversation is cleared, as in any recreate.
-- 0g-harness writes no `framework` role: an agent's next commit leaves out
-  the entry it carries.
+- 0g-harness keeps a `framework` role naming it: the binding a sealed before
+  0.6.0 selects the adapter by, so an agent moved back to an older sealed
+  still boots.
 
 ### What the image needs
 

@@ -103,9 +103,9 @@ Outside sealed:
    rebuild of any of them is a new listing.
 2. **Attestor deploy**: the deploy API is WYSIWYS — clients ship the
    agent's COMPLETE iData (the owner signs the exact minted bytes; attestor
-   synthesizes nothing). The default iData is the `persona` seed alone
-   (§5.4), built by the clients (SDK `defaultIData()`, the console's deploy
-   form). attestor records the framework on the deployment row: the first
+   synthesizes nothing). The default iData is the `framework` binding
+   naming 0g-harness and the `persona` seed (§5.4), built by the clients
+   (SDK `defaultIData()`, the console's deploy form). attestor records the framework on the deployment row: the first
    `ATTESTOR_FRAMEWORKS` entry (`deploy_framework`,
    `attestor/crates/shared/src/i_data_validate.rs`). LEGACY(framework-migration):
    an iData that carries a `framework` entry must carry exactly one, naming a
@@ -178,24 +178,26 @@ Conventions and rules:
   configuration has since changed, so a fix shipped after mint would stop
   at that copy. Rendering the configuration from the owner's settings
   document on every spawn makes the same fix reach every agent on its next
-  Start (§5.5). 0g-harness declares `APPEND_SYSTEM.md`, `skills/`,
-  `memory/` and `memory-public/` (§14), and its settings reach the harness
+  Start (§5.5). 0g-harness declares `framework`, `APPEND_SYSTEM.md`,
+  `skills/`, `memory/` and `memory-public/` (§14), and its settings reach the harness
   as process environment, not as a file.
-- **No role is reserved by the protocol.** An agent minted with a
-  `framework` entry carries it on chain until its next commit. At boot it
-  is an undeclared role, so it reaches `HandleLegacy`, which in 0g-harness
-  logs and ignores it. Its next commit leaves it out: the uploader rebuilds
-  the entry list from `Roles()`, and the contract's `update` replaces the
-  whole list (as with the `persona` seed, §5.4). An agent that never commits
-  keeps the entry, and it is ignored at every boot.
+- **The `framework` role.** 0g-harness declares it as a Leaf holding the
+  binding naming 0g-harness (`internal/framework/harness/binding.go`). This
+  sealed does not select by it; a sealed before 0.6.0 does, and takes an
+  agent without one for openclaw, so the role is what lets an agent boot on
+  an older sealed (an owner's version pick, or a delisted newer one). A
+  binding naming 0g-harness stays as the chain has it; one naming `dsh` or a
+  retired framework, or none, becomes the canonical binding the next commit
+  writes, and the uploader keeps it even at its default value
+  (`uploader.keptAtDefault`).
   LEGACY(framework-migration): first in round C, `convertRetiredFramework`
   (`sealed/legacy_migration.go`) reads the entry's `name`. None, `0g-harness`
   or its old name `dsh`: nothing to convert. `openclaw`, `hermes` or
   `prime-agent`: the agent's roles are converted at that boot
   (`internal/framework/harness/legacy`, `docs/framework-migration.md`), and
-  the conversion's first commit leaves the `framework` entry out. Any other
-  name, or an entry that does not parse: the boot stops, because 0g-harness
-  cannot read that agent's data.
+  the conversion's first commit writes the `framework` entry naming
+  0g-harness. Any other name, or an entry that does not parse: the boot
+  stops, because 0g-harness cannot read that agent's data.
 - **No required roles.** `RoleSpec` deliberately has no `Required` field:
   sealed treats every role as optional and substitutes `Defaults(role)`
   when chain has no entry. "What must the owner provide at mint" is

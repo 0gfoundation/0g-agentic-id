@@ -91,9 +91,9 @@ sealed 之外的:
    agent 密钥,不在名单上的 sealed 程序或 harness 包不会运行。其中任何一个重新
    构建,都是一次新的登记。
 2. **attestor 部署**:部署 API 是 WYSIWYS 的——客户端交付 agent 的**完整
-   iData**(owner 签的就是上链的字节,attestor 不做任何合成)。默认 iData 只有
-   `persona` 种子(§5.4),由客户端(SDK 的 `defaultIData()`、控制台的部署表单)
-   构造。attestor 在部署行上记录框架:`ATTESTOR_FRAMEWORKS` 的第一项
+   iData**(owner 签的就是上链的字节,attestor 不做任何合成)。默认 iData 是写着
+   0g-harness 的 `framework` 记录加上 `persona` 种子(§5.4),由客户端(SDK 的
+   `defaultIData()`、控制台的部署表单)构造。attestor 在部署行上记录框架:`ATTESTOR_FRAMEWORKS` 的第一项
    (`deploy_framework`,`attestor/crates/shared/src/i_data_validate.rs`)。
    LEGACY(framework-migration):带 `framework` 条目的 iData 只能带一条,且必须
    指向 attestor 提供的框架。
@@ -158,20 +158,22 @@ sealed 之外的:
 - **不要为你框架的配置文件声明 role。** 把一个派生产物锚在链上,等于把 mint
   时的副本还给一个配置早就变过的 agent,mint 之后发布的修复就会止步于那份
   副本。每次 spawn 从 owner 的 settings 文档渲染配置,同一个修复就能在下一次
-  Start 到达每个 agent(§5.5)。0g-harness 声明 `APPEND_SYSTEM.md`、`skills/`、
-  `memory/` 和 `memory-public/`(§14),它的设置以进程环境变量而不是文件的形式
+  Start 到达每个 agent(§5.5)。0g-harness 声明 `framework`、`APPEND_SYSTEM.md`、
+  `skills/`、`memory/` 和 `memory-public/`(§14),它的设置以进程环境变量而不是文件的形式
   交给 harness。
-- **协议不保留任何 role。** 带 `framework` 条目铸造的 agent,链上一直带着这条,
-  直到它下一次提交。启动时它是未声明的 role,所以会交给 `HandleLegacy`,
-  0g-harness 记日志并忽略它。下一次提交不包含它:uploader 按 `Roles()` 重建
-  条目表,合约的 `update` 整体替换整张表(和 `persona` 种子一样,§5.4)。从不提交
-  的 agent 会一直带着这条,每次启动都被忽略。
+- **`framework` role。** 0g-harness 把它声明为 Leaf,内容是写着 0g-harness 的
+  记录(`internal/framework/harness/binding.go`)。这个 sealed 不靠它选择
+  adapter;0.6.0 以前的 sealed 靠它选,没有这条的 agent 会被当成 openclaw,所以
+  有了它 agent 才能在旧 sealed 上启动(owner 选了旧版本,或者新版本被下架)。
+  写着 0g-harness 的保持链上原样;写着 `dsh` 或已下线框架、或者没有时,变成
+  标准记录,由下一次提交写入,等于默认值时 uploader 也保留
+  (`uploader.keptAtDefault`)。
   LEGACY(framework-migration):C 轮一开始,`convertRetiredFramework`
   (`sealed/legacy_migration.go`)读取这条的 `name`。没有、`0g-harness` 或它的
   旧名 `dsh`:无需转换。`openclaw`、`hermes` 或 `prime-agent`:在这次启动时转换
   agent 的 role(`internal/framework/harness/legacy`、
-  `docs/framework-migration.zh.md`),转换后的第一次提交不包含 `framework`
-  条目。其他任何名字,或解析不了的条目:启动中止,因为 0g-harness 读不了那个
+  `docs/framework-migration.zh.md`),转换后的第一次提交把 `framework` 条目
+  写成 0g-harness。其他任何名字,或解析不了的条目:启动中止,因为 0g-harness 读不了那个
   agent 的数据。
 - **没有必填 role。** `RoleSpec` 有意不设 `Required` 字段:sealed 把
   所有 role 都当可选,链上缺谁就用 `Defaults(role)` 顶上。"mint 时

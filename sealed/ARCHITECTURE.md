@@ -131,12 +131,16 @@ Phase C first reads the name in the agent's `framework` role
 to convert. `openclaw`, `hermes` or `prime-agent`: the agent's roles are
 converted to 0g-harness's at this boot (`internal/framework/harness/legacy`;
 the mapping is in [`docs/framework-migration.md`](../docs/framework-migration.md)),
-and the conversion's first commit leaves the `framework` role out. Any other
-name, or an entry that does not parse: the boot stops, because 0g-harness
-cannot read that agent's data. 0g-harness declares no `framework` role:
-`HandleLegacy` logs and ignores it, and the agent's next commit leaves it out
-(the uploader rebuilds the entry list from `Roles()`, §5); an agent that never
-commits keeps it, ignored at every boot.
+and the conversion's first commit writes the `framework` role naming
+0g-harness. Any other name, or an entry that does not parse: the boot stops,
+because 0g-harness cannot read that agent's data. A restart of the same
+container before that commit lands keeps its disk instead of converting again
+(`converted.json`, `convertOnce`). 0g-harness declares the `framework` role
+(`internal/framework/harness/binding.go`): a binding naming it stays as the
+chain has it, and one naming `dsh` or a retired framework, or none, becomes
+the canonical binding the next commit writes, kept even at its default value
+(`uploader.keptAtDefault`), because a sealed before 0.6.0 selects the adapter
+by it.
 
 Phase 1 treats the attestor's answers by class (`internal/provision`): 400 and
 401 end it; 403 re-reads the authorization once and claims again only under a
@@ -734,10 +738,11 @@ internal/framework/harness/
 └── legacy/          LEGACY(framework-migration): converts a retired framework's roles (§1)
 ```
 
-**4 declared roles** (`harness.go`, `Roles`):
+**5 declared roles** (`harness.go`, `Roles`):
 
 | Name | Shape | What EvolutionFor returns |
 |---|---|---|
+| `framework` | Leaf | the binding naming 0g-harness (`binding.go`): the chain's when it names 0g-harness, else `{"name":"0g-harness","package_version":<whitelistMax>,"schema_version":1}` |
 | `APPEND_SYSTEM.md` | Leaf | the owner persona, `$DSH_HOME/APPEND_SYSTEM.md`, verbatim |
 | `skills/` | DirectoryManifest | `$DSH_HOME/skills/`: one entry per top-level skill (a directory as one deterministic tar.gz, a flat `.md` as a file entry); `.system` excluded |
 | `memory/` | DirectoryManifest | `$DSH_HOME/memory/`: the private long-term memory, one Markdown file per memory plus the `MEMORY.md` index, used only in the owner's own sessions and tasks |
@@ -745,8 +750,8 @@ internal/framework/harness/
 
 No role carries configuration: the inference pin is the owner's settings
 document, rendered into the harness's environment at every Start (§5, "What is
-iData, and what is a deployment parameter"). There is no `framework` role
-either; one an agent carries on chain is ignored and dropped (§1).
+iData, and what is a deployment parameter"). The `framework` role carries no
+configuration either: it is the binding a sealed before 0.6.0 selects by (§1).
 
 **Agents whose pin sits in a retired chain role.** `HandleLegacy` recovers the
 pin from the retired `settings.yaml` role or the mint-time `persona` seed, and

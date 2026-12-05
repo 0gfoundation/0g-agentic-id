@@ -357,7 +357,7 @@ NFT owner 可以指定 operator，由 operator 创建、付费并启停自己的
 
 从把 harness 框架叫作 `dsh` 的版本升级时：在同一次升级里把 `ATTESTOR_FRAMEWORKS` 中的该项改名为 `0g-harness`，并指向 0g-harness 镜像。启动时会把所有 `dsh` 部署行改名为 `0g-harness`，并拒绝仍写着 `dsh` 的配置，两者不会不一致。
 
-LEGACY(framework-migration)：已下线框架（openclaw、hermes、prime-agent）上的 agent 继续在自己的容器上运行，直到下一次新建容器（reset、首次 start、retry）：新容器跑 0g-harness 并转换它的数据（`docs/framework-migration.zh.md`）；`/reset` 和 `/start` 会在部署行上记下 `0g-harness`（`crates/shared/src/retired_frameworks.rs`）。operator 为这种 agent 新建容器时用 0g-harness 的镜像。
+LEGACY(framework-migration)：已下线框架（openclaw、hermes、prime-agent）上的 agent 继续在自己的容器上运行，直到下一次新建容器（reset、首次 start、retry）：新容器跑 0g-harness 并转换它的数据（`docs/framework-migration.zh.md`）；`/reset`、`/start` 以及新建了容器的 `/retry` 会在部署行上记下 `0g-harness`（`crates/shared/src/retired_frameworks.rs`）。operator 为这种 agent 新建容器时用 0g-harness 的镜像。
 
 attestor 与已配置 sealed 镜像统一发布。`/config.inference_capabilities` 根据本版本及已有 framework/snapshot 配置自动生成，不另设能力 ENV。provider 运维写入由 `ATTESTOR_TAPP_REGISTRY_ADDR` 中 `ATTESTOR_APP_ID` 的实时 owner 授权，见 [上线流程](../sdk/typescript/PROVIDERS.zh.md)。
 

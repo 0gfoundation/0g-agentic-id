@@ -8,9 +8,9 @@
 
 框架名是 `0g-harness`:attestor 的 `ATTESTOR_FRAMEWORKS` 和部署记录里的名字,都是它。旧名是 `dsh`;attestor 启动时把部署记录里的 `dsh` 改名(`attestor/crates/shared/src/schema.sql`)。
 
-本适配器不声明 `framework` role。链上带着这个条目的 agent 照样用本适配器启动:条目写的是 `0g-harness` 或 `dsh` 时,它是未声明的 role,`HandleLegacy` 记一行日志后忽略它;agent 的下一次提交不再带上它(uploader 按 `Roles()` 重建整份条目列表)。从不提交的 agent 一直带着这个条目,每次启动都忽略它。
+本适配器声明 `framework` role,内容是写着 `0g-harness` 的记录(`binding.go`)。这个 sealed 不靠它选择适配器;0.6.0 以前的 sealed 靠它选,没有这条的 agent 会被当成 openclaw,所以有了它 agent 才能在旧 sealed 上启动。写着 `0g-harness` 的保持链上原样(SDK mint 时写 `{"name":"0g-harness","schema_version":1}`);写着 `dsh` 或已下线框架、或者没有时,变成标准记录,由下一次提交写入,等于默认值也保留。
 
-LEGACY(framework-migration):`framework` 条目写着已下线框架(openclaw、hermes、prime-agent)的 agent 也用本适配器启动:bootstrap 原样恢复它和本适配器同名的 role(`APPEND_SYSTEM.md`、`skills/`),其余的转换成人设、记忆和技能(`legacy/`,由 `sealed/legacy_migration.go` 调用);转换后的第一次提交不再带 `framework` role。条目写着其他框架时,启动停止。数据去哪里、转换失败会怎样:`docs/framework-migration.zh.md`。
+LEGACY(framework-migration):`framework` 条目写着已下线框架(openclaw、hermes、prime-agent)的 agent 也用本适配器启动:bootstrap 原样恢复它和本适配器同名的 role(`APPEND_SYSTEM.md`、`skills/`),其余的转换成人设、记忆和技能(`legacy/`,由 `sealed/legacy_migration.go` 调用);转换后的第一次提交把 `framework` role 写成 `0g-harness`。条目写着其他框架时,启动停止。数据去哪里、转换失败会怎样:`docs/framework-migration.zh.md`。
 
 ## 组合放在哪
 

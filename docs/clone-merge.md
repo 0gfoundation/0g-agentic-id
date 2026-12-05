@@ -106,7 +106,8 @@ safety and merges the files both sides changed.
 
 - **The `upstream` item.** A new iData item of the clone: the source agentId,
   the source version last merged (its full iData hash list), the block, the
-  merge's id, and the units that merge left for the owner. Its description on
+  merge's id, the units that merge left for the owner, and the clone whose
+  merge wrote it. Its description on
   chain names the source, a digest of that version (of the roles a merge
   takes: persona, skills, memory), the merge's id and how many units wait, so
   an app sees from the chain alone whether the upstream has moved on in what a
@@ -116,7 +117,13 @@ safety and merges the files both sides changed.
   its own iData at its mint block, read from chain history (the mint block is
   found by binary search over historical `ownerOf`); those hashes are the
   source's at clone time. An RPC without history gives no base: every file
-  that differs then goes to the agent.
+  that differs then goes to the agent. An `upstream` item the clone already
+  had at its mint block came with it from its source (a clone mints with a
+  copy of every entry its source has) and is not used, nor is one naming
+  another clone; without chain history only one naming this clone is. A
+  clone minted on a retired framework (openclaw, hermes, prime-agent) and
+  converted to 0g-harness since has no base at its mint: its 0g-harness files
+  did not exist there.
 - **Persona.** The harness reads the persona only when it starts. A merge
   that changed it restarts the harness after the commit, unless the harness is
   working (a task, a turn, a command); the summary then says to run
@@ -126,6 +133,11 @@ safety and merges the files both sides changed.
 - **Cost.** Before the commit, its cost (the storage uploads and the update)
   is checked against the agent's wallet; a wallet that cannot pay it puts
   the files back before anything is spent, and says how much is needed.
+- **A commit whose outcome is unknown.** When the update's transaction may
+  still land (still pending after the wait, or the chain unreadable), the
+  merged files stay on disk, and every commit after it carries the new
+  `upstream` item with them until the chain names it, so the files never go
+  on chain with the item from before the merge.
 - **No memory from the merge task.** The merge task keeps no memories
   (0g-harness `memory_writes: false`): its agent has no memory tools, and
   nothing is extracted from its conversation into memory. Upstream content
@@ -136,7 +148,11 @@ safety and merges the files both sides changed.
 - **Left for the owner.** A unit the agent cannot decide (the owner has not
   answered, it could not ask, or the unit needs the owner's consent),
   auto-take units included, it leaves for the owner, naming it in
-  `DEFERRED` in its workspace. Putting the clone's own version back without
+  `DEFERRED` in its workspace, one per line, as `CHANGES.md` heads it (the
+  heading's number and case, a list mark or a directory's missing slash still
+  name the unit). A line that reads as a unit's name but names none of the
+  merge's leaves every auto-take unit as the clone has it, besides the units
+  left as the clone's own. Putting the clone's own version back without
   naming the unit refuses that upstream change for good. When its report
   lists work not done and `DEFERRED` names nothing, every unit whose result
   is the clone's own version (an auto-take it put back included) is left for
@@ -144,6 +160,12 @@ safety and merges the files both sides changed.
   version; the rest of the merge is committed. The `upstream` item keeps
   each with the base it had, so the next merge plans it against that base
   again (also when the upstream has not changed since) until it is decided.
+- **Upstream memory is not the owner's word.** 0g-harness trusts a memory
+  item while its `trusted_by` names the current owner, and one with none as
+  the current owner's. An auto-taken memory item left as it is gets the
+  upstream's owner as its `trusted_by` when it names none or names the
+  clone's owner; with one owner on both sides nothing changes. The task is
+  told both owners.
 - **The agent decides.** Whether upstream content is safe, how to merge a file
   both sides changed, whether to ask the owner, and which `trusted_by` merged
   memory carries are the agent's judgment. Upstream content is material

@@ -18,19 +18,20 @@ and in the deployment record. Its old name is `dsh`; the attestor renames `dsh`
 in its deployment records when it starts
 (`attestor/crates/shared/src/schema.sql`).
 
-This adapter declares no `framework` role. An agent that carries one on chain
-boots on it all the same: when the entry names `0g-harness` or `dsh`, the entry
-is an undeclared role, which `HandleLegacy` logs and ignores, and the agent's
-next commit leaves it out (the uploader rebuilds the whole entry list from
-`Roles()`). An agent that never commits keeps the entry; it is ignored at every
-boot.
+This adapter declares a `framework` role holding the binding naming
+`0g-harness` (`binding.go`). This sealed does not select by it; a sealed before
+0.6.0 does, and takes an agent without one for openclaw, so the role lets an
+agent boot on an older sealed. A binding naming `0g-harness` stays as the chain
+has it (the SDK mints `{"name":"0g-harness","schema_version":1}`); one naming
+`dsh` or a retired framework, or none, becomes the canonical binding the next
+commit writes, kept even at its default value.
 
 LEGACY(framework-migration): an agent whose `framework` entry names a retired
 framework (openclaw, hermes, prime-agent) boots on this adapter too: bootstrap
 restores the roles this adapter shares with it (`APPEND_SYSTEM.md`, `skills/`)
 and converts the rest into its persona, memory and skills (`legacy/`, called
-from `sealed/legacy_migration.go`); the conversion's first commit leaves the
-`framework` role out. An entry naming any other framework stops the boot. What
+from `sealed/legacy_migration.go`); the conversion's first commit writes the
+`framework` role naming `0g-harness`. An entry naming any other framework stops the boot. What
 goes where, and what a failed conversion does: `docs/framework-migration.md`.
 
 ## Where the composition lives
