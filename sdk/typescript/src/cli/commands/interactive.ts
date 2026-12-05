@@ -4179,11 +4179,14 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
     ack = await Promise.race([readAck, new Promise<string>((r) => setTimeout(() => r('(no answer within 4 s)'), 4000).unref())]);
     const left = Math.max(0, 4000 - (Date.now() - started));
     const hinted = await Promise.race([hint, new Promise<null>((r) => setTimeout(() => r(null), left).unref())]);
-    if (hinted) { notices.push(hinted.lines); hinted.shown(); }
+    // What the attestor wrote (cli_notes, a release's notes and version) is
+    // cleaned of escape sequences and control characters before any of it
+    // reaches the terminal, framed or not.
+    if (hinted) { notices.push(hinted.lines.map(cleanCell)); hinted.shown(); }
     const noticeLeft = Math.max(0, 4000 - (Date.now() - started));
     const due = await Promise.race([noticeDue, new Promise<null>((r) => setTimeout(() => r(null), noticeLeft).unref())]);
     noticeAbort.abort();
-    if (due) { notices.push(due.lines); due.shown(); }
+    if (due) { notices.push(due.lines.map(cleanCell)); due.shown(); }
   }
   const walletText = wallet ? (wallet.startsWith('0x') ? short(wallet) : wallet) : '(none)';
   // What the card says of the wallet and the model key: as `login` leaves them.
