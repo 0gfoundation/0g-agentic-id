@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { keccak256 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { CredentialsApi, credentialSetTypes, CREDENTIALS_DOMAIN_NAME, CREDENTIALS_DOMAIN_VERSION, definitionOf, webLoginSite } from '../dist/index.js';
-import { credOp, renderCredentials, renderPending } from '../dist/cli/credentials.js';
+import { answerPending, credOp, renderCredentials, renderPending } from '../dist/cli/credentials.js';
 
 const SEAL_PUB = '0x024e3b81af9c2234cad09d679ce6035ed1392347ce64ce405f5dcd36228a25de6e';
 const SEAL_ID = '0x0fb3604de692a0a2ceae1d9e655d0dc28a8a81340534df4ba5c9a66a375f7c8f';
@@ -153,6 +153,28 @@ test('cli: approve on the agent\'s request for a web login adds it', async () =>
   await credOp(a.ag, SEAL_ID, ['approve'], io(lines), 'https://agent.example');
   assert.deepEqual(a.puts[0].entries.at(-1).browser, { sites: ['e2b.dev'] });
   assert.match(lines[0], /^added the web login e2b for e2b\.dev$/);
+});
+
+// [c] on the agent's request for a web login: the owner logs in now (waited
+// for), and the agent is told whether a login came of it, not before.
+test('cli: [c] tells the agent it is logged in only once the owner\'s login is there', async () => {
+  for (const [logs, want] of [[true, /and logged you in there\.$/], [false, /have not logged in to it yet/]]) {
+    let calls = 0;
+    const a = cliAgent({
+      loaded: () => {
+        calls++;
+        const after = calls > 2 ? (logs ? { logged_in_at: 1794220000, saved_by: 'owner' } : { login_ended: 'declined' }) : {};
+        return { version: 8, entries: [{ name: 'e2b', ...after }] };
+      },
+    });
+    a.ag.credentials.pending = async () => [{ auth_req_id: 'r1', op: 'add', name: 'e2b', status: 'pending', params: { site: 'e2b.dev' }, reason: 'keep my login' }];
+    const lines = [];
+    const tell = await answerPending(a.ag, SEAL_ID, { ...io(lines, { local: null, signal: new AbortController().signal }), ask: async () => 'c' },
+      { later: new Set(), tokenize: (l) => l.split(' '), agentUrl: 'https://agent.example' });
+    assert.ok(lines.includes('  https://agent.example/api/browser-live?t=abc'), lines.join('\n'));
+    assert.equal(tell.length, 1);
+    assert.match(tell[0], want);
+  }
 });
 
 test('cli: approve does not replace an entry of the name the agent asks to add', async () => {

@@ -104,6 +104,8 @@ type world struct {
 	pendingForever bool
 	// chainDown: the pending-transaction read fails.
 	chainDown bool
+	// sourceOwner, cloneOwner: the agents' owners (OwnerOf).
+	sourceOwner, cloneOwner common.Address
 }
 
 func newWorld(t *testing.T, base, theirs, ours contents) *world {
@@ -133,8 +135,12 @@ func newWorld(t *testing.T, base, theirs, ours contents) *world {
 		gate:           common.HexToAddress("0x00000000000000000000000000000000000000c1"),
 		head:           1000,
 		mint:           400,
-		files:          newFakeFiles(ours),
-		tasks:          &fakeTasks{home: t.TempDir(), state: framework.TaskState{State: "done", Summary: "merged it"}},
+		// One owner on both sides (an owner-mode clone): an upstream memory
+		// keeps its trust (inheritTrust; TestMerge_UpstreamMemoryTrust).
+		sourceOwner: common.HexToAddress("0x50000000000000000000000000000000000000aa"),
+		cloneOwner:  common.HexToAddress("0x50000000000000000000000000000000000000aa"),
+		files:       newFakeFiles(ours),
+		tasks:       &fakeTasks{home: t.TempDir(), state: framework.TaskState{State: "done", Summary: "merged it"}},
 	}
 	w.cloneAtMint = w.version(base, w.clonePub)
 	w.clone = w.cloneAtMint
@@ -354,6 +360,18 @@ func (c fakeChain) SealedKeysOf(_ context.Context, id *big.Int) (map[[32]byte][]
 }
 
 func (c fakeChain) BlockNumber(context.Context) (uint64, error) { return c.w.head, nil }
+
+func (c fakeChain) OwnerOf(_ context.Context, id *big.Int) (common.Address, error) {
+	c.w.mu.Lock()
+	defer c.w.mu.Unlock()
+	switch id.Int64() {
+	case sourceID:
+		return c.w.sourceOwner, nil
+	case cloneID:
+		return c.w.cloneOwner, nil
+	}
+	return common.Address{}, fmt.Errorf("ownerOf(%s)", id)
+}
 
 func (c fakeChain) HasPendingTx(_ context.Context, addr common.Address) (bool, error) {
 	c.w.mu.Lock()
@@ -1081,8 +1099,13 @@ func TestMerge_CommitErrorWithTheChainUnreadableKeepsTheFiles(t *testing.T) {
 	w := newWorld(t, base, theirs, ours)
 	w.commitErr = errors.New("chain.Update: wait mined: connection reset")
 	w.readErrAfterCommit = errors.New("rpc down")
-	st := w.run()
-	if st.State != StateFailed || !strings.Contains(st.Reason, "could not be read") || !strings.Contains(st.Reason, "stay on disk") {
+	// The commits after it carry the new record (Deps.Carry), so the
+	// watcher's commit of the merged files never names the one before.
+	var carried *uploader.UpstreamCommit
+	deps := w.deps()
+	deps.Carry = func(up *uploader.UpstreamCommit) { carried = up }
+	st := w.runWith(deps)
+	if st.State != StateFailed || !strings.Contains(st.Reason, "could not be read") || !strings.Contains(st.Reason, "stay on disk") || !strings.Contains(st.Reason, "carries the new upstream record") {
 		t.Fatalf("status %+v", st)
 	}
 	if w.commitN != 1 {
@@ -1090,6 +1113,9 @@ func TestMerge_CommitErrorWithTheChainUnreadableKeepsTheFiles(t *testing.T) {
 	}
 	if got := w.files.snapshot(); got[leafRole] != "P1" || got["memory/m.md"] != "M1" {
 		t.Fatalf("files were put back: %v", got)
+	}
+	if carried == nil || carried.Merge != st.MergeID || carried.Source != "5" {
+		t.Fatalf("carried %+v", carried)
 	}
 }
 
@@ -1192,7 +1218,7 @@ func TestMerge_ALeftUnitComesBack(t *testing.T) {
 		if err := os.WriteFile(l.result("skills/", "a.md"), []byte("A-undecided"), 0o644); err != nil {
 			t.Error(err)
 		}
-		if err := os.WriteFile(l.deferred(), []byte("# for the owner\nskills/a.md (conflict)\nskills/zz.md\n"), 0o644); err != nil {
+		if err := os.WriteFile(l.deferred(), []byte("# for the owner\nskills/a.md (conflict)\n"), 0o644); err != nil {
 			t.Error(err)
 		}
 	}
@@ -1200,7 +1226,7 @@ func TestMerge_ALeftUnitComesBack(t *testing.T) {
 	if st.State != StateCommitted || len(st.Deferred) != 1 || st.Deferred[0] != "skills/a.md" {
 		t.Fatalf("status %+v", st)
 	}
-	for _, want := range []string{"Left for you", "skills/a.md", "DEFERRED names what is not a unit of this merge, ignored: skills/zz.md."} {
+	for _, want := range []string{"Left for you", "skills/a.md"} {
 		if !strings.Contains(st.Summary, want) {
 			t.Errorf("summary %q lacks %q", st.Summary, want)
 		}

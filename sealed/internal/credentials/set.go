@@ -12,6 +12,7 @@
 package credentials
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -486,11 +487,35 @@ func openValue(ct []byte, name string, c Check) ([]byte, error) {
 // SealValue encrypts value for the agent whose public key is pub, in the
 // format openValue reads. sealed uses it for writebacks; the SDK mirrors it.
 func SealValue(pub *eciesgo.PublicKey, owner common.Address, sealID string, chainID uint64, name string, value []byte) ([]byte, error) {
-	pt, err := json.Marshal(valuePlaintext{V: 1, Type: "credential", Owner: owner.Hex(), SealID: strings.ToLower(sealID), ChainID: chainID, Name: name, Value: string(value)})
+	pt, err := valuePlaintextJSON(owner, sealID, chainID, name, value)
 	if err != nil {
 		return nil, err
 	}
 	return eciesgo.Encrypt(pub, pt)
+}
+
+// valuePlaintextJSON is the plaintext SealValue seals. Without HTML escaping:
+// a value full of "&", "<" or ">" would grow six times over in it, and every
+// writeback rides each /provision answer (writebackBudget).
+func valuePlaintextJSON(owner common.Address, sealID string, chainID uint64, name string, value []byte) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(valuePlaintext{V: 1, Type: "credential", Owner: owner.Hex(), SealID: strings.ToLower(sealID), ChainID: chainID, Name: name, Value: string(value)}); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+}
+
+// sealedLen is the length of a writeback's ciphertext as it is sent
+// (base64 of SealValue's ECIES output: a 65-byte key, a 16-byte nonce and a
+// 16-byte tag around the plaintext).
+func sealedLen(owner common.Address, sealID string, chainID uint64, name string, value []byte) int {
+	pt, err := valuePlaintextJSON(owner, sealID, chainID, name, value)
+	if err != nil {
+		return 0
+	}
+	return base64.StdEncoding.EncodedLen(len(pt) + 65 + 16 + 16)
 }
 
 // Entry converts a definition and its value into a proxy entry.

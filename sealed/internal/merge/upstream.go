@@ -59,6 +59,9 @@ type MergedItem struct {
 // the clone kept its own version of each, and the next merge plans each
 // against the base it had then, so it comes back. merge_id and deferred
 // are left out when empty; a record without them defers nothing.
+// clone_agent_id names the clone whose merge wrote it: a clone mints with a
+// copy of its source's entries, a record included, and one naming another
+// agent is not this clone's (records written before it have none).
 type Record struct {
 	V             int            `json:"v"`
 	SourceAgentID string         `json:"source_agent_id"`
@@ -66,6 +69,7 @@ type Record struct {
 	Block         uint64         `json:"block"`
 	MergeID       string         `json:"merge_id,omitempty"`
 	Deferred      []DeferredUnit `json:"deferred,omitempty"`
+	CloneAgentID  string         `json:"clone_agent_id,omitempty"`
 }
 
 // DeferredUnit is a unit a merge left for the owner, with where its base
@@ -83,6 +87,12 @@ type DeferredUnit struct {
 // by merge mergeID, which left deferred for the owner.
 func NewRecord(source *big.Int, merged []MergedItem, block uint64, mergeID string, deferred []DeferredUnit) Record {
 	return Record{V: recordVersion, SourceAgentID: source.String(), Merged: merged, Block: block, MergeID: mergeID, Deferred: deferred}
+}
+
+// ForClone is the record written by a merge of clone.
+func (r Record) ForClone(clone *big.Int) Record {
+	r.CloneAgentID = clone.String()
+	return r
 }
 
 // Encode returns the record's plaintext.
@@ -114,6 +124,11 @@ func (r Record) validate() error {
 	}
 	if n, ok := new(big.Int).SetString(r.SourceAgentID, 10); !ok || n.Sign() <= 0 || n.String() != r.SourceAgentID {
 		return fmt.Errorf("upstream record: source_agent_id %q is not a decimal agentId", r.SourceAgentID)
+	}
+	if r.CloneAgentID != "" {
+		if n, ok := new(big.Int).SetString(r.CloneAgentID, 10); !ok || n.Sign() <= 0 || n.String() != r.CloneAgentID {
+			return fmt.Errorf("upstream record: clone_agent_id %q is not a decimal agentId", r.CloneAgentID)
+		}
 	}
 	for i, m := range r.Merged {
 		if m.Role == "" {

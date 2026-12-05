@@ -6,7 +6,9 @@
 
 ## 什么时候转换
 
-在它下一次新建沙盒时：reset、首次 start 或 retry。每次新建都签 0g-harness 镜像（SDK、CLI、web 控制台都一样），`/reset` 和 `/start` 会在 agent 的 deployment 行上记下 `0g-harness`。恢复一个已停止容器的 start 运行的是该容器自己的镜像，所以还在旧容器上的 agent 会一直在那里运行，直到被 reset。发版通知列出旧镜像和 owner 需要 reset 的截止日期；过了日期旧镜像下架，`/provision` 拒绝它们（"the image was retired; reset required"）。
+在它下一次新建沙盒时：reset、首次 start 或 retry。每次新建都签 0g-harness 镜像（SDK、CLI、web 控制台都一样），`/reset`、`/start` 以及新建了容器的 `/retry` 会在 agent 的 deployment 行上记下 `0g-harness`。0.6.0 以前的 attestor 还提供已下线的框架，它配的 sealed 不会转换：对着这样的 attestor，SDK 和 CLI 照旧用 agent 自己框架的镜像新建（`createTarget`）。恢复一个已停止容器的 start 运行的是该容器自己的镜像，所以还在旧容器上的 agent 会一直在那里运行，直到被 reset。发版通知列出旧镜像和 owner 需要 reset 的截止日期；过了日期旧镜像下架，`/provision` 拒绝它们（"the image was retired; reset required"）。
+
+某个网络上架 0.6.0 的 sealed 时，同时下架那里 0.6.0 以前的 0g-harness sealed 程序。0g-harness agent 不用转换就能在 0.6.0 上跑，下次启动时换过去。0.6.0 以前的 sealed 靠 `framework` role 选择 adapter，没有这条 role 的 agent 会被当成 openclaw，所以在 0.6.0 上新建或提交过的 agent（都不带这条 role）不能在旧 sealed 上启动：owner 在 `/settings versions` 里不能选到它，出了问题只发 0.6.x 修，不退回旧版本。
 
 ## 数据去哪里
 
@@ -32,12 +34,14 @@ agent 的 `framework` role 写着它的数据来自哪个框架；sealed 读取�
 
 转换器先读完所有 role 和条目，再写任何东西。任何 role 或条目下载、解密失败，或者结果超出大小限制（一条记忆超过 64 MiB 的跟踪文件上限、legacy 技能超过单个技能条目的打包上限），启动就失败。这时什么都不提交，链上的旧 role 原样不动，下次启动再试。下载失败算临时错误（loader 会重试启动）。
 
+转换后的第一次提交上链之前（比如 seal 钱包的 gas 不够），链上还是旧 role。这时同一个容器重启，会保留磁盘上的内容（转换结果和 agent 之后的改动），不再重新转换：转换成功后在容器自己的磁盘上留一条记录（`converted.json`：seal id、owner、框架、读过的链上条目），同一个 owner、链上条目没变时启动就保留磁盘。reset（新容器）、换了 owner 或链上条目变了，会重新转换。
+
 ## 平台其他部分
 
-- attestor：`ATTESTOR_FRAMEWORKS` 只列 `0g-harness`，默认也是它；列了已下线的框架名会启动失败。deploy 的 iData 不需要 `framework` role；写着 attestor 不提供的框架名的会被拒绝。operator 为记录在已下线框架上的 agent 新建容器时，用 0g-harness 的镜像（`shared/src/retired_frameworks.rs`）。
-- SDK：`defaultIData` 只有 `persona` 种子，deploy 拒绝 `framework` role 写着其他框架的 iData；每次新建都签 0g-harness 镜像，`framework` 参数已去掉。
-- CLI：deploy 向导和 `reset` 不再问框架，列表也不显示框架；reset 一个已下线框架上的 agent 时会提示这次会把它迁到 0g-harness。
+- attestor：`ATTESTOR_FRAMEWORKS` 只列 `0g-harness`，默认也是它；列了已下线的框架名会启动失败。deploy 的 iData 不需要 `framework` role；写着 attestor 不提供的框架名的会被拒绝。operator 为记录在已下线框架上的 agent 新建容器时，用 0g-harness 的镜像（`shared/src/retired_frameworks.rs`）；为这样的 agent 新建了容器的 `/retry` 会记下 `0g-harness`。
+- SDK：`defaultIData` 只有 `persona` 种子，deploy 拒绝 `framework` role 写着其他框架的 iData。每次新建都签 0g-harness 镜像，只有对着 0.6.0 以前的 attestor、agent 记录的框架它还提供时例外（`createTarget`）；`framework` 参数已去掉。
+- CLI：deploy 向导和 `reset` 不再问框架，列表也不显示框架；reset 一个已下线框架上的 agent 时会提示这次会把它迁到 0g-harness（对着 0.6.0 以前的 attestor 不提示，那里 agent 保留原框架）。
 
 ## 移除
 
-等所有链上都没有绑定已下线框架的 agent 后，删除 `sealed/internal/framework/harness/legacy`、`sealed/legacy_migration.go` 及其测试、`attestor/crates/shared/src/retired_frameworks.rs`，以及所有 `LEGACY(framework-migration)` 标记（`git grep -n 'LEGACY(framework-migration)'`），其中包括 SDK 和 attestor 对 iData `framework` role 的检查，以及 SDK、CLI 里给还在旧容器上的 agent 用的分支。之后 `framework` role 就是普通的未声明 role：启动时被忽略，下一次提交时不再带它。转换后的数据在 0g-harness 自己的 role 里，不受影响。
+等所有链上都没有绑定已下线框架的 agent 后，删除 `sealed/internal/framework/harness/legacy`、`sealed/legacy_migration.go` 及其测试、`attestor/crates/shared/src/retired_frameworks.rs`，以及所有 `LEGACY(framework-migration)` 标记（`git grep -n 'LEGACY(framework-migration)'`），其中包括 SDK 和 attestor 对 iData `framework` role 的检查，以及 SDK、CLI 里给还在旧容器上的 agent 和 0.6.0 以前的 attestor 用的分支。之后 `framework` role 就是普通的未声明 role：启动时被忽略，下一次提交时不再带它。转换后的数据在 0g-harness 自己的 role 里，不受影响。

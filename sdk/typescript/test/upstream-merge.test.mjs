@@ -26,7 +26,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 
 import { AgenticIDClient, MERGED_ROLES, cloneGateAbi, mergeEnded, mergeStatusOf, mergedRoleHashes, upstreamDigest, upstreamRecordOf } from '../dist/index.js';
 import { AgentApi } from '../dist/AgenticID.js';
-import { findMintBlock } from '../dist/UpstreamMerge.js';
+import { findMintBlock, mintedOnRetiredFramework } from '../dist/UpstreamMerge.js';
 
 const ACCOUNT = privateKeyToAccount(`0x${'42'.repeat(32)}`);
 const SEAL = `0x${'7d'.repeat(32)}`;
@@ -343,4 +343,16 @@ test('upstreamMergeStatus: GET signed with the read-only grammar; 404 no_merge i
   } finally {
     s.close();
   }
+});
+
+// LEGACY(framework-migration): a clone minted on a retired framework has no
+// mint digest (its 0g-harness files did not exist at its mint), so a clone
+// that never merged shows no update it cannot tell.
+test('a clone minted on a retired framework has no mint base', () => {
+  const at = (role) => ({ dataDescription: JSON.stringify({ role }) });
+  assert.equal(mintedOnRetiredFramework([at('framework'), at('workspace/'), at('openclaw.json')]), true);
+  assert.equal(mintedOnRetiredFramework([at('framework'), at('SOUL.md')]), true);
+  assert.equal(mintedOnRetiredFramework([at('harness_state.json')]), true);
+  assert.equal(mintedOnRetiredFramework([at('framework'), at('persona')]), false);
+  assert.equal(mintedOnRetiredFramework([at('framework'), at('APPEND_SYSTEM.md'), at('skills/'), at('memory/')]), false);
 });

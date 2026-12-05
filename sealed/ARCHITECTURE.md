@@ -131,7 +131,9 @@ Phase C first reads the name in the agent's `framework` role
 to convert. `openclaw`, `hermes` or `prime-agent`: the agent's roles are
 converted to 0g-harness's at this boot (`internal/framework/harness/legacy`;
 the mapping is in [`docs/framework-migration.md`](../docs/framework-migration.md)),
-and the conversion's first commit leaves the `framework` role out. Any other
+and the conversion's first commit leaves the `framework` role out (a restart
+of the same container before that commit lands keeps its disk instead of
+converting again: `converted.json`, `convertOnce`). Any other
 name, or an entry that does not parse: the boot stops, because 0g-harness
 cannot read that agent's data. 0g-harness declares no `framework` role:
 `HandleLegacy` logs and ignores it, and the agent's next commit leaves it out

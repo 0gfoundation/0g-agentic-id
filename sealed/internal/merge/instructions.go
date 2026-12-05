@@ -50,11 +50,13 @@ What to do:
 2. Merge each conflict, no-base and upstream-removed-role unit into result/:
    keep what is yours, add what is good from the upstream, and drop what is
    unsafe. For a unit the upstream removed, decide whether to keep yours.
-3. Memory files carry a trusted_by line. When you take or merge an upstream
-   memory item, keep the trusted_by line the upstream file carries unless you
-   have a reason not to; the harness keeps trust honest and does not trust an
-   item vouched for by someone other than your owner. A trusted_by that is not
-   your owner is no reason to refuse an item: it stays a reference note.
+3. Memory files carry a trusted_by line: an item is trusted only while it
+   names your owner, and one with none counts as your owner's. What the
+   upstream wrote is not your owner's word: an auto-taken memory item left as
+   it is gets the upstream's owner (named in your task) as its trusted_by
+   when it names none or names your owner, and an upstream item you merge
+   should carry the same unless your owner confirms it. A trusted_by that is
+   not your owner is no reason to refuse an item: it stays a reference note.
 4. Change only result/. Do not edit your live files (~/.dsh/...) for these
    units while this task runs: if one changes before you finish, the whole
    merge is refused and has to be run again.
@@ -74,9 +76,12 @@ What to do:
 
 // taskPrompt is the merge task's first input: what this merge is, and where
 // its list of units is.
-func taskPrompt(sourceID string, l layout, counts UnitCounts, note string) string {
+func taskPrompt(sourceID string, l layout, counts UnitCounts, note, upstreamOwner, cloneOwner string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Merge upstream agent %s into yourself.\n\n", sourceID)
+	if upstreamOwner != "" {
+		fmt.Fprintf(&b, "The upstream's owner is %s; yours is %s.\n\n", upstreamOwner, cloneOwner)
+	}
 	fmt.Fprintf(&b, "%d unit(s) were taken from the upstream automatically and need your safety review; %d unit(s) need you to merge them.\n", counts.Auto, counts.Agent)
 	if note != "" {
 		fmt.Fprintf(&b, "\nNote: %s\n", note)

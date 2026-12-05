@@ -112,7 +112,8 @@ pre-Start 快照、phase 2 seed 是 framework 启动稳定后的 baseline ——
 或它的旧名 `dsh`：不用转换。是 `openclaw`、`hermes` 或 `prime-agent`：这次启动就把
 agent 的 role 转成 0g-harness 的（`internal/framework/harness/legacy`；映射见
 [`docs/framework-migration.zh.md`](../docs/framework-migration.zh.md)），转换后的第一次
-提交不带 `framework` role。其他名字，或者条目解析不了：启动停下，因为 0g-harness 读不了
+提交不带 `framework` role（这次提交上链之前同一个容器重启，会保留磁盘，不再重新转换：
+`converted.json`、`convertOnce`）。其他名字，或者条目解析不了：启动停下，因为 0g-harness 读不了
 那个 agent 的数据。0g-harness 不声明 `framework` role：`HandleLegacy` 记一条日志后忽略它，
 agent 下一次提交时就不带它（uploader 按 `Roles()` 重建条目表，§5）；从不提交的 agent
 会一直留着它，每次启动都被忽略。

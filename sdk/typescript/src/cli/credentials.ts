@@ -1527,8 +1527,22 @@ export async function answerPending(
           ? `  add the web login ${p.name} for ${printable(site)}? [s] add it (the agent saves its own login)  [c] add it and log in yourself now  [n] refuse  [Enter] later: `
           : `  add ${p.name}? [s] set it now  [n] refuse  [Enter] later: `)).trim().toLowerCase();
         if (site && (a === 's' || a === 'c') && !(await cred.get(sealId)).definitions.some((d) => d.name === p.name)) {
-          await credOp(ag, sealId, [a === 's' ? 'set' : 'connect', p.name, `site=${site}`], { ...io, wait: a === 'c' ? io.wait : false }, opts.agentUrl);
-          tell.push(`[cred] I added the web login ${p.name} for ${site}${a === 'c' ? ' and logged you in there' : '; save your login into it with browser_session_save'}.`);
+          if (a === 's') {
+            await credOp(ag, sealId, ['set', p.name, `site=${site}`], { ...io, wait: false }, opts.agentUrl);
+            tell.push(`[cred] I added the web login ${p.name} for ${site}; save your login into it with browser_session_save.`);
+            continue;
+          }
+          // The owner logs in now: in a browser on this computer, or on the
+          // standby page, waited for (Ctrl-C or Esc stops the wait). The agent
+          // is told what came of it, not what was meant.
+          const entry = async () => (await cred.loaded(sealId, at).catch(() => undefined))?.entries.find((e) => e.name === p.name);
+          const before = await entry();
+          await credOp(ag, sealId, ['connect', p.name, `site=${site}`], { ...io, wait: true }, opts.agentUrl);
+          const now = await entry();
+          const loggedIn = !!now?.logged_in_at && now.logged_in_at !== before?.logged_in_at && now.saved_by === 'owner';
+          tell.push(loggedIn
+            ? `[cred] I added the web login ${p.name} for ${site} and logged you in there.`
+            : `[cred] I added the web login ${p.name} for ${site}, but I have not logged in to it yet: do not count on it until GET /credentials lists it logged in.`);
           continue;
         }
         // Checked again as the answer comes: an entry set meanwhile is not

@@ -470,7 +470,7 @@ load-bearing ones, grouped:
 
 Upgrading from a release that named the harness framework `dsh`: rename the entry to `0g-harness` in `ATTESTOR_FRAMEWORKS` and point it at the 0g-harness image in the same roll. Startup renames every `dsh` deployment row to `0g-harness` and refuses a configuration that still names `dsh`, so the two cannot disagree.
 
-LEGACY(framework-migration): an agent on a retired framework (openclaw, hermes, prime-agent) keeps running on its container until a create (reset, first start, retry), which runs it on 0g-harness and converts its data (`docs/framework-migration.md`); `/reset` and `/start` record `0g-harness` on the row (`crates/shared/src/retired_frameworks.rs`). An operator's create of such an agent names 0g-harness's image.
+LEGACY(framework-migration): an agent on a retired framework (openclaw, hermes, prime-agent) keeps running on its container until a create (reset, first start, retry), which runs it on 0g-harness and converts its data (`docs/framework-migration.md`); `/reset`, `/start` and a `/retry` that creates a fresh container record `0g-harness` on the row (`crates/shared/src/retired_frameworks.rs`). An operator's create of such an agent names 0g-harness's image.
 
 Attestor and configured sealed images are released together. `/config.inference_capabilities` is derived from that release and the existing framework/snapshot configuration; there is no extra capability ENV. Administrative provider writes require the live owner of `ATTESTOR_APP_ID` in `ATTESTOR_TAPP_REGISTRY_ADDR`. See [rollout](../sdk/typescript/PROVIDERS.md).
 

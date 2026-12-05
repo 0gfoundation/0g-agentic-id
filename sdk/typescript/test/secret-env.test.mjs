@@ -613,6 +613,38 @@ test('a reset of an agent on a retired framework signs the 0g-harness image and 
   });
 });
 
+// LEGACY(framework-migration): an attestor before 0.6.0 still offers the
+// retired frameworks, and its sealed cannot convert an agent: a create of an
+// agent recorded on one keeps it on that framework's image, as before 0.6.0.
+test('from an attestor before 0.6.0, a create keeps an agent on its retired framework', async () => {
+  const config = {
+    ...HARNESS_CONFIG,
+    frameworks: [{ name: 'openclaw', image: '0g-sealed-v050' }, { name: '0g-harness', image: '0g-sealed-harness-v050' }],
+  };
+  await withAttestor({ config, rowFramework: 'openclaw' }, async (a) => {
+    const { c, signed } = client(a.port);
+    await c.lifecycle('reset', { sealId: SEAL_ID, apiKey: KEY });
+    assert.equal(JSON.parse(signed[0]).payload.snapshot, '0g-sealed-v050');
+    assert.equal(a.posts.at(-1).body.framework, 'openclaw');
+    await c.retry({ sealId: SEAL_ID });
+    assert.equal(a.posts.at(-1).path, '/retry');
+    assert.equal(JSON.parse(signed.at(-1)).payload.snapshot, '0g-sealed-v050');
+  });
+  // An agent on 0g-harness there runs 0g-harness's image.
+  await withAttestor({ config, rowFramework: '0g-harness' }, async (a) => {
+    const { c, signed } = client(a.port);
+    await c.lifecycle('reset', { sealId: SEAL_ID, apiKey: KEY });
+    assert.equal(JSON.parse(signed[0]).payload.snapshot, '0g-sealed-harness-v050');
+    assert.equal(a.posts.at(-1).body.framework, '0g-harness');
+  });
+  // From a 0.6.0 attestor (0g-harness alone) a retry reads no row.
+  await withAttestor({ config: HARNESS_CONFIG, rowFramework: 'openclaw', rowStatus: 500 }, async (a) => {
+    const { c, signed } = client(a.port);
+    await c.retry({ sealId: SEAL_ID });
+    assert.equal(JSON.parse(signed.at(-1)).payload.snapshot, '0g-sealed-harness');
+  });
+});
+
 test('an unreadable deployment row refuses before anything is signed', async () => {
   await withAttestor({ config: HARNESS_CONFIG, rowStatus: 500 }, async (a) => {
     const { c, signed } = client(a.port);

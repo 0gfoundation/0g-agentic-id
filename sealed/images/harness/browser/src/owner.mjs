@@ -55,8 +55,21 @@ export async function ensureOwnerLink() {
     if (!kept) writeLink(link)
   }
   await ensureServer()
-  if (!link.registered) link.registered = await registerServices(port, VNC).catch((err) => { log(`services: ${err.message}`); return false })
+  link.registered = await registerServices(port, VNC).catch((err) => { log(`services: ${err.message}`); return false })
+  keepRegistered()
   return { url: ownerUrl(), registered: link.registered, watching: watching() }
+}
+// While the link lasts, the page's routes are checked every REREGISTER_MS and
+// put back when the agent's own registration left them out (services.mjs).
+const REREGISTER_MS = 15000
+let reregister = null
+function keepRegistered() {
+  if (reregister) return
+  reregister = setInterval(() => {
+    if (!linkLive()) { clearInterval(reregister); reregister = null; return }
+    registerServices(port, VNC).then((ok) => { link.registered = ok }, (err) => log(`services: ${err.message}`))
+  }, REREGISTER_MS)
+  reregister.unref?.()
 }
 // A kept link that cannot be shown to be this owner's is not served again (it is dropped).
 export function dropKeptLink() { try { unlinkSync(LINK_FILE) } catch {} }
@@ -225,6 +238,15 @@ export function statusText() {
 
 // ---- the page's server -------------------------------------------------------------
 let server = null; let port = 0
+// The check's box is in viewport coordinates (DOM.getBoxModel), which the
+// clicks use too; a screenshot clip is in the document's, so the page's scroll
+// offset is added (as Puppeteer does for an element screenshot).
+export async function documentClip(c, sessionId, r) {
+  const m = await c.call('Page.getLayoutMetrics', {}, sessionId)
+  return clipAt(r, m.cssLayoutViewport || m.layoutViewport || {})
+}
+export const clipAt = (r, viewport) => ({ x: r.x + (viewport.pageX || 0), y: r.y + (viewport.pageY || 0), width: r.w, height: r.h, scale: 1 })
+
 async function ensureServer() {
   if (server) return
   server = http.createServer((req, res) => { onRequest(req, res).catch((err) => { try { res.writeHead(502, { 'content-type': 'text/plain' }); res.end(err.message) } catch {} }) })
@@ -265,9 +287,12 @@ async function onRequest(req, res) {
   }
   if (path === '/frame' && req.method === 'GET') { // screenshot mode
     if (!live()) return deny(409, 'nothing to show')
+    // With the live view a check is shown through the filtered VNC stream
+    // alone: a screenshot here would be a second way to see the page.
+    if (VNC && current.mode === 'check') return deny(403, 'a human check is shown through the live view')
     const c = await cdp(); const p = await c.page(current.tab)
     const r = current.mode === 'check' ? current.check.css : null
-    const { data } = await c.call('Page.captureScreenshot', { format: 'jpeg', quality: r ? 70 : 40, optimizeForSpeed: true, ...(r ? { clip: { x: r.x, y: r.y, width: r.w, height: r.h, scale: 1 } } : {}) }, p.sessionId)
+    const { data } = await c.call('Page.captureScreenshot', { format: 'jpeg', quality: r ? 70 : 40, optimizeForSpeed: true, ...(r ? { clip: await documentClip(c, p.sessionId, r) } : {}) }, p.sessionId)
     res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'no-store' }); res.end(Buffer.from(data, 'base64')); return
   }
   if (path === '/input' && req.method === 'POST') {

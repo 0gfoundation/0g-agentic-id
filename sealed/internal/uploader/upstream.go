@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 
 	"seal-verify/internal/chain"
@@ -50,9 +51,41 @@ type upstreamRef struct {
 	Deferred int    `json:"deferred,omitempty"`
 }
 
+// CarryUpstream has every commit without a record of its own carry up until
+// the chain names it (its merge id and digest): a merge whose commit's
+// outcome is unknown (its transaction still pending) leaves its merged files
+// on disk, and a drift commit made from them must not name the record before
+// the merge. A commit with a record of its own (the next merge) drops it.
+func (u *Uploader) CarryUpstream(up *UpstreamCommit) {
+	u.carryMu.Lock()
+	defer u.carryMu.Unlock()
+	u.carry = up
+}
+
+// carried is the record CarryUpstream set, nil once the chain's upstream
+// entry names it (which drops it).
+func (u *Uploader) carried(onChain *chain.IntelligentData) *UpstreamCommit {
+	u.carryMu.Lock()
+	defer u.carryMu.Unlock()
+	if u.carry == nil {
+		return nil
+	}
+	if onChain != nil {
+		var d struct {
+			Upstream *upstreamRef `json:"upstream"`
+		}
+		if json.Unmarshal([]byte(onChain.DataDescription), &d) == nil && d.Upstream != nil &&
+			d.Upstream.Merge == u.carry.Merge && d.Upstream.Digest == u.carry.Digest {
+			u.carry = nil
+			return nil
+		}
+	}
+	return u.carry
+}
+
 // upstreamEntry returns the upstream entry the update carries, with its
-// sealed key: a new one built from up, else the one on chain as it is, else
-// none.
+// sealed key: a new one built from up (or from the record CarryUpstream
+// set), else the one on chain as it is, else none.
 func (u *Uploader) upstreamEntry(
 	ctx context.Context,
 	up *UpstreamCommit,
@@ -60,6 +93,12 @@ func (u *Uploader) upstreamEntry(
 	chainSealedKeys map[[32]byte][]byte,
 ) (*chain.IntelligentData, []byte, error) {
 	onChain := findChainEntry(chainEntries, UpstreamRole)
+	if up != nil {
+		u.CarryUpstream(nil)
+	} else if c := u.carried(onChain); c != nil {
+		logger.Logf("uploader.Apply: carrying the upstream record of merge %s, whose own commit has not been seen on chain", c.Merge)
+		up = c
+	}
 	if up == nil {
 		if onChain == nil {
 			return nil, nil, nil

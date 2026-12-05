@@ -296,6 +296,30 @@ func checkCookie(sites []string, name, value, domain, path string, secure bool, 
 
 // marshalValue encodes a web login's value as the browser measured it:
 // without escaping <, > and & (Go's default makes each six bytes).
+// writebackBudget bounds the writebacks of an agent together, sealed and
+// base64-encoded as they are sent: each rides every /provision answer, which
+// the attestor sends encoded once more and sealed reads up to 1 MiB
+// (provision.maxResponseBytes). Over it every later boot would fail, so a
+// save that would pass it is refused.
+const writebackBudget = 384 << 10
+
+// writebackTotal is what the writeback entries' values take sealed
+// (sealedLen), name holding value.
+func (s *Store) writebackTotal(name string, value []byte) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	total := sealedLen(common.Address{}, s.env.SealID, s.env.Domain.ChainID, name, value)
+	for n, def := range s.defs {
+		if n == name || def == nil || !def.Writeback {
+			continue
+		}
+		if v, ok := s.values[n]; ok && len(v) > 0 {
+			total += sealedLen(common.Address{}, s.env.SealID, s.env.Domain.ChainID, n, v)
+		}
+	}
+	return total
+}
+
 func marshalValue(v browserState) []byte {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
@@ -564,6 +588,10 @@ func (s *Store) saveBrowser(ctx context.Context, name string, state json.RawMess
 	if len(value) > credproxy.MaxValueLen {
 		return nil, &credproxy.Error{Status: http.StatusRequestEntityTooLarge, Code: "too_large",
 			Message: fmt.Sprintf("the login state is %d bytes saved, over the %d sealed keeps: keep fewer localStorage items", len(value), credproxy.MaxValueLen)}
+	}
+	if total := s.writebackTotal(name, value); total > writebackBudget {
+		return nil, &credproxy.Error{Status: http.StatusRequestEntityTooLarge, Code: "too_large",
+			Message: fmt.Sprintf("the saved logins would take %d bytes sealed together, over the %d every boot can carry: keep fewer localStorage items, or ask your owner to disconnect a web login", total, writebackBudget)}
 	}
 	applied, had := s.rotate(ctx, def, gen, value)
 	if !applied {
