@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"seal-verify/internal/framework"
@@ -27,7 +30,7 @@ import (
 // naming any other framework stops the boot, as 0g-harness cannot read that
 // agent's data. An error stops the boot before anything is committed, so the
 // chain keeps the old roles.
-func convertRetiredFramework(ctx context.Context, adapter framework.Framework, entries []decryptedEntry) (map[string]bool, error) {
+func convertRetiredFramework(ctx context.Context, adapter framework.Framework, entries []decryptedEntry, sealID, owner string) (map[string]bool, error) {
 	from, err := bindingFrameworkName(entries)
 	if err != nil {
 		return nil, err
@@ -62,13 +65,85 @@ func convertRetiredFramework(ctx context.Context, adapter framework.Framework, e
 			},
 		})
 	}
-	logger.Logf("converting the agent from %s to %s (%d roles on chain)", from, legacy.To, len(entries))
-	converted, err := legacy.Convert(ctx, from, roles, to)
+	return convertOnce(sealID, owner, from, chainDigest(entries), func() (map[string]bool, error) {
+		logger.Logf("converting the agent from %s to %s (%d roles on chain)", from, legacy.To, len(entries))
+		converted, err := legacy.Convert(ctx, from, roles, to)
+		if err != nil {
+			return nil, err
+		}
+		logger.Logf("OK   converted from %s: %d roles; the first commit replaces them and writes the framework role naming %s", from, len(converted), legacy.To)
+		return converted, nil
+	})
+}
+
+// conversionStateFile records, on this container's own disk
+// (framework.StateDir), the conversion its earlier boot made. Until the
+// first commit lands the chain keeps the old roles, and a restart of the
+// container would convert them again over what the agent has changed since
+// (the uncommitted-edits keeper protects only roles the chain has). The
+// record lets that boot keep the disk instead. A reset starts a new container
+// without it.
+const conversionStateFile = "converted.json"
+
+// conversionRecord says whose conversion it was (seal id and owner), from
+// which framework and chain entries (Chain, chainDigest), and which roles it
+// converted.
+type conversionRecord struct {
+	SealID string   `json:"seal_id"`
+	Owner  string   `json:"owner"`
+	From   string   `json:"from"`
+	Chain  string   `json:"chain"`
+	Roles  []string `json:"roles"`
+}
+
+// convertOnce runs convert, unless this container already converted the
+// agent from the same chain entries under the same owner: then the disk holds
+// that conversion and what the agent changed after it, and is kept. It
+// returns the converted roles either way.
+func convertOnce(sealID, owner, from, chain string, convert func() (map[string]bool, error)) (map[string]bool, error) {
+	if b, err := framework.ReadState(conversionStateFile); err == nil {
+		var rec conversionRecord
+		if json.Unmarshal(b, &rec) == nil && owner != "" &&
+			strings.EqualFold(rec.SealID, sealID) && strings.EqualFold(rec.Owner, owner) &&
+			rec.From == from && rec.Chain == chain {
+			logger.Logf("the agent was converted from %s at an earlier boot of this container and has not committed since: its disk is kept", from)
+			roles := make(map[string]bool, len(rec.Roles))
+			for _, r := range rec.Roles {
+				roles[r] = true
+			}
+			return roles, nil
+		}
+	}
+	converted, err := convert()
 	if err != nil {
 		return nil, err
 	}
-	logger.Logf("OK   converted from %s: %d roles; the first commit replaces them and writes the framework role naming %s", from, len(converted), legacy.To)
+	rec := conversionRecord{SealID: sealID, Owner: owner, From: from, Chain: chain}
+	for r := range converted {
+		rec.Roles = append(rec.Roles, r)
+	}
+	sort.Strings(rec.Roles)
+	b, err := json.Marshal(&rec)
+	if err == nil {
+		err = framework.WriteState(conversionStateFile, b)
+	}
+	if err != nil {
+		// The next boot of this container converts again.
+		logger.Logf("conversion: write the record: %v", err)
+	}
 	return converted, nil
+}
+
+// chainDigest identifies the chain entries a conversion read: their roles
+// and data hashes.
+func chainDigest(entries []decryptedEntry) string {
+	lines := make([]string, 0, len(entries))
+	for i := range entries {
+		lines = append(lines, entries[i].Role+"\x00"+hex.EncodeToString(entries[i].DataHash[:]))
+	}
+	sort.Strings(lines)
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+	return hex.EncodeToString(sum[:])
 }
 
 // bindingFrameworkName is the name in the agent's framework role, "" when it

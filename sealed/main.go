@@ -828,7 +828,7 @@ func startAgent(
 
 	// Phase C. The upstream record never reaches an adapter (chainBootstrap
 	// leaves it out; it is skipped here too).
-	converted, err := convertRetiredFramework(ctx, adapter, res.entries)
+	converted, err := convertRetiredFramework(ctx, adapter, res.entries, sealID, res.owner)
 	if err != nil {
 		return err
 	}
