@@ -17,7 +17,7 @@ import (
 // watcher tick. Wholesale-replacement semantics: constructs newDatas
 // strictly from the adapter's declared roles' disk content, so any chain
 // entry whose role is outside adapter.Roles() (legacy mint-only roles like
-// `persona`, a retired framework's roles) gets dropped automatically. The one
+// `persona`, an old `framework` binding) gets dropped automatically. The one
 // exception is sealed's own `upstream` record (upstream.go), carried
 // verbatim with its sealed key.
 //
@@ -107,7 +107,7 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 		contentSum := sha256.Sum256(plaintext)
 		contentHashHex := hex.EncodeToString(contentSum[:])
 		defaultSum := sha256.Sum256(u.adapter.Defaults(r.Name))
-		isDefault := contentSum == defaultSum && !keptAtDefault(r.Name)
+		isDefault := contentSum == defaultSum
 
 		chainEntry := findChainEntry(chainEntries, r.Name)
 		cachedChainHash := u.agent.ChainEntry(r.Name).ContentHash
@@ -281,13 +281,6 @@ func (u *Uploader) isDeclared(role string) bool {
 // findChainEntry returns a pointer to the chainEntries element matching
 // role, or nil. Linear scan; chain typically has <10 entries so this is
 // cheap relative to chain RPC.
-// keptAtDefault: the framework binding stays on chain even when it equals the
-// adapter's default. A sealed before 0.6.0 picks the adapter from it at boot
-// and takes an agent without one for openclaw, so dropping it (the
-// default-omit rule, §16.10) would leave the agent unable to boot on one
-// (harness binding.go).
-func keptAtDefault(role string) bool { return role == "framework" }
-
 func findChainEntry(entries []chain.IntelligentData, role string) *chain.IntelligentData {
 	for i := range entries {
 		if roleOf(entries[i].DataDescription) == role {

@@ -686,11 +686,8 @@ test("a deploy signs 0g-harness's image, with the SDK's iData or the caller's", 
   await withAttestor({ config: HARNESS_CONFIG }, async (a) => {
     const { c, signed } = client(a.port);
     await c.deploy({ name: 'n', description: 'd', sandbox: { apiKey: KEY } });
-    // The SDK's iData: the framework binding naming 0g-harness (a sealed
-    // before 0.6.0 selects by it), then the persona seed.
-    const minted = JSON.parse(signed[0]).i_data;
-    assert.deepEqual(minted.map((d) => d.role), ['framework', 'persona']);
-    assert.deepEqual(minted[0].plaintext, { name: '0g-harness', schema_version: 1 });
+    // The SDK's iData is the persona seed alone: no framework entry.
+    assert.deepEqual(JSON.parse(signed[0]).i_data.map((d) => d.role), ['persona']);
     assert.equal(JSON.parse(signed[1]).payload.snapshot, '0g-sealed-harness');
     await c.deploy({ name: 'n', description: 'd', iData: idataBound('0g-harness'), sandbox: { apiKey: KEY } });
     assert.equal(JSON.parse(signed[3]).payload.snapshot, '0g-sealed-harness');

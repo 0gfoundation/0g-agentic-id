@@ -112,12 +112,11 @@ pre-Start 快照、phase 2 seed 是 framework 启动稳定后的 baseline ——
 或它的旧名 `dsh`：不用转换。是 `openclaw`、`hermes` 或 `prime-agent`：这次启动就把
 agent 的 role 转成 0g-harness 的（`internal/framework/harness/legacy`；映射见
 [`docs/framework-migration.zh.md`](../docs/framework-migration.zh.md)），转换后的第一次
-提交把 `framework` role 写成 0g-harness。其他名字，或者条目解析不了：启动停下，因为
-0g-harness 读不了那个 agent 的数据。这次提交上链之前同一个容器重启，会保留磁盘，不再
-重新转换（`converted.json`、`convertOnce`）。0g-harness 声明 `framework` role
-（`internal/framework/harness/binding.go`）：写着 0g-harness 的保持链上原样；写着 `dsh`
-或已下线框架、或者没有时，变成标准记录，由下一次提交写入，等于默认值也保留
-（`uploader.keptAtDefault`），因为 0.6.0 以前的 sealed 靠它选择 adapter。
+提交不带 `framework` role（这次提交上链之前同一个容器重启，会保留磁盘，不再重新转换：
+`converted.json`、`convertOnce`）。其他名字，或者条目解析不了：启动停下，因为 0g-harness 读不了
+那个 agent 的数据。0g-harness 不声明 `framework` role：`HandleLegacy` 记一条日志后忽略它，
+agent 下一次提交时就不带它（uploader 按 `Roles()` 重建条目表，§5）；从不提交的 agent
+会一直留着它，每次启动都被忽略。
 
 Phase 1 按类别处理 attestor 的回答（`internal/provision`）：400 和 401 直接结束；
 403 重读一次授权，只有拿到更新的 generation 才重新 claim，否则结束；409（sandbox id
@@ -620,19 +619,18 @@ internal/framework/harness/
 └── legacy/          LEGACY(framework-migration)：转换退役框架的 role（§1）
 ```
 
-**5 个 declared role**（`harness.go` 的 `Roles`）：
+**4 个 declared role**（`harness.go` 的 `Roles`）：
 
 | Name | Shape | EvolutionFor 内容 |
 |---|---|---|
-| `framework` | Leaf | 写着 0g-harness 的记录（`binding.go`）：链上写着 0g-harness 时是链上的那份，否则是 `{"name":"0g-harness","package_version":<whitelistMax>,"schema_version":1}` |
 | `APPEND_SYSTEM.md` | Leaf | owner 的 persona，`$DSH_HOME/APPEND_SYSTEM.md`，原样 |
 | `skills/` | DirectoryManifest | `$DSH_HOME/skills/`：每个顶层 skill 一个 entry（目录打成一个确定性 tar.gz，平铺的 `.md` 作为 file entry）；排除 `.system` |
 | `memory/` | DirectoryManifest | `$DSH_HOME/memory/`：私有长期记忆，每条记忆一个 Markdown 文件加上 `MEMORY.md` 索引，只在 owner 自己的会话和任务里用 |
 | `memory-public/` | DirectoryManifest | `$DSH_HOME/memory-public/`：同样形状的公开长期记忆，也可以在 owner 的会话之外使用 |
 
 没有 role 承载配置：推理 pin 是 owner 的 settings document，每次 Start 时渲染进 harness
-的环境变量（§5"什么是 iData，什么是部署参数"）。`framework` role 也不承载配置：它是
-0.6.0 以前的 sealed 用来选择 adapter 的记录（§1）。
+的环境变量（§5"什么是 iData，什么是部署参数"）。也没有 `framework` role；agent 链上带着的
+那条会被忽略并丢掉（§1）。
 
 **pin 落在退役链上 role 里的 agent。** `HandleLegacy` 从退役的 `settings.yaml` role 或
 mint 时的 `persona` seed 里恢复 pin，adapter 再经 `framework.LegacySettingsSeeder` 交还。

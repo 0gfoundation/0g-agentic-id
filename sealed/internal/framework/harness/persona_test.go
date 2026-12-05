@@ -5,8 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"seal-verify/internal/framework"
 )
 
 // HandleLegacy["persona"] is the mandatory protocol seed translation
@@ -71,50 +69,13 @@ func TestHandleLegacy_UnknownRoleIsLoggedNotErrored(t *testing.T) {
 	}
 }
 
-// The framework role: a binding naming 0g-harness stays as the chain has it
-// (nothing to rewrite); any other, or none, becomes the canonical binding the
-// next commit writes (binding.go).
-func TestFrameworkBinding(t *testing.T) {
-	ctx := context.Background()
-	declared := false
+// 0g-harness declares no framework role: the binding an agent was minted
+// with is left out of its next commit.
+func TestRoles_NoFrameworkRole(t *testing.T) {
 	for _, r := range New().Roles() {
-		if r.Name == "framework" && r.Shape == framework.Leaf {
-			declared = true
+		if r.Name == "framework" {
+			t.Fatal("0g-harness declares the framework role")
 		}
-	}
-	if !declared {
-		t.Fatal("the framework role is not declared: a sealed before 0.6.0 could not boot the agent")
-	}
-	canonical := string(New().Defaults("framework"))
-	if want := `{"name":"0g-harness","package_version":"` + whitelistMax() + `","schema_version":1}`; canonical != want {
-		t.Fatalf("Defaults(framework) = %s, want %s", canonical, want)
-	}
-	for _, c := range []struct{ chain, want string }{
-		{`{"name":"0g-harness","schema_version":1}`, `{"name":"0g-harness","schema_version":1}`},
-		{`{"name":"0g-harness","package_version":"0.2.1","schema_version":1}`, `{"name":"0g-harness","package_version":"0.2.1","schema_version":1}`},
-		{`{"name":"0g-harness","package_version":"9.9.9","schema_version":1}`, canonical},
-		{`{"name":"dsh","schema_version":1}`, canonical},
-		{`{"name":"openclaw","schema_version":1}`, canonical},
-		{"", canonical},
-	} {
-		a := New()
-		var plaintext []byte
-		if c.chain != "" {
-			plaintext = []byte(c.chain)
-		}
-		if err := a.Restore(ctx, "framework", plaintext); err != nil {
-			t.Fatalf("Restore(%s): %v", c.chain, err)
-		}
-		got, err := a.EvolutionFor(ctx, "framework")
-		if err != nil || string(got) != c.want {
-			t.Fatalf("chain %s: commits %s, %v; want %s", c.chain, got, err, c.want)
-		}
-	}
-	if err := New().Restore(ctx, "framework", []byte("not json")); err == nil {
-		t.Fatal("an unreadable binding restored")
-	}
-	if got, _ := New().EvolutionFor(ctx, "framework"); string(got) != canonical {
-		t.Fatalf("before any restore: %s", got)
 	}
 }
 

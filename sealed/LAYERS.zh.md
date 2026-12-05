@@ -150,7 +150,7 @@ harness 里同类的插件可以保留，但只算方便，不算边界。
 - diff：0g-harness 的 adapter 把 `harness/` 定义为跟踪角色，记基于哪个官方版本，以及相对它的修改。磁盘上的工作目录是完整源码，sealed 上链时算出 diff。diff 为空时没有这个条目，和其他空角色一样。进不进跟踪，由 sealed 的定义决定。
 - diff 和 `skills/` 一样是目录角色，沿用目录清单：每个改动的文件一个条目、一个内容块，删掉的文件记删除标记，上传按条目增量进行。区别在粒度：`skills/` 一个技能目录打成一个条目，清单只收一级条目；diff 要细到文件，条目路径可以带子目录（如 `src/http.mjs`），清单要放宽这一点。停在一级目录的话，改一行就把整个 `src/` 当成修改，官方版本更新时会把官方对 `src/` 里其他文件的改动盖掉。
 - 依赖目录不进 iData。0g-harness 的依赖在本地装出来约 165 MB，而一个顶层子目录会被当成一个条目整体上传。
-- `framework` 角色写着 0g-harness，不写版本：harness 跑哪个版本以官方版本为准（5.3）。
+- 0g-harness 不声明 `framework` 角色。harness 跑哪个版本以官方版本为准（5.3）。
 - 初始：mint 时 diff 为空，没有 harness 条目；跑名单里最新登记的官方版本（5.3）。harness 条目用不用由 sealed 运行时决定，不在 mint 时决定：attestor 不检查 iData 内容，第一步的 sealed 不读 harness 条目。
 - 支不支持自更新，看 sealed 是否把 harness 源码纳入跟踪，跟 harness 有没有"改自己"的功能无关。不跟踪，就没有 diff：sealed 只用官方版本建只读运行目录，agent 在别处写的代码不会被加载。跟踪，才有交给 agent 用户的工作目录和 diff。第一步不跟踪（第 8 节）；以后是否跟踪见第 9 节第 5 条。
 - 升级官方版本不需要新 base：依赖都在官方版本包里。只有 base 换了 node 版本，才要配套重编官方版本。
@@ -296,7 +296,7 @@ salt(root) = HMAC-SHA256(数据密钥, "AgentDNA.Commitment.v1" ‖ 0x00 ‖ 角
 - iData 两个方向都能读：新 sealed 读旧条目，没有明文承诺的在下次上传时补上；旧 sealed 解析条目描述时忽略多出来的字段，agent 退回旧镜像也能恢复。
 - SDK、attestor 控制台和 `verify-agent.sh` 按证明自己的版本选 v1 或 v2 来验，不按框架判断：迁移期间，同是 0g-harness 的 agent，两种证明都会有。
 - 现有 agent 在下一次重建时迁到新镜像（3.2）。部署者把旧镜像哈希移出白名单，就是强制迁移。人设、技能和设置不变；对话和任何一次重建一样会清掉。
-- 0g-harness 保留一条写着自己的 `framework` 角色：0.6.0 以前的 sealed 靠它选择 adapter，所以 agent 换回旧 sealed 也能启动。
+- 0g-harness 不写 `framework` 角色：agent 的下一次提交不再带上它身上的这个条目。
 
 ### 镜像需要什么
 

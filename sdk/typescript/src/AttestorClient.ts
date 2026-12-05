@@ -149,19 +149,12 @@ export interface DefaultIDataParams {
 }
 
 /**
- * The default iData: the `framework` binding naming {@link AGENT_FRAMEWORK},
- * which a sealed before 0.6.0 selects the adapter by (an agent without one
- * cannot boot there), and the `persona` seed `{system_prompt, inference}`,
- * which 0g-harness takes at the agent's first boot (FRAMEWORK_ADAPTER.md
- * §5.4). Owners sign these exact bytes.
+ * The default iData: the `persona` seed `{system_prompt, inference}`, which
+ * 0g-harness takes at the agent's first boot (FRAMEWORK_ADAPTER.md §5.4).
+ * Owners sign these exact bytes.
  */
 export function defaultIData(p: DefaultIDataParams): IDataInput[] {
   return [
-    {
-      role: 'framework',
-      plaintext: { name: AGENT_FRAMEWORK, schema_version: 1 },
-      extra: {},
-    },
     {
       role: 'persona',
       plaintext: {

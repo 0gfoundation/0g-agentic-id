@@ -62,7 +62,7 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 		contentSum := sha256.Sum256(plaintext)
 		contentHashHex := hex.EncodeToString(contentSum[:])
 		defaultSum := sha256.Sum256(u.adapter.Defaults(r.Name))
-		isDefault := contentSum == defaultSum && !keptAtDefault(r.Name)
+		isDefault := contentSum == defaultSum
 		switch {
 		case isDefault:
 			if chainEntry != nil {
