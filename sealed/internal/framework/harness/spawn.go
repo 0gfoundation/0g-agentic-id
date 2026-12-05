@@ -32,12 +32,11 @@ import (
 // picks which package Start runs (UseHarness). A package holds the harness
 // with its whole dependency tree, locked and built when the package is built
 // (images/harness/Dockerfile), and that build fails unless the package's
-// version is the one whitelist.go records in the framework role. Its
+// version is the last one whitelist.go records. Its
 // environment contract is what environ() builds. Identifiers keep the word
 // "bridge" for the loopback process this adapter talks to.
 const (
-	// bridgePort is the harness's loopback upstream. Distinct from openclaw
-	// (3284), hermes (8642), prime (8791).
+	// bridgePort is the harness's loopback upstream.
 	bridgePort = 8794
 
 	// packageEntry is the harness's entry script inside a package. It
@@ -57,7 +56,7 @@ const (
 // the harness de-privileged → wait for it to listen.
 func (a *Adapter) Start(ctx context.Context, rt framework.RuntimeContext) (framework.StartResult, error) {
 	a.mu.RLock()
-	initialized, token, version := a.initialized, a.bridgeToken, a.binding.PackageVersion
+	initialized, token := a.initialized, a.bridgeToken
 	rendered := a.rendered
 	entry, pkgHash := a.entryLocked(), a.pkgHash
 	a.mu.RUnlock()
@@ -117,7 +116,7 @@ func (a *Adapter) Start(ctx context.Context, rt framework.RuntimeContext) (frame
 	// environment). No markers, nothing a tracked role carries.
 	pc := platform.Build(platform.RuntimeSnapshot{
 		SealedVersion:       rt.SealedVersion,
-		FrameworkVersion:    version,
+		FrameworkVersion:    whitelistMax(),
 		WhitelistMax:        whitelistMax(),
 		AgentSeal:           rt.AgentSeal,
 		AgentID:             rt.AgentID,
@@ -651,8 +650,7 @@ func (a *Adapter) SubprocessLogPath() string { return framework.LogPath(logName)
 // FrameworkRoutes declares the owner surface the harness serves. Every route
 // has the same upstream, so routing is the /v1/ prefix's either way; the
 // separate entries exist so /hello ADVERTISES each capability by its kind —
-// a client enables a feature only when the agent declares it, and other
-// frameworks, which declare none of these kinds, are left exactly as they are.
+// a client enables a feature only when the agent declares it.
 // docs/PROTOCOL.md in 0g-harness (protocol 1) is the contract, and each
 // route lists its endpoints from it: the proxy forwards those requests only
 // (sealed/LAYERS.md §4.3), so an endpoint the harness's code adds is not
@@ -668,7 +666,7 @@ func (a *Adapter) FrameworkRoutes() []framework.Route {
 	post := func(path string) framework.Endpoint { return framework.Endpoint{Method: http.MethodPost, Path: path} }
 	del := func(path string) framework.Endpoint { return framework.Endpoint{Method: http.MethodDelete, Path: path} }
 	return []framework.Route{
-		// STATEFUL, like prime: the conversation lives in the harness's DSH
+		// STATEFUL: the conversation lives in the harness's DSH
 		// session and only the last user message of `messages` is read, so
 		// re-sending an edited history does not rewind it.
 		route("/v1/", "chat", "The owner's chat with the agent, which keeps the conversation itself.",
@@ -717,8 +715,10 @@ func (a *Adapter) FrameworkRoutes() []framework.Route {
 		route("/v1/steer", "steer", "A message from the owner, added to the reply the agent is working on.",
 			post("/v1/steer"), get("/v1/steer/{id}")),
 		// The owner's other conversations (zgh-style sessions): each its own
-		// history, all sharing persona, skills, memory and credentials.
+		// history, all sharing persona, skills, memory and credentials. A
+		// session's messages are its conversation read back as the owner had
+		// it.
 		route("/v1/sessions", "sessions", "The owner's other conversations with the agent.",
-			get("/v1/sessions"), post("/v1/sessions"), get("/v1/sessions/{id}"), post("/v1/sessions/{id}/prompt"), get("/v1/sessions/{id}/events"), post("/v1/sessions/{id}/cancel")),
+			get("/v1/sessions"), post("/v1/sessions"), get("/v1/sessions/{id}"), post("/v1/sessions/{id}/prompt"), get("/v1/sessions/{id}/events"), get("/v1/sessions/{id}/messages"), post("/v1/sessions/{id}/cancel")),
 	}
 }

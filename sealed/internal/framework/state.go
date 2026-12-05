@@ -10,12 +10,12 @@ import (
 	"seal-verify/internal/privsep"
 )
 
-// StateDir holds sealed's own per-container state: bookkeeping an adapter
-// keeps about its framework (the openclaw applied-overlay record, the
-// conversation identities), the framework processes' logs (log/) and
-// download scratch space (tmp/). It is root-owned 0700 and lives outside
-// every tree handed to the agent user, so nothing in it is agent-writable
-// and none of it is chain-tracked; it lives and dies with the container.
+// StateDir holds sealed's own per-container state: its bookkeeping
+// (credentials, the merge journal, owner records), the framework process's
+// logs (log/) and download scratch space (tmp/). It is root-owned 0700 and
+// lives outside every tree handed to the agent user, so nothing in it is
+// agent-writable and none of it is chain-tracked; it lives and dies with the
+// container.
 //
 // A var so tests can redirect it into t.TempDir(). Production code never
 // reassigns it.

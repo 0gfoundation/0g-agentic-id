@@ -22,15 +22,14 @@ import (
 // halves from Build().
 
 // PathNote is one path entry with a framework-specific one-line note. Path
-// may be empty for entries described by category rather than a literal path
-// (e.g. openclaw's "Non-.md files directly under workspace/").
+// may be empty for entries described by category rather than a literal path.
 type PathNote struct {
 	Path string
 	Note string
 }
 
 // DurableHint maps an owner request ("remember this long-term") to where the
-// agent should put it ("`memories/MEMORY.md`") for that framework.
+// agent should put it ("a file under `~/.dsh/memory/`") for that framework.
 type DurableHint struct {
 	Ask   string
 	Place string
@@ -41,7 +40,7 @@ type DurableHint struct {
 // template; the platform mechanics around them are rendered identically for
 // all frameworks by RenderFrameworkFacts.
 type FrameworkFacts struct {
-	// Home is the framework's on-disk root, e.g. "~/.hermes/". Rendered into
+	// Home is the framework's on-disk root, e.g. "~/.dsh/". Rendered into
 	// the sealing sentence and the universal "anything outside <Home>" line.
 	Home string
 
@@ -65,20 +64,8 @@ type FrameworkFacts struct {
 	// omits it.
 	Notes []string
 
-	// VersionScheme names the release series, e.g. "releases" or
-	// "hermes release tags (CalVer)". Empty defaults to "releases".
-	VersionScheme string
-	// Versions is the whitelist; each is rendered in backticks. Empty omits
-	// the whole version-whitelist paragraph (a framework with no pinning).
-	Versions []string
-	// VersionMax is the whitelist ceiling; empty omits the "(max = …)" clause.
-	VersionMax string
-	// ReconcileHow is the command sealed runs to pull a drifted version back,
-	// e.g. "`npm install openclaw@<max>`" or "`git checkout <max>` + `uv sync --locked`".
-	ReconcileHow string
-
-	// ConfigFile is the drift-tracked config filename, e.g. "openclaw.json".
-	// Empty omits the config-allowlist paragraph.
+	// ConfigFile is the drift-tracked config filename. Empty (0g-harness has
+	// none) omits the config-allowlist paragraph.
 	ConfigFile string
 	// ConfigKeys are the allowlisted top-level keys considered for drift.
 	ConfigKeys []string
@@ -91,9 +78,8 @@ type FrameworkFacts struct {
 }
 
 // RenderFrameworkFacts stamps a framework's blanks into the shared template
-// and returns the framework half of the agent doc as markdown. Multi-file
-// frameworks (openclaw) call this directly to splice into their own context
-// file; AssembleAgentDoc calls it for single-file frameworks.
+// and returns the framework half of the agent doc as markdown.
+// AssembleAgentDoc calls it.
 func RenderFrameworkFacts(f FrameworkFacts) string {
 	var b strings.Builder
 
@@ -135,22 +121,7 @@ func RenderFrameworkFacts(f FrameworkFacts) string {
 		privsep.LimitTracked>>20, manifest.ArchiveLimit()>>20, manifest.ArchiveLimit()>>20))
 
 	// ── Framework constraints ─────────────────────────────────────────────
-	if len(f.Versions) > 0 {
-		scheme := f.VersionScheme
-		if scheme == "" {
-			scheme = "releases"
-		}
-		quoted := make([]string, len(f.Versions))
-		for i, v := range f.Versions {
-			quoted[i] = "`" + v + "`"
-		}
-		b.WriteString("\n**Framework version whitelist.** sealed validates against a closed set of " + scheme + ": ")
-		b.WriteString(strings.Join(quoted, ", "))
-		if f.VersionMax != "" {
-			b.WriteString(" (max = `" + f.VersionMax + "`)")
-		}
-		b.WriteString(". If a non-whitelisted version is installed, sealed's watcher detects the drift within ~30s and reconciles back to the whitelist max via " + f.ReconcileHow + ". **Do not suggest framework upgrades that cross the whitelist boundary.** If the owner asks about upgrading, tell them the constraint and that adding a version requires a sealed image rebuild.\n")
-	}
+	b.WriteString("\n**Framework version.** The framework package you run is chosen outside the agent, among the versions the trust registry lists; your owner can pick one with the settings key `harness`. You cannot install or upgrade it yourself; do not suggest doing so. If the owner asks about upgrading, tell them they choose among the listed versions with that settings key.\n")
 
 	if f.ConfigFile != "" {
 		quoted := make([]string, len(f.ConfigKeys))
@@ -197,10 +168,9 @@ func renderPathNote(p PathNote) string {
 // facts sit right after capabilities so "here's how to expose a service"
 // flows straight into "here's where your state actually lives".
 //
-// Single-context-file frameworks (hermes) inject the whole return value into
-// one file. Multi-file frameworks (openclaw) distribute pc's fields across
-// their files and call RenderFrameworkFacts themselves; either way the facts
-// come from FrameworkFacts() through the same template, so nothing diverges.
+// The adapter injects the whole return value (0g-harness: into its system
+// prompt, spawn.go); the facts come from FrameworkFacts() through the same
+// template, so nothing diverges.
 func AssembleAgentDoc(pc PlatformContext, facts FrameworkFacts) string {
 	sections := []string{
 		pc.Identity,

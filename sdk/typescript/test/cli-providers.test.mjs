@@ -8,7 +8,7 @@ import { loadCredentials, saveApiKey, loadApiKey, inferenceKeyFromEnv, configPat
 import { configuredInferenceKey, agentInferenceProvider, resetInferencePlan, applyResetInference, requireConfiguredInferenceKey, deployWithInference } from '../dist/cli/inference.js';
 import { listInferenceProviders } from '../dist/Providers.js';
 import { SettingsConflictError } from '../dist/index.js';
-import { completeLine, configuredProvidersText } from '../dist/cli/commands/interactive.js';
+import { completeLine, providerKeyRows } from '../dist/cli/commands/interactive.js';
 
 const KEY = `0x${'42'.repeat(32)}`;
 const fresh = () => ({ XDG_CONFIG_HOME: mkdtempSync(join(tmpdir(), 'agentdna-providers-')) });
@@ -34,7 +34,7 @@ test('deploy wizard binds changed compute routes after mint and keeps legacy com
     },credentials:{
       setModelKey:async(...args)=>{calls.push(['cred',...args]);return {version:1};},
     }};
-    const result=await deployWithInference(ag,{name:'test',framework:'openclaw',provider:selected.id,model:'model',provision,...(provision?{apiKey:'test-private-key'}:{})});
+    const result=await deployWithInference(ag,{name:'test',provider:selected.id,model:'model',provision,...(provision?{apiKey:'test-private-key'}:{})});
     assert.equal(result.agentId,'42');
     if (kind==='builtin') {
       // The key rides the create request and, once minted, also goes into the
@@ -53,7 +53,7 @@ test('deploy wizard binds changed compute routes after mint and keeps legacy com
       assert.equal(calls[0][1].sandbox,undefined);
       assert.ok(!JSON.stringify(calls[0][1]).includes('test-private-key'));
       assert.deepEqual(calls[2].slice(1),[seal,{provider:selected.id,model:'model'},{baseVersion:0}]);
-      if (provision) assert.deepEqual(calls[3].slice(1),[seal,{provider:selected.id,framework:'openclaw',apiKey:'test-private-key',secretEnv:'sealed'}]);
+      if (provision) assert.deepEqual(calls[3].slice(1),[seal,{provider:selected.id,apiKey:'test-private-key',secretEnv:'sealed'}]);
     }
   }
 });
@@ -158,18 +158,32 @@ test('login registers a provider key without exposing it or replacing the comput
   assert.equal(loadApiKey('0g-compute',env),'sk-old-compute');
   assert.ok(!result.stdout.includes('sk-private-openai') && !result.stderr.includes('sk-private-openai'));
   assert.ok(!result.stdout.includes(KEY) && !result.stderr.includes(KEY));
-  // whoami lists the providers configured here (a key login saved), the
-  // default for new agents first: not the platform's whole list (that is the
-  // `providers` command), and not an agent's own keys (`cred <agent>`).
-  assert.match(result.stdout,/providers {3}0g-compute \(new agents\), openai\n/);
+  // whoami lists every provider (here the built-in list: no attestor) and
+  // whether this machine has a key for it, the default marked; never a value,
+  // and not an agent's own keys (`cred <agent>`).
+  assert.match(result.stdout,/providers {3}0g-compute \(default\) {2}key set\n {12}openai {16}key set\n {12}anthropic {13}no key\n/);
   assert.doesNotMatch(result.stdout,/sk-|key openai/);
 });
 
-test('whoami\'s providers: those with a key on this machine, the default for new agents first, never a value', () => {
+test('whoami\'s providers: one row per listed provider, key set or no key, the default marked, never a value', () => {
   const ids = ['0g-compute', 'openai', 'anthropic', 'zg-mock', 'ghast'];
   const has = (...keyed) => (id) => keyed.includes(id);
-  assert.equal(configuredProvidersText('0g-compute', ids, has('0g-compute', 'anthropic', 'openai')), '0g-compute (new agents), openai, anthropic');
-  assert.equal(configuredProvidersText('0g-compute', ids, has('openai')), '0g-compute (new agents, no key), openai');
-  assert.equal(configuredProvidersText('anthropic', ids, has('openai', 'anthropic')), 'anthropic (new agents), openai');
-  assert.equal(configuredProvidersText('0g-compute', ids, has()), 'none — run login');
+  assert.deepEqual(providerKeyRows('0g-compute', ids, has('0g-compute', 'openai', 'anthropic', 'ghast')), [
+    '0g-compute (default)  key set',
+    'openai                key set',
+    'anthropic             key set',
+    'zg-mock               no key',
+    'ghast                 key set',
+  ]);
+  assert.deepEqual(providerKeyRows('anthropic', ids.slice(0, 3), has()), [
+    '0g-compute           no key',
+    'openai               no key',
+    'anthropic (default)  no key',
+  ]);
+  // A configured default the platform no longer lists: deploy offers the
+  // first provider, so that one is marked.
+  assert.deepEqual(providerKeyRows('gone', ['openai', 'ghast'], has('ghast')), [
+    'openai (default)  no key',
+    'ghast             key set',
+  ]);
 });

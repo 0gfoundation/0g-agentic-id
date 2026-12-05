@@ -1,14 +1,15 @@
 package provision
 
 // LEGACY(v1): the boot claim of an image without the loader
-// (sealed/LAYERS.md §8): openclaw, hermes and prime-agent, and 0g-harness
-// images from before the loader. Their claim names no sealed hash: the image
-// hash covers their sealed. A sealed the loader started never sends it.
+// (sealed/LAYERS.md §8): the openclaw, hermes and prime-agent images, and
+// 0g-harness images from before the loader, until their agents are reset.
+// Their claim names no sealed hash: the image hash covers their sealed. A
+// sealed the loader started never sends it.
 //
 // Delete this file, and every branch marked LEGACY(v1)
 // (`git grep -n 'LEGACY(v1)'`), once every running image has the loader —
-// openclaw, hermes and prime-agent retired or moved onto the loader, the
-// older 0g-harness images reset. The attestor's v1 claim
+// every agent still on an openclaw, hermes, prime-agent or pre-loader
+// 0g-harness image reset. The attestor's v1 claim
 // (attestor/crates/shared/src/legacy.rs) goes at the same time.
 
 import "fmt"

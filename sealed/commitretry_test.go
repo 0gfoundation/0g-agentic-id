@@ -186,12 +186,3 @@ func TestInsufficientFundsShowsTheWalletAndTheNeed(t *testing.T) {
 		t.Errorf("first failure: %q %q; want the wallet message at once", level, msg)
 	}
 }
-
-func TestFormatOG(t *testing.T) {
-	for wei, want := range map[string]string{"0": "0.00", "5000000000000000": "0.0050", "104100000000000000": "0.10", "900000000000000000": "0.90", "9798229938528504000": "9.80"} {
-		n, _ := new(big.Int).SetString(wei, 10)
-		if got := formatOG(n); got != want {
-			t.Errorf("formatOG(%s) = %s; want %s", wei, got, want)
-		}
-	}
-}

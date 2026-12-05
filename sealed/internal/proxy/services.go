@@ -56,7 +56,6 @@ var validMethods = map[string]bool{
 // zero leaves a field unbounded.
 type fieldLimits struct {
 	description, inputExample int
-	managedNamespace          bool
 }
 
 // validateServices checks the agent-supplied list as a whole. Any violation
@@ -80,7 +79,7 @@ func validateServices(in []ServiceEntry, limits fieldLimits) ([]ServiceEntry, er
 				return nil, fmt.Errorf("services[%d].path %q is platform-reserved", i, e.Path)
 			}
 		}
-		if limits.managedNamespace && managedServicePath(e.Path) {
+		if managedServicePath(e.Path) {
 			return nil, fmt.Errorf("services[%d].path %q belongs to isolated service hosting; use seal_service_publish", i, e.Path)
 		}
 		if seen[e.Path] {
@@ -161,20 +160,19 @@ func validateLoopbackBackend(backend string) error {
 }
 
 // visibleServices is what callers can reach: a copy of the agent's
-// registered interfaces (without the paths isolated hosting owns, under that
-// policy) and, under that policy, the hosted programs.
+// registered interfaces (without the paths isolated hosting owns) and the
+// hosted programs.
 func (s *Server) visibleServices() ([]ServiceEntry, []servicehost.Status) {
-	strict := s.isolatedServicePolicy()
 	s.mu.RLock()
 	agent := make([]ServiceEntry, 0, len(s.services))
 	for _, e := range s.services {
-		if !strict || !managedServicePath(e.Path) {
+		if !managedServicePath(e.Path) {
 			agent = append(agent, e)
 		}
 	}
 	host := s.serviceHost
 	s.mu.RUnlock()
-	if !strict || host == nil {
+	if host == nil {
 		return agent, nil
 	}
 	return agent, host.List()
@@ -241,7 +239,7 @@ func (s *Server) helloServiceList() []report.Service {
 // request path (query string excluded by the caller). Exact match for now;
 // subpath/prefix routing is a later refinement.
 func (s *Server) matchService(path string) (ServiceEntry, bool) {
-	if s.isolatedServicePolicy() && managedServicePath(path) {
+	if managedServicePath(path) {
 		if host := s.getServiceHost(); host != nil {
 			if svc, ok := host.Match(path); ok {
 				return ServiceEntry{Path: svc.Path, Method: "POST", Backend: "http://localhost", Transport: "mcp", Description: svc.Description}, true
@@ -261,7 +259,7 @@ func (s *Server) matchService(path string) (ServiceEntry, bool) {
 
 // serviceLimits are the registration rules of this runtime and framework.
 func (s *Server) serviceLimits() fieldLimits {
-	limits := fieldLimits{managedNamespace: s.isolatedServicePolicy()}
+	var limits fieldLimits
 	if l, ok := s.getAdapter().(framework.ServiceFieldLimiter); ok {
 		limits.description, limits.inputExample = l.ServiceFieldLimits()
 	}

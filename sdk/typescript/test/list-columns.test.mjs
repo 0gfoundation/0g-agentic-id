@@ -1,6 +1,6 @@
 /**
  * list human-mode columns + nesting annotation (follow-up to #187, from the
- * #183-c4 UX suggestion): AGENTSEAL/FRAMEWORK columns, and the OWNER cell's
+ * #183-c4 UX suggestion): the AGENTSEAL column, and the OWNER cell's
  * `⇄ #<agentId>` annotation when the owner is another listed agent's seal.
  *
  * Layers:
@@ -16,7 +16,7 @@
  *      listing); unminted own rows still carry agentSeal
  *   5. --json: agentSeal as an additive, normalized (camelCase) row field
  *   6. NAME sanitising: owner-controlled names cannot forge rows
- *   7. the REPL's own listing: the same FRAMEWORK/AGENTSEAL columns and
+ *   7. the REPL's own listing: the same AGENTSEAL column and
  *      annotation, aligned with its header, attestor cells sanitized
  */
 
@@ -175,7 +175,7 @@ function mockAttestor(rows, ownerRows) {
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
 }
 
-test('list human mode: AGENTSEAL/FRAMEWORK columns + nesting annotation', async () => {
+test('list human mode: AGENTSEAL column + nesting annotation, no FRAMEWORK column', async () => {
   const server = await mockAttestor([PARENT, CHILD]);
   try {
     const r = await run(['list'], {
@@ -185,21 +185,19 @@ test('list human mode: AGENTSEAL/FRAMEWORK columns + nesting annotation', async 
     const header = r.stdout.split('\n').find((l) => l.includes('AGENTID'));
     assert.ok(header, 'table header rendered');
     // human mode is the glance: no SEALID/URL columns (full detail lives in --json)
-    for (const col of ['AGENTID', 'PHASE', 'FRAMEWORK', 'NAME', 'AGENTSEAL', 'OWNER']) {
+    for (const col of ['AGENTID', 'PHASE', 'NAME', 'AGENTSEAL', 'OWNER']) {
       assert.match(header, new RegExp(col), `header carries ${col}`);
     }
-    assert.doesNotMatch(header, /SEALID|URL/, 'no SEALID/URL columns in human mode');
+    assert.doesNotMatch(header, /SEALID|URL|FRAMEWORK/, 'no SEALID/URL/FRAMEWORK columns in human mode');
     // NAME is last (a long/unsanitised name cannot push the identity
     // columns out of alignment — REPL convention)
     assert.ok(header.indexOf('NAME') > header.indexOf('OWNER'), 'NAME is the last column');
     // the parent row: human wallet owner, own agentSeal, no annotation
-    assert.match(r.stdout, /running\s+0g-harness\s+0xa932…9330\s+0x2AB7…a0B3\s+wilbert\b/);
+    assert.match(r.stdout, /running\s+0xa932…9330\s+0x2AB7…a0B3\s+wilbert\b/);
     assert.doesNotMatch(r.stdout, /0x2AB7…a0B3 ⇄/);
     // the child row: owner is the parent's seal → explicit annotation,
     // case-folded match (child's owner is the lowercase variant)
-    assert.match(r.stdout, /stopped\s+0g-harness\s+0xa1b2…d4e5\s+0xa932…9330 ⇄ #466\s+selftest-agent\b/);
-    // framework values render in their own column
-    assert.match(r.stdout, /running\s+0g-harness/);
+    assert.match(r.stdout, /stopped\s+0xa1b2…d4e5\s+0xa932…9330 ⇄ #466\s+selftest-agent\b/);
   } finally {
     server.closeAllConnections?.();
     server.close();
@@ -216,10 +214,10 @@ test('list human mode: unminted + legacy rows degrade to —, never mis-annotate
     // unminted: no on-chain identity, but the sealId PREFIX renders in the
     // AGENTID cell (0x + 10 hex — the F12 paste-back handle; two unminted
     // rows stay distinguishable, and the prefix resolves via sealPrefix)
-    assert.match(r.stdout, /0xababababab\s+deploying\s+—\s+—\s+—\s+—/);
+    assert.match(r.stdout, /0xababababab\s+deploying\s+—\s+—\s+—/);
     // legacy attestor (no agent_seal_addr): seal column —, owner still
     // shown (chain-public), but no annotation is possible
-    assert.match(r.stdout, /offline\s+openclaw\s+—\s+0x2AB7…a0B3\s+legacy-row\b/);
+    assert.match(r.stdout, /offline\s+—\s+0x2AB7…a0B3\s+legacy-row\b/);
     assert.doesNotMatch(r.stdout, /⇄/);
   } finally {
     server.closeAllConnections?.();
@@ -238,7 +236,7 @@ test('list --phase: the annotation survives a filter that hides the parent', asy
     });
     assert.equal(r.code, 0);
     assert.doesNotMatch(r.stdout, /wilbert/, 'parent filtered out of view');
-    assert.match(r.stdout, /stopped\s+0g-harness\s+0xa1b2…d4e5\s+0xa932…9330 ⇄ #466\s+selftest-agent\b/);
+    assert.match(r.stdout, /stopped\s+0xa1b2…d4e5\s+0xa932…9330 ⇄ #466\s+selftest-agent\b/);
     assert.match(r.stdout, /1 deployment\(s\) \(phase=stopped\)/);
   } finally {
     server.closeAllConnections?.();
@@ -271,10 +269,10 @@ test('list --mine: owner tier WHERE owner = $1 — own rows only; nesting is pub
     assert.doesNotMatch(r.stdout, /selftest-agent/, 'child owned by agent seal not in --mine');
     assert.doesNotMatch(r.stdout, /⇄/, 'no nesting annotation possible in the owner tier');
     // your own rows are: the minted parent + the unminted own row
-    assert.match(r.stdout, /running\s+0g-harness\s+0xa932…9330\s+0x[0-9a-fA-F]{4}…[0-9a-fA-F]{4}/);
+    assert.match(r.stdout, /running\s+0xa932…9330\s+0x[0-9a-fA-F]{4}…[0-9a-fA-F]{4}/);
     // unminted own row: sealId prefix handle in AGENTID + AGENTSEAL shown
     // (the owner tier carries agent_seal_addr unconditionally)
-    assert.match(r.stdout, /0xefefefefef\s+deploying\s+0g-harness\s+0xb7c8…e0f1\s+/);
+    assert.match(r.stdout, /0xefefefefef\s+deploying\s+0xb7c8…e0f1\s+/);
     // 2 rows served (parent + unminted), not 3 and not just the public one
     assert.match(r.stdout, /2 deployment\(s\)/);
   } finally {
@@ -451,7 +449,7 @@ test('REPL listing row: NAME goes through the row renderer the loop uses', async
   assert.match(line, /^  528 /, 'agentId column intact');
 });
 
-test('REPL listing: FRAMEWORK, AGENTSEAL and the ⇄ annotation, aligned with its header', async () => {
+test('REPL listing: AGENTSEAL and the ⇄ annotation, aligned with its header', async () => {
   const { renderListRow, renderListHeader } = await import('../dist/cli/commands/interactive.js');
   const { sealToAgentMap } = await import('../dist/cli/commands/cells.js');
   const parent = { agentId: 466n, phase: 'running', sealId: PARENT.seal_id, name: 'wilbert', framework: '0g-harness', agentSeal: PARENT_SEAL_ADDR };
@@ -461,7 +459,6 @@ test('REPL listing: FRAMEWORK, AGENTSEAL and the ⇄ annotation, aligned with it
   // the child's owner is the parent's seal, lowercase: the match is case-folded
   const line = renderListRow(child, PARENT_SEAL_LOWER, ' ', map);
   assert.match(line, /0xa932…9330 ⇄ #466/, 'the child is annotated with its owning agent');
-  assert.equal(line.indexOf('hermes'), header.indexOf('FRAMEWORK'), 'FRAMEWORK sits under its header');
   const seal = `${CHILD.agent_seal_addr.slice(0, 6)}…${CHILD.agent_seal_addr.slice(-4)}`;
   assert.equal(line.indexOf(seal), header.indexOf('AGENTSEAL'), 'AGENTSEAL sits under its header');
   assert.equal(line.indexOf('0xa932'), header.indexOf('OWNER'), 'OWNER sits under its header');
@@ -473,10 +470,10 @@ test('REPL listing: FRAMEWORK, AGENTSEAL and the ⇄ annotation, aligned with it
   // the sealId prefix stands in the id column (the handle commands accept)
   const bare = renderListRow({ agentId: null, phase: 'deploying', sealId: `0x${'15'.repeat(32)}`, name: null }, null);
   assert.match(bare, /^  0x1515151515 /, 'unminted rows show their sealId prefix');
-  assert.equal((bare.match(/—/g) ?? []).length, 3, 'FRAMEWORK, AGENTSEAL and OWNER render the placeholder');
+  assert.equal((bare.match(/—/g) ?? []).length, 2, 'AGENTSEAL and OWNER render the placeholder');
 });
 
-test('REPL list loop: owner-tier fields for an unminted own row, the annotation, --mine', async () => {
+test('REPL list loop: owner-tier fields for an unminted own row, the annotation; list alone: yours', async () => {
   // Public tier withholds owner and agentSeal on the unminted row; the owner
   // tier (list_by_owner) carries both — the loop must merge them in.
   const MINE_SEAL = `0x${'c0ffee12'.repeat(5)}`;
@@ -492,11 +489,11 @@ test('REPL list loop: owner-tier fields for an unminted own row, the annotation,
     const r = await run([], {
       AGENTIC_ATTESTOR_URL: `http://127.0.0.1:${server.address().port}`,
       AGENTIC_PRIVATE_KEY: MINE_KEY,
-    }, 'list\nlist --mine\nexit\n');
+    }, 'list --all\nlist\nexit\n');
     const lines = r.stdout.split('\n');
     const short = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
     // Both listings print the same header; slice the output by its line numbers.
-    const at = lines.flatMap((l, i) => (/AGENTID\s+PHASE\s+FRAMEWORK\s+AGENTSEAL\s+OWNER\s+NAME/.test(l) ? [i] : []));
+    const at = lines.flatMap((l, i) => (/AGENTID\s+PHASE\s+AGENTSEAL\s+OWNER\s+NAME/.test(l) ? [i] : []));
     assert.equal(at.length, 2, `both listings print the new header:\n${r.stdout}\n${r.stderr}`);
     const all = lines.slice(at[0] + 1, at[1]).join('\n');
     const mineOnly = lines.slice(at[1] + 1).join('\n');
@@ -507,11 +504,47 @@ test('REPL list loop: owner-tier fields for an unminted own row, the annotation,
     assert.ok(pending.includes(short(MINE_SEAL)), 'AGENTSEAL from the owner tier');
     assert.ok(pending.includes(short(MY_WALLET)), 'OWNER from the owner tier');
     assert.match(all, /\(\* = owned by your wallet/, 'ownership footer');
-    assert.match(mineOnly, /pending-mine/, '--mine keeps the own row');
-    assert.doesNotMatch(mineOnly, /selftest-agent|wilbert/, '--mine drops rows owned by others');
+    assert.match(mineOnly, /pending-mine/, 'list keeps the own row');
+    assert.doesNotMatch(mineOnly, /selftest-agent|wilbert/, 'list drops rows owned by others');
+    assert.match(mineOnly, /\(2 more on this attestor, not yours — list --all\)/);
   } finally {
     server.closeAllConnections?.();
     server.close();
+  }
+});
+
+test('REPL list --running: of yours, the running ones, the others running counted; with --all every running agent', async () => {
+  const MINE_RUN = { seal_id: `0x${'17'.repeat(32)}`, agent_id: '0x200', owner: MY_WALLET, framework: '0g-harness', agent_card: { name: 'mine-running' }, phase: 'running', created_at: '2026-10-28T00:00:00Z' };
+  const MINE_STOP = { seal_id: `0x${'18'.repeat(32)}`, agent_id: '0x201', owner: MY_WALLET, framework: '0g-harness', agent_card: { name: 'mine-stopped' }, phase: 'stopped', created_at: '2026-10-28T00:00:00Z' };
+  const server = await mockAttestor([PARENT, CHILD, MINE_RUN, MINE_STOP], [MINE_RUN, MINE_STOP]);
+  const env = (port) => ({ AGENTIC_ATTESTOR_URL: `http://127.0.0.1:${port}`, AGENTIC_PRIVATE_KEY: MINE_KEY });
+  try {
+    const r = await run([], env(server.address().port), 'list --running\nlist --all --running\nexit\n');
+    const lines = r.stdout.split('\n');
+    const at = lines.flatMap((l, i) => (/AGENTID\s+PHASE/.test(l) ? [i] : []));
+    assert.equal(at.length, 2, `both listings print a header:\n${r.stdout}\n${r.stderr}`);
+    const mineRunning = lines.slice(at[0] + 1, at[1]).join('\n');
+    const allRunning = lines.slice(at[1] + 1).join('\n');
+    assert.match(mineRunning, /mine-running/);
+    assert.doesNotMatch(mineRunning, /mine-stopped|wilbert|selftest-agent/);
+    assert.match(mineRunning, /\(1 more running on this attestor, not yours — list --all --running\)/);
+    assert.match(allRunning, /^\* 512 .*mine-running/m);
+    assert.match(allRunning, /^ {2}466 .*wilbert/m);
+    assert.doesNotMatch(allRunning, /mine-stopped|selftest-agent/);
+    assert.match(allRunning, /`list --running` alone lists only them/);
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
+  // None of yours running: said, with how many of yours there are and what runs elsewhere.
+  const idle = await mockAttestor([PARENT, MINE_STOP], [MINE_STOP]);
+  try {
+    const r = await run([], env(idle.address().port), 'list --running\nlist --runing\nexit\n');
+    assert.match(r.stdout + r.stderr, /none of your agents is running \(1 of yours — list\) · 1 running on this attestor, not yours — list --all --running/);
+    assert.match(r.stdout + r.stderr, /usage: list \[--all\] \[--running\]/);
+  } finally {
+    idle.closeAllConnections?.();
+    idle.close();
   }
 });
 

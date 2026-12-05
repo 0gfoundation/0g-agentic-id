@@ -12,6 +12,21 @@ loses `(unreleased)` when the version ships.
   (`attestor/scripts/release-entry.mjs`; attestor README, "Announcing a
   release").
 
+## 0.6.0
+
+Every agent now runs on 0g-harness, which brings a browser that hands human checks and your own logins to you, web logins kept as credentials, clones that take in their upstream's later changes, and a CLI session that shows the whole conversation.
+
+- One framework: openclaw, hermes and prime-agent are retired; deploy and reset ask no framework and `list` shows none. A reset converts an agent on one of them to 0g-harness: its persona, memory files and skills move to 0g-harness's places, its other files to `skills/legacy-<framework>/`. Data that cannot be read stops the boot and leaves the chain as it was; the agent's first commit after the reset replaces the old data on chain.
+- Browser hand-off (with the browser on in the agent's settings): a human check on the agent's tab (Turnstile, hCaptcha, reCAPTCHA, Arkose) is handed to you on the agent's standby page, one link per owner. You see and click only the check's box; keys and the clipboard do not reach it. A hand-off left alone for 5 min goes back to the agent. For steps you take yourself (your own login, a payment), the agent hands you its whole browser and waits until you press Done.
+- Web logins: `cred <agent> connect <name> site=<domain>` opens a clean browser on your computer; you log in, and only that site's login goes, sealed, to the agent. Your password and other sites' logins stay with you. `remote=yes` logs in on the agent's own browser instead, through the standby page. The agent keeps the login across restarts and new sandboxes and uses it only on those sites; `cred <agent> disconnect <name>` makes its browser forget it.
+- Clone merge: on a clone, `/merge` takes in what its upstream changed since, without losing the clone's own changes. Items only the upstream changed are taken; items both changed are merged by the agent as a task, which may ask you. Items it leaves to you keep the clone's version, and the next `/merge` brings them back. The upstream's clone policy decides who may merge. Entering a clone's session says when its upstream has a newer version; `/merge status` shows where a merge stands.
+- CLI session: entering an agent prints its conversation so far, read back from the agent, and switching session or agent prints that one's. An agent card at the foot shows its phase, an agent that has gone quiet, the sandbox balance you can spend and how long it lasts, and files waiting for you (Ctrl-O). `/sessions`, `use`, `deploy` and `rate` let you pick with the arrow keys; `/use <id>` moves to another agent; `list --running`. As in Claude Code, a command's name stands out from your messages and its output sits under it after `⎿`, errors in red.
+- Subagents on other providers: turning subagents on opens a picker of the attestor's providers and their models, and asks for a key for a provider that has none. A changed list applies to new sessions and tasks; the main session takes it after `/clear`.
+- `whoami` and `login` show each provider with `key set` or `no key` on this computer, the default marked.
+- A message you send while the agent works on a turn it opened itself asks it to finish the step it is in and end that turn, so your message is answered soon.
+
+What to do: install the CLI with `npm install -g @0gfoundation/0g-agentdna@next` (an agent with a web login needs it for `cred ls`). The browser hand-off needs the new 0g-harness image: reset the agent to take it. A reset keeps its persona, skills, settings and the memory kept on chain; the conversation starts fresh. An agent on openclaw, hermes or prime-agent stays on its old container until you reset it. The rest reaches a running agent once you pick this version in its settings (`/settings versions`) or the earlier one is delisted.
+
 ## 0.5.3
 
 On 0g-harness: a thinking level per message, the steps of a turn or task for you, helpers that work in parallel, and the sandbox's resources and notices.

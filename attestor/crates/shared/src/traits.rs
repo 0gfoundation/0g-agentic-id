@@ -182,6 +182,36 @@ pub trait ChainClient: Send + Sync {
     /// from current data and resubmit).
     async fn clone_from(&self, params: CloneFromParams) -> anyhow::Result<TxHash>;
 
+    /// CloneGate `VERSION()`; `None` when no gate is configured.
+    /// `chain::clone_gate_has_owner_path` reads it: from 1.2.0 owner-mode
+    /// clones mint through `cloneFrom`.
+    async fn clone_gate_version(&self) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// CloneGate `cloneSourceOf(agentId)` (0 = no recorded source).
+    async fn clone_source_of(&self, _agent_id: AgentId) -> anyhow::Result<AgentId> {
+        anyhow::bail!("clone_source_of: not supported by this chain client")
+    }
+
+    /// CloneGate `mergeAllowed(clone)` → (source, allowed): may the clone
+    /// merge its source's newer iData (docs/clone-merge.md).
+    async fn merge_allowed(&self, _clone_agent_id: AgentId) -> anyhow::Result<(AgentId, bool)> {
+        anyhow::bail!("merge_allowed: not supported by this chain client")
+    }
+
+    /// CloneGate `recordCloneSource` — the trusted attestor records the
+    /// source of a clone minted before CloneGate 1.2.0 (lineage backfill).
+    async fn record_clone_source(
+        &self,
+        _source_agent_id: AgentId,
+        _clone_agent_id: AgentId,
+        _to: Address,
+        _caller: Address,
+    ) -> anyhow::Result<TxHash> {
+        anyhow::bail!("record_clone_source: not supported by this chain client")
+    }
+
     /// VerifiedFeedbackRegistry `getIdentityRegistry()` on `registry` — the
     /// AgenticID that registry verifies ServeProofs against. Read once at
     /// startup (`chain::check_verified_feedback_anchor`). An address with no

@@ -17,7 +17,9 @@ import (
 // watcher tick. Wholesale-replacement semantics: constructs newDatas
 // strictly from the adapter's declared roles' disk content, so any chain
 // entry whose role is outside adapter.Roles() (legacy mint-only roles like
-// openclaw's `persona`) gets dropped automatically.
+// `persona`, an old `framework` binding) gets dropped automatically. The one
+// exception is sealed's own `upstream` record (upstream.go), carried
+// verbatim with its sealed key.
 //
 // Per declared role, comparing the plaintext on disk to chainSnapshot:
 //
@@ -50,6 +52,14 @@ import (
 // for every declared role this tick to seed currentSnapshot for /hello.
 // It passes that same map in here so Apply doesn't re-read disk.
 func (u *Uploader) Apply(ctx context.Context, plaintexts map[string][]byte) error {
+	return u.ApplyWith(ctx, plaintexts, nil)
+}
+
+// ApplyWith is Apply that, when up is set, also replaces the upstream record
+// with up in the same update transaction (an upstream merge commits the
+// merged content and the record of what it merged together). The caller
+// keeps it from running beside another Apply (watcher.Exclusive).
+func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit) error {
 	chainEntries, err := u.chain.IntelligentDatasOf(ctx, u.tokenID)
 	if err != nil {
 		return fmt.Errorf("uploader.Apply: read chain entries: %w", err)
@@ -97,16 +107,7 @@ func (u *Uploader) Apply(ctx context.Context, plaintexts map[string][]byte) erro
 		contentSum := sha256.Sum256(plaintext)
 		contentHashHex := hex.EncodeToString(contentSum[:])
 		defaultSum := sha256.Sum256(u.adapter.Defaults(r.Name))
-		// The "framework" role is the on-chain identity selector: sealed
-		// picks the adapter at boot from binding.name (main.resolveAdapter).
-		// It must ALWAYS persist on chain, even when it equals the adapter
-		// default — otherwise the isDefault-omit optimization drops it, and
-		// a version-less binding whose resolved version happens to equal
-		// whitelistMax hits exactly that. Consequence when it was dropped:
-		// on container recreate the binding is gone, bootstrap falls back
-		// to the default framework, and a claude-code agent silently comes
-		// back up as openclaw. Never omit the identity anchor.
-		isDefault := contentSum == defaultSum && r.Name != "framework"
+		isDefault := contentSum == defaultSum
 
 		chainEntry := findChainEntry(chainEntries, r.Name)
 		cachedChainHash := u.agent.ChainEntry(r.Name).ContentHash
@@ -174,12 +175,22 @@ func (u *Uploader) Apply(ctx context.Context, plaintexts map[string][]byte) erro
 		}
 	}
 
-	// Any chain entry whose role isn't declared in adapter.Roles() is
+	// The upstream record goes through as it is, or as up replaces it.
+	upEntry, upSealedKey, err := u.upstreamEntry(ctx, up, chainEntries, chainSealedKeys)
+	if err != nil {
+		return err
+	}
+	if upEntry != nil {
+		newEntries = append(newEntries, *upEntry)
+		newSealedKeys = append(newSealedKeys, upSealedKey)
+	}
+
+	// Any other chain entry whose role isn't declared in adapter.Roles() is
 	// naturally absent from newEntries (the loop above never visits it).
 	// Log the drops so the audit trail is legible.
 	for _, e := range chainEntries {
 		role := roleOf(e.DataDescription)
-		if !u.isDeclared(role) {
+		if !u.isDeclared(role) && role != UpstreamRole {
 			logger.Logf("uploader.Apply: dropping legacy chain role %q", role)
 		}
 	}

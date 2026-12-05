@@ -56,3 +56,12 @@ func TestFundsForReadsTheSealWalletForTheFailedStep(t *testing.T) {
 		t.Error("a chain client without balance reads reported funds")
 	}
 }
+
+func TestFormatOG(t *testing.T) {
+	for wei, want := range map[string]string{"0": "0.00", "5000000000000000": "0.0050", "104100000000000000": "0.10", "900000000000000000": "0.90", "9798229938528504000": "9.80"} {
+		n, _ := new(big.Int).SetString(wei, 10)
+		if got := FormatOG(n); got != want {
+			t.Errorf("FormatOG(%s) = %s; want %s", wei, got, want)
+		}
+	}
+}

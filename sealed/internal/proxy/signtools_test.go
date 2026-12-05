@@ -123,7 +123,7 @@ func TestSignMCP_TransactionArguments(t *testing.T) {
 }
 
 // Every tool's argument schema stays in the subset every mounting client
-// takes (DSH, openclaw, hermes, prime-agent).
+// takes (DSH).
 func TestSignMCP_SchemasInTheCommonSubset(t *testing.T) {
 	s, _ := rulesServer(t)
 	s.adapter = harnessAdapter{}

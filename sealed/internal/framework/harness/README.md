@@ -13,14 +13,25 @@ grows.
 
 ## The framework name
 
-The framework is `0g-harness`: the name in the on-chain `framework` binding, in
-the attestor's `ATTESTOR_FRAMEWORKS` and in the deployment record. Its old name
-is `dsh`. An agent whose binding names `dsh` boots on this adapter, and its
-binding is rewritten to `0g-harness` by the agent's first commit (the
-`framework` role is drift-watched like every role; the commit spends the
-agentSeal's gas like every commit). A stopped agent is rewritten when it next
-boots. The attestor renames `dsh` in its deployment records when it starts
+The framework is `0g-harness`: the name in the attestor's `ATTESTOR_FRAMEWORKS`
+and in the deployment record. Its old name is `dsh`; the attestor renames `dsh`
+in its deployment records when it starts
 (`attestor/crates/shared/src/schema.sql`).
+
+This adapter declares no `framework` role. An agent that carries one on chain
+boots on it all the same: when the entry names `0g-harness` or `dsh`, the entry
+is an undeclared role, which `HandleLegacy` logs and ignores, and the agent's
+next commit leaves it out (the uploader rebuilds the whole entry list from
+`Roles()`). An agent that never commits keeps the entry; it is ignored at every
+boot.
+
+LEGACY(framework-migration): an agent whose `framework` entry names a retired
+framework (openclaw, hermes, prime-agent) boots on this adapter too: bootstrap
+restores the roles this adapter shares with it (`APPEND_SYSTEM.md`, `skills/`)
+and converts the rest into its persona, memory and skills (`legacy/`, called
+from `sealed/legacy_migration.go`); the conversion's first commit leaves the
+`framework` role out. An entry naming any other framework stops the boot. What
+goes where, and what a failed conversion does: `docs/framework-migration.md`.
 
 ## Where the composition lives
 
@@ -44,9 +55,8 @@ adapter runs.
   cannot change what mounts next boot. This is the structural form of doctrine
   refusal 5 (the agent does not rewrite its own runtime).
 - **Version check.** The package build also checks that the installed
-  0g-harness version is the one `whitelist.go` records in every 0g-harness
-  agent's `framework` role. So the role always names the version that runs.
-  The harness locks the DSH packages it runs on (its `npm-shrinkwrap.json`).
+  0g-harness version is the last entry of `supportedVersions` in
+  `whitelist.go`, the version the agent doc names. The harness locks the DSH packages it runs on (its `npm-shrinkwrap.json`).
 
 The **owner** can vary four options inside a fixed allowlist (see
 *Owner-settable* below). They arrive as `SEAL_HARNESS_*` env from the owner's
@@ -115,8 +125,7 @@ The harness then does three things:
 
 `FrameworkRoutes()` advertises the surface on `/hello`, one kind per
 capability: `chat`, `responses`, `inbox`, `events`, `activities`, `tasks`, `task-feed`, `schedules`, `files`, `memory`, `steer`, `sessions`. A
-client enables a feature only on the kinds an agent declares. The other
-frameworks declare none of the last ten, and nothing about them changes.
+client enables a feature only on the kinds an agent declares.
 `activities` is the list of what runs or ran (turns, background commands,
 subagents).
 `tasks` are zgh-style tasks: a piece of work the owner hands the agent, run
@@ -147,6 +156,18 @@ set to run (`../../LAYERS.md` §5.3). A boot keeps the persona
 (`APPEND_SYSTEM.md`), the `skills/`, `memory/` and `memory-public/` the agent changed after
 its last commit, as long as the chain still holds what this container last
 committed (`../../LAYERS.md` §3).
+
+sealed also uses the task route itself, for a clone's upstream merge
+(`tasks.go`, `framework.TaskRunner`; `../../ARCHITECTURE.md` §5, *Upstream
+merge*): it creates the task `task-merge-<merge_id>` with its workspace at
+`~/tasks/merge-<merge_id>` and the outcome tools `raise_question` and
+`report_complete` (no memory writes), and reads it until done, failed or
+archived (needs-input waits for the owner). It archives the task, the merge
+failed, when it rests idle with no report (the owner cancelled it, or the run
+ended without one), when it cannot be read for 30 minutes, and when sealed
+restarted during the merge. `RemoveEntry` (`framework.EntryRemover`)
+deletes one merged unit: a skill or memory file or skill directory, or the
+persona back to empty.
 
 ## Current composition
 
@@ -247,12 +268,12 @@ composition. Larger capability changes take the shape of tiers:
   a persistent shell. The platform plane is identical across tiers and never
   owner-selectable: the harness surface, seal-tools, subagent-guard,
   doctrine injection and the inference route.
-- **Picked at deploy, visible on chain.** The owner picks a tier at deploy,
-  like framework + model. The tier id is recorded in the on-chain `framework`
-  binding, so a verifier can see which capability tier an agent runs. The tier's
+- **Picked at deploy, visible on chain.** The owner picks a tier at deploy.
+  The tier id is recorded on chain, so a verifier can see which capability
+  tier an agent runs. The tier's
   content is still backed by the package hash.
-- **Changed by reset only.** Changing tier means a reset (the same path as
-  changing framework/model), never a runtime hot-swap: which plugins mount is
+- **Changed by reset only.** Changing tier means a reset, never a runtime
+  hot-swap: which plugins mount is
   part of the measured boundary, and a tier is a different plugin set. The four
   allowlisted options above are different: they are values passed into a
   composition that does not change, so they apply on a settings push + process

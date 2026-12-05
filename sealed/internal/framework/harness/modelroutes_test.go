@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -143,8 +144,8 @@ func TestPlanWebSearch(t *testing.T) {
 func stubResolve(t *testing.T, eps map[string]*inference.Endpoint) {
 	t.Helper()
 	prev := resolveModel
-	resolveModel = func(_ context.Context, provider, model, thinking string) (settings.Resolved, *inference.Endpoint) {
-		return settings.Resolved{Doc: settings.Doc{Provider: provider, Model: model, Thinking: thinking}}, eps[provider+"/"+model]
+	resolveModel = func(_ context.Context, provider, model, thinking string) (settings.Resolved, *inference.Endpoint, bool) {
+		return settings.Resolved{Doc: settings.Doc{Provider: provider, Model: model, Thinking: thinking}}, eps[provider+"/"+model], false
 	}
 	t.Cleanup(func() { resolveModel = prev })
 }
@@ -273,6 +274,92 @@ func TestStart_WebSearchFollowsTheSetting(t *testing.T) {
 
 // The further models reach the harness as JSON with no key, and only when
 // Start planned some.
+// A provider this image does not carry (published by the attestor after the
+// build, ghast) comes from the attestor's signed registry; the built-in ones
+// never ask it; a registry that cannot be read, or that lacks the provider,
+// offers nothing.
+func TestResolveModel_ProvidersFromTheAttestorRegistry(t *testing.T) {
+	reg, err := inference.NewRegistry([]byte(`[{"id":"ghast","name":"Ghast","formats":["openai"],"defaultFormat":"openai","endpoints":{"openai":"https://router.ghast.trapezohe.ai/v1"}}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := providerRegistry
+	t.Cleanup(func() { SetProviderRegistry(prev) })
+	asked := 0
+	SetProviderRegistry(func(context.Context) (*inference.Registry, error) { asked++; return reg, nil })
+
+	_, ep, from := resolveModel(context.Background(), "ghast", "glm-5.3-flash", "")
+	if ep == nil || !from || ep.BaseURL != "https://router.ghast.trapezohe.ai/v1" || ep.Format != inference.WireOpenAI {
+		t.Fatalf("ghast endpoint %+v (from the registry: %v)", ep, from)
+	}
+	if _, ep, from := resolveModel(context.Background(), "openai", "gpt-x", ""); ep == nil || from || asked != 1 {
+		t.Fatalf("a native provider: endpoint %+v, registry asked %d times", ep, asked)
+	}
+	if _, ep, _ := resolveModel(context.Background(), "mystery", "m", ""); ep != nil {
+		t.Fatalf("a provider in neither: %+v", ep)
+	}
+	// Read once while it is fresh, across entries and Starts.
+	resolveModel(context.Background(), "ghast", "x", "")
+	if asked != 1 {
+		t.Fatalf("the registry was read %d times", asked)
+	}
+	SetProviderRegistry(func(context.Context) (*inference.Registry, error) { asked++; return nil, fmt.Errorf("attestor down") })
+	if _, ep, _ := resolveModel(context.Background(), "ghast", "glm-5.3-flash", ""); ep != nil {
+		t.Fatalf("an unreadable registry offered %+v", ep)
+	}
+	// A failed read is not tried again at once.
+	resolveModel(context.Background(), "ghast", "glm-5.3-flash", "")
+	if asked != 2 {
+		t.Fatalf("after a failure the registry was read %d times", asked)
+	}
+
+	// The route: on the owner credential, filled in on its hosts by the proxy.
+	SetProviderRegistry(func(context.Context) (*inference.Registry, error) { asked++; return reg, nil })
+	main := settings.Resolved{Doc: settings.Doc{Provider: "0g-compute", Model: "glm-5.3"}}
+	keys := keySource{mainProvider: "0g-compute", key: "[[credential:sealed:inference]]", held: true, proxy: "http://127.0.0.1:9/tok", mainHost: "router-api.0g.ai"}
+	routerOpenAI := &inference.Endpoint{ProviderID: "0g-compute", Format: inference.WireOpenAI, BaseURL: "https://router-api.0g.ai/v1", WebSearch: "0g-router"}
+	k := knobs(t, `{"subagents":true,"subagentModels":[{"provider":"ghast","model":"glm-5.3-flash","credential":"ghast-subagents"},{"provider":"ghast","model":"x"}]}`)
+	plan := planRoutes(context.Background(), k, keys, main, routerOpenAI, "DOC", "http://127.0.0.1:7/r", func(id string) string { return "http://127.0.0.1:7/r/p/" + id })
+	r, ok := plan.named["ghast+ghast-subagents"]
+	if !ok || r.Upstream != "http://127.0.0.1:9/tok/https/router.ghast.trapezohe.ai/v1" || r.Headers["Authorization"] != "Bearer [[credential:ghast-subagents]]" || r.Model != "glm-5.3-flash" {
+		t.Fatalf("ghast route %+v (%v)", r, ok)
+	}
+	// Without a credential: the model key is 0g-compute's, so not offered.
+	if len(plan.named) != 1 || len(plan.offered) != 1 {
+		t.Fatalf("named %v offered %+v", plan.named, plan.offered)
+	}
+
+	// The main model on a provider only the registry has, its key not held
+	// by the proxy: a subagent entry without a credential gets the key as
+	// it is, so only on the main model's host, whatever the latest registry
+	// now names.
+	ghastMain := settings.Resolved{Doc: settings.Doc{Provider: "ghast", Model: "glm-5.3"}}
+	pinned := &inference.Endpoint{ProviderID: "ghast", Format: inference.WireOpenAI, BaseURL: "https://router.ghast.trapezohe.ai/v1"}
+	raw := keySource{mainProvider: "ghast", key: "sk-raw", held: false, mainHost: "router.ghast.trapezohe.ai"}
+	k = knobs(t, `{"subagents":true,"subagentModels":[{"provider":"ghast","model":"glm-5.3-flash"}]}`)
+	plan = planRoutes(context.Background(), k, raw, ghastMain, pinned, "DOC", "http://127.0.0.1:7/r", func(id string) string { return "http://127.0.0.1:7/r/p/" + id })
+	if len(plan.offered) != 1 || len(plan.mainModels) != 1 {
+		t.Fatalf("on the main host: offered %+v main %v", plan.offered, plan.mainModels)
+	}
+	moved, err := inference.NewRegistry([]byte(`[{"id":"ghast","name":"Ghast","formats":["openai"],"defaultFormat":"openai","endpoints":{"openai":"https://elsewhere.example/v1"}}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	SetProviderRegistry(func(context.Context) (*inference.Registry, error) { return moved, nil })
+	plan = planRoutes(context.Background(), k, raw, ghastMain, pinned, "DOC", "http://127.0.0.1:7/r", func(id string) string { return "http://127.0.0.1:7/r/p/" + id })
+	if len(plan.offered) != 0 || len(plan.named) != 0 {
+		t.Fatalf("the raw key would go to another host: offered %+v named %v", plan.offered, plan.named)
+	}
+	// Refused whatever its endpoint: the registry is not read for it.
+	reads := 0
+	SetProviderRegistry(func(context.Context) (*inference.Registry, error) { reads++; return moved, nil })
+	k = knobs(t, `{"subagents":true,"subagentModels":[{"provider":"openai","model":"gpt-x"},{"provider":"mystery","model":"m"}]}`)
+	planRoutes(context.Background(), k, raw, ghastMain, pinned, "DOC", "http://127.0.0.1:7/r", func(id string) string { return "http://127.0.0.1:7/r/p/" + id })
+	if reads != 0 {
+		t.Fatalf("the registry was read %d times for entries no endpoint could pay", reads)
+	}
+}
+
 func TestBridgeEnvModelRoutes(t *testing.T) {
 	plan := routePlan{offered: []offeredModel{{Provider: "0g-compute", Model: "deepseek-v3", BaseURL: "http://127.0.0.1:1/t", API: "openai-completions"}}}
 	env := bridgeEnv{token: "tok", routesEnv: plan.env()}.environ()

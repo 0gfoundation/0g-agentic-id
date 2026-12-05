@@ -19,8 +19,7 @@ func withCatalog(t *testing.T, body string) {
 }
 
 func TestResolveZG_AnthropicOnlyModel(t *testing.T) {
-	// The exact shape that broke openclaw live: claude models are served
-	// on the anthropic endpoint only.
+	// Claude models are served on the anthropic endpoint only.
 	withCatalog(t, `{"data":[{"id":"claude-sonnet-5","supported_formats":["anthropic"],"context_length":1000000,"max_completion_tokens":131072}]}`)
 	r := ResolveZG(context.Background(), "claude-sonnet-5")
 	if r.Format != WireAnthropic || r.BaseURL != ZGAnthropicBaseURL || r.EnvKey != "ANTHROPIC_API_KEY" {

@@ -152,10 +152,7 @@ var allowedDirectCalls = map[string]struct {
 // rootCommands is everything root executes: the functions that may call
 // privsep.RootCommand, and the binaries (string literals) each may name.
 var rootCommands = map[string][]string{
-	"internal/dataplane.downloadTo":              {"0g-storage-client"},
-	"internal/framework/openclaw.installCommand": {"npm"},
-	"internal/framework/hermes.installHermes":    {"git", "uv"},
-	"internal/framework/prime.npmGlobalRoot":     {"npm"},
+	"internal/dataplane.downloadTo": {"0g-storage-client"},
 }
 
 // rootSelfModes is everything root runs of sealed's own program: the
@@ -172,43 +169,27 @@ var rootSelfModes = map[string][]string{
 // helper(...)...)), with the reason their values name nothing another uid
 // can write. Any other addition to a root command's environment must be a
 // string literal that names no path (holds no "/").
-var rootEnvHelpers = map[string]string{
-	"installEnv": "fixed npm settings plus OPENCLAW_HOME under the root-only framework.StateDir (TestInstallEnvKeepsTheInstallOutOfTheAgentTree)",
-}
+var rootEnvHelpers = map[string]string{}
 
 // agentCommands are the functions that start the framework or run one of
 // its CLIs or probes against agent-writable state; each must do so through
 // privsep.AgentCommand (and, by rootCommands, never through RootCommand).
 var agentCommands = []string{
-	"internal/framework/openclaw.spawnGateway",
-	"internal/framework/openclaw.validateOpenclawConfig",
-	"internal/framework/openclaw.runCompactCLI",
-	"internal/framework/hermes.spawnGateway",
-	"internal/framework/prime.spawnBridge",
-	"internal/framework/prime.probeKernelVenv",
 	"internal/framework/harness.spawnBridge",
 }
 
 // adapterPackages must each sweep in Stop (privsep.Sweep).
 var adapterPackages = []string{
-	"internal/framework/openclaw",
-	"internal/framework/hermes",
-	"internal/framework/prime",
 	"internal/framework/harness",
 }
 
 // agentHomeLinks are the functions that hand an adapter's tree over and
 // must also link it into the agent's home (privsep.LinkAgentHome): the
 // framework runs with the agent's own HOME, and the paths the agent is told
-// about (~/.openclaw/...) resolve through that link. The framework itself
-// is given its tree's absolute path in its environment (for openclaw
-// OPENCLAW_STATE_DIR and OPENCLAW_HOME, from which it derives the default
-// workspace), so its config, state and workspace do not depend on the link
-// (a few openclaw plugins' default locations do: QUIRKS.md).
+// about (~/.dsh/...) resolve through that link. The framework itself is
+// given its tree's absolute path in its environment (DSH_HOME for
+// 0g-harness), so its state does not depend on the link.
 var agentHomeLinks = []string{
-	"internal/framework/openclaw.Adapter.prepareTree",
-	"internal/framework/hermes.spawnGateway",
-	"internal/framework/prime.spawnBridge",
 	"internal/framework/harness.spawnBridge",
 }
 
@@ -1130,80 +1111,15 @@ func TestMainWiresBootHardening(t *testing.T) {
 	if first := findPackageCall(t, s, "logger", ""); first.Line != 0 && first.Line < harden.Line {
 		t.Errorf("main() logs (line %d) before privsep.Harden (line %d), which settles the time zone that first log line reads", first.Line, harden.Line)
 	}
-	// The adapters register, and so declare their trees, before Harden
-	// reclaims root's home: main() calls registerAdapters first, which
-	// registers every adapter in the default build (adapters.go) and the
-	// 0g-harness adapter alone in the 0g-harness image's (harnessonly) build.
-	reg := findPlainCall(t, s, "registerAdapters")
+	// The adapter is built, and so declares its tree, before Harden
+	// reclaims root's home.
+	built := findPackageCall(t, s, "harness", "New")
 	switch {
-	case reg.Line == 0:
-		t.Fatal("main() does not call registerAdapters")
-	case reg.Line > harden.Line:
-		t.Errorf("registerAdapters (line %d) must run before privsep.Harden (line %d): the adapters declare the trees Harden leaves in root's home", reg.Line, harden.Line)
+	case built.Line == 0:
+		t.Fatal("main() does not call harness.New")
+	case built.Line > harden.Line:
+		t.Errorf("harness.New (line %d) must run before privsep.Harden (line %d): the adapter declares the tree Harden leaves in root's home", built.Line, harden.Line)
 	}
-	all := registeredIn(t, s, "adapters.go")
-	for _, pkg := range adapterPackages {
-		if name := filepath.Base(pkg); !all[name] {
-			t.Errorf("adapters.go does not register %s (%s.New)", pkg, name)
-		}
-	}
-	if only := registeredIn(t, s, "adapters_harnessonly.go"); len(only) != 1 || !only["harness"] {
-		t.Errorf("adapters_harnessonly.go registers %v, want the 0g-harness adapter alone", only)
-	}
-}
-
-// findPlainCall finds, in main(), the first call to the package-level
-// function fn of package main.
-func findPlainCall(t *testing.T, s *moduleScan, fn string) token.Position {
-	t.Helper()
-	f, err := parser.ParseFile(s.fset, filepath.Join(moduleRoot(t), "main.go"), nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var pos token.Position
-	for _, decl := range f.Decls {
-		fd, ok := decl.(*ast.FuncDecl)
-		if !ok || fd.Name.Name != "main" || fd.Recv != nil {
-			continue
-		}
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
-			if call, ok := n.(*ast.CallExpr); ok && pos.Line == 0 {
-				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == fn {
-					pos = s.fset.Position(call.Pos())
-				}
-			}
-			return true
-		})
-	}
-	return pos
-}
-
-// registeredIn lists the packages whose New() the registerAdapters function
-// in file (of package main) calls.
-func registeredIn(t *testing.T, s *moduleScan, file string) map[string]bool {
-	t.Helper()
-	f, err := parser.ParseFile(s.fset, filepath.Join(moduleRoot(t), file), nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := map[string]bool{}
-	for _, decl := range f.Decls {
-		fd, ok := decl.(*ast.FuncDecl)
-		if !ok || fd.Name.Name != "registerAdapters" || fd.Recv != nil {
-			continue
-		}
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
-			if call, ok := n.(*ast.CallExpr); ok {
-				if se, ok := call.Fun.(*ast.SelectorExpr); ok && se.Sel.Name == "New" {
-					if x, ok := se.X.(*ast.Ident); ok {
-						out[x.Name] = true
-					}
-				}
-			}
-			return true
-		})
-	}
-	return out
 }
 
 // findPackageCall finds, in main(), the first call to pkg.fn (to any

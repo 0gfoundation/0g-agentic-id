@@ -39,6 +39,7 @@ import { SecretEnvRefusedError, type SecretEnvMode } from './secretEnv';
 import { assertOperatorComputeOptions, type OperatorOptions, type OperatorState } from './Operators';
 import { ServeSession, captureProof, proofFromResponse, parseServeProofHeader, type TaskExchange } from './ServeSession';
 import { listedHashes, trustRegistryOf } from './TrustRegistry';
+import { mergeStatusOf, mergedRoleHashes, upstreamDigest, upstreamRecordOf, type MergeStatus, type UpstreamInfo } from './UpstreamMerge';
 import { agentMigrationOf, fetchReleases, type AgentMigration, type ReleaseNotice } from './Releases';
 import { buildCtx, requireWallet, type AgenticIDConfig, type Ctx } from './context';
 import { makeAgentClient, type AgentClient, type AgentServiceEntry, type AgentRoute } from './AgentClient';
@@ -93,7 +94,6 @@ export interface ModelKeyLifecycleOpts {
    *  (`model.0g-compute`), whatever the agent's settings name: pass the
    *  provider for any other provider's key. A `sealedModelKey` names its own. */
   provider?: string;
-  framework?: string;
   sealedImage?: string;
   apiKey?: string;
   /** The model key sealed for this owner on an integrator's server
@@ -465,6 +465,44 @@ export class AgentApi {
     return this.id.cloneSourceOf(agentId);
   }
 
+  /**
+   * A clone's upstream from the chain alone — no container needed
+   * (docs/clone-merge.md): its source, whether CloneGate lets its current
+   * owner merge, and whether the source has a version the clone has not
+   * merged, and how many units the last merge left for the owner. The
+   * update check compares the digest of the source's current iData
+   * ({@link upstreamDigest}) with the one the clone's `upstream` entry names;
+   * an entry naming another source (inherited from the clone's own source)
+   * counts as never merged, and a clone that never merged compares with its
+   * own iData at its mint (read from chain history once per process; null
+   * when the RPC has none). Not a clone, or no CloneGate in this
+   * environment: `sourceAgentId` null. On a gate older than 1.2.0 (no
+   * `mergeAllowed`) the source is read with `cloneSourceOf` and
+   * `mergeAllowed` is null. Start a merge with {@link mergeUpstream}.
+   */
+  async upstreamOf(agentId: bigint): Promise<UpstreamInfo> {
+    const none: UpstreamInfo = { sourceAgentId: null, mergeAllowed: null, mergedDigest: null, hasUpdate: null, deferred: 0 };
+    if (!this.id.hasCloneGate()) return none;
+    const verdict = await this.id.mergeAllowed(agentId);
+    const mergeAllowed = verdict ? verdict.allowed : null;
+    const source = verdict ? verdict.sourceAgentId : await this.id.cloneSourceOf(agentId);
+    if (source === 0n) return { ...none, mergeAllowed };
+    const [mine, theirs] = await Promise.all([this.id.intelligentDatasOf(agentId), this.id.intelligentDatasOf(source)]);
+    const record = upstreamRecordOf(mine);
+    const mergedDigest = record && record.source === source ? record.digest : null;
+    const deferred = record && record.source === source ? record.deferred : 0;
+    const sourceDigest = upstreamDigest(mergedRoleHashes(theirs));
+    const base = mergedDigest ?? (await this.id.mintDigest(agentId));
+    return {
+      sourceAgentId: source,
+      mergeAllowed,
+      sourceDigest,
+      mergedDigest,
+      hasUpdate: base ? base !== sourceDigest.toLowerCase() : null,
+      deferred,
+    };
+  }
+
   // Standard-policy purchase helpers — resolve the token's configured
   // authorizer live and speak the OFFICIAL StandardCloneAuthorizer ABI to it.
   // Against a custom policy these revert; use that policy's own surface.
@@ -558,7 +596,7 @@ export class AgentApi {
 
   getProviderRegistry() { return this.attestor.getProviderRegistry(); }
 
-  assertProviderSupported(provider: string, options: { sealId?: Hash; framework?: string; sealedImage?: string } = {}): Promise<void> {
+  assertProviderSupported(provider: string, options: { sealId?: Hash; sealedImage?: string } = {}): Promise<void> {
     return this.attestor.assertProviderSupported(provider, options);
   }
 
@@ -814,6 +852,7 @@ export class AgentApi {
    * `instanceId` when the caller participates in the single-driver seat:
    * compaction is a driving action and is refused (409) from a displaced
    * window.
+   * LEGACY(framework-migration): the openclaw parts (its ~20K tokens, its 501).
    */
   async compactConversation(base: string, agentId: bigint, instanceId?: string): Promise<{ note?: string }> {
     const { walletClient, account } = requireWallet(this.ctx);
@@ -875,6 +914,76 @@ export class AgentApi {
     });
     if (!r.ok) throw new Error(`restartRuntime: HTTP ${r.status}: ${plainText(await r.text())}`);
     return (await r.json().catch(() => ({}))) as { note?: string };
+  }
+
+  /**
+   * Start an upstream merge on a clone's running container
+   * (docs/clone-merge.md): the container checks CloneGate's `mergeAllowed`,
+   * pulls the source's current version, merges it three-way with the
+   * clone's own content (the agent merges what both sides changed, as a
+   * 0g-harness task) and commits the result in one update. Returns the new
+   * merge's first status (`checking`); follow it with
+   * {@link upstreamMergeStatus}. Owner-signed (tag `0GSealMerge`, the
+   * restart grammar, the body `{}` bound by its digest); a signed request
+   * starts one merge only. 409: a merge already runs (the body carries its
+   * status under `merge`), a replayed signature, or a displaced window when
+   * `instanceId` is passed (a merge is a driving action); 400
+   * `unsupported_framework`: the agent does not run 0g-harness; 503: sealed
+   * is still starting; 404: a runtime from before upstream merge.
+   */
+  async mergeUpstream(base: string, agentId: bigint, instanceId?: string): Promise<MergeStatus> {
+    const { walletClient, account } = requireWallet(this.ctx);
+    const sealId = await this.id.getSealId(agentId);
+    const body = '{}';
+    const digest = await sha256Hex(body);
+    const audience = new URL(base).origin;
+    const message = `0GSealMerge:${sealId}:${Math.floor(Date.now() / 1000)}:${digest}:${audience}`;
+    const signature = await walletClient.signMessage({ account, message });
+    const r = await fetch(`${base}/_seal/merge`, {
+      method: 'POST',
+      headers: {
+        'X-Auth-Message': message,
+        'X-Auth-Signature': signature,
+        'content-type': 'application/json',
+        ...(instanceId ? { 'X-Client-Instance': instanceId } : {}),
+      },
+      body,
+      // The container answers at once (the merge runs after); one that holds
+      // the connection does not hold the caller.
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!r.ok) throw new Error(`mergeUpstream: HTTP ${r.status}: ${plainText(await r.text())}`);
+    const status = mergeStatusOf(await r.json().catch(() => null));
+    if (!status) throw new Error('mergeUpstream: the agent answered no merge status');
+    return status;
+  }
+
+  /**
+   * The current or last upstream merge on the agent's container
+   * ({@link mergeUpstream}); null when none has run there. The status lives
+   * in the container: a new container starts without one. Owner-signed (tag
+   * `0GSealMerge`, the read-only grammar). 400 `unsupported_framework`: the
+   * agent does not run 0g-harness; 404 with no `no_merge` code: a runtime
+   * from before upstream merge.
+   */
+  async upstreamMergeStatus(base: string, agentId: bigint): Promise<MergeStatus | null> {
+    const { message, signature } = await this.signOwner('0GSealMerge', base, agentId);
+    const r = await fetch(`${base}/_seal/merge`, {
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!r.ok) {
+      const text = await r.text();
+      if (r.status === 404) {
+        let code: unknown;
+        try { code = (JSON.parse(text) as { code?: unknown }).code; } catch { /* not JSON: an older runtime's 404 */ }
+        if (code === 'no_merge') return null;
+      }
+      throw new Error(`upstreamMergeStatus: HTTP ${r.status}: ${plainText(text)}`);
+    }
+    const status = mergeStatusOf(await r.json().catch(() => null));
+    if (!status) throw new Error('upstreamMergeStatus: the agent answered no merge status');
+    return status;
   }
 
   /**
@@ -1252,18 +1361,16 @@ export class AgentApi {
   start(sealId: Hash, opts?: ModelKeyLifecycleOpts): Promise<void>;
   async start(sealId: Hash, arg?: string | ModelKeyLifecycleOpts): Promise<void> {
     if (typeof arg === 'string') return this.attestor.lifecycle('start', { sealId, sandboxId: arg });
-    // `framework` resolves the right sealed image for a first provision (a
-    // mint-only hermes/prime agent otherwise boots the default snapshot) —
-    // same resolution deploy/reset use. (review #154 opportunity)
     return this.attestor.lifecycle('start', { sealId, resolveSandbox: true,
-      provider: arg?.provider ?? arg?.sealedModelKey?.provider, framework: arg?.framework, sealedImage: arg?.sealedImage,
+      provider: arg?.provider ?? arg?.sealedModelKey?.provider, sealedImage: arg?.sealedImage,
       ...requestKey(arg ?? {}), operatorOptions: arg ?? {},
       prepareModelKey: () => this.modelKeyPlan(sealId, arg ?? {}, true) });
   }
   /**
    * Reset (recreate) an agent's container, preserving its on-chain
-   * identity — a fresh boot that re-reads iData from chain and reselects
-   * the framework adapter from the binding. An operator needs the owner's
+   * identity — a fresh boot on the 0g-harness image that re-reads iData from
+   * chain; an agent minted on a retired framework is converted at that boot
+   * (LEGACY(framework-migration)). An operator needs the owner's
    * `allowRecreate` permission and cannot supply model or credential changes. The new
    * container takes its model key from the agent's credential set at boot:
    * a key held there needs no `apiKey`. A given `apiKey` (or
@@ -1284,7 +1391,7 @@ export class AgentApi {
    */
   async reset(sealId: Hash, opts?: ModelKeyLifecycleOpts): Promise<void> {
     return this.attestor.lifecycle('reset', { sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider,
-      framework: opts?.framework, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}),
+      sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}),
       operatorOptions: opts ?? {},
       prepareModelKey: () => this.modelKeyPlan(sealId, opts ?? {}, true) });
   }
@@ -1371,7 +1478,7 @@ export class AgentApi {
    * Requires the attestor to advertise `secret_env_scheme`. Refusals throw
    * {@link SecretEnvRefusedError}.
    */
-  sealApiKey(sealId: Hash, opts: { owner: Address; apiKey: string; provider?: string; framework?: string; sealedImage?: string }): Promise<string> {
+  sealApiKey(sealId: Hash, opts: { owner: Address; apiKey: string; provider?: string; sealedImage?: string }): Promise<string> {
     return this.attestor.sealApiKey({ sealId, ...opts });
   }
 
@@ -1389,7 +1496,7 @@ export class AgentApi {
    */
   async retry(sealId: Hash, opts?: ModelKeyLifecycleOpts): Promise<void> {
     const key = await this.modelKeyPlan(sealId, opts ?? {});
-    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, framework: opts?.framework, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key });
+    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key });
   }
 
   /**

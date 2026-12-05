@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"math/big"
 	"sort"
 	"sync"
 	"time"
@@ -148,18 +147,9 @@ func fundsShortfall(ctx context.Context, read func(context.Context, error) (uplo
 		logger.Logf("drift: cannot read the seal wallet's balance (%v); the failure is graded by its error", rerr)
 		return ""
 	}
-	if f.Balance == nil || f.Need == nil || f.Balance.Cmp(f.Need) >= 0 {
+	if !f.Short() {
 		return ""
 	}
 	return fmt.Sprintf("agent data not committed to chain: the agent's wallet %s has %s OG, about %s OG is needed for its next transaction",
-		f.Address.Hex(), formatOG(f.Balance), formatOG(f.Need))
-}
-
-// formatOG writes a wei amount in OG: two decimals, four under 0.01.
-func formatOG(wei *big.Int) string {
-	og := new(big.Float).Quo(new(big.Float).SetInt(wei), big.NewFloat(1e18))
-	if og.Sign() > 0 && og.Cmp(big.NewFloat(0.01)) < 0 {
-		return og.Text('f', 4)
-	}
-	return og.Text('f', 2)
+		f.Address.Hex(), uploader.FormatOG(f.Balance), uploader.FormatOG(f.Need))
 }

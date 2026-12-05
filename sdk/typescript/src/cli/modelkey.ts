@@ -71,13 +71,12 @@ export async function pickModelKey(provider: string, io: KeyPrompt, opts: { opti
 }
 
 /**
- * Whether an agent may be created or reset with no model key: 0g-harness on
- * 0g-compute starts without one (its model calls fail until one is set). On
- * another provider sealed refuses a key it lacks, and the other frameworks
- * need one.
+ * Whether an agent may be created or reset with no model key: on 0g-compute
+ * it starts without one (its model calls fail until one is set). On another
+ * provider sealed refuses a key it lacks.
  */
-export function mayGoKeyless(framework: string, provider: string): boolean {
-  return framework === '0g-harness' && provider === '0g-compute';
+export function mayGoKeyless(provider: string): boolean {
+  return provider === '0g-compute';
 }
 
 /**
@@ -92,7 +91,6 @@ export async function resetModelKey(
   cred: { get(sealId: `0x${string}`): Promise<{ definitions: Array<{ name: string }> }> },
   sealId: `0x${string}`,
   provider: string,
-  framework: string,
   io: KeyPrompt,
 ): Promise<{ apiKey?: string; keepStoredModelKey: boolean }> {
   const name = modelKeyName(provider);
@@ -100,7 +98,7 @@ export async function resetModelKey(
   if (cur?.definitions.some((d) => d.name === name)) {
     return resetKeyForOlderImages(provider, name, (io.draft ?? machineDraft).get(provider), io.out, () => pickModelKey(provider, io, { optional: true }));
   }
-  const key = await pickModelKey(provider, io, { optional: mayGoKeyless(framework, provider) });
+  const key = await pickModelKey(provider, io, { optional: mayGoKeyless(provider) });
   return { apiKey: key ?? undefined, keepStoredModelKey: false };
 }
 

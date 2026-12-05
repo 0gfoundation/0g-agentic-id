@@ -67,7 +67,7 @@ below; circle back here whenever you hit an unfamiliar term elsewhere.
 |---|---|---|
 | **Sealed Sandbox** | Agent TEE / sealed container / sealed runtime container | A single agent's TEE-protected container instance. Holds `agent_seal_priv`, runs the framework, signs X-Agent-Proof. Product and user-facing docs say `Sealed Sandbox`; contract and protocol descriptions more often use `Agent TEE` (emphasizing the cryptographic identity inside the TEE) |
 | **iData** | IntelligentData / functional data | The agent's "personality": model, memory, config, skills. `iData` is the short form; `IntelligentData` is the contract struct name |
-| **`sealed` runtime** | sealed binary / agent runtime | The Go binary under `sealed/`. Runs inside a Sealed Sandbox, wraps openclaw, exposes :8080, and provides the sign socket. **Note:** `sealed` (the binary) and `Sealed Sandbox` (the container instance) live at different abstraction layers |
+| **`sealed` runtime** | sealed binary / agent runtime | The Go binary under `sealed/`. Runs inside a Sealed Sandbox, runs the agent's framework (0g-harness), exposes :8080, and provides the sign socket. **Note:** `sealed` (the binary) and `Sealed Sandbox` (the container instance) live at different abstraction layers |
 
 ### Easily confused similar names
 
@@ -494,8 +494,14 @@ protocol), ERC-8004 (identity registration and reputation), AgenticID
 NonceRegistry (unified replay protection), along with their extension
 points and dependencies. Walks through the three main flows (`register`,
 `attestFeedback`, `iTransferFrom`) with their on-chain logic and ecrecover
-validation, plus 290 Foundry tests across 28 suites and full deploy, upgrade,
+validation, plus 376 Foundry tests across 35 suites and full deploy, upgrade,
 and Etherscan-verify scripts.
+
+**[`docs/clone-merge.md`](docs/clone-merge.md) — clone upstream merge**
+
+How a clone keeps receiving its source's later changes: what is tracked, the
+one clone path with on-chain lineage, who may merge (the source owner's clone
+policy, checked by sealed), keys, and the merge flow the clone's agent runs.
 
 **[`docs/credentials.md`](docs/credentials.md) — credentials, in plain terms**
 
@@ -519,21 +525,22 @@ The internal architecture of the sealed container. Covers the 5-phase boot
 dual `chainSnapshot` vs `currentSnapshot` drift detection, the
 "evolution = on-chain commit" data flow (watcher 30s tick → uploader
 wholesale `chain.Update`), the leaf vs DirectoryManifest iData shapes, and
-the framework adapter abstraction (today openclaw is the only one wired in).
+the framework adapter abstraction (every agent runs on 0g-harness; agents of the
+retired openclaw, hermes and prime-agent are converted at their first boot on it,
+[`docs/framework-migration.md`](docs/framework-migration.md)).
 
 **[`sealed/FRAMEWORK_ADAPTER.md`](sealed/FRAMEWORK_ADAPTER.md) — the framework adapter contract**
 
-The integration contract for plugging another agent framework (eliza,
-autogen, a custom orchestrator, ...) into the sealed runtime: the
+The integration contract for plugging an agent framework (autogen, a
+custom orchestrator, ...) into the sealed runtime: the
 `framework.Framework` interface method by method with its invariants
 (Restore commutativity, EvolutionFor determinism and round-trip
-stability, the Defaults ↔ absent-on-chain equivalence), the
-binding-driven adapter selection, the mandatory `persona` seed-role
-translation, the DirectoryManifest format and the empty-ptr/filled-ptr
-pitfall, the full lifecycle timeline of adapter calls, the conformance
-test suite, and the field report from porting the second adapter
-(claude-code). Framework knowledge lives entirely here — attestor
-handles framework names as opaque strings.
+stability, the Defaults ↔ absent-on-chain equivalence), the mandatory
+`persona` seed-role translation, the DirectoryManifest format and the
+empty-ptr/filled-ptr pitfall, the full lifecycle timeline of adapter
+calls, the conformance test suite and the porting checklist. Framework
+knowledge lives entirely here — attestor handles framework names as
+opaque strings.
 
 **[`sealed/AGENT_DOCTRINE.md`](sealed/AGENT_DOCTRINE.md) — the agent doctrine handbook**
 

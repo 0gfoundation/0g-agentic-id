@@ -88,8 +88,8 @@ How the implementation maintains this:
 |---|---|
 | Host can't read container memory | TDX hardware memory encryption + attestation |
 | Disk persistence is encrypted at rest | `agent_seal_priv` is never written to disk in plaintext; provisioned to memory only |
-| Openclaw subprocess doesn't have it | spawn.go builds the subprocess env from an explicit whitelist (`PATH`, `HOME` — the agent's own home, `/home/agent` —, `OPENCLAW_STATE_DIR` and `OPENCLAW_HOME` — the framework tree's absolute path and its parent, not secret —, the provider `*_API_KEY`, `AGENT_PUBLIC_URL`, `SEAL_SIGN_SOCK`, `AGENT_SEAL`) instead of inheriting the bootstrap's env — the key material never crosses the subprocess boundary |
-| Storage uploads keep it in-process | `dataplane.Upload` uploads through the 0g-storage-client Go SDK inside sealed (`internal/dataplane/upload.go`) and builds the SDK's transaction signer from the key sealed already holds, so the key is never handed to a child process — not in an argument list (`/proc/<pid>/cmdline` is readable by every local user, the de-privileged agent included), an environment, a descriptor or a file. The blob goes to the SDK from memory (no temp file). Once its upload has ended (abandoned at the 90s deadline, say), the SDK can no longer sign or send a transaction with the key: that signer refuses, and so does the fullnode client, on every provider retry; only a send already on the wire at that moment can still reach the node, as one could when the CLI was killed at the deadline. The cost is footprint and fault isolation. The SDK links some 360 more non-standard packages into this process (most of them go-ethereum's node stack; details in `QUIRKS.md`), and through them the standard library's `net/http/pprof` and `expvar` (see the next row); `TestLinkedPackages_Reviewed` pins both the non-standard packages and the standard-library packages they import directly. And an upload now shares sealed's process: a panic in a goroutine the SDK starts, or memory exhausted during an upload, ends sealed, and with it the agent (as PID 1, the container too; in the 0g-harness image the loader starts sealed again, at most 5 times in 10 minutes), where it used to end one CLI run (`runBounded` recovers only the goroutine that calls the SDK; see `QUIRKS.md`). The pinned SDK also leaves a goroutine blocked for good behind each submission of a blob over 2 MiB that reverts or whose receipt query fails, which a CLI run took with it when it exited; `Upload` caps how many can pile up (`QUIRKS.md`). The 0g-storage-client CLI is still run, through `privsep.RootCommand` (resolved only in root-only `PATH` directories), for downloads, which involve no key; the images that build it install it at `/usr/local/bin` (`Dockerfile`, `images/{hermes,prime,harness,sealed}`; the base image `images/openclaw` carries none). Pinned by the `internal/dataplane` tests: `Upload` starts no child process (a source check that nothing on the upload path names a process-starting API, `internal/privsep`'s command builders included; and the root-side guard lists no binary for `Upload`), the dependencies whose source names a process-starting API are a reviewed set, the SDK wiring matches the CLI's, and signing and sending stop with the upload |
+| The framework subprocess doesn't have it | 0g-harness's spawn.go builds the subprocess env from an explicit whitelist (`PATH`, `HOME` — the agent's own home, `/home/agent` —, `DSH_HOME` — the framework tree's absolute path, not secret —, the bridge port and token, the settings' model variables, `SEAL_MODEL_API_KEY` when the framework is handed the model key, `AGENT_PUBLIC_URL`, `SEAL_SIGN_SOCK`, `AGENT_SEAL`, `SEAL_OWNER`, the credential proxy's variables) instead of inheriting the bootstrap's env — the key material never crosses the subprocess boundary |
+| Storage uploads keep it in-process | `dataplane.Upload` uploads through the 0g-storage-client Go SDK inside sealed (`internal/dataplane/upload.go`) and builds the SDK's transaction signer from the key sealed already holds, so the key is never handed to a child process — not in an argument list (`/proc/<pid>/cmdline` is readable by every local user, the de-privileged agent included), an environment, a descriptor or a file. The blob goes to the SDK from memory (no temp file). Once its upload has ended (abandoned at the 90s deadline, say), the SDK can no longer sign or send a transaction with the key: that signer refuses, and so does the fullnode client, on every provider retry; only a send already on the wire at that moment can still reach the node, as one could when the CLI was killed at the deadline. The cost is footprint and fault isolation. The SDK links some 360 more non-standard packages into this process (most of them go-ethereum's node stack; details in `QUIRKS.md`), and through them the standard library's `net/http/pprof` and `expvar` (see the next row); `TestLinkedPackages_Reviewed` pins both the non-standard packages and the standard-library packages they import directly. And an upload now shares sealed's process: a panic in a goroutine the SDK starts, or memory exhausted during an upload, ends sealed, and with it the agent (as PID 1, the container too; in the 0g-harness image the loader starts sealed again, at most 5 times in 10 minutes), where it used to end one CLI run (`runBounded` recovers only the goroutine that calls the SDK; see `QUIRKS.md`). The pinned SDK also leaves a goroutine blocked for good behind each submission of a blob over 2 MiB that reverts or whose receipt query fails, which a CLI run took with it when it exited; `Upload` caps how many can pile up (`QUIRKS.md`). The 0g-storage-client CLI is still run, through `privsep.RootCommand` (resolved only in root-only `PATH` directories), for downloads, which involve no key; the image installs it at `/usr/local/bin` (`images/harness/Dockerfile`). Pinned by the `internal/dataplane` tests: `Upload` starts no child process (a source check that nothing on the upload path names a process-starting API, `internal/privsep`'s command builders included; and the root-side guard lists no binary for `Upload`), the dependencies whose source names a process-starting API are a reviewed set, the SDK wiring matches the CLI's, and signing and sending stop with the upload |
 | No HTTP endpoint exposes it | sealed's mux serves derived signatures and public addresses, never the priv bytes. Nor are profiles or process variables served: the `/debug/pprof/*` and `/debug/vars` routes that linked libraries (`net/http/pprof`, `expvar`) register on `http.DefaultServeMux` at init are dropped at start, by replacing that mux (`defaultmux.go`) |
 | Provisioning chain doesn't leak it | attestor ECIES-encrypts `agent_seal_priv` to the ephemeral `container_pubkey`; only the holder of the matching `container_privkey` can open it. That keypair is **not** generated inside this container — the 0g-Sandbox sealing layer generates it and injects the private half as `SANDBOX_SEAL_KEY`, which Phase 0 only cross-verifies against `attestation.pubkey` (`internal/config/config.go`). The sandbox layer is therefore inside the TCB for this hop; what keeps the hop honest is that attestor will only encrypt to a pubkey carried in a v3 certificate signed by the key of a sandbox provider it trusts and bound to that provider's chain, TappRegistry, appId and registration epoch, or to the pubkey it recorded from such a certificate. sealed zeroes the key bytes and unsets the env once provisioning succeeds, with a documented `/proc/<pid>/environ` caveat (`config.go:265-282`). Full flow + the gating predicates in [Trust chain](#trust-chain-how-agent_seal_priv-reaches-the-tee) below |
 
@@ -628,13 +628,6 @@ rather than signing an unverifiable local hash. **Funding the agentSeal is
 the activation step** — once it can commit, `data_hashes` fills in and State
 binding holds from then on.
 
-(One caveat unrelated to gas: the SDK mints a *version-less* `framework`
-binding. Even that role — written to chain by the attestor at mint, needing
-no agent gas — fails to match the agent's local copy once the adapter fills
-in `package_version`, so it too is skipped until the first drift commit.
-Minting the binding version-complete would let the framework row hold from
-response one.)
-
 ---
 
 ## The load-bearing wall under these 8 guarantees is signing-domain separation plus the agent doctrine
@@ -811,8 +804,7 @@ request a rule refuses, out of the agent's reach
 so nothing steers the agent toward one channel. The socket's endpoints are
 also MCP tools there (`POST /mcp` on the socket), which the harness registers
 as native tools; each runs through its endpoint, so it signs, refuses and
-records exactly as the endpoint does. The other frameworks reach the socket
-however their own composition allows, and keep no record.
+records exactly as the endpoint does.
 
 What the socket **never** signs, by invariant (`sealed/internal/proxy/sign.go`):
 
@@ -872,39 +864,20 @@ invariants (`internal/privsep`):
   neither it nor `/home` may be a link): it is `HOME` for everything the
   agent runs and the default working directory of `AgentCommand`, so tool
   caches and configuration (`~/.npm`, `~/.cache`, `~/.config`, `~/.local`,
-  `~/.gitconfig`, ...) and the agent's own files live there. (The prime
-  bridge and 0g-harness deliberately start in their framework tree instead, so
-  relative paths of the tools they run resolve inside that tree.)
+  `~/.gitconfig`, ...) and the agent's own files live there. (0g-harness
+  deliberately starts in its framework tree instead, so relative paths of
+  the tools it runs resolve inside that tree.)
   `Required` refuses until both homes are in place. Inside `/root` the
-  agent owns only its framework trees (`OwnTree`; for prime also
-  `/root/.prime-conversation` and the per-session harness directory
-  `/root/.prime-session`), each linked into its home (`~/.openclaw`,
-  `~/.hermes`, `~/.dsh`, `~/.prime/agent`; `LinkAgentHome`) so the paths it
-  is told about keep working. Each framework is also given its tree's
-  absolute path in its environment (`OPENCLAW_STATE_DIR`, `HERMES_HOME`,
-  `DSH_HOME`, `PRIME_AGENT_CODING_AGENT_DIR`; openclaw also gets
-  `OPENCLAW_HOME=/root`, from which it derives its default workspace and,
-  in 2026.5.x, its exec approvals file — QUIRKS.md), so a link the agent
-  removes or replaces never points the framework's config, state or
-  workspace at another tree, and sealed's own code uses the absolute
-  `/root/...` paths and never resolves those links. The link is not only
-  the agent's convenience, though: a few openclaw plugins take their
-  default locations from `HOME` and reach the tree through it —
-  memory-wiki's default vault, which the render therefore sets to an
-  absolute path in the tree when the plugin is enabled without one, and
-  the file-transfer audit log, which has no setting (QUIRKS.md); a link
-  the agent removed or replaced only moves those, within what the agent
-  can write anyway. (openclaw core expands `~` — in its config's
-  path-valued keys, in its media tools' paths — from `OPENCLAW_HOME` too,
-  so there `~/x` names `/root/x`, where the agent can create nothing
-  outside its tree; only its read/write/edit tools, the programs the agent
-  runs and those plugin defaults take `~` from `HOME`. The render rewrites
-  the owner's `~/x` and `/root/x` agent paths into the agent's home, and
-  the agent doc says to use absolute paths.) Their
-  names sit in root-owned directories — `/root` itself, or a directory
-  between it and a tree declared deeper inside it (prime's `/root/.prime`),
-  which is root's — so the agent can change what is inside these trees but
-  cannot replace the trees themselves.
+  agent owns only its framework tree (`OwnTree`: `/root/.dsh`), linked
+  into its home (`~/.dsh`; `LinkAgentHome`) so the paths it is told about
+  keep working. The framework is also given its tree's absolute path in
+  its environment (`DSH_HOME`), so a link the agent removes or replaces
+  never points the framework's state at another tree, and sealed's own
+  code uses the absolute `/root/...` paths and never resolves those
+  links. A tree's name sits in a root-owned directory — `/root` itself,
+  or a directory between it and a tree declared deeper inside it, which
+  is root's — so the agent can change what is inside the tree but cannot
+  replace the tree itself.
   It never owns root's home, `/`, an ancestor of a PATH directory or of
   sealed's executable, or anything inside sealed's state directory or the
   package directory of a binary sealed runs (`guardHandover`). Without
@@ -919,17 +892,17 @@ invariants (`internal/privsep`):
   what root later creates in it), except the framework trees adapters
   declare (`DeclareTree`), into the agent's home (`ReclaimHome`) — or, for
   an entry an adapter declares a new place for inside one of its trees
-  (`DeclareRelocation`: prime's legacy session artifacts), there. A
+  (`DeclareRelocation`), there. A
   directory that only leads to a tree declared deeper inside `/root`
-  (prime's `/root/.prime`) is not moved, which would take the tree along:
+  is not moved, which would take the tree along:
   it is made `root:root 0755` without an ACL, and what else it holds is
   reclaimed the same way. `Required` refuses to provision while an entry
   could not be moved or made root's.
-- **Exec.** Root runs no framework CLI: version probes are static reads, and
-  CLIs that read agent-writable state run as the agent (`AgentCommand`),
-  with a deadline and a bound on the output kept (`BoundedOutput`).
-  Toolchain commands that must write root-owned prefixes (npm, git, uv,
-  0g-storage-client) go through `RootCommand`, which resolves binaries only
+- **Exec.** Root runs no framework CLI: commands that read agent-writable
+  state run as the agent (`AgentCommand`), with a deadline and a bound on
+  the output kept (`BoundedOutput`). The commands root runs
+  (0g-storage-client, and sealed's own program in launcher mode through
+  `RootSelf`) go through `RootCommand`, which resolves binaries only
   in PATH directories owned by root and writable by nobody else, checks the
   binary the same way, and gives it an environment sealed fixes: `PATH`
   (the trusted directories), `HOME=/root` and a root-only `TMPDIR`. The
@@ -968,10 +941,7 @@ invariants (`internal/privsep`):
   command runs in `/`, or in a directory `RootDir` has checked is
   root-only, and its callers add to its environment only literal values
   that name no path, or the values of a helper the root-side guard lists
-  with its reason (`rootEnvHelpers`: openclaw's `installEnv`). The
-  openclaw install also points the package's own install script at a
-  root-only directory (`OPENCLAW_HOME`) and turns off its plugin-registry
-  migration, so a root-run install writes nothing in the agent's tree.
+  with its reason (`rootEnvHelpers`).
 - **Files.** Every root read, write, chown, chmod, rename or removal inside
   an agent tree goes through the privsep fs helpers: no link is followed at
   any path component, and reads open only regular files (the leaf is
@@ -981,18 +951,12 @@ invariants (`internal/privsep`):
   `ErrBusy`. Where taking that for an absent file would lose or replace
   state, it is not: for a tracked role it is transient (the watcher skips
   the role for this pass, and the boot seed keeps it at its committed
-  version); an earlier sealed's conversation id or key is migrated on a
-  later turn rather than replaced; and a config render or the prime
-  harness-state restore sets the file aside before writing a fresh one,
-  as it does with a file that does not parse. Elsewhere it degrades only
-  what that read was for, as any unreadable agent file does (a turn's
-  history, the reasoning flags an outage boot would carry over from
-  prime's `models.json`) — nothing the agent could not do by editing the
-  file.
+  version). Elsewhere it degrades only what that read was for, as any
+  unreadable agent file does — nothing the agent could not do by editing
+  the file.
   `ReadFile` and
   `ReadTail` are size-bounded; callers of
-  `Open` bound what they read themselves (the openclaw transcript read keeps
-  its last 16 MiB). Writes replace the entry with a fresh regular file
+  `Open` bound what they read themselves. Writes replace the entry with a fresh regular file
   instead of opening it, whatever is there: a link is replaced, not
   followed, and a directory is removed first. Restore is likewise
   authoritative over the shape of the directories it manages: a link or
@@ -1122,7 +1086,8 @@ robustness against prompt injection, or independence from manipulation.
 sealed provides a TEE-attested container around the LLM, but everything
 *inside* the container is the LLM's pattern-matching — fully
 controllable by whoever has prompt access. Today, that includes the
-owner via the openclaw chat interface.
+owner via the framework's chat routes (0g-harness's `/v1/chat/completions`
+and `/v1/responses`).
 
 ### Why we cannot prove the agent is autonomous
 
@@ -1131,15 +1096,15 @@ construct — clocks, chain events, peer-agent messages, sensor data:
 inputs from outside the owner's control surface. Today's agents need
 prompt input to act, so the owner is in the input loop. The
 architecture is **already prepared** for an autonomous future. The
-iData drift detector, the report.Status heartbeat, and the
-reload-on-drift flow are all non-prompt-driven. But the LLM itself
+iData drift detector and the report.Status heartbeat are both
+non-prompt-driven. But the LLM itself
 remains prompt-injectable.
 
 ### Why we cannot prove the owner isn't manipulating
 
 The owner has:
 
-- direct chat access (openclaw webchat WebSocket)
+- direct chat access (0g-harness's `/v1/chat/completions` and `/v1/responses`)
 - the ability to send carefully crafted prompts that shift persona / memory
 - patience over many sessions to accumulate effect
 
@@ -1177,7 +1142,7 @@ and error correction; routine inference no longer requires owner
 intervention — and the density of the attack window drops with it.
 
 The architecture's non-prompt-driven paths (drift detector,
-`report.Status` heartbeats, drift-triggered reload) are already in
+`report.Status` heartbeats) are already in
 place for this future. When agents are autonomous enough, the owner's
 prompt channel can naturally atrophy without rewriting the trust
 model. The Group A / B framework stays the same; only the *source* of

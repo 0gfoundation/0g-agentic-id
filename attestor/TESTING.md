@@ -25,14 +25,6 @@ Last verified on the -dev testnet: **3 consecutive full rounds green**
 (~13 min each), absorbing live 0G-Storage / KMS / indexer jitter without
 a false failure.
 
-2026-07-17, openclaw 2026.7.1 image (node 24, baked 7.1): full round
-green, plus the two upgrade gates — a fresh deploy restores + installs
-7.1, and a WYSIWYS deploy pinned to 2026.5.7 boots ON the new image
-honoring the pin (installs 5.7, framework dim converges with zero chain
-writes; the init-time framework "DRIFT" line is a transient — the probe
-sees the baked binary until Restore's install lands, and the watcher
-only starts after that, so no reconcile race).
-
 2026-07-20, rebuilt -dev environment (new SandboxServing + provider +
 snapshot registration) running the deploy-flow-smoothing build: full
 round green (transfer-live's source-boot timeout on the FIRST round was
@@ -185,8 +177,9 @@ OWNER_PRIV=0x… ATTESTOR_URL=$API AGENT_URL=http://8080-<sandbox>.<proxy> \
 # NEW owner recreates it and it's reachable with the same identity.
 OWNER_PRIV=0x<funded> ATTESTOR_URL=$API node scripts/transfer-live.cjs
 
-# auto-update (evolution): tops up the agentSeal and asserts sealed
-# commits the framework version pin on chain (deterministic, no LLM).
+# auto-update (evolution): tops up the agentSeal of a fresh agent and
+# asserts sealed commits its first-boot state on chain (deterministic, no
+# LLM).
 # The hash flip proves the WRITE path (only agentSeal can author an
 # Update, and the probe's sole input is gas); close the loop by
 # resetting AFTER the probe — the new container restores from the
@@ -235,9 +228,9 @@ same `AGENT_ID`. The tri-check passing again proves the KMS re-derived
 the SAME key into a brand-new container — mint-time and provision-time
 derivation agree across containers and time.
 
-**5. negative path** (free): deploy with an unsupported framework name →
-expect HTTP 400 naming the supported list (SDK `scripts/smoke.cjs`
-default mode does exactly this where node is available).
+**5. negative path** (free): `POST /deploy` with an empty description →
+expect HTTP 400 `description is required` before any mint
+(`scripts/smoke.cjs`).
 
 **6. sandbox reclamation after reset**: a reset must not leak the old
 container. Check both sides:

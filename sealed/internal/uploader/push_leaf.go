@@ -22,6 +22,18 @@ func (u *Uploader) pushLeaf(
 	plaintext []byte,
 	dataKey []byte,
 ) (chain.IntelligentData, error) {
+	return u.pushLeafWith(ctx, role, plaintext, dataKey, nil)
+}
+
+// pushLeafWith is pushLeaf whose dataDescription also names ref (the
+// upstream record's, upstream.go), when ref is set.
+func (u *Uploader) pushLeafWith(
+	ctx context.Context,
+	role string,
+	plaintext []byte,
+	dataKey []byte,
+	ref *upstreamRef,
+) (chain.IntelligentData, error) {
 	ciphertext, err := dataplane.Encrypt(plaintext, dataKey)
 	if err != nil {
 		return chain.IntelligentData{}, fmt.Errorf("encrypt %s: %w", role, err)
@@ -38,6 +50,7 @@ func (u *Uploader) pushLeaf(
 			Size:     len(ciphertext),
 		},
 		Encryption: "AES-GCM-256",
+		Upstream:   ref,
 	}
 	if u.plaintextCommitments {
 		desc.Commitments = commitmentsOf(leafCommitment(dataKey, role, root, plaintext))

@@ -46,9 +46,9 @@ type Doc struct {
 	Thinking string `json:"thinking,omitempty"`
 	// Others is everything beyond the platform's three named settings: the
 	// running framework's OWN knobs, passed through opaquely. Named "others"
-	// and not "framework" because a live drill showed the obvious reading of
-	// that word — choosing WHICH framework runs — is exactly what this field
-	// cannot do (the framework binding is minted identity).
+	// and not "framework" because the obvious reading of that word —
+	// choosing WHICH framework runs — is exactly what this field cannot do
+	// (every agent runs 0g-harness).
 	Others json.RawMessage `json:"others,omitempty"`
 	// Versions is the owner's pick of the layered runtime's versions
 	// (sealed/LAYERS.md §10). Only the 0g-harness image's layered runtime

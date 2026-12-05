@@ -14,11 +14,9 @@ package report
 // /hello is consumed straight from the agent's proxy, the attestor never
 // parses it.)
 //
-// Declarations no longer come from a per-framework file (the old
-// `~/.openclaw/services.json` + LoadServices). Agents register services
-// with sealed over `POST $SEAL_SIGN_SOCK/services`; proxy builds /hello
-// from that registry (see proxy/services.go). This is the public wire
-// shape those registry entries map to.
+// Agents register services with sealed over `POST $SEAL_SIGN_SOCK/services`;
+// proxy builds /hello from that registry (see proxy/services.go). This is
+// the public wire shape those registry entries map to.
 type Service struct {
 	Path         string `json:"path"`
 	Method       string `json:"method"`

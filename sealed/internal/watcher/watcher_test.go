@@ -228,3 +228,97 @@ func TestWatcher_DoneClosesAfterRunReturns(t *testing.T) {
 		t.Fatal("Done did not close after Stop")
 	}
 }
+
+// Exclusive holds ticks off: none runs (and no OnDrift fires) while f runs,
+// and Read inside it returns what a tick would read.
+func TestWatcher_ExclusiveHoldsTicksOff(t *testing.T) {
+	a := &fakeAdapter{dims: []string{"config"}}
+	ag := state.New()
+	ag.SeedChainSnapshot("config", sha256Hex([]byte("chain")), "0xroot")
+	var fired int32
+	w := New(a, ag, Config{
+		Interval: 2 * time.Millisecond,
+		OnDrift:  func(map[string][]byte, []string) { atomic.AddInt32(&fired, 1) },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx)
+
+	w.Exclusive(func() {
+		before := atomic.LoadInt32(&a.calls)
+		time.Sleep(40 * time.Millisecond)
+		if got := atomic.LoadInt32(&a.calls); got != before {
+			t.Errorf("a tick read %d times during Exclusive", got-before)
+		}
+		firedBefore := atomic.LoadInt32(&fired)
+		pt := w.Read(context.Background())
+		if string(pt["config"]) != "initial" {
+			t.Errorf("Read = %q", pt)
+		}
+		time.Sleep(20 * time.Millisecond)
+		if atomic.LoadInt32(&fired) != firedBefore {
+			t.Errorf("OnDrift fired during Exclusive")
+		}
+	})
+	if ag.CurrentEntry("config").ContentHash != sha256Hex([]byte("initial")) {
+		t.Errorf("Read did not advance currentSnapshot")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&fired) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if atomic.LoadInt32(&fired) == 0 {
+		t.Fatal("ticks did not resume after Exclusive")
+	}
+}
+
+// Hold taken before Run: no tick reads until release, then ticks run.
+func TestWatcher_HoldHoldsTheFirstTick(t *testing.T) {
+	a := &fakeAdapter{dims: []string{"config"}}
+	ag := state.New()
+	ag.SeedChainSnapshot("config", sha256Hex([]byte("chain")), "0xroot")
+	var fired int32
+	w := New(a, ag, Config{
+		Interval: 2 * time.Millisecond,
+		OnDrift:  func(map[string][]byte, []string) { atomic.AddInt32(&fired, 1) },
+	})
+	release := w.Hold()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go w.Run(ctx)
+	time.Sleep(40 * time.Millisecond)
+	if got := atomic.LoadInt32(&a.calls); got != 0 {
+		t.Fatalf("a tick read %d times while held", got)
+	}
+	release()
+	release() // a second call does nothing
+	deadline := time.Now().Add(2 * time.Second)
+	for atomic.LoadInt32(&fired) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if atomic.LoadInt32(&fired) == 0 {
+		t.Fatal("ticks did not run after release")
+	}
+}
+
+// A stop while the watcher is held (a merge's commit, the boot settling an
+// apply) ends Run without waiting for the hold.
+func TestWatcher_AStopEndsRunWhileHeld(t *testing.T) {
+	a := &fakeAdapter{dims: []string{"config"}}
+	ag := state.New()
+	ag.SeedChainSnapshot("config", sha256Hex([]byte("chain")), "0xroot")
+	w := New(a, ag, Config{Interval: 2 * time.Millisecond})
+	release := w.Hold()
+	defer release()
+	go w.Run(context.Background())
+	time.Sleep(20 * time.Millisecond) // a tick is waiting on the hold
+	w.Stop()
+	select {
+	case <-w.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return while held")
+	}
+	if got := atomic.LoadInt32(&a.calls); got != 0 {
+		t.Fatalf("a tick read %d times while held", got)
+	}
+}

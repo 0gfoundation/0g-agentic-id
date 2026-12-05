@@ -12,12 +12,8 @@
 //	    })
 //	}
 //
-// The harness exists because these invariants used to live only in prose:
-// the first adapter (openclaw) grew its round-trip discipline through a
-// series of phantom-drift incidents, and the second adapter (claudecode)
-// had no way to know it was safe short of re-living them. Violations the
-// watcher would turn into infinite re-upload loops in production fail
-// here as plain test assertions.
+// Violations the watcher would turn into infinite re-upload loops in
+// production fail here as plain test assertions.
 package conformance
 
 import (
@@ -81,9 +77,9 @@ func Run(t *testing.T, cfg Config) {
 // frameworkFactsNonEmpty enforces §9 part 2: every adapter must author the
 // framework-specific half of the agent doc (its own tracked paths, version
 // whitelist, config allowlist). An empty return ships an agent that doesn't
-// know where its own memory persists — the exact gap that let a fresh
-// hermes agent stand a service up on localhost and lose track of durable
-// state. This is the "can't silently forget to inject it" backstop.
+// know where its own memory persists, so it can keep durable state where
+// it never reaches chain. This is the "can't silently forget to inject it"
+// backstop.
 func frameworkFactsNonEmpty(t *testing.T, cfg Config) {
 	facts := cfg.New(t).FrameworkFacts()
 	if facts.Home == "" {
@@ -91,13 +87,12 @@ func frameworkFactsNonEmpty(t *testing.T, cfg Config) {
 	}
 	if len(facts.Tracked) == 0 {
 		t.Error("FrameworkFacts().Tracked is empty — the agent won't know which of its " +
-			"paths persist to chain (§9 part 2); fill it in, see openclaw/hermes platformtext.go")
+			"paths persist to chain (§9 part 2); fill it in, see harness/platformtext.go")
 	}
 }
 
 // rolesSanity checks the declared role set's structural rules: unique
-// names, the protocol-reserved "framework" leaf present, and the
-// trailing-slash naming convention matching each role's Shape.
+// names and the trailing-slash naming convention matching each role's Shape.
 func rolesSanity(t *testing.T, cfg Config) {
 	fw := cfg.New(t)
 	roles := fw.Roles()
@@ -105,18 +100,11 @@ func rolesSanity(t *testing.T, cfg Config) {
 		t.Fatal("Roles() returned no roles")
 	}
 	seen := map[string]bool{}
-	hasFramework := false
 	for _, r := range roles {
 		if seen[r.Name] {
 			t.Errorf("duplicate role %q", r.Name)
 		}
 		seen[r.Name] = true
-		if r.Name == "framework" {
-			hasFramework = true
-			if r.Shape != framework.Leaf {
-				t.Errorf("reserved role \"framework\" must be Leaf, got %q", r.Shape)
-			}
-		}
 		switch r.Shape {
 		case framework.Leaf:
 			if r.Name[len(r.Name)-1] == '/' {
@@ -129,9 +117,6 @@ func rolesSanity(t *testing.T, cfg Config) {
 		default:
 			t.Errorf("role %q has unknown shape %q", r.Name, r.Shape)
 		}
-	}
-	if !hasFramework {
-		t.Error("role set must include the protocol-reserved \"framework\" leaf")
 	}
 }
 

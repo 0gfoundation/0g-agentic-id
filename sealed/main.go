@@ -16,9 +16,8 @@
 //   - HTTP server on :8080 (proxy package)
 //   - manager monitors agent process exit and clears shared state
 //
-// sealed is PID 1, except in the 0g-harness image, where the loader
-// (cmd/loader) checks it and runs it as its child; only there does sealed
-// handle a stop signal (shutdown.go).
+// The loader (cmd/loader) checks sealed and runs it as its child; sealed
+// handles a stop signal only there, never as PID 1 (shutdown.go).
 package main
 
 import (
@@ -47,6 +46,7 @@ import (
 	"seal-verify/internal/credproxy"
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/framework/harness"
 	"seal-verify/internal/inference"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/manager"
@@ -118,11 +118,10 @@ func main() {
 		os.Exit(servicesandbox.Launch(os.Args[2:]))
 	}
 
-	// Register the adapters this build bundles (adapters.go, or
-	// adapters_harnessonly.go for the 0g-harness image). Which one this
-	// deployment uses is resolved after the chain bootstrap, from the
-	// on-chain framework binding (resolveAdapter).
-	registerAdapters()
+	// The framework adapter: every agent runs on 0g-harness. It is built
+	// before privsep.Harden, which must see the tree it hands to the agent
+	// (privsep.DeclareTree).
+	adapter := harness.New()
 
 	// agent_seal_priv lives only in this process's memory: make it
 	// non-dumpable before anything else runs, so no sibling process can
@@ -131,8 +130,8 @@ func main() {
 	// traverse it to reach the framework trees handed to it, but must not
 	// create, rename or replace anything directly inside it, since root runs
 	// toolchains from there — and anything an earlier sealed let the agent
-	// leave in it is moved out (the adapters registered above have declared
-	// their own trees, which stay). Enforced rather than trusted to the base
+	// leave in it is moved out (the adapter built above has declared its
+	// tree, which stays). Enforced rather than trusted to the base
 	// image: privsep.Required (the provision gate below) refuses until that
 	// has succeeded, so a boot that skips this call is never provisioned.
 	// It also checks sealed's own time zone (privsep.ScrubTimeEnv) and
@@ -168,9 +167,9 @@ func main() {
 	// Start the HTTP server now (after we know our public URL but before the
 	// rest of bootstrap so /healthz and /log are reachable while the chain
 	// scan + agent spawn are still in flight). The framework adapter is
-	// late-bound (SetAdapter) once Phase 2 has read the framework binding
-	// from chain; until then adapter-backed endpoints degrade to 503 /
-	// empty, same as the pre-armed agent state.
+	// late-bound (SetAdapter) once Phase 2 has finished; until then
+	// adapter-backed endpoints degrade to 503 / empty, same as the
+	// pre-armed agent state.
 	//
 	// :8080  → public mux (proxy + serve-proof)
 	// unix:///run/seal-sign.sock → agent-only sign endpoint. Starts even
@@ -202,7 +201,7 @@ func main() {
 	if skip := provisionGate(cfg, privsep.Required); skip != "" {
 		logger.Logf("%s", skip)
 	} else {
-		runMainPipeline(cfg, agent, sealedProxy, started)
+		runMainPipeline(cfg, adapter, agent, sealedProxy, started)
 	}
 
 	logger.Logf("")
@@ -239,7 +238,7 @@ func provisionGate(cfg *config.Bootstrap, privsepRequired func() error) string {
 // runMainPipeline encapsulates Phases 1-4. Errors are logged and reported
 // but never crash the process (main keeps the HTTP server up so /log is
 // reachable even when bootstrap can't complete).
-func runMainPipeline(cfg *config.Bootstrap, agent *state.Agent, sealedProxy *proxy.Server, started time.Time) {
+func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *state.Agent, sealedProxy *proxy.Server, started time.Time) {
 	logger.Logf("--- Provisioning from attestor: %s ---", cfg.AttestorURL)
 	prov := provision.FromAttestor(provision.Boot{
 		AttestorURL:     cfg.AttestorURL,
@@ -304,18 +303,6 @@ func runMainPipeline(cfg *config.Bootstrap, agent *state.Agent, sealedProxy *pro
 	// reads the inference key.
 	applySecretEnv(cfg, agentSealPriv, res)
 
-	// The on-chain framework binding is the authoritative adapter
-	// selector — the agent's identity, not deploy config, decides which
-	// framework interprets its iData. AGENT_FRAMEWORK survives only as
-	// the fallback for chains without a binding (local dev, pre-binding
-	// deployments).
-	adapter, err := resolveAdapter(res.entries, cfg.Framework)
-	if err != nil {
-		logger.Logf("FAIL framework resolve: %v", err)
-		report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, "error", "framework resolve: "+err.Error(), cfg.StatusBinding)
-		failTrial(cfg, "framework resolve", err)
-		return
-	}
 	sealedProxy.SetAdapter(adapter)
 
 	// The layered runtime (layered.go): when the rule picks a sealed version
@@ -467,70 +454,6 @@ func applySecretEnv(cfg *config.Bootstrap, agentSealPriv []byte, res *chainBoots
 	}
 }
 
-// ── framework adapter resolution ─────────────────────────────────────────────
-
-// bindingFrameworkName extracts the `name` field from the decrypted
-// on-chain framework binding. Returns "" when the framework role is
-// absent or its plaintext doesn't parse (logged; the env fallback then
-// applies and the selected adapter's own Restore validation still gates
-// the malformed binding).
-func bindingFrameworkName(entries []decryptedEntry) string {
-	e := findEntry(entries, "framework")
-	if e == nil {
-		return ""
-	}
-	var fb struct {
-		Name string `json:"name"`
-	}
-	if err := json.Unmarshal(e.Plaintext, &fb); err != nil {
-		logger.Logf("warn: framework binding unparseable (%v); falling back to AGENT_FRAMEWORK", err)
-		return ""
-	}
-	return strings.TrimSpace(fb.Name)
-}
-
-// pickFrameworkName applies the selection precedence:
-//
-//	on-chain binding name  >  AGENT_FRAMEWORK env  >  "openclaw"
-//
-// The binding is authoritative because it IS the agent's identity — a
-// deploy-config knob must never reinterpret minted iData under a
-// different framework. The env survives only for chains without a
-// binding (local dev, pre-binding deployments). Returns the chosen name
-// plus a human-readable source for logs.
-func pickFrameworkName(bindingName, envName string) (name, source string) {
-	if bindingName != "" {
-		return bindingName, "on-chain framework binding"
-	}
-	if envName != "" {
-		return envName, "AGENT_FRAMEWORK env (no on-chain binding)"
-	}
-	return "openclaw", "default (no binding, no AGENT_FRAMEWORK)"
-}
-
-// resolveAdapter turns the Phase 2 outputs into a supervisable adapter.
-// Fails loud on an unregistered name — a binding naming a framework this
-// binary doesn't bundle means the deployment is broken, and starting an
-// arbitrary other framework over the agent's iData would forge identity.
-func resolveAdapter(entries []decryptedEntry, envName string) (manager.Adapter, error) {
-	bindingName := bindingFrameworkName(entries)
-	if bindingName != "" && envName != "" && !strings.EqualFold(bindingName, envName) {
-		logger.Logf("warn: AGENT_FRAMEWORK=%q disagrees with on-chain binding %q — binding wins", envName, bindingName)
-	}
-	name, source := pickFrameworkName(bindingName, envName)
-
-	fw, err := framework.Get(name)
-	if err != nil {
-		return nil, fmt.Errorf("framework %q (from %s): %w", name, source, err)
-	}
-	adapter, ok := fw.(manager.Adapter)
-	if !ok {
-		return nil, fmt.Errorf("framework %q does not implement MonitorExit (required for supervision)", name)
-	}
-	logger.Logf("framework adapter: %s (selected from %s)", adapter.Name(), source)
-	return adapter, nil
-}
-
 // validatorAnchorAttempts / validatorAnchorBackoff bound the
 // getIdentityRegistry() read in anchorValidator, so one transient RPC error
 // does not cost the container its serve-proofs.
@@ -642,6 +565,13 @@ func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte,
 	entries := make([]decryptedEntry, 0, len(iDatas))
 	allOK := true
 	for i, d := range iDatas {
+		// A clone's upstream record is sealed's own (uploader.UpstreamRole):
+		// no adapter restores it, and an upstream merge reads it from chain
+		// when it runs (internal/merge). The uploader carries it as it is.
+		if isUpstreamRecord(d.DataDescription) {
+			logger.Logf("bootstrap[%d] role=%q: the clone's upstream record; read when merging, not restored", i, uploader.UpstreamRole)
+			continue
+		}
 		sealed, ok := sealedKeys[d.DataHash]
 		if !ok {
 			logger.Logf("FAIL bootstrap[%d]: no sealedKey for dataHash 0x%s", i, hex.EncodeToString(d.DataHash[:]))
@@ -731,8 +661,8 @@ func decryptEntry(ctx context.Context, idx int, d chain.IntelligentData, sealedK
 // per-dim iData snapshots into shared state, then hands off to the manager
 // which spawns the process and supervises it.
 //
-// Each iData entry is routed by its role string (see ARCHITECTURE.zh.md §6
-// for the openclaw adapter's 5-role set). Every entry contributes one
+// Each iData entry is routed by its role string (the adapter's Roles()).
+// Every entry contributes one
 // (dim, contentHash, dataHash) tuple to both chainSnapshot and currentSnapshot.
 //
 // The supervisor (manager) handles process death, liveness probes, restart
@@ -787,7 +717,8 @@ func startAgent(
 	// mint-only `persona`) — fire HandleLegacy to translate their content
 	// into path-driven on-disk artifacts. Runs AFTER all declared-role
 	// Restores so legacy translation reliably overwrites any defaults
-	// Phase B may have written.
+	// Phase B may have written. The roles of a retired framework are
+	// converted first (legacy_migration.go).
 	seen := map[string]bool{}
 	for i := range res.entries {
 		role := res.entries[i].Role
@@ -895,10 +826,15 @@ func startAgent(
 		logger.Logf("iData entry %q absent on chain — Restored to defaults; will appear on chain when disk diverges", r.Name)
 	}
 
-	// Phase C
+	// Phase C. The upstream record never reaches an adapter (chainBootstrap
+	// leaves it out; it is skipped here too).
+	converted, err := convertRetiredFramework(ctx, adapter, res.entries)
+	if err != nil {
+		return err
+	}
 	for i := range res.entries {
 		role := res.entries[i].Role
-		if declared[role] {
+		if declared[role] || converted[role] || role == uploader.UpstreamRole {
 			continue
 		}
 		if err := adapter.HandleLegacy(ctx, role, res.entries[i].Plaintext); err != nil {
@@ -916,7 +852,7 @@ func startAgent(
 	// starting. The uploader rebuilds the chain entry list from Roles() and
 	// commits it wholesale, so the first tick drops the now-undeclared config
 	// role; if the pin has not been read out and persisted by then it is gone,
-	// and two adapters refuse to start without one.
+	// and 0g-harness refuses to start without one.
 	settingsDoc, err := settings.Parse(settingsBlob)
 	if err != nil {
 		return fmt.Errorf("owner settings: %w", err)
@@ -954,6 +890,10 @@ func startAgent(
 		keys.loadPinned = func(ctx context.Context, c inference.ProviderCredential) (*inference.Registry, error) {
 			return inference.LoadPinnedRegistry(ctx, cfg.AttestorURL, chainID, cfg.ContractAddr, c)
 		}
+		// Subagents' providers this image does not carry: the attestor's latest accepted registry.
+		harness.SetProviderRegistry(func(ctx context.Context) (*inference.Registry, error) {
+			return inference.LoadRemoteRegistry(ctx, cfg.AttestorURL, chainID, cfg.ContractAddr)
+		})
 	}
 	// applied is the choice the framework was last rendered with.
 	var appliedMu sync.Mutex
@@ -1004,9 +944,9 @@ func startAgent(
 	}
 
 	if err := settingsDoc.Validate(); err != nil {
-		// Loud, not silent: an agent with no usable pin will fail to start on
-		// two of the four adapters, and "why is it offline" must not require
-		// reading adapter internals. Where it does start (e.g. a clone whose
+		// Loud, not silent: an agent with no usable pin may fail to start,
+		// and "why is it offline" must not require reading adapter
+		// internals. Where it does start (e.g. a clone whose
 		// new owner has written no settings yet), it cannot answer, so it
 		// reports a warning rather than a healthy "running" until a settings
 		// push applies.
@@ -1017,17 +957,12 @@ func startAgent(
 	// The agent's committed data for hosted programs that ask for it
 	// (servicehost agent_data): kept per committed version, built after every
 	// confirmed commit and on boot (internal/agentdata).
-	var agentData *agentdata.Provider
-	if adapter.Name() == "0g-harness" || adapter.Name() == "dsh" {
-		agentData = agentdata.New(privsep.StateDir+"/agent-data", idata, func(role string) (string, string) {
-			e := agent.ChainEntry(role)
-			return e.ContentHash, e.DataHash
-		})
-	}
+	agentData := agentdata.New(privsep.StateDir+"/agent-data", idata, func(role string) (string, string) {
+		e := agent.ChainEntry(role)
+		return e.ContentHash, e.DataHash
+	})
 	observeCommit := func(dim string) {
-		if agentData != nil {
-			go agentData.Observe(context.Background(), dim)
-		}
+		go agentData.Observe(context.Background(), dim)
 	}
 
 	// The record of what this container has in sync with the chain starts
@@ -1043,13 +978,11 @@ func startAgent(
 			synced.set(dim, contentHash)
 			observeCommit(dim)
 		})
-	} else if agentData != nil {
+	} else {
 		agent.SetChainUploadHook(func(dim, _ string) { observeCommit(dim) })
 	}
-	if agentData != nil {
-		for _, role := range []string{agentdata.RolePersona, agentdata.RoleSkills, agentdata.RolePublicMemory} {
-			observeCommit(role)
-		}
+	for _, role := range []string{agentdata.RolePersona, agentdata.RoleSkills, agentdata.RolePublicMemory} {
+		observeCommit(role)
 	}
 
 	// Build the uploader. The watcher tick handler reuses this single
@@ -1098,35 +1031,30 @@ func startAgent(
 	// Resume untrusted services only after the live owner and identity have
 	// been restored. Each service process runs at its own identity under
 	// Landlock and seccomp (internal/servicesandbox).
-	if adapter.Name() == "0g-harness" || adapter.Name() == "dsh" {
-		host, err := servicehost.NewWithOptions(privsep.StateDir+"/services", strings.ToLower(res.owner)+":"+sealID, servicehost.Options{
-			ModelRoute: func(ctx context.Context) (servicehost.ModelRoute, error) {
-				ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				return serviceModelRoute(ctx, keys, live.get())
-			},
-			AcquireRuntime: func(ctx context.Context) (servicehost.RuntimeLease, error) {
-				ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				defer cancel()
-				return lr.acquireServiceRuntime(ctx, harness)
-			},
-			Owner: strings.ToLower(res.owner),
-			AgentData: func(ctx context.Context, g servicehost.AgentDataGrant) ([]servicehost.AgentDataPart, func(), error) {
-				if agentData == nil {
-					return nil, nil, fmt.Errorf("agent data is unavailable for this framework")
-				}
-				ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				defer cancel()
-				return agentData.Parts(ctx, g)
-			},
-		})
-		if err != nil {
-			logger.Logf("service hosting unavailable: %v", err)
-		} else {
-			sealedProxy.SetServiceHost(host)
-			sealedStop.add(func(context.Context) { host.Close() })
-			hostedServices = host
-		}
+	host, err := servicehost.NewWithOptions(privsep.StateDir+"/services", strings.ToLower(res.owner)+":"+sealID, servicehost.Options{
+		ModelRoute: func(ctx context.Context) (servicehost.ModelRoute, error) {
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			return serviceModelRoute(ctx, keys, live.get())
+		},
+		AcquireRuntime: func(ctx context.Context) (servicehost.RuntimeLease, error) {
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			return lr.acquireServiceRuntime(ctx, harness)
+		},
+		Owner: strings.ToLower(res.owner),
+		AgentData: func(ctx context.Context, g servicehost.AgentDataGrant) ([]servicehost.AgentDataPart, func(), error) {
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			return agentData.Parts(ctx, g)
+		},
+	})
+	if err != nil {
+		logger.Logf("service hosting unavailable: %v", err)
+	} else {
+		sealedProxy.SetServiceHost(host)
+		sealedStop.add(func(context.Context) { host.Close() })
+		hostedServices = host
 	}
 	// The agent's interfaces (backends it registers over the sign socket)
 	// come back after a restart, under the same owner and seal: the list is
@@ -1451,29 +1379,6 @@ func startAgent(
 	// /clear (CONVERSATION.md invariant 5): wipe the framework's persisted
 	// conversation, then restart so the fresh one is presented NOW. Only wired
 	// for adapters that hold a conversation; the proxy answers 501 otherwise.
-	// Stateful responses door: adapters whose framework holds the
-	// conversation server-side bind each upstream call to it and follow
-	// rotation (hermes: X-Hermes-Session-Id, rotated at compaction).
-	if cs, ok := adapter.(framework.ConversationSession); ok {
-		sealedProxy.SetConversationSession(cs.ConversationHeaders, cs.ObserveConversation)
-	}
-	// Frameworks whose stateful turns must not carry the client's history: the
-	// door sends the prior turns the adapter returns — none for openclaw,
-	// whose gateway replays its own session — then only the current turn.
-	if ch, ok := adapter.(framework.ConversationHistory); ok {
-		sealedProxy.SetConversationHistory(func(ctx context.Context) ([]proxy.ConversationTurn, error) {
-			turns, err := ch.ConversationHistory(ctx)
-			if err != nil {
-				return nil, err
-			}
-			out := make([]proxy.ConversationTurn, len(turns))
-			for i, t := range turns {
-				out[i] = proxy.ConversationTurn{Role: t.Role, Text: t.Text}
-			}
-			return out, nil
-		})
-	}
-
 	if clearer, ok := adapter.(framework.SessionClearer); ok {
 		sealedProxy.SetClear(func(ctx context.Context) error {
 			if err := clearer.ClearSession(ctx); err != nil {
@@ -1501,17 +1406,11 @@ func startAgent(
 	// engine, session config, plugins on a fresh install). Then re-seed:
 	// the post-settle disk state is the baseline the watcher compares
 	// against so the framework's natural defaults aren't reported as drift.
-	// Adapters whose framework rewrites config on first boot declare their
-	// own delay via framework.SettleDelayer.
 	//
 	// During the gap between mgr.Start returning and re-seeding, /hello
 	// continues to serve the pre-seed values. Slightly stale but valid.
-	settle := defaultSettleDelay
-	if sd, ok := any(adapter).(framework.SettleDelayer); ok {
-		settle = sd.SettleDelay()
-	}
-	logger.Logf("--- iData seed phase 2: waiting %s for %s to settle ---", settle, adapter.Name())
-	time.Sleep(settle)
+	logger.Logf("--- iData seed phase 2: waiting %s for %s to settle ---", settleDelay, adapter.Name())
+	time.Sleep(settleDelay)
 	logger.Logf("--- iData seed phase 2: post-settle baseline capture ---")
 	if err := seedCurrentSnapshots(ctx, idata, agent); err != nil {
 		return fmt.Errorf("re-seed after settle: %w", err)
@@ -1520,9 +1419,8 @@ func startAgent(
 
 	// Start the iData watcher. OnDrift fires whenever a tick discovers any
 	// role whose disk hash diverges from chainSnapshot (current != chain).
-	// The handler routes framework drift to ReconcileFramework + Reload,
-	// then asks the uploader to push the entire post-reconcile state in
-	// one wholesale chain.Update via upload.Apply.
+	// The handler asks the uploader to push the entire state in one
+	// wholesale chain.Update via upload.Apply.
 	watchCtx := context.Background()
 	w := watcher.New(idata, agent, watcher.Config{
 		OnDrift: func(plaintexts map[string][]byte, drifted []string) {
@@ -1531,10 +1429,26 @@ func startAgent(
 			if sealedProxy.OwnerLocked() {
 				return
 			}
-			handleDrift(watchCtx, plaintexts, drifted, adapter, agent, mgr, upload,
+			handleDrift(watchCtx, plaintexts, upload,
 				cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
 		},
 	})
+	// The owner's upstream merge (POST /_seal/merge; merge.go): adapters
+	// whose framework runs owner tasks. Building it first finishes an apply
+	// a previous sealed left unended, which can wait minutes on the chain:
+	// it runs beside the rest of the boot (the status report, the stop, the
+	// heartbeat) while holding the watcher, whose first tick waits for it,
+	// so nothing half-merged is committed. /_seal/merge answers 503 until
+	// it is installed.
+	var restartHarness func(context.Context) error
+	if isLayeredRuntime {
+		restartHarness = mgr.Reload
+	}
+	releaseWatcher := w.Hold()
+	go func() {
+		defer releaseWatcher()
+		startMerges(cfg, adapter, idata, res, agentSealPriv, upload, w, sealedProxy, restartHarness)
+	}()
 	go w.Run(watchCtx)
 	// A stop (shutdown.go) stops the agent before sealed exits. What the
 	// agent changed since its last commit stays on disk for the next boot
@@ -1590,20 +1504,12 @@ func runHeartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte,
 // handleDrift is the watcher's per-tick callback. Fires only on ticks
 // where at least one role's disk hash differs from chainSnapshot.
 //
-// Two-step:
-//
-//  1. If framework drifted, reconcile to whitelistMax (npm install +
-//     in-memory binding bump) and reload the manager so the running
-//     process actually uses the new binary. Then re-read framework's
-//     plaintext so upload.Apply sees the post-reconcile version, not
-//     the pre-reconcile one we captured at tick start.
-//
-//  2. Call upload.Apply with the (possibly framework-refreshed)
-//     plaintexts map. Apply constructs newDatas wholesale from declared-
-//     role disk content + reused chain entries, drops anything outside
-//     adapter.Roles(), submits one chain.Update tx. On failure: the
-//     next watcher tick re-detects divergence (chainSnapshot stays
-//     stale, currentSnapshot still differs) and Apply re-runs naturally.
+// It calls upload.Apply with the tick's plaintexts map. Apply constructs
+// newDatas wholesale from declared-role disk content + reused chain
+// entries, drops anything outside adapter.Roles(), submits one
+// chain.Update tx. On failure: the next watcher tick re-detects divergence
+// (chainSnapshot stays stale, currentSnapshot still differs) and Apply
+// re-runs naturally.
 //
 // All errors are logged. A failed commit makes the status a "warning", never
 // an "error" (commitFailureStatus): the agent runs; only its data is not on
@@ -1618,10 +1524,6 @@ var consecutiveApplyFailures int
 func handleDrift(
 	ctx context.Context,
 	plaintexts map[string][]byte,
-	drifted []string,
-	adapter manager.Adapter,
-	agent *state.Agent,
-	mgr *manager.Manager,
 	upload *uploader.Uploader,
 	attestorURL string,
 	agentSealPriv []byte,
@@ -1633,57 +1535,6 @@ func handleDrift(
 			logger.Logf("drift: handleDrift PANIC: %v", r)
 		}
 	}()
-
-	for _, dim := range drifted {
-		if dim != "framework" {
-			continue
-		}
-		// framework drift = a different framework binary version landed on
-		// disk. The running process can't swap itself out, so adapters that
-		// support it reconcile back to their allowlisted target version,
-		// then we reload so the new binary actually takes effect. Then
-		// refresh plaintexts["framework"] so Apply pushes the
-		// post-reconcile version.
-		//
-		// Adapters without framework.VersionReconciler can't pull the
-		// version back; the observed drift is committed on chain as-is,
-		// which keeps the audit trail honest even when enforcement isn't
-		// possible.
-		rec, canReconcile := any(adapter).(framework.VersionReconciler)
-		if !canReconcile {
-			logger.Logf("drift: adapter %s has no version reconciler; committing framework drift as-is", adapter.Name())
-			break
-		}
-		if err := rec.ReconcileFramework(ctx); err != nil {
-			logger.Logf("drift: ReconcileFramework: %v", err)
-			return
-		}
-		// Reload only if reconcile actually changed the installed framework.
-		// Framework drift is often chain-side only: version-less bindings
-		// (attestor default) make "chain has no version, disk runs
-		// whitelistMax" the NORMAL first-boot state, and until the first
-		// chain.Update lands, every tick re-detects it. Reloading on a
-		// no-op reconcile restarted the agent process every 30s for as
-		// long as the storage upload kept failing (observed live: an
-		// unfunded agentSeal wallet turned that into a restart loop).
-		newFW, err := adapter.EvolutionFor(ctx, "framework")
-		if err == nil && sha256Hex(newFW) == sha256Hex(plaintexts["framework"]) {
-			logger.Logf("drift: framework reconcile was a no-op (chain-side drift only); skipping reload")
-			break
-		}
-		if err := mgr.Reload(ctx); err != nil {
-			logger.Logf("drift: manager.Reload: %v", err)
-			return
-		}
-		if agent.Phase() == state.PhaseRunning {
-			currentStatus.SupervisorRecovered()
-		}
-		logger.Logf("drift: framework reconciled + reloaded")
-		if err == nil {
-			plaintexts["framework"] = newFW
-			agent.UpdateCurrentSnapshot("framework", sha256Hex(newFW))
-		}
-	}
 
 	// No top-level Apply timeout — dataplane.Upload enforces a per-blob
 	// 90s deadline so a hung upload is still bounded, but Apply
@@ -1717,6 +1568,15 @@ func handleDrift(
 		}
 		return
 	}
+	commitSucceeded(attestorURL, agentSealPriv, sealID, binding)
+}
+
+// commitSucceeded clears what failed commits left: the retry backoff, the
+// failure count and a warning / error status. A watcher commit calls it, and
+// an upstream merge's commit (merge.go), which carries all drift too, so the
+// ticks after it see none and would not clear them. Called under the
+// watcher's tick lock (a tick, or watcher.Exclusive).
+func commitSucceeded(attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding) {
 	commitRetry.Succeeded()
 	consecutiveApplyFailures = 0
 	// Success: if we were previously in warning / error, push a "running"
@@ -1729,13 +1589,12 @@ func handleDrift(
 	}
 }
 
-// defaultSettleDelay is how long bootstrap waits after mgr.Start succeeds
-// before snapshotting the disk state as the watcher's drift baseline, for
-// adapters that don't declare their own via framework.SettleDelayer.
+// settleDelay is how long bootstrap waits after mgr.Start succeeds
+// before snapshotting the disk state as the watcher's drift baseline.
 // Frameworks may rewrite their config once on first boot to apply defaults
 // to sections we didn't populate; capturing too early treats those
 // auto-applied defaults as false drift on the first watcher tick.
-const defaultSettleDelay = 5 * time.Second
+const settleDelay = 5 * time.Second
 
 // seedCurrentSnapshots reads disk via adapter.EvolutionFor for each
 // declared role, hashes the output, and pushes it into currentSnapshot.
@@ -1825,24 +1684,34 @@ func restoreManifestEntries(
 		return fmt.Errorf("parse manifest: %w", err)
 	}
 	for _, entry := range m.Entries {
-		rootHex := entry.StoragePtr.RootHash
-		if rootHex == "" {
-			return fmt.Errorf("entry %q has empty storage_ptr.root_hash", entry.Path)
-		}
-		ct, err := dataplane.Download(ctx, rootHex, indexer)
+		pt, err := loadManifestEntry(ctx, entry, dataKey, indexer)
 		if err != nil {
-			// Storage is outside this sealed version (layered.go).
-			return transient(fmt.Errorf("download entry %q: %w", entry.Path, err))
-		}
-		pt, err := dataplane.Decrypt(ct, dataKey)
-		if err != nil {
-			return fmt.Errorf("decrypt entry %q: %w", entry.Path, err)
+			return err
 		}
 		if err := adapter.RestoreEntry(ctx, role, entry.Path, pt); err != nil {
 			return fmt.Errorf("RestoreEntry %q: %w", entry.Path, err)
 		}
 	}
 	return nil
+}
+
+// loadManifestEntry downloads one manifest entry's blob and decrypts it with
+// its role's data_key.
+func loadManifestEntry(ctx context.Context, entry manifest.Entry, dataKey []byte, indexer string) ([]byte, error) {
+	rootHex := entry.StoragePtr.RootHash
+	if rootHex == "" {
+		return nil, fmt.Errorf("entry %q has empty storage_ptr.root_hash", entry.Path)
+	}
+	ct, err := dataplane.Download(ctx, rootHex, indexer)
+	if err != nil {
+		// Storage is outside this sealed version (layered.go).
+		return nil, transient(fmt.Errorf("download entry %q: %w", entry.Path, err))
+	}
+	pt, err := dataplane.Decrypt(ct, dataKey)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt entry %q: %w", entry.Path, err)
+	}
+	return pt, nil
 }
 
 // liveSettings is the owner document currently in force, shared between the

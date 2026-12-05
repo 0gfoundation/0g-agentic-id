@@ -1,6 +1,6 @@
-// Package framework defines the adapter contract that abstracts agent
-// frameworks (openclaw, eliza, ...) behind a uniform interface used by the
-// rest of the sealed bootstrap pipeline.
+// Package framework defines the adapter contract that puts the agent
+// framework (0g-harness, internal/framework/harness) behind a uniform
+// interface used by the rest of the sealed bootstrap pipeline.
 //
 // See sealed/FRAMEWORK_ADAPTER.md for the full contract specification
 // (per-method semantics, invariants, call-site map, porting checklist);
@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"seal-verify/internal/platform"
@@ -54,18 +53,15 @@ type RoleSpec struct {
 
 // Framework is the adapter interface every agent framework must implement.
 type Framework interface {
-	// Name returns the static framework identifier, e.g. "openclaw".
+	// Name returns the static framework identifier, e.g. "0g-harness".
 	Name() string
 
 	// Version returns the runtime-detected framework version (best-effort,
 	// may exec a CLI to probe). Declared for serve-proof metadata and
-	// reporter status payloads; not consumed by core code yet (the openclaw
-	// adapter probes its own version inside EvolutionFor("framework")).
+	// reporter status payloads; not consumed by core code yet.
 	Version(ctx context.Context) (string, error)
 
-	// Roles returns every role this adapter declares — INCLUDING the
-	// protocol-reserved "framework" role. See ARCHITECTURE.zh.md §6
-	// (role table) for the current openclaw adapter's 5 roles.
+	// Roles returns every role this adapter declares.
 	Roles() []RoleSpec
 
 	// Defaults returns the canonical "empty/zero" plaintext for a role.
@@ -82,7 +78,7 @@ type Framework interface {
 	// FrameworkFacts returns the framework-authored half of the agent doc
 	// (§9 part 2) as VALUES filling the shared template, not prose: which of
 	// ITS paths are chain-tracked and where durable state belongs, its
-	// version whitelist, its config-key allowlist. platform owns every
+	// config-key allowlist. platform owns every
 	// sentence of platform mechanics and renders them identically for all
 	// frameworks (platform.RenderFrameworkFacts); this method supplies only
 	// what differs by framework, so an adapter can neither restate a platform
@@ -108,7 +104,7 @@ type Framework interface {
 	// DirectoryManifest role. Inverse of RestoreEntry.
 	//
 	// For EntryFile entries, this is the file's raw bytes (with any
-	// adapter-specific stripping, e.g. TOOLS.md platform-injection).
+	// adapter-specific stripping, e.g. of platform-injected markers).
 	// For EntryDir entries, this is the deterministic tar.gz of the
 	// subtree.
 	//
@@ -143,7 +139,7 @@ type Framework interface {
 
 	// HandleLegacy is called by bootstrap once for every chain iData entry
 	// whose role is NOT in Roles(). Mint-only "ingestion" roles (e.g.
-	// openclaw's `persona`) live here: the adapter translates the legacy
+	// `persona`) live here: the adapter translates the legacy
 	// plaintext into the path-driven on-disk artifacts that subsequent
 	// reconciliation cycles will manage.
 	//
@@ -159,10 +155,9 @@ type Framework interface {
 	HandleLegacy(ctx context.Context, role string, plaintext []byte) error
 
 	// RenderSettings places the owner's settings where THIS framework reads
-	// them — a config file for openclaw and hermes, process environment for
-	// the prime bridge and 0g-harness. It is the one piece of the configuration
-	// channel that cannot be shared, because only the adapter knows its own
-	// dialect.
+	// them — process environment for 0g-harness. It is the one piece of the
+	// configuration channel that cannot be shared, because only the adapter
+	// knows its own dialect.
 	//
 	// Called before every Start, and again whenever the owner pushes a
 	// change, so a fix shipped after an agent was minted reaches it on the
@@ -206,39 +201,10 @@ type Framework interface {
 	Readiness(ctx context.Context) error
 }
 
-// Reloadable is an optional interface adapters may implement to enable
-// hot-reload semantics during evolution updates. Manager will prefer
-// Reload over Stop+Start when available.
-type Reloadable interface {
-	Reload(ctx context.Context, changedDim string) error
-}
-
 // ── Optional capability interfaces ───────────────────────────────────────────
 //
-// Discovered while porting the second adapter (claudecode): several
-// behaviours main.go used to invoke on the concrete *openclaw.Adapter are
-// really per-framework capabilities. They live here as optional interfaces
-// so the core stays framework-agnostic: callers type-assert and degrade
+// Capabilities an adapter may have. Callers type-assert and degrade
 // gracefully when an adapter doesn't implement one.
-
-// VersionReconciler is implemented by adapters that can force the installed
-// framework back to a version sealed trusts (typically the max of a version
-// allowlist). main.go's drift handler invokes it when the protocol-reserved
-// "framework" role drifts, before reloading the agent process.
-//
-// Adapters that cannot reconcile (no package manager, pinned-image
-// framework) simply don't implement this; the drift handler then commits
-// the observed version on chain as-is and logs that no reconcile ran.
-type VersionReconciler interface {
-	ReconcileFramework(ctx context.Context) error
-}
-
-// Service exposure used to be a per-adapter capability (a
-// ServicesManifestProvider pointing at e.g. ~/.openclaw/services.json).
-// It was lifted into sealed: agents register services over
-// POST $SEAL_SIGN_SOCK/services and proxy builds /hello from that
-// registry (see proxy/services.go), so adapters no longer declare a
-// manifest path.
 
 // SubprocessLogProvider is implemented by adapters that pipe their agent
 // process's stdout/stderr to a known file. proxy serves it live on
@@ -246,16 +212,6 @@ type VersionReconciler interface {
 // "not available".
 type SubprocessLogProvider interface {
 	SubprocessLogPath() string
-}
-
-// SettleDelayer is implemented by adapters whose framework rewrites its
-// own config once on first boot (applying defaults to sections Restore
-// didn't populate). Bootstrap waits this long after Start before capturing
-// the watcher baseline so those self-applied defaults aren't reported as
-// drift. Adapters without the behaviour don't implement this; bootstrap
-// falls back to a conservative default.
-type SettleDelayer interface {
-	SettleDelay() time.Duration
 }
 
 // UncommittedKeeper is implemented by adapters whose roles keep, at boot,
@@ -268,7 +224,7 @@ type SettleDelayer interface {
 // other change on chain, the chain version is restored as usual.
 //
 // KeepsUncommitted names the roles this applies to: content the agent
-// writes, never platform-owned state such as the framework binding.
+// writes, never platform-owned state.
 type UncommittedKeeper interface {
 	KeepsUncommitted(role string) bool
 }
@@ -378,10 +334,9 @@ type Route struct {
 	Signed bool
 	// Backend is the loopback upstream this route forwards to, e.g.
 	// "http://127.0.0.1:9119". Empty = the adapter's single StartResult
-	// Upstream (the common case: one framework process owning every route,
-	// like openclaw's gateway). A non-empty value is for frameworks whose
-	// surfaces are separate processes on separate ports (e.g. hermes: chat
-	// API on :8642, dashboard on :9119) — the proxy then routes per matched
+	// Upstream (the common case: one framework process owning every route).
+	// A non-empty value is for frameworks whose surfaces are separate
+	// processes on separate ports — the proxy then routes per matched
 	// route rather than to one upstream. Mirrors an agent service's
 	// per-backend routing, which the proxy already does.
 	Backend string
@@ -450,48 +405,6 @@ func endpointPathMatches(pattern, path string) bool {
 // fallback).
 type RouteProvider interface {
 	FrameworkRoutes() []Route
-}
-
-// ConversationSession is implemented by adapters whose framework holds the
-// conversation SERVER-SIDE, keyed by a session identity the platform must
-// attach to each stateful upstream call — and follow when the framework
-// rotates it (hermes mints a child session id at every compaction). The
-// caller (the proxy's stateful responses door) stays framework-agnostic: it
-// attaches whatever headers the adapter names and shows the adapter every
-// upstream response. The stateless /v1/chat/completions door never gets these
-// headers — statefulness there would silently change what standard clients
-// see.
-type ConversationSession interface {
-	// ConversationHeaders returns the headers that bind an upstream call to
-	// the agent's ONE conversation (minting the identity on first use).
-	ConversationHeaders() map[string]string
-	// ObserveConversation sees, for one turn, BOTH the headers this turn was
-	// sent with (from ConversationHeaders) and the upstream response's
-	// headers — so a rotated identity can be followed WITHOUT resurrecting a
-	// generation that a concurrent /clear or a later turn has since replaced.
-	// The `sent` map is exactly what ConversationHeaders returned for this
-	// turn; the adapter advances its persisted identity only from that
-	// generation (compare-and-swap), never blindly from the echo.
-	ObserveConversation(sent map[string]string, resp http.Header)
-}
-
-// ConversationTurn is one prior turn of the agent's conversation, in the
-// neutral shape the stateful door assembles upstream requests from.
-type ConversationTurn struct {
-	Role string // "user" | "assistant"
-	Text string
-}
-
-// ConversationHistory is implemented by adapters whose stateful turns must
-// NOT carry the client's history. The stateful responses door then ignores
-// client-sent history: it sends the prior turns this returns, then only the
-// client's current turn. An adapter whose gateway replays its own session
-// returns none (openclaw: a client's history on top of that replay reaches
-// the model twice); one whose gateway does not would return the turns from
-// the harness's own store. Any on-disk format knowledge stays in the
-// framework's own package — the caller never parses a store (CONVERSATION.md §3).
-type ConversationHistory interface {
-	ConversationHistory(ctx context.Context) ([]ConversationTurn, error)
 }
 
 // SessionClearer is implemented by adapters whose framework persists the
@@ -695,37 +608,6 @@ func (rt RuntimeContext) CredentialEnv() []string {
 // Framework-specific credentials (control-UI tokens etc.) are NOT exposed
 // here — adapter retains them privately and surfaces them via AuthResponse.
 type StartResult struct {
-	Upstream string // e.g. "http://127.0.0.1:3284"
+	Upstream string // e.g. "http://127.0.0.1:8794"
 	PID      int
-}
-
-// ── Registry ─────────────────────────────────────────────────────────────────
-//
-// Adapter packages register themselves via init() side-effect. Bootstrap
-// resolves "openclaw" -> *openclawAdapter via Get().
-
-var (
-	registryMu sync.RWMutex
-	registry   = map[string]Framework{}
-)
-
-// Register makes adapter retrievable by name. Adapters call this from their
-// own init() function. A second registration for the same name overwrites
-// (callers are expected to register exactly once at process start).
-func Register(name string, fw Framework) {
-	registryMu.Lock()
-	defer registryMu.Unlock()
-	registry[name] = fw
-}
-
-// Get retrieves a previously-registered adapter by name. Returns an error
-// when no matching adapter is registered.
-func Get(name string) (Framework, error) {
-	registryMu.RLock()
-	defer registryMu.RUnlock()
-	fw, ok := registry[name]
-	if !ok {
-		return nil, fmt.Errorf("framework not registered: %q", name)
-	}
-	return fw, nil
 }

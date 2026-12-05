@@ -97,7 +97,7 @@ func TestOpenUpgradeEndsWhenClosed(t *testing.T) {
 	_, buyer := mustKey(t)
 	ag := state.New()
 	ag.Set([]byte{1}, upstream, "deadbeef", owner, "1", "0x00", "1", "0x00", "")
-	s := &Server{agent: ag, synth: newSynthHub()}
+	s := &Server{agent: ag}
 	s.fwRoutes = []framework.Route{{Prefix: "/v1/", Kind: "chat", Auth: "bearer"}}
 	s.SetBootOwner(owner)
 

@@ -1,0 +1,93 @@
+package uploader
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+
+	"seal-verify/internal/chain"
+	"seal-verify/internal/logger"
+)
+
+// UpstreamRole is the iData role of a clone's upstream record
+// (docs/clone-merge.md): the version of its source the clone last merged.
+// sealed owns it, for every framework: no adapter declares it, bootstrap
+// hands it to no adapter, and Apply carries it through every commit as it is
+// on chain. Only an upstream merge (internal/merge) writes a new one, in the
+// same update as the merged content (ApplyWith).
+const UpstreamRole = "upstream"
+
+// UpstreamCommit is a new upstream record for ApplyWith: the record's
+// plaintext (merge.Record) and the facts its dataDescription names, so an
+// app can tell from the chain alone whether the source moved on and whether
+// anything waits for the owner.
+type UpstreamCommit struct {
+	Plaintext []byte
+	// Source is the source agentId, in decimal.
+	Source string
+	// Digest is the 0x-prefixed keccak256 of the merged version's
+	// dataHashes, concatenated in order (merge.Digest).
+	Digest string
+	// Merge is the merge's id: it tells this commit from an earlier one of
+	// the same version.
+	Merge string
+	// Deferred counts the units the merge left for the owner (the clone
+	// kept its own version; the next merge asks again).
+	Deferred int
+}
+
+// upstreamRef is the dataDescription field of an upstream entry, next to the
+// fields every leaf entry has:
+//
+//	"upstream": {"source": "<decimal agentId>", "digest": "0x<keccak256>", "merge": "<id>", "deferred": <n>}
+//
+// merge and deferred are left out when empty or 0.
+type upstreamRef struct {
+	Source   string `json:"source"`
+	Digest   string `json:"digest"`
+	Merge    string `json:"merge,omitempty"`
+	Deferred int    `json:"deferred,omitempty"`
+}
+
+// upstreamEntry returns the upstream entry the update carries, with its
+// sealed key: a new one built from up, else the one on chain as it is, else
+// none.
+func (u *Uploader) upstreamEntry(
+	ctx context.Context,
+	up *UpstreamCommit,
+	chainEntries []chain.IntelligentData,
+	chainSealedKeys map[[32]byte][]byte,
+) (*chain.IntelligentData, []byte, error) {
+	onChain := findChainEntry(chainEntries, UpstreamRole)
+	if up == nil {
+		if onChain == nil {
+			return nil, nil, nil
+		}
+		sk, ok := chainSealedKeys[onChain.DataHash]
+		if !ok {
+			return nil, nil, fmt.Errorf("uploader.Apply: role %q has iData but no sealedKey", UpstreamRole)
+		}
+		return onChain, sk, nil
+	}
+	if len(up.Plaintext) == 0 || up.Source == "" || up.Digest == "" {
+		return nil, nil, fmt.Errorf("uploader.Apply: incomplete upstream record")
+	}
+	dataKey, sealedKey, err := u.resolveKey(UpstreamRole, onChain, chainSealedKeys)
+	if err != nil {
+		return nil, nil, err
+	}
+	sum := sha256.Sum256(up.Plaintext)
+	contentHash := hex.EncodeToString(sum[:])
+	basis := basisOf(onChain)
+	if e, ok := u.pending.leaf(UpstreamRole, basis, contentHash); ok {
+		logger.Logf("uploader.Apply: %s reuses the blob an earlier attempt uploaded (0x%x)", UpstreamRole, e.DataHash)
+		return &e, sealedKey, nil
+	}
+	e, err := u.pushLeafWith(ctx, UpstreamRole, up.Plaintext, dataKey, &upstreamRef{Source: up.Source, Digest: up.Digest, Merge: up.Merge, Deferred: up.Deferred})
+	if err != nil {
+		return nil, nil, err
+	}
+	u.pending.keepLeaf(UpstreamRole, basis, contentHash, e)
+	return &e, sealedKey, nil
+}
