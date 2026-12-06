@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { rfbFilter, wsAccept, wsFrame, wsReader } from '../src/rfb.mjs'
 import { SUSPECT_TEXT, hitPoint, labelOf, pageKey, providerOf, regionOf, suspectShows } from '../src/checks.mjs'
-import { abiString, agentIdFromProofHeader, snapshotRow } from '../src/identity.mjs'
+import { abiString, agentIdFromProofHeader, identityRetryDelay, keepLoadingIdentity, snapshotRow } from '../src/identity.mjs'
 import { SAVED_MAX, covers, coversCookie, filterState, renewedState } from '../src/sessions.mjs'
 import { clipAt, deadline, readLink, writeLink } from '../src/owner.mjs'
 import { currentTabUrl, pickAgentPage } from '../src/cdp.mjs'
@@ -115,6 +115,12 @@ test('hit test: a box\'s centre in the viewport is tested where the document has
   assert.deepEqual(hitPoint(1050, 355.5, { pageX: 0, pageY: 417 }), { x: 1050, y: 773 })
   assert.deepEqual(hitPoint(250, 232, { pageX: 0, pageY: 600 }), { x: 250, y: 832 })
   assert.deepEqual(hitPoint(40, 50, {}), { x: 40, y: 50 })
+})
+test('identity: a failed read is tried again, sooner first, until the card is read', async () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 9].map(identityRetryDelay), [15000, 30000, 60000, 120000, 300000, 300000])
+  let calls = 0; const waits = []
+  const ok = await keepLoadingIdentity(async () => { calls++; if (calls === 2) throw new Error('curl timed out'); return calls >= 3 }, async (ms) => { waits.push(ms) })
+  assert.equal(ok, true); assert.equal(calls, 3); assert.deepEqual(waits, [15000, 30000])
 })
 test('lookalikes: phrases of human checks, not ordinary text', () => {
   for (const t of ['Verify you are human', 'Are you a robot?', '请拖动滑块完成验证', '人机验证', 'Press & Hold']) assert.match(t, SUSPECT_TEXT)

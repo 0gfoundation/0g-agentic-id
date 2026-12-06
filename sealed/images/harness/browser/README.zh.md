@@ -36,7 +36,7 @@ sealed `:8080` 上的 agent 服务路由（在签名 socket 上注册，不动�
 
 ## 模块
 
-`src/`：`main`（组装）、`config`、`display`（X 服务器）、`playwright`（子进程）、`relay`（harness 与 Playwright 之间的 MCP）、`cdp`（DevTools）、`checks`（找验证、记录）、`auto`（何时交出）、`owner`（链接、交接、页面服务器）、`rfb`（验证框过滤）、`input`（截图模式的输入）、`services`（agent 服务路由）、`identity`（agent 的 AgentDNA 名片：名字、头像、编号）、`sessions`（保存的登录）、`cred`（sealed 的凭证 socket）、`weblogin`（网页登录）、`tools`。`ui/` 是页面；`vendor/` 是 noVNC 的 RFB 客户端（MPL-2.0，`vendor/novnc-LICENSE.txt`）。
+`src/`：`main`（组装）、`config`、`display`（X 服务器）、`playwright`（子进程）、`relay`（harness 与 Playwright 之间的 MCP）、`cdp`（DevTools）、`checks`（找验证、记录）、`auto`（何时交出）、`owner`（链接、交接、页面服务器）、`rfb`（验证框过滤）、`input`（截图模式的输入）、`services`（agent 服务路由）、`identity`（agent 的 AgentDNA 名片：名字、头像、编号；读不到时会重试，已打开的待命页在没有交接时刷新显示）、`sessions`（保存的登录）、`cred`（sealed 的凭证 socket）、`weblogin`（网页登录）、`tools`。`ui/` 是页面；`vendor/` 是 noVNC 的 RFB 客户端（MPL-2.0，`vendor/novnc-LICENSE.txt`）。
 
 ## 测试
 
