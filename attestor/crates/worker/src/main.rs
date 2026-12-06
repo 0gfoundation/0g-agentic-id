@@ -47,9 +47,15 @@ fn validator_env(addr: Option<alloy::primitives::Address>) -> String {
 /// contract config comes from us, not the deployer's payload. Same trust
 /// boundary as ATTESTOR_URL. Every key is always present (extra_env overrides
 /// the payload env, so an absent key would let a payload value through).
+/// Written only at sandbox create: a changed value reaches an agent when its
+/// sandbox is created again (reset, or a start that creates).
 fn container_extra_env(cfg: &Config) -> Vec<(String, String)> {
     vec![
-        ("CHAIN_RPC_URL".into(), cfg.chain_rpc.clone()),
+        // ATTESTOR_AGENT_CHAIN_RPC when set, else ATTESTOR_CHAIN_RPC.
+        (
+            "CHAIN_RPC_URL".into(),
+            cfg.container_chain_rpc().to_string(),
+        ),
         ("INDEXER_URL".into(), cfg.storage_indexer.clone()),
         (
             "AGENTIC_ID_ADDR".into(),
@@ -70,7 +76,12 @@ async fn main() -> anyhow::Result<()> {
 
     let mut cfg = Config::from_env()?;
     let worker_id = format!("worker-{}", uuid::Uuid::new_v4());
-    tracing::info!(%worker_id, rpc = %cfg.chain_rpc, "attestor-worker starting");
+    tracing::info!(
+        %worker_id,
+        rpc = %cfg.chain_rpc,
+        agent_rpc = %cfg.container_chain_rpc(),
+        "attestor-worker starting"
+    );
 
     let pool = repo::connect(&cfg.db_url).await?;
 
@@ -478,6 +489,7 @@ mod tests {
     fn test_config() -> Config {
         Config {
             chain_rpc: "http://rpc.local:8545".into(),
+            agent_chain_rpc: None,
             chain_id: 16602,
             agentic_id_addr: "0x00000000000000000000000000000000000000A9".parse().unwrap(),
             canonical_addr: Address::ZERO,
@@ -556,6 +568,24 @@ mod tests {
         cfg.verified_feedback_addr = Some("0x00000000000000000000000000000000000000B7".parse().unwrap());
         let env = env_map(&cfg);
         assert_eq!(env["VERIFIED_FEEDBACK_ADDR"], "0x00000000000000000000000000000000000000b7");
+        assert_eq!(env.len(), 4);
+    }
+
+    #[test]
+    fn container_chain_rpc_is_the_agent_endpoint_when_set() {
+        // Unset: containers get ATTESTOR_CHAIN_RPC.
+        let cfg = test_config();
+        assert_eq!(cfg.agent_chain_rpc, None);
+        assert_eq!(env_map(&cfg)["CHAIN_RPC_URL"], "http://rpc.local:8545");
+
+        // Set: containers get ATTESTOR_AGENT_CHAIN_RPC, and the attestor's own
+        // endpoint — what main() connects the chain client, ZgStorage and
+        // the startup checks with, and what GET /config serves — is unchanged.
+        let mut cfg = test_config();
+        cfg.agent_chain_rpc = Some("http://agent-rpc.local:3545".into());
+        let env = env_map(&cfg);
+        assert_eq!(env["CHAIN_RPC_URL"], "http://agent-rpc.local:3545");
+        assert_eq!(cfg.chain_rpc, "http://rpc.local:8545");
         assert_eq!(env.len(), 4);
     }
 }

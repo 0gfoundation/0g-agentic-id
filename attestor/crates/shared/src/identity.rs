@@ -196,11 +196,7 @@ fn validate_attestor_config(cfg: &Config) -> anyhow::Result<()> {
             && cfg.agentic_id_addr != Address::ZERO,
         "chain scope, TappRegistry and AgenticID are required"
     );
-    let rpc = reqwest::Url::parse(&cfg.chain_rpc)?;
-    anyhow::ensure!(
-        matches!(rpc.scheme(), "http" | "https") && rpc.host_str().is_some(),
-        "ATTESTOR_CHAIN_RPC must be an HTTP(S) RPC URL"
-    );
+    crate::config::validate_chain_rpc_url("ATTESTOR_CHAIN_RPC", &cfg.chain_rpc)?;
     validate_https_locator(&cfg.attestor_public_url)
 }
 

@@ -234,6 +234,7 @@ mod tests {
     fn test_config() -> Config {
         Config {
             chain_rpc: "http://localhost:0".into(),
+            agent_chain_rpc: None,
             chain_id: 1,
             agentic_id_addr: Address::ZERO,
             canonical_addr: Address::ZERO,

@@ -93,6 +93,32 @@ deploy / upgrade command blocks in
 [`contracts/DEPLOYMENT.md`](contracts/DEPLOYMENT.md) and
 [`contracts/UPGRADING.md`](contracts/UPGRADING.md) use this form.
 
+### One endpoint does not serve both the attestor and the agents
+
+Measured 2026-12-06 on Galileo (16602):
+
+- `https://evmrpc-testnet.0g.ai` accepts transactions from some sources and
+  never broadcasts them: they stay pending on that endpoint, are never mined,
+  and other nodes do not see them. Transactions the attestor sends from its
+  GCP host are mined; transactions agents send from the testnet sandbox host
+  stay pending, so agents' commits (0g-storage flow submissions, AgenticID
+  `update`) never land. Not measured from users' machines.
+- `http://8.220.223.110:3545` broadcasts agents' transactions (their commits
+  are mined within seconds), but it caps a transaction's fee (gas limit × max
+  fee per gas) at 1 OG. The attestor's mint (`registerWithSeal`, gas limit
+  973,258 at `ATTESTOR_MAX_FEE_GWEI=2000`) is 1.95 OG, and the node refuses it:
+  `tx fee (1.95 ether) exceeds the configured cap (1.00 ether)`. With this node
+  as `ATTESTOR_CHAIN_RPC`, every deploy failed. At 2000 gwei the cap refuses
+  any transaction with a gas limit above 500,000.
+
+Workaround: `ATTESTOR_CHAIN_RPC` stays on the official endpoint, and
+`ATTESTOR_AGENT_CHAIN_RPC` names the node that broadcasts agents'
+transactions. Containers get the latter as `CHAIN_RPC_URL`; the attestor's
+own reads and transactions, and `GET /config`'s `chain_rpc` (which the SDK and
+CLI send owner transactions through), stay on `ATTESTOR_CHAIN_RPC`. The
+container env is written at sandbox create only, so a running agent moves to
+the new endpoint when its sandbox is created again (reset).
+
 ### Receipt-availability lag → `waitForTransaction` false alarms
 
 After a tx lands, `eth_getTransactionReceipt` often lags a few blocks before

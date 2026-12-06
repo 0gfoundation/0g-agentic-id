@@ -31,7 +31,21 @@ pub struct InferenceCapability {
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// `ATTESTOR_CHAIN_RPC`: the endpoint the attestor reads the chain and
+    /// sends its own transactions through (mints, clones, storage flow
+    /// submissions, the indexer), served to clients in GET /config as
+    /// `chain_rpc`, and forwarded to agent containers unless
+    /// `agent_chain_rpc` is set.
     pub chain_rpc: String,
+    /// `ATTESTOR_AGENT_CHAIN_RPC`: when set, the endpoint forwarded to agent
+    /// containers as `CHAIN_RPC_URL` in place of `chain_rpc` (sealed reads
+    /// the chain and sends its own transactions through it). For a chain
+    /// where no single endpoint serves both the attestor and the agents
+    /// (QUIRKS.md "One endpoint does not serve both the attestor and the
+    /// agents"). Unset or blank → None. A set value must pass the same URL
+    /// rules as `chain_rpc` ([`validate_chain_rpc_url`]), or startup fails.
+    /// Read only by [`Config::container_chain_rpc`].
+    pub agent_chain_rpc: Option<String>,
     pub chain_id: u64,
     pub agentic_id_addr: Address,
     /// Fixed canonical ERC-8004 registry the AgenticID contract is bound to.
@@ -263,11 +277,22 @@ impl Config {
         self.frameworks.iter().map(|f| f.name.clone()).collect()
     }
 
+    /// The chain endpoint agent containers get as `CHAIN_RPC_URL`:
+    /// `ATTESTOR_AGENT_CHAIN_RPC` when set, else `ATTESTOR_CHAIN_RPC`. The
+    /// attestor's own chain reads and transactions always use `chain_rpc`.
+    pub fn container_chain_rpc(&self) -> &str {
+        self.agent_chain_rpc.as_deref().unwrap_or(&self.chain_rpc)
+    }
+
     pub fn from_env() -> anyhow::Result<Self> {
         let _ = dotenvy::dotenv();
         let chain_id: u64 = env("ATTESTOR_CHAIN_ID")?.parse()?;
         Ok(Self {
             chain_rpc: env("ATTESTOR_CHAIN_RPC")?,
+            agent_chain_rpc: parse_opt_chain_rpc(
+                "ATTESTOR_AGENT_CHAIN_RPC",
+                env_opt("ATTESTOR_AGENT_CHAIN_RPC").as_deref(),
+            )?,
             chain_id,
             agentic_id_addr: env("ATTESTOR_AGENTIC_ID_ADDR")?.parse()?,
             // Canonical ERC-8004 registry. Derived from chainId (all mainnets
@@ -497,6 +522,31 @@ fn parse_opt_addr(key: &str, raw: Option<&str>) -> anyhow::Result<Option<Address
     }
 }
 
+/// The rule a chain RPC setting must meet: an HTTP(S) URL with a host.
+/// Applied to `ATTESTOR_CHAIN_RPC` under production identity resolution
+/// (`identity::validate_attestor_config`) and to a set
+/// `ATTESTOR_AGENT_CHAIN_RPC` at every startup. `key` names the setting in
+/// the error.
+pub fn validate_chain_rpc_url(key: &str, url: &str) -> anyhow::Result<()> {
+    let ok = reqwest::Url::parse(url)
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some());
+    anyhow::ensure!(ok, "{key} must be an HTTP(S) RPC URL");
+    Ok(())
+}
+
+/// An optional chain RPC setting: unset or blank → None; a set value is
+/// trimmed and must pass [`validate_chain_rpc_url`], so a typo fails startup
+/// instead of reaching every new container.
+fn parse_opt_chain_rpc(key: &str, raw: Option<&str>) -> anyhow::Result<Option<String>> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => {
+            validate_chain_rpc_url(key, s)?;
+            Ok(Some(s.to_string()))
+        }
+    }
+}
+
 /// Framework names sealed ships an adapter for.
 const KNOWN_FRAMEWORKS: [&str; 1] = ["0g-harness"];
 
@@ -567,6 +617,46 @@ fn parse_framework_entries(raw: Option<String>) -> Vec<Framework> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_chain_rpc_unset_or_blank_is_none() {
+        let key = "ATTESTOR_AGENT_CHAIN_RPC";
+        assert_eq!(parse_opt_chain_rpc(key, None).unwrap(), None);
+        assert_eq!(parse_opt_chain_rpc(key, Some("")).unwrap(), None);
+        assert_eq!(parse_opt_chain_rpc(key, Some("  ")).unwrap(), None);
+    }
+
+    #[test]
+    fn agent_chain_rpc_takes_an_http_or_https_url() {
+        let key = "ATTESTOR_AGENT_CHAIN_RPC";
+        assert_eq!(
+            parse_opt_chain_rpc(key, Some(" http://8.220.223.110:3545 ")).unwrap(),
+            Some("http://8.220.223.110:3545".to_string())
+        );
+        assert_eq!(
+            parse_opt_chain_rpc(key, Some("https://evmrpc-testnet.0g.ai")).unwrap(),
+            Some("https://evmrpc-testnet.0g.ai".to_string())
+        );
+    }
+
+    #[test]
+    fn agent_chain_rpc_refuses_what_the_chain_rpc_rule_refuses() {
+        let key = "ATTESTOR_AGENT_CHAIN_RPC";
+        for bad in [
+            "evmrpc-testnet.0g.ai",
+            "ws://node:8546",
+            "file:///rpc",
+            "not a url",
+        ] {
+            let err = parse_opt_chain_rpc(key, Some(bad)).unwrap_err().to_string();
+            assert!(err.contains(key), "{bad}: {err}");
+            // One rule for both settings.
+            assert!(
+                validate_chain_rpc_url("ATTESTOR_CHAIN_RPC", bad).is_err(),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn capabilities_follow_the_release_and_configured_framework_images() {
