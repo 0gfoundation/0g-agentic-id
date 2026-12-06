@@ -134,7 +134,7 @@ attestor 的发布通知，最新的在前（`--json`：`{ releases, agents }`�
 
 ### `update`
 
-自更新：对照 npm registry，用 `npm install -g` 安装最新版（git 检出 / npm link 的安装只报告，不覆盖）。`--json` 只报告。
+自更新到 attestor 要求的 CLI 版本。设置了 attestor（`AGENTIC_ATTESTOR_URL` 或 `login`）时，目标是它 `GET /config` 的 `cli_latest`，条件是它是合法版本号、比当前版本新，且 npm 上有这个确切版本（不论 dist-tag）；否则目标是 npm 的 `latest`。attestor 没应答、没给版本，或给的版本不合法、npm 上没有时，先在 stderr 用一行说明，再查 npm 的 `latest`。`update` 从不安装更旧的版本：已经等于或高于目标版本的 CLI 报告已是最新。git 检出 / npm link 的安装只报告，不覆盖。`--json` 只报告：`{ name, current, latest, source, attestorUrl, updated, dev, remedy? }`，其中 `latest` 是目标版本，`source` 是 `attestor` 或 `npm`，`attestorUrl` 是取用其版本的 attestor（`source` 为 `npm` 时为 `null`），已安装的副本落后时 `remedy` 给出 `npm install -g` 命令。
 
 ## 5. 交互 shell
 

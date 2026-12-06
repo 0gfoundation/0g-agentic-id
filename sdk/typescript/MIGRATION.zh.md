@@ -69,6 +69,8 @@ import { sealAccount } from '@0gfoundation/0g-agentdna/seal';
    `@0gfoundation/0g-agenticid-sdk`；在支持旧更新入口期间，每次发版均发布兼容包。
 5. 两个包均可用后再更新 attestor 的 `ATTESTOR_CLI_LATEST` 和
    `ATTESTOR_CLI_NOTES`，在说明中告知旧客户端改名事项。
+   `0g-agentdna update` 在它所属的包（通过兼容入口启动时为兼容包）在 npm 上
+   已有该版本后安装这个版本。
 
 只发布新包，无法升级仍查询旧包的客户端。修改仓库本身不会发布任何 npm 包。
 

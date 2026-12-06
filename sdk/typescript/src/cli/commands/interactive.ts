@@ -89,7 +89,9 @@ function moneyBlock(prepaidWei: bigint | null, eff: EffBalance | null, effErr: s
 
 /** Once-a-day update hint, driven by the attestor's /config (cli_latest +
  *  cli_notes — operator-set per release). Deliberately minimal: no npm, no
- *  semver lib (numeric dot-compare), silent on any failure. Returns the
+ *  semver lib (numeric dot-compare), silent on any failure. `0g-agentdna
+ *  update` installs this same cli_latest once it is on npm, whatever its
+ *  dist-tag (update.ts), so the hint names that command. Returns the
  *  lines to print and `shown()` to call once they are printed, so a hint
  *  that comes too late for the banner is neither printed nor counted. */
 async function updateHint(attestorUrl?: string): Promise<{ lines: string[]; shown: () => void } | null> {

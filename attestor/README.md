@@ -167,8 +167,9 @@ on dev would first meet the live provider with every agent already offline.
    with tool use. Publish 0.2.2 and its compatibility package in the
    [release order](../sdk/typescript/MIGRATION.md#release-order) under the
    `next` dist-tag. Dist-tags are shared by every network, and `latest` is
-   what `0g-agentdna update` and a plain install pick up, so `latest` stays on
-   the version networks still on AgenticID 1.3 use (mainnet until its own 0.4 rollout)
+   what a plain install and, before 0.6.1, `0g-agentdna update` pick up, so
+   `latest` stays on the version networks still on AgenticID 1.3 use (mainnet
+   until its own 0.4 rollout)
    and moves to 0.2.2 only when every network runs 1.4. On the network being
    rolled, set `ATTESTOR_CLI_LATEST=0.2.2` and an `ATTESTOR_CLI_NOTES` line
    telling CLI owners to run `npm install -g @0gfoundation/0g-agentdna@0.2.2`
@@ -285,6 +286,12 @@ The generated file:
   the transition period and the reset, for example: `AgentDNA 0.5.0: run
   0g-agentdna update; agents on 0.4 images keep running until 2026-12-20,
   reset them before then`. Email reaches owners whatever their CLI version.
+- `0g-agentdna update` installs the version `ATTESTOR_CLI_LATEST` names once
+  that exact version is on npm, whatever its dist-tag, so the update hint and
+  `update` agree. A CLI before 0.6.1 installs npm `latest` instead: while
+  `latest` still names the previous version (the `next` dist-tag of
+  [RELEASING.md](../RELEASING.md) §4), the `ATTESTOR_CLI_NOTES` line tells
+  owners to run `npm install -g @0gfoundation/0g-agentdna@next`.
 - The sealed program and the official harness package need no entry: agents
   switch to the newest listed version by themselves when the old one is
   delisted.
