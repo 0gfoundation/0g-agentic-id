@@ -109,6 +109,32 @@ test('legacy update --json queries the old package and reports its matching inst
   assert.equal(envelope.data.remedy, `npm install -g @0gfoundation/0g-agenticid-sdk@${latest}`);
 });
 
+test('legacy update --json checks the attestor\'s version on the old package', () => {
+  const install = bridgeInstall();
+  const [major, minor] = pkg.version.split('.').map(Number);
+  const asked = `${major}.${minor + 1}.0`;
+  const mock = join(install.root, 'registry.cjs');
+  writeFileSync(mock, `
+    globalThis.fetch = async (url) => {
+      url = String(url);
+      if (url === 'https://attestor.example/config') return new Response(JSON.stringify({ cli_latest: '${asked}' }), { status: 200 });
+      if (url === 'https://registry.npmjs.org/%400gfoundation%2F0g-agenticid-sdk/${asked}') return new Response('{}', { status: 200 });
+      throw new Error('unexpected fetch ' + url);
+    };
+  `);
+  const result = spawnSync(process.execPath, ['--require', mock, join(install.bridge, 'cli.cjs'), 'update', '--json'], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(install.root, 'config'), AGENTIC_ATTESTOR_URL: 'https://attestor.example' },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const { data } = JSON.parse(result.stdout);
+  assert.equal(data.name, '@0gfoundation/0g-agenticid-sdk');
+  assert.equal(data.source, 'attestor');
+  assert.equal(data.attestorUrl, 'https://attestor.example');
+  assert.equal(data.dev, false);
+  assert.equal(data.remedy, `npm install -g @0gfoundation/0g-agenticid-sdk@${asked}`);
+});
+
 test('an arbitrary launcher manifest cannot redirect the updater to another package', () => {
   const root = mkdtempSync(join(tmpdir(), 'agentdna-launcher-'));
   const entry = join(root, 'cli.cjs');

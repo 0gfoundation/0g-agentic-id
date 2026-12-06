@@ -85,6 +85,8 @@ the application's dependencies.
    this step for each release while supporting the old update path.
 5. Set the attestor's `ATTESTOR_CLI_LATEST` and `ATTESTOR_CLI_NOTES` after both
    packages are available. Mention the rename in the notes for old clients.
+   `0g-agentdna update` installs that version once the package it runs from
+   (the compatibility package when launched through it) has it on npm.
 
 Publishing only the new package does not upgrade clients that query the old
 package. Repository changes alone do not publish either package.
