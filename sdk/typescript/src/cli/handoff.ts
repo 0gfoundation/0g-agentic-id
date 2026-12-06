@@ -49,7 +49,8 @@ export function onBrowserHandoff(detail: AgentActivityDetail | undefined, agentU
   if (how) {
     try { open(how[0], [...how[1], link]); } catch { how = null; }
   }
+  // The page names the step: a human check's box, or the whole browser (Done hands it back); Not now skips either.
   note(how
-    ? `⚑ the agent handed you its browser: the standby page is open in your browser — do what it asks there, then press Done (or Done to skip)\n  ${link}`
-    : `⚑ the agent handed you its browser: open the standby page, do what it asks, then press Done (or Done to skip)\n  ${link}`);
+    ? `⚑ the agent needs you: its standby page is open in your browser; do what it asks there, or press Not now to skip\n  ${link}`
+    : `⚑ the agent needs you: open its standby page and do what it asks there, or press Not now to skip\n  ${link}`);
 }

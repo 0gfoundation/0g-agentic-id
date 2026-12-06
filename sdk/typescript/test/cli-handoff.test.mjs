@@ -34,7 +34,7 @@ test('a hand-off opens the page once and says so; with nobody to see a browser i
   const other = `${AGENT}/api/browser-live?t=other2`;
   onBrowserHandoff(result('browser_handoff', other), AGENT, (l) => notes.push(l), open, null);
   assert.equal(opened.length, 1);
-  assert.match(notes[1], /open the standby page/);
+  assert.match(notes[1], /open its standby page/);
   assert.ok(notes[1].includes(other));
 });
 
