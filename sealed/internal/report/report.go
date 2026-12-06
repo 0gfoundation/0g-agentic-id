@@ -69,6 +69,22 @@ func statusMessageV3(sealID, status, detail, token, digest string, pending int) 
 	return fmt.Sprintf("StatusReport.v3:0x%s:%s:%s:%x:%s:%d", sealID, status, detail, h, digest, pending)
 }
 
+// SealSignature signs msg with agentSealPriv the way every agentSeal request
+// to the attestor is signed: over the raw keccak256 of msg (no EIP-191
+// prefix), V as 27/28. It returns the 65 bytes as 0x-prefixed hex.
+func SealSignature(agentSealPriv []byte, msg string) (string, error) {
+	priv, err := crypto.ToECDSA(agentSealPriv)
+	if err != nil {
+		return "", fmt.Errorf("parse agent priv: %w", err)
+	}
+	sig, err := crypto.Sign(crypto.Keccak256([]byte(msg)), priv)
+	if err != nil {
+		return "", fmt.Errorf("sign: %w", err)
+	}
+	sig[64] += 27
+	return "0x" + hex.EncodeToString(sig), nil
+}
+
 var credentialsPending atomic.Pointer[func() int]
 
 // SetCredentialsPending makes every later report carry the pending
@@ -90,25 +106,18 @@ func Status(attestorURL string, agentSealPriv []byte, sealID, status, errorDetai
 		pending = (*f)()
 		msg = statusMessageV3(sealID, status, errorDetail, token, digest, pending)
 	}
-	hash := crypto.Keccak256([]byte(msg))
-	priv, err := crypto.ToECDSA(agentSealPriv)
+	sig, err := SealSignature(agentSealPriv, msg)
 	if err != nil {
-		logger.Logf("FAIL status: parse agent priv: %v", err)
+		logger.Logf("FAIL status: %v", err)
 		return
 	}
-	sig, err := crypto.Sign(hash, priv)
-	if err != nil {
-		logger.Logf("FAIL status: sign: %v", err)
-		return
-	}
-	sig[64] += 27
 
 	body := map[string]any{
 		"seal_id":              "0x" + sealID,
 		"status":               status,
 		"error_detail":         errorDetail,
 		"status_binding":       token,
-		"agent_seal_signature": "0x" + hex.EncodeToString(sig),
+		"agent_seal_signature": sig,
 	}
 	if digest != "" {
 		body["settings_digest"] = "0x" + digest
@@ -150,7 +159,7 @@ func Status(attestorURL string, agentSealPriv []byte, sealID, status, errorDetai
 // adapter recovers the pin from the old chain entry once, on the first boot of
 // the new image (bootstrap Phase C → HandleLegacy). Without this call the pin
 // would live only in the running container and vanish the next time the
-// sandbox was recreated — two adapters hard-fail startup without one, so that
+// sandbox was recreated — 0g-harness hard-fails startup without one, so that
 // agent would come up offline.
 //
 // It is signed with the agentSeal, not the owner key, because no owner is
@@ -167,23 +176,16 @@ func SeedSettings(attestorURL string, agentSealPriv []byte, sealID string, doc [
 	}
 	sum := sha256.Sum256(doc)
 	msg := fmt.Sprintf("SettingsSeed:0x%s:%s", sealID, hex.EncodeToString(sum[:]))
-	hash := crypto.Keccak256([]byte(msg))
-	priv, err := crypto.ToECDSA(agentSealPriv)
+	sig, err := SealSignature(agentSealPriv, msg)
 	if err != nil {
-		logger.Logf("FAIL settings seed: parse agent priv: %v", err)
+		logger.Logf("FAIL settings seed: %v", err)
 		return
 	}
-	sig, err := crypto.Sign(hash, priv)
-	if err != nil {
-		logger.Logf("FAIL settings seed: sign: %v", err)
-		return
-	}
-	sig[64] += 27
 
 	reqBody, _ := json.Marshal(map[string]any{
 		"seal_id":              "0x" + sealID,
 		"settings":             json.RawMessage(doc),
-		"agent_seal_signature": "0x" + hex.EncodeToString(sig),
+		"agent_seal_signature": sig,
 	})
 
 	client, err := attestorhttp.Client(attestorURL)

@@ -16,23 +16,20 @@ package privsep
 //
 // The agent has a home of its own, agentHomeDir (/home/agent, agent:agent
 // 0700), which is HOME for everything it runs and the default working
-// directory of AgentCommand. (The prime bridge and 0g-harness deliberately start
-// in their framework tree instead, as their spawn.go explains, so relative
-// paths of the tools they run resolve inside that tree.) Tools keep their
+// directory of AgentCommand. (0g-harness deliberately starts in its
+// framework tree instead, as its spawn.go explains, so relative paths of the
+// tools it runs resolve inside that tree.) Tools keep their
 // per-user caches and configuration there (~/.npm, ~/.cache, ~/.config,
 // ~/.local, ~/.gitconfig, ...) and the agent's own files go there. Root
-// never reads anything under it. The
-// framework trees stay where the platform keeps them (/root/.openclaw,
-// /root/.hermes, ...: the paths are chain- and doc-visible), and each
-// adapter links its tree into the agent's home (LinkAgentHome), so the
-// paths the agent was told about ("~/.openclaw/workspace/...") keep naming
-// the same files. An adapter whose framework locates its tree from HOME
-// also names the tree in the framework's environment (HERMES_HOME,
-// OPENCLAW_STATE_DIR and OPENCLAW_HOME, ...), so that the framework's
-// config, state and workspace are never found through the link. (A few
-// openclaw plugins take their default locations from HOME regardless and
-// do reach the tree through it; the openclaw adapter and QUIRKS.md say how
-// that is handled.) sealed itself never resolves the link.
+// reads nothing under it but an upstream merge's result tree
+// (internal/merge), and that only through the helpers in fs.go. The
+// framework tree stays where the platform keeps it (/root/.dsh: the paths
+// are chain- and doc-visible), and the adapter links its tree into the
+// agent's home (LinkAgentHome), so the paths the agent was told about
+// ("~/.dsh/skills/...") keep naming the same files. An adapter whose
+// framework locates its tree from HOME also names the tree in the
+// framework's environment (DSH_HOME), so that the framework's state is
+// never found through the link. sealed itself never resolves the link.
 
 import (
 	"encoding/binary"
@@ -130,7 +127,7 @@ func relocations(home string) map[string]string {
 }
 
 // declaredTrees returns the declared trees inside home, as clean paths
-// relative to it (".openclaw", ".prime/agent"), sorted.
+// relative to it (".dsh"), sorted.
 func declaredTrees(home string) []string {
 	treesMu.Lock()
 	defer treesMu.Unlock()
@@ -280,8 +277,8 @@ func ensureDir(dir string, perm, uid, gid uint32, fix bool) error {
 // LinkAgentHome makes name, relative to the agent's home, a symbolic link
 // to target: an adapter links its framework tree (an absolute path under
 // root's home) into the agent's home, so the paths the agent knows
-// ("~/.openclaw/...") keep naming that tree. name may have several
-// components (".prime/agent"); directories above the link are created
+// ("~/.dsh/...") keep naming that tree. name may have several
+// components (".a/b"); directories above the link are created
 // agent-owned. An entry already at name is left as it is (and logged once)
 // unless it is that same link: the agent's home is the agent's to arrange.
 // Best-effort and a no-op without the split. Root never resolves these

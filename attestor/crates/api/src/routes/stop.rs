@@ -123,7 +123,7 @@ mod tests {
             sandbox_snapshot: "0g-test-sealed".into(),
             sandbox_public_ports: vec![],
             frameworks: vec![attestor_shared::Framework {
-                name: "openclaw".into(),
+                name: "0g-harness".into(),
                 image: None,
             }],
             tapp_socket: None,

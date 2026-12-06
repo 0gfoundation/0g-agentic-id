@@ -76,8 +76,8 @@ bug —— 这是 agent 的质量问题，由声誉系统来表达。
 |---|---|
 | host 读不到容器内存 | TDX 硬件内存加密 + attestation |
 | 磁盘持久化是加密的 | `agent_seal_priv` 从不以明文写盘；只 provision 到内存 |
-| openclaw 子进程拿不到 | spawn.go 用显式 whitelist（`PATH`、`HOME`（agent 自己的家目录 `/home/agent`）、`OPENCLAW_STATE_DIR` 和 `OPENCLAW_HOME`（框架目录树的绝对路径及其上级目录，非机密）、provider 的 `*_API_KEY`、`AGENT_PUBLIC_URL`、`SEAL_SIGN_SOCK`、`AGENT_SEAL`）构造子进程 env，不继承 bootstrap 的 env——密钥材料永不穿越子进程边界 |
-| 存储上传不让它离开进程 | `dataplane.Upload` 在 sealed 进程内通过 0g-storage-client Go SDK 上传（`internal/dataplane/upload.go`），SDK 的交易签名器直接由 sealed 已持有的密钥构造，所以密钥从不交给任何子进程 —— 不进参数列表（`/proc/<pid>/cmdline` 对所有本地用户可读，降权后的 agent 也不例外），不进环境变量，不经文件描述符，也不落文件。blob 从内存直接交给 SDK（不写临时文件）。本次上传一旦结束（比如在 90s 截止时被放弃），SDK 就不能再用这把密钥签名或发送交易：签名器拒绝签名，fullnode 客户端也拒绝发送，provider 的每次重试都一样；只有截止那一刻已经在线路上的发送仍可能到达节点，这和 CLI 在截止时被杀掉的情形相同。代价是体积和故障隔离。SDK 往这个进程里多链接了约 360 个非标准库包（大部分是 go-ethereum 的 node 栈；细节见 `QUIRKS.md`），并经由它们带进了标准库的 `net/http/pprof` 和 `expvar`（见下一行）；`TestLinkedPackages_Reviewed` 同时钉住这些非标准库包和它们直接导入的标准库包。上传现在也和 sealed 共用一个进程：SDK 自己起的 goroutine 里一旦 panic，或上传期间内存耗尽，结束的是 sealed，连同 agent 一起（作为 PID 1 时容器也一起结束；0g-harness 镜像里加载器会重新启动 sealed，10 分钟内最多 5 次），而以前只会结束一次 CLI 运行（`runBounded` 只 recover 调用 SDK 的那个 goroutine；见 `QUIRKS.md`）。钉住的 SDK 版本还会在 2 MiB 以上 blob 的提交每次被回滚、或回执查询失败后，留下一个永久阻塞的 goroutine，以前 CLI 运行结束退出时会把它一并带走；`Upload` 给它们能累积的数量设了上限（见 `QUIRKS.md`）。下载仍经 `privsep.RootCommand`（只在仅 root 可写的 `PATH` 目录中解析）运行 0g-storage-client CLI，下载不涉及密钥；构建它的那些镜像（`Dockerfile`、`images/{hermes,prime,harness,sealed}`）把它装到 `/usr/local/bin`，基础镜像 `images/openclaw` 不带。由 `internal/dataplane` 的测试钉住：`Upload` 不起任何子进程（一道源码检查：上传路径上不出现任何启动进程的 API，`internal/privsep` 的命令构造函数也算在内；再加 root 侧的结构测试不给 `Upload` 列任何可运行的二进制）、源码里出现启动进程 API 的依赖是一份审查过的固定清单、SDK 接线与 CLI 一致、签名和发送随上传结束而停止 |
+| 框架子进程拿不到 | 0g-harness 的 spawn.go 用显式 whitelist（`PATH`、`HOME`（agent 自己的家目录 `/home/agent`）、`DSH_HOME`（框架目录树的绝对路径，非机密）、bridge 端口和 token、设置给出的模型变量、框架拿到模型 key 时的 `SEAL_MODEL_API_KEY`、`AGENT_PUBLIC_URL`、`SEAL_SIGN_SOCK`、`AGENT_SEAL`、`SEAL_OWNER`、凭据代理的变量）构造子进程 env，不继承 bootstrap 的 env——密钥材料永不穿越子进程边界 |
+| 存储上传不让它离开进程 | `dataplane.Upload` 在 sealed 进程内通过 0g-storage-client Go SDK 上传（`internal/dataplane/upload.go`），SDK 的交易签名器直接由 sealed 已持有的密钥构造，所以密钥从不交给任何子进程 —— 不进参数列表（`/proc/<pid>/cmdline` 对所有本地用户可读，降权后的 agent 也不例外），不进环境变量，不经文件描述符，也不落文件。blob 从内存直接交给 SDK（不写临时文件）。本次上传一旦结束（比如在 90s 截止时被放弃），SDK 就不能再用这把密钥签名或发送交易：签名器拒绝签名，fullnode 客户端也拒绝发送，provider 的每次重试都一样；只有截止那一刻已经在线路上的发送仍可能到达节点，这和 CLI 在截止时被杀掉的情形相同。代价是体积和故障隔离。SDK 往这个进程里多链接了约 360 个非标准库包（大部分是 go-ethereum 的 node 栈；细节见 `QUIRKS.md`），并经由它们带进了标准库的 `net/http/pprof` 和 `expvar`（见下一行）；`TestLinkedPackages_Reviewed` 同时钉住这些非标准库包和它们直接导入的标准库包。上传现在也和 sealed 共用一个进程：SDK 自己起的 goroutine 里一旦 panic，或上传期间内存耗尽，结束的是 sealed，连同 agent 一起（作为 PID 1 时容器也一起结束；0g-harness 镜像里加载器会重新启动 sealed，10 分钟内最多 5 次），而以前只会结束一次 CLI 运行（`runBounded` 只 recover 调用 SDK 的那个 goroutine；见 `QUIRKS.md`）。钉住的 SDK 版本还会在 2 MiB 以上 blob 的提交每次被回滚、或回执查询失败后，留下一个永久阻塞的 goroutine，以前 CLI 运行结束退出时会把它一并带走；`Upload` 给它们能累积的数量设了上限（见 `QUIRKS.md`）。下载仍经 `privsep.RootCommand`（只在仅 root 可写的 `PATH` 目录中解析）运行 0g-storage-client CLI，下载不涉及密钥；镜像（`images/harness/Dockerfile`）把它装到 `/usr/local/bin`。由 `internal/dataplane` 的测试钉住：`Upload` 不起任何子进程（一道源码检查：上传路径上不出现任何启动进程的 API，`internal/privsep` 的命令构造函数也算在内；再加 root 侧的结构测试不给 `Upload` 列任何可运行的二进制）、源码里出现启动进程 API 的依赖是一份审查过的固定清单、SDK 接线与 CLI 一致、签名和发送随上传结束而停止 |
 | 没有 HTTP endpoint 暴露它 | sealed 的 mux 只提供派生的签名和公开地址，从不返回 priv 字节。profile 和进程变量也不对外提供：被链接进来的库（`net/http/pprof`、`expvar`）在 init 时注册到 `http.DefaultServeMux` 上的 `/debug/pprof/*` 和 `/debug/vars` 路由，sealed 启动时通过替换这个 mux 一并丢掉（`defaultmux.go`） |
 | provisioning 链路不会泄漏它 | attestor 用 ECIES 把 `agent_seal_priv` 加密到临时 `container_pubkey`；只有持有配对 `container_privkey` 的一方能解开。这对 keypair **不是**在本容器内生成的 —— 是 0g-Sandbox 封装层生成、把私钥那一半作为 `SANDBOX_SEAL_KEY` 注入进来，Phase 0 只做一件事：把它跟 `attestation.pubkey` 互证（`internal/config/config.go`）。因此 sandbox 封装层在这一跳里属于 TCB；这一跳之所以还站得住，靠的是 attestor 只会加密到 v3 证书携带的那个 pubkey —— 证书须由它信任的 sandbox provider 的 key 签发、并绑定该 provider 的 chain、TappRegistry、appId 和注册 epoch —— 或加密到它从这样一张证书记录下来的 pubkey。provision 成功后 sealed 会把密钥字节清零、并 unset 掉环境变量，但代码里记着一条 `/proc/<pid>/environ` 注意事项（`config.go:265-282`）。完整流程 + 各道闸门见下文 [信任链](#信任链agent_seal_priv-如何到达-tee) |
 
@@ -536,11 +536,6 @@ hash（对方拿到也没法独立拉取内容验证）。data-bound 声誉的�
 链上",而不是去签一个无法验证的本地 hash。**给 agentSeal 充 gas 就是激活
 动作** —— 一旦它能提交,`data_hashes` 就补齐,状态绑定从此成立。
 
-(一个与 gas 无关的例外:SDK mint 的是 **version-less** 的 `framework` binding。
-即便这条 role —— attestor 在 mint 时写上链、不花 agent 的 gas —— 也会因为
-adapter 补上 `package_version` 后本地副本对不上,而同样被跳过,直到首次 drift
-提交。mint 时把 binding 写全版本,就能让 framework 这行从第一次响应起就成立。)
-
 ---
 
 ## 这 8 条保证的承重墙是签名域隔离加 agent 钢印
@@ -680,8 +675,7 @@ framework 自动签名以外，agent 自己也会通过 unix socket
 `GET /_seal/signatures` 读取。不管 agent 用哪种方式到达 socket 都会记下，
 所以不需要把 agent 引向某一种方式。socket 的端点在那里也是 MCP 工具
 （socket 上的 `POST /mcp`），由 harness 注册成原生工具；每个工具都经过
-对应端点，签名、拒绝、记录与端点完全一样。其它框架按各自组合允许的方式
-到达 socket，不做记录。
+对应端点，签名、拒绝、记录与端点完全一样。
 
 socket 按不变量**永不**签的东西（`sealed/internal/proxy/sign.go`）：
 
@@ -730,31 +724,16 @@ agent 进程是 sealed 此后以 root 身份所做一切的不可信输入，所
   `/home` 都不能是链接）：它是 agent 运行的一切进程的 `HOME`，也是
   `AgentCommand` 的默认工作目录，所以工具缓存与配置（`~/.npm`、`~/.cache`、
   `~/.config`、`~/.local`、`~/.gitconfig` 等）以及 agent 自己的文件都在那里。
-  （prime 的 bridge 和 0g-harness 有意从各自的框架目录树启动，所以它们运行的工具
-  的相对路径落在那棵树里。）两个家目录都就位之前 `Required` 一律拒绝
-  provision。在 `/root` 里 agent 只拥有它的框架目录树（`OwnTree`；prime 另有
-  `/root/.prime-conversation` 和每会话 harness 目录 `/root/.prime-session`），
-  每棵都链接进它的家目录（`~/.openclaw`、`~/.hermes`、`~/.dsh`、
-  `~/.prime/agent`；`LinkAgentHome`），所以告诉它的那些路径照样可用。每个
-  框架还会在环境变量里拿到自己目录树的绝对路径（`OPENCLAW_STATE_DIR`、
-  `HERMES_HOME`、`DSH_HOME`、`PRIME_AGENT_CODING_AGENT_DIR`；openclaw 另外
-  拿到 `OPENCLAW_HOME=/root`，它从中推导默认 workspace，2026.5.x 还从中推导
-  exec approvals 文件 —— 见 QUIRKS.md），所以 agent 删掉或替换链接，也不会
-  让框架的配置、状态或 workspace 指向另一棵树；sealed 自己的代码使用
-  `/root/...` 绝对路径，从不解析这些链接。不过这个链接不只是给 agent 的
-  便利：openclaw 的少数插件从 `HOME` 取默认位置，经它到达目录树 ——
-  memory-wiki 的默认 vault（所以插件启用而没有设 vault 路径时，渲染会把它设成
-  目录树里的绝对路径），以及没有配置项的 file-transfer 审计日志（见
-  QUIRKS.md）；agent 删掉或替换链接，只会挪动这些，而且仍在 agent 本来就能写
-  的范围里。（openclaw 核心展开的 `~` —— 配置里取路径值的键中的、它的媒体
-  工具路径里的 —— 也取自 `OPENCLAW_HOME`，所以那里的 `~/x` 指 `/root/x`，而
-  agent 在它的目录树之外什么都建不了；只有它的 read/write/edit 工具、agent
-  运行的程序和上面那些插件默认位置从 `HOME` 取 `~`。渲染会把属主给的 `~/x`
-  和 `/root/x` agent 路径改写到 agent 的家目录，agent 文档也让它在那里用
-  绝对路径。）
-  这些目录树的名字位于 root 所有的目录里 —— `/root` 本身，或位于它和一棵声明
-  在更深处的目录树之间、归 root 所有的目录（prime 的 `/root/.prime`）——
-  所以 agent 能改动树里的内容，却替换不了树本身。agent 绝不拥有 root 的家目录、`/`、
+  （0g-harness 有意从它的框架目录树启动，所以它运行的工具的相对路径落在
+  那棵树里。）两个家目录都就位之前 `Required` 一律拒绝 provision。在
+  `/root` 里 agent 只拥有它的框架目录树（`OwnTree`：`/root/.dsh`），链接进
+  它的家目录（`~/.dsh`；`LinkAgentHome`），所以告诉它的那些路径照样可用。
+  框架还会在环境变量里拿到这棵目录树的绝对路径（`DSH_HOME`），所以 agent
+  删掉或替换链接，也不会让框架的状态指向另一棵树；sealed 自己的代码使用
+  `/root/...` 绝对路径，从不解析这些链接。
+  目录树的名字位于 root 所有的目录里 —— `/root` 本身，或位于它和一棵声明
+  在更深处的目录树之间、归 root 所有的目录 —— 所以 agent 能改动树里的内容，
+  却替换不了树本身。agent 绝不拥有 root 的家目录、`/`、
   任何 PATH 目录或 sealed 自身可执行文件的祖先目录，也不拥有 sealed 状态目录
   里、或 sealed 所运行二进制的包目录里的任何东西（`guardHandover`）。对
   `/root` 本身没有写权限，agent 就无法放置 root 的命令会从 root 家目录读取的
@@ -765,15 +744,14 @@ agent 进程是 sealed 此后以 root 身份所做一切的不可信输入，所
   可写，或带有让其他 uid 能写它 —— 对目录而言，能写 root 之后在其中创建的
   东西 —— 的 POSIX ACL）—— adapter 声明的框架目录树（`DeclareTree`）除外 ——
   移进 agent 的家目录（`ReclaimHome`）；adapter 为其在自己目录树里声明了新
-  位置的条目（`DeclareRelocation`：prime 旧布局下的 session artifacts）则移到
-  那里。只是通向一棵声明在 `/root` 更深处的目录树的目录（prime 的
-  `/root/.prime`）不会被移走（那样会把树一起带走）：它被改为
+  位置的条目（`DeclareRelocation`）则移到那里。只是通向一棵声明在 `/root`
+  更深处的目录树的目录不会被移走（那样会把树一起带走）：它被改为
   `root:root 0755` 且不带 ACL，里面的其他东西按同样的规则收回。只要还有条目
   移不走或改不成 root 所有，`Required` 就拒绝 provision。
-- **执行。** root 不运行任何框架 CLI：版本探测改为静态读取，读取 agent
-  可写状态的 CLI 以 agent 身份运行（`AgentCommand`），并有截止时间、只保留
-  有限的输出（`BoundedOutput`）。必须写 root 所有前缀的工具链命令（npm、git、
-  uv、0g-storage-client）走 `RootCommand`：只在由 root 所有且他人不可写的
+- **执行。** root 不运行任何框架 CLI：读取 agent 可写状态的命令以 agent
+  身份运行（`AgentCommand`），并有截止时间、只保留有限的输出
+  （`BoundedOutput`）。root 运行的命令（0g-storage-client，以及经 `RootSelf`
+  以 launcher 模式运行的 sealed 自身程序）走 `RootCommand`：只在由 root 所有且他人不可写的
   PATH 目录里解析二进制，同样检查二进制本身，并使用由 sealed 固定的环境变量：
   `PATH`（可信目录）、`HOME=/root` 和仅 root 可访问的 `TMPDIR`。唯一取自
   sealed 自身环境的值 —— 也就是容器的环境，由 owner 签名的部署请求设定 ——
@@ -801,23 +779,17 @@ agent 进程是 sealed 此后以 root 身份所做一切的不可信输入，所
   代理都一样）。provision 的回复无论如何都加密给容器的密钥。
   root 命令在 `/` 运行，或在经 `RootDir` 检查为仅 root 可访问的目录里运行，
   调用方只往它的环境里追加不含路径的字面值，或 root 侧守卫测试列出并写明理由
-  的辅助函数给出的值（`rootEnvHelpers`：openclaw 的 `installEnv`）。openclaw 的安装还会把包自带的安装脚本指向
-  一个仅 root 可访问的目录（`OPENCLAW_HOME`）并关闭它的 plugin registry
-  迁移，所以以 root 运行的安装不会在 agent 的目录树里写任何东西。
+  的辅助函数给出的值（`rootEnvHelpers`）。
 - **文件。** root 在 agent 目录树里的每一次读、写、chown、chmod、改名、删除
   都经过 privsep 的 fs 辅助函数：任何路径分量都不跟随链接，读取只打开普通
   文件（先经 `O_PATH` 描述符检查末端，所以 FIFO、socket、设备从不会被打开），
   也从不等待文件属主持有的 lease（`F_SETLEASE`）：打开是非阻塞的，遇到
   lease 立即以 `ErrBusy` 失败。凡是把它当成文件不存在会丢掉或换掉状态的
   地方，都不这样当：对被追踪的 role 而言它是暂时性的（watcher 在这一轮跳过
-  该 role，启动时的 seed 让它保持已提交的版本）；早先 sealed 的对话 id 或
-  key 留到之后的某一轮再迁移，而不是被换掉；配置渲染和 prime 的 harness 状态
-  恢复会先把文件挪到一旁，再写一份新的，和处理解析不了的文件一样。在其他
-  地方，它只影响那次读取本来的用途，和任何读不了的 agent 文件一样（某一轮的
-  历史、断网启动时会从 prime 的 `models.json` 沿用的 reasoning 标记）——
-  这些 agent 改文件本来就能做到。
-  `ReadFile` 和 `ReadTail` 有大小上限；`Open` 的调用方自己限定读取量
-  （openclaw 读对话记录只保留最后 16 MiB）。写入以全新的普通文件替换目标项、
+  该 role，启动时的 seed 让它保持已提交的版本）。在其他地方，它只影响那次
+  读取本来的用途，和任何读不了的 agent 文件一样 —— 这些 agent 改文件本来
+  就能做到。
+  `ReadFile` 和 `ReadTail` 有大小上限；`Open` 的调用方自己限定读取量。写入以全新的普通文件替换目标项、
   从不打开它，不管那里是什么：链接被替换而不是被跟随，目录先被删除。恢复
   （restore）同样对它管理的目录形状说了算：agent 在 role 目录的位置留下的
   链接或文件会被替换（`EnsureDir`），从不跟随，所以它没法让 agent 起不来。
@@ -919,8 +891,9 @@ agent 进程的 spawn 之外设工作目录（root 命令的工作目录经 `Roo
 
 sealed 在 LLM 外面套了一个 TEE-attested 容器 —— 但容器**里面**的
 所有东西都是 LLM 的模式匹配，谁能给它喂 prompt、谁就完全控制它的
-输出。而 owner 自己就是当下能喂 prompt 的人之一 —— openclaw 提供
-的 chat 界面就是 owner 给 agent 发 prompt 的入口。
+输出。而 owner 自己就是当下能喂 prompt 的人之一 —— 框架的聊天路由
+（0g-harness 的 `/v1/chat/completions` 和 `/v1/responses`）就是 owner
+给 agent 发 prompt 的入口。
 
 ### 为什么我们没法证明 agent 自主
 
@@ -928,14 +901,14 @@ sealed 在 LLM 外面套了一个 TEE-attested 容器 —— 但容器**里面**
 事件、peer-agent 消息、传感器数据 —— 来自 owner 控制面之外的输入）。
 今天的 agent 需要 prompt 输入才能动，所以 owner 在输入回路里。虽然
 架构**已经为**自主未来**准备好了**（iData drift detector、
-report.Status 心跳、drift-触发的 reload —— 都不靠 prompt 驱动），
+report.Status 心跳 —— 都不靠 prompt 驱动），
 但 LLM 本身依然可被 prompt injection 影响。
 
 ### 为什么我们没法证明 owner 没在操纵
 
 owner 有：
 
-- 直接的聊天通道（openclaw webchat WebSocket）
+- 直接的聊天通道（0g-harness 的 `/v1/chat/completions` 和 `/v1/responses`）
 - 精心构造 prompt 来移动 persona / memory 的能力
 - 跨多个 session 慢慢累积效果的耐心
 
@@ -965,7 +938,7 @@ peer-agent 消息、传感器数据）自驱完成任务，对 owner 指导的�
 纠错），日常推理不再需要 owner 介入 —— 攻击窗口的密度随之缩小。
 
 架构这一侧的非 prompt 驱动路径（drift detector、`report.Status`
-心跳、drift-triggered reload）就是为这一未来**预留位置**：等 agent
+心跳）就是为这一未来**预留位置**：等 agent
 智能够了，owner 的 prompt 通道可以自然萎缩，而 trust model 这层
 不必重新设计 —— Group A / B 框架保持不变，只是 Group B 的内容来
 源由 "owner-prompted" 渐变为 "agent-self-driven"。

@@ -65,7 +65,7 @@ const buyer = '0xBbBb...';    // the address leaving feedback (attribution is ms
 
 ## `ag.agent` — lifecycle + reads
 
-> `iData` is the encrypted content minted for an agent (persona, framework binding). `deploy` assembles it from `name`/`description`/`inference` via `defaultIData()`; pass your own `iData` for full control ([details in the guide](./GUIDE.md#the-runtime-image-framework-and-idata-shapes)).
+> `iData` is the encrypted content minted for an agent (persona, skills, memory). `deploy` assembles it from `name`/`description`/`inference` via `defaultIData()` (the persona seed alone); pass your own `iData` for full control ([details in the guide](./GUIDE.md#the-runtime-image-framework-and-idata-shapes)).
 
 ```ts
 import { parseEther } from 'viem';
@@ -74,7 +74,6 @@ import { parseEther } from 'viem';
 const params = {
   name: 'Sage',
   description: 'a helpful agent',
-  framework: 'openclaw',                                 // a name from GET /config's frameworks[]; SDK resolves its sealed image
   inference: { provider: '0g-compute', model: 'claude-sonnet-5' },   // optional (see listModels())
   sandbox: { apiKey: process.env.AGENT_API_KEY },        // sealedImage optional — pass only to pin a specific image
 };
@@ -342,10 +341,10 @@ const agent = await ag.agent.client(agentId);   // agentId OR agentUrl — the S
 agent.routes; agent.services;
 
 if (agent.chat) {          // present only with an owner key + a declared chat route
-  const { choices } = await agent.chat([{ role: 'user', content: 'hi' }], { model: 'openclaw' });
+  const { choices } = await agent.chat([{ role: 'user', content: 'hi' }]);
 }
 if (agent.chatStream) {    // streaming variant — yields content deltas
-  for await (const delta of agent.chatStream(msgs, { model: 'openclaw' })) process.stdout.write(delta);
+  for await (const delta of agent.chatStream(msgs)) process.stdout.write(delta);
 }
 const r = await agent.fetch('/v1/models');                            // attaches the bearer if the route asks
 const { response, proof } = await agent.fetchWithProof('/api/summarize', { method: 'POST', body });
@@ -410,7 +409,7 @@ const auth = await ag.agent.authenticate(agentId);   // mints the owner token up
 const pub  = await ag.agent.connect(agentId);        // explicit PUBLIC handle (never attaches a token)
 ```
 
-`model` is the framework's own selector, not an LLM name (the LLM is fixed at deploy) — openclaw wants `"openclaw"`. The [interaction guide](./GUIDE.md#interacting-with-a-running-agent-no-console-needed) covers capability signalling, openclaw's token lifecycle, and the failure/`retry` flow.
+`model` is the framework's own selector, not an LLM name; 0g-harness ignores it. The [interaction guide](./GUIDE.md#interacting-with-a-running-agent-no-console-needed) covers capability signalling and the failure/`retry` flow.
 
 ## More
 

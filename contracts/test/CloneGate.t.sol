@@ -89,6 +89,11 @@ contract CloneGateTest is AgenticIDTestBase {
         super.setUp();
         _whitelistAttestor();
         toggle = new ToggleAuthorizer();
+        // Canonical ids start at 0 here, and cloneSourceOf uses 0 for "no
+        // source": take id 0 so sources are non-zero and lineage checks bite.
+        // (Deployed AgenticIDs never hold agent 0 — the canonical counter
+        // was past it before they existed.)
+        _mintWithSealSalt(address(0xD1), 0x99);
 
         CloneGate impl = new CloneGate();
         ERC1967Proxy proxy = new ERC1967Proxy(
@@ -403,6 +408,74 @@ contract CloneGateTest is AgenticIDTestBase {
         agenticId.transferFrom(buyer, attacker, cloneId);
 
         assertEq(gate.cloneSourceOf(cloneId), sourceId, "lineage survives transfer");
+    }
+
+    // ── Source owner path (CloneGate 1.2.0) ───────────────────────────────────
+
+    function _ownerCloneTo(uint256 sourceId, bytes32 dataHash, address to)
+        internal
+        returns (uint256 cloneId)
+    {
+        (bytes32[] memory hashes, bytes[] memory keys) = _cloneArgs(dataHash);
+        vm.prank(attestor);
+        cloneId = gate.cloneFrom(
+            sourceId, to, hashes, keys, CLONE_SEAL, CLONE_SEAL_ID, owner, ""
+        );
+    }
+
+    /// @dev The source's current owner clones without any policy, to anyone,
+    ///      and the clone gets the same lineage + event as a policy clone.
+    function test_cloneFrom_sourceOwnerNeedsNoPolicy() public {
+        (uint256 sourceId, bytes32 dataHash) = _mintSealedSource();
+        assertEq(gate.cloneAuthorizerOf(sourceId), address(0), "precondition: no policy");
+
+        vm.expectEmit(true, true, true, true, address(gate));
+        emit CloneGate.ClonedFrom(sourceId, sourceId + 1, buyer, owner);
+        uint256 cloneId = _ownerCloneTo(sourceId, dataHash, buyer);
+
+        assertEq(agenticId.ownerOf(cloneId), buyer, "minted to the named owner");
+        assertEq(gate.cloneSourceOf(cloneId), sourceId, "lineage recorded");
+        assertEq(agenticId.getAgentSeal(cloneId), CLONE_SEAL, "clone seal bound");
+    }
+
+    function test_cloneFrom_sourceOwnerSkipsDenyingPolicy() public {
+        (uint256 sourceId, bytes32 dataHash) = _mintSealedSource();
+        vm.prank(owner);
+        gate.setCloneAuthorizer(sourceId, address(toggle));
+        toggle.setAllow(false);
+
+        uint256 cloneId = _ownerCloneTo(sourceId, dataHash, owner);
+        assertEq(gate.cloneSourceOf(cloneId), sourceId, "owner clone despite a denying policy");
+    }
+
+    /// @dev Ownership is read live: a former owner is just another caller.
+    function test_cloneFrom_formerOwnerIsJudgedByPolicy() public {
+        (uint256 sourceId, bytes32 dataHash) = _mintSealedSource();
+        vm.prank(owner);
+        agenticId.transferFrom(owner, buyer, sourceId);
+
+        (bytes32[] memory hashes, bytes[] memory keys) = _cloneArgs(dataHash);
+        vm.prank(attestor);
+        vm.expectRevert(abi.encodeWithSelector(CloneGateDenied.selector, sourceId, address(0)));
+        gate.cloneFrom(sourceId, owner, hashes, keys, CLONE_SEAL, CLONE_SEAL_ID, owner, "");
+    }
+
+    /// @dev The owner path skips only the policy: stale data and a reused
+    ///      source seal still revert.
+    function test_cloneFrom_ownerPathKeepsDataAndSealChecks() public {
+        (uint256 sourceId, bytes32 liveHash) = _mintSealedSource();
+        bytes32 staleHash = keccak256("stale");
+        (bytes32[] memory hashes, bytes[] memory keys) = _cloneArgs(staleHash);
+        vm.prank(attestor);
+        vm.expectRevert(
+            abi.encodeWithSelector(CloneGateDataHashMismatch.selector, 0, liveHash, staleHash)
+        );
+        gate.cloneFrom(sourceId, owner, hashes, keys, CLONE_SEAL, CLONE_SEAL_ID, owner, "");
+
+        (hashes, keys) = _cloneArgs(liveHash);
+        vm.prank(attestor);
+        vm.expectRevert(abi.encodeWithSelector(CloneGateSourceSealReused.selector, SEAL_ADDR));
+        gate.cloneFrom(sourceId, owner, hashes, keys, SEAL_ADDR, CLONE_SEAL_ID, owner, "");
     }
 
     // ── Fresh seal for the clone (CloneGate 1.1.0: FIND-08) ───────────────────

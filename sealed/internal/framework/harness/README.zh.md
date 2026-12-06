@@ -6,7 +6,11 @@
 
 ## 框架名
 
-框架名是 `0g-harness`:链上 `framework` binding 里的名字、attestor 的 `ATTESTOR_FRAMEWORKS` 和部署记录里的名字,都是它。旧名是 `dsh`。binding 写着 `dsh` 的 agent 照样用本适配器启动,它的 binding 由 agent 的第一次提交改写成 `0g-harness`(`framework` role 和其他 role 一样受漂移监控,这次提交和其他提交一样花 agentSeal 的 gas)。停着的 agent 下次启动时改写。attestor 启动时把部署记录里的 `dsh` 改名(`attestor/crates/shared/src/schema.sql`)。
+框架名是 `0g-harness`:attestor 的 `ATTESTOR_FRAMEWORKS` 和部署记录里的名字,都是它。旧名是 `dsh`;attestor 启动时把部署记录里的 `dsh` 改名(`attestor/crates/shared/src/schema.sql`)。
+
+本适配器不声明 `framework` role。链上带着这个条目的 agent 照样用本适配器启动:条目写的是 `0g-harness` 或 `dsh` 时,它是未声明的 role,`HandleLegacy` 记一行日志后忽略它;agent 的下一次提交不再带上它(uploader 按 `Roles()` 重建整份条目列表)。从不提交的 agent 一直带着这个条目,每次启动都忽略它。
+
+LEGACY(framework-migration):`framework` 条目写着已下线框架(openclaw、hermes、prime-agent)的 agent 也用本适配器启动:bootstrap 原样恢复它和本适配器同名的 role(`APPEND_SYSTEM.md`、`skills/`),其余的转换成人设、记忆和技能(`legacy/`,由 `sealed/legacy_migration.go` 调用);转换后的第一次提交不再带 `framework` role。条目写着其他框架时,启动停止。数据去哪里、转换失败会怎样:`docs/framework-migration.zh.md`。
 
 ## 组合放在哪
 
@@ -14,7 +18,7 @@
 
 - **构建时定死,按哈希运行。** 一个确定版本的 harness(`../../images/harness/Dockerfile` 里的 `HARNESS_REF`),连同它锁定的整棵依赖树,在镜像的 base 和 node 上打成一个包:装好的目录树的确定性 tar,以它的 sha256 命名。镜像不带包。包发布在 `artifacts` release 上,登记在信任合约的 harness 名单里;sealed 按版本规则选出一个:owner 选的版本(名单里列着时),否则正在跑的,否则最新登记的(`../../LAYERS.zh.md` §5),下载后解到 `/opt/0g-harness/<sha256>/`,属主是 root,agent 只读。所以插件集合,以及里面每一条平台决定,都包含在包哈希里,serve-proof 带着它(`harnessHash`);出新的 harness 版本不需要新镜像。
 - **agent 改不动。** 组合**不是** `cordis.yml`,不是 profile,也不在 `$DSH_HOME` 下的任何 patch 文件里。agent 就算改自己的家目录,也改不动下次启动挂什么。这是 doctrine 第 5 条(agent 不能重写自己的运行时)在结构上的落地。
-- **版本对得上。** 打包时还会检查一件事:装上的 0g-harness 版本,必须等于 `whitelist.go` 写进每个 0g-harness agent 的 `framework` role 的版本。这样,role 里写的永远是实际运行的版本。harness 自己锁定它所用的 DSH 包(它的 `npm-shrinkwrap.json`)。
+- **版本对得上。** 打包时还会检查一件事:装上的 0g-harness 版本,必须等于 `whitelist.go` 里 `supportedVersions` 的最后一项,也就是 agent 文档写的那个版本。harness 自己锁定它所用的 DSH 包(它的 `npm-shrinkwrap.json`)。
 
 **owner** 可以在一份固定白名单里调四个选项(见下面「owner 可调的」)。它们由 owner 签名的 settings 文档渲染成 `SEAL_HARNESS_*` 环境变量,每次 spawn 时生效。所以包哈希和 sealed 哈希(都在信任合约的名单里)钉住的是:组合本身,**加上 owner 能提出的那几种变体**。
 
@@ -39,9 +43,11 @@ harness 做三件事:
 - 把这段对话和它的轮次记录存在一起(`../../CONVERSATION.zh.md`);
 - 把每一轮的输出交给开启这一轮的一方。owner 开启的轮次,交给 owner 的那个请求;agent 自己开启的轮次(后台任务结束、提醒到点),进收件箱。
 
-`FrameworkRoutes()` 在 `/hello` 里公布这些接口,每种能力对应一种 kind:`chat`、`responses`、`inbox`、`events`、`activities`、`tasks`、`task-feed`、`schedules`、`files`、`memory`、`steer`、`sessions`。客户端只在 agent 声明了某种 kind 时,才启用对应的功能。其他框架不声明后十种,对它们没有任何改变。`activities` 是正在运行和运行过的活动列表(轮次、后台命令、子 agent)。`tasks` 是 zgh 式任务:owner 交给 agent 的一件工作,在自己的会话和工作区(默认 `~/tasks/<id>`)里运行,最多同时四件,以 agent 记下的结果收尾(`raise_question`、`request_action`、`report_complete`);状态有 queued、working、idle、needs-input、done、failed、archived。`task-feed` 是任务变化的事件流;声明了这个 kind,客户端也就知道 `/v1/tasks` 指的是这种任务(更早的运行时曾用 kind `tasks` 声明活动列表的旧名)。`steer` 是 owner 给正在运行的那一轮的话:harness 在这一轮下一次调用模型之前读到它;没有 owner 的轮次在运行时,它作为普通轮次排队。`sessions` 是 owner 的其他对话(照 zgh):新开、从另一个会话的记录分叉、或恢复;每次发消息要么是这个会话的下一轮,要么插进它正在跑的一轮;每个会话有自己的事件流。所有会话都是同一个 agent、同一个 owner(人设、skills、记忆、家目录和凭据共用);`owner-chat` 是 `chat` 和 `responses` 背后的默认会话(CONVERSATION.zh.md 不变量 2)。每个路由列出确切的 endpoint,即 harness protocol v1 的那些(`routes_test.go`),sealed 的 proxy 只转发这些:没列的路径返回 404,没列的方法返回 405。`/hello` 是公开的,所以每个路由的描述只用一句平实的话说明它的用途;请求和字段写在 harness 的 `docs/PROTOCOL.md` 里。
+`FrameworkRoutes()` 在 `/hello` 里公布这些接口,每种能力对应一种 kind:`chat`、`responses`、`inbox`、`events`、`activities`、`tasks`、`task-feed`、`schedules`、`files`、`memory`、`steer`、`sessions`。客户端只在 agent 声明了某种 kind 时,才启用对应的功能。`activities` 是正在运行和运行过的活动列表(轮次、后台命令、子 agent)。`tasks` 是 zgh 式任务:owner 交给 agent 的一件工作,在自己的会话和工作区(默认 `~/tasks/<id>`)里运行,最多同时四件,以 agent 记下的结果收尾(`raise_question`、`request_action`、`report_complete`);状态有 queued、working、idle、needs-input、done、failed、archived。`task-feed` 是任务变化的事件流;声明了这个 kind,客户端也就知道 `/v1/tasks` 指的是这种任务(更早的运行时曾用 kind `tasks` 声明活动列表的旧名)。`steer` 是 owner 给正在运行的那一轮的话:harness 在这一轮下一次调用模型之前读到它;没有 owner 的轮次在运行时,它作为普通轮次排队。`sessions` 是 owner 的其他对话(照 zgh):新开、从另一个会话的记录分叉、或恢复;每次发消息要么是这个会话的下一轮,要么插进它正在跑的一轮;每个会话有自己的事件流。所有会话都是同一个 agent、同一个 owner(人设、skills、记忆、家目录和凭据共用);`owner-chat` 是 `chat` 和 `responses` 背后的默认会话(CONVERSATION.zh.md 不变量 2)。每个路由列出确切的 endpoint,即 harness protocol v1 的那些(`routes_test.go`),sealed 的 proxy 只转发这些:没列的路径返回 404,没列的方法返回 405。`/hello` 是公开的,所以每个路由的描述只用一句平实的话说明它的用途;请求和字段写在 harness 的 `docs/PROTOCOL.md` 里。
 
 harness 可以请 sealed 重启它(签名 socket 上的 `POST /harness/restart`):sealed 停掉进程,再从它当前要运行的包启动(`../../LAYERS.zh.md` §5.3)。启动时,agent 在上次提交之后改过的人设(`APPEND_SYSTEM.md`)、`skills/`、`memory/` 和 `memory-public/` 会保留,前提是链上仍是这个容器上次提交的内容(`../../LAYERS.zh.md` §3)。
+
+sealed 自己也用任务路由,做克隆的 upstream 合并(`tasks.go`,`framework.TaskRunner`;`../../ARCHITECTURE.zh.md` §5,*Upstream 合并*):它创建任务 `task-merge-<merge_id>`,工作区在 `~/tasks/merge-<merge_id>`,结果工具是 `raise_question` 和 `report_complete`;不写记忆;一直读到 done、failed 或 archived(needs-input 时等 owner 回答)。以下情况把任务归档、合并记为失败:任务停在 idle 却没有报告(owner 取消了，或这次运行没交报告就结束了)、30 分钟读不到任务、合并途中 sealed 重启过。`RemoveEntry`(`framework.EntryRemover`)删除一个合并单元:一个 skill 或记忆文件、一个 skill 目录,或把人设恢复为空。
 
 ## 当前组合
 
@@ -112,8 +118,8 @@ privsep 让框架子进程以低权限的 `agent` 用户运行。把它和 seale
 后台任务、子 agent、定时提醒,是同一套组合上的 owner 开关。更大的能力变化按档位来:
 
 - **一份平台审核过的档位菜单。** 比如 `minimal` / `coder`。每个档位都是 harness 自带的一套组合,区别只在挂哪些能力插件,比如 `coder` 多挂 e2b 工具沙盒和常驻 shell。平台那一层每个档位都一样,owner 永远动不了:harness 的接口、seal-tools、subagent-guard、doctrine 注入、推理路由。
-- **部署时选档。** owner 部署时选一个档位,就像现在选 framework 和 model 一样。选的档位写进链上的 `framework` binding,验证方能看到这个 agent 跑的是哪个能力档。档位的具体内容照样由包哈希背书。
-- **换档只能 reset。** 换档要走 reset,和换 framework/model 是同一条路,不能在运行时热切换。挂哪些插件是被度量边界的一部分,换档就是换一套插件集合。这和上面四个白名单选项不是一回事:那些选项只是传进一套不变组合的值,所以推送一次配置、重启进程就能生效。
+- **部署时选档。** owner 部署时选一个档位。选的档位记在链上,验证方能看到这个 agent 跑的是哪个能力档。档位的具体内容照样由包哈希背书。
+- **换档只能 reset。** 换档要走 reset,不能在运行时热切换。挂哪些插件是被度量边界的一部分,换档就是换一套插件集合。这和上面四个白名单选项不是一回事:那些选项只是传进一套不变组合的值,所以推送一次配置、重启进程就能生效。
 
 其他还没做的:
 - 把 `~/.dsh/AGENTS.md` 做成 persona role;

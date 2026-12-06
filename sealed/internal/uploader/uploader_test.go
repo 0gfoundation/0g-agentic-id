@@ -115,7 +115,7 @@ func (m *mockAdapter) Defaults(role string) []byte {
 	v, ok := m.defaults[role]
 	if !ok {
 		// Sensible defaults so tests don't have to stub every role:
-		// leaf → "{}" (matches openclaw.json's actual default);
+		// leaf → "{}";
 		// manifest → empty manifest bytes.
 		for _, r := range m.roles {
 			if r.Name == role && r.Shape == framework.DirectoryManifest {
@@ -304,8 +304,6 @@ func findEntry(entries []chain.IntelligentData, role string) *chain.IntelligentD
 
 // Disk equals adapter Defaults: a CONTENT role is omitted from newDatas.
 // If chain had it, the entry gets dropped on the next Apply. §16.10.
-// (Uses a content role, not "framework" — the framework binding is the
-// identity anchor and is exempt from omit; see the next test.)
 func TestApply_DiskEqualsDefaults_OmitsFromChain(t *testing.T) {
 	h := newHarness(t, []framework.RoleSpec{
 		{Name: "framework", Shape: framework.Leaf},
@@ -330,27 +328,6 @@ func TestApply_DiskEqualsDefaults_OmitsFromChain(t *testing.T) {
 	}
 	if findEntry(h.chain.entries, "config") != nil {
 		t.Errorf("config still on chain after reverting to default; want dropped")
-	}
-}
-
-// The framework binding is the on-chain identity selector — it MUST stay
-// on chain even when it equals the adapter default. Regression guard for
-// the bug where a version-less binding resolving to whitelistMax equalled
-// Defaults("framework"), got omitted, and a recreated claude-code
-// container fell back to openclaw because its binding had vanished.
-func TestApply_FrameworkRole_NeverOmittedAsDefault(t *testing.T) {
-	h := newHarness(t, []framework.RoleSpec{
-		{Name: "framework", Shape: framework.Leaf},
-	})
-	// Disk content is byte-equal to Defaults("framework").
-	binding := []byte(`{"name":"claude-code","package_version":"2.1.198","schema_version":1}`)
-	h.adapter.defaults["framework"] = binding
-	h.stubLeafRole("framework", binding)
-	if err := h.up.Apply(context.Background(), h.plaintexts()); err != nil {
-		t.Fatalf("Apply: %v", err)
-	}
-	if findEntry(h.chain.entries, "framework") == nil {
-		t.Fatal("framework binding omitted from chain — identity anchor lost; a recreated agent would fall back to the default framework")
 	}
 }
 

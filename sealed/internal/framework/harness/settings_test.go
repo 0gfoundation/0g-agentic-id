@@ -130,8 +130,8 @@ func TestRenderSettings_NonReasoningModelGetsNoBound(t *testing.T) {
 }
 
 // An Anthropic-format model must reach pi-ai as anthropic-messages on the
-// Anthropic base — the openclaw regression this resolver exists to prevent
-// (every 0g model routed through the OpenAI endpoint, first inference 400).
+// Anthropic base — the failure this resolver exists to prevent (every 0g
+// model routed through the OpenAI endpoint, first inference 400).
 func TestRenderSettings_AnthropicFormatWiring(t *testing.T) {
 	catalogServer(t, map[string]any{
 		"id": "claude-x", "supported_formats": []string{"anthropic"},

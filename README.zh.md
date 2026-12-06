@@ -57,7 +57,7 @@ canonical 对应，往后看正文 / 分支文档时遇到拗的称呼时回查�
 |---|---|---|
 | **Sealed Sandbox** | Agent TEE / sealed container / sealed 运行时容器 | 一个 agent 的 TEE-protected 容器实例；持 `agent_seal_priv`、跑 framework、签 X-Agent-Proof。产品/用户面写 `Sealed Sandbox`；合约/协议描述里更常见的是 `Agent TEE`（强调"TEE 内的密码学身份"）|
 | **iData** | IntelligentData / 功能数据 (functional data) | agent 的"性格"——模型、记忆、配置、技能。`iData` 是简称，`IntelligentData` 是合约 struct 名，"功能数据"是面向用户的中文说法 |
-| **`sealed` 运行时** | sealed binary / agent 运行时 | `sealed/` 目录里的 Go binary；跑在 Sealed Sandbox 内，wrap openclaw + 暴露 :8080 + 提供 sign socket。**注意**：`sealed`（binary）跟 `Sealed Sandbox`（容器实例）是不同抽象层 |
+| **`sealed` 运行时** | sealed binary / agent 运行时 | `sealed/` 目录里的 Go binary；跑在 Sealed Sandbox 内，运行 agent 的框架（0g-harness）+ 暴露 :8080 + 提供 sign socket。**注意**：`sealed`（binary）跟 `Sealed Sandbox`（容器实例）是不同抽象层 |
 
 ### 容易混淆的相近名字
 
@@ -409,8 +409,13 @@ attestor HTTP API 都藏在一个 config 对象后面；文中所有示例可直
 （身份注册 + 声誉）、AgenticID（AgentSeal 注册 + framework hash 白名单）、
 TEEDataVerifier（AccessProof + OwnershipProof 双签名校验）、NonceRegistry
 （统一防重放）的扩展点与依赖关系。详细讲三条主链路——`register` /
-`attestFeedback` / `iTransferFrom`——的链上流程与 ecrecover 验签逻辑，附带 290
-个 Foundry 测试（28 个测试套件）与部署 / 升级 / Etherscan verify 全套脚本。
+`attestFeedback` / `iTransferFrom`——的链上流程与 ecrecover 验签逻辑，附带 376
+个 Foundry 测试（35 个测试套件）与部署 / 升级 / Etherscan verify 全套脚本。
+
+**[`docs/clone-merge.zh.md`](docs/clone-merge.zh.md) — 克隆体合并上游更新**
+
+克隆体怎样持续接收来源后来的改动：跟踪哪些内容、带链上血统的统一克隆路径、谁能合并
+（来源主人的 clone policy，由 sealed 检查）、钥匙，以及克隆体的 agent 执行的合并流程。
 
 **[`docs/credentials.zh.md`](docs/credentials.zh.md) — 凭据管理：实现说明**
 
@@ -430,17 +435,16 @@ sealed 容器的内部架构。涵盖 5-phase 启动（attest → provision → 
 bootstrap → framework → status report）、chainSnapshot vs currentSnapshot
 双快照 drift 检测、watcher 30s tick → uploader wholesale chain.Update 的
 "演化即上链"数据流、leaf 与 DirectoryManifest 两种 iData shape，以及
-framework adapter 抽象层（当前 openclaw 是唯一接入）。
+framework adapter 抽象层（所有 agent 都跑在 0g-harness 上；已下线的 openclaw、hermes、prime-agent 的 agent 在第一次在它上面启动时转换，见 [`docs/framework-migration.zh.md`](docs/framework-migration.zh.md)）。
 
 **[`sealed/FRAMEWORK_ADAPTER.zh.md`](sealed/FRAMEWORK_ADAPTER.zh.md) — framework adapter 接入契约**
 
-把其他 agent 框架（eliza、autogen、自研编排器……）接进 sealed 运行时
-的集成契约：`framework.Framework` 接口逐方法的语义与不变量（Restore
-交换律、EvolutionFor 确定性与 round-trip 稳定、Defaults ↔ 链上缺席
-等价）、binding 驱动的 adapter 选择、强制的 `persona` 种子 role
-翻译、DirectoryManifest 格式与 empty-ptr/filled-ptr 陷阱、adapter
-各方法被调用的完整生命周期时间线、conformance 测试套件,以及移植第二
-个 adapter（claude-code）的实录。框架知识全部住在这里——attestor 只
+把 agent 框架（autogen、自研编排器……）接进 sealed 运行时的集成契约：
+`framework.Framework` 接口逐方法的语义与不变量（Restore 交换律、
+EvolutionFor 确定性与 round-trip 稳定、Defaults ↔ 链上缺席等价）、
+强制的 `persona` 种子 role 翻译、DirectoryManifest 格式与
+empty-ptr/filled-ptr 陷阱、adapter 各方法被调用的完整生命周期时间线、
+conformance 测试套件和移植清单。框架知识全部住在这里——attestor 只
 把框架名当不透明字符串经手。
 
 **[`sealed/AGENT_DOCTRINE.zh.md`](sealed/AGENT_DOCTRINE.zh.md) — agent 钢印手册**

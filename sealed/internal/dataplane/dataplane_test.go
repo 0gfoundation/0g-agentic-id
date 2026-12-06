@@ -41,21 +41,19 @@ func dockerStage(df, name string) string {
 	return strings.Join(out, "\n") + "\n"
 }
 
-// TestDockerfiles_BuildOnlyTheDownloadCLI checks every image that has a
-// storage-builder stage: it builds only the download CLI, at the
+// TestDockerfiles_BuildOnlyTheDownloadCLI checks the image's storage-builder
+// stage: it builds only the download CLI, at the
 // 0g-storage-client version pinned in sealed's go.mod (the SDK sealed
 // uploads with), rather than from a floating clone, refuses to build when
 // go.mod replaces that module, and installs it at the
-// path sealed runs. No image builds or installs an upload helper any more.
-// It also pins which images those are, as the docs name them
-// (TRUST_MODEL.md, QUIRKS.md, ARCHITECTURE.md): the base images
-// images/openclaw and images/sealed carry no storage CLI.
+// path sealed runs. No image builds or installs an upload helper. It also
+// pins which image that is, as the docs name it (TRUST_MODEL.md, QUIRKS.md,
+// ARCHITECTURE.md).
 func TestDockerfiles_BuildOnlyTheDownloadCLI(t *testing.T) {
 	files, err := filepath.Glob("../../images/*/Dockerfile")
 	if err != nil {
 		t.Fatal(err)
 	}
-	files = append(files, "../../Dockerfile")
 	var checked []string
 	for _, f := range files {
 		b, err := os.ReadFile(f)
@@ -93,7 +91,7 @@ func TestDockerfiles_BuildOnlyTheDownloadCLI(t *testing.T) {
 		}
 	}
 	slices.Sort(checked)
-	want := []string{"../../Dockerfile", "../../images/harness/Dockerfile", "../../images/hermes/Dockerfile", "../../images/prime/Dockerfile", "../../images/sealed/Dockerfile"}
+	want := []string{"../../images/harness/Dockerfile"}
 	if !slices.Equal(checked, want) {
 		t.Fatalf("Dockerfiles with a storage-builder stage = %q, want %q (update the image lists in TRUST_MODEL.md/.zh.md, QUIRKS.md, ARCHITECTURE.md/.zh.md and downloadTo's comment)", checked, want)
 	}

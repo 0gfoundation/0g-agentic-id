@@ -27,8 +27,6 @@
 //	                            its getIdentityRegistry() is not AGENTIC_ID_ADDR
 //	                            (main.anchorValidator, checked once the chain is dialled)
 //	INDEXER_URL                 (optional) 0g-storage indexer fallback URL
-//	AGENT_FRAMEWORK             (optional) adapter-name fallback for chains without a
-//	                            framework binding (local dev); the binding is authoritative
 //	SANDBOX_PROXY_DOMAIN,       (optional) compose the public URL (composePublicURL)
 //	DAYTONA_SANDBOX_ID
 //	SEALED_HASH                 set by the loader (cmd/loader) for the sealed it starts:
@@ -115,13 +113,6 @@ type Bootstrap struct {
 	// LEGACY(model-key).
 	SecretEnv string
 
-	// Framework is the raw AGENT_FRAMEWORK env value (may be empty). The
-	// authoritative adapter selector is the on-chain framework binding
-	// (main.resolveAdapter); this env is only the fallback for chains
-	// without a binding — local dev, pre-binding deployments. attestor
-	// does NOT inject it.
-	Framework string
-
 	// PublicURL is the externally-reachable URL prefix for this sandbox,
 	// composed from DAYTONA_SANDBOX_ID + SANDBOX_PROXY_DOMAIN. Empty when
 	// SANDBOX_PROXY_DOMAIN is unset (e.g. local dev outside the sandbox
@@ -187,7 +178,6 @@ func Load() (*Bootstrap, error) {
 		ContractAddr:         os.Getenv("AGENTIC_ID_ADDR"),
 		VerifiedFeedbackAddr: verifiedFeedbackAddr(os.Getenv("VERIFIED_FEEDBACK_ADDR")),
 		FallbackIndexer:      os.Getenv("INDEXER_URL"),
-		Framework:            strings.TrimSpace(os.Getenv("AGENT_FRAMEWORK")),
 		PublicURL:            composePublicURL(),
 		SealedHash:           os.Getenv("SEALED_HASH"),
 		Trial:                os.Getenv("SEALED_TRIAL") == "1",
@@ -299,7 +289,7 @@ func verifyAttestation(keyBytes []byte, a provision.Attestation) (common.Address
 // Caveat: Linux exposes the *initial* environment on /proc/<pid>/environ,
 // which os.Unsetenv doesn't rewrite. To fully purge we'd have to fork+exec
 // a clean self — out of scope for v1. The defence-in-depth here pairs with
-// the env whitelist applied when spawning openclaw.
+// the env whitelist applied when spawning the framework.
 func ScrubProvisioningSecrets(keyBytes []byte) {
 	os.Unsetenv("SEAL_BOOT_TICKET")
 	os.Unsetenv("SANDBOX_SEAL_KEY")

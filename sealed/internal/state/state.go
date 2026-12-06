@@ -3,8 +3,8 @@
 // (upstreamURL), and the iData snapshot pair used by serve-proof and the
 // evolution flow.
 //
-// Framework-specific configuration (openclaw / eliza / etc.) lives inside
-// the respective adapter package -- this state package never imports
+// Framework-specific configuration lives inside the adapter package
+// (internal/framework/harness) -- this state package never imports
 // framework-specific types and is agnostic to which framework is loaded.
 //
 // Two snapshots are tracked side-by-side per dimension:

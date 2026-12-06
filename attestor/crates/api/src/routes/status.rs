@@ -17,6 +17,59 @@ use serde_json::json;
 /// status messages are far shorter).
 const STATUS_REASON_MAX_CHARS: usize = 1024;
 
+/// Whether a request signed with a seal's agentSeal key comes from the
+/// runtime the attestor considers current for that seal.
+pub(crate) enum RuntimeCheck {
+    Current,
+    /// No sandbox on record: only a ghost container can be speaking.
+    NoSandbox,
+    /// The operator boot it runs under was revoked.
+    RevokedBoot,
+}
+
+/// The agentSeal signature only proves the request was signed by the
+/// agentSeal key — but that key is derived deterministically from seal_id,
+/// so EVERY container ever spawned for this seal holds it, including stale
+/// ones the attestor no longer tracks (sandbox_id cleared by a transfer
+/// teardown, a DB reset, or an orphan that outlived its bookkeeping), and one
+/// still running for a previous owner or a revoked operator. Callers of the
+/// agentSeal-signed routes (`/status`, `/merge/keys`) ask this after the
+/// signature check. A boot authorization of a previous owner is an error.
+pub(crate) async fn current_runtime(
+    state: &AppState,
+    d: &attestor_shared::Deployment,
+) -> ApiResult<RuntimeCheck> {
+    if d.sandbox_id.as_deref().map(str::is_empty).unwrap_or(true) {
+        return Ok(RuntimeCheck::NoSandbox);
+    }
+    if let Some(auth) = state.deployments.boot_authorization(d.seal_id).await? {
+        if let Some(agent) = d.agent_id {
+            if auth.owner != Some(state.chain.owner_of(agent).await?) {
+                return Err(ApiError::forbidden(
+                    "boot authorization belongs to a previous owner",
+                ));
+            }
+        }
+        if auth.operator.is_some() {
+            if !auth.enabled {
+                return Ok(RuntimeCheck::RevokedBoot);
+            }
+            attestor_shared::auth::operator::validate_boot_operator(
+                state.chain.as_ref(),
+                state.crypto.as_ref(),
+                state.deployments.as_ref(),
+                state.cfg.chain_id,
+                state.cfg.agentic_id_addr,
+                d,
+                &auth,
+            )
+            .await
+            .map_err(super::lifecycle_auth::boot_authorization_error)?;
+        }
+    }
+    Ok(RuntimeCheck::Current)
+}
+
 pub async fn handle(
     State(state): State<AppState>,
     Json(report): Json<StatusReport>,
@@ -37,55 +90,24 @@ pub async fn handle(
     verify_status_signature(&report, d.agent_seal_addr, state.crypto.as_ref())
         .map_err(|e| ApiError::bad_request(format!("agent_seal_signature: {e}")))?;
 
-    // Ghost-container guard. The signature above only proves the report
-    // was signed by the agentSeal key — but that key is derived
-    // deterministically from seal_id, so EVERY container ever spawned for
-    // this seal holds it, including stale ones the attestor no longer
-    // tracks (sandbox_id cleared by a transfer teardown, a DB reset, or an
-    // orphan that outlived its bookkeeping). If we have no sandbox_id on
-    // record there is no container we consider live, so the report can
-    // only be such a ghost. Honoring it would flip the agent to Running
-    // with no sandbox and no prepaid billing behind it. Ack the heartbeat
-    // shape (200, so a fire-and-forget reporter doesn't hot-loop) but make
-    // no state change.
-    if d.sandbox_id.as_deref().map(str::is_empty).unwrap_or(true) {
-        tracing::warn!(
-            seal_id = ?report.seal_id,
-            status = ?report.status,
-            "status report for a deployment with no sandbox on record — ignoring (ghost container?)"
-        );
-        return Ok((
-            StatusCode::OK,
-            Json(json!({"ok": true, "ignored": "no sandbox on record"})),
-        ));
-    }
-
-    if let Some(auth) = state.deployments.boot_authorization(report.seal_id).await? {
-        if let Some(agent) = d.agent_id {
-            if auth.owner != Some(state.chain.owner_of(agent).await?) {
-                return Err(ApiError::forbidden(
-                    "boot authorization belongs to a previous owner",
-                ));
-            }
+    match current_runtime(&state, &d).await? {
+        RuntimeCheck::Current => {}
+        RuntimeCheck::NoSandbox => {
+            tracing::warn!(
+                seal_id = ?report.seal_id,
+                status = ?report.status,
+                "status report for a deployment with no sandbox on record — ignoring (ghost container?)"
+            );
+            return Ok((
+                StatusCode::OK,
+                Json(json!({"ok": true, "ignored": "no sandbox on record"})),
+            ));
         }
-        if auth.operator.is_some() {
-            if !auth.enabled {
-                return Ok((
-                    StatusCode::OK,
-                    Json(json!({"ok": true, "ignored": "revoked boot"})),
-                ));
-            }
-            attestor_shared::auth::operator::validate_boot_operator(
-                state.chain.as_ref(),
-                state.crypto.as_ref(),
-                state.deployments.as_ref(),
-                state.cfg.chain_id,
-                state.cfg.agentic_id_addr,
-                &d,
-                &auth,
-            )
-            .await
-            .map_err(super::lifecycle_auth::boot_authorization_error)?;
+        RuntimeCheck::RevokedBoot => {
+            return Ok((
+                StatusCode::OK,
+                Json(json!({"ok": true, "ignored": "revoked boot"})),
+            ));
         }
     }
 
@@ -251,7 +273,7 @@ mod tests {
             cli_notes: String::new(),
             releases_file: String::new(),
             frameworks: vec![attestor_shared::Framework {
-                name: "openclaw".into(),
+                name: "0g-harness".into(),
                 image: None,
             }],
             tapp_socket: None,

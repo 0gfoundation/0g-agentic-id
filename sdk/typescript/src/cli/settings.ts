@@ -202,6 +202,8 @@ export function assertSubagentDefaultOffered(next: SettingsDoc): void {
  * deployment rows and `/config` (sealed reads the old name the same way,
  * `legacyFrameworkName`). The AgenticID 1.3 `dsh` adapter reads `toolJobs` and
  * `maxParallelToolCalls` and ignores `others` keys it does not know.
+ * LEGACY(framework-migration): tells 0g-harness (or its old name `dsh`) from a
+ * retired framework.
  */
 export function isHarnessFramework(framework: string | null | undefined): boolean {
   return framework === '0g-harness' || framework === 'dsh';
@@ -212,6 +214,8 @@ export function isHarnessFramework(framework: string | null | undefined): boolea
  * call tools: the tool-driven frameworks, the harness under either of its
  * names (`dsh` on a network still on AgenticID 1.3, see `isHarnessFramework`).
  * The deploy wizard offers such a framework only models with tool use.
+ * LEGACY(framework-migration): false only for hermes (or an unknown name); true
+ * for every 0g-harness agent.
  */
 export function frameworkNeedsToolModels(framework: string): boolean {
   return framework === 'openclaw' || framework === 'prime-agent' || isHarnessFramework(framework);
@@ -237,6 +241,7 @@ export async function assertModelFitsFramework(
   caps: (provider: string) => Promise<Array<{ id: string; chat: boolean; tools: boolean }>>,
 ): Promise<void> {
   const model = next.model?.trim();
+  // LEGACY(framework-migration): the framework test (hermes needs no tool model).
   if (!model || !framework || !frameworkNeedsToolModels(framework)) return;
   if (!touchesModel(assignments)) return;
   const listed = await caps(next.provider ?? '0g-compute').catch(() => null);
@@ -257,6 +262,7 @@ export async function assertModelFitsFramework(
  * `others` section, the owner's other keys with it. An unknown framework (a
  * legacy row) is not refused: nothing says the write is wrong, and neither is
  * `dsh`, the harness's name on a network that still runs AgenticID 1.3.
+ * LEGACY(framework-migration): refuses only an agent on a retired framework.
  */
 export function assertOthersFitFramework(assignments: Assignment[], framework: string | null | undefined): void {
   if (!framework || isHarnessFramework(framework)) return;
@@ -281,6 +287,7 @@ export function assertOthersFitFramework(assignments: Assignment[], framework: s
  * anything is signed: only the 0g-harness image's layered runtime reads
  * `versions`, so elsewhere a pick would be stored and silently do nothing.
  * An unknown framework (a legacy row) is not refused.
+ * LEGACY(framework-migration): refuses only an agent on a retired framework.
  */
 export function assertVersionsFitFramework(assignments: Assignment[], framework: string | null | undefined): void {
   if (!framework || isHarnessFramework(framework)) return;
@@ -291,6 +298,71 @@ export function assertVersionsFitFramework(assignments: Assignment[], framework:
     `${picks.join('= and ')}= pick${picks.length > 1 ? '' : 's'} the layered runtime's versions, which only 0g-harness agents have; this agent runs ${framework}`,
     { remedy: 'leave them out: this agent runs on the version its image carries' },
   );
+}
+
+/** A provider's subagent model when the main model has no fast sibling in its catalog. */
+const SUBAGENT_FALLBACK: Readonly<Record<string, string>> = { '0g-compute': 'glm-5.3-flash' };
+
+type ModelCaps = Array<{ id: string; chat: boolean; tools: boolean }>;
+
+/**
+ * The model a subagent runs on by default beside `model`: its fast sibling
+ * that the provider's catalog lists with tool use (`<model>-flash`, else
+ * `<model>-mini`), else the provider's fallback (glm-5.3-flash on
+ * 0g-compute) when listed with tool use; never the main model itself (the
+ * harness offers that anyway). null: none. Exported for the tests.
+ */
+export function subagentSibling(model: string | undefined, provider: string, caps: ModelCaps): string | null {
+  const able = new Map(caps.filter((m) => m.chat && m.tools).map((m) => [m.id.toLowerCase(), m.id]));
+  const main = (model ?? '').trim().toLowerCase();
+  for (const c of [`${main}-flash`, `${main}-mini`]) if (main && able.has(c)) return able.get(c)!;
+  const fallback = SUBAGENT_FALLBACK[provider]?.toLowerCase();
+  return fallback && fallback !== main && able.has(fallback) ? able.get(fallback)! : null;
+}
+
+/**
+ * The subagent models a write leaves the agent, filled in where the owner
+ * named none: a write that turns `subagents` on with no `subagentModels`
+ * gets the main model's sibling (subagentSibling); one that changes the main
+ * model, where the list is still the one filled in for the model before (its
+ * sibling, alone, and no `subagentDefault`), follows it. The main agent
+ * picks among them and its own model per helper (`list_subagent_models`).
+ * Sets `next.others`; returns what to tell the owner, or null when nothing
+ * was filled in (an unreadable catalog included). Exported for the tests.
+ */
+export async function fillSubagentModels(current: SettingsDoc | null, next: SettingsDoc, caps: (provider: string) => Promise<ModelCaps>): Promise<string | null> {
+  const o = next.others;
+  if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
+  const others = o as Record<string, unknown>;
+  if (others.subagents !== true) return null;
+  const provider = next.provider ?? '0g-compute';
+  const before = current?.others && typeof current.others === 'object' && !Array.isArray(current.others) ? current.others as Record<string, unknown> : null;
+  const listed = (p: string): Promise<ModelCaps | null> => caps(p).catch(() => null);
+  if (before?.subagents !== true && !('subagentModels' in others)) {
+    const cat = await listed(provider);
+    const pick = cat ? subagentSibling(next.model, provider, cat) : null;
+    if (!pick) return null;
+    next.others = { ...others, subagentModels: [{ provider, model: pick }] };
+    return `subagents on — helpers may also run on ${pick} (subagentModels; the agent picks per helper, its own model or this)`;
+  }
+  const oldProvider = current?.provider ?? '0g-compute';
+  if (before?.subagents === true && (current?.model !== next.model || oldProvider !== provider) && !('subagentDefault' in others)) {
+    const list = others.subagentModels;
+    if (!Array.isArray(list) || list.length !== 1) return null;
+    const only = list[0] as { provider?: string; model?: string; credential?: string };
+    const oldCat = await listed(oldProvider);
+    const was = oldCat ? subagentSibling(current?.model, oldProvider, oldCat) : null;
+    if (!was || only.provider !== oldProvider || only.model !== was || only.credential) return null;
+    const cat = provider === oldProvider ? oldCat : await listed(provider);
+    const pick = cat ? subagentSibling(next.model, provider, cat) : null;
+    if (pick === was && provider === oldProvider) return null;
+    const rest = { ...others };
+    if (pick) rest.subagentModels = [{ provider, model: pick }];
+    else delete rest.subagentModels;
+    next.others = rest;
+    return pick ? `subagentModels follows the model: ${was} → ${pick}` : `subagentModels: ${was} dropped with the model (no fast sibling for ${next.model})`;
+  }
+  return null;
 }
 
 /** Merge assignments onto the stored document, producing the document to write. */
@@ -326,6 +398,8 @@ export function applyAssignments(base: SettingsDoc | null, assignments: Assignme
  * `hadStored` distinguishes the two ways to get here, because the fix differs:
  * with no stored document the user has to say which model to pin, while
  * clearing `model=` out of an existing one is simply not a thing to do.
+ * LEGACY(framework-migration): the "two adapters" here and in the messages
+ * below are 0g-harness and prime-agent.
  */
 export function assertModelPresent(next: SettingsDoc, hadStored: boolean): void {
   if (next.model?.trim()) return;

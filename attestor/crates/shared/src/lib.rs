@@ -25,6 +25,7 @@ pub mod provider_registry;
 pub mod releases;
 pub mod pinned_tls;
 pub mod repo;
+pub mod retired_frameworks;
 pub mod retry;
 pub mod runtime_creates;
 pub mod sandbox;

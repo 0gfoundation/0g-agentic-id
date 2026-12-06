@@ -471,22 +471,30 @@ Transfer behaviour splits on whether the agent has a seal (`getAgentSeal(tokenId
   one of two authorization modes (issue #133): **owner mode** — the source's
   current owner signs an `AgenticID.Clone.v1` intent; **contract mode**
   (marketplace fork) — the BUYER signs an `AgenticID.CloneContract.v1` intent
-  binding `keccak256(auth_data)` and the authorizer, and the owner-configured
-  `ICloneAuthorizer` decides via `CloneGate.cloneFrom` (atomic policy consult;
-  the gate is a SATELLITE contract — AgenticID itself sits near the EIP-170
-  bytecode ceiling and is unchanged).
+  binding `keccak256(auth_data)` and the authorizer. Both mint through
+  `CloneGate.cloneFrom`: the source's current owner needs no policy, anyone
+  else is judged by the owner-configured `ICloneAuthorizer` (atomic policy
+  consult; the gate is a SATELLITE contract — AgenticID itself sits near the
+  EIP-170 bytecode ceiling and is unchanged).
 - **Non-seal agent** (data blob): plain transfers stay disabled; ownership moves
   only through the proof-gated `iTransferFrom` below, which atomically re-encrypts
   the dataKey to the buyer. `iCloneFrom` works.
 
-### Policy-mode cloning (issue #133): the `CloneGate` satellite
+### Cloning seal-bound agents: the `CloneGate` satellite
 
-A seal-bound agent's owner can delegate fork authorization to a policy
-contract. Everything lives in `CloneGate` — AgenticID is untouched (it sits near
-the EIP-170 ceiling; new capabilities ship as companion contracts, like
+Every clone of a seal-bound agent mints through `CloneGate.cloneFrom`.
+Everything lives in `CloneGate` — AgenticID is untouched (it sits near the
+EIP-170 ceiling; new capabilities ship as companion contracts, like
 `VerifiedFeedbackRegistry`). The gate must be a trusted attestor on the
 TrustRegistry (it mints through `registerWithSeal`); pausing AgenticID pauses
-cloning; the marketplace-fork flow:
+cloning.
+
+- **Owner clone:** a `caller` who is the source's current owner (the attestor
+  verified the owner-mode signature against live `ownerOf`) is allowed
+  outright, to any `to`. The policy is not consulted; the data-hash, arity
+  and fresh-seal checks still apply.
+- **Policy clone (issue #133):** any other caller needs the source owner's
+  policy. The marketplace-fork flow:
 
 1. **Publisher opts in once:** `CloneGate.setCloneAuthorizer(tokenId, authorizer)`
    — an `ICloneAuthorizer` whose `canClone(source, to, caller, authData)`
@@ -524,6 +532,36 @@ cloning; the marketplace-fork flow:
    iTransferFrom/iCloneFrom pattern. A reverting authorizer bubbles its own
    revert data (fail-closed, diagnostics preserved); `CloneGateDenied` is
    reserved for unconfigured/invalidated/declined.
+
+**Lineage.** Every gate clone records `cloneSourceOf(clone) = source` and emits
+`ClonedFrom(source, clone, to, caller)`. Before CloneGate 1.2.0 the attestor's
+owner mode minted through `registerWithSeal` directly and left no lineage; a
+trusted attestor records such a clone's source once with
+`recordCloneSource(source, clone, to, caller)` (same event, with `to` = the
+clone's owner when recorded and `caller` = 0 when the attestor did not record
+the initiator; a recorded source is never overwritten). `cloneSourceOf` returns 0 for "no source", so agent 0 cannot
+be a recorded source; the deployed AgenticIDs hold no agent 0.
+
+### Upstream merge verdict: `mergeAllowed`
+
+A clone can merge its source's later iData versions
+([`docs/clone-merge.md`](../docs/clone-merge.md)). The clone's sealed runtime
+asks `CloneGate.mergeAllowed(clone)` → `(source, allowed)` before it pulls a
+newer source version. Allowed when the clone has a recorded source and either
+
+- the clone's current owner is the source's current owner, or
+- the source's effective policy says yes: `ICloneMergeAuthorizer.canMerge(source,
+  clone, cloneOwner)` when the authorizer announces that interface through
+  ERC-165, else `canClone(source, cloneOwner, cloneOwner, "")`.
+
+A missing token, no effective policy, a policy revert or a malformed answer is
+`false`; the view does not revert. The source changing hands clears its policy,
+as for clones; a clone changing hands is judged afresh for its new owner.
+`canMerge` receives the clone's id, so a policy can grant per clone instead of
+per owner. `StandardCloneAuthorizer` 1.1.0 implements `ICloneMergeAuthorizer`
+with the same per-wallet grant as `canClone`: a clone receives updates while
+its current owner holds an effective grant. The deployed 1.0.0 (no ERC-165)
+gives the same answer through the `canClone` fallback.
 
 ### `iTransferFrom` (non-seal): change ownership and atomically deliver dataKey
 
@@ -654,7 +692,7 @@ lowering it reopened still-valid consumed proofs to replay).
 
 ## 9. Tests
 
-356 Foundry tests across 33 suites (354 pass, 2 fork tests skip unless
+376 Foundry tests across 35 suites (374 pass, 2 fork tests skip unless
 `FORK_RPC` is set), all green under `forge test`. Coverage spans every
 `external` / `public` function and every documented error path.
 
@@ -685,8 +723,10 @@ lowering it reopened still-valid consumed proofs to replay).
 | `UpgradeVerifiedFeedbackFrom1_2_0.t.sol` | 3 | VerifiedFeedbackRegistry 1.2.0 → 1.3.0, the upgrade path of test and mainnet (pre-upgrade impl = frozen 1.2.0 source, `test/mocks/VerifiedFeedbackRegistryV1_2_0.sol`): every stored word of the namespace's fixed fields, the owner slots and each mark's record is unchanged and the appended layer hashes read zero; a v1 proof signed before the upgrade still verifies after it, and v2 proofs verify from then on |
 | `UpgradeGovernance.t.sol` | 7 | AgenticID 1.1.0 → 1.4.0 and TEEDataVerifier 1.1.0 → 1.2.0 from frozen 1.1.0 sources (and their frozen bases in `test/mocks/v1_1_0/`) through a 1-day Timelock (mainnet's delay, owner-proposer, open execution), the allowlists copied into a TrustRegistry first: seal bindings / iData / URI / metadata / allowlists / verifier / oracle / nonces survive; two-step ownership, zero-address guards and seal-address uniqueness live after the upgrade; 1.1.0-format transfer proofs rejected, token-bound ones accepted; either impl upgraded alone breaks non-seal transfers; a pre-upgrade seal is refused by CloneGate as its own source's clone seal |
 | `UpgradeAgenticID.t.sol` | 12 | AgenticID 1.3.0 → 1.4.0 from the frozen 1.3.0 source (`test/mocks/AgenticIDV1_3_0.sol`, its linked library and interface in `test/mocks/v1_3_0/`) in test / dev / mainnet's shape: `script/TrustMigration.sol` fed 1.3.0's events copies only what is trusted now (bound attestor and CloneGate, the instance mode, listed image hashes in order; not a removed, an inert or a stale-bound attestor); its check catches a gap, an image hash beyond the kept set and — with the registry's own logs among the candidates — an attestor trusted only there; `IMAGES` keeps only the named hashes and refuses one AgenticID does not list; `ScheduleUpgrade.s.sol` refuses an implementation reading another registry, a registry without code or under another owner; the upgrade switches every trust read at once, keeps agents and seals, and new trust changes land in the registry only; after it the check proves the kept hashes; an empty registry trusts nothing; rolling back to 1.3.0 restores its own lists |
-| `CloneGate.t.sol` | 21 | policy-mode cloning satellite: setCloneAuthorizer gating / cloneFrom happy path + every revert (attestor, no/denying/reverting authorizer, arity, sealId, reused source seal, paused) / owner-at-set invalidation on transfer / lineage |
-| `StandardCloneAuthorizer.t.sol` | 10 | stock per-buyer clone policy: seller-only grant/revoke, per-agent scoping, grant dies on transfer and revives on re-acquire, clone through the gate |
+| `CloneGate.t.sol` | 25 | cloning satellite: setCloneAuthorizer gating / cloneFrom happy path + every revert (attestor, no/denying/reverting authorizer, arity, sealId, reused source seal, paused) / the source's current owner clones without a policy (a former owner does not; data and seal checks still apply) / owner-at-set invalidation on transfer / lineage |
+| `CloneGateMerge.t.sol` | 12 | `mergeAllowed`: no source, same owner without a policy, other owner by policy, clone or source changing hands, `canMerge` preferred when announced (with its arguments), policy revert / malformed / code-less answer denies; `recordCloneSource`: backfill + event, trusted attestor only, never overwrites, rejects source 0 / self / missing tokens |
+| `StandardCloneAuthorizer.t.sol` | 13 | stock per-buyer clone policy: seller-only grant/revoke, per-agent scoping, grant dies on transfer and revives on re-acquire, clone through the gate; `canMerge` follows the clone owner's grant, ERC-165, merge verdict through the gate when the clone changes hands |
+| `UpgradeCloneGate.t.sol` | 1 | CloneGate 1.1.0 → 1.2.0 through a Timelock (pre-upgrade impl = the frozen 1.1.0 source in `test/mocks/`): policy and lineage kept; merge verdict through a frozen StandardCloneAuthorizer 1.0.0 (`canClone` fallback); backfill and owner clone on the upgraded gate |
 | `Eip170Size.t.sol` | 1 | every deployed impl fits the EIP-170 runtime-size limit |
 | `InitializerGuard.t.sol` | 3 | Neither proxy nor impl can re-init |
 | `StorageLayout.t.sol` | 3 | every ERC-7201 slot constant (TrustRegistry's included) matches its namespace derivation (+ the intentional BaseDataVerifier literal); OZ's `Ownable2Step` slot pinned and disjoint from all of ours |

@@ -6,25 +6,19 @@
 //
 // STATUS: complete adapter. The state half — Roles(), Defaults(),
 // Restore/EvolutionFor, FrameworkFacts — is conformance-tested. The process
-// half (spawn.go) runs 0g-harness, which the image installs at build time, and
-// New() self-registers so an on-chain "0g-harness" binding selects it. The
+// half (spawn.go) runs 0g-harness, which the image installs at build time.
+// Every agent runs on it (sealed builds this adapter alone). The
 // harness composes the DSH plugin tree in its own code (not a
 // loader/profile/cordis.yml and not any $DSH_HOME patch layer), so the plugin
 // SET rides the image hash and an agent editing its home cannot alter what
 // mounts next boot. Four composition options are the owner's (README.md),
-// delivered as env at spawn. Like prime-agent, the process half wants a
+// delivered as env at spawn. The process half wants a
 // live-boot pass to confirm on first deploy (model streams end-to-end,
 // bash/skills work de-privileged); the state half needed no such loop
 // (FRAMEWORK_ADAPTER.md §13 point 5).
 //
-// The old name: an agent minted before 0g-harness carries a "dsh" binding.
-// It still selects this adapter, and its binding is rewritten to "0g-harness"
-// at its first commit (legacyFrameworkName).
-//
 // Role set:
 //
-//	framework       Leaf — 3-field binding JSON (package_version = the
-//	                0g-harness version; see whitelist.go)
 //	APPEND_SYSTEM.md Leaf — owner persona, verbatim bytes (persona.go).
 //	                Injected by the harness into ctx.systemPrompt at boot,
 //	                NOT through any DSH-native config file — DSH's own
@@ -48,13 +42,11 @@
 // $DSH_HOME/settings.yaml — which DSH itself never read, see settings.go —
 // is gone entirely.
 //
-// What makes this adapter unusual among the shipped set: 0g-harness is the
-// only framework here whose composition is not fixed by the adapter but
-// assembled per-boot from ~50 independently versioned DSH plugin packages.
-// There is no single "the framework's config file" the way openclaw and hermes
-// each have one — the composition itself (which plugins, which order, which
-// config) is platform structure, authored in the harness package the image
-// carries.
+// 0g-harness's composition is not fixed by the adapter but assembled
+// per-boot from ~50 independently versioned DSH plugin packages. There is no
+// single "the framework's config file" — the composition itself (which
+// plugins, which order, which config) is platform structure, authored in the
+// harness package the image carries.
 //
 // File map:
 //
@@ -78,7 +70,6 @@ package harness
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sync"
 
@@ -90,16 +81,8 @@ import (
 	"seal-verify/internal/settings"
 )
 
-// frameworkName is the adapter id and the `name` field of the framework
-// binding. Selection at boot matches on this exact string.
+// frameworkName is the adapter id.
 const frameworkName = "0g-harness"
-
-// legacyFrameworkName is the name this framework had before 0g-harness, which
-// agents minted then carry in their binding. It selects this adapter too, and
-// restoreFramework composes a binding that names frameworkName, so the drift
-// watcher commits the new name at the agent's first commit. Remove once no
-// agent on any chain carries it.
-const legacyFrameworkName = "dsh"
 
 // The optional interfaces of the layered runtime this adapter implements
 // (FRAMEWORK_ADAPTER.md §2.2).
@@ -116,9 +99,6 @@ var (
 // Adapter is the 0g-harness implementation of framework.Framework.
 type Adapter struct {
 	mu sync.RWMutex
-
-	// binding is the composed framework-role state (name + pinned version).
-	binding frameworkBinding
 
 	// proc is the running harness process (nil before first Start / after
 	// Stop).
@@ -171,26 +151,9 @@ type Adapter struct {
 	initialized bool
 }
 
-// frameworkBinding is the protocol-reserved "framework" role's plaintext.
-// Field order is the marshal order.
-type frameworkBinding struct {
-	Name           string `json:"name"`
-	PackageVersion string `json:"package_version"`
-	SchemaVersion  int    `json:"schema_version"`
-}
-
-// New builds the adapter and self-registers it (side-effect, like every other
-// bundled adapter's New()), under its name and its old one.
+// New builds the adapter.
 func New() *Adapter {
-	a := &Adapter{
-		binding: frameworkBinding{
-			Name:           frameworkName,
-			PackageVersion: whitelistMax(),
-			SchemaVersion:  1,
-		},
-	}
-	framework.Register(frameworkName, a)
-	framework.Register(legacyFrameworkName, a)
+	a := &Adapter{}
 	// The tree spawnBridge hands to the agent user (privsep.DeclareTree:
 	// Harden leaves it in root's home although the agent owns it).
 	privsep.DeclareTree(dshHome)
@@ -202,12 +165,11 @@ func (a *Adapter) Name() string { return frameworkName }
 // Version is a best-effort runtime probe. Not consumed by core code today
 // (FRAMEWORK_ADAPTER.md §2.2).
 func (a *Adapter) Version(ctx context.Context) (string, error) {
-	return a.binding.PackageVersion, nil
+	return whitelistMax(), nil
 }
 
 func (a *Adapter) Roles() []framework.RoleSpec {
 	return []framework.RoleSpec{
-		{Name: "framework", Shape: framework.Leaf},
 		{Name: "APPEND_SYSTEM.md", Shape: framework.Leaf},
 		{Name: "skills/", Shape: framework.DirectoryManifest},
 		{Name: "memory/", Shape: framework.DirectoryManifest},
@@ -218,16 +180,6 @@ func (a *Adapter) Roles() []framework.RoleSpec {
 // Defaults returns the canonical "empty/zero" plaintext for a role.
 func (a *Adapter) Defaults(role string) []byte {
 	switch role {
-	case "framework":
-		b, err := json.Marshal(&frameworkBinding{
-			Name:           frameworkName,
-			PackageVersion: whitelistMax(),
-			SchemaVersion:  1,
-		})
-		if err != nil {
-			return nil
-		}
-		return b
 	case "APPEND_SYSTEM.md":
 		return nil
 	case "skills/", "memory/", "memory-public/":
@@ -244,8 +196,6 @@ func (a *Adapter) Defaults(role string) []byte {
 // commute across roles and are idempotent per role.
 func (a *Adapter) Restore(ctx context.Context, role string, plaintext []byte) error {
 	switch role {
-	case "framework":
-		return a.restoreFramework(plaintext)
 	case "APPEND_SYSTEM.md":
 		return a.restoreAppendSystem(plaintext)
 	case "skills/":
@@ -255,41 +205,6 @@ func (a *Adapter) Restore(ctx context.Context, role string, plaintext []byte) er
 	}
 	// Unknown roles are not an error: bootstrap routes them to HandleLegacy.
 	logger.Logf("harness.Restore: ignoring unknown role %q", role)
-	return nil
-}
-
-// restoreFramework composes the binding. A binding naming a DIFFERENT
-// framework fails loud: selection and adapter disagree about what this agent
-// is, and booting anyway would forge identity (FRAMEWORK_ADAPTER.md §3). The
-// old name is this framework (legacyFrameworkName): the composed binding names
-// frameworkName, and the drift watcher commits it. An empty/absent
-// package_version resolves to whitelistMax, because version knowledge lives
-// with the code that validates versions, not with attestor.
-func (a *Adapter) restoreFramework(plaintext []byte) error {
-	next := frameworkBinding{Name: frameworkName, PackageVersion: whitelistMax(), SchemaVersion: 1}
-	if len(plaintext) > 0 {
-		var got frameworkBinding
-		if err := json.Unmarshal(plaintext, &got); err != nil {
-			return fmt.Errorf("harness.Restore[framework]: parse: %w", err)
-		}
-		switch got.Name {
-		case "", frameworkName:
-		case legacyFrameworkName:
-			logger.Logf("harness.Restore[framework]: binding names %q, the old name of %q; the next commit rewrites it",
-				got.Name, frameworkName)
-		default:
-			return fmt.Errorf("harness.Restore[framework]: binding names %q, this adapter is %q — refusing to forge identity", got.Name, frameworkName)
-		}
-		if got.SchemaVersion != 0 {
-			next.SchemaVersion = got.SchemaVersion
-		}
-		next.PackageVersion = coerceWhitelisted(got.PackageVersion)
-		if got.PackageVersion != "" && got.PackageVersion != next.PackageVersion {
-			logger.Logf("harness.Restore[framework]: pinned version %q is not whitelisted; coerced to %q",
-				got.PackageVersion, next.PackageVersion)
-		}
-	}
-	a.binding = next
 	return nil
 }
 
@@ -316,12 +231,6 @@ func (a *Adapter) restoreManifestDir(role, dir string, plaintext []byte) error {
 // EvolutionFor returns the role's canonical plaintext for drift detection.
 func (a *Adapter) EvolutionFor(ctx context.Context, role string) ([]byte, error) {
 	switch role {
-	case "framework":
-		out, err := json.Marshal(&a.binding)
-		if err != nil {
-			return nil, fmt.Errorf("harness evoFramework: marshal: %w", err)
-		}
-		return out, nil
 	case "APPEND_SYSTEM.md":
 		return a.evoAppendSystem()
 	case "skills/":
@@ -366,7 +275,7 @@ func (a *Adapter) CommitsPlaintext() bool { return true }
 
 // KeepsUncommitted: the persona, the skills and the memory are the agent's
 // own writing, so a boot keeps what it changed after its last commit
-// (framework.UncommittedKeeper). The framework binding is not.
+// (framework.UncommittedKeeper).
 func (a *Adapter) KeepsUncommitted(role string) bool {
 	return role == "APPEND_SYSTEM.md" || role == "skills/" || role == "memory/" || role == "memory-public/"
 }
@@ -396,12 +305,6 @@ func (a *Adapter) RestoreEntry(ctx context.Context, role, path string, plaintext
 
 // Compile-time interface assertions — silent non-implementation of an
 // optional capability is a feature quietly off (FRAMEWORK_ADAPTER.md §2.2).
-//
-// VersionReconciler is deliberately absent, for the same reason as
-// prime-agent: 0g-harness is installed at image build time
-// (images/harness/Dockerfile), so its bytes ride the image hash in on-chain
-// validFrameworkHashes; a drifted `framework` role is committed as-is rather
-// than installing a different version into an attested container.
 var (
 	_ framework.Framework = (*Adapter)(nil)
 	// Transitional: recovers the pin from the retired "settings.yaml" role

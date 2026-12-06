@@ -51,13 +51,9 @@ func bibleTemplate() string {
 		Notes: []string{
 			"(framework-specific working rule that is not about tracking, e.g. how the framework resolves `~` — list each; leave empty if none)",
 		},
-		VersionScheme: "(release scheme, e.g. semver releases / CalVer tags)",
-		Versions:      []string{"(whitelisted version — list each)"},
-		VersionMax:    "(whitelist max)",
-		ReconcileHow:  "(reconcile command, e.g. `npm install <pkg>@<max>` or `git checkout <max>` + a lockfile sync)",
-		ConfigFile:    "(config filename)",
-		ConfigKeys:    []string{"(chain-tracked top-level key — list each)"},
-		ConfigSecret:  "(secret key stripped before chain, e.g. api_key; leave empty if none)",
+		ConfigFile:   "(config filename)",
+		ConfigKeys:   []string{"(chain-tracked top-level key — list each)"},
+		ConfigSecret: "(secret key stripped before chain, e.g. api_key; leave empty if none)",
 	}
 
 	doc := AssembleAgentDoc(Build(rs), facts)
@@ -75,9 +71,8 @@ func bibleTemplate() string {
 		"is fixed prose copied verbatim into every agent. Only the `(…)` are blanks, " +
 		"of two kinds:\n\n" +
 		"- **Framework blanks** (filled once per adapter, via `FrameworkFacts`): home " +
-		"dir, tracked/untracked paths, where memory goes, version whitelist, config " +
-		"file + keys. Concentrated in \"Persistent state\", \"Framework version " +
-		"whitelist\", \"Config allowlist\".\n" +
+		"dir, tracked/untracked paths, where memory goes, config file + keys. " +
+		"Concentrated in \"Persistent state\" and \"Config allowlist\".\n" +
 		"- **Instance blanks** (filled each boot from chain/env, via `RuntimeSnapshot`): " +
 		"agentSeal address, owner, agentID, model, versions, public URL, boot time. " +
 		"Scattered through the identity lines, the snapshot table, and inline references.\n\n" +

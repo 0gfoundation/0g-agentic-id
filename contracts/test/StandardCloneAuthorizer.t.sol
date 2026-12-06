@@ -7,6 +7,9 @@ import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.s
 import {AgenticIDTestBase} from "./AgenticIDTestBase.sol";
 import {CloneGate, CloneGateDenied} from "../src/CloneGate.sol";
 import {StandardCloneAuthorizer, StdCloneAuthNotSeller} from "../src/StandardCloneAuthorizer.sol";
+import {ICloneAuthorizer} from "../src/interfaces/ICloneAuthorizer.sol";
+import {ICloneMergeAuthorizer} from "../src/interfaces/ICloneMergeAuthorizer.sol";
+import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
 
 /// @notice StandardCloneAuthorizer — the official stock policy: a per-buyer
 ///         permission switch keyed (sourceAgentId, buyer), seller-managed,
@@ -26,6 +29,11 @@ contract StandardCloneAuthorizerTest is AgenticIDTestBase {
         super.setUp();
         _whitelistAttestor();
         std = new StandardCloneAuthorizer(address(agenticId));
+        // Canonical ids start at 0 here, and cloneSourceOf uses 0 for "no
+        // source": take id 0 so sources are non-zero and lineage checks bite.
+        // (Deployed AgenticIDs never hold agent 0 — the canonical counter
+        // was past it before they existed.)
+        _mintWithSealSalt(address(0xD1), 0x99);
 
         CloneGate impl = new CloneGate();
         ERC1967Proxy proxy = new ERC1967Proxy(
@@ -142,6 +150,74 @@ contract StandardCloneAuthorizerTest is AgenticIDTestBase {
         vm.prank(attacker); // now the seller
         std.grant(sourceId, buyer);
         assertTrue(std.canClone(sourceId, buyer, buyer, ""), "new owner's own grant is live");
+    }
+
+    // ── canMerge (1.1.0) ──────────────────────────────────────────────────────
+
+    function test_canMerge_followsTheOwnersGrant() public {
+        (uint256 sourceId,) = _source();
+        assertFalse(std.canMerge(sourceId, 77, buyer), "no grant");
+
+        vm.prank(owner);
+        std.grant(sourceId, buyer);
+        assertTrue(std.canMerge(sourceId, 77, buyer), "granted owner");
+        assertFalse(std.canMerge(sourceId, 77, attacker), "per wallet");
+
+        vm.prank(owner);
+        std.revoke(sourceId, buyer);
+        assertFalse(std.canMerge(sourceId, 77, buyer), "revoked");
+
+        vm.prank(owner);
+        std.grant(sourceId, buyer);
+        vm.prank(owner);
+        agenticId.transferFrom(owner, attacker, sourceId);
+        assertFalse(std.canMerge(sourceId, 77, buyer), "grant dormant after the source changes hands");
+    }
+
+    function test_supportsInterface() public view {
+        assertTrue(std.supportsInterface(type(ICloneMergeAuthorizer).interfaceId));
+        assertTrue(std.supportsInterface(type(ICloneAuthorizer).interfaceId));
+        assertTrue(std.supportsInterface(type(IERC165).interfaceId));
+        assertFalse(std.supportsInterface(0xffffffff));
+        assertEq(std.VERSION(), "1.1.0");
+    }
+
+    /// @dev Through the gate: a buyer's clone receives updates while its
+    ///      owner holds a grant; when the clone changes hands, the new owner
+    ///      needs a grant of their own.
+    function test_mergeAllowed_throughGate_perOwnerGrant() public {
+        (uint256 sourceId, bytes32 dataHash) = _source();
+        vm.prank(owner);
+        gate.setCloneAuthorizer(sourceId, address(std));
+        vm.prank(owner);
+        std.grant(sourceId, buyer);
+
+        bytes32[] memory hashes = new bytes32[](1);
+        hashes[0] = dataHash;
+        bytes[] memory keys = new bytes[](1);
+        keys[0] = hex"beef";
+        vm.prank(attestor);
+        uint256 cloneId = gate.cloneFrom(
+            sourceId, buyer, hashes, keys, CLONE_SEAL, CLONE_SEAL_ID, buyer, ""
+        );
+
+        (, bool ok) = gate.mergeAllowed(cloneId);
+        assertTrue(ok, "granted buyer receives updates");
+
+        vm.prank(buyer);
+        agenticId.transferFrom(buyer, attacker, cloneId);
+        (, ok) = gate.mergeAllowed(cloneId);
+        assertFalse(ok, "new clone owner has no grant");
+
+        vm.prank(owner);
+        std.grant(sourceId, attacker);
+        (, ok) = gate.mergeAllowed(cloneId);
+        assertTrue(ok, "new clone owner granted");
+
+        vm.prank(owner);
+        std.revoke(sourceId, attacker);
+        (, ok) = gate.mergeAllowed(cloneId);
+        assertFalse(ok, "revoked");
     }
 
     // ── end-to-end through the gate ───────────────────────────────────────────

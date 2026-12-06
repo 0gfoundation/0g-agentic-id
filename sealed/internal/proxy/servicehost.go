@@ -21,9 +21,6 @@ func (s *Server) SetServiceHost(m *servicehost.Manager) {
 func (s *Server) getServiceHost() *servicehost.Manager {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if !s.strictServices {
-		return nil
-	}
 	return s.serviceHost
 }
 
@@ -31,14 +28,6 @@ const managedServicePrefix = "/api/mcp/"
 
 func managedServicePath(path string) bool {
 	return strings.HasPrefix(path, managedServicePrefix)
-}
-
-// Only the selected hosting adapter reserves the managed namespace. A failed
-// host bootstrap keeps that namespace closed, while legacy API routes remain.
-func (s *Server) isolatedServicePolicy() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.strictServices
 }
 
 // This handler is reachable only through the owner agent's socket. Published

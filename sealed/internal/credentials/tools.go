@@ -86,6 +86,7 @@ func harnessTools() []sealmcp.Tool {
 		{
 			Name: "seal_credential_request",
 			Description: "Ask your owner for a credential you do not have (op \"add\"), or to log you in to the MCP server at `url` (op \"login\"). " +
+				"For a web login your browser keeps across restarts, op \"add\" with the `site` (e.g. supabase.com). " +
 				"Returns an auth_req_id; your owner sees the request in their own session (or by email) and answers there. " +
 				"Say in a sentence what you asked for and why, then end your turn; you are told once they have answered. `reason` is shown to your owner as your words.",
 			Schema: object(map[string]any{
@@ -93,12 +94,13 @@ func harnessTools() []sealmcp.Tool {
 				"name":   str("The name the entry should have."),
 				"preset": str("A known service preset, if one fits."),
 				"url":    str("For op login: the MCP server's URL."),
+				"site":   str("For op add of a web login: the site's domain, e.g. supabase.com."),
 				"reason": str("Why you need it, in plain words."),
 			}, "op", "name", "reason"),
 			Method: http.MethodPost,
 			Path:   "/credentials/request",
 			Prepare: func(args map[string]any) (any, error) {
-				if err := sealmcp.Allow(args, "op", "name", "preset", "url", "reason"); err != nil {
+				if err := sealmcp.Allow(args, "op", "name", "preset", "url", "site", "reason"); err != nil {
 					return nil, err
 				}
 				return args, sealmcp.Require(args, "op", "name", "reason")
@@ -135,7 +137,7 @@ func harnessTools() []sealmcp.Tool {
 func revealTools() []sealmcp.Tool {
 	return []sealmcp.Tool{{
 		Name: "seal_credential_reveal",
-		Description: "Get a credential's value itself, for a tool that cannot take a placeholder. Unless your owner allowed it in advance, the answer is 403 authorization_pending with an auth_req_id: " +
+		Description: "Get a credential's value itself, for a tool that cannot take a placeholder. A web login's saved login comes at once (your browser installs it by itself; you rarely need this). Unless your owner allowed it in advance, the answer for any other entry is 403 authorization_pending with an auth_req_id: " +
 			"your owner decides in their own session; end your turn, and when you are told they approved, call again (an approval is used once). 403 access_denied means they refused. " +
 			"Pass the value only to the tool that needs it: never print it, log it, write it to a file or to memory, or put it in a reply. `reason` is shown to your owner as your words.",
 		Schema: object(map[string]any{

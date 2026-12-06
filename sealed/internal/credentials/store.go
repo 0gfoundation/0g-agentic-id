@@ -142,7 +142,17 @@ type EntryInfo struct {
 	LoggedInAt int64 `json:"logged_in_at,omitempty"`
 	// Status "awaiting_login": the owner has not finished this login entry's
 	// login, so it cannot be used yet.
-	Status      string `json:"status,omitempty"`
+	Status string `json:"status,omitempty"`
+	// Sites, for a web login: the sites the agent's browser keeps its login
+	// to; SavedBy says who sealed saw log in last ("owner" or "agent"), and
+	// LoginEnded how the owner's last login on the standby page ended when
+	// it ended without a save.
+	Sites      []string `json:"sites,omitempty"`
+	SavedBy    string   `json:"saved_by,omitempty"`
+	LoginEnded string   `json:"login_ended,omitempty"`
+	// RenewedAt: when the agent's browser last renewed a web login as the
+	// site changed it (no new login: LoggedInAt and SavedBy stay).
+	RenewedAt   int64  `json:"renewed_at,omitempty"`
 	AllowReveal bool   `json:"allow_reveal"`
 	Placeholder string `json:"placeholder"`
 }
@@ -209,6 +219,12 @@ type Store struct {
 	tokenMu       map[string]*sync.Mutex
 	logins        map[string]*loginAttempt // by OAuth state
 	refreshTimers map[string]*time.Timer   // login entries, by name
+	// Owner logins to web logins on the browser's standby page, by id; the
+	// agent's public origin the browser's link must be on; how the last
+	// one of each entry ended when it ended without a save.
+	browserLogins map[string]*browserLogin
+	browserOrigin string
+	loginEnds     map[string]string
 	events        *eventLog
 	now           func() time.Time
 	// retryUnit paces writeback retries: a second (tests shorten it).
@@ -454,6 +470,7 @@ func NewStore(env Env, reg *credproxy.Registry) *Store {
 		defs: map[string]*Definition{}, defHashes: map[string]string{}, values: map[string][]byte{}, derived: map[string]derived{},
 		pending: map[string]*Pending{}, approvals: map[string]Approval{}, tokenMu: map[string]*sync.Mutex{},
 		logins: map[string]*loginAttempt{}, refreshTimers: map[string]*time.Timer{}, system: map[string]*credproxy.Entry{},
+		browserLogins: map[string]*browserLogin{}, loginEnds: map[string]string{},
 		models: map[string]ModelKey{}, inUse: ModelInUse{Source: "none"},
 		events: newEventLog(), now: time.Now, auditCounts: map[string]*AuditRecord{}, auditOpKeys: map[string]int{},
 		retryUnit: time.Second,
@@ -674,7 +691,8 @@ func (s *Store) Load(ctx context.Context, doc Document, ownerEpoch uint64) (*Ope
 	// request, by the login: FinishLogin).
 	for id, p := range s.pending {
 		if p.Op == "add" && p.Status == "pending" {
-			if s.values[p.Name] != nil {
+			// A web login is there once defined: the agent saves its login.
+			if s.values[p.Name] != nil || s.defs[p.Name] != nil && s.defs[p.Name].Browser != nil {
 				p.Status = "approved"
 				s.events.add(Event{Type: "pending_decided", Name: p.Name, AuthReqID: id, Status: p.Status})
 			}
@@ -702,6 +720,7 @@ func (s *Store) clearLocked() {
 	s.defs, s.defHashes, s.values, s.derived = map[string]*Definition{}, map[string]string{}, map[string][]byte{}, map[string]derived{}
 	s.pending, s.approvals = map[string]*Pending{}, map[string]Approval{}
 	s.logins = map[string]*loginAttempt{}
+	s.browserLogins, s.loginEnds = map[string]*browserLogin{}, map[string]string{}
 	// What sealed supplied for the framework came with the previous owner's
 	// deployment: it goes too, until the new owner resets the agent.
 	s.system = map[string]*credproxy.Entry{}
@@ -726,6 +745,9 @@ func (s *Store) clearLocked() {
 func (s *Store) syncRegistryLocked() {
 	var entries []*credproxy.Entry
 	for name, d := range s.defs {
+		if d.Browser != nil {
+			continue // the browser's, never the proxy's
+		}
 		if v, ok := s.values[name]; ok && v != nil {
 			e := d.Entry(v)
 			if err := e.Validate(); err != nil {
@@ -779,20 +801,10 @@ func (s *Store) List() []EntryInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []EntryInfo
-	for name, d := range s.defs {
-		v, ok := s.values[name]
-		if !ok {
-			continue
+	for name := range s.defs {
+		if info := s.infoLocked(name); info != nil {
+			out = append(out, *info)
 		}
-		info := EntryInfo{Name: name, Description: d.Description, Source: "owner", Use: string(useOf(d)),
-			Hosts: d.Hosts, Positions: d.Positions, Signer: d.Signer, ExpiresAt: d.ExpiresAt, AllowReveal: d.AllowReveal,
-			Placeholder: credproxy.Placeholder(name)}
-		if v == nil {
-			info.Status = "awaiting_login" // only a login entry is loaded without a value
-		} else if st, ok := parseMCPState(v); ok && d.MCP != nil {
-			info.LoggedInAt = st.LoggedInAt
-		}
-		out = append(out, info)
 	}
 	for name, d := range s.derived {
 		src := s.defs[d.from]
@@ -806,6 +818,31 @@ func (s *Store) List() []EntryInfo {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
+}
+
+// infoLocked describes the owner entry name, or nil.
+func (s *Store) infoLocked(name string) *EntryInfo {
+	d := s.defs[name]
+	v, ok := s.values[name]
+	if d == nil || !ok {
+		return nil
+	}
+	info := &EntryInfo{Name: name, Description: d.Description, Source: "owner", Use: string(useOf(d)),
+		Hosts: d.Hosts, Positions: d.Positions, Signer: d.Signer, ExpiresAt: d.ExpiresAt, AllowReveal: d.AllowReveal,
+		Placeholder: credproxy.Placeholder(name)}
+	if d.Browser != nil {
+		// No placeholder: the browser installs the login itself.
+		info.Sites, info.Placeholder, info.LoginEnded = d.Browser.Sites, "", s.loginEnds[name]
+		if st, ok := parseBrowserState(v); ok {
+			info.LoggedInAt, info.SavedBy, info.RenewedAt = st.SavedAt, st.By, st.RenewedAt
+		}
+	}
+	if v == nil {
+		info.Status = "awaiting_login" // only a login entry or a web login is loaded without a value
+	} else if st, ok := parseMCPState(v); ok && d.MCP != nil {
+		info.LoggedInAt = st.LoggedInAt
+	}
+	return info
 }
 
 func useOf(d *Definition) credproxy.Use {
@@ -877,6 +914,9 @@ func (s *Store) Reveal(ctx context.Context, name, reason string) ([]byte, *credp
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if d := s.defs[name]; d != nil && d.Browser != nil {
+		return s.revealBrowserLocked(name, d)
+	}
 	value, def, from := s.valueLocked(name)
 	if value == nil {
 		return nil, &credproxy.Error{Status: http.StatusNotFound, Code: "unknown_entry", Message: "no credential named " + name}
@@ -978,6 +1018,13 @@ func (s *Store) Request(op, name string, params map[string]string, reason string
 	}
 	if u, ok := params["url"]; ok && !cleanHTTPS(u) {
 		return nil, &credproxy.Error{Status: http.StatusBadRequest, Code: "bad_request", Message: "url must be a plain https URL"}
+	}
+	if site, ok := params["site"]; ok {
+		n, valid := normalizeSite(site)
+		if !valid || op != "add" {
+			return nil, &credproxy.Error{Status: http.StatusBadRequest, Code: "bad_request", Message: "site is a domain name, for op add (a web login)"}
+		}
+		params["site"] = n
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

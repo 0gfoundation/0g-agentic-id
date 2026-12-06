@@ -1,17 +1,17 @@
 package proxy
 
 // LEGACY(v1): ServeProof v1 (sealed/LAYERS.md §7, §8), what a sealed outside
-// the layered runtime signs: the images without the loader (openclaw, hermes
-// and prime-agent, built from this source too, and 0g-harness images from
-// before the loader), and a loader image whose attestor does not declare the
-// layered flow (a chain whose AgenticID names no trust registry). A v1
-// envelope carries no version.
+// the layered runtime signs: the images without the loader (the openclaw,
+// hermes and prime-agent images, and 0g-harness images from before the
+// loader, until their agents are reset), and a loader image whose attestor
+// does not declare the layered flow (a chain whose AgenticID names no trust
+// registry). A v1 envelope carries no version.
 //
 // Delete this file, and every branch marked LEGACY(v1)
 // (`git grep -n 'LEGACY(v1)'`), once every running image has the loader and
-// signs v2 — openclaw, hermes and prime-agent retired or moved onto the
-// loader, the older 0g-harness images reset, every environment on AgenticID
-// 1.4.0 — and make writeServeProofLayered's layers required. The registry
+// signs v2 — every agent still on an openclaw, hermes, prime-agent or
+// pre-loader 0g-harness image reset, every environment on AgenticID 1.4.0 —
+// and make writeServeProofLayered's layers required. The registry
 // keeps its v1 entry points; the SDK's, console's and script's v1 copies go
 // at the same time.
 

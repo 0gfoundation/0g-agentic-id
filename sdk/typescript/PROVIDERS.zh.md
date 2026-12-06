@@ -24,8 +24,8 @@ reset 使用新票据并可重新授权 provider。拒绝的 provision 请求不
 实时查询；不使用 attestor 的 TEE 签名身份、agent owner 或 sandbox 管理员名单。
 Tapp 未配置、未注册或 RPC 查询失败时，拒绝发布。
 
-`GET /config` 根据本版本与已配置的框架、snapshot 名称自动声明能力。Hermes
-声明 managed OpenAI，其余内置 adapter 声明 managed OpenAI 和 Anthropic；
+`GET /config` 根据本版本与已配置的框架、snapshot 名称自动声明能力：0g-harness
+镜像声明 managed OpenAI 和 Anthropic；
 native 接线与凭据版本也自动声明。未配置的显式镜像不在能力名单中。
 部署约定是整套运行时同版发布，不混用新旧镜像。
 

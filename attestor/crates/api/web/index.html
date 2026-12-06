@@ -1353,17 +1353,6 @@ details.log[open] summary{color:var(--text2)}
     </section>
 
     <section class="card">
-      <h2>Framework</h2>
-      <div class="field">
-        <label for="framework">Framework</label>
-        <select id="framework">
-          <option value="">Loading…</option>
-        </select>
-        <small class="field-hint">Which runtime interprets this agent's iData — written into the on-chain framework binding.</small>
-      </div>
-    </section>
-
-    <section class="card">
       <h2>Inference</h2>
       <div class="field">
         <label for="provider">Provider</label>
@@ -1983,23 +1972,6 @@ window.addEventListener('DOMContentLoaded', async () => {
     if (r.ok) State.config = await r.json();
   } catch (e) {
     toast('Failed to load /config: ' + e.message, 'error');
-  }
-  // Framework picker is data-driven: /config.supported_frameworks is the
-  // same list the deploy edge enforces pre-mint, so the UI can't express
-  // an invalid choice. Falls back to the static openclaw option when the
-  // attestor predates the field.
-  {
-    // Framework slug → display label. Unknown slugs fall back to a
-    // title-cased form so a newly-supported framework still reads nicely
-    // without a frontend change.
-    const FW_LABELS = { 'openclaw': 'OpenClaw', 'claude-code': 'Claude Code' };
-    const label = (f) => FW_LABELS[f] || f.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-    const list = (State.config && Array.isArray(State.config.frameworks) && State.config.frameworks.length)
-      ? State.config.frameworks.map((f) => f.name)
-      : ['openclaw']; // fallback when the attestor predates /config.frameworks
-    const sel = $('#framework');
-    sel.innerHTML = list.map((f) => `<option value="${escapeHtml(f)}">${escapeHtml(label(f))}</option>`).join('');
-    enhanceAllSelects();
   }
   // Seed the deploy form's Model select with the default provider's
   // model list. onProviderChange handles subsequent switches; this
@@ -3052,14 +3024,11 @@ window.submitDeploy = async function () {
 
     // WYSIWYS: the attestor synthesizes nothing — this form builds the
     // complete iData the owner signs, and those exact bytes get encrypted
-    // and minted. Two entries, same shape the SDK's defaultIData() emits:
-    // a version-less framework binding (the sealed adapter resolves the
-    // missing package_version to its validated whitelistMax) and the
-    // persona protocol seed every adapter translates into its own config.
-    const framework = $('#framework').value || 'openclaw';
-    // The selected framework's sealed image (sealedSnapshotFor), resolved
-    // before any wallet prompt so a refusal costs no signature.
-    const snapshot = sealedSnapshotFor(framework);
+    // and minted. The same shape the SDK's defaultIData() emits: the
+    // persona seed 0g-harness takes at the agent's first boot.
+    // Its sealed image (sealedSnapshot), resolved before any wallet prompt
+    // so a refusal costs no signature.
+    const snapshot = sealedSnapshot();
     // system_prompt: the owner's custom prompt if they wrote one, else the
     // neutral default. Stays persona-level (framework-agnostic) — the
     // adapter translates persona into its own config at first boot, so the
@@ -3068,11 +3037,6 @@ window.submitDeploy = async function () {
     const systemPrompt = customPrompt ? (customPrompt.endsWith('\n') ? customPrompt : customPrompt + '\n')
                                       : `You are ${name}. ${description}\n`;
     const iData = [
-      {
-        role: 'framework',
-        plaintext: { name: framework, schema_version: 1 },
-        extra: {},
-      },
       {
         role: 'persona',
         plaintext: {
@@ -4515,43 +4479,28 @@ function tracing(msg) { console.debug('[attestor]', msg); }
 
 window.actionStop = (sealId, sandboxId) => lifecycleAction('stop', sealId, sandboxId);
 
-// The sealed image a create must name for `framework`, by the same rule as
-// the SDK's resolveSealedImage: the image GET /config declares for that
-// framework, else the default snapshot. Frameworks whose runtime is not in
-// the default (openclaw) snapshot carry their own image, and the attestor
-// relays the signed snapshot as is, so signing the default for them boots a
-// container their framework cannot start in. A framework this attestor does
-// not offer is refused here rather than booted on another framework's image.
-// No framework (a legacy row) or no frameworks list (an older attestor) means
-// the default.
-function sealedSnapshotFor(framework) {
+// The framework every agent runs on. An agent minted on a retired one
+// (openclaw, hermes, prime-agent) is converted to it at its first boot on its
+// image (sealed internal/framework/harness/legacy).
+const AGENT_FRAMEWORK = '0g-harness';
+
+// The sealed image a create names, by the same rule as the SDK's
+// resolveSealedImage: the image GET /config declares for 0g-harness, else
+// the default snapshot. An attestor whose frameworks list does not offer
+// 0g-harness has no image for any agent, so that refuses; no list (an older
+// attestor) means the default.
+function sealedSnapshot() {
   const cfg = State.config || {};
   const fallback = cfg.sandbox_snapshot || '0g-test-sealed';
   const list = Array.isArray(cfg.frameworks) ? cfg.frameworks : [];
-  if (!framework || !list.length) return fallback;
-  const entry = list.find((f) => f && f.name === framework);
+  if (!list.length) return fallback;
+  const entry = list.find((f) => f && f.name === AGENT_FRAMEWORK);
   if (!entry) {
     const offered = list.map((f) => f && f.name).filter(Boolean).join(', ') || 'none';
-    throw new Error(`framework "${framework}" is not offered by this attestor `
+    throw new Error(`this attestor does not offer ${AGENT_FRAMEWORK} `
       + `(GET /config frameworks: ${offered}); ask the operator to configure it`);
   }
   return entry.image || fallback;
-}
-
-// The sealed image for an existing agent: read its deployment row's
-// framework. An unreadable row refuses rather than falling back to the
-// default image, which would boot a non-openclaw agent on the wrong one.
-async function sealedSnapshotForAgent(sealId) {
-  let row;
-  try {
-    const r = await fetch(`/deployment/${sealId}`, { cache: 'no-store' });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    row = await r.json();
-  } catch (e) {
-    throw new Error(`cannot read /deployment/${sealId} to pick the sealed image `
-      + `(${e.message || e}); try again`);
-  }
-  return sealedSnapshotFor(row && row.framework);
 }
 
 // Bring back online — picks `start` vs `create` from the deployment's
@@ -4625,7 +4574,7 @@ window.bringOnline = async function (sealId, sandboxId, useStart) {
       // the cheap resume path. (Reset and this share the same
       // backend dispatch — sandbox.create — so the UX gate matches.)
       // Resolved before the prompt, so a refusal costs no key entry.
-      const snapshot = await sealedSnapshotForAgent(sealId);
+      const snapshot = sealedSnapshot();
       const result = await openRestorePrompt({
         title: 'Restore this agent?',
         body: 'A fresh sandbox will be spawned (image re-pulled). ' +
@@ -4636,10 +4585,9 @@ window.bringOnline = async function (sealId, sandboxId, useStart) {
       });
       if (!result) return;
       const env = await keyEnvFor(sealId, result.apiKey);
-      // The snapshot is the agent's framework image from /config
-      // (sealedSnapshotFor), so a bump of ATTESTOR_SANDBOX_SNAPSHOT or
-      // ATTESTOR_FRAMEWORKS takes effect on Restore/Reset, not just fresh
-      // deploys.
+      // The snapshot is 0g-harness's image from /config (sealedSnapshot),
+      // so a bump of ATTESTOR_SANDBOX_SNAPSHOT or ATTESTOR_FRAMEWORKS takes
+      // effect on Restore/Reset, not just fresh deploys.
       payload = { snapshot, sealed: true, env };
     }
     const { envelope } = await signSandboxEnvelope(action, resourceId, payload);
@@ -4685,11 +4633,11 @@ window.bringOnline = async function (sealId, sandboxId, useStart) {
 // sandbox respawn.
 window.resetAgent = async function (sealId, sandboxId) {
   if (!State.signer) { toast('Connect wallet first', 'error'); return; }
-  // The agent's framework image, resolved before the prompt so a refusal
-  // costs no key entry.
+  // 0g-harness's image, resolved before the prompt so a refusal costs no
+  // key entry. An agent on a retired framework is converted at the boot.
   let snapshot;
   try {
-    snapshot = await sealedSnapshotForAgent(sealId);
+    snapshot = sealedSnapshot();
   } catch (e) {
     toast('Reset failed: ' + (e.message || e), 'error');
     return;
@@ -4716,7 +4664,7 @@ window.resetAgent = async function (sealId, sandboxId) {
     // sandbox needs a fresh env, and attestor doesn't (and shouldn't)
     // cache the LLM key. apiKey came from the modal above, sealed to the
     // agent when the attestor supports it (keyEnvFor, issue #166). The
-    // snapshot (resolved above) is the agent's framework image from /config,
+    // snapshot (resolved above) is 0g-harness's image from /config,
     // so an operator bump of ATTESTOR_SANDBOX_SNAPSHOT or ATTESTOR_FRAMEWORKS
     // also drives Reset (not just fresh deploys).
     const env = await keyEnvFor(sealId, result.apiKey);
@@ -4726,10 +4674,12 @@ window.resetAgent = async function (sealId, sandboxId) {
     const r = await fetch('/reset', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      // The framework the new container runs, recorded on the agent's row.
       body: JSON.stringify({
         seal_id: sealId,
         owner: State.ownerAddr,
         sandbox_envelope: envelope,
+        framework: AGENT_FRAMEWORK,
       }),
     });
     if (!r.ok) throw new Error(`/reset ${r.status}: ${await r.text()}`);

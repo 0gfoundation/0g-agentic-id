@@ -213,7 +213,7 @@ func TestSignTypedDataRealSocket(t *testing.T) {
 
 // Negative amounts parse fine (big.Int accepts "-1") but are nonsense on
 // the wire; the socket must reject them for every caller, not just the
-// tool channel (other frameworks reach the socket directly).
+// tool channel (the agent's own processes reach the socket directly).
 func TestSignTransactionRejectsNegativeAmounts(t *testing.T) {
 	sock, _ := newRealSocketSignServer(t)
 	to := "0x2ce80374318b1d7fb3345724457a182e0ad165c9"
