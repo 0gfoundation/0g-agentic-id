@@ -43,9 +43,10 @@
 // dataDescription, and downloads pass it (the indexer recorded on chain, or
 // this fallback) to the 0g-storage-client CLI as a command-line argument,
 // which every process in the container can read through /proc/<pid>/cmdline.
-// The attestor forwards them from ATTESTOR_CHAIN_RPC (which it also serves
-// in GET /config) and ATTESTOR_STORAGE_INDEXER (which it also records on
-// chain at mint).
+// The attestor forwards them from ATTESTOR_AGENT_CHAIN_RPC when set, else
+// ATTESTOR_CHAIN_RPC (which it also serves in GET /config), and from
+// ATTESTOR_STORAGE_INDEXER (which it also records on chain at mint), in the
+// sandbox create env only.
 //
 // After provisioning succeeds, SEAL_BOOT_TICKET / SANDBOX_SEAL_KEY /
 // SANDBOX_SEAL_ATTESTATION / API_KEY / SEAL_SECRET_ENV MUST be cleared from

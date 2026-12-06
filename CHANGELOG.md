@@ -12,6 +12,10 @@ loses `(unreleased)` when the version ships.
   (`attestor/scripts/release-entry.mjs`; attestor README, "Announcing a
   release").
 
+## 0.6.1 (unreleased)
+
+- Attestor: `ATTESTOR_AGENT_CHAIN_RPC` (optional) gives agents a chain endpoint of their own, for a chain where the attestor's endpoint does not carry agents' transactions (Galileo testnet, `QUIRKS.md`). The attestor's own transactions and `GET /config` keep `ATTESTOR_CHAIN_RPC`; unset, agents get `ATTESTOR_CHAIN_RPC` as before. An agent takes a new value when its sandbox is created again (reset).
+
 ## 0.6.0
 
 Every agent now runs on 0g-harness, which brings a browser that hands human checks and your own logins to you, web logins kept as credentials, clones that take in their upstream's later changes, and a CLI session that shows the whole conversation.
