@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { rfbFilter, wsAccept, wsFrame, wsReader } from '../src/rfb.mjs'
-import { SUSPECT_TEXT, labelOf, pageKey, providerOf, regionOf, suspectShows } from '../src/checks.mjs'
+import { SUSPECT_TEXT, hitPoint, labelOf, pageKey, providerOf, regionOf, suspectShows } from '../src/checks.mjs'
 import { abiString, agentIdFromProofHeader, snapshotRow } from '../src/identity.mjs'
 import { SAVED_MAX, covers, coversCookie, filterState, renewedState } from '../src/sessions.mjs'
 import { clipAt, deadline, readLink, writeLink } from '../src/owner.mjs'
@@ -110,6 +110,11 @@ test('region: the box in page px becomes screen px below the browser bar, padded
   assert.deepEqual(r.screen, { x: 16, y: 150, w: 316, h: 81 })
   const edge = regionOf({ frames: [{ provider: 'hCaptcha', css: { x: 1200, y: 700, w: 400, h: 400 } }], origin: { x: 0, y: 0, top: 87, side: 0, dpr: 1 } })
   assert.ok(edge.screen.x + edge.screen.w <= 1280 && edge.screen.y + edge.screen.h <= 800)
+})
+test('hit test: a box\'s centre in the viewport is tested where the document has it', () => {
+  assert.deepEqual(hitPoint(1050, 355.5, { pageX: 0, pageY: 417 }), { x: 1050, y: 773 })
+  assert.deepEqual(hitPoint(250, 232, { pageX: 0, pageY: 600 }), { x: 250, y: 832 })
+  assert.deepEqual(hitPoint(40, 50, {}), { x: 40, y: 50 })
 })
 test('lookalikes: phrases of human checks, not ordinary text', () => {
   for (const t of ['Verify you are human', 'Are you a robot?', '请拖动滑块完成验证', '人机验证', 'Press & Hold']) assert.match(t, SUSPECT_TEXT)

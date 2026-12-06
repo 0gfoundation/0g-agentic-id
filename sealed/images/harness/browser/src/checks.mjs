@@ -35,7 +35,7 @@ let chain = Promise.resolve()
 export function scanChecks(tab) { const r = chain.then(() => scanOnce(tab)); chain = r.catch(() => {}); return r }
 
 // -> { targetId (the tab), url, host, known (a provider frame is on the page), passed (a response token is there),
-//      frames: [{ provider, css: {x,y,w,h}, waits }] (boxes on show, the ones waiting for a person first,
+//      frames: [{ provider, css: {x,y,w,h}, node (its backendNodeId), waits }] (boxes on show, the ones waiting for a person first,
 //      then the largest), origin }
 async function scanOnce(tab) {
   const c = await cdp(); const p = await c.page(tab); const s = p.sessionId
@@ -77,6 +77,7 @@ async function scanOnce(tab) {
     }
     // On show: a box of real size, in the viewport, on top (a hit test at its centre lands on it).
     const m = await c.call('Page.getLayoutMetrics', {}, s); const vp = m.cssVisualViewport || m.layoutViewport
+    const scrolled = m.cssLayoutViewport || m.layoutViewport || {}
     for (const f of found) {
       let q; try { q = (await c.call('DOM.getBoxModel', { backendNodeId: f.backendNodeId }, s)).model.border } catch { continue }
       const xs = [q[0], q[2], q[4], q[6]]; const ys = [q[1], q[3], q[5], q[7]]
@@ -84,9 +85,9 @@ async function scanOnce(tab) {
       if (r.w < 30 || r.h < 30) continue
       const cx = r.x + r.w / 2; const cy = r.y + r.h / 2
       if (cx < 0 || cy < 0 || cx > vp.clientWidth || cy > vp.clientHeight) continue
-      let hit; try { hit = await c.call('DOM.getNodeForLocation', { x: Math.round(cx), y: Math.round(cy), includeUserAgentShadowDOM: true, ignorePointerEventsNone: true }, s) } catch { continue }
+      let hit; try { hit = await c.call('DOM.getNodeForLocation', { ...hitPoint(cx, cy, scrolled), includeUserAgentShadowDOM: true, ignorePointerEventsNone: true }, s) } catch { continue }
       if (hit.backendNodeId !== f.backendNodeId && hit.frameId !== f.childFrame) continue
-      out.frames.push({ provider: f.provider, css: r, waits: f.provider === 'Cloudflare' ? await showsCheckbox(c, s, f) : true })
+      out.frames.push({ provider: f.provider, css: r, node: f.backendNodeId, waits: f.provider === 'Cloudflare' ? await showsCheckbox(c, s, f) : true })
     }
     out.frames.sort((a, b) => b.waits - a.waits || b.css.w * b.css.h - a.css.w * a.css.h)
     if (out.frames.length) {
@@ -99,6 +100,11 @@ async function scanOnce(tab) {
   }
   return out
 }
+// The box model is in viewport coordinates; the hit test takes the document's, so the
+// page's scroll offset is added (12-05: on a page scrolled by 417 px the test missed every
+// box, and a check scrolled into view counted as hidden).
+export const hitPoint = (x, y, viewport) => ({ x: Math.round(x + (viewport.pageX || 0)), y: Math.round(y + (viewport.pageY || 0)) })
+
 // A Cloudflare widget's checkbox, on show: read in the widget's own frame
 // (its target, or its document when it shares the page's process), closed
 // shadow roots too. One that cannot be read counts as waiting, as any other box.

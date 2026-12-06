@@ -15,7 +15,7 @@
 - **整个浏览器**，用于 owner 要亲自操作的步骤：用 owner 自己的账号登录、付款、无法只交验证框的验证。交出时 agent 的标签页在最前面（owner 登录时是该网站的那个标签页）。owner 点 Done 之前 agent 的工具暂停。这个暂停是 agent 浏览器服务自己的：agent 的 shell 仍能连到 Chromium 的 DevTools 端口。
 - **保存的登录。** 每个新的浏览器上下文都带着它们。owner 的网页登录由 sealed 保存，重启、换新 sandbox 后都还在（[CREDENTIALS.zh.md](../../../CREDENTIALS.zh.md#网页登录)）：agent 把自己的登录存进去（`browser_session_save <名字>`），或者 owner 用 `0g-agentdna cred <agent> connect <名字> site=<域名>` 登录：在 owner 自己电脑上的浏览器里登录，CLI 把它对这些网站的登录状态加密给 agent 后交给 sealed（本服务收到 sealed 的 `browser_saved` 后装上）；或者在待命页上登录。保存的登录会保持最新：每 5 分钟（`BROWSER_LIVE_RENEW_MS`）和本服务停止前，网站改过的登录（比如轮换了 token）会更新到 sealed。保存的登录只留浏览器会发给这些网站的 cookie（包括上级域名的域 cookie，比如 `app.slack.com` 的 `.slack.com`）和看起来与登录有关的 localStorage 项，在 sealed 的 16 KiB 以内（Supabase 控制台的一次登录：浏览器里 124 KB，保存下来不到 6 KB）。超过上限时，与登录无关的 cookie 也会去掉，直到放得下：先去掉页面脚本设置的统计、广告、同意弹窗 cookie 和 CDN 的 cookie，再去掉页面脚本设置的其他 cookie，有效期最长的先去；其余 HttpOnly 的 cookie（不论名字：`sentrysid` 就是 Sentry 自己的登录）和名字像登录的 cookie 一定保留（Databricks 注册后浏览器里有它的 60 个 cookie，超过上限；其中 37 个是统计类的，只留另外 23 个，agent 重启后仍是登录状态）。其他网站的登录只保存在当前 sandbox 里。
 
-屏幕是只监听本机的 TigerVNC X 服务器；owner 的页面用 noVNC 播放它，中间有一层过滤：交验证框时只放行框内的指针事件和框内的画面更新，丢掉按键和剪贴板。没有 X 服务器时，页面退回轮询截图。
+屏幕是只监听本机的 TigerVNC X 服务器；owner 的页面用 noVNC 播放它，中间有一层过滤：交验证框时只放行框内的指针事件和框内的画面更新，丢掉按键和剪贴板。没有 X 服务器时，页面退回轮询截图。owner 在屏幕上接手期间，页面按窗口本身的大小排版：agent 用 `browser_resize` 设的尺寸在交接结束后恢复；重新排版后落到视野外的验证框会被滚动进视野。
 
 ## 工具
 

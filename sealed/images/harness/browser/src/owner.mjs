@@ -11,7 +11,7 @@ import net from 'node:net'
 import { dirname, join } from 'node:path'
 import { AGENT_PUBLIC_URL, AWAY_MS, HANDOFF_MS, OWNER_LINK_MS, ROUTE, STATE_DIR, VNC_PORT, WATCHING_MS, log, sleep, withTimeout } from './config.mjs'
 import { ASSETS } from './assets.mjs'
-import { cdp } from './cdp.mjs'
+import { cdp, inWorld } from './cdp.mjs'
 import { pageKey, record, regionOf, scanChecks } from './checks.mjs'
 import { agentInfo } from './identity.mjs'
 import { input } from './input.mjs'
@@ -132,13 +132,62 @@ async function showTab(targetId) {
   } catch (err) { log(`cannot bring the tab to the front: ${err.message}`); return targetId || '' }
 }
 
+// While the owner has the browser on the live view, the page is laid out at the
+// window's own size. The agent may have set another (browser_resize: a device-metrics
+// override), and the live view shows the window: at another size the page is cut off
+// or leaves part of the window empty, and a box's place on the screen no longer
+// follows from its place on the page (12-05: on a page set to 1440×900 in the
+// 1280×800 window, the box shown was the field above the check). A session that set
+// an override and clears it ends every session's override (Chromium), so this sets
+// one at the page's present size first. h.viewport keeps the agent's size for the end.
+const viewSize = async (c, s) => {
+  const { frameTree } = await c.call('Page.getFrameTree', {}, s)
+  return inWorld(c, s, frameTree.frame.id, async (ctx) => (await c.call('Runtime.evaluate', { expression: '({w:innerWidth,h:innerHeight})', contextId: ctx, returnByValue: true }, s)).result.value)
+}
+async function atWindowSize(h) {
+  if (!VNC) return false
+  try {
+    const c = await cdp(); const p = await c.page(h.tab)
+    const before = await viewSize(c, p.sessionId)
+    await c.call('Emulation.setDeviceMetricsOverride', { width: before.w, height: before.h, deviceScaleFactor: 0, mobile: false }, p.sessionId)
+    await c.call('Emulation.clearDeviceMetricsOverride', {}, p.sessionId)
+    const after = await viewSize(c, p.sessionId)
+    if (before.w === after.w && before.h === after.h) return false
+    h.viewport = before
+    log(`the page at the window's size (${after.w}×${after.h}, the agent's ${before.w}×${before.h}) while the owner has it`)
+    return true
+  } catch (err) { log(`cannot lay the page out at the window's size: ${err.message}`); return false }
+}
+// The agent's size back, set by this server's session: Playwright skips a size it
+// believes the page already has, and a later browser_resize of the agent's wins. It
+// lasts while this server's DevTools connection does (Chromium drops a session's
+// override when the session goes).
+async function agentSizeBack(h) {
+  if (!h.viewport) return
+  try {
+    const c = await cdp(); const p = await c.page(h.tab)
+    await c.call('Emulation.setDeviceMetricsOverride', { width: h.viewport.w, height: h.viewport.h, deviceScaleFactor: 0, mobile: false }, p.sessionId)
+  } catch (err) { log(`cannot give the page the agent's size ${h.viewport.w}×${h.viewport.h} back: ${err.message}`) }
+}
+// After the page was laid out again, its box: scrolled into view when it left it, and found again.
+async function reframe(h, node) {
+  try {
+    const c = await cdp(); const p = await c.page(h.tab)
+    if (node) await c.call('DOM.scrollIntoViewIfNeeded', { backendNodeId: node }, p.sessionId).catch(() => {})
+    const f = await withTimeout(scanChecks(h.tab), 8000)
+    if (f.frames.length) Object.assign(h.check, regionOf(f))
+  } catch {}
+}
+
 export async function startCheck(f) {
   if (live()) return current
   await ensureOwnerLink()
   const tab = await showTab(f.targetId)
   if (live()) return current
   const h = { id: ++seq, mode: 'check', tab, host: f.host, startedAt: Date.now(), expires: Date.now() + HANDOFF_MS, done: false, check: { startUrl: f.url, version: 1, ...regionOf(f) } }
-  current = h; pushState()
+  current = h
+  if (await atWindowSize(h)) await reframe(h, f.frames[0]?.node)
+  pushState()
   log(`${h.check.provider} check on ${h.host}: handed to the owner box-only${watching() ? ' (owner watching)' : ''}`)
   record({ kind: 'box', event: 'start', host: h.host, provider: h.check.provider, url: f.url, watching: watching() })
   watchCheck(h)
@@ -174,7 +223,9 @@ export async function startFull(reason, host, extra = {}, tab = '') {
   const shown = await showTab(tab)
   if (live()) throw busy()
   const h = { id: ++seq, mode: 'full', tab: shown, host, reason: String(reason || '').slice(0, 300), startedAt: Date.now(), expires: Date.now() + HANDOFF_MS, done: false, ...extra }
-  current = h; pushState()
+  current = h
+  await atWindowSize(h)
+  pushState()
   const tick = () => { if (current !== h || h.done) return; if (live()) setTimeout(tick, deadline(h) - Date.now() + 500); else finish(h, timedOut(h)) }
   setTimeout(tick, Math.min(AWAY_MS, HANDOFF_MS) + 500)
   log(`whole browser on ${host}: handed to the owner${watching() ? ' (owner watching)' : ''}`)
@@ -192,7 +243,8 @@ export function finish(h, outcome, why) {
   record({ kind: h.mode === 'check' ? 'box' : 'full', event: 'end', host: h.host, provider: h.check?.provider, outcome, why, secs: Math.round((h.doneAt - h.startedAt) / 1000) })
   pushState()
   setTimeout(() => { if (current === h) closeViewers() }, 2500) // the page shows the outcome first
-  for (const w of waiters.splice(0)) w()
+  // The agent's page size is back before a wait of the agent's returns.
+  agentSizeBack(h).finally(() => { for (const w of waiters.splice(0)) w() })
   if (h.onEnd) Promise.resolve().then(() => h.onEnd(outcome)).catch((err) => log(`after the hand-off: ${err.message}`))
 }
 
