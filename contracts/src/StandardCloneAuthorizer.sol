@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import {IERC165} from "@openzeppelin/contracts/utils/introspection/IERC165.sol";
+
 import {ICloneAuthorizer} from "./interfaces/ICloneAuthorizer.sol";
+import {ICloneMergeAuthorizer} from "./interfaces/ICloneMergeAuthorizer.sol";
 
 interface IERC721OwnerOf {
     function ownerOf(uint256 tokenId) external view returns (address);
@@ -33,8 +36,17 @@ error StdCloneAuthNotSeller(address caller, uint256 sourceAgentId, address selle
 ///         is honored only while that grantor still owns the source (dormant
 ///         when the token changes hands, revives if the grantor re-acquires).
 ///
+///         The same grant is the merge switch (ICloneMergeAuthorizer): a
+///         clone receives its source's later versions while its current
+///         owner holds an effective grant. Grants are per wallet, so a clone
+///         that changes hands needs a grant for its new owner.
+///
 ///         Not upgradeable, no owner, no privileged roles.
-contract StandardCloneAuthorizer is ICloneAuthorizer {
+contract StandardCloneAuthorizer is ICloneAuthorizer, ICloneMergeAuthorizer, IERC165 {
+    /// @notice Version of this contract. 1.1.0 adds canMerge + ERC-165; the
+    ///         first deployment (no VERSION getter) is 1.0.0.
+    string public constant VERSION = "1.1.0";
+
     /// @notice The AgenticID deployment whose token owners act as sellers.
     IERC721OwnerOf public immutable agenticId;
 
@@ -88,10 +100,31 @@ contract StandardCloneAuthorizer is ICloneAuthorizer {
         address caller,
         bytes calldata /* data */
     ) external view returns (bool) {
-        address grantor = _grantors[sourceAgentId][targetOwner];
-        return grantor != address(0)
-            && caller == targetOwner
-            && agenticId.ownerOf(sourceAgentId) == grantor;
+        return caller == targetOwner && _granted(sourceAgentId, targetOwner);
+    }
+
+    /// @inheritdoc ICloneMergeAuthorizer
+    /// @dev Allowed iff the clone's current owner holds a grant from the
+    ///      source's current owner — the same answer `canClone` gives that
+    ///      owner cloning for themself.
+    function canMerge(uint256 sourceAgentId, uint256, /* cloneAgentId */ address cloneOwner)
+        external
+        view
+        returns (bool)
+    {
+        return _granted(sourceAgentId, cloneOwner);
+    }
+
+    /// @inheritdoc IERC165
+    function supportsInterface(bytes4 interfaceId) external pure returns (bool) {
+        return interfaceId == type(ICloneMergeAuthorizer).interfaceId
+            || interfaceId == type(ICloneAuthorizer).interfaceId
+            || interfaceId == type(IERC165).interfaceId;
+    }
+
+    function _granted(uint256 sourceAgentId, address buyer) private view returns (bool) {
+        address grantor = _grantors[sourceAgentId][buyer];
+        return grantor != address(0) && agenticId.ownerOf(sourceAgentId) == grantor;
     }
 
     function _requireSeller(uint256 sourceAgentId) private view returns (address seller) {

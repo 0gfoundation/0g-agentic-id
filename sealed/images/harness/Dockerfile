@@ -7,8 +7,8 @@
 # The image is base and the loader (cmd/loader) only: debian-slim, node,
 # python3 (an interpreter hosted MCP services may name; sealed's network
 # adapter for it is built into sealed), a browser for the owner's agent
-# (Chromium, the Playwright MCP server and sealed-browser-mcp, which the owner
-# turns on in the agent's settings), ca-certificates (chain RPC + 0G storage +
+# (Chromium, the Playwright MCP server, TigerVNC and sealed-browser-mcp, which
+# the owner turns on in the agent's settings), ca-certificates (chain RPC + 0G storage +
 # router TLS), git and procps (the adapter's orphan sweep), poppler-utils
 # (pdftotext, for uploaded PDFs), 0g-storage-client, and /loader. It carries no sealed program and no harness package
 # (sealed/LAYERS.md §2): the loader reads the trust registry's sealed list on
@@ -93,10 +93,7 @@ RUN V=$(go list -m -f '{{.Version}}' github.com/0gfoundation/0g-storage-client) 
 
 # Stage 2 — the sealed program and the loader. Only the loader goes into the
 # image; the sealed program is exported and published (see the top of this
-# file), and the loader downloads it by hash. sealed is built with the
-# harnessonly tag: the 0g-harness adapter is the only one in it
-# (adapters_harnessonly.go); the other frameworks' images build it without
-# the tag, and run it as PID 1.
+# file), and the loader downloads it by hash.
 FROM golang:1.24-alpine AS bootstrap-builder
 WORKDIR /app
 COPY go.mod go.sum ./
@@ -104,7 +101,7 @@ RUN go mod download
 COPY *.go ./
 COPY internal/ ./internal/
 COPY cmd/ ./cmd/
-RUN CGO_ENABLED=0 GOOS=linux go build -tags harnessonly -ldflags="-s -w" -o bootstrap . \
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o bootstrap . \
  && CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o loader ./cmd/loader \
  && echo "sealed program sha256 $(sha256sum bootstrap | cut -d' ' -f1)"
 
@@ -125,9 +122,9 @@ RUN CGO_ENABLED=0 GOOS=linux go build -tags harnessonly -ldflags="-s -w" -o boot
 # (@0gfoundation/0g-harness@<version>).
 #
 # The build then checks the one thing the package must agree on with the
-# sealed binary: its 0g-harness version is the version whitelist.go records in
-# every 0g-harness agent's chain-tracked framework role (its last entry,
-# whitelistMax). A mismatch fails the build, not a boot.
+# sealed binary: its 0g-harness version is the last entry whitelist.go records
+# (whitelistMax, the version the agent doc names). A mismatch fails the build,
+# not a boot.
 #
 # The package is the installed directory as a deterministic tar (names
 # sorted, owner 0, mtime 0, hard links stored as files, gzip without a
@@ -136,7 +133,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -tags harnessonly -ldflags="-s -w" -o boot
 # fails the build.
 FROM debian:13-slim AS harness-package
 ARG NODE_VERSION=24.22.3
-ARG HARNESS_REF=https://codeload.github.com/0gfoundation/0g-harness/tar.gz/f2fe0ee78827bd2af9fc6dd39c27d5b715d18016
+ARG HARNESS_REF=https://codeload.github.com/0gfoundation/0g-harness/tar.gz/ce9ec1d0a60172ca1bdd4035b49115a987010fa4
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl xz-utils python3 make g++ \
  && rm -rf /var/lib/apt/lists/*
@@ -150,7 +147,7 @@ RUN npm install -g --no-fund --no-audit "${HARNESS_REF}" \
  && test -f "$H/bin/0g-harness.mjs" \
  && GOT="$(node -p "require('$H/package.json').version")" \
  && WANT="$(sed -n '/supportedVersions = \[\]string{/,/^}/p' /tmp/harness-whitelist.go | grep -oE '"[^"]+"' | tail -1 | tr -d '"')" \
- && if [ -z "$WANT" ] || [ "$GOT" != "$WANT" ]; then echo "installed 0g-harness $GOT but whitelist.go records $WANT in the framework role" >&2; exit 1; fi \
+ && if [ -z "$WANT" ] || [ "$GOT" != "$WANT" ]; then echo "installed 0g-harness $GOT but whitelist.go records $WANT" >&2; exit 1; fi \
  && echo "packaging 0g-harness $GOT with DSH $(node -p "require('$H/node_modules/@deepseek-ai/dsh-agent/package.json').version")" \
  && if [ -n "$(find "$H" ! -type d ! -type f ! -type l)" ]; then echo "the package holds an entry that is not a directory, file or link" >&2; exit 1; fi \
  && if [ -n "$(find "$H" -type l -lname '/*')" ]; then echo "the package holds a link with an absolute target" >&2; exit 1; fi \
@@ -207,22 +204,30 @@ RUN curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-l
  && node --version && npm --version
 
 # The owner's agent's browser, off until the owner lists it in the agent's
-# settings (others.mcpServers, see images/harness/browser-mcp.mjs): Debian's
+# settings (others.mcpServers, see images/harness/browser/README.md): Debian's
 # Chromium with Latin and CJK fonts, the Playwright MCP server at a pinned
 # version (its playwright and playwright-core are pinned exactly by it; no
-# browser download, it drives /usr/bin/chromium), and sealed-browser-mcp,
-# which starts it headless behind sealed's credential proxy. Root's, like the
-# rest of /usr: the agent can run them, not change them.
+# browser download, it drives /usr/bin/chromium), TigerVNC's X server (the
+# screen the owner's standby page streams, on loopback), and
+# sealed-browser-mcp (images/harness/browser), which runs them behind
+# sealed's credential proxy and hands human checks and logins to the owner.
+# Root's, like the rest of /usr: the agent can run them, not change them.
 ARG PLAYWRIGHT_MCP_VERSION=0.0.84
 RUN apt-get update \
- && apt-get install -y --no-install-recommends chromium fonts-liberation fonts-noto-cjk \
+ && apt-get install -y --no-install-recommends chromium fonts-liberation fonts-noto-cjk tigervnc-standalone-server \
  && rm -rf /var/lib/apt/lists/* \
  && chromium --version \
+ && test -x /usr/bin/Xtigervnc && command -v xkbcomp \
  && PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install -g --no-fund --no-audit "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}" \
  && test "$(node -p "require('/usr/local/lib/node_modules/@playwright/mcp/package.json').version")" = "${PLAYWRIGHT_MCP_VERSION}" \
  && command -v playwright-mcp
-COPY images/harness/browser-mcp.mjs /usr/local/bin/sealed-browser-mcp
-RUN chown root:root /usr/local/bin/sealed-browser-mcp && chmod 0755 /usr/local/bin/sealed-browser-mcp
+COPY images/harness/browser/src /usr/local/lib/sealed-browser-mcp/src
+COPY images/harness/browser/ui /usr/local/lib/sealed-browser-mcp/ui
+COPY images/harness/browser/vendor /usr/local/lib/sealed-browser-mcp/vendor
+RUN chown -R root:root /usr/local/lib/sealed-browser-mcp \
+ && chmod -R u=rwX,go=rX /usr/local/lib/sealed-browser-mcp \
+ && chmod 0755 /usr/local/lib/sealed-browser-mcp/src/main.mjs \
+ && ln -s /usr/local/lib/sealed-browser-mcp/src/main.mjs /usr/local/bin/sealed-browser-mcp
 
 # Where sealed installs the harness packages it runs:
 # /opt/0g-harness/<sha256 of the package>/, root's, directories 0755 and

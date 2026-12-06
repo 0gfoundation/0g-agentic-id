@@ -6,7 +6,7 @@
 // "0GSealCompact"), the /_seal/clear grammar; the body is unused and MAY be
 // empty.
 //
-// Three guards /_seal/clear does not need:
+// Two guards /_seal/clear does not need:
 //
 //   - Single flight. A compaction makes one or more model calls and can take
 //     minutes; a second request while one runs is answered 409 rather than
@@ -15,11 +15,6 @@
 //     compaction is NOT idempotent — every run is more model calls and
 //     another round of summarizing what is left — so a signed message is
 //     accepted once: a repeat inside the freshness window is refused (409).
-//   - No live turn. openclaw's compaction aborts a running turn in the
-//     session, so while a turn on the synthesized responses door is queued
-//     or running, the request is refused (409) instead of killing the task —
-//     and, the other way round, a turn sent to that door while a compaction
-//     runs is refused (409) rather than admitted into it (admitSynthTurn).
 //
 // The compaction is detached from the request's cancellation: the sandbox's
 // preview proxy caps how long a request may live (~300s on mainnet,
@@ -67,46 +62,6 @@ type compactState struct {
 	// as long as its timestamp could still pass the freshness check, so it
 	// cannot be replayed into a second compaction.
 	used map[string]int64
-}
-
-// busy reports whether any turn on the synthesized responses door is queued
-// or running. No turn can be created while handleCompact checks this and
-// claims the slot: both hold compact.mu, and admitSynthTurn is the only way a
-// turn record is made. The one blind spot is eviction — the hub keeps the
-// last synthMaxRecords turns, so a still-running turn is missed only if that
-// many newer turns were created while it ran.
-func (h *synthHub) busy() bool {
-	h.mu.Lock()
-	recs := make([]*synthRecord, 0, len(h.byID))
-	for _, rec := range h.byID {
-		recs = append(recs, rec)
-	}
-	h.mu.Unlock()
-	for _, rec := range recs {
-		rec.mu.Lock()
-		status := rec.status
-		rec.mu.Unlock()
-		if status == "queued" || status == "in_progress" {
-			return true
-		}
-	}
-	return false
-}
-
-// admitSynthTurn creates a synthesized-door turn record unless a compaction
-// is running. It takes the compaction lock, the same one handleCompact holds
-// across its busy() check and claiming the slot, so the two admissions are
-// atomic with respect to each other: whichever comes first, the other is
-// refused, and a compaction never starts under a turn it would abort.
-func (s *Server) admitSynthTurn() (*synthRecord, bool) {
-	s.compact.mu.Lock()
-	defer s.compact.mu.Unlock()
-	if s.compact.running {
-		return nil, false
-	}
-	rec := s.synth.create()
-	rec.scrub = s.scrubBytes
-	return rec, true
 }
 
 // SetCompact installs the applier. Late-bound like the settings appliers.
@@ -175,16 +130,6 @@ func (s *Server) handleCompact(w http.ResponseWriter, r *http.Request) {
 	if s.compact.running {
 		s.compact.mu.Unlock()
 		http.Error(w, "a compaction is already running", http.StatusConflict)
-		return
-	}
-	// Never under a live turn: openclaw's sessions.compact ABORTS an active
-	// run in the session (interruptSessionRunIfActive), so compacting now
-	// would silently kill the owner's task. A turn on this door is one the
-	// proxy tracks; 0g-harness (native door) queues its compaction behind the
-	// turn itself instead, so nothing is tracked here for it.
-	if s.synth != nil && s.synth.busy() {
-		s.compact.mu.Unlock()
-		http.Error(w, "a turn is in progress; wait for it to finish (or interrupt it), then compact", http.StatusConflict)
 		return
 	}
 	if s.compact.used == nil {

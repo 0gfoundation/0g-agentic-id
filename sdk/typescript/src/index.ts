@@ -34,10 +34,10 @@ export { makeAgentClient } from './AgentClient';
 export type {
   AgentClient, AgentServiceEntry, AgentRoute, ChatMessage, ChatCompletion, AgentTask,
   AgentActivityInfo, AgentActivityStop, AgentActivityDetail, AgentStep, AgentStepText, AgentStepToolCall, AgentTurnSteps, AgentCommandOutput, HarnessTaskSteps, AgentTaskInfo, AgentTaskStop, AgentInbox, AgentInboxMessage, AgentSchedule, AgentEvent,
-  ChatImage, ChatNotice, UploadedFile, SteerResult, AgentSession, SessionPromptResult, HarnessTask, HarnessTaskState, HarnessTaskRecord, HarnessTaskSummary, HarnessTaskFeedEvent, CreateTaskOptions, TaskInputResult, SteerState, AgentFile, AgentFileDir,
+  ChatImage, ChatNotice, UploadedFile, SteerResult, AgentSession, AgentSessionMessage, AgentSessionMessages, SessionPromptResult, HarnessTask, HarnessTaskState, HarnessTaskRecord, HarnessTaskSummary, HarnessTaskFeedEvent, CreateTaskOptions, TaskInputResult, SteerState, AgentFile, AgentFileDir,
 } from './AgentClient';
 export { mcpServices, withImages } from './AgentClient';
-export { defaultIData, DEFAULT_PERSONA_INFERENCE, deploymentFactsOf, needsDefaultSettings, storeDefaultSettings } from './AttestorClient';
+export { AGENT_FRAMEWORK, defaultIData, DEFAULT_PERSONA_INFERENCE, deploymentFactsOf, needsDefaultSettings, storeDefaultSettings } from './AttestorClient';
 export type { DeploymentFacts } from './AttestorClient';
 export type { DefaultIDataParams } from './AttestorClient';
 export type { AgenticIDConfig as AgentDNAConfig, AgenticIDConfig, CredentialMarkRecord } from './context';
@@ -83,12 +83,15 @@ export {
   credentialPlaintext,
   modelKeyName,
   MODEL_KEY_PREFIX,
+  webLoginSite,
+  MAX_WEB_LOGIN_SITES,
   CREDENTIALS_DOMAIN_NAME,
   CREDENTIALS_DOMAIN_VERSION,
 } from './Credentials';
 export type {
   CredentialSigner,
   CredentialMCP,
+  CredentialBrowser,
   CredentialInput,
   CredentialDefinition,
   CredentialDocument,
@@ -128,6 +131,9 @@ export {
 export type { BuildServeProofHashParams, BuildServeProofSigningHashParams, ServeProofLayers } from './ServeProof';
 export { TRUST_KINDS, trustRegistryOf, isListed, listedHashes } from './TrustRegistry';
 export type { TrustKind } from './TrustRegistry';
+// ── Clone upstream merge (docs/clone-merge.md) ──
+export { MERGED_ROLES, MERGE_END_STATES, UPSTREAM_ROLE, mergeEnded, mergeStatusOf, mergedRoleHashes, upstreamDigest, upstreamRecordOf } from './UpstreamMerge';
+export type { MergeState, MergeStatus, UpstreamInfo } from './UpstreamMerge';
 export { taskHashOf, requestUriOf, requestUriCandidates } from './taskHash';
 
 // ── Types ──

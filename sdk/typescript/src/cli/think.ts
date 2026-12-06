@@ -17,6 +17,7 @@ export interface ThinkDeps {
   perMessage: boolean;
   /** This CLI session: `thinking` is the level its messages carry. */
   session: { thinking?: ThinkingLevel };
+  /** LEGACY(framework-migration): read only for the prime-agent note in thinkCommand. */
   framework?: string;
   /** The level saved in the owner's settings document (an owner signature). */
   readSaved(): Promise<string | undefined>;
@@ -51,5 +52,6 @@ export async function thinkCommand(arg: string | undefined, d: ThinkDeps): Promi
   // the agent was never given. Where it applies is said by the write.
   if ((await d.writeSaved(level)) !== level) return;
   d.session.thinking = level;
+  // LEGACY(framework-migration): prime-agent also takes the level per message.
   if (d.framework === 'prime-agent') d.out('  this framework also takes it per message, so your next message uses it already\n');
 }

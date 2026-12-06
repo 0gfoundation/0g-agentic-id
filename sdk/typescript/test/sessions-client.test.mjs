@@ -54,3 +54,50 @@ test('sessions: list, create, one, prompt, cancel hit their routes', async () =>
     srv.closeAllConnections?.(); srv.close();
   }
 });
+
+test('sessionMessages: a page of the conversation, cleaned for the terminal with line breaks kept; null from a runtime without the route', async () => {
+  const seen = [];
+  const srv = createServer((req, res) => {
+    seen.push(req.url);
+    if (req.url.startsWith('/v1/sessions/sess-old/')) { res.writeHead(404, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'no route for GET /v1/sessions/sess-old/messages' } })); }
+    // An older sealed: the path is not among the endpoints it forwards (Go's NotFound).
+    if (req.url.startsWith('/v1/sessions/sess-oldsealed/')) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('404 page not found\n'); }
+    if (req.url.startsWith('/v1/sessions/sess-gone/')) { res.writeHead(404, { 'content-type': 'application/json' }); return res.end(JSON.stringify({ error: { message: 'no session sess-gone', code: 'not_found' } })); }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (req.url.includes('tools=1')) {
+      return res.end(JSON.stringify({ object: 'list', session: 'owner-chat', has_more: false, data: [
+        { seq: 6, role: 'tool', at: 1700000003, turn: 1, tool: 'mcp__browser__browser_navigate\u001b[2J', arguments: { text: '{"url":"https://e.com"}', chars: 22 }, result: { text: 'Example\r\nDomain\u001b[31m', chars: 15, truncated: true, is_error: false } },
+        { seq: 7, role: 'tool', turn: 1, tool: 'bash', arguments: { text: '{"command":"false"}', chars: 19 }, result: { text: 'exit 1', chars: 6, is_error: true } },
+        { seq: 8, role: 'tool', turn: 1, tool: 'bash', arguments: { text: '{"command":"sleep 9"}', chars: 21 } },
+      ] }));
+    }
+    res.end(JSON.stringify({ object: 'list', session: 'owner-chat', has_more: true, data: [
+      { seq: 5, role: 'user', at: 1700000001, turn: 1, text: 'find\u001b[31m three\r\nsandboxes', chars: 22 },
+      { seq: 10, role: 'assistant', at: 1700000009, turn: 1, text: 'E2B\nDaytona\u0007', chars: 12 },
+      { seq: 11, role: 'system', text: 'not a message' },
+    ] }));
+  });
+  await new Promise((r) => srv.listen(0, r));
+  try {
+    const c = makeAgentClient({ base: `http://127.0.0.1:${srv.address().port}`, services: [], routes: HARNESS, token: 't' });
+    const page = await c.sessionMessages('owner-chat', { limit: 6, before: 40, maxChars: 100 });
+    assert.equal(page.session, 'owner-chat');
+    assert.equal(page.has_more, true);
+    assert.deepEqual(page.data.map((m) => [m.seq, m.role, m.text]), [[5, 'user', 'find three\nsandboxes'], [10, 'assistant', 'E2B\nDaytona ']]);
+    assert.equal(seen[0], '/v1/sessions/owner-chat/messages?limit=6&before=40&max_chars=100');
+    // With tools: each call where it was made, its fields cleaned; a call with no result yet has none.
+    const tools = await c.sessionMessages('owner-chat', { tools: true });
+    assert.equal(seen[1], '/v1/sessions/owner-chat/messages?tools=1');
+    assert.deepEqual(tools.data, [
+      { seq: 6, role: 'tool', text: '', chars: 0, at: 1700000003, turn: 1, tool: 'mcp__browser__browser_navigate', arguments: { text: '{"url":"https://e.com"}', chars: 22 }, result: { text: 'Example\nDomain', chars: 15, truncated: true, is_error: false } },
+      { seq: 7, role: 'tool', text: '', chars: 0, turn: 1, tool: 'bash', arguments: { text: '{"command":"false"}', chars: 19 }, result: { text: 'exit 1', chars: 6, is_error: true } },
+      { seq: 8, role: 'tool', text: '', chars: 0, turn: 1, tool: 'bash', arguments: { text: '{"command":"sleep 9"}', chars: 21 } },
+    ]);
+    assert.equal(await c.sessionMessages('sess-old'), null);
+    assert.equal(await c.sessionMessages('sess-oldsealed'), null);
+    await assert.rejects(c.sessionMessages('sess-gone'), /HTTP 404: .*no session/);
+    await assert.rejects(async () => c.sessionMessages('../x'), /not a session id/);
+  } finally {
+    srv.closeAllConnections?.(); srv.close();
+  }
+});

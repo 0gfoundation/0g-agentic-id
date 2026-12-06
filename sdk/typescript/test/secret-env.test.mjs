@@ -590,78 +590,85 @@ test('no key: a keyless reset needs no seal, and a resume signs an empty payload
   });
 });
 
-// ── image resolution: the row's framework wins over the default snapshot ────
+// ── image resolution: every agent runs on 0g-harness ─────────────────────────
 
-test('a bare reset resolves the sealed image from the deployment row', async () => {
-  const config = {
-    sandbox_snapshot: '0g-sealed',
-    secret_env_scheme: SECRET_ENV_SCHEME,
-    frameworks: [
-      { name: 'openclaw' },
-      { name: 'prime-agent', image: '0g-sealed-prime' },
-    ],
-  };
-  await withAttestor({ config, rowFramework: 'prime-agent' }, async (a) => {
+const HARNESS_CONFIG = {
+  sandbox_snapshot: '0g-sealed',
+  secret_env_scheme: SECRET_ENV_SCHEME,
+  frameworks: [{ name: '0g-harness', image: '0g-sealed-harness' }],
+};
+
+// LEGACY(framework-migration): an agent recorded on a retired framework is
+// reset onto 0g-harness, which converts it at that boot, and the reset
+// records 0g-harness on its row.
+test('a reset of an agent on a retired framework signs the 0g-harness image and names 0g-harness', async () => {
+  await withAttestor({ config: HARNESS_CONFIG, rowFramework: 'prime-agent' }, async (a) => {
     const { c, signed } = client(a.port);
     await c.lifecycle('reset', { sealId: SEAL_ID, apiKey: KEY });
-    assert.equal(
-      JSON.parse(signed[0]).payload.snapshot,
-      '0g-sealed-prime',
-      'a prime agent must not be reset onto the default (openclaw) image',
-    );
-    assert.ok(a.hits.some((h) => h.startsWith(`/deployment/${SEAL_ID}`)), 'the row was consulted');
+    assert.equal(JSON.parse(signed[0]).payload.snapshot, '0g-sealed-harness');
+    assert.equal(a.posts.at(-1).body.framework, '0g-harness');
+    // A resume runs the container it has: it names no framework.
+    await c.lifecycle('start', { sealId: SEAL_ID, sandboxId: 'sb-1' });
+    assert.ok(!('framework' in a.posts.at(-1).body));
   });
 });
 
-test('an explicit framework wins over the row', async () => {
+// LEGACY(framework-migration): an attestor before 0.6.0 still offers the
+// retired frameworks, and its sealed cannot convert an agent: a create of an
+// agent recorded on one keeps it on that framework's image, as before 0.6.0.
+test('from an attestor before 0.6.0, a create keeps an agent on its retired framework', async () => {
   const config = {
-    sandbox_snapshot: '0g-sealed',
-    secret_env_scheme: SECRET_ENV_SCHEME,
-    frameworks: [{ name: 'hermes', image: '0g-sealed-hermes' }, { name: 'prime-agent', image: '0g-sealed-prime' }],
+    ...HARNESS_CONFIG,
+    frameworks: [{ name: 'openclaw', image: '0g-sealed-v050' }, { name: '0g-harness', image: '0g-sealed-harness-v050' }],
   };
-  await withAttestor({ config, rowFramework: 'prime-agent' }, async (a) => {
+  await withAttestor({ config, rowFramework: 'openclaw' }, async (a) => {
     const { c, signed } = client(a.port);
-    await c.lifecycle('reset', { sealId: SEAL_ID, apiKey: KEY, framework: 'hermes' });
-    assert.equal(JSON.parse(signed[0]).payload.snapshot, '0g-sealed-hermes');
-    // The row is still read, for the settings rule (default-settings tests),
-    // but its framework does not pick the image.
+    await c.lifecycle('reset', { sealId: SEAL_ID, apiKey: KEY });
+    assert.equal(JSON.parse(signed[0]).payload.snapshot, '0g-sealed-v050');
+    assert.equal(a.posts.at(-1).body.framework, 'openclaw');
+    await c.retry({ sealId: SEAL_ID });
+    assert.equal(a.posts.at(-1).path, '/retry');
+    assert.equal(JSON.parse(signed.at(-1)).payload.snapshot, '0g-sealed-v050');
+  });
+  // An agent on 0g-harness there runs 0g-harness's image.
+  await withAttestor({ config, rowFramework: '0g-harness' }, async (a) => {
+    const { c, signed } = client(a.port);
+    await c.lifecycle('reset', { sealId: SEAL_ID, apiKey: KEY });
+    assert.equal(JSON.parse(signed[0]).payload.snapshot, '0g-sealed-harness-v050');
+    assert.equal(a.posts.at(-1).body.framework, '0g-harness');
+  });
+  // From a 0.6.0 attestor (0g-harness alone) a retry reads no row.
+  await withAttestor({ config: HARNESS_CONFIG, rowFramework: 'openclaw', rowStatus: 500 }, async (a) => {
+    const { c, signed } = client(a.port);
+    await c.retry({ sealId: SEAL_ID });
+    assert.equal(JSON.parse(signed.at(-1)).payload.snapshot, '0g-sealed-harness');
   });
 });
 
-test('an unreadable deployment row refuses instead of defaulting the image', async () => {
-  const config = {
-    sandbox_snapshot: '0g-sealed',
-    secret_env_scheme: SECRET_ENV_SCHEME,
-    frameworks: [{ name: 'prime-agent', image: '0g-sealed-prime' }],
-  };
-  await withAttestor({ config, rowStatus: 500 }, async (a) => {
+test('an unreadable deployment row refuses before anything is signed', async () => {
+  await withAttestor({ config: HARNESS_CONFIG, rowStatus: 500 }, async (a) => {
     const { c, signed } = client(a.port);
     await assert.rejects(
       c.lifecycle('reset', { sealId: SEAL_ID, apiKey: KEY }),
-      /cannot read \/deployment\/.*pick the sealed image/,
+      /cannot read \/deployment\/.*check the agent's settings/,
     );
     assert.equal(signed.length, 0, 'nothing was signed');
-    // A row WITHOUT a framework is data, not a failed read: default applies.
   });
 });
 
-test('a row whose framework /config does not offer refuses instead of defaulting the image', async () => {
-  const config = {
-    sandbox_snapshot: '0g-sealed',
-    secret_env_scheme: SECRET_ENV_SCHEME,
-    frameworks: [{ name: 'openclaw' }, { name: 'dsh', image: '0g-sealed-dsh' }],
-  };
+test('an attestor that does not offer 0g-harness refuses instead of defaulting the image', async () => {
+  const config = { ...HARNESS_CONFIG, frameworks: [{ name: 'openclaw' }, { name: 'dsh', image: '0g-sealed-dsh' }] };
   await withAttestor({ config, rowFramework: '0g-harness' }, async (a) => {
     const { c, signed } = client(a.port);
     await assert.rejects(
       c.lifecycle('reset', { sealId: SEAL_ID, apiKey: KEY }),
-      /framework "0g-harness" is not offered by this attestor/,
+      /this attestor does not offer 0g-harness/,
     );
     assert.equal(signed.length, 0, 'nothing was signed');
   });
 });
 
-test('a row with no framework still gets the default image', async () => {
+test('an attestor with no frameworks list gets the default image', async () => {
   const config = { sandbox_snapshot: '0g-sealed', secret_env_scheme: SECRET_ENV_SCHEME };
   await withAttestor({ config, rowFramework: null }, async (a) => {
     const { c, signed } = client(a.port);
@@ -670,36 +677,36 @@ test('a row with no framework still gets the default image', async () => {
   });
 });
 
-// A deploy with the caller's own iData signs the image of the framework that
-// iData binds, not the default (openclaw) snapshot.
-const HERMES_IDATA = [
-  { role: 'framework', plaintext: { name: 'hermes', schema_version: 1 }, extra: {} },
+const idataBound = (name) => [
+  { role: 'framework', plaintext: { name, schema_version: 1 }, extra: {} },
   { role: 'persona', plaintext: { system_prompt: 'x', inference: { provider: '0g-compute', model: 'm' } }, extra: {} },
 ];
-const HERMES_CONFIG = {
-  sandbox_snapshot: '0g-sealed',
-  secret_env_scheme: SECRET_ENV_SCHEME,
-  frameworks: [{ name: 'openclaw' }, { name: 'hermes', image: '0g-sealed-hermes' }],
-};
 
-test("a deploy with its own iData signs the image of the iData's framework", async () => {
-  await withAttestor({ config: HERMES_CONFIG }, async (a) => {
+test("a deploy signs 0g-harness's image, with the SDK's iData or the caller's", async () => {
+  await withAttestor({ config: HARNESS_CONFIG }, async (a) => {
     const { c, signed } = client(a.port);
-    await c.deploy({ name: 'n', description: 'd', iData: HERMES_IDATA, sandbox: { apiKey: KEY } });
-    assert.equal(signed.length, 2, 'deploy canonical + create envelope');
-    assert.equal(JSON.parse(signed[1]).payload.snapshot, '0g-sealed-hermes');
-    // The same name passed as `framework` agrees and changes nothing.
-    await c.deploy({ name: 'n', description: 'd', iData: HERMES_IDATA, framework: 'hermes', sandbox: { apiKey: KEY } });
-    assert.equal(JSON.parse(signed[3]).payload.snapshot, '0g-sealed-hermes');
+    await c.deploy({ name: 'n', description: 'd', sandbox: { apiKey: KEY } });
+    // The SDK's iData is the persona seed alone: no framework entry.
+    assert.deepEqual(JSON.parse(signed[0]).i_data.map((d) => d.role), ['persona']);
+    assert.equal(JSON.parse(signed[1]).payload.snapshot, '0g-sealed-harness');
+    await c.deploy({ name: 'n', description: 'd', iData: idataBound('0g-harness'), sandbox: { apiKey: KEY } });
+    assert.equal(JSON.parse(signed[3]).payload.snapshot, '0g-sealed-harness');
   });
 });
 
-test("a deploy whose framework disagrees with its iData's binding is refused before signing", async () => {
-  await withAttestor({ config: HERMES_CONFIG }, async (a) => {
+// LEGACY(framework-migration)
+test('a deploy whose iData names another framework is refused before signing', async () => {
+  await withAttestor({ config: HARNESS_CONFIG }, async (a) => {
     const { c, signed } = client(a.port);
+    for (const name of ['hermes', 'openclaw']) {
+      await assert.rejects(
+        c.deploy({ name: 'n', description: 'd', iData: idataBound(name), sandbox: { apiKey: KEY } }),
+        new RegExp(`framework entry names "${name}"; every agent runs on 0g-harness`),
+      );
+    }
     await assert.rejects(
-      c.deploy({ name: 'n', description: 'd', iData: HERMES_IDATA, framework: 'openclaw', sandbox: { apiKey: KEY } }),
-      /framework "openclaw" disagrees with the iData's framework binding "hermes"/,
+      c.deploy({ name: 'n', description: 'd', iData: idataBound(''), sandbox: { apiKey: KEY } }),
+      /framework entry names no framework; every agent runs on 0g-harness/,
     );
     assert.equal(signed.length, 0, 'nothing was signed');
     assert.equal(a.posts.length, 0);

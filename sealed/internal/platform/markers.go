@@ -16,13 +16,10 @@ import (
 // Content generation lives in context.go (Build → PlatformContext); this
 // file owns the delivery primitive: wrapping a section in stable HTML
 // comment markers inside an agent-owned file, and stripping it back out
-// so evolution hashing sees only agent-owned bytes.
-//
-// History: these helpers started life inside the openclaw adapter
-// (toolsmd.go). Porting the second adapter (claudecode) showed the marker
-// convention is protocol-level — every adapter that injects platform
-// context into chain-tracked files must strip with the exact same rules,
-// or its round-trip breaks — so they moved here.
+// so evolution hashing sees only agent-owned bytes. The marker convention
+// is protocol-level: every adapter that injects platform context into
+// chain-tracked files must strip with the exact same rules, or its
+// round-trip breaks.
 
 const (
 	MarkerStart = "<!-- 0g-platform-injected:start -->"
@@ -39,14 +36,12 @@ const (
 //	<owner bytes, verbatim>
 //	"\n" + MarkerStart + "\n" + body + MarkerEnd + "\n"
 //
-// The historical version instead ensured a blank line before the section
-// by conditionally appending newlines to the owner content. That
-// normalization is not invertible ("abc" and "abc\n" produced the same
-// file), so StripInjected had to guess — it trimmed ALL trailing
-// newlines, silently eating the owner's final "\n" and causing one
-// guaranteed phantom-drift chain.Update per injected file on an agent's
-// first boot. The claudecode adapter's conformance tests caught this;
-// see FRAMEWORK_ADAPTER.md's port findings.
+// Conditionally appending newlines to the owner content (to ensure a
+// blank line before the section) would not be invertible ("abc" and
+// "abc\n" would produce the same file), so StripInjected would have to
+// guess — trimming ALL trailing newlines eats the owner's final "\n" and
+// causes a phantom-drift chain.Update per injected file on an agent's
+// first boot.
 //
 // Empty body → strip the existing section entirely and leave whatever
 // remains. Creates parent directories as needed.

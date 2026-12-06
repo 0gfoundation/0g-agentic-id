@@ -1289,7 +1289,7 @@ const loaderPath = "/loader"
 
 // protectedTools are the commands sealed runs by name, as root
 // (RootCommand) or as the agent (AgentCommand, Sweep).
-var protectedTools = []string{"npm", "node", "git", "uv", "0g-storage-client", "openclaw", "hermes", "pkill"}
+var protectedTools = []string{"npm", "node", "git", "uv", "0g-storage-client", "pkill"}
 
 // handoverTrees are the trees no handover may reach into: sealed's state
 // directory, and for each protectedTools binary its package directory (the

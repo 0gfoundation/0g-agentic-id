@@ -1,0 +1,131 @@
+package merge
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"seal-verify/internal/attestorhttp"
+)
+
+func TestParseU256(t *testing.T) {
+	for in, want := range map[string]int64{`"0x5"`: 5, `"0x0"`: 0, `"12"`: 12, `12`: 12, `"0xFF"`: 255} {
+		n, err := parseU256(json.RawMessage(in))
+		if err != nil || n.Int64() != want {
+			t.Errorf("%s: %v, %v", in, n, err)
+		}
+	}
+	for _, in := range []string{``, `null`, `"x"`, `"-1"`, `"0x` + strings.Repeat("f", 65) + `"`, `true`} {
+		if _, err := parseU256(json.RawMessage(in)); err == nil {
+			t.Errorf("%s accepted", in)
+		}
+	}
+}
+
+// The attestor's MergeKeysResponse as serde writes it: a U256 as 0x hex,
+// B256 and Bytes as 0x hex.
+func TestParseKeysAnswer(t *testing.T) {
+	raw := `{"source_agent_id":"0x5","entries":[{"data_description":"{\"role\":\"skills/\"}","data_hash":"` +
+		hashHex(h32(3)) + `","sealed_key":"0x0102"}]}`
+	a, err := parseKeysAnswer([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Source.Int64() != 5 || len(a.Entries) != 1 || a.Entries[0].DataHash != h32(3) ||
+		hex.EncodeToString(a.Entries[0].SealedKey) != "0102" || a.Entries[0].Description != `{"role":"skills/"}` {
+		t.Fatalf("%+v", a)
+	}
+	for _, bad := range []string{
+		`{"entries":[]}`,
+		`{"source_agent_id":"0x5","entries":[{"data_hash":"0x01","sealed_key":"0x01"}]}`,
+		`{"source_agent_id":"0x5","entries":[{"data_hash":"` + hashHex(h32(3)) + `","sealed_key":"0102"}]}`,
+		`{"source_agent_id":"0x5","entries":[{"data_hash":"` + hashHex(h32(3)) + `","sealed_key":"0x"}]}`,
+	} {
+		if _, err := parseKeysAnswer([]byte(bad)); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+}
+
+// POST /merge/keys carries the seal, the time and the agentSeal's raw
+// keccak signature over "MergeKeys.v1:0x<seal>:<ts>" (the attestor's
+// auth::merge); GET /config names the gate.
+func TestHTTPAttestor(t *testing.T) {
+	t.Setenv(attestorhttp.DevEnv, "true")
+	key, _ := crypto.GenerateKey()
+	seal := strings.Repeat("AB", 32)
+	var got map[string]any
+	gate := "0x00000000000000000000000000000000000000c1"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/config":
+			_, _ = w.Write([]byte(`{"clone_gate_addr":"` + gate + `","other":1}`))
+		case "/merge/keys":
+			b, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(b, &got)
+			_, _ = w.Write([]byte(`{"source_agent_id":"0x7","entries":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	at := time.Unix(1_765_000_000, 0)
+	a := HTTPAttestor{URL: srv.URL, SealID: seal, Priv: crypto.FromECDSA(key), Now: func() time.Time { return at }}
+
+	g, err := a.CloneGate(context.Background())
+	if err != nil || g != common.HexToAddress(gate) {
+		t.Fatalf("gate %s, %v", g.Hex(), err)
+	}
+	ans, err := a.MergeKeys(context.Background())
+	if err != nil || ans.Source.Int64() != 7 {
+		t.Fatalf("keys %+v, %v", ans, err)
+	}
+	if got["seal_id"] != "0x"+strings.ToLower(seal) || got["timestamp"] != float64(at.Unix()) {
+		t.Fatalf("request %v", got)
+	}
+	msg := "MergeKeys.v1:0x" + strings.ToLower(seal) + ":1765000000"
+	if mergeKeysMessage(seal, at.Unix()) != msg {
+		t.Fatalf("message %q", mergeKeysMessage(seal, at.Unix()))
+	}
+	sig, _ := hex.DecodeString(strings.TrimPrefix(got["agent_seal_signature"].(string), "0x"))
+	sig[64] -= 27
+	pub, err := crypto.SigToPub(crypto.Keccak256([]byte(msg)), sig)
+	if err != nil || crypto.PubkeyToAddress(*pub) != crypto.PubkeyToAddress(key.PublicKey) {
+		t.Fatalf("signature does not recover to the agentSeal (%v)", err)
+	}
+}
+
+func TestHTTPAttestorRefusals(t *testing.T) {
+	t.Setenv(attestorhttp.DevEnv, "true")
+	cfg := `{"clone_gate_addr":null}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/config" {
+			_, _ = w.Write([]byte(cfg))
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"merge not allowed"}`))
+	}))
+	defer srv.Close()
+	key, _ := crypto.GenerateKey()
+	a := HTTPAttestor{URL: srv.URL, SealID: strings.Repeat("ab", 32), Priv: crypto.FromECDSA(key)}
+	if _, err := a.CloneGate(context.Background()); err == nil || !strings.Contains(err.Error(), "names no CloneGate") {
+		t.Fatalf("null gate: %v", err)
+	}
+	cfg = `{"clone_gate_addr":"0x0000000000000000000000000000000000000000"}`
+	if _, err := a.CloneGate(context.Background()); err == nil {
+		t.Fatal("zero gate accepted")
+	}
+	if _, err := a.MergeKeys(context.Background()); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("403: %v", err)
+	}
+}

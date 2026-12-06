@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"seal-verify/internal/credentials"
+	"seal-verify/internal/credproxy"
 )
 
 // CredentialService is the credential store the owner manages through
@@ -33,6 +35,9 @@ type CredentialService interface {
 	StartLogin(ctx context.Context, name, redirectURI string) (string, error)
 	FinishLogin(ctx context.Context, state, code, oauthError, iss string) (string, error)
 	Disconnect(ctx context.Context, name string) (revoked bool, note string, err error)
+	// PutBrowserLogin keeps the owner's own login to a web login's sites,
+	// sealed to this agent (credentials.Store.PutBrowserLogin).
+	PutBrowserLogin(ctx context.Context, name string, sealed []byte) (*credentials.EntryInfo, error)
 	// BeginOwnerLookup and ObserveOwnerLookup record the owner a request
 	// was signed by, the live on-chain owner, in the order the lookups
 	// began: a new owner's first request clears the previous owner's state
@@ -358,14 +363,58 @@ func (s *Server) handleCredentialDisconnect(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": revoked, "note": note})
 }
 
+// handleCredentialBrowser keeps the owner's own login to a web login's
+// sites, made in a browser on the owner's computer (cred connect): the
+// state comes sealed to this agent, so nothing on the way reads it; sealed
+// opens and checks it, saves it as the owner's, and the agent's browser
+// installs it. Owner-signed.
+func (s *Server) handleCredentialBrowser(w http.ResponseWriter, r *http.Request) {
+	c, sealID, owner, ok := s.credentialService(w)
+	if !ok {
+		return
+	}
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, ok := readSignedBody(w, r, s, "0GSealCredBrowser", sealID, owner)
+	if !ok {
+		return
+	}
+	var in struct {
+		Name  string `json:"name"`
+		Value string `json:"value"` // base64 of the sealed state
+	}
+	ct, err := []byte(nil), json.Unmarshal(body, &in)
+	if err == nil {
+		ct, err = base64.StdEncoding.DecodeString(in.Value)
+	}
+	if err != nil || in.Name == "" || len(ct) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request", "message": "give the entry name and its sealed value"})
+		return
+	}
+	info, err := c.PutBrowserLogin(r.Context(), in.Name, ct)
+	var ce *credproxy.Error
+	if errors.As(err, &ce) {
+		writeJSON(w, ce.Status, map[string]string{"code": ce.Code, "message": ce.Message})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"code": "internal", "message": "not saved"})
+		return
+	}
+	writeJSON(w, http.StatusOK, info)
+}
+
 // oauthCallbackPath is where an authorization server returns the owner
 // after a login: this agent's public address, so the code reaches sealed
 // and nothing else.
 const oauthCallbackPath = "/_seal/oauth/callback"
 
 // handleCredentialLogin starts the owner's login to a login entry's MCP
-// server and returns the URL the owner opens. Owner-signed: the login gives
-// the agent the owner's account at that server.
+// server, or to a web login's sites in the agent's browser, and returns the
+// URL the owner opens: the authorization server's, or the browser's standby
+// page. Owner-signed: the login gives the agent the owner's account there.
 func (s *Server) handleCredentialLogin(w http.ResponseWriter, r *http.Request) {
 	c, sealID, owner, ok := s.credentialService(w)
 	if !ok {
@@ -396,6 +445,8 @@ func (s *Server) handleCredentialLogin(w http.ResponseWriter, r *http.Request) {
 		status := http.StatusBadGateway
 		if errors.As(err, &le) && strings.HasPrefix(le.Reason, "no login entry") {
 			status = http.StatusNotFound
+		} else if errors.As(err, &le) && strings.HasPrefix(le.Reason, "the agent's browser") {
+			status = http.StatusServiceUnavailable
 		}
 		writeJSON(w, status, map[string]string{"code": "login_failed", "message": err.Error()})
 		return

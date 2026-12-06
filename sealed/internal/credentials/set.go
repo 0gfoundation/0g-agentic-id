@@ -12,6 +12,7 @@
 package credentials
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -158,6 +159,7 @@ type Definition struct {
 	Signer       *credproxy.Signer    `json:"signer,omitempty"`
 	MCP          *MCPSpec             `json:"mcp,omitempty"`
 	Inference    *InferenceSpec       `json:"inference,omitempty"`
+	Browser      *BrowserSpec         `json:"browser,omitempty"`
 }
 
 // valuePlaintext is what a value's ciphertext holds.
@@ -191,11 +193,14 @@ func WritebackMessage(sealID, name, binding, bootID string, ciphertext []byte) [
 }
 
 // Binding names what a value sealed obtains for this entry stands for: the
-// owner's value (its hash), or for a login entry the login itself (server,
-// client and scopes). A value sealed obtained outlives a new definition with
-// the same binding, so editing a description, hosts or allow_reveal keeps a
-// rotation or a login.
+// owner's value (its hash), for a login entry the login itself (server,
+// client and scopes), and for a web login its sites. A value sealed obtained
+// outlives a new definition with the same binding, so editing a
+// description, hosts or allow_reveal keeps a rotation or a login.
 func (d *Definition) Binding() string {
+	if b := d.Browser; b != nil {
+		return browserBinding(b)
+	}
 	if m := d.MCP; m != nil {
 		return "mcp:" + crypto.Keccak256Hash([]byte(strings.Join([]string{
 			"mcp", m.URL, m.ClientID, m.ClientSecretEntry, strings.Join(m.Scopes, " "), strings.ToLower(d.ValueHash)}, "\n"))).Hex()
@@ -337,6 +342,29 @@ func openEntry(doc Document, e SetEntry, c Check) (*Definition, []byte, string) 
 		// A login entry's value is its login state; a template would send it.
 		return nil, nil, "a login entry has no token request template"
 	}
+	if def.Browser != nil {
+		// A web login: the agent's browser's, never the proxy's.
+		if err := checkBrowserEntry(&def); err != nil {
+			return nil, nil, err.Error()
+		}
+		ct, err := chooseCiphertext(doc, &def, c)
+		if err != nil {
+			return nil, nil, err.Error()
+		}
+		if ct == nil { // not logged in yet
+			return &def, nil, ""
+		}
+		value, err := openValue(ct, def.Name, c)
+		if err != nil {
+			return nil, nil, err.Error()
+		}
+		// A disconnect written back, or a login saved for other sites,
+		// leaves it waiting for a login.
+		if st, ok := parseBrowserState(value); !ok || checkBrowserState(def.Browser.Sites, st.State) != nil {
+			return &def, nil, ""
+		}
+		return &def, value, ""
+	}
 	if def.Inference != nil {
 		// A model key: sealed's own for the framework, never the proxy's.
 		ct, err := chooseCiphertext(doc, &def, c)
@@ -423,7 +451,7 @@ func chooseCiphertext(doc Document, def *Definition, c Check) ([]byte, error) {
 		}
 	}
 	if def.ValueHash == "" {
-		if def.MCP != nil {
+		if def.MCP != nil || def.Browser != nil {
 			return nil, nil
 		}
 		return nil, errors.New("definition has no value hash")
@@ -459,11 +487,35 @@ func openValue(ct []byte, name string, c Check) ([]byte, error) {
 // SealValue encrypts value for the agent whose public key is pub, in the
 // format openValue reads. sealed uses it for writebacks; the SDK mirrors it.
 func SealValue(pub *eciesgo.PublicKey, owner common.Address, sealID string, chainID uint64, name string, value []byte) ([]byte, error) {
-	pt, err := json.Marshal(valuePlaintext{V: 1, Type: "credential", Owner: owner.Hex(), SealID: strings.ToLower(sealID), ChainID: chainID, Name: name, Value: string(value)})
+	pt, err := valuePlaintextJSON(owner, sealID, chainID, name, value)
 	if err != nil {
 		return nil, err
 	}
 	return eciesgo.Encrypt(pub, pt)
+}
+
+// valuePlaintextJSON is the plaintext SealValue seals. Without HTML escaping:
+// a value full of "&", "<" or ">" would grow six times over in it, and every
+// writeback rides each /provision answer (writebackBudget).
+func valuePlaintextJSON(owner common.Address, sealID string, chainID uint64, name string, value []byte) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(valuePlaintext{V: 1, Type: "credential", Owner: owner.Hex(), SealID: strings.ToLower(sealID), ChainID: chainID, Name: name, Value: string(value)}); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+}
+
+// sealedLen is the length of a writeback's ciphertext as it is sent
+// (base64 of SealValue's ECIES output: a 65-byte key, a 16-byte nonce and a
+// 16-byte tag around the plaintext).
+func sealedLen(owner common.Address, sealID string, chainID uint64, name string, value []byte) int {
+	pt, err := valuePlaintextJSON(owner, sealID, chainID, name, value)
+	if err != nil {
+		return 0
+	}
+	return base64.StdEncoding.EncodedLen(len(pt) + 65 + 16 + 16)
 }
 
 // Entry converts a definition and its value into a proxy entry.

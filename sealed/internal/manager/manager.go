@@ -3,8 +3,7 @@
 // to PhaseFailed.
 //
 // The manager intentionally does NOT contain framework knowledge — all
-// process-control primitives live behind the Adapter interface, so the same
-// manager works for openclaw, eliza, or any future adapter.
+// process-control primitives live behind the Adapter interface.
 //
 // Lifecycle invariants:
 //
@@ -321,14 +320,13 @@ func (m *Manager) armState(res framework.StartResult) {
 //
 //   - non-zero exit  → real crash; restart immediately (don't wait for probe)
 //   - exit 0         → may be a framework-internal restart that fork-exec'd a
-//     child to take over the socket (e.g. openclaw 5.x's
-//     handleRestartAfterServerClose path). Defer to the
+//     child to take over the socket. Defer to the
 //     liveness probe; if the child actually took over,
 //     probe stays green and we don't compete.
 //
-// Without this distinction we race openclaw's self-restart and crashloop the
-// agent (each spawn briefly listens, then exits 0 to hand off to a child we
-// don't track, but our restart preempts it).
+// Without this distinction we would race such a self-restart and crashloop
+// the agent (each spawn briefly listens, then exits 0 to hand off to a child
+// we don't track, but our restart preempts it).
 func (m *Manager) hookLifecycle() {
 	m.lifeMu.Lock()
 	if m.lifeCancel != nil {

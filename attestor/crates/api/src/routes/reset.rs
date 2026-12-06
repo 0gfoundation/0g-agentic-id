@@ -179,7 +179,7 @@ mod tests {
             sandbox_snapshot: "0g-test-sealed".into(),
             sandbox_public_ports: vec![],
             frameworks: vec![attestor_shared::Framework {
-                name: "openclaw".into(),
+                name: "0g-harness".into(),
                 image: None,
             }],
             tapp_socket: None,
@@ -343,17 +343,37 @@ mod tests {
 
     #[tokio::test]
     async fn reset_with_framework_updates_the_row() {
-        // Review #154 F1: a harness switch on reset must update the row's
-        // recorded framework, or the next default reset silently reverts it.
+        // The reset that creates an agent's new sandbox records the framework
+        // it runs: an agent recorded on a retired framework is converted to
+        // 0g-harness at that boot, and its row says so from here on.
         let s = make_setup();
+        s.state
+            .deployments
+            .set_framework(s.seal_id, "openclaw".into())
+            .await
+            .unwrap();
         let mut req = signed_req(s.seal_id, &OWNER_PRIV, "create");
-        req.framework = Some("openclaw".into());
+        req.framework = Some("0g-harness".into());
         let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
             .await
             .expect("must accept");
         assert_eq!(status, StatusCode::ACCEPTED);
         let d = s.state.deployments.get(s.seal_id).await.unwrap().unwrap();
-        assert_eq!(d.framework.as_deref(), Some("openclaw"));
+        assert_eq!(d.framework.as_deref(), Some("0g-harness"));
+    }
+
+    // LEGACY(framework-migration): a reset cannot pick a retired framework.
+    #[tokio::test]
+    async fn reset_to_a_retired_framework_is_rejected() {
+        let s = make_setup();
+        let mut req = signed_req(s.seal_id, &OWNER_PRIV, "create");
+        req.framework = Some("openclaw".into());
+        let err = handle(axum::extract::State(s.state.clone()), Json(req))
+            .await
+            .err()
+            .expect("must reject");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

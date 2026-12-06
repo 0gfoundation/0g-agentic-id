@@ -21,7 +21,7 @@ import (
 //     this role alone, so its chain hash names exactly what was shared).
 // Each is one Markdown file per memory plus its MEMORY.md index. A role
 // tracks the flat *.md files directly in its directory, one manifest entry
-// each, the same shape as hermes's memories/. A subdirectory, a dotfile, a
+// each. A subdirectory, a dotfile, a
 // link or an empty file is not a memory and is not tracked. Trust (whether an
 // item may guide actions) is per item, inside the file (`trusted_by`), and is
 // the harness's business, not the role's.

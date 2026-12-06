@@ -115,6 +115,29 @@ export interface CredentialMCP {
 }
 
 /**
+ * A web login: the agent's browser keeps its login to these sites (their
+ * cookies, and their pages' localStorage) in sealed, so a restart or a new
+ * sandbox starts logged in. It takes no value: the browser saves the login
+ * after the owner logged in on its standby page ({@link CredentialsApi.loginInBrowser})
+ * or after the agent logged in itself. The agent's browser holds the login,
+ * so the agent has it.
+ */
+export interface CredentialBrowser {
+  /** Domain names (lower case, two labels or more); a site covers its subdomains. At most 8. */
+  sites: string[];
+}
+
+/** The most sites one web login names (sealed's maxBrowserSites). */
+export const MAX_WEB_LOGIN_SITES = 8;
+
+/** A site as a web login names it, or undefined: a lower-case DNS name of two labels or more, no scheme, port or path. */
+export function webLoginSite(s: string): string | undefined {
+  const h = s.trim().toLowerCase().replace(/\.$/, '');
+  if (!h || h.length > 253 || !h.includes('.') || /^[\d.]+$/.test(h)) return undefined;
+  return h.split('.').every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(l)) ? h : undefined;
+}
+
+/**
  * Makes an entry the agent's model (inference) key for one provider of the
  * platform's provider registry: sealed hands it to the framework for that
  * provider's model calls and nothing else. Without `route_hash` the image's
@@ -134,12 +157,14 @@ export interface CredentialInput {
   value?: string;
   hosts: string[];
   positions: CredentialPosition[];
-  /** `inject` (default), `token_only` (only feeds a token request), `sign`; `model` for a model key. */
-  use?: 'inject' | 'token_only' | 'sign' | 'model';
+  /** `inject` (default), `token_only` (only feeds a token request), `sign`; `model` for a model key; `browser` for a web login. */
+  use?: 'inject' | 'token_only' | 'sign' | 'model' | 'browser';
   /** Required with `use: 'sign'`. */
   signer?: CredentialSigner;
   /** A login entry; it takes no value (see {@link CredentialsApi.login}). */
   mcp?: CredentialMCP;
+  /** A web login: no value, hosts or positions (see {@link CredentialBrowser}). */
+  browser?: CredentialBrowser;
   description?: string;
   /** Unix seconds. */
   expiresAt?: number;
@@ -158,8 +183,8 @@ export interface CredentialDefinition {
   name: string;
   hosts: string[];
   positions: CredentialPosition[];
-  /** `model` marks a model key: an image from before model keys skips the entry. */
-  use: 'inject' | 'token_only' | 'sign' | 'model';
+  /** `model` marks a model key, `browser` a web login: an image from before them skips the entry. */
+  use: 'inject' | 'token_only' | 'sign' | 'model' | 'browser';
   value_hash: string;
   description?: string;
   expires_at?: number;
@@ -169,6 +194,7 @@ export interface CredentialDefinition {
   signer?: CredentialSigner;
   mcp?: CredentialMCP;
   inference?: CredentialInference;
+  browser?: CredentialBrowser;
 }
 
 /** Model key entries are named `model.<provider>`. */
@@ -223,7 +249,13 @@ export interface ModelKeysView {
  */
 export interface LoadedCredentials {
   version: number;
-  entries: Array<{ name: string; source: string; use: string; hosts: string[]; expires_at?: number; logged_in_at?: number; status?: string }>;
+  entries: Array<{
+    name: string; source: string; use: string; hosts: string[]; expires_at?: number; logged_in_at?: number; status?: string;
+    /** A web login: its sites; who sealed saw log in last (`owner`: in their own browser or on the standby page; or `agent`); how the owner's last login there ended without a save. */
+    sites?: string[]; saved_by?: 'owner' | 'agent'; login_ended?: string;
+    /** A web login the agent's browser renewed as the site changed it (no new login: logged_in_at and saved_by stay). */
+    renewed_at?: number;
+  }>;
   model?: ModelKeyInUse;
 }
 
@@ -301,6 +333,15 @@ export function credentialPlaintext(p: { owner: Address; sealId: Hash; chainId: 
  * hash, and with it what sealed wrote back for it.
  */
 export function definitionOf(c: CredentialInput, valueHash: Hash): CredentialDefinition {
+  if (c.browser) {
+    // A web login carries its sites only; its login lives in writebacks.
+    const d: CredentialDefinition = { v: 1, name: c.name, hosts: [], positions: [], use: 'browser', value_hash: '' };
+    if (c.description) d.description = c.description;
+    if (c.expiresAt) d.expires_at = c.expiresAt;
+    d.writeback = true;
+    d.browser = { sites: [...c.browser.sites] };
+    return d;
+  }
   const d: CredentialDefinition = { v: 1, name: c.name, hosts: c.hosts, positions: c.positions, use: c.use ?? 'inject', value_hash: valueHash };
   if (c.description) d.description = c.description;
   if (c.expiresAt) d.expires_at = c.expiresAt;
@@ -319,7 +360,7 @@ export function inputOf(d: CredentialDefinition): CredentialInput {
   return {
     name: d.name, hosts: d.hosts, positions: d.positions, use: d.use, description: d.description,
     expiresAt: d.expires_at, allowReveal: d.allow_reveal, writeback: d.writeback, tokenRequest: d.token_request,
-    signer: d.signer, mcp: d.mcp, inference: d.inference,
+    signer: d.signer, mcp: d.mcp, inference: d.inference, browser: d.browser,
   };
 }
 
@@ -570,7 +611,7 @@ export class CredentialsApi {
       const def = JSON.parse(new TextDecoder().decode(bytes)) as CredentialDefinition;
       if (def.name !== e.name) fail(`${e.name}'s definition names ${def.name}`);
       // The stored value is the one the definition (so the signature) binds.
-      if (!def.mcp) {
+      if (!def.mcp && !def.browser) {
         const v = doc.values?.[e.name];
         if (typeof v !== 'string' || keccak256(fromB64(v)) !== def.value_hash) fail(`${e.name}'s stored value is not the signed one`);
       }
@@ -622,6 +663,9 @@ export class CredentialsApi {
     // A signing key signs and is never revealed (sealed refuses it). A value
     // sealed obtained for the entry (a login, a rotated token) is bound to
     // that value or login, not to this setting, so it is kept.
+    if (allow && def.browser) {
+      throw new Error(`credentials: ${name} is a web login: the agent's browser has it already`);
+    }
     if (allow && def.inference) {
       throw new Error(`credentials: ${name} is a model key: sealed hands it to the framework and never reveals it`);
     }
@@ -702,12 +746,12 @@ export class CredentialsApi {
    * The value is bound, as every value in the set, to `owner`, the agent, the
    * chain and the entry `model.<provider>`; once the agent is minted, `owner`
    * must be its on-chain owner (a {@link SecretEnvRefusedError} otherwise).
-   * LEGACY(model-key): `framework` / `sealedImage` matter only for the
-   * request copy older images read (`secretEnv`), and go with it.
+   * LEGACY(model-key): `sealedImage` matters only for the request copy older
+   * images read (`secretEnv`), and goes with it.
    */
   async sealModelKey(
     sealId: Hash,
-    opts: { owner: Address; apiKey: string; provider?: string; framework?: string; sealedImage?: string },
+    opts: { owner: Address; apiKey: string; provider?: string; sealedImage?: string },
   ): Promise<SealedModelKey> {
     const seal = sealId.toLowerCase() as Hash;
     const provider = opts.provider ?? '0g-compute';
@@ -717,7 +761,7 @@ export class CredentialsApi {
     const owner = getAddress(opts.owner);
     const pubkey = hexToBytes(await this.attestor.agentSealPubkeyFor(seal, owner, 'sealModelKey'));
     const value = b64(eciesEncrypt(pubkey, toBytes(credentialPlaintext({ owner, sealId: seal, chainId: this.ctx.chain.id, name, value: apiKey }))));
-    const secretEnv = await requestSecretEnv(this.attestor, { sealId: seal, owner, apiKey, provider, framework: opts.framework, sealedImage: opts.sealedImage });
+    const secretEnv = await requestSecretEnv(this.attestor, { sealId: seal, owner, apiKey, provider, sealedImage: opts.sealedImage });
     return { v: 1, sealId: seal, owner, provider, value, ...(secretEnv ? { secretEnv } : {}) };
   }
 
@@ -799,6 +843,23 @@ export class CredentialsApi {
       if (!NAME_RE.test(e.name)) throw new Error(`credentials: invalid name ${JSON.stringify(e.name)}`);
       if (names.has(e.name)) throw new Error(`credentials: ${e.name} listed twice`);
       names.add(e.name);
+      if (e.browser) {
+        // A web login has no value of the owner's: the agent's browser
+        // saves the login.
+        if (e.value !== undefined || e.sealedValue !== undefined) throw new Error(`credentials: ${e.name} is a web login and takes no value`);
+        const sites = e.browser.sites;
+        if (!Array.isArray(sites) || sites.length === 0 || sites.length > MAX_WEB_LOGIN_SITES) throw new Error(`credentials: ${e.name} names 1 to ${MAX_WEB_LOGIN_SITES} sites`);
+        if (sites.some((x) => webLoginSite(x) !== x) || new Set(sites).size !== sites.length) {
+          throw new Error(`credentials: ${e.name}'s sites must be lower-case domain names, each once (${JSON.stringify(sites)})`);
+        }
+        if (e.mcp || e.inference || e.tokenRequest || e.signer || e.allowReveal || e.hosts?.length || e.positions?.length) {
+          throw new Error(`credentials: ${e.name} is a web login: it carries its sites, a description and an expiry only`);
+        }
+        const defBytes = toBytes(JSON.stringify(definitionOf(e, '' as Hash)));
+        doc.defs[e.name] = b64(defBytes);
+        doc.set.entries.push({ name: e.name, def_hash: keccak256(defBytes) });
+        continue;
+      }
       if (e.mcp) {
         // A login entry has no value of the owner's: sealed logs in and
         // keeps the tokens.
@@ -899,6 +960,47 @@ export class CredentialsApi {
     const r = await this.sealRequest(sealId, base, '0GSealCredLogin', '/_seal/credentials/login', JSON.stringify({ name }));
     if (!r.ok) throw new Error(`credentials.connect: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`);
     return { authorizeUrl: ((await r.json()) as { authorize_url: string }).authorize_url };
+  }
+
+  /**
+   * Log the agent in to a web login's sites with the owner's own account:
+   * the agent's browser hands itself to the owner on its standby page and
+   * returns that link (on the agent's own address); the owner logs in there
+   * and presses Done, and the browser saves the login (`loaded()` then
+   * lists the entry with `logged_in_at` and `saved_by: 'owner'`). The
+   * running agent's browser must be on.
+   */
+  async loginInBrowser(sealId: Hash, name: string, opts?: { agentUrl?: string }): Promise<{ standbyUrl: string }> {
+    const base = opts?.agentUrl ?? (await this.agentUrl(sealId));
+    const r = await this.sealRequest(sealId, base, '0GSealCredLogin', '/_seal/credentials/login', JSON.stringify({ name }));
+    if (!r.ok) throw new Error(`credentials.loginInBrowser: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`);
+    // sealed takes only a link on the agent's own public address.
+    return { standbyUrl: ((await r.json()) as { authorize_url: string }).authorize_url };
+  }
+
+  /**
+   * Keep the owner's own login to a web login's sites, made in a browser on
+   * this computer (`cred connect`): the state (a browser storage state of the
+   * sites only) is sealed to the agent as a credential value is and sent on
+   * the owner-signed route, so only the agent's sealed reads it. sealed checks
+   * it and saves it as the owner's; the agent's browser installs it and the
+   * owner login waiting for the entry ends. A refusal throws an Error with
+   * the HTTP `status` and sealed's `code`.
+   */
+  async saveBrowserLogin(sealId: Hash, name: string, state: unknown, opts?: { agentUrl?: string }): Promise<LoadedCredentials['entries'][number]> {
+    const { account } = requireWallet(this.ctx);
+    const seal = sealId.toLowerCase() as Hash;
+    const { bytes } = await this.sealingKey(seal);
+    const value = b64(eciesEncrypt(bytes, toBytes(credentialPlaintext({ owner: account.address, sealId: seal, chainId: this.ctx.chain.id, name, value: JSON.stringify(state) }))));
+    const base = opts?.agentUrl ?? (await this.agentUrl(seal));
+    const r = await this.sealRequest(seal, base, '0GSealCredBrowser', '/_seal/credentials/browser', JSON.stringify({ name, value }));
+    const text = await r.text().catch(() => '');
+    if (!r.ok) {
+      let code: string | undefined;
+      try { code = (JSON.parse(text) as { code?: string }).code; } catch { /* not sealed's answer */ }
+      throw Object.assign(new Error(`credentials.saveBrowserLogin: HTTP ${r.status} ${plainText(text)}`), { status: r.status, code });
+    }
+    return JSON.parse(text) as LoadedCredentials['entries'][number];
   }
 
   /**

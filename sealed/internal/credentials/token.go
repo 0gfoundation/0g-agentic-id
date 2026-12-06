@@ -387,8 +387,14 @@ func auditRecord(now time.Time, op, name, target, result string) AuditRecord {
 // before. A failed write is retried in the background.
 func (s *Store) rotate(ctx context.Context, def *Definition, gen uint64, value []byte) (applied, had bool) {
 	// A value the proxy could not serve (over credproxy.MaxValueLen, say)
-	// is not taken: the entry keeps the value it has.
-	if def.Entry(value).Validate() != nil {
+	// is not taken: the entry keeps the value it has. A web login's is the
+	// browser's, checked as such.
+	if def.Browser != nil {
+		if st, ok := parseBrowserState(value); !ok || len(value) > credproxy.MaxValueLen || checkBrowserState(def.Browser.Sites, st.State) != nil {
+			s.auditRepeat("rotate", def.Name, "", "refused: not a login state of this web login's sites")
+			return false, false
+		}
+	} else if def.Entry(value).Validate() != nil {
 		s.auditRepeat("rotate", def.Name, "", "refused: a value the proxy cannot serve")
 		return false, false
 	}

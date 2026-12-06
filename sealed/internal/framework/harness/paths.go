@@ -40,17 +40,18 @@ package harness
 //     reaches the harness via env only; nothing writes this file.
 //   - $DSH_HOME/skills/.system — the local skill provider's own reserved
 //     child (docs/subsystems/skills.md), never agent content.
-//   - The sealed platform/doctrine text: injected in code via
-//     ctx.systemPrompt.section() after boot settles (see spawn.go), never
-//     through a tracked file — the same pattern prime-agent uses and for the
-//     same reason (FRAMEWORK_ADAPTER.md §13 point 2: pick the authoritative
-//     channel, keep platform-authored bytes out of every tracked role).
+//   - The sealed platform/doctrine text: added to every model request by
+//     sealed's inference route, or, for a provider sealed knows no endpoint
+//     of, read by the harness from a file under /run (see spawn.go), never
+//     through a tracked file (FRAMEWORK_ADAPTER.md §13 point 2: pick the
+//     authoritative channel, keep platform-authored bytes out of every
+//     tracked role).
 //   - The DSH checkout itself (packages/, apps/) — this port does not track
-//     agent self-modification of harness source. DSH is unusual among the
-//     shipped adapters in explicitly inviting that (a system-prompt section
-//     names its own checkout path so its self-referential toolset can read
-//     and edit it), but doing so safely needs a promote/rollback primitive
-//     this codebase does not have yet (see the package doc). v1 tracks only
+//     agent self-modification of harness source. DSH explicitly invites
+//     that (a system-prompt section names its own checkout path so its
+//     self-referential toolset can read and edit it), but doing so safely
+//     needs a promote/rollback primitive this codebase does not have yet
+//     (see the package doc). v1 tracks only
 //     the framework's DATA surface — the persona, the installed skills and
 //     the memory.
 //     The inference pin is NOT part of it: it is the owner's settings
@@ -96,10 +97,10 @@ func publicMemoryDir() string { return dshHome + "/memory-public" }
 
 // appendSystemPath holds the owner persona, injected by the harness into
 // ctx.systemPrompt at boot (see spawn.go) — DSH has no native
-// append-system-prompt-from-file convention the way prime-agent does, so
-// nothing but this adapter ever reads this file. It lives under dshHome
-// anyway for FrameworkFacts' Home reporting and cross-adapter naming
-// consistency (informational only — tooling reads role names, not paths).
+// append-system-prompt-from-file convention, so nothing but this adapter
+// ever reads this file. It lives under dshHome anyway for FrameworkFacts'
+// Home reporting (informational only — tooling reads role names, not
+// paths).
 func appendSystemPath() string { return dshHome + "/APPEND_SYSTEM.md" }
 
 // agentDocPath is where Start writes the assembled agent doc (platform

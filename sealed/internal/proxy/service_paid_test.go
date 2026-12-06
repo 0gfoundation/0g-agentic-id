@@ -68,7 +68,6 @@ func TestPublicPaidMCPWithExecutionReceipt(t *testing.T) {
 	}
 	defer host.Close()
 	s, signer := armedProxy(t, "http://localhost", testValidator)
-	s.strictServices = true // This fixture selects the hosting adapter without bootstrapping it.
 	s.SetServiceHost(host)
 	front := httptest.NewServer(http.HandlerFunc(s.handleProxy))
 	defer front.Close()

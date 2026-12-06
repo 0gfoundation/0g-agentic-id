@@ -9,9 +9,9 @@ mainnet after it.
 ## 1. Ready on dev
 
 - Everything the version ships is merged into `dev` and was tested live on
-  dev's default images: agents reset onto the attestor's default snapshot,
-  not onto per-agent test snapshots. Those framework images are the ones the
-  release ships (§3).
+  dev's default image: agents reset onto the attestor's default snapshot,
+  not onto per-agent test snapshots. That image is the one the release
+  ships (§3).
 
 ## 2. The release pull request (into `dev`)
 
@@ -28,7 +28,7 @@ mainnet after it.
   `releases/mainnet.json`, give the version:
   - `published_at`: at or after the moment its images become that
     environment's default;
-  - `migrate`: the images it replaces, one per framework, each with `until`,
+  - `migrate`: the images it replaces, each with its framework and `until`,
     the end of its transition period. That is at least 14 days on testnet and
     30 on mainnet.
 
@@ -44,19 +44,18 @@ mainnet after it.
 
 ## 3. Images and the tag
 
-- **Framework images.** The release ships the framework images
-  (`sealed/images/*`) that were tested live on dev as dev's defaults (§1);
-  they are not rebuilt. The tag `v<version>` marks the code.
+- **Image.** The release ships the image (`sealed/images/harness/Dockerfile`)
+  that was tested live on dev as dev's default (§1); it is not rebuilt. The tag `v<version>` marks the code.
 - **Attestor image.** Build it from a clean checkout of `v<version>` and push
   it to the registry. It carries the version: `/config` reports it as
   `attestor_version`.
-- **Packages.** The sealed programs and the harness package that the shipped
-  images carry are assets of the `artifacts` release, each named by its sha256
-  (see [`sealed/LAYERS.md`](sealed/LAYERS.md), "Download"). They are published
-  when those images are built; the harness package comes from the image
+- **Packages.** The sealed program and the harness package that run on the
+  shipped image are assets of the `artifacts` release, each named by its
+  sha256 (see [`sealed/LAYERS.md`](sealed/LAYERS.md), "Download"). They are
+  published when the image is built; the harness package comes from the image
   build's `harness-package` stage, as the Dockerfile's header says.
-- **Records.** In the deployment records, map each framework image digest to
-  the commit it was built from, with its sealed and harness hashes, and note
+- **Records.** In the deployment records, map the image digest to the commit
+  it was built from, with its sealed and harness hashes, and note
   the attestor image digest built from the tag.
 
 ## 4. Each environment (testnet, then mainnet)
@@ -70,12 +69,12 @@ mainnet after it.
    [`contracts/README.md`](contracts/README.md)), before the images become the
    default. A hash that is already listed makes `list` revert, so batch only
    the new ones.
-3. **Snapshots.** Import the release's framework images (§3) as the
-   environment's sandbox snapshots.
+3. **Snapshot.** Import the release's image (§3) as the environment's sandbox
+   snapshot.
 4. **Attestor.**
    - Deploy the new attestor image.
    - Point `ATTESTOR_FRAMEWORKS` / `ATTESTOR_SANDBOX_SNAPSHOT` at the new
-     snapshots.
+     snapshot.
    - Generate the release file and put it on the host:
 
      ```
@@ -93,8 +92,7 @@ mainnet after it.
    in the [release order](sdk/typescript/MIGRATION.md#release-order). Use the
    `next` dist-tag while another network still runs the previous version,
    and move `latest` once every network runs this one.
-6. **Smoke test.** For each framework, reset one agent onto the default (no
-   snapshot named). Then run `attestor/scripts/verify-agent.sh`, check
+6. **Smoke test.** Reset one agent onto the default (no snapshot named). Then run `attestor/scripts/verify-agent.sh`, check
    `/hello` (it names the listed hashes), and chat once.
 
 ## 5. Transition period

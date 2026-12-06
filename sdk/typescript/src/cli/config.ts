@@ -28,7 +28,7 @@ export interface FileConfig {
   rpcUrl?: string;
   inferenceProvider?: string;
   /** `off`: new files from an agent are not saved by themselves (`/files auto off`). */
-  filesAuto?: 'off';
+  filesAuto?: 'on' | 'off';
 }
 
 /** Resolve on-disk locations and move an existing legacy directory once.
@@ -62,7 +62,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): FileConfig {
       attestorUrl: c.attestorUrl?.replace(/\/$/, ''),
       rpcUrl: c.rpcUrl,
       inferenceProvider: c.inferenceProvider,
-      filesAuto: c.filesAuto === 'off' ? 'off' : undefined,
+      filesAuto: c.filesAuto === 'on' ? 'on' : undefined,
     };
   } catch {
     return {};

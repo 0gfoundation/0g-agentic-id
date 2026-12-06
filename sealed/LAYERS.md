@@ -35,7 +35,7 @@ only base, sealed and the official harness get fields of their own.
 
 ### sealed
 
-- **Contents**: the sealed program, with every adapter, the platform doc, the
+- **Contents**: the sealed program, with the 0g-harness adapter, the platform doc, the
   doctrine, the provider registry and the launcher that confines hosted
   programs (sealed runs its own executable in launcher mode:
   `sealed/isolation/README.md`).
@@ -97,8 +97,8 @@ only base, sealed and the official harness get fields of their own.
 
 ### Data layer: persona, skills, memory
 
-- **Contents**: the persona, skills, and later memory (0g-harness has no memory
-  role yet). All are iData roles.
+- **Contents**: the persona (`APPEND_SYSTEM.md`), skills (`skills/`) and
+  memory (`memory/`, `memory-public/`). All are iData roles.
 - **Role**: who the agent is, what it can do, what it remembers. The model
   reads it, and it shapes the agent's behaviour. Unlike the harness diff, which
   is code that runs, the data layer is content the model reads.
@@ -115,11 +115,8 @@ only base, sealed and the official harness get fields of their own.
   a change applies is up to the harness, e.g. the persona is read when the
   harness starts.
 
-Everything in this document applies to 0g-harness only: the layering, the
-sealed and harness lists, ServeProof v2, the no-export rule and the service
-field caps. openclaw, hermes and prime-agent keep today's single images,
-ServeProof and behaviour (compatibility requirements in §8). The only part all
-four share is the trust registry: it takes over AgenticID's attestor list and
+Everything in this document concerns 0g-harness, the framework every agent
+runs on. The trust registry also takes over AgenticID's attestor list and
 image list, with their contents and behaviour unchanged (§10).
 
 ## 2. Trust chain
@@ -163,7 +160,8 @@ release, and hands it to the loader only if it hashes to that name.
 
 Contents:
 - Debian and a pinned node; python3; a browser for the owner's agent
-  (Chromium and the Playwright MCP server, started by `sealed-browser-mcp`);
+  (Chromium, the Playwright MCP server and TigerVNC's X server, run by
+  `sealed-browser-mcp`, [images/harness/browser](images/harness/browser/README.md));
   `pdftotext` (poppler-utils) for the PDFs the owner uploads;
 - the tools sealed runs: git, procps, 0g-storage-client (the CLI at the
   version sealed's `go.mod` pinned when the image was built; a sealed version
@@ -393,8 +391,8 @@ boundaries.
   official changes to every other file in `src/`.
 - Dependencies are not in iData. 0g-harness's dependencies take about 165 MB
   installed, and a top-level subdirectory is uploaded as one entry.
-- The `framework` role only records which framework is bound. Which harness
-  version runs is decided by the official version, not by its `package_version`.
+- 0g-harness declares no `framework` role. Which harness version runs is
+  decided by the official version (§5.3).
 - Initially: at mint the diff is empty and there is no harness entry; the
   agent runs the newest listed official version (§5.3). Whether a harness
   entry is used is decided by sealed when it runs, not at mint: the attestor
@@ -545,7 +543,8 @@ cooperation. To protect data hard, keep it where the model cannot read it.
 
 ## 7. ServeProof
 
-0g-harness agents sign ServeProof v2; the other three frameworks keep v1.
+Containers of the loader image sign ServeProof v2; those of the images
+without the loader keep v1 (§8).
 Under the layered flow a 0g-harness agent signs v2 or nothing: before its
 harness has started there are no layers to name, and no proof is signed. v2
 keeps every v1 field and gives each layer its own field:
@@ -749,8 +748,8 @@ proofs that look the same.
 - Existing agents move to the new image at their next recreate (§3.2). A
   deployer who delists the old image hash forces the move. Persona, skills and
   settings carry over; the conversation is cleared, as in any recreate.
-- The `framework` role is still written; the migration from the old `dsh` name
-  still runs.
+- 0g-harness writes no `framework` role: an agent's next commit leaves out
+  the entry it carries.
 
 ### What the image needs
 
@@ -793,8 +792,9 @@ hold, so the neutral proxies need not ship with step one:
   subagent models are named routes of the same proxy, each with its own key
   and models;
 - the doctrine injected by the inference proxy: the platform doc, doctrine
-  included, goes at the end of every model request's system prompt, and sealed
-  no longer writes the `/run` platform-doc file for 0g-harness;
+  included, goes at the end of every model request's system prompt; sealed
+  writes it to a file under `/run` only for a provider it knows no endpoint
+  of, which the harness then calls directly;
 - the token kept from the harness: the token the owner gets from
   `/_seal/auth` is not the one the harness checks; the proxy checks the
   owner's at the entry and forwards with the harness's in its place;
@@ -838,27 +838,6 @@ supported, these are designed separately:
 Until then, whether sealed tracks the harness source decides whether a diff
 exists at all (§9, item 5).
 
-### The other three frameworks are unaffected
-
-The four frameworks are four separate images, and each image's sealed is built
-from the same source: the 0g-harness image's with its own adapter alone (the
-`harnessonly` build tag), the other three with all four. The attestor, SDK, attestor
-console and `verify-agent.sh` are shared by all four. The other three are
-therefore unaffected provided that:
-- step one's inference proxy, doctrine injection, token handling, exact routes,
-  no-export rule and service field caps, the sign socket's rule and record, the
-  runtime's tools, and ServeProof v2, take effect only where an adapter
-  declares them, and only the 0g-harness adapter does;
-- ServeProof v1's format and verification and the registry's v1 entry point
-  stay unchanged;
-- the attestor checks the sealed list only for containers that report a
-  sealed hash, which only the loader-based 0g-harness image does; other images
-  keep the image-hash check alone;
-- after the upgrade AgenticID's list-management functions live on the trust
-  registry, with the lists moved over as they are; its read-only functions and
-  everything else behave as before;
-- the sealed program can run both under the loader and as PID 1.
-
 ## 9. Open questions
 
 1. Whether to allow only platform inference routes, so the owner cannot see
@@ -882,7 +861,7 @@ therefore unaffected provided that:
 
 These apply only to containers that report a sealed hash, i.e. the
 loader-based 0g-harness image; the exception is the trust registry, whose
-attestor and image lists all four frameworks share.
+attestor and image lists apply to every container.
 
 **Boot discovery** (`GET /provision?seal_id=…`): the answer adds `layered`
 next to `generation` and `certificate_required`. `true` says the attestor runs
@@ -1000,11 +979,10 @@ regular files and links that stay inside it. The `harness-package` stage of
 `sealed/images/harness/Dockerfile` produces it, on the image's own base and
 node.
 
-**Official sealed program**: the sealed binary built with the `harnessonly`
-tag, named by its sha256. The `bootstrap-builder` stage of
+**Official sealed program**: the sealed binary, named by its sha256. The `bootstrap-builder` stage of
 `sealed/images/harness/Dockerfile` produces it (the export commands are at the
 top of that file).
 
 ## Hosted MCP programs
 
-The owner Harness can publish and supervise independent MCP programs through sealed's private service-management tools. See [MCP_SERVICES.md](MCP_SERVICES.md) for the manifest, isolation boundary, recovery and streaming proof policy. Owner settings `others.mcpServers` configure extra native DSH MCP connections; namespaces `seal` and `seal-reveal` are reserved. The image's browser is one of them, off until the owner adds `{"serverName":"browser","transport":"stdio","command":"sealed-browser-mcp"}`: the agent then gets browser tools (open, click, type, fill forms, read the page, screenshot). Chromium runs headless without its own process sandbox, which needs user namespaces the container does not grant, and its traffic goes through sealed's credential proxy: a `[[credential:<name>]]` placeholder typed into a page is filled only for the hosts and positions the owner allowed, and Chromium trusts the proxy's per-boot CA by its key alone.
+The owner Harness can publish and supervise independent MCP programs through sealed's private service-management tools. See [MCP_SERVICES.md](MCP_SERVICES.md) for the manifest, isolation boundary, recovery and streaming proof policy. Owner settings `others.mcpServers` configure extra native DSH MCP connections; namespaces `seal` and `seal-reveal` are reserved. The image's browser is one of them, off until the owner adds `{"serverName":"browser","transport":"stdio","command":"sealed-browser-mcp"}`: the agent then gets browser tools (open, click, type, fill forms, read the page, screenshot) and the owner a standby page, where a human check is handed to them box-only and the whole browser when they must drive it (a login with their own account, a payment). Chromium runs without its own process sandbox, which needs user namespaces the container does not grant, on an X display only the browser server reads, and its traffic goes through sealed's credential proxy: a `[[credential:<name>]]` placeholder typed into a page is filled only for the hosts and positions the owner allowed, and Chromium trusts the proxy's per-boot CA by its key alone. Its logins to the sites of the owner's web logins are kept in the credential set ([CREDENTIALS.md](CREDENTIALS.md#web-logins)). See [images/harness/browser](images/harness/browser/README.md).

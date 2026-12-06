@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"strings"
 	"time"
 )
 
@@ -249,16 +248,6 @@ func cloneCompatibility(source map[string]any) map[string]any {
 	return copy
 }
 
-func EndpointCompatibility(ep *Endpoint, provider string) map[string]any {
-	if ep != nil && ep.Compatibility != nil {
-		return cloneCompatibility(ep.Compatibility)
-	}
-	if provider == ZGComputeProvider {
-		return cloneCompatibility(DefaultRegistry.providers[provider].Compatibility)
-	}
-	return make(map[string]any)
-}
-
 // nativeEndpoints are the official endpoints of the two native providers,
 // for a framework that calls every model through sealed's inference route
 // (sealed/LAYERS.md §4.2). The registry names no endpoint for a native
@@ -279,15 +268,4 @@ func NativeEndpoint(id string) (*Endpoint, bool) {
 		return nil, false
 	}
 	return &e, true
-}
-
-func IsManagedURL(raw string) bool {
-	for _, p := range DefaultRegistry.providers {
-		for _, endpoint := range p.Endpoints {
-			if strings.TrimRight(raw, "/") == strings.TrimRight(endpoint, "/") {
-				return true
-			}
-		}
-	}
-	return false
 }

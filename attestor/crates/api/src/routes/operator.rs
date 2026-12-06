@@ -466,7 +466,7 @@ mod tests {
             sandbox_snapshot: "0g-test-sealed".into(),
             sandbox_public_ports: vec![],
             frameworks: vec![attestor_shared::Framework {
-                name: "openclaw".into(),
+                name: "0g-harness".into(),
                 image: None,
             }],
             tapp_socket: None,
@@ -808,6 +808,30 @@ mod tests {
                 .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    // LEGACY(framework-migration): the agent is recorded on openclaw (setup);
+    // an operator's create runs it on 0g-harness, which is no change of
+    // framework, and records 0g-harness. Asking for the retired framework
+    // is one.
+    #[tokio::test]
+    async fn operator_create_of_a_retired_framework_agent_runs_0g_harness() {
+        let s = setup();
+        appoint(&s, 0, false).await;
+        let mut retired = lifecycle(&s, "create", 1);
+        retired.framework = Some("openclaw".into());
+        let error = super::super::start::handle(State(s.state.clone()), Json(retired))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        let mut request = lifecycle(&s, "create", 1);
+        request.framework = Some("0g-harness".into());
+        let (status, _) = super::super::start::handle(State(s.state.clone()), Json(request))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let row = s.deployments.get(s.seal_id).await.unwrap().unwrap();
+        assert_eq!(row.framework.as_deref(), Some("0g-harness"));
     }
 
     #[tokio::test]
@@ -1351,16 +1375,22 @@ mod tests {
         use attestor_shared::auth::operator::validate_operator_snapshot;
         let mut cfg = test_config();
         let payload = json!({"snapshot": cfg.sandbox_snapshot, "sealed":true});
-        validate_operator_snapshot(&cfg, Some("openclaw"), &payload).unwrap();
+        validate_operator_snapshot(&cfg, Some("0g-harness"), &payload).unwrap();
         assert!(validate_operator_snapshot(&cfg, None, &payload).is_err());
         assert!(validate_operator_snapshot(&cfg, Some("unknown"), &payload).is_err());
         cfg.frameworks[0].image = Some("framework-image".into());
-        assert!(validate_operator_snapshot(&cfg, Some("openclaw"), &payload).is_err());
+        assert!(validate_operator_snapshot(&cfg, Some("0g-harness"), &payload).is_err());
         let valid = json!({"snapshot":"framework-image", "sealed":true});
-        validate_operator_snapshot(&cfg, Some("openclaw"), &valid).unwrap();
+        validate_operator_snapshot(&cfg, Some("0g-harness"), &valid).unwrap();
+        // LEGACY(framework-migration): an agent recorded on a retired
+        // framework is created on 0g-harness's image.
+        for retired in attestor_shared::retired_frameworks::RETIRED {
+            validate_operator_snapshot(&cfg, Some(retired), &valid).unwrap();
+            assert!(validate_operator_snapshot(&cfg, Some(retired), &payload).is_err());
+        }
         let mut overridden = valid;
         overridden["image"] = json!("another-image");
-        assert!(validate_operator_snapshot(&cfg, Some("openclaw"), &overridden).is_err());
+        assert!(validate_operator_snapshot(&cfg, Some("0g-harness"), &overridden).is_err());
     }
 
     #[tokio::test]
@@ -1603,7 +1633,7 @@ mod tests {
         let chain = enable_payer_checks(&mut s, operator);
         let i_data = vec![IDataInput {
             role: "framework".into(),
-            plaintext: json!({"name":"openclaw", "schema_version":1}),
+            plaintext: json!({"name":"0g-harness", "schema_version":1}),
             extra: Default::default(),
         }];
         let canonical = json!({

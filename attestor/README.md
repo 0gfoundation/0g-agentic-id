@@ -110,28 +110,28 @@ release heads: record their digests and roll exactly those. The roll in step 4
 is one-way and the first live provision is step 5, so a change that has not run
 on dev would first meet the live provider with every agent already offline.
 
-1. **Images.** Build each framework's sealed image, register it as a provider
-   snapshot and list its image hash on the trust registry
+1. **Image.** Build the sealed image (`sealed/images/harness/Dockerfile`),
+   register it as a provider snapshot and list its image hash on the trust
+   registry
    (`list(keccak256("image"), <hash>)` on the TrustRegistry from AgenticID
    1.4.0, scheduled through the environment's Timelock, which owns the
    registry — mainnet waits 1 day; `addValidFrameworkHash` on AgenticID
-   before it). The 0g-harness image carries no sealed and no harness package:
+   before it). The image carries no sealed and no harness package:
    build both from its Dockerfile (the export commands are at the top of
    `sealed/images/harness/Dockerfile`), attach both files to the `artifacts`
    release of `0gfoundation/0g-agentic-id`, each named by its sha256, and
    list their hashes (`keccak256("sealed")`, `keccak256("harness")`) before
    any container of the image boots: until then it runs nothing. Check:
-   `isValidFrameworkHash(<hash>)` returns `true` for every image,
+   `isValidFrameworkHash(<hash>)` returns `true` for the image,
    `isListed` returns `true` for the sealed and harness hashes, and
    `https://github.com/0gfoundation/0g-agentic-id/releases/download/artifacts/<sha256>`
    serves both files.
 2. **Configuration.** Before the attestor is rolled in step 4, point
-   `ATTESTOR_SANDBOX_SNAPSHOT` and `ATTESTOR_FRAMEWORKS` at the new snapshots,
-   under the framework names the release ships. The harness framework is now
-   `0g-harness`: an entry still named `dsh` (testnet has
-   `dsh:0g-sealed-dsh`) stops the api, worker and indexer at startup, so
-   replace it with `0g-harness:<the new 0g-harness snapshot>`. Check: after
-   the roll, `GET /config` lists every framework with its new snapshot.
+   `ATTESTOR_SANDBOX_SNAPSHOT` and `ATTESTOR_FRAMEWORKS` at the new snapshot
+   (`ATTESTOR_FRAMEWORKS=0g-harness:<the new snapshot>`). An entry naming
+   `dsh` (testnet has `dsh:0g-sealed-dsh`) or a retired framework stops the
+   api, worker and indexer at startup. Check: after the roll, `GET /config`
+   lists `0g-harness` with its new snapshot.
 3. **Pause and drain.** Announce a window in which owners neither deploy nor
    reset: creates fail while the provider and the attestor run different
    versions, in either order. Say in the same announcement that every agent
@@ -149,15 +149,14 @@ on dev would first meet the live provider with every agent already offline.
    (restarting the api reruns the self-check). A provider error `attestor instance requires explicit re-authorization`
    means its attestor instance pin is stale: re-authorize the instance as the
    sandbox provider's `docs/APP_IDENTITY.md` describes before going on.
-5. **One reset per framework.** Reset one agent on each framework and wait for
-   `running`. Use the 0.2.2 CLI, and also each other client owners reset
+5. **One reset.** Reset one agent and wait for `running`. Use the 0.2.2 CLI, and also each other client owners reset
    from: the embedded console where it is served (a headless attestor,
    `ATTESTOR_CONSOLE_ENABLED=false`, serves none) and any web frontend. Each
    client builds its own create request, which must name the provider
-   (`provider`, from `GET /config` `sandbox_provider_addr`) and the agent's
-   framework image (from `GET /config` `frameworks[]`). Without the provider
-   the worker refuses the create (`owner envelope targets another provider`);
-   on another framework's image the agent's framework does not start. The sealed log shows `attestor tls: statement accepted` and
+   (`provider`, from `GET /config` `sandbox_provider_addr`) and the
+   0g-harness image (from `GET /config` `frameworks[]`). Without the provider
+   the worker refuses the create (`owner envelope targets another provider`).
+   The sealed log shows `attestor tls: statement accepted` and
    `OK   status reported`. A refused provision is in the api log
    (`provision rejected`) and is the reason on the agent's container stage.
 6. **Publish the SDK.** The first CLI for AgentDNA 0.4 is `@0gfoundation/0g-agentdna` 0.2.2
@@ -254,8 +253,8 @@ The generated file:
 ]}
 ```
 
-- `migrate` lists the images the release replaces, one per framework, and
-  `until`, the end of each one's transition period. Agents on an old image keep
+- `migrate` lists the images the release replaces, each with its framework
+  and `until`, the end of its transition period. Agents on an old image keep
   running until then; owners are told to reset them onto the new image (their
   persona, skills, settings and memory stay; the conversation starts fresh).
 - `published_at` is at or after the moment the new images become the default
@@ -375,8 +374,8 @@ The NFT owner can appoint an operator to create, fund, start and stop its own sa
 
 | Path | Purpose | Auth |
 |---|---|---|
-| `POST /deploy` | User deploys an agent. A sandbox envelope whose `env` carries any key but `API_KEY` / `SEAL_SECRET_ENV` is a `400` naming the key. With `await_credentials: true` (signed with the rest) the container is created once the agent's credential set is stored, 10 seconds after the mint without one, at once when the mint fails (no container then), and after 60 seconds at the latest: the SDK stores the model key there right after the deploy is accepted, and a container created at once would boot before it | owner EIP-191 + sandbox envelope EIP-191 |
-| `POST /clone` | Source owner mints a brand-new agent for another owner, reusing the source's on-chain iData (dataKey re-sealed to a fresh agentSeal); lands Offline for the new owner to bring online | owner EIP-191, verified against the **live on-chain `ownerOf(source)`** (not a self-declared owner) |
+| `POST /deploy` | User deploys an agent. `i_data` needs no `framework` entry: the row records the first `ATTESTOR_FRAMEWORKS` entry (`deploy_framework`, `crates/shared/src/i_data_validate.rs`); LEGACY(framework-migration): an entry, when present, must appear once and name a served framework (`400` otherwise). A sandbox envelope whose `env` carries any key but `API_KEY` / `SEAL_SECRET_ENV` is a `400` naming the key. With `await_credentials: true` (signed with the rest) the container is created once the agent's credential set is stored, 10 seconds after the mint without one, at once when the mint fails (no container then), and after 60 seconds at the latest: the SDK stores the model key there right after the deploy is accepted, and a container created at once would boot before it | owner EIP-191 + sandbox envelope EIP-191 |
+| `POST /clone` | Source owner mints a brand-new agent for another owner, reusing the source's on-chain iData (dataKey re-sealed to a fresh agentSeal); lands Offline for the new owner to bring online. Mints through CloneGate `cloneFrom` with `caller` = the verified owner, so the clone's source is recorded on chain (CloneGate 1.2.0+; against an older or unset gate, through `registerWithSeal`). Contract mode (a buyer, judged by the source's clone policy) also mints through `cloneFrom` | owner EIP-191, verified against the **live on-chain `ownerOf(source)`** (not a self-declared owner); contract mode: the buyer's intent + the live policy |
 | `POST /start` / `/stop` / `/retry` / `/reset` | Lifecycle actions on an existing agent. A `start` (resume) is `409` unless the agent's current boot ticket was issued for the deployment's sandbox: a sandbox created before AgentDNA 0.4 (no boot ticket, or one without an issue time), or the previous sandbox a reset leaves on the row when its create fails, cannot provision, so the agent needs a reset. A `start` or `stop` whose envelope `resource_id` is not the deployment's current sandbox is `409` too (the API and the worker both check), so a sandbox id kept from before a reset is never started or stopped in the agent's name. A create envelope (a reset, a first-provision `start`, a `retry`) whose `env` carries any key but `API_KEY` / `SEAL_SECRET_ENV` is a `400` naming the key, before any job is queued | owner or appointed operator envelope; `/retry` takes only a create envelope signed by the current owner (`401` without one, whatever the body's `owner` field says; operators are refused). Operator recreation requires `allow_recreate`; each wallet controls its own sandbox |
 | `GET /operator` / `PUT /operator` | Read public grant metadata; appoint, update or revoke the runtime operator with a versioned owner signature. A grant update retires the current boot and queues old-sandbox cleanup | public GET; PUT requires the live NFT owner’s EIP-191 signature; see [operator API](./OPERATORS.md) |
 | `GET /settings?seal_id=0x…` | Owner reads the agent's configuration document and its current `version` (the base for the next write). The document is the owner's, so it is in no public tier — this is the only way to read it. The response also carries `confirmed_version` / `attempts` / `fallback_active`, so a client can tell the owner their last push did not boot, the agent is running the previous document, and pushing again is the retry | owner EIP-191 over `AgenticID.Settings.v1:0x<sealId>:<ts>:<base version>` in `X-Auth-Message`, verified against the **live on-chain owner** |
@@ -395,7 +394,8 @@ The NFT owner can appoint an operator to create, fund, start and stop its own sa
 | `GET /attestor-tls?provider=0x…` | Relays, byte-identical, the latest statement in which the sandbox provider signs this attestor's TLS SPKI pins (EIP-712 `AttestorTLS`, fetched from the discovered provider's `/api/attestor-tls`). Before serving, the attestor checks the provider signature, the lease (at most 300 s) and that its own TLS key is pinned; it refreshes 60 s before expiry, serves a statement until 15 s before it expires (sealed needs more than 5 s left), and consults sandbox discovery only for that refresh, so a discovery renewal or outage does not hold or fail a request the cache can answer. Each new statement is logged; the api fetches one at startup and logs the result. Unknown provider → 404; no valid statement → 503 with `Retry-After: 5`. Always `Cache-Control: no-store`. sealed pins every later attestor connection to these pins | public |
 | `POST /provision` | Container receives ECIES-encrypted `agentSeal_priv`, owner settings, the owner's credential set (`encrypted_credentials`: `{document, owner_epoch}` with its writebacks, only for the current ownership) and an opaque per-boot status token (`encrypted_status_binding`, plaintext `{"token":"<64 hex>"}`; only its SHA-256 is stored, beside the settings version and digest actually served). **First boot** sends its v3 certificate (`certificate`: the `SANDBOX_SEAL_ATTESTATION` object, EIP-712 `ImageAttestation` signed by the provider key). The attestor requires the discovered provider instance as signer and scope, an issue time from 300 s before the boot ticket up to now + 300 s, an image in `validFrameworkHashes`, and the key the provider reported for the sandbox this attestor created under the current ticket (`401 certificate is not for the sandbox this attestor created; reset required`), then records container key, image and provider instance. **Later boots** send no certificate: the recorded key must sign the boot claim, the recorded provider instance must still be the discovered one (`403 provider instance no longer trusted; reset required`) and the recorded image still allowed (`401 recorded image_hash not in validFrameworkHashes: the image was retired; reset required`). No record and no certificate → `409 certificate_required`; a certificate for another key → `403 container key differs from record; reset required`. Every request carries the owner-authorized ticket, generation and a container-key boot claim with a strictly newer `boot_started_at`; 409 until create bookkeeping is persisted. Rejected requests never delete containers; a 401/403 for the authorized boot is logged (`provision rejected`), recorded as `last_provision_error` and takes the container stage to `failed` at once (published as `container_failed`), while that generation is current; the next accepted boot or a new container's ticket clears it. Repeated unconfirmed boots fall back to last-known-good (retries by the same boot and the initial handoff to the owner-pinned sealed within the same generation count as one attempt). **Layered flow**: a container whose loader started sealed adds `sealed_hash` (`0x` + 64 hex) and signs it into its claim (`ProvisionBoot.v2:…:<sealed hash>`); the trust registry's sealed list must hold it. One it does not hold is a `403` that is noted as `last_provision_error` but does not take the agent offline: sealed moves to the newest listed version and claims again under the same generation. `sealed_hash` on a chain without a trust registry is a `400`. A claim without one (`ProvisionBoot.v1`) is an image without the loader and is served as before (`crates/shared/src/legacy.rs`) | provider-signed certificate (first boot) or recorded container key + owner-authorized ticket, generation and container-key boot claim |
 | `POST /status` | sealed heartbeat/status (`StatusReport.v2` canonical; `StatusReport.v3` appends the count of credential requests waiting for the owner, stored per seal: a rise emails the owner when notifications are configured). Signature covers the status token hash and applied settings digest; one transaction checks the token is the current boot's and updates stage, liveness and exact-version confirmation. Only a `running` / `warning` report whose applied digest equals the digest that boot was served promotes settings. Stale instances are ignored; errors leave settings unchanged. The report's level and reason (`error_detail`) are kept on the row as `container_status` | agentSeal raw-keccak signature + current status token |
-| `POST /credentials/writeback` | Container stores a value it obtained (a rotated refresh token, an MCP login), sealed to its agentSeal key, for the next boot. Accepted only from the current boot, for an entry in the set with `writeback: true` | agentSeal raw-keccak signature over `CredentialWriteback.v2:0x<sealId>:<name>:<binding>:<boot_id>:<keccak256 of the ciphertext>`, `binding` being `value:0x<64 hex>` or `mcp:0x<64 hex>` (`sealed/CREDENTIALS.md`) |
+| `POST /merge/keys` | A clone's sealed, before an upstream merge ([`docs/clone-merge.md`](../docs/clone-merge.md)): when CloneGate `mergeAllowed(clone)` says yes, returns the source's current iData entries of the tracked roles (`APPEND_SYSTEM.md`, `skills/`, `memory/`, `memory-public/`) with each data key re-sealed to the clone's agentSeal (so a merge can open roles the source added after the clone). `403` when the source's policy says no, or when the request does not come from the clone's current runtime (the `/status` checks: no sandbox on record, a boot authorized by a previous owner, a revoked operator boot); `400` for an agent with no recorded source | agentSeal raw-keccak signature over `MergeKeys.v1:0x<seal>:<unix seconds>`, within 300 s of the attestor clock |
+| `POST /credentials/writeback` | Container stores a value it obtained (a rotated refresh token, an MCP login, the browser's login to a web login's sites), sealed to its agentSeal key, for the next boot. Accepted only from the current boot, for an entry in the set with `writeback: true` | agentSeal raw-keccak signature over `CredentialWriteback.v2:0x<sealId>:<name>:<binding>:<boot_id>:<keccak256 of the ciphertext>`, `binding` being `value:0x<64 hex>`, `mcp:0x<64 hex>` or `browser:0x<64 hex>` (`sealed/CREDENTIALS.md`) |
 | `POST /settings/seed` | Container hands back a configuration document recovered from a pre-settings chain role, so it survives a recreate. Seed only, and single-use: it lands only while `settings_version = 0`, and is ignored outright when no sandbox is on record (ghost container — every container this agent ever had holds the agentSeal key) | agentSeal signature over `SettingsSeed:0x<sealId>:<sha256>` |
 
 ### Read / real-time
@@ -463,12 +463,14 @@ load-bearing ones, grouped:
 | `ATTESTOR_SANDBOX_ENDPOINT` | Dev-only locator; production uses the authorized on-chain HTTPS URL |
 | `ATTESTOR_SANDBOX_SNAPSHOT` | Sealed runtime snapshot used when instantiating new agent containers. Bump this on image upgrade |
 | `ATTESTOR_SANDBOX_PUBLIC_PORTS` | Comma-separated public-port allowlist (0g-sandbox#57). When set, sandbox creates carry `publicPorts` so only these ports are publicly reachable; all others fall back to Daytona auth. Must include the agent serve port (8080). Empty = all-ports-public — the only safe setting until the provider runs the 0g-daytona fork images |
-| `ATTESTOR_SUPPORTED_FRAMEWORKS` | Comma-separated framework names deploys may select — checked pre-mint, served by `GET /config` for the UI picker. Must match the adapters the sealed image in `ATTESTOR_SANDBOX_SNAPSHOT` bundles. Unset/empty = `openclaw`. Legacy fallback for `ATTESTOR_FRAMEWORKS` (`name[:image]` per entry, see `.env.example`); in either, `dsh` is refused at startup |
+| `ATTESTOR_SUPPORTED_FRAMEWORKS` | Legacy fallback for `ATTESTOR_FRAMEWORKS` (names only). `ATTESTOR_FRAMEWORKS` names the framework agents run on, `0g-harness[:image]` (see `.env.example`) — recorded on each new deployment row, served by `GET /config`. Unset/empty = `0g-harness`. In either, `dsh` and the retired `openclaw`, `hermes` and `prime-agent` are refused at startup |
 | `ATTESTOR_SECRET_ENV_ENABLED` | Opt-in (`true`/`1`/`on`/`yes`). `GET /config` then advertises `secret_env_scheme`, and the SDK seals the inference key of start/reset/retry to the agentSeal key instead of signing it in clear. Enable only once every image in `ATTESTOR_SANDBOX_SNAPSHOT` / `ATTESTOR_FRAMEWORKS` reads `SEAL_SECRET_ENV`. Default off |
 | `ATTESTOR_PUBLIC_URL` | Attestor's public-facing URL. Injected into the sandbox container as `ATTESTOR_URL` (trailing `/` trimmed) so the container can POST `/provision` and `/status` back |
 | `MOCK_SANDBOX` | Dev mock switch. When `true`, skips actually spinning up containers and only logs |
 
 Upgrading from a release that named the harness framework `dsh`: rename the entry to `0g-harness` in `ATTESTOR_FRAMEWORKS` and point it at the 0g-harness image in the same roll. Startup renames every `dsh` deployment row to `0g-harness` and refuses a configuration that still names `dsh`, so the two cannot disagree.
+
+LEGACY(framework-migration): an agent on a retired framework (openclaw, hermes, prime-agent) keeps running on its container until a create (reset, first start, retry), which runs it on 0g-harness and converts its data (`docs/framework-migration.md`); `/reset`, `/start` and a `/retry` that creates a fresh container record `0g-harness` on the row (`crates/shared/src/retired_frameworks.rs`). An operator's create of such an agent names 0g-harness's image.
 
 Attestor and configured sealed images are released together. `/config.inference_capabilities` is derived from that release and the existing framework/snapshot configuration; there is no extra capability ENV. Administrative provider writes require the live owner of `ATTESTOR_APP_ID` in `ATTESTOR_TAPP_REGISTRY_ADDR`. See [rollout](../sdk/typescript/PROVIDERS.md).
 

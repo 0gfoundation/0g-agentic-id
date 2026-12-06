@@ -1,7 +1,7 @@
 // Agent-callable signing endpoint over a Unix domain socket.
 //
 // agent_seal_priv is provisioned via ECIES from the attestor and lives only
-// inside the sealed Go process (state.Agent). The agent process (openclaw)
+// inside the sealed Go process (state.Agent). The agent process (0g-harness)
 // runs in the same container but has no direct access to the priv. When the
 // agent needs to sign as its attested identity — for contract calls where
 // msg.sender must be the attested address, or for off-chain claims tied to

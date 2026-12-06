@@ -19,8 +19,7 @@ import (
 // shapes, one manifest entry per top-level filesystem entry.
 //
 // The local skill provider reserves one child of this directory for itself
-// (`.system`) — never agent content — which evoSkills excludes, the same
-// pattern hermes uses for `skills/.bundled_manifest`.
+// (`.system`) — never agent content — which evoSkills excludes.
 
 // evoSkills builds a Manifest whose entries are the top-level contents of
 // $DSH_HOME/skills/: directories packed as one deterministic tar.gz each,
