@@ -35,7 +35,7 @@ import { noteAgentTab } from './cdp.mjs'
 import { TOOLS } from './tools.mjs'
 import { afterAction, startWatcher, touch } from './auto.mjs'
 import { dropKeptLink, handoff, live, lockText, resumeOwnerLink, setVnc } from './owner.mjs'
-import { loadIdentity } from './identity.mjs'
+import { keepLoadingIdentity } from './identity.mjs'
 import { unregisterServices } from './services.mjs'
 import { checkOwner, loadWebLogins, renewWebLogins, setToolCaller, startRenewing, startWebLogins } from './weblogin.mjs'
 
@@ -77,4 +77,4 @@ if (owner === 'unreadable') {
     }
   })()
 }
-loadIdentity().catch((err) => log(`identity: ${err.message}`))
+keepLoadingIdentity()

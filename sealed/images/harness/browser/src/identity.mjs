@@ -18,8 +18,9 @@ export const DEPLOYMENTS = [ // each network's attestor /config (contracts/DEPLO
 ]
 const SEL = { getAgentSeal: '0x76381ef1', tokenURI: '0xc87b56dd' }
 
-const ID = { seal: AGENT_SEAL }
-export const agentInfo = () => ({ id: ID.agentId || '', name: ID.name || '', seal: ID.seal || '', image: ID.image || '', tee: !!ID.tee, chainId: ID.chainId || null })
+const ID = { seal: AGENT_SEAL, rev: 0 }
+// rev counts the times the card was read: an open standby page reloads to show it.
+export const agentInfo = () => ({ id: ID.agentId || '', name: ID.name || '', seal: ID.seal || '', image: ID.image || '', tee: !!ID.tee, chainId: ID.chainId || null, rev: ID.rev })
 
 const curl = (args) => new Promise((res) => execFile('curl', ['-fsS', '--max-time', '10', ...args], { maxBuffer: 4 << 20 }, (err, out) => res(err ? null : out)))
 const u256 = (n) => BigInt(n).toString(16).padStart(64, '0')
@@ -52,6 +53,7 @@ async function agentIdFromProof() {
   return ''
 }
 
+// -> true when the card was read.
 export async function loadIdentity() {
   let doc = ''
   try { doc = readFileSync(AGENT_DOC, 'utf8') } catch {}
@@ -62,17 +64,32 @@ export async function loadIdentity() {
     dep = { rpc: snapshotRow(doc, 'chain RPC'), contract: snapshotRow(doc, 'contract'), net: '', chainId: null }
   } else {
     ID.agentId = ID.agentId || await agentIdFromProof()
-    if (!/^\d+$/.test(ID.agentId) || !/^0x[0-9a-fA-F]{40}$/.test(ID.seal)) { log(`identity: no agent ID or agentSeal (id "${ID.agentId}")`); return }
+    if (!/^\d+$/.test(ID.agentId) || !/^0x[0-9a-fA-F]{40}$/.test(ID.seal)) { log(`identity: no agent ID or agentSeal (id "${ID.agentId}")`); return false }
     const seals = await Promise.all(DEPLOYMENTS.map((d) => ethCall(d.rpc, d.contract, SEL.getAgentSeal + u256(ID.agentId))))
     dep = DEPLOYMENTS.find((d, i) => seals[i] && seals[i].length >= 66 && '0x' + seals[i].slice(-40).toLowerCase() === ID.seal.toLowerCase()) || null
   }
-  if (!dep) { log(`identity: agent #${ID.agentId} not found on a known AgentDNA network`); return }
+  if (!dep) { log(`identity: agent #${ID.agentId} not found on a known AgentDNA network`); return false }
   const uri = abiString(await ethCall(dep.rpc, dep.contract, SEL.tokenURI + u256(ID.agentId)))
   let card = null
   if (uri.startsWith('data:application/json')) { const m = uri.match(/^data:([^,]*),([\s\S]*)$/); if (m) card = JSON.parse(/;base64/.test(m[1]) ? Buffer.from(m[2], 'base64').toString() : decodeURIComponent(m[2])) }
   else if (/^https:\/\//.test(uri)) { const j = await curl([uri]); if (j) card = JSON.parse(j) }
-  if (!card) { log(`identity: agent #${ID.agentId} has no readable card`); return }
+  if (!card) { log(`identity: agent #${ID.agentId} has no readable card`); return false }
   const img = typeof card.image === 'string' && card.image.length < 200000 && /^(data:image\/|https:\/\/)/.test(card.image) ? card.image : ''
   Object.assign(ID, { name: String(card.name || '').slice(0, 80), image: img, tee: Array.isArray(card.trustModels) && card.trustModels.includes('tee-attestation'), chainId: card.registrations?.[0]?.chainId || dep.chainId || null })
+  ID.rev++
   log(`identity: agent #${ID.agentId} "${ID.name}"${dep.net ? ' on ' + dep.net : ''}`)
+  return true
+}
+
+// Each read is a few calls through the sandbox's egress proxy and the chain's public RPC, and
+// one of them can fail at boot (12-06: agent #663's page showed no name or avatar while its
+// card was readable). Read again until it works: after 15 s, 30 s, 1 and 2 min, then every 5 min
+// for an hour.
+export const identityRetryDelay = (attempt) => (attempt < 4 ? [15, 30, 60, 120][attempt] : 300) * 1000
+export async function keepLoadingIdentity(load = loadIdentity, sleepFor = (ms) => new Promise((r) => setTimeout(r, ms))) {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    if (await load().catch((err) => { log(`identity: ${err.message}`); return false })) return true
+    await sleepFor(identityRetryDelay(attempt))
+  }
+  return false
 }

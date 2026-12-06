@@ -36,7 +36,7 @@ Agent-service routes on sealed's `:8080` (registered on the sign socket, kept be
 
 ## Modules
 
-`src/`: `main` (wiring), `config`, `display` (the X server), `playwright` (the child), `relay` (MCP between the harness and Playwright), `cdp` (DevTools), `checks` (finding checks, the log), `auto` (when to hand over), `owner` (the link, hand-offs, the page's server), `rfb` (the box filter), `input` (screenshot-mode input), `services` (agent-service routes), `identity` (the agent's AgentDNA card: name, avatar, id), `sessions` (saved logins), `cred` (sealed's credential sockets), `weblogin` (web logins), `tools`. `ui/` is the page; `vendor/` holds noVNC's RFB client (MPL-2.0, `vendor/novnc-LICENSE.txt`).
+`src/`: `main` (wiring), `config`, `display` (the X server), `playwright` (the child), `relay` (MCP between the harness and Playwright), `cdp` (DevTools), `checks` (finding checks, the log), `auto` (when to hand over), `owner` (the link, hand-offs, the page's server), `rfb` (the box filter), `input` (screenshot-mode input), `services` (agent-service routes), `identity` (the agent's AgentDNA card: name, avatar, id; read again until it loads, and an open standby page shows it when nothing is handed over), `sessions` (saved logins), `cred` (sealed's credential sockets), `weblogin` (web logins), `tools`. `ui/` is the page; `vendor/` holds noVNC's RFB client (MPL-2.0, `vendor/novnc-LICENSE.txt`).
 
 ## Tests
 

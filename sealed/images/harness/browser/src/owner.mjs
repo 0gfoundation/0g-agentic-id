@@ -319,7 +319,7 @@ export function stateJson() {
   return {
     phase: h ? h.mode : 'idle', id: h?.id || null, host: h?.host || null, provider: h?.check?.provider || null, reason: h?.reason || null, login: h?.login?.name || null,
     region: h?.mode === 'check' ? (VNC ? h.check.screen : h.check.css) : null, expiresIn: h ? secsTo(deadline(h)) : null, touched: !!h?.touched,
-    last, linkExpiresIn: secsTo(link.expires), vnc: VNC, boot: BOOT,
+    last, linkExpiresIn: secsTo(link.expires), vnc: VNC, boot: BOOT, agentRev: agentInfo().rev,
   }
 }
 

@@ -318,6 +318,8 @@ let backToIdle = 0, boot = ''
 function apply(s) {
   // The server restarted (a new version, maybe): load its page script.
   if (s.boot && boot && s.boot !== boot) return location.reload()
+  // the agent's card was read after this page loaded: show its name and avatar (only while nothing is handed over)
+  if (typeof s.agentRev === 'number' && s.agentRev !== (A.rev || 0) && s.phase === 'idle') return location.reload()
   boot = s.boot || boot
   if (hs && s.id === hs.id) hs.touched = !!s.touched
   if (s.phase === 'check' || s.phase === 'full') {
