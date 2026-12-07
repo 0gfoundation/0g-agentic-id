@@ -1,10 +1,11 @@
 // When the agent hands its browser to the owner — a human check, or the whole
-// browser for a login or a payment — its browser tools report the owner's
-// standby link. The CLI opens that page in this computer's browser, once per
-// link, and says so above the prompt, instead of leaving the link in the tool
-// output where it is easy to miss. A hand-off in a turn the screen does not
-// stream (a task's, another session's) is seen by following that turn's own
-// stream (makeTurnWatch).
+// browser for a login or a payment — its browser tools say so in their
+// results, with the owner's standby link. The CLI says each hand-off above
+// the prompt and opens that page in this computer's browser when the owner is
+// not on it (makeHandoffs), instead of leaving it in the tool output where it
+// is easy to miss. A hand-off in a turn the screen does not stream (a task's,
+// another session's) is seen by following that turn's own stream
+// (makeTurnWatch).
 import { spawn } from 'node:child_process';
 import type { AgentActivityDetail } from '../AgentClient';
 import { cleanCell } from './commands/cells';
@@ -27,10 +28,6 @@ export function standbyLinkOf(detail: AgentActivityDetail | undefined, agentUrl:
   return null;
 }
 
-/** Links opened in this process: a hand-off's link is opened once, however
- *  many of the agent's waits report it. */
-const opened = new Set<string>();
-
 /** How a link is opened on this platform (`open`, `xdg-open`, `start`), or
  *  null where nobody can see a browser here (no terminal, an SSH session, CI). */
 export function opener(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, tty = !!process.stdout.isTTY): [string, string[]] | null {
@@ -41,23 +38,185 @@ export function opener(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Pl
   return null;
 }
 
-/** The agent's browser tool reported a standby link: open it (once) and tell
- *  the owner. `note` writes a line above the prompt. `from` names where the
- *  hand-off came from when that is not the turn on screen (`task task-ab12…`). */
-export function onBrowserHandoff(detail: AgentActivityDetail | undefined, agentUrl: string | undefined, note: (line: string) => void,
-  open: (cmd: string, args: string[]) => void = (cmd, args) => { spawn(cmd, args, { stdio: 'ignore', detached: true }).on('error', () => {}).unref(); },
-  how: [string, string[]] | null = opener(), from?: string): void {
-  const link = standbyLinkOf(detail, agentUrl);
-  if (!link || opened.has(link)) return;
-  opened.add(link);
-  if (how) {
-    try { open(how[0], [...how[1], link]); } catch { how = null; }
-  }
+type Open = (cmd: string, args: string[]) => void;
+const spawnOpen: Open = (cmd, args) => { spawn(cmd, args, { stdio: 'ignore', detached: true }).on('error', () => {}).unref(); };
+
+// What the browser service (sealed/images/harness/browser, owner.mjs and
+// tools.mjs) writes into its tools' results, read here:
+//   a hand-off starting: browser_handoff's result, and the notice it adds to
+//     a browser action's result for a human check it handed over by itself
+//     ("The whole browser is on your owner's standby page (<reason>).",
+//     "HUMAN CHECK: <host> is showing a <provider> …"): once per hand-off;
+//   one live: a paused tool ("Paused: …"), browser_wait and
+//     browser_handoff_status ("Still with your owner.", "… is with your
+//     owner now"): as often as the agent calls them;
+//   none live: "… the browser is yours.", "Nothing is handed over";
+//   whether the owner is on the standby page: "Your owner is not on the
+//     standby page right now", "(not open on your owner's side now)" or
+//     "Your owner has the standby page open", "(open on your owner's side
+//     now)", "(they are on it)".
+const STARTS = /The whole browser is on your owner's standby page \(|HUMAN CHECK: \S+ is showing/;
+const LIVE = /Still with your owner\.|is with your owner now|Paused: /;
+const NONE = /the browser is yours\.|Nothing is handed over/;
+const AWAY = /Your owner is not on the standby page right now|not open on your owner's side now|Your owner does not have it open now|Ask your owner to open \S+ \(needs-input\) if you have not/;
+const HERE = /Your owner has the standby page open|\(open on your owner's side now\)|Your owner has it open now|\(they are on it\)/;
+/** A hand-off lasts up to 20 minutes on the browser's side. */
+const HANDOFF_MS = 21 * 60_000;
+
+/** What the owner is handed, in words, from the result's text. */
+function handedOver(text: string): string {
+  const cut = (s: string): string => { const c = cleanCell(s).trim(); return c.length > 200 ? `${c.slice(0, 199)}…` : c; };
+  const full = /(?:The whole browser is on your owner's standby page|Paused: your owner has the whole browser) \(([\s\S]+?)\)\.(?:\s|$)/.exec(text);
+  if (full) return `it hands you its whole browser: ${cut(full[1])}`;
+  const check = /HUMAN CHECK: (\S+) is showing an? (.+?) "are you human" check/.exec(text)
+    ?? /Paused: (\S+) is showing an? (.+?) human check/.exec(text);
+  if (check) return `a ${cut(check[2])} human check on ${cut(check[1])}`;
+  const live = /The (.+?) check on (\S+) is with your owner now/.exec(text);
+  if (live) return `a ${cut(live[1])} human check on ${cut(live[2])}`;
+  const fullOn = /The whole-browser hand-off on (\S+) is with your owner now/.exec(text);
+  if (fullOn) return `it hands you its whole browser (${cut(fullOn[1])})`;
+  return 'it hands you its browser';
+}
+
+/** One hand-off as the CLI knows it. `away`: the owner was not on the
+ *  standby page as its latest result said (null: not said). */
+interface Handoff { what: string; at: number; away: boolean | null; said: boolean; opened: boolean }
+
+/** Where a hand-off's result was seen: `from` names a turn not on screen
+ *  (`task task-ab12…`), `turn` its id; `quiet`: a result replayed from before
+ *  the CLI followed the turn (only the hand-off still live then is said, by
+ *  settle). `open`/`how` replace this platform's opener (the tests'). */
+export interface HandoffSeen {
+  from?: string;
+  turn?: string;
+  quiet?: boolean;
+  open?: Open;
+  how?: [string, string[]] | null;
+}
+
+/**
+ * The agent's browser hand-offs, from its browser tools' results in any of
+ * its turns. Every new hand-off is said, once, with what is handed over and
+ * where it came from; its standby page is opened when its result says the
+ * owner is not on it (also for a hand-off on a link opened before: the link
+ * stays the same for every hand-off), and not when it says they are. A later
+ * result of the same hand-off saying the owner is not on the page opens it
+ * again, once per hand-off. A result that names no hand-off but gives the
+ * link (browser_owner_link: the agent asks the owner to keep the page open)
+ * opens it once per link, unless the owner is on it. Only the agent's own
+ * standby page, and only where someone can see a browser (opener).
+ */
+export function makeHandoffs(env: { open?: Open; how?: () => [string, string[]] | null; now?: () => number } = {}): {
+  saw(detail: AgentActivityDetail | undefined, agentUrl: string | undefined, note: (line: string) => void, o?: HandoffSeen): void;
+  settle(agentUrl: string | undefined, note: (line: string) => void, o?: HandoffSeen): void;
+} {
+  const now = env.now ?? Date.now;
+  // Per agent (its origin): its standby link, the hand-off live now, the
+  // results that started one (by turn, call and text: seen once).
+  const agents = new Map<string, { link?: string; current: Handoff | null; seen: Set<string> }>();
+  const openedLinks = new Set<string>();
+  const stateOf = (agentUrl: string | undefined): { link?: string; current: Handoff | null; seen: Set<string> } | null => {
+    let origin: string;
+    try { origin = new URL(agentUrl ?? '').origin; } catch { return null; }
+    let st = agents.get(origin);
+    if (!st) { st = { current: null, seen: new Set() }; agents.set(origin, st); }
+    if (st.current && now() - st.current.at > HANDOFF_MS) st.current = null;
+    return st;
+  };
+  const opening = (o: HandoffSeen | undefined): { open: Open; how: [string, string[]] | null } => ({
+    open: o?.open ?? env.open ?? spawnOpen,
+    how: o?.how !== undefined ? o.how : (env.how ?? opener)(),
+  });
+  /** Open `link` here; false where nobody can see a browser, or it failed. */
+  const openLink = (link: string, o: HandoffSeen | undefined): boolean => {
+    const { open, how } = opening(o);
+    if (!how) return false;
+    try { open(how[0], [...how[1], link]); } catch { return false; }
+    openedLinks.add(link);
+    return true;
+  };
+  const who = (o: HandoffSeen | undefined, still = false): string => `⚑ the agent ${still ? 'still waits for you' : 'needs you'}${o?.from ? ` (${o.from})` : ''}`;
+  const tail = (link: string | undefined): string => (link ? `\n  ${link}` : '');
   // The page names the step: a human check's box, or the whole browser (Done hands it back); Not now skips either.
-  const who = `⚑ the agent needs you${from ? ` (${from})` : ''}`;
-  note(how
-    ? `${who}: its standby page is open in your browser; do what it asks there, or press Not now to skip\n  ${link}`
-    : `${who}: open its standby page and do what it asks there, or press Not now to skip\n  ${link}`);
+  const say = (st: { link?: string }, h: Handoff, note: (line: string) => void, o: HandoffSeen | undefined): void => {
+    h.said = true;
+    const link = st.link;
+    const canOpen = !!opening(o).how;
+    let how: string;
+    if (h.away === false) how = 'you have its standby page open; do what it asks there, or press Not now to skip';
+    else if (link && (h.away === true || !openedLinks.has(link)) && openLink(link, o)) { h.opened = true; how = 'its standby page is open in your browser; do what it asks there, or press Not now to skip'; }
+    else if (!link) how = 'do what it asks on its standby page, or press Not now to skip';
+    else if (!canOpen) how = 'open its standby page and do what it asks there, or press Not now to skip';
+    else how = 'it is on its standby page, opened before; do what it asks there, or press Not now to skip';
+    note(`${who(o)}: ${h.what} — ${how}${tail(link)}`);
+  };
+  return {
+    saw(detail, agentUrl, note, o) {
+      const text = detail?.result?.text;
+      const tool = toolName(detail?.tool);
+      if (!text || detail?.result?.is_error || !/^browser_/.test(tool)) return;
+      const st = stateOf(agentUrl);
+      if (!st) return;
+      const link = standbyLinkOf(detail, agentUrl);
+      if (link) st.link = link;
+      const away = AWAY.test(text) ? true : HERE.test(text) ? false : null;
+      if (tool === 'browser_handoff' || STARTS.test(text)) {
+        // A hand-off starts: said once, however many ways its result reaches here.
+        const key = `${o?.turn ?? ''}|${detail?.callId ?? ''}|${text.slice(0, 200)}`;
+        if (st.seen.has(key)) return;
+        st.seen.add(key);
+        if (st.seen.size > 500) st.seen.delete(st.seen.values().next().value as string);
+        st.current = { what: handedOver(text), at: now(), away, said: false, opened: false };
+        if (!o?.quiet) say(st, st.current, note, o);
+        return;
+      }
+      if (LIVE.test(text)) {
+        // One is live: one whose start was not seen here (its notice cut
+        // from a long result, a turn followed late) is said now.
+        if (!st.current) st.current = { what: handedOver(text), at: now(), away, said: false, opened: false };
+        const h = st.current;
+        if (away !== null) h.away = away;
+        if (o?.quiet) return;
+        if (!h.said) { say(st, h, note, o); return; }
+        // The owner left the page while it waits on them: opened again, once.
+        if (away === true && !h.opened && st.link) {
+          h.opened = true;
+          note(openLink(st.link, o)
+            ? `${who(o, true)}: ${h.what} — its standby page was not open on your side; it is open again in your browser${tail(st.link)}`
+            : `${who(o, true)}: ${h.what} — its standby page is not open on your side; open it and do what it asks there${tail(st.link)}`);
+        }
+        return;
+      }
+      if (NONE.test(text)) { st.current = null; return; }
+      // No hand-off: the agent asks the owner to keep its page open.
+      if (tool === 'browser_owner_link' && link && away !== false && !o?.quiet && !openedLinks.has(link)) {
+        note(openLink(link, o)
+          ? `${who(o)}: it asks you to keep its standby page open (human checks and hand-offs show up there); it is open in your browser${tail(link)}`
+          : `${who(o)}: it asks you to open its standby page and keep it open (human checks and hand-offs show up there)${tail(link)}`);
+        openedLinks.add(link);
+      }
+    },
+    settle(agentUrl, note, o) {
+      const st = stateOf(agentUrl);
+      if (st?.current && !st.current.said) say(st, st.current, note, o);
+    },
+  };
+}
+
+/** The session's hand-offs: one record for the turn on screen and the turns followed beside it. */
+const shared = makeHandoffs();
+
+/** A browser tool's result in a turn (`detail`): a new hand-off is said and
+ *  its standby page opened as makeHandoffs says. `note` writes a line above
+ *  the prompt, or in the turn on screen. */
+export function onBrowserHandoff(detail: AgentActivityDetail | undefined, agentUrl: string | undefined, note: (line: string) => void,
+  open?: Open, how?: [string, string[]] | null, o: HandoffSeen = {}): void {
+  shared.saw(detail, agentUrl, note, { ...o, ...(open ? { open } : {}), ...(how !== undefined ? { how } : {}) });
+}
+
+/** After a turn's replayed results were seen quietly: the hand-off still live, said. */
+export function settleHandoff(agentUrl: string | undefined, note: (line: string) => void, o: HandoffSeen = {}): void {
+  shared.settle(agentUrl, note, o);
 }
 
 /** The session the owner's main conversation runs in (`main` in the CLI). */
@@ -81,6 +240,9 @@ export interface WatchedTurn {
   status?: string;
   session?: string;
   trigger?: string;
+  /** Found running when the feed started (not by its `turn.started`): its
+   *  stream first replays what it did before. */
+  late?: boolean;
 }
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled']);

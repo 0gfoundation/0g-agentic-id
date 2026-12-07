@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeTaskNotices, makeWorkWatch, renderRecordNotice, renderTaskNotice } from '../dist/cli/taskNotices.js';
-import { handoffSource, makeTurnWatch, onBrowserHandoff } from '../dist/cli/handoff.js';
+import { handoffSource, makeHandoffs, makeTurnWatch } from '../dist/cli/handoff.js';
 import { makeInboxFeed } from '../dist/cli/commands/interactive.js';
 
 const ESC = '\u001b[2J';
@@ -163,9 +163,17 @@ function fakeClient({ tasks = () => [], running = () => [] } = {}) {
   return { client, calls, turns, push: (e) => push(e) };
 }
 
-const handoffResult = (tool, text) => ({ tool, callId: 'c1', result: { text, chars: text.length, is_error: false } });
+let callN = 0;
+const handoffResult = (tool, text) => ({ tool, callId: `call_${++callN}`, result: { text, chars: text.length, is_error: false } });
+// The browser service's own words (sealed/images/harness/browser/src/owner.mjs, tools.mjs).
+const AWAY_HOW = (link) => `Your owner is not on the standby page right now: ask them in a needs-input question to open this link (it stays the same for every hand-off, so they can keep it open): ${link}`;
+const HERE_HOW = 'Your owner has the standby page open, and it rang there: do not ask them; call browser_wait (again while it says it is still with them).';
+const PAUSED = 'Your browser tools are paused meanwhile; when it is done, take a fresh browser_snapshot. If your owner leaves it untouched for 5 minutes, it comes back to you. Never try a human check yourself.';
+const fullNotice = (reason, how) => [`The whole browser is on your owner's standby page (${reason}).`, how, PAUSED].join('\n');
+const stillWith = (link, open) => `Still with your owner.\nStandby link: ${link} (${open ? 'open' : 'not open'} on your owner's side now).\nThe whole-browser hand-off on platform.lakera.ai is with your owner now (they have not touched it yet); 4 min left. Call browser_wait to wait for it.`;
+const handedBack = (link) => `Standby link: ${link} (open on your owner's side now).\nThe whole-browser hand-off on platform.lakera.ai was handed back by your owner (Done) 12 s ago; the browser is yours. Take a snapshot to see where the page is.`;
 
-test('a hand-off in a task\'s turn opens the standby page once, named for the task; the screen\'s own turns are left to it', async () => {
+test('a hand-off in a task\'s turn is said, named for the task, and opens its standby page; the screen\'s own turns are left to it', async () => {
   const opened = [];
   const notes = [];
   const f = fakeClient({ running: () => [{ id: 'resp_already', type: 'turn', status: 'in_progress', session: 'task-older', trigger: 'user', actor: 'agent', label: '', created_at: 1 }] });
@@ -173,8 +181,9 @@ test('a hand-off in a task\'s turn opens the standby page once, named for the ta
     notify: (text, urgent) => notes.push([text, urgent]),
     ownSession: () => 'owner-chat',
     agentUrl: () => AGENT,
-    // onBrowserHandoff as the session uses it, with the browser opener stubbed
-    handoff: (detail, from, note) => onBrowserHandoff(detail, AGENT, note, (cmd, args) => opened.push([cmd, ...args]), ['open', []], from),
+    // the hand-off record as the session has it, with the browser opener stubbed
+    handoffs: makeHandoffs({ open: (cmd, args) => opened.push([cmd, ...args]), how: () => ['open', []] }),
+    replayQuietMs: 20,
   });
   const feed = makeInboxFeed(() => {}, work);
   feed.follow(f.client);
@@ -190,30 +199,63 @@ test('a hand-off in a task\'s turn opens the standby page once, named for the ta
   const link = `${AGENT}/api/browser-live?t=StandbyTok3n`;
   const t1 = f.turns.get('resp_t1');
   t1.activity('tool/call browser_snapshot', { tool: 'mcp__browser__browser_snapshot', callId: 'c0' });
-  t1.activity('tool/result mcp__browser__browser_handoff', handoffResult('mcp__browser__browser_handoff', `The whole browser is on your owner's standby page (sign up). ask them to open this link: ${link}`));
-  t1.activity('tool/result mcp__browser__browser_wait', handoffResult('mcp__browser__browser_wait', `Still with your owner.\nStandby link: ${link} (not open on your owner's side now).`));
+  t1.activity('tool/result mcp__browser__browser_handoff', handoffResult('mcp__browser__browser_handoff', fullNotice('Sign up at Lakera with your account, then press Done', AWAY_HOW(link))));
+  t1.activity('tool/result mcp__browser__browser_wait', handoffResult('mcp__browser__browser_wait', stillWith(link, true)));
   assert.deepEqual(opened, [['open', link]], 'opened once');
   assert.equal(notes.length, 1);
   assert.equal(notes[0][1], true, 'said during a turn too');
-  assert.match(notes[0][0], /^\n⚑ the agent needs you \(task task-6f1c2d3e\): its standby page is open in your browser/);
-  assert.ok(notes[0][0].includes(link));
-  // the task's next turn reports the same link: not opened again
+  assert.equal(notes[0][0], `\n⚑ the agent needs you (task task-6f1c2d3e): it hands you its whole browser: Sign up at Lakera with your account, then press Done — its standby page is open in your browser; do what it asks there, or press Not now to skip\n  ${link}\n`);
+  // the task's next turn waits on the same hand-off: nothing new
   t1.end();
   f.push({ type: 'turn.started', seq: 23, time: 0, data: { id: 'resp_t2', type: 'turn', status: 'in_progress', session: 'task-6f1c2d3e-0000-4000-8000-000000000662', trigger: 'job' } });
   await tick();
-  f.turns.get('resp_t2').activity('tool/result browser_wait', handoffResult('mcp__browser__browser_wait', `Standby link: ${link}`));
+  f.turns.get('resp_t2').activity('tool/result browser_wait', handoffResult('mcp__browser__browser_wait', stillWith(link, true)));
   assert.equal(opened.length, 1);
   assert.equal(notes.length, 1);
+  // ... and its next hand-off on the same link is said again (2026-12-07: three in 25 minutes)
+  f.turns.get('resp_t2').activity('tool/result browser_wait', handoffResult('mcp__browser__browser_wait', handedBack(link)));
+  f.turns.get('resp_t2').activity('tool/result browser_handoff', handoffResult('mcp__browser__browser_handoff', fullNotice('Fill in the onboarding form, then press Done', AWAY_HOW(link))));
+  assert.equal(notes.length, 2);
+  assert.match(notes[1][0], /\(task task-6f1c2d3e\): it hands you its whole browser: Fill in the onboarding form, then press Done — its standby page is open in your browser/);
+  assert.deepEqual(opened, [['open', link], ['open', link]], 'the owner was not on the page: opened again');
 
   feed.stop();
   await tick();
+});
+
+test('a turn found running replays quietly: only the hand-off still live is said, once', async () => {
+  const opened = [];
+  const notes = [];
+  const link = `${AGENT}/api/browser-live?t=ReplayTok3n`;
+  const running = (id) => [{ id, type: 'turn', status: 'in_progress', session: 'task-replay', trigger: 'user', actor: 'agent', label: '', created_at: 1 }];
+  for (const [id, replay, said] of [
+    ['resp_over', [fullNotice('Log in', AWAY_HOW(link)), handedBack(link)], 0],
+    ['resp_live', [fullNotice('Log in', AWAY_HOW(link)), handedBack(link), fullNotice('Pay the invoice', AWAY_HOW(link)), stillWith(link, false)], 1],
+  ]) {
+    notes.length = 0;
+    const f = fakeClient({ running: () => running(id) });
+    const work = makeWorkWatch({
+      notify: (text) => notes.push(text), ownSession: () => 'owner-chat', agentUrl: () => AGENT,
+      handoffs: makeHandoffs({ open: (cmd, args) => opened.push([cmd, ...args]), how: () => ['open', []] }), replayQuietMs: 200,
+    });
+    const feed = makeInboxFeed(() => {}, work);
+    feed.follow(f.client);
+    await tick();
+    for (const text of replay) f.turns.get(id).activity('tool/result', handoffResult(text.startsWith('The whole') ? 'mcp__browser__browser_handoff' : 'mcp__browser__browser_wait', text));
+    assert.equal(notes.length, 0, 'nothing while it replays');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(notes.length, said, id);
+    if (said) assert.match(notes[0], /it hands you its whole browser: Pay the invoice — its standby page is open in your browser/);
+    feed.stop();
+  }
+  assert.equal(opened.length, 1);
 });
 
 test('task notices ride the session\'s feed: a question while working once, a run without a result once; a reset reads the list again', async () => {
   let list = [task({ id: 'task-old', state: 'idle', runs: ended(), updated_at: 50 })];
   const f = fakeClient({ tasks: () => list });
   const notes = [];
-  const work = makeWorkWatch({ notify: (text, urgent) => notes.push([text, urgent]), ownSession: () => 'owner-chat', agentUrl: () => AGENT, handoff: () => {} });
+  const work = makeWorkWatch({ notify: (text, urgent) => notes.push([text, urgent]), ownSession: () => 'owner-chat', agentUrl: () => AGENT, handoffs: { saw() {}, settle() {} } });
   const feed = makeInboxFeed(() => {}, work);
   feed.follow(f.client);
   await tick();
@@ -254,7 +296,7 @@ test('task notices ride the session\'s feed: a question while working once, a ru
 test('the session start lists what waits on the owner, at most five lines', async () => {
   const many = Array.from({ length: 7 }, (_, i) => task({ id: `task-w${i}`, state: 'needs-input', records: [question(1)], runs: ended() }));
   const notes = [];
-  const work = makeWorkWatch({ notify: (text, urgent) => notes.push([text, urgent]), ownSession: () => 'owner-chat', agentUrl: () => AGENT, handoff: () => {} });
+  const work = makeWorkWatch({ notify: (text, urgent) => notes.push([text, urgent]), ownSession: () => 'owner-chat', agentUrl: () => AGENT, handoffs: { saw() {}, settle() {} } });
   const f = fakeClient({ tasks: () => many });
   const feed = makeInboxFeed(() => {}, work);
   feed.follow(f.client);

@@ -14,7 +14,7 @@
 // Nothing is polled.
 import type { AgentActivityDetail, AgentClient, AgentEvent, HarnessTaskRecord, HarnessTaskSummary } from '../AgentClient';
 import { cleanCell } from './commands/cells';
-import { handoffSource, makeTurnWatch, onBrowserHandoff, type WatchedTurn } from './handoff';
+import { handoffSource, makeTurnWatch, onBrowserHandoff, settleHandoff, type HandoffSeen, type WatchedTurn } from './handoff';
 
 /** A task's id as the session shows it: short (a unique start; /tasks takes it). */
 const shortId = (id: string): string => {
@@ -190,6 +190,8 @@ function waitingText(lines: readonly TaskNotice[], max = 5): string {
 
 /** The owner's main session, as the agent names it. */
 const MAIN_SESSION = 'owner-chat';
+/** A replayed stream comes at once: this long without a result, and it is live. */
+const REPLAY_QUIET_MS = 1500;
 
 /**
  * Watches the agent's background work for the session (see the top of this
@@ -197,20 +199,32 @@ const MAIN_SESSION = 'owner-chat';
  * returns what takes that feed's events; what was said stays said across
  * restarts of the feed. `notify` prints a notice (urgent: during a turn too);
  * `ownSession` is the session this window chats in (its owner turns are the
- * screen's); `handoff` handles a browser tool's result from another turn
- * (onBrowserHandoff by default). Exported for the tests.
+ * screen's); `handoffs` takes a browser tool's result from another turn
+ * (onBrowserHandoff and settleHandoff by default: the record the turn on
+ * screen uses too). A turn found running when the feed starts replays what it
+ * did first: its results are seen quietly until the replay is over (no result
+ * for `REPLAY_QUIET_MS`), then the hand-off still live, if any, is said.
+ * Exported for the tests.
  */
 export function makeWorkWatch(o: {
   notify(text: string, urgent: boolean): void;
   ownSession(): string;
   agentUrl(): string | undefined;
-  handoff?(detail: AgentActivityDetail | undefined, from: string | undefined, note: (line: string) => void): void;
+  handoffs?: {
+    saw(detail: AgentActivityDetail | undefined, agentUrl: string | undefined, note: (line: string) => void, o?: HandoffSeen): void;
+    settle(agentUrl: string | undefined, note: (line: string) => void, o?: HandoffSeen): void;
+  };
   maxTurns?: number;
+  replayQuietMs?: number;
 }): {
   attach(client: AgentClient, signal: AbortSignal): { event(e: AgentEvent): void; reset(): void };
 } {
   const notices = makeTaskNotices();
-  const handoff = o.handoff ?? ((detail, from, note) => onBrowserHandoff(detail, o.agentUrl(), note, undefined, undefined, from));
+  const handoffs = o.handoffs ?? {
+    saw: (detail, agentUrl, note, seen) => onBrowserHandoff(detail, agentUrl, note, undefined, undefined, seen),
+    settle: settleHandoff,
+  };
+  const quietMs = o.replayQuietMs ?? REPLAY_QUIET_MS;
   const say = (list: readonly TaskNotice[]): void => {
     for (const n of list) o.notify(`\n${n.text}`, n.urgent);
   };
@@ -222,10 +236,36 @@ export function makeWorkWatch(o: {
           max: o.maxTurns,
           skip: (t) => t.trigger === 'user' && (t.session || MAIN_SESSION) === o.ownSession(),
           follow: async (t: WatchedTurn, sig) => {
+            const seen: HandoffSeen = { turn: t.id };
             const from = handoffSource(t.session, o.ownSession());
+            if (from) seen.from = from;
             const note = (line: string): void => o.notify(`\n${line}\n`, true);
-            // Only its tool results are read: the text is the turn's own business.
-            for await (const _ of client.followTask!(t.id, { signal: sig, onActivity: (_label, detail) => handoff(detail, from, note) })) { /* skipped */ }
+            // A turn found running: quiet while its stream replays.
+            let replaying = !!t.late;
+            let timer: ReturnType<typeof setTimeout> | null = null;
+            const settle = (): void => {
+              if (timer) clearTimeout(timer);
+              timer = null;
+              if (!replaying) return;
+              replaying = false;
+              if (!sig.aborted) handoffs.settle(o.agentUrl(), note, seen);
+            };
+            if (replaying) timer = setTimeout(settle, quietMs);
+            try {
+              // Only its tool results are read: the text is the turn's own business.
+              for await (const _ of client.followTask!(t.id, {
+                signal: sig,
+                onActivity: (_label, detail) => {
+                  if (replaying) {
+                    handoffs.saw(detail, o.agentUrl(), note, { ...seen, quiet: true });
+                    if (timer) clearTimeout(timer);
+                    timer = setTimeout(settle, quietMs);
+                  } else handoffs.saw(detail, o.agentUrl(), note, seen);
+                },
+              })) { /* skipped */ }
+            } finally {
+              settle();
+            }
           },
         })
         : null;
@@ -233,7 +273,7 @@ export function makeWorkWatch(o: {
         client.listTasks ? client.listTasks({ limit: 100 }).catch(() => null) : Promise.resolve(null);
       const running = async (): Promise<void> => {
         if (!turns || !client.activities) return;
-        for (const a of await client.activities({ status: 'in_progress', limit: 50 }).catch(() => [])) turns.saw(a);
+        for (const a of await client.activities({ status: 'in_progress', limit: 50 }).catch(() => [])) turns.saw({ ...a, late: true });
       };
       // Caught up beside the feed, not before it: what the feed then says
       // first is not lost, and nothing is said twice.
