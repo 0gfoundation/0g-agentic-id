@@ -2,8 +2,10 @@ package framework
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -35,5 +37,64 @@ func TestOpenLogRefusesALink(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(target); string(b) != "keep\n" {
 		t.Fatalf("link target changed: %q", b)
+	}
+}
+
+// A crashed process's last words survive the restart that follows within a
+// second or two: the new log opens with the previous log's last lines, and
+// the whole previous log stays at <name>.log.1.
+func TestOpenLogKeepsThePreviousProcessTail(t *testing.T) {
+	prev := StateDir
+	StateDir = t.TempDir()
+	t.Cleanup(func() { StateDir = prev })
+
+	f, err := OpenLog("fw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for i := 1; i <= 100; i++ {
+		fmt.Fprintf(&b, "line %d\n", i)
+	}
+	b.WriteString("Error: certificate has expired\n")
+	f.WriteString(b.String())
+	f.Close()
+
+	g, err := OpenLog("fw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.WriteString("new process\n")
+	g.Close()
+
+	got, _ := os.ReadFile(LogPath("fw"))
+	s := string(got)
+	if !strings.HasPrefix(s, "--- the previous process's last lines (all of its log: fw.log.1) ---\n") {
+		t.Fatalf("new log does not open with the previous tail:\n%s", s)
+	}
+	if !strings.Contains(s, "\nline 62\n") || strings.Contains(s, "\nline 61\n") { // 39 numbered lines and the error line
+		t.Fatalf("want the last %d lines exactly:\n%s", prevLogLines, s)
+	}
+	if !strings.Contains(s, "Error: certificate has expired\n--- the previous process ends here ---\nnew process\n") {
+		t.Fatalf("crash line, end marker or new output missing:\n%s", s)
+	}
+	old, _ := os.ReadFile(LogPath("fw") + ".1")
+	if string(old) != b.String() {
+		t.Fatalf("previous log not kept whole at .1 (%d bytes, want %d)", len(old), b.Len())
+	}
+
+	// A first start (no log yet) and an empty previous log add nothing.
+	h, err := OpenLog("fresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Close()
+	k, err := OpenLog("fresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.Close()
+	if got, _ := os.ReadFile(LogPath("fresh")); len(got) != 0 {
+		t.Fatalf("empty previous log produced %q", got)
 	}
 }
