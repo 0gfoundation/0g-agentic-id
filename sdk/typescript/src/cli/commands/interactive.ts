@@ -20,7 +20,7 @@ import { basename, join } from 'node:path';
 import { SDK_VERSION } from '../../constants';
 import { parseEther, keccak256, isAddress, type Address } from 'viem';
 import type { AgenticID } from '../../AgenticID';
-import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, AgentSession, AgentSessionMessage, AgentSessionMessages, AgentSchedule, AgentActivityInfo, AgentActivityStop, HarnessTask, HarnessTaskRecord, HarnessTaskSummary, ChatImage, ChatMessage, ChatNotice, SteerState } from '../../AgentClient';
+import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, AgentSession, AgentSessionMessage, AgentSessionMessages, AgentSchedule, AgentActivityInfo, AgentActivityStop, HarnessTask, HarnessTaskRecord, ChatImage, ChatMessage, ChatNotice, SteerState } from '../../AgentClient';
 import type { ServeProof, SignatureRecord, TaskReveal } from '../../types';
 import { taskHashOf, requestUriCandidates } from '../../taskHash';
 import { AGENT_FRAMEWORK } from '../../AttestorClient';
@@ -784,21 +784,8 @@ export function renderSchedules(list: AgentSchedule[], nowMs: number): string[] 
   });
 }
 
-/**
- * A task's run ending, as the session prints it between prompts: where the
- * task rests and what its last record says. Only runs ending somewhere the
- * owner acts on (a question, an action, a report, a failure) are shown.
- * Exported for the tests.
- */
-export function renderTaskNotice(t: HarnessTaskSummary): string | null {
-  if (!['needs-input', 'done', 'failed'].includes(t.state)) return null;
-  const last = [...(t.outcome ?? [])].pop();
-  const headline = last ? cleanCell(textArg(objArg(last.arguments).headline)) : '';
-  const what = t.state === 'needs-input' ? (last?.tool === 'request_action' ? 'needs you to act' : 'has a question')
-    : t.state === 'done' ? 'reports done' : `failed${t.reason ? ` (${cleanCell(t.reason)})` : ''}`;
-  const id = shortIds([cleanCell(t.id)])[0];
-  return `◆ task ${id} ${what}${headline ? ` · ${headline}` : ''} — /tasks show ${id}\n`;
-}
+// A task's questions and run ends, and hand-offs from any turn (taskNotices.ts).
+export { renderRecordNotice, renderTaskNotice } from '../taskNotices';
 
 /** What /inbox (or /notices) says when there is nothing to show; all: `/inbox all`. */
 export function noNoticesText(all: boolean): string {
@@ -833,9 +820,11 @@ const STOP_OUTCOME: Record<AgentActivityStop['outcome'], string> = {
  * another window does not show it again. A message is shown once per feed.
  * `follow` is called with the session's current client before every prompt
  * and restarts the feed when the client changed (/start, /reset); an agent
- * without an inbox gets no feed. Exported for the tests.
+ * without an inbox gets no feed. `work` takes the same feed for the agent's
+ * background work: task questions and run ends, hand-offs from any turn
+ * (taskNotices.ts). Exported for the tests.
  */
-export function makeInboxFeed(show: (text: string, shown: () => void, count: number) => void): {
+export function makeInboxFeed(show: (text: string, shown: () => void, count: number) => void, work?: ReturnType<typeof makeWorkWatch>): {
   follow(client: AgentClient | undefined): void;
   stop(): void;
 } {
@@ -843,6 +832,7 @@ export function makeInboxFeed(show: (text: string, shown: () => void, count: num
   let ac: AbortController | null = null;
 
   async function run(client: AgentClient, signal: AbortSignal): Promise<void> {
+    const watch = work?.attach(client, signal);
     const seen = new Set<number>();
     let acked = 0;
     const present = (msgs: AgentInboxMessage[], away: boolean): void => {
@@ -875,14 +865,14 @@ export function makeInboxFeed(show: (text: string, shown: () => void, count: num
       for await (const e of client.events({ after: cursor, signal })) {
         // An inbox message's seq is its event's.
         if (e.type === 'inbox.message') present([{ ...(e.data as unknown as AgentInboxMessage), seq: e.seq }], false);
-        // A task's run ended where the owner acts on it.
-        else if (e.type === 'task.updated' && (e.data as { change?: string }).change === 'run-ended') {
-          const text = renderTaskNotice(e.data as unknown as HarnessTaskSummary);
-          if (text && !signal.aborted) show(`\n${text}`, () => undefined, 1);
-        }
         // The agent could not serve our position: what we may have missed
-        // is in the inbox itself.
-        else if (e.type === 'reset') await readUnread(false).catch(() => undefined);
+        // is in the inbox itself (and the task and activity lists).
+        else if (e.type === 'reset') {
+          watch?.reset();
+          await readUnread(false).catch(() => undefined);
+        }
+        // A task changed, a turn started: the background work's.
+        else watch?.event(e);
       }
     } catch {
       // A 4xx: this agent no longer serves the feed. Nothing to say at the
@@ -1239,6 +1229,7 @@ import { CONT_PROMPT, LiveTurn, PlainTurn, fitRow, liveKeys, textCols, wrapProse
 import { INK_PROMPT, pushScreen, MIN_COLS, MIN_ROWS, inkLoadError, loadInk, openInkScreen, type InkCard, type InkScreen, type Key as InkKey } from '../inkView';
 import { ownerRows, replyRows, toolRows, type ToolCallView } from '../transcript';
 import { onBrowserHandoff } from '../handoff';
+import { makeWorkWatch } from '../taskNotices';
 import { OUTBOX_POLL_MS, makeOutboxSync, renderOutboxEvent, supportsHyperlinks, tildePath, type OutboxSync } from '../outboxSync';
 
 /**
@@ -2394,7 +2385,16 @@ function openTurn(s: Session, steered: () => readonly string[] = () => [], steer
         notes: turnNotes(steered(), [...(activeAsk?.queued?.() ?? []), ...next().map((text) => ({ text }))]),
       }))
     : new PlainTurn(term);
-  if (screen) screen.turn = view;
+  if (screen) {
+    screen.turn = view;
+    // An ended turn is no longer on screen: a notice that cannot wait goes
+    // above the prompt, or waits for it, not into the old turn.
+    const end = view.end.bind(view);
+    view.end = (): void => {
+      end();
+      if (screen.turn === view) screen.turn = null;
+    };
+  }
   return view;
 }
 
@@ -6237,7 +6237,13 @@ export const L2_HELP_FULL = `session commands
                           records; input <id> [next] <text> answers or
                           steers it (next: its next turn); cancel <id>
                           stops its run; archive <id> puts it away. An id
-                          can be a unique start of one
+                          can be a unique start of one. A question or an
+                          action prints as the agent records it, once, even
+                          while the task works on; a run's end prints at the
+                          next prompt (a report, a failure, or stopped
+                          without a result); entering lists what still
+                          waits on you. A browser hand-off in a task opens
+                          its standby page as one in your turn does
   /tasks                  elsewhere: this session's long tasks with live
                           status — on agents with the responses transport a
                           chat turn survives dropped connections and keeps
@@ -6600,7 +6606,20 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     held.push({ text, shown, notices: what.notices ?? 0, files: what.files ?? 0, raw: !!what.raw });
     recount();
   };
-  const inbox = makeInboxFeed((text, shown, count) => show(text, shown, { notices: count }));
+  // What the agent waits on the owner for (a task's question, a hand-off):
+  // in the turn on screen too, not held for the next prompt.
+  const showNow = (text: string): void => {
+    if (!atPrompt && screen.turn) screen.turn.note(text);
+    else show(text, () => undefined, { notices: 1 });
+  };
+  // Task questions and run ends, hand-offs from any of the agent's turns
+  // (taskNotices.ts), on the same feed as the notices.
+  const work = makeWorkWatch({
+    notify: (text, urgent) => (urgent ? showNow(text) : show(text, () => undefined, { notices: 1 })),
+    ownSession: () => s.sessionId ?? 'owner-chat',
+    agentUrl: () => s.url,
+  });
+  const inbox = makeInboxFeed((text, shown, count) => show(text, shown, { notices: count }), work);
   void upstreamRead?.then((info) => {
     const line = info && upstreamNotice(info);
     if (line) show(`\n${line}\n`, () => undefined, {});
