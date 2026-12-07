@@ -681,19 +681,66 @@ func TestPruneRemovesWhatNothingRuns(t *testing.T) {
 	}
 }
 
-// failTrial: a cause outside the version is TrialTransientExit, any other
-// TrialFailedExit; a sealed not on trial does not exit.
+// failTrial: a cause outside the version is TrialTransientExit; any other is
+// TrialFailedExit while the loader goes back to a version that came up here,
+// else TrialTransientExit (a new container must neither run a version it
+// never ran nor end up running nothing); a sealed not on trial does not exit.
 func TestFailTrialExitCodes(t *testing.T) {
-	old := exitSealedProcess
-	t.Cleanup(func() { exitSealedProcess = old })
+	old, oldFallback := exitSealedProcess, sealedFallback
+	t.Cleanup(func() { exitSealedProcess, sealedFallback = old, oldFallback })
 	var codes []int
 	exitSealedProcess = func(code int) { codes = append(codes, code) }
+	fallback := true
+	sealedFallback = func(*config.Bootstrap) bool { return fallback }
 	trial := &config.Bootstrap{Trial: true}
 	failTrial(trial, "chain bootstrap", transient(errors.New("rpc down")))
 	failTrial(trial, "framework resolve", errors.New("no such framework"))
+	fallback = false
+	failTrial(trial, "agent start", errors.New("model key rejected"))
 	failTrial(&config.Bootstrap{}, "agent start", errors.New("x"))
-	if want := []int{layers.TrialTransientExit, layers.TrialFailedExit}; !reflect.DeepEqual(codes, want) {
+	if want := []int{layers.TrialTransientExit, layers.TrialFailedExit, layers.TrialTransientExit}; !reflect.DeepEqual(codes, want) {
 		t.Fatalf("exit codes %v, want %v", codes, want)
+	}
+}
+
+// sealedFallbackFrom: the loader goes back only to the version this one
+// replaced, while it is listed and did not fail or mismatch here; another
+// listed version this container never ran (a new container's older listed
+// releases) is no fallback, nor is anything when the list cannot be read.
+func TestSealedFallback(t *testing.T) {
+	newLayeredEnv(t)
+	cur, other, third := strings.Repeat("aa", 32), strings.Repeat("bb", 32), strings.Repeat("cc", 32)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name     string
+		lists    fakeLists
+		previous string
+		failed   string
+		mism     string
+		want     bool
+	}{
+		{"new container, only this version listed", fakeLists{sealed: []string{cur}}, "", "", "", false},
+		{"new container, older versions listed", fakeLists{sealed: []string{other, third, cur}}, "", "", "", false},
+		{"switched from a listed version", fakeLists{sealed: []string{other, cur}}, other, "", "", true},
+		{"switched from a version since delisted", fakeLists{sealed: []string{third, cur}}, other, "", "", false},
+		{"the replaced version failed here", fakeLists{sealed: []string{other, cur}}, other, other, "", false},
+		{"the replaced version mismatched here", fakeLists{sealed: []string{other, cur}}, other, "", other, false},
+		{"previous names this version", fakeLists{sealed: []string{other, cur}}, cur, "", "", false},
+		{"list unreadable", fakeLists{sealed: []string{other, cur}, unreadable: true}, other, "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.MkdirAll(layers.LoaderDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for name, h := range map[string]string{"previous": tc.previous, "failed": tc.failed, "mismatched": tc.mism} {
+				if err := os.WriteFile(filepath.Join(layers.LoaderDir, name), []byte(h+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := sealedFallbackFrom(ctx, cur, tc.lists); got != tc.want {
+				t.Fatalf("fallback = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

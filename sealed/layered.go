@@ -21,9 +21,9 @@ package main
 // restarts the harness on the new package and goes back to the previous one
 // when it does not come up. A sealed switch hands over to the loader, which
 // goes back to this version when the new one does not come up (SEALED_TRIAL,
-// TrialFailedExit); a boot that fails for a reason outside the version exits
-// with TrialTransientExit, and the loader starts the same version again
-// later.
+// TrialFailedExit); a boot that fails for a reason outside the version, or
+// with no version that came up here to go back to, exits with
+// TrialTransientExit, and the loader starts the same version again later.
 //
 // A version is used only if the trust registry lists it and its bytes hash to
 // its name. A version that failed to come up is not tried again in this
@@ -51,6 +51,9 @@ import (
 const (
 	// listedTimeout bounds one list read on chain.
 	listedTimeout = 15 * time.Second
+	// fallbackTimeout bounds the chain dial and list read of a failed trial
+	// (sealedFallback).
+	fallbackTimeout = time.Minute
 	// harnessRestartAttempts bounds the restarts a switch makes when another
 	// restart (an owner settings push) was under way and its own was skipped.
 	harnessRestartAttempts = 5
@@ -183,9 +186,14 @@ var exitSealedProcess = os.Exit
 // failTrial ends a sealed on trial whose boot failed (cause says why): with
 // TrialTransientExit when the cause is outside this version (isTransient), so
 // the loader starts it again later, else with TrialFailedExit, after which
-// the loader does not run this version here again and takes the one it
-// replaced, or the newest other listed one. A sealed not on trial keeps
-// serving /log as before.
+// the loader does not run this version here again and goes back to the one
+// it replaced. Only while that one came up here and is listed
+// (sealedFallback): otherwise the loader would take the newest other listed
+// version, one this container never ran (in a new container, any older
+// listed release), or with none run nothing at all. The exit is then
+// TrialTransientExit: the loader starts this version again later, which
+// picks up a corrected settings document, a returned service or a newly
+// listed version. A sealed not on trial keeps serving /log as before.
 func failTrial(cfg *config.Bootstrap, what string, cause error) {
 	if !cfg.Trial {
 		return
@@ -196,9 +204,50 @@ func failTrial(cfg *config.Bootstrap, what string, cause error) {
 		exitSealedProcess(layers.TrialTransientExit)
 		return
 	}
+	if !sealedFallback(cfg) {
+		logger.Logf("FAIL layers: this sealed version is on trial and its %s failed; no version that came up here to go back to, so exiting for the loader to start this one again later", what)
+		logger.Flush()
+		exitSealedProcess(layers.TrialTransientExit)
+		return
+	}
 	logger.Logf("FAIL layers: this sealed version is on trial and its %s failed; exiting so the loader goes back to the previous version", what)
 	logger.Flush()
 	exitSealedProcess(layers.TrialFailedExit)
+}
+
+// sealedFallback reports whether the loader, once this version is marked
+// failed, goes back to one that came up here (layers.SealedGoBack) and the
+// chain lists, asking with a chain client of its own: failTrial runs before
+// the boot has one, too. A list that cannot be read counts as no, so a
+// failure to read it never sends the loader to a version this container
+// never ran. A var so tests need no chain.
+var sealedFallback = func(cfg *config.Bootstrap) bool {
+	if layers.SealedGoBack(cfg.SealedHash) == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), fallbackTimeout)
+	defer cancel()
+	client, err := chain.Dial(ctx, cfg.ChainRPC, cfg.ContractAddr)
+	if err != nil {
+		logger.Logf("WARN layers: chain client for the sealed list: %v", err)
+		return false
+	}
+	defer client.Close()
+	return sealedFallbackFrom(ctx, cfg.SealedHash, client)
+}
+
+// sealedFallbackFrom is sealedFallback over lists.
+func sealedFallbackFrom(ctx context.Context, current string, lists codeLists) bool {
+	prev := layers.SealedGoBack(current)
+	if prev == "" {
+		return false
+	}
+	listed, err := (&layeredRuntime{sealedHash: current, lists: lists}).listed(ctx, kindSealed, prev)
+	if err != nil {
+		logger.Logf("WARN layers: read the sealed list: %v", err)
+		return false
+	}
+	return listed
 }
 
 // exitForRetry ends a sealed the loader started whose boot cannot go on now

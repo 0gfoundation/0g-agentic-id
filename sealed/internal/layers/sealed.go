@@ -122,8 +122,30 @@ var signalLoader = func() error {
 
 // SealedFailed reports whether the loader went back from version hash in
 // this container.
-func SealedFailed(hash string) bool {
-	b, err := privsep.ReadFile(filepath.Join(LoaderDir, "failed"), 1<<20)
+func SealedFailed(hash string) bool { return loaderListHolds("failed", hash) }
+
+// SealedMismatched reports whether a download of version hash did not hash
+// to its name in this container; the loader does not run it.
+func SealedMismatched(hash string) bool { return loaderListHolds("mismatched", hash) }
+
+// SealedGoBack is the version the loader goes back to once current is marked
+// failed, when that is one that came up in this container: the one current
+// replaced (the loader's "previous"), unless it failed or mismatched here; ""
+// when there is none. The loader takes it only while the chain lists it;
+// without it, the loader takes the newest other listed version, one this
+// container never ran (in a new container, any older listed release).
+func SealedGoBack(current string) string {
+	prev := readHash("previous")
+	if prev == "" || prev == current || SealedFailed(prev) || SealedMismatched(prev) {
+		return ""
+	}
+	return prev
+}
+
+// loaderListHolds reports whether the loader's list file name (one hash per
+// line) holds hash.
+func loaderListHolds(name, hash string) bool {
+	b, err := privsep.ReadFile(filepath.Join(LoaderDir, name), 1<<20)
 	if err != nil {
 		return false
 	}
