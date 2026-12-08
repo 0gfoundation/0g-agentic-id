@@ -76,7 +76,7 @@ func TestSignSocket_RouteSetPinned(t *testing.T) {
 	s, _ := signServer(t)
 	mux, paths := s.signSocketMux()
 
-	want := []string{"/sign/personal_sign", "/sign/typed_data", "/sign/transaction", "/services", "/settings", "/harness/restart", "/mcp", "/service-host", "/environment", "/skill-plugins"}
+	want := []string{"/sign/personal_sign", "/sign/typed_data", "/sign/transaction", "/services", "/settings", "/harness/restart", "/mcp", "/service-host", "/environment", "/skill-plugins", "/skill-experiences"}
 	if !reflect.DeepEqual(paths, want) {
 		t.Fatalf("sign socket routes = %v, want exactly %v", paths, want)
 	}

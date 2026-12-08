@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -131,6 +132,10 @@ type SkillPluginInfo struct {
 type SkillPluginOptions struct {
 	// SkillsDir is the agent's skill directory ($DSH_HOME/skills).
 	SkillsDir string
+	// ProposalsDir holds the Harness's skill proposals (0g-harness
+	// docs/SKILL_PROPOSALS.md): <ProposalsDir>/<id>/frozen/<skill>/ is a
+	// skill as a proposal would install it, which Trial starts once.
+	ProposalsDir string
 	// Runner pins the package the Harness process runs; its runner executes
 	// every plugin.
 	Runner func(context.Context) (RuntimeLease, error)
@@ -147,15 +152,16 @@ type skillPluginLauncher interface {
 
 // SkillPlugins runs skill plugins for the processes that load them.
 type SkillPlugins struct {
-	skillsDir string
-	stageRoot string
-	runner    func(context.Context) (RuntimeLease, error)
-	launch    skillPluginLauncher
-	alive     func(SkillPluginCaller) bool
-	mu        sync.Mutex
-	callers   map[SkillPluginCaller]map[string]*skillPlugin
-	closed    bool
-	stop      chan struct{}
+	skillsDir    string
+	proposalsDir string
+	stageRoot    string
+	runner       func(context.Context) (RuntimeLease, error)
+	launch       skillPluginLauncher
+	alive        func(SkillPluginCaller) bool
+	mu           sync.Mutex
+	callers      map[SkillPluginCaller]map[string]*skillPlugin
+	closed       bool
+	stop         chan struct{}
 }
 
 // SkillPlugins returns the plugin host on this manager's identities, budget
@@ -172,7 +178,7 @@ func (m *Manager) SkillPlugins(o SkillPluginOptions) (*SkillPlugins, error) {
 }
 
 func newSkillPlugins(o SkillPluginOptions, stageRoot string, launch skillPluginLauncher, alive func(SkillPluginCaller) bool) *SkillPlugins {
-	p := &SkillPlugins{skillsDir: o.SkillsDir, stageRoot: stageRoot, runner: o.Runner, launch: launch, alive: alive,
+	p := &SkillPlugins{skillsDir: o.SkillsDir, proposalsDir: o.ProposalsDir, stageRoot: stageRoot, runner: o.Runner, launch: launch, alive: alive,
 		callers: map[SkillPluginCaller]map[string]*skillPlugin{}, stop: make(chan struct{})}
 	go p.reapCallers()
 	return p
@@ -378,6 +384,44 @@ func (p *SkillPlugins) Load(ctx context.Context, caller SkillPluginCaller, skill
 	if old != nil {
 		old.end()
 	}
+	return sp.info, nil
+}
+
+// validProposalID is a skill proposal's id as the Harness makes one.
+var validProposalID = regexp.MustCompile(`^p-[a-z0-9]{6,40}$`)
+
+// Trial starts the plugin of skill as proposal `proposal` would install it
+// (<ProposalsDir>/<proposal>/frozen/<skill>/plugin), waits for its ready
+// line and stops it: whether a proposed plugin loads, under the same
+// confinement and rules as Load. It belongs to no caller and changes no
+// running plugin.
+func (p *SkillPlugins) Trial(ctx context.Context, proposal, skill string) (SkillPluginInfo, error) {
+	if !validSkillName(skill) || !validProposalID.MatchString(proposal) {
+		return SkillPluginInfo{}, pluginErr(SkillPluginInvalid, "invalid proposal or skill name")
+	}
+	if p.proposalsDir == "" {
+		return SkillPluginInfo{}, pluginErr(SkillPluginUnavailable, "no proposal directory")
+	}
+	files, err := readSkillPlugin(filepath.Join(p.proposalsDir, proposal, "frozen", skill, SkillPluginDirName))
+	if err != nil {
+		var pe *SkillPluginError
+		if errors.As(err, &pe) {
+			return SkillPluginInfo{}, pe
+		}
+		return SkillPluginInfo{}, pluginErr(SkillPluginFailed, "%v", err)
+	}
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return SkillPluginInfo{}, pluginErr(SkillPluginUnavailable, "plugin host closed")
+	}
+	sp, err := p.start(ctx, skill, pluginVersion(files), files)
+	if err != nil {
+		return SkillPluginInfo{}, err
+	}
+	sp.end()
+	<-sp.exited
 	return sp.info, nil
 }
 

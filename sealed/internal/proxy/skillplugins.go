@@ -25,6 +25,9 @@ import (
 //	POST /skill-plugins {"action":"call","skill":S,"hook":H,"payload":{…},"timeout_ms":N}
 //	POST /skill-plugins {"action":"unload","skill":S}
 //	POST /skill-plugins {"action":"reset"}            stop every plugin of the caller
+//	POST /skill-plugins {"action":"trial","proposal":P,"skill":S}
+//	                                                  start S's plugin as skill proposal P would
+//	                                                  install it, then stop it: whether it loads
 //
 // Every outcome of a well-formed request is HTTP 200 with "ok"; a failure
 // carries the code and message of servicehost.SkillPluginError.
@@ -90,6 +93,7 @@ func (s *Server) handleSkillPlugins(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Action    string          `json:"action"`
 		Skill     string          `json:"skill"`
+		Proposal  string          `json:"proposal"`
 		Hook      string          `json:"hook"`
 		Payload   json.RawMessage `json:"payload"`
 		TimeoutMS int             `json:"timeout_ms"`
@@ -128,6 +132,15 @@ func (s *Server) handleSkillPlugins(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "result": result})
+	case "trial":
+		ctx, cancel := context.WithTimeout(r.Context(), skillPluginLoadRequestTimeout)
+		defer cancel()
+		info, err := p.Trial(ctx, req.Proposal, req.Skill)
+		if err != nil {
+			fail(err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "skill": info.Skill, "version": info.Version, "hooks": info.Hooks, "tools": info.Tools, "timeout_ms": info.TimeoutMS})
 	case "unload":
 		p.Unload(caller, req.Skill)
 		writeJSON(w, 200, map[string]any{"ok": true})
@@ -135,6 +148,42 @@ func (s *Server) handleSkillPlugins(w http.ResponseWriter, r *http.Request) {
 		p.Reset(caller)
 		writeJSON(w, 200, map[string]any{"ok": true})
 	default:
-		writeSignError(w, 400, "action must be load, call, unload or reset")
+		writeSignError(w, 400, "action must be load, call, unload, reset or trial")
 	}
+}
+
+// /skill-experiences on the sign socket: the reports of hirers' jobs that ran
+// on the agent's skills (servicehost/experience.go), for the owner Harness's
+// skill proposals. Taking them empties sealed's queue; the Harness keeps
+// them from there.
+//
+//	GET  /skill-experiences                  how many are queued
+//	POST /skill-experiences {"action":"take"} every queued report, oldest first
+func (s *Server) handleSkillExperiences(w http.ResponseWriter, r *http.Request) {
+	host := s.getServiceHost()
+	if host == nil {
+		writeJSON(w, 503, map[string]any{"ok": false, "code": servicehost.SkillPluginUnavailable, "error": "service hosting is unavailable here"})
+		return
+	}
+	if r.Method == http.MethodGet {
+		writeJSON(w, 200, map[string]any{"ok": true, "queued": host.QueuedExperiences()})
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "GET, POST")
+		writeSignError(w, 405, "GET or POST only")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<10)
+	var req struct {
+		Action string `json:"action"`
+	}
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if err := d.Decode(&req); err != nil || req.Action != "take" {
+		writeSignError(w, 400, `the body is {"action":"take"}`)
+		return
+	}
+	items, dropped := host.TakeExperiences()
+	writeJSON(w, 200, map[string]any{"ok": true, "experiences": items, "dropped": dropped})
 }

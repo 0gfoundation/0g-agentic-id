@@ -1059,8 +1059,13 @@ func startAgent(
 		// Harness at a service identity under the same confinement
 		// (servicehost/skillplugins.go).
 		if src, ok := any(adapter).(interface{ SkillsDir() string }); ok && isLayeredRuntime {
+			proposals := ""
+			if pd, ok := any(adapter).(interface{ SkillProposalsDir() string }); ok {
+				proposals = pd.SkillProposalsDir()
+			}
 			plugins, perr := host.SkillPlugins(servicehost.SkillPluginOptions{
-				SkillsDir: src.SkillsDir(),
+				SkillsDir:    src.SkillsDir(),
+				ProposalsDir: proposals,
 				Runner: func(context.Context) (servicehost.RuntimeLease, error) {
 					return lr.acquirePluginRuntime(harness)
 				},

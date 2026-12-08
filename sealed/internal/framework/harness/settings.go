@@ -113,6 +113,11 @@ type harnessKnobs struct {
 	// none (others.subagentDefault): the main model or one of
 	// SubagentModels. Nil: the main model.
 	SubagentDefault *routeRef
+	// SkillProposalsAutoApply applies a skill proposal drafted from hirers'
+	// jobs as soon as its automatic checks pass, with a notice to the owner
+	// instead of a review (0g-harness docs/SKILL_PROPOSALS.md). Off unless
+	// the owner turns it on.
+	SkillProposalsAutoApply bool
 }
 
 // webSearchKnob is others.webSearch: {"service", "credential"?, "model"?}.
@@ -282,6 +287,7 @@ func parseKnobs(raw json.RawMessage) harnessKnobs {
 		k.MemoryExtractMinMessages = n
 	}
 	parseBoolKnob(fields, "webTools", &k.WebTools, d.WebTools)
+	parseBoolKnob(fields, "skillProposalsAutoApply", &k.SkillProposalsAutoApply, d.SkillProposalsAutoApply)
 	if v, ok := fields["webSearch"]; ok {
 		if ws, why := parseWebSearch(v); ws != nil {
 			k.WebSearch = *ws
@@ -447,6 +453,7 @@ func settingsEnv(s settings.Resolved, k harnessKnobs) []string {
 	env["SEAL_HARNESS_MEMORY_EXTRACT_MIN_MESSAGES"] = strconv.Itoa(k.MemoryExtractMinMessages)
 	env["SEAL_HARNESS_WEB"] = boolEnv(k.WebTools)
 	env["SEAL_HARNESS_MAX_PARALLEL_TOOL_CALLS"] = strconv.Itoa(k.MaxParallelToolCalls)
+	env["SEAL_HARNESS_SKILL_PROPOSALS_AUTO_APPLY"] = boolEnv(k.SkillProposalsAutoApply)
 	if k.MCPServers != "" {
 		env["SEAL_MCP_SERVERS"] = k.MCPServers
 	}

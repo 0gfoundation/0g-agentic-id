@@ -264,6 +264,12 @@ func (a *Adapter) HarnessHash() string {
 // (servicehost.SkillPlugins).
 func (a *Adapter) SkillsDir() string { return skillsDir() }
 
+// SkillProposalsDir is where the harness drafts skill proposals
+// (~/.skill-proposals, in the agent's home: a proposal task works there),
+// one directory per proposal; sealed trial-loads a proposed plugin from it
+// (servicehost.SkillPlugins.Trial). Container-local, never tracked.
+func (a *Adapter) SkillProposalsDir() string { return skillProposalsDir() }
+
 // InferenceTarget is the endpoint sealed's inference route forwards the
 // harness's model calls to, and the model it names (framework.LayeredRuntime);
 // "" for the URL when the harness dials a provider sealed knows no endpoint

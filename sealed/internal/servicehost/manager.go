@@ -85,6 +85,9 @@ type Manager struct {
 	// reaped at startup: never handed out, and a saved coordinator on one
 	// reports why it cannot start.
 	quarantined map[uint32]string
+	// experiences are the reports of jobs that ran on the agent's skills,
+	// until the Harness takes them (experience.go).
+	experiences experienceQueue
 }
 
 // Options is trusted Go wiring, never owner-controlled manifest configuration.
@@ -581,6 +584,24 @@ func (m *Manager) command(ctx context.Context, e *entry, uid uint32, taskDir str
 		}
 		p.ReadOnly = append(p.ReadOnly, dst)
 		env = append(env, m.agentDataEnv(dst)...)
+		// A job that runs on the agent's skills may report how it went,
+		// once, for the owner Harness's skill proposals (experience.go).
+		if e.Manifest.AgentData.Skills {
+			skills, serr := stagedSkillNames(filepath.Join(dst, agentDataDir(AgentDataSkills)))
+			if serr != nil {
+				return nil, serr
+			}
+			from := Experience{Service: e.ID, Version: e.Version}
+			for _, v := range agentData {
+				if v.Kind == AgentDataSkills {
+					from.SkillsVersion = v.SnapshotHash
+				}
+			}
+			if err = m.startExperience(ctx, uid, filepath.Join(run, "experience.sock"), from, skills); err != nil {
+				return nil, err
+			}
+			env = append(env, "SEAL_EXPERIENCE_SOCKET="+filepath.Join(run, "experience.sock"))
+		}
 	}
 	// The interpreter loads sealed's network adapter first (servicenet).
 	adapter := interpreterRuntime(interpreter)

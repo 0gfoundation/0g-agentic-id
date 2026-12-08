@@ -156,6 +156,7 @@ func (s *Server) signSocketRoutes() []signRoute {
 		{"/service-host", s.handleServiceHost},
 		{"/environment", s.handleEnvironment},
 		{"/skill-plugins", s.handleSkillPlugins},
+		{"/skill-experiences", s.handleSkillExperiences},
 	}
 }
 

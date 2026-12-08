@@ -91,6 +91,10 @@ func ensureRoleDir(dir string) error {
 
 func skillsDir() string { return dshHome + "/skills" }
 
+// skillProposalsDir is the harness's skill proposal drafts
+// (SkillProposalsDir): under the agent's home, untracked.
+func skillProposalsDir() string { return privsep.AgentHome() + "/.skill-proposals" }
+
 func memoryDir() string { return dshHome + "/memory" }
 
 func publicMemoryDir() string { return dshHome + "/memory-public" }
