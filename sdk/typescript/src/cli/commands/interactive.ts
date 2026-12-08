@@ -1228,7 +1228,7 @@ import { cellText, cleanCell, cleanStream, listCells, listHeader, listLayout, ow
 import { CONT_PROMPT, LiveTurn, PlainTurn, fitRow, liveKeys, textCols, wrapProse, wrapText, wrapWords, type LiveInput, type LiveState, type TurnView } from '../livePrompt';
 import { INK_PROMPT, pushScreen, MIN_COLS, MIN_ROWS, inkLoadError, loadInk, openInkScreen, type InkCard, type InkScreen, type Key as InkKey } from '../inkView';
 import { ownerRows, replyRows, toolRows, type ToolCallView } from '../transcript';
-import { onBrowserHandoff } from '../handoff';
+import { fullResults, onBrowserHandoff } from '../handoff';
 import { makeWorkWatch } from '../taskNotices';
 import { OUTBOX_POLL_MS, makeOutboxSync, renderOutboxEvent, supportsHyperlinks, tildePath, type OutboxSync } from '../outboxSync';
 
@@ -2622,7 +2622,7 @@ async function chatInSession(s: Session, line: string, irq: Interrupt, busy?: (v
     ? (label: string, detail?: AgentActivityDetail): void => {
         if (label.startsWith('turn/end')) { doing = null; view.status(null); return; }
         view.activity?.(label, detail);
-        onBrowserHandoff(detail, s.url, (t) => view.note(t), undefined, undefined, { turn: r.id });
+        onBrowserHandoff(detail, s.url, (t) => view.note(t), undefined, undefined, { turn: r.id, full: fullResults(client, r.id) });
         doing = cleanCell(liveActivityText(label, detail));
         paint();
       }
@@ -7401,7 +7401,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         try {
           const onActivity = (label: string, detail?: AgentActivityDetail): void => {
             if (label === 'steer received') readNote(view, steering?.read());
-            else { view.activity?.(label, detail); onBrowserHandoff(detail, s.url, (t) => view.note(t), undefined, undefined, { turn: id }); }
+            else { view.activity?.(label, detail); onBrowserHandoff(detail, s.url, (t) => view.note(t), undefined, undefined, { turn: id, full: fullResults(s.client, id) }); }
           };
           for await (const delta of s.client.followTask(id, { signal: ac.signal, onActivity })) say(delta);
           view.end();
@@ -7885,7 +7885,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       try {
         const onActivity = (label: string, detail?: AgentActivityDetail): void => {
           if (label === 'steer received') readNote(view, steering?.read());
-          else { view.activity?.(label, detail); onBrowserHandoff(detail, s.url, (t) => view.note(t), undefined, undefined, { turn: f.id }); }
+          else { view.activity?.(label, detail); onBrowserHandoff(detail, s.url, (t) => view.note(t), undefined, undefined, { turn: f.id, full: fullResults(s.client, f.id) }); }
         };
         for await (const delta of s.client.followTask(f.id, { signal: fac.signal, onActivity })) say(delta);
         view.end();
@@ -8103,7 +8103,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
             // A view that shows the turn's tool calls sees every label, and what the agent says of it.
             view.activity?.(label, detail);
             // The agent handed its browser to the owner: said, and its standby page opened here (handoff.ts).
-            onBrowserHandoff(detail, s.url, (t) => view.note(t), undefined, undefined, taskId ? { turn: taskId } : {});
+            onBrowserHandoff(detail, s.url, (t) => view.note(t), undefined, undefined, taskId ? { turn: taskId, full: fullResults(s.client, taskId) } : {});
             // LEGACY(framework-migration): the prime and hermes dialects.
             // "did work this turn" detector, across bridges' label dialects:
             // 0g-harness "tool/call bash", prime "tool_execution_start — bash" /

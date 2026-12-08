@@ -105,12 +105,13 @@ test('where a hand-off came from, as its note names it', () => {
 test('the turn watch follows each running turn once, leaves the screen\'s own and finished ones, and stops with the feed', async () => {
   const ac = new AbortController();
   const followed = [];
+  const late = [];
   const ends = [];
   const watch = makeTurnWatch({
     signal: ac.signal,
     max: 2,
     skip: (t) => t.trigger === 'user' && (t.session || 'owner-chat') === 'owner-chat',
-    follow: (t, sig) => { followed.push(t.id); return new Promise((resolve) => { ends.push(resolve); sig.addEventListener('abort', resolve); }); },
+    follow: (t, sig) => { followed.push(t.id); late.push(!!t.late); return new Promise((resolve) => { ends.push(resolve); sig.addEventListener('abort', resolve); }); },
   });
   watch.saw({ id: 'resp_task1', type: 'turn', status: 'in_progress', session: 'task-a', trigger: 'user' });
   watch.saw({ id: 'resp_task1', type: 'turn', status: 'in_progress', session: 'task-a', trigger: 'user' });
@@ -122,13 +123,16 @@ test('the turn watch follows each running turn once, leaves the screen\'s own an
   assert.deepEqual(followed, ['resp_task1', 'resp_job'], 'at most 2 at once');
   ends[0]();
   await tick();
+  assert.deepEqual(followed, ['resp_task1', 'resp_job', 'resp_over'], 'the one that waited, once a follow ends');
+  assert.deepEqual(late, [false, false, true], 'it ran before it was followed: a replay first');
   watch.saw({ id: 'resp_task1', status: 'in_progress', session: 'task-a' });
-  assert.deepEqual(followed, ['resp_task1', 'resp_job'], 'a finished turn is not followed again');
+  assert.equal(followed.length, 3, 'a finished turn is not followed again');
+  watch.saw({ id: 'resp_waits', status: 'in_progress', session: 'task-c' });
   ac.abort();
   await tick();
   assert.deepEqual(watch.following(), []);
   watch.saw({ id: 'resp_late', status: 'in_progress', session: 'task-a' });
-  assert.equal(followed.length, 2);
+  assert.equal(followed.length, 3, 'nothing after the feed stops, the one waiting neither');
 });
 
 /** A fake 0g-harness client: the test drives its feed, its turns' streams and its lists. */
@@ -270,6 +274,7 @@ test('after the feed reconnects, a turn it reports late is a replay: one already
   // and one that handed over and got it back, still running.
   started(31, 'resp_gone', Date.now() - 20 * 60_000);
   started(32, 'resp_gap', Date.now() - 5 * 60_000);
+  f.push({ type: 'turn.completed', seq: 33, time: Date.now() - 19 * 60_000, data: { id: 'resp_gone', type: 'turn', status: 'completed', session: 'task-gap', trigger: 'user' } });
   await tick();
   assert.deepEqual(f.calls.follows, ['resp_gone', 'resp_gap'], 'both are followed');
   const gone = f.turns.get('resp_gone');
@@ -311,11 +316,85 @@ test('a clock behind the agent\'s does not make a held-back turn look new', asyn
   const ahead = 60 * 60_000; // the agent's clock, an hour ahead of this computer's
   f.push({ type: 'schedule.changed', seq: 21, time: Date.now() + ahead, data: { operation: 'create', id: 's1' } });
   f.push({ type: 'turn.started', seq: 41, time: Date.now() + ahead - 20 * 60_000, data: { id: 'resp_old', type: 'turn', status: 'in_progress', session: 'task-gap', trigger: 'user' } });
+  f.push({ type: 'turn.completed', seq: 42, time: Date.now() + ahead - 19 * 60_000, data: { id: 'resp_old', type: 'turn', status: 'completed', session: 'task-gap', trigger: 'user' } });
   await tick();
   f.turns.get('resp_old').activity('tool/result', handoffResult('mcp__browser__browser_handoff', fullNotice('Log in, then press Done', AWAY_HOW(link))));
   f.turns.get('resp_old').end();
   await new Promise((r) => setTimeout(r, 120));
   assert.deepEqual([notes, opened], [[], []]);
+  feed.stop();
+  await tick();
+});
+
+test('a turn reported late that runs on: its stream ending during the replay is decided by whether the feed reported its end first', async () => {
+  const opened = [];
+  const notes = [];
+  const link = `${AGENT}/api/browser-live?t=EndTok3n`;
+  const f = fakeClient();
+  const work = makeWorkWatch({
+    notify: (text) => notes.push(text), ownSession: () => 'owner-chat', agentUrl: () => AGENT,
+    handoffs: makeHandoffs({ open: (cmd, args) => opened.push(args.at(-1)), how: () => ['open', []] }), replayQuietMs: 200,
+  });
+  const feed = makeInboxFeed(() => {}, work);
+  feed.follow(f.client);
+  await tick();
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  // Its start reaches the feed 12 s late (a clock ahead does the same). It
+  // hands over the browser now, asks, and ends, each step 100 ms apart:
+  // all within what would be its replay.
+  f.push({ type: 'turn.started', seq: 21, time: Date.now() - 12_000, data: { id: 'resp_live', type: 'turn', status: 'in_progress', session: 'task-x', trigger: 'user' } });
+  await tick();
+  const t = f.turns.get('resp_live');
+  t.activity('tool/result browser_handoff', handoffResult('mcp__browser__browser_handoff', fullNotice('Log in, then press Done', AWAY_HOW(link))));
+  await wait(100);
+  t.activity('tool/call raise_question', { tool: 'raise_question', callId: 'q1' });
+  t.activity('tool/result raise_question', { tool: 'raise_question', callId: 'q1', result: { text: 'asked', chars: 5, is_error: false } });
+  await wait(100);
+  t.end();
+  f.push({ type: 'turn.completed', seq: 22, time: Date.now(), data: { id: 'resp_live', type: 'turn', status: 'completed', session: 'task-x', trigger: 'user' } });
+  await tick();
+  assert.equal(notes.length, 1, 'it ended while followed: said');
+  assert.match(notes[0], /\(task task-x\): it hands you its whole browser: Log in, then press Done — its standby page is open in your browser/);
+  assert.deepEqual(opened, [link]);
+  // Only a result keeps a replay going: thinking does not.
+  f.push({ type: 'turn.started', seq: 23, time: Date.now() - 12_000, data: { id: 'resp_think', type: 'turn', status: 'in_progress', session: 'task-y', trigger: 'user' } });
+  await tick();
+  const u = f.turns.get('resp_think');
+  for (let i = 0; i < 6; i++) { u.activity('thinking'); await wait(50); }
+  u.activity('tool/result browser_handoff', handoffResult('mcp__browser__browser_handoff', fullNotice('Pay the invoice, then press Done', AWAY_HOW(link))));
+  assert.equal(notes.length, 2, 'live by then: said at once');
+  feed.stop();
+  await tick();
+});
+
+test('held-back starts beyond the follow slots wait, and are followed as a replay when a slot frees', async () => {
+  const notes = [];
+  const link = `${AGENT}/api/browser-live?t=SlotTok3n`;
+  const f = fakeClient();
+  const work = makeWorkWatch({
+    notify: (text) => notes.push(text), ownSession: () => 'owner-chat', agentUrl: () => AGENT,
+    handoffs: makeHandoffs({ open: () => {}, how: () => ['open', []] }), replayQuietMs: 50, maxTurns: 2,
+  });
+  const feed = makeInboxFeed(() => {}, work);
+  feed.follow(f.client);
+  await tick();
+  for (let i = 1; i <= 3; i++) f.push({ type: 'turn.started', seq: 30 + i, time: Date.now() - (60 - i) * 60_000, data: { id: `resp_${i}`, type: 'turn', status: 'in_progress', session: `task-${i}`, trigger: 'job' } });
+  f.push({ type: 'turn.completed', seq: 34, time: Date.now() - 50 * 60_000, data: { id: 'resp_1', type: 'turn', status: 'completed', session: 'task-1', trigger: 'job' } });
+  f.push({ type: 'turn.completed', seq: 35, time: Date.now() - 50 * 60_000, data: { id: 'resp_2', type: 'turn', status: 'completed', session: 'task-2', trigger: 'job' } });
+  await tick();
+  assert.deepEqual(f.calls.follows, ['resp_1', 'resp_2']);
+  f.turns.get('resp_1').end();
+  f.turns.get('resp_2').end();
+  await tick();
+  assert.deepEqual(f.calls.follows, ['resp_1', 'resp_2', 'resp_3'], 'the third, still running, once a slot frees');
+  const t3 = f.turns.get('resp_3');
+  t3.activity('tool/result', handoffResult('mcp__browser__browser_handoff', fullNotice('Log in, then press Done', AWAY_HOW(link))));
+  t3.activity('tool/result', handoffResult('mcp__browser__browser_wait', handedBack(link)));
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(notes, [], 'what it did before is its replay');
+  t3.activity('tool/result', handoffResult('mcp__browser__browser_handoff', fullNotice('Pay the invoice, then press Done', AWAY_HOW(link))));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /\(task task-3\): it hands you its whole browser: Pay the invoice/);
   feed.stop();
   await tick();
 });

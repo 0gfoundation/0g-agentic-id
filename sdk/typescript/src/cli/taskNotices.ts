@@ -14,7 +14,7 @@
 // Nothing is polled.
 import type { AgentActivityDetail, AgentClient, AgentEvent, HarnessTaskRecord, HarnessTaskSummary } from '../AgentClient';
 import { cleanCell } from './commands/cells';
-import { handoffSource, makeTurnWatch, onBrowserHandoff, settleHandoff, type HandoffSeen, type WatchedTurn } from './handoff';
+import { fullResults, handoffSource, makeTurnWatch, onBrowserHandoff, settleHandoff, type HandoffSeen, type WatchedTurn } from './handoff';
 
 /** A task's id as the session shows it: short (a unique start; /tasks takes it). */
 const shortId = (id: string): string => {
@@ -206,13 +206,15 @@ const LATE_MS = 10_000;
  * screen's); `handoffs` takes a browser tool's result from another turn
  * (onBrowserHandoff and settleHandoff by default: the record the turn on
  * screen uses too). A turn that ran before it was followed — found running
- * when the feed starts, or one whose `turn.started` the feed delivers more
- * than `LATE_MS` after the agent sent it (its backlog after a reconnect) —
- * replays what it did first. That replay is held until it is over (no result
- * for `REPLAY_QUIET_MS`), then seen quietly, and the hand-off still live, if
- * any, is said. A turn whose stream ends before its replay is over had ended
- * already: its replay is history, dropped unread, so nothing of it is said or
- * opened. Exported for the tests.
+ * when the feed starts, one whose `turn.started` the feed delivers more than
+ * `LATE_MS` after the agent sent it (its backlog after a reconnect), or one
+ * that waited for a follow — replays what it did first. That replay is held
+ * until it is over (no result for `REPLAY_QUIET_MS`), then seen quietly, and
+ * the hand-off still live, if any, is said. A turn whose stream ends before
+ * that is decided by when it ended: if the feed reported its end before its
+ * stream gave anything, it had ended before it was followed, and its replay
+ * is history, dropped unread (nothing of it is said or opened); otherwise it
+ * ended while followed, and its replay is seen as above. Exported for the tests.
  */
 export function makeWorkWatch(o: {
   notify(text: string, urgent: boolean): void;
@@ -238,6 +240,8 @@ export function makeWorkWatch(o: {
   };
   return {
     attach(client, signal) {
+      // The turns whose end the feed reported (`turn.completed`, `.failed`, `.cancelled`).
+      const ended = new Set<string>();
       const turns = client.followTask
         ? makeTurnWatch({
           signal,
@@ -247,9 +251,13 @@ export function makeWorkWatch(o: {
             const seen: HandoffSeen = { turn: t.id };
             const from = handoffSource(t.session, o.ownSession());
             if (from) seen.from = from;
-            const note = (line: string): void => o.notify(`\n${line}\n`, true);
+            const full = fullResults(client, t.id);
+            if (full) seen.full = full;
+            const note = (line: string): void => { if (!sig.aborted) o.notify(`\n${line}\n`, true); };
             // A turn that ran before it was followed: its replayed results, held until the replay is over.
             let replay: AgentActivityDetail[] | null = t.late ? [] : null;
+            // Whether the feed had reported its end when its stream first gave something.
+            let endedFirst: boolean | null = null;
             let timer: ReturnType<typeof setTimeout> | null = null;
             const settle = (): void => {
               if (timer) clearTimeout(timer);
@@ -266,15 +274,21 @@ export function makeWorkWatch(o: {
               for await (const _ of client.followTask!(t.id, {
                 signal: sig,
                 onActivity: (_label, detail) => {
-                  if (replay) {
-                    if (detail?.result) replay.push(detail);
+                  if (endedFirst === null) endedFirst = ended.has(t.id);
+                  if (!replay) handoffs.saw(detail, o.agentUrl(), note, seen);
+                  else if (detail?.result) {
+                    // Only a result keeps the replay going: a replay comes at once.
+                    replay.push(detail);
                     if (timer) clearTimeout(timer);
                     timer = setTimeout(settle, quietMs);
-                  } else handoffs.saw(detail, o.agentUrl(), note, seen);
+                  }
                 },
               })) { /* skipped */ }
             } finally {
-              // Its stream ended while it still replayed: the turn had ended already, its replay is history.
+              // Its stream ended while it still replayed: history if the
+              // feed had reported its end before the stream gave anything,
+              // else it ended while followed.
+              if (replay && endedFirst === false) settle();
               if (timer) clearTimeout(timer);
               timer = null;
               replay = null;
@@ -317,6 +331,10 @@ export function makeWorkWatch(o: {
           if (e.type === 'task.updated') say(notices.update(e.data, (e.data as { change?: string }).change));
           // A start held back while the feed was away: the turn ran before it is followed.
           else if (e.type === 'turn.started') turns?.saw({ ...(e.data as unknown as WatchedTurn), late });
+          else if (/^turn\.(completed|failed|cancelled)$/.test(e.type) && typeof e.data.id === 'string') {
+            ended.add(e.data.id);
+            if (ended.size > 500) ended.delete(ended.values().next().value as string);
+          }
         },
         reset() {
           // The agent could not serve the feed's position (it restarted):
