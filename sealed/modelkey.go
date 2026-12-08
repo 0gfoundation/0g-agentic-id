@@ -93,7 +93,14 @@ func (m *modelKeys) resolve(ctx context.Context, c modelChoice) (settings.Resolv
 	if c.credential.RouteHash != "" {
 		var err error
 		if registry, err = m.registry(ctx, c.credential); err != nil {
-			return settings.Resolved{}, fmt.Errorf("load provider registry: %w", err)
+			err = fmt.Errorf("load provider registry: %w", err)
+			// A registry the attestor could not serve (unreachable, an
+			// error status, a timeout) is outside this version; a route the
+			// key no longer authorizes is the owner's to fix.
+			if !isOwnerSide(err) {
+				err = transient(err)
+			}
+			return settings.Resolved{}, err
 		}
 	}
 	return settings.ResolveForRegistry(ctx, c.doc, c.credential, registry)

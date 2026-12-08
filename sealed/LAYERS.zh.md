@@ -104,7 +104,7 @@ owner 可以直接重启 harness 或 sealed（`POST /_seal/restart`，第 10 节
 5. **启动新版**：加载器以试运行方式启动新 sealed，交给它容器密钥和创建时的环境变量。
 6. **重新 provision**：新 sealed 用同一个容器密钥向 attestor 申请身份私钥，报上新的 sealed 哈希。attestor 确认 base 和 sealed 都在白名单里，重新下发。
 7. **恢复**：新 sealed 从链上恢复 iData，启动 harness，上报状态，然后向加载器确认已起来。ServeProof 里的 sealed 哈希随之更新。
-8. **回退**：新版没确认起来就退出时（起不来、provision 被拒），或者启动 20 分钟后还没确认时，加载器记下它在这个容器里失败，换回原来的版本（它还在名单里时）；否则换到名单里最新登记、在这个容器里没失败过的版本。名单里的版本在这个容器里都失败过时，什么都不执行，直到登记了新版本。因为版本以外的原因起不来（provision 时限内 attestor 没有答复、attestor 没有声明分层流程、读链或下载存储失败），或者因为 owner 的设置起不来（agent 用这份设置启动不了，或者没有它的 provider 能用的模型 key：`CREDENTIAL_*`、`PROVIDER_BOUND_CREDENTIAL_REQUIRED`、`INVALID_INFERENCE_CREDENTIAL`、`UNSUPPORTED_INFERENCE_PROVIDER` 这几类错误），都不算回退：启动走到那一步时，sealed 先把 agent 起不来的原因报给 attestor，再以单独的退出码退出。加载器过一阵（30 秒起，加倍到 5 分钟）再启动同一个版本，attestor 给这次启动上一份确认可用的设置，或者 owner 改好的设置。这样连续失败一小时后才换回去，而且只换回仍在名单里、被它换下来的版本。
+8. **回退**：新版没确认起来就退出时（起不来、provision 被拒），或者启动 20 分钟后还没确认时，加载器记下它在这个容器里失败，换回原来的版本（它还在名单里时）；否则换到名单里最新登记、在这个容器里没失败过的版本。名单里的版本在这个容器里都失败过时，什么都不执行，直到登记了新版本。因为版本以外的原因起不来（provision 时限内 attestor 没有答复、attestor 没有声明分层流程、读链、下载存储或拉取 provider 注册表失败），或者因为 owner 的设置起不来（agent 用这份设置启动不了，比如没写 provider 或模型；或者没有它的 provider 能用的模型 key：`CREDENTIAL_*`、`PROVIDER_BOUND_CREDENTIAL_REQUIRED`、`INVALID_INFERENCE_CREDENTIAL`、`UNSUPPORTED_INFERENCE_PROVIDER` 这几类错误），都不算回退：启动走到那一步时，sealed 先把 agent 起不来的原因报给 attestor，再以单独的退出码退出。加载器过一阵（30 秒起，加倍到 5 分钟）再启动同一个版本，attestor 给这次启动上一份确认可用的设置，或者 owner 改好的设置。其他原因起不来，只有在被换下来的版本在这个容器里起来过、并且还在名单里时才算回退；否则（新容器的第一个版本，或者被换下来的版本已移出名单），sealed 同样以重试的退出码退出，因为下一个版本会是这个容器从没跑过的。这样连续重试一小时后，加载器才换回去，而且只换回仍在名单里、被它换下来的版本。有问题的版本靠移出名单让新容器不再用它。
 
 更新期间 8080 暂停服务，时长等于 sealed 正常启动一次。
 

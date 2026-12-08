@@ -282,16 +282,22 @@ made after the last commit go with the old container, at most 30 s of them.
    has failed here, nothing runs until a new version is listed. A boot that
    fails for a reason outside the version (no answer from the attestor within
    the provision window, an attestor that does not declare the layered flow,
-   a chain read or a storage download that fails), or on what the owner set
-   (settings the agent cannot start with, or no usable model key for its
+   a chain read, a storage download or the provider registry fetch that
+   fails), or on what the owner set (settings the agent cannot start with,
+   such as one naming no provider or no model, or no usable model key for its
    provider: the `CREDENTIAL_*`, `PROVIDER_BOUND_CREDENTIAL_REQUIRED`,
    `INVALID_INFERENCE_CREDENTIAL` and `UNSUPPORTED_INFERENCE_PROVIDER`
    errors), is no rollback: sealed reports why the agent did not start to the
    attestor, when the boot got that far, and exits with its own code. The
    loader starts the same version again after a wait (30 seconds, doubling up
    to 5 minutes); the attestor hands that boot the last-known-good settings,
-   or the owner's corrected ones. Only after an hour of such failures does it
-   go back, and only to a listed version it replaced.
+   or the owner's corrected ones. Any other failure is a rollback only while
+   the version it replaced came up here and is listed; otherwise (a new
+   container's first version, or the replaced version since delisted) sealed
+   exits with the same retry code, since the next version would be one this
+   container never ran. Only after an hour of retries does the loader go
+   back, and only to a listed version it replaced. A broken release is taken
+   out of new containers by delisting it.
 
 Port 8080 pauses for about one normal sealed start.
 

@@ -305,3 +305,29 @@ func TestRemovedKeyInUseStopsTheFramework(t *testing.T) {
 		t.Fatalf("removed in use: %s %+v %+v", got, applied, inUse)
 	}
 }
+
+// A registry the attestor could not serve fails the start for a reason
+// outside the version (the loader starts it again); a route the key no
+// longer authorizes is the owner's to fix. Either way the owner reads why.
+func TestResolveRegistryFailureKinds(t *testing.T) {
+	ctx := context.Background()
+	keys := &modelKeys{boot: inference.ProviderCredential{Provider: "0g-compute", APIKey: "sk-boot"}}
+	choice := func(route string) modelChoice {
+		return modelChoice{doc: settings.Doc{Provider: "0g-compute", Model: "glm-5.3"}, source: "credentials",
+			credential: inference.ProviderCredential{Provider: "0g-compute", APIKey: "sk", RouteHash: route, Bound: true}}
+	}
+	keys.loadPinned = func(context.Context, inference.ProviderCredential) (*inference.Registry, error) {
+		return nil, errors.New("provider registry HTTP 503")
+	}
+	_, err := keys.resolve(ctx, choice("0x"+strings.Repeat("aa", 32)))
+	if err == nil || !isTransient(err) || isOwnerSide(err) || !strings.Contains(err.Error(), "load provider registry: provider registry HTTP 503") {
+		t.Fatalf("fetch failure: %v (transient %v, owner %v)", err, isTransient(err), isOwnerSide(err))
+	}
+	keys.loadPinned = func(context.Context, inference.ProviderCredential) (*inference.Registry, error) {
+		return nil, errors.New("CREDENTIAL_ROUTE_MISMATCH: pinned registry does not match the authorized route")
+	}
+	_, err = keys.resolve(ctx, choice("0x"+strings.Repeat("bb", 32)))
+	if err == nil || isTransient(err) || !isOwnerSide(err) {
+		t.Fatalf("route mismatch: %v (transient %v, owner %v)", err, isTransient(err), isOwnerSide(err))
+	}
+}
