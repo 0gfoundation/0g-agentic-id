@@ -136,7 +136,9 @@ command or the worker is `node`, checked when a release is published),
 reserves its `processes` limit, and a launch the budget cannot hold is refused.
 One-shot request workers (each POST to a service without a worker) may hold at
 most 16 of the 32 worker slots and 1024 of those processes, so executions a
-coordinator spawns always have room.
+coordinator spawns always have room. The owner Harness's skill plugins take at
+most 4 more slots ([isolation/README.md](isolation/README.md)), which leaves
+executions at least 12.
 Sealed reads the identity's resident memory every 500 ms (`resident_memory_mb`,
 default 256 MiB, 64–4096) and the blocks allocated below its private `$HOME`,
 `$TMPDIR` and run directory every 2 s, each entry counting at least 4 KiB
@@ -220,7 +222,18 @@ status carries them as `agent_data`, and so does its receipt: a caller can
 later tell which code and which data produced a result. Harness
 `runServiceAgent({agentData: true})` mounts the persona, the skills and the
 public memory (its index plus a read-only `agent_memory_read` tool) into the
-task's agent loop, marking each inherited memory as reference only.
+task's agent loop, marking each inherited memory as reference only. It also
+runs the plugins of those skills (gates), read-only, each in a worker thread
+of the job's process: that code shares the job's identity, sockets, files and
+environment, and the skills version the status and receipt name covers it
+(0g-harness `docs/SKILL_PLUGINS.md`).
+
+A worker with the skills also gets `SEAL_EXPERIENCE_SOCKET` and may send one
+report on how the job went, which reaches the owner Harness's skill proposals
+(the checked report and its bounds: [isolation/README.md](isolation/README.md),
+*Experiences from hired jobs*). `runServiceAgent` sends it when the job ends.
+It is the job's only path toward the agent's skills; the copy it reads stays
+read-only.
 
 ### v1 limits
 

@@ -94,7 +94,8 @@ urllib3（requests）、asyncio（httpx、websockets）和 aiohappyeyeballs（ai
 1–256；命令或 worker 是 `node` 时至少 16，发布时检查）、256 描述符和单文件 64 MiB。所有服务进程合计最多 2048 个进程和线程：
 每个运行中的请求、执行和协调进程按自己的 `processes` 上限占用额度，额度不够的启动会被拒绝。
 单次请求 worker（对没有 worker 的服务的每个 POST）最多占 32 个 worker 名额中的 16 个、上述额度中的
-1024 个，协调进程派出的执行总有空间。
+1024 个，协调进程派出的执行总有空间。owner Harness 的技能插件最多再占 4 个名额
+（[isolation/README.zh.md](isolation/README.zh.md)），执行至少还剩 12 个。
 sealed 每 500 ms 读取该身份的驻留内存（resident_memory_mb，默认 256 MiB，64–4096），每 2 s
 统计私有 `$HOME`、`$TMPDIR` 和 run 目录下实际分配的块，每个条目至少按 4 KiB 计（临时 worker
 合计 128 MiB；协调进程合计 576 MiB，其 `$HOME` 是持久业务状态），超过即杀掉该身份。同样每 2 s，
@@ -148,7 +149,15 @@ owner 的私人记忆、对话、agent 的 inbox/outbox 和家目录、owner 凭
 指向同一批文件、逐个文件哈希，持有明文文件的人不需要 iData manifest 格式就能核对。执行状态用
 `agent_data` 带上这些版本，执行证明也带上：调用方事后能确认是哪份代码加哪份数据得出的结果。
 Harness 的 `runServiceAgent({agentData: true})` 会把人设、skills 和公开记忆（索引加只读工具
-`agent_memory_read`）装进任务的 agent 循环，并把每条继承来的记忆标成仅供参考。
+`agent_memory_read`）装进任务的 agent 循环，并把每条继承来的记忆标成仅供参考。它还以只读方式
+运行这些 skills 的插件（gate），每个插件是任务进程里的一个 worker 线程：这些代码和任务共用身份、
+socket、文件和环境，状态和执行证明里写明的 skills 版本涵盖它们（0g-harness 的
+`docs/SKILL_PLUGINS.zh.md`）。
+
+拿到 skills 的 worker 还会得到 `SEAL_EXPERIENCE_SOCKET`，可以发送一份关于任务结果的报告，
+它会进入 owner Harness 的技能提案（报告的检查和限额见 [isolation/README.zh.md](isolation/README.zh.md)
+的“雇主任务的经验”）。`runServiceAgent` 在任务结束时发送。这是任务通往 agent 技能的唯一路径；
+它读取的副本始终只读。
 
 ### v1 限制
 
