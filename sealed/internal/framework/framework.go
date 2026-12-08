@@ -582,6 +582,11 @@ func (rt RuntimeContext) CredentialEnv() []string {
 		"NO_PROXY=localhost,127.0.0.1,::1",
 		"no_proxy=localhost,127.0.0.1,::1",
 		"NODE_EXTRA_CA_CERTS=" + rt.CredCAFile,
+		// Node's fetch (and its http/https agents) ignore HTTPS_PROXY unless
+		// told: without this, 0g-harness's HTTP MCP client and an agent's
+		// own Node scripts go direct and send the placeholder, unfilled
+		// (2026-12-08, agent 659: curl filled, Node fetch did not).
+		"NODE_USE_ENV_PROXY=1",
 	}
 	for _, name := range credentialCAVars {
 		env = append(env, name+"="+rt.CredCABundle)
