@@ -65,44 +65,71 @@ func RemoveState(name string) error {
 // what SubprocessLogPath reports for /log/agent.
 func LogPath(name string) string { return filepath.Join(StateDir, "log", name+".log") }
 
-// OpenLog opens LogPath(name) empty for the framework process's output.
-// The previous process's log is kept as LogPath(name)+".1" and its last
-// lines open the new log: the manager restarts a crashed process within a
-// second or two, so a log emptied on open would erase why it died (the
-// stack trace it wrote to stderr). The log directory is root-only, and no
-// file is opened, read or renamed through a link at its name.
+// OpenLog opens LogPath(name) empty for the framework process's output, and
+// its last lines from the previous process open it: the manager restarts a
+// crashed process within a second or two, so a log emptied on open would
+// erase why it died (the stack trace it wrote to stderr). The previous log's
+// last prevLogKeep bytes stay at LogPath(name)+".1"; the log itself is
+// emptied in place, which frees its space at once. The log directory is
+// root-only, and no file is opened, read or written through a link at its
+// name.
 func OpenLog(name string) (*os.File, error) {
 	if _, err := StateSubdir("log"); err != nil {
 		return nil, err
 	}
 	p := LogPath(name)
-	tail := keepPreviousLog(p)
+	head := keepPreviousLog(p)
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	if len(tail) > 0 {
-		fmt.Fprintf(f, "--- the previous process's last lines (all of its log: %s.1) ---\n%s--- the previous process ends here ---\n", filepath.Base(p), tail)
+	if len(head) > 0 {
+		_, _ = f.Write(head)
 	}
 	return f, nil
 }
 
-// How much of the previous process's log opens the new one.
-const prevLogLines, prevLogBytes = 40, 16 << 10
+const (
+	// How much of the previous process's log opens the new one.
+	prevLogLines, prevLogBytes = 40, 16 << 10
+	// prevLogKeep caps the previous log kept at <log>.1: its last 8 MiB, as
+	// much of a log as /log/agent reads.
+	prevLogKeep = 8 << 20
+	// The block the previous process's last lines stand in.
+	prevLogBegin = "--- the previous process's last lines"
+	prevLogEnd   = "--- the previous process ends here ---\n"
+)
 
-// keepPreviousLog renames a non-empty regular file at p to p.1 (replacing
-// an older one) and returns its last lines: at most prevLogLines, from its
-// last prevLogBytes, ending in a newline. A missing or empty file, or
-// anything but a regular file at p, gives nothing and is left in place (a
-// link at the name is then refused by OpenLog's O_NOFOLLOW open).
+// keepPreviousLog returns what opens the new log at p: the last lines of the
+// non-empty regular file there (at most prevLogLines, from its last
+// prevLogBytes, ending in a newline) in a block that names when it was last
+// written, and keeps its last prevLogKeep bytes at p.1 (replacing an older
+// one). A log that holds nothing past the block it opened with (its process
+// wrote nothing) is not kept again: the same block opens the new log and p.1
+// stays, so a process that dies before writing a line does not push out the
+// one before it. A missing or empty file, or anything but a regular file at
+// p, gives nothing and is left in place (a link at the name is then refused
+// by OpenLog's O_NOFOLLOW open).
 func keepPreviousLog(p string) []byte {
 	fi, err := privsep.Lstat(p)
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
 		return nil
 	}
-	data, err := privsep.ReadTail(p, prevLogBytes)
+	if fi.Size() <= 2*prevLogBytes {
+		if data, err := privsep.ReadFile(p, 2*prevLogBytes); err == nil &&
+			bytes.HasPrefix(data, []byte(prevLogBegin)) && bytes.HasSuffix(data, []byte(prevLogEnd)) {
+			return data
+		}
+	}
+	data, err := privsep.ReadTail(p, prevLogKeep)
 	if err != nil {
 		return nil
+	}
+	if err := privsep.WriteFile(p+".1", data, 0o644); err != nil {
+		return nil
+	}
+	if int64(len(data)) > prevLogBytes {
+		data = data[len(data)-prevLogBytes:]
 	}
 	if fi.Size() > prevLogBytes {
 		if i := bytes.IndexByte(data, '\n'); i >= 0 {
@@ -117,11 +144,12 @@ func keepPreviousLog(p string) []byte {
 		lines = lines[len(lines)-prevLogLines:]
 	}
 	tail := bytes.Join(lines, nil)
-	if len(tail) > 0 && tail[len(tail)-1] != '\n' {
-		tail = append(tail, '\n')
-	}
-	if err := privsep.Rename(p, p+".1"); err != nil {
+	if len(tail) == 0 {
 		return nil
 	}
-	return tail
+	if tail[len(tail)-1] != '\n' {
+		tail = append(tail, '\n')
+	}
+	when := fi.ModTime().UTC().Format("2006-01-02 15:04:05 UTC")
+	return []byte(fmt.Sprintf("%s (its log last written %s) ---\n%s%s", prevLogBegin, when, tail, prevLogEnd))
 }

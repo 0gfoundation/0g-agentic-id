@@ -42,7 +42,7 @@ func TestOpenLogRefusesALink(t *testing.T) {
 
 // A crashed process's last words survive the restart that follows within a
 // second or two: the new log opens with the previous log's last lines, and
-// the whole previous log stays at <name>.log.1.
+// the previous log stays at <name>.log.1.
 func TestOpenLogKeepsThePreviousProcessTail(t *testing.T) {
 	prev := StateDir
 	StateDir = t.TempDir()
@@ -69,7 +69,7 @@ func TestOpenLogKeepsThePreviousProcessTail(t *testing.T) {
 
 	got, _ := os.ReadFile(LogPath("fw"))
 	s := string(got)
-	if !strings.HasPrefix(s, "--- the previous process's last lines (all of its log: fw.log.1) ---\n") {
+	if !strings.HasPrefix(s, "--- the previous process's last lines (its log last written ") || !strings.Contains(s, " UTC) ---\nline 62\n") {
 		t.Fatalf("new log does not open with the previous tail:\n%s", s)
 	}
 	if !strings.Contains(s, "\nline 62\n") || strings.Contains(s, "\nline 61\n") { // 39 numbered lines and the error line
@@ -80,7 +80,7 @@ func TestOpenLogKeepsThePreviousProcessTail(t *testing.T) {
 	}
 	old, _ := os.ReadFile(LogPath("fw") + ".1")
 	if string(old) != b.String() {
-		t.Fatalf("previous log not kept whole at .1 (%d bytes, want %d)", len(old), b.Len())
+		t.Fatalf("previous log not kept at .1 (%d bytes, want %d)", len(old), b.Len())
 	}
 
 	// A first start (no log yet) and an empty previous log add nothing.
@@ -96,5 +96,82 @@ func TestOpenLogKeepsThePreviousProcessTail(t *testing.T) {
 	k.Close()
 	if got, _ := os.ReadFile(LogPath("fresh")); len(got) != 0 {
 		t.Fatalf("empty previous log produced %q", got)
+	}
+}
+
+// Over prevLogBytes: the line the window cuts is dropped and a last line with
+// no newline gets one. Over prevLogKeep: .1 keeps only the last prevLogKeep
+// bytes, and the log is emptied in place.
+func TestOpenLogBoundsWhatItKeeps(t *testing.T) {
+	prev := StateDir
+	StateDir = t.TempDir()
+	t.Cleanup(func() { StateDir = prev })
+
+	f, err := OpenLog("big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.Repeat("x", 1023) + "\n"
+	for i := 0; i < (prevLogKeep/len(line))+64; i++ {
+		f.WriteString(line)
+	}
+	f.WriteString("panic: no newline at the end")
+	f.Close()
+	fi, _ := os.Stat(LogPath("big"))
+
+	g, err := OpenLog("big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Close()
+	old, _ := os.ReadFile(LogPath("big") + ".1")
+	if len(old) != prevLogKeep || !strings.HasSuffix(string(old), "panic: no newline at the end") {
+		t.Fatalf(".1 holds %d bytes (want %d, ending with the last line)", len(old), prevLogKeep)
+	}
+	got, _ := os.ReadFile(LogPath("big"))
+	s := string(got)
+	if int64(len(got)) >= fi.Size() || !strings.HasSuffix(s, "panic: no newline at the end\n--- the previous process ends here ---\n") {
+		t.Fatalf("new log (%d bytes) does not end with the newline-terminated last line and the end marker", len(got))
+	}
+	body := s[strings.Index(s, "---\n")+4:]
+	if first := body[:strings.Index(body, "\n")+1]; first != line {
+		t.Fatalf("the cut first line was kept: %q", first[:40])
+	}
+}
+
+// A process that wrote nothing does not push out the one before it: its log,
+// only the block it opened with, opens the next one as it is, and .1 still
+// holds the crashed process's log.
+func TestOpenLogCarriesTheBlockPastAnEmptyProcess(t *testing.T) {
+	prev := StateDir
+	StateDir = t.TempDir()
+	t.Cleanup(func() { StateDir = prev })
+
+	f, err := OpenLog("cf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	crash := "starting\nError: certificate has expired\n"
+	f.WriteString(crash)
+	f.Close()
+	g, err := OpenLog("cf") // writes nothing and dies
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Close()
+	b, _ := os.ReadFile(LogPath("cf"))
+	if !strings.HasSuffix(string(b), "Error: certificate has expired\n--- the previous process ends here ---\n") {
+		t.Fatalf("second log:\n%s", b)
+	}
+	h, err := OpenLog("cf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Close()
+	if c, _ := os.ReadFile(LogPath("cf")); string(c) != string(b) {
+		t.Fatalf("the block was not carried as it is:\n%s\nwant\n%s", c, b)
+	}
+	if old, _ := os.ReadFile(LogPath("cf") + ".1"); string(old) != crash {
+		t.Fatalf(".1 = %q, want the crashed process's log", old)
 	}
 }
