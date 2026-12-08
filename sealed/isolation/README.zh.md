@@ -62,6 +62,22 @@ EAGAIN，2026-11-13）。launcher 在切换身份之后设置全部 rlimit。
   启动服务的方式）的 nice 19 忙循环在 4 秒内分到的 CPU 和 nice 0 的一样多（比值 1.056）：在那里
   nice 19 不能让服务进程让出沙箱的 CPU。
 
+## 技能插件
+
+owner Harness 的技能插件用同一个启动器和监视器运行（`internal/servicehost/skillplugins.go`；
+格式见 0g-harness 的 `docs/SKILL_PLUGINS.zh.md`）。和托管服务不同的地方：
+
+- **程序。** 用镜像里的 Node，运行当前 Harness 包里的运行器（`src/skill-plugin-runner.mjs`，
+  插件运行期间这个包被钉住），运行对象是 sealed 在加载时复制的插件目录。副本归 root 所有，
+  对这个身份只读。插件目录里有链接或特殊文件、超过 64 个文件或超过 1 MiB 的，一律拒绝。
+- **没有 socket。** 没有出站代理、没有模型通道、没有 agent 数据，也没有 run 目录。唯一可写的
+  是一个私有 `TMPDIR`（64 MiB）。
+- **限额。** 16 个进程和线程（占进程预算的份额），8 GiB 虚拟内存，256 MiB 常驻内存，64 个描述符。
+- **只能经 sealed 访问。** Harness 通过签名 socket（`/skill-plugins`）发每次调用；sealed 把它
+  写进进程的 stdin，带回来的只有应答那一行。超时没有应答的调用会停掉这个进程。
+- **生命周期。** 一组插件属于加载它们的进程（来自 `SO_PEERCRED` 的 PID 和启动时间）：这个进程
+  结束后 5 秒内 sealed 停掉这组插件；sealed 自己停止时也停掉所有插件。
+
 ## 这个设计的边界
 
 - 内存和磁盘是监视，不是内核限额：两次读取之间的瞬时峰值可能越过，硬上限是沙箱自身的内存限制。
@@ -79,3 +95,5 @@ EAGAIN，2026-11-13）。launcher 在切换身份之后设置全部 rlimit。
 `SEALED_SERVICE_TESTS=1 SEALED_ISOLATION_EXPECT=supported go test ./internal/servicehost`，
 以 root 在带六项 capability 和 Docker 默认 seccomp 的容器里、在 Landlock ABI 6 及以上的内核上运行
 （dev runner）。在没有 Landlock 的内核上，`SEALED_ISOLATION_EXPECT=unsupported` 检查接纳会明确拒绝。
+镜像里有 `node` 时，同一次运行还检查技能插件的限制（`TestSkillPluginConfined`）；没有 Landlock 时，
+插件加载回答 `unavailable`（`TestSkillPluginUnsupportedProvider`）。

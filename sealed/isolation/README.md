@@ -81,6 +81,29 @@ flags (2026-11-14):
   much CPU as a nice-0 one over 4 s (ratio 1.056): nice 19 does not make service
   processes yield the sandbox's CPU there.
 
+## Skill plugins
+
+The same launcher and watcher run the owner Harness's skill plugins
+(`internal/servicehost/skillplugins.go`; the format is in 0g-harness
+`docs/SKILL_PLUGINS.md`). What differs from a hosted service:
+
+- **Program.** Node from the image runs the runner of the Harness package that
+  runs now (`src/skill-plugin-runner.mjs`, pinned while the plugin runs) on a
+  copy of the plugin directory that sealed made at the load. The copy is
+  root-owned and read-only to the identity. A plugin directory with a link or a
+  special file, more than 64 files or more than 1 MiB is refused.
+- **No socket.** No egress proxy, no model route, no agent data, no run
+  directory. The one writable directory is a private `TMPDIR` (64 MiB).
+- **Limits.** 16 processes and threads (its share of the process budget),
+  8 GiB of virtual memory, 256 MiB resident, 64 descriptors.
+- **Reached only through sealed.** The Harness sends each call over the sign
+  socket (`/skill-plugins`); sealed writes it to the process's stdin, and the
+  answer line is all that comes back. A call not answered in time stops the
+  process.
+- **Lifecycle.** A plugin set belongs to the process that loaded it (its PID
+  and start time, from `SO_PEERCRED`): sealed stops the set within 5 s of that
+  process ending, and stops every plugin when it stops itself.
+
 ## Limits of this design
 
 - Memory and disk are watched, not kernel limits: a burst between two reads can
@@ -104,3 +127,6 @@ flags (2026-11-14):
 as root, in a container with the six capabilities and Docker's default seccomp
 profile on a kernel with Landlock ABI 6 (the dev runner). On a kernel without
 Landlock, `SEALED_ISOLATION_EXPECT=unsupported` checks that admission fails closed.
+Where the image has `node`, the same run checks a skill plugin's confinement
+(`TestSkillPluginConfined`); without Landlock, its load answers `unavailable`
+(`TestSkillPluginUnsupportedProvider`).

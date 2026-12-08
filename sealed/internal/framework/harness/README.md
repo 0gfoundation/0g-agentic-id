@@ -157,6 +157,14 @@ set to run (`../../LAYERS.md` §5.3). A boot keeps the persona
 its last commit, as long as the chain still holds what this container last
 committed (`../../LAYERS.md` §3).
 
+A skill may keep a plugin (`skills/<name>/plugin/`), which the harness calls
+when a turn is about to end and around tool calls. The harness has sealed run it (`/skill-plugins`
+on the sign socket): sealed reads the plugin from the adapter's `SkillsDir()`
+and runs it at a service identity with no socket
+(`../../../isolation/README.md`, *Skill plugins*). The plugin directory is
+part of its skill's entry in the `skills/` role, so it is committed, cloned
+and merged with the skill.
+
 sealed also uses the task route itself, for a clone's upstream merge
 (`tasks.go`, `framework.TaskRunner`; `../../ARCHITECTURE.md` §5, *Upstream
 merge*): it creates the task `task-merge-<merge_id>` with its workspace at
