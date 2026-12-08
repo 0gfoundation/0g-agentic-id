@@ -259,6 +259,11 @@ func (a *Adapter) HarnessHash() string {
 	return a.runHash
 }
 
+// SkillsDir is the agent's skill directory ($DSH_HOME/skills), where a skill
+// may keep a plugin (plugin/) the harness has sealed run confined
+// (servicehost.SkillPlugins).
+func (a *Adapter) SkillsDir() string { return skillsDir() }
+
 // InferenceTarget is the endpoint sealed's inference route forwards the
 // harness's model calls to, and the model it names (framework.LayeredRuntime);
 // "" for the URL when the harness dials a provider sealed knows no endpoint

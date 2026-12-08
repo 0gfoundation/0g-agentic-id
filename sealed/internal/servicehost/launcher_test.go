@@ -24,6 +24,9 @@ const relocatedEnv = "SEALED_SERVICEHOST_TEST_RELOCATED"
 // write, so the tests that start the real launcher (SEALED_SERVICE_TESTS=1,
 // as root) run from a copy in a root-only directory under /var/lib.
 func TestMain(m *testing.M) {
+	if os.Getenv(skillPluginHelperEnv) == "1" {
+		os.Exit(skillPluginHelper(os.Args[1:]))
+	}
 	if len(os.Args) > 1 && os.Args[1] == servicesandbox.LauncherMode {
 		os.Exit(servicesandbox.Launch(os.Args[2:]))
 	}
