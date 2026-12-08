@@ -201,10 +201,11 @@ The loader (`sealed/cmd/loader`) does four things:
    replaced). When sealed asks to switch, the loader checks the new version's
    hash and the list once more, stops the old sealed, ends the processes it
    left behind, and starts the new version. A boot that fails for a reason
-   outside the version exits with its own code (§3.1), and the loader starts
-   the same version again later. It restarts a sealed that exits on its own,
-   at most 5 times in 10 minutes; a sealed that exits because its owner asked
-   for a restart it starts again at once, without counting it.
+   outside the version, or on what the owner set, exits with its own code
+   (§3.1), and the loader starts the same version again later. It restarts a
+   sealed that exits on its own, at most 5 times in 10 minutes; a sealed that
+   exits because its owner asked for a restart it starts again at once,
+   without counting it.
 
 A sealed the loader started claims the identity key only from an attestor
 that declares the layered flow (§10); from any other it claims nothing and
@@ -281,18 +282,16 @@ made after the last commit go with the old container, at most 30 s of them.
    has failed here, nothing runs until a new version is listed. A boot that
    fails for a reason outside the version (no answer from the attestor within
    the provision window, an attestor that does not declare the layered flow,
-   a chain read or a storage download that fails) is no rollback: sealed exits
-   with its own code, and the loader starts the same version again after a
-   wait (30 seconds, doubling up to 5 minutes). Only after an hour of such
-   failures does it go back, and only to a listed version it replaced. A
-   failed boot of a version that replaced none that came up here (a new
-   container's first version) is no rollback either, since the next version
-   would be one this container never ran: sealed reports why the agent did
-   not start to the attestor, when the boot got that far, and exits with the
-   same code, so the next start picks up corrected settings (a model key or
-   settings the agent cannot start with are the usual cause) or a newly
-   listed version. A broken release is taken out of new containers by
-   delisting it.
+   a chain read or a storage download that fails), or on what the owner set
+   (settings the agent cannot start with, or no usable model key for its
+   provider: the `CREDENTIAL_*`, `PROVIDER_BOUND_CREDENTIAL_REQUIRED`,
+   `INVALID_INFERENCE_CREDENTIAL` and `UNSUPPORTED_INFERENCE_PROVIDER`
+   errors), is no rollback: sealed reports why the agent did not start to the
+   attestor, when the boot got that far, and exits with its own code. The
+   loader starts the same version again after a wait (30 seconds, doubling up
+   to 5 minutes); the attestor hands that boot the last-known-good settings,
+   or the owner's corrected ones. Only after an hour of such failures does it
+   go back, and only to a listed version it replaced.
 
 Port 8080 pauses for about one normal sealed start.
 

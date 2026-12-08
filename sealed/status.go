@@ -176,7 +176,8 @@ func (r *statusReporter) Soon() {
 
 // Flush sends a report and returns once it has left, or after timeout: for a
 // sealed about to exit, whose pending Soon would otherwise go with it. It
-// waits for a report already under way, so the one it sends is the last.
+// waits for a report already under way; a Soon still pending may be sent
+// after it, which reads the same current status.
 func (r *statusReporter) Flush(timeout time.Duration) {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()

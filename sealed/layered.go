@@ -22,8 +22,8 @@ package main
 // when it does not come up. A sealed switch hands over to the loader, which
 // goes back to this version when the new one does not come up (SEALED_TRIAL,
 // TrialFailedExit); a boot that fails for a reason outside the version, or
-// with no version that came up here to go back to, exits with
-// TrialTransientExit, and the loader starts the same version again later.
+// on what the owner set (settings, model key), exits with TrialTransientExit,
+// and the loader starts the same version again later.
 //
 // A version is used only if the trust registry lists it and its bytes hash to
 // its name. A version that failed to come up is not tried again in this
@@ -34,6 +34,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,9 +52,6 @@ import (
 const (
 	// listedTimeout bounds one list read on chain.
 	listedTimeout = 15 * time.Second
-	// fallbackTimeout bounds the chain dial and list read of a failed trial
-	// (sealedFallback).
-	fallbackTimeout = time.Minute
 	// harnessRestartAttempts bounds the restarts a switch makes when another
 	// restart (an owner settings push) was under way and its own was skipped.
 	harnessRestartAttempts = 5
@@ -179,21 +177,66 @@ func isTransient(err error) bool {
 	return errors.As(err, &t)
 }
 
+// ownerSideError marks a boot failure whose cause is what the agent's owner
+// set: a settings document the agent cannot start with, or no usable model
+// key for its provider. The next boot can start: the attestor hands a boot
+// after a failed one the last-known-good settings, and the owner can correct
+// the document or the key.
+type ownerSideError struct{ err error }
+
+func (e ownerSideError) Error() string { return e.err.Error() }
+func (e ownerSideError) Unwrap() error { return e.err }
+
+// ownerSide marks err as ownerSideError; nil stays nil.
+func ownerSide(err error) error {
+	if err == nil {
+		return nil
+	}
+	return ownerSideError{err}
+}
+
+// ownerSideCodes start the errors that resolving the owner's settings against
+// its model key returns (internal/settings, internal/inference). They reach
+// failTrial through the framework start, which wraps them in text only.
+var ownerSideCodes = []string{
+	"INVALID_INFERENCE_CREDENTIAL",
+	"CREDENTIAL_PROVIDER_MISMATCH",
+	"CREDENTIAL_ROUTE_MISMATCH",
+	"PROVIDER_BOUND_CREDENTIAL_REQUIRED",
+	"UNSUPPORTED_INFERENCE_PROVIDER",
+}
+
+// isOwnerSide reports whether err is ownerSideError, wraps one, or carries
+// one of ownerSideCodes at its start or after a ": ".
+func isOwnerSide(err error) bool {
+	if err == nil {
+		return false
+	}
+	var o ownerSideError
+	if errors.As(err, &o) {
+		return true
+	}
+	msg := err.Error()
+	for _, code := range ownerSideCodes {
+		if strings.HasPrefix(msg, code+":") || strings.Contains(msg, ": "+code+":") {
+			return true
+		}
+	}
+	return false
+}
+
 // exitSealedProcess ends sealed with a code for the loader. A var so tests do
 // not exit.
 var exitSealedProcess = os.Exit
 
-// failTrial ends a sealed on trial whose boot failed (cause says why): with
-// TrialTransientExit when the cause is outside this version (isTransient), so
-// the loader starts it again later, else with TrialFailedExit, after which
-// the loader does not run this version here again and goes back to the one
-// it replaced. Only while that one came up here and is listed
-// (sealedFallback): otherwise the loader would take the newest other listed
-// version, one this container never ran (in a new container, any older
-// listed release), or with none run nothing at all. The exit is then
-// TrialTransientExit: the loader starts this version again later, which
-// picks up a corrected settings document, a returned service or a newly
-// listed version. A sealed not on trial keeps serving /log as before.
+// failTrial ends a sealed on trial whose boot failed (cause says why). With
+// TrialTransientExit when the cause is outside this version (isTransient) or
+// is what the owner set (isOwnerSide): the loader starts this version again
+// later, and that boot gets the last-known-good settings, a corrected
+// document or the returned service. Otherwise with TrialFailedExit: the
+// loader does not run this version here again and goes back to the one it
+// replaced, or takes the newest other listed version. A sealed not on trial
+// keeps serving /log as before.
 func failTrial(cfg *config.Bootstrap, what string, cause error) {
 	if !cfg.Trial {
 		return
@@ -204,8 +247,8 @@ func failTrial(cfg *config.Bootstrap, what string, cause error) {
 		exitSealedProcess(layers.TrialTransientExit)
 		return
 	}
-	if !sealedFallback(cfg) {
-		logger.Logf("FAIL layers: this sealed version is on trial and its %s failed; no version that came up here to go back to, so exiting for the loader to start this one again later", what)
+	if isOwnerSide(cause) {
+		logger.Logf("FAIL layers: this sealed version is on trial and its %s failed on what the owner set (%v); exiting so the loader starts it again later, with the last-known-good or corrected settings", what, cause)
 		logger.Flush()
 		exitSealedProcess(layers.TrialTransientExit)
 		return
@@ -213,41 +256,6 @@ func failTrial(cfg *config.Bootstrap, what string, cause error) {
 	logger.Logf("FAIL layers: this sealed version is on trial and its %s failed; exiting so the loader goes back to the previous version", what)
 	logger.Flush()
 	exitSealedProcess(layers.TrialFailedExit)
-}
-
-// sealedFallback reports whether the loader, once this version is marked
-// failed, goes back to one that came up here (layers.SealedGoBack) and the
-// chain lists, asking with a chain client of its own: failTrial runs before
-// the boot has one, too. A list that cannot be read counts as no, so a
-// failure to read it never sends the loader to a version this container
-// never ran. A var so tests need no chain.
-var sealedFallback = func(cfg *config.Bootstrap) bool {
-	if layers.SealedGoBack(cfg.SealedHash) == "" {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), fallbackTimeout)
-	defer cancel()
-	client, err := chain.Dial(ctx, cfg.ChainRPC, cfg.ContractAddr)
-	if err != nil {
-		logger.Logf("WARN layers: chain client for the sealed list: %v", err)
-		return false
-	}
-	defer client.Close()
-	return sealedFallbackFrom(ctx, cfg.SealedHash, client)
-}
-
-// sealedFallbackFrom is sealedFallback over lists.
-func sealedFallbackFrom(ctx context.Context, current string, lists codeLists) bool {
-	prev := layers.SealedGoBack(current)
-	if prev == "" {
-		return false
-	}
-	listed, err := (&layeredRuntime{sealedHash: current, lists: lists}).listed(ctx, kindSealed, prev)
-	if err != nil {
-		logger.Logf("WARN layers: read the sealed list: %v", err)
-		return false
-	}
-	return listed
 }
 
 // exitForRetry ends a sealed the loader started whose boot cannot go on now

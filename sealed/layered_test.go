@@ -681,66 +681,51 @@ func TestPruneRemovesWhatNothingRuns(t *testing.T) {
 	}
 }
 
-// failTrial: a cause outside the version is TrialTransientExit; any other is
-// TrialFailedExit while the loader goes back to a version that came up here,
-// else TrialTransientExit (a new container must neither run a version it
-// never ran nor end up running nothing); a sealed not on trial does not exit.
+// failTrial: a cause outside the version, or what the owner set, is
+// TrialTransientExit (the next boot gets the last-known-good settings); any
+// other is TrialFailedExit; a sealed not on trial does not exit.
 func TestFailTrialExitCodes(t *testing.T) {
-	old, oldFallback := exitSealedProcess, sealedFallback
-	t.Cleanup(func() { exitSealedProcess, sealedFallback = old, oldFallback })
+	old := exitSealedProcess
+	t.Cleanup(func() { exitSealedProcess = old })
 	var codes []int
 	exitSealedProcess = func(code int) { codes = append(codes, code) }
-	fallback := true
-	sealedFallback = func(*config.Bootstrap) bool { return fallback }
 	trial := &config.Bootstrap{Trial: true}
 	failTrial(trial, "chain bootstrap", transient(errors.New("rpc down")))
 	failTrial(trial, "framework resolve", errors.New("no such framework"))
-	fallback = false
-	failTrial(trial, "agent start", errors.New("model key rejected"))
+	failTrial(trial, "agent start", errors.New("CREDENTIAL_PROVIDER_MISMATCH: the agent has no model key for openai (its key is for 0g-compute)"))
+	failTrial(trial, "agent start", fmt.Errorf("prestart: render: %w", errors.New("PROVIDER_BOUND_CREDENTIAL_REQUIRED: add a key")))
+	failTrial(trial, "agent start", ownerSide(fmt.Errorf("owner settings: %w", errors.New("bad json"))))
+	failTrial(trial, "agent start", errors.New("restore memory: storage says CREDENTIAL_ROUTE_MISMATCH somewhere inside"))
 	failTrial(&config.Bootstrap{}, "agent start", errors.New("x"))
-	if want := []int{layers.TrialTransientExit, layers.TrialFailedExit, layers.TrialTransientExit}; !reflect.DeepEqual(codes, want) {
+	want := []int{layers.TrialTransientExit, layers.TrialFailedExit, layers.TrialTransientExit, layers.TrialTransientExit, layers.TrialTransientExit, layers.TrialFailedExit}
+	if !reflect.DeepEqual(codes, want) {
 		t.Fatalf("exit codes %v, want %v", codes, want)
 	}
 }
 
-// sealedFallbackFrom: the loader goes back only to the version this one
-// replaced, while it is listed and did not fail or mismatch here; another
-// listed version this container never ran (a new container's older listed
-// releases) is no fallback, nor is anything when the list cannot be read.
-func TestSealedFallback(t *testing.T) {
-	newLayeredEnv(t)
-	cur, other, third := strings.Repeat("aa", 32), strings.Repeat("bb", 32), strings.Repeat("cc", 32)
-	ctx := context.Background()
+// isOwnerSide: the settings and model key codes, at the start of the message
+// or after a wrapping prefix, and ownerSideError anywhere in the chain; not a
+// code merely mentioned inside other text, nor other errors.
+func TestIsOwnerSide(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		lists    fakeLists
-		previous string
-		failed   string
-		mism     string
-		want     bool
+		err  error
+		want bool
 	}{
-		{"new container, only this version listed", fakeLists{sealed: []string{cur}}, "", "", "", false},
-		{"new container, older versions listed", fakeLists{sealed: []string{other, third, cur}}, "", "", "", false},
-		{"switched from a listed version", fakeLists{sealed: []string{other, cur}}, other, "", "", true},
-		{"switched from a version since delisted", fakeLists{sealed: []string{third, cur}}, other, "", "", false},
-		{"the replaced version failed here", fakeLists{sealed: []string{other, cur}}, other, other, "", false},
-		{"the replaced version mismatched here", fakeLists{sealed: []string{other, cur}}, other, "", other, false},
-		{"previous names this version", fakeLists{sealed: []string{other, cur}}, cur, "", "", false},
-		{"list unreadable", fakeLists{sealed: []string{other, cur}, unreadable: true}, other, "", "", false},
+		{nil, false},
+		{errors.New("INVALID_INFERENCE_CREDENTIAL: add a model key"), true},
+		{errors.New("CREDENTIAL_PROVIDER_MISMATCH: no key for openai"), true},
+		{errors.New("CREDENTIAL_ROUTE_MISMATCH: set the key again"), true},
+		{errors.New("PROVIDER_BOUND_CREDENTIAL_REQUIRED: dynamic registry requires a v3 key"), true},
+		{errors.New(`UNSUPPORTED_INFERENCE_PROVIDER: "nope"`), true},
+		{fmt.Errorf("render: %w", errors.New("CREDENTIAL_PROVIDER_MISMATCH: x")), true},
+		{fmt.Errorf("start: %w", ownerSide(errors.New("owner settings: bad"))), true},
+		{transient(errors.New("rpc down")), false},
+		{errors.New("init uploader: disk full"), false},
+		{errors.New("a log line naming CREDENTIAL_PROVIDER_MISMATCH: inside"), false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := os.MkdirAll(layers.LoaderDir, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			for name, h := range map[string]string{"previous": tc.previous, "failed": tc.failed, "mismatched": tc.mism} {
-				if err := os.WriteFile(filepath.Join(layers.LoaderDir, name), []byte(h+"\n"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if got := sealedFallbackFrom(ctx, cur, tc.lists); got != tc.want {
-				t.Fatalf("fallback = %v, want %v", got, tc.want)
-			}
-		})
+		if got := isOwnerSide(tc.err); got != tc.want {
+			t.Errorf("isOwnerSide(%v) = %v, want %v", tc.err, got, tc.want)
+		}
 	}
 }
 
