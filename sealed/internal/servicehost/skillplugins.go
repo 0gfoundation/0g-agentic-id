@@ -50,11 +50,21 @@ const (
 	SkillPluginManifestName = "plugin.json"
 	// SkillPluginRunnerPath is the runner inside a Harness package.
 	SkillPluginRunnerPath = "src/skill-plugin-runner.mjs"
+	// MaxSkillPlugins bounds the plugin processes of every caller together,
+	// trial loads included: they take at most this many of the MaxWorkers
+	// slots, so executions a coordinator spawns always keep room beside
+	// the MaxRequestWorkers one-shot requests, and their resident memory
+	// together stays at MaxSkillPlugins × skillPluginResidentMB.
+	MaxSkillPlugins = 4
 	// MaxSkillPluginsPerCaller bounds one process's running plugins.
-	MaxSkillPluginsPerCaller = 8
+	MaxSkillPluginsPerCaller = 4
 	// MaxSkillPluginFiles and MaxSkillPluginBytes bound one plugin directory.
 	MaxSkillPluginFiles = 64
 	MaxSkillPluginBytes = 1 << 20
+	// maxSkillPluginEntries bounds the directory entries (files and
+	// directories) a plugin read looks at, so a huge directory costs no
+	// more than a small one.
+	maxSkillPluginEntries = 2 * MaxSkillPluginFiles
 	// MaxSkillPluginCallTimeout bounds one call, its wait for an earlier call
 	// to the same plugin included.
 	MaxSkillPluginCallTimeout = 30 * time.Second
@@ -68,7 +78,7 @@ const (
 	// skillPluginMemoryMB is virtual address space (Node reserves far more
 	// than it touches); skillPluginResidentMB is what the watcher enforces.
 	skillPluginMemoryMB   = 8192
-	skillPluginResidentMB = 256
+	skillPluginResidentMB = 128
 	// skillPluginService labels a plugin's worker slot; it is no valid
 	// service id, so no service operation ever matches it.
 	skillPluginService      = "(skill plugin)"
@@ -112,8 +122,8 @@ func pluginErr(code, format string, args ...any) *SkillPluginError {
 }
 
 // SkillPluginCaller is the process a plugin set belongs to: a PID and that
-// process's start time (so a reused PID is another caller). PID 0 is a caller
-// whose process is unknown; it never ends.
+// process's start time (so a reused PID is another caller). A caller whose
+// process is unknown (PID 0) loads nothing.
 type SkillPluginCaller struct {
 	PID   int
 	Start uint64
@@ -154,14 +164,17 @@ type skillPluginLauncher interface {
 type SkillPlugins struct {
 	skillsDir    string
 	proposalsDir string
-	stageRoot    string
-	runner       func(context.Context) (RuntimeLease, error)
-	launch       skillPluginLauncher
-	alive        func(SkillPluginCaller) bool
-	mu           sync.Mutex
-	callers      map[SkillPluginCaller]map[string]*skillPlugin
-	closed       bool
-	stop         chan struct{}
+	// loading lets one load or trial at a time read a directory and start
+	// a runner: concurrent loads cannot multiply what sealed reads.
+	loading   chan struct{}
+	stageRoot string
+	runner    func(context.Context) (RuntimeLease, error)
+	launch    skillPluginLauncher
+	alive     func(SkillPluginCaller) bool
+	mu        sync.Mutex
+	callers   map[SkillPluginCaller]map[string]*skillPlugin
+	closed    bool
+	stop      chan struct{}
 }
 
 // SkillPlugins returns the plugin host on this manager's identities, budget
@@ -178,7 +191,7 @@ func (m *Manager) SkillPlugins(o SkillPluginOptions) (*SkillPlugins, error) {
 }
 
 func newSkillPlugins(o SkillPluginOptions, stageRoot string, launch skillPluginLauncher, alive func(SkillPluginCaller) bool) *SkillPlugins {
-	p := &SkillPlugins{skillsDir: o.SkillsDir, proposalsDir: o.ProposalsDir, stageRoot: stageRoot, runner: o.Runner, launch: launch, alive: alive,
+	p := &SkillPlugins{skillsDir: o.SkillsDir, proposalsDir: o.ProposalsDir, loading: make(chan struct{}, 1), stageRoot: stageRoot, runner: o.Runner, launch: launch, alive: alive,
 		callers: map[SkillPluginCaller]map[string]*skillPlugin{}, stop: make(chan struct{})}
 	go p.reapCallers()
 	return p
@@ -202,16 +215,20 @@ type pluginFile struct {
 // limit refuses the whole plugin) and returns its files in path order.
 func readSkillPlugin(dir string) ([]pluginFile, error) {
 	var files []pluginFile
-	total := 0
+	total, entriesLeft := 0, maxSkillPluginEntries
 	var walk func(abs, rel string, depth int) error
 	walk = func(abs, rel string, depth int) error {
 		if depth > maxSkillPluginDepth {
 			return pluginErr(SkillPluginInvalid, "%s is nested deeper than %d directories", rel, maxSkillPluginDepth)
 		}
-		entries, err := privsep.ReadDir(abs)
+		entries, err := privsep.ReadDirLimit(abs, entriesLeft)
+		if errors.Is(err, privsep.ErrTooManyEntries) {
+			return pluginErr(SkillPluginInvalid, "more than %d files and directories", maxSkillPluginEntries)
+		}
 		if err != nil {
 			return err
 		}
+		entriesLeft -= len(entries)
 		for _, e := range entries {
 			childRel := e.Name()
 			if rel != "" {
@@ -306,26 +323,37 @@ func (p *SkillPlugins) stage(files []pluginFile) (string, error) {
 
 // skillPlugin is one running plugin process.
 type skillPlugin struct {
-	info    SkillPluginInfo
+	info SkillPluginInfo
+	// mu orders end() against the process's start: an end before the
+	// start is seen by start, which then stops the process itself.
+	mu      sync.Mutex
 	cmd     *isolatedCommand
 	stdin   io.WriteCloser
 	lines   chan []byte
 	exited  chan struct{}
 	stopped atomic.Bool // sealed ended it (timeout, replace, unload, caller gone)
-	stderr  *tailBuffer
-	slot    chan struct{} // one call at a time
-	nextID  atomic.Uint64
+	// outClosed: the process closed its output; the line protocol is gone
+	// even if the process still runs.
+	outClosed atomic.Bool
+	stderr    *tailBuffer
+	slot      chan struct{} // one call at a time
+	nextID    atomic.Uint64
 }
 
 // end stops the process; the wait goroutine releases everything.
 func (sp *skillPlugin) end() {
 	sp.stopped.Store(true)
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
 	if sp.cmd != nil && sp.cmd.Process != nil {
 		_ = sp.cmd.Process.Kill()
 	}
 }
 
 func (sp *skillPlugin) running() bool {
+	if sp.outClosed.Load() {
+		return false
+	}
 	select {
 	case <-sp.exited:
 		return false
@@ -334,16 +362,34 @@ func (sp *skillPlugin) running() bool {
 	}
 }
 
+// acquireLoad waits for the load slot (SkillPlugins.loading).
+func (p *SkillPlugins) acquireLoad(ctx context.Context) (func(), error) {
+	select {
+	case p.loading <- struct{}{}:
+		return func() { <-p.loading }, nil
+	case <-ctx.Done():
+		return nil, pluginErr(SkillPluginLimit, "another plugin load is still running")
+	}
+}
+
 // Load starts the skill's plugin for caller as it is on disk now. The same
 // version already running is kept as it is. A plugin that fails to start
 // leaves the caller's running version (if any) in place, named in Kept.
 func (p *SkillPlugins) Load(ctx context.Context, caller SkillPluginCaller, skill string) (SkillPluginInfo, error) {
+	if caller.PID <= 0 {
+		return SkillPluginInfo{}, pluginErr(SkillPluginInvalid, "the calling process is unknown")
+	}
 	if !validSkillName(skill) {
 		return SkillPluginInfo{}, pluginErr(SkillPluginInvalid, "invalid skill name")
 	}
 	if p.skillsDir == "" {
 		return SkillPluginInfo{}, pluginErr(SkillPluginUnavailable, "no skill directory")
 	}
+	done, err := p.acquireLoad(ctx)
+	if err != nil {
+		return SkillPluginInfo{}, p.keep(caller, skill, err)
+	}
+	defer done()
 	files, err := readSkillPlugin(filepath.Join(p.skillsDir, skill, SkillPluginDirName))
 	if err != nil {
 		return SkillPluginInfo{}, p.keep(caller, skill, err)
@@ -378,6 +424,11 @@ func (p *SkillPlugins) Load(ctx context.Context, caller SkillPluginCaller, skill
 	if p.callers[caller] == nil {
 		p.callers[caller] = map[string]*skillPlugin{}
 	}
+	if p.callers[caller][skill] == nil && len(p.callers[caller]) >= MaxSkillPluginsPerCaller {
+		p.mu.Unlock()
+		sp.end()
+		return SkillPluginInfo{}, pluginErr(SkillPluginLimit, "at most %d skill plugins run at once", MaxSkillPluginsPerCaller)
+	}
 	old := p.callers[caller][skill]
 	p.callers[caller][skill] = sp
 	p.mu.Unlock()
@@ -402,6 +453,11 @@ func (p *SkillPlugins) Trial(ctx context.Context, proposal, skill string) (Skill
 	if p.proposalsDir == "" {
 		return SkillPluginInfo{}, pluginErr(SkillPluginUnavailable, "no proposal directory")
 	}
+	done, err := p.acquireLoad(ctx)
+	if err != nil {
+		return SkillPluginInfo{}, err
+	}
+	defer done()
 	files, err := readSkillPlugin(filepath.Join(p.proposalsDir, proposal, "frozen", skill, SkillPluginDirName))
 	if err != nil {
 		var pe *SkillPluginError
@@ -492,7 +548,9 @@ func (p *SkillPlugins) start(ctx context.Context, skill, version string, files [
 		cleanup()
 		return nil, pluginErr(SkillPluginFailed, "prepare: %v", err)
 	}
+	sp.mu.Lock()
 	sp.cmd = cmd
+	sp.mu.Unlock()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		cmd.beginCleanup()
@@ -507,7 +565,15 @@ func (p *SkillPlugins) start(ctx context.Context, skill, version string, files [
 	}
 	cmd.Stderr = sp.stderr
 	cmd.WaitDelay = 250 * time.Millisecond
-	if err := cmd.Start(); err != nil {
+	// An end() that came first (the manager closing while this started)
+	// left no process to stop: stop it here.
+	sp.mu.Lock()
+	err = cmd.Start()
+	if err == nil && sp.stopped.Load() {
+		_ = cmd.Process.Kill()
+	}
+	sp.mu.Unlock()
+	if err != nil {
 		cleanup()
 		return nil, pluginErr(SkillPluginFailed, "start: %v", err)
 	}
@@ -521,12 +587,15 @@ func (p *SkillPlugins) start(ctx context.Context, skill, version string, files [
 
 	timer := time.NewTimer(skillPluginLoadTimeout)
 	defer timer.Stop()
-	fail := func(format string, args ...any) (*skillPlugin, error) {
+	failAs := func(code, format string, args ...any) (*skillPlugin, error) {
 		sp.end()
 		<-sp.exited
-		e := pluginErr(SkillPluginFailed, format, args...)
+		e := pluginErr(code, format, args...)
 		e.Detail = sp.stderr.String()
 		return nil, e
+	}
+	fail := func(format string, args ...any) (*skillPlugin, error) {
+		return failAs(SkillPluginFailed, format, args...)
 	}
 	for {
 		select {
@@ -544,12 +613,14 @@ func (p *SkillPlugins) start(ctx context.Context, skill, version string, files [
 			if json.Unmarshal(line, &r) != nil {
 				continue // not the ready line; the runner logs to stderr, so this is stray output
 			}
+			// What the runner refuses is the plugin's own content (its
+			// manifest, its entry): invalid, not a failure to start.
 			if !r.Ready {
-				return fail("%s", clip(r.Error, 1000))
+				return failAs(SkillPluginInvalid, "%s", clip(r.Error, 1000))
 			}
 			info, err := readyInfo(sp.info, r)
 			if err != nil {
-				return fail("%v", err)
+				return failAs(SkillPluginInvalid, "%v", err)
 			}
 			sp.info = info
 			return sp, nil
@@ -589,7 +660,10 @@ func readyInfo(info SkillPluginInfo, r readyLine) (SkillPluginInfo, error) {
 // read splits the process's stdout into lines. A line over the bound stops
 // the process: the protocol has no such line.
 func (sp *skillPlugin) read(stdout io.Reader) {
-	defer close(sp.lines)
+	defer func() {
+		sp.outClosed.Store(true)
+		close(sp.lines)
+	}()
 	r := bufio.NewReaderSize(stdout, 64<<10)
 	var buf []byte
 	for {
@@ -635,6 +709,13 @@ func (p *SkillPlugins) Call(ctx context.Context, caller SkillPluginCaller, skill
 	if len(payload) > MaxSkillPluginPayload || !json.Valid(payload) {
 		return nil, pluginErr(SkillPluginInvalid, "payload must be JSON of at most %d bytes", MaxSkillPluginPayload)
 	}
+	// One line per call: valid JSON may still hold newlines between its
+	// tokens.
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, payload); err != nil {
+		return nil, pluginErr(SkillPluginInvalid, "payload must be JSON")
+	}
+	payload = compact.Bytes()
 	if timeout <= 0 || timeout > MaxSkillPluginCallTimeout {
 		timeout = MaxSkillPluginCallTimeout
 	}
@@ -665,7 +746,7 @@ func (p *SkillPlugins) Call(ctx context.Context, caller SkillPluginCaller, skill
 	hk, _ := json.Marshal(hook)
 	line.Write(hk)
 	line.WriteString(`,"payload":`)
-	line.Write(bytes.TrimSpace(payload))
+	line.Write(payload)
 	line.WriteString("}\n")
 	wrote := make(chan error, 1)
 	go func() { _, err := sp.stdin.Write(line.Bytes()); wrote <- err }()
@@ -683,8 +764,18 @@ func (p *SkillPlugins) Call(ctx context.Context, caller SkillPluginCaller, skill
 			return nil, sp.gone()
 		case raw, ok := <-sp.lines:
 			if !ok {
-				<-sp.exited
-				return nil, sp.gone()
+				// Output closed: a crash ends the process at once; one
+				// that keeps running without its output is stopped.
+				select {
+				case <-sp.exited:
+					return nil, sp.gone()
+				case <-time.After(500 * time.Millisecond):
+					sp.end()
+					return nil, pluginErr(SkillPluginBadReply, "the plugin closed its output; the process was stopped")
+				case <-ctx.Done():
+					sp.end()
+					return nil, pluginErr(SkillPluginTimeout, "no answer within %s; the plugin process was stopped", timeout)
+				}
 			}
 			var r callReply
 			if json.Unmarshal(raw, &r) != nil || r.ID == nil || *r.ID != id {
@@ -704,8 +795,19 @@ func (p *SkillPlugins) Call(ctx context.Context, caller SkillPluginCaller, skill
 	}
 }
 
-// gone is the error for a call to a process that has ended.
+// gone is the error for a call to a process that has ended, or that closed
+// its output (then it is stopped here: without its output it can answer
+// nothing).
 func (sp *skillPlugin) gone() error {
+	// A crash closes the output a moment before the process is reaped.
+	select {
+	case <-sp.exited:
+	case <-time.After(300 * time.Millisecond):
+		if sp.outClosed.Load() && !sp.stopped.Load() {
+			sp.end()
+			return pluginErr(SkillPluginBadReply, "the plugin closed its output; the process was stopped")
+		}
+	}
 	if sp.stopped.Load() {
 		return pluginErr(SkillPluginNotLoaded, "the plugin process was stopped; load it again")
 	}
@@ -879,6 +981,15 @@ func (m *Manager) skillPluginReserve(cancel func()) (uint32, func(), error) {
 	}
 	if len(m.workers) >= MaxWorkers {
 		return 0, nil, fmt.Errorf("service worker limit reached")
+	}
+	plugins := 0
+	for _, w := range m.workers {
+		if w.service == skillPluginService {
+			plugins++
+		}
+	}
+	if plugins >= MaxSkillPlugins {
+		return 0, nil, fmt.Errorf("at most %d skill plugins run at once", MaxSkillPlugins)
 	}
 	if m.processesInUseLocked()+skillPluginProcesses > MaxServiceProcesses {
 		return 0, nil, ErrProcessBudget

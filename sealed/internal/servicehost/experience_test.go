@@ -157,7 +157,7 @@ func TestSkillPluginTrial(t *testing.T) {
 		t.Fatalf("trial = %+v %v", info, err)
 	}
 	write("p-def456", "not-ready")
-	if _, err := f.host.Trial(context.Background(), "p-def456", "gate"); codeOf(err) != SkillPluginFailed {
+	if _, err := f.host.Trial(context.Background(), "p-def456", "gate"); codeOf(err) != SkillPluginInvalid {
 		t.Fatalf("a plugin that does not load: %v", err)
 	}
 	if _, err := f.host.Trial(context.Background(), "p-nope00", "gate"); codeOf(err) != SkillPluginNotFound {

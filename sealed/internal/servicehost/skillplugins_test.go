@@ -51,6 +51,11 @@ func skillPluginHelper(args []string) int {
 		return 0
 	case "no-hooks":
 		_ = out.Encode(map[string]any{"ready": true, "hooks": []string{}})
+	case "close-output":
+		_ = out.Encode(map[string]any{"ready": true, "hooks": []string{"turn-stopping"}})
+		os.Stdout.Close()
+		time.Sleep(time.Minute)
+		return 0
 	default:
 		fmt.Println("starting up") // stray output before the ready line
 		_ = out.Encode(map[string]any{"ready": true, "hooks": []string{"turn-stopping", "tool-before"}, "tools": []string{"bash"}, "timeout_ms": 2000})
@@ -284,7 +289,7 @@ func TestSkillPluginNewVersionReplacesAndFailedLoadKeepsOld(t *testing.T) {
 	f.write("gate", "not-ready", nil)
 	_, err = f.host.Load(context.Background(), harnessCaller, "gate")
 	var pe *SkillPluginError
-	if !errors.As(err, &pe) || pe.Code != SkillPluginFailed || pe.Kept != v2.Version || !strings.Contains(pe.Message, "bad manifest") || !strings.Contains(pe.Detail, "did not load") {
+	if !errors.As(err, &pe) || pe.Code != SkillPluginInvalid || pe.Kept != v2.Version || !strings.Contains(pe.Message, "bad manifest") || !strings.Contains(pe.Detail, "did not load") {
 		t.Fatalf("failed load = %#v", err)
 	}
 	third, err := f.call("gate", time.Second)
@@ -304,7 +309,7 @@ func TestSkillPluginLoadTimeout(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 	f.write("empty", "no-hooks", nil)
-	if _, err := f.host.Load(context.Background(), harnessCaller, "empty"); codeOf(err) != SkillPluginFailed || !strings.Contains(err.Error(), "no hook") {
+	if _, err := f.host.Load(context.Background(), harnessCaller, "empty"); codeOf(err) != SkillPluginInvalid || !strings.Contains(err.Error(), "no hook") {
 		t.Fatalf("a plugin with no hook: %v", err)
 	}
 }
@@ -617,5 +622,121 @@ func TestSkillPluginUnsupportedProvider(t *testing.T) {
 	_, err = host.Load(context.Background(), harnessCaller, "gate")
 	if codeOf(err) != SkillPluginUnavailable || !strings.Contains(err.Error(), "Landlock") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A plugin that closes its output but keeps running is stopped by the call
+// that finds it so, and the next load starts a new process instead of
+// reusing it.
+func TestSkillPluginClosedOutputIsStopped(t *testing.T) {
+	f := newPluginFixture(t)
+	f.write("gate", "close-output", nil)
+	if _, err := f.host.Load(context.Background(), harnessCaller, "gate"); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := f.call("gate", 10*time.Second); codeOf(err) != SkillPluginBadReply {
+		t.Fatalf("call to a plugin without its output: %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("the call waited %s", time.Since(start))
+	}
+	waitGone(t, f, "gate")
+	f.write("gate", "echo", nil)
+	if _, err := f.host.Load(context.Background(), harnessCaller, "gate"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.call("gate", time.Second); err != nil {
+		t.Fatalf("the reloaded plugin: %v", err)
+	}
+}
+
+// Valid JSON with newlines between its tokens still goes as one line.
+func TestSkillPluginPayloadWithNewlines(t *testing.T) {
+	f := newPluginFixture(t)
+	f.write("gate", "echo", nil)
+	if _, err := f.host.Load(context.Background(), harnessCaller, "gate"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := f.host.Call(context.Background(), harnessCaller, "gate", "turn-stopping", json.RawMessage("{\n  \"turn\": 3,\n  \"reply\": \"a\\nb\"\n}"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Payload struct {
+			Turn  int    `json:"turn"`
+			Reply string `json:"reply"`
+		} `json:"payload"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil || out.Payload.Turn != 3 || out.Payload.Reply != "a\nb" {
+		t.Fatalf("answer %s (%v)", raw, err)
+	}
+}
+
+// One caller runs at most MaxSkillPluginsPerCaller plugins, and a process
+// that cannot be identified (PID 0) loads none.
+func TestSkillPluginPerCallerCapAndUnknownCaller(t *testing.T) {
+	f := newPluginFixture(t)
+	for i := 0; i <= MaxSkillPluginsPerCaller; i++ {
+		f.write(fmt.Sprintf("gate%d", i), "echo", nil)
+	}
+	for i := 0; i < MaxSkillPluginsPerCaller; i++ {
+		if _, err := f.host.Load(context.Background(), harnessCaller, fmt.Sprintf("gate%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.host.Load(context.Background(), harnessCaller, fmt.Sprintf("gate%d", MaxSkillPluginsPerCaller)); codeOf(err) != SkillPluginLimit {
+		t.Fatalf("one more than the cap: %v", err)
+	}
+	if _, err := f.host.Load(context.Background(), SkillPluginCaller{}, "gate0"); codeOf(err) != SkillPluginInvalid {
+		t.Fatalf("an unknown caller: %v", err)
+	}
+}
+
+// Plugins, all callers and trials together, take at most MaxSkillPlugins of
+// the worker slots, so executions keep room beside one-shot requests.
+func TestSkillPluginReserveLeavesRoomForExecutions(t *testing.T) {
+	if MaxSkillPlugins+MaxRequestWorkers >= MaxWorkers {
+		t.Fatalf("plugins (%d) and requests (%d) can fill all %d worker slots", MaxSkillPlugins, MaxRequestWorkers, MaxWorkers)
+	}
+	m, err := NewWithOptions(filepath.Join(t.TempDir(), "services"), "owner:identity", Options{SkipResourceLimitsForTests: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	var releases []func()
+	for i := 0; i < MaxSkillPlugins; i++ {
+		_, release, err := m.skillPluginReserve(func() {})
+		if err != nil {
+			t.Fatalf("reserve %d: %v", i, err)
+		}
+		releases = append(releases, release)
+	}
+	if _, _, err := m.skillPluginReserve(func() {}); err == nil {
+		t.Fatal("a plugin beyond MaxSkillPlugins was reserved")
+	}
+	releases[0]()
+	_, release, err := m.skillPluginReserve(func() {})
+	if err != nil {
+		t.Fatalf("after a release: %v", err)
+	}
+	release()
+	for _, r := range releases[1:] {
+		r()
+	}
+}
+
+// A plugin directory with more entries than a plugin may hold is refused
+// without reading all of them.
+func TestSkillPluginEntryBound(t *testing.T) {
+	f := newPluginFixture(t)
+	f.write("dirs", "echo", nil)
+	for i := 0; i <= maxSkillPluginEntries; i++ {
+		if err := os.Mkdir(filepath.Join(f.skills, "dirs", "plugin", fmt.Sprintf("d%03d", i)), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.host.Load(context.Background(), harnessCaller, "dirs"); codeOf(err) != SkillPluginInvalid || !strings.Contains(err.Error(), "files and directories") {
+		t.Fatalf("a directory of many directories: %v", err)
 	}
 }

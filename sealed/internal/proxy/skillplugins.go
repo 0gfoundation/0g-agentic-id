@@ -44,29 +44,25 @@ func (s *Server) getSkillPlugins() *servicehost.SkillPlugins {
 	return s.skillPlugins
 }
 
-// peerPIDKey carries the sign socket connection's peer PID (signConnContext).
-type peerPIDKey struct{}
+// peerCallerKey carries the sign socket connection's peer, identified when
+// the connection was accepted (signConnContext).
+type peerCallerKey struct{}
 
-// signConnContext records each sign socket connection's peer PID.
+// signConnContext identifies each sign socket connection's peer process (its
+// PID and start time) once, at accept: a later request on the connection is
+// that process's, whatever happened to the PID since.
 func signConnContext(ctx context.Context, c net.Conn) context.Context {
-	if pid := peerPID(c); pid > 0 {
-		ctx = context.WithValue(ctx, peerPIDKey{}, pid)
+	if caller, ok := peerCaller(c); ok {
+		ctx = context.WithValue(ctx, peerCallerKey{}, caller)
 	}
 	return ctx
 }
 
-// skillPluginCaller is the process that sent r. A connection whose peer is
-// unknown is the caller with PID 0.
-func skillPluginCaller(r *http.Request) servicehost.SkillPluginCaller {
-	pid, _ := r.Context().Value(peerPIDKey{}).(int)
-	if pid <= 0 {
-		return servicehost.SkillPluginCaller{}
-	}
-	start, err := servicehost.ProcessStart(pid)
-	if err != nil {
-		return servicehost.SkillPluginCaller{}
-	}
-	return servicehost.SkillPluginCaller{PID: pid, Start: start}
+// skillPluginCaller is the process that sent r; ok is false when its
+// connection's peer could not be identified, and such a request is refused.
+func skillPluginCaller(r *http.Request) (servicehost.SkillPluginCaller, bool) {
+	c, ok := r.Context().Value(peerCallerKey{}).(servicehost.SkillPluginCaller)
+	return c, ok && c.PID > 0
 }
 
 // skillPluginLoadTimeout bounds one load request (reading, staging, the
@@ -79,7 +75,11 @@ func (s *Server) handleSkillPlugins(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 503, map[string]any{"ok": false, "code": servicehost.SkillPluginUnavailable, "error": "skill plugins are unavailable here"})
 		return
 	}
-	caller := skillPluginCaller(r)
+	caller, known := skillPluginCaller(r)
+	if !known {
+		writeJSON(w, 403, map[string]any{"ok": false, "code": servicehost.SkillPluginInvalid, "error": "the calling process could not be identified"})
+		return
+	}
 	if r.Method == http.MethodGet {
 		writeJSON(w, 200, map[string]any{"ok": true, "plugins": p.List(caller)})
 		return

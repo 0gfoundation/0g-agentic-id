@@ -37,7 +37,8 @@ func TestSignConnContextRecordsThePeer(t *testing.T) {
 	defer l.Close()
 	got := make(chan servicehost.SkillPluginCaller, 1)
 	srv := &http.Server{ConnContext: signConnContext, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got <- skillPluginCaller(r)
+		c, _ := skillPluginCaller(r)
+		got <- c
 	})}
 	go srv.Serve(l)
 	defer srv.Close()
@@ -104,5 +105,27 @@ func TestSkillExperiencesRouteTakes(t *testing.T) {
 	s.handleSkillExperiences(rec, httptest.NewRequest(http.MethodGet, "/skill-experiences", nil))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"queued":0`) {
 		t.Fatalf("count: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// A request whose connection's peer was not identified is refused: there is
+// no shared bucket for unknown processes.
+func TestSkillPluginsRouteRefusesAnUnknownPeer(t *testing.T) {
+	s, _ := signServer(t)
+	host, err := servicehost.NewWithOptions(filepath.Join(t.TempDir(), "services"), "owner:identity", servicehost.Options{SkipResourceLimitsForTests: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	plugins, err := host.SkillPlugins(servicehost.SkillPluginOptions{SkillsDir: t.TempDir()})
+	if err != nil {
+		t.Skipf("no plugin host here: %v", err)
+	}
+	defer plugins.Close()
+	s.SetSkillPlugins(plugins)
+	rec := httptest.NewRecorder()
+	s.handleSkillPlugins(rec, httptest.NewRequest(http.MethodPost, "/skill-plugins", strings.NewReader(`{"action":"load","skill":"gate"}`)))
+	if rec.Code != 403 || !strings.Contains(rec.Body.String(), "could not be identified") {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 }
