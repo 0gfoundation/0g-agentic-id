@@ -104,7 +104,7 @@ const (
 // non-empty regular file there (at most prevLogLines, from its last
 // prevLogBytes, ending in a newline) in a block that names when it was last
 // written, and keeps its last prevLogKeep bytes at p.1 (replacing an older
-// one). A log that holds nothing past the block it opened with (its process
+// one; when that write fails the block is returned all the same). A log that holds nothing past the block it opened with (its process
 // wrote nothing) is not kept again: the same block opens the new log and p.1
 // stays, so a process that dies before writing a line does not push out the
 // one before it. A missing or empty file, or anything but a regular file at
@@ -125,15 +125,17 @@ func keepPreviousLog(p string) []byte {
 	if err != nil {
 		return nil
 	}
-	if err := privsep.WriteFile(p+".1", data, 0o644); err != nil {
-		return nil
-	}
+	// Best effort: the block below does not depend on it, and a full disk
+	// (the likely reason it fails) is exactly when the crash lines matter.
+	_ = privsep.WriteFile(p+".1", data, 0o644)
 	if int64(len(data)) > prevLogBytes {
 		data = data[len(data)-prevLogBytes:]
 	}
 	if fi.Size() > prevLogBytes {
-		if i := bytes.IndexByte(data, '\n'); i >= 0 {
-			data = data[i+1:] // drop the line the window cut
+		// Drop the line the window cut, unless it is the only one: a single
+		// long line keeps its last part.
+		if i := bytes.IndexByte(data, '\n'); i >= 0 && i < len(data)-1 {
+			data = data[i+1:]
 		}
 	}
 	lines := bytes.SplitAfter(data, []byte("\n"))

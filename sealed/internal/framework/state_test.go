@@ -175,3 +175,45 @@ func TestOpenLogCarriesTheBlockPastAnEmptyProcess(t *testing.T) {
 		t.Fatalf(".1 = %q, want the crashed process's log", old)
 	}
 }
+
+// The crash lines survive a .1 that cannot be written (a directory in its
+// place stands in for a full disk), and a log that is one long line keeps
+// its last part.
+func TestOpenLogKeepsTheBlockWithoutDotOne(t *testing.T) {
+	prev := StateDir
+	StateDir = t.TempDir()
+	t.Cleanup(func() { StateDir = prev })
+
+	f, err := OpenLog("full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("starting\nError: no space left on device\n")
+	f.Close()
+	if err := os.Mkdir(LogPath("full")+".1", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	g, err := OpenLog("full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Close()
+	if got, _ := os.ReadFile(LogPath("full")); !strings.Contains(string(got), "Error: no space left on device\n--- the previous process ends here ---\n") {
+		t.Fatalf("crash lines lost when .1 could not be written:\n%s", got)
+	}
+
+	h, err := OpenLog("long")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.WriteString(strings.Repeat("y", prevLogBytes+100) + "\n")
+	h.Close()
+	k, err := OpenLog("long")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k.Close()
+	if got, _ := os.ReadFile(LogPath("long")); !strings.Contains(string(got), strings.Repeat("y", 1000)+"\n--- the previous process ends here ---\n") {
+		t.Fatalf("a single long line lost its tail (%d bytes)", len(got))
+	}
+}
