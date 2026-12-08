@@ -191,8 +191,8 @@ test('a hand-off in a task\'s turn is said, named for the task, and opens its st
   assert.deepEqual(f.calls.activities, [{ status: 'in_progress', limit: 50 }]);
   assert.deepEqual(f.calls.follows, ['resp_already'], 'a turn running when the session starts is followed too');
 
-  f.push({ type: 'turn.started', seq: 21, time: 0, data: { id: 'resp_t1', type: 'turn', status: 'in_progress', session: 'task-6f1c2d3e-0000-4000-8000-000000000662', trigger: 'user' } });
-  f.push({ type: 'turn.started', seq: 22, time: 0, data: { id: 'resp_mine', type: 'turn', status: 'in_progress', session: 'owner-chat', trigger: 'user' } });
+  f.push({ type: 'turn.started', seq: 21, time: Date.now(), data: { id: 'resp_t1', type: 'turn', status: 'in_progress', session: 'task-6f1c2d3e-0000-4000-8000-000000000662', trigger: 'user' } });
+  f.push({ type: 'turn.started', seq: 22, time: Date.now(), data: { id: 'resp_mine', type: 'turn', status: 'in_progress', session: 'owner-chat', trigger: 'user' } });
   await tick();
   assert.deepEqual(f.calls.follows, ['resp_already', 'resp_t1'], 'the owner\'s own turn here is the screen\'s');
 
@@ -207,7 +207,7 @@ test('a hand-off in a task\'s turn is said, named for the task, and opens its st
   assert.equal(notes[0][0], `\n⚑ the agent needs you (task task-6f1c2d3e): it hands you its whole browser: Sign up at Lakera with your account, then press Done — its standby page is open in your browser; do what it asks there, or press Not now to skip\n  ${link}\n`);
   // the task's next turn waits on the same hand-off: nothing new
   t1.end();
-  f.push({ type: 'turn.started', seq: 23, time: 0, data: { id: 'resp_t2', type: 'turn', status: 'in_progress', session: 'task-6f1c2d3e-0000-4000-8000-000000000662', trigger: 'job' } });
+  f.push({ type: 'turn.started', seq: 23, time: Date.now(), data: { id: 'resp_t2', type: 'turn', status: 'in_progress', session: 'task-6f1c2d3e-0000-4000-8000-000000000662', trigger: 'job' } });
   await tick();
   f.turns.get('resp_t2').activity('tool/result browser_wait', handoffResult('mcp__browser__browser_wait', stillWith(link, true)));
   assert.equal(opened.length, 1);
@@ -249,6 +249,75 @@ test('a turn found running replays quietly: only the hand-off still live is said
     feed.stop();
   }
   assert.equal(opened.length, 1);
+});
+
+test('after the feed reconnects, a turn it reports late is a replay: one already over says nothing and opens nothing; a hand-off after the replay is said', async () => {
+  const opened = [];
+  const notes = [];
+  const link = `${AGENT}/api/browser-live?t=GapTok3n`;
+  const f = fakeClient();
+  const work = makeWorkWatch({
+    notify: (text) => notes.push(text), ownSession: () => 'owner-chat', agentUrl: () => AGENT,
+    handoffs: makeHandoffs({ open: (cmd, args) => opened.push(args.at(-1)), how: () => ['open', []] }), replayQuietMs: 50,
+  });
+  const feed = makeInboxFeed(() => {}, work);
+  feed.follow(f.client);
+  await tick();
+  const started = (seq, id, time) => f.push({ type: 'turn.started', seq, time, data: { id, type: 'turn', status: 'in_progress', session: 'task-gap', trigger: 'user' } });
+  // The laptop slept 30 minutes. On waking, the feed resumes from its position
+  // and the agent sends what it held back: a turn that handed over the browser
+  // and ended 20 minutes ago (the owner was away; the agent asked and stopped),
+  // and one that handed over and got it back, still running.
+  started(31, 'resp_gone', Date.now() - 20 * 60_000);
+  started(32, 'resp_gap', Date.now() - 5 * 60_000);
+  await tick();
+  assert.deepEqual(f.calls.follows, ['resp_gone', 'resp_gap'], 'both are followed');
+  const gone = f.turns.get('resp_gone');
+  gone.activity('tool/result', handoffResult('mcp__browser__browser_handoff', fullNotice('Log in, then press Done', AWAY_HOW(link))));
+  gone.end();
+  const gap = f.turns.get('resp_gap');
+  gap.activity('tool/result', handoffResult('mcp__browser__browser_handoff', fullNotice('Sign up, then press Done', AWAY_HOW(link))));
+  gap.activity('tool/result', handoffResult('mcp__browser__browser_wait', handedBack(link)));
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual([notes, opened], [[], []], 'what happened while the feed was away is history');
+  // live from here: the running turn hands over again
+  gap.activity('tool/result', handoffResult('mcp__browser__browser_handoff', fullNotice('Pay the invoice, then press Done', AWAY_HOW(link))));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0], /\(task task-gap\): it hands you its whole browser: Pay the invoice, then press Done — its standby page is open in your browser/);
+  assert.deepEqual(opened, [link]);
+  // a turn the feed reports as it starts is live at once
+  started(33, 'resp_new', Date.now());
+  await tick();
+  f.turns.get('resp_new').activity('tool/result', handoffResult('mcp__browser__browser_wait', handedBack(link)));
+  f.turns.get('resp_new').activity('tool/result', handoffResult('mcp__browser__browser_handoff', fullNotice('Confirm the email, then press Done', AWAY_HOW(link))));
+  assert.equal(notes.length, 2, 'said without waiting for a replay');
+  assert.deepEqual(opened, [link, link]);
+  feed.stop();
+  await tick();
+});
+
+test('a clock behind the agent\'s does not make a held-back turn look new', async () => {
+  const opened = [];
+  const notes = [];
+  const link = `${AGENT}/api/browser-live?t=SkewTok3n`;
+  const f = fakeClient();
+  const work = makeWorkWatch({
+    notify: (text) => notes.push(text), ownSession: () => 'owner-chat', agentUrl: () => AGENT,
+    handoffs: makeHandoffs({ open: (cmd, args) => opened.push(args.at(-1)), how: () => ['open', []] }), replayQuietMs: 50,
+  });
+  const feed = makeInboxFeed(() => {}, work);
+  feed.follow(f.client);
+  await tick();
+  const ahead = 60 * 60_000; // the agent's clock, an hour ahead of this computer's
+  f.push({ type: 'schedule.changed', seq: 21, time: Date.now() + ahead, data: { operation: 'create', id: 's1' } });
+  f.push({ type: 'turn.started', seq: 41, time: Date.now() + ahead - 20 * 60_000, data: { id: 'resp_old', type: 'turn', status: 'in_progress', session: 'task-gap', trigger: 'user' } });
+  await tick();
+  f.turns.get('resp_old').activity('tool/result', handoffResult('mcp__browser__browser_handoff', fullNotice('Log in, then press Done', AWAY_HOW(link))));
+  f.turns.get('resp_old').end();
+  await new Promise((r) => setTimeout(r, 120));
+  assert.deepEqual([notes, opened], [[], []]);
+  feed.stop();
+  await tick();
 });
 
 test('task notices ride the session\'s feed: a question while working once, a run without a result once; a reset reads the list again', async () => {

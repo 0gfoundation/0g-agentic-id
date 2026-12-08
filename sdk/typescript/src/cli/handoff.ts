@@ -41,13 +41,16 @@ export function opener(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Pl
 type Open = (cmd: string, args: string[]) => void;
 const spawnOpen: Open = (cmd, args) => { spawn(cmd, args, { stdio: 'ignore', detached: true }).on('error', () => {}).unref(); };
 
-// What the browser service (sealed/images/harness/browser, owner.mjs and
-// tools.mjs) writes into its tools' results, read here:
-//   a hand-off starting: browser_handoff's result, and the notice it adds to
-//     a browser action's result for a human check it handed over by itself
-//     ("The whole browser is on your owner's standby page (<reason>).",
-//     "HUMAN CHECK: <host> is showing a <provider> …"): once per hand-off;
-//   one live: a paused tool ("Paused: …"), browser_wait and
+// What the browser service (sealed/images/harness/browser: owner.mjs,
+// tools.mjs, auto.mjs, relay.mjs) writes into its tools' results, read here:
+//   a hand-off starting: its notice (owner.mjs noticeFor), a head line ("The
+//     whole browser is on your owner's standby page (<reason>).", "HUMAN
+//     CHECK: <host> is showing a <provider> …"), how the owner is reached and
+//     a closing line ("Your browser tools are paused meanwhile; …"). It is
+//     browser_handoff's whole result, and the last block of a browser
+//     action's result for a check handed over during that action (relay.mjs
+//     adds it after the action's own output): once per hand-off;
+//   one live: a held tool's whole result ("Paused: …"), browser_wait and
 //     browser_handoff_status ("Still with your owner.", "… is with your
 //     owner now"): as often as the agent calls them;
 //   none live: "… the browser is yours.", "Nothing is handed over";
@@ -55,13 +58,56 @@ const spawnOpen: Open = (cmd, args) => { spawn(cmd, args, { stdio: 'ignore', det
 //     standby page right now", "(not open on your owner's side now)" or
 //     "Your owner has the standby page open", "(open on your owner's side
 //     now)", "(they are on it)".
+// Only those words are read (ownerWords): the rest of a browser action's
+// result is the page's own (its title, text, console), which can say anything.
 const STARTS = /The whole browser is on your owner's standby page \(|HUMAN CHECK: \S+ is showing/;
-const LIVE = /Still with your owner\.|is with your owner now|Paused: /;
+const LIVE = /Still with your owner\.|is with your owner now|^Paused: /;
 const NONE = /the browser is yours\.|Nothing is handed over/;
 const AWAY = /Your owner is not on the standby page right now|not open on your owner's side now|Your owner does not have it open now|Ask your owner to open \S+ \(needs-input\) if you have not/;
 const HERE = /Your owner has the standby page open|\(open on your owner's side now\)|Your owner has it open now|\(they are on it\)/;
 /** A hand-off lasts up to 20 minutes on the browser's side. */
 const HANDOFF_MS = 21 * 60_000;
+
+/** The browser service's tools whose whole result is its own words (tools.mjs). */
+const OWN_WORDS = new Set(['browser_handoff', 'browser_wait', 'browser_handoff_status', 'browser_owner_link']);
+// The notice's lines, as noticeFor writes them.
+const NOTICE_HEAD = /^(?:The whole browser is on your owner's standby page \(|HUMAN CHECK: \S+ is showing )/;
+const NOTICE_HOW = ['Your owner has the standby page open, and it rang there: ', 'Your owner is not on the standby page right now: '];
+const NOTICE_END = 'Your browser tools are paused meanwhile; ';
+const NOTICE_LAST = /^Your browser tools are paused meanwhile; when it is done, take a fresh browser_snapshot\. If your owner leaves it untouched for \d+ minutes, it comes back to you\. Never try a human check yourself\.$/;
+
+/**
+ * The hand-off notice the browser service adds as the last block of a
+ * browser action's result, or null: a line that starts with its head, then
+ * only its own lines (how the owner is reached, then its closing line, whole)
+ * to the end of the result. In a result cut short (`cut`: the live feed keeps
+ * its first 500 characters) they may stop anywhere after the head line. Page
+ * text in the action's own output is followed by more of that output, so it
+ * does not pass for one.
+ */
+function appendedNotice(text: string, cut: boolean): string | null {
+  const lines = text.split('\n');
+  // The head is the third line from the end; the second, in a result cut in its next line.
+  for (let i = Math.max(0, lines.length - 3); i < lines.length - 1; i++) {
+    if (!NOTICE_HEAD.test(lines[i])) continue;
+    const [how, end] = lines.slice(i + 1);
+    // A line the cut ended may be shorter than what it starts with.
+    const opens = (line: string, start: string, last: boolean): boolean => line.startsWith(start) || (cut && last && start.startsWith(line));
+    const howOk = NOTICE_HOW.some((start) => opens(how, start, end === undefined));
+    const endOk = end === undefined ? cut : cut ? opens(end, NOTICE_END, true) : NOTICE_LAST.test(end);
+    return howOk && endOk ? lines.slice(i).join('\n') : null;
+  }
+  return null;
+}
+
+/** What of a browser tool's result is the browser service's own words about
+ *  hand-offs, or null: the whole result of its hand-off tools or of a held
+ *  tool ("Paused: …", main.mjs lockText), else the notice it adds at the end
+ *  of a browser action's result (appendedNotice). */
+function ownerWords(tool: string, r: { text: string; chars?: number; truncated?: true }): string | null {
+  if (OWN_WORDS.has(tool) || r.text.startsWith('Paused: ')) return r.text;
+  return appendedNotice(r.text, r.truncated === true || (typeof r.chars === 'number' && r.chars > r.text.length));
+}
 
 /** What the owner is handed, in words, from the result's text. */
 function handedOver(text: string): string {
@@ -95,16 +141,18 @@ export interface HandoffSeen {
 }
 
 /**
- * The agent's browser hand-offs, from its browser tools' results in any of
- * its turns. Every new hand-off is said, once, with what is handed over and
- * where it came from; its standby page is opened when its result says the
- * owner is not on it (also for a hand-off on a link opened before: the link
- * stays the same for every hand-off), and not when it says they are. A later
- * result of the same hand-off saying the owner is not on the page opens it
- * again, once per hand-off. A result that names no hand-off but gives the
- * link (browser_owner_link: the agent asks the owner to keep the page open)
- * opens it once per link, unless the owner is on it. Only the agent's own
- * standby page, and only where someone can see a browser (opener).
+ * The agent's browser hand-offs, from what the browser service writes about
+ * them in its tools' results (ownerWords) in any of the agent's turns. Every
+ * new hand-off is said, once, with what is handed over and where it came
+ * from; its standby page is opened when its result says the owner is not on
+ * it (also for a hand-off on a link opened before: the link stays the same
+ * for every hand-off), not when it says they are, and, when it says neither,
+ * only if this link was not opened before. A later result of the same
+ * hand-off saying the owner is not on the page opens it again, once per
+ * hand-off. A result that names no hand-off but gives the link
+ * (browser_owner_link: the agent asks the owner to keep the page open) opens
+ * it once per link, unless the owner is on it. Only the agent's own standby
+ * page, and only where someone can see a browser (opener).
  */
 export function makeHandoffs(env: { open?: Open; how?: () => [string, string[]] | null; now?: () => number } = {}): {
   saw(detail: AgentActivityDetail | undefined, agentUrl: string | undefined, note: (line: string) => void, o?: HandoffSeen): void;
@@ -152,12 +200,15 @@ export function makeHandoffs(env: { open?: Open; how?: () => [string, string[]] 
   };
   return {
     saw(detail, agentUrl, note, o) {
-      const text = detail?.result?.text;
+      const r = detail?.result;
       const tool = toolName(detail?.tool);
-      if (!text || detail?.result?.is_error || !/^browser_/.test(tool)) return;
+      if (!r?.text || r.is_error || !/^browser_/.test(tool)) return;
+      // Only the browser service's own words: never the page's text in an action's result.
+      const text = ownerWords(tool, r);
+      if (text === null) return;
       const st = stateOf(agentUrl);
       if (!st) return;
-      const link = standbyLinkOf(detail, agentUrl);
+      const link = standbyLinkOf({ ...detail, result: { ...r, text } }, agentUrl);
       if (link) st.link = link;
       const away = AWAY.test(text) ? true : HERE.test(text) ? false : null;
       if (tool === 'browser_handoff' || STARTS.test(text)) {
@@ -240,8 +291,9 @@ export interface WatchedTurn {
   status?: string;
   session?: string;
   trigger?: string;
-  /** Found running when the feed started (not by its `turn.started`): its
-   *  stream first replays what it did before. */
+  /** It ran before it was followed: found running when the feed started,
+   *  or its `turn.started` held back while the feed was away (taskNotices.ts).
+   *  Its stream first replays what it did before. */
   late?: boolean;
 }
 
@@ -255,7 +307,8 @@ const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
  * `saw` takes a turn from the feed (`turn.started`) or the activity list; a
  * turn is followed once, while it runs, and `signal` ends every follow. The
  * owner's own turns in the session this window chats in are left to the
- * screen (`skip`). At most `max` at once.
+ * screen (`skip`). At most `max` (8) at once: a turn seen while that many are
+ * followed is not followed.
  */
 export function makeTurnWatch(o: {
   follow: (turn: WatchedTurn, signal: AbortSignal) => Promise<void>;

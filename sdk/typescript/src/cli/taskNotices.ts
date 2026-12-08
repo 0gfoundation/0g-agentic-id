@@ -192,6 +192,10 @@ function waitingText(lines: readonly TaskNotice[], max = 5): string {
 const MAIN_SESSION = 'owner-chat';
 /** A replayed stream comes at once: this long without a result, and it is live. */
 const REPLAY_QUIET_MS = 1500;
+/** A `turn.started` the feed delivers this long after the agent sent it was
+ *  held back while the feed was away (a sleep, a lost connection): the
+ *  backlog the agent sends when it reconnects. */
+const LATE_MS = 10_000;
 
 /**
  * Watches the agent's background work for the session (see the top of this
@@ -201,10 +205,14 @@ const REPLAY_QUIET_MS = 1500;
  * `ownSession` is the session this window chats in (its owner turns are the
  * screen's); `handoffs` takes a browser tool's result from another turn
  * (onBrowserHandoff and settleHandoff by default: the record the turn on
- * screen uses too). A turn found running when the feed starts replays what it
- * did first: its results are seen quietly until the replay is over (no result
- * for `REPLAY_QUIET_MS`), then the hand-off still live, if any, is said.
- * Exported for the tests.
+ * screen uses too). A turn that ran before it was followed — found running
+ * when the feed starts, or one whose `turn.started` the feed delivers more
+ * than `LATE_MS` after the agent sent it (its backlog after a reconnect) —
+ * replays what it did first. That replay is held until it is over (no result
+ * for `REPLAY_QUIET_MS`), then seen quietly, and the hand-off still live, if
+ * any, is said. A turn whose stream ends before its replay is over had ended
+ * already: its replay is history, dropped unread, so nothing of it is said or
+ * opened. Exported for the tests.
  */
 export function makeWorkWatch(o: {
   notify(text: string, urgent: boolean): void;
@@ -240,31 +248,36 @@ export function makeWorkWatch(o: {
             const from = handoffSource(t.session, o.ownSession());
             if (from) seen.from = from;
             const note = (line: string): void => o.notify(`\n${line}\n`, true);
-            // A turn found running: quiet while its stream replays.
-            let replaying = !!t.late;
+            // A turn that ran before it was followed: its replayed results, held until the replay is over.
+            let replay: AgentActivityDetail[] | null = t.late ? [] : null;
             let timer: ReturnType<typeof setTimeout> | null = null;
             const settle = (): void => {
               if (timer) clearTimeout(timer);
               timer = null;
-              if (!replaying) return;
-              replaying = false;
-              if (!sig.aborted) handoffs.settle(o.agentUrl(), note, seen);
+              const held = replay;
+              replay = null;
+              if (!held || sig.aborted) return;
+              for (const d of held) handoffs.saw(d, o.agentUrl(), note, { ...seen, quiet: true });
+              handoffs.settle(o.agentUrl(), note, seen);
             };
-            if (replaying) timer = setTimeout(settle, quietMs);
+            if (replay) timer = setTimeout(settle, quietMs);
             try {
               // Only its tool results are read: the text is the turn's own business.
               for await (const _ of client.followTask!(t.id, {
                 signal: sig,
                 onActivity: (_label, detail) => {
-                  if (replaying) {
-                    handoffs.saw(detail, o.agentUrl(), note, { ...seen, quiet: true });
+                  if (replay) {
+                    if (detail?.result) replay.push(detail);
                     if (timer) clearTimeout(timer);
                     timer = setTimeout(settle, quietMs);
                   } else handoffs.saw(detail, o.agentUrl(), note, seen);
                 },
               })) { /* skipped */ }
             } finally {
-              settle();
+              // Its stream ended while it still replayed: the turn had ended already, its replay is history.
+              if (timer) clearTimeout(timer);
+              timer = null;
+              replay = null;
             }
           },
         })
@@ -274,6 +287,20 @@ export function makeWorkWatch(o: {
       const running = async (): Promise<void> => {
         if (!turns || !client.activities) return;
         for (const a of await client.activities({ status: 'in_progress', limit: 50 }).catch(() => [])) turns.saw({ ...a, late: true });
+      };
+      // How long the feed took to deliver an event, by the agent's clock
+      // (`time`, when it sent it) and this computer's. Where this computer's
+      // runs behind the agent's, the feed's events show by how much (`skew`,
+      // negative; 0 otherwise), and that is taken off: a clock behind does not
+      // make a backlog look new. (A clock more than LATE_MS ahead makes every
+      // start look late: each turn is then followed as a replay first, and
+      // what it does is said once its stream has been quiet for
+      // REPLAY_QUIET_MS.)
+      let skew = 0;
+      const delay = (e: AgentEvent): number => {
+        const d = Date.now() - e.time;
+        if (d < skew) skew = d;
+        return d - skew;
       };
       // Caught up beside the feed, not before it: what the feed then says
       // first is not lost, and nothing is said twice.
@@ -286,8 +313,10 @@ export function makeWorkWatch(o: {
       return {
         event(e) {
           if (signal.aborted) return;
+          const late = delay(e) > LATE_MS;
           if (e.type === 'task.updated') say(notices.update(e.data, (e.data as { change?: string }).change));
-          else if (e.type === 'turn.started') turns?.saw(e.data as unknown as WatchedTurn);
+          // A start held back while the feed was away: the turn ran before it is followed.
+          else if (e.type === 'turn.started') turns?.saw({ ...(e.data as unknown as WatchedTurn), late });
         },
         reset() {
           // The agent could not serve the feed's position (it restarted):
