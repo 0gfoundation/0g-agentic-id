@@ -280,18 +280,18 @@ func (p *SkillPlugins) stage(files []pluginFile) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.Chmod(dir, 0755); err != nil {
-		os.RemoveAll(dir)
+	if err := privsep.Chmod(dir, 0755); err != nil {
+		_ = privsep.RemoveAll(dir)
 		return "", err
 	}
 	for _, f := range files {
 		full := filepath.Join(dir, filepath.FromSlash(f.rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
-			os.RemoveAll(dir)
+		if err := privsep.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			_ = privsep.RemoveAll(dir)
 			return "", err
 		}
-		if err := os.WriteFile(full, f.data, 0644); err != nil {
-			os.RemoveAll(dir)
+		if err := privsep.WriteFile(full, f.data, 0644); err != nil {
+			_ = privsep.RemoveAll(dir)
 			return "", err
 		}
 	}
@@ -429,14 +429,14 @@ func (p *SkillPlugins) start(ctx context.Context, skill, version string, files [
 	uid, release, err := p.launch.skillPluginReserve(sp.end)
 	if err != nil {
 		lease.Release()
-		os.RemoveAll(staged)
+		_ = privsep.RemoveAll(staged)
 		return nil, pluginErr(SkillPluginLimit, "%v", err)
 	}
 	tmp := staged + "-tmp"
 	cleanup := func() {
 		release()
-		_ = os.RemoveAll(staged)
-		_ = os.RemoveAll(tmp)
+		_ = privsep.RemoveAll(staged)
+		_ = privsep.RemoveAll(tmp)
 	}
 	if err := privateDir(tmp, uid); err != nil {
 		lease.Release()
