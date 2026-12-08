@@ -54,12 +54,12 @@ Entry(string name,bytes32 defHash)
 
 ## agent 如何使用凭据
 
-每个 adapter 都把 `RuntimeContext.CredentialEnv()` 追加到框架的环境变量：
+0g-harness 的 adapter 把 `RuntimeContext.CredentialEnv()` 追加到框架的环境变量，agent 注册的服务也拿到同一组：
 
 | 变量 | 值 |
 |---|---|
 | `HTTPS_PROXY`、`https_proxy` | `http://agent:<令牌>@127.0.0.1:<端口>`（令牌每次启动生成，放在密码位置） |
-| `NO_PROXY`、`no_proxy` | `localhost,127.0.0.1,::1` |
+| `NO_PROXY`、`no_proxy` | `localhost,127.0.0.1,::1,[::1],0.0.0.0,.localhost`（本机地址的各种写法，Node 的客户端按字面匹配） |
 | `SEAL_CRED_PROXY` | `http://127.0.0.1:<端口>/<令牌>`；不认 `HTTPS_PROXY` 的客户端使用显式形式 `$SEAL_CRED_PROXY/https/<host>/<path>` |
 | `NODE_EXTRA_CA_CERTS` | `/etc/seal/credential-ca.pem`（只含代理的根证书） |
 | `NODE_USE_ENV_PROXY` | `1`：让 Node 的 `fetch` 和 `http`/`https` agent 遵循 `HTTPS_PROXY`，否则 Node 不认它（0g-harness 的 HTTP MCP 客户端、agent 自己的 Node 脚本） |
@@ -227,4 +227,4 @@ SDK 为 `ag.credentials`（`sdk/typescript/src/Credentials.ts`）；CLI 为 `0g-
 - **所有权纪元来自 attestor。** owner 客户端按 attestor 报告的纪元签名凭据集，sealed 接收推送的凭据集时不检查纪元。编造的更晚纪元一旦被签名并加载，真实的凭据集就会显得更旧：在 agent 上直到 reset，在 owner 的机器上直到删除那条记录。
 - **其他通道。** 非 HTTP 协议需要交出值；网页登录的状态属于 agent 的浏览器（见上文）；响应遮盖是尽力而为。
 - **交给 agent 的东西会随 agent 转让。** 前任 owner 交给 agent 的值，以及 agent 写进记忆或文件的内容，可能已在提交上链的 agent 状态里，转让时随 agent 一起交给新 owner。
-- **框架自己的流量。** 框架的环境变量里也有 `HTTPS_PROXY`。没有条目的域名原样转发通道，但代理拒绝连接私网地址，所以 HTTP 客户端遵循 `HTTPS_PROXY` 的框架，经 HTTPS 连不上私网地址上的模型（或其他服务）。0g-harness 的 Node 客户端遵循它（`NODE_USE_ENV_PROXY`）；它调模型和联网搜索走的是 sealed 在 `http://127.0.0.1` 上的推理路由，不经过代理。
+- **框架自己的流量。** 框架的环境变量里也有 `HTTPS_PROXY`。没有条目的域名原样转发通道，但代理拒绝连接私网地址，所以 HTTP 客户端遵循 `HTTPS_PROXY` 的框架，经 HTTPS 连不上私网地址上的模型（或其他服务）。0g-harness 的 Node 客户端遵循它（`NODE_USE_ENV_PROXY`）；它调模型和联网搜索走的是 sealed 在 `http://127.0.0.1` 上的推理路由，不经过代理。经代理的 WebSocket 或长时间的事件流，双向 10 分钟没有流量就会被关闭。

@@ -75,6 +75,18 @@ func TestCredentialEnvTurnsOnNodeEnvProxy(t *testing.T) {
 	if !found {
 		t.Fatalf("NODE_USE_ENV_PROXY=1 missing from %v", env)
 	}
+	for _, want := range []string{"NO_PROXY=" + credNoProxy, "no_proxy=" + credNoProxy} {
+		ok := false
+		for _, kv := range env {
+			ok = ok || kv == want
+		}
+		if !ok {
+			t.Fatalf("%s missing from %v", want, env)
+		}
+	}
+	if !strings.Contains(credNoProxy, "[::1]") || !strings.Contains(credNoProxy, ".localhost") {
+		t.Fatalf("NO_PROXY %q leaves loopback spellings to the proxy", credNoProxy)
+	}
 	if got := (RuntimeContext{}).CredentialEnv(); got != nil {
 		t.Fatalf("no credential proxy, want no env, got %v", got)
 	}

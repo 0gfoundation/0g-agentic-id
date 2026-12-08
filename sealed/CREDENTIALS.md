@@ -54,12 +54,12 @@ The same digest is pinned in sealed (`TestDigestVectors`), the attestor and the 
 
 ## Using credentials from the agent
 
-Every adapter appends `RuntimeContext.CredentialEnv()` to the framework's environment:
+The 0g-harness adapter appends `RuntimeContext.CredentialEnv()` to the framework's environment, and the services the agent registers get it too:
 
 | Variable | Value |
 |---|---|
 | `HTTPS_PROXY`, `https_proxy` | `http://agent:<token>@127.0.0.1:<port>` (the token is per boot, in the password position) |
-| `NO_PROXY`, `no_proxy` | `localhost,127.0.0.1,::1` |
+| `NO_PROXY`, `no_proxy` | `localhost,127.0.0.1,::1,[::1],0.0.0.0,.localhost` (loopback in every spelling Node's clients match on) |
 | `SEAL_CRED_PROXY` | `http://127.0.0.1:<port>/<token>`; explicit form `$SEAL_CRED_PROXY/https/<host>/<path>` for clients that ignore `HTTPS_PROXY` |
 | `NODE_EXTRA_CA_CERTS` | `/etc/seal/credential-ca.pem` (the proxy's root alone) |
 | `NODE_USE_ENV_PROXY` | `1`: Node's `fetch` and its `http`/`https` agents follow `HTTPS_PROXY`, which Node otherwise ignores (0g-harness's HTTP MCP client, an agent's Node scripts) |
@@ -227,4 +227,4 @@ The SDK is `ag.credentials` (`sdk/typescript/src/Credentials.ts`); the CLI is `0
 - **The ownership epoch comes from the attestor.** The owner's client signs a set for the epoch the attestor reports, and sealed takes a pushed set without checking its epoch. A made-up later epoch, once signed and loaded, makes the honest sets read as older: on the agent until a reset, on the owner's machine until its record is removed.
 - **Other channels.** Non-HTTP protocols need a revealed value; a web login's state is the agent's browser's (above); response redaction is best effort.
 - **What the agent was given goes with it.** A value the previous owner revealed to the agent, and whatever the agent wrote into its memory or files, can be in the agent state committed on chain, which a transfer hands to the new owner with the agent.
-- **The framework's own traffic.** `HTTPS_PROXY` is in the framework's environment too. A host no entry names is tunnelled untouched, but the proxy refuses private-network addresses, so a framework whose HTTP client follows `HTTPS_PROXY` cannot reach a model (or anything else) on a private address over HTTPS. 0g-harness's Node clients follow it (`NODE_USE_ENV_PROXY`); its model and web search calls go to sealed's inference route at `http://127.0.0.1`, which stays direct.
+- **The framework's own traffic.** `HTTPS_PROXY` is in the framework's environment too. A host no entry names is tunnelled untouched, but the proxy refuses private-network addresses, so a framework whose HTTP client follows `HTTPS_PROXY` cannot reach a model (or anything else) on a private address over HTTPS. 0g-harness's Node clients follow it (`NODE_USE_ENV_PROXY`); its model and web search calls go to sealed's inference route at `http://127.0.0.1`, which stays direct. A WebSocket or a long event stream through the proxy is closed after 10 minutes without traffic in either direction.
