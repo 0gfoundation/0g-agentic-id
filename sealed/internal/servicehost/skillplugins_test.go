@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"seal-verify/internal/privsep"
 )
 
 // The plugin host's tests run the test binary itself as the plugin process
@@ -480,5 +483,139 @@ func TestProcessStartTellsProcessesApart(t *testing.T) {
 		if callerAlive(SkillPluginCaller{PID: cmd.Process.Pid, Start: start}) {
 			t.Fatal("an ended process is alive")
 		}
+	}
+}
+
+// A runner that reports what its process may do, for the confinement test.
+const confinedRunnerFixture = `import { createInterface } from 'node:readline'
+import net from 'node:net'
+import fs from 'node:fs'
+const dir = process.argv[2]
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\n')
+const refused = (f) => { try { f(); return false } catch { return true } }
+out({ ready: true, hooks: ['turn-stopping'] })
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, payload } = JSON.parse(line)
+  const tcp = await new Promise((r) => { try { const s = net.connect(payload.port, '127.0.0.1'); s.once('connect', () => { s.destroy(); r(false) }); s.once('error', () => r(true)) } catch { r(true) } })
+  out({ id, result: {
+    uid: process.getuid(),
+    tcp_refused: tcp,
+    proc_refused: refused(() => fs.readdirSync('/proc')),
+    etc_refused: refused(() => fs.readFileSync('/etc/passwd')),
+    staged_readonly: refused(() => fs.writeFileSync(dir + '/x', 'x')),
+    tmp_writable: !refused(() => fs.writeFileSync(process.env.TMPDIR + '/x', 'x')),
+  } })
+}
+`
+
+// confinedPluginSetup: a real manager, a Harness package holding the fixture
+// runner and a skill with a plugin, all in a root-owned directory the
+// plugin's identity can traverse.
+func confinedPluginSetup(t *testing.T) SkillPluginOptions {
+	t.Helper()
+	dir, err := os.MkdirTemp("/var/lib", "skillplugin-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	harness := filepath.Join(dir, strings.Repeat("c", 64))
+	if err := os.MkdirAll(filepath.Join(harness, "src"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(harness, SkillPluginRunnerPath), []byte(confinedRunnerFixture), 0644); err != nil {
+		t.Fatal(err)
+	}
+	skills := filepath.Join(dir, "skills")
+	if err := os.MkdirAll(filepath.Join(skills, "gate", "plugin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skills, "gate", "plugin", "plugin.json"), []byte(`{"hooks":["turn-stopping"]}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return SkillPluginOptions{SkillsDir: skills, Runner: func(context.Context) (RuntimeLease, error) {
+		return RuntimeLease{Hash: filepath.Base(harness), Dir: harness, Release: func() {}}, nil
+	}}
+}
+
+// On the dev runner (SEALED_SERVICE_TESTS=1, as root, Landlock ABI 6, node
+// in the image): the plugin runs at a service identity with no TCP, no /proc,
+// no /etc/passwd, a read-only copy and a writable private TMPDIR.
+func TestSkillPluginConfined(t *testing.T) {
+	root(t)
+	if os.Getenv("SEALED_SERVICE_TESTS") != "1" {
+		t.Skip("set SEALED_SERVICE_TESTS=1 as root on a kernel with Landlock ABI 6")
+	}
+	if _, err := privsep.LookPath("node"); err != nil {
+		t.Skip("no node in this image")
+	}
+	opts := confinedPluginSetup(t)
+	m, err := NewWithOptions(filepath.Join(t.TempDir(), "services"), "owner:identity", Options{AcquireRuntime: func(context.Context) (RuntimeLease, error) {
+		return RuntimeLease{}, errors.New("unused")
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	host, err := m.SkillPlugins(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	if _, err := host.Load(context.Background(), harnessCaller, "gate"); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	payload, _ := json.Marshal(map[string]any{"port": listener.Addr().(*net.TCPAddr).Port})
+	raw, err := host.Call(context.Background(), harnessCaller, "gate", "turn-stopping", payload, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		UID            int  `json:"uid"`
+		TCPRefused     bool `json:"tcp_refused"`
+		ProcRefused    bool `json:"proc_refused"`
+		EtcRefused     bool `json:"etc_refused"`
+		StagedReadonly bool `json:"staged_readonly"`
+		TmpWritable    bool `json:"tmp_writable"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.UID < 20000 || !got.TCPRefused || !got.ProcRefused || !got.EtcRefused || !got.StagedReadonly || !got.TmpWritable {
+		t.Fatalf("confinement = %s", raw)
+	}
+}
+
+// Where the kernel or the container lacks Landlock ABI 6, a load says so
+// (SEALED_ISOLATION_EXPECT=unsupported, as root): skills keep working, their
+// plugins do not run.
+func TestSkillPluginUnsupportedProvider(t *testing.T) {
+	root(t)
+	if os.Getenv("SEALED_ISOLATION_EXPECT") != "unsupported" {
+		t.Skip("set SEALED_ISOLATION_EXPECT=unsupported on a kernel or container without Landlock ABI 6")
+	}
+	opts := confinedPluginSetup(t)
+	m, err := NewWithOptions(filepath.Join(t.TempDir(), "services"), "owner:identity", Options{AcquireRuntime: func(context.Context) (RuntimeLease, error) {
+		return RuntimeLease{}, errors.New("unused")
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	host, err := m.SkillPlugins(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	_, err = host.Load(context.Background(), harnessCaller, "gate")
+	if codeOf(err) != SkillPluginUnavailable || !strings.Contains(err.Error(), "Landlock") {
+		t.Fatalf("err = %v", err)
 	}
 }
