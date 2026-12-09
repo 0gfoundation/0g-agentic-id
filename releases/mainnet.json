@@ -1,6 +1,32 @@
 {
   "releases": [
     {
+      "version": "0.6.0",
+      "published_at": "2026-12-09T04:50:00Z",
+      "migrate": [
+        {
+          "framework": "openclaw",
+          "image_hash": "0xfe12743b2663da419ccfe8bc13276e1d8994d884974c18a84f7f39054ccdf45f",
+          "until": "2027-01-08T09:00:00Z"
+        },
+        {
+          "framework": "hermes",
+          "image_hash": "0xf647c3da4f4d0cd56f259d13a7636c1cb36d0399423dd392a3c6e06bf476c3e7",
+          "until": "2027-01-08T09:00:00Z"
+        },
+        {
+          "framework": "prime-agent",
+          "image_hash": "0x529c5404cb39be0138005debab8b987c29b28ef1c4f6cd1c78dea75524695fc9",
+          "until": "2027-01-08T09:00:00Z"
+        },
+        {
+          "framework": "0g-harness",
+          "image_hash": "0xe3bacac8b6276865d55a232cb27cb18a7f2651ed25e5a63390e95b7d1e3d652c",
+          "until": "2027-01-08T09:00:00Z"
+        }
+      ]
+    },
+    {
       "version": "0.5.3",
       "published_at": "2026-11-30T02:07:41Z",
       "notes": "Layered runtime (the sealed program and the 0g-harness package update themselves), owner credentials, operators, sessions and tasks, configurable web search, a new CLI agent session; on 0g-harness a thinking level per message, the steps of a turn or task, helpers that work in parallel, and the sandbox's resources and notices.\n\n- Runtime: an agent runs a base image, a sealed program and, on 0g-harness, an official harness package, each on the trust registry. On 0g-harness the sealed program and the harness come from the trust registry at every start, so later versions reach every agent, stopped or new, without a reset. When a sealed or harness version is delisted, the agent moves to the newest listed one by itself.\n- Credentials: the keys an agent uses, the model key included, are kept in an owner-signed credential set and filled in by sealed on the way out; the agent never holds them (`0g-agentdna cred`). A key can be stored while the agent is stopped and is used at its next start; model and credential changes say whether they apply now or at the next start.\n- Operators: an owner can appoint one operator wallet that creates, funds and controls the agent's sandbox; the NFT and the settings stay with the owner (SDK `setOperator`).\n- 0g-harness: long-term memory in private and public folders, image and file exchange, downloads, mid-turn steering, sessions and long tasks, an activity list, web fetch and web search (the search service is configurable), subagents on further models, a browser (off by default), hosted services with their own data, which report when they have stopped. Files stay on the agent for up to 30 days; the CLI saves files the agent leaves for you to `~/agentdna/<agentId>/outbox` (`/files auto off` stops it) and acknowledges the exact revision it saved.\n- CLI agent session: an input box with a status line and tool calls summed up in one line. While the agent works, Enter adds a message to its turn (0g-harness), Tab queues it for the next turn; Esc stops the turn. `/sessions`, `/tasks` and `/activities` take short ids; multi-line input; `releases`; a notice when one of your agents should move to a new version; errors in one or two plain lines that say what to type.\n- Thinking (0g-harness): `/think low|high|max` in the CLI session sets the level of your next messages, with no signature and no restart; `/think default` goes back to the saved level.\n- Steps (0g-harness): `/steps` shows how the latest turn, or every turn of a task, went: each model call with its tokens and time, each tool call with what it ran and the start of its result. `/output <id>` prints what a background command wrote.\n- Helpers (0g-harness, with `others.subagents` on): the agent hands self-contained parts of a job to helpers and waits for their results instead of sleeping; a message from you ends the wait. A task waits for the helpers it started before it records its outcome. When the 0G router's stream breaks off, the agent retries the model call up to four times.\n- Sandbox resources (0g-harness): the agent can read its sandbox's CPU, memory, task and disk limits and use, and the provider's notices with their deadlines; a sandbox whose runner does not publish these figures reports them as unavailable. A notice is information for the agent, never an instruction to sign, pay or send anything.\n- `retry` is always signed by the owner; when the agent's container failed or was stopped, a retry also creates a new one.\n- Node.js 24.22.3 (the November 2026 security release).\n\nWhat to do: install the CLI with `npm install -g @0gfoundation/0g-agentdna@0.5.3`, then reset each agent (in `0g-agentdna`: `reset <agent>`) before the date this notice gives. The reset uses the model key `login` saved on this machine, or asks for one; an agent whose key is already in `0g-agentdna cred` keeps it. Until then your agents keep running. A reset keeps the agent's persona, skills, settings and the memory kept on chain; the conversation starts fresh.",
