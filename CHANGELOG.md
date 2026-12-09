@@ -12,9 +12,18 @@ loses `(unreleased)` when the version ships.
   (`attestor/scripts/release-entry.mjs`; attestor README, "Announcing a
   release").
 
-## 0.6.1 (unreleased)
+## 0.6.1
 
+Background tasks go on across restarts and say when they need you, a failed first boot retries, and MCP servers that use a credential reach their service.
+
+- Tasks across restarts (0g-harness): a task the agent was running when its harness restarted, after a settings change or a crash, goes on where it stopped, and messages you sent it that it had not read yet open the resumed run. A run resumes after at most 2 crashes an hour. A tool call whose arguments the model got wrong goes back to the model to fix instead of failing the run, and a reply cut off at the output limit continues, up to 3 times. A failed HTTPS handshake on a web request is an error the agent sees, not a crash. A task's steps list its helpers and what they used, also after a restart.
+- CLI session: a background task that needs you says so when it happens, not only when its run ends: a question or an action it recorded (`◆ task … has a question`), a run that stopped without a result, and a browser hand-off from any turn, a task's included (`⚑ the agent needs you (task …)`), which opens the standby page when you are not on it.
+- First boot: when a new container's first start fails, for example on a model key that does not fit the provider, the agent reports why and starts again, on the last settings that worked, instead of leaving the container idle until a reset.
+- After the harness crashes, `/log/agent` opens with the previous run's last lines.
+- An `others.mcpServers` server over HTTP whose `headers` carry `Authorization: Bearer [[credential:<name>]]` gets the credential filled in; before, the connection went past the credential proxy and sent the placeholder. The agent's own Node scripts go through the proxy too.
 - `0g-agentdna update` installs the newer of the CLI version the attestor you use asks for (`GET /config` `cli_latest`, once that version is on npm) and npm's `latest`, so on a network that moves first it no longer stops at npm's `latest`. Without an attestor, or when its version is not on npm, it takes `latest` as before; it never installs an older version. `update --json` adds `source` and `attestorUrl`.
+
+What to do: install the CLI with `npm install -g @0gfoundation/0g-agentdna@0.6.1`. No reset is needed. A new agent starts on this version; a running one takes it at its next start once 0.6.0's runtime is delisted, or now when you pick it in its settings (`/settings versions`).
 
 ## 0.6.0
 
