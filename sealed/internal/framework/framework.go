@@ -571,6 +571,10 @@ func GitConfig() []byte {
 	return []byte("[include]\n\tpath = /etc/gitconfig\n[credential]\n\thelper = " + quoted + "\n")
 }
 
+// credNoProxy keeps loopback direct for every client in the agent's
+// environment (CredentialEnv).
+const credNoProxy = "localhost,127.0.0.1,::1,[::1],0.0.0.0,.localhost"
+
 func (rt RuntimeContext) CredentialEnv() []string {
 	if rt.CredHTTPSProxy == "" {
 		return nil
@@ -579,9 +583,18 @@ func (rt RuntimeContext) CredentialEnv() []string {
 		"SEAL_CRED_PROXY=" + rt.CredProxy,
 		"HTTPS_PROXY=" + rt.CredHTTPSProxy,
 		"https_proxy=" + rt.CredHTTPSProxy,
-		"NO_PROXY=localhost,127.0.0.1,::1",
-		"no_proxy=localhost,127.0.0.1,::1",
+		// Loopback in every spelling the clients match on: undici (fetch,
+		// WebSocket) does not match `::1` against `[::1]`, and a name under
+		// .localhost or 0.0.0.0 would otherwise reach the proxy, which
+		// refuses private addresses.
+		"NO_PROXY=" + credNoProxy,
+		"no_proxy=" + credNoProxy,
 		"NODE_EXTRA_CA_CERTS=" + rt.CredCAFile,
+		// Node's fetch (and its http/https agents) ignore HTTPS_PROXY unless
+		// told: without this, 0g-harness's HTTP MCP client and an agent's
+		// own Node scripts go direct and send the placeholder, unfilled
+		// (2026-12-08, agent 659: curl filled, Node fetch did not).
+		"NODE_USE_ENV_PROXY=1",
 	}
 	for _, name := range credentialCAVars {
 		env = append(env, name+"="+rt.CredCABundle)
