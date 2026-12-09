@@ -325,7 +325,7 @@ test('/tasks and its notices show short ids; /settings says how to change them i
   const now = 2_000_000_000;
   const t = { id: 'task-420c2d69-3fab-4c1d-9e8f-0123456789ab', object: 'task', state: 'needs-input', reason: null, title: 'Fix CI', outcome: [{ id: 1, tool: 'raise_question', arguments: { headline: 'pin or upgrade?' } }], records: [], runs: { count: 1 }, created_at: now / 1000 - 60 };
   assert.match(renderTaskTable([t], now, 79)[1], /^ {2}task-420c2d69 {2}needs-input/);
-  assert.equal(renderTaskNotice(t), '◆ task task-420c2d69 has a question · pin or upgrade? — /tasks show task-420c2d69\n');
+  assert.equal(renderTaskNotice(t), '◆ task task-420c2d69 has a question · pin or upgrade? — /tasks show task-420c2d69 · /tasks input task-420c2d69 <answer>\n');
   const items = ['model=<id>', 'thinking=low|high|max', 'provider=<name>', "others='<json>' (quote it)", 'pin a version: /settings versions'];
   const rows = changeWith(items, 59);
   for (const r of rows) assert.ok(r.length <= 59, r);
