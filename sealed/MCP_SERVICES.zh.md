@@ -148,7 +148,15 @@ owner 的私人记忆、对话、agent 的 inbox/outbox 和家目录、owner 凭
 指向同一批文件、逐个文件哈希，持有明文文件的人不需要 iData manifest 格式就能核对。执行状态用
 `agent_data` 带上这些版本，执行证明也带上：调用方事后能确认是哪份代码加哪份数据得出的结果。
 Harness 的 `runServiceAgent({agentData: true})` 会把人设、skills 和公开记忆（索引加只读工具
-`agent_memory_read`）装进任务的 agent 循环，并把每条继承来的记忆标成仅供参考。
+`agent_memory_read`）装进任务的 agent 循环，并把每条继承来的记忆标成仅供参考。它还以只读方式
+加载这些 skills 的插件（gate 和工具），和 owner Harness 一样加载进任务自己的进程：这些代码和任务共用身份、
+socket、文件和环境，状态和执行证明里写明的 skills 版本涵盖它们（0g-harness 的
+`docs/SKILL_PLUGINS.zh.md`）。
+
+拿到 skills 的 worker 还会得到 `SEAL_EXPERIENCE_SOCKET`，可以发送一份关于任务结果的报告，
+它会进入 owner Harness 的技能提案（报告的检查和限额见 [isolation/README.zh.md](isolation/README.zh.md)
+的“雇主任务的经验”）。`runServiceAgent` 在任务结束时发送。这是任务通往 agent 技能的唯一路径；
+它读取的副本始终只读。
 
 ### v1 限制
 

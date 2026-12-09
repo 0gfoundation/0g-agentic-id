@@ -108,7 +108,7 @@ export function parseAssignments(args: string[]): Assignment[] {
 }
 
 /** `others` keys only the 0g-harness adapter reads (sealed `harness/settings.go`). */
-export const HARNESS_ONLY_KEYS = ['toolJobs', 'subagents', 'schedule', 'maxParallelToolCalls', 'modelImages', 'memoryExtract', 'memoryExtractMinMessages', 'memoryInlineBytes', 'memoryRecall', 'memoryTidy', 'webTools', 'webSearch', 'subagentModels', 'subagentDefault'] as const;
+export const HARNESS_ONLY_KEYS = ['toolJobs', 'subagents', 'schedule', 'maxParallelToolCalls', 'modelImages', 'memoryExtract', 'memoryExtractMinMessages', 'memoryInlineBytes', 'memoryRecall', 'memoryTidy', 'webTools', 'webSearch', 'subagentModels', 'subagentDefault', 'skillProposalsAutoApply'] as const;
 
 /** Search services `others.webSearch.service` may name (sealed `inference.SearchServices`), and `off`. */
 export const WEB_SEARCH_SERVICES = ['0g-router', 'openai', 'anthropic', 'off'] as const;

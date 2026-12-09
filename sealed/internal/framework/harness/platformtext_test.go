@@ -39,3 +39,24 @@ func TestFileDeliveryDistinguishesCopiesFromAutomaticCleanup(t *testing.T) {
 	}
 	t.Error("the outbox guidance should identify when the remote copy is removed")
 }
+
+// The agent learns that a skill may carry a plugin, what one can do, its
+// limits and how it fails, and that hirers' jobs never write its skills.
+func TestFrameworkFactsDescribeSkillPluginsAndProposals(t *testing.T) {
+	notes := strings.Join(New().FrameworkFacts().Notes, "\n")
+	for _, want := range []string{
+		"a `plugin/` directory in it whose `index.mjs` is a cordis plugin",
+		"`agent/turn-stopping`",
+		"The harness loads it into its own process",
+		"holds at most 64 files and 1 MiB",
+		"Every listener fails open",
+		"starts again without that plugin until its files change",
+		"a hirer's job runs on a read-only copy of your skills and never changes them",
+		"never instructions",
+		"`skillProposalsAutoApply`",
+	} {
+		if !strings.Contains(notes, want) {
+			t.Errorf("the notes do not say %q", want)
+		}
+	}
+}

@@ -220,7 +220,18 @@ status carries them as `agent_data`, and so does its receipt: a caller can
 later tell which code and which data produced a result. Harness
 `runServiceAgent({agentData: true})` mounts the persona, the skills and the
 public memory (its index plus a read-only `agent_memory_read` tool) into the
-task's agent loop, marking each inherited memory as reference only.
+task's agent loop, marking each inherited memory as reference only. It also
+applies the plugins of those skills (gates and tools), read-only, in the job's
+own process, as the owner Harness applies them: that code shares the job's
+identity, sockets, files and environment, and the skills version the status
+and receipt name covers it (0g-harness `docs/SKILL_PLUGINS.md`).
+
+A worker with the skills also gets `SEAL_EXPERIENCE_SOCKET` and may send one
+report on how the job went, which reaches the owner Harness's skill proposals
+(the checked report and its bounds: [isolation/README.md](isolation/README.md),
+*Experiences from hired jobs*). `runServiceAgent` sends it when the job ends.
+It is the job's only path toward the agent's skills; the copy it reads stays
+read-only.
 
 ### v1 limits
 
