@@ -392,12 +392,15 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		// Recorded, so a later report (a recovery, a model key retry) does
 		// not read "running" past it.
 		currentStatus.SupervisorFailed(err.Error())
-		statusReports.Soon()
+		// Sent before failTrial or exitForRetry can end the process, so the
+		// owner sees why the agent did not start.
+		statusReports.Flush(statusFlushTimeout)
 		// A version on trial goes back to the previous one, which reports;
-		// or, failing for a reason outside it, starts again later. So does a
-		// confirmed one whose start failed for such a reason (no harness
-		// package starts, a storage read), so that a package listed later,
-		// or the outside service back, is picked up.
+		// or, failing for a reason outside it or on what the owner set,
+		// starts again later. So does a confirmed one whose start failed for
+		// a reason outside it (no harness package starts, a storage read),
+		// so that a package listed later, or the outside service back, is
+		// picked up.
 		failTrial(cfg, "agent start", err)
 		if isTransient(err) {
 			exitForRetry(cfg, "agent start", err)
@@ -855,7 +858,7 @@ func startAgent(
 	// and 0g-harness refuses to start without one.
 	settingsDoc, err := settings.Parse(settingsBlob)
 	if err != nil {
-		return fmt.Errorf("owner settings: %w", err)
+		return ownerSide(fmt.Errorf("owner settings: %w", err))
 	}
 	provisionedSettingsUsed := settingsDoc.Model != ""
 	if settingsDoc.Model == "" {

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // ── severityOf ─────────────────────────────────────────────────────────────
@@ -329,5 +330,70 @@ func TestModelKeyIssueStatus(t *testing.T) {
 	}
 	if level, _ := s.Get(); level != "running" {
 		t.Fatalf("got %s", level)
+	}
+}
+
+// ── statusReporter.Flush ───────────────────────────────────────────────────
+
+// Flush returns only once the report has left, carrying the status in force
+// (a sealed exits right after it: the agent start failure must reach the
+// attestor), and waits for a report already under way so that its own is
+// the last.
+func TestStatusReporterFlushSendsBeforeReturning(t *testing.T) {
+	prev := currentStatus
+	t.Cleanup(func() { currentStatus = prev })
+	currentStatus = &runtimeStatus{level: "running"}
+
+	var mu sync.Mutex
+	var sent []string
+	release := make(chan struct{})
+	first := true
+	r := newStatusReporter(func(level, msg string) {
+		mu.Lock()
+		wait := first
+		first = false
+		mu.Unlock()
+		if wait {
+			<-release // a report under way when Flush is called
+		}
+		mu.Lock()
+		sent = append(sent, level+": "+msg)
+		mu.Unlock()
+	})
+	r.Soon()
+	currentStatus.SupervisorFailed("start harness: exit 1")
+	done := make(chan struct{})
+	go func() { r.Flush(5 * time.Second); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("Flush returned while a report was still under way")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Flush did not return")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sent) == 0 || !strings.Contains(sent[len(sent)-1], "start harness: exit 1") {
+		t.Fatalf("last report %q, want the start failure", sent)
+	}
+	if level, _ := currentStatus.Get(); !strings.HasPrefix(sent[len(sent)-1], level+":") {
+		t.Fatalf("last report %q, want level %s", sent[len(sent)-1], level)
+	}
+}
+
+// Flush gives up after its timeout when the report hangs (an attestor that
+// does not answer), so a sealed about to exit still exits.
+func TestStatusReporterFlushTimesOut(t *testing.T) {
+	block := make(chan struct{})
+	t.Cleanup(func() { close(block) })
+	r := newStatusReporter(func(string, string) { <-block })
+	start := time.Now()
+	r.Flush(100 * time.Millisecond)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Flush took %v with a 100ms timeout", d)
 	}
 }

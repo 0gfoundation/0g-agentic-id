@@ -3,7 +3,14 @@ package main
 import (
 	"strings"
 	"sync"
+	"time"
+
+	"seal-verify/internal/logger"
 )
+
+// statusFlushTimeout bounds the report a sealed sends before it exits
+// (statusReporter.Flush).
+const statusFlushTimeout = 30 * time.Second
 
 // Runtime status reporting model.
 //
@@ -138,13 +145,22 @@ func (s *runtimeStatus) ModelKeyIssue(message string) bool {
 
 // statusReporter sends the effective status from one goroutine, reading it
 // when it sends: reports leave in order and the last one is current.
-type statusReporter struct{ nudge chan struct{} }
+type statusReporter struct {
+	nudge chan struct{}
+	flush chan chan struct{}
+}
 
 func newStatusReporter(send func(level, message string)) *statusReporter {
-	r := &statusReporter{nudge: make(chan struct{}, 1)}
+	r := &statusReporter{nudge: make(chan struct{}, 1), flush: make(chan chan struct{})}
 	go func() {
-		for range r.nudge {
-			send(currentStatus.Get())
+		for {
+			select {
+			case <-r.nudge:
+				send(currentStatus.Get())
+			case sent := <-r.flush:
+				send(currentStatus.Get())
+				close(sent)
+			}
 		}
 	}()
 	return r
@@ -155,6 +171,27 @@ func (r *statusReporter) Soon() {
 	select {
 	case r.nudge <- struct{}{}:
 	default:
+	}
+}
+
+// Flush sends a report and returns once it has left, or after timeout: for a
+// sealed about to exit, whose pending Soon would otherwise go with it. It
+// waits for a report already under way; a Soon still pending may be sent
+// after it, which reads the same current status.
+func (r *statusReporter) Flush(timeout time.Duration) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	sent := make(chan struct{})
+	select {
+	case r.flush <- sent:
+	case <-deadline.C:
+		logger.Logf("WARN status: the report before exit did not start within %v", timeout)
+		return
+	}
+	select {
+	case <-sent:
+	case <-deadline.C:
+		logger.Logf("WARN status: the report before exit did not finish within %v", timeout)
 	}
 }
 
