@@ -69,12 +69,15 @@ mainnet after it.
    [`contracts/README.md`](contracts/README.md)), before the images become the
    default. A hash that is already listed makes `list` revert, so batch only
    the new ones.
-3. **Snapshot.** Import the release's image (§3) as the environment's sandbox
-   snapshot.
+3. **Snapshot.** When the release changes the image (§3), import it as the
+   environment's sandbox snapshot named `agentdna-base-<first 8 hex digits of
+   the image digest>` (image `09cf0b57…` → `agentdna-base-09cf0b57`). A
+   release that keeps the image keeps its snapshot.
 4. **Attestor.**
    - Deploy the new attestor image.
-   - Point `ATTESTOR_FRAMEWORKS` / `ATTESTOR_SANDBOX_SNAPSHOT` at the new
-     snapshot.
+   - When step 3 made a new snapshot, point `ATTESTOR_SANDBOX_SNAPSHOT` at it
+     and leave `ATTESTOR_FRAMEWORKS` unset (remove the line if the `.env` has
+     one): `0g-harness` then runs on `ATTESTOR_SANDBOX_SNAPSHOT`.
    - Generate the release file and put it on the host:
 
      ```
@@ -91,7 +94,11 @@ mainnet after it.
 5. **CLI.** Publish `@0gfoundation/0g-agentdna` and its compatibility package
    in the [release order](sdk/typescript/MIGRATION.md#release-order). Use the
    `next` dist-tag while another network still runs the previous version,
-   and move `latest` once every network runs this one.
+   and move `latest` once every network runs this one. `0g-agentdna update`
+   installs the version `ATTESTOR_CLI_LATEST` names once it is on npm,
+   whatever its dist-tag, or npm `latest` when that is newer; a CLI before
+   0.6.1 installs `latest` instead (attestor README,
+   [Announcing a release](attestor/README.md#announcing-a-release)).
 6. **Smoke test.** Reset one agent onto the default (no snapshot named). Then run `attestor/scripts/verify-agent.sh`, check
    `/hello` (it names the listed hashes), and chat once.
 

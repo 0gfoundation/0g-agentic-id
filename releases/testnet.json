@@ -1,6 +1,16 @@
 {
   "releases": [
     {
+      "version": "0.6.0",
+      "published_at": "2026-12-06T12:21:00Z",
+      "migrate": [
+        {"framework": "openclaw", "image_hash": "0xfe12743b2663da419ccfe8bc13276e1d8994d884974c18a84f7f39054ccdf45f", "until": "2026-12-21T09:00:00Z"},
+        {"framework": "hermes", "image_hash": "0xf647c3da4f4d0cd56f259d13a7636c1cb36d0399423dd392a3c6e06bf476c3e7", "until": "2026-12-21T09:00:00Z"},
+        {"framework": "prime-agent", "image_hash": "0x529c5404cb39be0138005debab8b987c29b28ef1c4f6cd1c78dea75524695fc9", "until": "2026-12-21T09:00:00Z"},
+        {"framework": "0g-harness", "image_hash": "0xe3bacac8b6276865d55a232cb27cb18a7f2651ed25e5a63390e95b7d1e3d652c", "until": "2026-12-21T09:00:00Z"}
+      ]
+    },
+    {
       "version": "0.5.3",
       "published_at": "2026-11-25T09:46:29Z",
       "migrate": []

@@ -122,7 +122,7 @@ func TestCapabilities_CredentialsSectionFollowsTheSocket(t *testing.T) {
 		t.Fatal("credentials described while they are off")
 	}
 	on := Build(RuntimeSnapshot{SealSignSock: "/s", AgentSeal: "0x01", CredSock: "/c", CredRevealSock: "/r"}).Capabilities
-	for _, want := range []string{"[[credential:<name>]]", "[[credential:derived:<name>]]", "$SEAL_CRED_SOCKET", "$SEAL_CRED_REVEAL_SOCKET", "$SEAL_CRED_PROXY", "authorization_pending", "X-Seal-Sign", "/credentials/sign", "X-Seal-Credential-Filled", "route that client's requests through the runtime credential proxy", "does not automatically use that proxy or expand environment/credential references"} {
+	for _, want := range []string{"[[credential:<name>]]", "[[credential:derived:<name>]]", "$SEAL_CRED_SOCKET", "$SEAL_CRED_REVEAL_SOCKET", "$SEAL_CRED_PROXY", "authorization_pending", "X-Seal-Sign", "/credentials/sign", "X-Seal-Credential-Filled", "route that client's requests through the runtime credential proxy", "connection over streamable HTTP goes through that proxy"} {
 		if !strings.Contains(on, want) {
 			t.Fatalf("credentials section lacks %q", want)
 		}

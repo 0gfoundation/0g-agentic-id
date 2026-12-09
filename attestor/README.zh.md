@@ -129,7 +129,7 @@ dev 上通过发布测试计划的那几个：记下它们的 digest，并且只
    （0.2.0、0.2.1）早于它：它们的 `reset` 可能在 worker 替换容器之前就从 AgenticID 1.3 容器读到
    `running` 并报告完成，部署向导也不会把 0g-harness agent 限定为支持工具调用的模型。
    按[发布顺序](../sdk/typescript/MIGRATION.zh.md#发布顺序)发布 0.2.2 及其兼容包，
-   使用 `next` dist-tag。dist-tag 由所有网络共用，而 `0g-agentdna update` 和普通安装都取
+   使用 `next` dist-tag。dist-tag 由所有网络共用，而普通安装和 0.6.1 之前的 `0g-agentdna update` 都取
    `latest`，所以 `latest` 保持在仍在 AgenticID 1.3 的网络所用的版本上（mainnet 在其自身的 0.4 升级
    之前即是如此），等所有网络都运行 0.4 后再指向 0.2.2。在正在升级的网络上设置
    `ATTESTOR_CLI_LATEST=0.2.2`，以及一行 `ATTESTOR_CLI_NOTES`，提醒 CLI 用户在 reset 前
@@ -184,6 +184,7 @@ dev 上通过发布测试计划的那几个：记下它们的 digest，并且只
 - 解析不了或被删掉的文件会记日志，继续用上一份有效内容；要撤回全部通知，写入 `{"releases": []}`。
 - owner 在三个地方看到：CLI（每周一次，最后 7 天每天一次，列出要 reset 的 agent）、`GET /deployments` 的 owner 视图（`migrate`）、attestor 能发邮件时的邮件（发布时一封，每个过渡期最后 7 天一封）。邮件只发给 agent 链上的当前 owner；发送失败的，下一次每小时检查时重发。
 - 发布通知出现之前的旧版 CLI 看不到上面这些，只会显示升级提示（`ATTESTOR_CLI_LATEST`、`ATTESTOR_CLI_NOTES`，每天一次）。所以同一次发版要把两者都设好，`ATTESTOR_CLI_NOTES` 那一句写明过渡期的结束日期和要 reset，例如：`AgentDNA 0.5.0: run 0g-agentdna update; agents on 0.4 images keep running until 2026-12-20, reset them before then`。邮件不受 CLI 版本影响。
+- npm 上有了 `ATTESTOR_CLI_LATEST` 写的那个确切版本后，`0g-agentdna update` 就安装它，不论它的 dist-tag；npm `latest` 更新时装 `latest`。`ATTESTOR_CLI_LATEST` 是合法版本号且比 CLI 新时，attestor 重启后升级提示就会显示它；`update` 要等 npm 上有了才装。0.6.1 之前的 CLI 装的是 npm 的 `latest`：`latest` 还指向上一个版本时（[RELEASING.zh.md](../RELEASING.zh.md) §4 里的 `next` dist-tag），`ATTESTOR_CLI_NOTES` 那一句要让 owner 执行 `npm install -g @0gfoundation/0g-agentdna@<版本号>`，写确切版本（`next` 是所有网络共用的，可能已经超过这个网络的版本）。
 - sealed 程序和官方 harness 包不用写条目：旧版本下架后，agent 会自己切到已上架的最新版本。
 - 镜像下架后，还在用它的 agent 继续运行，直到容器下次启动；那次启动的 provision 被拒，原因是 `recorded image_hash not in validFrameworkHashes: the image was retired; reset required`，owner 会看到这个失败原因。
 
@@ -348,9 +349,9 @@ NFT owner 可以指定 operator，由 operator 创建、付费并启停自己的
 | `ATTESTOR_SANDBOX_PROVIDER_ADDR` | 仅开发覆盖（`MOCK_TEE=true`）；生产按 sandbox appId 发现 app_signer |
 | `ATTESTOR_SANDBOX_SERVING_ADDR` | SandboxServing 合约地址（前端 deploy gate 查 owner 余额 ≥ 0.1 OG 用）|
 | `ATTESTOR_SANDBOX_ENDPOINT` | Dev-only locator; production uses the authorized on-chain HTTPS URL |
-| `ATTESTOR_SANDBOX_SNAPSHOT` | 实例化新 agent 用的 sealed runtime snapshot 名（升 image 时改这里）|
+| `ATTESTOR_SANDBOX_SNAPSHOT` | 新 agent 容器创建时用的 sealed runtime snapshot，命名为 `agentdna-base-<镜像 digest 的前 8 位十六进制>`。版本换了镜像时指向新快照（[`RELEASING.zh.md`](../RELEASING.zh.md) §4）|
 | `ATTESTOR_SANDBOX_PUBLIC_PORTS` | 逗号分隔的公开端口白名单（0g-sandbox#57）。设置后 sandbox create 会带上 `publicPorts`，只有名单内端口对外可达，其余回落到 Daytona 认证。必须包含 agent 服务端口（8080）。留空 = 全端口公开——在 provider 切到 0g-daytona fork 镜像之前，这是唯一安全的取值 |
-| `ATTESTOR_SUPPORTED_FRAMEWORKS` | `ATTESTOR_FRAMEWORKS` 的旧版回退（只有名字）。`ATTESTOR_FRAMEWORKS` 写 agent 运行的框架 `0g-harness[:image]`（见 `.env.example`）——记在每个新部署行上，并经 `GET /config` 提供。不设/为空 = `0g-harness`。两者中出现 `dsh` 或已下线的 `openclaw`、`hermes`、`prime-agent` 都会让启动失败 |
+| `ATTESTOR_SUPPORTED_FRAMEWORKS` | `ATTESTOR_FRAMEWORKS` 的旧版回退（只有名字）。`ATTESTOR_FRAMEWORKS` 写 agent 运行的框架 `0g-harness[:image]`（见 `.env.example`）——记在每个新部署行上，并经 `GET /config` 提供。不设/为空 = `0g-harness` 跑在 `ATTESTOR_SANDBOX_SNAPSHOT` 上，应当这样设。两者中出现 `dsh` 或已下线的 `openclaw`、`hermes`、`prime-agent` 都会让启动失败 |
 | `ATTESTOR_SECRET_ENV_ENABLED` | 显式开启（`true`/`1`/`on`/`yes`）。开启后 `GET /config` 公布 `secret_env_scheme`，SDK 在 start/reset/retry 时把推理 key 加密给 agentSeal 公钥，而不是明文签进 envelope。只有当 `ATTESTOR_SANDBOX_SNAPSHOT` / `ATTESTOR_FRAMEWORKS` 里所有镜像都能读 `SEAL_SECRET_ENV` 时才开启。默认关闭 |
 | `ATTESTOR_PUBLIC_URL` | attestor 自己的外网 URL，注入到 sandbox 容器的 `ATTESTOR_URL`（去掉末尾 `/`）；要让容器能 POST `/provision` 和 `/status` 回来 |
 | `MOCK_SANDBOX` | dev mock 开关；`true` 时不真起容器、只 log |

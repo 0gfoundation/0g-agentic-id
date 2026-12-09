@@ -174,9 +174,10 @@ COMMANDS
                    of your agents still run one (reset them before then).
                    Other commands print a short notice when one is due:
                    weekly, daily in the last 7 days (stderr, terminals only).
-  update           Self-update: compare against the npm registry and
-                   npm install -g the latest (a git-checkout/npm-link copy
-                   is reported, not overwritten). --json only reports.
+  update           Self-update to the CLI version the attestor asks for
+                   (/config cli_latest, when newer and on npm), else npm's
+                   latest; never to an older one (a git-checkout/npm-link
+                   copy is reported, not overwritten). --json only reports.
 
 OPTIONS
   --json           Machine output: stdout carries exactly one

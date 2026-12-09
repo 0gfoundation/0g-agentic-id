@@ -38,10 +38,10 @@ English: [RELEASING.md](RELEASING.md).
 
 1. **合约**（这个版本改了合约时）：通过该环境的 Timelock 排期并执行 beacon 升级（`contracts/UPGRADING.md` §2）。主网要等一天，要提前排期。新地址记进 `contracts/DEPLOYMENT.md` §6。
 2. **信任列表**：在新镜像成为默认之前，通过 Timelock 把新镜像、sealed 和 harness 的哈希加进 TrustRegistry（`contracts/script/TrustRegistryCalls.s.sol`；[`contracts/README.md`](contracts/README.md)）。已经在列表上的哈希会让 `list` 回滚，所以一批里只放新的。
-3. **快照**：把发版的镜像（§3）导入为该环境的沙箱快照。
+3. **快照**：这个版本换了镜像（§3）时，把它导入为该环境的沙箱快照，命名为 `agentdna-base-<镜像 digest 的前 8 位十六进制>`（镜像 `09cf0b57…` → `agentdna-base-09cf0b57`）。镜像没换的版本沿用原来的快照。
 4. **attestor**：
    - 部署新的 attestor 镜像。
-   - 把 `ATTESTOR_FRAMEWORKS` / `ATTESTOR_SANDBOX_SNAPSHOT` 指向新快照。
+   - 第 3 步建了新快照时，把 `ATTESTOR_SANDBOX_SNAPSHOT` 指向它，`ATTESTOR_FRAMEWORKS` 不设（`.env` 里有这一行就删掉）：`0g-harness` 就跑在 `ATTESTOR_SANDBOX_SNAPSHOT` 上。
    - 生成发布记录文件，放到机器上：
 
      ```
@@ -53,7 +53,7 @@ English: [RELEASING.md](RELEASING.md).
      compose 会挂载 `./releases`，并设好 `ATTESTOR_RELEASES_FILE`。
    - 设好 `ATTESTOR_CLI_LATEST`，再写一行 `ATTESTOR_CLI_NOTES`，写明过渡期的结束日期和要 reset。发布通知出现之前的旧版 CLI 只显示这一行。
    - 重启 attestor，并重新确认信任根。
-5. **CLI**：按[发布顺序](sdk/typescript/MIGRATION.zh.md)发布 `@0gfoundation/0g-agentdna` 和它的兼容包。还有网络在跑上一个版本时用 `next` 标签；所有网络都换到这个版本后，再把 `latest` 指过来。
+5. **CLI**：按[发布顺序](sdk/typescript/MIGRATION.zh.md)发布 `@0gfoundation/0g-agentdna` 和它的兼容包。还有网络在跑上一个版本时用 `next` 标签；所有网络都换到这个版本后，再把 `latest` 指过来。npm 上有了 `ATTESTOR_CLI_LATEST` 写的版本后，`0g-agentdna update` 就安装这个版本，不论它的 dist-tag；npm `latest` 更新时装 `latest`。0.6.1 之前的 CLI 装的是 `latest`（见 attestor README 的[发布通知](attestor/README.zh.md#发布通知)）。
 6. **冒烟测试**：reset 一个 agent 到默认版本（不指定快照），然后跑 `attestor/scripts/verify-agent.sh`，看 `/hello`（它会列出已上架的哈希），再聊一句。
 
 ## 5. 过渡期
