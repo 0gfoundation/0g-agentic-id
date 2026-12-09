@@ -3,13 +3,14 @@
  * @description `0g-agentdna update` — self-update the CLI (it ships inside
  * the SDK npm package) to the version the connected attestor asks for.
  *
- * With an attestor URL set (AGENTIC_ATTESTOR_URL or `login`), the target is
- * the attestor's `GET /config` `cli_latest` when that is a valid version,
- * newer than the running one, and published on npm under that exact
- * version. A staged release publishes the new CLI under the `next`
+ * The target is the newer of npm's `latest` and, with an attestor URL set
+ * (AGENTIC_ATTESTOR_URL or `login`), the attestor's `GET /config`
+ * `cli_latest` when that is a valid version published on npm under that
+ * exact version. A staged release publishes the new CLI under the `next`
  * dist-tag while `latest` stays on the version other networks run, so
- * `latest` alone would leave a testnet owner behind. Otherwise the target
- * is the npm registry's `latest`. The CLI never installs an older version.
+ * `latest` alone would leave a testnet owner behind; taking the newer of
+ * the two means one run is enough when `latest` has moved past the
+ * attestor's value. The CLI never installs an older version.
  *
  * A development copy (git checkout / npm link — resolved path outside any
  * node_modules) is never npm-overwritten: the command reports the versions
@@ -55,6 +56,17 @@ export function isSemver(v: string): boolean {
   return SEMVER.test(v);
 }
 
+/** The running version without build metadata (`0.6.0+local` → `0.6.0`),
+ *  which semver ignores in precedence (§10). A local build may carry it;
+ *  a published package never does. */
+export function precedenceVersion(v: string): string {
+  return v.replace(/\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*$/, '');
+}
+
+// npm lookups are bounded like the attestor's, so a stalled registry fails
+// with a message instead of hanging the command.
+const NPM_TIMEOUT_MS = 10_000;
+
 /** Semver precedence (§11): <0 when a is older than b, 0 equal, >0 newer.
  *  Both must pass isSemver. */
 export function compareSemver(a: string, b: string): number {
@@ -88,11 +100,13 @@ export interface UpdateTarget {
 const registry = (name: string, tag: string): string =>
   `https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(tag)}`;
 
-/** The attestor's `cli_latest` when it qualifies; otherwise why not, as one
- *  line for stderr (null when it simply is not newer — nothing to explain). */
+/** The attestor's `cli_latest` when it is a valid version; a newer one also
+ *  has to be on npm (one at or below `current` is never installed, so it is
+ *  taken as it is, for the report). Otherwise why not, as one line for
+ *  stderr. */
 async function attestorTarget(
   name: string, current: string, attestorUrl: string, fetchImpl: typeof fetch,
-): Promise<{ version: string } | { skip: string | null }> {
+): Promise<{ version: string } | { skip: string }> {
   let res: Response;
   try {
     res = await fetchImpl(`${attestorUrl}/config`, { signal: AbortSignal.timeout(5000) });
@@ -105,9 +119,9 @@ async function attestorTarget(
   const asked = typeof cfg.cli_latest === 'string' ? cfg.cli_latest.trim() : '';
   if (!asked) return { skip: `${attestorUrl} names no CLI version` };
   if (!isSemver(asked)) return { skip: `${attestorUrl} names CLI version "${asked}", which is not a valid version` };
-  if (compareSemver(asked, current) <= 0) return { skip: null }; // nothing newer from the attestor
+  if (compareSemver(asked, current) <= 0) return { version: asked }; // not newer: reported, never installed
   try {
-    const res = await fetchImpl(registry(name, asked));
+    const res = await fetchImpl(registry(name, asked), { signal: AbortSignal.timeout(NPM_TIMEOUT_MS) });
     if (res.ok) return { version: asked };
     return { skip: `${attestorUrl} asks for ${asked}, which npm does not have (HTTP ${res.status})` };
   } catch (e) {
@@ -116,9 +130,12 @@ async function attestorTarget(
 }
 
 /**
- * The version to update to: the attestor's `cli_latest` when it is valid,
- * newer than `current` and on npm under `name`; else npm `latest`.
- * Exported for tests (fetch is injected; no network).
+ * The version to compare with and update to: the newer of npm `latest` and
+ * the attestor's `cli_latest` (valid, and on npm under `name` when it is
+ * newer than `current`); the attestor's on a tie. When npm `latest` cannot
+ * be read, the attestor's version alone, if there is one. `current` is
+ * compared without build metadata. Exported for tests (fetch is injected;
+ * no network).
  */
 export async function selectTarget(opts: {
   name: string;
@@ -129,31 +146,58 @@ export async function selectTarget(opts: {
 }): Promise<UpdateTarget> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const notify = opts.notify ?? note;
+  const current = runningVersion(opts.current);
+  let asked: UpdateTarget | null = null;
   if (opts.attestorUrl) {
     notify(`checking the CLI version ${opts.attestorUrl} asks for…`);
-    const t = await attestorTarget(opts.name, opts.current, opts.attestorUrl, fetchImpl);
-    if ('version' in t) return { version: t.version, source: 'attestor', attestorUrl: opts.attestorUrl };
-    if (t.skip) notify(`${t.skip} — using npm latest`);
+    const t = await attestorTarget(opts.name, current, opts.attestorUrl, fetchImpl);
+    if ('version' in t) asked = { version: t.version, source: 'attestor', attestorUrl: opts.attestorUrl };
+    else notify(`${t.skip} — using npm latest`);
   }
   notify(`checking ${opts.name} against the npm registry…`);
-  const res = await fetchImpl(registry(opts.name, 'latest')).catch((e: Error) => {
+  let latest: string;
+  try {
+    latest = await npmLatest(opts.name, fetchImpl);
+  } catch (e) {
+    if (!asked) throw e;
+    notify(`${(e as Error).message} — using the version ${asked.attestorUrl} asks for`);
+    return asked;
+  }
+  if (asked && compareSemver(asked.version, latest) >= 0) return asked;
+  return { version: latest, source: 'npm', attestorUrl: null };
+}
+
+async function npmLatest(name: string, fetchImpl: typeof fetch): Promise<string> {
+  const res = await fetchImpl(registry(name, 'latest'), { signal: AbortSignal.timeout(NPM_TIMEOUT_MS) }).catch((e: Error) => {
     throw new CliError('UNKNOWN', `npm registry unreachable: ${e.message}`, { remedy: 'check network and retry' });
   });
   if (!res.ok) {
-    throw new CliError('UNKNOWN', `npm registry returned HTTP ${res.status} for ${opts.name}`, { remedy: 'retry later' });
+    throw new CliError('UNKNOWN', `npm registry returned HTTP ${res.status} for ${name}`, { remedy: 'retry later' });
   }
-  const latest = ((await res.json()) as { version?: unknown }).version;
+  const latest = ((await res.json().catch(() => ({}))) as { version?: unknown }).version;
   if (typeof latest !== 'string' || !isSemver(latest)) {
     throw new CliError('UNKNOWN', 'npm registry response had no valid version field');
   }
-  return { version: latest, source: 'npm', attestorUrl: null };
+  return latest;
+}
+
+/** The running version as compared: without build metadata, and refused
+ *  with a remedy when it is still not a semver version. */
+function runningVersion(v: string): string {
+  const core = precedenceVersion(v);
+  if (!isSemver(core)) {
+    throw new CliError('UNKNOWN', `the running CLI's version "${v}" is not a semver version`, {
+      remedy: 'reinstall it: npm install -g @0gfoundation/0g-agentdna',
+    });
+  }
+  return core;
 }
 
 export async function run(ctx: CommandContext): Promise<void> {
   const self = selfPackage();
   const target = await selectTarget({ name: self.name, current: self.version, attestorUrl: ctx.env.attestorUrl });
   const latest = target.version;
-  const cmp = compareSemver(self.version, latest); // <0 behind, 0 equal, >0 ahead
+  const cmp = compareSemver(precedenceVersion(self.version), latest); // <0 behind, 0 equal, >0 ahead
   const from = target.source === 'attestor' ? `the version ${target.attestorUrl} asks for` : 'npm latest';
 
   const dev = !self.dir.includes('node_modules');
@@ -161,7 +205,7 @@ export async function run(ctx: CommandContext): Promise<void> {
   if (cmp >= 0) {
     if (ctx.json) { emitOk(report); return; }
     if (cmp === 0) print(`up to date — ${self.name} ${self.version}`);
-    else print(`up to date — running ${self.version}, newer than npm latest ${latest}`);
+    else print(`up to date — running ${self.version}, newer than ${from} ${latest}`);
     return;
   }
   if (dev) {

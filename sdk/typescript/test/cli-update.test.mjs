@@ -1,7 +1,8 @@
 /**
- * `0g-agentdna update` picks its target: the connected attestor's
- * /config cli_latest when it is valid, newer and on npm under that exact
- * version; otherwise npm `latest`; never an older version. fetch is
+ * `0g-agentdna update` picks its target: the newer of npm `latest` and the
+ * connected attestor's /config cli_latest (valid, and on npm under that
+ * exact version when it is newer than the running one); never an older
+ * version. fetch is
  * injected (unit tests) or replaced through --require (the spawned CLI);
  * nothing here reaches the network, and every spawned CLI gets an empty
  * XDG_CONFIG_HOME so the real config can never be read or written.
@@ -15,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { compareSemver, isSemver, selectTarget } from '../dist/cli/commands/update.js';
+import { compareSemver, isSemver, precedenceVersion, selectTarget } from '../dist/cli/commands/update.js';
 
 const sdk = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PKG = '@0gfoundation/0g-agentdna';
@@ -53,20 +54,35 @@ test('attestor asks for a newer version that npm has: install exactly that one',
     [LATEST_URL]: json({ version: '0.5.3' }),
   });
   assert.deepEqual(target, { version: '0.6.0', source: 'attestor', attestorUrl: ATTESTOR });
-  assert.deepEqual(calls, [`${ATTESTOR}/config`, versionUrl('0.6.0')], 'npm latest is not consulted');
+  assert.deepEqual(calls, [`${ATTESTOR}/config`, versionUrl('0.6.0'), LATEST_URL]);
 });
 
-test('attestor asks for the running or an older version: npm latest decides', async () => {
+test('npm latest past the attestor\'s version: one run reaches latest', async () => {
+  const { target } = await pick('0.5.3', {
+    [`${ATTESTOR}/config`]: json({ cli_latest: '0.6.0' }),
+    [versionUrl('0.6.0')]: json({ version: '0.6.0' }),
+    [LATEST_URL]: json({ version: '0.6.1' }),
+  });
+  assert.deepEqual(target, { version: '0.6.1', source: 'npm', attestorUrl: null });
+  const tie = await pick('0.5.3', {
+    [`${ATTESTOR}/config`]: json({ cli_latest: '0.6.0' }),
+    [versionUrl('0.6.0')]: json({ version: '0.6.0' }),
+    [LATEST_URL]: json({ version: '0.6.0' }),
+  });
+  assert.deepEqual(tie.target, { version: '0.6.0', source: 'attestor', attestorUrl: ATTESTOR }, 'a tie names the attestor');
+});
+
+test('attestor asks for the running or an older version: reported, never looked up', async () => {
+  // a testnet owner on 0.6.0 while npm latest is 0.5.3: the report names 0.6.0, not 0.5.3
   for (const asked of ['0.6.0', '0.5.3']) {
     const { target, calls, notes } = await pick('0.6.0', {
       [`${ATTESTOR}/config`]: json({ cli_latest: asked }),
       [LATEST_URL]: json({ version: '0.5.3' }),
     });
-    assert.deepEqual(target, { version: '0.5.3', source: 'npm', attestorUrl: null }, asked);
+    assert.deepEqual(target, { version: asked, source: 'attestor', attestorUrl: ATTESTOR }, asked);
     assert.deepEqual(calls, [`${ATTESTOR}/config`, LATEST_URL], `${asked}: no exact-version lookup`);
     assert.ok(!notes.some((n) => n.includes('using npm latest')), `${asked}: nothing to explain`);
   }
-  // npm latest newer than what the attestor names is still taken (today's behaviour).
   const { target } = await pick('0.5.3', {
     [`${ATTESTOR}/config`]: json({ cli_latest: '0.5.3' }),
     [LATEST_URL]: json({ version: '0.6.0' }),
@@ -122,6 +138,42 @@ test('npm latest unreachable or malformed is an error, as before', async () => {
   await assert.rejects(pick('0.5.3', { [LATEST_URL]: new Error('getaddrinfo ENOTFOUND') }, null), /npm registry unreachable/);
   await assert.rejects(pick('0.5.3', { [LATEST_URL]: json({}, 503) }, null), /HTTP 503/);
   await assert.rejects(pick('0.5.3', { [LATEST_URL]: json({ version: 'nope' }) }, null), /no valid version/);
+  await assert.rejects(pick('0.5.3', { [LATEST_URL]: () => new Response('<html>', { status: 200 }) }, null), /no valid version/);
+});
+
+test('npm latest unreachable but the attestor\'s newer version is on npm: that version, with one note', async () => {
+  const { target, notes } = await pick('0.5.3', {
+    [`${ATTESTOR}/config`]: json({ cli_latest: '0.6.0' }),
+    [versionUrl('0.6.0')]: json({ version: '0.6.0' }),
+    [LATEST_URL]: new Error('The operation was aborted due to timeout'),
+  });
+  assert.deepEqual(target, { version: '0.6.0', source: 'attestor', attestorUrl: ATTESTOR });
+  assert.match(notes.join('\n'), /npm registry unreachable: .*timeout — using the version https:\/\/attestor\.example asks for/);
+});
+
+test('npm lookups carry a timeout', async () => {
+  const signals = [];
+  await selectTarget({
+    name: PKG, current: '0.5.3', attestorUrl: ATTESTOR, notify: () => {},
+    fetchImpl: async (url, init) => {
+      signals.push([String(url), init?.signal instanceof AbortSignal]);
+      if (String(url) === `${ATTESTOR}/config`) return new Response(JSON.stringify({ cli_latest: '0.6.0' }));
+      return new Response(JSON.stringify({ version: '0.6.0' }));
+    },
+  });
+  assert.deepEqual(signals, [[`${ATTESTOR}/config`, true], [versionUrl('0.6.0'), true], [LATEST_URL, true]]);
+});
+
+test('a running version with build metadata compares without it; one that is not semver is refused', async () => {
+  const { target } = await pick('0.5.3+local', {
+    [`${ATTESTOR}/config`]: json({ cli_latest: '0.6.0' }),
+    [versionUrl('0.6.0')]: json({ version: '0.6.0' }),
+    [LATEST_URL]: json({ version: '0.5.3' }),
+  });
+  assert.deepEqual(target, { version: '0.6.0', source: 'attestor', attestorUrl: ATTESTOR });
+  assert.equal(precedenceVersion('0.6.0+git.abc'), '0.6.0');
+  assert.equal(precedenceVersion('0.6.0-rc.1'), '0.6.0-rc.1');
+  await assert.rejects(pick('dev', { [LATEST_URL]: json({ version: '0.5.3' }) }, null), /running CLI's version "dev" is not a semver version/);
 });
 
 test('semver: validity and precedence, pre-releases included', () => {
@@ -158,6 +210,7 @@ test('update --json names the attestor as the source and keeps its fields', () =
       url = String(url);
       if (url === '${ATTESTOR}/config') return new Response(JSON.stringify({ cli_latest: '${next}' }), { status: 200 });
       if (url === '${versionUrl(next)}') return new Response(JSON.stringify({ version: '${next}' }), { status: 200 });
+      if (url === '${LATEST_URL}') return new Response(JSON.stringify({ version: '${version}' }), { status: 200 });
       throw new Error('unexpected fetch ' + url);
     };
   `, { AGENTIC_ATTESTOR_URL: `${ATTESTOR}/` });

@@ -14,7 +14,7 @@ loses `(unreleased)` when the version ships.
 
 ## 0.6.1 (unreleased)
 
-- `0g-agentdna update` installs the CLI version the attestor you use asks for (`GET /config` `cli_latest`) once that version is on npm, so on a network that moves first it no longer stops at npm's `latest`. Without an attestor, or when its version is not on npm, it takes `latest` as before; it never installs an older version. `update --json` adds `source` and `attestorUrl`.
+- `0g-agentdna update` installs the newer of the CLI version the attestor you use asks for (`GET /config` `cli_latest`, once that version is on npm) and npm's `latest`, so on a network that moves first it no longer stops at npm's `latest`. Without an attestor, or when its version is not on npm, it takes `latest` as before; it never installs an older version. `update --json` adds `source` and `attestorUrl`.
 
 ## 0.6.0
 

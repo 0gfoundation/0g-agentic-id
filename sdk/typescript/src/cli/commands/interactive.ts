@@ -35,6 +35,7 @@ import { run as doctorCommand } from './doctor';
 import { run as statusCommand } from './status';
 import { run as providersCommand } from './providers';
 import { run as releasesCommand } from './releases';
+import { compareSemver, isSemver, precedenceVersion } from './update';
 import { dueReleaseNotice } from '../releaseNotice';
 import { loadKey, saveKey, normalizeKey, saveApiKey, loadConfig, saveConfig, configPaths } from '../config';
 import { parseAgentRef, refMatchesSeal, type AgentRef } from '../ref';
@@ -88,10 +89,11 @@ function moneyBlock(prepaidWei: bigint | null, eff: EffBalance | null, effErr: s
 }
 
 /** Once-a-day update hint, driven by the attestor's /config (cli_latest +
- *  cli_notes — operator-set per release). Deliberately minimal: no npm, no
- *  semver lib (numeric dot-compare), silent on any failure. `0g-agentdna
- *  update` installs this same cli_latest once it is on npm, whatever its
- *  dist-tag (update.ts), so the hint names that command. Returns the
+ *  cli_notes — operator-set per release). Deliberately minimal: no npm,
+ *  silent on any failure. It reads versions as `update` does (update.ts:
+ *  strict semver, the running version without build metadata), so a value
+ *  `update` would refuse ("v0.6.1") gives no hint; `update` installs
+ *  cli_latest once it is on npm, so the hint names that command. Returns the
  *  lines to print and `shown()` to call once they are printed, so a hint
  *  that comes too late for the banner is neither printed nor counted. */
 async function updateHint(attestorUrl?: string): Promise<{ lines: string[]; shown: () => void } | null> {
@@ -100,10 +102,11 @@ async function updateHint(attestorUrl?: string): Promise<{ lines: string[]; show
     const cfg = (await (await fetch(`${attestorUrl}/config`, { signal: AbortSignal.timeout(4000) })).json()) as {
       cli_latest?: string; cli_notes?: string;
     };
-    const latest = cfg.cli_latest?.trim();
-    if (!latest) return null;
+    const latest = typeof cfg.cli_latest === 'string' ? cfg.cli_latest.trim() : '';
+    if (!isSemver(latest)) return null;
     const mine = SDK_VERSION;
-    if (compareVersions(mine, latest) >= 0) return null;
+    const core = precedenceVersion(mine);
+    if (!isSemver(core) || compareSemver(core, latest) >= 0) return null;
     // once per (day, latest)
     const stamp = join(configPaths().dir, 'update-hint.json');
     const today = new Date().toISOString().slice(0, 10);

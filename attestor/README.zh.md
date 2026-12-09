@@ -184,7 +184,7 @@ dev 上通过发布测试计划的那几个：记下它们的 digest，并且只
 - 解析不了或被删掉的文件会记日志，继续用上一份有效内容；要撤回全部通知，写入 `{"releases": []}`。
 - owner 在三个地方看到：CLI（每周一次，最后 7 天每天一次，列出要 reset 的 agent）、`GET /deployments` 的 owner 视图（`migrate`）、attestor 能发邮件时的邮件（发布时一封，每个过渡期最后 7 天一封）。邮件只发给 agent 链上的当前 owner；发送失败的，下一次每小时检查时重发。
 - 发布通知出现之前的旧版 CLI 看不到上面这些，只会显示升级提示（`ATTESTOR_CLI_LATEST`、`ATTESTOR_CLI_NOTES`，每天一次）。所以同一次发版要把两者都设好，`ATTESTOR_CLI_NOTES` 那一句写明过渡期的结束日期和要 reset，例如：`AgentDNA 0.5.0: run 0g-agentdna update; agents on 0.4 images keep running until 2026-12-20, reset them before then`。邮件不受 CLI 版本影响。
-- npm 上有了 `ATTESTOR_CLI_LATEST` 写的那个确切版本后，`0g-agentdna update` 就安装它，不论它的 dist-tag，所以升级提示和 `update` 一致。0.6.1 之前的 CLI 装的是 npm 的 `latest`：`latest` 还指向上一个版本时（[RELEASING.zh.md](../RELEASING.zh.md) §4 里的 `next` dist-tag），`ATTESTOR_CLI_NOTES` 那一句要让 owner 执行 `npm install -g @0gfoundation/0g-agentdna@next`。
+- npm 上有了 `ATTESTOR_CLI_LATEST` 写的那个确切版本后，`0g-agentdna update` 就安装它，不论它的 dist-tag；npm `latest` 更新时装 `latest`。`ATTESTOR_CLI_LATEST` 是合法版本号且比 CLI 新时，attestor 重启后升级提示就会显示它；`update` 要等 npm 上有了才装。0.6.1 之前的 CLI 装的是 npm 的 `latest`：`latest` 还指向上一个版本时（[RELEASING.zh.md](../RELEASING.zh.md) §4 里的 `next` dist-tag），`ATTESTOR_CLI_NOTES` 那一句要让 owner 执行 `npm install -g @0gfoundation/0g-agentdna@<版本号>`，写确切版本（`next` 是所有网络共用的，可能已经超过这个网络的版本）。
 - sealed 程序和官方 harness 包不用写条目：旧版本下架后，agent 会自己切到已上架的最新版本。
 - 镜像下架后，还在用它的 agent 继续运行，直到容器下次启动；那次启动的 provision 被拒，原因是 `recorded image_hash not in validFrameworkHashes: the image was retired; reset required`，owner 会看到这个失败原因。
 

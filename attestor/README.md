@@ -287,11 +287,15 @@ The generated file:
   0g-agentdna update; agents on 0.4 images keep running until 2026-12-20,
   reset them before then`. Email reaches owners whatever their CLI version.
 - `0g-agentdna update` installs the version `ATTESTOR_CLI_LATEST` names once
-  that exact version is on npm, whatever its dist-tag, so the update hint and
-  `update` agree. A CLI before 0.6.1 installs npm `latest` instead: while
-  `latest` still names the previous version (the `next` dist-tag of
-  [RELEASING.md](../RELEASING.md) §4), the `ATTESTOR_CLI_NOTES` line tells
-  owners to run `npm install -g @0gfoundation/0g-agentdna@next`.
+  that exact version is on npm, whatever its dist-tag, or npm `latest` when
+  that is newer. The update hint shows `ATTESTOR_CLI_LATEST` when it is a
+  valid version newer than the CLI, from the attestor's restart on; `update`
+  installs it only once it is on npm. A CLI before 0.6.1 installs npm
+  `latest` instead: while `latest` still names the previous version (the
+  `next` dist-tag of [RELEASING.md](../RELEASING.md) §4), the
+  `ATTESTOR_CLI_NOTES` line tells owners to run
+  `npm install -g @0gfoundation/0g-agentdna@<version>` with the exact
+  version (`next` is shared by every network and can move past this one's).
 - The sealed program and the official harness package need no entry: agents
   switch to the newest listed version by themselves when the old one is
   delisted.
