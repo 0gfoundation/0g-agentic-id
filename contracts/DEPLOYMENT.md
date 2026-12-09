@@ -441,6 +441,8 @@ constructor argument. Browser
 > **2026-11-24** (§7). Mainnet took AgenticID 1.4.0 with TrustRegistry 1.1.0,
 > VerifiedFeedbackRegistry 1.3.0 and FeedbackBatcher v5 on **2026-11-28**
 > (§6.2m, read back on chain the same day; its lists re-read **2026-11-30**).
+> Mainnet took CloneGate 1.2.0 and the AgentDNA 0.6.0 lists on **2026-12-09**
+> (§6.2m, read back on chain the same day).
 >
 > **Three canonical-bound environments run in parallel** — pick the set by env
 > (attestor `/config` values as of 2026-10-19):
@@ -639,8 +641,8 @@ which mainnet-checklist items are satisfied and which remain.
 | TrustRegistry impl / beacon | `0x98cCfb9cde41A5Cd7D8aB5da0C24aaFE25C200b0` (1.1.0, deploy `0x1b2a5f2a84fcab9a6f9f9ebaf3a800c53a41124eab9c7a1201ec75fd4d117f2c`) / `0x8B9231605eab105E38B0dd970aEbD43d16d976FD` (owned by the Timelock; deploy `0x8095c551f247f2711e4aeac07fc0c2f3f22863d52b554713afdfb28ffddd9e31`) |
 | VerifiedFeedback proxy | `0x666391a61f3980bF942CE8C3CC8DfD7f2F7b2f4C` (**1.3.0**, beacon-upgraded 2026-11-28 in the same batch as AgenticID 1.4.0, upgrade block 51673123; 1.2.0 on 2026-11-02, **upgrade block 49064412** — it had emitted no log before that block, so there are no pre-cut marks, §7; anchors canonical rep `0x8004BAa1…9b63`) |
 | VerifiedFeedback impl / beacon | `0x7814aEAa428d35c256e64FA2Ba8156fcC2D71bab` (1.3.0, deploy `0x9bb5ee4e22581b331439491f339dd255ec689f79dc35f3fc3e53745a8851753a`; previous: 1.2.0 `0xe8625870DB276850Ab150f772a77e5f3f229D79e`, 1.1.0 `0x2943075CcC8123Ce31c1f7c8950Ac4371144FD31`) / `0x1C23A210806568bf0815c3289E56719325c36827` |
-| CloneGate proxy | `0x1d33086b367a9dF4b4f4d7A29b35fC1187380303` (**1.1.0**, beacon-upgraded 2026-11-02, §7; a trusted attestor of AgenticID, bound to the attestor app, below) |
-| CloneGate impl / beacon | `0xf8f018E6a09b00EfA6B9f6810a4b3AFd20591034` (previous: 1.0.1 `0xfb7617A73eDc3C0a20B36e5744bb4fbED70A4E29`) / `0x941fAb5f87799F7EA60427a216A6386207CEc186` |
+| CloneGate proxy | `0x1d33086b367a9dF4b4f4d7A29b35fC1187380303` (**1.2.0**, beacon-upgraded 2026-12-09 04:24 UTC in the Timelock batch that listed AgenticID 0.6.0: `scheduleBatch` by the vault 2026-12-07 16:31 UTC, tx `0xb58b1d118c5ba787c478e1478602fe1335163a7c67bdd60ac8553fb2141e8b4b`, block 52591090; `executeBatch` tx `0x26e79b756ce94217fb619d87af46b34947dfefdc6db5d6ea570e3e5a280d7307`, block 52721131; 1.1.0 on 2026-11-02, §7; a trusted attestor of AgenticID, bound to the attestor app, below) |
+| CloneGate impl / beacon | `0x8BAD8321F1Ce097290F6eFD3e6c8801d67C55293` (1.2.0, created 2026-12-07 by `0x9C58…80Bb`, tx `0x7c88cca59b7b8ba8b0fb894f09bda24a14e631c59607bba0928a97221b3f70ad`, block 52585230; no constructor arguments; runtime code identical to dev's and test's impl `0x4FE2…1a98`, code hash `0x2431c20225570abdce1e69ec0e26061490f3d854de19aec1f625a80df822b303`; previous: 1.1.0 `0xf8f018E6a09b00EfA6B9f6810a4b3AFd20591034`, 1.0.1 `0xfb7617A73eDc3C0a20B36e5744bb4fbED70A4E29`) / `0x941fAb5f87799F7EA60427a216A6386207CEc186` |
 | StandardCloneAuthorizer | `0xEa7C23874a7530C9dd42c6C2CDAa52Eab0E19FF9` |
 | FeedbackBatcher (no beacon) | `0x6dB5A2a9fe908FA3E83fD8d66aE1DCa6A510f794` (v5, deploy `0x765eabae2281942e2b081e2b0a088ff60274fef74587f7e7e4b9197f062e3e66`; the attestor names it since 2026-11-30; previous: v4 `0x8FbB46AeDc21e1f5CD853d014F47642Fa65d80B8`) |
 | TEEDataVerifier proxy | `0x6867b17d0092E8d497D1b5110484138285E4D1B2` (**1.2.0**, beacon-upgraded 2026-11-02, §7) |
@@ -662,7 +664,7 @@ testnet's apart from its immutables, and all six are verified on chainscan
 (2026-11-30, `script/verify.sh` for the three proxies' stacks; the batcher
 with the same helper).
 
-**TrustRegistry lists (read on chain 2026-11-30).** One vault `multicall` on
+**TrustRegistry lists (read on chain 2026-12-09).** One vault `multicall` on
 2026-11-24 (tx `0xf01bfc45810119fea6d947dafe8f5a348680e16bd88b3c3ddce02201a2eb297c`,
 block 51234018) ran `MigrateTrust.s.sol` with `IMAGES` = the four 0.4 images
 (openclaw `0x287c697e…26c1fa`, hermes `0x84fbfa11…4fdb88`, prime-agent
@@ -685,6 +687,23 @@ by the vault on 2026-11-28 14:08 UTC (tx
 `0x51dcccbf…`, `0x09b6cfd2…`, `0x7b2c5a8d…`, `0x9e0cebe3…`, `0xa77fdea3…`,
 `0xe91d01b8…`) are not listed: a container on one fails `/provision` until
 its owner resets it.
+
+The AgentDNA 0.6.0 batch (the CloneGate upgrade above, same operation) ran one
+`multicall` listing image `0x09cf0b57…8be307` (0g-harness), sealed
+`0x6fdcddc1…f7f19a` (0.6.0), sealed `0xf648238d…380608` (0.6.0 with the
+failed-first-boot retry, listed last so it is latest) and harness
+`0x41d31538…7bf764`. The registry now lists nine image hashes (the four 0.4,
+the four 0.5.0 and `0x09cf0b57…`, latest), four sealed (latest
+`0xf648238d…380608`) and three harness (latest `0x41d31538…7bf764`).
+
+**Attestor (2026-12-09).** `agentdna.0g.ai` runs attestor 0.6.0 (image
+`0g-agentic-id@sha256:24b724df2ab1caa0be7c863a4e34c4135000c24f894de903635da9e7c84cf0ea`)
+since 04:31 UTC: sandbox snapshot `agentdna-base-09cf0b57`, 0g-harness its
+only framework (`ATTESTOR_FRAMEWORKS` unset), `cli_latest` 0.6.0. Its
+release file serves 0.6.0 from 04:50 UTC (`releases/mainnet.json`): the
+four 0.5.0 images migrate until 2027-01-08 09:00 UTC. The restart changed
+the attestor's node record on the TappRegistry, so every owner
+acknowledges the attestor app again (`ack`).
 
 **Trusted attestors (set on AgenticID 1.3.0, read on chain 2026-11-03; in
 the TrustRegistry since 2026-11-24, which AgenticID 1.4.0 reads since
@@ -728,8 +747,9 @@ vault (`removeTrustedAttestor`, tx
 
 Current impl versions (`VERSION()` on every proxy and
 `beacon.implementation()` on every beacon read on chain 2026-11-24 on all
-three environments, mainnet again on 2026-11-28; the date is when that
-version's beacon upgrade executed, or when the proxy was deployed at it):
+three environments, mainnet again on 2026-11-28, CloneGate on all three on
+2026-12-09; the date is when that version's beacon upgrade executed, or when
+the proxy was deployed at it):
 
 | Contract | dev VERSION | test VERSION | mainnet VERSION |
 |---|---|---|---|
@@ -738,7 +758,7 @@ version's beacon upgrade executed, or when the proxy was deployed at it):
 | TEEDataVerifier | **1.2.0** (2026-10-21) | **1.2.0** (2026-10-23) | **1.2.0** (2026-11-02) |
 | AgenticIDReputationRegistry (deprecated) | **1.2.0**, paused | **1.2.0**, paused | — (not deployed) |
 | VerifiedFeedbackRegistry | **1.3.0** (2026-11-12) | **1.3.0** (2026-11-19) | **1.3.0** (2026-11-28) |
-| CloneGate | **1.1.0** (2026-10-21) | **1.1.0** (2026-10-23) | **1.1.0** (2026-11-02) |
+| CloneGate | **1.2.0** (2026-12-01) | **1.2.0** (2026-12-06) | **1.2.0** (2026-12-09) |
 
 > All three environments run the source's AgenticID **1.4.0** with
 > TrustRegistry **1.1.0** (AgenticID's `trustRegistry()`: dev `0x71b4…5b17`,
@@ -747,7 +767,7 @@ version's beacon upgrade executed, or when the proxy was deployed at it):
 > 2026-11-12 (TrustRegistry 1.1.0 since 2026-11-13), test since 2026-11-19,
 > mainnet since 2026-11-28 (from AgenticID 1.3.0 and VerifiedFeedbackRegistry
 > 1.2.0, reached there on 2026-11-02 with AgenticID straight from 1.1.0).
-> All three run TEEDataVerifier **1.2.0**; CloneGate **1.2.0** on dev and test (one impl, `0x4FE2…1a98`; test since 2026-12-06), **1.1.0** on mainnet. Each
+> All three run TEEDataVerifier **1.2.0** and CloneGate **1.2.0** (dev and test one impl, `0x4FE2…1a98`, dev since 2026-12-01, test since 2026-12-06; mainnet its own impl `0x8BAD…5293` with the same runtime code, since 2026-12-09). Each
 > environment has its own impls (dev
 > and test deployed separately on the same chain). The 1.2.0 / 1.1.0 impls
 > are solc 0.8.24 builds (optimizer runs 200, via-IR — the `foundry.toml` of
@@ -769,7 +789,7 @@ version's beacon upgrade executed, or when the proxy was deployed at it):
 
 Changelog:
 
-- **CloneGate 1.2.0 (dev; test since 2026-12-06; mainnet not yet) + StandardCloneAuthorizer 1.1.0 (source
+- **CloneGate 1.2.0 (dev since 2026-12-01, test since 2026-12-06, mainnet since 2026-12-09) + StandardCloneAuthorizer 1.1.0 (source
   only)** — one clone path and the upstream-merge verdict
   ([`docs/clone-merge.md`](../docs/clone-merge.md)). CloneGate: `cloneFrom`
   allows a `caller` who is the source's current owner without consulting the
@@ -1302,8 +1322,11 @@ Changelog:
   - **Done — AgenticID 1.4.0, TrustRegistry 1.1.0 (owner the Timelock,
     guardian the vault), VerifiedFeedbackRegistry 1.3.0, FeedbackBatcher v5**
     (2026-11-28; §6.2m): the 1.2-era and older image hashes were dropped by
-    the migration. Left: delist the four 0.4 images once their transition
-    period ends (2027-01-04 09:00 UTC, `releases/mainnet.json`).
+    the migration.
+  - **Done — CloneGate 1.2.0 and the AgentDNA 0.6.0 lists** (2026-12-09;
+    §6.2m). Left: delist the four 0.4 images once their transition period
+    ends (2027-01-04 09:00 UTC) and the four 0.5.0 images once theirs ends
+    (2027-01-08 09:00 UTC; both in `releases/mainnet.json`).
   - **Recommended (not verifiable from chain):** a Fordefi approval policy
     that requires a human quorum for any vault transaction targeting the
     governance contracts (AgenticID / VerifiedFeedbackRegistry /
