@@ -263,3 +263,18 @@ func (m *Manager) QueuedExperiences() int {
 	defer m.experiences.mu.Unlock()
 	return len(m.experiences.items)
 }
+
+// validSkillName is a skill directory's name as a report may name it: no
+// path, no hidden entry, no padding.
+func validSkillName(name string) bool {
+	return name != "" && len(name) <= 128 && utf8.ValidString(name) && !strings.HasPrefix(name, ".") &&
+		!strings.ContainsAny(name, "/\\\x00") && name == strings.TrimSpace(name)
+}
+
+// clip cuts s to max bytes (on a rune boundary) with an ellipsis.
+func clip(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return strings.ToValidUTF8(s[:max], "") + "…"
+}

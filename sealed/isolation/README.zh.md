@@ -62,30 +62,6 @@ EAGAIN，2026-11-13）。launcher 在切换身份之后设置全部 rlimit。
   启动服务的方式）的 nice 19 忙循环在 4 秒内分到的 CPU 和 nice 0 的一样多（比值 1.056）：在那里
   nice 19 不能让服务进程让出沙箱的 CPU。
 
-## 技能插件
-
-owner Harness 的技能插件用同一个启动器和监视器运行（`internal/servicehost/skillplugins.go`；
-格式见 0g-harness 的 `docs/SKILL_PLUGINS.zh.md`）。和托管服务不同的地方：
-
-- **程序。** 用镜像里的 Node，运行当前 Harness 包里的运行器（`src/skill-plugin-runner.mjs`，
-  插件运行期间这个包被钉住），运行对象是 sealed 在加载时复制的插件目录。副本归 root 所有，
-  对这个身份只读。插件目录里有链接或特殊文件、超过 64 个文件、文件和目录合计超过 128 个，
-  或超过 1 MiB 的，一律拒绝；同一时间只有一次加载或试加载读取目录。
-- **没有 socket。** 没有出站代理、没有模型通道、没有 agent 数据，也没有 run 目录。唯一可写的
-  是一个私有 `TMPDIR`（64 MiB）。
-- **限额。** 16 个进程和线程（占进程预算的份额），8 GiB 虚拟内存，128 MiB 常驻内存，64 个描述符。
-  所有调用方和试加载合计最多同时运行 4 个插件进程，每个调用方最多 4 个：最多占 32 个 worker
-  名额中的 4 个、512 MiB 常驻内存，所以在一次性请求的 16 个名额之外，execution 始终有名额。
-- **只能经 sealed 访问。** Harness 通过签名 socket（`/skill-plugins`）发每次调用；sealed 把它
-  写进进程的 stdin，带回来的只有应答那一行。超时没有应答的调用会停掉这个进程。
-- **生命周期。** 一组插件属于加载它们的进程：它的 PID（`SO_PEERCRED`）和这个进程的启动时间，
-  在接受连接时读取（内核支持时同时取 `SO_PEERPIDFD` 的 pidfd，复用的 PID 不会被当成它）。
-  无法识别对端的连接一律拒绝。这个进程结束后 5 秒内 sealed 停掉这组插件；sealed 自己停止时
-  也停掉所有插件。
-- **试加载。** `/skill-plugins` 的 `trial` 动作按 Harness 技能提案将要安装的样子启动一个插件
-  （`~/.skill-proposals/<id>/frozen/<skill>/plugin`，见 0g-harness 的 `docs/SKILL_PROPOSALS.zh.md`），
-  规则相同，等到它的就绪行后停掉。
-
 ## 雇主任务的经验
 
 读取 agent 技能（`agent_data.skills`）的 release，其临时 worker 的 run 目录里多一个 socket：
@@ -112,5 +88,3 @@ owner Harness 的技能插件用同一个启动器和监视器运行（`internal
 `SEALED_SERVICE_TESTS=1 SEALED_ISOLATION_EXPECT=supported go test ./internal/servicehost`，
 以 root 在带六项 capability 和 Docker 默认 seccomp 的容器里、在 Landlock ABI 6 及以上的内核上运行
 （dev runner）。在没有 Landlock 的内核上，`SEALED_ISOLATION_EXPECT=unsupported` 检查接纳会明确拒绝。
-镜像里有 `node` 时，同一次运行还检查技能插件的限制（`TestSkillPluginConfined`）；没有 Landlock 时，
-插件加载回答 `unavailable`（`TestSkillPluginUnsupportedProvider`）。

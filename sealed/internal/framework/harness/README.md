@@ -157,20 +157,18 @@ set to run (`../../LAYERS.md` §5.3). A boot keeps the persona
 its last commit, as long as the chain still holds what this container last
 committed (`../../LAYERS.md` §3).
 
-A skill may keep a plugin (`skills/<name>/plugin/`), which the harness calls
-when a turn is about to end and around tool calls. The harness has sealed run it (`/skill-plugins`
-on the sign socket): sealed reads the plugin from the adapter's `SkillsDir()`
-and runs it at a service identity with no socket
-(`../../../isolation/README.md`, *Skill plugins*). The plugin directory is
-part of its skill's entry in the `skills/` role, so it is committed, cloned
-and merged with the skill.
+A skill may keep a plugin (`skills/<name>/plugin/index.mjs`, a cordis plugin),
+which the harness loads into its own process as DSH loads a plugin
+(0g-harness `docs/SKILL_PLUGINS.md`); sealed has no part in running it. The
+plugin directory is part of its skill's entry in the `skills/` role, so it is
+committed, cloned and merged with the skill.
 
 Skill proposals (0g-harness `docs/SKILL_PROPOSALS.md`): the harness takes the
 reports of hired jobs that ran on the agent's skills (`/skill-experiences` on
 the sign socket), and from them drafts a change to the skills in a task of its
-own, working in a copy under `SkillProposalsDir()` (`~/.skill-proposals/<id>/`,
-container-local, never tracked); sealed trial-loads each proposed plugin from
-the proposal's frozen copy (`/skill-plugins` action `trial`). The owner reviews,
+own, working in a copy under `~/.skill-proposals/<id>/` (container-local,
+never tracked); the harness trial-loads each proposed plugin from the
+proposal's frozen copy. The owner reviews,
 applies, refuses or reverts a proposal on `/v1/proposals` (kind `proposals`);
 an applied change is an ordinary edit of `skills/`, committed by the watcher.
 

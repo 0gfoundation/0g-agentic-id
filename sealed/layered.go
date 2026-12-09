@@ -709,25 +709,6 @@ func harnessDirOf(hash string) string {
 	return layers.HarnessDir(hash)
 }
 
-// acquirePluginRuntime pins the package the harness process runs now. A skill
-// plugin runs that package's runner: it is the running Harness's own code
-// path, so it follows whichever package runs, as the Harness itself does
-// (service jobs, below, require a fresh listing instead).
-func (l *layeredRuntime) acquirePluginRuntime(h framework.LayeredRuntime) (servicehost.RuntimeLease, error) {
-	if l == nil || h == nil {
-		return servicehost.RuntimeLease{}, fmt.Errorf("%w: skill plugins require the layered runtime", servicehost.ErrIsolationUnavailable)
-	}
-	hash := h.HarnessHash()
-	if _, ok := layers.ParseHash(hash); !ok {
-		return servicehost.RuntimeLease{}, fmt.Errorf("the harness is not running")
-	}
-	release, err := layers.PinHarness(hash)
-	if err != nil {
-		return servicehost.RuntimeLease{}, err
-	}
-	return servicehost.RuntimeLease{Hash: hash, Dir: layers.HarnessDir(hash), Release: release}, nil
-}
-
 // acquireServiceRuntime is stricter than the owner's availability fallback:
 // new jobs require a fresh positive listing, even if the owner is still running
 // an unlisted package because no replacement is available.

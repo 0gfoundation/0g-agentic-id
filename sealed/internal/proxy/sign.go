@@ -26,8 +26,9 @@
 //	POST     /harness/restart     restart the harness (restart.go) — signs nothing
 //	GET      /environment         the sandbox's resource limits and use, and the
 //	                              provider's notices (environment.go) — signs nothing
-//	GET/POST /skill-plugins       the Harness's skill plugins, run confined
-//	                              (skillplugins.go) — signs nothing
+//	GET/POST /skill-experiences   reports of hirers' jobs on the agent's skills,
+//	                              for the Harness's skill proposals
+//	                              (experiences.go) — signs nothing
 //	POST     /mcp                 these routes as MCP tools (signtools.go) — signs only
 //	                              through the three routes above; served only for an
 //	                              adapter that declares framework.RuntimeTools
@@ -127,10 +128,7 @@ func (s *Server) ListenInternal(sockPath string) {
 		logger.Logf("OK   sign socket listening at unix://%s (%s)", sockPath, strings.Join(paths, " | "))
 		// The agent signs as itself only while it belongs to the owner the
 		// container was started for (ownerlock.go).
-		// Each request knows the process that sent it (signConnContext): a
-		// skill plugin set belongs to that process.
-		srv := &http.Server{Handler: s.ownerGate(mux), ConnContext: signConnContext}
-		_ = srv.Serve(l)
+		_ = http.Serve(l, s.ownerGate(mux))
 	}()
 }
 
@@ -155,7 +153,6 @@ func (s *Server) signSocketRoutes() []signRoute {
 		{"/mcp", s.handleSignMCP},
 		{"/service-host", s.handleServiceHost},
 		{"/environment", s.handleEnvironment},
-		{"/skill-plugins", s.handleSkillPlugins},
 		{"/skill-experiences", s.handleSkillExperiences},
 	}
 }

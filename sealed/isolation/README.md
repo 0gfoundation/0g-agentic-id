@@ -81,40 +81,6 @@ flags (2026-11-14):
   much CPU as a nice-0 one over 4 s (ratio 1.056): nice 19 does not make service
   processes yield the sandbox's CPU there.
 
-## Skill plugins
-
-The same launcher and watcher run the owner Harness's skill plugins
-(`internal/servicehost/skillplugins.go`; the format is in 0g-harness
-`docs/SKILL_PLUGINS.md`). What differs from a hosted service:
-
-- **Program.** Node from the image runs the runner of the Harness package that
-  runs now (`src/skill-plugin-runner.mjs`, pinned while the plugin runs) on a
-  copy of the plugin directory that sealed made at the load. The copy is
-  root-owned and read-only to the identity. A plugin directory with a link or a
-  special file, more than 64 files, more than 128 files and directories, or
-  more than 1 MiB is refused; one load or trial reads a directory at a time.
-- **No socket.** No egress proxy, no model route, no agent data, no run
-  directory. The one writable directory is a private `TMPDIR` (64 MiB).
-- **Limits.** 16 processes and threads (its share of the process budget),
-  8 GiB of virtual memory, 128 MiB resident, 64 descriptors. At most 4 plugin
-  processes run at once, every caller and trial together, and at most 4 per
-  caller: they take at most 4 of the 32 worker slots and 512 MiB of resident
-  memory, so executions keep room beside the one-shot requests' 16 slots.
-- **Reached only through sealed.** The Harness sends each call over the sign
-  socket (`/skill-plugins`); sealed writes it to the process's stdin, and the
-  answer line is all that comes back. A call not answered in time stops the
-  process.
-- **Lifecycle.** A plugin set belongs to the process that loaded it: its PID
-  (`SO_PEERCRED`) and that process's start time, read when the connection is
-  accepted (with a `SO_PEERPIDFD` pidfd where the kernel has one, so a reused
-  PID is never taken for it). A connection whose peer cannot be identified is
-  refused. sealed stops the set within 5 s of that process ending, and stops
-  every plugin when it stops itself.
-- **Trial.** `/skill-plugins` action `trial` starts a plugin as a Harness skill
-  proposal would install it (`~/.skill-proposals/<id>/frozen/<skill>/plugin`,
-  0g-harness `docs/SKILL_PROPOSALS.md`) under the same rules, waits for its
-  ready line and stops it.
-
 ## Experiences from hired jobs
 
 A temporary worker of a release that reads the agent's skills
@@ -152,6 +118,3 @@ and it carries this report alone.
 as root, in a container with the six capabilities and Docker's default seccomp
 profile on a kernel with Landlock ABI 6 (the dev runner). On a kernel without
 Landlock, `SEALED_ISOLATION_EXPECT=unsupported` checks that admission fails closed.
-Where the image has `node`, the same run checks a skill plugin's confinement
-(`TestSkillPluginConfined`); without Landlock, its load answers `unavailable`
-(`TestSkillPluginUnsupportedProvider`).

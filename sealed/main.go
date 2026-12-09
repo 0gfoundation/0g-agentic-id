@@ -1055,28 +1055,6 @@ func startAgent(
 		sealedProxy.SetServiceHost(host)
 		sealedStop.add(func(context.Context) { host.Close() })
 		hostedServices = host
-		// Skill plugins: code the agent keeps in a skill, run for the
-		// Harness at a service identity under the same confinement
-		// (servicehost/skillplugins.go).
-		if src, ok := any(adapter).(interface{ SkillsDir() string }); ok && isLayeredRuntime {
-			proposals := ""
-			if pd, ok := any(adapter).(interface{ SkillProposalsDir() string }); ok {
-				proposals = pd.SkillProposalsDir()
-			}
-			plugins, perr := host.SkillPlugins(servicehost.SkillPluginOptions{
-				SkillsDir:    src.SkillsDir(),
-				ProposalsDir: proposals,
-				Runner: func(context.Context) (servicehost.RuntimeLease, error) {
-					return lr.acquirePluginRuntime(harness)
-				},
-			})
-			if perr != nil {
-				logger.Logf("skill plugins unavailable: %v", perr)
-			} else {
-				sealedProxy.SetSkillPlugins(plugins)
-				sealedStop.add(func(context.Context) { plugins.Close() })
-			}
-		}
 	}
 	// The agent's interfaces (backends it registers over the sign socket)
 	// come back after a restart, under the same owner and seal: the list is

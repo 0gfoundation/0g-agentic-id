@@ -330,23 +330,7 @@ func (e DirEntry) Info() (fs.FileInfo, error) { return fileInfo{name: e.name, st
 // ReadDir lists a directory without following links (the directory itself
 // and every component above it must be real directories). Entries are
 // sorted by name; entries removed while listing are left out.
-func ReadDir(path string) ([]DirEntry, error) { return readDir(path, -1) }
-
-// ErrTooManyEntries is ReadDirLimit's error for a directory holding more
-// entries than the caller takes.
-var ErrTooManyEntries = errors.New("too many directory entries")
-
-// ReadDirLimit is ReadDir for a directory that may hold at most max entries:
-// it reads no more than max+1 names and refuses a directory with more
-// (ErrTooManyEntries), so a huge directory costs no more than a small one.
-func ReadDirLimit(path string, max int) ([]DirEntry, error) {
-	if max < 0 {
-		max = 0
-	}
-	return readDir(path, max)
-}
-
-func readDir(path string, max int) ([]DirEntry, error) {
+func ReadDir(path string) ([]DirEntry, error) {
 	if err := checkPath("readdir", path); err != nil {
 		return nil, err
 	}
@@ -360,16 +344,9 @@ func readDir(path string, max int) ([]DirEntry, error) {
 		return nil, pathErr("readdir", path, err)
 	}
 	defer unix.Close(dfd)
-	n := -1
-	if max >= 0 {
-		n = max + 1
-	}
-	names, err := readNames(dfd, n)
+	names, err := readNames(dfd)
 	if err != nil {
 		return nil, pathErr("readdir", path, err)
-	}
-	if max >= 0 && len(names) > max {
-		return nil, pathErr("readdir", path, ErrTooManyEntries)
 	}
 	out := make([]DirEntry, 0, len(names))
 	for _, n := range names {
@@ -387,23 +364,15 @@ func readDir(path string, max int) ([]DirEntry, error) {
 }
 
 // readNames lists the names in an open directory through a duplicate
-// descriptor, leaving dfd open for *at calls: all of them for n < 0, else at
-// most n.
-func readNames(dfd int, n int) ([]string, error) {
+// descriptor, leaving dfd open for *at calls.
+func readNames(dfd int) ([]string, error) {
 	nfd, err := unix.FcntlInt(uintptr(dfd), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
 	f := os.NewFile(uintptr(nfd), "")
 	defer f.Close()
-	if n == 0 {
-		return nil, nil
-	}
-	names, err := f.Readdirnames(n)
-	if n > 0 && err == io.EOF {
-		err = nil
-	}
-	return names, err
+	return f.Readdirnames(-1)
 }
 
 // Lstat stats path without following a link at any component.
@@ -867,7 +836,7 @@ func removeAllAt(rootParent int, rootName, rootFull string) error {
 	for len(stack) > 0 {
 		top := stack[len(stack)-1]
 		if top.names == nil {
-			names, err := readNames(top.fd, -1)
+			names, err := readNames(top.fd)
 			if err != nil {
 				return pathErr("removeall", top.full, err)
 			}
@@ -1195,7 +1164,7 @@ func ownDir(fd int, st *unix.Stat_t, path string, uid, gid uint32, dev uint64, d
 		return pathErr("chown", path, err)
 	}
 	defer unix.Close(dfd)
-	names, err := readNames(dfd, -1)
+	names, err := readNames(dfd)
 	if err != nil {
 		return pathErr("chown", path, err)
 	}

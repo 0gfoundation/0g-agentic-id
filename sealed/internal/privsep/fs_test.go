@@ -1156,25 +1156,3 @@ func TestRemoveAllReentryStaysInTheTree(t *testing.T) {
 		t.Fatalf("outside gained or lost entries: %v", ents)
 	}
 }
-
-// ReadDirLimit reads at most max+1 names and refuses a directory with more.
-func TestReadDirLimit(t *testing.T) {
-	dir := t.TempDir()
-	for _, n := range []string{"a", "b", "c"} {
-		mustWrite(t, filepath.Join(dir, n), n)
-	}
-	ents, err := ReadDirLimit(dir, 3)
-	if err != nil || len(ents) != 3 || ents[0].Name() != "a" {
-		t.Fatalf("limit 3: %v %v", ents, err)
-	}
-	if _, err := ReadDirLimit(dir, 2); !errors.Is(err, ErrTooManyEntries) {
-		t.Fatalf("limit 2: %v", err)
-	}
-	empty := t.TempDir()
-	if ents, err := ReadDirLimit(empty, 0); err != nil || len(ents) != 0 {
-		t.Fatalf("an empty directory at limit 0: %v %v", ents, err)
-	}
-	if _, err := ReadDirLimit(dir, 0); !errors.Is(err, ErrTooManyEntries) {
-		t.Fatalf("limit 0 with entries: %v", err)
-	}
-}

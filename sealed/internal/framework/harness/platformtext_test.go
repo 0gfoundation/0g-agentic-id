@@ -45,11 +45,12 @@ func TestFileDeliveryDistinguishesCopiesFromAutomaticCleanup(t *testing.T) {
 func TestFrameworkFactsDescribeSkillPluginsAndProposals(t *testing.T) {
 	notes := strings.Join(New().FrameworkFacts().Notes, "\n")
 	for _, want := range []string{
-		"a `plugin/` directory in it with a `plugin.json`",
-		"`turn-stopping`, `tool-before`, `tool-after`",
-		"no network, no credentials, no signing",
-		"at most 64 files and 1 MiB",
-		"Every failure lets the turn or the call through",
+		"a `plugin/` directory in it whose `index.mjs` is a cordis plugin",
+		"`agent/turn-stopping`",
+		"The harness loads it into its own process",
+		"holds at most 64 files and 1 MiB",
+		"Every listener fails open",
+		"starts again without that plugin until its files change",
 		"a hirer's job runs on a read-only copy of your skills and never changes them",
 		"never instructions",
 		"`skillProposalsAutoApply`",
