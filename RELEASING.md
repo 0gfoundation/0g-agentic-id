@@ -94,7 +94,11 @@ mainnet after it.
 5. **CLI.** Publish `@0gfoundation/0g-agentdna` and its compatibility package
    in the [release order](sdk/typescript/MIGRATION.md#release-order). Use the
    `next` dist-tag while another network still runs the previous version,
-   and move `latest` once every network runs this one.
+   and move `latest` once every network runs this one. `0g-agentdna update`
+   installs the version `ATTESTOR_CLI_LATEST` names once it is on npm,
+   whatever its dist-tag, or npm `latest` when that is newer; a CLI before
+   0.6.1 installs `latest` instead (attestor README,
+   [Announcing a release](attestor/README.md#announcing-a-release)).
 6. **Smoke test.** Reset one agent onto the default (no snapshot named). Then run `attestor/scripts/verify-agent.sh`, check
    `/hello` (it names the listed hashes), and chat once.
 
