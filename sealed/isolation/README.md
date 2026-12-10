@@ -86,12 +86,15 @@ flags (2026-11-14):
 A temporary worker of a release that reads the agent's skills
 (`agent_data.skills`) gets one more socket in its run directory,
 `SEAL_EXPERIENCE_SOCKET`. It takes one `POST /experience` per job: a report of
-at most 8 KiB with the outcome, counts (tool calls, steps, tool errors by name,
-send-backs by skill), the names of skills the job was given (checked against
+at most 8 KiB with the outcome, counts (tool calls, steps, tool errors by the
+name of a tool the job has, any other counted as `unknown_tool`, send-backs by
+skill), the names of skills the job was given (checked against
 its copy), an optional rating of -1, 0 or 1, and at most one lesson of 600
 characters. Anything else, a second report or a name the job was not given is
-refused. sealed queues the reports in memory (the newest 64) until the Harness
-takes them (`/skill-experiences` on the sign socket); nothing is written to
+refused. sealed queues the reports in memory (the newest 64, at most 30 from one
+service in an hour; the rest are refused with 429) until the Harness
+acknowledges them (`/skill-experiences` on the sign socket: a take leaves them
+queued, an ack through a seq removes them); nothing is written to
 disk or chain. This socket is the job's only path toward the owner's skills,
 and it carries this report alone.
 

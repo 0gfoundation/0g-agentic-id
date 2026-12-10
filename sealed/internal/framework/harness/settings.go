@@ -112,11 +112,7 @@ type harnessKnobs struct {
 	// SubagentDefault is the route a subagent runs on when the call names
 	// none (others.subagentDefault): the main model or one of
 	// SubagentModels. Nil: the main model.
-	SubagentDefault *routeRef
-	// SkillProposalsAutoApply applies a skill proposal drafted from hirers'
-	// jobs as soon as its automatic checks pass, with a notice to the owner
-	// instead of a review (0g-harness docs/SKILL_PROPOSALS.md). Off unless
-	// the owner turns it on.
+	SubagentDefault         *routeRef
 	SkillProposalsAutoApply bool
 }
 

@@ -57,15 +57,50 @@ func manyCounts(n int) string {
 
 func TestExperienceQueueKeepsTheNewest(t *testing.T) {
 	var q experienceQueue
+	now := time.Now()
 	for i := 0; i < maxQueuedExperiences+5; i++ {
-		q.push(Experience{Service: fmt.Sprint(i)})
+		q.push(Experience{Service: fmt.Sprint(i)}, now)
 	}
-	items, dropped := q.take()
-	if len(items) != maxQueuedExperiences || dropped != 5 || items[0].Service != "5" {
-		t.Fatalf("take = %d items (first %q), %d dropped", len(items), items[0].Service, dropped)
+	b := q.take()
+	if len(b.Experiences) != maxQueuedExperiences || b.Dropped != 5 || b.Limited != 0 || b.Experiences[0].Service != "5" {
+		t.Fatalf("take = %d items (first %q), %d dropped, %d limited", len(b.Experiences), b.Experiences[0].Service, b.Dropped, b.Limited)
 	}
-	if again, d := q.take(); len(again) != 0 || d != 0 {
-		t.Fatalf("a second take = %d, %d", len(again), d)
+	again := q.take()
+	if len(again.Experiences) != maxQueuedExperiences || again.Dropped != 0 || again.Boot != b.Boot {
+		t.Fatalf("a second take before the ack = %d, %d", len(again.Experiences), again.Dropped)
+	}
+	if _, err := q.ack("other", 1<<40); err == nil {
+		t.Fatal("an ack for another boot accepted")
+	}
+	last := b.Experiences[10].Seq
+	if n, err := q.ack(b.Boot, last); err != nil || n != 11 {
+		t.Fatalf("ack = %d, %v", n, err)
+	}
+	if rest := q.take(); len(rest.Experiences) != maxQueuedExperiences-11 || rest.Experiences[0].Seq != last+1 {
+		t.Fatalf("after the ack = %d items", len(rest.Experiences))
+	}
+}
+
+func TestExperienceQueueBoundsAServicePerHour(t *testing.T) {
+	var q experienceQueue
+	now := time.Now()
+	for i := 0; i < maxExperiencesPerServiceHour; i++ {
+		if !q.push(Experience{Service: "busy"}, now.Add(time.Duration(i)*time.Second)) {
+			t.Fatalf("report %d refused", i)
+		}
+	}
+	if q.push(Experience{Service: "busy"}, now.Add(time.Minute)) {
+		t.Fatal("a report over the hourly bound was kept")
+	}
+	if !q.push(Experience{Service: "quiet"}, now.Add(time.Minute)) {
+		t.Fatal("another service's report was refused")
+	}
+	if !q.push(Experience{Service: "busy"}, now.Add(time.Hour+time.Second)) {
+		t.Fatal("a report an hour later was refused")
+	}
+	b := q.take()
+	if len(b.Experiences) != maxExperiencesPerServiceHour+2 || b.Limited != 1 {
+		t.Fatalf("take = %d items, %d limited", len(b.Experiences), b.Limited)
 	}
 }
 
@@ -93,8 +128,6 @@ func TestStagedSkillNames(t *testing.T) {
 	}
 }
 
-// A job's socket takes one report, checked against the job's skills, and
-// queues it with where it came from.
 func TestExperienceSocketTakesOneReport(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root (the socket is handed to the job's identity)")
@@ -130,7 +163,7 @@ func TestExperienceSocketTakesOneReport(t *testing.T) {
 	if m.QueuedExperiences() != 1 {
 		t.Fatalf("queued = %d", m.QueuedExperiences())
 	}
-	items, _ := m.TakeExperiences()
+	items := m.TakeExperiences().Experiences
 	if len(items) != 1 || items[0].Service != "svc" || items[0].SkillsVersion != "abc" || items[0].Lesson != "Check the pricing page first." || items[0].At == 0 {
 		t.Fatalf("queued = %+v", items)
 	}

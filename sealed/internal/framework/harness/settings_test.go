@@ -753,8 +753,6 @@ func TestRenderSettings_MemoryInlineBytes(t *testing.T) {
 	}
 }
 
-// The owner turns automatic application of skill proposals on with
-// others.skillProposalsAutoApply; anything but a boolean leaves it off.
 func TestRenderSettings_SkillProposalsAutoApply(t *testing.T) {
 	catalogServer(t, reasoningModel("glm-5.3"))
 	for others, want := range map[string]string{

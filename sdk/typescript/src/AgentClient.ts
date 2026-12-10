@@ -461,19 +461,14 @@ export interface AgentTurnSteps {
   steps: AgentStep[];
 }
 
-/** Where a skill proposal stands (0g-harness docs/SKILL_PROPOSALS.md). */
 export type SkillProposalState = 'drafting' | 'pending' | 'applied' | 'rejected' | 'reverted' | 'no-change' | 'failed' | 'abandoned';
 
-/** A skill proposal as `GET /v1/proposals` lists it. */
 export interface SkillProposalSummary {
   id: string;
   state: SkillProposalState;
-  /** The task that drafted it (`task-<id>`). */
   task: string;
-  /** Applied (or to be applied) without review: the owner's skillProposalsAutoApply. */
   auto: boolean;
   skills: Array<{ name: string; change: 'added' | 'changed' | 'removed'; trial?: string }>;
-  /** How many experiences it rests on. */
   basis: number;
   created_at: number;
   applied_at?: number;
@@ -481,10 +476,8 @@ export interface SkillProposalSummary {
   reason?: string;
 }
 
-/** One skill proposal (`GET /v1/proposals/{id}`). */
 export interface SkillProposal extends Omit<SkillProposalSummary, 'basis'> {
   object: 'proposal';
-  /** The draft's headline and summary. */
   effect: string;
   diff: string;
   notes: string[];
@@ -948,20 +941,10 @@ export interface AgentClient {
    * does (reconnect and re-read on `ready`). Present with {@link createTask}.
    */
   taskFeed?(opts?: { signal?: AbortSignal }): AsyncGenerator<HarnessTaskFeedEvent>;
-  /**
-   * Skill proposals (0g-harness): changes to the agent's skills drafted from
-   * hired work, newest first, with whether they apply without review and
-   * how many experiences wait. Present only when the agent declares the
-   * `proposals` kind and this handle holds the owner token.
-   */
   listProposals?(): Promise<{ proposals: SkillProposalSummary[]; autoApply: boolean; staged: number }>;
-  /** One proposal, with its diff and basis. Present with {@link listProposals}. */
   getProposal?(id: string): Promise<SkillProposal>;
-  /** Apply proposals together: all or none. Present with {@link listProposals}. */
   approveProposals?(ids: string[]): Promise<SkillProposal[]>;
-  /** Close a pending proposal. Present with {@link listProposals}. */
   rejectProposal?(id: string): Promise<SkillProposal>;
-  /** Put back the skills an applied proposal changed. Present with {@link listProposals}. */
   revertProposal?(id: string): Promise<SkillProposal>;
   /** What became of a text {@link steer} merged. Present with {@link steer}. */
   steerState?(id: string): Promise<SteerState>;
@@ -1954,7 +1937,6 @@ export function makeAgentClient(params: {
     };
   }
 
-  // Skill proposals: /v1/proposals (0g-harness docs/SKILL_PROPOSALS.md).
   const proposalsBase = ownerBase('proposals');
   if (proposalsBase) {
     const pid = (id: string): string => {

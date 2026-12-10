@@ -85,8 +85,6 @@ type Manager struct {
 	// reaped at startup: never handed out, and a saved coordinator on one
 	// reports why it cannot start.
 	quarantined map[uint32]string
-	// experiences are the reports of jobs that ran on the agent's skills,
-	// until the Harness takes them (experience.go).
 	experiences experienceQueue
 }
 
@@ -584,8 +582,9 @@ func (m *Manager) command(ctx context.Context, e *entry, uid uint32, taskDir str
 		}
 		p.ReadOnly = append(p.ReadOnly, dst)
 		env = append(env, m.agentDataEnv(dst)...)
-		// A job that runs on the agent's skills may report how it went,
-		// once, for the owner Harness's skill proposals (experience.go).
+		if e.Manifest.AgentData.SkillPlugins {
+			env = append(env, "SEAL_AGENT_DATA_PLUGINS=1")
+		}
 		if e.Manifest.AgentData.Skills {
 			skills, serr := stagedSkillNames(filepath.Join(dst, agentDataDir(AgentDataSkills)))
 			if serr != nil {

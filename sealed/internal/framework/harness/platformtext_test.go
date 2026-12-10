@@ -40,8 +40,6 @@ func TestFileDeliveryDistinguishesCopiesFromAutomaticCleanup(t *testing.T) {
 	t.Error("the outbox guidance should identify when the remote copy is removed")
 }
 
-// The agent learns that a skill may carry a plugin, what one can do, its
-// limits and how it fails, and that hirers' jobs never write its skills.
 func TestFrameworkFactsDescribeSkillPluginsAndProposals(t *testing.T) {
 	notes := strings.Join(New().FrameworkFacts().Notes, "\n")
 	for _, want := range []string{

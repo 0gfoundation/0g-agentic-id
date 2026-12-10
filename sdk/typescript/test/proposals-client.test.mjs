@@ -1,7 +1,3 @@
-// Skill proposals on the SDK client (0g-harness, kind `proposals`): present
-// only when declared and with the owner token, each method hits its route,
-// and the CLI renders a proposal with the agent's text cleaned for the
-// terminal.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';

@@ -3,6 +3,8 @@ package servicehost
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,34 +24,18 @@ import (
 	"seal-verify/internal/privsep"
 )
 
-// Experiences: what a hirer's job that ran on the agent's own skills came
-// to, kept for the owner Harness, which drafts skill proposals from them
-// (0g-harness docs/SKILL_PROPOSALS.md). A temporary worker of a release that
-// reads the agent's skills (agent_data.skills) gets a socket of its own,
-// SEAL_EXPERIENCE_SOCKET, and may send ONE report on it: an outcome, counts,
-// names of the skills it was given, and at most one short lesson the
-// worker's model wrote and checked for hirer data. sealed checks the shape
-// and the names and queues it here, in memory; the Harness takes the queue
-// (/skill-experiences on the sign socket). Nothing in it is written to disk
-// or to chain by sealed, and a job has no other way to reach the owner's
-// skills: its copy of them is read-only, and the report is all this socket
-// takes.
-
 const (
-	// MaxExperienceBody bounds one report.
-	MaxExperienceBody = 8 << 10
-	// maxQueuedExperiences bounds the queue; the oldest go first.
-	maxQueuedExperiences = 64
-	// maxExperienceLesson bounds the lesson, in characters.
-	maxExperienceLesson = 600
-	maxExperienceNames  = 32
-	maxExperienceCount  = 100000
+	MaxExperienceBody            = 8 << 10
+	maxQueuedExperiences         = 64
+	maxExperiencesPerServiceHour = 30
+	maxExperienceLesson          = 600
+	maxExperienceNames           = 32
+	maxExperienceCount           = 100000
 )
 
 var experienceOutcomes = map[string]bool{"ok": true, "failed": true, "limit": true, "cancelled": true}
 var experienceToolName = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
 
-// ExperienceReport is what a worker sends.
 type ExperienceReport struct {
 	V             int            `json:"v"`
 	Outcome       string         `json:"outcome"`
@@ -63,17 +49,15 @@ type ExperienceReport struct {
 	LessonDropped bool           `json:"lesson_dropped,omitempty"`
 }
 
-// Experience is one queued report with where it came from.
 type Experience struct {
 	ExperienceReport
+	Seq           int64  `json:"seq"`
 	Service       string `json:"service"`
 	Version       string `json:"version"`
 	At            int64  `json:"at"`
 	SkillsVersion string `json:"skills_version,omitempty"`
 }
 
-// ParseExperience checks a report: the shape, the bounds, and that every
-// skill it names is one of `skills` (the skills the job was given).
 func ParseExperience(body []byte, skills map[string]bool) (ExperienceReport, error) {
 	var r ExperienceReport
 	if len(body) > MaxExperienceBody {
@@ -147,42 +131,101 @@ func ParseExperience(body []byte, skills map[string]bool) (ExperienceReport, err
 	return r, nil
 }
 
-// experienceQueue holds the reports until the Harness takes them.
 type experienceQueue struct {
 	mu      sync.Mutex
+	boot    string
+	seq     int64
 	items   []Experience
 	dropped int
+	limited int
+	recent  map[string][]int64
 }
 
-func (q *experienceQueue) push(e Experience) {
+func (q *experienceQueue) bootID() string {
+	if q.boot == "" {
+		var b [8]byte
+		_, _ = rand.Read(b[:])
+		q.boot = hex.EncodeToString(b[:])
+	}
+	return q.boot
+}
+
+func (q *experienceQueue) push(e Experience, now time.Time) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.recent == nil {
+		q.recent = map[string][]int64{}
+	}
+	cut := now.Add(-time.Hour).UnixMilli()
+	for svc, times := range q.recent {
+		kept := times[:0]
+		for _, t := range times {
+			if t > cut {
+				kept = append(kept, t)
+			}
+		}
+		if len(kept) == 0 {
+			delete(q.recent, svc)
+		} else {
+			q.recent[svc] = kept
+		}
+	}
+	if len(q.recent[e.Service]) >= maxExperiencesPerServiceHour {
+		q.limited++
+		return false
+	}
+	q.recent[e.Service] = append(q.recent[e.Service], now.UnixMilli())
+	q.seq++
+	e.Seq = q.seq
 	q.items = append(q.items, e)
 	if over := len(q.items) - maxQueuedExperiences; over > 0 {
 		q.items = append([]Experience(nil), q.items[over:]...)
 		q.dropped += over
 	}
+	return true
 }
 
-// take empties the queue: its reports, oldest first, and how many were
-// dropped for room since the last take.
-func (q *experienceQueue) take() ([]Experience, int) {
+type ExperienceBatch struct {
+	Boot        string       `json:"boot"`
+	Experiences []Experience `json:"experiences"`
+	Dropped     int          `json:"dropped"`
+	Limited     int          `json:"limited"`
+}
+
+func (q *experienceQueue) take() ExperienceBatch {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	out, dropped := q.items, q.dropped
-	q.items, q.dropped = nil, 0
-	if out == nil {
-		out = []Experience{}
-	}
-	return out, dropped
+	out := append([]Experience{}, q.items...)
+	b := ExperienceBatch{Boot: q.bootID(), Experiences: out, Dropped: q.dropped, Limited: q.limited}
+	q.dropped, q.limited = 0, 0
+	return b
 }
 
-// TakeExperiences hands over every queued report (the Harness's
-// /skill-experiences take).
-func (m *Manager) TakeExperiences() ([]Experience, int) { return m.experiences.take() }
+func (q *experienceQueue) ack(boot string, through int64) (int, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if boot != q.bootID() {
+		return 0, fmt.Errorf("boot %q is not this queue's; take again", clip(boot, 32))
+	}
+	kept := q.items[:0]
+	removed := 0
+	for _, e := range q.items {
+		if e.Seq <= through {
+			removed++
+			continue
+		}
+		kept = append(kept, e)
+	}
+	q.items = kept
+	return removed, nil
+}
 
-// stagedSkillNames lists the skill directories and flat skill files of a
-// job's agent-data copy: the names a report may give.
+func (m *Manager) TakeExperiences() ExperienceBatch { return m.experiences.take() }
+
+func (m *Manager) AckExperiences(boot string, through int64) (int, error) {
+	return m.experiences.ack(boot, through)
+}
+
 func stagedSkillNames(dir string) (map[string]bool, error) {
 	entries, err := privsep.ReadDir(dir)
 	if err != nil {
@@ -206,9 +249,6 @@ func stagedSkillNames(dir string) (map[string]bool, error) {
 	return names, nil
 }
 
-// startExperience binds a worker's experience socket in its run directory,
-// before any process of its identity exists, and takes ONE report on it
-// (POST /experience) for the life of ctx (the worker's).
 func (m *Manager) startExperience(ctx context.Context, uid uint32, socket string, from Experience, skills map[string]bool) error {
 	ln, err := net.Listen("unix", socket)
 	if err != nil {
@@ -237,16 +277,21 @@ func (m *Manager) startExperience(ctx context.Context, uid uint32, socket string
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		taken := false
+		taken, queued := false, false
 		once.Do(func() {
 			taken = true
 			e := from
 			e.ExperienceReport = report
-			e.At = time.Now().UnixMilli()
-			m.experiences.push(e)
+			now := time.Now()
+			e.At = now.UnixMilli()
+			queued = m.experiences.push(e, now)
 		})
 		if !taken {
 			http.Error(w, "this job already sent its report", http.StatusConflict)
+			return
+		}
+		if !queued {
+			http.Error(w, fmt.Sprintf("this service queued %d reports in the last hour; this one is not kept", maxExperiencesPerServiceHour), http.StatusTooManyRequests)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -257,21 +302,17 @@ func (m *Manager) startExperience(ctx context.Context, uid uint32, socket string
 	return nil
 }
 
-// QueuedExperiences is how many reports wait for the Harness.
 func (m *Manager) QueuedExperiences() int {
 	m.experiences.mu.Lock()
 	defer m.experiences.mu.Unlock()
 	return len(m.experiences.items)
 }
 
-// validSkillName is a skill directory's name as a report may name it: no
-// path, no hidden entry, no padding.
 func validSkillName(name string) bool {
 	return name != "" && len(name) <= 128 && utf8.ValidString(name) && !strings.HasPrefix(name, ".") &&
 		!strings.ContainsAny(name, "/\\\x00") && name == strings.TrimSpace(name)
 }
 
-// clip cuts s to max bytes (on a rune boundary) with an ellipsis.
 func clip(s string, max int) string {
 	if len(s) <= max {
 		return s

@@ -177,9 +177,12 @@ no such authority.
 ## Agent data
 
 A release can ask for read-only copies of the agent's own data with
-`agent_data: {persona, skills, public_memory}` (booleans; at least one). The
-grant is part of the manifest, so it changes `version` and callers auditing the
-release see it. Every temporary worker (a one-shot request or an execution)
+`agent_data: {persona, skills, public_memory, skill_plugins}` (booleans; at
+least one of the first three; `skill_plugins` needs `skills`). The grant is
+part of the manifest, so it changes `version` and callers auditing the release
+see it. `skill_plugins` lets the skills' plugins (code the agent keeps in its
+skills, not in the release's files) run in the job, with `SEAL_AGENT_DATA_PLUGINS=1`;
+without it a job reads the skills as text only. Every temporary worker (a one-shot request or an execution)
 then reads, at `$SEAL_AGENT_DATA`:
 
 - `persona/APPEND_SYSTEM.md`: the agent's persona;
@@ -220,11 +223,12 @@ status carries them as `agent_data`, and so does its receipt: a caller can
 later tell which code and which data produced a result. Harness
 `runServiceAgent({agentData: true})` mounts the persona, the skills and the
 public memory (its index plus a read-only `agent_memory_read` tool) into the
-task's agent loop, marking each inherited memory as reference only. It also
-applies the plugins of those skills (gates and tools), read-only, in the job's
-own process, as the owner Harness applies them: that code shares the job's
-identity, sockets, files and environment, and the skills version the status
-and receipt name covers it (0g-harness `docs/SKILL_PLUGINS.md`).
+task's agent loop, marking each inherited memory as reference only. With
+`skill_plugins` granted, it also applies the plugins of those skills (gates and
+tools), read-only, in the job's own process, as the owner Harness applies them:
+that code shares the job's identity, sockets, files and environment. It is not
+in the release's files, so `version` does not cover it; the skills version the
+status and receipt name does (0g-harness `docs/SKILL_PLUGINS.md`).
 
 A worker with the skills also gets `SEAL_EXPERIENCE_SOCKET` and may send one
 report on how the job went, which reaches the owner Harness's skill proposals

@@ -66,10 +66,10 @@ EAGAIN，2026-11-13）。launcher 在切换身份之后设置全部 rlimit。
 
 读取 agent 技能（`agent_data.skills`）的 release，其临时 worker 的 run 目录里多一个 socket：
 `SEAL_EXPERIENCE_SOCKET`。每个任务只接受一次 `POST /experience`：一份最多 8 KiB 的报告，包含结果、
-计数（工具调用、步数、按名字计的工具错误、按技能计的打回次数）、任务拿到的技能名（对照它的副本检查）、
+计数（工具调用、步数、按名字计的工具错误（只计任务里有的工具，其他名字计为 `unknown_tool`）、按技能计的打回次数）、任务拿到的技能名（对照它的副本检查）、
 可选的评分（-1、0 或 1），以及最多一条 600 字以内的经验。其他内容、第二份报告、任务没有拿到的名字，
-一律拒绝。sealed 把报告存在内存里（最新的 64 份），等 Harness 取走（签名 socket 上的
-`/skill-experiences`）；不写磁盘，也不上链。这个 socket 是任务通往 owner 技能的唯一路径，只承载这份报告。
+一律拒绝。sealed 把报告存在内存里（最新的 64 份，同一个服务一小时内最多 30 份，多出的以 429 拒收），等 Harness 确认收下（签名 socket 上的
+`/skill-experiences`：取走时报告仍留在队列里，按 seq 确认后才删除）；不写磁盘，也不上链。这个 socket 是任务通往 owner 技能的唯一路径，只承载这份报告。
 
 ## 这个设计的边界
 

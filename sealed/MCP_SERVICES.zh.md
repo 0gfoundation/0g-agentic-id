@@ -120,9 +120,10 @@ provider 可以在创建沙箱时另配端口，服务发布本身不授予此�
 
 ## agent 数据
 
-版本可以用 `agent_data: {persona, skills, public_memory}`（布尔值，至少一项）申请
-agent 自己数据的只读副本。这项授权是 manifest 的一部分，会改变 `version`，审计版本的调用方
-看得到。之后每个临时 worker（一次性请求或一次执行）都能在 `$SEAL_AGENT_DATA` 下读到：
+版本可以用 `agent_data: {persona, skills, public_memory, skill_plugins}`（布尔值，前三项至少一项；
+`skill_plugins` 需要 `skills`）申请 agent 自己数据的只读副本。这项授权是 manifest 的一部分，会改变
+`version`，审计版本的调用方看得到。`skill_plugins` 允许 skills 里的插件（agent 存在 skills 里、
+不在版本文件里的代码）在任务里运行，并设置 `SEAL_AGENT_DATA_PLUGINS=1`；没有它，任务只把 skills 当文字读。之后每个临时 worker（一次性请求或一次执行）都能在 `$SEAL_AGENT_DATA` 下读到：
 
 - `persona/APPEND_SYSTEM.md`：agent 的人设；
 - `skills/`：它的 skills，按文件展开（skill 目录会解包）；
@@ -148,10 +149,10 @@ owner 的私人记忆、对话、agent 的 inbox/outbox 和家目录、owner 凭
 指向同一批文件、逐个文件哈希，持有明文文件的人不需要 iData manifest 格式就能核对。执行状态用
 `agent_data` 带上这些版本，执行证明也带上：调用方事后能确认是哪份代码加哪份数据得出的结果。
 Harness 的 `runServiceAgent({agentData: true})` 会把人设、skills 和公开记忆（索引加只读工具
-`agent_memory_read`）装进任务的 agent 循环，并把每条继承来的记忆标成仅供参考。它还以只读方式
-加载这些 skills 的插件（gate 和工具），和 owner Harness 一样加载进任务自己的进程：这些代码和任务共用身份、
-socket、文件和环境，状态和执行证明里写明的 skills 版本涵盖它们（0g-harness 的
-`docs/SKILL_PLUGINS.zh.md`）。
+`agent_memory_read`）装进任务的 agent 循环，并把每条继承来的记忆标成仅供参考。授权了 `skill_plugins`
+时，它还以只读方式加载这些 skills 的插件（gate 和工具），和 owner Harness 一样加载进任务自己的进程：
+这些代码和任务共用身份、socket、文件和环境。它们不在版本文件里，`version` 不涵盖它们；状态和执行证明里
+写明的 skills 版本涵盖它们（0g-harness 的 `docs/SKILL_PLUGINS.zh.md`）。
 
 拿到 skills 的 worker 还会得到 `SEAL_EXPERIENCE_SOCKET`，可以发送一份关于任务结果的报告，
 它会进入 owner Harness 的技能提案（报告的检查和限额见 [isolation/README.zh.md](isolation/README.zh.md)

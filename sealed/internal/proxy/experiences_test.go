@@ -22,8 +22,6 @@ func TestSkillExperiencesRouteWithoutAHost(t *testing.T) {
 	}
 }
 
-// The Harness takes the queued reports; a take empties the queue, and
-// anything but {"action":"take"} is refused.
 func TestSkillExperiencesRouteTakes(t *testing.T) {
 	s, _ := signServer(t)
 	host, err := servicehost.NewWithOptions(filepath.Join(t.TempDir(), "services"), "owner:identity", servicehost.Options{SkipResourceLimitsForTests: true})
@@ -53,5 +51,23 @@ func TestSkillExperiencesRouteTakes(t *testing.T) {
 	s.handleSkillExperiences(rec, httptest.NewRequest(http.MethodGet, "/skill-experiences", nil))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"queued":0`) {
 		t.Fatalf("count: %d %s", rec.Code, rec.Body)
+	}
+	rec = httptest.NewRecorder()
+	s.handleSkillExperiences(rec, httptest.NewRequest(http.MethodPost, "/skill-experiences", strings.NewReader(`{"action":"take"}`)))
+	var taken struct {
+		Boot string `json:"boot"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &taken); err != nil || taken.Boot == "" {
+		t.Fatalf("take without a boot: %s", rec.Body)
+	}
+	for body, want := range map[string]int{
+		`{"action":"ack","boot":"other","through":1}`:              409,
+		`{"action":"ack","boot":"` + taken.Boot + `","through":1}`: 200,
+	} {
+		rec := httptest.NewRecorder()
+		s.handleSkillExperiences(rec, httptest.NewRequest(http.MethodPost, "/skill-experiences", strings.NewReader(body)))
+		if rec.Code != want {
+			t.Errorf("%s: %d %s", body, rec.Code, rec.Body)
+		}
 	}
 }

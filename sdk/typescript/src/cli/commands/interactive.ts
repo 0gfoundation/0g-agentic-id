@@ -376,7 +376,6 @@ export function renderActivityTable(tasks: AgentActivityInfo[], nowMs: number, w
   ];
 }
 
-/** The /proposals list: id, state, the skills it changes, how many jobs it rests on, age. Exported for the tests. */
 export function renderProposalTable(list: SkillProposalSummary[], nowMs: number): string[] {
   const idw = Math.max(2, ...list.map((p) => cleanCell(p.id).length)) + 2;
   const stw = Math.max(5, ...list.map((p) => cleanCell(p.state).length + (p.auto ? 7 : 0))) + 2;
@@ -388,7 +387,6 @@ export function renderProposalTable(list: SkillProposalSummary[], nowMs: number)
   return [`  ${'ID'.padEnd(idw)}${'STATE'.padEnd(stw)}${'BASIS'.padEnd(9)}${'AGE'.padEnd(10)}SKILLS`, ...rows];
 }
 
-/** /proposals show: state, the effect expected, the jobs it rests on, checks and the diff. Exported for the tests. */
 export function renderProposal(p: SkillProposal): string[] {
   const out = [`proposal ${cleanCell(p.id)} — ${cleanCell(p.state)}${p.auto ? ' (applied without review)' : ''}${p.reason ? ` (${cleanCell(p.reason)})` : ''}`];
   if (p.effect) out.push('', ...p.effect.split('\n').map((l) => `  ${cleanCell(l)}`));
@@ -1046,7 +1044,6 @@ let sessionsSeen: AgentSession[] = [];
 /** The `/sessions` list last shown in this agent's session, in its order:
  *  what `/sessions switch <#>` counts in. */
 let sessionsShown: ShownSession[] | null = null;
-// The ids of the agent's skill proposals last listed, for Tab after /proposals show|approve|reject|revert.
 let proposalsSeen: string[] = [];
 // The ids of the agent's tasks last listed, for Tab after /tasks show|input|cancel|archive.
 let tasksSeen: string[] = [];
@@ -5183,6 +5180,7 @@ function progressLine(label: string): { stop(): void; clear(): void } {
 async function settingsOp(
   ag: AgenticID, sealId: `0x${string}`, args: string[], serveBase?: string, framework?: string | null, ask?: (q: string) => Promise<string>,
   versionsCmd = '/settings versions',
+  expectVersion?: number,
 ): Promise<SettingsDoc | null> {
   // `versions` alone lists the versions to pick from; anything else is
   // assignments (throws CliError on a bad key/level).
@@ -5191,6 +5189,10 @@ async function settingsOp(
   assertOthersFitFramework(assignments, framework);
   assertVersionsFitFramework(assignments, framework);
   const { settings: current, version } = await ag.agent.getSettings(sealId);
+  if (expectVersion !== undefined && version !== expectVersion) {
+    say(`⚠ the settings changed since they were read (version ${expectVersion} → ${version}); nothing was written — repeat your command to apply it on top of them\n`);
+    return current;
+  }
   if (!assignments.length) {
     // The versions a 0g-harness agent can be pinned to: which it runs on one
     // line, all of them with `versions`. Advisory: a chain without a trust
@@ -7331,15 +7333,19 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         continue;
       }
       if (line === '/proposals' || line.startsWith('/proposals ')) {
-        // Skill proposals (0g-harness docs/SKILL_PROPOSALS.md): changes to
-        // the agent's skills drafted from hired work, for the owner.
         const c = s.client;
         if (!c?.listProposals) {
           out(s.phase !== 'running' ? `agent is ${s.phase} — /start or /reset to connect\n` : '(this agent has no skill proposals — update the agent runtime)\n');
           continue;
         }
         const [sub = 'list', ...words] = line.slice('/proposals'.length).trim().split(/\s+/).filter(Boolean);
-        // An id, or a unique start of one (with or without `p-`).
+        const listOrNone = async (): Promise<Awaited<ReturnType<NonNullable<typeof c.listProposals>>> | null> => {
+          try { return await c.listProposals!(); } catch (e) {
+            if (!/HTTP 404\b/.test((e as Error)?.message ?? '')) throw e;
+            out('(this agent\'s runtime has no skill proposals — it is older than them, or hosts no services; nothing changed)\n');
+            return null;
+          }
+        };
         const resolve = async (arg: string | undefined): Promise<string | null> => {
           if (!arg) { out('which proposal? give its id (/proposals lists them)\n'); return null; }
           const { proposals } = await c.listProposals!();
@@ -7349,7 +7355,9 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           return null;
         };
         if (sub === 'list') {
-          const { proposals, autoApply, staged } = await c.listProposals();
+          const listed = await listOrNone();
+          if (!listed) continue;
+          const { proposals, autoApply, staged } = listed;
           proposalsSeen = proposals.map((x) => x.id);
           if (!proposals.length) out(`no skill proposals yet — the agent drafts one from its hired work (${staged} job report(s) wait)\n`);
           else for (const l of renderProposalTable(proposals, Date.now())) out(`${l}\n`);
@@ -7379,15 +7387,16 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           continue;
         }
         if (sub === 'auto' && (words[0] === 'on' || words[0] === 'off')) {
-          // The owner's setting others.skillProposalsAutoApply, merged into
-          // the others the document has.
+          if (!(await listOrNone())) continue;
           const ag = await withWallet(ctx);
           const url = await ownerRouteUrl(ag, s);
-          const { settings: cur } = await ag.agent.getSettings(s.sealId);
+          const { settings: cur, version } = await ag.agent.getSettings(s.sealId);
           const others: Record<string, unknown> = { ...((cur?.others && typeof cur.others === 'object' && !Array.isArray(cur.others)) ? cur.others as Record<string, unknown> : {}) };
           if (words[0] === 'on') others.skillProposalsAutoApply = true;
           else delete others.skillProposalsAutoApply;
-          await settingsOp(ag, s.sealId, [`others=${JSON.stringify(others)}`], url, s.framework, ask);
+          const after = await settingsOp(ag, s.sealId, [`others=${JSON.stringify(others)}`], url, s.framework, ask, undefined, version);
+          const now = (after?.others as Record<string, unknown> | undefined)?.skillProposalsAutoApply === true;
+          if (now !== (words[0] === 'on')) continue;
           out(words[0] === 'on'
             ? 'automatic application on: a proposal applies once its checks pass, and its task\'s report names /proposals revert <id>\n'
             : 'automatic application off: every proposal waits for your review\n');
