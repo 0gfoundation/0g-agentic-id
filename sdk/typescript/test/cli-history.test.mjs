@@ -117,12 +117,12 @@ test('the card: status, money, and what needs the owner — one line for a warni
   let v = agentCardView({ ...base, card: { ...base.card, warning: warn } });
   assert.deepEqual(v, {
     title: 'PM Expert · agent 636', status: 'running', tone: 'ok',
-    money: 'wallet 0 OG · prepaid 18.6 OG ≈ 20 h',
-    alerts: [`agent wallet 0 OG — /topup · ${warn}`],
+    money: 'agent wallet 0 OG · prepaid 18.6 OG ≈ 20 h',
+    alerts: ['changes not saved on chain: the agent wallet has 0.00 OG, its next commit needs about 0.90 OG — /topup (it commits again by itself)'],
   });
   // Topped up since the report: it clears at the next commit.
   v = agentCardView({ ...base, card: { ...base.card, gasWei: 2n * OG, warning: warn } });
-  assert.deepEqual(v.alerts, [`topped up since; clears at its next commit · ${warn}`]);
+  assert.deepEqual(v.alerts, ['changes not saved on chain yet: topped up since — they go on chain at its next try']);
   // Low with no report; a report about something else beside a low wallet.
   assert.deepEqual(agentCardView(base).alerts, ['agent wallet low — its commits to chain may fail; /topup']);
   assert.deepEqual(agentCardView({ ...base, card: { ...base.card, warning: 'disk almost full' } }).alerts, ['disk almost full', 'agent wallet low — its commits to chain may fail; /topup']);

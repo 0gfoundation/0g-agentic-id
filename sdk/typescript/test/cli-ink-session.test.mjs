@@ -301,6 +301,7 @@ test('a turn: the status row says what the agent does and Esc, notices sit at it
 
 test('Claude Code\'s layout: the reply after ⏺, its Markdown drawn as it streams (the unfinished line in the region); each tool call once its result comes, ⏺ name(…) and ⎿ the result; a call with none when the turn ends', async () => {
   const v = await view({ cols: 60, rows: 24 });
+  v.scr.toolDetail = true;
   v.ask.message(INK_PROMPT);
   const t = v.scr.turn();
   const say = sayer(t);
@@ -319,6 +320,29 @@ test('Claude Code\'s layout: the reply after ⏺, its Markdown drawn as it strea
   assert.match(s.all.join('\n'), /⏺ Let me check the tests\.\n\n⏺ bash\(npm test\)\n {2}⎿ {2}42 passing\n {5}1 failing\n\n⏺ One test fails:\n\n {2}• parse breaks on CRLF\n\n⏺ read\(a\.md\)\n {2}⎿ {2}\(no result\)/);
   // No summary line besides: every call is shown.
   assert.ok(!s.all.some((l) => /^· /.test(l)), s.all.join('\n'));
+  await v.scr.close();
+});
+
+test('by default a tool call is one line: calls of one tool in a row are one line (×N), text between them breaks the run, a failure shows its first line', async () => {
+  const v = await view({ cols: 70, rows: 24 });
+  v.ask.message(INK_PROMPT);
+  const t = v.scr.turn();
+  const say = sayer(t);
+  const call = (id, tool, args, result) => {
+    t.activity(`tool/call ${tool}`, { tool, callId: id, arguments: { text: args, chars: args.length } });
+    t.activity(`tool/result ${tool}`, { tool, callId: id, result });
+  };
+  const ok = (text) => ({ text, chars: text.length, is_error: false });
+  call('a', 'web_fetch', '{"url":"https://a.example/x"}', ok('page one\nmore'));
+  call('b', 'web_fetch', '{"url":"https://b.example/y"}', ok('page two'));
+  call('c', 'web_fetch', '{"url":"https://c.example/z"}', ok('page three'));
+  say('\nRead three pages.\n');
+  call('d', 'bash', '{"command":"ls"}', { text: 'ls: no such dir\nmore', chars: 20, is_error: true });
+  t.end();
+  const all = (await v.read()).all.join('\n');
+  assert.match(all, /⏺ web_fetch\(.*c\.example.*\) ×3[\s\S]*⏺ Read three pages\.[\s\S]*⏺ bash\(ls\)\n {2}⎿ {2}ls: no such dir/);
+  assert.equal(all.match(/⏺ web_fetch/g).length, 1);
+  assert.ok(!all.includes('page one'), 'results only with Ctrl-T');
   await v.scr.close();
 });
 
@@ -392,7 +416,7 @@ test('a bracketed paste keeps its newlines; a trailing \\ and Alt+Enter start a 
   await v.scr.close();
 });
 
-test('the candidates follow what is typed, none chosen; ↑↓ choose, Enter takes one and enters it, Tab completes then chooses, Esc closes them until the line changes', async () => {
+test('the candidates follow what is typed, none chosen; ↑↓ choose, Enter takes one and enters it, Tab completes then chooses and goes on to the next, Esc closes them until the line changes', async () => {
   const v = await view({ complete: (l) => [['/files', '/files auto', '/fork'].filter((c) => c.startsWith(l)), l] });
   let p = v.ask.message(INK_PROMPT);
   await v.type('/f');
@@ -409,7 +433,9 @@ test('the candidates follow what is typed, none chosen; ↑↓ choose, Enter tak
   await v.type('\t');
   s = await v.read();
   assert.equal(s.shown.at(-2), 'agent 625 · Enter takes it · Esc closes');
-  await v.type('\u001b[B');
+  await v.type('\t');
+  s = await v.read();
+  assert.equal(s.shown.at(-4), '❯ /files', 'Tab on a chosen one goes to the next, it does not take it');
   await v.type('\r');
   assert.deepEqual(await p, { text: '/files auto', multi: false, pasted: false });
   // Nothing fits: no list; ↑ walks the history, not a list.

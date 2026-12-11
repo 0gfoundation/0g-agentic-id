@@ -1464,7 +1464,7 @@ export async function answerPending(
   ag: AgenticID,
   sealId: Hash,
   io: CredIO & { ask(q: string): Promise<string> },
-  opts: { agentUrl?: string; later: Set<string>; tokenize(line: string): string[]; signal?: AbortSignal; pollMs?: number; loginWaitMs?: number },
+  opts: { agentUrl?: string; later: Set<string>; tokenize(line: string): string[]; signal?: AbortSignal; pollMs?: number; loginWaitMs?: number; askedBy?(authReqId: string): string | undefined; route?(authReqId: string, text: string): boolean },
 ): Promise<string[]> {
   const cred = ag.credentials;
   const at = opts.agentUrl ? { agentUrl: opts.agentUrl } : undefined;
@@ -1473,6 +1473,7 @@ export async function answerPending(
   if (!open.length) return [];
   const tell: string[] = [];
   for (const p of open) {
+    const say = (text: string): void => { if (!opts.route?.(p.auth_req_id, text)) tell.push(text); };
     try {
       // Read again for each request: an answer to the one before may have
       // changed them.
@@ -1487,6 +1488,8 @@ export async function answerPending(
       if (p.reason) io.out(`the agent says: ${printable(JSON.stringify(p.reason))}`);
       io.out(`⚑ the agent asks to ${p.op === 'reveal' ? `read the value of ${p.name}` : p.op === 'login' ? `be connected to ${printable(p.params?.url ?? 'an MCP server')} as ${p.name}`
         : p.op === 'add' && p.params?.site ? `keep its browser's login to ${printable(p.params.site)} across restarts, as the web login ${p.name}` : `get a credential named ${p.name}`}`);
+      const by = opts.askedBy?.(p.auth_req_id);
+      if (by) io.out(`  asked by ${printable(by)}`);
       for (const l of factLines(p)) io.out(l);
       const later = (): void => {
         opts.later.add(p.auth_req_id);
@@ -1494,7 +1497,7 @@ export async function answerPending(
       };
       const refuse = async (): Promise<void> => {
         await cred.deny(sealId, p.auth_req_id, at);
-        tell.push(`[cred] I refused your request to ${p.op} ${p.name}.`);
+        say(`[cred] I refused your request to ${p.op} ${p.name}.`);
       };
       if (p.op === 'reveal') {
         // "Always" is for the owner's own entries; a derived token is allowed
@@ -1503,13 +1506,13 @@ export async function answerPending(
         const a = (await io.ask(`  read ${p.name}? [y] allow once${owned ? '  [a] always allow' : ''}  [n] refuse  [Enter] later: `)).trim().toLowerCase();
         if (a === 'y') {
           await cred.approveOnce(sealId, p.auth_req_id, at);
-          tell.push(`[cred] I approved your request to read ${p.name}, this once. Send the same reveal request again.`);
+          say(`[cred] I approved your request to read ${p.name}, this once. Send the same reveal request again.`);
         } else if (a === 'a' && owned) {
           const out = await cred.setAllowReveal(sealId, p.name, true, at);
           if (out.pushWarning) {
             io.out(`  stored, but the running agent did not take it: ${out.pushWarning} — it applies on the next boot`);
-            tell.push(`[cred] I allowed you to read ${p.name} without asking; it applies once you are restarted.`);
-          } else tell.push(`[cred] You may read ${p.name} without asking from now on. Send the same reveal request again.`);
+            say(`[cred] I allowed you to read ${p.name} without asking; it applies once you are restarted.`);
+          } else say(`[cred] You may read ${p.name} without asking from now on. Send the same reveal request again.`);
         } else if (a === 'n') await refuse();
         else later();
       } else if (p.op === 'add') {
@@ -1529,7 +1532,7 @@ export async function answerPending(
         if (site && (a === 's' || a === 'c') && !(await cred.get(sealId)).definitions.some((d) => d.name === p.name)) {
           if (a === 's') {
             await credOp(ag, sealId, ['set', p.name, `site=${site}`], { ...io, wait: false }, opts.agentUrl);
-            tell.push(`[cred] I added the web login ${p.name} for ${site}; save your login into it with browser_session_save.`);
+            say(`[cred] I added the web login ${p.name} for ${site}; save your login into it with browser_session_save.`);
             continue;
           }
           // The owner logs in now: in a browser on this computer, or on the
@@ -1540,7 +1543,7 @@ export async function answerPending(
           await credOp(ag, sealId, ['connect', p.name, `site=${site}`], { ...io, wait: true }, opts.agentUrl);
           const now = await entry();
           const loggedIn = !!now?.logged_in_at && now.logged_in_at !== before?.logged_in_at && now.saved_by === 'owner';
-          tell.push(loggedIn
+          say(loggedIn
             ? `[cred] I added the web login ${p.name} for ${site} and logged you in there.`
             : `[cred] I added the web login ${p.name} for ${site}, but I have not logged in to it yet: do not count on it until GET /credentials lists it logged in.`);
           continue;
@@ -1557,7 +1560,7 @@ export async function answerPending(
             args = opts.tokenize(how);
           }
           await credOp(ag, sealId, ['set', p.name, ...args], io, opts.agentUrl);
-          tell.push(`[cred] I added the credential ${p.name}; it is in GET /credentials now.`);
+          say(`[cred] I added the credential ${p.name}; it is in GET /credentials now.`);
         } else if (a === 'n') await refuse();
         else later();
       } else if (p.op === 'login') {
@@ -1601,7 +1604,7 @@ export async function answerPending(
           }
           if (done) {
             io.out(`  connected: the agent uses [[credential:${p.name}]]`);
-            tell.push(`[cred] I connected you: ${p.name} is in GET /credentials now.`);
+            say(`[cred] I connected you: ${p.name} is in GET /credentials now.`);
           } else later();
         } else if (a === 'n') await refuse();
         else later();
