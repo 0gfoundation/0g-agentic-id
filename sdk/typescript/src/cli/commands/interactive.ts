@@ -17,6 +17,7 @@ import * as readline from 'node:readline';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { containerUrl } from '../containerUrl';
 import { SDK_VERSION } from '../../constants';
 import { parseEther, keccak256, isAddress, type Address } from 'viem';
 import type { AgenticID } from '../../AgenticID';
@@ -1384,17 +1385,6 @@ export function renderListRow(
 
 const sbid = (url: string): string | undefined => url.match(/8080-([^.]+)\./)?.[1];
 
-/** Build a container URL from a sandbox id + proxy host, matching the
- *  attestor's build_agent_url scheme rule: a bare host (a TLS domain like
- *  art.0g.ai) is https; a host:port (dev IP behind plain-HTTP nginx) is
- *  http. Writing http:// for a bare domain hits :80, which prod nginx
- *  doesn't serve — "running but unreachable". Only used as a fallback when
- *  the attestor didn't hand back a `url`. */
-function containerUrl(sandboxId: string, proxy: string): string {
-  return proxy.includes(':')
-    ? `http://8080-${sandboxId}.${proxy}`
-    : `https://8080-${sandboxId}.${proxy}`;
-}
 const og = (wei: bigint | null | undefined): string => (wei == null ? 'n/a' : `${(Number(wei) / 1e18).toFixed(6)} OG`);
 /** The shell's question: the answer to q. fresh asks for a line typed after
  *  q is shown (see run); main is the shell's own prompt; message is the agent
@@ -2791,11 +2781,11 @@ export const isTaskSession = (id: string | undefined): id is string => !!id && /
 
 export const LEAVES_TASK_VIEW = /^\/(?:sessions|answer|tasks|use|back|quit|exit)(?:\s|$)/;
 
-export type WorkGroup = 'needs' | 'running' | 'finished' | 'chat';
+export type WorkGroup = 'needs' | 'running' | 'finished' | 'session';
 
 export interface WorkRow { kind: 'task' | 'session'; id: string; group: WorkGroup; title: string; label: string; detail: string }
 
-const GROUP_ORDER: WorkGroup[] = ['needs', 'running', 'finished', 'chat'];
+const GROUP_ORDER: WorkGroup[] = ['needs', 'running', 'finished', 'session'];
 
 export function workRows(o: { tasks: readonly HarnessTask[]; sessions: readonly AgentSession[]; running: ReadonlySet<string>; steps: ReadonlyMap<string, string>; here: string; now: number }): WorkRow[] {
   const ago = (sec?: number): string => (sec ? agoText(sec * 1000, o.now) : '');
@@ -2820,8 +2810,8 @@ export function workRows(o: { tasks: readonly HarnessTask[]; sessions: readonly 
     if (isTaskSession(x.id)) continue;
     const busy = o.running.has(x.id);
     const name = x.id === 'owner-chat' ? MAIN_SESSION : sessionTitle(x);
-    const what = busy ? `replying${o.steps.get(x.id) ? ` · ${o.steps.get(x.id)}` : ''}` : 'chat';
-    rows.push({ kind: 'session', id: x.id, group: busy ? 'running' : 'chat', title: x.id === 'owner-chat' ? '' : cleanCell(x.title ?? ''), label: `${busy ? '●' : '○'} ${name}${x.id === o.here ? ' (here)' : ''}`, detail: [what, ago(x.updated_at)].filter(Boolean).join(' · '), at: x.updated_at ?? 0 });
+    const what = busy ? `replying${o.steps.get(x.id) ? ` · ${o.steps.get(x.id)}` : ''}` : 'session';
+    rows.push({ kind: 'session', id: x.id, group: busy ? 'running' : 'session', title: x.id === 'owner-chat' ? '' : cleanCell(x.title ?? ''), label: `${busy ? '●' : '○'} ${name}${x.id === o.here ? ' (here)' : ''}`, detail: [what, ago(x.updated_at)].filter(Boolean).join(' · '), at: x.updated_at ?? 0 });
   }
   return rows
     .sort((a, b) => GROUP_ORDER.indexOf(a.group) - GROUP_ORDER.indexOf(b.group) || (a.id === 'owner-chat' ? -1 : b.id === 'owner-chat' ? 1 : b.at - a.at))
@@ -2879,7 +2869,7 @@ async function followTaskTurn(s: Session, turn: string, ac: AbortController, bus
     if (!doing) return;
     spin = (spin + 1) % SPIN.length;
     const steps = view.steps?.() ?? '';
-    view.status(`${SPIN[spin]} ${statusWord(doing, word)}… (${elapsedText(Date.now() - t0)}${steps ? ` · ${steps}` : ''} · esc goes back)`);
+    view.status(`${SPIN[spin]} ${statusWord(doing, word)}… (${elapsedText(Date.now() - t0)}${steps ? ` · ${steps}` : ''} · esc stops it)`);
   };
   const ticker = process.stdout.isTTY ? setInterval(paint, 1000) : null;
   const onActivity = process.stdout.isTTY
@@ -2913,13 +2903,15 @@ async function watchTask(s: Session, id: string, irq: Interrupt, busy?: (view: T
     for (;;) {
       if (ac.signal.aborted) break;
       const t = await c.getTask!(id);
+      let asked = false;
       for (const r of [...(t.records ?? []), ...(t.outcome ?? [])]) {
         if (shown.has(r.id)) continue;
         shown.add(r.id);
         const ask = waitsOnOwner(r);
         for (const l of ask ? renderQuestion(r) : renderTaskRecord(r)) out(`${l}\n`);
-        if (ask && t.state !== 'needs-input') out('  (it goes on meanwhile — Esc, then /answer to reply)\n');
+        if (ask && t.state !== 'needs-input') { out('  (it goes on meanwhile)\n'); asked = true; }
       }
+      if (asked && busy && activeInk && !outRedirect) { state = 'asks'; break; }
       if (t.state !== 'working' && t.state !== 'queued') {
         state = t.state;
         if (t.state !== 'needs-input') out(`(the task is ${cleanCell(t.state)})\n`);
@@ -4246,7 +4238,7 @@ export function managerHelpFor(cmd: string, width?: number): string | null {
 /** A session's commands by group, as `/help` lists them. */
 const L2_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
   ['work', '/tasks · /answer · /sessions · /cancel · /steps · /result · /output · /activities · /schedules · /inbox'],
-  ['chat', '/think · /clear · /compact · /attach · /files · /download'],
+  ['session', '/think · /clear · /compact · /attach · /files · /download'],
   ['agent', '/settings · /cred · /merge · /topup · /balance · /hello  (its identity, data, settings and wallet)'],
   ['runtime', '/start · /stop · /reset · /restart  (its sandbox: these touch every task on it)'],
   ['logs', '/agentlog · /startuplog · /signatures'],
@@ -4256,7 +4248,7 @@ const L2_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
 /** A session's `/help`: what typing does, the commands by group, and how to read one. Exported for the tests. */
 export function sessionHelpShort(width?: number): string {
   const w = width ?? 200;
-  const lines = [fitItems('type to chat · Esc stops a turn (in a task: goes back) · Enter during a turn steers it, Tab queues · Ctrl-O: the files the agent left · Ctrl-T: tool calls in full or one line each', w), ''];
+  const lines = [fitItems('type to chat · Esc stops a turn or a task\'s run · Enter during a turn steers it, Tab queues · Ctrl-O: the files the agent left · Ctrl-T: tool calls in full or one line each', w), ''];
   for (const [group, items] of L2_HELP_GROUPS) {
     fitItems(items, Math.max(24, w - 10)).split('\n').forEach((l, i) => lines.push(`${i ? ' '.repeat(10) : `  ${group.padEnd(8)}`}${l.replace(/^ {2}/, '')}`));
   }
@@ -6507,7 +6499,7 @@ export const L2_HELP_FULL = `session commands
                           first); /sessions fork [id] copies a session's
                           conversation into a new one; /sessions main goes
                           back to main. In the framed view a bare /sessions
-                          opens the task and chat list (as /tasks), and
+                          opens the task and session list (as /tasks), and
                           /sessions switch picks one in a drawer (↑↓, Enter
                           switches); /sessions list prints the list.
                           A switch starts a new screen (the old one goes up
@@ -6524,16 +6516,17 @@ export const L2_HELP_FULL = `session commands
                           most four at once) and ends with a record: a
                           question, an action for you, or a report. /tasks
                           lists them (all: archived too; in the framed view
-                          a bare /tasks lists tasks and chats grouped — needs
-                          you, running, finished, chats — Enter answers or
-                          opens a row, a archives); new <prompt>
+                          a bare /tasks lists tasks and sessions grouped —
+                          needs you, running, finished, sessions — Enter
+                          answers or opens a row, a archives); new <prompt>
                           hands one over and takes you into it; show <id>
                           prints its state and records; input <id> [next]
                           <text> answers or steers it (next: its next
                           turn); cancel <id> stops its run; archive <id>
                           puts it away. An id can be a unique start of one.
-                          In a task you watch it work: what you type goes
-                          to it; Esc goes back
+                          A task looks like a session: what you type goes
+                          to it, Esc stops its run, /sessions or /tasks
+                          switch away while it carries on.
                           A question or an action rings and prints as the
                           agent records it, and stays on the card above the
                           input until you answer (/answer); a run's end
@@ -6544,8 +6537,9 @@ export const L2_HELP_FULL = `session commands
   /answer [task]          on 0g-harness: answer what a task asks you — the
                           oldest waiting question, or that task's: its
                           options to choose from (↑↓, Enter), or other… for
-                          your own words; ? shows why it asks. Inside a task
-                          it opens by itself when the task waits on you
+                          your own words; ? shows why it asks. It opens by
+                          itself when a task asks and you are at the prompt
+                          (or watching that task)
   /tasks                  elsewhere: this session's long tasks with live
                           status — on agents with the responses transport a
                           chat turn survives dropped connections and keeps
@@ -6826,7 +6820,25 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     };
 
   // At the prompt its line goes above it, and the prompt stays.
-  irq.brake = makeBrake(() => s.client, (l) => (atPrompt ? printAbovePrompt(l.replace(/^\n+/, '')) : out(l)), displacedSeat, () => seatPromptPending);
+  const brakeTarget = (): { interrupt?: () => Promise<{ aborted: boolean; note?: string }> } | null | undefined => {
+    const c = s.client;
+    const id = s.sessionId;
+    if (!c || !id || id === 'owner-chat') return c;
+    if (isTaskSession(id)) {
+      if (!c.getTask || !c.cancelTaskRun) return c;
+      return {
+        interrupt: async () => {
+          const t = await c.getTask!(id);
+          if (t.state !== 'working' && t.state !== 'queued') return { aborted: false, note: `the task is ${t.state}` };
+          await c.cancelTaskRun!(id);
+          return { aborted: true };
+        },
+      };
+    }
+    if (!c.cancelSession) return c;
+    return { interrupt: async () => ({ aborted: !!(await c.cancelSession!(id)).cancelled }) };
+  };
+  irq.brake = makeBrake(brakeTarget, (l) => (atPrompt ? printAbovePrompt(l.replace(/^\n+/, '')) : out(l)), displacedSeat, () => seatPromptPending);
   // What the agent says on its own (notices: a background job finished, a
   // reminder came due) and the files it leaves arrive at any time. At the
   // session prompt they print above the prompt; during a command, a chat
@@ -6858,6 +6870,13 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   const lastStep = new Map<string, string>();
   const credFrom = new Map<string, string>();
   const boxOpened = new Set<string>();
+  const nextBox = (): string | undefined => {
+    const fresh = waitingNow.filter((w) => !boxOpened.has(`${w.task}#${w.record.id}`));
+    const pick = fresh.find((w) => w.task === s.sessionId) ?? fresh[0];
+    if (!pick) return undefined;
+    boxOpened.add(`${pick.task}#${pick.record.id}`);
+    return pick.task;
+  };
   const tabTitle = (): void => {
     if (!process.stdout.isTTY || outRedirect) return;
     const t = [`agent ${s.agentId}`, waitingNow.length ? `${waitingNow.length} need you` : '', finishedNow ? `${finishedNow} finished` : ''].filter(Boolean).join(' · ');
@@ -6898,7 +6917,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         return s.stale ? `${note ? `${note} · ` : ''}attestor unreachable` : note;
       },
       card: () => ({ ...agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator }), asks: waitingNow.map(askLine) }),
-      keys: () => (isTaskSession(s.sessionId) ? `typing goes to the task${s.sessionTitle ? ` "${cleanCell(s.sessionTitle)}"` : ''} · /answer · Tab completes` : ''),
+      keys: () => (isTaskSession(s.sessionId) ? `typing goes to the task${s.sessionTitle ? ` "${cleanCell(s.sessionTitle)}"` : ''} · Esc stops its run · /answer · Tab completes` : ''),
     };
     activeInk.refresh();
   }
@@ -6966,10 +6985,13 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       waitingNow = work.waiting();
       finishedNow = work.finished();
       tabTitle();
-      const here = waitingNow.find((w) => w.task === s.sessionId && !boxOpened.has(`${w.task}#${w.record.id}`));
-      if (here && atPrompt && activeInk && !outRedirect && !activeInk.drawerOpen && !activeInk.typing) {
-        boxOpened.add(`${here.task}#${here.record.id}`);
-        activeInk.submit(`/answer ${here.task}`);
+      if (atPrompt && activeInk && !outRedirect && !activeInk.drawerOpen && !activeInk.typing) {
+        const id = nextBox();
+        if (id) activeInk.submit(`/answer ${id}`);
+      } else if (watching && !askingFor && activeInk && !outRedirect && !activeInk.drawerOpen && !activeInk.typing
+        && waitingNow.some((w) => w.task === watching && !boxOpened.has(`${w.task}#${w.record.id}`))) {
+        askingFor = watching;
+        irq.streaming?.abort();
       }
       for (const w of waitingNow) {
         if (taskTitles.has(w.task) || !s.client?.getTask) continue;
@@ -7695,7 +7717,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           const short = shortIds([cleanCell(made.task.id)])[0];
           savedNote(made.imagesSavedAsFiles);
           if (process.stdin.isTTY && !outRedirect && isTaskSession(made.task.id)) {
-            out(`task ${short} — ${cleanCell(made.task.state)}: you are in it now (Esc stops watching, /sessions main goes back)\n`);
+            out(`task ${short} — ${cleanCell(made.task.state)}: you are in it now (Esc stops its run, /sessions main switches back)\n`);
             await enterSession({ id: made.task.id, title: made.task.title ?? title ?? '' });
             continue;
           }
@@ -8203,7 +8225,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       return true;
     }
     if (t && commandEntry(e) && LEAVES_TASK_VIEW.test(t)) {
-      view.note(`(stopped watching: ${t.split(/\s+/)[0]} runs now — the task carries on)`);
+      view.note(`(${t.split(/\s+/)[0]} runs now — the task carries on)`);
       leavingByCommand = true;
       irq.streaming?.abort();
       return false;
@@ -8230,11 +8252,30 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     return { tasks, turns };
   };
   const runningText = (w: { tasks: number; turns: number }): string => {
-    const parts = [w.tasks ? `${w.tasks} task${w.tasks === 1 ? '' : 's'}` : '', w.turns ? `${w.turns} chat turn${w.turns === 1 ? '' : 's'}` : ''].filter(Boolean);
+    const parts = [w.tasks ? `${w.tasks} task${w.tasks === 1 ? '' : 's'}` : '', w.turns ? `${w.turns} session turn${w.turns === 1 ? '' : 's'}` : ''].filter(Boolean);
     return parts.length ? `${parts.join(' and ')} running now stop with it` : 'nothing is running now';
   };
-  let cameFrom: Pick<AgentSession, 'id' | 'title'> | null = null;
   let leavingByCommand = false;
+  let resumeAfter: string | null = null;
+  let watching: string | null = null;
+  let askingFor: string | null = null;
+  const stopTaskRun = async (id: string): Promise<void> => {
+    const c = s.client;
+    if (!c?.cancelTaskRun || !c.getTask) { out('\n(this agent cannot stop a task\'s run — the task carries on)\n'); return; }
+    try {
+      const t = await c.getTask(id);
+      if (t.state !== 'working' && t.state !== 'queued') {
+        out(t.state === 'needs-input' ? '\n(the task waits for your answer — /answer)\n' : `\n(the task is ${cleanCell(t.state)} — nothing to stop)\n`);
+        return;
+      }
+      const r = (await c.cancelTaskRun(id)) as HarnessTask & { cancel?: string };
+      out(r.cancel === 'pending'
+        ? '\n⏹ stopping the task\'s run — it ends after the step in flight; what you type next starts it again\n'
+        : '\n⏹ interrupted — the task\'s run stopped; what you type next starts it again\n');
+    } catch (e) {
+      out(`\n(the run could not be stopped: ${cleanCell(plainError(e))} — the task carries on)\n`);
+    }
+  };
   const notYet = (): false => { out('(not answered yet — /answer when you are ready)\n'); return false; };
   const answerFlow = async (id: string, o: { record?: number; printed?: boolean } = {}): Promise<boolean> => {
     const c = s.client;
@@ -8313,14 +8354,23 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       const t = await s.client?.getTask?.(id).catch(() => null);
       if (!t) return;
       let state: string | null = t.state;
-      if (t.state === 'working' || t.state === 'queued') state = await watchTask(s, id, irq, process.stdin.isTTY ? taskBusy(id) : undefined, shown);
-      if (state === 'left') {
-        const back = leavingByCommand ? null : cameFrom;
+      if (t.state === 'working' || t.state === 'queued') {
+        watching = id;
+        try { state = await watchTask(s, id, irq, process.stdin.isTTY ? taskBusy(id) : undefined, shown); } finally { watching = null; }
+      }
+      if (state === 'asks' || (state === 'left' && askingFor === id)) {
+        const printed = state === 'asks';
+        askingFor = null;
         leavingByCommand = false;
-        if (back && back.id !== s.sessionId) {
-          out('\n(back — the task carries on; /tasks lists it)\n');
-          await enterSession(back);
-        } else if (!back) out('\n(stopped watching: the task carries on)\n');
+        await answerFlow(id, { printed });
+        for (const r of (await s.client?.getTask?.(id).catch(() => null))?.records ?? []) shown.add(r.id);
+        continue;
+      }
+      if (state === 'left') {
+        const byCommand = leavingByCommand;
+        leavingByCommand = false;
+        if (byCommand) { resumeAfter = id; return; }
+        await stopTaskRun(id);
         return;
       }
       if (state !== 'needs-input') return;
@@ -8331,10 +8381,9 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     if (hit.id !== s.sessionId) await leaveTask();
     if (isTaskSession(hit.id) && s.client?.getTask) {
       const t = await s.client.getTask(hit.id);
-      if (hit.id !== s.sessionId) cameFrom = { id: s.sessionId ?? 'owner-chat', title: s.sessionTitle ?? '' };
       s.sessionId = hit.id; s.sessionTitle = t.title;
       { const p = t.plan; activeInk?.setPlan(() => planLines(p, 5, Date.now())); }
-      await sessionScreen(s, '(a task: you watch it work; what you type goes to it; Esc goes back)');
+      await sessionScreen(s, '(a task: it works on its own; what you type goes to it; Esc stops its run)');
       for (const l of renderTask(t, { compact: true })) out(`${l}\n`);
       const shown = new Set([...(t.records ?? []), ...(t.outcome ?? [])].map((r) => r.id));
       await followTaskView(hit.id, shown);
@@ -8362,7 +8411,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       let done = false;
       const finish = (v: { row: WorkRow; archive: boolean } | null): void => { if (!done) { done = true; resolve(v); } };
       view.openDrawer({
-        title: 'tasks and chats',
+        title: 'tasks and sessions',
         hint: '↑↓ · Enter opens or answers · a archives · Esc',
         header: () => workCounts(rows),
         items: () => rows.map((r) => ({ label: r.label, detail: r.detail })),
@@ -8674,7 +8723,19 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     // A multiline document stays a message. A single slash command keeps
     // its meaning even when its text or arguments came from the clipboard.
     let asMessage = false;
-    if (queued.length) {
+    if (resumeAfter && !queued.length) {
+      const id = resumeAfter;
+      resumeAfter = null;
+      const t = s.sessionId === id && s.client?.getTask ? await s.client.getTask(id).catch(() => null) : null;
+      if (t && (t.state === 'working' || t.state === 'queued')) {
+        await followTaskView(id, new Set([...(t.records ?? []), ...(t.outcome ?? [])].map((r) => r.id)));
+        continue;
+      }
+    }
+    const boxFor = !queued.length && activeInk && !outRedirect && !activeInk.drawerOpen ? nextBox() : undefined;
+    if (boxFor) {
+      line = `/answer ${boxFor}`;
+    } else if (queued.length) {
       line = queued.shift()!;
       if (activeInk) activeInk.owner(line);
       else out(`\nagent ${s.agentId}${sessionLabel(s)} › ${line}\n`);

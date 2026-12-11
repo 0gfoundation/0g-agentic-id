@@ -106,7 +106,7 @@ test('in a task being watched, a command that leaves it runs at once; others wai
   for (const t of ['/steps task-a1', '/files', '/sessionsx', '/help']) assert.ok(!LEAVES_TASK_VIEW.test(t), t);
 });
 
-test('the work list: needs you first, then running, finished, chats; main first among chats', () => {
+test('the work list: needs you first, then running, finished, sessions; main first among sessions', () => {
   const now = Date.parse('2026-12-11T08:00:00Z');
   const at = (min) => Math.floor((now - min * 60_000) / 1000);
   const task = (over) => ({ id: 'task-x', state: 'working', reason: null, title: 'x', outcome: [], records: [], runs: { count: 1 }, updated_at: at(1), ...over });
@@ -119,7 +119,7 @@ test('the work list: needs you first, then running, finished, chats; main first 
   ];
   const sessions = [{ id: 'session-b', kind: 'session', title: 'notes', state: 'idle', created_at: at(99), updated_at: at(9) }, { id: 'owner-chat', kind: 'owner', title: '', state: 'idle', created_at: 0, updated_at: at(20) }];
   const rows = workRows({ tasks, sessions, running: new Set(['session-b']), steps: new Map([['task-run', 'browser_navigate lakera.ai/pricing']]), here: 'owner-chat', now });
-  assert.deepEqual(rows.map((r) => [r.id, r.group]), [['task-ask', 'needs'], ['task-run', 'running'], ['session-b', 'running'], ['task-done', 'finished'], ['task-fail', 'finished'], ['owner-chat', 'chat']]);
+  assert.deepEqual(rows.map((r) => [r.id, r.group]), [['task-ask', 'needs'], ['task-run', 'running'], ['session-b', 'running'], ['task-done', 'finished'], ['task-fail', 'finished'], ['owner-chat', 'session']]);
   assert.equal(rows[0].label, '◆ sign-up');
   assert.match(rows[0].detail, /^asks: How should I handle the Lakera sign-up email step\? · 5 min ago/);
   assert.match(rows[1].detail, /^working · browser_navigate lakera\.ai\/pricing/);
