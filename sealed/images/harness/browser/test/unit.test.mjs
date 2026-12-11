@@ -5,7 +5,7 @@ import { rfbFilter, wsAccept, wsFrame, wsReader } from '../src/rfb.mjs'
 import { SUSPECT_TEXT, hitPoint, labelOf, pageKey, providerOf, regionOf, suspectShows } from '../src/checks.mjs'
 import { abiString, agentIdFromProofHeader, identityRetryDelay, keepLoadingIdentity, snapshotRow } from '../src/identity.mjs'
 import { SAVED_MAX, covers, coversCookie, filterState, renewedState } from '../src/sessions.mjs'
-import { clipAt, deadline, readLink, writeLink } from '../src/owner.mjs'
+import { clipAt, deadline, goneOutcome, readLink, writeLink } from '../src/owner.mjs'
 import { currentTabUrl, pickAgentPage } from '../src/cdp.mjs'
 import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -357,4 +357,10 @@ test('one page for the quiet time and hints: origin and path, whatever the query
   assert.notEqual(pageKey('https://a.example/x'), pageKey('http://a.example/x'))
   assert.equal(pageKey('about:blank'), 'about:blank')
   assert.equal(pageKey(''), '')
+})
+
+test('a box the owner answered and that then left the page counts as answered, an untouched one as cleared', () => {
+  assert.equal(goneOutcome({ touched: true }), 'answered')
+  assert.equal(goneOutcome({ touched: false }), 'cleared')
+  assert.equal(goneOutcome({}), 'cleared')
 })

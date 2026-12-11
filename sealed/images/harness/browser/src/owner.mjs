@@ -99,6 +99,7 @@ export const deadline = (h, away = AWAY_MS) => Math.min(h.expires, (h.lastInput 
 export const live = () => !!current && !current.done && Date.now() < deadline(current)
 // How a hand-off that is no longer live ended by itself: its whole time, or nobody there.
 const timedOut = (h) => (Date.now() >= h.expires ? 'expired' : 'away')
+export const goneOutcome = (h) => (h.touched ? 'answered' : 'cleared')
 // The owner did something on hand-off `id`'s page (the live view's pointer or
 // keys, the page's own input, or its report of pointer and key events).
 export function touched(id) {
@@ -205,7 +206,7 @@ async function watchCheck(h) {
       // only hidden (a puzzle loading its next round) gets 10 s to come back.
       const soft = f.known && f.url === h.check.startUrl
       goneSince ||= Date.now()
-      if (Date.now() - goneSince > (soft ? 10000 : 1500)) return finish(h, 'cleared', soft ? 'box hidden for 10 s' : f.url !== h.check.startUrl ? 'page moved on' : 'box removed')
+      if (Date.now() - goneSince > (soft ? 10000 : 1500)) return finish(h, goneOutcome(h), soft ? 'box hidden for 10 s' : f.url !== h.check.startUrl ? 'page moved on' : 'box removed')
       continue
     }
     goneSince = 0
@@ -251,6 +252,7 @@ export function finish(h, outcome, why) {
 // ---- what the agent is told -----------------------------------------------------
 const OUTCOME = {
   passed: 'passed',
+  answered: 'was answered by your owner and then left the page before a pass token showed (the page moved on at once): it most likely passed. Carry on; if the check is still there, it is handed over again',
   cleared: 'is gone from the page, but no pass token was seen: it may have passed as the page moved on, or closed unanswered (expired or failed). Look at the page; if you are still before the step that raised it, do that step again',
   declined: 'was handed back unanswered by your owner',
   done: 'was handed back by your owner (Done)',
