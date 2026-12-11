@@ -669,6 +669,38 @@ export async function readConversation(
   return { data, capped };
 }
 
+const CONVERSATION_RECENT = 40;
+const keptConversations = new Map<string, { data: AgentSessionMessage[]; capped: boolean }>();
+
+export function forgetConversation(key: string): void { keptConversations.delete(key); }
+
+export async function readConversationKept(
+  c: Pick<AgentClient, 'sessionMessages'>, key: string, id: string,
+): Promise<{ data: AgentSessionMessage[]; capped: boolean } | null> {
+  const old = keptConversations.get(key);
+  if (old?.data.length) {
+    const page = await c.sessionMessages!(id, { limit: CONVERSATION_RECENT, maxChars: CONVERSATION_TEXT, tools: true });
+    if (page && !page.has_more) {
+      const conv = { data: page.data, capped: false };
+      keptConversations.set(key, conv);
+      return conv;
+    }
+    const head = page?.data[0];
+    const at = head ? old.data.findIndex((m) => m.seq === head.seq && m.role === head.role) : -1;
+    if (page && head && at >= 0) {
+      let data = [...old.data.slice(0, at), ...page.data];
+      let capped = old.capped;
+      if (data.length > CONVERSATION_MAX) { data = data.slice(-CONVERSATION_MAX); capped = true; }
+      const conv = { data, capped };
+      keptConversations.set(key, conv);
+      return conv;
+    }
+  }
+  const conv = await readConversation(c, id);
+  if (conv) keptConversations.set(key, conv);
+  return conv;
+}
+
 /** One part of a conversation as the shell prints it (showConversation): a tool call carries `call`. */
 export type ConversationRow = { kind: 'rule' | 'note' | 'owner' | 'answer' | 'tool' | 'failed'; text: string; call?: ToolCallView };
 
@@ -2019,7 +2051,7 @@ function blockLines(rows: readonly string[]): void {
  * alone when the agent is not running or its runtime cannot read one back;
  * a line saying why when the read fails.
  */
-async function showConversation(s: Session): Promise<void> {
+async function showConversation(s: Session, prefetched?: ReturnType<typeof readConversationKept>): Promise<void> {
   const c = s.client;
   const title = sessionName(s);
   const width = wrapWidth();
@@ -2040,7 +2072,7 @@ async function showConversation(s: Session): Promise<void> {
     : Promise.resolve([]);
   try {
     conv = await Promise.race([
-      readConversation(c, id),
+      prefetched ?? readConversationKept(c, `${s.agentId}:${id}`, id),
       new Promise<never>((_, no) => setTimeout(() => no(new Error('the agent did not answer in time')), 20_000).unref()),
     ]);
   } catch (e) {
@@ -2100,9 +2132,9 @@ function printCardPlain(s: Session): void {
 }
 
 /** A session switch: a new screen with that session's conversation (and, at the plain prompt, the agent's card under it). */
-async function sessionScreen(s: Session, note?: string): Promise<void> {
+async function sessionScreen(s: Session, note?: string, conv?: ReturnType<typeof readConversationKept>): Promise<void> {
   newScreen();
-  await showConversation(s);
+  await showConversation(s, conv);
   if (note) out(`${note}\n`);
   if (!activeInk) printCardPlain(s);
 }
@@ -2893,16 +2925,22 @@ async function followTaskTurn(s: Session, turn: string, ac: AbortController, bus
   }
 }
 
-async function watchTask(s: Session, id: string, irq: Interrupt, busy?: (view: TurnView) => (e: Entry) => boolean, shown = new Set<number>()): Promise<string | null> {
+async function watchTask(s: Session, id: string, irq: Interrupt, busy?: (view: TurnView) => (e: Entry) => boolean, shown = new Set<number>(), first: { task?: HarnessTask; turn?: Promise<string | null> } = {}): Promise<string | null> {
   const c = s.client!;
   const ac = new AbortController();
   irq.streaming = ac;
   let followed = '';
   let state: string | null = null;
+  const pollView: TurnView = { live: false, write: (t) => out(t), note: (t) => out(`${t}\n`), status: () => undefined, refresh: () => undefined, end: () => undefined };
+  const idle = busy ? busy(pollView) : null;
+  let known = first.task;
+  let nextTurn = first.turn;
   try {
     for (;;) {
       if (ac.signal.aborted) break;
-      const t = await c.getTask!(id);
+      if (idle) activeAsk?.whileBusy?.(idle);
+      const t = known ?? await c.getTask!(id);
+      known = undefined;
       let asked = false;
       for (const r of [...(t.records ?? []), ...(t.outcome ?? [])]) {
         if (shown.has(r.id)) continue;
@@ -2917,7 +2955,8 @@ async function watchTask(s: Session, id: string, irq: Interrupt, busy?: (view: T
         if (t.state !== 'needs-input') out(`(the task is ${cleanCell(t.state)})\n`);
         break;
       }
-      const turn = await openTaskTurn(c, id);
+      const turn = await (nextTurn ?? openTaskTurn(c, id));
+      nextTurn = undefined;
       if (!turn || turn === followed) { await pause(1500, ac.signal); continue; }
       followed = turn;
       await followTaskTurn(s, turn, ac, busy);
@@ -2926,6 +2965,7 @@ async function watchTask(s: Session, id: string, irq: Interrupt, busy?: (view: T
     if (!ac.signal.aborted) out(`(the task could not be read: ${cleanCell(plainError(e))})\n`);
   } finally {
     irq.streaming = null;
+    if (idle) activeAsk?.whileBusy?.(null);
   }
   if (ac.signal.aborted) return 'left';
   return state;
@@ -7361,6 +7401,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         try {
           const r = await s.ag.agent.clearConversation(s.url, BigInt(s.agentId), clientInstanceId);
           messages.length = 0;
+          forgetConversation(`${s.agentId}:${s.sessionId ?? 'owner-chat'}`);
           out(`${cleanCell(r.note ?? 'conversation cleared')}\n`);
         } catch (e) {
           // clear is a seat-gated POST — a displaced 409 is a seat event here too
@@ -7599,7 +7640,12 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           continue;
         }
         // `main` (`default` before it) is the owner's default session, owner-chat.
-        if (sub === 'main' || sub === 'default') { await leaveTask(); s.sessionId = undefined; s.sessionTitle = undefined; activeInk?.setPlan(null); await sessionScreen(s); continue; }
+        const toMain = sub === 'main' || sub === 'default' || (sub === 'switch' && (arg === 'main' || arg === 'default'));
+        if (toMain) { void leaveTask(); s.sessionId = undefined; s.sessionTitle = undefined; activeInk?.setPlan(null); await sessionScreen(s); continue; }
+        if (sub === 'switch' && isTaskSession(arg) && /^task-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(arg)) {
+          if (arg !== s.sessionId) await enterSession({ id: arg, title: '' });
+          continue;
+        }
         if (sub === 'switch') {
           if (!arg) { out('usage: /sessions switch <#|id|title>\n'); continue; }
           const list = await sessionRows(s.client);
@@ -8236,7 +8282,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     const id = s.sessionId;
     if (!isTaskSession(id) || !s.client?.getTask || !s.client.archiveTask) return;
     const t = await s.client.getTask(id).catch(() => null);
-    if (!t || t.state !== 'done' || (t.records ?? []).some((r) => r.tool !== 'report_complete')) return;
+    if (!t || t.state !== 'done' || (t.records ?? []).some(waitsOnOwner)) return;
     await s.client.archiveTask(id).then(() => out(`(${cleanCell(t.title)} is done and put away — /tasks all lists it)\n`), () => undefined);
   };
   const confirmImpact = async (lines: readonly string[]): Promise<boolean> => {
@@ -8349,14 +8395,14 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     if (after) work.saw(after);
     return true;
   };
-  const followTaskView = async (id: string, shown: Set<number>): Promise<void> => {
+  const followTaskView = async (id: string, shown: Set<number>, first: { task?: HarnessTask; turn?: Promise<string | null> } = {}): Promise<void> => {
     for (let round = 0; round < 50; round++) {
-      const t = await s.client?.getTask?.(id).catch(() => null);
+      const t = round === 0 && first.task ? first.task : await s.client?.getTask?.(id).catch(() => null);
       if (!t) return;
       let state: string | null = t.state;
       if (t.state === 'working' || t.state === 'queued') {
         watching = id;
-        try { state = await watchTask(s, id, irq, process.stdin.isTTY ? taskBusy(id) : undefined, shown); } finally { watching = null; }
+        try { state = await watchTask(s, id, irq, process.stdin.isTTY ? taskBusy(id) : undefined, shown, round === 0 ? first : {}); } finally { watching = null; }
       }
       if (state === 'asks' || (state === 'left' && askingFor === id)) {
         const printed = state === 'asks';
@@ -8378,15 +8424,19 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     }
   };
   const enterSession = async (hit: Pick<AgentSession, 'id' | 'title'>): Promise<void> => {
-    if (hit.id !== s.sessionId) await leaveTask();
-    if (isTaskSession(hit.id) && s.client?.getTask) {
-      const t = await s.client.getTask(hit.id);
+    if (hit.id !== s.sessionId) void leaveTask();
+    const c = s.client;
+    if (isTaskSession(hit.id) && c?.getTask) {
+      const conv = c.sessionMessages ? readConversationKept(c, `${s.agentId}:${hit.id}`, hit.id) : undefined;
+      conv?.catch(() => undefined);
+      const turn = openTaskTurn(c, hit.id);
+      const t = await c.getTask(hit.id);
       s.sessionId = hit.id; s.sessionTitle = t.title;
       { const p = t.plan; activeInk?.setPlan(() => planLines(p, 5, Date.now())); }
-      await sessionScreen(s, '(a task: it works on its own; what you type goes to it; Esc stops its run)');
+      await sessionScreen(s, '(a task: it works on its own; what you type goes to it; Esc stops its run)', conv);
       for (const l of renderTask(t, { compact: true })) out(`${l}\n`);
       const shown = new Set([...(t.records ?? []), ...(t.outcome ?? [])].map((r) => r.id));
-      await followTaskView(hit.id, shown);
+      await followTaskView(hit.id, shown, { task: t, turn });
       return;
     }
     s.sessionId = hit.id === 'owner-chat' ? undefined : hit.id; s.sessionTitle = hit.id === 'owner-chat' ? undefined : hit.title;
@@ -8723,7 +8773,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     // A multiline document stays a message. A single slash command keeps
     // its meaning even when its text or arguments came from the clipboard.
     let asMessage = false;
-    if (resumeAfter && !queued.length) {
+    const typedAhead = queued.length + ((ask as Ask).queued?.().length ?? 0);
+    if (resumeAfter && !typedAhead) {
       const id = resumeAfter;
       resumeAfter = null;
       const t = s.sessionId === id && s.client?.getTask ? await s.client.getTask(id).catch(() => null) : null;
@@ -8732,7 +8783,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         continue;
       }
     }
-    const boxFor = !queued.length && activeInk && !outRedirect && !activeInk.drawerOpen ? nextBox() : undefined;
+    const boxFor = !typedAhead && activeInk && !outRedirect && !activeInk.drawerOpen ? nextBox() : undefined;
     if (boxFor) {
       line = `/answer ${boxFor}`;
     } else if (queued.length) {
