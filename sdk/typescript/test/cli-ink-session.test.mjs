@@ -485,6 +485,25 @@ test('↑ and ↓ walk the history at the prompt, from what was typed before ↑
   await v.scr.close();
 });
 
+test('a message of several lines is one history entry: ↑ brings back every line, Enter sends it whole', async () => {
+  const v = await view();
+  const p1 = v.ask.message(INK_PROMPT);
+  await v.type('first line\\\r');
+  await v.type('second line\r');
+  assert.equal((await p1).text, 'first line\nsecond line');
+  const p2 = v.ask.message(INK_PROMPT);
+  await v.type('\u001b[A');
+  const s = await v.read();
+  assert.ok(s.shown.some((r) => r === '❯ first line'), s.shown.join('\n'));
+  assert.ok(s.shown.some((r) => r === '  second line'), s.shown.join('\n'));
+  await v.type('\r');
+  assert.equal((await p2).text, 'first line\nsecond line');
+  assert.equal(v.scr.editor.history[0], 'first line\nsecond line');
+  assert.ok(!v.scr.editor.history.includes('second line'));
+  assert.ok(!v.scr.editor.history.includes('first line\\'));
+  await v.scr.close();
+});
+
 test('a secret shows as stars, goes to the transcript as stars, and never reaches the screen or the history', async () => {
   const v = await view();
   const p = v.scr.secret(() => v.ask('  api key: '));

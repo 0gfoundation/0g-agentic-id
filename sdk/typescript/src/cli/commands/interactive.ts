@@ -1579,7 +1579,7 @@ export function lineQueue(
   type Kind = 'q' | 'main' | 'message';
   const pending: Entry[] = [];
   const waiters: Array<{ res: (e: Entry) => void; rej: (e: Error) => void; kind: Kind; q: string; first: string }> = [];
-  const edit = rl as { line?: unknown; cursor?: unknown; prevRows?: unknown; history?: unknown; expand?: (t: string) => string };
+  const edit = rl as { line?: unknown; cursor?: unknown; prevRows?: unknown; history?: unknown; expand?: (t: string) => string; multiHistory?: boolean; mayWalk?: () => boolean; recalled?: (text: string) => void };
   // readline keeps keys typed so far as the line being edited (and would
   // show them after the next question, ready for Enter), and its offset from
   // the last redraw (which would move that question up over lines printed
@@ -1634,9 +1634,33 @@ export function lineQueue(
     rl.setPrompt(CONT);
     rl.prompt(true);
   };
+  let draftRecalled = false;
+  const continued: string[] = [];
+  if (edit.multiHistory) {
+    edit.mayWalk = () => !draft.length || draftRecalled;
+    edit.recalled = (text: string) => {
+      const lines = text.split('\n');
+      const last = lines.pop() ?? '';
+      draft = lines;
+      draftPasted = false;
+      touched = false;
+      draftRecalled = lines.length > 0;
+      edit.line = last;
+      edit.cursor = last.length;
+    };
+  }
+  const remember = (text: string, last: string): void => {
+    const h = edit.history;
+    if (!edit.multiHistory || !Array.isArray(h)) return;
+    if (h[0] === last) h.shift();
+    for (const c of continued.splice(0)) { const i = h.indexOf(c); if (i >= 0) h.splice(i, 1); }
+    if (h[0] !== text) h.unshift(text);
+  };
   // A line the owner ended with Enter (or, without keys, any line).
   const entered = (l: string): void => {
     if (multiline() && messageHere() && l.endsWith('\\')) {
+      continued.push(l);
+      draftRecalled = false;
       draft.push(l.slice(0, -1));
       draftPasted ||= touched;
       touched = false;
@@ -1648,10 +1672,13 @@ export function lineQueue(
       const pasted = draftPasted || touched;
       draft = [];
       draftPasted = false;
+      draftRecalled = false;
       touched = false;
+      remember(text, l);
       deliver({ text, multi: true, pasted });
       return;
     }
+    continued.length = 0;
     const pasted = touched;
     touched = false;
     deliver({ text: l, multi: false, pasted });
@@ -1675,6 +1702,7 @@ export function lineQueue(
     }
     draft.push(...lines);
     draftPasted = true;
+    draftRecalled = false;
     if (!w || boxed) return; // during a turn the agent prompt shows it; the Ink view shows it always
     // The pasted lines are on the screen as readline echoed them; say how it
     // is sent, then the line being edited goes on under the next-line prompt.
@@ -2888,7 +2916,7 @@ async function openTaskTurn(c: AgentClient, id: string): Promise<string | null> 
   return list.find((a) => a.type === 'turn' && a.session === id)?.id ?? null;
 }
 
-async function followTaskTurn(s: Session, turn: string, ac: AbortController, busy?: (view: TurnView) => (e: Entry) => boolean): Promise<void> {
+async function followTaskTurn(s: Session, turn: string, ac: AbortController, busy?: (view: TurnView) => (e: Entry) => boolean, stepped?: (detail: AgentActivityDetail) => void): Promise<void> {
   const client = s.client!;
   const view = openTurn(s);
   if (busy) activeAsk?.whileBusy?.(busy(view));
@@ -2910,6 +2938,7 @@ async function followTaskTurn(s: Session, turn: string, ac: AbortController, bus
     ? (label: string, detail?: AgentActivityDetail): void => {
         if (label.startsWith('turn/end')) { doing = null; view.status(null); return; }
         view.activity?.(label, detail);
+        if (detail) stepped?.(detail);
         onBrowserHandoff(detail, s.url, (t) => view.note(t), undefined, undefined, { turn, full: fullResults(client, turn) });
         doing = cleanCell(liveActivityText(label, detail));
         paint();
@@ -2927,7 +2956,7 @@ async function followTaskTurn(s: Session, turn: string, ac: AbortController, bus
   }
 }
 
-async function watchTask(s: Session, id: string, irq: Interrupt, busy?: (view: TurnView) => (e: Entry) => boolean, shown = new Set<number>(), first: { task?: HarnessTask; turn?: Promise<string | null> } = {}): Promise<string | null> {
+async function watchTask(s: Session, id: string, irq: Interrupt, busy?: (view: TurnView) => (e: Entry) => boolean, shown = new Set<number>(), first: { task?: HarnessTask; turn?: Promise<string | null> } = {}, stepped?: (detail: AgentActivityDetail) => void): Promise<string | null> {
   const c = s.client!;
   const ac = new AbortController();
   irq.streaming = ac;
@@ -2961,7 +2990,7 @@ async function watchTask(s: Session, id: string, irq: Interrupt, busy?: (view: T
       nextTurn = undefined;
       if (!turn || turn === followed) { await pause(1500, ac.signal); continue; }
       followed = turn;
-      await followTaskTurn(s, turn, ac, busy);
+      await followTaskTurn(s, turn, ac, busy, stepped);
     }
   } catch (e) {
     if (!ac.signal.aborted) out(`(the task could not be read: ${cleanCell(plainError(e))})\n`);
@@ -4542,6 +4571,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       counts: () => (mine.data.total !== undefined ? `${mine.data.running ?? 0} of ${mine.data.total} running` : ''),
       card: () => walletCardView({ host: host(), wallet: cardWallet, ack, modelKey: cardModelKey, notices: cardNotices, data: mine.data, stale: mine.stale }),
       keys: () => 'Tab completes · help · Ctrl-O picks an agent',
+      commands: () => L1_WORDS,
     };
     scr.status('reading your agents…');
     await Promise.race([readMine(), new Promise((r) => setTimeout(r, 8000).unref())]);
@@ -6912,10 +6942,38 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   const lastStep = new Map<string, string>();
   const credFrom = new Map<string, string>();
   const boxOpened = new Set<string>();
+  let watching: string | null = null;
+  let askingFor: string | null = null;
+  let credFor: string | null = null;
   const pinPlan = (t: { state?: string; plan?: HarnessTaskPlan }): void => {
     const p = t.plan;
     activeInk?.setPlan(!p || (t.state !== undefined && planEnded(t.state)) ? null : () => planLines(p, 5, Date.now()));
   };
+  function onStep(session: string, d: AgentActivityDetail): void {
+    if (d.tool && /seal_credential_request$/.test(d.tool) && d.result && !d.result.is_error) {
+      const id = /"auth_req_id"\s*:\s*"(0x[0-9a-fA-F]+)"/.exec(d.result.text)?.[1];
+      if (id) credFrom.set(id, session);
+      if (id && watching && session === watching && !credFor && !askingFor) {
+        credFor = watching;
+        irq.streaming?.abort();
+      }
+    }
+    if (!d.tool || d.result) return;
+    const target = toolTarget(d.tool, d.arguments?.text);
+    lastStep.set(session, cleanCell(`${toolName(d.tool)}${target ? ` ${target}` : ''}`).slice(0, 60));
+  }
+  const checkBoxes = (): void => {
+    if (!activeInk || outRedirect || activeInk.drawerOpen || activeInk.typing) return;
+    if (atPrompt) {
+      const id = nextBox();
+      if (id) activeInk.submit(`/answer ${id}`);
+    } else if (watching && !askingFor && !credFor && waitingNow.some((w) => w.task === watching && !boxOpened.has(`${w.task}#${w.record.id}`))) {
+      askingFor = watching;
+      irq.streaming?.abort();
+    }
+  };
+  const boxTimer = setInterval(checkBoxes, 2000);
+  boxTimer.unref?.();
   const nextBox = (): string | undefined => {
     const fresh = waitingNow.filter((w) => !boxOpened.has(`${w.task}#${w.record.id}`));
     const pick = fresh.find((w) => w.task === s.sessionId) ?? fresh[0];
@@ -6964,6 +7022,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       },
       card: () => ({ ...agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator }), asks: waitingNow.map(askLine) }),
       keys: () => (isTaskSession(s.sessionId) ? `typing goes to the task${s.sessionTitle ? ` "${cleanCell(s.sessionTitle)}"` : ''} · Esc stops its run · /answer · Tab completes` : ''),
+      commands: () => L2_WORDS,
     };
     activeInk.refresh();
   }
@@ -7018,27 +7077,12 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     planned: (session, entries) => {
       if (session === (s.sessionId ?? 'owner-chat') && Array.isArray(entries)) { const p = { entries: entries as HarnessTaskPlan['entries'], updated_at: Math.floor(Date.now() / 1000) }; activeInk?.setPlan(() => planLines(p, 5, Date.now())); }
     },
-    stepped: (session, d) => {
-      if (d.tool && /seal_credential_request$/.test(d.tool) && d.result && !d.result.is_error) {
-        const id = /"auth_req_id"\s*:\s*"(0x[0-9a-fA-F]+)"/.exec(d.result.text)?.[1];
-        if (id) credFrom.set(id, session);
-      }
-      if (!d.tool || d.result) return;
-      const target = toolTarget(d.tool, d.arguments?.text);
-      lastStep.set(session, cleanCell(`${toolName(d.tool)}${target ? ` ${target}` : ''}`).slice(0, 60));
-    },
+    stepped: (session, d) => onStep(session, d),
     changed: () => {
       waitingNow = work.waiting();
       finishedNow = work.finished();
       tabTitle();
-      if (atPrompt && activeInk && !outRedirect && !activeInk.drawerOpen && !activeInk.typing) {
-        const id = nextBox();
-        if (id) activeInk.submit(`/answer ${id}`);
-      } else if (watching && !askingFor && activeInk && !outRedirect && !activeInk.drawerOpen && !activeInk.typing
-        && waitingNow.some((w) => w.task === watching && !boxOpened.has(`${w.task}#${w.record.id}`))) {
-        askingFor = watching;
-        irq.streaming?.abort();
-      }
+      checkBoxes();
       for (const w of waitingNow) {
         if (taskTitles.has(w.task) || !s.client?.getTask) continue;
         taskTitles.set(w.task, '');
@@ -8276,7 +8320,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       s.client.taskInput(id, t).then((r) => view.note(`(sent to the task — ${deliveryText(r)})`), (err) => view.note(`(not sent: ${cleanCell(plainError(err))})`));
       return true;
     }
-    if (t && commandEntry(e) && LEAVES_TASK_VIEW.test(t)) {
+    if (t && commandEntry(e) && (LEAVES_TASK_VIEW.test(t) || !readOnlyCommand(t))) {
       view.note(`(${t.split(/\s+/)[0]} runs now — the task carries on)`);
       leavingByCommand = true;
       irq.streaming?.abort();
@@ -8307,10 +8351,38 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     const parts = [w.tasks ? `${w.tasks} task${w.tasks === 1 ? '' : 's'}` : '', w.turns ? `${w.turns} session turn${w.turns === 1 ? '' : 's'}` : ''].filter(Boolean);
     return parts.length ? `${parts.join(' and ')} running now stop with it` : 'nothing is running now';
   };
+  const offerCredentials = async (): Promise<void> => {
+    if (!s.client || !s.url) return;
+    const ac = new AbortController();
+    irq.streaming = ac;
+    try {
+      const ag = await withWallet(ctx);
+      const tell = await answerPending(ag, s.sealId, { ...credIO(ask), ask: (ask as Ask).fresh ?? ask }, {
+        agentUrl: await ownerRouteUrl(ag, s), later: credLater, tokenize, signal: ac.signal,
+        askedBy: (id) => {
+          const from = credFrom.get(id);
+          if (!from || from === (s.sessionId ?? 'owner-chat')) return undefined;
+          return isTaskSession(from) ? `task ${taskTitles.get(from) || shortIds([cleanCell(from)])[0]}` : `session ${from === 'owner-chat' ? MAIN_SESSION : from}`;
+        },
+        route: (id, text) => {
+          const from = credFrom.get(id);
+          if (!from || !isTaskSession(from) || from === s.sessionId || !s.client?.taskInput) return false;
+          void s.client.taskInput(from, text).catch(() => undefined);
+          return true;
+        },
+      });
+      if (tell.length && isTaskSession(s.sessionId) && s.client?.taskInput) await s.client.taskInput(s.sessionId, tell.join('\n')).catch(() => undefined);
+      else if (tell.length) queued.push(tell.join('\n'));
+    } catch (e) {
+      if (!(e instanceof CliError && e.code === 'WALLET_REQUIRED')) {
+        out(`\n(credential requests: ${cleanCell(e instanceof Error ? e.message : String(e))})\n`);
+      }
+    } finally {
+      irq.streaming = null;
+    }
+  };
   let leavingByCommand = false;
   let resumeAfter: string | null = null;
-  let watching: string | null = null;
-  let askingFor: string | null = null;
   const stopTaskRun = async (id: string): Promise<void> => {
     const c = s.client;
     if (!c?.cancelTaskRun || !c.getTask) { out('\n(this agent cannot stop a task\'s run — the task carries on)\n'); return; }
@@ -8408,7 +8480,13 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       let state: string | null = t.state;
       if (t.state === 'working' || t.state === 'queued') {
         watching = id;
-        try { state = await watchTask(s, id, irq, process.stdin.isTTY ? taskBusy(id) : undefined, shown, round === 0 ? first : {}); } finally { watching = null; }
+        try { state = await watchTask(s, id, irq, process.stdin.isTTY ? taskBusy(id) : undefined, shown, round === 0 ? first : {}, (d) => onStep(id, d)); } finally { watching = null; }
+      }
+      if (state === 'left' && credFor === id) {
+        credFor = null;
+        leavingByCommand = false;
+        await offerCredentials();
+        continue;
       }
       if (state === 'asks' || (state === 'left' && askingFor === id)) {
         const printed = state === 'asks';
@@ -8745,36 +8823,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       checkOutbox();
     }
     flushHeld();
-    if (s.client && s.url && !queued.length) {
-      const ac = new AbortController();
-      irq.streaming = ac; // Esc stops waiting for a login
-      try {
-        const ag = await withWallet(ctx);
-        const tell = await answerPending(ag, s.sealId, { ...credIO(ask), ask: (ask as Ask).fresh ?? ask }, {
-          agentUrl: await ownerRouteUrl(ag, s), later: credLater, tokenize, signal: ac.signal,
-          askedBy: (id) => {
-            const from = credFrom.get(id);
-            if (!from || from === (s.sessionId ?? 'owner-chat')) return undefined;
-            return isTaskSession(from) ? `task ${taskTitles.get(from) || shortIds([cleanCell(from)])[0]}` : `session ${from === 'owner-chat' ? MAIN_SESSION : from}`;
-          },
-          route: (id, text) => {
-            const from = credFrom.get(id);
-            if (!from || !isTaskSession(from) || from === s.sessionId || !s.client?.taskInput) return false;
-            void s.client.taskInput(from, text).catch(() => undefined);
-            return true;
-          },
-        });
-        if (tell.length) queued.push(tell.join('\n'));
-      } catch (e) {
-        // No owner wallet here: nothing to decide. Anything else the owner
-        // must see (a decision that did not go through).
-        if (!(e instanceof CliError && e.code === 'WALLET_REQUIRED')) {
-          out(`\n(credential requests: ${cleanCell(e instanceof Error ? e.message : String(e))})\n`);
-        }
-      } finally {
-        irq.streaming = null;
-      }
-    }
+    if (s.client && s.url && !queued.length) await offerCredentials();
     let line: string;
     // A multiline document stays a message. A single slash command keeps
     // its meaning even when its text or arguments came from the clipboard.
@@ -9140,6 +9189,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     }
     inbox.stop();
     if (outboxTimer) clearInterval(outboxTimer);
+    clearInterval(boxTimer);
     if (phaseTimer) clearInterval(phaseTimer);
     if (cardTimer) clearInterval(cardTimer);
     onCtrlO = null;

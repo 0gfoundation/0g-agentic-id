@@ -153,6 +153,9 @@ export class InkEditor extends EventEmitter {
   cursor = 0;
   prevRows = 0;
   history: string[] = [];
+  readonly multiHistory = true;
+  mayWalk?: () => boolean;
+  recalled?: (text: string) => void;
   /** Lines entered meanwhile stay out of the history (a secret is typed). */
   noHistory = false;
   /** Between a bracketed paste's start and end. */
@@ -307,21 +310,28 @@ export class InkEditor extends EventEmitter {
 
   // ↑/↓: older and newer entries starting with what was typed before ↑.
   private histPrev(): void {
+    if (this.mayWalk && !this.mayWalk()) return;
     if (this.hist === -1) { this.saved = this.line; this.search = this.line; }
     for (let i = this.hist + 1; i < this.history.length; i++) {
       const h = this.history[i];
-      if (h.startsWith(this.search) && h !== this.line) { this.hist = i; this.setLine(h); return; }
+      if (h.startsWith(this.search) && h !== this.line && h !== this.history[this.hist]) { this.hist = i; this.take(h); return; }
     }
   }
 
   private histNext(): void {
     if (this.hist === -1) return;
+    if (this.mayWalk && !this.mayWalk()) return;
     for (let i = this.hist - 1; i >= 0; i--) {
       const h = this.history[i];
-      if (h.startsWith(this.search) && h !== this.line) { this.hist = i; this.setLine(h); return; }
+      if (h.startsWith(this.search) && h !== this.line && h !== this.history[this.hist]) { this.hist = i; this.take(h); return; }
     }
     this.hist = -1;
-    this.setLine(this.saved);
+    this.take(this.saved);
+  }
+
+  private take(text: string): void {
+    if (this.recalled) this.recalled(text);
+    else this.setLine(text);
   }
 }
 
@@ -384,6 +394,8 @@ export interface InkContext {
   keys?(): string;
   /** Files the agent left that are not saved yet: a badge at the footer's right (`⇣ 3`), Ctrl-O opens them. */
   files?(): number;
+  /** The commands typed here (`/tasks` in a session, `list` in the manager): the input shows a known one in the command colour. */
+  commands?(): readonly string[];
 }
 
 /**
@@ -1578,10 +1590,23 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     let cur = rows.findIndex((r) => at >= r.start && at < r.end);
     if (cur < 0) cur = rows.length - 1;
     const from = Math.max(0, Math.min(cur - max + 1, rows.length - max));
+    const word = /^\S+/.exec(e.line)?.[0] ?? '';
+    const known = this.colors && !this.masked && prefix === INK_PROMPT && !!word && (this.context.commands?.() ?? []).some((c) => c.trim() === word);
+    const hs = known ? pre.length : -1;
+    const he = known ? pre.length + word.length : -1;
+    const part = (a: number, b: number): Array<El | string> => {
+      if (a >= b) return [];
+      if (he <= a || hs >= b) return [disp.slice(a, b)];
+      return [
+        ...(a < hs ? [disp.slice(a, hs)] : []),
+        this.text({ color: 'cyan', bold: true }, disp.slice(Math.max(a, hs), Math.min(b, he))),
+        ...(he < b ? [disp.slice(he, b)] : []),
+      ];
+    };
     return rows.slice(from, from + max).map((r, i) => {
-      if (from + i !== cur) return this.text(null, disp.slice(r.start, r.end));
+      if (from + i !== cur) return this.text(null, ...part(r.start, r.end));
       const ch = at < disp.length ? String.fromCodePoint(disp.codePointAt(at)!) : ' ';
-      return this.text(null, disp.slice(r.start, at), this.h(this.o.lib.ink.Text, { inverse: true }, ch), disp.slice(at + ch.length, r.end));
+      return this.text(null, ...part(r.start, at), this.h(this.o.lib.ink.Text, { inverse: true }, ch), ...part(at + ch.length, r.end));
     });
   }
 
