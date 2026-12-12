@@ -692,7 +692,7 @@ func (a *Adapter) FrameworkRoutes() []framework.Route {
 		// tasks: before them, a runtime declared kind "tasks" for the
 		// activity list's old name.
 		route("/v1/tasks", "tasks", "The owner's long-running tasks.",
-			get("/v1/tasks"), post("/v1/tasks"), get("/v1/tasks/{id}"), post("/v1/tasks/{id}/input"), post("/v1/tasks/{id}/cancel"), post("/v1/tasks/{id}/archive"), get("/v1/tasks/{id}/events"), get("/v1/tasks/{id}/steps")),
+			get("/v1/tasks"), post("/v1/tasks"), get("/v1/tasks/{id}"), post("/v1/tasks/{id}/input"), post("/v1/tasks/{id}/cancel"), post("/v1/tasks/{id}/archive"), post("/v1/tasks/{id}/put-away"), get("/v1/tasks/{id}/events"), get("/v1/tasks/{id}/steps")),
 		route("/v1/task-feed", "task-feed", "A live feed of changes to the owner's tasks.",
 			get("/v1/task-feed")),
 		route("/v1/proposals", "proposals", "Changes to the agent's skills drafted from its hired work, for the owner to review.",
