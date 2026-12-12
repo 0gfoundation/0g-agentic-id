@@ -106,7 +106,7 @@ test('in a task being watched, a command that leaves it runs at once; others wai
   for (const t of ['/steps task-a1', '/files', '/sessionsx', '/help']) assert.ok(!LEAVES_TASK_VIEW.test(t), t);
 });
 
-test('the work list: needs you first, then running, finished, sessions; main first among sessions', () => {
+test('the work list: needs you first, then running, finished, sessions, then put-away tasks to reopen; main first among sessions', () => {
   const now = Date.parse('2026-12-11T08:00:00Z');
   const at = (min) => Math.floor((now - min * 60_000) / 1000);
   const task = (over) => ({ id: 'task-x', state: 'working', reason: null, title: 'x', outcome: [], records: [], runs: { count: 1 }, updated_at: at(1), ...over });
@@ -115,11 +115,15 @@ test('the work list: needs you first, then running, finished, sessions; main fir
     task({ id: 'task-run', title: 'guardrails r12', updated_at: at(2) }),
     task({ id: 'task-ask', state: 'needs-input', title: 'sign-up', records: [signup], updated_at: at(5) }),
     task({ id: 'task-fail', state: 'failed', reason: 'interrupted', title: 'old', updated_at: at(60) }),
-    task({ id: 'task-gone', state: 'archived', title: 'hidden' }),
+    task({ id: 'task-gone', state: 'archived', title: 'r14 report', updated_at: at(40) }),
+    ...Array.from({ length: 9 }, (_, i) => task({ id: `task-old${i}`, state: 'archived', title: `old ${i}`, updated_at: at(500 + i) })),
   ];
   const sessions = [{ id: 'session-b', kind: 'session', title: 'notes', state: 'idle', created_at: at(99), updated_at: at(9) }, { id: 'owner-chat', kind: 'owner', title: '', state: 'idle', created_at: 0, updated_at: at(20) }];
   const rows = workRows({ tasks, sessions, running: new Set(['session-b']), steps: new Map([['task-run', 'browser_navigate lakera.ai/pricing']]), here: 'owner-chat', now });
-  assert.deepEqual(rows.map((r) => [r.id, r.group]), [['task-ask', 'needs'], ['task-run', 'running'], ['session-b', 'running'], ['task-done', 'finished'], ['task-fail', 'finished'], ['owner-chat', 'session']]);
+  assert.deepEqual(rows.map((r) => [r.id, r.group]), [['task-ask', 'needs'], ['task-run', 'running'], ['session-b', 'running'], ['task-done', 'finished'], ['task-fail', 'finished'], ['owner-chat', 'session'],
+    ['task-gone', 'away'], ...Array.from({ length: 7 }, (_, i) => [`task-old${i}`, 'away'])]);
+  assert.equal(rows[6].label, '▫ r14 report');
+  assert.match(rows[6].detail, /^put away · type to reopen · 40 min ago/);
   assert.equal(rows[0].label, '◆ sign-up');
   assert.match(rows[0].detail, /^asks: How should I handle the Lakera sign-up email step\? · 5 min ago/);
   assert.match(rows[1].detail, /^working · browser_navigate lakera\.ai\/pricing/);

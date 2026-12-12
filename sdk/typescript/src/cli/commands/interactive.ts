@@ -2843,15 +2843,22 @@ export const isTaskSession = (id: string | undefined): id is string => !!id && /
 
 export const LEAVES_TASK_VIEW = /^\/(?:sessions|answer|tasks|use|back|quit|exit)(?:\s|$)/;
 
-export type WorkGroup = 'needs' | 'running' | 'finished' | 'session';
+export type WorkGroup = 'needs' | 'running' | 'finished' | 'session' | 'away';
 
 export interface WorkRow { kind: 'task' | 'session'; id: string; group: WorkGroup; title: string; label: string; detail: string }
 
-const GROUP_ORDER: WorkGroup[] = ['needs', 'running', 'finished', 'session'];
+const GROUP_ORDER: WorkGroup[] = ['needs', 'running', 'finished', 'session', 'away'];
+
+export const AWAY_SHOWN = 8;
 
 export function workRows(o: { tasks: readonly HarnessTask[]; sessions: readonly AgentSession[]; running: ReadonlySet<string>; steps: ReadonlyMap<string, string>; here: string; now: number }): WorkRow[] {
   const ago = (sec?: number): string => (sec ? agoText(sec * 1000, o.now) : '');
   const rows: Array<WorkRow & { at: number }> = [];
+  const away = o.tasks.filter((t) => t.state === 'archived').sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)).slice(0, AWAY_SHOWN);
+  for (const t of away) {
+    const title = cleanCell(t.title) || shortIds([cleanCell(t.id)])[0];
+    rows.push({ kind: 'task', id: t.id, group: 'away', title, label: `▫ ${title}`, detail: ['put away · type to reopen', ago(t.updated_at)].filter(Boolean).join(' · '), at: t.updated_at ?? 0 });
+  }
   for (const t of o.tasks) {
     if (t.state === 'archived') continue;
     const asks = (t.records ?? []).filter(waitsOnOwner);
@@ -6589,13 +6596,15 @@ export const L2_HELP_FULL = `session commands
                           question, an action for you, or a report. /tasks
                           lists them (all: archived too; in the framed view
                           a bare /tasks lists tasks and sessions grouped —
-                          needs you, running, finished, sessions — Enter
-                          answers or opens a row, a archives); new <prompt>
-                          hands one over and takes you into it; show <id>
-                          prints its state and records; input <id> [next]
-                          <text> answers or steers it (next: its next
-                          turn); cancel <id> stops its run; archive <id>
-                          puts it away. An id can be a unique start of one.
+                          needs you, running, finished, sessions, put away
+                          — Enter answers or opens a row, a archives; what
+                          you type in a task put away reopens it); new
+                          <prompt> hands one over and takes you into it;
+                          show <id> prints its state and records; input
+                          <id> [next] <text> answers or steers it (next:
+                          its next turn); cancel <id> stops its run;
+                          archive <id> puts it away. An id can be a unique
+                          start of one.
                           A task looks like a session: what you type goes
                           to it, Esc stops its run, /sessions or /tasks
                           switch away while it carries on.
@@ -7861,7 +7870,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
             out(`${cleanCell(id)} — stopped (${cleanCell(t.state)}); /tasks archive puts it away\n`);
             continue;
           }
-          if (!(await confirmImpact([`archive ${cleanCell(id)}: it stops for good, its open questions close and input to it is refused (it stays in /tasks all)`]))) { out('not archived\n'); continue; }
+          if (!(await confirmImpact([`archive ${cleanCell(id)}: its run stops and its open questions close; it is put away (what you write to it reopens it)`]))) { out('not archived\n'); continue; }
           const t = await c.archiveTask!(id);
           out(`${cleanCell(id)} — ${cleanCell(t.state)}\n`);
           continue;
@@ -8333,7 +8342,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     if (!isTaskSession(id) || !s.client?.getTask || !s.client.archiveTask) return;
     const t = await s.client.getTask(id).catch(() => null);
     if (!t || t.state !== 'done' || (t.records ?? []).some(waitsOnOwner)) return;
-    await s.client.archiveTask(id).then(() => out(`(${cleanCell(t.title)} is done and put away — /tasks all lists it)\n`), () => undefined);
+    await s.client.archiveTask(id).then(() => out(`(${cleanCell(t.title)} is done and put away — /tasks opens it again to go on)\n`), () => undefined);
   };
   const confirmImpact = async (lines: readonly string[]): Promise<boolean> => {
     for (const l of lines) out(`${l}\n`);
@@ -8517,7 +8526,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       const t = await c.getTask(hit.id);
       s.sessionId = hit.id; s.sessionTitle = t.title;
       pinPlan(t);
-      await sessionScreen(s, '(a task: it works on its own; what you type goes to it; Esc stops its run)', conv);
+      await sessionScreen(s, t.state === 'archived' ? '(a task, put away: what you type reopens it and it carries on)' : '(a task: it works on its own; what you type goes to it; Esc stops its run)', conv);
       for (const l of renderTask(t, { compact: true })) out(`${l}\n`);
       const shown = new Set([...(t.records ?? []), ...(t.outcome ?? [])].map((r) => r.id));
       await followTaskView(hit.id, shown, { task: t, turn });
@@ -8552,7 +8561,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         empty: 'nothing yet — /tasks new <what to do>',
         start: Math.max(0, rows.findIndex((r) => r.group === 'needs') >= 0 ? rows.findIndex((r) => r.group === 'needs') : rows.findIndex((r) => r.id === here)),
         key: (ch, _key, at) => {
-          if (ch !== 'a' || rows[at]?.kind !== 'task') return false;
+          if (ch !== 'a' || rows[at]?.kind !== 'task' || rows[at].group === 'away') return false;
           finish({ row: rows[at], archive: true });
           view.closeDrawer();
           return true;
@@ -8564,7 +8573,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     if (!choice) return;
     const { row } = choice;
     if (choice.archive) {
-      if (!(await confirmImpact([`archive ${row.title}: it stops for good, its open questions close and input to it is refused (it stays in /tasks all)`]))) { out('not archived\n'); return; }
+      if (!(await confirmImpact([`archive ${row.title}: its run stops and its open questions close; it is put away (what you write to it reopens it)`]))) { out('not archived\n'); return; }
       try { await c.archiveTask?.(row.id); out(`${row.title} — archived\n`); } catch (e) { out(`(archive failed: ${cleanCell(plainError(e))})\n`); }
       const after = await c.getTask?.(row.id).catch(() => null);
       if (after) work.saw(after);
