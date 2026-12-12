@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LEAVES_TASK_VIEW, agentCardView, answerText, commitAlert, parsePick, planLines, promptStatus, recordQuestions, renderQuestion, renderTask, renderTaskRecord, workCounts, workRows } from '../dist/cli/commands/interactive.js';
+import { LEAVES_TASK_VIEW, agentCardView, answerText, commitAlert, parsePick, planLines, promptStatus, recordQuestions, renderQuestion, renderTask, renderTaskRecord, workCounts, workRows, planEnded } from '../dist/cli/commands/interactive.js';
 import { binaryish, compactToolRows, toolRows } from '../dist/cli/transcript.js';
 import { finishedText, makeWaiting, makeWorkWatch, waitsOnOwner } from '../dist/cli/taskNotices.js';
 
@@ -169,4 +169,9 @@ test('a report names the outbox files of its run; finished tasks are recapped on
   const w = makeWaiting();
   w.sync([done]);
   assert.equal(w.finished(), 1);
+});
+
+test('a finished task\'s plan is no longer pinned as current', () => {
+  for (const st of ['done', 'failed', 'archived']) assert.equal(planEnded(st), true, st);
+  for (const st of ['working', 'queued', 'idle', 'needs-input']) assert.equal(planEnded(st), false, st);
 });

@@ -445,6 +445,8 @@ export function renderTaskRecord(r: HarnessTaskRecord): string[] {
   return out;
 }
 
+export const planEnded = (state: string): boolean => state === 'done' || state === 'failed' || state === 'archived';
+
 export function planLines(plan: HarnessTaskPlan | undefined, max = 5, now?: number): string[] {
   const e = plan?.entries ?? [];
   if (!e.length) return [];
@@ -6910,6 +6912,10 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   const lastStep = new Map<string, string>();
   const credFrom = new Map<string, string>();
   const boxOpened = new Set<string>();
+  const pinPlan = (t: { state?: string; plan?: HarnessTaskPlan }): void => {
+    const p = t.plan;
+    activeInk?.setPlan(!p || (t.state !== undefined && planEnded(t.state)) ? null : () => planLines(p, 5, Date.now()));
+  };
   const nextBox = (): string | undefined => {
     const fresh = waitingNow.filter((w) => !boxOpened.has(`${w.task}#${w.record.id}`));
     const pick = fresh.find((w) => w.task === s.sessionId) ?? fresh[0];
@@ -7007,7 +7013,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     ownSession: () => s.sessionId ?? 'owner-chat',
     agentUrl: () => s.url,
     updated: (t) => {
-      if (t.id === s.sessionId && 'plan' in t) { const p = t.plan; activeInk?.setPlan(() => planLines(p, 5, Date.now())); }
+      if (t.id === s.sessionId && ('plan' in t || 'state' in t)) pinPlan(t);
     },
     planned: (session, entries) => {
       if (session === (s.sessionId ?? 'owner-chat') && Array.isArray(entries)) { const p = { entries: entries as HarnessTaskPlan['entries'], updated_at: Math.floor(Date.now() / 1000) }; activeInk?.setPlan(() => planLines(p, 5, Date.now())); }
@@ -8432,7 +8438,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       const turn = openTaskTurn(c, hit.id);
       const t = await c.getTask(hit.id);
       s.sessionId = hit.id; s.sessionTitle = t.title;
-      { const p = t.plan; activeInk?.setPlan(() => planLines(p, 5, Date.now())); }
+      pinPlan(t);
       await sessionScreen(s, '(a task: it works on its own; what you type goes to it; Esc stops its run)', conv);
       for (const l of renderTask(t, { compact: true })) out(`${l}\n`);
       const shown = new Set([...(t.records ?? []), ...(t.outcome ?? [])].map((r) => r.id));
