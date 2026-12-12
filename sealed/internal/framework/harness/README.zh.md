@@ -49,7 +49,7 @@ harness 可以请 sealed 重启它(签名 socket 上的 `POST /harness/restart`)
 
 技能可以带插件(`skills/<name>/plugin/index.mjs`,一个 cordis 插件),harness 像 DSH 加载插件那样把它加载进自己的进程(0g-harness `docs/SKILL_PLUGINS.zh.md`);sealed 不参与运行它。插件目录是它所在技能在 `skills/` role 里那一项的一部分,所以和技能一起提交、clone 和合并。
 
-技能提案(0g-harness `docs/SKILL_PROPOSALS.zh.md`):harness 取走在 agent 技能上运行的雇主任务的报告(签名 socket 上的 `/skill-experiences`),据此在自己的一个任务里起草技能改动,工作区是 `~/.skill-proposals/<id>/` 下的副本(只在容器本地,不上链);harness 在提案的冻结副本上检查每个提案插件，不运行其中任何代码；只在 owner 批准后（或打开自动应用、检查通过时）才导入它。owner 在 `/v1/proposals`(kind `proposals`)上审阅、应用、拒绝或撤回提案;应用后的改动就是一次普通的 `skills/` 修改,由 watcher 提交上链。
+技能提案(0g-harness `docs/SKILL_PROPOSALS.zh.md`):harness 取走在 agent 技能上运行的雇主任务的报告(签名 socket 上的 `/skill-experiences`),据此在自己的一个任务里起草技能改动,工作区是 `~/.skill-proposals/<id>/` 下的副本(只在容器本地,不上链);harness 在提案的冻结副本上检查每个提案插件，不运行其中任何代码；只在 owner 批准后才导入它；改动插件代码的提案，即使打开了自动应用，也要等 owner 审阅。owner 在 `/v1/proposals`(kind `proposals`)上审阅、应用、拒绝或撤回提案;应用后的改动就是一次普通的 `skills/` 修改,由 watcher 提交上链。
 
 sealed 自己也用任务路由,做克隆的 upstream 合并(`tasks.go`,`framework.TaskRunner`;`../../ARCHITECTURE.zh.md` §5,*Upstream 合并*):它创建任务 `task-merge-<merge_id>`,工作区在 `~/tasks/merge-<merge_id>`,结果工具是 `raise_question` 和 `report_complete`;不写记忆;一直读到 done、failed 或 archived(needs-input 时等 owner 回答)。以下情况把任务归档、合并记为失败:任务停在 idle 却没有报告(owner 取消了，或这次运行没交报告就结束了)、30 分钟读不到任务、合并途中 sealed 重启过。`RemoveEntry`(`framework.EntryRemover`)删除一个合并单元:一个 skill 或记忆文件、一个 skill 目录,或把人设恢复为空。
 
@@ -98,7 +98,7 @@ sealed 自己也用任务路由,做克隆的 upstream 合并(`tasks.go`,`framewo
 | `memoryExtractMinMessages` | `6` | 某一轮没存记忆时，自上次提取以来 owner 和 agent 的新消息至少要有多少条，才读一遍找记忆（1 到 1000）。渲染为 `SEAL_HARNESS_MEMORY_EXTRACT_MIN_MESSAGES`。 |
 | `memoryRecall` | `true` | 超过 `memoryInlineBytes` 后，每条 owner 消息之前，harness 调用一次模型挑出最多 5 条有用的记忆，把正文放在消息前面（0g-harness `src/memory-recall.mjs`）；设为 `false` 关闭。渲染为 `SEAL_HARNESS_MEMORY_RECALL`。 |
 | `memoryTidy` | `true` | agent 空闲时，harness 不定期为每个记忆角色调用一次模型，整理这个角色里当前 owner 可信的记忆：合并重复的，删掉过时或被推翻的，从不在两个角色之间移动（0g-harness `src/memory-tidy.mjs`；距上次整理 24 小时且记忆有变化时到期，某个索引接近上限时提前）；设为 `false` 关闭自动整理，`POST /v1/memory/tidy` 仍可按需整理一次。渲染为 `SEAL_HARNESS_MEMORY_TIDY`。 |
-| `skillProposalsAutoApply` | `false` | harness 根据雇主任务起草的技能提案，自动检查通过后立即应用，owner 收到一条写明如何撤回的通知，而不是先审阅（0g-harness `docs/SKILL_PROPOSALS.zh.md`）。渲染为 `SEAL_HARNESS_SKILL_PROPOSALS_AUTO_APPLY`。 |
+| `skillProposalsAutoApply` | `false` | harness 根据雇主任务起草的技能提案，自动检查通过后立即应用，owner 收到一条写明如何撤回的通知，而不是先审阅；改动插件代码的提案仍要等审阅（0g-harness `docs/SKILL_PROPOSALS.zh.md`）。渲染为 `SEAL_HARNESS_SKILL_PROPOSALS_AUTO_APPLY`。 |
 | `webTools` | `true` | 打开 `web_fetch` 工具（把一个公网 http(s) 页面读成文本；私网和回环地址拒绝，DNS 解析之后也查；经凭证代理出站）和 `web_search`（走 `webSearch` 选的服务）（0g-harness `src/web.mjs`）；设为 `false` 两个都关。渲染为 `SEAL_HARNESS_WEB`。 |
 | `webSearch` | `{"service":"0g-router"}` | `{"service", "credential"?, "model"?}`。`service`：`0g-router`（router 的结果列表）、`openai`（一次带 `web_search` 工具的 Responses 调用）或 `anthropic`（一次带 `web_search_20250305` 服务端工具的 Messages 调用），后两者先返回模型写的回答，再返回它引用的来源；`off` 去掉 `web_search`。模型的 provider 就是该服务、且没指定 `credential` 时用模型 key 付费，否则用指定的 owner 凭据，该凭据必须允许该服务的 host 和 key 所在的请求头。`model` 是执行 `openai`/`anthropic` 搜索的模型；默认：主模型在该 provider 上时用主模型。provider 注册表的 `webSearch` 字段写明每个 provider 的 key 能付哪个服务（`0g-agentdna providers`）。没有 `web_search` 时（`off`，或配置付不了所选服务），sealed 把原因作为 `SEAL_HARNESS_WEB_SEARCH_OFF` 传给 harness（最多 300 个字符；`off` 时为 "your owner turned it off (settings: webSearch.service = off)"），harness 告诉 agent 哪个工具关了、为什么；`webTools` 关闭时它说的是那个开关。 |
 | `subagentModels` | 无 | 子 agent 可以指定的其他模型，最多 8 个 `{"provider", "model", "credential"?}`，付费规则同 `webSearch`；主模型始终可用。需要打开 `subagents`。格式不对时整个列表作废。 |

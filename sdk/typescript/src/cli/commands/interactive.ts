@@ -701,6 +701,10 @@ const keptConversations = new Map<string, { data: AgentSessionMessage[]; capped:
 
 export function forgetConversation(key: string): void { keptConversations.delete(key); }
 
+export function forgetAgentConversations(agentId: string): void {
+  for (const k of [...keptConversations.keys()]) if (k.startsWith(`${agentId}:`)) keptConversations.delete(k);
+}
+
 export async function readConversationKept(
   c: Pick<AgentClient, 'sessionMessages'>, key: string, id: string,
 ): Promise<{ data: AgentSessionMessage[]; capped: boolean } | null> {
@@ -1606,7 +1610,7 @@ export function lineQueue(
   type Kind = 'q' | 'main' | 'message';
   const pending: Entry[] = [];
   const waiters: Array<{ res: (e: Entry) => void; rej: (e: Error) => void; kind: Kind; q: string; first: string }> = [];
-  const edit = rl as { line?: unknown; cursor?: unknown; prevRows?: unknown; history?: unknown; expand?: (t: string) => string; multiHistory?: boolean; mayWalk?: () => boolean; recalled?: (text: string) => void };
+  const edit = rl as { line?: unknown; cursor?: unknown; prevRows?: unknown; history?: unknown; expand?: (t: string) => string; multiHistory?: boolean; mayWalk?: () => boolean; recalled?: (text: string) => void; current?: () => string; hist?: unknown };
   // readline keeps keys typed so far as the line being edited (and would
   // show them after the next question, ready for Enter), and its offset from
   // the last redraw (which would move that question up over lines printed
@@ -1665,6 +1669,7 @@ export function lineQueue(
   const continued: string[] = [];
   if (edit.multiHistory) {
     edit.mayWalk = () => !draft.length || draftRecalled;
+    edit.current = () => [...draft, typeof edit.line === 'string' ? edit.line : ''].join('\n');
     edit.recalled = (text: string) => {
       const lines = text.split('\n');
       const last = lines.pop() ?? '';
@@ -1792,6 +1797,7 @@ export function lineQueue(
       // Option/Alt+Enter: a new line in a message (readline ignores the key).
       if (!messageHere()) return;
       draft.push(editLine());
+      draftRecalled = false;
       draftPasted ||= touched;
       touched = false;
       clearEdit();
@@ -1825,19 +1831,21 @@ export function lineQueue(
   });
   // A message being written when a question comes (put back after Esc,
   // say): out of the box while the question is asked, back at the next prompt.
-  let stashed: { draft: string[]; line: string; pasted: boolean; touched: boolean } | null = null;
+  let stashed: { draft: string[]; line: string; pasted: boolean; touched: boolean; recalled: boolean } | null = null;
   const wait = (q: string, kind: Kind, fresh = false): Promise<Entry> => {
     const first = q;
     if (kind === 'q' && multiline()) {
       if (draft.length || editLine()) {
-        stashed = { draft, line: editLine(), pasted: draftPasted, touched };
+        stashed = { draft, line: editLine(), pasted: draftPasted, touched, recalled: draftRecalled };
         draft = [];
+        draftRecalled = false;
         draftPasted = false;
         touched = false;
         clearEdit();
       }
     } else if (stashed && !draft.length && !editLine()) {
       ({ draft } = stashed);
+      draftRecalled = stashed.recalled;
       draftPasted = stashed.pasted;
       touched = stashed.touched;
       if (typeof edit.line === 'string') edit.line = stashed.line;
@@ -1913,6 +1921,7 @@ export function lineQueue(
     const lines = e.text.split('\n');
     const last = lines.pop() ?? '';
     draft = lines;
+    draftRecalled = false;
     draftPasted = !!lines.length && e.pasted;
     touched = !lines.length && e.pasted;
     if (typeof edit.line === 'string') edit.line = last;
@@ -1924,6 +1933,7 @@ export function lineQueue(
     const lines = text.split('\n');
     const last = lines.pop() ?? '';
     draft = lines;
+    draftRecalled = false;
     if (typeof edit.line === 'string') edit.line = last;
     if (typeof edit.cursor === 'number') edit.cursor = last.length;
     if (waiters[0] && !boxed && rl.terminal !== false) rl.prompt(true);
@@ -1934,6 +1944,7 @@ export function lineQueue(
     if (!draft.length && !line.trim()) return false;
     const e: Entry = { text: [...draft, line].join('\n'), multi: draft.length > 0, pasted: draftPasted || touched };
     draft = [];
+    draftRecalled = false;
     draftPasted = false;
     touched = false;
     clearEdit();
@@ -1957,6 +1968,7 @@ export function lineQueue(
     const last = lines.pop() ?? '';
     const pastedAny = back.some((e) => e.pasted) || draftPasted || touched;
     draft = lines;
+    draftRecalled = false;
     draftPasted = !!lines.length && pastedAny;
     touched = !lines.length && pastedAny;
     if (typeof edit.line === 'string') edit.line = last;
@@ -1966,6 +1978,7 @@ export function lineQueue(
   ask.clearBox = (): boolean => {
     if (!draft.length && !editLine()) return false;
     draft = [];
+    draftRecalled = false;
     draftPasted = false;
     touched = false;
     clearEdit();
@@ -1981,6 +1994,8 @@ export function lineQueue(
   ask.unwind = (): boolean => {
     if (!draft.length || (typeof edit.cursor === 'number' && edit.cursor !== 0)) return false;
     const prev = draft.pop()!;
+    draftRecalled = false;
+    if (typeof edit.hist === 'number') edit.hist = -1;
     const line = editLine();
     if (typeof edit.line === 'string') edit.line = prev + line;
     if (typeof edit.cursor === 'number') edit.cursor = prev.length;
@@ -2020,6 +2035,7 @@ export function lineQueue(
     for (;;) {
       pending.length = 0;
       draft = [];
+      draftRecalled = false;
       draftPasted = false;
       touched = false;
       clearEdit();
@@ -2882,13 +2898,14 @@ export const AWAY_SHOWN = 8;
 export function workRows(o: { tasks: readonly HarnessTask[]; sessions: readonly AgentSession[]; running: ReadonlySet<string>; steps: ReadonlyMap<string, string>; here: string; now: number }): WorkRow[] {
   const ago = (sec?: number): string => (sec ? agoText(sec * 1000, o.now) : '');
   const rows: Array<WorkRow & { at: number }> = [];
-  const away = o.tasks.filter((t) => t.state === 'archived').sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)).slice(0, AWAY_SHOWN);
+  const putAway = (t: HarnessTask): boolean => t.state === 'archived' || (!!t.put_away && t.state !== 'working' && t.state !== 'queued');
+  const away = o.tasks.filter(putAway).sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)).slice(0, AWAY_SHOWN);
   for (const t of away) {
     const title = cleanCell(t.title) || shortIds([cleanCell(t.id)])[0];
     rows.push({ kind: 'task', id: t.id, group: 'away', title, label: `▫ ${title}`, detail: ['put away · type to reopen', ago(t.updated_at)].filter(Boolean).join(' · '), at: t.updated_at ?? 0 });
   }
   for (const t of o.tasks) {
-    if (t.state === 'archived') continue;
+    if (putAway(t)) continue;
     const asks = (t.records ?? []).filter(waitsOnOwner);
     const report = [...(t.outcome ?? [])].reverse().find((r) => r.tool === 'report_complete');
     const head = (r?: HarnessTaskRecord): string => cleanCell(textArg(objArg(r?.arguments).headline));
@@ -5098,6 +5115,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         if (!(await ensureOwnerReady(ag, ask))) { say('reset cancelled — prepaid balance too low\n'); continue; }
         await applyResetInference(ag, row.sealId, plan, out);
         say(`resetting agent ${row.agentId}…\n`);
+        forgetAgentConversations(String(row.agentId));
         const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
         await ag.agent.reset(row.sealId, { provider, ...key, onWarn: (w) => say(`⚠ ${w}\n`) });
         const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline);
@@ -6663,7 +6681,9 @@ export const L2_HELP_FULL = `session commands
                           applied one changed back; auto on|off applies a
                           proposal as soon as its checks pass, with a
                           notice instead of a review (setting
-                          skillProposalsAutoApply; off by default)
+                          skillProposalsAutoApply; off by default); one
+                          that changes plugin code always waits for your
+                          review
   /tasks                  elsewhere: this session's long tasks with live
                           status — on agents with the responses transport a
                           chat turn survives dropped connections and keeps
@@ -6993,6 +7013,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   let finishedNow = 0;
   const lastStep = new Map<string, string>();
   const credFrom = new Map<string, string>();
+  const credStopped = new Set<string>();
   const boxOpened = new Set<string>();
   let watching: string | null = null;
   let askingFor: string | null = null;
@@ -7005,7 +7026,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     if (d.tool && /seal_credential_request$/.test(d.tool) && d.result && !d.result.is_error) {
       const id = /"auth_req_id"\s*:\s*"(0x[0-9a-fA-F]+)"/.exec(d.result.text)?.[1];
       if (id) credFrom.set(id, session);
-      if (id && watching && session === watching && !credFor && !askingFor) {
+      if (id && !credStopped.has(id) && watching && session === watching && !credFor && !askingFor) {
+        credStopped.add(id);
         credFor = watching;
         irq.streaming?.abort();
       }
@@ -7476,6 +7498,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           `- ${runningText(await workRunning())}`,
           '- it asks for the model key, and clears this window\'s chat history',
         ]))) { out('not reset\n'); continue; }
+        forgetAgentConversations(String(s.agentId));
         const plan = await resetInferencePlan(s.ag, s.sealId, await readDeploymentFacts(s.attestorUrl, s.sealId));
         const provider = plan.provider;
         await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId });
@@ -7503,7 +7526,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         try {
           const r = await s.ag.agent.clearConversation(s.url, BigInt(s.agentId), clientInstanceId);
           messages.length = 0;
-          forgetConversation(`${s.agentId}:${s.sessionId ?? 'owner-chat'}`);
+          forgetAgentConversations(String(s.agentId));
           out(`${cleanCell(r.note ?? 'conversation cleared')}\n`);
         } catch (e) {
           // clear is a seat-gated POST — a displaced 409 is a seat event here too
@@ -7913,7 +7936,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
             out(`${cleanCell(id)} — stopped (${cleanCell(t.state)}); /tasks archive puts it away\n`);
             continue;
           }
-          if (!(await confirmImpact([`archive ${cleanCell(id)}: its run stops and its open questions close; it is put away (what you write to it reopens it)`]))) { out('not archived\n'); continue; }
+          if (!(await confirmImpact([`archive ${cleanCell(id)}: its run stops, its open questions close and reminders it set no longer reach it (what you write to it reopens it)`]))) { out('not archived\n'); continue; }
           const t = await c.archiveTask!(id);
           out(`${cleanCell(id)} — ${cleanCell(t.state)}\n`);
           continue;
@@ -7987,7 +8010,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           const now = (after?.others as Record<string, unknown> | undefined)?.skillProposalsAutoApply === true;
           if (now !== (words[0] === 'on')) continue;
           out(words[0] === 'on'
-            ? 'automatic application on: a proposal applies once its checks pass, and its task\'s report names /proposals revert <id>\n'
+            ? 'automatic application on: a proposal applies once its checks pass, and its task\'s report names /proposals revert <id>; one that changes plugin code still waits for your review\n'
             : 'automatic application off: every proposal waits for your review\n');
           continue;
         }
@@ -8455,10 +8478,16 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   };
   const leaveTask = async (): Promise<void> => {
     const id = s.sessionId;
-    if (!isTaskSession(id) || !s.client?.getTask || !s.client.archiveTask) return;
-    const t = await s.client.getTask(id).catch(() => null);
-    if (!t || t.state !== 'done' || (t.records ?? []).some(waitsOnOwner)) return;
-    await s.client.archiveTask(id).then(() => out(`(${cleanCell(t.title)} is done and put away — ${activeInk ? '/tasks' : '/tasks all'} lists it; what you write to it reopens it)\n`), () => undefined);
+    const c = s.client;
+    if (!isTaskSession(id) || !c?.getTask) return;
+    try {
+      const t = await c.getTask(id).catch(() => null);
+      if (!t || t.state !== 'done' || t.put_away || (t.records ?? []).some(waitsOnOwner)) return;
+      if (c.putAwayTask) await c.putAwayTask(id).catch(async (e) => { if (/HTTP 404/.test(String((e as Error)?.message)) && c.archiveTask) await c.archiveTask(id); else throw e; });
+      else if (c.archiveTask) await c.archiveTask(id);
+      else return;
+      out(`(${cleanCell(t.title)} is done and put away — ${activeInk ? '/tasks' : '/tasks all'} lists it; what you write to it reopens it)\n`);
+    } catch { /* left as it was */ }
   };
   const confirmImpact = async (lines: readonly string[]): Promise<boolean> => {
     for (const l of lines) out(`${l}\n`);
@@ -8608,6 +8637,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         try { state = await watchTask(s, id, irq, process.stdin.isTTY ? taskBusy(id) : undefined, shown, round === 0 ? first : {}, (d) => onStep(id, d)); } finally { watching = null; }
       }
       if (state === 'left' && credFor === id) {
+        for (const [rid, from] of credFrom) if (from === id) credStopped.add(rid);
         credFor = null;
         leavingByCommand = false;
         await offerCredentials();
@@ -8642,7 +8672,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       const t = await c.getTask(hit.id);
       s.sessionId = hit.id; s.sessionTitle = t.title;
       pinPlan(t);
-      await sessionScreen(s, t.state === 'archived' ? '(a task, put away: what you type reopens it and it carries on)' : '(a task: it works on its own; what you type goes to it; Esc stops its run)', conv);
+      await sessionScreen(s, t.state === 'archived' || t.put_away ? '(a task, put away: what you type reopens it and it carries on)' : '(a task: it works on its own; what you type goes to it; Esc stops its run)', conv);
       for (const l of renderTask(t, { compact: true })) out(`${l}\n`);
       const shown = new Set([...(t.records ?? []), ...(t.outcome ?? [])].map((r) => r.id));
       await followTaskView(hit.id, shown, { task: t, turn });
@@ -8689,7 +8719,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     if (!choice) return;
     const { row } = choice;
     if (choice.archive) {
-      if (!(await confirmImpact([`archive ${row.title}: its run stops and its open questions close; it is put away (what you write to it reopens it)`]))) { out('not archived\n'); return; }
+      if (!(await confirmImpact([`archive ${row.title}: its run stops, its open questions close and reminders it set no longer reach it (what you write to it reopens it)`]))) { out('not archived\n'); return; }
       try { await c.archiveTask?.(row.id); out(`${row.title} — archived\n`); } catch (e) { out(`(archive failed: ${cleanCell(plainError(e))})\n`); }
       const after = await c.getTask?.(row.id).catch(() => null);
       if (after) work.saw(after);

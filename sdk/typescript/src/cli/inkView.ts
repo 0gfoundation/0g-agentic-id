@@ -156,6 +156,7 @@ export class InkEditor extends EventEmitter {
   readonly multiHistory = true;
   mayWalk?: () => boolean;
   recalled?: (text: string) => void;
+  current?: () => string;
   /** Lines entered meanwhile stay out of the history (a secret is typed). */
   noHistory = false;
   /** Between a bracketed paste's start and end. */
@@ -311,7 +312,7 @@ export class InkEditor extends EventEmitter {
   // ↑/↓: older and newer entries starting with what was typed before ↑.
   private histPrev(): void {
     if (this.mayWalk && !this.mayWalk()) return;
-    if (this.hist === -1) { this.saved = this.line; this.search = this.line; }
+    if (this.hist === -1) { this.saved = this.current ? this.current() : this.line; this.search = this.line; }
     for (let i = this.hist + 1; i < this.history.length; i++) {
       const h = this.history[i];
       if (h.startsWith(this.search) && h !== this.line && h !== this.history[this.hist]) { this.hist = i; this.take(h); return; }

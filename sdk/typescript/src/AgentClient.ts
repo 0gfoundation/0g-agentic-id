@@ -319,6 +319,8 @@ export interface HarnessTaskSummary {
   reason: string | null;
   /** The latest run's records. */
   outcome: HarnessTaskRecord[];
+  /** Put away by the owner's client: looked at and out of its list until the task runs again. */
+  put_away?: boolean;
   /** The done record that sealed a working run, else null. */
   sealed: number | null;
   /** The records still open. */
@@ -942,8 +944,10 @@ export interface AgentClient {
   taskInput?(id: string, text: string, opts?: { mode?: 'steer' | 'next'; images?: ChatImage[] }): Promise<TaskInputResult>;
   /** Stop a task's run (or take it out of the queue); input waiting is dropped. Present with {@link createTask}. */
   cancelTaskRun?(id: string): Promise<HarnessTask>;
-  /** Archive a task: stopped, records closed, agent disposed; its workspace stays. Present with {@link createTask}. */
+  /** Archive a task: stopped, records closed, agent disposed; its workspace stays and input reopens it. Present with {@link createTask}. */
   archiveTask?(id: string): Promise<HarnessTask>;
+  /** Mark a resting task as looked at and put away; its state stays, and its next run takes the mark off. Present on harnesses that list it. */
+  putAwayTask?(id: string): Promise<HarnessTask>;
   /**
    * Every task's changes: one `task` event per task not archived, then
    * `ready`, then one per change. One connection: it ends when the stream
@@ -1937,6 +1941,7 @@ export function makeAgentClient(params: {
     client.taskInput = async (id, text, opts = {}) => clean(await postJSON<TaskInputResult>('taskInput', `${tid(id)}/input`, { text, ...(opts.mode ? { mode: opts.mode } : {}), ...(await taskImages(opts.images)) }));
     client.cancelTaskRun = async (id) => clean(await postJSON<HarnessTask>('cancelTaskRun', `${tid(id)}/cancel`));
     client.archiveTask = async (id) => clean(await postJSON<HarnessTask>('archiveTask', `${tid(id)}/archive`));
+    client.putAwayTask = async (id) => clean(await postJSON<HarnessTask>('putAwayTask', `${tid(id)}/put-away`));
     client.taskFeed = async function* (opts) {
       const res = await doFetch(taskFeedBase, opts?.signal ? { signal: opts.signal } : undefined);
       if (!res.ok) throw new Error(`taskFeed: HTTP ${res.status}: ${plainText(await res.text())}`);
