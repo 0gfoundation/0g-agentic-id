@@ -21,6 +21,7 @@
 import type { Hash } from 'viem';
 import type { AgenticID } from '../../AgenticID';
 import { buildClient } from '../sdk';
+import { containerUrl } from '../containerUrl';
 import { CliError, cmdStep, setAgentAtHand, shellStep } from '../errors';
 import { explainError } from '../plain';
 import { emitOk, note, print } from '../envelope';
@@ -137,7 +138,8 @@ export async function run(ctx: CommandContext): Promise<void> {
   assertSubagentDefaultOffered(next);
   // LEGACY(framework-migration): the framework argument (hermes needs no tool model).
   await assertModelFitsFramework(assignments, next, await frameworkOf(ctx.env.attestorUrl, sealId), (provider) => ag.agent.listModelCaps({ provider }));
-  const base = await runningServeBase(ctx.env.attestorUrl, sealId);
+  const running = await runningServeBase(ctx.env.attestorUrl, sealId);
+  const base = running.base;
   // The agent takes a provider switch only with a key for the new provider
   // in its credential set: asked for (Enter takes the key login saved) and
   // stored first. An image from before model keys in the set takes it at a
@@ -216,7 +218,7 @@ export async function run(ctx: CommandContext): Promise<void> {
   }
 
   if (ctx.json) {
-    emitOk({ sealId, settings: next, version: written.version, warnings, applied: applied ?? null, rejected, pendingReset });
+    emitOk({ sealId, settings: next, version: written.version, warnings, applied: applied ?? null, rejected, pendingReset, phase: running.phase ?? null, pushed: !!base });
     return;
   }
   for (const line of renderSettings(next)) print(line);
@@ -227,7 +229,11 @@ export async function run(ctx: CommandContext): Promise<void> {
       ? `saved; ${applied}`
       : rejected
         ? 'saved, but the running container refused it (see the warning above); it will not boot as-is.'
-        : 'saved. The container applies it on its next boot.',
+        : base
+          ? 'saved, but NOT applied: the running agent did not answer (see the warning above) — run the same command again to apply it now; otherwise it applies at the agent\'s next boot.'
+          : running.phase && running.phase !== 'running'
+            ? `saved. The agent is ${running.phase}: it applies when the agent starts.`
+            : 'saved, but NOT applied yet: the attestor did not say where the agent runs — run the same command again to apply it now; otherwise it applies at the agent\'s next boot.',
   );
 }
 
@@ -249,26 +255,39 @@ async function frameworkOf(attestorUrl: string | undefined, sealId: string): Pro
 }
 
 /**
- * The running container's serve base, or undefined when there is nothing live
- * to push to.
+ * The running container's serve base and the agent's phase. `base` is unset
+ * when there is nothing live to push to; `phase` is unset when the attestor
+ * could not tell.
  *
- * Deliberately best-effort and short-timeout: this only decides whether the
- * change can be applied NOW. The document is already stored by the time this
- * runs, so a wrong answer costs a boot's delay, never the change itself.
+ * Best-effort: this only decides whether the change can be applied NOW. The
+ * document is already stored by the time this runs. A read that fails is
+ * tried again twice, since a settings push that restarts the framework can
+ * leave the attestor's row briefly without an address.
  *
  * Mirrors how the REPL resolves the same thing (cli/commands/interactive.ts):
- * prefer the attestor's own `url`, fall back to the agent card's (stripping
- * the /hello path some builds leave on it).
+ * prefer the attestor's own `url`, then the agent card's (stripping the
+ * /hello path some builds leave on it), then the sandbox id on the proxy.
  */
-async function runningServeBase(attestorUrl: string | undefined, sealId: string): Promise<string | undefined> {
-  if (!attestorUrl) return undefined;
-  try {
-    const r = await fetch(`${attestorUrl}/deployment/${sealId}`, { signal: AbortSignal.timeout(5000) });
-    if (!r.ok) return undefined;
-    const d = (await r.json()) as { phase?: string; url?: string; agent_card?: { url?: string } };
-    if (d.phase !== 'running') return undefined;
-    return d.url ?? d.agent_card?.url?.replace(/\/hello$/, '') ?? undefined;
-  } catch {
-    return undefined;
+async function runningServeBase(attestorUrl: string | undefined, sealId: string): Promise<{ base?: string; phase?: string }> {
+  if (!attestorUrl) return {};
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise((r) => setTimeout(r, 2000));
+    try {
+      const r = await fetch(`${attestorUrl}/deployment/${sealId}`, { signal: AbortSignal.timeout(5000) });
+      if (r.status >= 400 && r.status < 500) return {};
+      if (!r.ok) continue;
+      const d = (await r.json()) as { phase?: string; url?: string; sandbox_id?: string; agent_card?: { url?: string } };
+      if (d.phase && d.phase !== 'running') return { phase: d.phase };
+      if (!d.phase) return {};
+      let base = d.url ?? d.agent_card?.url?.replace(/\/hello$/, '');
+      if (!base && d.sandbox_id) {
+        const cfg = (await (await fetch(`${attestorUrl}/config`, { signal: AbortSignal.timeout(5000) })).json().catch(() => ({}))) as { sandbox_proxy_addr?: string };
+        if (cfg.sandbox_proxy_addr) base = containerUrl(d.sandbox_id, cfg.sandbox_proxy_addr);
+      }
+      if (base) return { base, phase: 'running' };
+    } catch {
+      continue;
+    }
   }
+  return {};
 }

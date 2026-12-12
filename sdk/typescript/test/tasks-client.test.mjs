@@ -101,6 +101,43 @@ test('tasks: create, id taken, list, get, input, cancel, archive and the feed hi
   }
 });
 
+test('tasks: images go with a task and its input as data URLs, only to an agent that takes them', async () => {
+  const seen = [];
+  let takes = false;
+  const srv = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const json = (status, o) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
+      if (req.url === '/v1/harness') return json(200, { features: { tasks: true, ...(takes ? { task_images: true } : {}) } });
+      seen.push({ method: req.method, url: req.url, body: body ? JSON.parse(body) : undefined });
+      if (req.url === '/v1/tasks' && req.method === 'POST') return json(201, { ...task({ state: 'queued' }), ...(JSON.parse(body).images ? { images_saved_as_files: ['/home/agent/inbox/shot.png'] } : {}) });
+      if (req.url.endsWith('/input')) return json(202, { ...task({ state: 'working' }), delivery: 'current-run' });
+      return json(404, { error: { message: 'no' } });
+    });
+  });
+  await new Promise((r) => srv.listen(0, r));
+  try {
+    const c = makeAgentClient({ base: `http://127.0.0.1:${srv.address().port}`, services: [], routes: HARNESS, token: 't' });
+    const images = [{ mediaType: 'image/png', data: 'iVBORw0KGgo=', name: 'shot.png' }];
+    await assert.rejects(() => c.createTask({ prompt: 'look', images }), /takes no images with a task/);
+    await assert.rejects(() => c.taskInput('task-a1', 'look', { images }), /takes no images with a task/);
+    assert.equal(seen.length, 0, 'nothing is sent to an agent that would drop the images');
+    takes = true;
+    const made = await c.createTask({ prompt: 'look\nat this', images });
+    assert.deepEqual(made.imagesSavedAsFiles, ['/home/agent/inbox/shot.png']);
+    assert.equal(made.task.images_saved_as_files, undefined);
+    assert.deepEqual(seen[0].body, { prompt: 'look\nat this', images: [{ url: 'data:image/png;base64,iVBORw0KGgo=', filename: 'shot.png' }] });
+    await c.taskInput('task-a1', 'and this', { mode: 'next', images: [{ mediaType: 'image/jpeg', data: 'AAAA' }] });
+    assert.deepEqual(seen[1].body, { text: 'and this', mode: 'next', images: [{ url: 'data:image/jpeg;base64,AAAA' }] });
+    const plain = await c.createTask({ prompt: 'no images' });
+    assert.deepEqual(seen[2].body, { prompt: 'no images' });
+    assert.equal(plain.imagesSavedAsFiles, undefined);
+  } finally {
+    srv.closeAllConnections?.(); srv.close();
+  }
+});
+
 test('tasks: the CLI renders questions, actions and reports, cleaned', () => {
   const question = {
     id: 1, run: 1, tool: 'raise_question', ends_in: 'needs-input', closes_on: 'answer', at: 1, state: 'open',
@@ -129,6 +166,6 @@ test('tasks: the CLI renders questions, actions and reports, cleaned', () => {
   assert.equal(shown.match(/#1 question/g).length, 1, 'a record is shown once');
   assert.match(shown, /#2 action/);
   assert.ok(!renderTaskTable([t], 5000).join('\n').includes('\u001b'));
-  assert.match(renderTaskNotice({ ...t, outcome: [question] }), /◆ task task-a1 has a question · Which DB\? — \/tasks show task-a1/);
+  assert.match(renderTaskNotice({ ...t, outcome: [question] }), /◆ task task-a1 has a question · Which DB\? — \/answer task-a1 · \/tasks show task-a1/);
   assert.equal(renderTaskNotice({ ...t, state: 'working' }), null);
 });

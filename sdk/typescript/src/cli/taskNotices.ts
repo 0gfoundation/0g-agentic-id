@@ -25,15 +25,15 @@ const textArg = (v: unknown): string => (typeof v === 'string' ? v : '');
 const objArg = (v: unknown): Record<string, unknown> => (v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {});
 const headlineOf = (r: HarnessTaskRecord | undefined): string => (r ? cleanCell(textArg(objArg(r.arguments).headline)) : '');
 
-/** A record the owner answers: an open one that ends in needs-input. */
-function waitsOnOwner(r: HarnessTaskRecord | undefined): r is HarnessTaskRecord {
+/** A record the owner answers: an open one that ends in needs-input. Exported for the tests. */
+export function waitsOnOwner(r: HarnessTaskRecord | undefined): r is HarnessTaskRecord {
   if (!r || r.state !== 'open') return false;
   return r.ends_in === 'needs-input' || (r.ends_in === undefined && (r.tool === 'raise_question' || r.tool === 'request_action'));
 }
 
 /**
  * A task's question or action, as the session prints it the moment the
- * agent records it: its headline, where to read it and how to answer.
+ * agent records it: its headline and how to answer.
  * Exported for the tests.
  */
 export function renderRecordNotice(t: { id: string }, r: HarnessTaskRecord): string {
@@ -41,7 +41,49 @@ export function renderRecordNotice(t: { id: string }, r: HarnessTaskRecord): str
   const action = r.tool === 'request_action';
   const what = action ? 'needs you to act' : r.tool === 'raise_question' ? 'has a question' : 'waits on you';
   const headline = headlineOf(r);
-  return `◆ task ${id} ${what}${headline ? ` · ${headline}` : ''} — /tasks show ${id} · /tasks input ${id} ${action ? '<reply>' : '<answer>'}\n`;
+  return `◆ task ${id} ${what}${headline ? ` · ${headline}` : ''} — /answer ${id} · /tasks show ${id}\n`;
+}
+
+export interface WaitingRecord { task: string; record: HarnessTaskRecord }
+
+export function makeWaiting(): {
+  set(t: unknown): boolean;
+  sync(tasks: readonly unknown[]): boolean;
+  all(): WaitingRecord[];
+  finished(): number;
+} {
+  const open = new Map<string, HarnessTaskRecord[]>();
+  const over = new Set<string>();
+  const key = (rs: readonly HarnessTaskRecord[]): string => rs.map((r) => r.id).join(',');
+  const set = (t: unknown): boolean => {
+    if (!isTask(t)) return false;
+    const before = key(open.get(t.id) ?? []);
+    const now = t.state === 'archived' ? [] : (t.records ?? []).filter(waitsOnOwner);
+    if (now.length) open.set(t.id, now);
+    else open.delete(t.id);
+    const wasOver = over.has(t.id);
+    const isOver = (t.state === 'done' || t.state === 'failed') && !now.length;
+    if (isOver) over.add(t.id);
+    else over.delete(t.id);
+    return before !== key(now) || wasOver !== isOver;
+  };
+  return {
+    set,
+    sync(tasks) {
+      const listed = new Set(tasks.filter(isTask).map((t) => t.id));
+      let changed = false;
+      for (const id of [...open.keys()]) if (!listed.has(id)) { open.delete(id); changed = true; }
+      for (const id of [...over]) if (!listed.has(id)) { over.delete(id); changed = true; }
+      for (const t of tasks) changed = set(t) || changed;
+      return changed;
+    },
+    finished: () => over.size,
+    all() {
+      const out: WaitingRecord[] = [];
+      for (const [task, rs] of open) for (const record of rs) out.push({ task, record });
+      return out.sort((a, b) => (a.record.at ?? 0) - (b.record.at ?? 0) || a.record.id - b.record.id);
+    },
+  };
 }
 
 /** Why a run stopped, in words: a reason the CLI does not know is said as it came. */
@@ -181,6 +223,17 @@ export function makeTaskNotices(): {
   };
 }
 
+export function finishedText(tasks: readonly unknown[], max = 5): string {
+  const over = tasks.filter(isTask).filter((t) => (t.state === 'done' || t.state === 'failed') && !(t.records ?? []).some(waitsOnOwner));
+  if (!over.length) return '';
+  const line = (t: HarnessTaskSummary & { title?: string }): string => {
+    const report = [...(t.outcome ?? [])].reverse().find((r) => r.ends_in === 'done');
+    const name = cleanCell(t.title ?? '') || shortId(t.id);
+    return `  ${t.state === 'done' ? '✓' : '✗'} ${name} — ${t.state === 'done' ? headlineOf(report) || 'done' : `failed${t.reason ? ` (${reasonText(cleanCell(t.reason))})` : ''}`}\n`;
+  };
+  return `\nfinished, not looked at yet (${over.length}) — /tasks:\n${over.slice(0, max).map(line).join('')}${over.length > max ? `  … and ${over.length - max} more\n` : ''}`;
+}
+
 /** What waited on the owner when the session started: one line each, at most `max`. */
 function waitingText(lines: readonly TaskNotice[], max = 5): string {
   if (lines.length === 1) return `\n${lines[0].text}`;
@@ -226,10 +279,19 @@ export function makeWorkWatch(o: {
   };
   maxTurns?: number;
   replayQuietMs?: number;
+  changed?(): void;
+  stepped?(session: string, detail: AgentActivityDetail): void;
+  updated?(t: HarnessTaskSummary): void;
+  planned?(session: string, entries: unknown): void;
 }): {
   attach(client: AgentClient, signal: AbortSignal): { event(e: AgentEvent): void; reset(): void };
+  waiting(): WaitingRecord[];
+  finished(): number;
+  saw(t: unknown): void;
 } {
   const notices = makeTaskNotices();
+  const open = makeWaiting();
+  const changed = (yes: boolean): void => { if (yes) { try { o.changed?.(); } catch { /* the view redraws next time */ } } };
   const handoffs = o.handoffs ?? {
     saw: (detail, agentUrl, note, seen) => onBrowserHandoff(detail, agentUrl, note, undefined, undefined, seen),
     settle: settleHandoff,
@@ -239,6 +301,9 @@ export function makeWorkWatch(o: {
     for (const n of list) o.notify(`\n${n.text}`, n.urgent);
   };
   return {
+    waiting: () => open.all(),
+    finished: () => open.finished(),
+    saw: (t) => changed(open.set(t)),
     attach(client, signal) {
       // The turns whose end the feed reported (`turn.completed`, `.failed`, `.cancelled`).
       const ended = new Set<string>();
@@ -275,6 +340,7 @@ export function makeWorkWatch(o: {
                 signal: sig,
                 onActivity: (_label, detail) => {
                   if (endedFirst === null) endedFirst = ended.has(t.id);
+                  if (detail && !replay) { try { o.stepped?.(t.session || MAIN_SESSION, detail); } catch { /* a view's bookkeeping */ } }
                   if (!replay) handoffs.saw(detail, o.agentUrl(), note, seen);
                   else if (detail?.result) {
                     // Only a result keeps the replay going: a replay comes at once.
@@ -321,14 +387,24 @@ export function makeWorkWatch(o: {
       void running();
       void tasks().then((list) => {
         if (!list || signal.aborted) return;
+        changed(open.sync(list));
         const waiting = notices.seed(list);
         if (waiting.length) o.notify(waitingText(waiting), false);
+        const recap = finishedText(list);
+        if (recap) o.notify(recap, false);
       });
       return {
         event(e) {
           if (signal.aborted) return;
           const late = delay(e) > LATE_MS;
-          if (e.type === 'task.updated') say(notices.update(e.data, (e.data as { change?: string }).change));
+          if (e.type === 'task.updated') {
+            if (isTask(e.data)) { try { o.updated?.(e.data); } catch { /* a view's bookkeeping */ } }
+            changed(open.set(e.data));
+            say(notices.update(e.data, (e.data as { change?: string }).change));
+          }
+          else if (e.type === 'plan.updated' && typeof (e.data as { session?: unknown }).session === 'string') {
+            try { o.planned?.((e.data as { session: string }).session, (e.data as { entries?: unknown }).entries); } catch { /* a view's bookkeeping */ }
+          }
           // A start held back while the feed was away: the turn ran before it is followed.
           else if (e.type === 'turn.started') turns?.saw({ ...(e.data as unknown as WatchedTurn), late });
           else if (/^turn\.(completed|failed|cancelled)$/.test(e.type) && typeof e.data.id === 'string') {
@@ -339,7 +415,11 @@ export function makeWorkWatch(o: {
         reset() {
           // The agent could not serve the feed's position (it restarted):
           // what changed meanwhile is in the lists.
-          void tasks().then((list) => { if (list && !signal.aborted) say(notices.catchUp(list)); });
+          void tasks().then((list) => {
+            if (!list || signal.aborted) return;
+            changed(open.sync(list));
+            say(notices.catchUp(list));
+          });
           void running();
         },
       };

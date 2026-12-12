@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough, Writable } from 'node:stream';
 import * as readline from 'node:readline';
-import { lineQueue, commandEntry, steerable } from '../dist/cli/commands/interactive.js';
+import { lineQueue, commandEntry, steerable, textAfterWords, titledPrompt } from '../dist/cli/commands/interactive.js';
 
 const PASTE = (s) => `\x1b[200~${s}\x1b[201~`;
 const later = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -85,6 +85,30 @@ test('command classification: pasted arguments and a trailing newline keep a sin
     assert.equal(commandEntry(e), false, text);
     assert.equal(steerable(e), true, text);
   }
+});
+
+test('command classification: /tasks new and /tasks input take several lines; their text keeps its lines', () => {
+  for (const text of ['/tasks new research this\n- one\n- two', '/tasks input task-a1 next the answer\nsecond line', '/tasks new\nthe whole prompt']) {
+    const e = { text, multi: true, pasted: true };
+    assert.equal(commandEntry(e), true, text);
+    assert.equal(steerable(e), false, text);
+  }
+  for (const text of ['/tasks newer\nx', '/tasks show a\nb', '/help\nexplain']) {
+    assert.equal(commandEntry({ text, multi: true, pasted: true }), false, text);
+  }
+  assert.equal(textAfterWords('new research this\n- one\n\n- two', 1), 'research this\n- one\n\n- two');
+  assert.equal(textAfterWords('input task-a1 next the answer\nmore', 3), 'the answer\nmore');
+  assert.equal(textAfterWords('input task-a1', 2), '');
+});
+
+test('/tasks new --title: a quoted or one-word name before the prompt', () => {
+  assert.deepEqual(titledPrompt('--title "Guardrails r10" Research products\n- one'), { title: 'Guardrails r10', prompt: 'Research products\n- one' });
+  assert.deepEqual(titledPrompt("--title 'a b' do it"), { title: 'a b', prompt: 'do it' });
+  assert.deepEqual(titledPrompt('--title=guardrails do it'), { title: 'guardrails', prompt: 'do it' });
+  assert.deepEqual(titledPrompt('--title r10\nthe prompt'), { title: 'r10', prompt: 'the prompt' });
+  assert.deepEqual(titledPrompt('--title "only a name"'), { title: 'only a name', prompt: '' });
+  assert.deepEqual(titledPrompt('do it --title x'), { prompt: 'do it --title x' });
+  assert.deepEqual(titledPrompt('--titles x'), { prompt: '--titles x' });
 });
 
 for (const text of ['/help', '/help\n', 'paragraph\n/help\nend']) {

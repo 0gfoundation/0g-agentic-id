@@ -56,6 +56,7 @@ export interface TurnView {
   readonly word?: string;
   /** The output tokens written so far (`↓ 10.9k tokens`), for a view that says them on its own status row. */
   tokens?(text: string): void;
+  steps?(): string;
   /** The turn is over: the region and its prompt go, the reply's unfinished
    *  line is left as written (no line break). */
   end(): void;

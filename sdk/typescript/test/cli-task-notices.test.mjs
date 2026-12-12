@@ -32,13 +32,13 @@ test('a question recorded while the task keeps working is said once, with how to
   const first = n.update(working, 'recorded');
   assert.equal(first.length, 1);
   assert.equal(first[0].urgent, true, 'the agent waits on the owner: said during a turn too');
-  assert.equal(first[0].text, '◆ task task-6f1c2d3e has a question · Which plan should I sign up for? — /tasks show task-6f1c2d3e · /tasks input task-6f1c2d3e <answer>\n');
+  assert.equal(first[0].text, '◆ task task-6f1c2d3e has a question · Which plan should I sign up for? — /answer task-6f1c2d3e · /tasks show task-6f1c2d3e\n');
   // The same record again (the next change of the task, the run's end): quiet.
   assert.deepEqual(n.update(working, 'input'), []);
   assert.deepEqual(n.update({ ...working, state: 'needs-input', runs: ended() }, 'run-ended'), [], 'its run resting on it says nothing new');
   // A second record of the same task is news.
   const more = n.update({ ...working, records: [question(1), action(2)] }, 'recorded');
-  assert.deepEqual(texts(more), ['◆ task task-6f1c2d3e needs you to act · confirm the email — /tasks show task-6f1c2d3e · /tasks input task-6f1c2d3e <reply>\n']);
+  assert.deepEqual(texts(more), ['◆ task task-6f1c2d3e needs you to act · confirm the email — /answer task-6f1c2d3e · /tasks show task-6f1c2d3e\n']);
   // A closed record or a report is no question.
   assert.deepEqual(n.update(task({ id: 'task-b', records: [question(1, { state: 'closed' }), report(2)] }), 'recorded'), []);
 });
@@ -66,7 +66,7 @@ test('run ends: interrupted, a state or reason this CLI does not know yet, a sto
   assert.equal(renderTaskNotice(task({ id: 'task-i', state: 'stopped', reason: 'no-outcome' })), '◆ task task-i stopped (no-outcome) — /tasks show task-i\n');
   assert.equal(renderTaskNotice(task({ id: 'task-i', state: 'working' })), null);
   assert.equal(renderTaskNotice(task({ id: 'task-i', state: 'archived' })), null);
-  assert.equal(renderRecordNotice({ id: 'task-i' }, question(3, { arguments: {} })), '◆ task task-i has a question — /tasks show task-i · /tasks input task-i <answer>\n');
+  assert.equal(renderRecordNotice({ id: 'task-i' }, question(3, { arguments: {} })), '◆ task task-i has a question — /answer task-i · /tasks show task-i\n');
 });
 
 test('the session start says what waits on the owner, not old run ends; a reset catches up on what changed', () => {
@@ -415,7 +415,7 @@ test('task notices ride the session\'s feed: a question while working once, a ru
   f.push({ type: 'task.updated', seq: 22, time: 0, data: { ...working, change: 'recorded' } });
   await tick();
   assert.equal(notes.length, 1);
-  assert.match(notes[0][0], /^\n◆ task task-6f1c2d3e has a question · Which plan should I sign up for\? — \/tasks show task-6f1c2d3e · \/tasks input task-6f1c2d3e <answer>\n$/);
+  assert.match(notes[0][0], /^\n◆ task task-6f1c2d3e has a question · Which plan should I sign up for\? — \/answer task-6f1c2d3e · \/tasks show task-6f1c2d3e\n$/);
   assert.equal(notes[0][1], true);
 
   f.push({ type: 'task.updated', seq: 23, time: 0, data: { ...task({ id: 'task-x', state: 'idle', runs: ended() }), change: 'run-ended' } });

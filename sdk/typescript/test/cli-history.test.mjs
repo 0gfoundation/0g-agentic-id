@@ -4,7 +4,7 @@
 // above the input: its status, its money, what needs the owner.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CONVERSATION_MAX, MAIN_SESSION, agentCardView, cardOg, conversationRows, failedRows, readConversation, readOnlyCommand, runwayText } from '../dist/cli/commands/interactive.js';
+import { CONVERSATION_MAX, MAIN_SESSION, agentCardView, cardOg, conversationRows, failedRows, forgetConversation, readConversation, readConversationKept, readOnlyCommand, runwayText } from '../dist/cli/commands/interactive.js';
 
 const NOW = 1_800_000_000_000;
 const OG = 10n ** 18n;
@@ -33,6 +33,42 @@ test('read back: page by page from the newest, oldest first, up to the most; nul
   assert.equal(capped.data.at(-1).text, 'm449');
   assert.equal(CONVERSATION_MAX, 2000);
   assert.equal(await readConversation({ sessionMessages: async () => null }, 'owner-chat'), null);
+});
+
+test('a conversation seen before: only its newest part is read again and joined on; a gap, a mismatch or a cleared one is read whole', async () => {
+  let all = Array.from({ length: 300 }, (_, i) => ({ seq: i * 2, role: i % 2 ? 'assistant' : 'user', text: `m${i}`, chars: 2 }));
+  const asked = [];
+  const c = {
+    sessionMessages: async (id, o) => {
+      asked.push(o.limit);
+      const older = all.filter((m) => o.before === undefined || m.seq < o.before);
+      const data = older.slice(-o.limit);
+      return { session: id, has_more: older.length > data.length, data };
+    },
+  };
+  const key = 'agent-1:task-a';
+  forgetConversation(key);
+  const first = await readConversationKept(c, key, 'task-a');
+  assert.equal(first.data.length, 300);
+  assert.deepEqual(asked, [200, 200]);
+  all = [...all, ...Array.from({ length: 5 }, (_, i) => ({ seq: 600 + i * 2, role: 'assistant', text: `new${i}`, chars: 4 }))];
+  all[299] = { ...all[299], text: 'm299 with its result' };
+  asked.length = 0;
+  const again = await readConversationKept(c, key, 'task-a');
+  assert.deepEqual(asked, [40], 'one short read');
+  assert.equal(again.data.length, 305);
+  assert.equal(again.data.at(-1).text, 'new4');
+  assert.equal(again.data[299].text, 'm299 with its result', 'the newest part is taken as read now');
+  all = [...all, ...Array.from({ length: 60 }, (_, i) => ({ seq: 700 + i * 2, role: 'user', text: `gap${i}`, chars: 4 }))];
+  asked.length = 0;
+  const gap = await readConversationKept(c, key, 'task-a');
+  assert.deepEqual(asked, [40, 200, 200], 'the newest part does not reach what was kept: read whole');
+  assert.equal(gap.data.length, 365);
+  all = [{ seq: 2, role: 'user', text: 'after clear', chars: 11 }];
+  asked.length = 0;
+  const cleared = await readConversationKept(c, key, 'task-a');
+  assert.deepEqual(asked, [40]);
+  assert.deepEqual(cleared.data.map((m) => m.text), ['after clear']);
 });
 
 test('rows: a rule with the session, how many and when; the owner\'s messages and the answers whole', () => {
@@ -117,12 +153,12 @@ test('the card: status, money, and what needs the owner — one line for a warni
   let v = agentCardView({ ...base, card: { ...base.card, warning: warn } });
   assert.deepEqual(v, {
     title: 'PM Expert · agent 636', status: 'running', tone: 'ok',
-    money: 'wallet 0 OG · prepaid 18.6 OG ≈ 20 h',
-    alerts: [`agent wallet 0 OG — /topup · ${warn}`],
+    money: 'agent wallet 0 OG · prepaid 18.6 OG ≈ 20 h',
+    alerts: ['changes not saved on chain: the agent wallet has 0.00 OG, its next commit needs about 0.90 OG — /topup (it commits again by itself)'],
   });
   // Topped up since the report: it clears at the next commit.
   v = agentCardView({ ...base, card: { ...base.card, gasWei: 2n * OG, warning: warn } });
-  assert.deepEqual(v.alerts, [`topped up since; clears at its next commit · ${warn}`]);
+  assert.deepEqual(v.alerts, ['changes not saved on chain yet: topped up since — they go on chain at its next try']);
   // Low with no report; a report about something else beside a low wallet.
   assert.deepEqual(agentCardView(base).alerts, ['agent wallet low — its commits to chain may fail; /topup']);
   assert.deepEqual(agentCardView({ ...base, card: { ...base.card, warning: 'disk almost full' } }).alerts, ['disk almost full', 'agent wallet low — its commits to chain may fail; /topup']);

@@ -408,6 +408,7 @@ await agent.revertProposal!(proposals[0].id);     // the skills it changed, back
 const { task, created } = await agent.createTask!({ prompt: 'migrate the db', id: 'task-migrate-1' });  // id taken → created: false
 const t = await agent.getTask!(task.id);          // state: queued | working | idle | needs-input | done | failed | archived; records, outcome
 await agent.taskInput!(task.id, 'use option a');  // answers open questions; steers a working run ({ mode: 'next' }: its next turn)
+await agent.createTask!({ prompt: 'what is wrong here?', images: [{ mediaType: 'image/png', data: b64, name: 'shot.png' }] });  // features.task_images; imagesSavedAsFiles when the model cannot view them
 for await (const e of agent.taskFeed!({ signal })) { /* { type: 'task', task } … { type: 'ready' } … */ }
 await agent.cancelTaskRun!(task.id);              // stop the run; archiveTask() puts it away
 

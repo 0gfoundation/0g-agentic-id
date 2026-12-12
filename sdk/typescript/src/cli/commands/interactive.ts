@@ -17,10 +17,11 @@ import * as readline from 'node:readline';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { containerUrl } from '../containerUrl';
 import { SDK_VERSION } from '../../constants';
 import { parseEther, keccak256, isAddress, type Address } from 'viem';
 import type { AgenticID } from '../../AgenticID';
-import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, AgentSession, AgentSessionMessage, AgentSessionMessages, AgentSchedule, AgentActivityInfo, AgentActivityStop, HarnessTask, HarnessTaskRecord, HarnessTaskSummary, SkillProposal, SkillProposalSummary, ChatImage, ChatMessage, ChatNotice, SteerState } from '../../AgentClient';
+import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, AgentSession, AgentSessionMessage, AgentSessionMessages, AgentSchedule, AgentActivityInfo, AgentActivityStop, HarnessTask, HarnessTaskPlan, HarnessTaskRecord, HarnessTaskSummary, SkillProposal, SkillProposalSummary, ChatImage, ChatMessage, ChatNotice, SteerState } from '../../AgentClient';
 import type { ServeProof, SignatureRecord, TaskReveal } from '../../types';
 import { taskHashOf, requestUriCandidates } from '../../taskHash';
 import { AGENT_FRAMEWORK } from '../../AttestorClient';
@@ -59,7 +60,7 @@ import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePl
 // Tab-completion candidates for the active REPL level (canonical names only —
 // aliases like link//unuse still work typed out but don't clutter the list).
 const L1_WORDS = ['list', 'use ', 'hello ', 'call ', 'rate ', 'deploy', 'start ', 'stop ', 'reset ', 'retry ', 'settings ', 'cred ', 'clone ', 'transfer ', 'authorizer ', 'grant ', 'revoke ', 'balance', 'deposit', 'withdraw', 'ack', 'login', 'whoami', 'status ', 'doctor', 'providers', 'releases', 'help', 'quit'];
-const L2_WORDS = ['/hello', '/balance', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/merge', '/sessions', '/activities', '/tasks', '/proposals', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/use', '/back', '/help', '/quit'];
+const L2_WORDS = ['/hello', '/balance', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/merge', '/sessions', '/activities', '/tasks', '/answer', '/proposals', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/use', '/back', '/help', '/quit'];
 let activeCompletions: string[] = L1_WORDS;
 // First-argument completion per command (Tab after the command word).
 // Static lists inline; AGENT resolves to the ids seen in the latest
@@ -463,26 +464,106 @@ export function renderTaskRecord(r: HarnessTaskRecord): string[] {
     out.push(notDone.length ? '  not done:' : '  not done: nothing', ...notDone.map((x) => `    - ${x}`));
     const verify = listArg(a.verify).map((x) => cleanCell(textArg(x))).filter(Boolean);
     if (verify.length) out.push('  check:', ...verify.map((x) => `    - ${x}`));
+    const files = Array.isArray(r.files) ? r.files : [];
+    if (files.length) out.push(`  files in the outbox: ${files.map((f) => `${cleanCell(f.name)} (${Math.max(1, Math.round(f.bytes / 1024))} KB)`).join(', ')} — /files saves them`);
   }
   return out;
 }
 
-/** /tasks show: the task's state, its last run and its records. Exported for the tests. */
-export function renderTask(t: HarnessTask): string[] {
+export const planEnded = (state: string): boolean => state === 'done' || state === 'failed' || state === 'archived';
+
+export function planLines(plan: HarnessTaskPlan | undefined, max = 5, now?: number): string[] {
+  const e = plan?.entries ?? [];
+  if (!e.length) return [];
+  const done = e.filter((x) => x.status === 'completed').length;
+  const cur = e.findIndex((x) => x.status === 'in_progress');
+  const from = Math.max(0, Math.min(cur >= 0 ? cur - 1 : e.findIndex((x) => x.status !== 'completed'), e.length - max));
+  const mark = (st: string): string => (st === 'completed' ? '☑' : st === 'in_progress' ? '▶' : '☐');
+  const shown = e.slice(Math.max(0, from), Math.max(0, from) + max).map((x) => `  ${mark(x.status)} ${cleanCell(x.content)}`);
+  const age = now !== undefined && plan?.updated_at ? ` · updated ${agoText(plan.updated_at * 1000, now)}` : '';
+  return [`plan · ${done} of ${e.length} done${age}`, ...shown];
+}
+
+/** /tasks show: the task's state, its last run and its records. `compact`: what waits on the owner as the answer box shows it (the task view). Exported for the tests. */
+export function renderTask(t: HarnessTask, o: { compact?: boolean } = {}): string[] {
   const last = t.runs?.last;
   const lines = [
     `${cleanCell(t.id)} — ${cleanCell(t.state)}${t.reason ? ` (${cleanCell(t.reason)})` : ''} · ${cleanCell(t.title)}`,
     `  runs ${t.runs?.count ?? 0}${t.pending ? ` · ${t.pending} input(s) waiting` : ''}`,
   ];
   if (last?.error) lines.push(`  last run: ${cleanCell(last.error)}`);
+  lines.push(...planLines(t.plan, o.compact ? 5 : 30, Date.now()).map((l) => `  ${l}`));
   const shown = new Set<number>();
   for (const r of [...(t.records ?? []), ...(t.outcome ?? [])]) {
     if (shown.has(r.id)) continue;
     shown.add(r.id);
-    lines.push(...renderTaskRecord(r));
+    lines.push(...(o.compact && waitsOnOwner(r) ? renderQuestion(r) : renderTaskRecord(r)));
   }
   if (!shown.size) lines.push(t.state === 'working' || t.state === 'queued' ? '  (no record yet)' : '  (no record)');
   return lines;
+}
+
+export interface AnswerQuestion { key: string; text: string; multi: boolean; options: Array<{ key: string; label: string; recommended: boolean }> }
+
+export function recordQuestions(r: HarnessTaskRecord): AnswerQuestion[] {
+  const a = objArg(r.arguments);
+  if (r.tool === 'request_action') {
+    const steps = listArg(a.steps).map(objArg).map((st) => cleanCell(textArg(st.text))).filter(Boolean);
+    return [{ key: 'action', text: steps.length ? steps.join(' · ') : cleanCell(textArg(a.headline)), multi: false, options: [{ key: 'done', label: 'I did it', recommended: false }] }];
+  }
+  const out: AnswerQuestion[] = [];
+  listArg(a.questions).map(objArg).forEach((q, n) => {
+    const options = listArg(q.options).map(objArg).map((o) => ({ key: cleanCell(textArg(o.key)), label: cleanCell(textArg(o.label)) || cleanCell(textArg(o.key)), recommended: o.recommended === true })).filter((o) => o.key);
+    out.push({ key: cleanCell(textArg(q.key)) || `q${n + 1}`, text: cleanCell(textArg(q.text)), multi: q.multiSelect === true, options });
+  });
+  if (!out.length) out.push({ key: 'answer', text: cleanCell(textArg(a.headline)), multi: false, options: [] });
+  return out;
+}
+
+export function renderQuestion(r: HarnessTaskRecord): string[] {
+  const head = cleanCell(textArg(objArg(r.arguments).headline));
+  const lines = [`◆ #${r.id} ${r.tool === 'request_action' ? 'needs you to act' : 'asks you'}${head ? `: ${head}` : ''}`];
+  const qs = recordQuestions(r);
+  for (const q of qs) {
+    if (q.text && (qs.length > 1 || q.text !== head)) lines.push(`  ${q.text}${q.multi ? ' (pick any)' : ''}`);
+    const w = Math.max(6, ...q.options.map((o) => o.key.length));
+    q.options.forEach((o, i) => lines.push(`    ${i + 1}. ${o.key.padEnd(w)}  ${o.label}${o.recommended ? '  (recommended)' : ''}`));
+    lines.push(`    ${' '.repeat(String(q.options.length + 1).length + 1)} ${'other…'.padEnd(w)}  your own words`);
+  }
+  return lines;
+}
+
+export type AnswerPick = { key: string; option?: string; text?: string };
+
+export function answerText(r: HarnessTaskRecord, picks: readonly AnswerPick[]): string {
+  const head = cleanCell(textArg(objArg(r.arguments).headline));
+  const qs = recordQuestions(r);
+  const line = (p: AnswerPick): string => {
+    const q = qs.find((x) => x.key === p.key);
+    const opts = (p.option ?? '').split(',').map((k) => k.trim()).filter(Boolean).map((k) => {
+      const o = q?.options.find((x) => x.key === k);
+      return o && o.label !== o.key ? `${k} (${o.label})` : k;
+    });
+    const said = [opts.join(', '), p.text?.trim() ?? ''].filter(Boolean).join(' — ');
+    return qs.length > 1 || r.tool !== 'request_action' ? `- ${p.key}: ${said}` : said;
+  };
+  return [`Answer to #${r.id}${head ? ` (${head})` : ''}:`, ...picks.map(line)].join('\n');
+}
+
+export function parsePick(q: AnswerQuestion, typed: string): AnswerPick | null {
+  const t = typed.trim();
+  if (!t) return null;
+  if (q.multi) {
+    const parts = t.split(/[\s,]+/).filter(Boolean);
+    const keys = parts.map((p) => (/^\d+$/.test(p) ? q.options[Number(p) - 1]?.key : q.options.find((o) => o.key === p)?.key));
+    if (keys.length && keys.every(Boolean)) return { key: q.key, option: keys.join(',') };
+    return { key: q.key, text: t };
+  }
+  const n = /^\d+$/.test(t) ? Number(t) : NaN;
+  const byNumber = Number.isFinite(n) ? q.options[n - 1] : undefined;
+  const byKey = q.options.find((o) => o.key === t);
+  const o = byNumber ?? byKey;
+  return o ? { key: q.key, option: o.key } : { key: q.key, text: t };
 }
 
 /**
@@ -615,6 +696,38 @@ export async function readConversation(
   return { data, capped };
 }
 
+const CONVERSATION_RECENT = 40;
+const keptConversations = new Map<string, { data: AgentSessionMessage[]; capped: boolean }>();
+
+export function forgetConversation(key: string): void { keptConversations.delete(key); }
+
+export async function readConversationKept(
+  c: Pick<AgentClient, 'sessionMessages'>, key: string, id: string,
+): Promise<{ data: AgentSessionMessage[]; capped: boolean } | null> {
+  const old = keptConversations.get(key);
+  if (old?.data.length) {
+    const page = await c.sessionMessages!(id, { limit: CONVERSATION_RECENT, maxChars: CONVERSATION_TEXT, tools: true });
+    if (page && !page.has_more) {
+      const conv = { data: page.data, capped: false };
+      keptConversations.set(key, conv);
+      return conv;
+    }
+    const head = page?.data[0];
+    const at = head ? old.data.findIndex((m) => m.seq === head.seq && m.role === head.role) : -1;
+    if (page && head && at >= 0) {
+      let data = [...old.data.slice(0, at), ...page.data];
+      let capped = old.capped;
+      if (data.length > CONVERSATION_MAX) { data = data.slice(-CONVERSATION_MAX); capped = true; }
+      const conv = { data, capped };
+      keptConversations.set(key, conv);
+      return conv;
+    }
+  }
+  const conv = await readConversation(c, id);
+  if (conv) keptConversations.set(key, conv);
+  return conv;
+}
+
 /** One part of a conversation as the shell prints it (showConversation): a tool call carries `call`. */
 export type ConversationRow = { kind: 'rule' | 'note' | 'owner' | 'answer' | 'tool' | 'failed'; text: string; call?: ToolCallView };
 
@@ -720,15 +833,28 @@ export function runwayText(min: number): string {
  * error or warning, a wallet too low for its commits (one line with a
  * warning about that wallet). Exported for the tests.
  */
-export function agentCardView(c: { agentId: string; phase: string; failure?: string; stale?: boolean; card?: AgentCardData; now?: number }): InkCard {
+export function commitAlert(warning: string, topped: boolean): string | null {
+  const m = /^agent data not committed to chain(?: \((\d+) attempts\))?: ([\s\S]*)$/.exec(warning.trim());
+  if (!m) return null;
+  if (topped) return 'changes not saved on chain yet: topped up since — they go on chain at its next try';
+  const w = /wallet \S+ has (\S+) OG, about (\S+) OG is needed/.exec(m[2]);
+  if (w) return `changes not saved on chain: the agent wallet has ${w[1]} OG, its next commit needs about ${w[2]} OG — /topup (it commits again by itself)`;
+  return `changes not saved on chain${m[1] ? ` (${m[1]} tries)` : ''}: ${m[2]} — it keeps trying`;
+}
+
+export const shortAddress = (a: string): string => (a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
+
+export function agentCardView(c: { agentId: string; phase: string; failure?: string; stale?: boolean; card?: AgentCardData; now?: number; operator?: string | null }): InkCard {
   const d = c.card ?? {};
   const running = c.phase === 'running';
   const money = [
-    d.gasWei != null ? `wallet ${cardOg(d.gasWei)}` : '',
-    d.prepaidWei != null ? `prepaid ${cardOg(d.prepaidWei)}${d.availableWei != null && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${d.runwayMin != null ? ` ≈ ${runwayText(d.runwayMin)}` : ''}` : '',
+    d.gasWei != null ? `agent wallet ${cardOg(d.gasWei)}` : '',
+    c.operator
+      ? `sandbox paid by operator ${shortAddress(c.operator)}`
+      : d.prepaidWei != null ? `prepaid ${cardOg(d.prepaidWei)}${d.availableWei != null && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${d.runwayMin != null ? ` ≈ ${runwayText(d.runwayMin)}` : ''}` : '',
   ].filter(Boolean).join(' · ');
   const alerts: string[] = [];
-  if (d.availableWei != null && d.availableWei < SPENDABLE_MIN_WEI) alerts.push(spentAlert(d.prepaidWei ?? undefined, d.availableWei));
+  if (!c.operator && d.availableWei != null && d.availableWei < SPENDABLE_MIN_WEI) alerts.push(spentAlert(d.prepaidWei ?? undefined, d.availableWei));
   if (c.stale) alerts.push('attestor unreachable');
   if (!running && c.failure && c.phase !== 'failed') alerts.push(`last error: ${c.failure}`);
   const low = d.gasWei != null && d.gasWei < LOW_GAS_WEI;
@@ -740,7 +866,7 @@ export function agentCardView(c: { agentId: string; phase: string; failure?: str
     const topped = !!had && d.gasWei != null && Number(d.gasWei) / 1e18 > Number(had) + 1e-9;
     const aboutWallet = /wallet/i.test(d.warning);
     // The way out first: a long report is cut at the card's edge.
-    alerts.push(topped ? `topped up since; clears at its next commit · ${d.warning}` : low && aboutWallet ? `agent wallet ${cardOg(d.gasWei!)} — /topup · ${d.warning}` : d.warning);
+    alerts.push(commitAlert(d.warning, topped) ?? (topped ? `topped up since; clears at its next commit · ${d.warning}` : low && aboutWallet ? `agent wallet ${cardOg(d.gasWei!)} — /topup · ${d.warning}` : d.warning));
     if (low && !aboutWallet) alerts.push(lowLine);
   } else if (low) {
     alerts.push(lowLine);
@@ -1034,7 +1160,9 @@ const L2_ARGS: Record<string, string[] | ((rest: string) => string[])> = {
     if (rest.startsWith('switch ') && !sessionsShown && sessionsSeen.length) sessionsShown = shownSessions(sessionsSeen);
     return offer;
   },
-  '/tasks': () => ['list', 'all', 'new ', ...['show', 'input', 'cancel', 'archive'].flatMap((w) => [`${w} `, ...tasksSeen.map((id) => `${w} ${id}`)])],
+  '/tasks': () => ['list', 'all', 'new ', 'new --title ', ...['show', 'input', 'cancel', 'archive'].flatMap((w) => [`${w} `, ...tasksSeen.map((id) => `${w} ${id}`)])],
+  '/steps': () => tasksSeen.flatMap((id) => [id, `${id} full`]),
+  '/answer': () => tasksSeen,
   '/proposals': () => ['list', 'auto on', 'auto off', ...['show', 'approve', 'reject', 'revert'].flatMap((w) => [`${w} `, ...proposalsSeen.map((id) => `${w} ${id}`)])],
 };
 /** Each agent's session history (↑), kept apart from the manager's. */
@@ -1045,7 +1173,7 @@ let sessionsSeen: AgentSession[] = [];
  *  what `/sessions switch <#>` counts in. */
 let sessionsShown: ShownSession[] | null = null;
 let proposalsSeen: string[] = [];
-// The ids of the agent's tasks last listed, for Tab after /tasks show|input|cancel|archive.
+// The ids of the agent's tasks last listed or made here, for Tab after /tasks show|input|cancel|archive and /steps.
 let tasksSeen: string[] = [];
 /** The outbox names last seen in this session (/files, a turn's notice), for completion. */
 let outboxNames: string[] = [];
@@ -1259,9 +1387,9 @@ import type { CommandContext } from '../types';
 import { cellText, cleanCell, cleanStream, listCells, listHeader, listLayout, ownerColumnWidth, sealToAgentMap, type ListLayout } from './cells';
 import { CONT_PROMPT, LiveTurn, PlainTurn, fitRow, liveKeys, textCols, wrapProse, wrapText, wrapWords, type LiveInput, type LiveState, type TurnView } from '../livePrompt';
 import { INK_PROMPT, pushScreen, MIN_COLS, MIN_ROWS, inkLoadError, loadInk, openInkScreen, type InkCard, type InkScreen, type Key as InkKey } from '../inkView';
-import { ownerRows, replyRows, toolRows, type ToolCallView } from '../transcript';
+import { ownerRows, replyRows, toolName, toolRows, type ToolCallView } from '../transcript';
 import { fullResults, onBrowserHandoff } from '../handoff';
-import { makeWorkWatch } from '../taskNotices';
+import { makeWorkWatch, waitsOnOwner, type WaitingRecord } from '../taskNotices';
 import { OUTBOX_POLL_MS, makeOutboxSync, renderOutboxEvent, supportsHyperlinks, tildePath, type OutboxSync } from '../outboxSync';
 
 /**
@@ -1318,17 +1446,6 @@ export function renderListRow(
 
 const sbid = (url: string): string | undefined => url.match(/8080-([^.]+)\./)?.[1];
 
-/** Build a container URL from a sandbox id + proxy host, matching the
- *  attestor's build_agent_url scheme rule: a bare host (a TLS domain like
- *  art.0g.ai) is https; a host:port (dev IP behind plain-HTTP nginx) is
- *  http. Writing http:// for a bare domain hits :80, which prod nginx
- *  doesn't serve — "running but unreachable". Only used as a fallback when
- *  the attestor didn't hand back a `url`. */
-function containerUrl(sandboxId: string, proxy: string): string {
-  return proxy.includes(':')
-    ? `http://8080-${sandboxId}.${proxy}`
-    : `https://8080-${sandboxId}.${proxy}`;
-}
 const og = (wei: bigint | null | undefined): string => (wei == null ? 'n/a' : `${(Number(wei) / 1e18).toFixed(6)} OG`);
 /** The shell's question: the answer to q. fresh asks for a line typed after
  *  q is shown (see run); main is the shell's own prompt; message is the agent
@@ -1392,10 +1509,23 @@ export type Entry = {
   during?: boolean;
 };
 
-/** Trailing paste newlines do not turn a single slash command into a document. */
+const TEXT_COMMAND = /^\/tasks\s+(?:new|input)\s/;
+
+export function titledPrompt(text: string): { title?: string; prompt: string } {
+  const m = text.match(/^--title(?:=|\s+)(?:"([^"]*)"|'([^']*)'|(\S+))(?:\s+([\s\S]*))?$/);
+  if (!m) return { prompt: text };
+  const title = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+  return { ...(title ? { title } : {}), prompt: (m[4] ?? '').trim() };
+}
+
+export function textAfterWords(text: string, n: number): string {
+  return (text.match(new RegExp(`^(?:\\S+\\s+){${n}}([\\s\\S]*)$`))?.[1] ?? '').trim();
+}
+
+/** Trailing paste newlines do not turn a single slash command into a document; `/tasks new` and `/tasks input` take several lines. */
 export function commandEntry(e: Entry): boolean {
   const text = e.text.trim();
-  return text.startsWith('/') && !/[\r\n]/.test(text);
+  return text.startsWith('/') && (!/[\r\n]/.test(text) || TEXT_COMMAND.test(text));
 }
 
 /** Shell quotes, plus Markdown's inline-code wrapper when copying an id. */
@@ -1476,7 +1606,7 @@ export function lineQueue(
   type Kind = 'q' | 'main' | 'message';
   const pending: Entry[] = [];
   const waiters: Array<{ res: (e: Entry) => void; rej: (e: Error) => void; kind: Kind; q: string; first: string }> = [];
-  const edit = rl as { line?: unknown; cursor?: unknown; prevRows?: unknown; history?: unknown; expand?: (t: string) => string };
+  const edit = rl as { line?: unknown; cursor?: unknown; prevRows?: unknown; history?: unknown; expand?: (t: string) => string; multiHistory?: boolean; mayWalk?: () => boolean; recalled?: (text: string) => void };
   // readline keeps keys typed so far as the line being edited (and would
   // show them after the next question, ready for Enter), and its offset from
   // the last redraw (which would move that question up over lines printed
@@ -1531,9 +1661,33 @@ export function lineQueue(
     rl.setPrompt(CONT);
     rl.prompt(true);
   };
+  let draftRecalled = false;
+  const continued: string[] = [];
+  if (edit.multiHistory) {
+    edit.mayWalk = () => !draft.length || draftRecalled;
+    edit.recalled = (text: string) => {
+      const lines = text.split('\n');
+      const last = lines.pop() ?? '';
+      draft = lines;
+      draftPasted = false;
+      touched = false;
+      draftRecalled = lines.length > 0;
+      edit.line = last;
+      edit.cursor = last.length;
+    };
+  }
+  const remember = (text: string, last: string): void => {
+    const h = edit.history;
+    if (!edit.multiHistory || !Array.isArray(h)) return;
+    if (h[0] === last) h.shift();
+    for (const c of continued.splice(0)) { const i = h.indexOf(c); if (i >= 0) h.splice(i, 1); }
+    if (h[0] !== text) h.unshift(text);
+  };
   // A line the owner ended with Enter (or, without keys, any line).
   const entered = (l: string): void => {
     if (multiline() && messageHere() && l.endsWith('\\')) {
+      continued.push(l);
+      draftRecalled = false;
       draft.push(l.slice(0, -1));
       draftPasted ||= touched;
       touched = false;
@@ -1545,10 +1699,13 @@ export function lineQueue(
       const pasted = draftPasted || touched;
       draft = [];
       draftPasted = false;
+      draftRecalled = false;
       touched = false;
+      remember(text, l);
       deliver({ text, multi: true, pasted });
       return;
     }
+    continued.length = 0;
     const pasted = touched;
     touched = false;
     deliver({ text: l, multi: false, pasted });
@@ -1572,6 +1729,7 @@ export function lineQueue(
     }
     draft.push(...lines);
     draftPasted = true;
+    draftRecalled = false;
     if (!w || boxed) return; // during a turn the agent prompt shows it; the Ink view shows it always
     // The pasted lines are on the screen as readline echoed them; say how it
     // is sent, then the line being edited goes on under the next-line prompt.
@@ -1950,7 +2108,7 @@ function blockLines(rows: readonly string[]): void {
  * alone when the agent is not running or its runtime cannot read one back;
  * a line saying why when the read fails.
  */
-async function showConversation(s: Session): Promise<void> {
+async function showConversation(s: Session, prefetched?: ReturnType<typeof readConversationKept>): Promise<void> {
   const c = s.client;
   const title = sessionName(s);
   const width = wrapWidth();
@@ -1971,7 +2129,7 @@ async function showConversation(s: Session): Promise<void> {
     : Promise.resolve([]);
   try {
     conv = await Promise.race([
-      readConversation(c, id),
+      prefetched ?? readConversationKept(c, `${s.agentId}:${id}`, id),
       new Promise<never>((_, no) => setTimeout(() => no(new Error('the agent did not answer in time')), 20_000).unref()),
     ]);
   } catch (e) {
@@ -1992,11 +2150,30 @@ async function showConversation(s: Session): Promise<void> {
 }
 
 /** The agent's card read again: its balances and the container's last warning (each left as it was when its read fails). */
+async function operatorOf(s: Session): Promise<string | null> {
+  if (s.operator !== undefined) return s.operator;
+  try {
+    const st = await s.ag.agent.getOperator(s.sealId);
+    s.operator = st.operator && st.operator.toLowerCase() !== st.owner.toLowerCase() ? st.operator : null;
+  } catch {
+    return null;
+  }
+  return s.operator;
+}
+
+async function operatorRuns(s: Session): Promise<boolean> {
+  const op = await operatorOf(s);
+  if (!op) return false;
+  out(`agent ${s.agentId}'s sandbox is run and paid for by its operator ${op}: they start, stop and recreate it. Your settings and credentials stay yours; to run it yourself again, revoke the operator\n`);
+  return true;
+}
+
 async function readCard(s: Session): Promise<void> {
   if (!/^\d+$/.test(s.agentId)) return;
   const [rc, mine] = await Promise.all([
     s.ag.agent.runtimeCosts(BigInt(s.agentId)).catch(() => null),
     s.ag.agent.listMyDeployments().then((rs) => { noteRunning(rs); return rs.find((r) => r.sealId === s.sealId) ?? null; }).catch(() => undefined),
+    operatorOf(s),
   ]);
   const card = (s.card ??= {});
   const avail = rc ? await availableBalance(s.ag) : null;
@@ -2006,15 +2183,15 @@ async function readCard(s: Session): Promise<void> {
 
 /** The card in the transcript, where no view pins it (the plain prompt): one line, and what needs the owner. */
 function printCardPlain(s: Session): void {
-  const v = agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card });
+  const v = agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator });
   out(`● ${v.title} · ${v.status} · ${v.money}\n`);
   for (const a of v.alerts) out(`⚠ ${a}\n`);
 }
 
 /** A session switch: a new screen with that session's conversation (and, at the plain prompt, the agent's card under it). */
-async function sessionScreen(s: Session, note?: string): Promise<void> {
+async function sessionScreen(s: Session, note?: string, conv?: ReturnType<typeof readConversationKept>): Promise<void> {
   newScreen();
-  await showConversation(s);
+  await showConversation(s, conv);
   if (note) out(`${note}\n`);
   if (!activeInk) printCardPlain(s);
 }
@@ -2086,6 +2263,7 @@ interface Session {
   sealId: `0x${string}`;
   agentId: string;
   agentSeal?: `0x${string}`; // for /topup; from deploy//hello, else read from chain on demand
+  operator?: string | null;
   /** Needed by /reset (which image) and the chat model selector. Not exposed
    *  by the attestor post-mint, so it is PICKED by the user when first
    *  needed (deploy knows it; use/attach does not). */
@@ -2140,12 +2318,14 @@ interface SessionScreen {
   interrupted?: (extra?: readonly string[]) => string;
 }
 
-/** What the session prompt counts: notices waiting to be shown, new files. */
-export interface PromptCounts { notices: number; files: number }
+/** What the session prompt counts: notices waiting to be shown, new files, the tasks' questions waiting on the owner. */
+export interface PromptCounts { notices: number; files: number; asks?: number; done?: number }
 
-/** The prompt's status: ` · 2 notices · 1 new file`, nothing for zeros. */
+/** The prompt's status: ` · 1 question for you (/answer) · 2 notices · 1 new file`, nothing for zeros. */
 export function promptStatus(c: PromptCounts): string {
   const parts: string[] = [];
+  if ((c.asks ?? 0) > 0) parts.push(`${c.asks} question${c.asks === 1 ? '' : 's'} for you (/answer)`);
+  if ((c.done ?? 0) > 0) parts.push(`${c.done} task${c.done === 1 ? '' : 's'} finished (/tasks)`);
   if (c.notices > 0) parts.push(`${c.notices} notice${c.notices === 1 ? '' : 's'}`);
   if (c.files > 0) parts.push(`${c.files} new file${c.files === 1 ? '' : 's'}`);
   return parts.map((p) => ` · ${p}`).join('');
@@ -2666,7 +2846,10 @@ async function chatInSession(s: Session, line: string, irq: Interrupt, busy?: (v
     if (reply && !reply.endsWith('\n')) out('\n');
   } catch (e) {
     view.end();
-    if (ac.signal.aborted) {
+    if (ac.signal.aborted && irq.detach) {
+      irq.detach = false;
+      out('\n(the turn carries on on the agent — its reply stays in this session)\n');
+    } else if (ac.signal.aborted) {
       await client.cancelSession!(sid).catch(() => undefined);
       out('\n⏹ interrupted — the turn stopped\n');
       const back = s.screen?.interrupted?.();
@@ -2682,6 +2865,176 @@ async function chatInSession(s: Session, line: string, irq: Interrupt, busy?: (v
     irq.streaming = null;
     if (busy) activeAsk?.whileBusy?.(null);
   }
+}
+
+export const isTaskSession = (id: string | undefined): id is string => !!id && /^task-/.test(id);
+
+export const LEAVES_TASK_VIEW = /^\/(?:sessions|answer|tasks|use|back|quit|exit)(?:\s|$)/;
+
+export type WorkGroup = 'needs' | 'running' | 'finished' | 'session' | 'away';
+
+export interface WorkRow { kind: 'task' | 'session'; id: string; group: WorkGroup; title: string; label: string; detail: string }
+
+const GROUP_ORDER: WorkGroup[] = ['needs', 'running', 'finished', 'away', 'session'];
+
+export const AWAY_SHOWN = 8;
+
+export function workRows(o: { tasks: readonly HarnessTask[]; sessions: readonly AgentSession[]; running: ReadonlySet<string>; steps: ReadonlyMap<string, string>; here: string; now: number }): WorkRow[] {
+  const ago = (sec?: number): string => (sec ? agoText(sec * 1000, o.now) : '');
+  const rows: Array<WorkRow & { at: number }> = [];
+  const away = o.tasks.filter((t) => t.state === 'archived').sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)).slice(0, AWAY_SHOWN);
+  for (const t of away) {
+    const title = cleanCell(t.title) || shortIds([cleanCell(t.id)])[0];
+    rows.push({ kind: 'task', id: t.id, group: 'away', title, label: `▫ ${title}`, detail: ['put away · type to reopen', ago(t.updated_at)].filter(Boolean).join(' · '), at: t.updated_at ?? 0 });
+  }
+  for (const t of o.tasks) {
+    if (t.state === 'archived') continue;
+    const asks = (t.records ?? []).filter(waitsOnOwner);
+    const report = [...(t.outcome ?? [])].reverse().find((r) => r.tool === 'report_complete');
+    const head = (r?: HarnessTaskRecord): string => cleanCell(textArg(objArg(r?.arguments).headline));
+    const group: WorkGroup = asks.length || t.state === 'needs-input' ? 'needs' : t.state === 'working' || t.state === 'queued' ? 'running' : 'finished';
+    const what = group === 'needs' ? `asks: ${head(asks[0]) || 'needs you'}`
+      : group === 'running' ? (o.steps.get(t.id) ? `${t.state === 'queued' ? 'queued' : 'working'} · ${o.steps.get(t.id)}` : t.state)
+      : t.state === 'done' ? `done${head(report) ? ` · ${head(report)}` : ''}`
+      : t.state === 'failed' ? `failed${t.reason ? ` · ${cleanCell(t.reason === 'interrupted' ? 'the agent restarted' : t.reason)}` : ''}`
+      : 'stopped';
+    const mark = group === 'needs' ? '◆' : group === 'running' ? '●' : t.state === 'done' ? '✓' : t.state === 'failed' ? '✗' : '·';
+    const title = cleanCell(t.title) || shortIds([cleanCell(t.id)])[0];
+    const brief = what.length > 56 ? `${what.slice(0, 55)}…` : what;
+    rows.push({ kind: 'task', id: t.id, group, title, label: `${mark} ${title}`, detail: [brief, ago(t.updated_at)].filter(Boolean).join(' · '), at: t.updated_at ?? 0 });
+  }
+  for (const x of o.sessions) {
+    if (isTaskSession(x.id)) continue;
+    const busy = o.running.has(x.id);
+    const name = x.id === 'owner-chat' ? MAIN_SESSION : sessionTitle(x);
+    const what = busy ? `replying${o.steps.get(x.id) ? ` · ${o.steps.get(x.id)}` : ''}` : 'session';
+    rows.push({ kind: 'session', id: x.id, group: busy ? 'running' : 'session', title: x.id === 'owner-chat' ? '' : cleanCell(x.title ?? ''), label: `${busy ? '●' : '○'} ${name}${x.id === o.here ? ' (here)' : ''}`, detail: [what, ago(x.updated_at)].filter(Boolean).join(' · '), at: x.updated_at ?? 0 });
+  }
+  return rows
+    .sort((a, b) => GROUP_ORDER.indexOf(a.group) - GROUP_ORDER.indexOf(b.group) || (a.id === 'owner-chat' ? -1 : b.id === 'owner-chat' ? 1 : b.at - a.at))
+    .map(({ at: _at, ...r }) => r);
+}
+
+export function workCounts(rows: readonly WorkRow[]): string {
+  const n = (g: WorkGroup): number => rows.filter((r) => r.group === g).length;
+  return [n('needs') ? `${n('needs')} need you` : '', n('running') ? `${n('running')} running` : '', n('finished') ? `${n('finished')} finished` : ''].filter(Boolean).join(' · ') || 'nothing running';
+}
+
+
+
+export function taskSessionRow(t: HarnessTask): AgentSession {
+  return { id: t.id, kind: 'task', title: `${t.title || t.id} · ${t.state}`, state: t.state === 'working' ? 'running' : 'idle', created_at: t.created_at, updated_at: t.updated_at ?? t.created_at };
+}
+
+export function withTaskRows(list: readonly AgentSession[], tasks: readonly HarnessTask[]): AgentSession[] {
+  return [...list.filter((x) => x.kind !== 'task'), ...tasks.filter((t) => t.state !== 'archived').map(taskSessionRow)];
+}
+
+async function sessionRows(c: AgentClient): Promise<AgentSession[]> {
+  const [list, tasks] = await Promise.all([c.sessions!(), c.listTasks ? c.listTasks({ limit: 50 }).catch(() => [] as HarnessTask[]) : Promise.resolve([] as HarnessTask[])]);
+  return withTaskRows(list, tasks);
+}
+
+export function deliveryText(r: { delivery: string; steer?: string }): string {
+  return r.delivery === 'current-run' ? (r.steer ? 'read before its next model call' : 'its next turn')
+    : r.delivery === 'next-run' ? 'waits for the next run (this one has reported)' : 'queued: it starts a run';
+}
+
+const pause = (ms: number, signal: AbortSignal): Promise<void> => new Promise((r) => {
+  const t = setTimeout(r, ms);
+  signal.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true });
+});
+
+async function openTaskTurn(c: AgentClient, id: string): Promise<string | null> {
+  if (!c.activities) return null;
+  const list = await c.activities({ status: 'in_progress', limit: 50 }).catch(() => [] as AgentActivityInfo[]);
+  return list.find((a) => a.type === 'turn' && a.session === id)?.id ?? null;
+}
+
+async function followTaskTurn(s: Session, turn: string, ac: AbortController, busy?: (view: TurnView) => (e: Entry) => boolean, stepped?: (detail: AgentActivityDetail) => void): Promise<void> {
+  const client = s.client!;
+  const view = openTurn(s);
+  if (busy) activeAsk?.whileBusy?.(busy(view));
+  const say = sayer(view);
+  let reply = '';
+  const t0 = Date.now();
+  const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'];
+  let spin = 0;
+  let doing: string | null = 'working';
+  const word = view.word ?? pickTurnWord();
+  const paint = (): void => {
+    if (!doing) return;
+    spin = (spin + 1) % SPIN.length;
+    const steps = view.steps?.() ?? '';
+    view.status(`${SPIN[spin]} ${statusWord(doing, word)}… (${elapsedText(Date.now() - t0)}${steps ? ` · ${steps}` : ''} · esc stops it)`);
+  };
+  const ticker = process.stdout.isTTY ? setInterval(paint, 1000) : null;
+  const onActivity = process.stdout.isTTY
+    ? (label: string, detail?: AgentActivityDetail): void => {
+        if (label.startsWith('turn/end')) { doing = null; view.status(null); return; }
+        view.activity?.(label, detail);
+        if (detail) stepped?.(detail);
+        onBrowserHandoff(detail, s.url, (t) => view.note(t), undefined, undefined, { turn, full: fullResults(client, turn) });
+        doing = cleanCell(liveActivityText(label, detail));
+        paint();
+      }
+    : undefined;
+  try {
+    for await (const d of client.followTask!(turn, { signal: ac.signal, ...(onActivity ? { onActivity } : {}) })) { reply += d; doing = null; view.status(null); say(d); }
+  } catch (e) {
+    if (!ac.signal.aborted) out(`\n(${cleanCell(plainError(e))})\n`);
+  } finally {
+    if (ticker) clearInterval(ticker);
+    view.end();
+    if (reply && !reply.endsWith('\n')) out('\n');
+    if (busy) activeAsk?.whileBusy?.(null);
+  }
+}
+
+async function watchTask(s: Session, id: string, irq: Interrupt, busy?: (view: TurnView) => (e: Entry) => boolean, shown = new Set<number>(), first: { task?: HarnessTask; turn?: Promise<string | null> } = {}, stepped?: (detail: AgentActivityDetail) => void): Promise<string | null> {
+  const c = s.client!;
+  const ac = new AbortController();
+  irq.streaming = ac;
+  let followed = '';
+  let state: string | null = null;
+  const pollView: TurnView = { live: false, write: (t) => out(t), note: (t) => out(`${t}\n`), status: () => undefined, refresh: () => undefined, end: () => undefined };
+  const idle = busy ? busy(pollView) : null;
+  let known = first.task;
+  let nextTurn = first.turn;
+  try {
+    for (;;) {
+      if (ac.signal.aborted) break;
+      if (idle) activeAsk?.whileBusy?.(idle);
+      const t = known ?? await c.getTask!(id);
+      known = undefined;
+      let asked = false;
+      for (const r of [...(t.records ?? []), ...(t.outcome ?? [])]) {
+        if (shown.has(r.id)) continue;
+        shown.add(r.id);
+        const ask = waitsOnOwner(r);
+        for (const l of ask ? renderQuestion(r) : renderTaskRecord(r)) out(`${l}\n`);
+        if (ask && t.state !== 'needs-input') { out('  (it goes on meanwhile)\n'); asked = true; }
+      }
+      if (asked && busy && activeInk && !outRedirect) { state = 'asks'; break; }
+      if (t.state !== 'working' && t.state !== 'queued') {
+        state = t.state;
+        if (t.state !== 'needs-input') out(`(the task is ${cleanCell(t.state)})\n`);
+        break;
+      }
+      const turn = await (nextTurn ?? openTaskTurn(c, id));
+      nextTurn = undefined;
+      if (!turn || turn === followed) { await pause(1500, ac.signal); continue; }
+      followed = turn;
+      await followTaskTurn(s, turn, ac, busy, stepped);
+    }
+  } catch (e) {
+    if (!ac.signal.aborted) out(`(the task could not be read: ${cleanCell(plainError(e))})\n`);
+  } finally {
+    irq.streaming = null;
+    if (idle) activeAsk?.whileBusy?.(null);
+  }
+  if (ac.signal.aborted) return 'left';
+  return state;
 }
 
 /** (Re)establish the connection half of a session from a running URL. */
@@ -3674,6 +4027,7 @@ let endedInInk = false;
 interface Interrupt {
   streaming: AbortController | null;
   brake: (() => void) | null;
+  detach?: boolean;
 }
 
 export async function run(ctx: CommandContext): Promise<void> {
@@ -3989,9 +4343,10 @@ export function managerHelpFor(cmd: string, width?: number): string | null {
 
 /** A session's commands by group, as `/help` lists them. */
 const L2_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
-  ['chat', '/sessions · /think · /clear · /compact · /attach · /files · /download · /inbox'],
-  ['agent', '/hello · /settings · /cred · /balance · /topup · /start · /stop · /reset · /restart · /merge'],
-  ['work', '/activities · /tasks · /proposals · /result · /steps · /output · /cancel · /schedules'],
+  ['work', '/tasks · /answer · /proposals · /sessions · /cancel · /steps · /result · /output · /activities · /schedules · /inbox'],
+  ['session', '/think · /clear · /compact · /attach · /files · /download'],
+  ['agent', '/settings · /cred · /merge · /topup · /balance · /hello  (its identity, data, settings and wallet)'],
+  ['runtime', '/start · /stop · /reset · /restart  (its sandbox: these touch every task on it)'],
   ['logs', '/agentlog · /startuplog · /signatures'],
   ['move', '/use [id] · /back · /quit'],
 ];
@@ -3999,7 +4354,7 @@ const L2_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
 /** A session's `/help`: what typing does, the commands by group, and how to read one. Exported for the tests. */
 export function sessionHelpShort(width?: number): string {
   const w = width ?? 200;
-  const lines = [fitItems('type to chat · Esc stops a turn · Enter during a turn steers it, Tab queues · Ctrl-O: the files the agent left', w), ''];
+  const lines = [fitItems('type to chat · Esc stops a turn or a task\'s run · Enter during a turn steers it, Tab queues · Ctrl-O: the files the agent left · Ctrl-T: tool calls in full or one line each', w), ''];
   for (const [group, items] of L2_HELP_GROUPS) {
     fitItems(items, Math.max(24, w - 10)).split('\n').forEach((l, i) => lines.push(`${i ? ' '.repeat(10) : `  ${group.padEnd(8)}`}${l.replace(/^ {2}/, '')}`));
   }
@@ -4251,6 +4606,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       counts: () => (mine.data.total !== undefined ? `${mine.data.running ?? 0} of ${mine.data.total} running` : ''),
       card: () => walletCardView({ host: host(), wallet: cardWallet, ack, modelKey: cardModelKey, notices: cardNotices, data: mine.data, stale: mine.stale }),
       keys: () => 'Tab completes · help · Ctrl-O picks an agent',
+      commands: () => L1_WORDS,
     };
     scr.status('reading your agents…');
     await Promise.race([readMine(), new Promise((r) => setTimeout(r, 8000).unref())]);
@@ -6255,8 +6611,9 @@ export const L2_HELP_FULL = `session commands
                           first); /sessions fork [id] copies a session's
                           conversation into a new one; /sessions main goes
                           back to main. In the framed view a bare /sessions
-                          (or /sessions switch) picks one in a drawer (↑↓,
-                          Enter switches); /sessions list prints the list.
+                          opens the task and session list (as /tasks), and
+                          /sessions switch picks one in a drawer (↑↓, Enter
+                          switches); /sessions list prints the list.
                           A switch starts a new screen (the old one goes up
                           into the scrollback) and prints that session's
                           conversation, whole. Every session shares the
@@ -6270,18 +6627,33 @@ export const L2_HELP_FULL = `session commands
                           runs in a session and workspace of their own (at
                           most four at once) and ends with a record: a
                           question, an action for you, or a report. /tasks
-                          lists them (all: archived too); new <prompt>
-                          hands one over; show <id> prints its state and
-                          records; input <id> [next] <text> answers or
-                          steers it (next: its next turn); cancel <id>
-                          stops its run; archive <id> puts it away. An id
-                          can be a unique start of one. A question or an
-                          action prints as the agent records it, once, even
-                          while the task works on; a run's end prints at the
-                          next prompt (a report, a failure, or stopped
-                          without a result); entering lists what still
-                          waits on you. A browser hand-off in a task opens
-                          its standby page as one in your turn does
+                          lists them (all: archived too; in the framed view
+                          a bare /tasks lists tasks and sessions grouped —
+                          needs you, running, finished, put away, sessions
+                          — Enter answers or opens a row, a archives; what
+                          you type in a task put away reopens it); new
+                          <prompt> hands one over and takes you into it;
+                          show <id> prints its state and records; input
+                          <id> [next] <text> answers or steers it (next:
+                          its next turn); cancel <id> stops its run;
+                          archive <id> puts it away. An id can be a unique
+                          start of one.
+                          A task looks like a session: what you type goes
+                          to it, Esc stops its run, /sessions or /tasks
+                          switch away while it carries on.
+                          A question or an action rings and prints as the
+                          agent records it, and stays on the card above the
+                          input until you answer (/answer); a run's end
+                          prints at the next prompt (a report, a failure,
+                          or stopped without a result); entering lists what
+                          still waits on you. A browser hand-off in a task
+                          opens its standby page as one in your turn does
+  /answer [task]          on 0g-harness: answer what a task asks you — the
+                          oldest waiting question, or that task's: its
+                          options to choose from (↑↓, Enter), or other… for
+                          your own words; ? shows why it asks. It opens by
+                          itself when a task asks and you are at the prompt
+                          (or watching that task)
   /proposals [sub …]      on 0g-harness: changes to the agent's skills it
                           drafted from its hired work. /proposals lists
                           them; show <id> prints the change, its basis and
@@ -6572,7 +6944,25 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     };
 
   // At the prompt its line goes above it, and the prompt stays.
-  irq.brake = makeBrake(() => s.client, (l) => (atPrompt ? printAbovePrompt(l.replace(/^\n+/, '')) : out(l)), displacedSeat, () => seatPromptPending);
+  const brakeTarget = (): { interrupt?: () => Promise<{ aborted: boolean; note?: string }> } | null | undefined => {
+    const c = s.client;
+    const id = s.sessionId;
+    if (!c || !id || id === 'owner-chat') return c;
+    if (isTaskSession(id)) {
+      if (!c.getTask || !c.cancelTaskRun) return c;
+      return {
+        interrupt: async () => {
+          const t = await c.getTask!(id);
+          if (t.state !== 'working' && t.state !== 'queued') return { aborted: false, note: `the task is ${t.state}` };
+          await c.cancelTaskRun!(id);
+          return { aborted: true };
+        },
+      };
+    }
+    if (!c.cancelSession) return c;
+    return { interrupt: async () => ({ aborted: !!(await c.cancelSession!(id)).cancelled }) };
+  };
+  irq.brake = makeBrake(brakeTarget, (l) => (atPrompt ? printAbovePrompt(l.replace(/^\n+/, '')) : out(l)), displacedSeat, () => seatPromptPending);
   // What the agent says on its own (notices: a background job finished, a
   // reminder came due) and the files it leaves arrive at any time. At the
   // session prompt they print above the prompt; during a command, a chat
@@ -6599,9 +6989,66 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           : Promise.resolve('unsupported' as const),
       })
     : null;
+  let waitingNow: WaitingRecord[] = [];
+  let finishedNow = 0;
+  const lastStep = new Map<string, string>();
+  const credFrom = new Map<string, string>();
+  const boxOpened = new Set<string>();
+  let watching: string | null = null;
+  let askingFor: string | null = null;
+  let credFor: string | null = null;
+  const pinPlan = (t: { state?: string; plan?: HarnessTaskPlan }): void => {
+    const p = t.plan;
+    activeInk?.setPlan(!p || (t.state !== undefined && planEnded(t.state)) ? null : () => planLines(p, 5, Date.now()));
+  };
+  function onStep(session: string, d: AgentActivityDetail): void {
+    if (d.tool && /seal_credential_request$/.test(d.tool) && d.result && !d.result.is_error) {
+      const id = /"auth_req_id"\s*:\s*"(0x[0-9a-fA-F]+)"/.exec(d.result.text)?.[1];
+      if (id) credFrom.set(id, session);
+      if (id && watching && session === watching && !credFor && !askingFor) {
+        credFor = watching;
+        irq.streaming?.abort();
+      }
+    }
+    if (!d.tool || d.result) return;
+    const target = toolTarget(d.tool, d.arguments?.text);
+    lastStep.set(session, cleanCell(`${toolName(d.tool)}${target ? ` ${target}` : ''}`).slice(0, 60));
+  }
+  const checkBoxes = (): void => {
+    if (!activeInk || outRedirect || activeInk.drawerOpen || activeInk.typing) return;
+    if (atPrompt) {
+      const id = nextBox();
+      if (id) activeInk.submit(`/answer ${id}`);
+    } else if (watching && !askingFor && !credFor && waitingNow.some((w) => w.task === watching && !boxOpened.has(`${w.task}#${w.record.id}`))) {
+      askingFor = watching;
+      irq.streaming?.abort();
+    }
+  };
+  const boxTimer = setInterval(checkBoxes, 2000);
+  boxTimer.unref?.();
+  const nextBox = (): string | undefined => {
+    const fresh = waitingNow.filter((w) => !boxOpened.has(`${w.task}#${w.record.id}`));
+    const pick = fresh.find((w) => w.task === s.sessionId) ?? fresh[0];
+    if (!pick) return undefined;
+    boxOpened.add(`${pick.task}#${pick.record.id}`);
+    return pick.task;
+  };
+  const tabTitle = (): void => {
+    if (!process.stdout.isTTY || outRedirect) return;
+    const t = [`agent ${s.agentId}`, waitingNow.length ? `${waitingNow.length} need you` : '', finishedNow ? `${finishedNow} finished` : ''].filter(Boolean).join(' · ');
+    try { process.stdout.write(`\u001b]2;${t.replace(/[\u0000-\u001f\u007f]/g, '')}\u0007`); } catch { /* no title */ }
+  };
+  const taskTitles = new Map<string, string>();
+  const askLine = (w: WaitingRecord): string => {
+    const name = taskTitles.get(w.task) || `task ${shortIds([cleanCell(w.task)])[0]}`;
+    const head = cleanCell(textArg(objArg(w.record.arguments).headline));
+    return `${name} ${w.record.tool === 'request_action' ? 'needs you to act' : 'asks you'}${head ? `: ${head}` : ''} — /answer`;
+  };
   const counts = (): PromptCounts => ({
     notices: held.reduce((n, h) => n + h.notices, 0),
     files: held.reduce((n, h) => n + h.files, 0) + (outbox?.unseen() ?? 0),
+    asks: waitingNow.length,
+    done: finishedNow,
   });
   const screen: SessionScreen = {
     prompt: (busy) => sessionPromptText(s.agentId, sessionLabel(s), busy, terminal ? counts() : { notices: 0, files: 0 }),
@@ -6618,14 +7065,16 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       agent: () => `agent ${s.agentId} · ${sessionName(s)}`,
       session: () => sessionName(s),
       // Notices on the card; files as the footer's badge (Ctrl-O).
-      counts: () => promptStatus({ ...counts(), files: 0 }).replace(/^ · /, ''),
+      counts: () => promptStatus({ ...counts(), files: 0, asks: 0 }).replace(/^ · /, ''),
       // Files waiting on the agent (what Ctrl-O lists), else the new ones counted.
       files: () => outbox?.waiting() ?? counts().files,
       state: () => {
         const note = phaseNote(s.phase, s.failure);
         return s.stale ? `${note ? `${note} · ` : ''}attestor unreachable` : note;
       },
-      card: () => agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card }),
+      card: () => ({ ...agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator }), asks: waitingNow.map(askLine) }),
+      keys: () => (isTaskSession(s.sessionId) ? `typing goes to the task${s.sessionTitle ? ` "${cleanCell(s.sessionTitle)}"` : ''} · Esc stops its run · /answer · Tab completes` : ''),
+      commands: () => L2_WORDS,
     };
     activeInk.refresh();
   }
@@ -6635,7 +7084,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   if (!activeInk) {
     printEntryCard(s);
     out(`${sessionHeader(s)}\n`);
-    for (const a of agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card }).alerts) out(`⚠ ${a}\n`);
+    for (const a of agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator }).alerts) out(`⚠ ${a}\n`);
   }
   // What the prompt counts changed: the prompt on screen says so.
   const recount = (): void => {
@@ -6662,10 +7111,37 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   };
   // Task questions and run ends, hand-offs from any of the agent's turns
   // (taskNotices.ts), on the same feed as the notices.
+  const ring = (): void => {
+    if (activeInk) activeInk.bell();
+    else if (process.stdout.isTTY) process.stdout.write('\u0007');
+  };
   const work = makeWorkWatch({
-    notify: (text, urgent) => (urgent ? showNow(text) : show(text, () => undefined, { notices: 1 })),
+    notify: (text, urgent) => {
+      if (urgent && /^\n?◆ task /.test(text)) ring();
+      if (urgent) showNow(text);
+      else show(text, () => undefined, { notices: 1 });
+    },
     ownSession: () => s.sessionId ?? 'owner-chat',
     agentUrl: () => s.url,
+    updated: (t) => {
+      if (t.id === s.sessionId && ('plan' in t || 'state' in t)) pinPlan(t);
+    },
+    planned: (session, entries) => {
+      if (session === (s.sessionId ?? 'owner-chat') && Array.isArray(entries)) { const p = { entries: entries as HarnessTaskPlan['entries'], updated_at: Math.floor(Date.now() / 1000) }; activeInk?.setPlan(() => planLines(p, 5, Date.now())); }
+    },
+    stepped: (session, d) => onStep(session, d),
+    changed: () => {
+      waitingNow = work.waiting();
+      finishedNow = work.finished();
+      tabTitle();
+      checkBoxes();
+      for (const w of waitingNow) {
+        if (taskTitles.has(w.task) || !s.client?.getTask) continue;
+        taskTitles.set(w.task, '');
+        s.client.getTask(w.task).then((t) => { taskTitles.set(w.task, cleanCell(t.title ?? '')); recount(); }, () => undefined);
+      }
+      recount();
+    },
   });
   const inbox = makeInboxFeed((text, shown, count) => show(text, shown, { notices: count }), work);
   void upstreamRead?.then((info) => {
@@ -6906,9 +7382,16 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           s.ag.agent.runtimeCosts(BigInt(s.agentId)),
           s.ag.getEffectiveBalance().catch((e: Error) => { effErr = e.message; return null; }),
         ]);
-        out(`agentSeal gas   : ${og(rc.sealGasWei)}  (${s.agentSeal ?? '?'})\n`);
-        moneyBlock(rc.prepaidBalanceWei, eff, effErr);
-        out('top up this agent with /topup [amount OG] · account-level details: `balance` in the manager\n');
+        out(`agent — its own wallet, pays its commits to chain\n`);
+        out(`agentSeal gas   : ${og(rc.sealGasWei)}  (${s.agentSeal ?? '?'})  — /topup [amount OG]\n`);
+        const op = await operatorOf(s);
+        if (op) {
+          out(`sandbox — run and paid for by its operator ${op}, not from your prepaid balance\n`);
+        } else {
+          out('you — your prepaid account, pays the sandbox by the hour\n');
+          moneyBlock(rc.prepaidBalanceWei, eff, effErr);
+        }
+        out('account-level details: `balance` in the manager\n');
         continue;
       }
       if (line === '/topup' || line.startsWith('/topup ')) {
@@ -6929,6 +7412,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const amountWei = given ? parseOgAmount(given) : await askAmount(ask, '  top up how much OG? [Enter cancels]: ');
         if (amountWei === null) { out('top-up cancelled\n'); continue; }
         const seal = s.agentSeal;
+        if (given && !(await confirmImpact([`send ${ogAmount(amountWei)} OG from your wallet to agent ${s.agentId}'s own wallet ${seal}: it pays the agent's on-chain commits and cannot be taken back`]))) { out('top-up cancelled\n'); continue; }
         // The transaction and its receipt: a wait, keys set aside (plain prompt).
         await duringWait(async () => {
           const tx = await s.ag.agent.topUpAgentSeal(seal, amountWei);
@@ -6946,6 +7430,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       }
       if (line === '/stop') {
         if (s.phase !== 'running' || !s.sandboxId) { out(`agent is ${s.phase} — nothing to stop\n`); continue; }
+        if (await operatorRuns(s)) continue;
+        if (!(await confirmImpact([`stop agent ${s.agentId}'s sandbox: ${runningText(await workRunning())}; /start brings it back with its data`]))) { out('not stopped\n'); continue; }
         out('stopping…\n'); await s.ag.agent.stop(s.sealId, s.sandboxId);
         s.phase = 'stopped'; s.url = undefined; s.client = undefined;
         // Stop is async server-side: until the attestor row flips, the
@@ -6967,6 +7453,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       if (line === '/start') {
         if (s.phase === 'running') { out('already running\n'); continue; }
         if (s.phase !== 'stopped' || !s.sandboxId) { out(`agent is ${s.phase} — a plain start cannot revive it; use /reset\n`); continue; }
+        if (await operatorRuns(s)) continue;
         if (!(await ensureOwnerReady(s.ag, ask))) { out('start cancelled — prepaid balance too low\n'); continue; }
         out('starting…\n');
         const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
@@ -6981,6 +7468,14 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         // converted at the boot this reset starts.
         // LEGACY(framework-migration): the retired-framework note.
         out(retiredFrameworkNote(s.framework, await offeredFrameworks(s.attestorUrl)));
+        if (await operatorRuns(s)) continue;
+        const unsaved = !!(s.card?.warning && /not committed to chain/.test(s.card.warning));
+        if (!(await confirmImpact([
+          `reset agent ${s.agentId}: its sandbox is made again from what is on chain`,
+          `- ${unsaved ? 'its latest changes are NOT on chain yet and are lost (/topup first and let it commit)' : 'changes not yet committed on chain are lost'}`,
+          `- ${runningText(await workRunning())}`,
+          '- it asks for the model key, and clears this window\'s chat history',
+        ]))) { out('not reset\n'); continue; }
         const plan = await resetInferencePlan(s.ag, s.sealId, await readDeploymentFacts(s.attestorUrl, s.sealId));
         const provider = plan.provider;
         await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId });
@@ -7004,9 +7499,11 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         // history is client-held answer 501; then clearing the local array IS
         // the clear.
         if (!s.url) { out(`agent is ${s.phase} — nothing to clear\n`); continue; }
+        if (!(await confirmImpact(['wipe the agent\'s conversation: its history goes and cannot be brought back; what it keeps in memory stays']))) { out('not cleared\n'); continue; }
         try {
           const r = await s.ag.agent.clearConversation(s.url, BigInt(s.agentId), clientInstanceId);
           messages.length = 0;
+          forgetConversation(`${s.agentId}:${s.sessionId ?? 'owner-chat'}`);
           out(`${cleanCell(r.note ?? 'conversation cleared')}\n`);
         } catch (e) {
           // clear is a seat-gated POST — a displaced 409 is a seat event here too
@@ -7066,6 +7563,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const layer = line.split(/\s+/)[1];
         if (layer !== 'harness' && layer !== 'sealed') { out('usage: /restart harness|sealed\n'); continue; }
         if (!s.url) { out(`agent is ${s.phase} — nothing to restart; /start or /reset first\n`); continue; }
+        const interrupted = runningText(await workRunning()).replace(' stop with it', ' are interrupted (tasks go on after it)');
+        if (!(await confirmImpact([layer === 'sealed' ? `restart sealed: the agent is away for about one start; ${interrupted}` : `restart the harness: ${interrupted}; the conversation stays`]))) { out('not restarted\n'); continue; }
         try {
           const r = await s.ag.agent.restartRuntime(s.url, BigInt(s.agentId), layer, clientInstanceId);
           out(`${cleanCell(r.note ?? `restarting ${layer}`)}\n`);
@@ -7148,7 +7647,10 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         // Owner-signed in both directions, so it needs the wallet client and
         // not the session's (possibly keyless) one.
         const ag = await withWallet(ctx);
-        const written = await settingsOp(ag, s.sealId, tokenize(line).slice(1), await ownerRouteUrl(ag, s), s.framework, ask);
+        const words = tokenize(line).slice(1);
+        const writes = words.filter((w) => /^[a-z_]+=/.test(w));
+        if (writes.length && s.phase === 'running' && !(await confirmImpact([`write ${writes.map((w) => w.split('=')[0]).join(', ')} to agent ${s.agentId}'s settings (owner-signed): its runtime restarts to take them — ${runningText(await workRunning()).replace(' stop with it', ' are interrupted (tasks go on after it)')}`]))) { out('settings not written\n'); continue; }
+        const written = await settingsOp(ag, s.sealId, words, await ownerRouteUrl(ag, s), s.framework, ask);
         // A saved level replaces a level /think set for this session: the
         // session's messages follow what was just saved.
         if (written && tokenize(line).slice(1).some((a) => a.startsWith('thinking='))) s.thinking = (written.thinking as ThinkingLevel | undefined) ?? undefined;
@@ -7195,8 +7697,9 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         // Under the Ink view, bare (or `switch` without one): the sessions in
         // a drawer, the one chat goes to chosen; Enter switches to the row.
         // Not during a turn (its output goes under the reply): the list then.
+        if (activeInk && !outRedirect && !sub && s.client.listTasks) { await openWorkList(); continue; }
         if (activeInk && !outRedirect && (!sub || (sub === 'switch' && !arg))) {
-          const list = await s.client.sessions();
+          const list = await sessionRows(s.client);
           sessionsSeen = list;
           sessionsShown = shownSessions(list);
           const rows = orderSessions(list);
@@ -7215,12 +7718,11 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           if (i === null) continue;
           const hit = rows[i];
           if (hit.id === here) continue;
-          s.sessionId = hit.id === 'owner-chat' ? undefined : hit.id; s.sessionTitle = hit.id === 'owner-chat' ? undefined : hit.title;
-          await sessionScreen(s);
+          await enterSession(hit);
           continue;
         }
         if (!sub || sub === 'list') {
-          const list = await s.client.sessions();
+          const list = await sessionRows(s.client);
           sessionsSeen = list;
           sessionsShown = shownSessions(list);
           for (const l of renderSessionList(list, s.sessionId ?? 'owner-chat', Date.now(), wrapWidth())) out(`${l}\n`);
@@ -7228,20 +7730,27 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           continue;
         }
         if (sub === 'new' || sub === 'fork') {
+          await leaveTask();
           const src = sub === 'fork' ? (arg || s.sessionId || 'owner-chat') : undefined;
           const made = await s.client.createSession!({ ...(sub === 'new' && arg ? { title: arg } : {}), ...(src ? { fork: src } : {}) });
           s.sessionId = made.id; s.sessionTitle = made.title || (src ? `fork of ${src === 'owner-chat' ? MAIN_SESSION : shortSessionId(src)}` : '');
           // A new screen with it (a fork's copied conversation on it).
+          activeInk?.setPlan(null);
           await sessionScreen(s, src
             ? `(a copy of ${src === 'owner-chat' ? MAIN_SESSION : 'that session'}: chat now goes here)`
             : made.title ? '(a new session: chat now goes here)' : '(a new session: chat now goes here; the agent titles it after your first message)');
           continue;
         }
         // `main` (`default` before it) is the owner's default session, owner-chat.
-        if (sub === 'main' || sub === 'default') { s.sessionId = undefined; s.sessionTitle = undefined; await sessionScreen(s); continue; }
+        const toMain = sub === 'main' || sub === 'default' || (sub === 'switch' && (arg === 'main' || arg === 'default'));
+        if (toMain) { void leaveTask(); s.sessionId = undefined; s.sessionTitle = undefined; activeInk?.setPlan(null); await sessionScreen(s); continue; }
+        if (sub === 'switch' && isTaskSession(arg) && /^task-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(arg)) {
+          if (arg !== s.sessionId) await enterSession({ id: arg, title: '' });
+          continue;
+        }
         if (sub === 'switch') {
           if (!arg) { out('usage: /sessions switch <#|id|title>\n'); continue; }
-          const list = await s.client.sessions();
+          const list = await sessionRows(s.client);
           sessionsSeen = list;
           // `main` names the owner's default session (owner-chat) wherever it is in the list.
           const picked: ReturnType<typeof pickSession> = !quoted && arg.toLowerCase() === MAIN_SESSION
@@ -7260,11 +7769,34 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
             hit = list.find((x) => x.id === row.id);
           }
           if (!hit) { out(picked.number !== undefined ? `there is no #${picked.number} in the list you saw — /sessions lists them\n` : `no session matches ${cleanCell(arg)}\n`); continue; }
-          s.sessionId = hit.id === 'owner-chat' ? undefined : hit.id; s.sessionTitle = hit.id === 'owner-chat' ? undefined : hit.title;
-          await sessionScreen(s);
+          await enterSession(hit);
           continue;
         }
         out('usage: /sessions [list | switch <#|id|title> | new [title] | fork [id] | main]\n');
+        continue;
+      }
+      if (line === '/answer' || line.startsWith('/answer ')) {
+        const c = s.client;
+        if (!c?.getTask || !c.taskInput) { out('(this agent has no tasks to answer: its framework has none — 0g-harness does)\n'); continue; }
+        const arg = line.slice('/answer'.length).trim().split(/\s+/)[0] ?? '';
+        const pickId = (): string | undefined => {
+          const ids = [...new Set([...work.waiting().map((w) => w.task), ...tasksSeen])];
+          if (!arg) return work.waiting()[0]?.task;
+          const hits = ids.filter((x) => x === arg || x.startsWith(arg) || x.startsWith(`task-${arg}`));
+          return hits.length === 1 ? hits[0] : undefined;
+        };
+        let id = pickId();
+        if (!id && c.listTasks) {
+          for (const t of await c.listTasks({ limit: 100 }).catch(() => [] as HarnessTask[])) work.saw(t);
+          id = pickId();
+        }
+        if (!id) { out(arg ? `no task ${cleanCell(arg)} waits for your answer — /tasks lists them\n` : 'nothing waits for your answer\n'); continue; }
+        if (!arg && work.waiting().length > 1) out(`(${work.waiting().length} wait for you: the oldest first)\n`);
+        const answered = await answerFlow(id);
+        if (answered && s.sessionId === id) {
+          const shown = new Set<number>((await c.getTask(id).catch(() => null))?.records?.map((x) => x.id) ?? []);
+          await followTaskView(id, shown);
+        } else if (answered) out(`(the task goes on — /sessions switch to watch it)\n`);
         continue;
       }
       if ((line === '/tasks' || line.startsWith('/tasks ')) && s.client?.createTask) {
@@ -7272,8 +7804,28 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         // session, workspace and outcome records.
         const c = s.client;
         const rest = line.slice('/tasks'.length).trim();
+        if (!rest && activeInk && !outRedirect && c.sessions) { await openWorkList(); continue; }
         const [sub = 'list', ...words] = rest.split(/\s+/).filter(Boolean);
-        const after = (n: number): string => rest.split(/\s+/).slice(n).join(' ').trim();
+        const after = (n: number): string => textAfterWords(rest, n);
+        const withAttachments = async (text: string): Promise<{ text: string; images: ChatImage[] } | null> => {
+          let body = text;
+          const dropped = c.uploadFile ? findDroppedFiles(text) : [];
+          if (dropped.some((p) => typeof p !== 'string')) {
+            const r = stageDropped(dropped, (s.attached ??= []), (one) => out(`attached ${cleanCell(one.name)} (${one.image ? 'image' : 'file'})\n`));
+            if ('refused' in r) { out(`not sent: ${cleanCell(r.refused)}\n`); return null; }
+            body = r.text;
+          }
+          if (!s.attached?.length) return { text: body, images: [] };
+          try {
+            return await prepareAttachments(s.attached, body, c, (a) => out(`uploaded ${cleanCell(a.name)}\n`));
+          } catch (e) {
+            out(`not sent: ${cleanCell((e as Error).message)} — the attachments stay staged (/attach lists them)\n`);
+            return null;
+          }
+        };
+        const savedNote = (saved?: string[]): void => {
+          if (saved?.length) out(`(the agent's model cannot view images: ${saved.length === 1 ? 'the image went' : `${saved.length} images went`} to it as ${saved.length === 1 ? 'a file' : 'files'})\n`);
+        };
         // An id, or a unique start of one (with or without `task-`).
         const resolve = async (arg: string | undefined): Promise<string | null> => {
           if (!arg) { out('which task? give its id (/tasks lists them)\n'); return null; }
@@ -7297,11 +7849,27 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           continue;
         }
         if (sub === 'new') {
-          const prompt = after(1);
-          if (!prompt) { out('usage: /tasks new <what to do>\n'); continue; }
-          const { task } = await c.createTask!({ prompt });
-          const short = shortIds([cleanCell(task.id)])[0];
-          out(`task ${short} — ${cleanCell(task.state)} (/tasks show ${short})\n`);
+          const { title, prompt } = titledPrompt(after(1));
+          if (!prompt) { out('usage: /tasks new [--title "<name>"] <what to do>\n'); continue; }
+          const sent = await withAttachments(prompt);
+          if (!sent) continue;
+          let made: Awaited<ReturnType<NonNullable<typeof c.createTask>>>;
+          try {
+            made = await c.createTask!({ prompt: sent.text, ...(title ? { title } : {}), ...(sent.images.length ? { images: sent.images } : {}) });
+          } catch (e) {
+            out(`not sent: ${cleanCell(plainError(e))}${s.attached?.length ? ' — the attachments stay staged (/attach lists them)' : ''}\n`);
+            continue;
+          }
+          s.attached = [];
+          tasksSeen = [made.task.id, ...tasksSeen.filter((x) => x !== made.task.id)];
+          const short = shortIds([cleanCell(made.task.id)])[0];
+          savedNote(made.imagesSavedAsFiles);
+          if (process.stdin.isTTY && !outRedirect && isTaskSession(made.task.id)) {
+            out(`task ${short} — ${cleanCell(made.task.state)}: you are in it now (Esc stops its run, /sessions main switches back)\n`);
+            await enterSession({ id: made.task.id, title: made.task.title ?? title ?? '' });
+            continue;
+          }
+          out(`task ${short} — ${cleanCell(made.task.state)} (/tasks show ${short})\n`);
           continue;
         }
         if (sub === 'show') {
@@ -7316,20 +7884,41 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           const next = words[1] === 'next';
           const text = after(next ? 3 : 2);
           if (!text) { out('usage: /tasks input <id> [next] <text>\n'); continue; }
-          const r = await c.taskInput!(id, text, next ? { mode: 'next' } : {});
+          const sent = await withAttachments(text);
+          if (!sent) continue;
+          let r: Awaited<ReturnType<NonNullable<typeof c.taskInput>>>;
+          try {
+            r = await c.taskInput!(id, sent.text, { ...(next ? { mode: 'next' as const } : {}), ...(sent.images.length ? { images: sent.images } : {}) });
+          } catch (e) {
+            out(`not sent: ${cleanCell(plainError(e))}${s.attached?.length ? ' — the attachments stay staged (/attach lists them)' : ''}\n`);
+            continue;
+          }
+          s.attached = [];
           const where = r.delivery === 'current-run' ? (r.steer ? 'read before its next model call' : 'its next turn')
             : r.delivery === 'next-run' ? 'waits for the next run (this one has reported)' : 'queued: it starts a run';
           out(`sent to ${cleanCell(id)} — ${where}\n`);
+          savedNote(r.images_saved_as_files);
           continue;
         }
         if (sub === 'cancel' || sub === 'archive') {
           const id = await resolve(words[0]);
           if (!id) continue;
-          const t = sub === 'cancel' ? await c.cancelTaskRun!(id) : await c.archiveTask!(id);
+          if (sub === 'cancel') {
+            const before = await c.getTask!(id);
+            if (before.state !== 'working' && before.state !== 'queued') {
+              out(`${cleanCell(id)} is not running (${cleanCell(before.state)})${before.state === 'needs-input' ? ': it waits for your answer — /answer answers it, /tasks archive puts it away' : ' — /tasks archive puts it away'}\n`);
+              continue;
+            }
+            const t = await c.cancelTaskRun!(id);
+            out(`${cleanCell(id)} — stopped (${cleanCell(t.state)}); /tasks archive puts it away\n`);
+            continue;
+          }
+          if (!(await confirmImpact([`archive ${cleanCell(id)}: its run stops and its open questions close; it is put away (what you write to it reopens it)`]))) { out('not archived\n'); continue; }
+          const t = await c.archiveTask!(id);
           out(`${cleanCell(id)} — ${cleanCell(t.state)}\n`);
           continue;
         }
-        out('usage: /tasks [list | all | new <prompt> | show <id> | input <id> [next] <text> | cancel <id> | archive <id>]\n');
+        out('usage: /tasks [list | all | new [--title "<name>"] <prompt> | show <id> | input <id> [next] <text> | cancel <id> | archive <id>]\n');
         continue;
       }
       if (line === '/proposals' || line.startsWith('/proposals ')) {
@@ -7550,6 +8139,21 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         // survival is the feature). /cancel is the explicit brake: by id, or
         // everything in flight this session knows.
         let id = commandId(line);
+        if (id && id !== 'all' && s.client.cancelTaskRun && s.client.getTask && /^task-/.test(id)) {
+          const full = tasksSeen.find((x) => x === id || x.startsWith(id!)) ?? id;
+          try {
+            const before = await s.client.getTask(full);
+            if (before.state !== 'working' && before.state !== 'queued') {
+              out(`${cleanCell(full)} is not running (${cleanCell(before.state)})${before.state === 'needs-input' ? ': it waits for your answer — /answer answers it, /tasks archive puts it away' : ' — /tasks archive puts it away'}\n`);
+              continue;
+            }
+            const t = await s.client.cancelTaskRun(full);
+            out(`⏹ ${cleanCell(full)} — stopped (${cleanCell(t.state)}); /tasks archive puts it away\n`);
+          } catch (e) {
+            out(`(cancel failed: ${cleanCell(plainError(e))})\n`);
+          }
+          continue;
+        }
         // An agent with an activity list (0g-harness) stops any activity by id
         // (a turn, a background command, a subagent), and all of them at once.
         if (id && s.client.stopActivity && s.client.stopAllActivities) {
@@ -7696,7 +8300,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const staged = (s.attached ??= []);
         const args = tokenize(line.slice('/attach'.length).trim());
         if (!args.length) {
-          out(staged.length ? `attached to your next message:\n${describeStaged(staged).map(cleanCell).join('\n')}\n(/attach clear drops them)\n` : 'nothing attached — /attach <path …> adds files or images to your next message\n');
+          out(staged.length ? `attached to your next message or task (/tasks new, /tasks input):\n${describeStaged(staged).map(cleanCell).join('\n')}\n(/attach clear drops them)\n` : 'nothing attached — /attach <path …> adds files or images to your next message or task\n');
           continue;
         }
         if (args.length === 1 && args[0] === 'clear') { staged.length = 0; out('attachments dropped\n'); continue; }
@@ -7709,7 +8313,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
             out(`not attached: ${cleanCell((err as Error).message)}\n`);
           }
         }
-        if (staged.length) out('your next message carries them\n');
+        if (staged.length) out('your next message or task carries them\n');
         continue;
       }
       if (line === '/files auto' || line.startsWith('/files auto ')) {
@@ -7833,6 +8437,275 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
    * other when the turn ends, and it says so. Other text goes into the turn
    * where the agent takes it (`steering`), else it waits for the next turn.
    */
+  const taskBusy = (id: string) => (view: TurnView) => (e: Entry): boolean => {
+    const t = e.text.trim();
+    if (t && !commandEntry(e) && !findDroppedFiles(t).some((p) => typeof p !== 'string')) {
+      if (!s.client?.taskInput) return true;
+      activeInk?.owner(t);
+      s.client.taskInput(id, t).then((r) => view.note(`(sent to the task — ${deliveryText(r)})`), (err) => view.note(`(not sent: ${cleanCell(plainError(err))})`));
+      return true;
+    }
+    if (t && commandEntry(e) && (LEAVES_TASK_VIEW.test(t) || !readOnlyCommand(t))) {
+      view.note(`(${t.split(/\s+/)[0]} runs now — the task carries on)`);
+      leavingByCommand = true;
+      irq.streaming?.abort();
+      return false;
+    }
+    return busyEntries(view, null)(e);
+  };
+  const leaveTask = async (): Promise<void> => {
+    const id = s.sessionId;
+    if (!isTaskSession(id) || !s.client?.getTask || !s.client.archiveTask) return;
+    const t = await s.client.getTask(id).catch(() => null);
+    if (!t || t.state !== 'done' || (t.records ?? []).some(waitsOnOwner)) return;
+    await s.client.archiveTask(id).then(() => out(`(${cleanCell(t.title)} is done and put away — ${activeInk ? '/tasks' : '/tasks all'} lists it; what you write to it reopens it)\n`), () => undefined);
+  };
+  const confirmImpact = async (lines: readonly string[]): Promise<boolean> => {
+    for (const l of lines) out(`${l}\n`);
+    if (!process.stdin.isTTY || outRedirect) return true;
+    try { return /^y(es)?$/i.test((await ask('go ahead? (y/N) ')).trim()); } catch { return false; }
+  };
+  const workRunning = async (): Promise<{ tasks: number; turns: number }> => {
+    const c = s.client;
+    if (!c) return { tasks: 0, turns: 0 };
+    const tasks = c.listTasks ? (await c.listTasks({ limit: 100 }).catch(() => [] as HarnessTask[])).filter((t) => t.state === 'working' || t.state === 'queued').length : 0;
+    const turns = c.activities ? (await c.activities({ status: 'in_progress', limit: 50 }).catch(() => [] as AgentActivityInfo[])).filter((a) => a.type === 'turn' && !isTaskSession(a.session)).length : 0;
+    return { tasks, turns };
+  };
+  const runningText = (w: { tasks: number; turns: number }): string => {
+    const parts = [w.tasks ? `${w.tasks} task${w.tasks === 1 ? '' : 's'}` : '', w.turns ? `${w.turns} session turn${w.turns === 1 ? '' : 's'}` : ''].filter(Boolean);
+    return parts.length ? `${parts.join(' and ')} running now stop with it` : 'nothing is running now';
+  };
+  const offerCredentials = async (): Promise<void> => {
+    if (!s.client || !s.url) return;
+    const ac = new AbortController();
+    irq.streaming = ac;
+    try {
+      const ag = await withWallet(ctx);
+      const tell = await answerPending(ag, s.sealId, { ...credIO(ask), ask: (ask as Ask).fresh ?? ask }, {
+        agentUrl: await ownerRouteUrl(ag, s), later: credLater, tokenize, signal: ac.signal,
+        askedBy: (id) => {
+          const from = credFrom.get(id);
+          if (!from || from === (s.sessionId ?? 'owner-chat')) return undefined;
+          return isTaskSession(from) ? `task ${taskTitles.get(from) || shortIds([cleanCell(from)])[0]}` : `session ${from === 'owner-chat' ? MAIN_SESSION : from}`;
+        },
+        route: (id, text) => {
+          const from = credFrom.get(id);
+          if (!from || !isTaskSession(from) || from === s.sessionId || !s.client?.taskInput) return false;
+          void s.client.taskInput(from, text).catch(() => undefined);
+          return true;
+        },
+      });
+      if (tell.length && isTaskSession(s.sessionId) && s.client?.taskInput) await s.client.taskInput(s.sessionId, tell.join('\n')).catch(() => undefined);
+      else if (tell.length) queued.push(tell.join('\n'));
+    } catch (e) {
+      if (!(e instanceof CliError && e.code === 'WALLET_REQUIRED')) {
+        out(`\n(credential requests: ${cleanCell(e instanceof Error ? e.message : String(e))})\n`);
+      }
+    } finally {
+      irq.streaming = null;
+    }
+  };
+  let leavingByCommand = false;
+  let resumeAfter: string | null = null;
+  const stopTaskRun = async (id: string): Promise<void> => {
+    const c = s.client;
+    if (!c?.cancelTaskRun || !c.getTask) { out('\n(this agent cannot stop a task\'s run — the task carries on)\n'); return; }
+    try {
+      const t = await c.getTask(id);
+      if (t.state !== 'working' && t.state !== 'queued') {
+        out(t.state === 'needs-input' ? '\n(the task waits for your answer — /answer)\n' : `\n(the task is ${cleanCell(t.state)} — nothing to stop)\n`);
+        return;
+      }
+      const r = (await c.cancelTaskRun(id)) as HarnessTask & { cancel?: string };
+      out(r.cancel === 'pending'
+        ? '\n⏹ stopping the task\'s run — it ends after the step in flight; what you type next starts it again\n'
+        : '\n⏹ interrupted — the task\'s run stopped; what you type next starts it again\n');
+    } catch (e) {
+      out(`\n(the run could not be stopped: ${cleanCell(plainError(e))} — the task carries on)\n`);
+    }
+  };
+  const notYet = (): false => { out('(not answered yet — /answer when you are ready)\n'); return false; };
+  const answerFlow = async (id: string, o: { record?: number; printed?: boolean } = {}): Promise<boolean> => {
+    const c = s.client;
+    if (!c?.getTask || !c.taskInput) { out('(this agent takes no task answers: its framework has no tasks — 0g-harness does)\n'); return false; }
+    let t: HarnessTask;
+    try { t = await c.getTask(id); } catch (e) { out(`(the task could not be read: ${cleanCell(plainError(e))})\n`); return false; }
+    work.saw(t);
+    const open = (t.records ?? []).filter(waitsOnOwner);
+    const r = (o.record !== undefined ? open.find((x) => x.id === o.record) : undefined) ?? open[0];
+    const name = cleanCell(t.title) || `task ${shortIds([cleanCell(id)])[0]}`;
+    if (!r) { out(`(${name} waits on nothing from you now)\n`); return false; }
+    boxOpened.add(`${id}#${r.id}`);
+    if (!o.printed) {
+      out(`\n${name}\n`);
+      for (const l of renderQuestion(r)) out(`${l}\n`);
+    }
+    const qs = recordQuestions(r);
+    const picks: AnswerPick[] = [];
+    for (const [n, q] of qs.entries()) {
+      const which = qs.length > 1 ? `question ${n + 1} of ${qs.length}` : `#${r.id}`;
+      let pick: AnswerPick | null = null;
+      let other = false;
+      if (activeInk && !outRedirect && q.options.length && !q.multi) {
+        const view = activeInk;
+        const rows = [...q.options.map((x) => ({ label: `${x.key}  ${x.label}`, detail: x.recommended ? 'recommended' : '' })), { label: 'other…', detail: 'type your own answer' }];
+        const i = await new Promise<number | null>((resolve) => {
+          let done = false;
+          const finish = (v: number | null): void => { if (!done) { done = true; resolve(v); } };
+          view.openDrawer({
+            title: `${name} asks you · ${which}`,
+            hint: '↑↓ Tab · Enter answers · ? why · Esc later',
+            header: () => q.text || cleanCell(textArg(objArg(r.arguments).headline)),
+            items: () => rows,
+            start: Math.max(0, q.options.findIndex((x) => x.recommended)),
+            key: (ch) => {
+              if (ch === '/') {
+                view.closeDrawer();
+                view.fill('/');
+                return true;
+              }
+              if (ch !== '?') return false;
+              out(`${renderTaskRecord(r).join('\n')}\n`);
+              return true;
+            },
+            pick: (k) => { finish(k); view.closeDrawer(); },
+            closed: () => finish(null),
+          });
+        });
+        if (i === null) return notYet();
+        if (i < q.options.length) pick = { key: q.key, option: q.options[i].key };
+        else other = true;
+      }
+      if (!pick) {
+        const hint = !q.options.length ? 'your answer' : q.multi ? 'numbers or keys, comma-separated, or your own words' : `1–${q.options.length}, an option's key, or your own words`;
+        const rec = q.multi || other ? -1 : q.options.findIndex((x) => x.recommended);
+        let typed = '';
+        try { typed = await ask(`${qs.length > 1 && q.text ? `${q.text} ` : ''}your answer (${hint})${rec >= 0 ? ` [${rec + 1}]` : ''}: `); } catch { return notYet(); }
+        pick = parsePick(q, typed.trim() || (rec >= 0 ? String(rec + 1) : ''));
+        if (!pick) return notYet();
+      }
+      picks.push(pick);
+    }
+    try {
+      const res = await c.taskInput(id, answerText(r, picks));
+      out(`(answered #${r.id} — ${deliveryText(res)})\n`);
+    } catch (e) {
+      out(`not sent: ${cleanCell(plainError(e))}\n`);
+      return false;
+    }
+    const after = await c.getTask(id).catch(() => null);
+    if (after) work.saw(after);
+    return true;
+  };
+  const followTaskView = async (id: string, shown: Set<number>, first: { task?: HarnessTask; turn?: Promise<string | null> } = {}): Promise<void> => {
+    for (let round = 0; round < 50; round++) {
+      const t = round === 0 && first.task ? first.task : await s.client?.getTask?.(id).catch(() => null);
+      if (!t) return;
+      let state: string | null = t.state;
+      if (t.state === 'working' || t.state === 'queued') {
+        watching = id;
+        try { state = await watchTask(s, id, irq, process.stdin.isTTY ? taskBusy(id) : undefined, shown, round === 0 ? first : {}, (d) => onStep(id, d)); } finally { watching = null; }
+      }
+      if (state === 'left' && credFor === id) {
+        credFor = null;
+        leavingByCommand = false;
+        await offerCredentials();
+        continue;
+      }
+      if (state === 'asks' || (state === 'left' && askingFor === id)) {
+        const printed = state === 'asks';
+        askingFor = null;
+        leavingByCommand = false;
+        await answerFlow(id, { printed });
+        for (const r of (await s.client?.getTask?.(id).catch(() => null))?.records ?? []) shown.add(r.id);
+        continue;
+      }
+      if (state === 'left') {
+        const byCommand = leavingByCommand;
+        leavingByCommand = false;
+        if (byCommand) { resumeAfter = id; return; }
+        await stopTaskRun(id);
+        return;
+      }
+      if (state !== 'needs-input') return;
+      if (!(await answerFlow(id, { printed: true }))) return;
+    }
+  };
+  const enterSession = async (hit: Pick<AgentSession, 'id' | 'title'>): Promise<void> => {
+    if (hit.id !== s.sessionId) void leaveTask();
+    const c = s.client;
+    if (isTaskSession(hit.id) && c?.getTask) {
+      const conv = c.sessionMessages ? readConversationKept(c, `${s.agentId}:${hit.id}`, hit.id) : undefined;
+      conv?.catch(() => undefined);
+      const turn = openTaskTurn(c, hit.id);
+      const t = await c.getTask(hit.id);
+      s.sessionId = hit.id; s.sessionTitle = t.title;
+      pinPlan(t);
+      await sessionScreen(s, t.state === 'archived' ? '(a task, put away: what you type reopens it and it carries on)' : '(a task: it works on its own; what you type goes to it; Esc stops its run)', conv);
+      for (const l of renderTask(t, { compact: true })) out(`${l}\n`);
+      const shown = new Set([...(t.records ?? []), ...(t.outcome ?? [])].map((r) => r.id));
+      await followTaskView(hit.id, shown, { task: t, turn });
+      return;
+    }
+    s.sessionId = hit.id === 'owner-chat' ? undefined : hit.id; s.sessionTitle = hit.id === 'owner-chat' ? undefined : hit.title;
+    activeInk?.setPlan(null);
+    await sessionScreen(s);
+  };
+  const openWorkList = async (): Promise<void> => {
+    const view = activeInk;
+    const c = s.client;
+    if (!view || !c?.listTasks || !c.sessions) return;
+    const [tasks, listed, acts] = await Promise.all([
+      c.listTasks({ limit: 100 }).catch(() => [] as HarnessTask[]),
+      c.sessions().catch(() => [] as AgentSession[]),
+      c.activities ? c.activities({ status: 'in_progress', limit: 50 }).catch(() => [] as AgentActivityInfo[]) : Promise.resolve([] as AgentActivityInfo[]),
+    ]);
+    for (const t of tasks) work.saw(t);
+    const sessions = listed.some((x) => x.id === 'owner-chat') ? listed : [{ id: 'owner-chat', kind: 'owner', title: '', state: 'idle', created_at: 0, updated_at: 0 } as AgentSession, ...listed];
+    const running = new Set(acts.filter((a) => a.type === 'turn' && a.session).map((a) => a.session as string));
+    const here = s.sessionId ?? 'owner-chat';
+    const rows = workRows({ tasks, sessions, running, steps: lastStep, here, now: Date.now() });
+    const choice = await new Promise<{ row: WorkRow; archive: boolean } | null>((resolve) => {
+      let done = false;
+      const finish = (v: { row: WorkRow; archive: boolean } | null): void => { if (!done) { done = true; resolve(v); } };
+      view.openDrawer({
+        title: 'tasks and sessions',
+        hint: '↑↓ · Enter opens or answers · a archives · Esc',
+        header: () => workCounts(rows),
+        items: () => rows.map((r) => ({ label: r.label, detail: r.detail })),
+        empty: 'nothing yet — /tasks new <what to do>',
+        start: Math.max(0, rows.findIndex((r) => r.group === 'needs') >= 0 ? rows.findIndex((r) => r.group === 'needs') : rows.findIndex((r) => r.id === here)),
+        key: (ch, _key, at) => {
+          if (ch !== 'a' || rows[at]?.kind !== 'task' || rows[at].group === 'away') return false;
+          finish({ row: rows[at], archive: true });
+          view.closeDrawer();
+          return true;
+        },
+        pick: (i) => { if (rows[i]) { finish({ row: rows[i], archive: false }); view.closeDrawer(); } },
+        closed: () => finish(null),
+      });
+    });
+    if (!choice) return;
+    const { row } = choice;
+    if (choice.archive) {
+      if (!(await confirmImpact([`archive ${row.title}: its run stops and its open questions close; it is put away (what you write to it reopens it)`]))) { out('not archived\n'); return; }
+      try { await c.archiveTask?.(row.id); out(`${row.title} — archived\n`); } catch (e) { out(`(archive failed: ${cleanCell(plainError(e))})\n`); }
+      const after = await c.getTask?.(row.id).catch(() => null);
+      if (after) work.saw(after);
+      return;
+    }
+    if (row.kind === 'task' && row.group === 'needs') {
+      const answered = await answerFlow(row.id);
+      if (answered && s.sessionId === row.id) {
+        const shown = new Set<number>((await c.getTask?.(row.id).catch(() => null))?.records?.map((x) => x.id) ?? []);
+        await followTaskView(row.id, shown);
+      }
+      return;
+    }
+    if (row.id === here) return;
+    await enterSession({ id: row.id, title: row.title });
+  };
   const busyEntries = (view: TurnView, steering: Steering | null, onTake?: () => void) => (e: Entry): boolean => {
     const t = e.text.trim();
     if (!t) return true; // an empty Enter during a turn: nothing to send or queue
@@ -7840,6 +8713,12 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     // the turn: it waits for the next one (its path is no command either).
     if (findDroppedFiles(t).some((p) => typeof p !== 'string')) return false;
     if (commandEntry(e)) {
+      if (LEAVES_TASK_VIEW.test(t) && irq.streaming) {
+        view.note(`(left the turn — it carries on; ${t.split(/\s+/)[0]} runs now)`);
+        irq.detach = true;
+        irq.streaming.abort();
+        return false;
+      }
       if (readOnlyCommand(t)) { runNow(t, view); return true; }
       // A switch by number with no list shown yet: the list now, so the
       // number counts in it when the switch runs (no question then).
@@ -8069,30 +8948,25 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       checkOutbox();
     }
     flushHeld();
-    if (s.client && s.url && !queued.length) {
-      const ac = new AbortController();
-      irq.streaming = ac; // Esc stops waiting for a login
-      try {
-        const ag = await withWallet(ctx);
-        const tell = await answerPending(ag, s.sealId, { ...credIO(ask), ask: (ask as Ask).fresh ?? ask }, {
-          agentUrl: await ownerRouteUrl(ag, s), later: credLater, tokenize, signal: ac.signal,
-        });
-        if (tell.length) queued.push(tell.join('\n'));
-      } catch (e) {
-        // No owner wallet here: nothing to decide. Anything else the owner
-        // must see (a decision that did not go through).
-        if (!(e instanceof CliError && e.code === 'WALLET_REQUIRED')) {
-          out(`\n(credential requests: ${cleanCell(e instanceof Error ? e.message : String(e))})\n`);
-        }
-      } finally {
-        irq.streaming = null;
-      }
-    }
+    if (s.client && s.url && !queued.length) await offerCredentials();
     let line: string;
     // A multiline document stays a message. A single slash command keeps
     // its meaning even when its text or arguments came from the clipboard.
     let asMessage = false;
-    if (queued.length) {
+    const typedAhead = queued.length + ((ask as Ask).queued?.().length ?? 0);
+    if (resumeAfter && !typedAhead) {
+      const id = resumeAfter;
+      resumeAfter = null;
+      const t = s.sessionId === id && s.client?.getTask ? await s.client.getTask(id).catch(() => null) : null;
+      if (t && (t.state === 'working' || t.state === 'queued')) {
+        await followTaskView(id, new Set([...(t.records ?? []), ...(t.outcome ?? [])].map((r) => r.id)));
+        continue;
+      }
+    }
+    const boxFor = !typedAhead && activeInk && !outRedirect && !activeInk.drawerOpen ? nextBox() : undefined;
+    if (boxFor) {
+      line = `/answer ${boxFor}`;
+    } else if (queued.length) {
       line = queued.shift()!;
       if (activeInk) activeInk.owner(line);
       else out(`\nagent ${s.agentId}${sessionLabel(s)} › ${line}\n`);
@@ -8140,6 +9014,31 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
       const r = stageDropped(dropped, (s.attached ??= []), (one) => out(`attached ${cleanCell(one.name)} (${one.image ? 'image' : 'file'})\n`));
       if ('refused' in r) { out(`not sent: ${cleanCell(r.refused)}\n`); continue; }
       line = r.text;
+    }
+    if (isTaskSession(s.sessionId) && s.client.taskInput && s.client.getTask) {
+      const id = s.sessionId;
+      let sent = line;
+      let images: ChatImage[] = [];
+      if (s.attached?.length) {
+        try {
+          ({ text: sent, images } = await prepareAttachments(s.attached, line, s.client, (a) => out(`uploaded ${cleanCell(a.name)}\n`)));
+        } catch (e) {
+          out(`not sent: ${cleanCell((e as Error).message)} — the attachments stay staged (/attach lists them)\n`);
+          continue;
+        }
+      }
+      let r: Awaited<ReturnType<NonNullable<typeof s.client.taskInput>>>;
+      try {
+        r = await s.client.taskInput(id, sent, images.length ? { images } : {});
+      } catch (e) {
+        out(`not sent: ${cleanCell(plainError(e))}${s.attached?.length ? ' — the attachments stay staged (/attach lists them)' : ''}\n`);
+        continue;
+      }
+      s.attached = [];
+      out(`(sent to the task — ${deliveryText(r)})\n`);
+      const shown = new Set<number>((await s.client.getTask(id).catch(() => null))?.records?.map((x) => x.id) ?? []);
+      await followTaskView(id, shown);
+      continue;
     }
     if (s.sessionId && s.client.promptSession && s.client.followTask) {
       await chatInSession(s, line, irq, process.stdin.isTTY ? (v) => busyEntries(v, null) : undefined);
@@ -8292,7 +9191,10 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         clearActivity();
         // What follows prints below the turn: the live prompt goes first.
         view.end();
-        if ((e as Error).name === 'AbortError' || ac.signal.aborted) {
+        if (((e as Error).name === 'AbortError' || ac.signal.aborted) && irq.detach) {
+          irq.detach = false;
+          out('\n(the turn carries on on the agent — its reply stays in the main session)\n');
+        } else if ((e as Error).name === 'AbortError' || ac.signal.aborted) {
           interrupted = true;
           // Esc means "stop the TASK", not "stop watching": tearing down the
           // HTTP stream alone leaves the turn running server-side (on the
@@ -8412,6 +9314,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     }
     inbox.stop();
     if (outboxTimer) clearInterval(outboxTimer);
+    clearInterval(boxTimer);
     if (phaseTimer) clearInterval(phaseTimer);
     if (cardTimer) clearInterval(cardTimer);
     onCtrlO = null;
