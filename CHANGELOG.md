@@ -12,16 +12,16 @@ loses `(unreleased)` when the version ships.
   (`attestor/scripts/release-entry.mjs`; attestor README, "Announcing a
   release").
 
-## 0.7.0
+## 0.6.2
 
 Skills can carry their own checks and tools, the agent proposes skill changes from its hired work, and background tasks take images, keep a plan you can follow, answer you while they work and reopen when you write to them.
 
-- Skill plugins (0g-harness): a skill may carry `plugin/index.mjs`, loaded into the harness: it can check tool calls before and after they run, send a turn back before it ends, and add tools. A plugin that throws, stalls or crashes is switched off for the session, never the agent; see 0g-harness `docs/SKILL_PLUGINS.md`.
-- Skill proposals: what the agent learns from hired jobs becomes a proposed change to its skills, which you review with `/proposals` (show, approve, reject, revert) or let apply by itself with `/proposals auto on`.
-- Tasks: a task takes images and several lines of text; the agent keeps a plan (`plan_update`) that shows above the input while it works and is asked to bring it up to date, can start tasks itself, and lists the files it wrote with its report. A model error or a response that drops its tool calls is retried, and when the model stays unavailable for minutes the run waits and goes on instead of failing. A message you send while it works gets a short answer at once. A task put away reopens when you write to it.
+- Skill plugins (0g-harness): a skill may carry `plugin/index.mjs`, loaded into the harness: it can check tool calls before and after they run, send a turn back before it ends, and add tools. A plugin that keeps throwing is switched off for the session; one that stalls or crashes the harness is named, stays off until its files change, and the harness starts again by itself (0g-harness `docs/SKILL_PLUGINS.md`).
+- Skill proposals: what the agent learns from hired jobs becomes a proposed change to its skills, which you review with `/proposals` (show, approve, reject, revert) or let apply by itself with `/proposals auto on`; a change to a skill's plugin code always waits for your review.
+- Tasks: a task takes images and several lines of text; the agent keeps a plan (`plan_update`) that shows above the input while it works and is asked to bring it up to date, can start tasks itself, and lists the files it wrote with its report. A model error or a response that drops its tool calls is retried, and when the model stays unavailable for minutes the run waits and goes on instead of failing. A message you send while it works gets a short answer at its next step. A task you put away or archive comes back when you write to it; its own reminders do not reopen an archived task.
 - CLI session: one list for tasks and sessions; a task works like a session (what you type goes to it, Esc stops its run); a task's question opens an answer box with its options; logins a task asks for come up at once with their link; multi-line history recalls whole messages; `/settings` says when a change did not reach the running agent.
 
-What to do: install the CLI with `npm install -g @0gfoundation/0g-agentdna@0.7.0`. No reset is needed. A running agent takes the new runtime at its next start once 0.6.1's is delisted, or now when you pick it in its settings (`/settings versions`).
+What to do: install the CLI with `npm install -g @0gfoundation/0g-agentdna@0.6.2`. No reset is needed. A running agent moves to the new runtime by itself within five minutes once 0.6.1's is delisted, or now when you pick it in its settings (`/settings versions`).
 
 ## 0.6.1
 
