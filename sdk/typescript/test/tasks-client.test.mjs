@@ -93,6 +93,9 @@ test('tasks: create, id taken, list, get, input, cancel, archive and the feed hi
       ['POST', '/v1/tasks/task-a1/cancel'], ['POST', '/v1/tasks/task-a1/archive'], ['GET', '/v1/task-feed'],
     ]);
     assert.deepEqual(seen[4].body, { text: 'answer', mode: 'next' });
+    assert.equal(seen[6].body, undefined, 'a plain archive sends no body');
+    await c.archiveTask('task-a1', { putAway: true });
+    assert.deepEqual(seen.at(-1), { method: 'POST', url: '/v1/tasks/task-a1/archive', body: { put_away: true } });
     await assert.rejects(() => c.getTask('../activities'), /not a task id/);
     // A task a schedule created has the session id the schedule gave it.
     assert.equal((await c.getTask('session-0b6e2c1a-5f3d-4b8e-9c21-7a4d0e9f1b23')).id, 'task-a1');

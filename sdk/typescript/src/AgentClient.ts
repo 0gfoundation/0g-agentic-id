@@ -942,8 +942,8 @@ export interface AgentClient {
   taskInput?(id: string, text: string, opts?: { mode?: 'steer' | 'next'; images?: ChatImage[] }): Promise<TaskInputResult>;
   /** Stop a task's run (or take it out of the queue); input waiting is dropped. Present with {@link createTask}. */
   cancelTaskRun?(id: string): Promise<HarnessTask>;
-  /** Archive a task: stopped, records closed, agent disposed; its workspace stays. Present with {@link createTask}. */
-  archiveTask?(id: string): Promise<HarnessTask>;
+  /** Archive a task: stopped, records closed, agent disposed; its workspace stays and input reopens it; `putAway` (the owner's client put it away) lets a reminder it set reopen it too. Present with {@link createTask}. */
+  archiveTask?(id: string, opts?: { putAway?: boolean }): Promise<HarnessTask>;
   /**
    * Every task's changes: one `task` event per task not archived, then
    * `ready`, then one per change. One connection: it ends when the stream
@@ -1936,7 +1936,7 @@ export function makeAgentClient(params: {
     client.taskSteps = async (id, opts) => getJSON<HarnessTaskSteps>('taskSteps', `${tid(id)}/steps${opts?.maxChars !== undefined ? `?max_chars=${opts.maxChars}` : ''}`);
     client.taskInput = async (id, text, opts = {}) => clean(await postJSON<TaskInputResult>('taskInput', `${tid(id)}/input`, { text, ...(opts.mode ? { mode: opts.mode } : {}), ...(await taskImages(opts.images)) }));
     client.cancelTaskRun = async (id) => clean(await postJSON<HarnessTask>('cancelTaskRun', `${tid(id)}/cancel`));
-    client.archiveTask = async (id) => clean(await postJSON<HarnessTask>('archiveTask', `${tid(id)}/archive`));
+    client.archiveTask = async (id, opts = {}) => clean(await postJSON<HarnessTask>('archiveTask', `${tid(id)}/archive`, opts.putAway ? { put_away: true } : undefined));
     client.taskFeed = async function* (opts) {
       const res = await doFetch(taskFeedBase, opts?.signal ? { signal: opts.signal } : undefined);
       if (!res.ok) throw new Error(`taskFeed: HTTP ${res.status}: ${plainText(await res.text())}`);

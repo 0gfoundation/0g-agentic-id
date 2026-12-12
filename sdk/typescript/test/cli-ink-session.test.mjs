@@ -575,6 +575,21 @@ test('the line editor: readline\'s keys, characters outside the BMP kept whole',
   assert.deepEqual(e.history, ['one']);
 });
 
+test('history: ↑ keeps the whole draft, earlier lines included, and ↓ brings it back', () => {
+  const e = new InkEditor();
+  let draft = ['first line', 'second'];
+  e.history = ['older entry'];
+  e.mayWalk = () => true;
+  e.recalled = (t) => { const ls = t.split('\n'); e.line = ls.pop() ?? ''; e.cursor = e.line.length; draft = ls; };
+  e.current = () => [...draft, e.line].join('\n');
+  e.handle(undefined, { name: 'up' });
+  assert.equal(e.line, 'older entry');
+  assert.deepEqual(draft, []);
+  e.handle(undefined, { name: 'down' });
+  assert.deepEqual(draft, ['first line', 'second']);
+  assert.equal(e.line, '');
+});
+
 test('output with escape sequences: cursor moves are dropped, an OSC 8 link in a whole line is kept as it is', async () => {
   const v = await view();
   v.scr.raw('\r\u001b[2K');

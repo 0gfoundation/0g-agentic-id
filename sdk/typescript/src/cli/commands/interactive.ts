@@ -1610,7 +1610,7 @@ export function lineQueue(
   type Kind = 'q' | 'main' | 'message';
   const pending: Entry[] = [];
   const waiters: Array<{ res: (e: Entry) => void; rej: (e: Error) => void; kind: Kind; q: string; first: string }> = [];
-  const edit = rl as { line?: unknown; cursor?: unknown; prevRows?: unknown; history?: unknown; expand?: (t: string) => string; multiHistory?: boolean; mayWalk?: () => boolean; recalled?: (text: string) => void; current?: () => string };
+  const edit = rl as { line?: unknown; cursor?: unknown; prevRows?: unknown; history?: unknown; expand?: (t: string) => string; multiHistory?: boolean; mayWalk?: () => boolean; recalled?: (text: string) => void; current?: () => string; hist?: unknown };
   // readline keeps keys typed so far as the line being edited (and would
   // show them after the next question, ready for Enter), and its offset from
   // the last redraw (which would move that question up over lines printed
@@ -1831,12 +1831,12 @@ export function lineQueue(
   });
   // A message being written when a question comes (put back after Esc,
   // say): out of the box while the question is asked, back at the next prompt.
-  let stashed: { draft: string[]; line: string; pasted: boolean; touched: boolean } | null = null;
+  let stashed: { draft: string[]; line: string; pasted: boolean; touched: boolean; recalled: boolean } | null = null;
   const wait = (q: string, kind: Kind, fresh = false): Promise<Entry> => {
     const first = q;
     if (kind === 'q' && multiline()) {
       if (draft.length || editLine()) {
-        stashed = { draft, line: editLine(), pasted: draftPasted, touched };
+        stashed = { draft, line: editLine(), pasted: draftPasted, touched, recalled: draftRecalled };
         draft = [];
         draftRecalled = false;
         draftPasted = false;
@@ -1845,6 +1845,7 @@ export function lineQueue(
       }
     } else if (stashed && !draft.length && !editLine()) {
       ({ draft } = stashed);
+      draftRecalled = stashed.recalled;
       draftPasted = stashed.pasted;
       touched = stashed.touched;
       if (typeof edit.line === 'string') edit.line = stashed.line;
@@ -1993,6 +1994,8 @@ export function lineQueue(
   ask.unwind = (): boolean => {
     if (!draft.length || (typeof edit.cursor === 'number' && edit.cursor !== 0)) return false;
     const prev = draft.pop()!;
+    draftRecalled = false;
+    if (typeof edit.hist === 'number') edit.hist = -1;
     const line = editLine();
     if (typeof edit.line === 'string') edit.line = prev + line;
     if (typeof edit.cursor === 'number') edit.cursor = prev.length;
@@ -5111,6 +5114,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         if (!(await ensureOwnerReady(ag, ask))) { say('reset cancelled — prepaid balance too low\n'); continue; }
         await applyResetInference(ag, row.sealId, plan, out);
         say(`resetting agent ${row.agentId}…\n`);
+        forgetAgentConversations(String(row.agentId));
         const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
         await ag.agent.reset(row.sealId, { provider, ...key, onWarn: (w) => say(`⚠ ${w}\n`) });
         const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline);
@@ -8478,7 +8482,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     try {
       const t = await c.getTask(id).catch(() => null);
       if (!t || t.state !== 'done' || (t.records ?? []).some(waitsOnOwner)) return;
-      await c.archiveTask(id);
+      await c.archiveTask(id, { putAway: true });
       out(`(${cleanCell(t.title)} is done and put away — ${activeInk ? '/tasks' : '/tasks all'} lists it; what you write to it reopens it)\n`);
     } catch { /* left as it was */ }
   };
@@ -8630,6 +8634,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         try { state = await watchTask(s, id, irq, process.stdin.isTTY ? taskBusy(id) : undefined, shown, round === 0 ? first : {}, (d) => onStep(id, d)); } finally { watching = null; }
       }
       if (state === 'left' && credFor === id) {
+        for (const [rid, from] of credFrom) if (from === id) credStopped.add(rid);
         credFor = null;
         leavingByCommand = false;
         await offerCredentials();
