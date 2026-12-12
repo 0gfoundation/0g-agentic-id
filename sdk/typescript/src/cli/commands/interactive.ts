@@ -8342,7 +8342,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
     if (!isTaskSession(id) || !s.client?.getTask || !s.client.archiveTask) return;
     const t = await s.client.getTask(id).catch(() => null);
     if (!t || t.state !== 'done' || (t.records ?? []).some(waitsOnOwner)) return;
-    await s.client.archiveTask(id).then(() => out(`(${cleanCell(t.title)} is done and put away — /tasks opens it again to go on)\n`), () => undefined);
+    await s.client.archiveTask(id).then(() => out(`(${cleanCell(t.title)} is done and put away — ${activeInk ? '/tasks' : '/tasks all'} lists it; what you write to it reopens it)\n`), () => undefined);
   };
   const confirmImpact = async (lines: readonly string[]): Promise<boolean> => {
     for (const l of lines) out(`${l}\n`);
