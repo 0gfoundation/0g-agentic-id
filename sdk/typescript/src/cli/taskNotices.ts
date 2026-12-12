@@ -62,7 +62,7 @@ export function makeWaiting(): {
     if (now.length) open.set(t.id, now);
     else open.delete(t.id);
     const wasOver = over.has(t.id);
-    const isOver = (t.state === 'done' || t.state === 'failed') && !now.length;
+    const isOver = (t.state === 'done' || t.state === 'failed') && !now.length && !t.put_away;
     if (isOver) over.add(t.id);
     else over.delete(t.id);
     return before !== key(now) || wasOver !== isOver;
@@ -224,7 +224,7 @@ export function makeTaskNotices(): {
 }
 
 export function finishedText(tasks: readonly unknown[], max = 5): string {
-  const over = tasks.filter(isTask).filter((t) => (t.state === 'done' || t.state === 'failed') && !(t.records ?? []).some(waitsOnOwner));
+  const over = tasks.filter(isTask).filter((t) => (t.state === 'done' || t.state === 'failed') && !t.put_away && !(t.records ?? []).some(waitsOnOwner));
   if (!over.length) return '';
   const line = (t: HarnessTaskSummary & { title?: string }): string => {
     const report = [...(t.outcome ?? [])].reverse().find((r) => r.ends_in === 'done');

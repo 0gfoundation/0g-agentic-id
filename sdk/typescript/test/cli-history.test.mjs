@@ -4,7 +4,7 @@
 // above the input: its status, its money, what needs the owner.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { CONVERSATION_MAX, MAIN_SESSION, agentCardView, cardOg, conversationRows, failedRows, forgetConversation, readConversation, readConversationKept, readOnlyCommand, runwayText } from '../dist/cli/commands/interactive.js';
+import { CONVERSATION_MAX, MAIN_SESSION, agentCardView, cardOg, conversationRows, failedRows, forgetAgentConversations, forgetConversation, readConversation, readConversationKept, readOnlyCommand, runwayText } from '../dist/cli/commands/interactive.js';
 
 const NOW = 1_800_000_000_000;
 const OG = 10n ** 18n;
@@ -168,3 +168,17 @@ test('the card: status, money, and what needs the owner — one line for a warni
   assert.equal(agentCardView({ agentId: '7', phase: 'failed', failure: 'boot timed out' }).status, 'failed — /reset · boot timed out');
   assert.equal(agentCardView({ agentId: '7', phase: 'failed', failure: 'boot timed out' }).tone, 'bad');
 });
+
+test('/clear and /reset forget every kept conversation of that agent, and only of that agent', async () => {
+  const all = Array.from({ length: 50 }, (_, i) => ({ seq: i * 2, role: i % 2 ? 'assistant' : 'user', text: `m${i}`, chars: 2 }))
+  const asked = []
+  const c = { sessionMessages: async (id, o) => { asked.push(o.limit); const older = all.filter((m) => o.before === undefined || m.seq < o.before); const data = older.slice(-o.limit); return { session: id, has_more: older.length > data.length, data } } }
+  for (const key of ['5:owner-chat', '5:task-a', '51:owner-chat']) { forgetConversation(key); await readConversationKept(c, key, key.split(':')[1]) }
+  forgetAgentConversations('5')
+  asked.length = 0
+  await readConversationKept(c, '51:owner-chat', 'owner-chat')
+  assert.deepEqual(asked, [40], 'agent 51 keeps its copy')
+  asked.length = 0
+  await readConversationKept(c, '5:owner-chat', 'owner-chat')
+  assert.deepEqual(asked, [200], 'agent 5 reads whole again')
+})
