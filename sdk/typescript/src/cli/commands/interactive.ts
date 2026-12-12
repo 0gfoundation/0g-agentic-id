@@ -2847,7 +2847,7 @@ export type WorkGroup = 'needs' | 'running' | 'finished' | 'session' | 'away';
 
 export interface WorkRow { kind: 'task' | 'session'; id: string; group: WorkGroup; title: string; label: string; detail: string }
 
-const GROUP_ORDER: WorkGroup[] = ['needs', 'running', 'finished', 'session', 'away'];
+const GROUP_ORDER: WorkGroup[] = ['needs', 'running', 'finished', 'away', 'session'];
 
 export const AWAY_SHOWN = 8;
 
@@ -6596,7 +6596,7 @@ export const L2_HELP_FULL = `session commands
                           question, an action for you, or a report. /tasks
                           lists them (all: archived too; in the framed view
                           a bare /tasks lists tasks and sessions grouped —
-                          needs you, running, finished, sessions, put away
+                          needs you, running, finished, put away, sessions
                           — Enter answers or opens a row, a archives; what
                           you type in a task put away reopens it); new
                           <prompt> hands one over and takes you into it;
