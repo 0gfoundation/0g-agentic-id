@@ -115,15 +115,17 @@ test('the work list: needs you first, then running, finished, the tasks put away
     task({ id: 'task-run', title: 'guardrails r12', updated_at: at(2) }),
     task({ id: 'task-ask', state: 'needs-input', title: 'sign-up', records: [signup], updated_at: at(5) }),
     task({ id: 'task-fail', state: 'failed', reason: 'interrupted', title: 'old', updated_at: at(60) }),
+    task({ id: 'task-seen', state: 'done', put_away: true, title: 'seen report', updated_at: at(35) }),
     task({ id: 'task-gone', state: 'archived', title: 'r14 report', updated_at: at(40) }),
     ...Array.from({ length: 9 }, (_, i) => task({ id: `task-old${i}`, state: 'archived', title: `old ${i}`, updated_at: at(500 + i) })),
   ];
   const sessions = [{ id: 'session-b', kind: 'session', title: 'notes', state: 'idle', created_at: at(99), updated_at: at(9) }, { id: 'owner-chat', kind: 'owner', title: '', state: 'idle', created_at: 0, updated_at: at(20) }];
   const rows = workRows({ tasks, sessions, running: new Set(['session-b']), steps: new Map([['task-run', 'browser_navigate lakera.ai/pricing']]), here: 'owner-chat', now });
   assert.deepEqual(rows.map((r) => [r.id, r.group]), [['task-ask', 'needs'], ['task-run', 'running'], ['session-b', 'running'], ['task-done', 'finished'], ['task-fail', 'finished'],
-    ['task-gone', 'away'], ...Array.from({ length: 7 }, (_, i) => [`task-old${i}`, 'away']), ['owner-chat', 'session']]);
-  assert.equal(rows[5].label, '▫ r14 report');
-  assert.match(rows[5].detail, /^put away · type to reopen · 40 min ago/);
+    ['task-seen', 'away'], ['task-gone', 'away'], ...Array.from({ length: 6 }, (_, i) => [`task-old${i}`, 'away']), ['owner-chat', 'session']]);
+  assert.equal(rows[5].label, '▫ seen report', 'a finished task put away is listed with the tasks put away');
+  assert.equal(rows[6].label, '▫ r14 report');
+  assert.match(rows[6].detail, /^put away · type to reopen · 40 min ago/);
   assert.equal(rows[0].label, '◆ sign-up');
   assert.match(rows[0].detail, /^asks: How should I handle the Lakera sign-up email step\? · 5 min ago/);
   assert.match(rows[1].detail, /^working · browser_navigate lakera\.ai\/pricing/);
@@ -170,6 +172,7 @@ test('a report names the outbox files of its run; finished tasks are recapped on
   const done = { id: 'task-d', state: 'done', title: 'lakera note', reason: null, outcome: [rec], records: [], runs: { count: 1 }, updated_at: 2 };
   assert.match(finishedText([done]), /finished, not looked at yet \(1\) — \/tasks:\n {2}✓ lakera note — done it/);
   assert.equal(finishedText([{ ...done, state: 'working' }]), '');
+  assert.equal(finishedText([{ ...done, put_away: true }]), '', 'a task put away was looked at');
   const w = makeWaiting();
   w.sync([done]);
   assert.equal(w.finished(), 1);
