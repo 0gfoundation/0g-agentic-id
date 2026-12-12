@@ -14,7 +14,7 @@ const STR = {
     crumb: '#{id}', agentNo: 'Agent #{id}', tee: 'TEE-attested',
     alertsBtn: 'Turn on sound & notifications', alertsOn: 'Alerts on', lastline: 'Last: {what} · {outcome} · {ago}', ago: { s: 'just now', m: '{n} min ago', h: '{n} h ago' },
     whatCheck: '{provider} check on {host}', whatFull: 'whole browser on {host}',
-    outcomeWord: { passed: 'passed', cleared: 'went away', declined: 'skipped', expired: 'expired', away: 'nobody there', done: 'handed back' },
+    outcomeWord: { passed: 'passed', answered: 'answered', cleared: 'went away', declined: 'skipped', expired: 'expired', away: 'nobody there', done: 'handed back' },
     label: 'Only this box is shared', doneBtn: 'Done · hand back', kbhint: 'Click into the page and type: any language, paste works too', kblabel: 'Type into the agent’s browser',
     notnow: 'Not now', reload: 'Reconnect', wait: 'I’ll wait {m} more min', waitSoon: 'Under a minute left',
     note: { idle: 'This link stops working after 12 hours unused. Keep it to yourself.', check: 'Keys and clipboard are never sent. I take over again the moment it passes.', full: 'What you do here happens in my browser. Press Done to hand it back.' },
@@ -26,6 +26,7 @@ const STR = {
     full: { title: '{reason}', body: 'Use my browser as you would yours, then press Done.', status: 'You have my browser' },
     lost: { title: 'I lost you for a moment', body: 'The connection to my browser dropped.', status: 'Connection lost' },
     passed: { eyebrow: 'All set', title: 'Thank you!', body: 'That did it. I’m back on it.' },
+    answered: { eyebrow: 'All set', title: 'Thank you!', body: 'The page moved on after your answer. I’m back on it.' },
     cleared: { eyebrow: 'Hmm', title: 'The box is gone', body: 'It may have passed, or the page moved on. If I still need you, it shows up here again.' },
     declined: { eyebrow: 'No problem', title: 'I’ll manage', body: 'I’ll let my task know you skipped this one.' },
     expired: { eyebrow: 'Timed out', title: 'I stopped waiting', body: 'If I still need you, it shows up here again.' },
@@ -39,7 +40,7 @@ const STR = {
     crumb: '#{id}', agentNo: 'Agent #{id}', tee: 'TEE 认证',
     alertsBtn: '开启声音和通知', alertsOn: '提醒已开启', lastline: '上一次：{what} · {outcome} · {ago}', ago: { s: '刚刚', m: '{n} 分钟前', h: '{n} 小时前' },
     whatCheck: '{host} 的 {provider} 验证', whatFull: '{host} 的整页交接',
-    outcomeWord: { passed: '已通过', cleared: '框消失了', declined: '没做', expired: '超时', away: '没人在', done: '已交还' },
+    outcomeWord: { passed: '已通过', answered: '已作答', cleared: '框消失了', declined: '没做', expired: '超时', away: '没人在', done: '已交还' },
     label: '只共享这一块', doneBtn: '完成 · 交还', kbhint: '点网页里的输入框直接打字，中文和粘贴都可以', kblabel: '在 agent 的浏览器里输入',
     notnow: '这次不帮', reload: '重新连接', wait: '我再等 {m} 分钟', waitSoon: '不到 1 分钟了',
     note: { idle: '这个链接 12 小时不用就失效，请勿转发。', check: '不会发送键盘和剪贴板。验证一过，我马上接手。', full: '你在这里的操作都发生在我的浏览器里。做完点"完成"交还。' },
@@ -51,6 +52,7 @@ const STR = {
     full: { title: '{reason}', body: '像用自己的浏览器一样操作，做完点"完成"。', status: '浏览器在你手上' },
     lost: { title: '连接断了一下', body: '和我浏览器的连接断开了。', status: '连接已断开' },
     passed: { eyebrow: '搞定', title: '谢谢你！', body: '验证通过了，我继续往下做。' },
+    answered: { eyebrow: '搞定', title: '谢谢你！', body: '你答完后页面就往下走了，我继续往下做。' },
     cleared: { eyebrow: '嗯？', title: '验证框不见了', body: '可能已经通过，也可能页面已经往下走了。如果还需要你，会再出现在这里。' },
     declined: { eyebrow: '没关系', title: '我自己想办法', body: '我会告诉任务这一步你没做。' },
     expired: { eyebrow: '超时了', title: '我不等啦', body: '如果还需要你，会再出现在这里。' },
@@ -65,7 +67,7 @@ const $ = (id) => document.getElementById(id)
 const page = $('page'), frame = $('frame'), scr = $('screen'), bot = $('bot')
 const base = location.pathname, q = '?t=' + encodeURIComponent(params.get('t') || '')
 const fill = (s, v) => String(s).replace(/\{(\w+)\}/g, (_, k) => (v[k] ?? ''))
-const OVER = ['passed', 'cleared', 'declined', 'expired', 'away', 'done', 'gone']
+const OVER = ['passed', 'answered', 'cleared', 'declined', 'expired', 'away', 'done', 'gone']
 
 // ---- who is asking: this agent's AgentDNA identity, when the server could read it ----
 const A = cfg.agent || {}
