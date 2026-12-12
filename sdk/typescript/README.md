@@ -396,6 +396,13 @@ for await (const d of agent.followTask!(p.id)) process.stdout.write(d);
 await agent.sessions!();                          // owner-chat and the rest, newest first
 await agent.cancelSession!(s.id);                 // stop its running turn
 
+// Skill proposals (0g-harness, kind "proposals"): changes to the agent's skills it
+// drafted from hired work, for the owner to review (0g-harness docs/SKILL_PROPOSALS.md).
+const { proposals, autoApply } = await agent.listProposals!();  // pending, applied, …; autoApply = skillProposalsAutoApply
+await agent.getProposal!(proposals[0].id);        // effect, diff, basis (the hired jobs' outcomes and lessons)
+await agent.approveProposals!([proposals[0].id]); // several apply together: all or none
+await agent.revertProposal!(proposals[0].id);     // the skills it changed, back
+
 // Tasks (0g-harness, kinds "tasks" + "task-feed", zgh's task model): a piece of work
 // in a session and workspace of its own, ending each run with an outcome record.
 const { task, created } = await agent.createTask!({ prompt: 'migrate the db', id: 'task-migrate-1' });  // id taken → created: false

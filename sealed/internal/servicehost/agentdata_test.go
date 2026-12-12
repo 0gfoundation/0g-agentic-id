@@ -33,6 +33,21 @@ func TestAgentDataGrantIsPartOfTheRelease(t *testing.T) {
 	if got := granted.AgentData.Kinds(); strings.Join(got, ",") != "persona,public_memory" {
 		t.Fatalf("kinds %v", got)
 	}
+	plugins := manifest("demo", "x")
+	plugins.AgentData = &AgentDataGrant{Persona: true, PublicMemory: true, SkillPlugins: true}
+	if _, err := plugins.normalize(); err == nil {
+		t.Fatal("skill_plugins without skills accepted")
+	}
+	plugins.AgentData.Skills = true
+	v2, err := plugins.normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	textOnly := manifest("demo", "x")
+	textOnly.AgentData = &AgentDataGrant{Persona: true, PublicMemory: true, Skills: true}
+	if v3, _ := textOnly.normalize(); v3 == v2 {
+		t.Fatal("skill_plugins does not change the audited release version")
+	}
 	// A release without the field keeps its version (omitempty).
 	again := manifest("demo", "x")
 	if v, _ := again.normalize(); v != v0 {

@@ -695,6 +695,8 @@ func (a *Adapter) FrameworkRoutes() []framework.Route {
 			get("/v1/tasks"), post("/v1/tasks"), get("/v1/tasks/{id}"), post("/v1/tasks/{id}/input"), post("/v1/tasks/{id}/cancel"), post("/v1/tasks/{id}/archive"), get("/v1/tasks/{id}/events"), get("/v1/tasks/{id}/steps")),
 		route("/v1/task-feed", "task-feed", "A live feed of changes to the owner's tasks.",
 			get("/v1/task-feed")),
+		route("/v1/proposals", "proposals", "Changes to the agent's skills drafted from its hired work, for the owner to review.",
+			get("/v1/proposals"), get("/v1/proposals/{id}"), post("/v1/proposals/approve"), post("/v1/proposals/{id}/approve"), post("/v1/proposals/{id}/reject"), post("/v1/proposals/{id}/revert")),
 		route("/v1/schedules", "schedules", "Reminders the agent set for itself.",
 			get("/v1/schedules"), framework.Endpoint{Method: http.MethodDelete, Path: "/v1/schedules/{id}"}),
 		// Long-term memory upkeep on the owner's request: one consolidation

@@ -192,6 +192,7 @@ func TestRenderSettings_DefaultKnobsAreTheShippedComposition(t *testing.T) {
 		"SEAL_HARNESS_MEMORY_EXTRACT_MIN_MESSAGES": "6",
 		"SEAL_HARNESS_WEB":                         "1",
 		"SEAL_HARNESS_MEMORY_INLINE_BYTES":         "8192",
+		"SEAL_HARNESS_SKILL_PROPOSALS_AUTO_APPLY":  "0",
 	} {
 		if env[k] != want {
 			t.Errorf("%s = %q, want %q (the shipped default)", k, env[k], want)
@@ -748,6 +749,21 @@ func TestRenderSettings_MemoryInlineBytes(t *testing.T) {
 		env := render(t, New(), settings.Doc{Provider: inference.ZGComputeProvider, Model: "glm-5.3", Others: json.RawMessage(c.others)})
 		if got := env["SEAL_HARNESS_MEMORY_INLINE_BYTES"]; got != c.want {
 			t.Errorf("others %s → SEAL_HARNESS_MEMORY_INLINE_BYTES=%q, want %q", c.others, got, c.want)
+		}
+	}
+}
+
+func TestRenderSettings_SkillProposalsAutoApply(t *testing.T) {
+	catalogServer(t, reasoningModel("glm-5.3"))
+	for others, want := range map[string]string{
+		`{"skillProposalsAutoApply":true}`:  "1",
+		`{"skillProposalsAutoApply":false}`: "0",
+		`{"skillProposalsAutoApply":"yes"}`: "0",
+		`{}`:                                "0",
+	} {
+		env := render(t, New(), settings.Doc{Provider: inference.ZGComputeProvider, Model: "glm-5.3", Others: json.RawMessage(others)})
+		if got := env["SEAL_HARNESS_SKILL_PROPOSALS_AUTO_APPLY"]; got != want {
+			t.Errorf("%s: SEAL_HARNESS_SKILL_PROPOSALS_AUTO_APPLY = %q, want %q", others, got, want)
 		}
 	}
 }
