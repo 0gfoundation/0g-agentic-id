@@ -20,7 +20,7 @@ import { basename, join } from 'node:path';
 import { SDK_VERSION } from '../../constants';
 import { parseEther, keccak256, isAddress, type Address } from 'viem';
 import type { AgenticID } from '../../AgenticID';
-import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, AgentSession, AgentSessionMessage, AgentSessionMessages, AgentSchedule, AgentActivityInfo, AgentActivityStop, HarnessTask, HarnessTaskRecord, ChatImage, ChatMessage, ChatNotice, SteerState } from '../../AgentClient';
+import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, AgentSession, AgentSessionMessage, AgentSessionMessages, AgentSchedule, AgentActivityInfo, AgentActivityStop, HarnessTask, HarnessTaskRecord, HarnessTaskSummary, SkillProposal, SkillProposalSummary, ChatImage, ChatMessage, ChatNotice, SteerState } from '../../AgentClient';
 import type { ServeProof, SignatureRecord, TaskReveal } from '../../types';
 import { taskHashOf, requestUriCandidates } from '../../taskHash';
 import { AGENT_FRAMEWORK } from '../../AttestorClient';
@@ -59,7 +59,7 @@ import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePl
 // Tab-completion candidates for the active REPL level (canonical names only —
 // aliases like link//unuse still work typed out but don't clutter the list).
 const L1_WORDS = ['list', 'use ', 'hello ', 'call ', 'rate ', 'deploy', 'start ', 'stop ', 'reset ', 'retry ', 'settings ', 'cred ', 'clone ', 'transfer ', 'authorizer ', 'grant ', 'revoke ', 'balance', 'deposit', 'withdraw', 'ack', 'login', 'whoami', 'status ', 'doctor', 'providers', 'releases', 'help', 'quit'];
-const L2_WORDS = ['/hello', '/balance', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/merge', '/sessions', '/activities', '/tasks', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/use', '/back', '/help', '/quit'];
+const L2_WORDS = ['/hello', '/balance', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/merge', '/sessions', '/activities', '/tasks', '/proposals', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/use', '/back', '/help', '/quit'];
 let activeCompletions: string[] = L1_WORDS;
 // First-argument completion per command (Tab after the command word).
 // Static lists inline; AGENT resolves to the ids seen in the latest
@@ -374,6 +374,31 @@ export function renderActivityTable(tasks: AgentActivityInfo[], nowMs: number, w
       `${show.for ? cellText(askedFor(t, tasks, nowMs / 1000), 10) : ''}${show.age ? span(nowMs / 1000 - t.created_at).padEnd(6) : ''}` +
       `${fitRow(cleanCell(activityLabel(t.label)), whatW)}`),
   ];
+}
+
+export function renderProposalTable(list: SkillProposalSummary[], nowMs: number): string[] {
+  const idw = Math.max(2, ...list.map((p) => cleanCell(p.id).length)) + 2;
+  const stw = Math.max(5, ...list.map((p) => cleanCell(p.state).length + (p.auto ? 7 : 0))) + 2;
+  const rows = list.map((p) => {
+    const skills = p.skills.map((x) => `${x.change === 'added' ? '+' : x.change === 'removed' ? '-' : '~'}${cleanCell(x.name)}`).join(' ') || '—';
+    const state = `${cleanCell(p.state)}${p.auto ? ' (auto)' : ''}`;
+    return `  ${cleanCell(p.id).padEnd(idw)}${state.padEnd(stw)}${`${p.basis} jobs`.padEnd(9)}${agoText(p.created_at * 1000, nowMs).padEnd(10)}${skills}`;
+  });
+  return [`  ${'ID'.padEnd(idw)}${'STATE'.padEnd(stw)}${'BASIS'.padEnd(9)}${'AGE'.padEnd(10)}SKILLS`, ...rows];
+}
+
+export function renderProposal(p: SkillProposal): string[] {
+  const out = [`proposal ${cleanCell(p.id)} — ${cleanCell(p.state)}${p.auto ? ' (applied without review)' : ''}${p.reason ? ` (${cleanCell(p.reason)})` : ''}`];
+  if (p.effect) out.push('', ...p.effect.split('\n').map((l) => `  ${cleanCell(l)}`));
+  out.push('', `skills: ${p.skills.map((x) => `${cleanCell(x.name)} ${x.change}${x.trial ? ` (plugin ${cleanCell(x.trial)})` : ''}`).join(', ') || 'none'}`);
+  out.push(`basis: ${p.basis.length} hired job(s)`);
+  for (const e of p.basis) out.push(`  - ${cleanCell(e.outcome ?? '?')}${e.rating !== undefined ? `, rating ${e.rating}` : ''}${e.lesson ? `: ${cleanCell(e.lesson)}` : ''}`);
+  for (const n of p.notes) out.push(`note: ${cleanCell(n)}`);
+  for (const n of p.problems) out.push(`check failed: ${cleanCell(n)}`);
+  if (p.diff) out.push('', ...p.diff.replace(/\n$/, '').split('\n').map((l) => cleanCell(l)));
+  const next = p.state === 'pending' ? `/proposals approve ${p.id} · reject ${p.id}` : p.state === 'applied' ? `/proposals revert ${p.id} puts it back` : '';
+  if (next) out.push('', next);
+  return out;
 }
 
 /** The /tasks list: id, state, open records, age, title. Exported for the tests. */
@@ -1010,6 +1035,7 @@ const L2_ARGS: Record<string, string[] | ((rest: string) => string[])> = {
     return offer;
   },
   '/tasks': () => ['list', 'all', 'new ', ...['show', 'input', 'cancel', 'archive'].flatMap((w) => [`${w} `, ...tasksSeen.map((id) => `${w} ${id}`)])],
+  '/proposals': () => ['list', 'auto on', 'auto off', ...['show', 'approve', 'reject', 'revert'].flatMap((w) => [`${w} `, ...proposalsSeen.map((id) => `${w} ${id}`)])],
 };
 /** Each agent's session history (↑), kept apart from the manager's. */
 const sessionHistories = new Map<string, string[]>();
@@ -1018,6 +1044,7 @@ let sessionsSeen: AgentSession[] = [];
 /** The `/sessions` list last shown in this agent's session, in its order:
  *  what `/sessions switch <#>` counts in. */
 let sessionsShown: ShownSession[] | null = null;
+let proposalsSeen: string[] = [];
 // The ids of the agent's tasks last listed, for Tab after /tasks show|input|cancel|archive.
 let tasksSeen: string[] = [];
 /** The outbox names last seen in this session (/files, a turn's notice), for completion. */
@@ -2173,6 +2200,7 @@ export function readOnlyCommand(line: string): boolean {
     case '/files': return !arg || arg === 'inbox' || arg === 'outbox';
     case '/sessions': return !arg || arg === 'list';
     case '/tasks': return !arg || arg === 'list' || arg === 'all' || /^show \S+$/.test(arg);
+    case '/proposals': return !arg || arg === 'list' || /^show \S+$/.test(arg);
     case '/agentlog': case '/startuplog': case '/signatures': return !arg || /^\d+$/.test(arg);
     case '/settings': return !arg || arg === 'versions';
     case '/merge': return arg === 'status';
@@ -3963,7 +3991,7 @@ export function managerHelpFor(cmd: string, width?: number): string | null {
 const L2_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
   ['chat', '/sessions · /think · /clear · /compact · /attach · /files · /download · /inbox'],
   ['agent', '/hello · /settings · /cred · /balance · /topup · /start · /stop · /reset · /restart · /merge'],
-  ['work', '/activities · /tasks · /result · /steps · /output · /cancel · /schedules'],
+  ['work', '/activities · /tasks · /proposals · /result · /steps · /output · /cancel · /schedules'],
   ['logs', '/agentlog · /startuplog · /signatures'],
   ['move', '/use [id] · /back · /quit'],
 ];
@@ -5152,6 +5180,7 @@ function progressLine(label: string): { stop(): void; clear(): void } {
 async function settingsOp(
   ag: AgenticID, sealId: `0x${string}`, args: string[], serveBase?: string, framework?: string | null, ask?: (q: string) => Promise<string>,
   versionsCmd = '/settings versions',
+  expectVersion?: number,
 ): Promise<SettingsDoc | null> {
   // `versions` alone lists the versions to pick from; anything else is
   // assignments (throws CliError on a bad key/level).
@@ -5160,6 +5189,10 @@ async function settingsOp(
   assertOthersFitFramework(assignments, framework);
   assertVersionsFitFramework(assignments, framework);
   const { settings: current, version } = await ag.agent.getSettings(sealId);
+  if (expectVersion !== undefined && version !== expectVersion) {
+    say(`⚠ the settings changed since they were read (version ${expectVersion} → ${version}); nothing was written — repeat your command to apply it on top of them\n`);
+    return current;
+  }
   if (!assignments.length) {
     // The versions a 0g-harness agent can be pinned to: which it runs on one
     // line, all of them with `versions`. Advisory: a chain without a trust
@@ -6249,6 +6282,16 @@ export const L2_HELP_FULL = `session commands
                           without a result); entering lists what still
                           waits on you. A browser hand-off in a task opens
                           its standby page as one in your turn does
+  /proposals [sub …]      on 0g-harness: changes to the agent's skills it
+                          drafted from its hired work. /proposals lists
+                          them; show <id> prints the change, its basis and
+                          the effect expected; approve <id …> applies them
+                          (several together: all or none); reject <id>
+                          closes one; revert <id> puts the skills an
+                          applied one changed back; auto on|off applies a
+                          proposal as soon as its checks pass, with a
+                          notice instead of a review (setting
+                          skillProposalsAutoApply; off by default)
   /tasks                  elsewhere: this session's long tasks with live
                           status — on agents with the responses transport a
                           chat turn survives dropped connections and keeps
@@ -7287,6 +7330,79 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
           continue;
         }
         out('usage: /tasks [list | all | new <prompt> | show <id> | input <id> [next] <text> | cancel <id> | archive <id>]\n');
+        continue;
+      }
+      if (line === '/proposals' || line.startsWith('/proposals ')) {
+        const c = s.client;
+        if (!c?.listProposals) {
+          out(s.phase !== 'running' ? `agent is ${s.phase} — /start or /reset to connect\n` : '(this agent has no skill proposals — update the agent runtime)\n');
+          continue;
+        }
+        const [sub = 'list', ...words] = line.slice('/proposals'.length).trim().split(/\s+/).filter(Boolean);
+        const listOrNone = async (): Promise<Awaited<ReturnType<NonNullable<typeof c.listProposals>>> | null> => {
+          try { return await c.listProposals!(); } catch (e) {
+            if (!/HTTP 404\b/.test((e as Error)?.message ?? '')) throw e;
+            out('(this agent\'s runtime has no skill proposals — it is older than them, or hosts no services; nothing changed)\n');
+            return null;
+          }
+        };
+        const resolve = async (arg: string | undefined): Promise<string | null> => {
+          if (!arg) { out('which proposal? give its id (/proposals lists them)\n'); return null; }
+          const { proposals } = await c.listProposals!();
+          const hits = proposals.filter((x) => x.id === arg || x.id.startsWith(arg) || x.id.startsWith(`p-${arg}`));
+          if (hits.length === 1) return hits[0].id;
+          out(hits.length ? `${hits.length} proposals start with ${cleanCell(arg)} — give more of the id\n` : `no proposal ${cleanCell(arg)} — /proposals lists them\n`);
+          return null;
+        };
+        if (sub === 'list') {
+          const listed = await listOrNone();
+          if (!listed) continue;
+          const { proposals, autoApply, staged } = listed;
+          proposalsSeen = proposals.map((x) => x.id);
+          if (!proposals.length) out(`no skill proposals yet — the agent drafts one from its hired work (${staged} job report(s) wait)\n`);
+          else for (const l of renderProposalTable(proposals, Date.now())) out(`${l}\n`);
+          out(`automatic application is ${autoApply ? 'on' : 'off'} · /proposals show <id> · approve <id …> · reject <id> · revert <id> · auto on|off\n`);
+          continue;
+        }
+        if (sub === 'show') {
+          const id = await resolve(words[0]);
+          if (!id) continue;
+          for (const l of renderProposal(await c.getProposal!(id))) out(`${l}\n`);
+          continue;
+        }
+        if (sub === 'approve') {
+          if (!words.length) { out('usage: /proposals approve <id …>\n'); continue; }
+          const ids: string[] = [];
+          for (const w of words) { const id = await resolve(w); if (!id) { ids.length = 0; break; } ids.push(id); }
+          if (!ids.length) continue;
+          const done = await c.approveProposals!(ids);
+          for (const p of done) out(`applied ${cleanCell(p.id)}: ${p.skills.map((x) => `${cleanCell(x.name)} ${x.change}`).join(', ')} — committed on chain within a minute; /proposals revert ${cleanCell(p.id)} puts it back\n`);
+          continue;
+        }
+        if (sub === 'reject' || sub === 'revert') {
+          const id = await resolve(words[0]);
+          if (!id) continue;
+          const p = sub === 'reject' ? await c.rejectProposal!(id) : await c.revertProposal!(id);
+          out(`${cleanCell(p.id)} — ${cleanCell(p.state)}${sub === 'revert' ? ' (the skills it changed are back)' : ''}\n`);
+          continue;
+        }
+        if (sub === 'auto' && (words[0] === 'on' || words[0] === 'off')) {
+          if (!(await listOrNone())) continue;
+          const ag = await withWallet(ctx);
+          const url = await ownerRouteUrl(ag, s);
+          const { settings: cur, version } = await ag.agent.getSettings(s.sealId);
+          const others: Record<string, unknown> = { ...((cur?.others && typeof cur.others === 'object' && !Array.isArray(cur.others)) ? cur.others as Record<string, unknown> : {}) };
+          if (words[0] === 'on') others.skillProposalsAutoApply = true;
+          else delete others.skillProposalsAutoApply;
+          const after = await settingsOp(ag, s.sealId, [`others=${JSON.stringify(others)}`], url, s.framework, ask, undefined, version);
+          const now = (after?.others as Record<string, unknown> | undefined)?.skillProposalsAutoApply === true;
+          if (now !== (words[0] === 'on')) continue;
+          out(words[0] === 'on'
+            ? 'automatic application on: a proposal applies once its checks pass, and its task\'s report names /proposals revert <id>\n'
+            : 'automatic application off: every proposal waits for your review\n');
+          continue;
+        }
+        out('usage: /proposals [list | show <id> | approve <id …> | reject <id> | revert <id> | auto on|off]\n');
         continue;
       }
       if (line === '/activities' || line === '/tasks') {

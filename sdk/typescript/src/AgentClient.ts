@@ -461,6 +461,30 @@ export interface AgentTurnSteps {
   steps: AgentStep[];
 }
 
+export type SkillProposalState = 'drafting' | 'pending' | 'applied' | 'rejected' | 'reverted' | 'no-change' | 'failed' | 'abandoned';
+
+export interface SkillProposalSummary {
+  id: string;
+  state: SkillProposalState;
+  task: string;
+  auto: boolean;
+  skills: Array<{ name: string; change: 'added' | 'changed' | 'removed'; trial?: string }>;
+  basis: number;
+  created_at: number;
+  applied_at?: number;
+  reverted_at?: number;
+  reason?: string;
+}
+
+export interface SkillProposal extends Omit<SkillProposalSummary, 'basis'> {
+  object: 'proposal';
+  effect: string;
+  diff: string;
+  notes: string[];
+  problems: string[];
+  basis: Array<{ id: string; outcome?: string; skills?: string[]; lesson?: string; rating?: number }>;
+}
+
 /** Every turn of a task, with its steps (0g-harness `GET /v1/tasks/{id}/steps`). */
 export interface HarnessTaskSteps {
   object: 'task.steps';
@@ -917,6 +941,11 @@ export interface AgentClient {
    * does (reconnect and re-read on `ready`). Present with {@link createTask}.
    */
   taskFeed?(opts?: { signal?: AbortSignal }): AsyncGenerator<HarnessTaskFeedEvent>;
+  listProposals?(): Promise<{ proposals: SkillProposalSummary[]; autoApply: boolean; staged: number }>;
+  getProposal?(id: string): Promise<SkillProposal>;
+  approveProposals?(ids: string[]): Promise<SkillProposal[]>;
+  rejectProposal?(id: string): Promise<SkillProposal>;
+  revertProposal?(id: string): Promise<SkillProposal>;
   /** What became of a text {@link steer} merged. Present with {@link steer}. */
   steerState?(id: string): Promise<SteerState>;
   /**
@@ -1906,6 +1935,26 @@ export function makeAgentClient(params: {
         throw err;
       }
     };
+  }
+
+  const proposalsBase = ownerBase('proposals');
+  if (proposalsBase) {
+    const pid = (id: string): string => {
+      if (!/^p-[a-z0-9]{6,40}$/.test(id)) throw new Error(`not a proposal id: ${plainText(id)}`);
+      return `${proposalsBase}/${id}`;
+    };
+    client.listProposals = async () => {
+      const r = await getJSON<{ data?: SkillProposalSummary[]; auto_apply?: boolean; staged?: number }>('listProposals', proposalsBase);
+      return { proposals: r.data ?? [], autoApply: r.auto_apply === true, staged: r.staged ?? 0 };
+    };
+    client.getProposal = async (id) => getJSON<SkillProposal>('getProposal', pid(id));
+    client.approveProposals = async (ids) => {
+      for (const id of ids) pid(id);
+      if (ids.length === 1) return [await postJSON<SkillProposal>('approveProposals', `${pid(ids[0])}/approve`)];
+      return (await postJSON<{ data?: SkillProposal[] }>('approveProposals', `${proposalsBase}/approve`, { ids })).data ?? [];
+    };
+    client.rejectProposal = async (id) => postJSON<SkillProposal>('rejectProposal', `${pid(id)}/reject`);
+    client.revertProposal = async (id) => postJSON<SkillProposal>('revertProposal', `${pid(id)}/revert`);
   }
 
   const eventsBase = ownerBase('events');
