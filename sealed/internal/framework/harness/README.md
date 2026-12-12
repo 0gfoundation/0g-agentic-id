@@ -169,7 +169,8 @@ the sign socket), and from them drafts a change to the skills in a task of its
 own, working in a copy under `~/.skill-proposals/<id>/` (container-local,
 never tracked); the harness checks each proposed plugin in the proposal's
 frozen copy without running any of it, and imports it only once the owner
-approves (or, with automatic application on, when its checks pass). The
+approves; a change of plugin code waits for the owner's review even with
+automatic application on. The
 owner reviews,
 applies, refuses or reverts a proposal on `/v1/proposals` (kind `proposals`);
 an applied change is an ordinary edit of `skills/`, committed by the watcher.

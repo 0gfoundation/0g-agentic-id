@@ -49,7 +49,7 @@ harness 可以请 sealed 重启它(签名 socket 上的 `POST /harness/restart`)
 
 技能可以带插件(`skills/<name>/plugin/index.mjs`,一个 cordis 插件),harness 像 DSH 加载插件那样把它加载进自己的进程(0g-harness `docs/SKILL_PLUGINS.zh.md`);sealed 不参与运行它。插件目录是它所在技能在 `skills/` role 里那一项的一部分,所以和技能一起提交、clone 和合并。
 
-技能提案(0g-harness `docs/SKILL_PROPOSALS.zh.md`):harness 取走在 agent 技能上运行的雇主任务的报告(签名 socket 上的 `/skill-experiences`),据此在自己的一个任务里起草技能改动,工作区是 `~/.skill-proposals/<id>/` 下的副本(只在容器本地,不上链);harness 在提案的冻结副本上检查每个提案插件，不运行其中任何代码；只在 owner 批准后（或打开自动应用、检查通过时）才导入它。owner 在 `/v1/proposals`(kind `proposals`)上审阅、应用、拒绝或撤回提案;应用后的改动就是一次普通的 `skills/` 修改,由 watcher 提交上链。
+技能提案(0g-harness `docs/SKILL_PROPOSALS.zh.md`):harness 取走在 agent 技能上运行的雇主任务的报告(签名 socket 上的 `/skill-experiences`),据此在自己的一个任务里起草技能改动,工作区是 `~/.skill-proposals/<id>/` 下的副本(只在容器本地,不上链);harness 在提案的冻结副本上检查每个提案插件，不运行其中任何代码；只在 owner 批准后才导入它；改动插件代码的提案，即使打开了自动应用，也要等 owner 审阅。owner 在 `/v1/proposals`(kind `proposals`)上审阅、应用、拒绝或撤回提案;应用后的改动就是一次普通的 `skills/` 修改,由 watcher 提交上链。
 
 sealed 自己也用任务路由,做克隆的 upstream 合并(`tasks.go`,`framework.TaskRunner`;`../../ARCHITECTURE.zh.md` §5,*Upstream 合并*):它创建任务 `task-merge-<merge_id>`,工作区在 `~/tasks/merge-<merge_id>`,结果工具是 `raise_question` 和 `report_complete`;不写记忆;一直读到 done、failed 或 archived(needs-input 时等 owner 回答)。以下情况把任务归档、合并记为失败:任务停在 idle 却没有报告(owner 取消了，或这次运行没交报告就结束了)、30 分钟读不到任务、合并途中 sealed 重启过。`RemoveEntry`(`framework.EntryRemover`)删除一个合并单元:一个 skill 或记忆文件、一个 skill 目录,或把人设恢复为空。
 
