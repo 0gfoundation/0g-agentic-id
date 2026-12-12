@@ -461,6 +461,33 @@ export function toolName(tool: string | undefined): string {
  * without a result), then the first lines of what came back under `⎿`, and
  * how much more there is.
  */
+export function binaryish(text: string): boolean {
+  let n = 0;
+  let bad = 0;
+  for (const ch of text.slice(0, 4000)) {
+    n++;
+    const c = ch.codePointAt(0)!;
+    if (c === 0xfffd || (c < 32 && c !== 9 && c !== 10 && c !== 13)) bad++;
+  }
+  return n > 0 && bad / n > 0.1;
+}
+
+export function compactToolRows(c: ToolCallView & { count?: number }, o: { width: number; colors: boolean }): string[] {
+  const width = Math.max(20, o.width);
+  const name = toolName(c.tool);
+  const target = toolTarget(c.tool, c.args);
+  const r = c.result;
+  const tone = !r ? ST.gray : r.is_error ? ST.red : ST.green;
+  const times = c.count && c.count > 1 ? ` ×${c.count}` : '';
+  const head = fitRow(`${target ? `${name}(${target})` : name}${times}`, width - 2);
+  const rows = [`${paint('⏺', tone, o.colors)} ${paint(head.slice(0, name.length), ST.bold, o.colors)}${head.slice(name.length)}`];
+  if (r && r.is_error) {
+    const first = cleanStream(r.text).split('\n').map((l) => l.trim()).find(Boolean) ?? 'failed';
+    rows.push(`  ⎿  ${paint(fitRow(binaryish(r.text) ? 'failed' : first, width - 5), ST.red, o.colors)}`);
+  }
+  return rows;
+}
+
 export function toolRows(c: ToolCallView, o: { width: number; colors: boolean }): string[] {
   const width = Math.max(20, o.width);
   const name = toolName(c.tool);
@@ -479,6 +506,7 @@ export function toolRows(c: ToolCallView, o: { width: number; colors: boolean })
     return rows;
   }
   if (!r.text.trim()) { under([r.is_error ? '(failed, no output)' : '(no output)'], ST.gray); return rows; }
+  if (binaryish(r.text)) { under([`[binary ${Math.max(1, Math.round(r.chars / 1024))} KB]`], ST.gray); return rows; }
   const shown = lines.slice(0, RESULT_LINES);
   under(shown, r.is_error ? ST.red : '');
   const more = lines.length - shown.length;

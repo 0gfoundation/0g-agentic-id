@@ -44,6 +44,7 @@ type AgentDataGrant struct {
 	Persona      bool `json:"persona,omitempty"`
 	Skills       bool `json:"skills,omitempty"`
 	PublicMemory bool `json:"public_memory,omitempty"`
+	SkillPlugins bool `json:"skill_plugins,omitempty"`
 }
 
 // Kinds lists the granted kinds in a fixed order.

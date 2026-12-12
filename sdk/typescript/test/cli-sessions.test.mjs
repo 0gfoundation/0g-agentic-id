@@ -2,7 +2,7 @@
 // a title or "(untitled)"; switch by number, id, id prefix or title words.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { agoText, completeLine, pickSession, renderSessionList, sessionCompletions, shortSessionId, shownSessions } from '../dist/cli/commands/interactive.js';
+import { agoText, completeLine, deliveryText, isTaskSession, pickSession, renderSessionList, sessionCompletions, shortSessionId, shownSessions, taskSessionRow, withTaskRows } from '../dist/cli/commands/interactive.js';
 
 const NOW = 1_800_000_000_000;
 const list = [
@@ -98,4 +98,30 @@ test('Tab after /sessions offers the subcommands; after `switch `, only the sess
   const l1 = { completions: ['use ', 'whoami', 'withdraw'], args: {}, models: [] };
   assert.deepEqual(completeLine('us', l1), [['use '], 'us']);
   assert.deepEqual(completeLine('who', l1), [['whoami '], 'who']);
+});
+
+test('tasks in the session list: one row each, its state with its title, archived ones left out, switchable by number', () => {
+  const sessions = [
+    { id: 'owner-chat', kind: 'owner', title: '', state: 'idle', created_at: 1, updated_at: 30 },
+    { id: 'sess-1', kind: 'session', title: 'notes', state: 'stored', created_at: 1, updated_at: 10 },
+    { id: 'task-old', kind: 'task', title: 'stale copy', state: 'idle', created_at: 1, updated_at: 5 },
+  ];
+  const tasks = [
+    { id: 'task-a1', title: 'guardrails r10', state: 'working', created_at: 2, updated_at: 40, records: [], outcome: [] },
+    { id: 'task-b2', title: 'p1 tools', state: 'done', created_at: 2, updated_at: 20, records: [], outcome: [] },
+    { id: 'task-c3', title: 'put away', state: 'archived', created_at: 2, updated_at: 50, records: [], outcome: [] },
+  ];
+  const rows = withTaskRows(sessions, tasks);
+  assert.deepEqual(rows.map((x) => x.id), ['owner-chat', 'sess-1', 'task-a1', 'task-b2']);
+  assert.deepEqual(taskSessionRow(tasks[0]), { id: 'task-a1', kind: 'task', title: 'guardrails r10 · working', state: 'running', created_at: 2, updated_at: 40 });
+  const shown = shownSessions(rows);
+  assert.deepEqual(shown.map((x) => x.title), ['[task] guardrails r10 · working', 'main conversation', '[task] p1 tools · done', 'notes']);
+  assert.equal(pickSession(rows, '1', shown).hit.id, 'task-a1');
+  assert.ok(renderSessionList(rows, 'owner-chat', 60_000).some((l) => l.includes('[task] guardrails r10 · working')));
+  assert.equal(isTaskSession('task-a1'), true);
+  assert.equal(isTaskSession('sess-1'), false);
+  assert.equal(isTaskSession(undefined), false);
+  assert.equal(deliveryText({ delivery: 'current-run', steer: 'm1' }), 'read before its next model call');
+  assert.equal(deliveryText({ delivery: 'current-run' }), 'its next turn');
+  assert.equal(deliveryText({ delivery: 'queued' }), 'queued: it starts a run');
 });

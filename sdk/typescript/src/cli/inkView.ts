@@ -58,7 +58,7 @@ import { basename } from 'node:path';
 import { cleanCell, cleanStream } from './commands/cells';
 import { charCols, completeAt, fitRow, splitRows, wrapText, type TurnView } from './livePrompt';
 import type { AgentActivityDetail } from '../AgentClient';
-import { MarkdownText, ownerRows, toolRows, type ToolCallView } from './transcript';
+import { MarkdownText, compactToolRows, ownerRows, toolRows, type ToolCallView } from './transcript';
 import { elapsedText, pickTurnWord } from './turnWords';
 
 /** The fewest milliseconds between two frames (Ink throttles at 32). */
@@ -153,6 +153,9 @@ export class InkEditor extends EventEmitter {
   cursor = 0;
   prevRows = 0;
   history: string[] = [];
+  readonly multiHistory = true;
+  mayWalk?: () => boolean;
+  recalled?: (text: string) => void;
   /** Lines entered meanwhile stay out of the history (a secret is typed). */
   noHistory = false;
   /** Between a bracketed paste's start and end. */
@@ -307,21 +310,28 @@ export class InkEditor extends EventEmitter {
 
   // ↑/↓: older and newer entries starting with what was typed before ↑.
   private histPrev(): void {
+    if (this.mayWalk && !this.mayWalk()) return;
     if (this.hist === -1) { this.saved = this.line; this.search = this.line; }
     for (let i = this.hist + 1; i < this.history.length; i++) {
       const h = this.history[i];
-      if (h.startsWith(this.search) && h !== this.line) { this.hist = i; this.setLine(h); return; }
+      if (h.startsWith(this.search) && h !== this.line && h !== this.history[this.hist]) { this.hist = i; this.take(h); return; }
     }
   }
 
   private histNext(): void {
     if (this.hist === -1) return;
+    if (this.mayWalk && !this.mayWalk()) return;
     for (let i = this.hist - 1; i >= 0; i--) {
       const h = this.history[i];
-      if (h.startsWith(this.search) && h !== this.line) { this.hist = i; this.setLine(h); return; }
+      if (h.startsWith(this.search) && h !== this.line && h !== this.history[this.hist]) { this.hist = i; this.take(h); return; }
     }
     this.hist = -1;
-    this.setLine(this.saved);
+    this.take(this.saved);
+  }
+
+  private take(text: string): void {
+    if (this.recalled) this.recalled(text);
+    else this.setLine(text);
   }
 }
 
@@ -384,6 +394,8 @@ export interface InkContext {
   keys?(): string;
   /** Files the agent left that are not saved yet: a badge at the footer's right (`⇣ 3`), Ctrl-O opens them. */
   files?(): number;
+  /** The commands typed here (`/tasks` in a session, `list` in the manager): the input shows a known one in the command colour. */
+  commands?(): readonly string[];
 }
 
 /**
@@ -402,6 +414,7 @@ export interface InkCard {
   money: string;
   /** What needs the owner, one line each, without the mark. */
   alerts: readonly string[];
+  asks?: readonly string[];
 }
 
 /**
@@ -824,8 +837,17 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   }
 
   /** A tool call and what came back (InkTurn): `⏺ name(…)` and `⎿` its result, a block of its own. */
-  toolCall(c: ToolCallView): void {
-    this.block(toolRows(c, { width: this.wrapCols(), colors: this.colors }));
+  toolDetail = false;
+  private planText: (() => readonly string[]) | null = null;
+
+  setPlan(lines: readonly string[] | (() => readonly string[]) | null): void {
+    this.planText = typeof lines === 'function' ? lines : lines && lines.length ? (() => lines) : null;
+    this.schedule();
+  }
+
+  toolCall(c: ToolCallView & { count?: number }): void {
+    const o = { width: this.wrapCols(), colors: this.colors };
+    this.block(this.toolDetail ? toolRows(c, o) : compactToolRows(c, o));
   }
 
   /** The width rows of the transcript are drawn to (the terminal's, less one). */
@@ -931,6 +953,20 @@ export class InkScreen<A extends InkAsk = InkAsk> {
   /** Whether a drawer is open. */
   get drawerOpen(): boolean { return !!this.drawer; }
 
+  get typing(): boolean { return !!this.editor.line || !!this.ask.drafting?.().length; }
+
+  fill(text: string): void {
+    if (this.drawer) this.closeDrawer();
+    const e = this.editor;
+    e.line = text;
+    e.cursor = text.length;
+    this.schedule();
+  }
+
+  bell(): void {
+    try { this.o.stdout.write('\u0007'); } catch { /* no bell */ }
+  }
+
   /** Put `text` in the box and send it, as if typed and Enter pressed (a row taken from a drawer). */
   submit(text: string): void {
     if (this.drawer) this.closeDrawer();
@@ -954,7 +990,8 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     }
     const n = d.items().length;
     if (key.name === 'escape' || (key.ctrl && key.name === 'c')) { this.closeDrawer(); return; }
-    if (key.name === 'up' || (key.ctrl && key.name === 'p')) this.drawerAt = Math.max(0, this.drawerAt - 1);
+    if (key.name === 'tab' && !key.ctrl && n) this.drawerAt = key.shift ? (this.drawerAt <= 0 ? n - 1 : this.drawerAt - 1) : (this.drawerAt + 1) % n;
+    else if (key.name === 'up' || (key.ctrl && key.name === 'p')) this.drawerAt = Math.max(0, this.drawerAt - 1);
     else if (key.name === 'down' || (key.ctrl && key.name === 'n')) this.drawerAt = Math.min(Math.max(0, n - 1), this.drawerAt + 1);
     else if ((key.name === 'return' || key.name === 'enter') && n) { try { d.pick(Math.min(this.drawerAt, n - 1)); } catch { /* the drawer says what went wrong */ } }
     this.schedule();
@@ -1021,25 +1058,32 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     // An open drawer takes every key.
     if (this.drawer) { this.drawerKey(s, key); return; }
     if (key.ctrl && !key.meta && key.name === 'o' && this.o.onFiles) { this.o.onFiles(); this.schedule(); return; }
+    if (key.ctrl && !key.meta && key.name === 't') {
+      this.toolDetail = !this.toolDetail;
+      this.note(this.toolDetail ? '(tool calls in full from here: what each returned — Ctrl-T for one line each)' : '(tool calls one line each from here — Ctrl-T for what each returned)');
+      this.schedule();
+      return;
+    }
     const e = this.editor;
     const plain = !key.ctrl && !key.meta && !key.shift;
     // The candidates listed under the box (they follow what is typed, see
-    // refreshList): ↑↓ choose one; Enter takes it, and enters the line when
-    // the candidate is whole (no space after it); Tab puts it in the line;
-    // Esc closes the list until the line changes. With none chosen, Enter
-    // enters the line as typed and Tab completes as readline does.
-    // (A lone Esc comes with `meta` set: readline's decoding.)
+    // refreshList): ↑↓, Tab and Shift-Tab choose one; Enter takes it, and
+    // enters the line when the candidate is whole (no space after it); Esc
+    // closes the list until the line changes. With none chosen, Enter enters
+    // the line as typed and Tab completes as readline does, then chooses the
+    // first. (A lone Esc comes with `meta` set: readline's decoding.)
     if (this.completions && !e.pasting && (!key.meta || key.name === 'escape')) {
       const n = this.completions.length;
-      const back = key.name === 'up' || (key.ctrl && key.name === 'p') || (key.name === 'tab' && !!key.shift);
-      const fwd = key.name === 'down' || (key.ctrl && key.name === 'n');
+      const tab = key.name === 'tab' && !key.ctrl;
+      const back = key.name === 'up' || (key.ctrl && key.name === 'p') || (tab && !!key.shift);
+      const fwd = key.name === 'down' || (key.ctrl && key.name === 'n') || (tab && !key.shift && this.compAt >= 0);
       if (back || fwd) {
         this.compAt = back ? (this.compAt <= 0 ? n - 1 : this.compAt - 1) : (this.compAt + 1) % n;
         this.schedule();
         return;
       }
       const enter = key.name === 'return' || key.name === 'enter';
-      if ((enter || (key.name === 'tab' && !key.ctrl)) && this.compAt >= 0) {
+      if (enter && this.compAt >= 0) {
         const pick = this.completions[this.compAt];
         this.completions = null;
         this.compAt = -1;
@@ -1284,6 +1328,9 @@ export class InkScreen<A extends InkAsk = InkAsk> {
         this.text({ color: 'yellow' }, rowCounts ? fitRow(rowCounts, cols - 1) : ''));
     }
     let cardRows: El[] = card ? this.cardRows(card, session, counts, cols) : [];
+    let planText: readonly string[] = [];
+    try { planText = this.planText ? this.planText() : []; } catch { planText = []; }
+    let planRows: El[] = planText.map((l, i) => this.text(i === 0 ? { dimColor: true } : null, fitRow(cleanCell(l), cols)));
 
     // The input: the message's earlier lines, then the line with the cursor.
     const draft = this.ask.drafting?.() ?? [];
@@ -1319,9 +1366,11 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     // An open drawer stands in for the input and its rules.
     const drawerRows = this.drawer ? this.drawerRows(this.drawer, cols, Math.max(1, Math.min(DRAWER_ROWS, height - 10))) : null;
     if (drawerRows) compRows = [];
-    const count = (): number => cardRows.length + waitRows.length + (statusRow ? 1 : 0) + (drawerRows ? drawerRows.length : 2 + draftShown.length + lineRows.length) + (footerRow ? 1 : 0) + compRows.length;
+    const count = (): number => cardRows.length + planRows.length + waitRows.length + (statusRow ? 1 : 0) + (drawerRows ? drawerRows.length : 2 + draftShown.length + lineRows.length) + (footerRow ? 1 : 0) + compRows.length;
     // A short screen: the least needed goes first, so the region stays below the screen's height.
     const budget = height - 2;
+    if (count() > budget) planRows = planRows.slice(0, 2);
+    if (count() > budget) planRows = [];
     if (count() > budget) compRows = compRows.slice(0, 1);
     if (count() > budget) compRows = [];
     if (count() > budget) waitRows = waitRows.slice(-1);
@@ -1336,6 +1385,7 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     ];
     const below: El[] = [
       ...cardRows,
+      ...planRows,
       ...waitRows,
       ...(statusRow ? [statusRow] : []),
       ...(drawerRows ?? [rule, ...inputRows, rule]),
@@ -1470,18 +1520,24 @@ export class InkScreen<A extends InkAsk = InkAsk> {
       const t = fitRow(counts ? `${money} · ${counts}` : money, inner);
       moneyRow = row([t], width(t));
     }
+    const asks = (card.asks ?? []).map((a) => cleanCell(a)).filter(Boolean);
+    const asksShown = asks.length > CARD_ALERTS ? [...asks.slice(0, CARD_ALERTS - 1), `… and ${asks.length - CARD_ALERTS + 1} more — /answer takes the oldest`] : asks;
+    const askRows = asksShown.map((a) => {
+      const t = fitRow(`◆ ${a}`, inner);
+      return row([this.text({ color: 'magenta', bold: true }, t)], width(t));
+    });
     const alerts = card.alerts.map((a) => cleanCell(a)).filter(Boolean);
     const shown = alerts.length > CARD_ALERTS ? [...alerts.slice(0, CARD_ALERTS - 1), `… and ${alerts.length - CARD_ALERTS + 1} more`] : alerts;
     const alertRows = shown.map((a) => {
       const t = fitRow(`⚠ ${a}`, inner);
       return row([this.text({ color: 'yellow' }, t)], width(t));
     });
-    return [top, moneyRow, ...alertRows, this.text(dim, `╰${'─'.repeat(cols - 2)}╯`)];
+    return [top, moneyRow, ...askRows, ...alertRows, this.text(dim, `╰${'─'.repeat(cols - 2)}╯`)];
   }
 
   /** The card in one row, for a short screen. */
   private cardLine(card: InkCard, session: string, counts: string, cols: number): El {
-    const parts = [card.title, session, card.status, card.money, ...(card.alerts.length ? [`⚠ ${card.alerts[0]}`] : []), ...(counts ? [counts] : [])]
+    const parts = [card.title, session, card.status, card.money, ...(card.asks?.length ? [`◆ ${card.asks[0]}`] : []), ...(card.alerts.length ? [`⚠ ${card.alerts[0]}`] : []), ...(counts ? [counts] : [])]
       .map((p) => cleanCell(p)).filter(Boolean);
     return this.text(null, this.text({ color: CARD_TONE[card.tone] }, '● '), fitRow(parts.join(' · '), cols - 2));
   }
@@ -1534,10 +1590,23 @@ export class InkScreen<A extends InkAsk = InkAsk> {
     let cur = rows.findIndex((r) => at >= r.start && at < r.end);
     if (cur < 0) cur = rows.length - 1;
     const from = Math.max(0, Math.min(cur - max + 1, rows.length - max));
+    const word = /^\S+/.exec(e.line)?.[0] ?? '';
+    const known = this.colors && !this.masked && prefix === INK_PROMPT && !!word && (this.context.commands?.() ?? []).some((c) => c.trim() === word);
+    const hs = known ? pre.length : -1;
+    const he = known ? pre.length + word.length : -1;
+    const part = (a: number, b: number): Array<El | string> => {
+      if (a >= b) return [];
+      if (he <= a || hs >= b) return [disp.slice(a, b)];
+      return [
+        ...(a < hs ? [disp.slice(a, hs)] : []),
+        this.text({ color: 'cyan', bold: true }, disp.slice(Math.max(a, hs), Math.min(b, he))),
+        ...(he < b ? [disp.slice(he, b)] : []),
+      ];
+    };
     return rows.slice(from, from + max).map((r, i) => {
-      if (from + i !== cur) return this.text(null, disp.slice(r.start, r.end));
+      if (from + i !== cur) return this.text(null, ...part(r.start, r.end));
       const ch = at < disp.length ? String.fromCodePoint(disp.codePointAt(at)!) : ' ';
-      return this.text(null, disp.slice(r.start, at), this.h(this.o.lib.ink.Text, { inverse: true }, ch), disp.slice(at + ch.length, r.end));
+      return this.text(null, ...part(r.start, at), this.h(this.o.lib.ink.Text, { inverse: true }, ch), ...part(at + ch.length, r.end));
     });
   }
 
@@ -1611,6 +1680,9 @@ export class InkTurn implements TurnView {
   private unshown: string[] = [];
   /** Tool calls under way, by id: written when their result comes. */
   private readonly calls = new Map<string, ToolCallView>();
+  private group: (ToolCallView & { count: number }) | null = null;
+  private stepCount = 0;
+  private helpers = 0;
   private ended = false;
   private spin = 0;
   private readonly t0 = Date.now();
@@ -1628,6 +1700,7 @@ export class InkTurn implements TurnView {
     if (this.ended) return;
     const t = cleanStream(s);
     if (!t) return;
+    this.flushGroup();
     this.screen.write(t);
   }
 
@@ -1635,13 +1708,17 @@ export class InkTurn implements TurnView {
   reply(s: string): void {
     if (this.ended) return;
     const t = cleanStream(s);
-    if (t) this.screen.reply(t);
+    if (!t) return;
+    this.flushGroup();
+    this.screen.reply(t);
   }
 
   note(text: string): void {
     if (this.ended) { this.screen.write(cleanStream(text)); return; }
     const t = cleanStream(text).replace(/^\n+/, '').replace(/\n+$/, '');
-    if (t) this.screen.note(t);
+    if (!t) return;
+    this.flushGroup();
+    this.screen.note(t);
   }
 
   /** A line after what the reply has written so far: its line ends there. */
@@ -1674,11 +1751,14 @@ export class InkTurn implements TurnView {
     const l = label.trim();
     const id = detail?.callId;
     if (id && /^tool\/call\b/.test(l)) {
-      this.calls.set(id, { tool: detail?.tool ?? /^tool\/call\s+(\S+)/.exec(l)?.[1], args: detail?.arguments?.text });
+      const tool = detail?.tool ?? /^tool\/call\s+(\S+)/.exec(l)?.[1];
+      if (tool === 'subagent') this.helpers++;
+      this.calls.set(id, { tool, args: detail?.arguments?.text });
     } else if (id && /^tool\/result\b/.test(l) && this.calls.has(id)) {
       const c = this.calls.get(id)!;
       this.calls.delete(id);
-      this.screen.toolCall({ ...c, result: detail?.result ?? null });
+      this.stepCount++;
+      this.written({ ...c, result: detail?.result ?? null });
     } else if (/^tool\/call\s+\S/.test(l) || /tool_execution_start\s*[—-]\s*\S/.test(l)) {
       this.unshown.push(label);
     }
@@ -1699,10 +1779,37 @@ export class InkTurn implements TurnView {
   statusLine(): string {
     if (this.statusText) return this.statusText;
     const summary = this.screen.summarize(this.labels);
-    return `${SPIN[this.spin % SPIN.length]} ${summary ? `${summary} · ` : ''}${this.word}… (${elapsedText(Date.now() - this.t0)}${this.tokenText ? ` · ${this.tokenText}` : ''}${this.stopHint})`;
+    const steps = this.steps();
+    return `${SPIN[this.spin % SPIN.length]} ${summary ? `${summary} · ` : ''}${this.word}… (${elapsedText(Date.now() - this.t0)}${steps ? ` · ${steps}` : ''}${this.tokenText ? ` · ${this.tokenText}` : ''}${this.stopHint})`;
+  }
+
+  private written(c: ToolCallView): void {
+    if (this.screen.toolDetail || c.result?.is_error) {
+      this.flushGroup();
+      this.screen.toolCall(c);
+      return;
+    }
+    if (this.group && this.group.tool === c.tool) {
+      this.group = { ...c, count: this.group.count + 1 };
+      return;
+    }
+    this.flushGroup();
+    this.group = { ...c, count: 1 };
+  }
+
+  private flushGroup(): void {
+    const g = this.group;
+    this.group = null;
+    if (g) this.screen.toolCall(g);
+  }
+
+  steps(): string {
+    const parts = [this.stepCount ? `${this.stepCount} step${this.stepCount === 1 ? '' : 's'}` : '', this.helpers ? `${this.helpers} subagent${this.helpers === 1 ? '' : 's'}` : ''].filter(Boolean);
+    return parts.join(' · ');
   }
 
   private closeRun(): void {
+    this.flushGroup();
     // Calls whose result never came (the turn stopped): written without one.
     for (const c of this.calls.values()) this.screen.toolCall({ ...c, result: null });
     this.calls.clear();

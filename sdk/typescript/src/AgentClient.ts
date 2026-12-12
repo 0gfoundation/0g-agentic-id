@@ -303,6 +303,12 @@ export interface HarnessTaskRecord {
   at: number;
   state: 'open' | 'closed';
   closed?: { how: string; at: number };
+  files?: Array<{ name: string; bytes: number }>;
+}
+
+export interface HarnessTaskPlan {
+  entries: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' | string }>;
+  updated_at?: number;
 }
 
 /** What the task feed carries of a task ({@link AgentClient.taskFeed}). */
@@ -318,6 +324,7 @@ export interface HarnessTaskSummary {
   /** The records still open. */
   records: HarnessTaskRecord[];
   runs: { count: number; last?: { started_at: number; ended_at?: number; end?: string; error?: string; records: number } };
+  plan?: HarnessTaskPlan;
   updated_at: number;
   /** In the feed: what changed (`created`, `run-started`, `recorded`, `input`, `run-ended`, `cancelled`, `archived`). */
   change?: string;
@@ -351,6 +358,7 @@ export interface CreateTaskOptions {
   /** true (all built-ins, the default), false (none), or built-in names. */
   outcome_tools?: boolean | string[];
   metadata?: Record<string, unknown>;
+  images?: ChatImage[];
 }
 
 /** What {@link AgentClient.taskInput} did with the input. */
@@ -359,6 +367,7 @@ export interface TaskInputResult extends HarnessTask {
    *  next-run: the run is sealed by a done record. queued: it starts or waits for a run. */
   delivery: 'current-run' | 'next-run' | 'queued';
   steer?: string;
+  images_saved_as_files?: string[];
 }
 
 /** One event of {@link AgentClient.taskFeed}: a task's state, or `ready` once every task was sent. */
@@ -459,6 +468,30 @@ export interface AgentTurnSteps {
   turn: number | null;
   end?: { kind: string; [k: string]: unknown };
   steps: AgentStep[];
+}
+
+export type SkillProposalState = 'drafting' | 'pending' | 'applied' | 'rejected' | 'reverted' | 'no-change' | 'failed' | 'abandoned';
+
+export interface SkillProposalSummary {
+  id: string;
+  state: SkillProposalState;
+  task: string;
+  auto: boolean;
+  skills: Array<{ name: string; change: 'added' | 'changed' | 'removed'; trial?: string }>;
+  basis: number;
+  created_at: number;
+  applied_at?: number;
+  reverted_at?: number;
+  reason?: string;
+}
+
+export interface SkillProposal extends Omit<SkillProposalSummary, 'basis'> {
+  object: 'proposal';
+  effect: string;
+  diff: string;
+  notes: string[];
+  problems: string[];
+  basis: Array<{ id: string; outcome?: string; skills?: string[]; lesson?: string; rating?: number }>;
 }
 
 /** Every turn of a task, with its steps (0g-harness `GET /v1/tasks/{id}/steps`). */
@@ -893,7 +926,7 @@ export interface AgentClient {
    * `created: false`. Present only when the agent declares the `tasks` and
    * `task-feed` kinds and this handle holds the owner token.
    */
-  createTask?(opts: CreateTaskOptions): Promise<{ task: HarnessTask; created: boolean }>;
+  createTask?(opts: CreateTaskOptions): Promise<{ task: HarnessTask; created: boolean; imagesSavedAsFiles?: string[] }>;
   /** Tasks, newest first; `state` and `metadata` filter. Present with {@link createTask}. */
   listTasks?(opts?: { state?: HarnessTaskState | HarnessTaskState[]; metadata?: Record<string, string>; limit?: number }): Promise<HarnessTask[]>;
   /** One task. Present with {@link createTask}. */
@@ -906,7 +939,7 @@ export interface AgentClient {
    * the run's next turn (the next run's once a done record sealed it). It
    * answers the task's open questions. Present with {@link createTask}.
    */
-  taskInput?(id: string, text: string, opts?: { mode?: 'steer' | 'next' }): Promise<TaskInputResult>;
+  taskInput?(id: string, text: string, opts?: { mode?: 'steer' | 'next'; images?: ChatImage[] }): Promise<TaskInputResult>;
   /** Stop a task's run (or take it out of the queue); input waiting is dropped. Present with {@link createTask}. */
   cancelTaskRun?(id: string): Promise<HarnessTask>;
   /** Archive a task: stopped, records closed, agent disposed; its workspace stays. Present with {@link createTask}. */
@@ -917,6 +950,11 @@ export interface AgentClient {
    * does (reconnect and re-read on `ready`). Present with {@link createTask}.
    */
   taskFeed?(opts?: { signal?: AbortSignal }): AsyncGenerator<HarnessTaskFeedEvent>;
+  listProposals?(): Promise<{ proposals: SkillProposalSummary[]; autoApply: boolean; staged: number }>;
+  getProposal?(id: string): Promise<SkillProposal>;
+  approveProposals?(ids: string[]): Promise<SkillProposal[]>;
+  rejectProposal?(id: string): Promise<SkillProposal>;
+  revertProposal?(id: string): Promise<SkillProposal>;
   /** What became of a text {@link steer} merged. Present with {@link steer}. */
   steerState?(id: string): Promise<SteerState>;
   /**
@@ -1868,12 +1906,20 @@ export function makeAgentClient(params: {
       return `${tasksBase}/${id}`;
     };
     const clean = <T extends { title?: string }>(t: T): T => (t && typeof t.title === 'string' ? { ...t, title: plainText(t.title) } : t);
-    client.createTask = async (opts) => {
-      const r = await doFetch(tasksBase, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(opts) });
+    const taskImages = async (images?: ChatImage[]): Promise<{ images?: Array<{ url: string; filename?: string }> }> => {
+      if (!images?.length) return {};
+      if ((await harnessFeatures())?.task_images !== true && (await harnessFeatures({ refresh: true }))?.task_images !== true) throw new Error('this agent takes no images with a task: update it, or send the images in chat');
+      return { images: images.map((im) => ({ url: imageUrl(im), ...(im.name ? { filename: im.name } : {}) })) };
+    };
+    client.createTask = async ({ images, ...opts }) => {
+      const r = await doFetch(tasksBase, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...opts, ...(await taskImages(images)) }) });
       const text = await r.text();
-      let body: { error?: { code?: string }; task?: HarnessTask } | HarnessTask | undefined;
+      let body: { error?: { code?: string }; task?: HarnessTask } | (HarnessTask & { images_saved_as_files?: string[] }) | undefined;
       try { body = JSON.parse(text); } catch { body = undefined; }
-      if (r.status === 201 && body) return { task: clean(body as HarnessTask), created: true };
+      if (r.status === 201 && body) {
+        const { images_saved_as_files: saved, ...task } = body as HarnessTask & { images_saved_as_files?: string[] };
+        return { task: clean(task as HarnessTask), created: true, ...(Array.isArray(saved) && saved.length ? { imagesSavedAsFiles: saved } : {}) };
+      }
       const taken = body as { error?: { code?: string }; task?: HarnessTask } | undefined;
       if (r.status === 409 && taken?.error?.code === 'id-taken' && taken.task) return { task: clean(taken.task), created: false };
       throw new Error(`createTask: HTTP ${r.status}: ${plainText(text)}`);
@@ -1888,7 +1934,7 @@ export function makeAgentClient(params: {
     };
     client.getTask = async (id) => clean(await getJSON<HarnessTask>('getTask', tid(id)));
     client.taskSteps = async (id, opts) => getJSON<HarnessTaskSteps>('taskSteps', `${tid(id)}/steps${opts?.maxChars !== undefined ? `?max_chars=${opts.maxChars}` : ''}`);
-    client.taskInput = async (id, text, opts = {}) => clean(await postJSON<TaskInputResult>('taskInput', `${tid(id)}/input`, { text, ...(opts.mode ? { mode: opts.mode } : {}) }));
+    client.taskInput = async (id, text, opts = {}) => clean(await postJSON<TaskInputResult>('taskInput', `${tid(id)}/input`, { text, ...(opts.mode ? { mode: opts.mode } : {}), ...(await taskImages(opts.images)) }));
     client.cancelTaskRun = async (id) => clean(await postJSON<HarnessTask>('cancelTaskRun', `${tid(id)}/cancel`));
     client.archiveTask = async (id) => clean(await postJSON<HarnessTask>('archiveTask', `${tid(id)}/archive`));
     client.taskFeed = async function* (opts) {
@@ -1906,6 +1952,26 @@ export function makeAgentClient(params: {
         throw err;
       }
     };
+  }
+
+  const proposalsBase = ownerBase('proposals');
+  if (proposalsBase) {
+    const pid = (id: string): string => {
+      if (!/^p-[a-z0-9]{6,40}$/.test(id)) throw new Error(`not a proposal id: ${plainText(id)}`);
+      return `${proposalsBase}/${id}`;
+    };
+    client.listProposals = async () => {
+      const r = await getJSON<{ data?: SkillProposalSummary[]; auto_apply?: boolean; staged?: number }>('listProposals', proposalsBase);
+      return { proposals: r.data ?? [], autoApply: r.auto_apply === true, staged: r.staged ?? 0 };
+    };
+    client.getProposal = async (id) => getJSON<SkillProposal>('getProposal', pid(id));
+    client.approveProposals = async (ids) => {
+      for (const id of ids) pid(id);
+      if (ids.length === 1) return [await postJSON<SkillProposal>('approveProposals', `${pid(ids[0])}/approve`)];
+      return (await postJSON<{ data?: SkillProposal[] }>('approveProposals', `${proposalsBase}/approve`, { ids })).data ?? [];
+    };
+    client.rejectProposal = async (id) => postJSON<SkillProposal>('rejectProposal', `${pid(id)}/reject`);
+    client.revertProposal = async (id) => postJSON<SkillProposal>('revertProposal', `${pid(id)}/revert`);
   }
 
   const eventsBase = ownerBase('events');

@@ -396,11 +396,19 @@ for await (const d of agent.followTask!(p.id)) process.stdout.write(d);
 await agent.sessions!();                          // owner-chat and the rest, newest first
 await agent.cancelSession!(s.id);                 // stop its running turn
 
+// Skill proposals (0g-harness, kind "proposals"): changes to the agent's skills it
+// drafted from hired work, for the owner to review (0g-harness docs/SKILL_PROPOSALS.md).
+const { proposals, autoApply } = await agent.listProposals!();  // pending, applied, …; autoApply = skillProposalsAutoApply
+await agent.getProposal!(proposals[0].id);        // effect, diff, basis (the hired jobs' outcomes and lessons)
+await agent.approveProposals!([proposals[0].id]); // several apply together: all or none
+await agent.revertProposal!(proposals[0].id);     // the skills it changed, back
+
 // Tasks (0g-harness, kinds "tasks" + "task-feed", zgh's task model): a piece of work
 // in a session and workspace of its own, ending each run with an outcome record.
 const { task, created } = await agent.createTask!({ prompt: 'migrate the db', id: 'task-migrate-1' });  // id taken → created: false
 const t = await agent.getTask!(task.id);          // state: queued | working | idle | needs-input | done | failed | archived; records, outcome
 await agent.taskInput!(task.id, 'use option a');  // answers open questions; steers a working run ({ mode: 'next' }: its next turn)
+await agent.createTask!({ prompt: 'what is wrong here?', images: [{ mediaType: 'image/png', data: b64, name: 'shot.png' }] });  // features.task_images; imagesSavedAsFiles when the model cannot view them
 for await (const e of agent.taskFeed!({ signal })) { /* { type: 'task', task } … { type: 'ready' } … */ }
 await agent.cancelTaskRun!(task.id);              // stop the run; archiveTask() puts it away
 

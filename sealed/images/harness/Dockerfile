@@ -133,7 +133,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o bootstrap . \
 # fails the build.
 FROM debian:13-slim AS harness-package
 ARG NODE_VERSION=24.22.3
-ARG HARNESS_REF=https://codeload.github.com/0gfoundation/0g-harness/tar.gz/1eca1f5de4574aa030c659cee3907324e9f3d6e1
+ARG HARNESS_REF=https://codeload.github.com/0gfoundation/0g-harness/tar.gz/47ed6ab082860d2ce7f5a30f55790d007fa2a285
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl xz-utils python3 make g++ \
  && rm -rf /var/lib/apt/lists/*

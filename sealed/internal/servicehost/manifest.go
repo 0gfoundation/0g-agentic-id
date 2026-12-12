@@ -98,6 +98,9 @@ func (m *Manifest) normalize() (string, error) {
 	if m.AgentData != nil && len(m.AgentData.Kinds()) == 0 {
 		return "", fmt.Errorf("agent_data: grant persona, skills or public_memory")
 	}
+	if m.AgentData != nil && m.AgentData.SkillPlugins && !m.AgentData.Skills {
+		return "", fmt.Errorf("agent_data: skill_plugins needs skills")
+	}
 	if !validID.MatchString(m.ID) {
 		return "", fmt.Errorf("id: use a lowercase service name, up to 32 characters")
 	}

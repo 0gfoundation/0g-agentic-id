@@ -303,7 +303,7 @@ const SET_SEAL = `0x${'5e'.repeat(32)}`;
  * catalog check is skipped by every test that would otherwise reach the live
  * router (they set no onWarn-triggering path or use an unreachable attestor).
  */
-function settingsAttestor(stored, { version = stored ? 4 : 0, writeStatus = 200 } = {}) {
+function settingsAttestor(stored, { version = stored ? 4 : 0, writeStatus = 200, deployment = null } = {}) {
   let posted = null;
   let got = null;
   const server = createServer((req, res) => {
@@ -316,6 +316,7 @@ function settingsAttestor(stored, { version = stored ? 4 : 0, writeStatus = 200 
         res.end(JSON.stringify(o));
       };
       if (req.method === 'GET' && url.pathname === '/config') return json({ chain_rpc: `http://127.0.0.1:${server.address().port}/rpc` });
+      if (req.method === 'GET' && deployment && url.pathname.startsWith('/deployment/')) return json(deployment);
       if (req.method === 'GET' && url.pathname === '/settings') {
         got = { headers: req.headers, sealId: url.searchParams.get('seal_id') };
         return json({ settings: stored, version });
@@ -392,6 +393,30 @@ test('settings: an assignment MERGES onto the stored document and posts it signe
   } finally {
     cap.server.closeAllConnections?.();
     cap.server.close();
+  }
+});
+
+test('settings: a stopped agent takes the change when it starts; a running one the attestor gives no address for is NOT applied', async () => {
+  for (const [deployment, phase, said] of [
+    [{ phase: 'stopped' }, 'stopped', /The agent is stopped: it applies when the agent starts/],
+    [{ phase: 'running' }, null, /NOT applied yet: the attestor did not say where the agent runs — run the same command again/],
+  ]) {
+    const cap = await settingsAttestor({ provider: '0g-compute', model: 'glm-4.6' }, { deployment });
+    try {
+      const env = { AGENTIC_ATTESTOR_URL: `http://127.0.0.1:${cap.server.address().port}`, ...KEY_ENV };
+      const j = await run(['settings', SET_SEAL, 'thinking=high', '--json'], env);
+      assert.equal(j.code, 0, j.stderr);
+      const data = JSON.parse(j.stdout).data;
+      assert.equal(data.phase, phase);
+      assert.equal(data.pushed, false);
+      assert.equal(data.applied, null);
+      const h = await run(['settings', SET_SEAL, 'thinking=low'], env);
+      assert.equal(h.code, 0, h.stderr);
+      assert.match(h.stdout + h.stderr, said);
+    } finally {
+      cap.server.closeAllConnections?.();
+      cap.server.close();
+    }
   }
 });
 
