@@ -269,6 +269,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 	cfg.StatusBinding = report.NewBinding(prov.StatusToken)
 	// SANDBOX_SEAL_KEY is consumed; scrub before any agent process spawns.
 	config.ScrubProvisioningSecrets(cfg.SealKeyBytes)
+	configureStorage(cfg.AttestorURL)
 
 	logger.Logf("")
 	logger.Logf("--- Bootstrap from AgenticID %s (rpc %s, fallback indexer %s) ---",
