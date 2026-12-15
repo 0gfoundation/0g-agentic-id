@@ -188,7 +188,8 @@ func (u *Uploader) planManifest(
 }
 
 // CommitFunds is the seal wallet against a planned commit: its balance, and
-// what the plan's storage submits and update take at the gas price now.
+// what the plan's storage submits (none under 0G Storage v2) and update take
+// at the gas price now.
 func (u *Uploader) CommitFunds(ctx context.Context, p CommitPlan) (WalletFunds, error) {
 	r, ok := u.chain.(FundsReader)
 	if !ok {
@@ -203,7 +204,10 @@ func (u *Uploader) CommitFunds(ctx context.Context, p CommitPlan) (WalletFunds, 
 	if err != nil {
 		return WalletFunds{}, err
 	}
-	gas := int64(p.Uploads) * StorageSubmitGas
+	var gas int64
+	if u.uploadsPayGas() {
+		gas = int64(p.Uploads) * StorageSubmitGas
+	}
 	if p.Send {
 		gas += UpdateGasFor(p.Entries)
 	}

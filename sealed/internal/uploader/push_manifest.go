@@ -152,6 +152,7 @@ func (u *Uploader) pushManifest(
 			RootHash: "0x" + hex.EncodeToString(mRoot[:]),
 			Indexer:  u.indexerURL,
 			Size:     len(mCT),
+			Storage:  u.storageTag,
 		},
 		Encryption: "AES-GCM-256",
 	}

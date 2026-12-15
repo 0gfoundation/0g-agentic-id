@@ -44,8 +44,8 @@ type ChainClient interface {
 
 // StorageClient abstracts the 0g-storage Upload + Download primitives so
 // tests can substitute in-memory blob storage. Production wrapper delegates
-// to the dataplane package (in-process SDK upload; dataplane.Download's read
-// order).
+// to the dataplane package (in-process SDK upload, or the v2 relayer when the
+// attestor advertises 0G Storage v2; dataplane.Download's read order).
 type StorageClient interface {
 	Upload(ctx context.Context, ciphertext []byte) (root [32]byte, err error)
 	Download(ctx context.Context, root [32]byte) ([]byte, error)
@@ -61,9 +61,13 @@ type dataplaneStorage struct {
 	indexerURL string
 	rpcURL     string
 	signer     *ecdsa.PrivateKey
+	v2         *dataplane.V2
 }
 
 func (d *dataplaneStorage) Upload(ctx context.Context, ciphertext []byte) ([32]byte, error) {
+	if d.v2 != nil {
+		return dataplane.UploadV2(ctx, ciphertext, *d.v2, d.signer)
+	}
 	return dataplane.Upload(ctx, ciphertext, d.indexerURL, d.rpcURL, d.signer)
 }
 

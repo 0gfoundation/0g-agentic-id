@@ -42,6 +42,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/chain"
+	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/state"
 )
@@ -63,11 +64,7 @@ type onChainDescription struct {
 	Upstream *upstreamRef `json:"upstream,omitempty"`
 }
 
-type storagePtr struct {
-	RootHash string `json:"root_hash"`
-	Indexer  string `json:"indexer"`
-	Size     int    `json:"size"`
-}
+type storagePtr = dataplane.Pointer
 
 // roleOf returns the role tag inside a JSON-wrapped dataDescription.
 // Falls back to the raw string if the description doesn't parse as JSON
@@ -121,6 +118,7 @@ type Uploader struct {
 	agentSealPub  []byte // 33-byte compressed secp256k1 pubkey
 
 	indexerURL string // recorded into dataDescription.storage_ptr.indexer
+	storageTag string
 
 	// roleLocks serializes Apply's per-role work in case any future code
 	// path invokes Apply outside the single watcher goroutine (today only
@@ -170,13 +168,26 @@ func New(
 		return nil, fmt.Errorf("parse agent_seal_priv: %w", err)
 	}
 	pub := crypto.CompressPubkey(&priv.PublicKey)
+	v2 := dataplane.ActiveV2()
 	storage := &dataplaneStorage{
 		indexerURL: indexerURL,
 		rpcURL:     rpcURL,
 		signer:     priv,
+		v2:         v2,
 	}
-	return newWith(adapter, agent, chainClient, storage, tokenID, agentSealPriv, pub, indexerURL), nil
+	u := newWith(adapter, agent, chainClient, storage, tokenID, agentSealPriv, pub, indexerURL)
+	if v2 != nil {
+		u.useV2(v2.Relayer)
+	}
+	return u, nil
 }
+
+func (u *Uploader) useV2(relayer string) {
+	u.indexerURL = relayer
+	u.storageTag = dataplane.StorageV2
+}
+
+func (u *Uploader) uploadsPayGas() bool { return u.storageTag == "" }
 
 // newWith builds an Uploader from already-validated dependencies. Used by
 // New (production path) and by tests that inject mock chain / storage.
