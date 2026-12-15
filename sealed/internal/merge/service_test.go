@@ -232,11 +232,11 @@ func (w *world) deps() Deps {
 	return Deps{
 		Chain:    fakeChain{w},
 		Attestor: fakeAttestor{w},
-		Blobs: func(_ context.Context, root [32]byte, indexer string) ([]byte, error) {
+		Blobs: func(_ context.Context, root [32]byte, at dataplane.Location) ([]byte, error) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			if indexer != testIdx {
-				return nil, fmt.Errorf("indexer %q", indexer)
+			if at != (dataplane.Location{Indexer: testIdx}) {
+				return nil, fmt.Errorf("location %+v", at)
 			}
 			b, ok := w.blobs[root]
 			if !ok {

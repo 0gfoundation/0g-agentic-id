@@ -94,7 +94,7 @@ RUN V=$(go list -m -f '{{.Version}}' github.com/0gfoundation/0g-storage-client) 
 # Stage 2 — the sealed program and the loader. Only the loader goes into the
 # image; the sealed program is exported and published (see the top of this
 # file), and the loader downloads it by hash.
-FROM golang:1.24-alpine AS bootstrap-builder
+FROM golang:1.25-alpine AS bootstrap-builder
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download

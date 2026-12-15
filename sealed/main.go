@@ -80,9 +80,9 @@ const sealSignSockPath = "/run/seal-sign.sock"
 
 // decryptedEntry is the post-bootstrap representation of one iData
 // chain entry: role tag + dataHash + decrypted plaintext + the role-level
-// data_key + indexer URL used to download it.
+// data_key + where it was downloaded from.
 //
-// DataKey + Indexer are retained because manifest-shape roles need them
+// DataKey + At are retained because manifest-shape roles need them
 // to fetch child entry blobs from 0g-storage with the same crypto key
 // the parent manifest was sealed under.
 type decryptedEntry struct {
@@ -90,7 +90,7 @@ type decryptedEntry struct {
 	DataHash  [32]byte
 	Plaintext []byte
 	DataKey   []byte
-	Indexer   string
+	At        dataplane.Location
 	// ContentHash is sha256(Plaintext) in lowercase hex. Computed once here
 	// at bootstrap so SeedChainSnapshot can record the authoritative "chain
 	// content hash" without re-decrypting later.
@@ -100,11 +100,8 @@ type decryptedEntry struct {
 // storageDescription is the JSON wrapper inside dataDescription that points
 // to the encrypted blob in 0g-storage and tags this entry's role.
 type storageDescription struct {
-	Role       string `json:"role"`
-	StoragePtr struct {
-		Indexer  string `json:"indexer"`
-		RootHash string `json:"root_hash"`
-	} `json:"storage_ptr"`
+	Role       string            `json:"role"`
+	StoragePtr dataplane.Pointer `json:"storage_ptr"`
 }
 
 func main() {
@@ -622,17 +619,18 @@ func decryptEntry(ctx context.Context, idx int, d chain.IntelligentData, sealedK
 		logger.Logf("FAIL bootstrap%s parse dataDescription: %v", tag, err)
 		return decryptedEntry{}, false
 	}
-	indexer := desc.StoragePtr.Indexer
-	if indexer == "" {
-		indexer = fallbackIndexer
-	}
-	if indexer == "" {
+	at := desc.StoragePtr.Location(fallbackIndexer)
+	if at.Indexer == "" && at.Relayer == "" {
 		logger.Logf("FAIL bootstrap%s no indexer (description.storage_ptr.indexer empty and no fallback)", tag)
 		return decryptedEntry{}, false
 	}
-	logger.Logf("bootstrap%s data=%s role=%q indexer=%s", tag, dataHashHex, desc.Role, indexer)
+	if at.Relayer == "" {
+		logger.Logf("bootstrap%s data=%s role=%q indexer=%s", tag, dataHashHex, desc.Role, at.Indexer)
+	} else {
+		logger.Logf("bootstrap%s data=%s role=%q storage=%s relayer=%s indexer=%s", tag, dataHashHex, desc.Role, desc.StoragePtr.Storage, at.Relayer, at.Indexer)
+	}
 
-	blob, err := dataplane.Download(ctx, dataHashHex, indexer)
+	blob, err := dataplane.Download(ctx, dataHashHex, at)
 	if err != nil {
 		logger.Logf("FAIL bootstrap%s download: %v", tag, err)
 		return decryptedEntry{}, false
@@ -655,7 +653,7 @@ func decryptEntry(ctx context.Context, idx int, d chain.IntelligentData, sealedK
 		DataHash:    d.DataHash,
 		Plaintext:   plaintext,
 		DataKey:     dataKey,
-		Indexer:     indexer,
+		At:          at,
 		ContentHash: sha256Hex(plaintext),
 	}, true
 }
@@ -809,7 +807,7 @@ func startAgent(
 			return fmt.Errorf("restore %s: %w", r.Name, err)
 		}
 		if r.Shape == framework.DirectoryManifest && len(entry.Plaintext) > 0 {
-			if err := restoreManifestEntries(ctx, adapter, r.Name, entry.Plaintext, entry.DataKey, entry.Indexer); err != nil {
+			if err := restoreManifestEntries(ctx, adapter, r.Name, entry.Plaintext, entry.DataKey, entry.At); err != nil {
 				return fmt.Errorf("restore manifest entries for %s: %w", r.Name, err)
 			}
 		}
@@ -1668,7 +1666,7 @@ func findEntry(entries []decryptedEntry, role string) *decryptedEntry {
 // content blobs to disk.
 //
 // All child blobs share the parent role's data_key (manifest mode reuses
-// one key across the role's blob set). Indexer URL is the one resolved
+// one key across the role's blob set). The location is the one resolved
 // for the parent entry — manifest child entries don't carry per-entry
 // indexer overrides.
 //
@@ -1680,14 +1678,14 @@ func restoreManifestEntries(
 	role string,
 	manifestPT []byte,
 	dataKey []byte,
-	indexer string,
+	at dataplane.Location,
 ) error {
 	m, err := manifest.Unmarshal(manifestPT)
 	if err != nil {
 		return fmt.Errorf("parse manifest: %w", err)
 	}
 	for _, entry := range m.Entries {
-		pt, err := loadManifestEntry(ctx, entry, dataKey, indexer)
+		pt, err := loadManifestEntry(ctx, entry, dataKey, at)
 		if err != nil {
 			return err
 		}
@@ -1700,12 +1698,12 @@ func restoreManifestEntries(
 
 // loadManifestEntry downloads one manifest entry's blob and decrypts it with
 // its role's data_key.
-func loadManifestEntry(ctx context.Context, entry manifest.Entry, dataKey []byte, indexer string) ([]byte, error) {
+func loadManifestEntry(ctx context.Context, entry manifest.Entry, dataKey []byte, at dataplane.Location) ([]byte, error) {
 	rootHex := entry.StoragePtr.RootHash
 	if rootHex == "" {
 		return nil, fmt.Errorf("entry %q has empty storage_ptr.root_hash", entry.Path)
 	}
-	ct, err := dataplane.Download(ctx, rootHex, indexer)
+	ct, err := dataplane.Download(ctx, rootHex, at)
 	if err != nil {
 		// Storage is outside this sealed version (layered.go).
 		return nil, transient(fmt.Errorf("download entry %q: %w", entry.Path, err))
