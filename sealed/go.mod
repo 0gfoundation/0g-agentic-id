@@ -10,7 +10,8 @@ require (
 	// TestCLISource_Unchanged fails until the new versions of those files
 	// are recorded. This is also the version of the `0g-storage-client` CLI
 	// (downloads) in the image (images/harness): its storage-builder stage
-	// reads it from this file (`go list -m`) and `go install`s the CLI at it.
+	// `go install`s the CLI at its STORAGE_CLIENT_VERSION, which
+	// TestDockerfile_StorageClientMatchesGoMod keeps equal to this require.
 	github.com/0gfoundation/0g-storage-client v1.4.4-testnet.0.20260825201704-bb5675461a96
 	github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client v0.3.1
 	github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common v0.3.1

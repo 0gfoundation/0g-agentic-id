@@ -252,13 +252,14 @@ deliberate:
   (`sealed/defaultmux.go`), so those routes are never served from the process that
   holds the key.
 - That pin is also the CLI's: the image's `storage-builder` stage
-  (`sealed/images/harness/Dockerfile`) reads the version from
-  `sealed/go.mod` (`go list -m`) and `go install`s the CLI at it, so downloads and
+  (`sealed/images/harness/Dockerfile`) `go install`s the CLI at its
+  `STORAGE_CLIENT_VERSION` ARG, and `TestDockerfile_StorageClientMatchesGoMod`
+  fails when that differs from the `sealed/go.mod` require, so downloads and
   uploads always move together (and a rebuilt image no longer picks up whatever
-  upstream `main` is). A `replace` of the module in `go.mod` would split them (the
-  stage would install upstream's CLI while sealed links the replacement), so the
-  stage refuses to build with one, and `TestGoMod_DoesNotReplaceStorageClient`
-  fails. sealed runs the CLI by absolute path
+  upstream `main` is). The stage reads no `go.mod`, so it builds on its own Go. A
+  `replace` of the module in `go.mod` would split them (the stage would install
+  upstream's CLI while sealed links the replacement), and
+  `TestGoMod_DoesNotReplaceStorageClient` fails. sealed runs the CLI by absolute path
   (`/usr/local/bin/0g-storage-client`), not through a `PATH` lookup.
 - The SDK logs through logrus, partly through the logger in its options and partly
   through logrus's package-level logger. sealed gives each upload a logger of its
@@ -320,11 +321,11 @@ deliberate:
   `.../0g-storage-common`, v0.3.1) needs Go 1.25: `sealed/go.mod` says `go 1.25.0`,
   and the sealed program's build stage (`bootstrap-builder` in
   `sealed/images/harness/Dockerfile`) runs `golang:1.25-alpine`. The image's
-  `storage-builder` stage stays on `golang:1.24-alpine` with the base image, and
-  that Go refuses this `go.mod` (`go list -m`: "go.mod requires go >= 1.25.0
-  (running go 1.24.13; GOTOOLCHAIN=local)"), so a full image build from this tree
-  stops at that stage. A sealed version is exported with `--target
-  bootstrap-builder`, which does not run it.
+  `storage-builder` stage stays on `golang:1.24-alpine`, which refuses a `go.mod`
+  that says `go 1.25.0` ("go.mod requires go >= 1.25.0 (running go 1.24.13;
+  GOTOOLCHAIN=local)"), so it reads no `go.mod`: it installs the v1 CLI at its
+  `STORAGE_CLIENT_VERSION` (previous entry), and builds the same CLI binary as
+  before.
 - The v2 relayer client (`relayclient`) imports the SDK's `transfer` package, which
   links grpc; sealed makes no gRPC call. The packages linked into sealed go from 455
   to 545 non-standard ones, and the stripped linux/amd64 binary from 30.7 MB (Go

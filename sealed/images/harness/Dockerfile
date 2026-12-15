@@ -74,22 +74,21 @@
 # the agent's framework from the attestor's GET /config frameworks[]
 # (ATTESTOR_FRAMEWORKS).
 
-# Stage 1 — 0g-storage-client (used by sealed to download intelligent data;
-# uploads run inside the sealed program, through the same client's Go SDK).
-# The CLI is `go install`ed at the SDK version pinned in go.mod (module
-# checksums verified against the Go checksum database), so the image's CLI
-# and the sealed built from the same tree agree. The image keeps its CLI
-# while sealed versions change on top of it: a sealed version that needs
+# Stage 1 — 0g-storage-client (used by sealed to download 0G Storage v1
+# intelligent data; uploads run inside the sealed program, through the same
+# client's Go SDK or the v2 SDK). The CLI is `go install`ed at
+# STORAGE_CLIENT_VERSION (module checksums verified against the Go checksum
+# database), which must equal the 0g-storage-client version sealed's go.mod
+# requires (TestDockerfile_StorageClientMatchesGoMod), so the image's CLI and
+# the sealed built from the same tree agree. The stage reads no go.mod, so it
+# builds on its own Go while sealed builds on another. The image keeps its
+# CLI while sealed versions change on top of it: a sealed version that needs
 # another CLI needs a new image. A `replace` of the module in go.mod would
 # split them (this would install upstream's CLI while sealed links the
-# replacement), so the stage refuses to build with one.
+# replacement); TestGoMod_DoesNotReplaceStorageClient refuses one.
 FROM golang:1.24-alpine AS storage-builder
-WORKDIR /src
-COPY go.mod go.sum ./
-RUN V=$(go list -m -f '{{.Version}}' github.com/0gfoundation/0g-storage-client) \
- && test -n "$V" \
- && test -z "$(go list -m -f '{{if .Replace}}replaced{{end}}' github.com/0gfoundation/0g-storage-client)" \
- && CGO_ENABLED=0 GOBIN=/out go install -ldflags="-s -w" "github.com/0gfoundation/0g-storage-client@$V"
+ARG STORAGE_CLIENT_VERSION=v1.4.4-testnet.0.20260825201704-bb5675461a96
+RUN CGO_ENABLED=0 GOBIN=/out go install -ldflags="-s -w" "github.com/0gfoundation/0g-storage-client@${STORAGE_CLIENT_VERSION}"
 
 # Stage 2 — the sealed program and the loader. Only the loader goes into the
 # image; the sealed program is exported and published (see the top of this
