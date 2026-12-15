@@ -41,7 +41,7 @@ go test ./internal/proxy -run TestServeProof       # one test
 # also need root; run as anyone else they skip and the run still says ok. Run
 # them in a container, as root, both without and with the image's agent
 # account; SEALED_PRIVSEP_TESTS=1 turns any skip of a key branch into a failure:
-docker run --rm -v "$PWD":/src -w /src golang:1.24 \
+docker run --rm -v "$PWD":/src -w /src golang:1.25 \
   sh -c 'SEALED_PRIVSEP_TESTS=1 go test ./... && useradd --system agent && SEALED_PRIVSEP_TESTS=1 go test -count=1 ./...'
 
 # sdk — `npm test` builds, then runs test/*.test.mjs (it also pins the console's and

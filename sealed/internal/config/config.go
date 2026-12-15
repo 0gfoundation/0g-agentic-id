@@ -39,10 +39,11 @@
 // CHAIN_RPC_URL and INDEXER_URL are public and must not embed credentials
 // (an API token in the URL's userinfo, path or query). sealed prints both in
 // its boot log, which the proxy serves without authentication at /log and
-// /log.html. INDEXER_URL is also recorded in each uploaded entry's on-chain
-// dataDescription, and downloads pass it (the indexer recorded on chain, or
-// this fallback) to the 0g-storage-client CLI as a command-line argument,
-// which every process in the container can read through /proc/<pid>/cmdline.
+// /log.html. INDEXER_URL is also recorded in each on-chain dataDescription
+// sealed uploads to 0G Storage v1, and v1 downloads pass it (the indexer
+// recorded on chain, or this fallback) to the 0g-storage-client CLI as a
+// command-line argument, which every process in the container can read
+// through /proc/<pid>/cmdline.
 // The attestor forwards them from ATTESTOR_CHAIN_RPC (which it also serves
 // in GET /config) and ATTESTOR_STORAGE_INDEXER (which it also records on
 // chain at mint).
