@@ -269,7 +269,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 	cfg.StatusBinding = report.NewBinding(prov.StatusToken)
 	// SANDBOX_SEAL_KEY is consumed; scrub before any agent process spawns.
 	config.ScrubProvisioningSecrets(cfg.SealKeyBytes)
-	configureStorage(cfg.AttestorURL)
+	storage := configureStorage(cfg.AttestorURL)
 
 	logger.Logf("")
 	logger.Logf("--- Bootstrap from AgenticID %s (rpc %s, fallback indexer %s) ---",
@@ -385,7 +385,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		currentStatus.SupervisorFailed("supervisor exhausted retries: " + err.Error())
 		statusReports.Soon()
 	}
-	if err := startAgent(cfg, adapter, agent, res, agentSealPriv, prov.Settings, credRT, credValues, credStore, sealedProxy, onFailed, statusReports, lr); err != nil {
+	if err := startAgent(cfg, adapter, agent, res, agentSealPriv, prov.Settings, credRT, credValues, credStore, sealedProxy, onFailed, statusReports, lr, storage); err != nil {
 		logger.Logf("FAIL agent: %v", err)
 		// Recorded, so a later report (a recovery, a model key retry) does
 		// not read "running" past it.
@@ -684,6 +684,7 @@ func startAgent(
 	onFailed func(err error),
 	statusReports *statusReporter,
 	lr *layeredRuntime,
+	storage *storageChoice,
 ) error {
 	apiKey := cfg.APIKey // LEGACY(model-key): the key handed over at create/reset
 	publicURL := cfg.PublicURL
@@ -994,6 +995,7 @@ func startAgent(
 	if err != nil {
 		return fmt.Errorf("init uploader: %w", err)
 	}
+	upload.SetStorageSource(storage.current)
 	if pc, ok := any(adapter).(framework.PlaintextCommitter); ok && pc.CommitsPlaintext() {
 		upload.SetPlaintextCommitments(true)
 	}

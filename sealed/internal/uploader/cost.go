@@ -41,6 +41,7 @@ func UpdateGasFor(entries int) int64 {
 // may mint the data key of a role new on chain, which ApplyWith would mint
 // the same way (resolveKey).
 func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit) (CommitPlan, error) {
+	u.refreshStorage(ctx)
 	chainEntries, err := u.chain.IntelligentDatasOf(ctx, u.tokenID)
 	if err != nil {
 		return CommitPlan{}, fmt.Errorf("uploader.PlanCommit: read chain entries: %w", err)

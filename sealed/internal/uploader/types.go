@@ -64,6 +64,8 @@ type dataplaneStorage struct {
 	v2         *dataplane.V2
 }
 
+func (d *dataplaneStorage) useV2(v dataplane.V2) { d.v2 = &v }
+
 func (d *dataplaneStorage) Upload(ctx context.Context, ciphertext []byte) ([32]byte, error) {
 	if d.v2 != nil {
 		return dataplane.UploadV2(ctx, ciphertext, *d.v2, d.signer)

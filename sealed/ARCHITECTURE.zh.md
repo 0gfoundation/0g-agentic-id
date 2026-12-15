@@ -76,7 +76,8 @@ Phase 1  provision        GET /provision（generation、certificate_required）�
                               agent 就没有，解密失败只记日志丢弃、不致命）
                           然后 scrub SEAL_BOOT_TICKET / SANDBOX_SEAL_KEY / SANDBOX_SEAL_ATTESTATION / API_KEY;
                           GET /config:给出 storage_v2 → 0G Storage v2,否则 v1
-                          (试三次;读不到 → v1)
+                          (试三次;读不到 → v1;在 v1 上时，提交前再读，
+                          最多 10 分钟一次)
                           ↓
 Phase 2  chain bootstrap  WaitForMint(sealId) → agentId
                           IntelligentDatasOf(agentId) → []IntelligentData
@@ -226,8 +227,8 @@ sealed/
 ├── defaultmux.go                 init 时替换 http.DefaultServeMux，丢掉被链接进来的库
 │                                 在上面注册的 /debug 路由
 ├── legacy_migration.go           LEGACY(framework-migration)：转换绑定在退役框架上的 agent（§1）
-├── storage.go                    Phase 2 之前从 attestor 的 GET /config 读 storage_v2：
-│                                 用 0G Storage v2 还是 v1（§5）
+├── storage.go                    Phase 2 之前从 attestor 的 GET /config 读 storage_v2，
+│                                 在 v1 上时提交前再读：用 0G Storage v2 还是 v1（§5）
 ├── cmd/loader/                   加载器，镜像的 PID 1（§1）
 ├── internal/
 │   ├── config/                   env 解析、运行参数
@@ -486,8 +487,10 @@ pushManifest(role, plaintext, dataKey, oldChainEntry):
 ### 0G Storage v1 与 v2
 
 agent 写哪种存储由 attestor 决定：它的 `GET /config` 给不给 `storage_v2`
-（`{"relayer", "chain_id", "payouts"}`）。sealed 在 Phase 2 之前读一次
-（`storage.go`，试三次）；没给或读不到，就用 v1。
+（`{"relayer", "chain_id", "payouts"}`）。sealed 在 Phase 2 之前读
+（`storage.go`，试三次）；没给或读不到，就用 v1。在 v1 上时，每次提交前
+（`uploader.ApplyWith`、`uploader.PlanCommit`）再读，最多 10 分钟一次；一旦给出
+v2 就改用 v2：此后读和上传都走 v2，直到进程结束。已经在 v2 上的进程不会回到 v1。
 
 - **指针**（`dataplane.Pointer`）。v1 条目的 `dataDescription.storage_ptr` 是
   `{"root_hash", "indexer", "size"}`；v2 条目的是 `{"root_hash": "0x<v2 data hash>",

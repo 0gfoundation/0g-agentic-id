@@ -33,6 +33,7 @@
 package uploader
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -120,6 +121,8 @@ type Uploader struct {
 	indexerURL string // recorded into dataDescription.storage_ptr.indexer
 	storageTag string
 
+	storageSource func(context.Context) *dataplane.V2
+
 	// roleLocks serializes Apply's per-role work in case any future code
 	// path invokes Apply outside the single watcher goroutine (today only
 	// the watcher tick fires it, so contention is theoretical — the locks
@@ -168,23 +171,35 @@ func New(
 		return nil, fmt.Errorf("parse agent_seal_priv: %w", err)
 	}
 	pub := crypto.CompressPubkey(&priv.PublicKey)
-	v2 := dataplane.ActiveV2()
 	storage := &dataplaneStorage{
 		indexerURL: indexerURL,
 		rpcURL:     rpcURL,
 		signer:     priv,
-		v2:         v2,
 	}
 	u := newWith(adapter, agent, chainClient, storage, tokenID, agentSealPriv, pub, indexerURL)
-	if v2 != nil {
-		u.useV2(v2.Relayer)
+	if v2 := dataplane.ActiveV2(); v2 != nil {
+		u.useV2(*v2)
 	}
 	return u, nil
 }
 
-func (u *Uploader) useV2(relayer string) {
-	u.indexerURL = relayer
+func (u *Uploader) SetStorageSource(f func(context.Context) *dataplane.V2) { u.storageSource = f }
+
+func (u *Uploader) useV2(v dataplane.V2) {
+	u.indexerURL = v.Relayer
 	u.storageTag = dataplane.StorageV2
+	if s, ok := u.storage.(interface{ useV2(dataplane.V2) }); ok {
+		s.useV2(v)
+	}
+}
+
+func (u *Uploader) refreshStorage(ctx context.Context) {
+	if !u.uploadsPayGas() || u.storageSource == nil {
+		return
+	}
+	if v2 := u.storageSource(ctx); v2 != nil {
+		u.useV2(*v2)
+	}
 }
 
 func (u *Uploader) uploadsPayGas() bool { return u.storageTag == "" }

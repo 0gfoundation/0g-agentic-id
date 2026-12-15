@@ -90,7 +90,8 @@ Phase 1  provision        GET /provision (generation, certificate_required) →
                               dropped rather than fatal)
                           then scrub SEAL_BOOT_TICKET / SANDBOX_SEAL_KEY / SANDBOX_SEAL_ATTESTATION / API_KEY;
                           GET /config: storage_v2 advertised → 0G Storage v2, else v1
-                          (three tries; unread → v1)
+                          (three tries; unread → v1; on v1, read again before a
+                          commit at most every 10 min)
                           ↓
 Phase 2  chain bootstrap  WaitForMint(sealId) → agentId
                           IntelligentDatasOf(agentId) → []IntelligentData
@@ -288,8 +289,8 @@ sealed/
 │                                 linked libraries register on it
 ├── legacy_migration.go           LEGACY(framework-migration): converts an agent bound to a retired
 │                                 framework (§1)
-├── storage.go                    reads storage_v2 from the attestor's GET /config before Phase 2:
-│                                 0G Storage v2 or v1 (§5)
+├── storage.go                    reads storage_v2 from the attestor's GET /config before Phase 2,
+│                                 and again on v1 before a commit: 0G Storage v2 or v1 (§5)
 ├── cmd/loader/                   the loader, PID 1 of the image (§1)
 ├── internal/
 │   ├── config/                   env parsing, runtime parameters
@@ -568,8 +569,11 @@ Reusing StoragePtrs is the performance-critical step: an unchanged 5MB skill sho
 
 The attestor decides which storage an agent writes: its `GET /config` names
 `storage_v2` (`{"relayer", "chain_id", "payouts"}`) or not. sealed reads it
-once, before Phase 2 (`storage.go`, three tries); absent or unreadable, sealed
-stays on v1.
+before Phase 2 (`storage.go`, three tries); absent or unreadable, sealed is on
+v1. On v1 it reads it again before a commit (`uploader.ApplyWith`,
+`uploader.PlanCommit`), at most once every 10 minutes, and moves to v2 once it
+is advertised: reads and uploads use v2 from then on, for the rest of the
+process. A process on v2 does not go back to v1.
 
 - **Pointer** (`dataplane.Pointer`). A v1 entry's
   `dataDescription.storage_ptr` is `{"root_hash", "indexer", "size"}`; a v2
