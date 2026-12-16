@@ -287,7 +287,7 @@ func (s *Server) translateBearer(r *http.Request) bool {
 	if !found {
 		return false
 	}
-	if s.delegationBearerRecord(strings.TrimSpace(token)) != nil {
+	if s.delegationBearerRecord(r.Context(), strings.TrimSpace(token)) != nil {
 		own := s.adapterOwnerToken(r.Context())
 		if own == "" {
 			return false
@@ -577,10 +577,10 @@ func (s *Server) verifyOwnerSig(w http.ResponseWriter, r *http.Request, tag, sea
 }
 
 type signedBy struct {
-	now      int64
-	owner    string
-	signer   string
-	operator bool
+	now        int64
+	owner      string
+	signer     string
+	operator   bool
 	delegation *delegation.Record
 }
 
@@ -778,7 +778,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 
 	var envelope map[string]any
 	if by.delegation != nil {
-		token := s.mintDelegationBearer(by.delegation, by.now)
+		token := s.mintDelegationBearer(by.delegation, by.owner, by.now)
 		if token == "" {
 			http.Error(w, "mint delegation bearer: no entropy", http.StatusInternalServerError)
 			return

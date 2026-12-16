@@ -101,11 +101,19 @@ func (s *Server) verifyDelegation(w http.ResponseWriter, r *http.Request, tag, s
 type delegationBearer struct {
 	recordID  common.Hash
 	kind      string
+	owner     string
 	issuedAt  int64
 	expiresAt int64
 }
 
-func (s *Server) mintDelegationBearer(record *delegation.Record, now int64) string {
+func (s *Server) delegationBearerLive(now int64, b delegationBearer) bool {
+	if b.expiresAt != 0 && b.expiresAt <= now {
+		return false
+	}
+	return !s.delegationRevoked(&delegation.Record{ID: b.recordID, Kind: b.kind, IssuedAt: b.issuedAt, ExpiresAt: b.expiresAt})
+}
+
+func (s *Server) mintDelegationBearer(record *delegation.Record, owner string, now int64) string {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return ""
@@ -115,9 +123,15 @@ func (s *Server) mintDelegationBearer(record *delegation.Record, now int64) stri
 	if s.delegationBearers == nil {
 		s.delegationBearers = map[string]delegationBearer{}
 	}
+	for t, b := range s.delegationBearers {
+		if !s.delegationBearerLive(now, b) {
+			delete(s.delegationBearers, t)
+		}
+	}
 	s.delegationBearers[token] = delegationBearer{
 		recordID:  record.ID,
 		kind:      record.Kind,
+		owner:     owner,
 		issuedAt:  record.IssuedAt,
 		expiresAt: record.ExpiresAt,
 	}
@@ -125,7 +139,7 @@ func (s *Server) mintDelegationBearer(record *delegation.Record, now int64) stri
 	return token
 }
 
-func (s *Server) delegationBearerRecord(token string) *delegation.Record {
+func (s *Server) delegationBearerRecord(ctx context.Context, token string) *delegation.Record {
 	s.delegationBearerMu.Lock()
 	b, ok := s.delegationBearers[token]
 	s.delegationBearerMu.Unlock()
@@ -133,14 +147,14 @@ func (s *Server) delegationBearerRecord(token string) *delegation.Record {
 		return nil
 	}
 	now := time.Now().Unix()
-	if b.expiresAt != 0 && b.expiresAt <= now {
+	if !s.delegationBearerLive(now, b) {
 		return nil
 	}
-	record := &delegation.Record{ID: b.recordID, Kind: b.kind, IssuedAt: b.issuedAt, ExpiresAt: b.expiresAt}
-	if s.delegationRevoked(record) {
+	owner, ok := s.resolveOwner(ctx, b.owner)
+	if !ok || !strings.EqualFold(owner, b.owner) {
 		return nil
 	}
-	return record
+	return &delegation.Record{ID: b.recordID, Kind: b.kind, IssuedAt: b.issuedAt, ExpiresAt: b.expiresAt}
 }
 
 func (s *Server) adapterOwnerToken(ctx context.Context) string {
