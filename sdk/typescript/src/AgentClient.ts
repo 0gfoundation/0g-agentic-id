@@ -1169,7 +1169,7 @@ export function makeAgentClient(params: {
   routes: AgentRoute[];
   token?: string;
   reauth?: () => Promise<string>;
-  logAuth?: () => Promise<{ message: string; signature: string }>;
+  logAuth?: () => Promise<{ message: string; signature: string; headers?: Record<string, string> }>;
   /** Address that will redeem serve-proofs from this handle's responses. Sent
    *  as X-Client-Address so the TEE binds each proof to this redeemer (front-run
    *  protection). Omit for anonymous calls (proofs come back unredeemable). */
@@ -2079,9 +2079,9 @@ export function makeAgentClient(params: {
   if (params.logAuth) {
     const logAuth = params.logAuth;
     client.logs = async (opts) => {
-      const { message, signature } = await logAuth();
+      const { message, signature, headers: extra } = await logAuth();
       const r = await fetch(`${base}/log/agent`, {
-        headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature },
+        headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...extra },
         signal: AbortSignal.timeout(30_000),
       });
       if (!r.ok) throw new Error(`logs: HTTP ${r.status}: ${plainText(await r.text())}`);

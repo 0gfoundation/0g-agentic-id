@@ -4,6 +4,7 @@
  * internal per-contract clients. Constructed once; passed to each sub-client.
  */
 
+import { getAddress } from 'viem';
 import {
   createPublicClient,
   createWalletClient,
@@ -15,6 +16,7 @@ import {
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { ZERO_G_TESTNET, RPC_URL, type ContractAddresses } from './constants';
+import { parseDelegationRecord, type DelegationRecord } from './Delegations';
 
 /** A stored credential set's place in order, and its EIP-712 digest. */
 export interface CredentialMarkRecord {
@@ -80,6 +82,20 @@ export interface AgenticIDConfig {
     record(key: string, mark: CredentialMarkRecord): void | Promise<void>;
     where?: string;
   };
+  /**
+   * Act through a browser login instead of the wallet: the `session`
+   * delegation record the owner signed once (docs/delegations.md), its
+   * signature, and the holder key the browser generated (kept there; the
+   * SDK turns it into the request signer). Day-to-day calls are then signed
+   * by the record's holder with the two `X-Delegation-*` headers riding
+   * along. Money and ownership still need `account`/`walletClient`: those
+   * refuse while only a delegation is held.
+   */
+  delegation?: {
+    record: DelegationRecord;
+    signature: `0x${string}`;
+    holderKey: `0x${string}`;
+  };
 }
 
 /** The slice of the attestor's GET /config the SDK auto-configures from. */
@@ -106,8 +122,18 @@ export interface AttestorPublicConfig {
 }
 
 /** Resolved context shared by the internal clients. */
+/** The delegation a client acts through, resolved: record, the owner's
+ * signature over it, and the holder key as a viem account. */
+export interface DelegationCtx {
+  record: DelegationRecord;
+  signature: `0x${string}`;
+  account: Account;
+}
+
 export interface Ctx {
   publicClient: PublicClient;
+  /** Present when the client acts through a session login (browser). */
+  delegation?: DelegationCtx;
   walletClient?: WalletClient;
   account?: Account;
   chain: Chain;
@@ -165,12 +191,23 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
     return cfgPromise;
   };
 
+  let delegation: DelegationCtx | undefined;
+  if (config.delegation) {
+    const record = parseDelegationRecord(config.delegation.record);
+    const holder = privateKeyToAccount(config.delegation.holderKey);
+    if (getAddress(holder.address) !== getAddress(record.holder)) {
+      throw new Error("delegation: the holder key does not match the record's holder address");
+    }
+    delegation = { record, signature: config.delegation.signature, account: holder };
+  }
+
   return {
     chain,
     addresses: config.addresses,
     attestorUrl: config.attestorUrl,
     walletClient,
     account,
+    delegation,
     componentAppIds: config.componentAppIds ?? DEFAULT_COMPONENT_APP_IDS,
     componentAppIdsExplicit: config.componentAppIds !== undefined,
     attestorConfig,
@@ -182,8 +219,33 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
 
 /** Guard used by write methods. */
 export function requireWallet(ctx: Ctx): { walletClient: WalletClient; account: Account } {
-  if (!ctx.walletClient || !ctx.account) {
-    throw new Error('a walletClient + account are required for write operations');
+  if (ctx.walletClient && ctx.account) {
+    return { walletClient: ctx.walletClient, account: ctx.account };
   }
-  return { walletClient: ctx.walletClient, account: ctx.account };
+  if (ctx.delegation) {
+    throw new Error(
+      'money and ownership never delegate: this call needs the owner\'s wallet — connect it (account/walletClient), or sign out of the login',
+    );
+  }
+  throw new Error('a walletClient + account are required for write operations');
+}
+
+/** The signer for an owner-authorized REQUEST (X-Auth headers, sandbox
+ *  envelope): the wallet when one is connected, else the delegation's holder
+ *  key — a login signs exactly like the owner does, with the record riding
+ *  the request's delegation headers. */
+export function requireRequestSigner(ctx: Ctx): { walletClient: WalletClient; account: Account } {
+  if (ctx.walletClient && ctx.account) {
+    return { walletClient: ctx.walletClient, account: ctx.account };
+  }
+  if (ctx.delegation) {
+    const account = ctx.delegation.account;
+    const walletClient = {
+      signMessage: ({ message }: { message: string }) => account.signMessage!({ message }),
+      signTypedData: (args: { domain: unknown; types: unknown; primaryType: string; message: unknown }) =>
+        account.signTypedData!(args as Parameters<NonNullable<Account['signTypedData']>>[0]),
+    } as unknown as WalletClient;
+    return { walletClient, account };
+  }
+  throw new Error('a walletClient + account (or a delegation login) are required for this request');
 }

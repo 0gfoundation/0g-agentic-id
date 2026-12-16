@@ -62,6 +62,8 @@ export {
   DELEGATION_DOMAIN_VERSION,
   DELEGATION_KINDS,
   DELEGATION_REFUSALS,
+  DELEGATION_RECORD_HEADER,
+  DELEGATION_SIGNATURE_HEADER,
   SESSION_MAX_SECONDS,
   SESSION_PRESET,
   ISSUED_AT_MAX_FUTURE_SECONDS,
@@ -71,6 +73,9 @@ export {
   delegationDigest,
   delegationFromOperatorGrant,
   parseDelegationRecord,
+  parseDelegationRecordB64,
+  delegationRecordWireB64,
+  delegationHeaders,
   checkDelegation,
   checkDelegationRules,
   verifyDelegationSignature,
@@ -78,6 +83,7 @@ export {
 export type {
   DelegationRecord, DelegationDomain, DelegationKind, DelegationRefusal, DelegationVerdict,
 } from './Delegations';
+export * from './DelegationLogin';
 // Sealed secret env (issue #166): the inference key sealed to the agent's
 // agentSeal key instead of riding the signed envelope in clear.
 export { SECRET_ENV_SCHEME, SECRET_ENV_VAR, SecretEnvRefusedError, sealSecretEnv } from './secretEnv';

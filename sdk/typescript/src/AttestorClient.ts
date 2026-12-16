@@ -10,7 +10,8 @@
 
 import type { Address } from 'viem';
 import { getAddress, hexToBytes, isAddress, keccak256 } from 'viem';
-import { requireWallet, type Ctx, type AttestorPublicConfig } from './context';
+import { delegationHeaders } from './Delegations';
+import { requireWallet, requireRequestSigner, type Ctx, type AttestorPublicConfig } from './context';
 import { listInferenceProviders, ProviderRegistryClient, routeHash, registrySigningMessage, acceptedRegistryDigest, validateProvider, type InferenceProvider, type ProviderRegistrySnapshot } from './Providers';
 import { SDK_VERSION } from './constants';
 import {
@@ -390,6 +391,7 @@ export class AttestorClient {
         'X-Wallet-Address': env.wallet_address,
         'X-Signed-Message': env.signed_message_b64,
         'X-Wallet-Signature': env.wallet_signature,
+        ...delegationHeaders(this.ctx.delegation),
       },
       signal: AbortSignal.timeout(10_000),
     });
@@ -445,7 +447,7 @@ export class AttestorClient {
     ttlSec: number,
     agenticBinding?: RuntimeBinding,
   ) {
-    const { walletClient, account } = requireWallet(this.ctx);
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     // Provider binding (0g-sandbox#93, anti cross-provider replay): inserted
     // between payload and resource_id (alphabetical), omitted when unknown —
     // the omitted form keeps the legacy byte layout.
@@ -627,6 +629,10 @@ export class AttestorClient {
   }
 
   private async runtimeAuthority(sealId: `0x${string}`): Promise<RuntimeAuthority> {
+    // A login acts AS the owner (the record names the owner; the attestor
+    // checks it per request), so the operator state and its local identity
+    // comparisons do not apply: authority is the record's owner.
+    if (this.ctx.delegation && !this.ctx.walletClient) return { owner: this.ctx.delegation.record.owner };
     const { account } = requireWallet(this.ctx);
     let state: OperatorState;
     try {
@@ -1322,7 +1328,7 @@ export class AttestorClient {
     const path = op === 'reset' ? '/reset' : `/${op}`;
     const res = await fetch(`${this.baseUrl()}${path}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...delegationHeaders(this.ctx.delegation) },
       // A create names the framework the new container runs, which the
       // attestor records on the agent's row: an agent recorded on a retired
       // framework is converted at this boot (from an attestor before 0.6.0
@@ -1361,12 +1367,12 @@ export class AttestorClient {
    * Requires a wallet.
    */
   async getSettings(sealId: `0x${string}`): Promise<{ settings: SettingsDoc | null; version: number }> {
-    const { walletClient, account } = requireWallet(this.ctx);
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     const seal = sealId.toLowerCase() as `0x${string}`;
     const message = settingsAuthMessage(seal, Math.floor(Date.now() / 1000), 0);
     const signature = await walletClient.signMessage({ account, message });
     const res = await fetch(`${this.baseUrl()}/settings?seal_id=${seal}`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
@@ -1420,7 +1426,7 @@ export class AttestorClient {
     baseVersion: number;
     onWarn?: (warning: string) => void;
   }): Promise<{ version: number }> {
-    const { walletClient, account } = requireWallet(this.ctx);
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     // The container refuses any other level (Go settings.Levels, compared
     // case-insensitively); storing one would only fail the live push and
     // then reach the next boot.
@@ -1460,6 +1466,7 @@ export class AttestorClient {
         'content-type': 'application/json',
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
+        ...delegationHeaders(this.ctx.delegation),
       },
       // Hand-assembled so the `settings` member is byte-for-byte the string
       // that was hashed. `JSON.stringify({seal_id, settings})` would re-encode
