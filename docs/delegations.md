@@ -96,6 +96,14 @@ tests all load it, so the three encodings and the three checks cannot drift.
 The signing keys are not in the file: each key is keccak256 of its role label,
 so the signatures can be regenerated deterministically.
 
+The `wire` section of the same file pins the attestor's delegation endpoints:
+for `GET /delegations`, owner-signed and holder-signed `POST /delegations/revoke`,
+`POST /delegations/revoke-sessions` and `GET /delegations/revoked`, the exact
+`X-Auth-Message` format, the request body, the response and one fixed signed
+request per route made with the vector keys. The attestor's route tests send
+those exact requests, so sealed and the SDK implement against the examples and
+a route change without a section change fails the attestor's tests.
+
 ## Reading a 0.6.3 operator grant
 
 A stored `AgenticID.Operator.v2` grant directive reads as a `kind: operator`
@@ -153,7 +161,10 @@ signature) and revocations in its own tables, like the rest of its state.
 by that record's own holder (a holder may revoke itself; revoking another
 record needs the owner). `POST /delegations/revoke-sessions` is
 owner-signed and refuses every `session` record of that owner issued before
-the call, seen or not. `GET /delegations/revoked?owner=&since=` returns the
+the call, seen or not; its timestamp must be strictly later than the last
+`revoke-sessions` request accepted for that owner (also kept across a
+restart), so a captured request cannot be replayed to sign the owner out
+again. `GET /delegations/revoked?owner=&since=` returns the
 revoked ids and the session cutoff for the heartbeat pull. Revocations and
 the cutoff survive a restart.
 

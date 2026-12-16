@@ -13,7 +13,27 @@ use serde_json::json;
 
 const AUTH_WINDOW_SECS: i64 = 300;
 
-pub fn routes() -> Router<AppState> {
+thread_local! {
+    static MOCK_NOW: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn freeze_now(ts: i64) {
+    MOCK_NOW.with(|now| now.set(ts));
+}
+
+fn now_unix() -> i64 {
+    #[cfg(test)]
+    {
+        let mocked = MOCK_NOW.with(std::cell::Cell::get);
+        if mocked != 0 {
+            return mocked;
+        }
+    }
+    Utc::now().timestamp()
+}
+
+pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/", get(list))
         .route("/revoke", post(revoke))
@@ -62,7 +82,7 @@ fn header_parts(headers: &HeaderMap) -> ApiResult<(String, Vec<u8>)> {
 }
 
 fn fresh(timestamp: i64) -> ApiResult<()> {
-    if (Utc::now().timestamp() - timestamp).abs() > AUTH_WINDOW_SECS {
+    if (now_unix() - timestamp).abs() > AUTH_WINDOW_SECS {
         return Err(ApiError::unauthorized(
             "stale or future X-Auth-Message timestamp",
         ));
@@ -119,7 +139,7 @@ async fn authorize_listing(state: &AppState, headers: &HeaderMap, owner: Address
         signer,
         owner,
         "status",
-        Utc::now().timestamp(),
+        now_unix(),
         |id| id == record.id && revoked,
     )
     .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
@@ -131,7 +151,7 @@ async fn authorize_listing(state: &AppState, headers: &HeaderMap, owner: Address
     Ok(())
 }
 
-async fn list(
+pub(crate) async fn list(
     State(state): State<AppState>,
     Query(p): Query<OwnerParams>,
     headers: HeaderMap,
@@ -142,7 +162,7 @@ async fn list(
         .map_err(|_| ApiError::bad_request("owner must be 0x-prefixed 20-byte hex"))?;
     authorize_listing(&state, &headers, owner).await?;
     let rows = state.delegations.list_by_owner(owner).await?;
-    let states = delegation_states(rows, Utc::now().timestamp());
+    let states = delegation_states(rows, now_unix());
     Ok(Json(json!({
         "owner": format!("{owner:#x}"),
         "delegations": states,
@@ -168,7 +188,7 @@ fn parse_revoke_message(msg: &str) -> ApiResult<(Address, B256, i64)> {
     Ok((owner, id, ts))
 }
 
-async fn revoke(
+pub(crate) async fn revoke(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<RevokeRequest>,
@@ -217,7 +237,7 @@ async fn revoke(
     ))
 }
 
-async fn revoke_sessions(
+pub(crate) async fn revoke_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<RevokeSessionsRequest>,
@@ -256,8 +276,11 @@ async fn revoke_sessions(
             "this sign-out request was already accepted; sign a fresh one",
         ));
     }
-    state.delegations.record_revoke_sessions_request(owner, ts).await?;
-    let cutoff = Utc::now().timestamp();
+    state
+        .delegations
+        .record_revoke_sessions_request(owner, ts)
+        .await?;
+    let cutoff = now_unix();
     state.delegations.set_session_cutoff(owner, cutoff).await?;
     tracing::info!(%owner, cutoff, "every session record issued before the cutoff is refused");
     Ok(Json(
@@ -265,7 +288,7 @@ async fn revoke_sessions(
     ))
 }
 
-async fn revoked(
+pub(crate) async fn revoked(
     State(state): State<AppState>,
     Query(p): Query<RevokedParams>,
 ) -> ApiResult<Json<serde_json::Value>> {

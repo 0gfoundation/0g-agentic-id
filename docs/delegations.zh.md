@@ -83,6 +83,13 @@ SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一
 加载它，三边的编码与校验因此不会漂移。签名的私钥不写入文件：每个密钥都是其角色
 标签的 keccak256，签名可确定性重生成。
 
+同一文件的 `wire` 一节固定 attestor 的授权端点：对 `GET /delegations`、属主签名
+与持有者签名的 `POST /delegations/revoke`、`POST /delegations/revoke-sessions`、
+`GET /delegations/revoked`，逐一给出确切的 `X-Auth-Message` 格式、请求体、
+响应示例，以及用向量密钥签出的一个固定请求。attestor 的路由测试就发送这些
+请求本身，因此 sealed 与 SDK 按示例对接；改了路由而不改这一节，attestor 的
+测试会失败。
+
 ## 读取 0.6.3 操作者授权
 
 已存储的 `AgenticID.Operator.v2` 指令可读取为其唯一 agent 的 `kind: operator`
@@ -132,7 +139,9 @@ attestor 状态一样存在自己的表里。`GET /delegations?owner=0x…`
 `status` 的持有者签名。`POST /delegations/revoke` 撤销一个 id：属主签名，
 或由该记录自身的持有者签名（持有者可撤销自己；撤销他人记录需属主）。
 `POST /delegations/revoke-sessions` 仅属主签名，拒绝该属主在调用时刻之前签发
-的一切 `session` 记录，无论 attestor 是否见过。`GET /delegations/revoked?owner=&since=`
+的一切 `session` 记录，无论 attestor 是否见过；其时间戳必须严格晚于该属主上一次
+被接受的 `revoke-sessions` 请求的时间戳（同样跨重启保存），截获的请求因此无法
+重放来再次登出属主。`GET /delegations/revoked?owner=&since=`
 返回撤销的 id 与 session 截断点，供心跳拉取。撤销与截断点在重启后仍然生效。
 
 消息为 EIP-191，300 秒窗口：`0GDelegations:<owner>:<ts>`（列表）、

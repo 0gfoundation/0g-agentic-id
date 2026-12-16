@@ -82,8 +82,7 @@ pub trait DelegationRepo: Send + Sync {
     async fn session_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>>;
     async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()>;
     async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>>;
-    async fn record_revoke_sessions_request(&self, owner: Address, ts: i64)
-    -> anyhow::Result<()>;
+    async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()>;
     async fn is_revoked(
         &self,
         owner: Address,
