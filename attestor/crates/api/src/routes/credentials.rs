@@ -28,10 +28,12 @@ use attestor_shared::auth::credentials::{
     validate_document, verify_writeback, Document, Expect, Writeback, CREDENTIALS_DOMAIN,
     MAX_DOCUMENT_BYTES,
 };
-use attestor_shared::auth::operator::{route, RuntimeAuthorizationError};
-use attestor_shared::credentials_repo::StoredCredentials;
+use attestor_shared::auth::operator::{route, Permission, RuntimeAuthorizationError};
 use attestor_shared::auth::settings::settings_digest_hex;
-use attestor_shared::notify::{expiry_notice, pending_notice, valid_email};
+use attestor_shared::credentials_repo::StoredCredentials;
+use attestor_shared::notify::{
+    expiry_notice, operator_pending_notice, pending_notice, valid_email,
+};
 use attestor_shared::sandbox::eip191_digest;
 use attestor_shared::{Deployment, SealId};
 use axum::body::Bytes;
@@ -169,6 +171,15 @@ pub(crate) async fn active_credentials_operator(
     d: &Deployment,
     owner: Address,
 ) -> ApiResult<Option<Address>> {
+    active_operator(state, d, owner, route::CREDENTIALS).await
+}
+
+pub(crate) async fn active_operator(
+    state: &AppState,
+    d: &Deployment,
+    owner: Address,
+    permission: Permission,
+) -> ApiResult<Option<Address>> {
     if d.agent_id.is_none() {
         return Ok(None);
     }
@@ -183,7 +194,7 @@ pub(crate) async fn active_credentials_operator(
     )
     .await
     {
-        Ok(grant) => Ok(grant.permits(route::CREDENTIALS).then_some(grant.operator)),
+        Ok(grant) => Ok(grant.permits(permission).then_some(grant.operator)),
         Err(RuntimeAuthorizationError::Denied(_)) => Ok(None),
         Err(error) => Err(super::lifecycle_auth::runtime_authorization_error(error)),
     }
@@ -538,8 +549,9 @@ pub async fn handle_notify_post(
     ))
 }
 
-/// After a status report: tell the owner when the agent's pending count
-/// rose (at most once per cooldown per agent). Best effort and off the
+/// After a status report: tell the owner, and the operator whose grant lists
+/// `credentials`, when the agent's pending count rose (at most once per
+/// cooldown per agent). Best effort and off the
 /// report's path; a failure is logged, never retried here (the next report
 /// claims again while the count stays above what was notified).
 pub fn notify_pending(state: &AppState, seal_id: SealId) {
@@ -561,16 +573,29 @@ pub fn notify_pending(state: &AppState, seal_id: SealId) {
         let Ok(owner) = live_owner(&state, &d).await else {
             return;
         };
-        let Ok(Some(to)) = state.credentials.notify_address(owner).await else {
-            return;
-        };
         let agent = d
             .agent_id
             .map(|a| a.to_string())
             .unwrap_or_else(|| format!("{seal_id:#x}"));
-        let (subject, text) = pending_notice(&agent, pending);
-        if let Err(e) = notify.notifier.send(&to, &subject, &text).await {
-            tracing::warn!(seal_id = ?seal_id, error = %e, "pending notification not sent");
+        if let Ok(Some(to)) = state.credentials.notify_address(owner).await {
+            let (subject, text) = pending_notice(&agent, pending);
+            if let Err(e) = notify.notifier.send(&to, &subject, &text).await {
+                tracing::warn!(seal_id = ?seal_id, error = %e, "pending notification not sent");
+            }
+        }
+        let operator = match active_credentials_operator(&state, &d, owner).await {
+            Ok(Some(operator)) => operator,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(seal_id = ?seal_id, error = %e.message, "pending notification: operator grant unreadable; the operator is not told");
+                return;
+            }
+        };
+        if let Ok(Some(to)) = state.credentials.notify_address(operator).await {
+            let (subject, text) = operator_pending_notice(&agent, pending);
+            if let Err(e) = notify.notifier.send(&to, &subject, &text).await {
+                tracing::warn!(seal_id = ?seal_id, error = %e, "operator pending notification not sent");
+            }
         }
     });
 }
@@ -578,10 +603,11 @@ pub fn notify_pending(state: &AppState, seal_id: SealId) {
 /// How far ahead an owner is reminded that a credential expires.
 const EXPIRY_NOTICE_SECS: i64 = 7 * 24 * 3600;
 
-/// Remind owners of credentials that expire within a week: once per entry,
-/// set version and expiry; only sets of the current ownership, only to the
-/// agent's live owner, and only once the owner has an address (a reminder
-/// not sent is not spent). Returns how many were sent.
+/// Remind each holder of its credentials that expire within a week: once per
+/// entry, set version and expiry; only sets of the current ownership, the
+/// owner's while it is the live owner, the operator's while its grant lists
+/// `credentials`, and only once the holder has an address (a reminder not
+/// sent is not spent). Returns how many were sent.
 pub async fn remind_expiring(state: &AppState) -> anyhow::Result<usize> {
     let Some(notify) = state.notify.clone() else {
         return Ok(0);
@@ -599,10 +625,20 @@ pub async fn remind_expiring(state: &AppState) -> anyhow::Result<usize> {
         let Some(d) = state.deployments.get(seal_id).await? else {
             continue;
         };
-        if set.holder != set.owner || live_owner(state, &d).await.ok() != Some(set.owner) {
+        if live_owner(state, &d).await.ok() != Some(set.owner) {
             continue;
         }
-        let Some(to) = state.credentials.notify_address(set.owner).await? else {
+        let held_by_operator = set.holder != set.owner;
+        if held_by_operator
+            && active_credentials_operator(state, &d, set.owner)
+                .await
+                .ok()
+                .flatten()
+                != Some(set.holder)
+        {
+            continue;
+        }
+        let Some(to) = state.credentials.notify_address(set.holder).await? else {
             continue;
         };
         let agent = d
@@ -612,7 +648,12 @@ pub async fn remind_expiring(state: &AppState) -> anyhow::Result<usize> {
         for (name, at) in soon {
             if !state
                 .credentials
-                .claim_reminder(seal_id, &name, set.version, at)
+                .claim_reminder(
+                    seal_id,
+                    &reminder_key(set.holder, held_by_operator, &name),
+                    set.version,
+                    at,
+                )
                 .await?
             {
                 continue;
@@ -627,6 +668,13 @@ pub async fn remind_expiring(state: &AppState) -> anyhow::Result<usize> {
         }
     }
     Ok(sent)
+}
+
+fn reminder_key(holder: Address, held_by_operator: bool, name: &str) -> String {
+    match held_by_operator {
+        true => format!("{holder:#x}/{name}"),
+        false => name.to_string(),
+    }
 }
 
 /// `(name, expires_at)` of every definition in a stored document that has
@@ -1533,7 +1581,15 @@ mod tests {
             "gone": def("gone", now - 60),
         }});
         s.creds
-            .put(s.seal_id, s.owner.address(), s.owner.address(), 0, 0, doc, json!({}))
+            .put(
+                s.seal_id,
+                s.owner.address(),
+                s.owner.address(),
+                0,
+                0,
+                doc,
+                json!({}),
+            )
             .await
             .unwrap();
         // No address yet: nothing sent, and nothing spent.
@@ -1549,5 +1605,138 @@ mod tests {
             sent[0].1.contains("credential soon")
                 && sent[0].2.contains("0g-agentdna cred 7 set soon")
         );
+    }
+
+    #[tokio::test]
+    async fn an_operator_with_credentials_hears_of_pending_requests_too() {
+        let s = setup();
+        let operator = PrivateKeySigner::random();
+        s.creds
+            .set_notify_address(operator.address(), Some("op@example.org"))
+            .await
+            .unwrap();
+        appoint(&s, 0, &operator, &["start", "stop", "session"]).await;
+        s.creds.set_pending(s.seal_id, 1).await.unwrap();
+        notify_pending(&s.state, s.seal_id);
+        settle().await;
+        assert!(s.sent.sent.lock().unwrap().is_empty());
+
+        appoint(&s, 1, &operator, &["credentials"]).await;
+        s.creds.set_pending(s.seal_id, 0).await.unwrap();
+        s.creds.set_pending(s.seal_id, 2).await.unwrap();
+        notify_pending(&s.state, s.seal_id);
+        settle().await;
+        {
+            let sent = s.sent.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].0, "op@example.org");
+            assert!(sent[0].2.contains("as its operator") && sent[0].2.contains("cred 7 pending"));
+        }
+
+        s.creds
+            .set_notify_address(s.owner.address(), Some("owner@example.org"))
+            .await
+            .unwrap();
+        s.creds.set_pending(s.seal_id, 0).await.unwrap();
+        s.creds.set_pending(s.seal_id, 1).await.unwrap();
+        notify_pending(&s.state, s.seal_id);
+        settle().await;
+        {
+            let sent = s.sent.sent.lock().unwrap();
+            let to: Vec<&str> = sent[1..].iter().map(|m| m.0.as_str()).collect();
+            assert_eq!(to, ["owner@example.org", "op@example.org"]);
+        }
+
+        let revoke = crate::routes::operator::test_support::v2_directive(
+            &s.state,
+            s.seal_id,
+            s.owner.address(),
+            2,
+            None,
+            &[],
+        )
+        .await;
+        crate::routes::operator::test_support::put_signed(&s.state, s.seal_id, &s.owner, &revoke)
+            .await
+            .unwrap();
+        s.creds.set_pending(s.seal_id, 0).await.unwrap();
+        s.creds.set_pending(s.seal_id, 1).await.unwrap();
+        notify_pending(&s.state, s.seal_id);
+        settle().await;
+        let sent = s.sent.sent.lock().unwrap();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[3].0, "owner@example.org");
+    }
+
+    #[tokio::test]
+    async fn each_holder_is_reminded_of_its_own_expiring_credentials() {
+        let s = setup();
+        let operator = PrivateKeySigner::random();
+        appoint(&s, 0, &operator, &["credentials"]).await;
+        let at = Utc::now().timestamp() + 3 * 86400;
+        let def = |name: &str| {
+            b64e(&serde_json::to_vec(&json!({"v":1,"name":name,"expires_at":at})).unwrap())
+        };
+        s.creds
+            .put(
+                s.seal_id,
+                s.owner.address(),
+                s.owner.address(),
+                0,
+                0,
+                json!({"defs": {"key": def("key")}}),
+                json!({}),
+            )
+            .await
+            .unwrap();
+        s.creds
+            .put(
+                s.seal_id,
+                operator.address(),
+                s.owner.address(),
+                0,
+                0,
+                json!({"defs": {"key": def("key")}}),
+                json!({}),
+            )
+            .await
+            .unwrap();
+        s.creds
+            .set_notify_address(s.owner.address(), Some("owner@example.org"))
+            .await
+            .unwrap();
+        s.creds
+            .set_notify_address(operator.address(), Some("op@example.org"))
+            .await
+            .unwrap();
+        assert_eq!(remind_expiring(&s.state).await.unwrap(), 2);
+        assert_eq!(remind_expiring(&s.state).await.unwrap(), 0);
+        {
+            let mut to: Vec<String> = s
+                .sent
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|m| m.0.clone())
+                .collect();
+            to.sort();
+            assert_eq!(to, ["op@example.org", "owner@example.org"]);
+        }
+
+        appoint(&s, 1, &operator, &["start"]).await;
+        s.creds
+            .put(
+                s.seal_id,
+                operator.address(),
+                s.owner.address(),
+                0,
+                1,
+                json!({"defs": {"key": def("key"), "other": def("other")}}),
+                json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(remind_expiring(&s.state).await.unwrap(), 0);
     }
 }

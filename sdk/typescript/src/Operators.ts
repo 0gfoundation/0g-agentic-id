@@ -15,12 +15,6 @@ export const OPERATOR_PERMISSIONS = [
 
 export type OperatorPermission = typeof OPERATOR_PERMISSIONS[number];
 
-export const OPERATOR_PRESETS: Readonly<Record<'runtime' | 'onDemand' | 'full', readonly OperatorPermission[]>> = Object.freeze({
-  runtime: Object.freeze(['start', 'stop'] as OperatorPermission[]),
-  onDemand: Object.freeze(['start', 'stop', 'recreate', 'retry', 'status', 'session'] as OperatorPermission[]),
-  full: Object.freeze([...OPERATOR_PERMISSIONS] as OperatorPermission[]),
-});
-
 const KNOWN = new Set<string>(OPERATOR_PERMISSIONS);
 
 export function isOperatorPermission(name: unknown): name is OperatorPermission {
@@ -94,9 +88,8 @@ export interface OperatorOptions {
   /** Unix seconds; omitted/0 means until replaced or revoked. */
   expiresAt?: number;
   /**
-   * What the operator may do, each name from {@link OPERATOR_PERMISSIONS} once
-   * (or a preset from {@link OPERATOR_PRESETS}). Omitted: start and stop, plus
-   * recreate with `allowRecreate`.
+   * What the operator may do, each name from {@link OPERATOR_PERMISSIONS} once.
+   * Omitted: start and stop, plus recreate with `allowRecreate`.
    */
   permissions?: readonly OperatorPermission[];
   allowRecreate?: boolean;

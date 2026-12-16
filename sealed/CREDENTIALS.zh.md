@@ -216,7 +216,7 @@ agent 上的 owner 路由（`/_seal/*`，经 `:8080`）使用 `X-Auth-Message` /
 | `GET` / `POST /credentials` | `AgenticID.Credentials.v1:0x<seal>:<ts>:<base version>[:<sha256(body)>]` | 读取 / 比较并交换写入签名者自己的凭据集（写入的凭据集必须由请求的签名者签名）；写入时保留仍在凭据集中、带 `writeback: true` 的条目的写回。owner 读取时还会返回 `others`：当前 operator 授权以 `credentials` 指定 operator 时，operator 的凭据集 |
 | `POST /credentials/writeback` | agentSeal 签名（见上文） | `{seal_id, name, holder, writeback}`，只接受当前启动的容器 |
 | `GET /credentials/pending` | `AgenticID.CredentialsPending.v1:<owner>:<ts>` | 签名者名下所有 agent，以及当前 operator 授权以 `credentials` 指定签名者的所有 agent 的待办数量 |
-| `GET` / `POST /credentials/notify` | `AgenticID.CredentialsNotify.v1:<owner>:<ts>[:<sha256(body)>]` | owner 的通知地址（只属于 owner） |
+| `GET` / `POST /credentials/notify` | `AgenticID.CredentialsNotify.v1:<地址>:<ts>[:<sha256(body)>]` | 签名钱包自己的通知地址：owner 的，或 operator 为它运行的 agent 登记的（`attestor/OPERATORS.zh.md`） |
 
 `/provision` 在每次启动时交给容器 `{document, owner_epoch, others}`，用 ECIES 加密给容器：`document` 是 owner 的凭据集，`others` 是当前 operator 授权以 `credentials` 指定的 operator 的凭据集，各自带写回。状态上报（`StatusReport.v3`）带待办数量，即所有持有人的待办总数；数量上升时，attestor 给 owner 的地址发邮件（每个 agent 在 `ATTESTOR_NOTIFY_COOLDOWN_SECONDS` 内最多一封），只写明是哪个 agent、有几条，不包含 agent 写的内容。每小时检查一次，在 owner 凭据集里的条目到 `expires_at` 前一周提醒 owner。
 

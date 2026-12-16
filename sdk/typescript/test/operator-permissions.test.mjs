@@ -16,7 +16,7 @@ process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), 'opperm-xdg-'));
 const {
   AgentDNA, AttestorClient, CredentialsApi, CredentialsUnverifiedError, credentialSetTypes, inputOf,
   CREDENTIALS_DOMAIN_NAME, CREDENTIALS_DOMAIN_VERSION,
-  OPERATOR_DOMAIN, OPERATOR_DOMAIN_V1, OPERATOR_PERMISSIONS, OPERATOR_PRESETS,
+  OPERATOR_DOMAIN, OPERATOR_DOMAIN_V1, OPERATOR_PERMISSIONS,
   isOperatorPermission, operatorPermissions, v1OperatorPermissions, verifyOperatorGrant,
 } = await import('../dist/index.js');
 const { agentCardView, operatorGrantText, operatorRunsText } = await import('../dist/cli/commands/interactive.js');
@@ -59,17 +59,6 @@ test('permission names and domains equal the shared table', () => {
     ...Object.values(TABLE.sealed_tags), ...Object.values(TABLE.sealed_signatures), ...Object.values(TABLE.attestor_routes),
   ]) assert.ok(isOperatorPermission(p), `${p} is a permission`);
   for (const route of TABLE.owner_only) assert.equal(isOperatorPermission(route), false);
-});
-
-test('presets are explicit lists of table names; full is all of them', () => {
-  for (const [name, list] of Object.entries(OPERATOR_PRESETS)) {
-    for (const p of list) assert.ok(TABLE.permissions.includes(p), `${name}: ${p}`);
-    assert.deepEqual(operatorPermissions(list), [...list], `${name} is in table order without duplicates`);
-    assert.ok(Object.isFrozen(list));
-  }
-  assert.deepEqual([...OPERATOR_PRESETS.runtime], ['start', 'stop']);
-  assert.deepEqual([...OPERATOR_PRESETS.onDemand], ['start', 'stop', 'recreate', 'retry', 'status', 'session']);
-  assert.deepEqual([...OPERATOR_PRESETS.full], TABLE.permissions);
 });
 
 test('permission lists: unknown names, duplicates and an empty list are refused; order is the table\'s', () => {
@@ -164,10 +153,10 @@ async function attestor(t, initial = {}) {
     storeSet: (document, holder = OWNER.address) => { slots.set(holder.toLowerCase(), { version: document.set.version, owner_epoch: document.set.owner_epoch, document }); } };
 }
 
-test('setOperator signs the exact v2 bytes: a preset written out, default start/stop, revoke with an empty list', async (t) => {
+test('setOperator signs the exact v2 bytes: the list written out, default start/stop, revoke with an empty list', async (t) => {
   const f = await attestor(t);
   const c = f.client(OWNER);
-  await c.setOperator(SEAL, OPERATOR.address, { permissions: OPERATOR_PRESETS.onDemand });
+  await c.setOperator(SEAL, OPERATOR.address, { permissions: ['start', 'stop', 'recreate', 'retry', 'status', 'session'] });
   const message = Buffer.from(f.puts[0].signed_message_b64, 'base64').toString();
   const issued = JSON.parse(message).issued_at;
   assert.equal(message, JSON.stringify({
@@ -210,7 +199,7 @@ test('an attestor without permission lists gets a v1 grant when the list fits on
   const f = await attestor(t, { legacy: true });
   const c = f.client(OWNER);
   await c.setOperator(SEAL, OPERATOR.address);
-  await c.setOperator(SEAL, OPERATOR.address, { permissions: OPERATOR_PRESETS.runtime });
+  await c.setOperator(SEAL, OPERATOR.address, { permissions: ['start', 'stop'] });
   await c.setOperator(SEAL, OPERATOR.address, { allowRecreate: true });
   await c.setOperator(SEAL, OPERATOR.address, { permissions: ['recreate', 'stop', 'start'] });
   await c.revokeOperator(SEAL);
@@ -226,7 +215,7 @@ test('an attestor without permission lists gets a v1 grant when the list fits on
   ]);
   for (const p of f.puts) assert.equal(await recoverMessageAddress({ message: Buffer.from(p.signed_message_b64, 'base64').toString(), signature: p.signature }), OWNER.address);
   const before = f.signed.length;
-  for (const permissions of [OPERATOR_PRESETS.onDemand, ['start'], ['start', 'stop', 'credentials']]) {
+  for (const permissions of [['start', 'stop', 'recreate', 'retry', 'status', 'session'], ['start'], ['start', 'stop', 'credentials']]) {
     await assert.rejects(c.setOperator(SEAL, OPERATOR.address, { permissions }), /predates operator permission lists/);
   }
   assert.equal(f.signed.length, before, 'nothing signed for a list v1 cannot carry');
@@ -482,7 +471,7 @@ test('the CLI states the permissions the owner granted its operator', () => {
   const op = '0x1234567890abcdef1234567890abcdef12345678';
   assert.equal(agentCardView({ agentId: '1', phase: 'running', card, operator: op, operatorPermissions: ['start', 'stop'] }).money,
     'agent wallet 0 OG · sandbox paid by operator 0x1234…5678 (start, stop)');
-  assert.equal(agentCardView({ agentId: '1', phase: 'running', card, operator: op, operatorPermissions: OPERATOR_PRESETS.full }).money,
+  assert.equal(agentCardView({ agentId: '1', phase: 'running', card, operator: op, operatorPermissions: OPERATOR_PERMISSIONS }).money,
     'agent wallet 0 OG · sandbox paid by operator 0x1234…5678 (all permissions)');
   assert.equal(operatorGrantText([]), 'none');
   const text = operatorRunsText('7', op, ['start', 'stop', 'settings', 'credentials']);

@@ -4,7 +4,9 @@
 
 NFT owner 可以为已铸造的 agent 指定一个 operator，并授予它一组权限。operator
 用自己的钱包创建、充值、acknowledge 和控制沙盒，并执行权限所列的 owner 操作。
-NFT 所有权和授权本身仍由 owner 掌握，不需要修改 sandbox 协议或合约。
+授予全部权限时，operator 在链下能做 owner 对这个 agent 做的一切，唯独拿不走 owner
+的凭据：可以让 agent 使用，但不能读取、修改或批准交出。NFT 所有权、克隆、授权本身、
+owner 的通知地址和所有合约调用仍由 owner 掌握。不需要修改 sandbox 协议或合约。
 参见 [SDK 使用流程](../sdk/typescript/OPERATORS.zh.md)。
 
 ## 权限
@@ -34,8 +36,11 @@ token：在 agent 内部，operator 在 harness 提供的每个路由上都以 o
 凭据集并列，只有它自己能改。它碰不到 owner 的凭据集：operator 不能读取、修改、批准交出
 或引用 owner 的条目（`sealed/CREDENTIALS.zh.md`，持有人）。
 
-不可委托：`PUT /operator`、`POST /clone`、`GET` / `POST /credentials/notify`，
-以及所有 AgenticID 合约调用（包括转让）。表外的名字无法签进授权。
+不可委托：`PUT /operator`、`POST /clone`，以及所有 AgenticID 合约调用（包括转让）。
+表外的名字无法签进授权。`GET` / `POST /credentials/notify` 只设置签名钱包自己的地址，
+不能替别人签：operator 登记自己的地址后，与 owner 一样收到它能处理的提醒：授权列有
+`credentials` 时，agent 的待处理凭据请求（数目是整个 agent 的，含 owner 的请求）；
+它自己的凭据到期前一周；授权列有 `recreate` 时，要求迁移该 agent 的版本发布。
 
 每处 owner 签名检查只做一个判断（`authorize_delegate`，
 `crates/shared/src/auth/operator.rs`）：签名者是实时 NFT owner；或者签名者是当前

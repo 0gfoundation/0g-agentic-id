@@ -50,7 +50,7 @@ export { ReputationClient, MAX_ABS_FEEDBACK_VALUE } from './ReputationClient';
 export { AttestorClient, CLONE_DOMAIN, CLONE_CONTRACT_DOMAIN, DEPLOY_DOMAIN, b64encode } from './AttestorClient';
 export type { CloneParams, DeployParams, IDataInput, DeployCloneResponse } from './AttestorClient';
 export {
-  OPERATOR_DOMAIN, OPERATOR_DOMAIN_V1, OPERATOR_PERMISSIONS, OPERATOR_PRESETS, OperatorConflictError, OperatorCheckpointSupersededError,
+  OPERATOR_DOMAIN, OPERATOR_DOMAIN_V1, OPERATOR_PERMISSIONS, OperatorConflictError, OperatorCheckpointSupersededError,
   isOperatorPermission, operatorPermissions, v1AllowRecreate, v1OperatorPermissions, verifyOperatorGrant,
 } from './Operators';
 export type {

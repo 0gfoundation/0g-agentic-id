@@ -6,8 +6,10 @@ NFT owner 可以为一个 agent 指定一个 operator，由它提供沙盒并支
 授予的权限代为操作这个 agent。operator 使用自己的钱包创建沙盒、向自己的 provider
 余额充值、acknowledge provider，签名的内容与 owner 完全相同：同样的沙盒 envelope、
 `X-Auth-Message` 头和 EIP-712 文档。owner 签一次授权，就可以让 operator 在任务到来时
-唤醒 agent、推进任务、完成后停掉沙盒，此后无需 owner 再签名。NFT、克隆、operator
-授权本身以及所有合约调用仍归 owner。这不需要修改 sandbox 协议，也不授予 NFT approval
+唤醒 agent、推进任务、完成后停掉沙盒，此后无需 owner 再签名。授予全部权限时，
+operator 在链下能做 owner 对这个 agent 做的一切，唯独拿不走 owner 的凭据：可以让
+agent 使用，但不能读取、修改或批准交出。NFT、克隆、operator 授权本身、owner 的通知
+地址以及所有合约调用仍归 owner。这不需要修改 sandbox 协议，也不授予 NFT approval
 或全局管理员权限。
 
 ## 权限
@@ -37,20 +39,21 @@ agent 当作 owner 所写的记忆。
 owner 的并列，只有它自己能改。operator 读不到、改不了、不能批准交出、也不能引用
 owner 的条目（见 [Credential set 与值](#credential-set-与值)）。
 
-不可委托：`PUT /operator`、`POST /clone`、`GET` / `POST /credentials/notify`，以及
-所有 AgenticID 合约调用（包括转移）。它们不在列表中，任何授权都无法包含。
+不可委托：`PUT /operator`、`POST /clone`，以及所有 AgenticID 合约调用（包括转移）。
+它们不在列表中，任何授权都无法包含。`credentials.setNotifyAddress` 设置签名钱包自己的
+地址：operator 登记自己的地址后，与 owner 一样收到它能处理的提醒：授权列有
+`credentials` 时，agent 的待处理凭据请求（数目是整个 agent 的，含 owner 的请求）；
+它自己的凭据到期前一周；授权列有 `recreate` 时，要求迁移该 agent 的版本发布。
 
-SDK 以 `OPERATOR_PERMISSIONS` 导出这些名称，并以 `OPERATOR_PRESETS` 导出三个预设：
-`runtime`（`start`、`stop`）、`onDemand`（`start`、`stop`、`recreate`、`retry`、
-`status`、`session`）和 `full`（全部十一项）。预设只是客户端的便利写法：签名的
-始终是逐项写出、按表中顺序排列的列表，没有通配符。未知名称、重复名称或空列表在
+SDK 以 `OPERATOR_PERMISSIONS` 导出这些名称。签名的是逐项写出、按表中顺序排列的列表，
+没有通配符。未知名称、重复名称或空列表在
 签名前即被拒绝，attestor 也会以 HTTP 400 拒绝。不传 `permissions` 时，授权列出
 `start` 和 `stop`，`allowRecreate: true` 时再加上 `recreate`。
 
 ## Owner 配置与 operator 托管
 
 ```ts
-import { AgentDNA, OPERATOR_PRESETS } from '@0gfoundation/0g-agentdna';
+import { AgentDNA } from '@0gfoundation/0g-agentdna';
 import { parseEther } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
@@ -68,12 +71,15 @@ const { sealId, agentId } = await owner.agent.deploy(
 const { version } = await owner.agent.getSettings(sealId);
 await owner.agent.setSettings(sealId, { provider: '0g-compute', model: modelName }, { baseVersion: version });
 await owner.credentials.setModelKey(sealId, '0g-compute', inferenceKey, { push: false });
-await owner.agent.setOperator(sealId, operatorAccount.address, { permissions: OPERATOR_PRESETS.onDemand });
+await owner.agent.setOperator(sealId, operatorAccount.address, {
+  permissions: ['start', 'stop', 'recreate', 'retry', 'status', 'session'],
+});
 
 // operator 使用自己的 acknowledgement 和预充值余额提供计算资源。
 const operatorAck = await operator.ack();
 if (operatorAck) await operator.waitForTransaction(operatorAck);
 await operator.waitForTransaction(await operator.deposit({ amountWei: parseEther('0.5') }));
+await operator.credentials.setNotifyAddress('ops@example.org'); // 收到它能处理的提醒
 await operator.agent.start(sealId); // 首次 provision，使用 owner 存储的 settings 和 credentials
 const agent = await operator.agent.client(agentId); // `session`：operator 签 /_seal/auth，拿到 agent 的 owner token
 await agent.chat?.([{ role: 'user', content: 'the task' }]);

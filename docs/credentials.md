@@ -72,7 +72,7 @@ The agent can ask for three things: a value handed over, a new credential (namin
   - Later.
 - **Unanswered means no.** A request lapses after 72 hours, and does not survive a restart of the agent's container; the agent asks again.
 - **Email.**
-  - The owner registers one address for the wallet with `cred notify <email>`; it covers every agent the wallet owns.
+  - The owner registers one address for the wallet with `cred notify <email>`; it covers every agent the wallet owns. An operator registers its own the same way and is emailed about the agents it runs ([runtime operators](../attestor/OPERATORS.md)).
   - When requests wait, the attestor emails the agent's number, the count and the command to run. A week before an entry expires, it sends a reminder.
   - The platform writes the email in a fixed form. The agent cannot touch it and never learns the address.
 

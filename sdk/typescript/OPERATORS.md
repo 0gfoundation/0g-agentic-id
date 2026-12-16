@@ -9,7 +9,10 @@ balance, acknowledges the provider and signs exactly what the owner would sign:
 the same sandbox envelopes, `X-Auth-Message` headers and EIP-712 documents.
 With one grant the owner can let an operator wake the agent when a task
 arrives, drive the task and stop the sandbox afterwards, without signing
-anything further. The NFT, cloning, the operator grant itself and every
+anything further. With every permission the operator does off-chain what the
+owner does with the agent, except take the owner's credentials: it can have the
+agent use them, never read, change or approve the reveal of them. The NFT,
+cloning, the operator grant itself, the owner's notification address and every
 contract call remain the owner's. No sandbox protocol change, NFT approval or
 global administrator role is required.
 
@@ -43,15 +46,17 @@ owner's, which only it can change. The operator never
 reads, changes, approves the reveal of or refers to the owner's entries
 ([Credential sets and values](#credential-sets-and-values)).
 
-Never delegable: `PUT /operator`, `POST /clone`, `GET` / `POST /credentials/notify`
-and every AgenticID contract call, transfer included. These are not on the
-list, so no grant can carry them.
+Never delegable: `PUT /operator`, `POST /clone` and every AgenticID contract
+call, transfer included. These are not on the list, so no grant can carry them.
+`credentials.setNotifyAddress` sets the signing wallet's own address: an
+operator registers its own and, beside the owner, is emailed what it can act
+on: the agent's pending credential requests while its grant lists
+`credentials` (the agent's count, the owner's requests included), its own
+credentials a week before they expire, and releases that ask to move the agent
+while its grant lists `recreate`.
 
-The SDK exports the names as `OPERATOR_PERMISSIONS` and three presets as
-`OPERATOR_PRESETS`: `runtime` (`start`, `stop`), `onDemand` (`start`, `stop`,
-`recreate`, `retry`, `status`, `session`) and `full` (all eleven). A preset is a
-client convenience: what is signed is always the list written out, in table
-order. There is no wildcard. An unknown name, a duplicate or an empty list is
+The SDK exports the names as `OPERATOR_PERMISSIONS`. What is signed is the
+list written out, in table order. There is no wildcard. An unknown name, a duplicate or an empty list is
 refused before anything is signed, and the attestor refuses it with HTTP 400.
 Without `permissions`, a grant lists `start` and `stop`, plus `recreate` with
 `allowRecreate: true`.
@@ -59,7 +64,7 @@ Without `permissions`, a grant lists `start` and `stop`, plus `recreate` with
 ## Owner setup and operator hosting
 
 ```ts
-import { AgentDNA, OPERATOR_PRESETS } from '@0gfoundation/0g-agentdna';
+import { AgentDNA } from '@0gfoundation/0g-agentdna';
 import { parseEther } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
@@ -77,12 +82,15 @@ const { sealId, agentId } = await owner.agent.deploy(
 const { version } = await owner.agent.getSettings(sealId);
 await owner.agent.setSettings(sealId, { provider: '0g-compute', model: modelName }, { baseVersion: version });
 await owner.credentials.setModelKey(sealId, '0g-compute', inferenceKey, { push: false });
-await owner.agent.setOperator(sealId, operatorAccount.address, { permissions: OPERATOR_PRESETS.onDemand });
+await owner.agent.setOperator(sealId, operatorAccount.address, {
+  permissions: ['start', 'stop', 'recreate', 'retry', 'status', 'session'],
+});
 
 // The operator supplies compute, using its own acknowledgement and balance.
 const operatorAck = await operator.ack();
 if (operatorAck) await operator.waitForTransaction(operatorAck);
 await operator.waitForTransaction(await operator.deposit({ amountWei: parseEther('0.5') }));
+await operator.credentials.setNotifyAddress('ops@example.org'); // emailed about what it can act on
 await operator.agent.start(sealId); // first provision; uses the owner's stored settings and credentials
 const agent = await operator.agent.client(agentId); // `session`: the operator signs /_seal/auth and gets the agent's owner token
 await agent.chat?.([{ role: 'user', content: 'the task' }]);

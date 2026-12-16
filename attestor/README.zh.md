@@ -263,7 +263,7 @@ cargo run -p attestor-indexer# 第三个终端
 
 ### 生命周期
 
-NFT owner 可以指定一个 operator，并在一份签名授权中授予它一组权限。operator 创建、付费并控制自己的 sandbox；下表每处 owner 签名检查也接受持有相应权限的 operator（这里是 `start`、`stop`、`recreate`、`retry`、`status`、`settings`、`credentials`；`session`、`logs`、`merge` 在 sealed 中）。`PUT /operator`、`POST /clone`、`/credentials/notify` 和合约调用只限 owner。参见 [运行委托 API](./OPERATORS.zh.md) 和 [SDK 使用流程](../sdk/typescript/OPERATORS.zh.md)。
+NFT owner 可以指定一个 operator，并在一份签名授权中授予它一组权限。operator 创建、付费并控制自己的 sandbox；下表每处 owner 签名检查也接受持有相应权限的 operator（这里是 `start`、`stop`、`recreate`、`retry`、`status`、`settings`、`credentials`；`session`、`logs`、`merge` 在 sealed 中）。`PUT /operator`、`POST /clone` 和合约调用只限 owner；`/credentials/notify` 设置签名钱包自己的地址，operator 也可以设置自己的。参见 [运行委托 API](./OPERATORS.zh.md) 和 [SDK 使用流程](../sdk/typescript/OPERATORS.zh.md)。
 
 | 路径 | 干什么 | 鉴权 |
 |---|---|---|
@@ -276,7 +276,7 @@ NFT owner 可以指定一个 operator，并在一份签名授权中授予它一�
 | `GET /credentials?seal_id=0x…` | 持有人读取自己的凭据集（定义；值只以加密给 agent 的密文出现）、写回，以及下一个凭据集要签的所有权纪元。凭据集按持有人分开存储：owner，以及持有 `credentials` 的 operator；owner 读取时还返回 `others`，即当前授权以 `credentials` 指定 operator 时它的凭据集。见 `sealed/CREDENTIALS.zh.md` | owner 对 `AgenticID.Credentials.v1:0x<sealId>:<ts>:0` 的 EIP-191 签名，校验到**链上实时 owner**；mint 之前校验到部署记录里的 owner（mint 给到的地址）；或持有 `credentials` 的 operator 对同一消息的签名 |
 | `POST /credentials` | 持有人存入自己的新凭据集（由请求签名者签的 EIP-712 `CredentialSet`，这里校验：agent、纪元、版本、每个定义和值的 hash）。按该持有人的版本号比较并交换（409 带 `version`、`owner_epoch`）；新凭据集里仍带 `writeback: true` 的条目，其写回一并保留（只有仍绑定同一个值或登录时，sealed 开机才使用它） | owner 对 `AgenticID.Credentials.v1:0x<sealId>:<ts>:<base version>:<请求体 sha256>` 的 EIP-191 签名，校验到**链上实时 owner**；mint 之前校验到部署记录里的 owner（mint 给到的地址）；或持有 `credentials` 的 operator 对同一消息的签名 |
 | `GET /credentials/pending` | 签名者名下每个 agent 的凭据待办数量（逐个校验链上实时 owner），以及当前授权以 `credentials` 指定签名者的每个 agent 的数量 | owner 或 operator 对 `AgenticID.CredentialsPending.v1:<签名者>:<ts>` 的 EIP-191 签名 |
-| `GET` / `POST /credentials/notify` | owner（不接受 operator）读取或设置（`{"email": … \| null}`）通知地址：agent 待办数量上升或凭据快到期时发邮件到这里；响应说明这个 attestor 是否发邮件 | owner 对 `AgenticID.CredentialsNotify.v1:<owner>:<ts>[:<请求体 sha256>]` 的 EIP-191 签名 |
+| `GET` / `POST /credentials/notify` | 一个钱包（owner，或代为运行 agent 的 operator）读取或设置（`{"email": … \| null}`）自己的通知地址，何时发信见 [owner 通知](#owner-通知)；响应说明这个 attestor 是否发邮件 | 该钱包对 `AgenticID.CredentialsNotify.v1:<地址>:<ts>[:<请求体 sha256>]` 的 EIP-191 签名 |
 | `POST /probe` | 同步探活：失联容器 flip 到 `Failed`；sandbox 仍保留但没在跑的 flip 到 `Stopped`（可 Resume）| 无 |
 
 ### 容器对接（agent runtime → attestor）
@@ -383,7 +383,7 @@ attestor 与已配置 sealed 镜像统一发布。`/config.inference_capabilitie
 
 | env | 含义 |
 |---|---|
-| `ATTESTOR_NOTIFY_RESEND_API_KEY` / `ATTESTOR_NOTIFY_FROM` | 通过 Resend 的 HTTP API 发邮件。两者都设置时：登记了地址（`POST /credentials/notify`）的 owner，在 agent 的凭据待办数量上升时、凭据 `expires_at` 前一周，以及有版本要求其 agent 迁移时（版本发布时一封，过渡期最后 7 天一封）收到邮件（每小时检查）。凭据邮件只写明是哪个 agent、有几条，不包含 agent 写的内容。任一为空则不发邮件 |
+| `ATTESTOR_NOTIFY_RESEND_API_KEY` / `ATTESTOR_NOTIFY_FROM` | 通过 Resend 的 HTTP API 发邮件。两者都设置时：登记了地址（`POST /credentials/notify`）的 owner，在 agent 的凭据待办数量上升时、凭据 `expires_at` 前一周，以及有版本要求其 agent 迁移时（版本发布时一封，过渡期最后 7 天一封）收到邮件（每小时检查）。登记了地址的 operator 也会收到：授权列有 `credentials` 时的待办数量，它自己的凭据到期前一周，以及授权列有 `recreate` 时的版本迁移。凭据邮件只写明是哪个 agent、有几条，不包含 agent 写的内容。任一为空则不发邮件 |
 | `ATTESTOR_NOTIFY_COOLDOWN_SECONDS` | 同一个 agent 两封邮件之间的最短间隔（秒）。默认 600 |
 
 ### 版本发布

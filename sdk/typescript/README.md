@@ -160,8 +160,8 @@ The [lifecycle guide](./GUIDE.md#agagent--lifecycle--reads) covers async phases,
 
 For operator-funded hosting, the owner mints without a sandbox, then calls
 `agent.setOperator(sealId, operatorAddress, { permissions })` with the explicit
-list of what the operator may do (start/stop by default; `OPERATOR_PRESETS`
-lists common sets). The operator funds its own sandbox balance and, from an
+list of what the operator may do (start/stop by default; the names are
+`OPERATOR_PERMISSIONS`). The operator funds its own sandbox balance and, from an
 `AgentDNA` on its own wallet, calls whatever its grant permits: `agent.start(sealId)`
 / `agent.stop(sealId)`, and with the matching permissions settings, credentials,
 retry, chat and the agent's other owner routes. Every grant update retires the

@@ -4,9 +4,12 @@
 
 An NFT owner may appoint one operator for a minted agent and grant it a list of
 permissions. The operator creates, funds, acknowledges and controls its own
-sandbox, and performs the owner operations its permissions name. NFT ownership
-and the grant itself remain with the owner. No sandbox protocol or contract
-change is needed. See the [SDK workflow](../sdk/typescript/OPERATORS.md).
+sandbox, and performs the owner operations its permissions name. With every
+permission it does off-chain what the owner does with the agent, except take
+the owner's credentials: it can have the agent use them, never read, change or
+approve the reveal of them. NFT ownership, cloning, the grant itself, the
+owner's notification address and every contract call remain the owner's. No
+sandbox protocol or contract change is needed. See the [SDK workflow](../sdk/typescript/OPERATORS.md).
 
 ## Permissions
 
@@ -38,9 +41,14 @@ owner's, that it alone can change. It never reaches
 the owner's set: the operator cannot read, change, approve the reveal of, or
 refer to the owner's entries (`sealed/CREDENTIALS.md`, Holders).
 
-Never delegated: `PUT /operator`, `POST /clone`, `GET` / `POST /credentials/notify`
-and every AgenticID contract call, transfer included. A name outside the table
-cannot be signed into a grant.
+Never delegated: `PUT /operator`, `POST /clone` and every AgenticID contract
+call, transfer included. A name outside the table cannot be signed into a
+grant. `GET` / `POST /credentials/notify` sets the signing wallet's own address
+and is never signed for another: an operator registers its own and, beside the
+owner, is emailed what it can act on: the agent's pending credential requests
+while its grant lists `credentials` (the agent's count, the owner's requests
+included), its own credentials a week before they expire, and releases that
+ask to move the agent while its grant lists `recreate`.
 
 Every owner-signed check makes one decision (`authorize_delegate`,
 `crates/shared/src/auth/operator.rs`): the signer is the live NFT owner, or the

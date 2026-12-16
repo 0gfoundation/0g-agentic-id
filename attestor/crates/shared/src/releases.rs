@@ -256,13 +256,15 @@ fn day(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%d %H:%M UTC").to_string()
 }
 
-/// The email to one owner about the agents a release asks to move.
-/// `agents` is `(agent, notice)`; `reminder` is the one sent in the last
+/// The email about the agents a release asks to move, to their owner or
+/// (`as_operator`) to the operator that runs them. `agents` is
+/// `(agent, notice)`; `reminder` is the one sent in the last
 /// [`REMINDER_DAYS`] days.
-pub fn owner_email(
+pub fn release_email(
     release: &Release,
     agents: &[(String, MigrationNotice)],
     reminder: bool,
+    as_operator: bool,
 ) -> (String, String) {
     let until = agents
         .iter()
@@ -297,7 +299,10 @@ pub fn owner_email(
         text.push_str(zh.trim());
         text.push_str("\n\n");
     }
-    text.push_str("These agents of yours still run the previous version:\n\n");
+    text.push_str(match as_operator {
+        true => "These agents you run as their operator still run the previous version:\n\n",
+        false => "These agents of yours still run the previous version:\n\n",
+    });
     for (agent, n) in agents {
         text.push_str(&format!(
             "  agent {agent} ({}): move it by {}\n",
@@ -533,9 +538,10 @@ mod tests {
         let r = parse(&sample()).unwrap();
         let h1: B256 = H1.parse().unwrap();
         let n = migration_for(&r, h1, t("2026-11-25T00:00:00Z")).unwrap();
-        let (subject, text) = owner_email(
+        let (subject, text) = release_email(
             &r[1],
-            &[("625".into(), n.clone()), ("528".into(), n)],
+            &[("625".into(), n.clone()), ("528".into(), n.clone())],
+            false,
             false,
         );
         assert_eq!(
@@ -552,8 +558,14 @@ mod tests {
             assert!(text.contains(want), "{want} in {text}");
         }
         assert!(!text.contains("security"));
+        assert!(text.contains("These agents of yours"));
+        let (_, text) = release_email(&r[1], &[("625".into(), n)], false, true);
+        assert!(
+            text.contains("These agents you run as their operator")
+                && text.contains("  reset <agent>")
+        );
         let urgent = migration_for(&r, h1, t("2026-12-05T00:00:00Z")).unwrap();
-        let (subject, text) = owner_email(&r[0], &[("625".into(), urgent)], true);
+        let (subject, text) = release_email(&r[0], &[("625".into(), urgent)], true, false);
         assert!(subject.starts_with("Reminder: move agent(s) 625 to AgentDNA 0.5.1 by 2026-12-10"));
         assert!(text.contains("security issue"));
     }
