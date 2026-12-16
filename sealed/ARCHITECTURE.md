@@ -844,15 +844,21 @@ revocation state, and only for a tag the shared table `sealed_tags` names; a
 tag outside it never accepts a record, so money and ownership stay with the
 owner's own signature. `/_seal/auth` accepted under a record returns a bearer
 minted for that holder, bound to the record id, expiring with the record and
-re-checked on every framework route: a revocation reaches it within one
-heartbeat (5 min) plus the fetch. The status heartbeat also fetches the
+re-checked on every framework route against the live on-chain owner: a
+transfer refuses it at once, a revocation within one
+heartbeat (5 min) plus the fetch, and a mint drops the expired and revoked
+entries from the table. The status heartbeat also fetches the
 attestor's `GET /delegations/revoked?owner=<owner>&since=<last fetch>` (the
 revoked ids and the owner's session cutoff; a `session` record issued before
 the cutoff is refused) and keeps them in sealed's state directory, so they
 survive a restart. Browser origins the attestor's `GET /config` lists as
 `console_origins` get a CORS answer on `/_seal/*`, `/hello` and the
 framework-declared routes — `Access-Control-Allow-Origin` with that origin, a
-direct preflight, the headers a signed request needs; never
+direct preflight answering `GET, POST, PUT, PATCH, DELETE, OPTIONS` and every
+header the console and SDK send (`Authorization`, `Content-Type`,
+`X-Auth-Message`, `X-Auth-Signature`, `X-Delegation-Record`,
+`X-Delegation-Signature`, `X-Client-Instance`, `X-Client-Address`,
+`x-agentic-client`); never
 `Allow-Credentials`, nothing in cookies, and an empty list, like an unlisted
 origin, keeps today's no-CORS behaviour.
 
