@@ -48,7 +48,8 @@ func (s *Server) agentSealAddress() common.Address {
 }
 
 func (s *Server) delegationRevoked(r *delegation.Record) bool {
-	return false
+	rs := s.revocationsForDelegation()
+	return rs.blocked(r.ID.Hex(), r.Kind, r.IssuedAt)
 }
 func (s *Server) verifyDelegation(w http.ResponseWriter, r *http.Request, tag, sealID, owner string, signer common.Address, now int64) (signedBy, bool) {
 	permission, delegable := opgrant.TagPermission(tag)

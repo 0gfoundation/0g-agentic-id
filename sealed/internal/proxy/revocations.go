@@ -1,0 +1,196 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"seal-verify/internal/attestorhttp"
+	"seal-verify/internal/delegation"
+	"seal-verify/internal/logger"
+)
+
+const delegationRevocationAnswer = 1 << 20
+
+type revocationState struct {
+	mu     sync.Mutex
+	ids    map[string]bool
+	cutoff int64
+	since  int64
+	file   string
+}
+
+func newRevocationState(file string) *revocationState {
+	rs := &revocationState{ids: map[string]bool{}, file: file}
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return rs
+	}
+	var doc struct {
+		RevokedIDs    []string `json:"revoked_ids"`
+		SessionCutoff int64    `json:"session_cutoff"`
+		FetchedAt     int64    `json:"fetched_at"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		logger.Logf("revocations: stored state does not parse (%v); starting empty", err)
+		return rs
+	}
+	for _, id := range doc.RevokedIDs {
+		rs.ids[normalizeRevokedID(id)] = true
+	}
+	rs.cutoff = doc.SessionCutoff
+	rs.since = doc.FetchedAt
+	return rs
+}
+
+func normalizeRevokedID(id string) string {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if !strings.HasPrefix(id, "0x") {
+		id = "0x" + id
+	}
+	return id
+}
+
+func (rs *revocationState) merge(ids []string, cutoff, at int64) error {
+	if rs == nil {
+		return nil
+	}
+	rs.mu.Lock()
+	for _, id := range ids {
+		rs.ids[normalizeRevokedID(id)] = true
+	}
+	if cutoff > rs.cutoff {
+		rs.cutoff = cutoff
+	}
+	rs.since = at
+	out := rs.snapshotLocked()
+	rs.mu.Unlock()
+	return rs.persist(out)
+}
+
+type revocationDoc struct {
+	RevokedIDs    []string `json:"revoked_ids"`
+	SessionCutoff int64    `json:"session_cutoff"`
+	FetchedAt     int64    `json:"fetched_at"`
+}
+
+func (rs *revocationState) snapshotLocked() revocationDoc {
+	doc := revocationDoc{RevokedIDs: make([]string, 0, len(rs.ids)), SessionCutoff: rs.cutoff, FetchedAt: rs.since}
+	for id := range rs.ids {
+		doc.RevokedIDs = append(doc.RevokedIDs, id)
+	}
+	sort.Strings(doc.RevokedIDs)
+	return doc
+}
+
+func (rs *revocationState) persist(doc revocationDoc) error {
+	if rs.file == "" {
+		return nil
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	tmp := rs.file + ".tmp"
+	if err := os.MkdirAll(filepath.Dir(rs.file), 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, rs.file)
+}
+
+func (rs *revocationState) blocked(id, kind string, issuedAt int64) bool {
+	if rs == nil {
+		return false
+	}
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.ids[normalizeRevokedID(id)] {
+		return true
+	}
+	return kind == delegation.KindSession && rs.cutoff != 0 && issuedAt < rs.cutoff
+}
+
+func (rs *revocationState) lastFetch() int64 {
+	if rs == nil {
+		return 0
+	}
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return rs.since
+}
+
+func (s *Server) SetDelegationState(file string) {
+	rs := newRevocationState(file)
+	s.mu.Lock()
+	s.revocations = rs
+	s.mu.Unlock()
+}
+
+func (s *Server) RefreshDelegationState(ctx context.Context, attestorURL string) {
+	rs := s.revocationsForDelegation()
+	_, _, _, owner, _ := s.agent.Snapshot()
+	if rs == nil || owner == "" {
+		return
+	}
+	since := rs.lastFetch()
+	url := fmt.Sprintf("%s/delegations/revoked?owner=%s&since=%d", strings.TrimRight(attestorURL, "/"), owner, since)
+	raw, err := attestorGet(ctx, attestorURL, url, delegationRevocationAnswer)
+	if err != nil {
+		logger.Logf("revocations: fetch failed: %v", err)
+		return
+	}
+	var answer struct {
+		RevokedIDs    []string `json:"revoked_ids"`
+		SessionCutoff int64    `json:"session_cutoff"`
+	}
+	if err := json.Unmarshal(raw, &answer); err != nil {
+		logger.Logf("revocations: answer does not parse: %v", err)
+		return
+	}
+	if err := rs.merge(answer.RevokedIDs, answer.SessionCutoff, time.Now().Unix()); err != nil {
+		logger.Logf("revocations: persist failed: %v", err)
+	}
+	logger.Logf("revocations: %d revoked id(s), session cutoff %d", len(answer.RevokedIDs), answer.SessionCutoff)
+}
+
+func (s *Server) revocationsForDelegation() *revocationState {
+	s.mu.RLock()
+	rs := s.revocations
+	s.mu.RUnlock()
+	return rs
+}
+
+func attestorGet(ctx context.Context, attestorURL, url string, limit int64) ([]byte, error) {
+	client, err := attestorhttp.Client(attestorURL)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit || resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, attestorhttp.Excerpt(raw))
+	}
+	return raw, nil
+}

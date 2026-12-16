@@ -146,6 +146,11 @@ type Server struct {
 	// record (delegation.go): each is bound to its record and expires with it.
 	delegationBearerMu sync.Mutex
 	delegationBearers  map[string]delegationBearer
+
+	// revocations is the delegation revocation state the heartbeat refreshes
+	// (revocations.go); nil until SetDelegationState runs, and then nothing
+	// is refused for revocation.
+	revocations *revocationState
 }
 
 // OwnerResolver returns the agent's owner as of right now, by reading the
