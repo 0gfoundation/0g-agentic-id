@@ -94,6 +94,12 @@ The holder key is generated and kept in the browser; money and ownership
 everywhere is `ag.delegations.revokeSessions()`, which the wallet signs. The
 bundle is proven free of Node built-ins by an esbuild test in `npm test`.
 
+The login key sits in the console origin's storage (localStorage), so any
+script running on that origin can use it until it expires or is revoked —
+the 7-day cap and sign-out bound that damage, and your console must serve a
+strict `Content-Security-Policy`, since nothing else walls the key off from
+scripts on the same origin.
+
 ## `ag.agent` — lifecycle + reads
 
 > `iData` is the encrypted content minted for an agent (persona, skills, memory). `deploy` assembles it from `name`/`description`/`inference` via `defaultIData()` (the persona seed alone); pass your own `iData` for full control ([details in the guide](./GUIDE.md#the-runtime-image-framework-and-idata-shapes)).

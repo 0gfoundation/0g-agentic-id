@@ -179,10 +179,20 @@ EIP-712 签名）。状态、对话、任务、文件、审批、设置、启动
 deploy/clone、操作者授权写入与 provider 注册表仍请求钱包（仅持有登录时
 这些调用直接拒绝）。
 
+浏览器登录是放在 console 源的存储里的一把密钥。任何在该源上运行的
+脚本——console 自己的打包代码、被注入的依赖、任何在该源获得脚本执行权的
+东西——都能从 localStorage 读到它，并在登录过期或被撤销之前一直使用。
+7 天的有效期上限与退出登录（本设备 `revoke`、全部 `revoke-sessions`）
+就是损害的上界。因此 console 必须自身提供严格的
+`Content-Security-Policy`，登录也永不用于资金与所有权——这两类调用始终
+请求钱包。
+
 SDK 调用的 attestor 路由（attestor 侧是 PR 2）：
 
-- `GET /delegations?owner=<address>`——attestor 见过的记录，每条
-  `{record, state, revoked_at?}`；与其他属主请求同样方式签名
+- `GET /delegations?owner=<address>`——attestor 见过的记录，每行是记录
+  自身的字段（owner、holder、kind、agents、permissions、`issued_at`、
+  `expires_at`、`id`）加上 `state`（`active`、`expired`、`revoked`）、
+  `revoked_at`、`first_seen` 与 `last_seen`；与其他属主请求同样方式签名
   （`0GDelegations:<owner>:<unix>`），登录时由 holder 签。
 - `POST /delegations/revoke`——`{"owner": …, "id": …}`；消息为
   `0GDelegationRevoke:<owner>:<id>:<unix>`，属主签名，或由该记录自身的

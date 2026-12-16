@@ -208,11 +208,22 @@ Money and ownership never go through a record: chain calls, deploy/clone,
 writing operator authorizations and the provider registry keep asking the
 wallet (they refuse while only a login is held).
 
+A browser login is a key in the console origin's storage. Any script running
+on that origin — the console's own bundle, an injected dependency, anything
+that got script execution there — can read it from localStorage and use the
+login until it expires or is revoked. The 7-day expiry cap and sign-out
+(`revoke` this device, `revoke-sessions` everywhere) are what bound the
+damage. That is why the console itself must serve a strict
+`Content-Security-Policy` and why the login is refused for money and
+ownership, which always ask the wallet.
+
 The attestor routes the SDK calls (the attestor side is PR 2):
 
-- `GET /delegations?owner=<address>` — records the attestor has seen, each
-  `{record, state, revoked_at?}`; signed like every owner request
-  (`0GDelegations:<owner>:<unix>`), the holder under a login.
+- `GET /delegations?owner=<address>` — records the attestor has seen: each
+  row is the record's own fields (owner, holder, kind, agents, permissions,
+  `issued_at`, `expires_at`, `id`) plus `state` (`active`, `expired`,
+  `revoked`), `revoked_at`, `first_seen` and `last_seen`; signed like every
+  owner request (`0GDelegations:<owner>:<unix>`), the holder under a login.
 - `POST /delegations/revoke` — `{"owner": …, "id": …}`; the message is
   `0GDelegationRevoke:<owner>:<id>:<unix>`, signed by the owner, or by that
   record's own holder with the record's headers — and `<owner>` is the
