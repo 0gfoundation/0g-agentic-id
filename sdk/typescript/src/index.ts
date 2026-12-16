@@ -64,12 +64,15 @@ export {
   DELEGATION_REFUSALS,
   SESSION_MAX_SECONDS,
   SESSION_PRESET,
+  ISSUED_AT_MAX_FUTURE_SECONDS,
   delegationTypedData,
   delegationTypes,
   delegationDigest,
   delegationFromOperatorGrant,
   parseDelegationRecord,
   checkDelegation,
+  checkDelegationRules,
+  verifyDelegationSignature,
 } from './Delegations';
 export type {
   DelegationRecord, DelegationDomain, DelegationKind, DelegationRefusal, DelegationVerdict,

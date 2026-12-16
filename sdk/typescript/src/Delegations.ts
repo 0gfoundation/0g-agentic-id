@@ -6,6 +6,7 @@ export const DELEGATION_DOMAIN_VERSION = '1';
 export const DELEGATION_KINDS = ['session', 'operator'] as const;
 export type DelegationKind = (typeof DELEGATION_KINDS)[number];
 export const SESSION_MAX_SECONDS = 604800;
+export const ISSUED_AT_MAX_FUTURE_SECONDS = 300;
 export const SESSION_PRESET = ['status', 'session', 'logs', 'settings', 'credentials', 'merge', 'start', 'stop'] as const;
 
 export interface DelegationRecord {
@@ -72,7 +73,9 @@ export const DELEGATION_REFUSALS = [
   'empty_agents_operator',
   'agent_out_of_scope',
   'unknown_permission',
+  'outside_session_preset',
   'session_expires_beyond_seven_days',
+  'issued_in_future',
   'owner_not_live_owner',
   'signer_not_holder',
   'expired',
@@ -126,6 +129,59 @@ export function parseDelegationRecord(value: unknown): DelegationRecord {
   return record;
 }
 
+export async function verifyDelegationSignature(
+  record: DelegationRecord,
+  signature: Hex,
+  domain: DelegationDomain,
+): Promise<DelegationVerdict> {
+  if (!wellFormed(record)) return { allow: false, refusal: 'malformed_record' };
+  const typedData = delegationTypedData(record, domain);
+  let recovered: Address;
+  try {
+    recovered = await recoverTypedDataAddress({ ...typedData, signature });
+  } catch {
+    return { allow: false, refusal: 'not_owner_signed' };
+  }
+  if (getAddress(recovered) !== getAddress(record.owner)) return { allow: false, refusal: 'not_owner_signed' };
+  return { allow: true };
+}
+
+export function checkDelegationRules(
+  record: DelegationRecord,
+  signer: Address,
+  agentSealId: Hash,
+  agentSeal: Address,
+  liveOwner: Address,
+  permission: string,
+  now: number,
+  revoked: (id: Hash) => boolean,
+): DelegationVerdict {
+  if (!wellFormed(record)) return { allow: false, refusal: 'malformed_record' };
+  if (getAddress(record.holder) === getAddress(agentSeal)) return { allow: false, refusal: 'holder_is_agent_seal' };
+  const kind = record.kind;
+  if (kind !== 'session' && kind !== 'operator') return { allow: false, refusal: 'unknown_kind' };
+  if (kind === 'operator' && record.agents.length === 0) return { allow: false, refusal: 'empty_agents_operator' };
+  if (record.agents.length > 0 && !record.agents.some((a) => a.toLowerCase() === agentSealId.toLowerCase())) {
+    return { allow: false, refusal: 'agent_out_of_scope' };
+  }
+  if (!record.permissions.every(isOperatorPermission) || !isOperatorPermission(permission)) {
+    return { allow: false, refusal: 'unknown_permission' };
+  }
+  if (kind === 'session' && !record.permissions.every((p) => (SESSION_PRESET as readonly string[]).includes(p))) {
+    return { allow: false, refusal: 'outside_session_preset' };
+  }
+  if (kind === 'session' && (record.expires_at === 0 || record.expires_at > record.issued_at + SESSION_MAX_SECONDS)) {
+    return { allow: false, refusal: 'session_expires_beyond_seven_days' };
+  }
+  if (record.issued_at > now + ISSUED_AT_MAX_FUTURE_SECONDS) return { allow: false, refusal: 'issued_in_future' };
+  if (getAddress(record.owner) !== getAddress(liveOwner)) return { allow: false, refusal: 'owner_not_live_owner' };
+  if (getAddress(signer) !== getAddress(record.holder)) return { allow: false, refusal: 'signer_not_holder' };
+  if (record.expires_at !== 0 && record.expires_at <= now) return { allow: false, refusal: 'expired' };
+  if (revoked(record.id)) return { allow: false, refusal: 'revoked' };
+  if (!record.permissions.includes(permission)) return { allow: false, refusal: 'missing_permission' };
+  return { allow: true };
+}
+
 export async function checkDelegation(
   record: DelegationRecord,
   signature: Hex,
@@ -138,34 +194,9 @@ export async function checkDelegation(
   now: number,
   revoked: (id: Hash) => boolean,
 ): Promise<DelegationVerdict> {
-  if (!wellFormed(record)) return { allow: false, refusal: 'malformed_record' };
-  const typedData = delegationTypedData(record, domain);
-  let recovered: Address;
-  try {
-    recovered = await recoverTypedDataAddress({ ...typedData, signature });
-  } catch {
-    return { allow: false, refusal: 'not_owner_signed' };
-  }
-  if (getAddress(recovered) !== getAddress(record.owner)) return { allow: false, refusal: 'not_owner_signed' };
-  if (getAddress(record.holder) === getAddress(agentSeal)) return { allow: false, refusal: 'holder_is_agent_seal' };
-  const kind = record.kind;
-  if (kind !== 'session' && kind !== 'operator') return { allow: false, refusal: 'unknown_kind' };
-  if (kind === 'operator' && record.agents.length === 0) return { allow: false, refusal: 'empty_agents_operator' };
-  if (record.agents.length > 0 && !record.agents.some((a) => a.toLowerCase() === agentSealId.toLowerCase())) {
-    return { allow: false, refusal: 'agent_out_of_scope' };
-  }
-  if (!record.permissions.every(isOperatorPermission) || !isOperatorPermission(permission)) {
-    return { allow: false, refusal: 'unknown_permission' };
-  }
-  if (kind === 'session' && (record.expires_at === 0 || record.expires_at > record.issued_at + SESSION_MAX_SECONDS)) {
-    return { allow: false, refusal: 'session_expires_beyond_seven_days' };
-  }
-  if (getAddress(record.owner) !== getAddress(liveOwner)) return { allow: false, refusal: 'owner_not_live_owner' };
-  if (getAddress(signer) !== getAddress(record.holder)) return { allow: false, refusal: 'signer_not_holder' };
-  if (record.expires_at !== 0 && record.expires_at <= now) return { allow: false, refusal: 'expired' };
-  if (revoked(record.id)) return { allow: false, refusal: 'revoked' };
-  if (!record.permissions.includes(permission)) return { allow: false, refusal: 'missing_permission' };
-  return { allow: true };
+  const verified = await verifyDelegationSignature(record, signature, domain);
+  if (!verified.allow) return verified;
+  return checkDelegationRules(record, signer, agentSealId, agentSeal, liveOwner, permission, now, revoked);
 }
 
 export interface OperatorGrantB64 {
