@@ -63,6 +63,37 @@ const owner = '0xAaAa...';    // the address that owns the agent
 const buyer = '0xBbBb...';    // the address leaving feedback (attribution is msg.sender)
 ```
 
+## Logging in from a browser
+
+The browser entry (`@0gfoundation/0g-agentdna/browser`) logs the console in
+once with the wallet and then acts through a `session` delegation record
+([docs/delegations.md](../docs/delegations.md)):
+
+```ts
+import { AgentDNA, createSessionLogin, localStorageLoginStore, signOutThisDevice } from '@0gfoundation/0g-agentdna/browser';
+
+const store = localStorageLoginStore();
+let login = await store.load();
+if (!login) {
+  login = await createSessionLogin({ provider: window.ethereum, domain, });  // one wallet prompt
+  await store.save(login);
+}
+const ag = await AgentDNA.fromAttestor(attestorUrl, {
+  delegation: { record: login.record, signature: login.signature, holderKey: login.holderKey },
+});
+
+await ag.agent.getSettings(sealId);      // signed by the holder, record riding the request
+await ag.agent.start(sealId, sandboxId); // lifecycle envelope, holder-signed too
+await ag.delegations.list();             // the attestor's logins and operators
+
+await signOutThisDevice(store, (l) => ag.delegations.revoke(l));  // holder-signed, no wallet
+```
+
+The holder key is generated and kept in the browser; money and ownership
+(transfer, deploy/clone, operator grants) still ask the wallet. Sign out
+everywhere is `ag.delegations.revokeSessions()`, which the wallet signs. The
+bundle is proven free of Node built-ins by an esbuild test in `npm test`.
+
 ## `ag.agent` — lifecycle + reads
 
 > `iData` is the encrypted content minted for an agent (persona, skills, memory). `deploy` assembles it from `name`/`description`/`inference` via `defaultIData()` (the persona seed alone); pass your own `iData` for full control ([details in the guide](./GUIDE.md#the-runtime-image-framework-and-idata-shapes)).

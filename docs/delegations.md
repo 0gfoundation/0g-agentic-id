@@ -183,3 +183,47 @@ and the headers the signed requests need (`X-Auth-Message`,
 are never allowed and nothing is read from cookies. `GET /config` publishes
 the list as `console_origins` so sealed can adopt the same allow-list (PR 3).
 
+## Browser login and the wire (SDK side, PR 4 of the design)
+
+The SDK ships the browser half. A login is made with
+`createSessionLogin` (`@0gfoundation/0g-agentdna/browser`): it generates a
+holder key in the browser, builds the `session` record (every agent the owner
+owns, the session preset, expiry within 7 days, a random `id`), asks the
+wallet for ONE EIP-712 signature over it (EIP-1193 `eth_signTypedData_v4` or a
+viem wallet client), and returns the record, the signature and the holder
+account. A duration over 7 days or a permission outside the preset is refused
+before the wallet is asked. The console keeps `{record, signature, holderKey}`
+in a `LoginStore` (localStorage or in-memory); the holder key never leaves the
+browser.
+
+`new AgentDNA({ ..., delegation: { record, signature, holderKey } })` then
+signs every day-to-day request exactly as an owner request is signed today —
+the same `X-Auth-Message` / `X-Auth-Signature` headers, or the sandbox
+envelope for lifecycle routes — but by the holder, and every such request
+carries two more headers: `X-Delegation-Record` (base64 of the record's JSON
+wire form) and `X-Delegation-Signature` (the owner's 65-byte EIP-712
+signature over it). Status, chat, tasks, files, approvals, settings, start
+and stop all run through the login; "my agents" lists the record's owner.
+Money and ownership never go through a record: chain calls, deploy/clone,
+writing operator authorizations and the provider registry keep asking the
+wallet (they refuse while only a login is held).
+
+The attestor routes the SDK calls (the attestor side is PR 2):
+
+- `GET /delegations?owner=<address>` — records the attestor has seen, each
+  `{record, state, revoked_at?}`; signed like every owner request
+  (`0GDelegations:<owner>:<unix>`), the holder under a login.
+- `POST /delegations/revoke` — `{"owner": …, "id": …}`; the message is
+  `0GDelegationRevoke:<owner>:<id>:<unix>`, signed by the owner, or by that
+  record's own holder with the record's headers — and `<owner>` is the
+  record's owner even then, never the signer's address.
+- `POST /delegations/revoke-sessions` — owner-signed
+  (`0GDelegationRevokeSessions:<owner>:<unix>`); every `session`
+  record issued before now is refused.
+- `GET /delegations/revoked?owner=<address>&since=<unix>` and
+  `console_origins` in `GET /config` complete the attestor side.
+
+Sign-out this device is a holder-signed revoke of the login's own record and
+then forgetting the key; sign-out everywhere is the wallet-signed
+`revoke-sessions` (and forgetting this device's key with it). `ag.delegations`
+exposes `list`, `revoke` and `revokeSessions`.

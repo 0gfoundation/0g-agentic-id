@@ -158,3 +158,42 @@ attestor 状态一样存在自己的表里。`GET /delegations?owner=0x…`
 不从 Cookie 读取任何东西。`GET /config` 以 `console_origins` 公布该列表，
 供 sealed 采用同一允许清单（PR 3）。
 
+## 浏览器登录与传输（SDK 侧，设计的第 4 个 PR）
+
+SDK 交付浏览器这一半。用 `createSessionLogin`
+（`@0gfoundation/0g-agentdna/browser`）建立登录：在浏览器里生成 holder
+密钥，构造 `session` 记录（属主拥有的全部 agent、固定的 session 预设、
+最多 7 天的有效期、随机的 `id`），请钱包对它做一次 EIP-712 签名（EIP-1193
+的 `eth_signTypedData_v4`，或 viem 钱包客户端），返回记录、签名和 holder
+账户。超过 7 天的时长或预设之外的权限在请求钱包之前即被拒绝。控制台把
+`{record, signature, holderKey}` 存进 `LoginStore`（localStorage 或内存）；
+holder 密钥永不离开浏览器。
+
+此后 `new AgentDNA({ ..., delegation: { record, signature, holderKey } })`
+按今天属主请求的完全相同方式签署每个日常请求——同样的
+`X-Auth-Message` / `X-Auth-Signature` 头，生命周期路由同样用沙箱信封——
+但签名者是 holder，且每个请求多带两个头：`X-Delegation-Record`（记录 JSON
+wire 形式的 base64）与 `X-Delegation-Signature`（属主对它的 65 字节
+EIP-712 签名）。状态、对话、任务、文件、审批、设置、启动与停止都经登录
+完成；“我的 agent” 列出的是记录的 owner。资金与所有权不经记录：链上调用、
+deploy/clone、操作者授权写入与 provider 注册表仍请求钱包（仅持有登录时
+这些调用直接拒绝）。
+
+SDK 调用的 attestor 路由（attestor 侧是 PR 2）：
+
+- `GET /delegations?owner=<address>`——attestor 见过的记录，每条
+  `{record, state, revoked_at?}`；与其他属主请求同样方式签名
+  （`0GDelegations:<owner>:<unix>`），登录时由 holder 签。
+- `POST /delegations/revoke`——`{"owner": …, "id": …}`；消息为
+  `0GDelegationRevoke:<owner>:<id>:<unix>`，属主签名，或由该记录自身的
+  持有者签名并附上记录两个头——即便此时 `<owner>` 也是记录的 owner，
+  永不是签名者地址。
+- `POST /delegations/revoke-sessions`——属主签名
+  （`0GDelegationRevokeSessions:<owner>:<unix>`）；此刻之前
+  发行的每条 `session` 记录都被拒绝。
+- `GET /delegations/revoked?owner=<address>&since=<unix>` 与
+  `GET /config` 里的 `console_origins` 属于 attestor 侧。
+
+本设备退出 = 登录以 holder 签名撤销自己的记录，然后忘掉密钥；全部退出 =
+钱包签名的 `revoke-sessions`（本设备密钥随之一并忘掉）。`ag.delegations`
+提供 `list`、`revoke`、`revokeSessions`。
