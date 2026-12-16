@@ -212,6 +212,7 @@ mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             sandbox_snapshot: "0g-test-sealed".into(),
             sandbox_public_ports: vec![],
             secret_env_enabled: false,
@@ -254,6 +255,7 @@ mod tests {
             idempotency: Arc::new(InMemoryIdempotencyStore::new()),
             jobs: Arc::new(InMemoryJobQueue::new()),
             events: Arc::new(InMemoryEventBus::new()),
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
         };
         (state, chain)
     }

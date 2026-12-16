@@ -13,7 +13,7 @@ use attestor_shared::{
     runtime_creates::{PendingRuntimeCreate, RuntimeCreateRepo},
     sandbox::{envelope_names_sandbox, SandboxError, NOT_CURRENT_SANDBOX},
     AgentId, AgentSealKeyPair, ChainClient, CloneFromParams, CloneRetryParams, Config,
-    CryptoModule, DeploymentRepo, EventBus, IDataArtifact, IDataInput, IntelligentData,
+    CryptoModule, Deployment, DeploymentRepo, EventBus, IDataArtifact, IDataInput, IntelligentData,
     JobCloneAuth, JobId, JobPayload, JobQueue, MintParams, ReapCause, ReapedJob, SandboxClient,
     SandboxEnvelope, SealId, StageStatus, StorageClient, StorageRoot, WsEvent,
 };
@@ -56,6 +56,9 @@ pub struct Ctx {
     /// The owners' credential sets: a deploy's container may wait for one.
     pub credentials: Arc<dyn CredentialRepo>,
     pub runtime_creates: Arc<dyn RuntimeCreateRepo>,
+    /// Delegation records the attestor accepted, for re-checking a queued
+    /// session-record job at execution time.
+    pub delegations: Arc<dyn attestor_shared::auth::delegation_store::DelegationRepo>,
 }
 
 /// Owner jobs arrive through the authenticated, encrypted queue. Delegated
@@ -83,17 +86,53 @@ async fn authorize_job(
             operator_version: None,
         });
     }
-    let principal = authorize_runtime(
+    let grant_attempt = authorize_runtime(
         ctx.chain.as_ref(),
         ctx.crypto.as_ref(),
         ctx.deployments.as_ref(),
+        ctx.delegations.as_ref(),
         ctx.cfg.chain_id,
         ctx.cfg.agentic_id_addr,
         &d,
         envelope,
         permission,
+        None,
     )
-    .await?;
+    .await;
+    let principal = match grant_attempt {
+        Ok(principal) => Some(principal),
+        Err(grant_error) => {
+            let mut principal = None;
+            if matches!(
+                permission,
+                LifecyclePermission::Resume | LifecyclePermission::Stop
+            ) {
+                if let Some(presented) = session_record_candidates(ctx, &d, envelope).await? {
+                    if let Ok(by_record) = authorize_runtime(
+                        ctx.chain.as_ref(),
+                        ctx.crypto.as_ref(),
+                        ctx.deployments.as_ref(),
+                        ctx.delegations.as_ref(),
+                        ctx.cfg.chain_id,
+                        ctx.cfg.agentic_id_addr,
+                        &d,
+                        envelope,
+                        permission,
+                        Some(&presented),
+                    )
+                    .await
+                    {
+                        principal = Some(by_record);
+                    }
+                }
+            }
+            if principal.is_none() {
+                return Err(grant_error.into());
+            }
+            principal
+        }
+    }
+    .unwrap();
     if matches!(
         permission,
         LifecyclePermission::Provision | LifecyclePermission::Recreate
@@ -102,6 +141,47 @@ async fn authorize_job(
         validate_operator_snapshot(&ctx.cfg, d.framework.as_deref(), &message.payload)?;
     }
     Ok(principal)
+}
+
+async fn session_record_candidates(
+    ctx: &Ctx,
+    d: &Deployment,
+    envelope: &SandboxEnvelope,
+) -> anyhow::Result<Option<attestor_shared::auth::delegation::PresentedDelegation>> {
+    let actor = envelope.wallet_address;
+    if actor == d.owner {
+        return Ok(None);
+    }
+    let seen = ctx
+        .delegations
+        .by_holder_for_agent(actor, d.seal_id)
+        .await?;
+    for row in seen {
+        let record = attestor_shared::auth::delegation::DelegationWire {
+            owner: row.owner,
+            holder: row.holder,
+            kind: row.kind.clone(),
+            agents: row.agents.clone(),
+            permissions: row.permissions.clone(),
+            issued_at: row.issued_at,
+            expires_at: row.expires_at,
+            id: row.id,
+        };
+        if let Ok(()) = attestor_shared::auth::delegation::verify_delegation_signature(
+            &record,
+            &row.signature,
+            ctx.cfg.chain_id,
+            ctx.cfg.agentic_id_addr,
+        ) {
+            return Ok(Some(
+                attestor_shared::auth::delegation::PresentedDelegation {
+                    record,
+                    signature: row.signature,
+                },
+            ));
+        }
+    }
+    Ok(None)
 }
 
 async fn prepare_runtime_boot(
@@ -687,7 +767,10 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 // A start or create is in flight; the provision deadline fails
                 // it if the container never comes up.
                 Some(StageStatus::Submitted { .. }) => {
-                    tracing::info!(?seal_id, "sandbox start: a start is already in flight, noop");
+                    tracing::info!(
+                        ?seal_id,
+                        "sandbox start: a start is already in flight, noop"
+                    );
                     return Ok(());
                 }
                 // The provider can stop or archive a sandbox on its own and the
@@ -1144,7 +1227,9 @@ async fn handle_resume_deploy(
             ctx.deployments
                 .set_mint_stage(seal_id, StageStatus::Confirmed { at: Utc::now() })
                 .await?;
-            ctx.events.publish(WsEvent::MintConfirmed { seal_id, agent_id }).await?;
+            ctx.events
+                .publish(WsEvent::MintConfirmed { seal_id, agent_id })
+                .await?;
         } else {
             let Some(tx_hash) = tx_hash else {
                 anyhow::bail!(
@@ -1323,8 +1408,7 @@ async fn handle_resume_deploy(
             // (every create signs its image), which converts an agent recorded
             // on a retired framework at this boot. The row records it, as
             // /reset and /start do with the framework they carry.
-            if d
-                .framework
+            if d.framework
                 .as_deref()
                 .is_some_and(attestor_shared::retired_frameworks::is_retired)
             {
@@ -1847,7 +1931,8 @@ async fn credential_set_stored(ctx: &Ctx, seal_id: SealId) -> bool {
     let Ok(Some(d)) = ctx.deployments.get(seal_id).await else {
         return false;
     };
-    let Ok(owner) = attestor_shared::auth::operator::live_owner(ctx.chain.as_ref(), &d).await else {
+    let Ok(owner) = attestor_shared::auth::operator::live_owner(ctx.chain.as_ref(), &d).await
+    else {
         return false;
     };
     if holders.contains(&owner) {
@@ -3211,6 +3296,7 @@ mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             secret_env_enabled: false,
 
             cli_latest: String::new(),
@@ -3254,6 +3340,7 @@ mod tests {
         let oss = OssClient::for_test();
 
         let ctx = Ctx {
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
             cfg: test_config(),
             crypto,
             chain: chain.clone(),
@@ -4405,7 +4492,15 @@ mod tests {
         assert!(at.elapsed() >= CAP, "and only at the cap");
 
         let stored = B256::repeat_byte(0x21);
-        seed_deployment(&t.deployments, stored, Vec::new(), StageStatus::NotStarted, StageStatus::NotStarted, None, None);
+        seed_deployment(
+            &t.deployments,
+            stored,
+            Vec::new(),
+            StageStatus::NotStarted,
+            StageStatus::NotStarted,
+            None,
+            None,
+        );
         store_set(&t.ctx, stored).await;
         let at = tokio::time::Instant::now();
         assert_eq!(
@@ -4416,7 +4511,15 @@ mod tests {
         assert!(at.elapsed() < SECOND, "is taken at once");
 
         let earlier = B256::repeat_byte(0x22);
-        seed_deployment(&t.deployments, earlier, Vec::new(), StageStatus::NotStarted, StageStatus::NotStarted, None, None);
+        seed_deployment(
+            &t.deployments,
+            earlier,
+            Vec::new(),
+            StageStatus::NotStarted,
+            StageStatus::NotStarted,
+            None,
+            None,
+        );
         store_set(&t.ctx, earlier).await;
         t.ctx.credentials.set_epoch(earlier, 7).await.unwrap();
         assert_eq!(
@@ -4426,7 +4529,15 @@ mod tests {
         );
 
         let foreign = B256::repeat_byte(0x24);
-        seed_deployment(&t.deployments, foreign, Vec::new(), StageStatus::NotStarted, StageStatus::NotStarted, None, None);
+        seed_deployment(
+            &t.deployments,
+            foreign,
+            Vec::new(),
+            StageStatus::NotStarted,
+            StageStatus::NotStarted,
+            None,
+            None,
+        );
         t.ctx
             .credentials
             .put(
@@ -4447,7 +4558,15 @@ mod tests {
         );
 
         let later = B256::repeat_byte(0x23);
-        seed_deployment(&t.deployments, later, Vec::new(), StageStatus::NotStarted, StageStatus::NotStarted, None, None);
+        seed_deployment(
+            &t.deployments,
+            later,
+            Vec::new(),
+            StageStatus::NotStarted,
+            StageStatus::NotStarted,
+            None,
+            None,
+        );
         let ctx = t.ctx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(3 * SECOND).await;
@@ -4505,7 +4624,15 @@ mod tests {
         assert!(at.elapsed() < 3 * SECOND, "ends the wait at once");
 
         let in_grace = B256::repeat_byte(0x33);
-        seed_deployment(&t.deployments, in_grace, Vec::new(), StageStatus::NotStarted, StageStatus::NotStarted, None, None);
+        seed_deployment(
+            &t.deployments,
+            in_grace,
+            Vec::new(),
+            StageStatus::NotStarted,
+            StageStatus::NotStarted,
+            None,
+            None,
+        );
         let ctx = t.ctx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(6 * SECOND).await;
@@ -5077,7 +5204,10 @@ mod tests {
     async fn handle_clone_owner_signed_uses_register_before_1_2_or_without_a_gate() {
         for version in [Some("1.1.0"), None] {
             let (t, _, target) = run_owner_signed_clone(version).await;
-            assert!(t.chain.last_clone_from.lock().unwrap().is_none(), "{version:?}");
+            assert!(
+                t.chain.last_clone_from.lock().unwrap().is_none(),
+                "{version:?}"
+            );
             let (to, _, _) = t.chain.last_register.lock().unwrap().clone().unwrap();
             assert_eq!(to, target, "{version:?}");
         }
@@ -5313,25 +5443,38 @@ mod tests {
         });
         t.ctx.chain = chain.clone();
 
-        let err = run_mint_track(&t.ctx, seal, MintParams {
-            to: Address::from([0x66; 20]),
-            agent_uri: String::new(),
-            metadata: Vec::new(),
-            intelligent_datas: vec![IntelligentData {
-                description: "{}".into(),
-                data_hash: B256::repeat_byte(1),
-            }],
-            sealed_keys: vec![Bytes::from_static(b"sealed")],
-            agent_seal: Address::from([0x55; 20]),
-            seal_id: seal,
-        }).await.expect_err("first receipt read must fail after broadcast");
+        let err = run_mint_track(
+            &t.ctx,
+            seal,
+            MintParams {
+                to: Address::from([0x66; 20]),
+                agent_uri: String::new(),
+                metadata: Vec::new(),
+                intelligent_datas: vec![IntelligentData {
+                    description: "{}".into(),
+                    data_hash: B256::repeat_byte(1),
+                }],
+                sealed_keys: vec![Bytes::from_static(b"sealed")],
+                agent_seal: Address::from([0x55; 20]),
+                seal_id: seal,
+            },
+        )
+        .await
+        .expect_err("first receipt read must fail after broadcast");
         assert!(err.to_string().contains("simulated receipt RPC timeout"));
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         let tx_hash = match d.mint_stage {
-            StageStatus::Submitted { tx_hash: Some(hash), .. } => hash,
+            StageStatus::Submitted {
+                tx_hash: Some(hash),
+                ..
+            } => hash,
             other => panic!("receipt failure must preserve the submitted hash, got {other:?}"),
         };
-        let minted_id = t.chain.get_agent_id_by_seal_id(seal).await.unwrap()
+        let minted_id = t
+            .chain
+            .get_agent_id_by_seal_id(seal)
+            .await
+            .unwrap()
             .expect("the original transaction already minted on chain");
         assert_eq!(*chain.receipt_hashes.lock().unwrap(), vec![tx_hash]);
         assert_eq!(t.chain.register_calls.load(Ordering::SeqCst), 1);
@@ -5346,17 +5489,32 @@ mod tests {
             // does not transition mint_stage out of Submitted.
             t.deployments.set_agent_id(seal, minted_id).await.unwrap();
         }
-        run(&t.ctx, JobPayload::ResumeDeploy {
-            seal_id: seal,
-            artifacts: Vec::new(),
-            sandbox_envelope: None,
-        }).await.expect("resume must reconcile an already submitted mint");
+        run(
+            &t.ctx,
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: Vec::new(),
+                sandbox_envelope: None,
+            },
+        )
+        .await
+        .expect("resume must reconcile an already submitted mint");
 
         let d = t.deployments.get(seal).await.unwrap().unwrap();
-        assert_eq!(t.chain.register_calls.load(Ordering::SeqCst), 1,
-            "resume must never register again while the original hash is known");
-        assert!(chain.receipt_hashes.lock().unwrap().iter().all(|hash| *hash == tx_hash),
-            "any receipt retry must poll the original submitted transaction");
+        assert_eq!(
+            t.chain.register_calls.load(Ordering::SeqCst),
+            1,
+            "resume must never register again while the original hash is known"
+        );
+        assert!(
+            chain
+                .receipt_hashes
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|hash| *hash == tx_hash),
+            "any receipt retry must poll the original submitted transaction"
+        );
         assert!(matches!(d.mint_stage, StageStatus::Confirmed { .. }),
             "resume must confirm the original mined transaction, got {:?} (agent_id={:?}, receipt_reads={})",
             d.mint_stage, d.agent_id, chain.receipt_hashes.lock().unwrap().len());
@@ -5378,19 +5536,30 @@ mod tests {
         let (t, chain, tx_hash, minted_id) = seed_receipt_failed_mint().await;
         let seal = dummy_seal();
         t.chain.seal_to_agent.lock().unwrap().clear();
-        run(&t.ctx, JobPayload::ResumeDeploy {
-            seal_id: seal,
-            artifacts: Vec::new(),
-            sandbox_envelope: None,
-        }).await.expect("the original receipt must recover a missing live mapping");
+        run(
+            &t.ctx,
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: Vec::new(),
+                sandbox_envelope: None,
+            },
+        )
+        .await
+        .expect("the original receipt must recover a missing live mapping");
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert_eq!(t.chain.register_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(*chain.receipt_hashes.lock().unwrap(), vec![tx_hash, tx_hash]);
+        assert_eq!(
+            *chain.receipt_hashes.lock().unwrap(),
+            vec![tx_hash, tx_hash]
+        );
         assert!(matches!(d.mint_stage, StageStatus::Confirmed { .. }));
         assert_eq!(d.agent_id, Some(minted_id));
     }
 
-    async fn assert_resume_submitted_clone_after_receipt_error(phase2_done: bool, live_mapping: bool) {
+    async fn assert_resume_submitted_clone_after_receipt_error(
+        phase2_done: bool,
+        live_mapping: bool,
+    ) {
         let mut t = make_test_ctx();
         let seal = dummy_seal();
         let source_seal = B256::repeat_byte(0x11);
@@ -5400,19 +5569,52 @@ mod tests {
         // Keep the source recipe valid: the old dispatch would actually
         // re-seal and submit cloneFrom again instead of failing earlier.
         let source_kp = t.ctx.crypto.derive_agent_seal(source_seal).await.unwrap();
-        seed_deployment(&t.deployments, source_seal, Vec::new(),
+        seed_deployment(
+            &t.deployments,
+            source_seal,
+            Vec::new(),
             StageStatus::Confirmed { at: Utc::now() },
-            StageStatus::Confirmed { at: Utc::now() }, Some(U256::from(42)), None);
-        t.chain.seed_idata(vec![IntelligentData {
-            description: "{}".into(), data_hash: B256::repeat_byte(1),
-        }], vec![Bytes::from(t.ctx.crypto.ecies_encrypt(&[9; 32], &source_kp.pub_key).unwrap())]);
-        seed_failed_clone_row(&t.deployments, seal, agent_seal, owner, source_seal,
-            JobCloneAuth::Contract { authorizer, caller: owner, auth_data: Bytes::new() });
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(42)),
+            None,
+        );
+        t.chain.seed_idata(
+            vec![IntelligentData {
+                description: "{}".into(),
+                data_hash: B256::repeat_byte(1),
+            }],
+            vec![Bytes::from(
+                t.ctx
+                    .crypto
+                    .ecies_encrypt(&[9; 32], &source_kp.pub_key)
+                    .unwrap(),
+            )],
+        );
+        seed_failed_clone_row(
+            &t.deployments,
+            seal,
+            agent_seal,
+            owner,
+            source_seal,
+            JobCloneAuth::Contract {
+                authorizer,
+                caller: owner,
+                auth_data: Bytes::new(),
+            },
+        );
         if phase2_done {
             mark_phase2_done(&t.deployments, seal);
         } else {
-            t.deployments.by_seal.lock().unwrap().get_mut(&seal).unwrap()
-                .clone_params.as_mut().unwrap().image = Some("https://example/clone.png".into());
+            t.deployments
+                .by_seal
+                .lock()
+                .unwrap()
+                .get_mut(&seal)
+                .unwrap()
+                .clone_params
+                .as_mut()
+                .unwrap()
+                .image = Some("https://example/clone.png".into());
         }
         let chain = Arc::new(ReceiptErrorOnceChain {
             inner: t.chain.clone(),
@@ -5422,39 +5624,85 @@ mod tests {
             clone_calls: std::sync::atomic::AtomicU64::new(0),
         });
         t.ctx.chain = chain.clone();
-        run_clone_from_track(&t.ctx, seal, CloneFromParams {
-            source_agent_id: U256::from(42), to: owner,
-            data_hashes: vec![B256::repeat_byte(1)],
-            sealed_keys: vec![Bytes::from_static(b"sealed")],
-            agent_seal, seal_id: seal, caller: owner, authorizer, auth_data: Bytes::new(),
-        }, false).await.err().expect("first clone receipt read must fail after successful submission");
+        run_clone_from_track(
+            &t.ctx,
+            seal,
+            CloneFromParams {
+                source_agent_id: U256::from(42),
+                to: owner,
+                data_hashes: vec![B256::repeat_byte(1)],
+                sealed_keys: vec![Bytes::from_static(b"sealed")],
+                agent_seal,
+                seal_id: seal,
+                caller: owner,
+                authorizer,
+                auth_data: Bytes::new(),
+            },
+            false,
+        )
+        .await
+        .err()
+        .expect("first clone receipt read must fail after successful submission");
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         let tx_hash = match d.mint_stage {
-            StageStatus::Submitted { tx_hash: Some(hash), .. } => hash,
+            StageStatus::Submitted {
+                tx_hash: Some(hash),
+                ..
+            } => hash,
             other => panic!("expected Submitted clone transaction, got {other:?}"),
         };
         if !live_mapping {
             t.chain.seal_to_agent.lock().unwrap().remove(&seal);
         }
-        run(&t.ctx, JobPayload::ResumeDeploy {
-            seal_id: seal, artifacts: Vec::new(), sandbox_envelope: None,
-        }).await.expect("clone recovery must use its original receipt");
+        run(
+            &t.ctx,
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: Vec::new(),
+                sandbox_envelope: None,
+            },
+        )
+        .await
+        .expect("clone recovery must use its original receipt");
         let d = t.deployments.get(seal).await.unwrap().unwrap();
-        assert_eq!(chain.clone_calls.load(Ordering::SeqCst), 1,
-            "a known Submitted clone must not re-enter handle_clone");
+        assert_eq!(
+            chain.clone_calls.load(Ordering::SeqCst),
+            1,
+            "a known Submitted clone must not re-enter handle_clone"
+        );
         assert_eq!(t.chain.register_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(*chain.receipt_hashes.lock().unwrap(),
-            if live_mapping { vec![tx_hash] } else { vec![tx_hash, tx_hash] });
+        assert_eq!(
+            *chain.receipt_hashes.lock().unwrap(),
+            if live_mapping {
+                vec![tx_hash]
+            } else {
+                vec![tx_hash, tx_hash]
+            }
+        );
         assert!(matches!(d.mint_stage, StageStatus::Confirmed { .. }));
         assert!(d.agent_id.is_some());
-        assert!(!d.agent_uri.is_empty(),
-            "a recovered clone must finalize its identity without requiring a sandbox");
-        assert_eq!(t.chain.set_uri_calls.load(Ordering::SeqCst), if phase2_done { 0 } else { 1 });
+        assert!(
+            !d.agent_uri.is_empty(),
+            "a recovered clone must finalize its identity without requiring a sandbox"
+        );
+        assert_eq!(
+            t.chain.set_uri_calls.load(Ordering::SeqCst),
+            if phase2_done { 0 } else { 1 }
+        );
         if !phase2_done {
             assert!(d.sandbox_id.is_none());
-            assert_eq!(d.agent_card.get("name").and_then(|v| v.as_str()), Some("Sage"));
-            assert_eq!(d.agent_card.get("description").and_then(|v| v.as_str()), Some("d"));
-            assert_eq!(d.agent_card.get("image").and_then(|v| v.as_str()), Some("https://example/clone.png"));
+            assert_eq!(
+                d.agent_card.get("name").and_then(|v| v.as_str()),
+                Some("Sage")
+            );
+            assert_eq!(
+                d.agent_card.get("description").and_then(|v| v.as_str()),
+                Some("d")
+            );
+            assert_eq!(
+                d.agent_card.get("image").and_then(|v| v.as_str()),
+                Some("https://example/clone.png")
+            );
             assert_eq!(d.phase, DeploymentPhase::Offline);
         }
     }
@@ -5480,19 +5728,34 @@ mod tests {
         // mint again from the retry payload.
         t.chain.seal_to_agent.lock().unwrap().clear();
         chain.receipt_unavailable.store(true, Ordering::SeqCst);
-        let result = run(&t.ctx, JobPayload::ResumeDeploy {
-            seal_id: seal,
-            artifacts: vec![cleared_artifact(1)],
-            sandbox_envelope: None,
-        }).await;
+        let result = run(
+            &t.ctx,
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: vec![cleared_artifact(1)],
+                sandbox_envelope: None,
+            },
+        )
+        .await;
         let d = t.deployments.get(seal).await.unwrap().unwrap();
-        assert_eq!(t.chain.register_calls.load(Ordering::SeqCst), 1,
-            "an unknown submitted transaction must not cause another register");
-        assert!(matches!(d.mint_stage, StageStatus::Submitted { tx_hash: Some(hash), .. } if hash == tx_hash),
-            "a receipt error must preserve the original Submitted hash");
-        assert_eq!(*chain.receipt_hashes.lock().unwrap(), vec![tx_hash, tx_hash],
-            "resume must retry the existing hash when there is no live mint mapping");
-        assert!(result.is_err(), "receipt unavailability must not be reported as successful recovery");
+        assert_eq!(
+            t.chain.register_calls.load(Ordering::SeqCst),
+            1,
+            "an unknown submitted transaction must not cause another register"
+        );
+        assert!(
+            matches!(d.mint_stage, StageStatus::Submitted { tx_hash: Some(hash), .. } if hash == tx_hash),
+            "a receipt error must preserve the original Submitted hash"
+        );
+        assert_eq!(
+            *chain.receipt_hashes.lock().unwrap(),
+            vec![tx_hash, tx_hash],
+            "resume must retry the existing hash when there is no live mint mapping"
+        );
+        assert!(
+            result.is_err(),
+            "receipt unavailability must not be reported as successful recovery"
+        );
     }
 
     #[tokio::test]
@@ -5500,18 +5763,32 @@ mod tests {
         let (t, chain, tx_hash, _) = seed_receipt_failed_mint().await;
         let seal = dummy_seal();
         t.chain.seal_to_agent.lock().unwrap().clear();
-        t.deployments.set_mint_stage(seal, StageStatus::Submitted {
-            tx_hash: None,
-            at: Utc::now(),
-        }).await.unwrap();
-        let err = run(&t.ctx, JobPayload::ResumeDeploy {
-            seal_id: seal,
-            artifacts: vec![cleared_artifact(1)],
-            sandbox_envelope: None,
-        }).await.expect_err("an unknown hash must not be resubmitted");
+        t.deployments
+            .set_mint_stage(
+                seal,
+                StageStatus::Submitted {
+                    tx_hash: None,
+                    at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        let err = run(
+            &t.ctx,
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: vec![cleared_artifact(1)],
+                sandbox_envelope: None,
+            },
+        )
+        .await
+        .expect_err("an unknown hash must not be resubmitted");
         assert!(err.to_string().contains("without a transaction hash"));
         let d = t.deployments.get(seal).await.unwrap().unwrap();
-        assert!(matches!(d.mint_stage, StageStatus::Submitted { tx_hash: None, .. }));
+        assert!(matches!(
+            d.mint_stage,
+            StageStatus::Submitted { tx_hash: None, .. }
+        ));
         assert_eq!(t.chain.register_calls.load(Ordering::SeqCst), 1);
         assert_eq!(*chain.receipt_hashes.lock().unwrap(), vec![tx_hash]);
     }
@@ -5528,17 +5805,27 @@ mod tests {
                 success,
                 agent_id: None,
             });
-            let err = run(&t.ctx, JobPayload::ResumeDeploy {
-                seal_id: seal,
-                artifacts: Vec::new(),
-                sandbox_envelope: None,
-            }).await.expect_err("a conclusive invalid receipt must fail mint");
+            let err = run(
+                &t.ctx,
+                JobPayload::ResumeDeploy {
+                    seal_id: seal,
+                    artifacts: Vec::new(),
+                    sandbox_envelope: None,
+                },
+            )
+            .await
+            .expect_err("a conclusive invalid receipt must fail mint");
             assert!(err.to_string().contains(reason));
             let d = t.deployments.get(seal).await.unwrap().unwrap();
-            assert!(matches!(d.mint_stage, StageStatus::Failed { reason: ref r, .. } if r.contains(reason)));
+            assert!(
+                matches!(d.mint_stage, StageStatus::Failed { reason: ref r, .. } if r.contains(reason))
+            );
             assert!(d.agent_id.is_none());
             assert_eq!(t.chain.register_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(*chain.receipt_hashes.lock().unwrap(), vec![tx_hash, tx_hash]);
+            assert_eq!(
+                *chain.receipt_hashes.lock().unwrap(),
+                vec![tx_hash, tx_hash]
+            );
         }
     }
 
@@ -5901,7 +6188,12 @@ mod tests {
         assert_eq!(d.sandbox_id.as_deref(), Some(new_id));
         // The first provision is bound to the key the provider certified for
         // this create.
-        let auth = t.deployments.boot_authorization(seal).await.unwrap().unwrap();
+        let auth = t
+            .deployments
+            .boot_authorization(seal)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(auth.sandbox_id.as_deref(), Some(new_id));
         assert_eq!(auth.container_pubkey, Some(vec![0x02; 33]));
         assert!(
@@ -6249,7 +6541,11 @@ mod tests {
     async fn seed_boot_authorization(t: &TestCtx, seal: SealId) -> i64 {
         let generation = t
             .deployments
-            .prepare_status_boot(seal, Some([1u8; 32]), dummy_envelope("start").wallet_address)
+            .prepare_status_boot(
+                seal,
+                Some([1u8; 32]),
+                dummy_envelope("start").wallet_address,
+            )
             .await
             .unwrap()
             .expect("generation");
@@ -6374,7 +6670,10 @@ mod tests {
 
             let res = run_start(&t, seal).await;
 
-            assert!(res.is_err(), "{state:?}: a start that cannot work fails the job");
+            assert!(
+                res.is_err(),
+                "{state:?}: a start that cannot work fails the job"
+            );
             let d = t.deployments.get(seal).await.unwrap().unwrap();
             assert!(
                 matches!(d.container_stage, StageStatus::Failed { ref reason, .. } if reason.contains("no longer exists")),
@@ -6514,7 +6813,11 @@ mod tests {
         assert!(d.provision_deadline.is_none());
         let reasons = warning_reasons(&t);
         assert_eq!(reasons.len(), 1);
-        assert!(reasons[0].contains("temporarily unavailable"), "{}", reasons[0]);
+        assert!(
+            reasons[0].contains("temporarily unavailable"),
+            "{}",
+            reasons[0]
+        );
     }
 
     #[tokio::test]
@@ -6706,10 +7009,17 @@ mod tests {
             run_start(&t, seal).await.expect("noop must return Ok");
 
             assert_eq!(t.sandbox.start_calls.load(Ordering::SeqCst), 0, "{state}");
-            assert_eq!(t.sandbox.get_sandbox_calls.load(Ordering::SeqCst), 0, "{state}");
+            assert_eq!(
+                t.sandbox.get_sandbox_calls.load(Ordering::SeqCst),
+                0,
+                "{state}"
+            );
             assert_eq!(boot_generation(&t, seal).await, generation, "{state}");
             let d = t.deployments.get(seal).await.unwrap().unwrap();
-            assert!(matches!(d.container_stage, StageStatus::Submitted { .. }), "{state}");
+            assert!(
+                matches!(d.container_stage, StageStatus::Submitted { .. }),
+                "{state}"
+            );
         }
     }
 
@@ -6944,8 +7254,16 @@ mod tests {
 
             run_start(&t, seal).await.expect("noop must return Ok");
 
-            assert_eq!(t.sandbox.start_calls.load(Ordering::SeqCst), 0, "{state}/{desired:?}");
-            assert_eq!(boot_generation(&t, seal).await, generation, "{state}/{desired:?}");
+            assert_eq!(
+                t.sandbox.start_calls.load(Ordering::SeqCst),
+                0,
+                "{state}/{desired:?}"
+            );
+            assert_eq!(
+                boot_generation(&t, seal).await,
+                generation,
+                "{state}/{desired:?}"
+            );
         }
     }
 
@@ -7084,7 +7402,11 @@ mod tests {
             ("resizing", None, ProviderView::Unknown),
         ];
         for (state, desired, want) in cases {
-            assert_eq!(ProviderView::of(state, desired), want, "{state}/{desired:?}");
+            assert_eq!(
+                ProviderView::of(state, desired),
+                want,
+                "{state}/{desired:?}"
+            );
         }
     }
 
@@ -7102,7 +7424,12 @@ mod tests {
             (Some(429), "slow down", unavailable, true),
             (Some(502), "rpc", unavailable, true),
             (Some(400), "already in progress", unavailable, true),
-            (None, "owner envelope targets another provider", "fresh signature", false),
+            (
+                None,
+                "owner envelope targets another provider",
+                "fresh signature",
+                false,
+            ),
             (Some(404), "Sandbox not found", "could not resume", false),
             (Some(400), "invalid request", "could not resume", false),
         ];
@@ -7128,7 +7455,11 @@ mod tests {
                 &SandboxError::new("start", 502, "bad gateway").into(),
                 &view,
             );
-            assert!(got.hint.contains("bring the agent online"), "{view:?}: {}", got.hint);
+            assert!(
+                got.hint.contains("bring the agent online"),
+                "{view:?}: {}",
+                got.hint
+            );
             assert!(!got.transient, "{view:?}");
         }
     }

@@ -40,6 +40,7 @@ use serde_json::json;
 
 pub async fn handle(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<LifecycleRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     tracing::info!(seal_id = ?req.seal_id, owner = %req.owner, "reset request");
@@ -75,6 +76,7 @@ pub async fn handle(
         &d,
         &req.sandbox_envelope,
         LifecyclePermission::Recreate,
+        &headers,
     )
     .await?;
     validate_operator_create(
@@ -133,6 +135,7 @@ mod tests {
         derive_phase, Config, Deployment, DeploymentRepo, JobPayload, SandboxEnvelope, SealId,
         StageStatus,
     };
+    use axum::http::HeaderMap;
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
     use chrono::Utc;
     use std::sync::Arc;
@@ -171,6 +174,7 @@ mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             secret_env_enabled: false,
 
             cli_latest: String::new(),
@@ -198,12 +202,16 @@ mod tests {
     // Owner / attacker / buyer signing keys. The owner key derives the
     // address seeded as the deployment owner; envelopes signed by the others
     // exercise the lifecycle owner gate.
-    const OWNER_PRIV: [u8; 32] = [0x11; 32];
+    pub(crate) const OWNER_PRIV: [u8; 32] = [0x11; 32];
     const ATTACKER_PRIV: [u8; 32] = [0x99; 32];
     const BUYER_PRIV: [u8; 32] = [0x55; 32];
 
     /// A lifecycle request whose envelope is validly signed by `priv_bytes`.
-    fn signed_req(seal_id: SealId, priv_bytes: &[u8; 32], action: &str) -> LifecycleRequest {
+    pub(crate) fn signed_req(
+        seal_id: SealId,
+        priv_bytes: &[u8; 32],
+        action: &str,
+    ) -> LifecycleRequest {
         let env = attestor_shared::mocks::signed_envelope(priv_bytes, action);
         LifecycleRequest {
             seal_id,
@@ -213,16 +221,16 @@ mod tests {
         }
     }
 
-    struct Setup {
-        state: AppState,
+    pub(crate) struct Setup {
+        pub(crate) state: AppState,
         deployments: Arc<InMemoryDeploymentRepo>,
-        jobs: Arc<InMemoryJobQueue>,
+        pub(crate) jobs: Arc<InMemoryJobQueue>,
         chain: Arc<MockChain>,
         owner: Address,
-        seal_id: SealId,
+        pub(crate) seal_id: SealId,
     }
 
-    fn make_setup() -> Setup {
+    pub(crate) fn make_setup() -> Setup {
         let crypto = Arc::new(RealCrypto::new_for_test([0u8; 32]));
         let chain = Arc::new(MockChain::new());
         let deployments = Arc::new(InMemoryDeploymentRepo::new());
@@ -287,6 +295,7 @@ mod tests {
             idempotency,
             jobs: jobs.clone(),
             events,
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
         };
         Setup {
             state,
@@ -329,9 +338,13 @@ mod tests {
         // still enqueues SandboxRecreate. /retry would skip; we don't.
         let s = make_setup();
         let req = signed_req(s.seal_id, &OWNER_PRIV, "create");
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("must accept");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("must accept");
         assert_eq!(status, StatusCode::ACCEPTED);
         let submitted = s.jobs.submitted.lock().unwrap();
         assert_eq!(submitted.len(), 1);
@@ -354,9 +367,13 @@ mod tests {
             .unwrap();
         let mut req = signed_req(s.seal_id, &OWNER_PRIV, "create");
         req.framework = Some("0g-harness".into());
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("must accept");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("must accept");
         assert_eq!(status, StatusCode::ACCEPTED);
         let d = s.state.deployments.get(s.seal_id).await.unwrap().unwrap();
         assert_eq!(d.framework.as_deref(), Some("0g-harness"));
@@ -368,10 +385,14 @@ mod tests {
         let s = make_setup();
         let mut req = signed_req(s.seal_id, &OWNER_PRIV, "create");
         req.framework = Some("openclaw".into());
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -381,10 +402,14 @@ mod tests {
         let s = make_setup();
         let mut req = signed_req(s.seal_id, &OWNER_PRIV, "create");
         req.framework = Some("not-a-framework".into());
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         // and the row must be untouched
         let d = s.state.deployments.get(s.seal_id).await.unwrap().unwrap();
@@ -399,10 +424,14 @@ mod tests {
         // wedge the worker on a no-op job.
         let s = make_setup();
         let req = lifecycle_req(s.seal_id, s.owner, "start");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -412,10 +441,14 @@ mod tests {
         let s = make_setup();
         let mut req = lifecycle_req(s.seal_id, s.owner, "create");
         req.sandbox_envelope.signed_message_b64 = "!!!".into();
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
@@ -434,10 +467,14 @@ mod tests {
             sandbox_envelope: env,
             framework: None,
         };
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("refused before any job");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("refused before any job");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(
             err.message
@@ -461,9 +498,13 @@ mod tests {
             sandbox_envelope: env,
             framework: None,
         };
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("accepted");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("accepted");
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
@@ -471,10 +512,14 @@ mod tests {
     async fn unknown_seal_id_is_404() {
         let s = make_setup();
         let req = lifecycle_req(B256::repeat_byte(0xfe), s.owner, "create");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::NOT_FOUND);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -487,10 +532,14 @@ mod tests {
         // the deployment owner, so the gate rejects it.
         let s = make_setup();
         let req = signed_req(s.seal_id, &ATTACKER_PRIV, "create");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
         // deployment row untouched
@@ -514,19 +563,89 @@ mod tests {
 
         // Seller (OWNER_PRIV, the deploy-time owner) is now rejected.
         let seller_req = signed_req(s.seal_id, &OWNER_PRIV, "create");
-        let err = handle(axum::extract::State(s.state.clone()), Json(seller_req))
-            .await
-            .err()
-            .expect("seller must be rejected post-transfer");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(seller_req),
+        )
+        .await
+        .err()
+        .expect("seller must be rejected post-transfer");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
 
         // Buyer (current on-chain owner) is accepted.
         let buyer_req = signed_req(s.seal_id, &BUYER_PRIV, "create");
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(buyer_req))
-            .await
-            .expect("buyer must be accepted");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(buyer_req),
+        )
+        .await
+        .expect("buyer must be accepted");
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod reset_delegation_tests {
+    use super::tests::*;
+    use super::*;
+    use alloy::signers::local::PrivateKeySigner;
+    use alloy::signers::SignerSync;
+    use attestor_shared::auth::delegation::{DelegationWire, SESSION_PRESET};
+    use axum::http::HeaderMap;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use chrono::Utc;
+
+    const HOLDER_PRIV: [u8; 32] = [0x55; 32];
+
+    fn key(priv_bytes: &[u8; 32]) -> PrivateKeySigner {
+        PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(*priv_bytes)).unwrap()
+    }
+
+    fn delegation_headers(record: &DelegationWire, owner: &PrivateKeySigner) -> HeaderMap {
+        let digest = record
+            .signing_hash(1, alloy::primitives::Address::ZERO)
+            .unwrap();
+        let sig: Vec<u8> = owner.sign_hash_sync(&digest).unwrap().into();
+        let raw = serde_json::to_vec(record).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("X-Delegation-Record", B64.encode(&raw).parse().unwrap());
+        h.insert(
+            "X-Delegation-Signature",
+            format!("0x{}", hex::encode(sig)).parse().unwrap(),
+        );
+        h
+    }
+
+    #[tokio::test]
+    async fn a_session_record_cannot_reset_a_sandbox() {
+        let s = make_setup();
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let now = Utc::now().timestamp();
+        let record = DelegationWire {
+            owner: owner.address(),
+            holder: holder.address(),
+            kind: "session".into(),
+            agents: vec![],
+            permissions: SESSION_PRESET
+                .iter()
+                .map(|p| p.as_str().to_string())
+                .collect(),
+            expires_at: now + 86_400,
+            issued_at: now,
+            id: alloy::primitives::B256::repeat_byte(0xd2),
+        };
+        let headers = delegation_headers(&record, &owner);
+        let req = signed_req(s.seal_id, &HOLDER_PRIV, "create");
+        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .err()
+            .expect("replacing compute spends the owner's funds and never delegates");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 }

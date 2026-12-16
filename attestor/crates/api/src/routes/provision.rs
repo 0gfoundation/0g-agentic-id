@@ -152,7 +152,6 @@ async fn provision(
     req: ProvisionRequest,
     authorized: &mut Option<i64>,
 ) -> ApiResult<ProvisionResponse> {
-
     // Formats first: nothing below runs on a malformed request.
     let claim = status::claimed_boot(&req)
         .map_err(|e| ApiError::bad_request(format!("boot claim: {e}")))?;
@@ -434,17 +433,19 @@ async fn provision(
         .map(|g| g.operator);
     let encrypted_credentials = credentials_for_boot(state, req.seal_id, owner, operator)
         .await
-        .and_then(|bytes| match state.crypto.ecies_encrypt(&bytes, &record.pubkey) {
-            Ok(ct) => Some(alloy::primitives::Bytes::from(ct)),
-            Err(e) => {
-                tracing::warn!(
-                    seal_id = ?req.seal_id,
-                    error = %e,
-                    "encrypt credentials failed; provisioning without them"
-                );
-                None
-            }
-        });
+        .and_then(
+            |bytes| match state.crypto.ecies_encrypt(&bytes, &record.pubkey) {
+                Ok(ct) => Some(alloy::primitives::Bytes::from(ct)),
+                Err(e) => {
+                    tracing::warn!(
+                        seal_id = ?req.seal_id,
+                        error = %e,
+                        "encrypt credentials failed; provisioning without them"
+                    );
+                    None
+                }
+            },
+        );
 
     // A fresh opaque status token per boot; only its hash is stored, beside
     // the settings actually served.
@@ -753,6 +754,7 @@ pub(crate) mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             sandbox_snapshot: "0g-test-sealed".into(),
             sandbox_public_ports: vec![],
             secret_env_enabled: false,
@@ -977,6 +979,7 @@ pub(crate) mod tests {
             idempotency: Arc::new(InMemoryIdempotencyStore::new()),
             jobs: Arc::new(InMemoryJobQueue::new()),
             events: Arc::new(InMemoryEventBus::new()),
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
         };
         set_identity(&mut state, identity());
         (state, repo, seal_id)
@@ -1218,7 +1221,10 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    fn served_credentials(state: &AppState, response: &ProvisionResponse) -> Option<serde_json::Value> {
+    fn served_credentials(
+        state: &AppState,
+        response: &ProvisionResponse,
+    ) -> Option<serde_json::Value> {
         response
             .encrypted_credentials
             .as_ref()
@@ -1337,7 +1343,13 @@ pub(crate) mod tests {
         store_set(&state, seal, owner.address(), &operator).await;
         let response = call(&state, first(&repo, seal).await).await.unwrap();
         assert!(response.operator_grant.is_some());
-        assert_eq!(served_credentials(&state, &response).unwrap()["others"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            served_credentials(&state, &response).unwrap()["others"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
 
         let (state, repo, seal, owner, operator, chain) =
             owner_boot_with_grant(&["start", "credentials"]).await;
@@ -1356,7 +1368,14 @@ pub(crate) mod tests {
         let (state, repo, seal, _owner, _operator) =
             operator_setup_with(&["start", "credentials"]).await;
         let chain = Arc::new(MockChain::new());
-        chain.set_owner_of(repo.boot_authorization(seal).await.unwrap().unwrap().owner.unwrap());
+        chain.set_owner_of(
+            repo.boot_authorization(seal)
+                .await
+                .unwrap()
+                .unwrap()
+                .owner
+                .unwrap(),
+        );
         chain.set_checkpoint_canonical_failure(true);
         let state = AppState { chain, ..state };
         let error = call(&state, first(&repo, seal).await).await.unwrap_err();
@@ -1800,7 +1819,9 @@ pub(crate) mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
-        assert!(error.message.contains("not for the sandbox this attestor created"));
+        assert!(error
+            .message
+            .contains("not for the sandbox this attestor created"));
         let d = repo.get(seal).await.unwrap().unwrap();
         assert!(d.container_record.is_none());
         assert!(!repo.status_bindings.lock().unwrap().contains_key(&seal));
@@ -1808,11 +1829,19 @@ pub(crate) mod tests {
         // A create whose response carried no certificate has nothing to
         // bind the first provision to.
         let (state, repo, seal) = setup(None).await;
-        repo.set_sandbox_id(seal, "sb-1".into(), None).await.unwrap();
+        repo.set_sandbox_id(seal, "sb-1".into(), None)
+            .await
+            .unwrap();
         let error = call(&state, first(&repo, seal).await).await.unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert!(error.message.contains("no container key"));
-        assert!(repo.get(seal).await.unwrap().unwrap().container_record.is_none());
+        assert!(repo
+            .get(seal)
+            .await
+            .unwrap()
+            .unwrap()
+            .container_record
+            .is_none());
 
         // A resume keeps the bound key: the same container provisions again.
         let (state, repo, seal) = setup(None).await;
@@ -1987,7 +2016,10 @@ pub(crate) mod tests {
             "{:?}",
             after.container_stage
         );
-        assert_eq!(after.last_provision_error.as_deref(), Some(error.message.as_str()));
+        assert_eq!(
+            after.last_provision_error.as_deref(),
+            Some(error.message.as_str())
+        );
         assert!(after.provision_deadline.is_none());
         assert!(after.container_record.is_none());
         // Watchers learn the agent went offline.
@@ -2028,9 +2060,8 @@ pub(crate) mod tests {
         let chain = Arc::new(MockChain::new());
         chain.set_valid_framework(false);
         state.chain = chain.clone();
-        let rejected = |d: Deployment| {
-            d.last_provision_error.is_some() && d.last_provision_error_at.is_some()
-        };
+        let rejected =
+            |d: Deployment| d.last_provision_error.is_some() && d.last_provision_error_at.is_some();
         call(&state, first(&repo, seal).await).await.unwrap_err();
         assert!(rejected(repo.get(seal).await.unwrap().unwrap()));
         // The image is allowlisted and the same container boots again: the
@@ -2078,12 +2109,23 @@ pub(crate) mod tests {
         );
         // A rejection recorded under a generation that is no longer the
         // enabled one (a reset or stop won the race) leaves the row alone.
-        let generation = repo.boot_authorization(seal).await.unwrap().unwrap().generation;
+        let generation = repo
+            .boot_authorization(seal)
+            .await
+            .unwrap()
+            .unwrap()
+            .generation;
         assert!(!repo
             .record_provision_error(seal, "late".into(), true, Some(generation - 1))
             .await
             .unwrap());
-        assert!(repo.get(seal).await.unwrap().unwrap().last_provision_error.is_none());
+        assert!(repo
+            .get(seal)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_provision_error
+            .is_none());
         assert!(events.events.lock().unwrap().is_empty());
     }
 
@@ -2506,7 +2548,11 @@ pub(crate) mod tests {
         let resp = call(&state, retried(&repo, req, CONTAINER_PRIV).await)
             .await
             .unwrap();
-        assert_eq!(opened(&state, &resp), new, "a same-boot retry gets the same document");
+        assert_eq!(
+            opened(&state, &resp),
+            new,
+            "a same-boot retry gets the same document"
+        );
         assert_eq!(repo.served_settings.lock().unwrap()[&seal].version, 2);
         assert_eq!(repo.get(seal).await.unwrap().unwrap().settings_attempts, 1);
 

@@ -165,6 +165,9 @@ pub struct Config {
     /// headless: only the HTTP API (SDK surface) is exposed; "/" and
     /// static assets 404. Default true.
     pub console_enabled: bool,
+    /// Browser origins allowed to call this attestor's API cross-origin
+    /// (CORS allow-list). Empty = today's behaviour: no CORS headers.
+    pub console_origins: Vec<String>,
     /// Whether the sealed images this attestor launches open a sealed
     /// secret env (`SEAL_SECRET_ENV`, issue #166). When true, GET /config
     /// advertises `secret_env_scheme` and the SDK seals the owner's inference
@@ -336,6 +339,14 @@ impl Config {
             console_enabled: env_opt("ATTESTOR_CONSOLE_ENABLED")
                 .map(|v| !matches!(v.to_lowercase().as_str(), "false" | "0" | "off" | "no"))
                 .unwrap_or(true),
+            console_origins: env_opt("ATTESTOR_CONSOLE_ORIGINS")
+                .map(|v| {
+                    v.split(',')
+                        .map(|o| o.trim().to_string())
+                        .filter(|o| !o.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
             secret_env_enabled: parse_opt_in(env_opt("ATTESTOR_SECRET_ENV_ENABLED").as_deref()),
             cli_latest: env_opt("ATTESTOR_CLI_LATEST").unwrap_or_default(),
             cli_notes: env_opt("ATTESTOR_CLI_NOTES").unwrap_or_default(),

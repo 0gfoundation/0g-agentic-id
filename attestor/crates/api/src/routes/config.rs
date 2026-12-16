@@ -67,6 +67,11 @@ pub struct ConfigResponse {
     /// copy is the boundary).
     pub frameworks: Vec<attestor_shared::Framework>,
 
+    /// Browser origins allowed to call this API cross-origin (the CORS
+    /// allow-list from `ATTESTOR_CONSOLE_ORIGINS`; empty when unset, so
+    /// older clients change nothing). sealed reads it per agent in PR 3.
+    pub console_origins: Vec<String>,
+
     /// Present (`"agent-seal-ecies-v1"`) when this deployment's sealed
     /// images open a sealed secret env (issue #166): the SDK then seals the
     /// inference key to the agent's agentSeal key (`GET /agent-seal-pubkey`)
@@ -160,6 +165,7 @@ pub async fn handle(
             .tee_data_verifier_addr
             .map(|a| format!("{:#x}", a)),
         frameworks: state.cfg.frameworks.clone(),
+        console_origins: state.cfg.console_origins.clone(),
         secret_env_scheme: secret_env_scheme(state.cfg.secret_env_enabled),
         inference_capabilities: state.cfg.inference_capabilities(),
         provider_registry_schema: 1,
@@ -216,6 +222,7 @@ mod tests {
             sandbox_endpoint: None,
             tee_data_verifier_addr: None,
             frameworks: vec![],
+            console_origins: vec![],
             secret_env_scheme: None,
             inference_capabilities: vec![],
             provider_registry_schema: 1,

@@ -127,8 +127,15 @@ pub async fn handle_get(
     let signer = signer_of(&state, &msg, &sig).await?;
     let owner = live_owner(&state, &d).await?;
     if signer != owner {
-        super::lifecycle_auth::authorize_operator(&state, &d, owner, signer, route::CREDENTIALS)
-            .await?;
+        super::lifecycle_auth::authorize_operator(
+            &state,
+            &d,
+            owner,
+            signer,
+            route::CREDENTIALS,
+            &headers,
+        )
+        .await?;
     }
     let epoch = state.credentials.epoch(seal_id).await?;
     let current: Vec<StoredCredentials> = state
@@ -239,8 +246,15 @@ pub async fn handle_post(
     let owner = live_owner(&state, &d).await?;
     let signer = signer_of(&state, &msg, &sig).await?;
     if signer != owner {
-        super::lifecycle_auth::authorize_operator(&state, &d, owner, signer, route::CREDENTIALS)
-            .await?;
+        super::lifecycle_auth::authorize_operator(
+            &state,
+            &d,
+            owner,
+            signer,
+            route::CREDENTIALS,
+            &headers,
+        )
+        .await?;
     }
     if set_signer(&req.document, state.cfg.chain_id, state.cfg.agentic_id_addr)
         .map_err(|e| ApiError::bad_request(e.to_string()))?
@@ -332,8 +346,14 @@ pub async fn handle_writeback(
     Json(req): Json<WritebackRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let d = load(&state, req.seal_id).await?;
-    verify_writeback(req.seal_id, req.holder, &req.name, &req.writeback, d.agent_seal_addr)
-        .map_err(|e| ApiError::unauthorized(e.to_string()))?;
+    verify_writeback(
+        req.seal_id,
+        req.holder,
+        &req.name,
+        &req.writeback,
+        d.agent_seal_addr,
+    )
+    .map_err(|e| ApiError::unauthorized(e.to_string()))?;
     // A retained agentSeal signature and boot ID do not extend an operator's
     // authority after grant expiry, revocation or NFT ownership changes.
     // Owner-managed legacy boots keep their existing authorization path.
@@ -426,11 +446,64 @@ pub async fn handle_pending(
             "signer does not match the owner in X-Auth-Message",
         ));
     }
+    if let Some(presented) = super::lifecycle_auth::presented_delegation(&headers)? {
+        let record = &presented.record;
+        attestor_shared::auth::delegation::verify_delegation_signature(
+            record,
+            &presented.signature,
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
+        )
+        .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+        let revoked = state
+            .delegations
+            .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
+            .await?;
+        attestor_shared::auth::delegation::check_delegation_listing(
+            record,
+            account,
+            record.owner,
+            route::CREDENTIALS.as_str(),
+            chrono::Utc::now().timestamp(),
+            |id| id == record.id && revoked,
+        )
+        .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+        let rows: Vec<Deployment> = if record.agents.is_empty() {
+            state.deployments.list_by_owner(record.owner).await?
+        } else {
+            let mut out = Vec::new();
+            for agent in &record.agents {
+                if let Ok(seal) = agent.parse() {
+                    if let Some(d) = state.deployments.get(seal).await? {
+                        out.push(d);
+                    }
+                }
+            }
+            out
+        };
+        state
+            .delegations
+            .record_seen(record, &presented.signature, chrono::Utc::now())
+            .await?;
+        let seals: Vec<SealId> = rows.iter().map(|d| d.seal_id).collect();
+        let mut out = Vec::new();
+        for p in state.credentials.pending_counts(&seals).await? {
+            let Some(d) = rows.iter().find(|d| d.seal_id == p.seal_id) else {
+                continue;
+            };
+            out.push(json!({
+                "seal_id": p.seal_id, "agent_id": d.agent_id.map(|a| a.to_string()),
+                "pending": p.pending, "updated_at": p.updated_at,
+            }));
+        }
+        return Ok(Json(json!(out)));
+    }
     let rows: Vec<Deployment> = state.deployments.list_by_owner(account).await?;
     let operated = match attestor_shared::auth::operator::operated_deployments(
         state.chain.as_ref(),
         state.crypto.as_ref(),
         state.deployments.as_ref(),
+        state.delegations.as_ref(),
         state.cfg.chain_id,
         state.cfg.agentic_id_addr,
         account,
@@ -794,6 +867,7 @@ mod tests {
             idempotency: Arc::new(InMemoryIdempotencyStore::new()),
             jobs: Arc::new(InMemoryJobQueue::new()),
             events: Arc::new(InMemoryEventBus::new()),
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
         };
         Setup {
             state,
@@ -1035,7 +1109,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let stored = s.creds.get(s.seal_id, s.owner.address()).await.unwrap().unwrap();
+        let stored = s
+            .creds
+            .get(s.seal_id, s.owner.address())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.writebacks["gcp"]["boot_id"], boot_hex);
 
         // The owner stores a new set that edits gcp (its description): the
@@ -1049,7 +1128,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let stored = s.creds.get(s.seal_id, s.owner.address()).await.unwrap().unwrap();
+        let stored = s
+            .creds
+            .get(s.seal_id, s.owner.address())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             stored.writebacks["gcp"]["boot_id"], boot_hex,
             "carried over"
@@ -1057,7 +1141,12 @@ mod tests {
         let _ = write(&s, &s.owner, 2, &document(&s, &s.owner, 3, 0, false))
             .await
             .unwrap();
-        let stored = s.creds.get(s.seal_id, s.owner.address()).await.unwrap().unwrap();
+        let stored = s
+            .creds
+            .get(s.seal_id, s.owner.address())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             stored.writebacks.get("gcp").is_none(),
             "ended when writebacks were withdrawn"
@@ -1127,17 +1216,45 @@ mod tests {
             "issued_at": Utc::now().timestamp() - 60,
         });
         let bytes = serde_json::to_vec(&canonical).unwrap();
-        let signature: Vec<u8> = s.owner.sign_hash_sync(&B256::from(eip191_digest(&bytes))).unwrap().into();
-        s.state.deployments.compare_and_swap_operator(s.seal_id, 0, OperatorGrant {
-            version: 1, owner: s.owner.address(), signed_message_b64: b64e(&bytes), signature: signature.into(),
-            checkpoint_acceptance: None,
-        }).await.unwrap().unwrap();
-        let generation = s.state.deployments.prepare_operator_boot(
-            s.seal_id, Some([9; 32]), s.owner.address(), operator, 1,
-        ).await.unwrap().unwrap();
-        assert!(s.state.deployments.bind_runtime_sandbox(
-            s.seal_id, "operator-runtime".into(), generation, Some(vec![2; 33]),
-        ).await.unwrap());
+        let signature: Vec<u8> = s
+            .owner
+            .sign_hash_sync(&B256::from(eip191_digest(&bytes)))
+            .unwrap()
+            .into();
+        s.state
+            .deployments
+            .compare_and_swap_operator(
+                s.seal_id,
+                0,
+                OperatorGrant {
+                    version: 1,
+                    owner: s.owner.address(),
+                    signed_message_b64: b64e(&bytes),
+                    signature: signature.into(),
+                    checkpoint_acceptance: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let generation = s
+            .state
+            .deployments
+            .prepare_operator_boot(s.seal_id, Some([9; 32]), s.owner.address(), operator, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(s
+            .state
+            .deployments
+            .bind_runtime_sandbox(
+                s.seal_id,
+                "operator-runtime".into(),
+                generation,
+                Some(vec![2; 33]),
+            )
+            .await
+            .unwrap());
         let boot = B256::repeat_byte(0x42);
         s.creds.set_boot_id(s.seal_id, boot);
         (s, format!("{boot:#x}"))
@@ -1146,17 +1263,32 @@ mod tests {
     #[tokio::test]
     async fn active_operator_boot_may_writeback_owner_allowed_credentials() {
         let (s, boot) = delegated_writeback_setup(0).await;
-        handle_writeback(State(s.state.clone()), Json(writeback(&s, &s.agent_seal, &boot)))
+        handle_writeback(
+            State(s.state.clone()),
+            Json(writeback(&s, &s.agent_seal, &boot)),
+        )
+        .await
+        .unwrap();
+        assert!(s
+            .creds
+            .get(s.seal_id, s.owner.address())
             .await
-            .unwrap();
-        assert!(s.creds.get(s.seal_id, s.owner.address()).await.unwrap().unwrap().writebacks.get("gcp").is_some());
+            .unwrap()
+            .unwrap()
+            .writebacks
+            .get("gcp")
+            .is_some());
     }
 
     #[tokio::test]
     async fn delegated_writeback_rejects_expired_revoked_or_transferred_authority() {
         use attestor_shared::auth::operator::OperatorGrant;
         for cause in ["expired", "revoked", "transferred"] {
-            let expiry = if cause == "expired" { Utc::now().timestamp() - 1 } else { 0 };
+            let expiry = if cause == "expired" {
+                Utc::now().timestamp() - 1
+            } else {
+                0
+            };
             let (s, boot) = delegated_writeback_setup(expiry).await;
             if cause == "transferred" {
                 s.chain.set_owner_of(PrivateKeySigner::random().address());
@@ -1168,17 +1300,48 @@ mod tests {
                     "allow_recreate": false, "expires_at": 0, "issued_at": Utc::now().timestamp(),
                 });
                 let bytes = serde_json::to_vec(&canonical).unwrap();
-                let signature: Vec<u8> = s.owner.sign_hash_sync(&B256::from(eip191_digest(&bytes))).unwrap().into();
-                s.state.deployments.compare_and_swap_operator(s.seal_id, 1, OperatorGrant {
-                    version: 2, owner: s.owner.address(), signed_message_b64: b64e(&bytes), signature: signature.into(),
-                    checkpoint_acceptance: None,
-                }).await.unwrap().unwrap();
+                let signature: Vec<u8> = s
+                    .owner
+                    .sign_hash_sync(&B256::from(eip191_digest(&bytes)))
+                    .unwrap()
+                    .into();
+                s.state
+                    .deployments
+                    .compare_and_swap_operator(
+                        s.seal_id,
+                        1,
+                        OperatorGrant {
+                            version: 2,
+                            owner: s.owner.address(),
+                            signed_message_b64: b64e(&bytes),
+                            signature: signature.into(),
+                            checkpoint_acceptance: None,
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
             }
-            let error = handle_writeback(State(s.state.clone()), Json(writeback(&s, &s.agent_seal, &boot)))
+            let error = handle_writeback(
+                State(s.state.clone()),
+                Json(writeback(&s, &s.agent_seal, &boot)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.status,
+                StatusCode::FORBIDDEN,
+                "writeback accepted after {cause}"
+            );
+            assert!(s
+                .creds
+                .get(s.seal_id, s.owner.address())
                 .await
-                .unwrap_err();
-            assert_eq!(error.status, StatusCode::FORBIDDEN, "writeback accepted after {cause}");
-            assert!(s.creds.get(s.seal_id, s.owner.address()).await.unwrap().unwrap().writebacks.get("gcp").is_none());
+                .unwrap()
+                .unwrap()
+                .writebacks
+                .get("gcp")
+                .is_none());
         }
     }
 
@@ -1235,7 +1398,10 @@ mod tests {
         let s = setup();
         let operator = PrivateKeySigner::random();
         appoint(&s, 0, &operator, &["start", "stop", "session"]).await;
-        assert_eq!(read(&s, &operator).await.unwrap_err().status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            read(&s, &operator).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(
             write(&s, &operator, 0, &document(&s, &operator, 1, 0, false))
                 .await
@@ -1249,15 +1415,26 @@ mod tests {
 
         appoint(&s, 1, &operator, &["credentials"]).await;
         let mine = read(&s, &operator).await.unwrap().0;
-        assert_eq!((mine["version"].clone(), mine["document"].clone()), (json!(0), json!(null)));
-        assert!(mine.get("others").is_none(), "the operator never sees the owner's set");
+        assert_eq!(
+            (mine["version"].clone(), mine["document"].clone()),
+            (json!(0), json!(null))
+        );
+        assert!(
+            mine.get("others").is_none(),
+            "the operator never sees the owner's set"
+        );
         let (_, resp) = write(&s, &operator, 0, &document(&s, &operator, 1, 0, false))
             .await
             .unwrap();
         assert_eq!(resp.0["version"], 1);
-        let (_, resp) = write(&s, &operator, 1, &document_described(&s, &operator, 2, 0, false, "op"))
-            .await
-            .unwrap();
+        let (_, resp) = write(
+            &s,
+            &operator,
+            1,
+            &document_described(&s, &operator, 2, 0, false, "op"),
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.0["version"], 2);
         assert_eq!(
             write(&s, &operator, 2, &document(&s, &s.owner, 3, 0, false))
@@ -1287,21 +1464,45 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!((op.holder, op.owner, op.version), (operator.address(), s.owner.address(), 2));
-        assert_eq!(s.creds.get(s.seal_id, s.owner.address()).await.unwrap().unwrap().version, 1);
+        assert_eq!(
+            (op.holder, op.owner, op.version),
+            (operator.address(), s.owner.address(), 2)
+        );
+        assert_eq!(
+            s.creds
+                .get(s.seal_id, s.owner.address())
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
+            1
+        );
 
         appoint(&s, 2, &operator, &["start"]).await;
-        assert_eq!(read(&s, &operator).await.unwrap_err().status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            read(&s, &operator).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(read(&s, &s.owner).await.unwrap().0["others"], json!([]));
         assert!(
-            s.creds.get(s.seal_id, operator.address()).await.unwrap().is_some(),
+            s.creds
+                .get(s.seal_id, operator.address())
+                .await
+                .unwrap()
+                .is_some(),
             "kept, though no longer served"
         );
         let stranger = PrivateKeySigner::random();
-        assert_eq!(read(&s, &stranger).await.unwrap_err().status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            read(&s, &stranger).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
         appoint(&s, 3, &operator, &["credentials"]).await;
         s.chain.set_owner_of(stranger.address());
-        assert_eq!(read(&s, &operator).await.unwrap_err().status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            read(&s, &operator).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[tokio::test]
@@ -1372,24 +1573,61 @@ mod tests {
         let boot = format!("{boot:#x}");
         let _ = handle_writeback(
             State(s.state.clone()),
-            Json(writeback_of(&s, &s.agent_seal, &boot, Some(operator.address()))),
+            Json(writeback_of(
+                &s,
+                &s.agent_seal,
+                &boot,
+                Some(operator.address()),
+            )),
         )
         .await
         .unwrap();
-        assert!(s.creds.get(s.seal_id, operator.address()).await.unwrap().unwrap().writebacks.get("gcp").is_some());
-        assert!(s.creds.get(s.seal_id, s.owner.address()).await.unwrap().unwrap().writebacks.get("gcp").is_none());
+        assert!(s
+            .creds
+            .get(s.seal_id, operator.address())
+            .await
+            .unwrap()
+            .unwrap()
+            .writebacks
+            .get("gcp")
+            .is_some());
+        assert!(s
+            .creds
+            .get(s.seal_id, s.owner.address())
+            .await
+            .unwrap()
+            .unwrap()
+            .writebacks
+            .get("gcp")
+            .is_none());
         let _ = handle_writeback(
             State(s.state.clone()),
-            Json(writeback_of(&s, &s.agent_seal, &boot, Some(s.owner.address()))),
+            Json(writeback_of(
+                &s,
+                &s.agent_seal,
+                &boot,
+                Some(s.owner.address()),
+            )),
         )
         .await
         .unwrap();
-        assert!(s.creds.get(s.seal_id, s.owner.address()).await.unwrap().unwrap().writebacks.get("gcp").is_some());
+        assert!(s
+            .creds
+            .get(s.seal_id, s.owner.address())
+            .await
+            .unwrap()
+            .unwrap()
+            .writebacks
+            .get("gcp")
+            .is_some());
 
         let mut mislabeled = writeback_of(&s, &s.agent_seal, &boot, Some(operator.address()));
         mislabeled.holder = Some(s.owner.address());
         assert_eq!(
-            handle_writeback(State(s.state.clone()), Json(mislabeled)).await.unwrap_err().status,
+            handle_writeback(State(s.state.clone()), Json(mislabeled))
+                .await
+                .unwrap_err()
+                .status,
             StatusCode::UNAUTHORIZED,
             "the holder is part of what agentSeal signed"
         );
@@ -1408,7 +1646,12 @@ mod tests {
         assert_eq!(
             handle_writeback(
                 State(s.state.clone()),
-                Json(writeback_of(&s, &s.agent_seal, &boot, Some(operator.address())))
+                Json(writeback_of(
+                    &s,
+                    &s.agent_seal,
+                    &boot,
+                    Some(operator.address())
+                ))
             )
             .await
             .unwrap_err()
