@@ -320,3 +320,18 @@ func TestDelegationHeadersDecideNonOwnerRequestsBeforeTheGrant(t *testing.T) {
 		t.Fatalf("want not_owner_signed, got %d: %s", w.Code, w.Body.String())
 	}
 }
+
+func TestDelegationRefusedOnRouteOutsideThePermissionTable(t *testing.T) {
+	k := newDelegationKeys(t)
+	s, sealID := delegationServer(t, k.owner)
+	r := k.delegationRequest("0GSealTransfer", sealID, holderSigner(k.holderKey))
+	r.Header.Set("X-Delegation-Signature", k.ownerSignature(s.delegationDomain()))
+
+	w := httptest.NewRecorder()
+	if _, ok := s.verifyOwnerSigAs(w, r, "0GSealTransfer", sealID, k.owner, ""); ok {
+		t.Fatalf("a tag the shared table does not name must never accept a record")
+	}
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("want 403, got %d: %s", w.Code, w.Body.String())
+	}
+}
