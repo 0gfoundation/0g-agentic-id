@@ -79,7 +79,7 @@ SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一
 [`delegation-vectors.json`](./delegation-vectors.json) 保存固定签名的记录、请求与
 上述每条规则的预期结果（含两种类型的允许用例），以及一份
 `malformed_records` 列表（无 `0x` 的 agent id、无 `0x` 的 owner、未知字段、负的
-`expires_at`），三端的解析器都必须拒绝。attestor、sealed 与 SDK 的测试都
+`expires_at`、超出安全整数上界的时间戳），三端的解析器都必须拒绝。attestor、sealed 与 SDK 的测试都
 加载它，三边的编码与校验因此不会漂移。签名的私钥不写入文件：每个密钥都是其角色
 标签的 keccak256，签名可确定性重生成。
 
@@ -92,4 +92,59 @@ SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一
 再由校验的规则那一半裁决请求（向量文件为这条路径固定了一例 `allow` 与一例
 `missing_permission`）。
 
-后续 PR 再接入传输与服务（attestor 路由、撤销、sealed 请求处理、浏览器流程）。
+传输与服务如下。
+超出 9007199254740991（2^53-1，JSON 安全整数上界）的时间戳列入
+`malformed_records`：接近 i64::MAX 的 `issued_at` 曾在规则内让
+`issued_at + 7 天` 溢出，因此任何解析器都不接受它，且各处的加法均改为
+有检查的运算（共享表与向量文件中的 `record_timestamp_max`）。
+
+## 传输与服务（attestor）
+
+持有者按属主的方式签署请求本身——同样的 `X-Auth-Message` /
+`X-Auth-Signature` 头或沙箱信封——并把记录一并呈交：
+`X-Delegation-Record`（记录 JSON 的 base64）与 `X-Delegation-Signature`
+（0x 十六进制，属主对记录的 EIP-712 签名）。属主签名的请求不变；不带记录
+头的请求行为与 0.6.3 完全一致（由已存储的授权裁决）。
+
+| attestor 路由 | 权限 | owner | session | operator（记录） | operator（0.6.3 授权） |
+|---|---|---|---|---|---|
+| `GET` / `POST /settings` | `settings` | 可 | 可 | 可 | 可 |
+| `GET` / `POST /credentials` | `credentials` | 可 | 可 | 可 | 可 |
+| `GET /credentials/pending` | `credentials` | 可 | 可 | 可 | 可 |
+| `GET /deployments?owner=` | `status` | 可 | 可 | 可 | — |
+| `POST /start`（`action=start`，恢复） | `start` | 可 | 可 | 不可 | 可 |
+| `POST /stop` | `stop` | 可 | 可 | 不可 | 可 |
+| `POST /start`（`action=create`）、`POST /reset`、`POST /retry` | `recreate`/`retry` | 可 | 不可 | 不可 | 可 |
+| `GET /delegations`、`POST /delegations/revoke`、`POST /delegations/revoke-sessions` | `status` | 可 | 仅列表 | 不可 | 不可 |
+| `GET /delegations/revoked` | 无（公开的 id 与截断点） | 可 | 可 | 可 | — |
+
+资金与所有权从不接受记录：`POST /deploy`、`POST /clone`、`PUT /operator`、
+`GET`/`POST /credentials/notify` 以及所有 AgenticID 合约调用都忽略委托头。
+`session` 记录的持有者等同属主，走属主的启动围栏；本版本不接收
+`operator` 类型记录走生命周期信封路由（运行时启动围栏绑定 0.6.3 授权版本），
+因此开通算力仍需属主亲签或 0.6.3 授权。
+
+attestor 记住它接受的每个记录（owner、holder、kind、agents、permissions、
+`issued_at`、`expires_at`、`id`、首见与末见时间、其签名），撤销状态与其余
+attestor 状态一样存在自己的表里。`GET /delegations?owner=0x…`
+列出它们及状态（`active`、`expired`、`revoked`），属主签名或由记录含
+`status` 的持有者签名。`POST /delegations/revoke` 撤销一个 id：属主签名，
+或由该记录自身的持有者签名（持有者可撤销自己；撤销他人记录需属主）。
+`POST /delegations/revoke-sessions` 仅属主签名，拒绝该属主在调用时刻之前签发
+的一切 `session` 记录，无论 attestor 是否见过。`GET /delegations/revoked?owner=&since=`
+返回撤销的 id 与 session 截断点，供心跳拉取。撤销与截断点在重启后仍然生效。
+
+消息为 EIP-191，300 秒窗口：`0GDelegations:<owner>:<ts>`（列表）、
+`0GDelegationRevoke:<owner>:<id>:<ts>`（撤销）、
+`0GDelegationRevokeSessions:<owner>:<ts>`（全部登出）。
+
+## 浏览器来源（CORS）
+
+`ATTESTOR_CONSOLE_ORIGINS` 列出 attestor 允许跨域应答的 console 来源
+（逗号分隔，默认空 = 与从前一样没有 CORS 头）。被允许的来源获得仅含该来源的
+`Access-Control-Allow-Origin`，以及签名请求所需的头（`X-Auth-Message`、
+`X-Auth-Signature`、`X-Delegation-Record`、`X-Delegation-Signature`、
+`Content-Type`），并对上述路由的预检作出应答。永不允许 Credentials，
+不从 Cookie 读取任何东西。`GET /config` 以 `console_origins` 公布该列表，
+供 sealed 采用同一允许清单（PR 3）。
+

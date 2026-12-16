@@ -89,8 +89,9 @@ old grant never needs a new delegation signature.
 [`delegation-vectors.json`](./delegation-vectors.json) holds the records with
 fixed signatures, requests and expected verdicts for every rule above (allowed
 cases for both kinds included), plus a `malformed_records` list (agent id
-without `0x`, owner without `0x`, unknown field, negative `expires_at`) that
-every language's parser must refuse. The attestor's, sealed's and the SDK's
+without `0x`, owner without `0x`, unknown field, negative `expires_at`,
+timestamps beyond the safe-integer bound) that every language's parser must
+refuse. The attestor's, sealed's and the SDK's
 tests all load it, so the three encodings and the three checks cannot drift.
 The signing keys are not in the file: each key is keccak256 of its role label,
 so the signatures can be regenerated deterministically.
@@ -106,5 +107,67 @@ signature verification accepts it; the rules half of the check then decides
 the request (the vector file pins one `allow` and one `missing_permission`
 outcome through that path).
 
-Handling on the wire (attestor routes, revocation, sealed request handling,
-browser flows) comes in the later PRs.
+Handling on the wire follows.
+A timestamp beyond 9007199254740991 (2^53-1, the JSON safe-integer bound) is
+part of `malformed_records`: `issued_at` near i64::MAX overflowed
+`issued_at + 7 days` inside the rules, so no parser accepts one and the
+arithmetic is checked everywhere (`record_timestamp_max` in the shared table
+and the vectors file).
+
+## On the wire (the attestor)
+
+The holder signs the request itself exactly as the owner does — the same
+`X-Auth-Message` / `X-Auth-Signature` headers or sandbox envelope — and
+presents the record beside it: `X-Delegation-Record` (base64 of the record's
+JSON) and `X-Delegation-Signature` (0x-hex, the owner's EIP-712 signature over
+the record). Owner-signed requests are unchanged, and a route that carries no
+record headers answers exactly as it did in 0.6.3 (the stored grant decides).
+
+| Attestor route | Permission | owner | session | operator (record) | operator (0.6.3 grant) |
+|---|---|---|---|---|---|
+| `GET` / `POST /settings` | `settings` | yes | yes | yes | yes |
+| `GET` / `POST /credentials` | `credentials` | yes | yes | yes | yes |
+| `GET /credentials/pending` | `credentials` | yes | yes | yes | yes |
+| `GET /deployments?owner=` | `status` | yes | yes | yes | — |
+| `POST /start` (`action=start`, resume) | `start` | yes | yes | no | yes |
+| `POST /stop` | `stop` | yes | yes | no | yes |
+| `POST /start` (`action=create`), `POST /reset`, `POST /retry` | `recreate`/`retry` | yes | no | no | yes |
+| `GET /delegations`, `POST /delegations/revoke`, `POST /delegations/revoke-sessions` | `status` | yes | the listing only | no | no |
+| `GET /delegations/revoked` | none (public ids and cutoff) | yes | yes | yes | — |
+
+Money and ownership never accept a record: `POST /deploy`, `POST /clone`,
+`PUT /operator`, `GET`/`POST /credentials/notify` and every AgenticID contract
+call ignore the delegation headers. A `session` record's holder acts as the
+owner and flows through the owner's boot fence; an `operator`-kind record is
+not accepted on the lifecycle envelope routes in this release (the runtime
+boot fence is keyed to the 0.6.3 grant revision), so provisioning stays with
+the owner's own signature or a 0.6.3 grant.
+
+The attestor remembers every record it accepts (owner, holder, kind, agents,
+permissions, `issued_at`, `expires_at`, `id`, first and last seen, its
+signature) and revocations in its own tables, like the rest of its state.
+`GET /delegations?owner=0x…` lists them with their state (`active`,
+`expired`, `revoked`), owner-signed or signed by a holder whose record lists
+`status`. `POST /delegations/revoke` revokes one id, owner-signed, or signed
+by that record's own holder (a holder may revoke itself; revoking another
+record needs the owner). `POST /delegations/revoke-sessions` is
+owner-signed and refuses every `session` record of that owner issued before
+the call, seen or not. `GET /delegations/revoked?owner=&since=` returns the
+revoked ids and the session cutoff for the heartbeat pull. Revocations and
+the cutoff survive a restart.
+
+The messages are EIP-191 with a 300-second window: `0GDelegations:<owner>:<ts>`
+(listing), `0GDelegationRevoke:<owner>:<id>:<ts>` (revoke),
+`0GDelegationRevokeSessions:<owner>:<ts>` (sign out everywhere).
+
+## Browser origins (CORS)
+
+`ATTESTOR_CONSOLE_ORIGINS` lists the console origins the attestor answers
+cross-origin (comma-separated, default empty = no CORS headers, as before).
+An allowed origin gets `Access-Control-Allow-Origin` with exactly that origin
+and the headers the signed requests need (`X-Auth-Message`,
+`X-Auth-Signature`, `X-Delegation-Record`, `X-Delegation-Signature`,
+`Content-Type`), and preflights for the routes above are answered. Credentials
+are never allowed and nothing is read from cookies. `GET /config` publishes
+the list as `console_origins` so sealed can adopt the same allow-list (PR 3).
+
