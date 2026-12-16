@@ -141,6 +141,11 @@ type Server struct {
 	// agenticID is the contract whose iData writes the sign socket does not
 	// sign (signrules.go); zero turns the rule off.
 	agenticID common.Address
+
+	// delegationBearers are the harness bearers minted under a delegation
+	// record (delegation.go): each is bound to its record and expires with it.
+	delegationBearerMu sync.Mutex
+	delegationBearers  map[string]delegationBearer
 }
 
 // OwnerResolver returns the agent's owner as of right now, by reading the
@@ -279,6 +284,13 @@ func (s *Server) translateBearer(r *http.Request) bool {
 	token, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !found {
 		return false
+	}
+	if s.delegationBearerRecord(strings.TrimSpace(token)) != nil {
+		own := s.adapterOwnerToken(r.Context())
+		if own == "" {
+			return false
+		}
+		token = own
 	}
 	own, ok := bt.TranslateBearer(strings.TrimSpace(token))
 	if !ok {
@@ -725,7 +737,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "agent not ready", http.StatusServiceUnavailable)
 		return
 	}
-	now, ok := s.verifyOwnerSig(w, r, "0GSealAuth", sealID, owner, "")
+	by, ok := s.verifyOwnerSigAs(w, r, "0GSealAuth", sealID, owner, "")
 	if !ok {
 		return
 	}
@@ -735,21 +747,31 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "framework adapter not resolved yet", http.StatusServiceUnavailable)
 		return
 	}
-	payload, err := adapter.AuthResponse(r.Context())
-	if err != nil {
-		http.Error(w, "auth response: "+err.Error(), http.StatusServiceUnavailable)
-		return
-	}
 
-	envelope := map[string]any{}
-	if m, ok := payload.(map[string]any); ok {
-		for k, v := range m {
-			envelope[k] = v
+	var envelope map[string]any
+	if by.delegation != nil {
+		token := s.mintDelegationBearer(by.delegation, by.now)
+		if token == "" {
+			http.Error(w, "mint delegation bearer: no entropy", http.StatusInternalServerError)
+			return
 		}
+		envelope = map[string]any{"token": token, "ts": by.now}
 	} else {
-		envelope["payload"] = payload
+		payload, err := adapter.AuthResponse(r.Context())
+		if err != nil {
+			http.Error(w, "auth response: "+err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		envelope = map[string]any{}
+		if m, ok := payload.(map[string]any); ok {
+			for k, v := range m {
+				envelope[k] = v
+			}
+		} else {
+			envelope["payload"] = payload
+		}
+		envelope["ts"] = by.now
 	}
-	envelope["ts"] = now
 
 	body, err := json.Marshal(envelope)
 	if err != nil {

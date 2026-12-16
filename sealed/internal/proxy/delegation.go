@@ -1,6 +1,8 @@
 package proxy
 
 import (
+	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"net/http"
@@ -93,4 +95,62 @@ func (s *Server) verifyDelegation(w http.ResponseWriter, r *http.Request, tag, s
 	}
 	logger.Logf("proxy: %s signed by the delegation holder %s (record %s, kind %s)", tag, record.Holder.Hex(), record.ID.Hex(), record.Kind)
 	return signedBy{now: now, owner: owner, signer: signer.Hex(), delegation: record}, true
+}
+
+type delegationBearer struct {
+	recordID  common.Hash
+	kind      string
+	issuedAt  int64
+	expiresAt int64
+}
+
+func (s *Server) mintDelegationBearer(record *delegation.Record, now int64) string {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return ""
+	}
+	token := hex.EncodeToString(raw)
+	s.delegationBearerMu.Lock()
+	if s.delegationBearers == nil {
+		s.delegationBearers = map[string]delegationBearer{}
+	}
+	s.delegationBearers[token] = delegationBearer{
+		recordID:  record.ID,
+		kind:      record.Kind,
+		issuedAt:  record.IssuedAt,
+		expiresAt: record.ExpiresAt,
+	}
+	s.delegationBearerMu.Unlock()
+	return token
+}
+
+func (s *Server) delegationBearerRecord(token string) *delegation.Record {
+	s.delegationBearerMu.Lock()
+	b, ok := s.delegationBearers[token]
+	s.delegationBearerMu.Unlock()
+	if !ok {
+		return nil
+	}
+	now := time.Now().Unix()
+	if b.expiresAt != 0 && b.expiresAt <= now {
+		return nil
+	}
+	record := &delegation.Record{ID: b.recordID, Kind: b.kind, IssuedAt: b.issuedAt, ExpiresAt: b.expiresAt}
+	if s.delegationRevoked(record) {
+		return nil
+	}
+	return record
+}
+
+func (s *Server) adapterOwnerToken(ctx context.Context) string {
+	payload, err := s.getAdapter().AuthResponse(ctx)
+	if err != nil {
+		return ""
+	}
+	m, ok := payload.(map[string]any)
+	if !ok {
+		return ""
+	}
+	token, _ := m["token"].(string)
+	return token
 }

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"crypto/ecdsa"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/delegation"
+	"seal-verify/internal/framework"
 	"seal-verify/internal/state"
 )
 
@@ -211,5 +213,81 @@ func TestDelegationHeadersIgnoredWhenOwnerSigns(t *testing.T) {
 	w := httptest.NewRecorder()
 	if _, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, owner, ""); !ok {
 		t.Fatalf("the owner's own signature must keep working unchanged: HTTP %d: %s", w.Code, w.Body.String())
+	}
+}
+
+type authBridgeAdapter struct{ framework.Framework }
+
+func (authBridgeAdapter) AuthResponse(_ context.Context) (any, error) {
+	return map[string]any{"token": "owner"}, nil
+}
+
+func (authBridgeAdapter) TranslateBearer(token string) (string, bool) {
+	if token == "owner" {
+		return "framework", true
+	}
+	return "", false
+}
+
+func delegationAuthRequest(t *testing.T, k *delegationKeys, s *Server, sealID string) (string, []byte) {
+	t.Helper()
+	r := k.delegationRequest("0GSealAuth", sealID, holderSigner(k.holderKey))
+	r.Header.Set("X-Delegation-Signature", k.ownerSignature(s.delegationDomain()))
+	w := httptest.NewRecorder()
+	s.handleAuth(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("0GSealAuth under a delegation record: HTTP %d: %s", w.Code, w.Body.String())
+	}
+	return r.Header.Get("X-Auth-Signature"), w.Body.Bytes()
+}
+
+func TestDelegationBearerIsNotTheOwnerToken(t *testing.T) {
+	k := newDelegationKeys(t)
+	k.permissions = delegation.SessionPreset
+	s, sealID := delegationServer(t, k.owner)
+	s.adapter = authBridgeAdapter{}
+	_, body := delegationAuthRequest(t, k, s, sealID)
+
+	var env map[string]any
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("auth envelope: %v", err)
+	}
+	token, _ := env["token"].(string)
+	if token == "" || token == "owner" {
+		t.Fatalf("the delegation holder must get its own bearer, not the owner's token: %q", token)
+	}
+	if s.translateBearer(httptest.NewRequest(http.MethodGet, "/v1/x", nil)) {
+		t.Fatalf("a request without the minted bearer must not translate")
+	}
+	r := httptest.NewRequest(http.MethodGet, "/v1/x", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	if !s.translateBearer(r) || r.Header.Get("Authorization") != "Bearer framework" {
+		t.Fatalf("the minted bearer must reach the framework through the record's binding: %s", r.Header.Get("Authorization"))
+	}
+}
+
+func TestDelegationBearerDiesWithItsRecord(t *testing.T) {
+	k := newDelegationKeys(t)
+	k.expiresAt = time.Now().Unix() + 2
+	k.permissions = delegation.SessionPreset
+	s, sealID := delegationServer(t, k.owner)
+	s.adapter = authBridgeAdapter{}
+	_, body := delegationAuthRequest(t, k, s, sealID)
+	var env map[string]any
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("auth envelope: %v", err)
+	}
+	token, _ := env["token"].(string)
+
+	r := httptest.NewRequest(http.MethodGet, "/v1/x", nil)
+	r.Header.Set("Authorization", "Bearer "+token)
+	if !s.translateBearer(r) {
+		t.Fatalf("the bearer must work while its record lives")
+	}
+	time.Sleep(3 * time.Second)
+	r2 := httptest.NewRequest(http.MethodGet, "/v1/x", nil)
+	r2.Header.Set("Authorization", "Bearer "+token)
+	if s.translateBearer(r2) {
+		t.Fatalf("the bearer must expire with its record")
 	}
 }
