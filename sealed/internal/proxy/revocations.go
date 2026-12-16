@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"seal-verify/internal/attestorhttp"
+	"seal-verify/internal/privsep"
 	"seal-verify/internal/delegation"
 	"seal-verify/internal/logger"
 )
@@ -30,7 +30,7 @@ type revocationState struct {
 
 func newRevocationState(file string) *revocationState {
 	rs := &revocationState{ids: map[string]bool{}, file: file}
-	raw, err := os.ReadFile(file)
+	raw, err := privsep.ReadFile(file, privsep.LimitConfig)
 	if err != nil {
 		return rs
 	}
@@ -99,14 +99,14 @@ func (rs *revocationState) persist(doc revocationDoc) error {
 	if err != nil {
 		return err
 	}
+	if err := privsep.MkdirAll(filepath.Dir(rs.file), 0o700); err != nil {
+		return err
+	}
 	tmp := rs.file + ".tmp"
-	if err := os.MkdirAll(filepath.Dir(rs.file), 0o700); err != nil {
+	if err := privsep.WriteFileSync(tmp, raw, 0o600); err != nil {
 		return err
 	}
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, rs.file)
+	return privsep.Rename(tmp, rs.file)
 }
 
 func (rs *revocationState) blocked(id, kind string, issuedAt int64) bool {
