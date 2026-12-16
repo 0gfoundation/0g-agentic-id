@@ -142,19 +142,11 @@ type Server struct {
 	// sign (signrules.go); zero turns the rule off.
 	agenticID common.Address
 
-	// delegationBearers are the harness bearers minted under a delegation
-	// record (delegation.go): each is bound to its record and expires with it.
 	delegationBearerMu sync.Mutex
 	delegationBearers  map[string]delegationBearer
 
-	// revocations is the delegation revocation state the heartbeat refreshes
-	// (revocations.go); nil until SetDelegationState runs, and then nothing
-	// is refused for revocation.
 	revocations *revocationState
 
-	// consoleOrigins are the browser origins allowed to call this agent
-	// (delegation.go / corsMiddleware): read from the attestor's /config
-	// console_origins by the heartbeat. Empty keeps the no-CORS behaviour.
 	consoleOrigins []string
 }
 
@@ -395,15 +387,6 @@ func (s *Server) Listen() {
 
 // ── Middleware ──────────────────────────────────────────────────────────────
 
-// corsMiddleware adds the CORS headers for the console origins the
-// attestor's /config lists (empty list: today's behaviour — only the
-// Access-Control-Expose-Headers entry for X-Agent-Proof, so browsers
-// surface it to JS; the outer sandbox proxy already echoes Origin
-// otherwise). An origin on the list gets its own value in
-// Access-Control-Allow-Origin on the routes the console calls (/_seal/*,
-// /hello, framework-declared routes) and a direct preflight answer; other
-// origins get nothing. Credentials are never allowed and nothing ever
-// travels in cookies.
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Expose-Headers", "X-Agent-Proof")
@@ -598,8 +581,6 @@ type signedBy struct {
 	owner    string
 	signer   string
 	operator bool
-	// delegation is the record the request was accepted under; nil for an
-	// owner- or operator-signed request.
 	delegation *delegation.Record
 }
 
