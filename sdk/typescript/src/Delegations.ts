@@ -29,6 +29,21 @@ export interface DelegationDomain {
 export const DELEGATION_RECORD_HEADER = 'X-Delegation-Record';
 export const DELEGATION_SIGNATURE_HEADER = 'X-Delegation-Signature';
 
+/** The EIP-191 tags the delegation routes sign, in the attestor's owner-request
+ *  grammar (same shape as 0GDeployments): one signature per request, the
+ *  signer's address and the timestamp inside. */
+export const DELEGATION_REVOKE_TAG = 'AgenticID.Delegations.Revoke.v1';
+export const DELEGATION_REVOKE_SESSIONS_TAG = 'AgenticID.Delegations.RevokeSessions.v1';
+export const DELEGATION_LIST_TAG = '0GDelegations';
+
+export interface ListedDelegation {
+  record: DelegationRecord;
+  /** `active` or `revoked` — the attestor's word for what it has seen. */
+  state: string;
+  /** Unix seconds, when the attestor recorded the revocation. */
+  revokedAt?: number;
+}
+
 const b64of = (bytes: Uint8Array): string => {
   const g = globalThis as { btoa?: (d: string) => string };
   if (typeof g.btoa === 'function') {

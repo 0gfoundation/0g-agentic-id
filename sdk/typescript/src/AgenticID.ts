@@ -40,7 +40,8 @@ import { assertOperatorKeyOptions, type OperatorOptions, type OperatorState, typ
 import { ServeSession, captureProof, proofFromResponse, parseServeProofHeader, type TaskExchange } from './ServeSession';
 import { listedHashes, trustRegistryOf } from './TrustRegistry';
 import { mergeStatusOf, mergedRoleHashes, upstreamDigest, upstreamRecordOf, type MergeStatus, type UpstreamInfo } from './UpstreamMerge';
-import { delegationHeaders } from './Delegations';
+import { delegationHeaders, type DelegationRecord, type ListedDelegation } from './Delegations';
+import type { StoredLogin } from './DelegationLogin';
 import { agentMigrationOf, fetchReleases, type AgentMigration, type ReleaseNotice } from './Releases';
 import { buildCtx, requireWallet, requireRequestSigner, type AgenticIDConfig, type Ctx } from './context';
 import { makeAgentClient, type AgentClient, type AgentServiceEntry, type AgentRoute } from './AgentClient';
@@ -1734,10 +1735,27 @@ export class AdminApi {
 
 /** The AgentDNA SDK entry point, exported as `AgentDNA` (`AgenticID` is the
  *  legacy alias). */
+/** The facade's delegation namespace (docs/delegations.md). */
+export interface DelegationsApi {
+  /** GET /delegations?owner= — the records the attestor has seen, with state. */
+  list(owner?: Address): Promise<ListedDelegation[]>;
+  /** POST /delegations/revoke — a stored login revokes itself (holder-signed);
+   *  an explicit record id is owner-signed (wallet). No argument under a login
+   *  revokes that login's record. */
+  revoke(target?: Hash | StoredLogin): Promise<void>;
+  /** POST /delegations/revoke-sessions — every browser login of the owner,
+   *  owner-signed (the wallet; a login cannot sign out everywhere). */
+  revokeSessions(): Promise<void>;
+}
+
 export class AgenticID {
   readonly agent: AgentApi;
   readonly admin: AdminApi;
   readonly reputation: ReputationApi;
+  /** The owner's delegations (browser logins and operators): list what the
+   *  attestor has seen, revoke one, revoke every browser login. Works under a
+   *  login (holder-signed) except `revokeSessions`, which asks the wallet. */
+  readonly delegations: DelegationsApi;
   /** Owner credentials served by the agent's sealed credential proxy. */
   readonly credentials: CredentialsApi;
   private readonly infra: SandboxClient;
@@ -1755,6 +1773,11 @@ export class AgenticID {
     this.reputation = new ReputationApi(ctx);
     this.infra = new SandboxClient(ctx);
     this.admin = new AdminApi(this.attestor);
+    this.delegations = {
+      list: (owner) => this.attestor.listDelegationRecords(owner),
+      revoke: (target) => this.attestor.revokeDelegation(target),
+      revokeSessions: () => this.attestor.revokeDelegationSessions(),
+    };
   }
 
   /**

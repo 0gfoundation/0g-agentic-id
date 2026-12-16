@@ -111,6 +111,9 @@ export interface AttestorPublicConfig {
   /** Selectable frameworks + the sealed image each needs (`image` omitted →
    *  `sandbox_snapshot`). The SDK resolves a deploy's image from here. */
   frameworks?: Array<{ name: string; image?: string }>;
+  /** The browser origins allowed to call this attestor cross-origin (the
+   *  console's allow-list; PR 2 of the delegation design). */
+  console_origins?: string[];
   /** Present when this attestor's sealed images open a sealed secret env
    *  (`'agent-seal-ecies-v1'`, issue #166): start/reset/retry then seal the
    *  inference key to the agent instead of signing it in clear. */

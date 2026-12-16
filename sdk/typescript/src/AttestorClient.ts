@@ -9,8 +9,14 @@
  */
 
 import type { Address } from 'viem';
-import { getAddress, hexToBytes, isAddress, keccak256 } from 'viem';
-import { delegationHeaders } from './Delegations';
+import { getAddress, hexToBytes, isAddress, keccak256, type Hash } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
+import {
+  DELEGATION_LIST_TAG, DELEGATION_REVOKE_TAG, DELEGATION_REVOKE_SESSIONS_TAG,
+  delegationHeaders, parseDelegationRecord, parseDelegationRecordB64,
+  type DelegationRecord, type ListedDelegation,
+} from './Delegations';
+import type { StoredLogin } from './DelegationLogin';
 import { requireWallet, requireRequestSigner, type Ctx, type AttestorPublicConfig } from './context';
 import { listInferenceProviders, ProviderRegistryClient, routeHash, registrySigningMessage, acceptedRegistryDigest, validateProvider, type InferenceProvider, type ProviderRegistrySnapshot } from './Providers';
 import { SDK_VERSION } from './constants';
@@ -470,6 +476,94 @@ export class AttestorClient {
   }
 
   /** Public routing metadata; runtime requests are independently authorized by the attestor. */
+  /** Every delegation record the attestor has seen for an owner, with its
+   *  state: the browser logins (`session`) and the operators (`operator`) of
+   *  `docs/delegations.md`. `owner` defaults to the record's owner under a
+   *  login, else the connected wallet. Signed like every owner request (the
+   *  holder under a login). */
+  async listDelegationRecords(owner?: Address): Promise<ListedDelegation[]> {
+    const { walletClient, account } = requireRequestSigner(this.ctx);
+    const who = owner ?? this.ctx.delegation?.record.owner ?? account.address;
+    if (!isAddress(who)) throw new Error('listDelegations: owner must be an address');
+    const message = `${DELEGATION_LIST_TAG}:${getAddress(who)}:${Math.floor(Date.now() / 1000)}`;
+    const signature = await walletClient.signMessage({ account, message });
+    const res = await fetch(`${this.baseUrl()}/delegations?owner=${getAddress(who)}`, {
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw httpRefusal('/delegations', res.status, await res.text().catch(() => ''));
+    const body = (await res.json()) as { records?: unknown; delegations?: unknown };
+    const rows = Array.isArray(body.records) ? body.records : Array.isArray(body.delegations) ? body.delegations : null;
+    if (!rows) throw new Error('/delegations answered no record list');
+    return (rows as Array<Record<string, unknown>>).map((row) => {
+      const record = typeof row.record === 'string'
+        ? parseDelegationRecordB64(row.record)
+        : parseDelegationRecord(row.record);
+      const state = typeof row.state === 'string' ? row.state : typeof row.status === 'string' ? row.status : '';
+      if (!state) throw new Error('/delegations answered a record with no state');
+      const revokedAt = row.revoked_at;
+      return {
+        record,
+        state,
+        ...(Number.isSafeInteger(revokedAt) && (revokedAt as number) > 0 ? { revokedAt: revokedAt as number } : {}),
+      } satisfies ListedDelegation;
+    });
+  }
+
+  /** Revoke one record. A stored login revokes ITSELF: the holder signs and
+   *  the record's headers ride the request, no wallet asked. An explicit id
+   *  (someone else's record) is owner-signed and needs the wallet. No argument
+   *  under a login revokes the login's own record. */
+  async revokeDelegation(target?: Hash | StoredLogin): Promise<void> {
+    let id: Hash;
+    let headers: Record<string, string>;
+    let signerMessage: string;
+    let signerSignature: string;
+    if (target && typeof target === 'object') {
+      id = target.record.id;
+      const holder = privateKeyToAccount(target.holderKey);
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${holder.address}:${Math.floor(Date.now() / 1000)}:${id}`;
+      signerSignature = await holder.signMessage({ message: signerMessage });
+      headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature, ...delegationHeaders(target) };
+    } else if (target) {
+      const { walletClient, account } = requireWallet(this.ctx);
+      id = target;
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${account.address}:${Math.floor(Date.now() / 1000)}:${id}`;
+      signerSignature = await walletClient.signMessage({ account, message: signerMessage });
+      headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature };
+    } else {
+      if (!this.ctx.delegation) throw new Error('revokeDelegation: pass the login to revoke, or connect the owner wallet to revoke by id');
+      const { walletClient, account } = requireRequestSigner(this.ctx);
+      id = this.ctx.delegation.record.id;
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${account.address}:${Math.floor(Date.now() / 1000)}:${id}`;
+      signerSignature = await walletClient.signMessage({ account, message: signerMessage });
+      headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature, ...delegationHeaders(this.ctx.delegation) };
+    }
+    const res = await fetch(`${this.baseUrl()}/delegations/revoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ id }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw httpRefusal('/delegations/revoke', res.status, await res.text().catch(() => ''));
+  }
+
+  /** Sign out everywhere: every `session` record of the owner issued before
+   *  now is refused. Owner-signed — money and ownership class of action, the
+   *  wallet signs it, a login cannot. */
+  async revokeDelegationSessions(): Promise<void> {
+    const { walletClient, account } = requireWallet(this.ctx);
+    const message = `${DELEGATION_REVOKE_SESSIONS_TAG}:${account.address}:${Math.floor(Date.now() / 1000)}`;
+    const signature = await walletClient.signMessage({ account, message });
+    const res = await fetch(`${this.baseUrl()}/delegations/revoke-sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'X-Auth-Message': message, 'X-Auth-Signature': signature },
+      body: JSON.stringify({ owner: account.address }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw httpRefusal('/delegations/revoke-sessions', res.status, await res.text().catch(() => ''));
+  }
+
   async getOperator(sealId: `0x${string}`): Promise<OperatorState> {
     return this.fetchOperator(sealId);
   }
