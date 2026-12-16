@@ -58,6 +58,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"seal-verify/internal/delegation"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/opgrant"
@@ -538,6 +539,9 @@ type signedBy struct {
 	owner    string
 	signer   string
 	operator bool
+	// delegation is the record the request was accepted under; nil for an
+	// owner- or operator-signed request.
+	delegation *delegation.Record
 }
 
 // verifyOwnerSigAs is verifyOwnerSig, also returning the owner the
@@ -645,6 +649,9 @@ func (s *Server) verifyOwnerSigAs(w http.ResponseWriter, r *http.Request, tag, s
 	recovered := crypto.PubkeyToAddress(*pub)
 	if strings.EqualFold(recovered.Hex(), owner) {
 		return signedBy{now: now, owner: owner, signer: owner}, true
+	}
+	if r.Header.Get(DelegationRecordHeader) != "" {
+		return s.verifyDelegation(w, r, tag, sealID, owner, recovered, now)
 	}
 	grant := s.operatorGrant()
 	permission, delegable := opgrant.TagPermission(tag)
