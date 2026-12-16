@@ -59,7 +59,12 @@ type vectorsFile struct {
 	} `json:"keys"`
 	SessionPreset            []string     `json:"session_preset"`
 	SessionMaxDurationSecond int64        `json:"session_max_duration_seconds"`
+	IssuedAtMaxFutureSecond  int64        `json:"issued_at_max_future_seconds"`
 	Cases                    []caseVector `json:"cases"`
+	MalformedRecords         []struct {
+		Name   string          `json:"name"`
+		Record json.RawMessage `json:"record"`
+	} `json:"malformed_records"`
 	OperatorGrant            struct {
 		SignedMessageB64 string `json:"signed_message_b64"`
 		Signature        string `json:"signature"`
@@ -76,7 +81,20 @@ type vectorsFile struct {
 			IssuedAt    int64          `json:"issued_at"`
 			ID          string         `json:"id"`
 		} `json:"expected_record"`
+		Check        checkCase `json:"check"`
+		CheckMissing checkCase `json:"check_missing"`
 	} `json:"operator_v2_grant"`
+}
+
+type checkCase struct {
+	Signer      string   `json:"signer"`
+	LiveOwner   string   `json:"live_owner"`
+	Permission  string   `json:"permission"`
+	AgentSealID string   `json:"agent_seal_id"`
+	AgentSeal   string   `json:"agent_seal"`
+	Now         int64    `json:"now"`
+	Revoked     []string `json:"revoked"`
+	Expect      string   `json:"expect"`
 }
 
 func loadVectors(t *testing.T) *vectorsFile {
@@ -100,6 +118,9 @@ func TestConstantsMatchTheVectorsAndTheSharedTable(t *testing.T) {
 	if v.SessionMaxDurationSecond != MaxSessionSeconds {
 		t.Fatalf("vectors session max %d, module %d", v.SessionMaxDurationSecond, MaxSessionSeconds)
 	}
+	if v.IssuedAtMaxFutureSecond != MaxIssuedFutureSeconds {
+		t.Fatalf("vectors issued-at skew %d, module %d", v.IssuedAtMaxFutureSecond, MaxIssuedFutureSeconds)
+	}
 	if strings.Join(v.SessionPreset, ",") != strings.Join(SessionPreset, ",") {
 		t.Fatalf("vectors preset %v, module %v", v.SessionPreset, SessionPreset)
 	}
@@ -114,6 +135,7 @@ func TestConstantsMatchTheVectorsAndTheSharedTable(t *testing.T) {
 			Kinds                     []string `json:"kinds"`
 			SessionPreset             []string `json:"session_preset"`
 			SessionMaxDurationSeconds int64    `json:"session_max_duration_seconds"`
+			IssuedAtMaxFutureSeconds  int64    `json:"issued_at_max_future_seconds"`
 		} `json:"delegations"`
 	}
 	if err := json.Unmarshal(raw, &table); err != nil {
@@ -127,6 +149,9 @@ func TestConstantsMatchTheVectorsAndTheSharedTable(t *testing.T) {
 	}
 	if table.Delegations.SessionMaxDurationSeconds != MaxSessionSeconds {
 		t.Fatalf("table session max %d", table.Delegations.SessionMaxDurationSeconds)
+	}
+	if table.Delegations.IssuedAtMaxFutureSeconds != MaxIssuedFutureSeconds {
+		t.Fatalf("table issued-at skew %d", table.Delegations.IssuedAtMaxFutureSeconds)
 	}
 	if strings.Join(table.Delegations.Kinds, ",") != "session,operator" {
 		t.Fatalf("table kinds %v", table.Delegations.Kinds)
@@ -183,34 +208,128 @@ func TestEveryVectorCaseAnswersWithThePinnedVerdict(t *testing.T) {
 func TestParseRefusesMalformedRecords(t *testing.T) {
 	v := loadVectors(t)
 	good := v.Cases[0].Record
-	mutate := func(f func(map[string]any)) []byte {
-		var m map[string]any
-		if err := json.Unmarshal(good, &m); err != nil {
-			t.Fatal(err)
-		}
-		f(m)
-		out, err := json.Marshal(m)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return out
+	if r, err := Parse(bytes.TrimSpace(good)); err != nil || r == nil {
+		t.Fatalf("parse good record: %v", err)
 	}
-	bad := [][]byte{
-		mutate(func(m map[string]any) { delete(m, "id") }),
-		mutate(func(m map[string]any) { m["extra"] = 1 }),
-		mutate(func(m map[string]any) { m["expires_at"] = -1 }),
-		mutate(func(m map[string]any) { m["issued_at"] = 0 }),
-		mutate(func(m map[string]any) { m["agents"] = []string{"0x1234"} }),
-		mutate(func(m map[string]any) { m["holder"] = "0x0303" }),
+	for _, m := range v.MalformedRecords {
+		if _, err := Parse(m.Record); err == nil {
+			t.Fatalf("%s: parse accepted %s", m.Name, m.Record)
+		}
+	}
+	for _, raw := range [][]byte{
 		[]byte(`{"owner": "0x0000000000000000000000000000000000000001"}`),
-	}
-	for _, raw := range bad {
+	} {
 		if _, err := Parse(raw); err == nil {
 			t.Fatalf("parse accepted %s", raw)
 		}
 	}
-	if r, err := Parse(bytes.TrimSpace(good)); err != nil || r == nil {
-		t.Fatalf("parse good record: %v", err)
+}
+
+func TestTheCheckIsSplitIntoSignatureAndRules(t *testing.T) {
+	v := loadVectors(t)
+	contract, err := eip712.Address(v.Domain.VerifyingContract)
+	if err != nil {
+		t.Fatalf("contract: %v", err)
+	}
+	d := Domain{ChainID: v.Domain.ChainID, Contract: contract}
+	allow := caseByName(t, v, "allow_session_all_agents")
+	wrong := caseByName(t, v, "wrong_signer_not_owner_signed")
+	rAllow, err := Parse(allow.Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rWrong, err := Parse(wrong.Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigAllow, err := eip712.DecodeSignature(allow.Signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigWrong, err := eip712.DecodeSignature(wrong.Signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := VerifySignature(rAllow, sigAllow, d); got != VerdictAllow {
+		t.Fatalf("verify allow: %s", got)
+	}
+	if got := VerifySignature(rWrong, sigWrong, d); got != VerdictNotOwnerSigned {
+		t.Fatalf("verify wrong: %s", got)
+	}
+	rulesAllow, err := eip712.Address(allow.Signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentSeal, err := eip712.Address(allow.AgentSeal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveOwner, err := eip712.Address(allow.LiveOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := CheckRules(rAllow, rulesAllow, allow.AgentSealID, agentSeal, liveOwner, allow.Permission,
+		time.Unix(allow.Now, 0).UTC(), nil); got != VerdictAllow {
+		t.Fatalf("rules allow: %s", got)
+	}
+}
+
+func caseByName(t *testing.T, v *vectorsFile, name string) caseVector {
+	t.Helper()
+	for _, c := range v.Cases {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("no vector case named %s", name)
+	return caseVector{}
+}
+
+func runGrantCheck(t *testing.T, c checkCase) Verdict {
+	v := loadVectors(t)
+	g := v.OperatorGrant
+	contract, err := eip712.Address(g.Contract)
+	if err != nil {
+		t.Fatalf("contract: %v", err)
+	}
+	wire := opgrant.Wire{Version: 4, SignedMessageB64: g.SignedMessageB64, Signature: g.Signature}
+	scope := opgrant.Scope{ChainID: g.ChainID, Contract: contract, SealID: g.SealID}
+	if _, err := opgrant.Parse(wire, scope); err != nil {
+		t.Fatalf("the 0.6.3 grant code refuses the pinned grant: %v", err)
+	}
+	r, err := FromOperatorGrant(wire, scope)
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	signer, err := eip712.Address(c.Signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentSeal, err := eip712.Address(c.AgentSeal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveOwner, err := eip712.Address(c.LiveOwner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked := map[string]bool{}
+	for _, id := range c.Revoked {
+		revoked[strings.ToLower(id)] = true
+	}
+	return CheckRules(r, signer, c.AgentSealID, agentSeal, liveOwner, c.Permission,
+		time.Unix(c.Now, 0).UTC(), func(id string) bool { return revoked[strings.ToLower(id)] })
+}
+
+func TestAConvertedGrantGoesThroughTheCheckRules(t *testing.T) {
+	v := loadVectors(t)
+	for name, c := range map[string]checkCase{
+		"check":         v.OperatorGrant.Check,
+		"check_missing": v.OperatorGrant.CheckMissing,
+	} {
+		if got := runGrantCheck(t, c).String(); got != c.Expect {
+			t.Fatalf("%s: verdict %s, expect %s", name, got, c.Expect)
+		}
 	}
 }
 

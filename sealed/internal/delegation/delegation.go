@@ -26,6 +26,8 @@ const (
 
 const MaxSessionSeconds int64 = 604800
 
+const MaxIssuedFutureSeconds int64 = 300
+
 var SessionPreset = []string{"status", "session", "logs", "settings", "credentials", "merge", "start", "stop"}
 
 var recordTypeHash = crypto.Keccak256Hash([]byte(
@@ -163,7 +165,9 @@ const (
 	VerdictEmptyAgentsOperator
 	VerdictAgentOutOfScope
 	VerdictUnknownPermission
+	VerdictOutsideSessionPreset
 	VerdictSessionExpiresBeyondSevenDays
+	VerdictIssuedInFuture
 	VerdictOwnerNotLiveOwner
 	VerdictSignerNotHolder
 	VerdictExpired
@@ -189,8 +193,12 @@ func (v Verdict) String() string {
 		return "agent_out_of_scope"
 	case VerdictUnknownPermission:
 		return "unknown_permission"
+	case VerdictOutsideSessionPreset:
+		return "outside_session_preset"
 	case VerdictSessionExpiresBeyondSevenDays:
 		return "session_expires_beyond_seven_days"
+	case VerdictIssuedInFuture:
+		return "issued_in_future"
 	case VerdictOwnerNotLiveOwner:
 		return "owner_not_live_owner"
 	case VerdictSignerNotHolder:
@@ -205,17 +213,10 @@ func (v Verdict) String() string {
 	return "unknown"
 }
 
-func Check(
+func VerifySignature(
 	r *Record,
 	signature []byte,
 	d Domain,
-	signer common.Address,
-	sealID string,
-	agentSeal common.Address,
-	liveOwner common.Address,
-	permission string,
-	now time.Time,
-	revoked func(id string) bool,
 ) Verdict {
 	if r == nil {
 		return VerdictMalformedRecord
@@ -230,6 +231,22 @@ func Check(
 	}
 	if signer0 != r.Owner {
 		return VerdictNotOwnerSigned
+	}
+	return VerdictAllow
+}
+
+func CheckRules(
+	r *Record,
+	signer common.Address,
+	sealID string,
+	agentSeal common.Address,
+	liveOwner common.Address,
+	permission string,
+	now time.Time,
+	revoked func(id string) bool,
+) Verdict {
+	if r == nil {
+		return VerdictMalformedRecord
 	}
 	if r.Holder == agentSeal {
 		return VerdictHolderIsAgentSeal
@@ -272,8 +289,26 @@ func Check(
 	if !known(permission) {
 		return VerdictUnknownPermission
 	}
+	if r.Kind == KindSession {
+		preset := func(name string) bool {
+			for _, p := range SessionPreset {
+				if p == name {
+					return true
+				}
+			}
+			return false
+		}
+		for _, p := range r.Permissions {
+			if !preset(p) {
+				return VerdictOutsideSessionPreset
+			}
+		}
+	}
 	if r.Kind == KindSession && (r.ExpiresAt == 0 || r.ExpiresAt > r.IssuedAt+MaxSessionSeconds) {
 		return VerdictSessionExpiresBeyondSevenDays
+	}
+	if r.IssuedAt > now.Unix()+MaxIssuedFutureSeconds {
+		return VerdictIssuedInFuture
 	}
 	if r.Owner != liveOwner {
 		return VerdictOwnerNotLiveOwner
@@ -293,6 +328,24 @@ func Check(
 		}
 	}
 	return VerdictMissingPermission
+}
+
+func Check(
+	r *Record,
+	signature []byte,
+	d Domain,
+	signer common.Address,
+	sealID string,
+	agentSeal common.Address,
+	liveOwner common.Address,
+	permission string,
+	now time.Time,
+	revoked func(id string) bool,
+) Verdict {
+	if v := VerifySignature(r, signature, d); v != VerdictAllow {
+		return v
+	}
+	return CheckRules(r, signer, sealID, agentSeal, liveOwner, permission, now, revoked)
 }
 
 func FromOperatorGrant(w opgrant.Wire, s opgrant.Scope) (*Record, error) {
