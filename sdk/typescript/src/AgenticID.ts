@@ -1082,9 +1082,6 @@ export class AgentApi {
     return typeof idOrUrl === 'bigint' ? this.resolveAgentUrl(idOrUrl) : idOrUrl.replace(/\/$/, '');
   }
 
-  /** Whether this `ag` holds a signer — a wallet, or a delegation login —
-   *  so the clients it builds can do owner ops (the login signs as the
-   *  record's holder, with the record riding the request). */
   private hasAccount(): boolean {
     return !!(this.ctx.walletClient && this.ctx.account) || !!this.ctx.delegation;
   }
@@ -1738,18 +1735,10 @@ export class AdminApi {
 
 /** The AgentDNA SDK entry point, exported as `AgentDNA` (`AgenticID` is the
  *  legacy alias). */
-/** The facade's delegation namespace (docs/delegations.md). */
 export interface DelegationsApi {
-  /** GET /delegations?owner= — the records the attestor has seen, with state. */
   list(owner?: Address): Promise<ListedDelegation[]>;
-  /** GET /delegations/revoked?owner=&since= — revoked record ids. */
   revoked(since?: number): Promise<Hash[]>;
-  /** POST /delegations/revoke — a stored login revokes itself (holder-signed);
-   *  an explicit record id is owner-signed (wallet). No argument under a login
-   *  revokes that login's record. */
   revoke(target?: Hash | StoredLogin): Promise<void>;
-  /** POST /delegations/revoke-sessions — every browser login of the owner,
-   *  owner-signed (the wallet; a login cannot sign out everywhere). */
   revokeSessions(): Promise<void>;
 }
 
@@ -1757,9 +1746,6 @@ export class AgenticID {
   readonly agent: AgentApi;
   readonly admin: AdminApi;
   readonly reputation: ReputationApi;
-  /** The owner's delegations (browser logins and operators): list what the
-   *  attestor has seen, revoke one, revoke every browser login. Works under a
-   *  login (holder-signed) except `revokeSessions`, which asks the wallet. */
   readonly delegations: DelegationsApi;
   /** Owner credentials served by the agent's sealed credential proxy. */
   readonly credentials: CredentialsApi;

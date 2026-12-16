@@ -35,9 +35,7 @@ export const DELEGATION_LIST_TAG = '0GDelegations';
 
 export interface ListedDelegation {
   record: DelegationRecord;
-  /** `active` or `revoked` — the attestor's word for what it has seen. */
   state: string;
-  /** Unix seconds, when the attestor recorded the revocation. */
   revokedAt?: number;
 }
 
@@ -62,18 +60,14 @@ const utf8of = (s: string): Uint8Array => {
   return new Uint8Array(Buffer.from(s, 'base64'));
 };
 
-/** Base64 of a record's JSON wire form (the PR 1 format) — the value of
- *  {@link DELEGATION_RECORD_HEADER}. */
 export function delegationRecordWireB64(record: DelegationRecord): string {
   return b64of(new TextEncoder().encode(JSON.stringify(record)));
 }
 
-/** Read a record back from that base64, refusing anything malformed. */
 export function parseDelegationRecordB64(wire: string): DelegationRecord {
   return parseDelegationRecord(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(utf8of(wire))));
 }
 
-/** The two headers a delegated request carries beside its holder signature. */
 export function delegationHeaders(d?: { record: DelegationRecord; signature: Hex }): Record<string, string> {
   return d ? { [DELEGATION_RECORD_HEADER]: delegationRecordWireB64(d.record), [DELEGATION_SIGNATURE_HEADER]: d.signature } : {};
 }

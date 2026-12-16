@@ -35,9 +35,6 @@ async function login() {
   });
 }
 
-/** Attestor double that verifies a delegated request exactly like PR 2 will:
- * the holder signed the X-Auth message, the record + owner signature ride the
- * base64 headers, and the PR 1 check allows the route's permission. */
 function mockAttestor(permissionOf) {
   const seen = [];
   const server = createServer((req, res) => {

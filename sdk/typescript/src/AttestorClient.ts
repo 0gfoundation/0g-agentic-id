@@ -476,11 +476,6 @@ export class AttestorClient {
   }
 
   /** Public routing metadata; runtime requests are independently authorized by the attestor. */
-  /** Every delegation record the attestor has seen for an owner, with its
-   *  state: the browser logins (`session`) and the operators (`operator`) of
-   *  `docs/delegations.md`. `owner` defaults to the record's owner under a
-   *  login, else the connected wallet. Signed like every owner request (the
-   *  holder under a login). */
   async listDelegationRecords(owner?: Address): Promise<ListedDelegation[]> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const who = owner ?? this.ctx.delegation?.record.owner ?? account.address;
@@ -517,10 +512,6 @@ export class AttestorClient {
     });
   }
 
-  /** The owner's revoked record ids from `GET /delegations/revoked` — what an
-   *  agent fetches to refuse ids it kept learning about from the heartbeat
-   *  (the parameter is where its knowledge stopped; `since` in unix seconds,
-   *  default 0 = the whole list). Signed like the list route. */
   async revokedDelegationRecords(owner?: Address, since = 0): Promise<Hash[]> {
     const who = owner ?? this.ctx.delegation?.record.owner ?? this.ctx.account?.address;
     if (!who) throw new Error('revokedDelegations: pass the owner, or construct the client with a wallet or a login');
@@ -540,10 +531,6 @@ export class AttestorClient {
     return ids as Hash[];
   }
 
-  /** Revoke one record. A stored login revokes ITSELF: the holder signs and
-   *  the record's headers ride the request, no wallet asked. An explicit id
-   *  (someone else's record) is owner-signed and needs the wallet. No argument
-   *  under a login revokes the login's own record. */
   async revokeDelegation(target?: Hash | StoredLogin): Promise<void> {
     let owner: Address;
     let id: Hash;
@@ -583,9 +570,6 @@ export class AttestorClient {
     if (!res.ok) throw httpRefusal('/delegations/revoke', res.status, await res.text().catch(() => ''));
   }
 
-  /** Sign out everywhere: every `session` record of the owner issued before
-   *  now is refused. Owner-signed — money and ownership class of action, the
-   *  wallet signs it, a login cannot. */
   async revokeDelegationSessions(): Promise<void> {
     const { walletClient, account } = requireWallet(this.ctx);
     const message = `${DELEGATION_REVOKE_SESSIONS_TAG}:${account.address}:${Math.floor(Date.now() / 1000)}`;

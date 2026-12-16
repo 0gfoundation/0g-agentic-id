@@ -1,12 +1,3 @@
-/**
- * @file DelegationLogin.ts
- * @description Browser login for the console: the one authorization design
- * (docs/delegations.md), SDK side. Creates a `session` delegation record the
- * owner's wallet signs once, keeps the holder key in the browser, and hands
- * the record + signature + holder key to `new AgentDNA({ delegation })` so
- * every day-to-day call runs under the record without the wallet. Money and
- * ownership still ask the wallet: this module never touches chain writes.
- */
 
 import { getAddress, isAddress } from 'viem';
 import type { Address, Hex } from 'viem';
@@ -35,7 +26,6 @@ export type SessionLoginRefusalCode =
   | 'no_account'
   | 'not_owner_signed';
 
-/** What a viem wallet client (or anything shaped like one) must do here. */
 export interface TypedDataSigner {
   signTypedData(args: { account?: Address; domain: unknown; types: unknown; primaryType: string; message: unknown }): Promise<Hex>;
 }
@@ -48,22 +38,12 @@ export class SessionLoginRefusedError extends Error {
 }
 
 export interface CreateSessionLoginOptions {
-  /**
-   * The owner's wallet: an EIP-1193 provider (window.ethereum, a connector) or
-   * a viem wallet client. Asked exactly once, for `eth_requestAccounts` (when
-   * `owner` is not passed) and the record's EIP-712 signature.
-   */
   provider?: EIP1193Provider;
-  /** A viem wallet client able to sign typed data; an alternative to `provider`. */
   walletClient?: TypedDataSigner;
-  /** The owner's address; omit to read it from the provider's accounts. */
   owner?: Address;
   domain: DelegationDomain;
-  /** Session lifetime in seconds; at most 604800 (7 days). Default 7 days. */
   durationSec?: number;
-  /** Fixed by the design: the session preset. Anything else is refused. */
   permissions?: readonly string[];
-  /** Seconds since the epoch; defaults to now. Tests pin it. */
   now?: number;
 }
 
@@ -81,7 +61,6 @@ async function walletSignRecord(
     return opts.walletClient.signTypedData({ account: owner, ...typedData });
   }
   if (opts.provider) {
-    // EIP-1193 names a JSON string; BigInts go out as decimal strings.
     const wire = JSON.stringify(typedData, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
     return (await opts.provider.request({
       method: 'eth_signTypedData_v4',
@@ -91,14 +70,6 @@ async function walletSignRecord(
   throw new SessionLoginRefusedError('no_account', 'a provider or walletClient is required to sign the session record');
 }
 
-/**
- * Make the browser a keyholder: a fresh holder key, a `session` record over
- * it (every agent the owner owns, the session preset, expiring within 7
- * days), and the owner's ONE EIP-712 signature over that record. Everything
- * the record allows is checked here BEFORE the wallet is asked, so a bad
- * duration or permission never costs a prompt. The holder key is generated
- * and kept locally; it is never sent anywhere.
- */
 export async function createSessionLogin(opts: CreateSessionLoginOptions): Promise<SessionLogin> {
   const presets = opts.permissions ?? SESSION_PRESET;
   if (presets.length === 0) throw new SessionLoginRefusedError('outside_session_preset', 'a session record lists no permissions');
@@ -196,12 +167,6 @@ export function localStorageLoginStore(key = 'agentdna.session-login'): LoginSto
   };
 }
 
-/**
- * Sign out of THIS device: revoke the stored record (the call is passed in so
- * this stays free of any client — `() => ag.delegations.revoke(login)`), then
- * forget the holder key regardless of how the revoke went. The revoke of its
- * own record is holder-signed, so no wallet is asked.
- */
 export async function signOutThisDevice(store: LoginStore, revoke: (login: StoredLogin) => Promise<unknown>): Promise<void> {
   const login = await store.load();
   if (!login) return;
@@ -212,11 +177,6 @@ export async function signOutThisDevice(store: LoginStore, revoke: (login: Store
   }
 }
 
-/**
- * Sign out EVERYWHERE: an owner-signed revoke of every session record issued
- * before now (the call is passed in: `() => ag.delegations.revokeSessions()`),
- * then this device's key is forgotten too — its record is gone with the rest.
- */
 export async function signOutEverywhere(store: LoginStore, revokeAll: () => Promise<unknown>): Promise<void> {
   try {
     await revokeAll();
