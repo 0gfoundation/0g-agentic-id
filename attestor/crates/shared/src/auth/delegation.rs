@@ -12,6 +12,7 @@ pub const KIND_SESSION: &str = "session";
 pub const KIND_OPERATOR: &str = "operator";
 pub const SESSION_MAX_SECONDS: i64 = 604_800;
 pub const ISSUED_AT_MAX_FUTURE_SECONDS: i64 = 300;
+pub const DELEGATION_TIMESTAMP_MAX: i64 = 9_007_199_254_740_991;
 pub const SESSION_PRESET: [Permission; 8] = [
     Permission::Status,
     Permission::Session,
@@ -109,7 +110,11 @@ impl DelegationWire {
                 )));
             }
         }
-        if wire.expires_at < 0 || wire.issued_at <= 0 {
+        if wire.expires_at < 0
+            || wire.issued_at <= 0
+            || wire.expires_at > DELEGATION_TIMESTAMP_MAX
+            || wire.issued_at > DELEGATION_TIMESTAMP_MAX
+        {
             return Err(MalformedDelegation("invalid timestamps".into()));
         }
         Ok(wire)
@@ -213,7 +218,11 @@ pub fn verify_delegation_signature(
             return Err(DelegationRefusal::MalformedRecord);
         }
     }
-    if record.expires_at < 0 || record.issued_at <= 0 {
+    if record.expires_at < 0
+        || record.issued_at <= 0
+        || record.expires_at > DELEGATION_TIMESTAMP_MAX
+        || record.issued_at > DELEGATION_TIMESTAMP_MAX
+    {
         return Err(DelegationRefusal::MalformedRecord);
     }
     let digest = record
@@ -278,11 +287,14 @@ pub fn check_delegation_rules(
     }
     if record.kind == KIND_SESSION
         && (record.expires_at == 0
-            || record.expires_at > record.issued_at + SESSION_MAX_SECONDS)
+            || record
+                .issued_at
+                .checked_add(SESSION_MAX_SECONDS)
+                .is_none_or(|limit| record.expires_at > limit))
     {
         return Err(DelegationRefusal::SessionExpiresBeyondSevenDays);
     }
-    if record.issued_at > now + ISSUED_AT_MAX_FUTURE_SECONDS {
+    if record.issued_at > now.saturating_add(ISSUED_AT_MAX_FUTURE_SECONDS) {
         return Err(DelegationRefusal::IssuedInFuture);
     }
     if record.owner != live_owner {

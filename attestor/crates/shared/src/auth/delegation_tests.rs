@@ -44,6 +44,11 @@ use std::str::FromStr;
             table["delegations"]["issued_at_max_future_seconds"],
             ISSUED_AT_MAX_FUTURE_SECONDS
         );
+        assert_eq!(v["record_timestamp_max"], DELEGATION_TIMESTAMP_MAX);
+        assert_eq!(
+            table["delegations"]["record_timestamp_max"],
+            DELEGATION_TIMESTAMP_MAX
+        );
         assert_eq!(
             table["delegations"]["kinds"],
             serde_json::json!(["session", "operator"])
@@ -159,6 +164,38 @@ use std::str::FromStr;
                 case["name"]
             );
         }
+    }
+
+    #[test]
+    fn timestamps_beyond_the_safe_integer_bound_are_refused_everywhere() {
+        let v = vectors();
+        assert_eq!(
+            v["record_timestamp_max"].as_i64().unwrap(),
+            DELEGATION_TIMESTAMP_MAX
+        );
+        let mut record = DelegationWire::parse_strict(&serde_json::to_vec(&v["cases"][0]["record"]).unwrap())
+            .expect("record");
+        record.issued_at = i64::MAX;
+        record.expires_at = i64::MAX;
+        let verdict = check_delegation_rules(
+            &record,
+            record.holder,
+            SealId::repeat_byte(1),
+            Address::ZERO,
+            record.owner,
+            "status",
+            1_000,
+            |_| false,
+        );
+        assert_eq!(verdict, Err(DelegationRefusal::SessionExpiresBeyondSevenDays));
+        record.issued_at = DELEGATION_TIMESTAMP_MAX + 1;
+        record.expires_at = DELEGATION_TIMESTAMP_MAX + 1;
+        assert!(record.signing_hash(1, Address::ZERO).is_ok());
+        assert!(DelegationWire::parse_strict(&serde_json::to_vec(&record).unwrap()).is_err());
+        assert_eq!(
+            verify_delegation_signature(&record, &[0u8; 65], 1, Address::ZERO),
+            Err(DelegationRefusal::MalformedRecord)
+        );
     }
 
     #[test]

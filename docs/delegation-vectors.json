@@ -781,6 +781,29 @@
         "issued_at": 1765851400,
         "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
       }
+    },
+    {
+      "name": "timestamps_beyond_the_safe_integer_bound",
+      "record": {
+        "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+        "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+        "kind": "session",
+        "agents": [],
+        "permissions": [
+          "status",
+          "session",
+          "logs",
+          "settings",
+          "credentials",
+          "merge",
+          "start",
+          "stop"
+        ],
+        "expires_at": 9223372036854775807,
+        "issued_at": 9223372036854775807,
+        "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
+      },
+      "why": "issued_at near i64::MAX overflows issued_at + 7 days in the rules (a Rust debug build panics); every parser refuses a timestamp beyond 9007199254740991 (2^53-1, the JSON safe-integer bound), so no implementation ever adds to one and all three answer the same refusal"
     }
   ],
   "operator_v2_grant": {
@@ -826,5 +849,6 @@
       "revoked": [],
       "expect": "missing_permission"
     }
-  }
+  },
+  "record_timestamp_max": 9007199254740991
 }

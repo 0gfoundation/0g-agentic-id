@@ -60,6 +60,7 @@ type vectorsFile struct {
 	SessionPreset            []string     `json:"session_preset"`
 	SessionMaxDurationSecond int64        `json:"session_max_duration_seconds"`
 	IssuedAtMaxFutureSecond  int64        `json:"issued_at_max_future_seconds"`
+	RecordTimestampMax       int64        `json:"record_timestamp_max"`
 	Cases                    []caseVector `json:"cases"`
 	MalformedRecords         []struct {
 		Name   string          `json:"name"`
@@ -218,6 +219,28 @@ func TestEveryVectorCaseAnswersWithThePinnedVerdict(t *testing.T) {
 		if verdict.String() != c.Expect {
 			t.Fatalf("%s: verdict %s, expect %s", c.Name, verdict.String(), c.Expect)
 		}
+	}
+}
+
+func TestTimestampMaxMatchesVectorsAndTable(t *testing.T) {
+	v := loadVectors(t)
+	if TimestampMax != v.RecordTimestampMax {
+		t.Fatalf("TimestampMax %d, vectors %d", TimestampMax, v.RecordTimestampMax)
+	}
+	var table struct {
+		Delegations struct {
+			RecordTimestampMax int64 `json:"record_timestamp_max"`
+		} `json:"delegations"`
+	}
+	raw, err := os.ReadFile(tablePath)
+	if err != nil {
+		t.Fatalf("read shared table: %v", err)
+	}
+	if err := json.Unmarshal(raw, &table); err != nil {
+		t.Fatalf("parse shared table: %v", err)
+	}
+	if TimestampMax != table.Delegations.RecordTimestampMax {
+		t.Fatalf("TimestampMax %d, table %d", TimestampMax, table.Delegations.RecordTimestampMax)
 	}
 }
 

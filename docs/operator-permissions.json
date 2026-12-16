@@ -63,7 +63,8 @@
       "revoked",
       "missing_permission"
     ],
-    "check": "one entry point runs the signature half then the rules half in this order; a converted AgenticID.Operator.v2 grant enters with the grant's own 0.6.3 verification and runs the rules half directly"
+    "check": "one entry point runs the signature half then the rules half in this order; a converted AgenticID.Operator.v2 grant enters with the grant's own 0.6.3 verification and runs the rules half directly",
+    "record_timestamp_max": 9007199254740991
   },
   "sealed_tags": {
     "0GSealAuth": "session",
