@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"seal-verify/internal/attestorhttp"
-	"seal-verify/internal/privsep"
 	"seal-verify/internal/delegation"
 	"seal-verify/internal/logger"
+	"seal-verify/internal/privsep"
 )
 
 const delegationRevocationAnswer = 1 << 20
