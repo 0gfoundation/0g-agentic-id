@@ -23,6 +23,10 @@ const (
 	DelegationSignatureHeader = "X-Delegation-Signature"
 
 	maxDelegationRecord = 8 << 10
+
+	consoleAllowHeaders = "Authorization, Content-Type, X-Auth-Message, X-Auth-Signature, " +
+		DelegationRecordHeader + ", " + DelegationSignatureHeader + ", " +
+		"X-Client-Instance, X-Client-Address, x-agentic-client"
 )
 
 func (s *Server) delegationDomain() delegation.Domain {
