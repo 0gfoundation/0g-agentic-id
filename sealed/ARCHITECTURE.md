@@ -834,6 +834,28 @@ transfer closes the container for the operator as for the owner. A v1 grant
 is the owner's alone. sealed's public log notes the operator's requests, at
 most once per tag every 5 minutes.
 
+**Delegation records.** An owner route also takes a holder-signed request:
+`X-Delegation-Record` (base64 of the record's wire JSON) and
+`X-Delegation-Signature` (the owner's EIP-712 signature over the record), with
+the holder signing the same `X-Auth-Message` an owner signs. It is verified on
+every request — not fixed at boot — by `delegation.Check` against the live
+on-chain owner, the record's rules (session preset, expiry, agents) and the
+revocation state, and only for a tag the shared table `sealed_tags` names; a
+tag outside it never accepts a record, so money and ownership stay with the
+owner's own signature. `/_seal/auth` accepted under a record returns a bearer
+minted for that holder, bound to the record id, expiring with the record and
+re-checked on every framework route: a revocation reaches it within one
+heartbeat (5 min) plus the fetch. The status heartbeat also fetches the
+attestor's `GET /delegations/revoked?owner=<owner>&since=<last fetch>` (the
+revoked ids and the owner's session cutoff; a `session` record issued before
+the cutoff is refused) and keeps them in sealed's state directory, so they
+survive a restart. Browser origins the attestor's `GET /config` lists as
+`console_origins` get a CORS answer on `/_seal/*`, `/hello` and the
+framework-declared routes — `Access-Control-Allow-Origin` with that origin, a
+direct preflight, the headers a signed request needs; never
+`Allow-Credentials`, nothing in cookies, and an empty list, like an unlisted
+origin, keeps today's no-CORS behaviour.
+
 Exactly three surfaces are proof-signed: `/hello`, `/_seal/auth` and the
 agent-registered `/api/*` services — and only when `VERIFIED_FEEDBACK_ADDR`
 is usable and anchored (its `getIdentityRegistry()` is `AGENTIC_ID_ADDR`,
