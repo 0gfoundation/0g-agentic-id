@@ -44,7 +44,8 @@
       "start",
       "stop"
     ],
-    "session_max_duration_seconds": 604800
+    "session_max_duration_seconds": 604800,
+    "issued_at_max_future_seconds": 300
   },
   "sealed_tags": {
     "0GSealAuth": "session",
