@@ -16,7 +16,11 @@
       "types": "./dist/seal.d.ts",
       "default": "./dist/seal.js"
     },
-    "./cli": "./dist/cli/main.js"
+    "./cli": "./dist/cli/main.js",
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
+    }
   },
   "files": [
     "dist",
