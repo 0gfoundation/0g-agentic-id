@@ -217,7 +217,8 @@ owner。
 | 写入方 | 入口 | 权威 | 是否持久 | 何时生效 |
 |---|---|---|---|---|
 | owner | `POST /settings`(attestor) | EIP-191 签 `AgenticID.Settings.v1:0x<sealId>:<ts>:<base version>:<sha256 hex>`;±300s;签名者与**链上实时 owner** 比对 | **是** | 下次开机 |
-| owner | `POST /_seal/settings`(容器) | EIP-191 签 `0GSealSettings:0x<sealID>:<ts>:<audience>:<sha256(body)>`;同样比对实时 owner | 否 | 立即 |
+| owner | `POST /_seal/settings`(容器) | EIP-191 签 `0GSealSettings:0x<sealID>:<ts>:<sha256(body)>:<audience>`;同样比对实时 owner | 否 | 立即 |
+| owner 的运行 operator | 上面两个入口 | 同样的消息,由 operator 的钱包签,前提是 owner 的授权列出了 `settings`(`attestor/OPERATORS.zh.md`;容器里看的是本次启动拿到的授权:`ARCHITECTURE.zh.md` §7) | 同 owner | 同 owner |
 | agent | `POST $SEAL_SIGN_SOCK/settings` | 0600 的 unix socket **本身就是**凭据 | 否 | 立即 |
 | 容器 | `POST /settings/seed`(attestor) | agentSeal 签名;只能落在从未配置过的行上 | 是,仅一次 | 仅迁移用(§10) |
 

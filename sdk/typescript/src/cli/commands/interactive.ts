@@ -25,6 +25,7 @@ import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, Ag
 import type { ServeProof, SignatureRecord, TaskReveal } from '../../types';
 import { taskHashOf, requestUriCandidates } from '../../taskHash';
 import { AGENT_FRAMEWORK } from '../../AttestorClient';
+import { OPERATOR_PERMISSIONS } from '../../Operators';
 import { buildClient, probeAttestor } from '../sdk';
 import { saveProof, listProofs, removeProof, toServeProof, ticketDisposition, ticketRedeemable, type SavedProof } from '../proofs';
 import { CliError, cancelled, cmdStep, currentSurface, isCancelled, setAgentAtHand, setSurface, shellStep, shellTo } from '../errors';
@@ -848,13 +849,19 @@ export function commitAlert(warning: string, topped: boolean): string | null {
 
 export const shortAddress = (a: string): string => (a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
 
-export function agentCardView(c: { agentId: string; phase: string; failure?: string; stale?: boolean; card?: AgentCardData; now?: number; operator?: string | null }): InkCard {
+export function operatorGrantText(permissions: readonly string[]): string {
+  if (permissions.length === 0) return 'none';
+  if (OPERATOR_PERMISSIONS.every((p) => permissions.includes(p))) return 'all permissions';
+  return permissions.join(', ');
+}
+
+export function agentCardView(c: { agentId: string; phase: string; failure?: string; stale?: boolean; card?: AgentCardData; now?: number; operator?: string | null; operatorPermissions?: readonly string[] }): InkCard {
   const d = c.card ?? {};
   const running = c.phase === 'running';
   const money = [
     d.gasWei != null ? `agent wallet ${cardOg(d.gasWei)}` : '',
     c.operator
-      ? `sandbox paid by operator ${shortAddress(c.operator)}`
+      ? `sandbox paid by operator ${shortAddress(c.operator)}${c.operatorPermissions ? ` (${operatorGrantText(c.operatorPermissions)})` : ''}`
       : d.prepaidWei != null ? `prepaid ${cardOg(d.prepaidWei)}${d.availableWei != null && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${d.runwayMin != null ? ` ≈ ${runwayText(d.runwayMin)}` : ''}` : '',
   ].filter(Boolean).join(' · ');
   const alerts: string[] = [];
@@ -2171,16 +2178,22 @@ async function operatorOf(s: Session): Promise<string | null> {
   try {
     const st = await s.ag.agent.getOperator(s.sealId);
     s.operator = st.operator && st.operator.toLowerCase() !== st.owner.toLowerCase() ? st.operator : null;
+    s.operatorPermissions = s.operator ? st.permissions : undefined;
   } catch {
     return null;
   }
   return s.operator;
 }
 
+export function operatorRunsText(agentId: string, operator: string, permissions?: readonly string[]): string {
+  const may = permissions ? `, who may: ${operatorGrantText(permissions)} (the permissions you granted)` : '';
+  return `agent ${agentId}'s sandbox is run and paid for by its operator ${operator}${may}. To run it yourself again, revoke the operator\n`;
+}
+
 async function operatorRuns(s: Session): Promise<boolean> {
   const op = await operatorOf(s);
   if (!op) return false;
-  out(`agent ${s.agentId}'s sandbox is run and paid for by its operator ${op}: they start, stop and recreate it. Your settings and credentials stay yours; to run it yourself again, revoke the operator\n`);
+  out(operatorRunsText(s.agentId, op, s.operatorPermissions));
   return true;
 }
 
@@ -2199,7 +2212,7 @@ async function readCard(s: Session): Promise<void> {
 
 /** The card in the transcript, where no view pins it (the plain prompt): one line, and what needs the owner. */
 function printCardPlain(s: Session): void {
-  const v = agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator });
+  const v = agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator, operatorPermissions: s.operatorPermissions });
   out(`● ${v.title} · ${v.status} · ${v.money}\n`);
   for (const a of v.alerts) out(`⚠ ${a}\n`);
 }
@@ -2280,6 +2293,7 @@ interface Session {
   agentId: string;
   agentSeal?: `0x${string}`; // for /topup; from deploy//hello, else read from chain on demand
   operator?: string | null;
+  operatorPermissions?: readonly string[];
   /** Needed by /reset (which image) and the chat model selector. Not exposed
    *  by the attestor post-mint, so it is PICKED by the user when first
    *  needed (deploy knows it; use/attach does not). */
@@ -7094,7 +7108,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const note = phaseNote(s.phase, s.failure);
         return s.stale ? `${note ? `${note} · ` : ''}attestor unreachable` : note;
       },
-      card: () => ({ ...agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator }), asks: waitingNow.map(askLine) }),
+      card: () => ({ ...agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator, operatorPermissions: s.operatorPermissions }), asks: waitingNow.map(askLine) }),
       keys: () => (isTaskSession(s.sessionId) ? `typing goes to the task${s.sessionTitle ? ` "${cleanCell(s.sessionTitle)}"` : ''} · Esc stops its run · /answer · Tab completes` : ''),
       commands: () => L2_WORDS,
     };
@@ -7106,7 +7120,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   if (!activeInk) {
     printEntryCard(s);
     out(`${sessionHeader(s)}\n`);
-    for (const a of agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator }).alerts) out(`⚠ ${a}\n`);
+    for (const a of agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator, operatorPermissions: s.operatorPermissions }).alerts) out(`⚠ ${a}\n`);
   }
   // What the prompt counts changed: the prompt on screen says so.
   const recount = (): void => {

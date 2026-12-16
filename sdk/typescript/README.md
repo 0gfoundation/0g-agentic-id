@@ -27,7 +27,7 @@ One entry point: agent, reputation, and admin namespaces + top-level ops.
 |---|---|
 | `ag.agent` | agent lifecycle (deploy / clone / transfer), reads (owner, agentSeal, iData…), agent-seal gas top-up |
 | `ag.reputation` | capture a TEE-signed serve-proof, verify it, submit/read on-chain feedback |
-| `ag.credentials` | the owner's credentials for an agent's sealed credential proxy: set, remove, approve requests, MCP login, audit |
+| `ag.credentials` | this wallet's own credentials (the owner's, or an operator's holding `credentials`) for an agent's sealed credential proxy: set, remove, approve requests, MCP login, audit |
 | `ag.ack()` / `ag.ackStatus()` | acknowledge the TEE trust-root component set (attestor + kms + sandbox-provider) |
 | `ag.deposit()` / `ag.getBalance()` | fund / read the prepaid sandbox balance (pay-as-you-go runtime) |
 | `ag.getBalanceDetail()` / `ag.requestRefund()` / `ag.withdrawRefund()` | full 3-value account view; withdraw prepaid funds (time-locked two-step) |
@@ -130,6 +130,7 @@ await ag.agent.reset(sealId, { framework, apiKey });   // recreate an EXISTING c
 await ag.agent.retry(sealId, { apiKey });     // resume a 'failed' deploy (do NOT redeploy — that orphans the mint)
 await ag.agent.listDeployments();             // public listing; sandboxId/lastProvisionError/containerStatus null (owner+agentSeal present on minted rows)
 await ag.agent.listMyDeployments();           // owner-signed; full detail
+await ag.agent.listOperatedDeployments();     // operator-signed; the agents whose grant names this wallet with `status`
 // row → { agentId, sealId, phase, sandboxId, url, owner, agentSeal, name, createdAt, lastProvisionError, containerStatus, migrate }
 // migrate (owner listing only): { version, framework, until, urgent, state } | null — a published
 // release replaces this agent's image: reset it by `until` (state 'recommended' | 'soon' | 'overdue').
@@ -157,10 +158,13 @@ Every write is a **compare-and-swap** on `baseVersion` — the version you read 
 
 The [lifecycle guide](./GUIDE.md#agagent--lifecycle--reads) covers async phases, transfer teardown, mint-only vs first-provision, `apiKey` handling, and failure reasons.
 
-For operator-funded hosting, the owner mints without a sandbox, configures its
-settings and credentials, then calls `agent.setOperator(sealId, operatorAddress)`.
-The operator funds its own sandbox balance and calls `agent.start(sealId)` /
-`agent.stop(sealId)` without model-key options. Every grant update retires the
+For operator-funded hosting, the owner mints without a sandbox, then calls
+`agent.setOperator(sealId, operatorAddress, { permissions })` with the explicit
+list of what the operator may do (start/stop by default; `OPERATOR_PRESETS`
+lists common sets). The operator funds its own sandbox balance and, from an
+`AgentDNA` on its own wallet, calls whatever its grant permits: `agent.start(sealId)`
+/ `agent.stop(sealId)`, and with the matching permissions settings, credentials,
+retry, chat and the agent's other owner routes. Every grant update retires the
 current runtime; provision again after a change. See [runtime operators](./OPERATORS.md)
 ([中文](./OPERATORS.zh.md)).
 
@@ -256,7 +260,7 @@ await ag.reputation.revokeFeedback(agentId, idx);          // → "0x…"
 The agent writes `[[credential:<name>]]` where a key goes; sealed fills the value in on the way out, only for the hosts and request positions the owner allowed, and removes it from responses. Each value is sealed to the agent's agentSeal key here, in the client; the whole set is signed once (EIP-712 `CredentialSet`), stored at the attestor (compare-and-swap) and pushed to the running agent. The full model is in [`sealed/CREDENTIALS.md`](../../sealed/CREDENTIALS.md).
 
 ```ts
-const { version } = await ag.credentials.get(sealId);   // definitions, never values; CredentialsUnverifiedError unless this wallet signed the stored set and it is no older than, nor another set at the version of, one seen before (`credentialMarks` keeps that across processes)
+const { version, others } = await ag.credentials.get(sealId);   // this wallet's own set: definitions, never values; CredentialsUnverifiedError unless this wallet signed it and it is no older than, nor another set at the version of, one seen before (`credentialMarks` keeps that across processes). The owner also gets `others`: the operator's set, read only, each marked `verified`
 await ag.credentials.put(sealId, [
   { name: 'github', value: process.env.GITHUB_TOKEN, hosts: ['api.github.com'],
     positions: [{ kind: 'header', name: 'Authorization', template: 'Bearer {v}' }] },

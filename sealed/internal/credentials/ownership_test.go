@@ -45,7 +45,7 @@ func (f *fixture) ownedStore(t *testing.T, wb func(context.Context, string, Writ
 	reg := credproxy.NewRegistry()
 	s := NewStore(Env{
 		Domain: f.domain, SealID: testSeal, AgentSeal: crypto.PubkeyToAddress(f.seal.PublicKey), AgentSealPriv: crypto.FromECDSA(f.seal),
-		BootID: "boot-1", LiveOwner: o.get, Persist: &memPersist{}, Writeback: wb, HTTPClient: client,
+		BootID: "boot-1", LiveOwner: o.get, Persist: &memPersist{}, Writeback: holderHook(wb), HTTPClient: client,
 	}, reg)
 	return s, reg, o
 }

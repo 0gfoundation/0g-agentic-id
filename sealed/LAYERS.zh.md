@@ -136,7 +136,7 @@ owner 可以直接重启 harness 或 sealed（`POST /_seal/restart`，第 10 节
 
 harness 一旦能被 agent 改，写在 harness 里的规则，agent 改几行代码、重启 harness 就去掉了。所以下面这些规则由 sealed 执行；harness 只跑官方版本时，它们可以单独上线（第 8 节）：
 1. 模型每次都看到平台说明和 doctrine：推理代理把它们放进每个模型请求。harness 没有模型 key，只能经 sealed 调模型。平台说明不写成文件交给 harness，所以任何角色里都没有平台文字，上链前不用剥离。
-2. 只有 owner 能用 harness 的接口：入口验 owner 的令牌，令牌不交给 harness。
+2. 只有 owner 和 owner 授予 `session` 的 operator 能用 harness 的接口：入口验 owner 的令牌（`/_seal/auth` 交给两者中的任一方），令牌不交给 harness。
 3. 外部能访问哪些接口：adapter 逐条列出路由和方法，sealed 只放行这些。harness 自己加的接口，外部访问不到。
 4. 能签什么：sealed 拒签 AgenticID `update` / `updateAt`，并记录每次签名和拒绝；其余由签名策略决定（第 9 节第 4 条）。
 

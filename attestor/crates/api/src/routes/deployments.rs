@@ -41,6 +41,8 @@ const AUTH_WINDOW_SECS: i64 = 300;
 pub struct Params {
     #[serde(default)]
     owner: Option<String>,
+    #[serde(default)]
+    operator: Option<String>,
     /// `slim=1` drops `agent_card.image` from every row: the embedded avatar
     /// data-URI is ~95% of the listing payload and terminal/CLI consumers
     /// never render it (the avatar stays available at /avatar/:seed and in
@@ -167,13 +169,39 @@ pub async fn handle(
     Query(p): Query<Params>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    match p.owner {
-        Some(owner_str) => {
-            let owner: Address = owner_str
-                .parse()
-                .map_err(|_| ApiError::bad_request("owner must be 0x-prefixed 20-byte hex"))?;
-            verify_owner_auth(&state, &headers, owner)?;
-            let rows = state.deployments.list_by_owner(owner).await?;
+    if p.owner.is_some() && p.operator.is_some() {
+        return Err(ApiError::bad_request("pass owner or operator, not both"));
+    }
+    let account = match (&p.owner, &p.operator) {
+        (Some(owner), None) => Some((owner, false)),
+        (None, Some(operator)) => Some((operator, true)),
+        _ => None,
+    };
+    match account {
+        Some((account_str, operator)) => {
+            let account: Address = account_str.parse().map_err(|_| {
+                ApiError::bad_request(if operator {
+                    "operator must be 0x-prefixed 20-byte hex"
+                } else {
+                    "owner must be 0x-prefixed 20-byte hex"
+                })
+            })?;
+            verify_owner_auth(&state, &headers, account)?;
+            let rows = if operator {
+                attestor_shared::auth::operator::operated_deployments(
+                    state.chain.as_ref(),
+                    state.crypto.as_ref(),
+                    state.deployments.as_ref(),
+                    state.cfg.chain_id,
+                    state.cfg.agentic_id_addr,
+                    account,
+                    attestor_shared::auth::operator::route::DEPLOYMENTS,
+                )
+                .await
+                .map_err(super::lifecycle_auth::runtime_authorization_error)?
+            } else {
+                state.deployments.list_by_owner(account).await?
+            };
             let slim = matches!(p.slim.as_deref(), Some("1" | "true"));
             let releases = releases::load(&state.cfg.releases_file);
             let now = Utc::now();
@@ -212,10 +240,11 @@ pub async fn handle(
     }
 }
 
-/// Verify the caller controls `<owner>` via an EIP-191 signature over
-/// `0GDeployments:<owner>:<ts>` carried in the X-Auth-* headers. Read-only,
-/// self-scoped, so the message is domain-tagged + timestamped but not
-/// audience-bound (a replay only re-lists the same owner's own rows).
+/// Verify the caller controls `<owner>` (an owner, or an operator for
+/// `?operator=`) via an EIP-191 signature over `0GDeployments:<owner>:<ts>`
+/// carried in the X-Auth-* headers. Read-only, self-scoped, so the message
+/// is domain-tagged + timestamped but not audience-bound (a replay only
+/// re-lists the same account's own rows).
 fn verify_owner_auth(state: &AppState, headers: &HeaderMap, owner: Address) -> ApiResult<()> {
     let msg = headers
         .get("X-Auth-Message")
@@ -236,7 +265,7 @@ fn verify_owner_auth(state: &AppState, headers: &HeaderMap, owner: Address) -> A
         .parse()
         .map_err(|_| ApiError::bad_request("bad owner in X-Auth-Message"))?;
     if msg_owner != owner {
-        return Err(ApiError::unauthorized("owner in message != ?owner"));
+        return Err(ApiError::unauthorized("address in message != query address"));
     }
     let ts: i64 = parts[2]
         .parse()

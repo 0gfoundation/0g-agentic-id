@@ -636,3 +636,36 @@ func TestRefusedLayeredClaimKeepsTheDeclaration(t *testing.T) {
 		t.Fatalf("refused claim: %+v", result)
 	}
 }
+
+func TestProvisionCarriesTheOperatorGrant(t *testing.T) {
+	vector := loadCertificateVector(t)
+	grant := map[string]any{"version": 4, "signed_message_b64": "eyJkb21haW4iOiJ4In0=", "signature": "0x" + strings.Repeat("11", 65)}
+	for name, field := range map[string]any{"present": grant, "null": nil, "absent": "absent"} {
+		t.Run(name, func(t *testing.T) {
+			f := useFakeClock(t)
+			m, server := newMockAttestor(t, vector.containerKey(t), []answer{gen(1, true)}, []answer{{200, nil}})
+			body := map[string]any{}
+			for k, v := range m.payload {
+				body[k] = v
+			}
+			if field != "absent" {
+				body["operator_grant"] = field
+			}
+			m.posts = []answer{{200, body}}
+			result := FromAttestor(testBoot(t, server.URL, f.now))
+			if result.AgentSealPriv == nil {
+				t.Fatal("provision failed")
+			}
+			if name != "present" {
+				if result.OperatorGrant != nil {
+					t.Fatalf("grant %+v from an answer without one", result.OperatorGrant)
+				}
+				return
+			}
+			g := result.OperatorGrant
+			if g == nil || g.Version != 4 || g.SignedMessageB64 != grant["signed_message_b64"] || g.Signature != grant["signature"] {
+				t.Fatalf("grant = %+v", g)
+			}
+		})
+	}
+}

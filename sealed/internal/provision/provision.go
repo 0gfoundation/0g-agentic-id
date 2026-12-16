@@ -41,6 +41,7 @@ import (
 
 	"seal-verify/internal/attestorhttp"
 	"seal-verify/internal/logger"
+	"seal-verify/internal/opgrant"
 )
 
 const (
@@ -102,7 +103,8 @@ type Result struct {
 	// Credentials is the owner's credential set for this agent (a JSON
 	// credentials.Document plus the owner epoch the attestor vouches for),
 	// or nil when there is none.
-	Credentials []byte
+	Credentials   []byte
+	OperatorGrant *opgrant.Wire
 	// Layered is true when this boot ran the layered flow: the attestor
 	// declared it and took the reported sealed hash. Set when provisioning
 	// failed too, when the attestor declared the flow to a sealed the loader
@@ -142,10 +144,11 @@ type provisionRequest struct {
 }
 
 type provisionResponse struct {
-	EncryptedAgentSealPriv string `json:"encrypted_agent_seal_priv"`
-	EncryptedSettings      string `json:"encrypted_settings"`
-	EncryptedStatusBinding string `json:"encrypted_status_binding"`
-	EncryptedCredentials   string `json:"encrypted_credentials,omitempty"`
+	EncryptedAgentSealPriv string        `json:"encrypted_agent_seal_priv"`
+	EncryptedSettings      string        `json:"encrypted_settings"`
+	EncryptedStatusBinding string        `json:"encrypted_status_binding"`
+	EncryptedCredentials   string        `json:"encrypted_credentials,omitempty"`
+	OperatorGrant          *opgrant.Wire `json:"operator_grant,omitempty"`
 }
 
 // action is what the retry loop does after an attestor answer.
@@ -483,8 +486,11 @@ func (c *claim) open(body []byte) (Result, action) {
 	} else {
 		logger.Logf("OK   provisioned agent_seal_priv (%d bytes)", len(agentKey))
 	}
+	if out.OperatorGrant != nil {
+		logger.Logf("OK   provisioned the owner's operator grant v%d (checked once the chain is dialled)", out.OperatorGrant.Version)
+	}
 	return Result{AgentSealPriv: agentKey, Settings: settingsBlob, StatusToken: binding.Token,
-		BootID: "0x" + hex.EncodeToString(c.bootID[:]), Credentials: credentialsBlob}, proceed
+		BootID: "0x" + hex.EncodeToString(c.bootID[:]), Credentials: credentialsBlob, OperatorGrant: out.OperatorGrant}, proceed
 }
 
 // decrypt opens a "0x"-prefixed hex ECIES ciphertext.

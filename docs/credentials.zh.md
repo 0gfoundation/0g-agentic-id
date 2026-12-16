@@ -25,8 +25,9 @@ agent 办事要用 owner 的密钥：GitHub token、各家 API key、MCP 服务�
 
 | 角色 | 做什么 | 能看到什么 |
 |---|---|---|
-| owner（CLI 或 SDK） | 设置条目，批准或拒绝 agent 的请求 | 自己设的一切、agent 的请求、使用记录 |
-| attestor（平台服务器） | 保存 owner 签名的凭据集，每次 agent 启动时交给容器 | 凭据集和条目定义；值只有加密后的密文 |
+| owner（CLI 或 SDK） | 设置条目，批准或拒绝 agent 的请求 | 自己设的一切、operator 的条目（不含值）、agent 的请求、使用记录 |
+| 持有 `credentials` 的 owner 运行 operator（CLI 或 SDK） | 在 owner 之外设置自己的条目，对关于这些条目的请求做决定 | 自己设的一切、关于自己条目的请求和使用记录 |
+| attestor（平台服务器） | 保存各持有人签名的凭据集，每次 agent 启动时交给容器 | 凭据集和条目定义；值只有加密后的密文 |
 | sealed（容器里的可信进程） | 保管值，按 owner 定的规则使用 | 值，只在内存里 |
 | agent（模型和它调用的工具） | 在请求里写占位符，向 owner 提出请求 | 名字、允许的域名和位置；值只有在交出时才看得到 |
 

@@ -1869,6 +1869,18 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         Ok(self.operator_grants.lock().unwrap().get(&seal).cloned())
     }
 
+    async fn list_operator_grants(
+        &self,
+    ) -> anyhow::Result<Vec<(SealId, crate::auth::operator::OperatorGrant)>> {
+        Ok(self
+            .operator_grants
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(seal, grant)| (*seal, grant.clone()))
+            .collect())
+    }
+
     async fn observe_operator_transfer(&self, agent: AgentId, block: u64) -> anyhow::Result<()> {
         let Some(seal) = self.by_agent.lock().unwrap().get(&agent).copied() else {
             return Ok(());

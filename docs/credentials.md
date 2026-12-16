@@ -25,8 +25,9 @@ The goals:
 
 | Party | Does | Sees |
 |---|---|---|
-| owner (CLI or SDK) | sets entries; approves or refuses the agent's requests | everything it sets; the agent's requests and the audit log |
-| attestor (the platform server) | keeps the owner-signed credential set and hands it to the container at each boot | the set and the definitions; values only as ciphertext |
+| owner (CLI or SDK) | sets entries; approves or refuses the agent's requests | everything it sets, and the operator's entries without values; the agent's requests and the audit log |
+| the owner's runtime operator, with `credentials` (CLI or SDK) | sets entries of its own beside the owner's; decides the agent's requests about them | everything it sets; the requests and audit records about its own entries |
+| attestor (the platform server) | keeps each holder's signed credential set and hands them to the container at each boot | the set and the definitions; values only as ciphertext |
 | sealed (the trusted process in the container) | keeps the values and uses them by the owner's rules | the values, in memory |
 | agent (the model and the tools it runs) | writes placeholders into requests; asks the owner | names, allowed hosts and positions; a value only when it is handed over |
 

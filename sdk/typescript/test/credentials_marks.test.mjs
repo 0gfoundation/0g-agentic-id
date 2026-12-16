@@ -95,7 +95,7 @@ test('marks: a refusal after a made-up epoch names the record and how to clear i
     await credOp({ credentials: h.client(marks) }, SEAL_ID, ['set', 'slack', 'preset=slack'], quiet, h.url);
     h.fakeEpoch = undefined; // honest again
     await assert.rejects(h.client(marks).get(SEAL_ID), (e) => e instanceof CredentialsUnverifiedError
-      && /reset on purpose, remove this agent's record from \/x\/credential-marks\.json and read again/.test(e.message));
+      && /reset on purpose, remove this agent's records from \/x\/credential-marks\.json and read again/.test(e.message));
     kept.clear(); // the owner clears it
     assert.equal((await h.client(marks).get(SEAL_ID)).version, 1);
   } finally {
