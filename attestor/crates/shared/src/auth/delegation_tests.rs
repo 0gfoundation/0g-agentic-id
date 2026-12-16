@@ -30,6 +30,7 @@ use std::str::FromStr;
         assert_eq!(v["domain"]["name"], DELEGATION_DOMAIN_NAME);
         assert_eq!(v["domain"]["version"], DELEGATION_DOMAIN_VERSION);
         assert_eq!(v["session_max_duration_seconds"], SESSION_MAX_SECONDS);
+        assert_eq!(v["issued_at_max_future_seconds"], ISSUED_AT_MAX_FUTURE_SECONDS);
         let preset: Vec<String> = SESSION_PRESET.iter().map(|p| p.as_str().into()).collect();
         assert_eq!(v["session_preset"], serde_json::json!(preset));
         assert_eq!(table["delegations"]["domain"], DELEGATION_DOMAIN_NAME);
@@ -38,6 +39,10 @@ use std::str::FromStr;
         assert_eq!(
             table["delegations"]["session_max_duration_seconds"],
             SESSION_MAX_SECONDS
+        );
+        assert_eq!(
+            table["delegations"]["issued_at_max_future_seconds"],
+            ISSUED_AT_MAX_FUTURE_SECONDS
         );
         assert_eq!(
             table["delegations"]["kinds"],
@@ -130,22 +135,124 @@ use std::str::FromStr;
                 m.as_object_mut().unwrap().remove("id");
             }),
             mutate(|m| {
-                m["extra"] = serde_json::json!(1);
-            }),
-            mutate(|m| {
-                m["expires_at"] = serde_json::json!(-1);
-            }),
-            mutate(|m| {
-                m["issued_at"] = serde_json::json!(0);
-            }),
-            mutate(|m| {
                 m["agents"] = serde_json::json!(["0x1234"]);
             }),
             mutate(|m| {
                 m["holder"] = serde_json::json!("0x0303");
             }),
+            mutate(|m| {
+                m["issued_at"] = serde_json::json!(0);
+            }),
         ] {
             assert!(DelegationWire::parse_strict(&bad).is_err(), "{bad:?}");
+        }
+        for case in v["malformed_records"].as_array().unwrap() {
+            let raw = serde_json::to_vec(&case["record"]).unwrap();
+            assert!(
+                DelegationWire::parse_strict(&raw).is_err(),
+                "{}: accepted {raw:?}",
+                case["name"]
+            );
+        }
+    }
+
+    #[test]
+    fn the_check_is_split_into_signature_and_rules() {
+        let v = vectors();
+        let chain_id = v["domain"]["chain_id"].as_u64().unwrap();
+        let contract = address(v["domain"]["verifying_contract"].as_str().unwrap());
+        let find = |name: &str| {
+            v["cases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"].as_str() == Some(name))
+                .unwrap()
+                .clone()
+        };
+        let allow = find("allow_session_all_agents");
+        let wrong = find("wrong_signer_not_owner_signed");
+        let allow_record = DelegationWire::parse_strict(&serde_json::to_vec(&allow["record"]).unwrap())
+            .expect("record");
+        let wrong_record = DelegationWire::parse_strict(&serde_json::to_vec(&wrong["record"]).unwrap())
+            .expect("record");
+        let sig = |case: &serde_json::Value| {
+            hex::decode(case["signature"].as_str().unwrap().trim_start_matches("0x")).unwrap()
+        };
+        assert_eq!(
+            verify_delegation_signature(&allow_record, &sig(&allow), chain_id, contract),
+            Ok(())
+        );
+        assert_eq!(
+            verify_delegation_signature(&wrong_record, &sig(&wrong), chain_id, contract),
+            Err(DelegationRefusal::NotOwnerSigned)
+        );
+        assert_eq!(
+            check_delegation_rules(
+                &allow_record,
+                address(allow["signer"].as_str().unwrap()),
+                SealId::from_str(allow["agent_seal_id"].as_str().unwrap()).unwrap(),
+                address(allow["agent_seal"].as_str().unwrap()),
+                address(allow["live_owner"].as_str().unwrap()),
+                allow["permission"].as_str().unwrap(),
+                allow["now"].as_i64().unwrap(),
+                |_| false,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_converted_grant_is_verified_by_the_grant_code_and_goes_through_the_rules() {
+        let v = vectors();
+        let g = &v["operator_v2_grant"];
+        let b64 = g["signed_message_b64"].as_str().unwrap();
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("base64");
+        let signature = hex::decode(g["signature"].as_str().unwrap().trim_start_matches("0x"))
+            .expect("signature hex");
+        let chain_id = g["chain_id"].as_u64().unwrap();
+        let contract = address(g["contract"].as_str().unwrap());
+        let seal_id = SealId::from_str(g["seal_id"].as_str().unwrap()).unwrap();
+        let expected = &g["expected_record"];
+        let owner = address(expected["owner"].as_str().unwrap());
+        let crypto = crate::crypto::RealCrypto::new_for_test([7u8; 32]);
+        let directive = super::super::operator::verify_operator_directive(
+            b64,
+            &signature,
+            owner,
+            chain_id,
+            contract,
+            seal_id,
+            &crypto,
+        )
+        .expect("the 0.6.3 grant code accepts the pinned grant");
+        let record = from_operator_directive(&directive, &bytes).expect("conversion");
+        for name in ["check", "check_missing"] {
+            let case = &g[name];
+            let verdict = check_delegation_rules(
+                &record,
+                address(case["signer"].as_str().unwrap()),
+                seal_id,
+                address(case["agent_seal"].as_str().unwrap()),
+                address(case["live_owner"].as_str().unwrap()),
+                case["permission"].as_str().unwrap(),
+                case["now"].as_i64().unwrap(),
+                |id| {
+                    case["revoked"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r.as_str().map(|s| s.to_lowercase()) == Some(format!("{id:#x}")))
+                },
+            );
+            let expect = case["expect"].as_str().unwrap();
+            match verdict {
+                Ok(()) => assert_eq!(expect, "allow", "{name}"),
+                Err(r) => assert_eq!(r.as_str(), expect, "{name}"),
+            }
         }
     }
 

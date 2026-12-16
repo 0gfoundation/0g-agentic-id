@@ -5,13 +5,13 @@ use alloy::primitives::{keccak256, Address, B256, U256};
 use alloy::sol_types::{Eip712Domain, SolStruct};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::str::FromStr;
 
 pub const DELEGATION_DOMAIN_NAME: &str = "AgenticID.Delegation";
 pub const DELEGATION_DOMAIN_VERSION: &str = "1";
 pub const KIND_SESSION: &str = "session";
 pub const KIND_OPERATOR: &str = "operator";
 pub const SESSION_MAX_SECONDS: i64 = 604_800;
+pub const ISSUED_AT_MAX_FUTURE_SECONDS: i64 = 300;
 pub const SESSION_PRESET: [Permission; 8] = [
     Permission::Status,
     Permission::Session,
@@ -89,14 +89,25 @@ fn strict_b256<'de, D: serde::Deserializer<'de>>(d: D) -> Result<B256, D::Error>
 #[error("delegation record: {0}")]
 pub struct MalformedDelegation(pub String);
 
+fn strict_seal_id(value: &str) -> Option<B256> {
+    let digits = value
+        .strip_prefix("0x")
+        .filter(|digits| digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(digits, &mut out).ok()?;
+    Some(B256::from(out))
+}
+
 impl DelegationWire {
     pub fn parse_strict(bytes: &[u8]) -> Result<Self, MalformedDelegation> {
         let wire: DelegationWire = serde_json::from_slice(bytes)
             .map_err(|e| MalformedDelegation(e.to_string()))?;
         for agent in &wire.agents {
-            B256::from_str(agent).map_err(|e| {
-                MalformedDelegation(format!("agents: {agent:?} is not a 32-byte hex: {e}"))
-            })?;
+            if strict_seal_id(agent).is_none() {
+                return Err(MalformedDelegation(format!(
+                    "agents: {agent:?} is not \"0x\" followed by 32 bytes of hex"
+                )));
+            }
         }
         if wire.expires_at < 0 || wire.issued_at <= 0 {
             return Err(MalformedDelegation("invalid timestamps".into()));
@@ -107,7 +118,10 @@ impl DelegationWire {
     pub fn signing_hash(&self, chain_id: u64, contract: Address) -> anyhow::Result<B256> {
         let mut agents = Vec::with_capacity(self.agents.len());
         for agent in &self.agents {
-            agents.push(B256::from_str(agent)?);
+            agents.push(
+                strict_seal_id(agent)
+                    .ok_or_else(|| anyhow::anyhow!("agents: {agent:?} is not a 32-byte hex"))?,
+            );
         }
         let record = Delegation {
             owner: self.owner,
@@ -132,7 +146,9 @@ pub enum DelegationRefusal {
     EmptyAgentsOperator,
     AgentOutOfScope,
     UnknownPermission,
+    OutsideSessionPreset,
     SessionExpiresBeyondSevenDays,
+    IssuedInFuture,
     OwnerNotLiveOwner,
     SignerNotHolder,
     Expired,
@@ -141,7 +157,7 @@ pub enum DelegationRefusal {
 }
 
 impl DelegationRefusal {
-    pub const ALL: [DelegationRefusal; 13] = [
+    pub const ALL: [DelegationRefusal; 15] = [
         DelegationRefusal::MalformedRecord,
         DelegationRefusal::NotOwnerSigned,
         DelegationRefusal::HolderIsAgentSeal,
@@ -149,7 +165,9 @@ impl DelegationRefusal {
         DelegationRefusal::EmptyAgentsOperator,
         DelegationRefusal::AgentOutOfScope,
         DelegationRefusal::UnknownPermission,
+        DelegationRefusal::OutsideSessionPreset,
         DelegationRefusal::SessionExpiresBeyondSevenDays,
+        DelegationRefusal::IssuedInFuture,
         DelegationRefusal::OwnerNotLiveOwner,
         DelegationRefusal::SignerNotHolder,
         DelegationRefusal::Expired,
@@ -166,7 +184,9 @@ impl DelegationRefusal {
             DelegationRefusal::EmptyAgentsOperator => "empty_agents_operator",
             DelegationRefusal::AgentOutOfScope => "agent_out_of_scope",
             DelegationRefusal::UnknownPermission => "unknown_permission",
+            DelegationRefusal::OutsideSessionPreset => "outside_session_preset",
             DelegationRefusal::SessionExpiresBeyondSevenDays => "session_expires_beyond_seven_days",
+            DelegationRefusal::IssuedInFuture => "issued_in_future",
             DelegationRefusal::OwnerNotLiveOwner => "owner_not_live_owner",
             DelegationRefusal::SignerNotHolder => "signer_not_holder",
             DelegationRefusal::Expired => "expired",
@@ -182,21 +202,14 @@ impl std::fmt::Display for DelegationRefusal {
     }
 }
 
-pub fn check_delegation(
+pub fn verify_delegation_signature(
     record: &DelegationWire,
     signature: &[u8],
     chain_id: u64,
     contract: Address,
-    signer: Address,
-    agent_seal_id: SealId,
-    agent_seal_addr: Address,
-    live_owner: Address,
-    permission: &str,
-    now: i64,
-    is_revoked: impl Fn(B256) -> bool,
 ) -> Result<(), DelegationRefusal> {
     for agent in &record.agents {
-        if B256::from_str(agent).is_err() {
+        if strict_seal_id(agent).is_none() {
             return Err(DelegationRefusal::MalformedRecord);
         }
     }
@@ -212,6 +225,19 @@ pub fn check_delegation(
     if recovered != record.owner {
         return Err(DelegationRefusal::NotOwnerSigned);
     }
+    Ok(())
+}
+
+pub fn check_delegation_rules(
+    record: &DelegationWire,
+    signer: Address,
+    agent_seal_id: SealId,
+    agent_seal_addr: Address,
+    live_owner: Address,
+    permission: &str,
+    now: i64,
+    is_revoked: impl Fn(B256) -> bool,
+) -> Result<(), DelegationRefusal> {
     if record.holder == agent_seal_addr {
         return Err(DelegationRefusal::HolderIsAgentSeal);
     }
@@ -225,7 +251,7 @@ pub fn check_delegation(
         let in_scope = record
             .agents
             .iter()
-            .filter_map(|a| B256::from_str(a).ok())
+            .filter_map(|a| strict_seal_id(a))
             .any(|a| a == agent_seal_id);
         if !in_scope {
             return Err(DelegationRefusal::AgentOutOfScope);
@@ -239,11 +265,25 @@ pub fn check_delegation(
     {
         return Err(DelegationRefusal::UnknownPermission);
     }
+    if record.kind == KIND_SESSION {
+        let preset: std::collections::BTreeSet<String> =
+            SESSION_PRESET.iter().map(|p| p.as_str().to_string()).collect();
+        if !record
+            .permissions
+            .iter()
+            .all(|p| preset.contains(p))
+        {
+            return Err(DelegationRefusal::OutsideSessionPreset);
+        }
+    }
     if record.kind == KIND_SESSION
         && (record.expires_at == 0
             || record.expires_at > record.issued_at + SESSION_MAX_SECONDS)
     {
         return Err(DelegationRefusal::SessionExpiresBeyondSevenDays);
+    }
+    if record.issued_at > now + ISSUED_AT_MAX_FUTURE_SECONDS {
+        return Err(DelegationRefusal::IssuedInFuture);
     }
     if record.owner != live_owner {
         return Err(DelegationRefusal::OwnerNotLiveOwner);
@@ -261,6 +301,32 @@ pub fn check_delegation(
         return Err(DelegationRefusal::MissingPermission);
     }
     Ok(())
+}
+
+pub fn check_delegation(
+    record: &DelegationWire,
+    signature: &[u8],
+    chain_id: u64,
+    contract: Address,
+    signer: Address,
+    agent_seal_id: SealId,
+    agent_seal_addr: Address,
+    live_owner: Address,
+    permission: &str,
+    now: i64,
+    is_revoked: impl Fn(B256) -> bool,
+) -> Result<(), DelegationRefusal> {
+    verify_delegation_signature(record, signature, chain_id, contract)?;
+    check_delegation_rules(
+        record,
+        signer,
+        agent_seal_id,
+        agent_seal_addr,
+        live_owner,
+        permission,
+        now,
+        is_revoked,
+    )
 }
 
 pub fn from_operator_directive(
