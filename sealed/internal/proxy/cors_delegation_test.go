@@ -113,7 +113,7 @@ func TestRefreshDelegationStateFetchesConsoleOrigins(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/delegations/revoked":
-			writeRawJSON1(w, `{"revoked_ids":[],"session_cutoff":0}`)
+			writeRawJSON1(w, `{"owner":"0x00000000000000000000000000000000000000e1","revoked":[],"session_cutoff":0}`)
 		case "/config":
 			writeRawJSON1(w, `{"console_origins":["https://console.example.com","https://other.example.org"]}`)
 		default:

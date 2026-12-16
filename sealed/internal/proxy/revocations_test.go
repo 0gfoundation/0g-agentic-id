@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -118,10 +119,75 @@ func TestDelegationBearerStopsAfterRevocation(t *testing.T) {
 	}
 }
 
+const delegationVectorsPath = "../../../docs/delegation-vectors.json"
+
+func wireRevokedResponse(t *testing.T) map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(delegationVectorsPath)
+	if err != nil {
+		t.Fatalf("read delegation vectors: %v", err)
+	}
+	var vectors struct {
+		Wire struct {
+			Routes []struct {
+				Name     string         `json:"name"`
+				Response map[string]any `json:"response"`
+			} `json:"routes"`
+		} `json:"wire"`
+	}
+	if err := json.Unmarshal(raw, &vectors); err != nil {
+		t.Fatalf("parse delegation vectors: %v", err)
+	}
+	for _, r := range vectors.Wire.Routes {
+		if r.Name == "revoked" {
+			if len(r.Response) == 0 {
+				t.Fatal("the revoked route example must carry a response")
+			}
+			return r.Response
+		}
+	}
+	t.Fatal("the wire section has no revoked route")
+	return nil
+}
+
+func wireRevokedID(t *testing.T) string {
+	t.Helper()
+	ids, ok := wireRevokedResponse(t)["revoked"].([]any)
+	if !ok || len(ids) == 0 {
+		t.Fatal("the revoked response example must list at least one revoked id")
+	}
+	id, _ := ids[0].(string)
+	return id
+}
+
+func TestWireRevokedAnswerMergesTheRevokedId(t *testing.T) {
+	t.Setenv("ATTESTOR_ALLOW_UNPINNED_DEV", "true")
+	k := newDelegationKeys(t)
+	s, _ := delegationServer(t, k.owner)
+	s.revocations = newRevocationState("")
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/delegations/revoked" {
+			_ = json.NewEncoder(w).Encode(wireRevokedResponse(t))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	s.RefreshDelegationState(context.Background(), ts.URL)
+	revokedID := wireRevokedID(t)
+	s.revocations.mu.Lock()
+	got := s.revocations.ids[normalizeRevokedID(revokedID)]
+	s.revocations.mu.Unlock()
+	if !got {
+		t.Fatalf("the revoked id %s from the wire example must be merged into the state", revokedID)
+	}
+}
+
 func TestRefreshDelegationStateFetchesRevocations(t *testing.T) {
 	t.Setenv("ATTESTOR_ALLOW_UNPINNED_DEV", "true")
 	k := newDelegationKeys(t)
-	s, sealID := delegationServer(t, k.owner)
+	s, _ := delegationServer(t, k.owner)
 	s.revocations = newRevocationState(filepath.Join(t.TempDir(), "delegation-revocations.json"))
 
 	var paths []string
@@ -133,10 +199,7 @@ func TestRefreshDelegationStateFetchesRevocations(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/delegations/revoked":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"revoked_ids":    []string{k.recordID},
-				"session_cutoff": 1700000000,
-			})
+			_ = json.NewEncoder(w).Encode(wireRevokedResponse(t))
 		default:
 			http.NotFound(w, r)
 		}
@@ -157,11 +220,16 @@ func TestRefreshDelegationStateFetchesRevocations(t *testing.T) {
 		t.Fatalf("query %q must name the owner and the last fetch", gotQuery)
 	}
 
-	r := k.delegationRequest("0GSealLog", sealID, holderSigner(k.holderKey))
-	r.Header.Set("X-Delegation-Signature", k.ownerSignature(s.delegationDomain()))
-	w := httptest.NewRecorder()
-	if _, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, k.owner, ""); ok {
-		t.Fatalf("the fetched revocation must be enforced")
+	revokedID := wireRevokedID(t)
+	s.revocations.mu.Lock()
+	got := s.revocations.ids[normalizeRevokedID(revokedID)]
+	cutoff := s.revocations.cutoff
+	s.revocations.mu.Unlock()
+	if !got {
+		t.Fatalf("the revoked id %s from the wire example must be merged into the state", revokedID)
+	}
+	if cutoff <= 0 {
+		t.Fatalf("the session cutoff from the wire example must be merged into the state, got %d", cutoff)
 	}
 
 	since := s.revocations.lastFetch()
@@ -172,8 +240,15 @@ func TestRefreshDelegationStateFetchesRevocations(t *testing.T) {
 		if r.URL.Path == "/delegations/revoked" && !strings.Contains(r.URL.RawQuery, "since="+itoa(since)) {
 			t.Errorf("next fetch must resume from the last answer, got %q", r.URL.RawQuery)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"revoked_ids": []string{}, "session_cutoff": 0})
+		_ = json.NewEncoder(w).Encode(map[string]any{"owner": k.owner, "revoked": []string{}})
 	}))
 	t.Cleanup(ts2.Close)
 	s.RefreshDelegationState(context.Background(), ts2.URL)
+
+	s.revocations.mu.Lock()
+	cutoffAfter := s.revocations.cutoff
+	s.revocations.mu.Unlock()
+	if cutoffAfter != cutoff {
+		t.Fatalf("an answer without session_cutoff means no new cutoff, want %d, got %d", cutoff, cutoffAfter)
+	}
 }

@@ -151,7 +151,7 @@ func (s *Server) RefreshDelegationState(ctx context.Context, attestorURL string)
 		return
 	}
 	var answer struct {
-		RevokedIDs    []string `json:"revoked_ids"`
+		RevokedIDs    []string `json:"revoked"`
 		SessionCutoff int64    `json:"session_cutoff"`
 	}
 	if err := json.Unmarshal(raw, &answer); err != nil {
