@@ -81,6 +81,9 @@ pub trait DelegationRepo: Send + Sync {
     async fn revoke(&self, id: B256, at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()>;
     async fn session_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>>;
     async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()>;
+    async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>>;
+    async fn record_revoke_sessions_request(&self, owner: Address, ts: i64)
+    -> anyhow::Result<()>;
     async fn is_revoked(
         &self,
         owner: Address,
@@ -254,6 +257,29 @@ impl DelegationRepo for PostgresDelegationRepo {
         Ok(())
     }
 
+    async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>> {
+        Ok(sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT request_ts FROM delegation_revoke_sessions_watermarks WHERE owner = $1",
+        )
+        .bind(format!("{:#x}", owner))
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten())
+    }
+
+    async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO delegation_revoke_sessions_watermarks (owner, request_ts)
+             VALUES ($1, $2)
+             ON CONFLICT (owner) DO UPDATE SET request_ts = EXCLUDED.request_ts",
+        )
+        .bind(format!("{:#x}", owner))
+        .bind(ts)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn is_revoked(
         &self,
         owner: Address,
@@ -345,12 +371,14 @@ pub fn in_memory() -> Arc<dyn DelegationRepo> {
     Arc::new(InMemoryDelegationRepo {
         rows: Mutex::new(HashMap::new()),
         cutoffs: Mutex::new(HashMap::new()),
+        revoke_sessions_watermarks: Mutex::new(HashMap::new()),
     })
 }
 
 struct InMemoryDelegationRepo {
     rows: Mutex<HashMap<B256, SeenDelegation>>,
     cutoffs: Mutex<HashMap<Address, i64>>,
+    revoke_sessions_watermarks: Mutex<HashMap<Address, i64>>,
 }
 
 #[async_trait]
@@ -447,6 +475,23 @@ impl DelegationRepo for InMemoryDelegationRepo {
 
     async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()> {
         self.cutoffs.lock().unwrap().insert(owner, cutoff);
+        Ok(())
+    }
+
+    async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>> {
+        Ok(self
+            .revoke_sessions_watermarks
+            .lock()
+            .unwrap()
+            .get(&owner)
+            .copied())
+    }
+
+    async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()> {
+        self.revoke_sessions_watermarks
+            .lock()
+            .unwrap()
+            .insert(owner, ts);
         Ok(())
     }
 

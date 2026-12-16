@@ -246,6 +246,17 @@ async fn revoke_sessions(
             "sign out everywhere needs the owner's signature",
         ));
     }
+    if state
+        .delegations
+        .last_revoke_sessions_request(owner)
+        .await?
+        .is_some_and(|last| ts <= last)
+    {
+        return Err(ApiError::unauthorized(
+            "this sign-out request was already accepted; sign a fresh one",
+        ));
+    }
+    state.delegations.record_revoke_sessions_request(owner, ts).await?;
     let cutoff = Utc::now().timestamp();
     state.delegations.set_session_cutoff(owner, cutoff).await?;
     tracing::info!(%owner, cutoff, "every session record issued before the cutoff is refused");
@@ -850,6 +861,57 @@ mod tests {
         .err()
         .expect("only the owner signs out everywhere");
         assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_sign_out_everywhere_request_is_refused_and_keeps_the_cutoff() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let msg = format!(
+            "0GDelegationRevokeSessions:{:#x}:{}",
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let body = RevokeSessionsRequest {
+            owner: format!("{:#x}", owner.address()),
+        };
+        let resp = revoke_sessions(
+            State(state.clone()),
+            signed_headers(&owner, &msg, None),
+            Json(RevokeSessionsRequest {
+                owner: body.owner.clone(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let cutoff = resp["session_cutoff"].as_i64().unwrap();
+        let err = revoke_sessions(
+            State(state.clone()),
+            signed_headers(&owner, &msg, None),
+            Json(RevokeSessionsRequest {
+                owner: body.owner.clone(),
+            }),
+        )
+        .await
+        .err()
+        .expect("the same signed request must not sign the owner out again");
+        assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        let (_, stored) = delegations.revocations(owner.address(), 0).await.unwrap();
+        assert_eq!(stored, Some(cutoff));
+        let restarted = state_with(delegations.clone());
+        let err = revoke_sessions(
+            State(restarted),
+            signed_headers(&owner, &msg, None),
+            Json(body),
+        )
+        .await
+        .err()
+        .expect("a restarted attestor still refuses the request the first one accepted");
+        assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        let (_, stored) = delegations.revocations(owner.address(), 0).await.unwrap();
+        assert_eq!(stored, Some(cutoff), "the cutoff does not move");
     }
 
     #[tokio::test]
