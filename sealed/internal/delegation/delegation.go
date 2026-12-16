@@ -1,0 +1,331 @@
+package delegation
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"seal-verify/internal/eip712"
+	"seal-verify/internal/opgrant"
+)
+
+const (
+	DomainName    = "AgenticID.Delegation"
+	DomainVersion = "1"
+	KindSession   = "session"
+	KindOperator  = "operator"
+)
+
+const MaxSessionSeconds int64 = 604800
+
+var SessionPreset = []string{"status", "session", "logs", "settings", "credentials", "merge", "start", "stop"}
+
+var recordTypeHash = crypto.Keccak256Hash([]byte(
+	"Delegation(address owner,address holder,string kind,bytes32[] agents,string[] permissions,uint64 expiresAt,uint64 issuedAt,bytes32 id)"))
+
+type Domain struct {
+	ChainID  uint64
+	Contract common.Address
+}
+
+func (d Domain) separator() common.Hash {
+	return eip712.DomainSeparator(DomainName, DomainVersion, d.ChainID, d.Contract)
+}
+
+type Record struct {
+	Owner       common.Address
+	Holder      common.Address
+	Kind        string
+	Agents      []common.Hash
+	Permissions []string
+	ExpiresAt   int64
+	IssuedAt    int64
+	ID          common.Hash
+}
+
+type wire struct {
+	Owner       string   `json:"owner"`
+	Holder      string   `json:"holder"`
+	Kind        string   `json:"kind"`
+	Agents      []string `json:"agents"`
+	Permissions []string `json:"permissions"`
+	ExpiresAt   *int64   `json:"expires_at"`
+	IssuedAt    *int64   `json:"issued_at"`
+	ID          string   `json:"id"`
+}
+
+func Parse(raw []byte) (*Record, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var w wire
+	if err := dec.Decode(&w); err != nil {
+		return nil, fmt.Errorf("delegation record: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("delegation record: trailing data after the JSON object")
+	}
+	return fromWire(w)
+}
+
+func fromWire(w wire) (*Record, error) {
+	if w.ExpiresAt == nil || w.IssuedAt == nil {
+		return nil, errors.New("delegation record: expires_at and issued_at are required")
+	}
+	owner, err := eip712.Address(w.Owner)
+	if err != nil {
+		return nil, errors.New("delegation record owner is not an address")
+	}
+	holder, err := eip712.Address(w.Holder)
+	if err != nil {
+		return nil, errors.New("delegation record holder is not an address")
+	}
+	id, err := exactHash(w.ID)
+	if err != nil {
+		return nil, errors.New("delegation record id is not 32-byte hex")
+	}
+	agents := make([]common.Hash, 0, len(w.Agents))
+	for _, a := range w.Agents {
+		h, err := exactHash(a)
+		if err != nil {
+			return nil, errors.New("delegation record agents: not 32-byte hex")
+		}
+		agents = append(agents, h)
+	}
+	if *w.ExpiresAt < 0 || *w.IssuedAt <= 0 {
+		return nil, errors.New("delegation record: invalid timestamps")
+	}
+	return &Record{
+		Owner:       owner,
+		Holder:      holder,
+		Kind:        w.Kind,
+		Agents:      agents,
+		Permissions: w.Permissions,
+		ExpiresAt:   *w.ExpiresAt,
+		IssuedAt:    *w.IssuedAt,
+		ID:          id,
+	}, nil
+}
+
+func exactHash(value string) (common.Hash, error) {
+	raw, err := eip712.ExactHex(strings.ToLower(value), "0x", 32)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return common.BytesToHash(raw), nil
+}
+
+func (r *Record) Digest(d Domain) (common.Hash, error) {
+	if r == nil {
+		return common.Hash{}, errors.New("nil delegation record")
+	}
+	agentBytes := make([]byte, 0, 32*len(r.Agents))
+	for _, a := range r.Agents {
+		agentBytes = append(agentBytes, a[:]...)
+	}
+	permBytes := make([]byte, 0, 32*len(r.Permissions))
+	for _, p := range r.Permissions {
+		h := crypto.Keccak256Hash([]byte(p))
+		permBytes = append(permBytes, h[:]...)
+	}
+	if r.ExpiresAt < 0 || r.IssuedAt <= 0 {
+		return common.Hash{}, errors.New("delegation record: invalid timestamps")
+	}
+	structHash := crypto.Keccak256Hash(
+		recordTypeHash[:],
+		common.LeftPadBytes(r.Owner[:], 32),
+		common.LeftPadBytes(r.Holder[:], 32),
+		crypto.Keccak256([]byte(r.Kind)),
+		crypto.Keccak256(agentBytes),
+		crypto.Keccak256(permBytes),
+		eip712.Uint64(uint64(r.ExpiresAt)),
+		eip712.Uint64(uint64(r.IssuedAt)),
+		r.ID[:],
+	)
+	return eip712.Digest(d.separator(), structHash), nil
+}
+
+type Verdict int
+
+const (
+	VerdictAllow Verdict = iota
+	VerdictMalformedRecord
+	VerdictNotOwnerSigned
+	VerdictHolderIsAgentSeal
+	VerdictUnknownKind
+	VerdictEmptyAgentsOperator
+	VerdictAgentOutOfScope
+	VerdictUnknownPermission
+	VerdictSessionExpiresBeyondSevenDays
+	VerdictOwnerNotLiveOwner
+	VerdictSignerNotHolder
+	VerdictExpired
+	VerdictRevoked
+	VerdictMissingPermission
+)
+
+func (v Verdict) String() string {
+	switch v {
+	case VerdictAllow:
+		return "allow"
+	case VerdictMalformedRecord:
+		return "malformed_record"
+	case VerdictNotOwnerSigned:
+		return "not_owner_signed"
+	case VerdictHolderIsAgentSeal:
+		return "holder_is_agent_seal"
+	case VerdictUnknownKind:
+		return "unknown_kind"
+	case VerdictEmptyAgentsOperator:
+		return "empty_agents_operator"
+	case VerdictAgentOutOfScope:
+		return "agent_out_of_scope"
+	case VerdictUnknownPermission:
+		return "unknown_permission"
+	case VerdictSessionExpiresBeyondSevenDays:
+		return "session_expires_beyond_seven_days"
+	case VerdictOwnerNotLiveOwner:
+		return "owner_not_live_owner"
+	case VerdictSignerNotHolder:
+		return "signer_not_holder"
+	case VerdictExpired:
+		return "expired"
+	case VerdictRevoked:
+		return "revoked"
+	case VerdictMissingPermission:
+		return "missing_permission"
+	}
+	return "unknown"
+}
+
+func Check(
+	r *Record,
+	signature []byte,
+	d Domain,
+	signer common.Address,
+	sealID string,
+	agentSeal common.Address,
+	liveOwner common.Address,
+	permission string,
+	now time.Time,
+	revoked func(id string) bool,
+) Verdict {
+	if r == nil {
+		return VerdictMalformedRecord
+	}
+	digest, err := r.Digest(d)
+	if err != nil {
+		return VerdictMalformedRecord
+	}
+	signer0, err := eip712.Recover(digest, signature)
+	if err != nil {
+		return VerdictNotOwnerSigned
+	}
+	if signer0 != r.Owner {
+		return VerdictNotOwnerSigned
+	}
+	if r.Holder == agentSeal {
+		return VerdictHolderIsAgentSeal
+	}
+	if r.Kind != KindSession && r.Kind != KindOperator {
+		return VerdictUnknownKind
+	}
+	if r.Kind == KindOperator && len(r.Agents) == 0 {
+		return VerdictEmptyAgentsOperator
+	}
+	if len(r.Agents) > 0 {
+		target, err := exactHash(sealID)
+		if err != nil {
+			return VerdictAgentOutOfScope
+		}
+		inScope := false
+		for _, a := range r.Agents {
+			if a == target {
+				inScope = true
+				break
+			}
+		}
+		if !inScope {
+			return VerdictAgentOutOfScope
+		}
+	}
+	known := func(name string) bool {
+		for _, p := range opgrant.Permissions {
+			if p == name {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range r.Permissions {
+		if !known(p) {
+			return VerdictUnknownPermission
+		}
+	}
+	if !known(permission) {
+		return VerdictUnknownPermission
+	}
+	if r.Kind == KindSession && (r.ExpiresAt == 0 || r.ExpiresAt > r.IssuedAt+MaxSessionSeconds) {
+		return VerdictSessionExpiresBeyondSevenDays
+	}
+	if r.Owner != liveOwner {
+		return VerdictOwnerNotLiveOwner
+	}
+	if signer != r.Holder {
+		return VerdictSignerNotHolder
+	}
+	if r.ExpiresAt != 0 && r.ExpiresAt <= now.Unix() {
+		return VerdictExpired
+	}
+	if revoked != nil && revoked(r.ID.Hex()) {
+		return VerdictRevoked
+	}
+	for _, p := range r.Permissions {
+		if p == permission {
+			return VerdictAllow
+		}
+	}
+	return VerdictMissingPermission
+}
+
+func FromOperatorGrant(w opgrant.Wire, s opgrant.Scope) (*Record, error) {
+	raw, err := base64.StdEncoding.DecodeString(w.SignedMessageB64)
+	if err != nil || len(raw) == 0 {
+		return nil, errors.New("operator grant signed_message_b64 is not base64")
+	}
+	g, err := opgrant.Parse(w, s)
+	if err != nil {
+		return nil, err
+	}
+	if g.Domain != opgrant.DomainV2 {
+		return nil, fmt.Errorf("only a %s directive converts to a delegation record", opgrant.DomainV2)
+	}
+	if len(g.Unknown) > 0 {
+		return nil, fmt.Errorf("operator grant lists unknown permissions: %s", strings.Join(g.Unknown, ","))
+	}
+	return &Record{
+		Owner:       g.Owner,
+		Holder:      g.Operator,
+		Kind:        KindOperator,
+		Agents:      []common.Hash{sealHash(s.SealID)},
+		Permissions: g.Permissions,
+		ExpiresAt:   g.ExpiresAt,
+		IssuedAt:    g.IssuedAt,
+		ID:          crypto.Keccak256Hash(raw),
+	}, nil
+}
+
+func sealHash(sealID string) common.Hash {
+	h, err := exactHash(sealID)
+	if err != nil {
+		return common.Hash{}
+	}
+	return h
+}
