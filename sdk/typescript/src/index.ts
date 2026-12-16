@@ -57,6 +57,23 @@ export type {
   OperatorState, OperatorOptions, OperatorCheckpoint, OperatorGrantProof, OperatorPermission, RuntimeAuthority, RuntimeBinding,
   VerifiedOperatorGrant,
 } from './Operators';
+export {
+  DELEGATION_DOMAIN_NAME,
+  DELEGATION_DOMAIN_VERSION,
+  DELEGATION_KINDS,
+  DELEGATION_REFUSALS,
+  SESSION_MAX_SECONDS,
+  SESSION_PRESET,
+  delegationTypedData,
+  delegationTypes,
+  delegationDigest,
+  delegationFromOperatorGrant,
+  parseDelegationRecord,
+  checkDelegation,
+} from './Delegations';
+export type {
+  DelegationRecord, DelegationDomain, DelegationKind, DelegationRefusal, DelegationVerdict,
+} from './Delegations';
 // Sealed secret env (issue #166): the inference key sealed to the agent's
 // agentSeal key instead of riding the signed envelope in clear.
 export { SECRET_ENV_SCHEME, SECRET_ENV_VAR, SecretEnvRefusedError, sealSecretEnv } from './secretEnv';
