@@ -51,15 +51,15 @@ function mockAttestor() {
       if (url.pathname === '/config') return json(200, { chain_id: DOMAIN.chainId, console_origins: ['https://console.example'] });
       if (req.method === 'GET' && url.pathname === '/delegations') {
         return json(200, {
-          records: [
-            { record: { ...DELEGATION_ROW, kind: 'session' }, state: 'active' },
-            { record: { ...DELEGATION_ROW, kind: 'operator', id: '0x' + 'ee'.repeat(32) }, state: 'revoked', revoked_at: 1765000000 },
+          delegations: [
+            { ...DELEGATION_ROW, kind: 'session', state: 'active' },
+            { ...DELEGATION_ROW, kind: 'operator', id: '0x' + 'ee'.repeat(32), state: 'revoked', revoked_at: 1765000000 },
           ],
         });
       }
       if (req.method === 'POST' && url.pathname === '/delegations/revoke') return json(200, { revoked: 1 });
       if (req.method === 'GET' && url.pathname === '/delegations/revoked') {
-        return json(200, { up_to: now, ids: ['0x' + 'ee'.repeat(32)] });
+        return json(200, { owner: OWNER.address, revoked: ['0x' + 'ee'.repeat(32)], session_cutoff: now });
       }
       if (req.method === 'POST' && url.pathname === '/delegations/revoke-sessions') return json(200, { revoked: 2 });
       res.writeHead(404).end('{}');
@@ -205,7 +205,7 @@ test("the revoked-id list reads /delegations/revoked from the attestor", async (
     const row = s.seen.find((r) => r.url.startsWith('/delegations/revoked'));
     assert.ok(row);
     assert.equal(row.url, `/delegations/revoked?owner=${OWNER.address}&since=${since}`);
-    assert.equal(row.signer, getAddress(session.holder));
+    assert.equal(row.signer, null, 'the revoked pull is public and unsigned');
     assert.deepEqual(revoked, ['0x' + 'ee'.repeat(32)]);
   } finally {
     s.server.close();

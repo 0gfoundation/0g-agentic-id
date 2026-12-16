@@ -492,14 +492,21 @@ export class AttestorClient {
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) throw httpRefusal('/delegations', res.status, await res.text().catch(() => ''));
-    const body = (await res.json()) as { records?: unknown; delegations?: unknown };
-    const rows = Array.isArray(body.records) ? body.records : Array.isArray(body.delegations) ? body.delegations : null;
+    const body = (await res.json()) as { delegations?: unknown };
+    const rows = Array.isArray(body.delegations) ? body.delegations : null;
     if (!rows) throw new Error('/delegations answered no record list');
     return (rows as Array<Record<string, unknown>>).map((row) => {
-      const record = typeof row.record === 'string'
-        ? parseDelegationRecordB64(row.record)
-        : parseDelegationRecord(row.record);
-      const state = typeof row.state === 'string' ? row.state : typeof row.status === 'string' ? row.status : '';
+      const record = parseDelegationRecord({
+        owner: row.owner,
+        holder: row.holder,
+        kind: row.kind,
+        agents: row.agents,
+        permissions: row.permissions,
+        expires_at: row.expires_at,
+        issued_at: row.issued_at,
+        id: row.id,
+      });
+      const state = typeof row.state === 'string' ? row.state : '';
       if (!state) throw new Error('/delegations answered a record with no state');
       const revokedAt = row.revoked_at;
       return {
@@ -515,19 +522,16 @@ export class AttestorClient {
    *  (the parameter is where its knowledge stopped; `since` in unix seconds,
    *  default 0 = the whole list). Signed like the list route. */
   async revokedDelegationRecords(owner?: Address, since = 0): Promise<Hash[]> {
-    const { walletClient, account } = requireRequestSigner(this.ctx);
-    const who = owner ?? this.ctx.delegation?.record.owner ?? account.address;
+    const who = owner ?? this.ctx.delegation?.record.owner ?? this.ctx.account?.address;
+    if (!who) throw new Error('revokedDelegations: pass the owner, or construct the client with a wallet or a login');
     if (!isAddress(who)) throw new Error('revokedDelegations: owner must be an address');
     if (!Number.isSafeInteger(since) || since < 0) throw new Error('revokedDelegations: since must be unix seconds');
-    const message = `${DELEGATION_LIST_TAG}:${getAddress(who)}:${Math.floor(Date.now() / 1000)}`;
-    const signature = await walletClient.signMessage({ account, message });
     const res = await fetch(`${this.baseUrl()}/delegations/revoked?owner=${getAddress(who)}&since=${since}`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) throw httpRefusal('/delegations/revoked', res.status, await res.text().catch(() => ''));
-    const body = (await res.json()) as { ids?: unknown; revoked?: unknown; up_to?: unknown };
-    const rows = Array.isArray(body.ids) ? body.ids : Array.isArray(body.revoked) ? body.revoked : null;
+    const body = (await res.json()) as { revoked?: unknown };
+    const rows = Array.isArray(body.revoked) ? body.revoked : null;
     if (!rows) throw new Error('/delegations/revoked answered no id list');
     const ids = rows.map((r) => (typeof r === 'string' ? r : (r as { id?: unknown }).id));
     if (!ids.every((id) => typeof id === 'string' && /^0x[0-9a-fA-F]{64}$/.test(id as string))) {
@@ -541,34 +545,39 @@ export class AttestorClient {
    *  (someone else's record) is owner-signed and needs the wallet. No argument
    *  under a login revokes the login's own record. */
   async revokeDelegation(target?: Hash | StoredLogin): Promise<void> {
+    let owner: Address;
     let id: Hash;
     let headers: Record<string, string>;
     let signerMessage: string;
     let signerSignature: string;
+    const ts = Math.floor(Date.now() / 1000);
     if (target && typeof target === 'object') {
+      owner = getAddress(target.record.owner);
       id = target.record.id;
       const holder = privateKeyToAccount(target.holderKey);
-      signerMessage = `${DELEGATION_REVOKE_TAG}:${holder.address}:${Math.floor(Date.now() / 1000)}:${id}`;
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${owner}:${id}:${ts}`;
       signerSignature = await holder.signMessage({ message: signerMessage });
       headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature, ...delegationHeaders(target) };
     } else if (target) {
       const { walletClient, account } = requireWallet(this.ctx);
+      owner = getAddress(account.address);
       id = target;
-      signerMessage = `${DELEGATION_REVOKE_TAG}:${account.address}:${Math.floor(Date.now() / 1000)}:${id}`;
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${owner}:${id}:${ts}`;
       signerSignature = await walletClient.signMessage({ account, message: signerMessage });
       headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature };
     } else {
       if (!this.ctx.delegation) throw new Error('revokeDelegation: pass the login to revoke, or connect the owner wallet to revoke by id');
       const { walletClient, account } = requireRequestSigner(this.ctx);
+      owner = getAddress(this.ctx.delegation.record.owner);
       id = this.ctx.delegation.record.id;
-      signerMessage = `${DELEGATION_REVOKE_TAG}:${account.address}:${Math.floor(Date.now() / 1000)}:${id}`;
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${owner}:${id}:${ts}`;
       signerSignature = await walletClient.signMessage({ account, message: signerMessage });
       headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature, ...delegationHeaders(this.ctx.delegation) };
     }
     const res = await fetch(`${this.baseUrl()}/delegations/revoke`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', ...headers },
-      body: JSON.stringify({ id }),
+      body: JSON.stringify({ owner, id }),
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) throw httpRefusal('/delegations/revoke', res.status, await res.text().catch(() => ''));
