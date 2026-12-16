@@ -1,0 +1,92 @@
+# Owner delegations: the record and the check
+
+[中文](./delegations.zh.md)
+
+One authorization covers both browser sessions and runtime operators. The owner
+signs a delegation record; the holder named in it signs requests; one check
+answers allow or a named refusal. Deployed later as PRs of the 0.6.3+
+"one authorization" design: this file describes the record format and the check
+library shared by the attestor (Rust), sealed (Go) and the SDK (TypeScript).
+
+## The record
+
+EIP-712 typed data, domain name `AgenticID.Delegation`, version `1`, chainId and
+verifyingContract of the AgenticID deployment. Wallets show it readably:
+
+```
+Delegation(address owner, address holder, string kind, bytes32[] agents,
+           string[] permissions, uint64 expiresAt, uint64 issuedAt, bytes32 id)
+```
+
+| Field | Meaning |
+|---|---|
+| `owner` | the signer; for an agent to accept the record, `owner` must be that agent's live on-chain owner at check time |
+| `holder` | the address that signs requests under this record (never an agentSeal address) |
+| `kind` | `session` or `operator` |
+| `agents` | seal ids the record covers; empty = every agent `owner` owns at check time (`session` only) |
+| `permissions` | names from [`operator-permissions.json`](./operator-permissions.json) |
+| `expires_at` | unix seconds; `session` = at most `issued_at` + 7 days; `operator` 0 = no limit |
+| `issued_at` | unix seconds |
+| `id` | 32 random bytes chosen by the creator; revocation names it |
+
+The `session` kind is the owner's own browser key: it acts as the owner and
+always carries the fixed preset (`status`, `session`, `logs`, `settings`,
+`credentials`, `merge`, `start`, `stop`; the `delegations.session_preset` list in
+the shared table). The `operator` kind is another party's wallet acting as
+itself, like a 0.6.3 runtime operator.
+
+Money and ownership never delegate: every AgenticID contract call (transfer
+included), `POST /clone`, writing authorizations and the notification address
+stay with the owner's own signature.
+
+## The check
+
+One pure function per language (`check_delegation` in
+`attestor/crates/shared/src/auth/delegation.rs`, `Check` in
+`sealed/internal/delegation`, `checkDelegation` in the SDK): no network or chain
+access inside, the live owner is passed in by the caller, revocation is a
+lookup. Its inputs: the record, its 65-byte signature, the request signer, the
+target agent's seal id and agentSeal address, the live owner, the action's
+permission name, the current time, the EIP-712 domain, and a revoked-id lookup.
+A request signed by `holder` is allowed when every rule holds:
+
+1. the record is well formed;
+1. the EIP-712 signature recovers to `owner`;
+1. `holder` is not the agent's agentSeal address;
+1. `kind` is `session` or `operator`;
+1. `agents` is non-empty for `operator`;
+1. the target agent is listed when `agents` is non-empty;
+1. every permission name (the record's and the request's) is in the shared table;
+1. a `session` record expires within 7 days of its `issued_at` and never lacks an expiry;
+1. `owner` is the live owner passed in;
+1. the request signer is `holder`;
+1. `now < expires_at` (expires 0 = no limit, `operator` only);
+1. `id` is not revoked;
+1. the requested permission is listed.
+
+The first failing rule names the refusal: `malformed_record`,
+`not_owner_signed`, `holder_is_agent_seal`, `unknown_kind`,
+`empty_agents_operator`, `agent_out_of_scope`, `unknown_permission`,
+`session_expires_beyond_seven_days`, `owner_not_live_owner`,
+`signer_not_holder`, `expired`, `revoked`, `missing_permission`. The check is
+identical in code across the three languages, in this order.
+
+## Test vectors
+
+[`delegation-vectors.json`](./delegation-vectors.json) holds the records with
+fixed signatures, requests and expected verdicts for every rule above (allowed
+cases for both kinds included). The attestor's, sealed's and the SDK's tests
+all load it, so the three encodings and the three checks cannot drift. The
+signing keys are not in the file: each key is keccak256 of its role label, so
+the signatures can be regenerated deterministically.
+
+## Reading a 0.6.3 operator grant
+
+A stored `AgenticID.Operator.v2` grant directive reads as a `kind: operator`
+record for its one agent — same owner, holder = the operator, the directive's
+seal id in `agents`, its permission names, `expires_at` and `issued_at`, and
+`id` = keccak256 of the exact directive bytes. No owner re-signs anything, and
+how 0.6.3 grants are written and served is unchanged.
+
+Handling on the wire (attestor routes, revocation, sealed request handling,
+browser flows) comes in the later PRs.

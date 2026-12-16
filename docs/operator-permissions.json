@@ -27,6 +27,25 @@
       "recreate"
     ]
   },
+  "delegations": {
+    "domain": "AgenticID.Delegation",
+    "version": "1",
+    "kinds": [
+      "session",
+      "operator"
+    ],
+    "session_preset": [
+      "status",
+      "session",
+      "logs",
+      "settings",
+      "credentials",
+      "merge",
+      "start",
+      "stop"
+    ],
+    "session_max_duration_seconds": 604800
+  },
   "sealed_tags": {
     "0GSealAuth": "session",
     "0GSealClaim": "session",
