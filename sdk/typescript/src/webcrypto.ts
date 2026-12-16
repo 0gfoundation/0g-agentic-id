@@ -28,7 +28,7 @@ export function webcrypto(what: string): WebCryptoLike {
   if (!c?.getRandomValues || !c?.subtle) {
     try {
       c = (nodeRequire?.('crypto') as { webcrypto?: WebCryptoLike } | undefined)?.webcrypto;
-    } catch { /* keep any global half we found */ }
+    } catch {}
   }
   if (!c?.getRandomValues || !c?.subtle) {
     throw new Error(`${what}: no WebCrypto available (need a browser or Node >= 18 with crypto.webcrypto)`);

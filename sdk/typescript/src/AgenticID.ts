@@ -802,8 +802,12 @@ export class AgentApi {
     const signature = await walletClient.signMessage({ account, message });
     const r = await fetch(`${base}/_seal/claim`, {
       method: 'POST',
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, 'content-type': 'application/json' },
-      ...delegationHeaders(this.ctx.delegation),
+      headers: {
+        'X-Auth-Message': message,
+        'X-Auth-Signature': signature,
+        'content-type': 'application/json',
+        ...delegationHeaders(this.ctx.delegation),
+      },
       body,
     });
     if (!r.ok) throw new Error(`claimAgent: HTTP ${r.status}: ${plainText(await r.text())}`);
@@ -1251,7 +1255,6 @@ export class AgentApi {
    */
   async listMyDeployments(): Promise<Awaited<ReturnType<AgentApi['listDeployments']>>> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
-    // Under a login "my" is the record's owner: the session acts as the owner.
     const owner = this.ctx.delegation ? this.ctx.delegation.record.owner : account.address;
     const message = `0GDeployments:${owner}:${Math.floor(Date.now() / 1000)}`;
     const signature = await walletClient.signMessage({ account, message });

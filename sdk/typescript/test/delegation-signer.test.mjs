@@ -143,7 +143,6 @@ test('lifecycle (start) signs the sandbox envelope as the holder with the record
     assert.equal(start.check, 'delegated:allow');
     const envelope = JSON.parse(start.body).sandbox_envelope;
     const decoded = Buffer.from(envelope.signed_message_b64, 'base64').toString('utf8');
-    // decoded in the local b64; the holder signed it
     const s2 = getAddress(await recoverMessageAddress({ message: decoded, signature: envelope.wallet_signature }));
     assert.equal(s2, getAddress(session.holder));
     assert.equal(envelope.wallet_address, getAddress(session.holder));

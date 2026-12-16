@@ -723,9 +723,6 @@ export class AttestorClient {
   }
 
   private async runtimeAuthority(sealId: `0x${string}`): Promise<RuntimeAuthority> {
-    // A login acts AS the owner (the record names the owner; the attestor
-    // checks it per request), so the operator state and its local identity
-    // comparisons do not apply: authority is the record's owner.
     if (this.ctx.delegation && !this.ctx.walletClient) return { owner: this.ctx.delegation.record.owner };
     const { account } = requireWallet(this.ctx);
     let state: OperatorState;
