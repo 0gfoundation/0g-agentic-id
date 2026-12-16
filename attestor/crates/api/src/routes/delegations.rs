@@ -11,7 +11,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
 
-const AUTH_WINDOW_SECS: i64 = 300;
+pub(crate) const AUTH_WINDOW_SECS: i64 = 300;
 
 thread_local! {
     static MOCK_NOW: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };

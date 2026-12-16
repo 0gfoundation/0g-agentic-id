@@ -860,10 +860,9 @@
       "X-Auth-Signature"
     ],
     "delegation_headers": {
-      "record": "X-Delegation-Record: standard base64 of the delegation record's JSON, owner-signed per the domain above",
-      "signature": "X-Delegation-Signature: 0x-prefixed hex of the record's signature"
+      "X-Delegation-Record": "standard base64 of the delegation record's JSON, signed by the owner per the domain above",
+      "X-Delegation-Signature": "0x-prefixed hex of the record's signature"
     },
-    "revoke_sessions_anti_replay": "The attestor stores the timestamp of the last accepted 0GDelegationRevokeSessions request per owner and refuses any request whose timestamp is not strictly later, so a captured request cannot be replayed.",
     "routes": [
       {
         "name": "list_owner",

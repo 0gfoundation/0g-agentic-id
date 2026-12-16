@@ -29,12 +29,40 @@ fn vectors() -> serde_json::Value {
 }
 
 fn route<'a>(vectors: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
-    vectors["wire"]["routes"]
+    let r = vectors["wire"]["routes"]
         .as_array()
         .expect("a wire section with routes")
         .iter()
         .find(|r| r["name"] == name)
-        .unwrap_or_else(|| panic!("wire route {name} is pinned in the vectors"))
+        .unwrap_or_else(|| panic!("wire route {name} is pinned in the vectors"));
+    assert_eq!(
+        vectors["wire"]["auth_window_seconds"],
+        crate::routes::delegations::AUTH_WINDOW_SECS,
+        "the pinned auth window is the attestor's"
+    );
+    let mut pinned: Vec<&str> = r["headers"]
+        .as_object()
+        .expect("the wire section pins the headers")
+        .keys()
+        .map(|k| k.as_str())
+        .collect();
+    pinned.retain(|h| vectors["wire"]["delegation_headers"].get(*h).is_none());
+    pinned.sort_unstable();
+    let expected: Vec<&str> = if r["auth_message_format"].is_null() {
+        Vec::new()
+    } else {
+        vectors["wire"]["auth_headers"]
+            .as_array()
+            .expect("the wire section pins the auth headers")
+            .iter()
+            .map(|h| h.as_str().expect("header names are text"))
+            .collect()
+    };
+    assert_eq!(
+        pinned, expected,
+        "a route carries exactly the auth headers on top of the delegation headers"
+    );
+    r
 }
 
 struct FrozenNow(i64);
