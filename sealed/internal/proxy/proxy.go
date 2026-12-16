@@ -151,6 +151,11 @@ type Server struct {
 	// (revocations.go); nil until SetDelegationState runs, and then nothing
 	// is refused for revocation.
 	revocations *revocationState
+
+	// consoleOrigins are the browser origins allowed to call this agent
+	// (delegation.go / corsMiddleware): read from the attestor's /config
+	// console_origins by the heartbeat. Empty keeps the no-CORS behaviour.
+	consoleOrigins []string
 }
 
 // OwnerResolver returns the agent's owner as of right now, by reading the
@@ -384,21 +389,58 @@ func (s *Server) Listen() {
 
 	go func() {
 		fmt.Println("Listening on :8080  GET /healthz | /log | /log/agent (owner-only) | /hello (signed) | /_seal/auth (owner-only) | /* (agent proxy)")
-		_ = http.ListenAndServe(":8080", corsMiddleware(s.ownerGate(mux)))
+		_ = http.ListenAndServe(":8080", s.corsMiddleware(s.ownerGate(mux)))
 	}()
 }
 
 // ── Middleware ──────────────────────────────────────────────────────────────
 
-// corsMiddleware adds the one CORS header the upstream proxy can't set: an
-// explicit Access-Control-Expose-Headers entry for X-Agent-Proof so browsers
-// surface it to JS. Specifically does NOT set Allow-Origin; the outer Daytona
-// proxy already echoes Origin.
-func corsMiddleware(next http.Handler) http.Handler {
+// corsMiddleware adds the CORS headers for the console origins the
+// attestor's /config lists (empty list: today's behaviour — only the
+// Access-Control-Expose-Headers entry for X-Agent-Proof, so browsers
+// surface it to JS; the outer sandbox proxy already echoes Origin
+// otherwise). An origin on the list gets its own value in
+// Access-Control-Allow-Origin on the routes the console calls (/_seal/*,
+// /hello, framework-declared routes) and a direct preflight answer; other
+// origins get nothing. Credentials are never allowed and nothing ever
+// travels in cookies.
+func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Expose-Headers", "X-Agent-Proof")
+		s.mu.RLock()
+		origins := s.consoleOrigins
+		s.mu.RUnlock()
+		if len(origins) > 0 {
+			origin := r.Header.Get("Origin")
+			allowed := false
+			for _, o := range origins {
+				if o != "" && strings.EqualFold(o, origin) {
+					allowed = true
+					break
+				}
+			}
+			if allowed && s.consoleRoute(r.URL.Path) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Add("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+				if r.Method == http.MethodOptions {
+					w.Header().Set("Access-Control-Allow-Headers",
+						"Authorization, Content-Type, X-Auth-Message, X-Auth-Signature, X-Delegation-Record, X-Delegation-Signature")
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) consoleRoute(path string) bool {
+	if strings.HasPrefix(path, "/_seal/") || path == "/hello" {
+		return true
+	}
+	_, ok := s.matchFrameworkRoute(path)
+	return ok
 }
 
 // ── Bootstrap-owned endpoints ───────────────────────────────────────────────

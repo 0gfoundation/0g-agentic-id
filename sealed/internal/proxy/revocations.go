@@ -162,6 +162,42 @@ func (s *Server) RefreshDelegationState(ctx context.Context, attestorURL string)
 		logger.Logf("revocations: persist failed: %v", err)
 	}
 	logger.Logf("revocations: %d revoked id(s), session cutoff %d", len(answer.RevokedIDs), answer.SessionCutoff)
+	s.refreshConsoleOrigins(ctx, attestorURL)
+}
+
+func (s *Server) refreshConsoleOrigins(ctx context.Context, attestorURL string) {
+	raw, err := attestorGet(ctx, attestorURL, strings.TrimRight(attestorURL, "/")+"/config", delegationRevocationAnswer)
+	if err != nil {
+		logger.Logf("console origins: fetch failed: %v", err)
+		return
+	}
+	var cfg struct {
+		ConsoleOrigins []string `json:"console_origins"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		logger.Logf("console origins: /config does not parse: %v", err)
+		return
+	}
+	s.setConsoleOrigins(cfg.ConsoleOrigins)
+}
+
+func (s *Server) setConsoleOrigins(origins []string) {
+	clean := make([]string, 0, len(origins))
+	for _, o := range origins {
+		o = strings.TrimSpace(o)
+		if o != "" {
+			clean = append(clean, o)
+		}
+	}
+	s.mu.Lock()
+	s.consoleOrigins = clean
+	s.mu.Unlock()
+}
+
+func (s *Server) consoleOriginsList() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]string(nil), s.consoleOrigins...)
 }
 
 func (s *Server) revocationsForDelegation() *revocationState {

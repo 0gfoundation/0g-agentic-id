@@ -124,9 +124,13 @@ func TestRefreshDelegationStateFetchesRevocations(t *testing.T) {
 	s, sealID := delegationServer(t, k.owner)
 	s.revocations = newRevocationState(filepath.Join(t.TempDir(), "delegation-revocations.json"))
 
-	var gotPath, gotQuery string
+	var paths []string
+	var gotQuery string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath, gotQuery = r.URL.Path, r.URL.RawQuery
+		paths = append(paths, r.URL.Path)
+		if r.URL.Path == "/delegations/revoked" {
+			gotQuery = r.URL.RawQuery
+		}
 		switch r.URL.Path {
 		case "/delegations/revoked":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -140,8 +144,14 @@ func TestRefreshDelegationStateFetchesRevocations(t *testing.T) {
 	t.Cleanup(ts.Close)
 
 	s.RefreshDelegationState(context.Background(), ts.URL)
-	if gotPath != "/delegations/revoked" {
-		t.Fatalf("fetched %q", gotPath)
+	var fetchedRevocations bool
+	for _, p := range paths {
+		if p == "/delegations/revoked" {
+			fetchedRevocations = true
+		}
+	}
+	if !fetchedRevocations {
+		t.Fatalf("fetched %v", paths)
 	}
 	if !strings.Contains(gotQuery, "owner=") || !strings.Contains(gotQuery, "since=") {
 		t.Fatalf("query %q must name the owner and the last fetch", gotQuery)
@@ -159,7 +169,7 @@ func TestRefreshDelegationStateFetchesRevocations(t *testing.T) {
 		t.Fatalf("the fetch time must be kept for the next call")
 	}
 	ts2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.URL.RawQuery, "since="+itoa(since)) {
+		if r.URL.Path == "/delegations/revoked" && !strings.Contains(r.URL.RawQuery, "since="+itoa(since)) {
 			t.Errorf("next fetch must resume from the last answer, got %q", r.URL.RawQuery)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"revoked_ids": []string{}, "session_cutoff": 0})
