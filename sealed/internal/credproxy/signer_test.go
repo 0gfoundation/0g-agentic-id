@@ -406,6 +406,7 @@ func TestSigV4SessionTokenEntry(t *testing.T) {
 		{"key", "not_allowed", ""},
 		{"old", "expired", ""},
 		{"nope", "unknown_entry", ""},
+		{"other", "unknown_entry", ""},
 		{"sess", "", "session-token-value"},
 	} {
 		reg := NewRegistry()
@@ -417,6 +418,7 @@ func TestSigV4SessionTokenEntry(t *testing.T) {
 				Signer: &Signer{Method: SignHMAC, Message: "{body}", Header: "X-Sig"}},
 			{Name: "old", Hosts: []string{"sts.example"}, Value: []byte("expired-session-token"), ExpiresAt: at.Add(-time.Minute)},
 			{Name: "sess", Hosts: []string{"sts.example"}, Value: []byte("session-token-value")},
+			{Name: "other", Group: "0xoperator", Hosts: []string{"sts.example"}, Value: []byte("another-holders-token")},
 		}); err != nil {
 			t.Fatal(err)
 		}

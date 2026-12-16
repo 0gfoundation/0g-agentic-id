@@ -274,7 +274,8 @@ owner.
 | Writer | Endpoint | Authority | Durable? | Takes effect |
 |---|---|---|---|---|
 | owner | `POST /settings` (attestor) | EIP-191 over `AgenticID.Settings.v1:0x<sealId>:<ts>:<base version>:<sha256 hex>`; ±300s; signer compared to the **live on-chain owner** | **yes** | next boot |
-| owner | `POST /_seal/settings` (container) | EIP-191 over `0GSealSettings:0x<sealID>:<ts>:<audience>:<sha256(body)>`; same live-owner rule | no | immediately |
+| owner | `POST /_seal/settings` (container) | EIP-191 over `0GSealSettings:0x<sealID>:<ts>:<sha256(body)>:<audience>`; same live-owner rule | no | immediately |
+| the owner's runtime operator | the two endpoints above | the same messages, signed by the operator's wallet, while the owner's grant lists `settings` (`attestor/OPERATORS.md`; in the container, the grant this boot was handed: `ARCHITECTURE.md` §7) | as the owner's | as the owner's |
 | agent | `POST $SEAL_SIGN_SOCK/settings` | the 0600 unix socket IS the credential | no | immediately |
 | container | `POST /settings/seed` (attestor) | agentSeal signature; lands only on a row that has never been configured | yes, once | migration only (§10) |
 

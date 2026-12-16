@@ -368,9 +368,21 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		})
 	}
 
+	var grantChain *big.Int
+	var grantContract common.Address
+	if res.client != nil {
+		grantChain, grantContract = res.client.ChainID(), res.client.ContractAddr()
+	}
+	var grantSeal common.Address
+	if pk, err := ethcrypto.ToECDSA(agentSealPriv); err == nil {
+		grantSeal = ethcrypto.PubkeyToAddress(pk.PublicKey)
+	}
+	grant := bootOperatorGrant(prov.OperatorGrant, grantChain, grantContract, cfg.Attestation.SealID, res.owner, grantSeal)
+	sealedProxy.SetOperatorGrant(grant)
+
 	// The credential proxy and store come up before the framework, so the
 	// framework's first environment already points its tools at them.
-	credRT, credValues, credStore := startCredentials(cfg, res, agentSealPriv, prov, sealedProxy)
+	credRT, credValues, credStore := startCredentials(cfg, res, agentSealPriv, prov, sealedProxy, grant)
 
 	logger.Logf("")
 	logger.Logf("--- Starting agent ---")

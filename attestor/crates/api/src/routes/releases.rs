@@ -1,16 +1,18 @@
 //! GET /releases — the published release notices (`releases.rs` in shared),
 //! newest first; and the hourly sweep that emails owners whose agents a
-//! release asks to move.
+//! release asks to move, and the operators that run them with `recreate`.
 //!
 //! Public: release notes and the images they replace are not secret (the
 //! image hashes are on the trust registry). Which of an owner's agents run
 //! one of those images is told only to the owner, on the owner tier of
-//! `GET /deployments` (`migrate`) and by email.
+//! `GET /deployments` (`migrate`) and by email, and to an agent's operator
+//! whose grant lists `recreate`, by email.
 
 use crate::error::ApiResult;
-use crate::routes::credentials::live_owner;
+use crate::routes::credentials::{active_operator, live_owner};
 use crate::state::AppState;
 use alloy::primitives::Address;
+use attestor_shared::auth::operator::Permission;
 use attestor_shared::releases::{self, MigrationNotice, MigrationState, Release};
 use axum::extract::State;
 use axum::Json;
@@ -38,7 +40,8 @@ pub async fn handle(State(state): State<AppState>) -> ApiResult<Json<ReleasesRes
 const SEND_GAP: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// Email each owner with a registered address about their agents that a
-/// published release asks to move: once when the release is out
+/// published release asks to move, and each operator with one about the
+/// agents it runs with `recreate` (claimed apart, as `operator:<kind>`): once when the release is out
 /// (`published`, listing the agents with more than a week left) and once in
 /// the last [`releases::REMINDER_DAYS`] days of each transition period
 /// (`reminder:<until>`, listing the agents due then). Only agents the owner
@@ -54,8 +57,8 @@ pub async fn remind_releases(state: &AppState) -> anyhow::Result<usize> {
         return Ok(0);
     }
     let now = Utc::now();
-    // (owner, version, kind) → the agents that email lists.
-    let mut groups: BTreeMap<(Address, String, String), Vec<(String, MigrationNotice)>> =
+    // (recipient, as operator, version, kind) → the agents that email lists.
+    let mut groups: BTreeMap<(Address, bool, String, String), Vec<(String, MigrationNotice)>> =
         BTreeMap::new();
     for d in state.deployments.list_all().await? {
         let Some(record) = d.container_record.as_ref() else {
@@ -82,22 +85,36 @@ pub async fn remind_releases(state: &AppState) -> anyhow::Result<usize> {
             .agent_id
             .map(|a| a.to_string())
             .unwrap_or_else(|| format!("{:#x}", d.seal_id));
+        match active_operator(state, &d, d.owner, Permission::Recreate).await {
+            Ok(Some(operator)) => groups
+                .entry((operator, true, notice.version.clone(), kind.clone()))
+                .or_default()
+                .push((agent.clone(), notice.clone())),
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(seal_id = ?d.seal_id, error = %e.message, "release email: operator grant unreadable; the operator is not told this sweep");
+            }
+        }
         groups
-            .entry((d.owner, notice.version.clone(), kind))
+            .entry((d.owner, false, notice.version.clone(), kind))
             .or_default()
             .push((agent, notice));
     }
     let mut sent = 0;
-    for ((owner, version, kind), agents) in groups {
+    for ((to_address, as_operator, version, kind), agents) in groups {
         let Some(release) = all.iter().find(|r| r.version == version) else {
             continue;
         };
-        let Some(to) = state.credentials.notify_address(owner).await? else {
+        let Some(to) = state.credentials.notify_address(to_address).await? else {
             continue;
+        };
+        let claim = match as_operator {
+            true => format!("operator:{kind}"),
+            false => kind.clone(),
         };
         if !state
             .credentials
-            .claim_release_notice(owner, &version, &kind)
+            .claim_release_notice(to_address, &version, &claim)
             .await?
         {
             continue;
@@ -105,17 +122,18 @@ pub async fn remind_releases(state: &AppState) -> anyhow::Result<usize> {
         if sent > 0 {
             tokio::time::sleep(SEND_GAP).await;
         }
-        let (subject, text) = releases::owner_email(release, &agents, kind != "published");
+        let (subject, text) =
+            releases::release_email(release, &agents, kind != "published", as_operator);
         match notify.notifier.send(&to, &subject, &text).await {
             Ok(()) => sent += 1,
             Err(e) => {
-                tracing::warn!(owner = %owner, version = %version, error = %e, "release email not sent; the next sweep tries again");
+                tracing::warn!(to = %to_address, version = %version, error = %e, "release email not sent; the next sweep tries again");
                 if let Err(e) = state
                     .credentials
-                    .unclaim_release_notice(owner, &version, &kind)
+                    .unclaim_release_notice(to_address, &version, &claim)
                     .await
                 {
-                    tracing::warn!(owner = %owner, version = %version, error = %e, "release email claim not given back");
+                    tracing::warn!(to = %to_address, version = %version, error = %e, "release email claim not given back");
                 }
             }
         }
@@ -216,6 +234,7 @@ mod tests {
 
     struct Setup {
         state: AppState,
+        repo: Arc<InMemoryDeploymentRepo>,
         creds: Arc<InMemoryCredentialRepo>,
         chain: Arc<MockChain>,
         sent: Arc<FlakyNotifier>,
@@ -280,7 +299,7 @@ mod tests {
             crypto: Arc::new(RealCrypto::new_for_test([0u8; 32])),
             chain: chain.clone(),
             sandbox: Arc::new(MockSandbox),
-            deployments: repo,
+            deployments: repo.clone(),
             credentials: creds.clone(),
             notify: Some(Arc::new(OwnerNotify {
                 notifier: sent.clone(),
@@ -292,6 +311,7 @@ mod tests {
         };
         Setup {
             state,
+            repo,
             creds,
             chain,
             sent,
@@ -462,5 +482,62 @@ mod tests {
         let mut quiet = setup("nofile", vec![deployment(1, a, 528, Some(OLD))], "{}");
         quiet.state.cfg.releases_file = String::new();
         assert_eq!(remind_releases(&quiet.state).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_operator_that_can_reset_is_told_about_the_agents_it_runs() {
+        use alloy::signers::local::PrivateKeySigner;
+        let owner = PrivateKeySigner::random();
+        let operator = PrivateKeySigner::random();
+        let s = setup(
+            "operator",
+            vec![
+                deployment(1, owner.address(), 528, Some(OLD)),
+                deployment(2, owner.address(), 530, Some(OLD)),
+            ],
+            &release_file(days(-1), &[(OLD, days(29))]),
+        );
+        s.chain.set_owner_of(owner.address());
+        let seal = B256::repeat_byte(1);
+        crate::routes::operator::test_support::appoint_v2(
+            &s.state,
+            seal,
+            &owner,
+            0,
+            operator.address(),
+            &["start", "stop"],
+        )
+        .await;
+        s.repo.seed(deployment(1, owner.address(), 528, Some(OLD)));
+        s.creds
+            .set_notify_address(owner.address(), Some("owner@example.org"))
+            .await
+            .unwrap();
+        s.creds
+            .set_notify_address(operator.address(), Some("op@example.org"))
+            .await
+            .unwrap();
+        assert_eq!(remind_releases(&s.state).await.unwrap(), 1);
+        assert_eq!(s.sent()[0].0, "owner@example.org");
+
+        crate::routes::operator::test_support::appoint_v2(
+            &s.state,
+            seal,
+            &owner,
+            1,
+            operator.address(),
+            &["recreate"],
+        )
+        .await;
+        s.repo.seed(deployment(1, owner.address(), 528, Some(OLD)));
+        assert_eq!(remind_releases(&s.state).await.unwrap(), 1);
+        let (to, subject, text) = s.sent()[1].clone();
+        assert_eq!(to, "op@example.org");
+        assert!(
+            subject.contains("528") && !subject.contains("530"),
+            "{subject}"
+        );
+        assert!(text.contains("you run as their operator"), "{text}");
+        assert_eq!(remind_releases(&s.state).await.unwrap(), 0);
     }
 }

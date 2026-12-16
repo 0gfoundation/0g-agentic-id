@@ -18,10 +18,36 @@ import (
 	"seal-verify/internal/credproxy"
 )
 
-type memPersist struct{ v Mark }
+type memPersist struct {
+	v      Mark
+	others map[string]Mark
+}
 
-func (m *memPersist) LoadHighest() (Mark, error) { return m.v, nil }
-func (m *memPersist) SaveHighest(v Mark) error   { m.v = v; return nil }
+func (m *memPersist) LoadHighest(holder string) (Mark, error) {
+	if holder == "" {
+		return m.v, nil
+	}
+	return m.others[holder], nil
+}
+
+func (m *memPersist) SaveHighest(holder string, v Mark) error {
+	if holder == "" {
+		m.v = v
+		return nil
+	}
+	if m.others == nil {
+		m.others = map[string]Mark{}
+	}
+	m.others[holder] = v
+	return nil
+}
+
+func holderHook(wb func(context.Context, string, Writeback) error) func(context.Context, common.Address, string, Writeback) error {
+	if wb == nil {
+		return nil
+	}
+	return func(ctx context.Context, _ common.Address, name string, w Writeback) error { return wb(ctx, name, w) }
+}
 
 func (f *fixture) store(t *testing.T, wb func(context.Context, string, Writeback) error, client *http.Client) (*Store, *credproxy.Registry, *memPersist) {
 	t.Helper()
@@ -31,7 +57,7 @@ func (f *fixture) store(t *testing.T, wb func(context.Context, string, Writeback
 	s := NewStore(Env{
 		Domain: f.domain, SealID: testSeal, AgentSeal: crypto.PubkeyToAddress(f.seal.PublicKey), AgentSealPriv: crypto.FromECDSA(f.seal),
 		BootID: "boot-1", LiveOwner: func(context.Context) (common.Address, error) { return owner, nil },
-		Persist: p, Writeback: wb, HTTPClient: client,
+		Persist: p, Writeback: holderHook(wb), HTTPClient: client,
 	}, reg)
 	return s, reg, p
 }

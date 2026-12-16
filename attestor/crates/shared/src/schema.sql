@@ -323,20 +323,37 @@ ALTER TABLE inference_provider_registry ADD COLUMN IF NOT EXISTS publisher BYTEA
 -- re-checks the row's environment and version.
 ALTER TABLE inference_provider_registry DROP COLUMN IF EXISTS acceptance_mac;
 
--- ── Owner credential sets (sealed credential proxy) ──────────────────────
--- One row per seal: the owner-signed set (auth::credentials) as posted
--- and the values the container wrote back for that version. Deleted when
--- the agent changes hands.
+-- ── Credential sets (sealed credential proxy) ────────────────────────────
+-- One row per seal and holder: the set its holder signed (auth::credentials)
+-- as posted and the values the container wrote back for that version. The
+-- holder is the agent's owner, or the operator its grant lets keep a set.
+-- Every holder's set is deleted when the agent changes hands.
 CREATE TABLE IF NOT EXISTS credential_sets (
-    seal_id     BYTEA PRIMARY KEY,
+    seal_id     BYTEA  NOT NULL,
+    holder      BYTEA  NOT NULL,
     owner       BYTEA  NOT NULL,
     owner_epoch BIGINT NOT NULL DEFAULT 0,
     version     BIGINT NOT NULL DEFAULT 0,
     document    JSONB  NOT NULL,
     writebacks  JSONB  NOT NULL DEFAULT '{}'::jsonb,
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (seal_id, holder)
 );
 CREATE INDEX IF NOT EXISTS idx_credential_sets_owner ON credential_sets (owner);
+ALTER TABLE credential_sets ADD COLUMN IF NOT EXISTS holder BYTEA;
+UPDATE credential_sets SET holder = owner WHERE holder IS NULL;
+ALTER TABLE credential_sets ALTER COLUMN holder SET NOT NULL;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_index i
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+        WHERE i.indrelid = 'credential_sets'::regclass AND i.indisprimary AND a.attname = 'holder'
+    ) THEN
+        ALTER TABLE credential_sets DROP CONSTRAINT IF EXISTS credential_sets_pkey;
+        ALTER TABLE credential_sets ADD PRIMARY KEY (seal_id, holder);
+    END IF;
+END $$;
 -- Ownership epoch per seal: the block of the agent's last transfer (0 =
 -- never transferred). A set signed for an earlier epoch is refused, so a set
 -- the agent's earlier owner signed can never be reinstated.

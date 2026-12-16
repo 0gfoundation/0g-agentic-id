@@ -1,0 +1,71 @@
+{
+  "about": "Runtime operator permissions: the one table the attestor (Rust), sealed (Go) and the SDK (TypeScript) each implement. Their tests load this file, so the three cannot drift. See attestor/OPERATORS.md.",
+  "directive_domains": {
+    "v1": "AgenticID.Operator.v1",
+    "v2": "AgenticID.Operator.v2"
+  },
+  "permissions": [
+    "start",
+    "stop",
+    "recreate",
+    "retry",
+    "status",
+    "session",
+    "logs",
+    "settings",
+    "credentials",
+    "merge"
+  ],
+  "v1_permissions": {
+    "allow_recreate_false": [
+      "start",
+      "stop"
+    ],
+    "allow_recreate_true": [
+      "start",
+      "stop",
+      "recreate"
+    ]
+  },
+  "sealed_tags": {
+    "0GSealAuth": "session",
+    "0GSealClaim": "session",
+    "0GSealClear": "session",
+    "0GSealCompact": "session",
+    "0GSealRestart": "session",
+    "0GSealSettings": "settings",
+    "0GSealCredentials": "credentials",
+    "0GSealCredAudit": "credentials",
+    "0GSealCredBrowser": "credentials",
+    "0GSealCredDisconnect": "credentials",
+    "0GSealCredLogin": "credentials",
+    "0GSealCredPending": "credentials",
+    "0GSealCredDecide": "credentials",
+    "0GSealLog": "logs",
+    "0GSealSignatures": "logs",
+    "0GSealMerge": "merge"
+  },
+  "sealed_signatures": {
+    "CredentialSet": "credentials",
+    "Approval": "credentials"
+  },
+  "attestor_routes": {
+    "POST /start": "start",
+    "POST /stop": "stop",
+    "POST /reset": "recreate",
+    "POST /retry": "retry",
+    "GET /deployments?operator=": "status",
+    "GET /settings": "settings",
+    "POST /settings": "settings",
+    "GET /credentials": "credentials",
+    "POST /credentials": "credentials",
+    "GET /credentials/pending": "credentials"
+  },
+  "owner_only": [
+    "PUT /operator",
+    "POST /clone",
+    "GET /credentials/notify",
+    "POST /credentials/notify",
+    "every AgenticID contract call (transfer included)"
+  ]
+}

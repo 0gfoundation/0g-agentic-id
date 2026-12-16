@@ -1009,17 +1009,21 @@ mod tests {
         // The seller's credentials: a set with a writeback, a pending count
         // and a reminder already sent.
         let creds = w.credentials.clone();
-        creds
-            .put(
-                seal_id,
-                seller,
-                0,
-                0,
-                serde_json::json!({"set": {}}),
-                serde_json::json!({"rt": {}}),
-            )
-            .await
-            .unwrap();
+        let operator = Address::from([0x55; 20]);
+        for holder in [seller, operator] {
+            creds
+                .put(
+                    seal_id,
+                    holder,
+                    seller,
+                    0,
+                    0,
+                    serde_json::json!({"set": {}}),
+                    serde_json::json!({"rt": {}}),
+                )
+                .await
+                .unwrap();
+        }
         creds.set_pending(seal_id, 2).await.unwrap();
         assert!(creds
             .claim_reminder(seal_id, "rt", 1, 1_900_000_000)
@@ -1037,8 +1041,8 @@ mod tests {
         .expect("transfer handled");
 
         assert!(
-            creds.get(seal_id).await.unwrap().is_none(),
-            "the seller's set and writebacks are deleted"
+            creds.sets(seal_id).await.unwrap().is_empty(),
+            "every holder's set and writebacks are deleted"
         );
         assert!(
             creds.pending_counts(&[seal_id]).await.unwrap().is_empty(),
@@ -1307,6 +1311,7 @@ mod tests {
             .put(
                 seal,
                 buyer,
+                buyer,
                 100,
                 0,
                 serde_json::json!({"current":"owner credentials"}),
@@ -1321,11 +1326,11 @@ mod tests {
             .claim_reminder(seal, "rt", 1, 1_900_000_000)
             .await
             .unwrap());
-        let stored = watcher.credentials.get(seal).await.unwrap().unwrap();
+        let stored = watcher.credentials.get(seal, buyer).await.unwrap().unwrap();
         // A later log in this range failed its RPC read. Replaying this
         // already successful Transfer must leave current-epoch writes alone.
         watcher.on_transfer(event(), 100).await.unwrap();
-        let replayed = watcher.credentials.get(seal).await.unwrap().unwrap();
+        let replayed = watcher.credentials.get(seal, buyer).await.unwrap().unwrap();
         assert_eq!(replayed.owner_epoch, 100);
         assert_eq!(replayed.version, stored.version);
         assert_eq!(replayed.document, stored.document);
@@ -1352,7 +1357,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(watcher.credentials.epoch(seal).await.unwrap(), 101);
-        assert!(watcher.credentials.get(seal).await.unwrap().is_none());
+        assert!(watcher.credentials.get(seal, buyer).await.unwrap().is_none());
         assert!(watcher
             .credentials
             .pending_counts(&[seal])
