@@ -87,6 +87,29 @@ fn constants_match_the_vectors_and_the_shared_table() {
             serde_json::json!(r.to_string())
         );
     }
+    let find_case = |name: &str| {
+        v["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"].as_str() == Some(name))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        find_case("allow_session_listed_agent")["agent_seal_id"],
+        v["agents"]["in_scope"],
+        "the listed-agent allow case pins the in-scope agent id"
+    );
+    assert_eq!(
+        find_case("agent_out_of_scope")["record"]["agents"]
+            .as_array()
+            .unwrap()
+            .first()
+            .unwrap(),
+        &v["agents"]["out_of_scope"],
+        "the out-of-scope refusal pins the out-of-scope agent id"
+    );
 }
 
 #[test]

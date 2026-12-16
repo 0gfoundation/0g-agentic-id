@@ -56,10 +56,7 @@ impl JobQueue for PostgresJobQueue {
         Ok(row.try_get("id")?)
     }
 
-    async fn claim_next(
-        &self,
-        worker_id: &str,
-    ) -> anyhow::Result<Option<(JobId, JobPayload)>> {
+    async fn claim_next(&self, worker_id: &str) -> anyhow::Result<Option<(JobId, JobPayload)>> {
         loop {
             // Atomically grab the oldest runnable pending job, mark it
             // running and clear its payload; `next.payload` is the value

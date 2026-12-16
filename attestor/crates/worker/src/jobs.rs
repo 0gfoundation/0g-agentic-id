@@ -8985,4 +8985,132 @@ mod tests {
             "legacy targetless cleanup deleted a managed container"
         );
     }
+
+    use super::*;
+    use attestor_shared::auth::delegation::{DelegationWire, SESSION_PRESET};
+
+    const SESSION_OWNER_KEY: [u8; 32] = [0x31; 32];
+    const SESSION_HOLDER_KEY: [u8; 32] = [0x32; 32];
+
+    async fn session_fixture() -> (TestCtx, Address, Address) {
+        let mut t = make_test_ctx();
+        let owner = sign_operator_json(SESSION_OWNER_KEY, serde_json::json!({})).wallet_address;
+        let holder = sign_operator_json(SESSION_HOLDER_KEY, serde_json::json!({})).wallet_address;
+        let chain = Arc::new(attestor_shared::mocks::MockChain::new());
+        chain.set_owner_of(owner);
+        t.ctx.chain = chain;
+        seed_deployment(
+            &t.deployments,
+            dummy_seal(),
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(42)),
+            Some("sb-worker-1".into()),
+        );
+        {
+            let mut rows = t.deployments.by_seal.lock().unwrap();
+            let d = rows.get_mut(&dummy_seal()).unwrap();
+            d.owner = owner;
+        }
+        (t, owner, holder)
+    }
+
+    fn session_record(owner: Address, holder: Address) -> DelegationWire {
+        DelegationWire {
+            owner,
+            holder,
+            kind: "session".into(),
+            agents: vec![],
+            permissions: SESSION_PRESET
+                .iter()
+                .map(|p| p.as_str().to_string())
+                .collect(),
+            expires_at: Utc::now().timestamp() + 86_400,
+            issued_at: Utc::now().timestamp(),
+            id: B256::repeat_byte(0xee),
+        }
+    }
+
+    fn owner_signature(record: &DelegationWire, chain_id: u64, contract: Address) -> Vec<u8> {
+        use alloy::signers::{local::PrivateKeySigner, SignerSync};
+        let owner = PrivateKeySigner::from_bytes(&B256::from(SESSION_OWNER_KEY)).unwrap();
+        let digest = record.signing_hash(chain_id, contract).unwrap();
+        owner.sign_hash_sync(&digest).unwrap().into()
+    }
+
+    fn holder_stop_envelope(t: &TestCtx, resource: &str) -> SandboxEnvelope {
+        sign_operator_json(
+            SESSION_HOLDER_KEY,
+            serde_json::json!({
+                "action": "stop",
+                "expires_at": 9_999_999_999_i64,
+                "nonce": "worker-session-test",
+                "payload": serde_json::json!({}),
+                "resource_id": resource,
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_queued_stop_by_a_session_holder_is_authorized_from_the_seen_record() {
+        let (t, owner, holder) = session_fixture().await;
+        let seal = dummy_seal();
+        let record = session_record(owner, holder);
+        t.ctx
+            .delegations
+            .record_seen(
+                &record,
+                &owner_signature(&record, t.ctx.cfg.chain_id, t.ctx.cfg.agentic_id_addr),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        set_provider_state(&t, Some("running"), Some("running"));
+        run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: holder_stop_envelope(&t, "sb-worker-1"),
+            },
+        )
+        .await
+        .expect("the worker re-authorizes the session holder from the remembered record");
+        assert!(t.sandbox.stop_calls.load(Ordering::SeqCst) >= 1);
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(matches!(d.container_stage, StageStatus::Stopped { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_queued_stop_after_revocation_is_refused() {
+        let (t, owner, holder) = session_fixture().await;
+        let seal = dummy_seal();
+        let record = session_record(owner, holder);
+        t.ctx
+            .delegations
+            .record_seen(
+                &record,
+                &owner_signature(&record, t.ctx.cfg.chain_id, t.ctx.cfg.agentic_id_addr),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        t.ctx
+            .delegations
+            .revoke(record.id, Utc::now())
+            .await
+            .unwrap();
+        let err = run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: holder_stop_envelope(&t, "sb-worker-1"),
+            },
+        )
+        .await
+        .err()
+        .expect("a revoked record authorizes nothing at execution time");
+        assert!(t.sandbox.stop_calls.load(Ordering::SeqCst) == 0);
+        let _ = err;
+    }
 }

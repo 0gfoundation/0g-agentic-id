@@ -519,7 +519,10 @@ mod tests {
         );
         validate_document(&doc, &expect(operator.address(), 0, 0)).unwrap();
         assert!(validate_document(&doc, &expect(owner.address(), 0, 0)).is_err());
-        assert!(validate_document(&signed_doc(&owner, 1, 0), &expect(operator.address(), 0, 0)).is_err());
+        assert!(
+            validate_document(&signed_doc(&owner, 1, 0), &expect(operator.address(), 0, 0))
+                .is_err()
+        );
     }
 
     #[test]
@@ -591,11 +594,16 @@ mod tests {
     fn web_login_needs_no_value() {
         let owner = PrivateKeySigner::random();
         let web = serde_json::json!({"v":1,"name":"w","hosts":[],"positions":[],"use":"browser","value_hash":"","writeback":true,"browser":{"sites":["supabase.com"]}});
-        let defs = validate_document(&valueless_doc(&owner, web), &expect(owner.address(), 0, 0)).unwrap();
+        let defs =
+            validate_document(&valueless_doc(&owner, web), &expect(owner.address(), 0, 0)).unwrap();
         assert!(defs["w"].browser.is_some() && defs["w"].writeback);
         let plain = serde_json::json!({"v":1,"name":"w","hosts":[],"value_hash":""});
         assert!(
-            validate_document(&valueless_doc(&owner, plain), &expect(owner.address(), 0, 0)).is_err(),
+            validate_document(
+                &valueless_doc(&owner, plain),
+                &expect(owner.address(), 0, 0)
+            )
+            .is_err(),
             "neither a login nor a web login"
         );
     }
@@ -606,10 +614,19 @@ mod tests {
         let seal_id = B256::from_str(SEAL).unwrap();
         let ct = b"login state".to_vec();
         for (binding, ok) in [
-            ("browser:0xab00000000000000000000000000000000000000000000000000000000000001", true),
-            ("browser:0xAB00000000000000000000000000000000000000000000000000000000000001", false),
+            (
+                "browser:0xab00000000000000000000000000000000000000000000000000000000000001",
+                true,
+            ),
+            (
+                "browser:0xAB00000000000000000000000000000000000000000000000000000000000001",
+                false,
+            ),
             ("browser:0xab", false),
-            ("browsers:0xab00000000000000000000000000000000000000000000000000000000000001", false),
+            (
+                "browsers:0xab00000000000000000000000000000000000000000000000000000000000001",
+                false,
+            ),
         ] {
             let msg = writeback_message(seal_id, None, "w", binding, "0xboot", &ct);
             let sig = seal_key.sign_hash_sync(&keccak256(msg.as_bytes())).unwrap();
@@ -619,7 +636,11 @@ mod tests {
                 boot_id: "0xboot".into(),
                 signature: format!("0x{}", hex::encode(sig.as_bytes())),
             };
-            assert_eq!(verify_writeback(seal_id, None, "w", &w, seal_key.address()).is_ok(), ok, "{binding}");
+            assert_eq!(
+                verify_writeback(seal_id, None, "w", &w, seal_key.address()).is_ok(),
+                ok,
+                "{binding}"
+            );
         }
     }
 
@@ -642,12 +663,24 @@ mod tests {
             signature: format!("0x{}", hex::encode(sig.as_bytes())),
         };
         verify_writeback(seal_id, None, "gcp", &w, seal_key.address()).unwrap();
-        assert!(
-            verify_writeback(seal_id, None, "gcp", &w, PrivateKeySigner::random().address()).is_err()
-        );
+        assert!(verify_writeback(
+            seal_id,
+            None,
+            "gcp",
+            &w,
+            PrivateKeySigner::random().address()
+        )
+        .is_err());
         assert!(verify_writeback(seal_id, None, "other", &w, seal_key.address()).is_err());
         assert!(
-            verify_writeback(seal_id, Some(Address::repeat_byte(0x22)), "gcp", &w, seal_key.address()).is_err(),
+            verify_writeback(
+                seal_id,
+                Some(Address::repeat_byte(0x22)),
+                "gcp",
+                &w,
+                seal_key.address()
+            )
+            .is_err(),
             "a v2 signature is not a v3 one"
         );
         let odd = Writeback {
@@ -677,7 +710,14 @@ mod tests {
         };
         verify_writeback(seal_id, Some(holder), "gh", &w, seal_key.address()).unwrap();
         assert!(verify_writeback(seal_id, None, "gh", &w, seal_key.address()).is_err());
-        assert!(verify_writeback(seal_id, Some(Address::repeat_byte(0x23)), "gh", &w, seal_key.address()).is_err());
+        assert!(verify_writeback(
+            seal_id,
+            Some(Address::repeat_byte(0x23)),
+            "gh",
+            &w,
+            seal_key.address()
+        )
+        .is_err());
     }
 
     #[test]

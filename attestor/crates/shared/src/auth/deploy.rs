@@ -212,10 +212,7 @@ mod tests {
         let mut req = build(&signer_a, "idem-1", "Sage", "hi", None, Vec::new());
         req.owner = signer_b.address();
         let err = verify_deploy_signature(&req, crypto().as_ref()).unwrap_err();
-        assert!(
-            err.to_string().contains("signer mismatch"),
-            "got: {err}"
-        );
+        assert!(err.to_string().contains("signer mismatch"), "got: {err}");
     }
 
     #[test]
