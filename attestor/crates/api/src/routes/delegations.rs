@@ -938,6 +938,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_fresh_sign_out_everywhere_request_with_a_later_timestamp_is_accepted() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let first_ts = Utc::now().timestamp();
+        freeze_now(first_ts);
+        let first_msg = format!(
+            "0GDelegationRevokeSessions:{:#x}:{first_ts}",
+            owner.address()
+        );
+        let first_resp = revoke_sessions(
+            State(state.clone()),
+            signed_headers(&owner, &first_msg, None),
+            Json(RevokeSessionsRequest {
+                owner: format!("{:#x}", owner.address()),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(first_resp["session_cutoff"].as_i64().unwrap(), first_ts);
+        let second_ts = first_ts + 1;
+        freeze_now(second_ts);
+        let second_msg = format!(
+            "0GDelegationRevokeSessions:{:#x}:{second_ts}",
+            owner.address()
+        );
+        let resp = revoke_sessions(
+            State(state.clone()),
+            signed_headers(&owner, &second_msg, None),
+            Json(RevokeSessionsRequest {
+                owner: format!("{:#x}", owner.address()),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        freeze_now(0);
+        assert_eq!(resp["session_cutoff"].as_i64().unwrap(), second_ts);
+    }
+
+    #[tokio::test]
     async fn revocations_survive_a_fresh_process_on_the_same_store() {
         let delegations = in_memory();
         let state = state_with(delegations.clone());
