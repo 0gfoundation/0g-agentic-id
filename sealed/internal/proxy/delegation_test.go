@@ -18,6 +18,7 @@ import (
 
 	"seal-verify/internal/delegation"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/opgrant"
 	"seal-verify/internal/state"
 )
 
@@ -289,5 +290,33 @@ func TestDelegationBearerDiesWithItsRecord(t *testing.T) {
 	r2.Header.Set("Authorization", "Bearer "+token)
 	if s.translateBearer(r2) {
 		t.Fatalf("the bearer must expire with its record")
+	}
+}
+
+func TestDelegationHeadersDecideNonOwnerRequestsBeforeTheGrant(t *testing.T) {
+	opSign, op := mustKey(t)
+	_, owner := mustKey(t)
+	k := newDelegationKeys(t)
+	s, sealID := delegationServer(t, owner)
+	s.SetOperatorGrant(&opgrant.Grant{Owner: common.HexToAddress(owner), Operator: common.HexToAddress(op), Permissions: []string{opgrant.Logs}})
+
+	r := httptest.NewRequest(http.MethodGet, "/log/agent", nil)
+	msg := fmt.Sprintf("0GSealLog:0x%s:%d:", sealID, time.Now().Unix())
+	r.Header.Set("X-Auth-Message", msg)
+	r.Header.Set("X-Auth-Signature", opSign(msg))
+
+	w := httptest.NewRecorder()
+	if _, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, owner, ""); !ok {
+		t.Fatalf("the operator's own request keeps working: HTTP %d: %s", w.Code, w.Body.String())
+	}
+
+	r = k.delegationRequest("0GSealLog", sealID, opSign)
+	r.Header.Set("X-Delegation-Signature", "0x"+strings.Repeat("00", 65))
+	w = httptest.NewRecorder()
+	if _, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, owner, ""); ok {
+		t.Fatalf("a request presenting delegation headers is decided by the record, not by the grant")
+	}
+	if !strings.Contains(w.Body.String(), "not_owner_signed") {
+		t.Fatalf("want not_owner_signed, got %d: %s", w.Code, w.Body.String())
 	}
 }
