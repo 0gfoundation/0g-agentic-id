@@ -1742,6 +1742,8 @@ export class AdminApi {
 export interface DelegationsApi {
   /** GET /delegations?owner= — the records the attestor has seen, with state. */
   list(owner?: Address): Promise<ListedDelegation[]>;
+  /** GET /delegations/revoked?owner=&since= — revoked record ids. */
+  revoked(since?: number): Promise<Hash[]>;
   /** POST /delegations/revoke — a stored login revokes itself (holder-signed);
    *  an explicit record id is owner-signed (wallet). No argument under a login
    *  revokes that login's record. */
@@ -1778,6 +1780,7 @@ export class AgenticID {
     this.admin = new AdminApi(this.attestor);
     this.delegations = {
       list: (owner) => this.attestor.listDelegationRecords(owner),
+      revoked: (since) => this.attestor.revokedDelegationRecords(undefined, since),
       revoke: (target) => this.attestor.revokeDelegation(target),
       revokeSessions: () => this.attestor.revokeDelegationSessions(),
     };

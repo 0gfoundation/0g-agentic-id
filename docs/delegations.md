@@ -223,6 +223,10 @@ The attestor routes the SDK calls (the attestor side is PR 2):
 - `GET /delegations/revoked?owner=<address>&since=<unix>` and
   `console_origins` in `GET /config` complete the attestor side.
 
+The SDK also reads `GET /delegations/revoked?owner=&since=`
+(`ag.delegations.revoked(since)`), with `console_origins` from `GET /config`
+exposed in the SDK's config type.
+
 Sign-out this device is a holder-signed revoke of the login's own record and
 then forgetting the key; sign-out everywhere is the wallet-signed
 `revoke-sessions` (and forgetting this device's key with it). `ag.delegations`

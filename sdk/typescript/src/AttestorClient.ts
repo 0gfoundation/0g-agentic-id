@@ -510,6 +510,32 @@ export class AttestorClient {
     });
   }
 
+  /** The owner's revoked record ids from `GET /delegations/revoked` — what an
+   *  agent fetches to refuse ids it kept learning about from the heartbeat
+   *  (the parameter is where its knowledge stopped; `since` in unix seconds,
+   *  default 0 = the whole list). Signed like the list route. */
+  async revokedDelegationRecords(owner?: Address, since = 0): Promise<Hash[]> {
+    const { walletClient, account } = requireRequestSigner(this.ctx);
+    const who = owner ?? this.ctx.delegation?.record.owner ?? account.address;
+    if (!isAddress(who)) throw new Error('revokedDelegations: owner must be an address');
+    if (!Number.isSafeInteger(since) || since < 0) throw new Error('revokedDelegations: since must be unix seconds');
+    const message = `${DELEGATION_LIST_TAG}:${getAddress(who)}:${Math.floor(Date.now() / 1000)}`;
+    const signature = await walletClient.signMessage({ account, message });
+    const res = await fetch(`${this.baseUrl()}/delegations/revoked?owner=${getAddress(who)}&since=${since}`, {
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw httpRefusal('/delegations/revoked', res.status, await res.text().catch(() => ''));
+    const body = (await res.json()) as { ids?: unknown; revoked?: unknown; up_to?: unknown };
+    const rows = Array.isArray(body.ids) ? body.ids : Array.isArray(body.revoked) ? body.revoked : null;
+    if (!rows) throw new Error('/delegations/revoked answered no id list');
+    const ids = rows.map((r) => (typeof r === 'string' ? r : (r as { id?: unknown }).id));
+    if (!ids.every((id) => typeof id === 'string' && /^0x[0-9a-fA-F]{64}$/.test(id as string))) {
+      throw new Error('/delegations/revoked answered a malformed id');
+    }
+    return ids as Hash[];
+  }
+
   /** Revoke one record. A stored login revokes ITSELF: the holder signs and
    *  the record's headers ride the request, no wallet asked. An explicit id
    *  (someone else's record) is owner-signed and needs the wallet. No argument

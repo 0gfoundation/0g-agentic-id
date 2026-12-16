@@ -194,6 +194,10 @@ SDK 调用的 attestor 路由（attestor 侧是 PR 2）：
 - `GET /delegations/revoked?owner=<address>&since=<unix>` 与
   `GET /config` 里的 `console_origins` 属于 attestor 侧。
 
+SDK 也会读取 `GET /delegations/revoked?owner=&since=`
+（`ag.delegations.revoked(since)`）；`GET /config` 中的 `console_origins`
+已暴露在 SDK 的配置类型里。
+
 本设备退出 = 登录以 holder 签名撤销自己的记录，然后忘掉密钥；全部退出 =
 钱包签名的 `revoke-sessions`（本设备密钥随之一并忘掉）。`ag.delegations`
 提供 `list`、`revoke`、`revokeSessions`。

@@ -58,6 +58,9 @@ function mockAttestor() {
         });
       }
       if (req.method === 'POST' && url.pathname === '/delegations/revoke') return json(200, { revoked: 1 });
+      if (req.method === 'GET' && url.pathname === '/delegations/revoked') {
+        return json(200, { up_to: now, ids: ['0x' + 'ee'.repeat(32)] });
+      }
       if (req.method === 'POST' && url.pathname === '/delegations/revoke-sessions') return json(200, { revoked: 2 });
       res.writeHead(404).end('{}');
     });
@@ -190,4 +193,21 @@ test("the shared vectors' in-scope and out-of-scope seal ids decide agent scope"
   };
   assert.deepEqual(verdicts.inScope, { allow: true });
   assert.deepEqual(verdicts.outOfScope, { allow: false, refusal: 'agent_out_of_scope' });
+});
+
+test("the revoked-id list reads /delegations/revoked from the attestor", async () => {
+  const s = await mockAttestor();
+  try {
+    const session = await login();
+    const ag = agAt(s.port, session);
+    const since = now - 60;
+    const revoked = await ag.delegations.revoked(since);
+    const row = s.seen.find((r) => r.url.startsWith('/delegations/revoked'));
+    assert.ok(row);
+    assert.equal(row.url, `/delegations/revoked?owner=${OWNER.address}&since=${since}`);
+    assert.equal(row.signer, getAddress(session.holder));
+    assert.deepEqual(revoked, ['0x' + 'ee'.repeat(32)]);
+  } finally {
+    s.server.close();
+  }
 });
