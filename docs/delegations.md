@@ -57,7 +57,9 @@ A request signed by `holder` is allowed when every rule holds:
 1. `agents` is non-empty for `operator`;
 1. the target agent is listed when `agents` is non-empty;
 1. every permission name (the record's and the request's) is in the shared table;
+1. a `session` record lists only permissions from the session preset (a subset is fine);
 1. a `session` record expires within 7 days of its `issued_at` and never lacks an expiry;
+1. `issued_at` is at most `now + 300` seconds (clock skew), both kinds;
 1. `owner` is the live owner passed in;
 1. the request signer is `holder`;
 1. `now < expires_at` (expires 0 = no limit, `operator` only);
@@ -67,18 +69,31 @@ A request signed by `holder` is allowed when every rule holds:
 The first failing rule names the refusal: `malformed_record`,
 `not_owner_signed`, `holder_is_agent_seal`, `unknown_kind`,
 `empty_agents_operator`, `agent_out_of_scope`, `unknown_permission`,
-`session_expires_beyond_seven_days`, `owner_not_live_owner`,
-`signer_not_holder`, `expired`, `revoked`, `missing_permission`. The check is
-identical in code across the three languages, in this order.
+`outside_session_preset`, `session_expires_beyond_seven_days`,
+`issued_in_future`, `owner_not_live_owner`, `signer_not_holder`, `expired`,
+`revoked`, `missing_permission`. The check is identical in code across the
+three languages, in this order.
+
+The check has two halves in each implementation. One verifies the signature
+(`malformed_record`, `not_owner_signed`: `verify_delegation_signature` in the
+attestor and the SDK, `VerifySignature` in sealed); the other applies every
+later rule, in the same order, to a record whose signature is already verified
+(`check_delegation_rules` / `CheckRules`). The one-call entry points
+(`check_delegation`, `Check`, `checkDelegation`) run both halves in order. A
+signed record goes through both; a converted 0.6.3 grant goes through the
+grant's own 0.6.3 verification and then straight into the rules half, so an
+old grant never needs a new delegation signature.
 
 ## Test vectors
 
 [`delegation-vectors.json`](./delegation-vectors.json) holds the records with
 fixed signatures, requests and expected verdicts for every rule above (allowed
-cases for both kinds included). The attestor's, sealed's and the SDK's tests
-all load it, so the three encodings and the three checks cannot drift. The
-signing keys are not in the file: each key is keccak256 of its role label, so
-the signatures can be regenerated deterministically.
+cases for both kinds included), plus a `malformed_records` list (agent id
+without `0x`, owner without `0x`, unknown field, negative `expires_at`) that
+every language's parser must refuse. The attestor's, sealed's and the SDK's
+tests all load it, so the three encodings and the three checks cannot drift.
+The signing keys are not in the file: each key is keccak256 of its role label,
+so the signatures can be regenerated deterministically.
 
 ## Reading a 0.6.3 operator grant
 
@@ -86,7 +101,10 @@ A stored `AgenticID.Operator.v2` grant directive reads as a `kind: operator`
 record for its one agent — same owner, holder = the operator, the directive's
 seal id in `agents`, its permission names, `expires_at` and `issued_at`, and
 `id` = keccak256 of the exact directive bytes. No owner re-signs anything, and
-how 0.6.3 grants are written and served is unchanged.
+how 0.6.3 grants are written and served is unchanged. The grant's own 0.6.3
+signature verification accepts it; the rules half of the check then decides
+the request (the vector file pins one `allow` and one `missing_permission`
+outcome through that path).
 
 Handling on the wire (attestor routes, revocation, sealed request handling,
 browser flows) comes in the later PRs.

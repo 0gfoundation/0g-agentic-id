@@ -48,6 +48,11 @@ use std::str::FromStr;
             table["delegations"]["kinds"],
             serde_json::json!(["session", "operator"])
         );
+        let refusals: Vec<String> = DelegationRefusal::ALL
+            .iter()
+            .map(|r| r.as_str().to_string())
+            .collect();
+        assert_eq!(table["delegations"]["refusals"], serde_json::json!(refusals));
         let pinned: Vec<String> = v["cases"]
             .as_array()
             .unwrap()

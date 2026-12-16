@@ -136,6 +136,7 @@ func TestConstantsMatchTheVectorsAndTheSharedTable(t *testing.T) {
 			SessionPreset             []string `json:"session_preset"`
 			SessionMaxDurationSeconds int64    `json:"session_max_duration_seconds"`
 			IssuedAtMaxFutureSeconds  int64    `json:"issued_at_max_future_seconds"`
+			Refusals                  []string `json:"refusals"`
 		} `json:"delegations"`
 	}
 	if err := json.Unmarshal(raw, &table); err != nil {
@@ -155,6 +156,21 @@ func TestConstantsMatchTheVectorsAndTheSharedTable(t *testing.T) {
 	}
 	if strings.Join(table.Delegations.Kinds, ",") != "session,operator" {
 		t.Fatalf("table kinds %v", table.Delegations.Kinds)
+	}
+	all := []Verdict{
+		VerdictMalformedRecord, VerdictNotOwnerSigned, VerdictHolderIsAgentSeal, VerdictUnknownKind,
+		VerdictEmptyAgentsOperator, VerdictAgentOutOfScope, VerdictUnknownPermission,
+		VerdictOutsideSessionPreset, VerdictSessionExpiresBeyondSevenDays, VerdictIssuedInFuture,
+		VerdictOwnerNotLiveOwner, VerdictSignerNotHolder, VerdictExpired, VerdictRevoked,
+		VerdictMissingPermission,
+	}
+	if len(all) != len(table.Delegations.Refusals) {
+		t.Fatalf("table refusals %v", table.Delegations.Refusals)
+	}
+	for i, v := range all {
+		if v.String() != table.Delegations.Refusals[i] {
+			t.Fatalf("refusal %d: module %s, table %s", i, v.String(), table.Delegations.Refusals[i])
+		}
 	}
 }
 

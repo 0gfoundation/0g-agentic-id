@@ -27,6 +27,7 @@ test('the vectors file and the shared table agree with the module constants', ()
   assert.equal(TABLE.delegations.session_max_duration_seconds, SESSION_MAX_SECONDS);
   assert.equal(TABLE.delegations.issued_at_max_future_seconds, ISSUED_AT_MAX_FUTURE_SECONDS);
   assert.deepEqual(VECTORS.cases.map((c) => c.expect).filter((e) => e !== 'allow').every((e) => DELEGATION_REFUSALS.includes(e)), true);
+  assert.deepEqual(TABLE.delegations.refusals, DELEGATION_REFUSALS);
 });
 
 test('check disagrees with the exact typed-data digest when the encoding drifts', async () => {

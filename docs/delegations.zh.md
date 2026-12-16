@@ -51,7 +51,9 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 1. `operator` 的 `agents` 非空；
 1. `agents` 非空时目标 agent 在其中；
 1. 所有权限名（记录中的与请求的）都在共享表中；
+1. `session` 记录只列 session 预设内的权限（子集可以）；
 1. `session` 记录在签发后 7 天内到期，且必须有到期时间；
+1. `issued_at` 最多比 `now` 早 300 秒（容忍时钟偏差），两种类型都查；
 1. `owner` 是传入的现任属主；
 1. 请求签署者是 `holder`；
 1. `now < expires_at`（0 = 无期限，仅限 `operator`）；
@@ -60,14 +62,24 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 
 第一条不成立的规则即为拒绝原因：`malformed_record`、`not_owner_signed`、
 `holder_is_agent_seal`、`unknown_kind`、`empty_agents_operator`、
-`agent_out_of_scope`、`unknown_permission`、
-`session_expires_beyond_seven_days`、`owner_not_live_owner`、`signer_not_holder`、
-`expired`、`revoked`、`missing_permission`。三种语言的校验按同一顺序实现。
+`agent_out_of_scope`、`unknown_permission`、`outside_session_preset`、
+`session_expires_beyond_seven_days`、`issued_in_future`、`owner_not_live_owner`、
+`signer_not_holder`、`expired`、`revoked`、`missing_permission`。三种语言的校验按
+同一顺序实现。
+
+校验分两半实现。一半验签名（`malformed_record`、`not_owner_signed`：attestor 与
+SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一半对签名
+已验证的记录按同一顺序套用其余全部规则（`check_delegation_rules` /
+`CheckRules`）。单次调用入口（`check_delegation`、`Check`、`checkDelegation`）按序
+执行两半。签署的记录走两半；转换来的 0.6.3 授权先走 0.6.3 授权自身的验证，再直接
+进入规则那一半，旧授权因此不需要新的委托签名。
 
 ## 测试向量
 
 [`delegation-vectors.json`](./delegation-vectors.json) 保存固定签名的记录、请求与
-上述每条规则的预期结果（含两种类型的允许用例）。attestor、sealed 与 SDK 的测试都
+上述每条规则的预期结果（含两种类型的允许用例），以及一份
+`malformed_records` 列表（无 `0x` 的 agent id、无 `0x` 的 owner、未知字段、负的
+`expires_at`），三端的解析器都必须拒绝。attestor、sealed 与 SDK 的测试都
 加载它，三边的编码与校验因此不会漂移。签名的私钥不写入文件：每个密钥都是其角色
 标签的 keccak256，签名可确定性重生成。
 
@@ -76,6 +88,8 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 已存储的 `AgenticID.Operator.v2` 指令可读取为其唯一 agent 的 `kind: operator`
 记录：owner 相同，holder 为操作者，`agents` 为指令的 seal id，权限名、
 `expires_at`、`issued_at` 沿用指令，`id` = 指令精确字节的 keccak256。属主无需
-重签任何东西；0.6.3 授权的写入与提供方式不变。
+重签任何东西；0.6.3 授权的写入与提供方式不变。授权先通过 0.6.3 自身的签名验证，
+再由校验的规则那一半裁决请求（向量文件为这条路径固定了一例 `allow` 与一例
+`missing_permission`）。
 
 后续 PR 再接入传输与服务（attestor 路由、撤销、sealed 请求处理、浏览器流程）。
