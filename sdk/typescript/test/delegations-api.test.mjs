@@ -167,3 +167,27 @@ test('list under the login is holder-signed and asks for the record owner', asyn
     s.server.close();
   }
 });
+
+test("the shared vectors' in-scope and out-of-scope seal ids decide agent scope", async () => {
+  const { checkDelegationRules } = await import('../dist/index.js');
+  const { readFile } = await import('node:fs/promises');
+  const VECTORS = JSON.parse(await readFile(new URL('../../../docs/delegation-vectors.json', import.meta.url), 'utf8'));
+  const owner = VECTORS.agents.in_scope === undefined ? OWNER.address : VECTORS.cases[1].record.owner;
+  const holder = getAddress(VECTORS.cases[1].record.holder);
+  const inScope = VECTORS.agents.in_scope;
+  const outOfScope = VECTORS.agents.out_of_scope;
+  const agentSeal = '0x' + '77'.repeat(20);
+  const base = {
+    owner, holder, kind: 'operator',
+    agents: [inScope],
+    permissions: ['status'],
+    expires_at: VECTORS.now + 3600, issued_at: VECTORS.now,
+    id: '0x' + '44'.repeat(32),
+  };
+  const verdicts = {
+    inScope: checkDelegationRules(base, holder, inScope, agentSeal, owner, 'status', VECTORS.now, () => false),
+    outOfScope: checkDelegationRules(base, holder, outOfScope, agentSeal, owner, 'status', VECTORS.now, () => false),
+  };
+  assert.deepEqual(verdicts.inScope, { allow: true });
+  assert.deepEqual(verdicts.outOfScope, { allow: false, refusal: 'agent_out_of_scope' });
+});
