@@ -70,3 +70,19 @@ func TestCORSPreflightAllowsEverySDKHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestCORSPreflightAllowsClientInstanceHeader(t *testing.T) {
+	s := corsServer(t, "https://console.example.com")
+	r := httptest.NewRequest(http.MethodOptions, "/v1/chat", nil)
+	r.Header.Set("Origin", "https://console.example.com")
+	r.Header.Set("Access-Control-Request-Method", http.MethodPost)
+	r.Header.Set("Access-Control-Request-Headers", "X-Client-Instance")
+	w := httptest.NewRecorder()
+	s.corsMiddleware(s.ownerGate(corsMux())).ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("an X-Client-Instance preflight must be answered, got %d", w.Code)
+	}
+	if !strings.Contains(w.Header().Get("Access-Control-Allow-Headers"), "X-Client-Instance") {
+		t.Fatalf("allow-headers must include X-Client-Instance, got %q", w.Header().Get("Access-Control-Allow-Headers"))
+	}
+}
