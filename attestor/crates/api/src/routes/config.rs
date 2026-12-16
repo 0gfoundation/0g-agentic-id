@@ -67,9 +67,6 @@ pub struct ConfigResponse {
     /// copy is the boundary).
     pub frameworks: Vec<attestor_shared::Framework>,
 
-    /// Browser origins allowed to call this API cross-origin (the CORS
-    /// allow-list from `ATTESTOR_CONSOLE_ORIGINS`; empty when unset, so
-    /// older clients change nothing). sealed reads it per agent in PR 3.
     pub console_origins: Vec<String>,
 
     /// Present (`"agent-seal-ecies-v1"`) when this deployment's sealed

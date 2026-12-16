@@ -165,8 +165,6 @@ pub struct Config {
     /// headless: only the HTTP API (SDK surface) is exposed; "/" and
     /// static assets 404. Default true.
     pub console_enabled: bool,
-    /// Browser origins allowed to call this attestor's API cross-origin
-    /// (CORS allow-list). Empty = today's behaviour: no CORS headers.
     pub console_origins: Vec<String>,
     /// Whether the sealed images this attestor launches open a sealed
     /// secret env (`SEAL_SECRET_ENV`, issue #166). When true, GET /config

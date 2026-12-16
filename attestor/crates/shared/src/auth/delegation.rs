@@ -67,9 +67,6 @@ mod hex_bytes {
     }
 }
 
-/// Listing-level rules for routes that answer a whole owner rather than one
-/// agent: the full per-agent check minus the per-agent scope and live-owner
-/// rows, matching the tier the owner's own listing uses today.
 pub fn check_delegation_listing(
     record: &DelegationWire,
     signer: Address,

@@ -5,8 +5,6 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// A delegation record the attestor has accepted, with its EIP-712 owner
-/// signature so later re-checks re-verify what was verified at acceptance.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct SeenDelegation {
     pub owner: Address,
@@ -48,7 +46,6 @@ impl SeenDelegation {
     }
 }
 
-/// One row of the owner's revocation pull.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct DelegationState {
     pub id: B256,
@@ -68,8 +65,6 @@ pub struct DelegationState {
 
 #[async_trait]
 pub trait DelegationRepo: Send + Sync {
-    /// Remember a record the attestor accepted. Idempotent on id; refreshes
-    /// the signature and last-seen time.
     async fn record_seen(
         &self,
         record: &DelegationWire,
@@ -83,15 +78,9 @@ pub trait DelegationRepo: Send + Sync {
         holder: Address,
         seal_id: B256,
     ) -> anyhow::Result<Vec<SeenDelegation>>;
-    /// Store the revocation even for a record the attestor never saw.
     async fn revoke(&self, id: B256, at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()>;
-    /// The last "sign out everywhere" call: every `session` record of this
-    /// owner with `issued_at` below it is refused, seen or not. None = no
-    /// call was ever made.
     async fn session_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>>;
     async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()>;
-    /// Is this record id revoked, or a session record issued before the
-    /// owner's cutoff?
     async fn is_revoked(
         &self,
         owner: Address,
@@ -99,7 +88,6 @@ pub trait DelegationRepo: Send + Sync {
         issued_at: i64,
         id: B256,
     ) -> anyhow::Result<bool>;
-    /// Revoked ids and the session cutoff for an agent's heartbeat pull.
     async fn revocations(
         &self,
         owner: Address,

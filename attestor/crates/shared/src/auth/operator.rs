@@ -634,8 +634,6 @@ pub async fn active_grant(
     .map_err(RuntimeAuthorizationError::classify)
 }
 
-/// What authorized a non-owner signer: a presented delegation record, or a
-/// stored 0.6.3 grant read through the PR 1 converter (`kind: operator`).
 #[derive(Clone, Debug)]
 pub struct DelegatedSigner {
     pub holder: Address,
@@ -646,10 +644,6 @@ fn delegation_denied(refusal: DelegationRefusal, scope: &str) -> RuntimeAuthoriz
     RuntimeAuthorizationError::Denied(anyhow::anyhow!("{scope}: {refusal}"))
 }
 
-/// One authorization path for every signer that is not the live owner:
-/// a presented delegation record, or the stored operator grant converted to
-/// a `kind: operator` record. Either way the same `check_delegation_rules`
-/// decides. Owner-signed requests never reach this function.
 pub async fn authorize_delegate(
     chain: &dyn ChainClient,
     crypto: &dyn CryptoModule,

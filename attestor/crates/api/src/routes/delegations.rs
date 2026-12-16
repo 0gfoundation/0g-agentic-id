@@ -70,7 +70,6 @@ fn fresh(timestamp: i64) -> ApiResult<()> {
     Ok(())
 }
 
-/// `0GDelegations:<owner>:<ts>`
 fn parse_listing_message(msg: &str) -> ApiResult<(Address, i64)> {
     let parts: Vec<&str> = msg.splitn(3, ':').collect();
     if parts.len() != 3 || parts[0] != "0GDelegations" {
@@ -87,9 +86,6 @@ fn parse_listing_message(msg: &str) -> ApiResult<(Address, i64)> {
     Ok((owner, ts))
 }
 
-/// A holder that is not the owner may list when its presented record carries
-/// `status` and the record's owner is the queried owner; it sees exactly what
-/// the owner sees, so the presentation proves nothing new.
 async fn authorize_listing(state: &AppState, headers: &HeaderMap, owner: Address) -> ApiResult<()> {
     let (msg, sig) = header_parts(&headers)?;
     let (msg_owner, ts) = parse_listing_message(&msg)?;
@@ -153,7 +149,6 @@ async fn list(
     })))
 }
 
-/// `0GDelegationRevoke:<owner>:<id>:<ts>`
 fn parse_revoke_message(msg: &str) -> ApiResult<(Address, B256, i64)> {
     let parts: Vec<&str> = msg.splitn(4, ':').collect();
     if parts.len() != 4 || parts[0] != "0GDelegationRevoke" {
@@ -222,7 +217,6 @@ async fn revoke(
     ))
 }
 
-/// `0GDelegationRevokeSessions:<owner>:<ts>`
 async fn revoke_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -575,6 +569,37 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(resp["delegations"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_operator_record_with_status_lists_the_owner_s_delegations() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "operator",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [13u8; 32],
+        );
+        let msg = format!(
+            "0GDelegations:{:#x}:{}",
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let resp = list(
+            State(state.clone()),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&holder, &msg, Some((&rec, &owner))),
+        )
+        .await
+        .expect("a record carrying status may list, both kinds");
+        assert!(resp["delegations"].is_array());
     }
 
     #[tokio::test]

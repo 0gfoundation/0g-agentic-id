@@ -132,7 +132,8 @@ record headers answers exactly as it did in 0.6.3 (the stored grant decides).
 | `POST /start` (`action=start`, resume) | `start` | yes | yes | no | yes |
 | `POST /stop` | `stop` | yes | yes | no | yes |
 | `POST /start` (`action=create`), `POST /reset`, `POST /retry` | `recreate`/`retry` | yes | no | no | yes |
-| `GET /delegations`, `POST /delegations/revoke`, `POST /delegations/revoke-sessions` | `status` | yes | the listing only | no | no |
+| `GET /delegations` (listing), `POST /delegations/revoke-sessions` | `status` | yes | yes | no | no |
+| `POST /delegations/revoke` | — | yes | its own record | its own record | — |
 | `GET /delegations/revoked` | none (public ids and cutoff) | yes | yes | yes | — |
 
 Money and ownership never accept a record: `POST /deploy`, `POST /clone`,

@@ -115,7 +115,8 @@ SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一
 | `POST /start`（`action=start`，恢复） | `start` | 可 | 可 | 不可 | 可 |
 | `POST /stop` | `stop` | 可 | 可 | 不可 | 可 |
 | `POST /start`（`action=create`）、`POST /reset`、`POST /retry` | `recreate`/`retry` | 可 | 不可 | 不可 | 可 |
-| `GET /delegations`、`POST /delegations/revoke`、`POST /delegations/revoke-sessions` | `status` | 可 | 仅列表 | 不可 | 不可 |
+| `GET /delegations`（列表）、`POST /delegations/revoke-sessions` | `status` | 可 | 可 | 不可 | 不可 |
+| `POST /delegations/revoke` | — | 可 | 自己的记录 | 自己的记录 | — |
 | `GET /delegations/revoked` | 无（公开的 id 与截断点） | 可 | 可 | 可 | — |
 
 资金与所有权从不接受记录：`POST /deploy`、`POST /clone`、`PUT /operator`、

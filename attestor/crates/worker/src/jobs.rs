@@ -56,8 +56,6 @@ pub struct Ctx {
     /// The owners' credential sets: a deploy's container may wait for one.
     pub credentials: Arc<dyn CredentialRepo>,
     pub runtime_creates: Arc<dyn RuntimeCreateRepo>,
-    /// Delegation records the attestor accepted, for re-checking a queued
-    /// session-record job at execution time.
     pub delegations: Arc<dyn attestor_shared::auth::delegation_store::DelegationRepo>,
 }
 
