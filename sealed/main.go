@@ -1503,15 +1503,19 @@ func runHeartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte,
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			level, msg := currentStatus.Get()
-			report.Status(attestorURL, agentSealPriv, sealID, level, msg, binding)
-			if delegBeat != nil {
-				delegBeat(ctx)
-			}
-			if onBeat != nil {
-				go onBeat()
-			}
+			heartbeat(ctx, attestorURL, agentSealPriv, sealID, binding, onBeat, delegBeat)
 		}
+	}
+}
+
+func heartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding, onBeat func(), delegBeat func(context.Context)) {
+	level, msg := currentStatus.Get()
+	report.Status(attestorURL, agentSealPriv, sealID, level, msg, binding)
+	if delegBeat != nil {
+		delegBeat(ctx)
+	}
+	if onBeat != nil {
+		go onBeat()
 	}
 }
 

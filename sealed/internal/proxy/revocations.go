@@ -26,6 +26,8 @@ const revocationOverlap = 60
 
 const stalePullEvery = 30 * time.Second
 
+var delegationPullTimeout = 20 * time.Second
+
 type revocationState struct {
 	mu     sync.Mutex
 	ids    map[string]bool
@@ -179,7 +181,9 @@ func (s *Server) pullDelegationsForStaleRequest() {
 }
 
 func (s *Server) RefreshDelegationState(ctx context.Context, attestorURL string) {
-	s.delegationPullMu.Lock()
+	if !s.delegationPullMu.TryLock() {
+		return
+	}
 	defer s.delegationPullMu.Unlock()
 	rs := s.revocationsForDelegation()
 	_, _, _, owner, _ := s.agent.Snapshot()
@@ -189,6 +193,8 @@ func (s *Server) RefreshDelegationState(ctx context.Context, attestorURL string)
 	since := rs.lastFetch()
 	started := time.Now()
 	url := fmt.Sprintf("%s/delegations/revoked?owner=%s&since=%d", strings.TrimRight(attestorURL, "/"), owner, since)
+	ctx, cancel := context.WithTimeout(ctx, delegationPullTimeout)
+	defer cancel()
 	raw, err := attestorGet(ctx, attestorURL, url, delegationRevocationAnswer)
 	if err != nil {
 		logger.Logf("revocations: fetch failed: %v", err)

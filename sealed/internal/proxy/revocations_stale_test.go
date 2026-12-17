@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -257,4 +258,95 @@ func TestStaleRecordBearerPullsAtOnce(t *testing.T) {
 	if got := pulls(); got != 1 {
 		t.Fatalf("%d pulls, want the one the stale bearer started", got)
 	}
+}
+
+func hangingAttestor(t *testing.T) (*httptest.Server, func() int32, func()) {
+	t.Helper()
+	var pulls atomic.Int32
+	release := make(chan struct{})
+	var once sync.Once
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		pulls.Add(1)
+		<-release
+	}))
+	t.Cleanup(func() {
+		once.Do(func() { close(release) })
+		ts.Close()
+	})
+	t.Setenv("ATTESTOR_ALLOW_UNPINNED_DEV", "true")
+	return ts, pulls.Load, func() { once.Do(func() { close(release) }) }
+}
+
+func TestHangingAttestorIsAskedByOnePullAtATime(t *testing.T) {
+	k := newDelegationKeys(t)
+	s, _ := delegationServer(t, k.owner)
+	ts, pulls, release := hangingAttestor(t)
+	s.SetDelegationAttestor(ts.URL)
+	s.SetDelegationState(filepath.Join(t.TempDir(), "delegation-revocations.json"))
+	for i := 0; i < 5; i++ {
+		stalePullsAllowedSince(s, time.Now().Add(-time.Minute))
+		s.pullDelegationsForStaleRequest()
+	}
+	waitFor(t, "the first pull to reach the attestor", func() bool { return pulls() >= 1 })
+	release()
+	waitFor(t, "the pull in flight to end", func() bool { return s.delegationPullMu.TryLock() })
+	s.delegationPullMu.Unlock()
+	time.Sleep(300 * time.Millisecond)
+	if got := pulls(); got != 1 {
+		t.Fatalf("five stale triggers against a hanging attestor led to %d pulls, want the one that was in flight", got)
+	}
+}
+
+func TestRevocationPullGivesUpAfterItsOwnTimeout(t *testing.T) {
+	k := newDelegationKeys(t)
+	s, _ := delegationServer(t, k.owner)
+	ts, pulls, _ := hangingAttestor(t)
+	held := delegationPullTimeout
+	delegationPullTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { delegationPullTimeout = held })
+	done := make(chan struct{})
+	go func() {
+		s.RefreshDelegationState(context.Background(), ts.URL)
+		close(done)
+	}()
+	waitFor(t, "the pull to reach the attestor", func() bool { return pulls() >= 1 })
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a pull against an attestor that never answers did not give up within its own timeout")
+	}
+}
+
+func TestStaleRecordRequestCountsOnlyOnceTheRecordIsSigned(t *testing.T) {
+	k := newDelegationKeys(t)
+	k.permissions = delegation.SessionPreset
+	s, sealID := delegationServer(t, k.owner)
+	ts, pulls := countingAttestor(t)
+	s.SetDelegationAttestor(ts.URL)
+	s.SetDelegationState(filepath.Join(t.TempDir(), "delegation-revocations.json"))
+	request := func(signed bool) (*httptest.ResponseRecorder, bool) {
+		r := k.delegationRequest("0GSealLog", sealID, holderSigner(k.holderKey))
+		if signed {
+			r.Header.Set(DelegationSignatureHeader, k.ownerSignature(s.delegationDomain()))
+		} else {
+			r.Header.Set(DelegationSignatureHeader, "0x"+strings.Repeat("00", 65))
+		}
+		w := httptest.NewRecorder()
+		_, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, k.owner, "")
+		return w, ok
+	}
+	w, ok := request(false)
+	if ok {
+		t.Fatal("a record the owner did not sign passed")
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got := pulls(); got != 0 {
+		t.Fatalf("a request under an unsigned record started %d pull(s) against the attestor", got)
+	}
+	w, ok = request(true)
+	staleRefusal(t, w, ok, "a signed record while no pull has succeeded")
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a signed record with stale revocations: want 503, got %d: %s", w.Code, w.Body.String())
+	}
+	waitFor(t, "the pull the signed record starts", func() bool { return pulls() >= 1 })
 }

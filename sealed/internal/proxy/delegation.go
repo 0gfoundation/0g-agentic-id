@@ -57,9 +57,6 @@ func (s *Server) delegationRevoked(r *delegation.Record) bool {
 	return rs.blocked(r.ID.Hex(), r.Kind, r.IssuedAt)
 }
 func (s *Server) verifyDelegation(w http.ResponseWriter, r *http.Request, tag, sealID, owner string, signer common.Address, now int64) (signedBy, bool) {
-	if s.refuseStaleDelegations(w) {
-		return signedBy{}, false
-	}
 	permission, delegable := delegation.TagPermission(tag)
 	if !delegable {
 		http.Error(w, "this route does not accept a delegation record", http.StatusForbidden)
@@ -94,8 +91,15 @@ func (s *Server) verifyDelegation(w http.ResponseWriter, r *http.Request, tag, s
 	revoked := func(id string) bool {
 		return s.delegationRevoked(record)
 	}
-	verdict := delegation.Check(
-		record, sig, domain, signer, "0x"+sealID, s.agentSealAddress(),
+	if verdict := delegation.VerifySignature(record, sig, domain); verdict != delegation.VerdictAllow {
+		http.Error(w, "delegation refused: "+verdict.String(), http.StatusUnauthorized)
+		return signedBy{}, false
+	}
+	if s.refuseStaleDelegations(w) {
+		return signedBy{}, false
+	}
+	verdict := delegation.CheckRules(
+		record, signer, "0x"+sealID, s.agentSealAddress(),
 		common.HexToAddress(owner), s.ownerSinceAtBoot(), permission, time.Unix(now, 0), revoked,
 	)
 	if verdict != delegation.VerdictAllow {
