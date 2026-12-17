@@ -26,6 +26,52 @@ export interface DelegationDomain {
   contract: Address;
 }
 
+export const DELEGATION_RECORD_HEADER = 'X-Delegation-Record';
+export const DELEGATION_SIGNATURE_HEADER = 'X-Delegation-Signature';
+
+export const DELEGATION_REVOKE_TAG = '0GDelegationRevoke';
+export const DELEGATION_REVOKE_SESSIONS_TAG = '0GDelegationRevokeSessions';
+export const DELEGATION_LIST_TAG = '0GDelegations';
+
+export interface ListedDelegation {
+  record: DelegationRecord;
+  state: string;
+  revokedAt?: number;
+}
+
+const b64of = (bytes: Uint8Array): string => {
+  const g = globalThis as { btoa?: (d: string) => string };
+  if (typeof g.btoa === 'function') {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return g.btoa(binary);
+  }
+  return Buffer.from(bytes).toString('base64');
+};
+
+const utf8of = (s: string): Uint8Array => {
+  const g = globalThis as { atob?: (d: string) => string };
+  if (typeof g.atob === 'function') {
+    const binary = g.atob(s);
+    return Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  }
+  return new Uint8Array(Buffer.from(s, 'base64'));
+};
+
+export function delegationRecordWireB64(record: DelegationRecord): string {
+  return b64of(new TextEncoder().encode(JSON.stringify(record)));
+}
+
+export function parseDelegationRecordB64(wire: string): DelegationRecord {
+  return parseDelegationRecord(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(utf8of(wire))));
+}
+
+export function delegationHeaders(d?: { record: DelegationRecord; signature: Hex }): Record<string, string> {
+  return d ? { [DELEGATION_RECORD_HEADER]: delegationRecordWireB64(d.record), [DELEGATION_SIGNATURE_HEADER]: d.signature } : {};
+}
+
 export const delegationTypes = {
   Delegation: [
     { name: 'owner', type: 'address' },
