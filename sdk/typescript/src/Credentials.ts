@@ -21,9 +21,10 @@
  * including that the signer is the agent's current on-chain owner.
  */
 import { plainText } from './AgentClient';
-import { getAddress, hashTypedData, hexToBytes, isAddress, keccak256, recoverAddress, toBytes, type Address, type Hash, type Hex } from 'viem';
-import type { Ctx } from './context';
-import { requireDelegatedAgent, requireDelegatedPermission, requireWallet } from './context';
+import { getAddress, hashTypedData, hexToBytes, isAddress, keccak256, recoverAddress, toBytes, type Account, type Address, type Hash, type Hex, type WalletClient } from 'viem';
+import {
+  OwnerWalletRequiredError, recordHeaders, requireDelegatedAgent, requireDelegatedPermission, requireRequestSigner, requireWallet, type Ctx,
+} from './context';
 import { eciesEncrypt, publicKeyToAddress } from './secretEnv';
 import { sha256Hex } from './Settings';
 import type { AttestorClient } from './AttestorClient';
@@ -214,7 +215,6 @@ export interface SealedModelKey {
   v: 1;
   sealId: Hash;
   owner: Address;
-  holder?: Address;
   provider: string;
   /** The value as the credential set stores it: ECIES to the agent's agentSeal key, base64. */
   value: string;
@@ -233,7 +233,6 @@ export interface ModelKeyInUse {
   issue?: string;
   /** LEGACY(model-key): the provider of the key given with the create/reset request, when it is usable: a switch to it needs no key in the set. */
   deploy_provider?: string;
-  holder?: string;
 }
 
 /** {@link CredentialsApi.modelKeys}. */
@@ -253,7 +252,6 @@ export interface LoadedCredentials {
   version: number;
   entries: Array<{
     name: string; source: string; use: string; hosts: string[]; expires_at?: number; logged_in_at?: number; status?: string;
-    holder?: string;
     /** A web login: its sites; who sealed saw log in last (`owner`: in their own browser or on the standby page; or `agent`); how the owner's last login there ended without a save. */
     sites?: string[]; saved_by?: 'owner' | 'agent'; login_ended?: string;
     /** A web login the agent's browser renewed as the site changed it (no new login: logged_in_at and saved_by stay). */
@@ -286,15 +284,6 @@ export interface PendingCredentialRequest {
   created_at: number;
   expires_at: number;
   status: 'pending' | 'approved' | 'denied';
-  holder?: string;
-}
-
-export interface HeldCredentialSet {
-  holder: Address;
-  version: number;
-  definitions: CredentialDefinition[];
-  verified: boolean;
-  why?: string;
 }
 
 /** The largest value sealed holds (credproxy.MaxValueLen). */
@@ -377,7 +366,8 @@ export function inputOf(d: CredentialDefinition): CredentialInput {
 }
 
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{0,62}$/;
-const WEB_LOGIN_OWNER_ONLY = "credentials: a web login is the owner's alone: the agent does not load one from an operator's credential set; nothing was written";
+
+export const CREDENTIAL_SETS_WALLET_MESSAGE = "credential sets are signed by the owner's wallet";
 const PROVIDER_RE = /^[a-z0-9][a-z0-9-]*$/;
 
 /** An entry to store: its value, or one sealed elsewhere (base64 ciphertext). */
@@ -412,9 +402,8 @@ function checkSealedModelKey(k: SealedModelKey, seal: Hash, provider: string, si
   if (k?.v !== 1 || typeof k.value !== 'string') throw new Error('credentials: not a sealed model key (sealModelKey)');
   if (typeof k.sealId !== 'string' || k.sealId.toLowerCase() !== seal) throw new Error(`credentials: the sealed model key is for agent ${k.sealId}, not ${seal}`);
   if (k.provider !== provider) throw new Error(`credentials: the sealed model key is for ${k.provider}, not ${provider}`);
-  const holder = k.holder ?? k.owner;
-  if (!isAddress(holder) || getAddress(holder) !== getAddress(signer)) {
-    throw new Error(`credentials: the model key is sealed for ${holder}, not ${getAddress(signer)}; the agent would refuse it`);
+  if (!isAddress(k.owner) || getAddress(k.owner) !== getAddress(signer)) {
+    throw new Error(`credentials: the model key is sealed for ${k.owner}, not ${getAddress(signer)}; the agent would refuse it`);
   }
   let bytes: Uint8Array;
   try {
@@ -464,8 +453,8 @@ export class CredentialsApi {
     private readonly attestor: AttestorClient,
   ) {}
 
-  private holder(): string {
-    return requireWallet(this.ctx).account.address.toLowerCase();
+  private markKey(seal: Hash): string {
+    return `${this.ctx.chain.id}:${this.ctx.addresses.agenticID.toLowerCase()}:${seal}`;
   }
 
   private admit(what: string, sealId?: Hash): void {
@@ -473,62 +462,25 @@ export class CredentialsApi {
     requireDelegatedPermission(this.ctx, 'credentials', `credentials.${what}`);
   }
 
-  private readonly notices = new WeakMap<CredentialDocument, string>();
-
-  private async notChainOwner(seal: Hash): Promise<boolean> {
-    const owner = await safely(() => this.attestor.chainOwner(seal));
-    return !!owner && owner.toLowerCase() !== this.holder();
+  private requireSetSigner(): { walletClient: WalletClient; account: Account } {
+    if (!this.ctx.walletClient && this.ctx.delegation) throw new OwnerWalletRequiredError(CREDENTIAL_SETS_WALLET_MESSAGE);
+    return requireWallet(this.ctx);
   }
 
-  private async refuseOperatorWebLogin(seal: Hash): Promise<void> {
-    if (await this.notChainOwner(seal)) throw new Error(WEB_LOGIN_OWNER_ONLY);
-  }
-
-  private async withoutOperatorWebLogins(seal: Hash, entries: EntryInput[], cur: { definitions: CredentialDefinition[] }): Promise<{ entries: EntryInput[]; dropped: string[] }> {
-    if (!entries.some((e) => e.browser) || !(await this.notChainOwner(seal))) return { entries, dropped: [] };
-    const kept: EntryInput[] = [];
-    const dropped: string[] = [];
-    for (const e of entries) {
-      if (!e.browser) {
-        kept.push(e);
-        continue;
-      }
-      const stored = cur.definitions.find((d) => d.name === e.name && d.browser);
-      const same = !!stored && JSON.stringify(definitionOf(inputOf(stored), '' as Hash)) === JSON.stringify(definitionOf(e, '' as Hash));
-      if (!same) throw new Error(WEB_LOGIN_OWNER_ONLY);
-      dropped.push(e.name);
-    }
-    return { entries: kept, dropped };
-  }
-
-  private legacyMarkKey(seal: Hash): string {
-    return `${this.ctx.chain.id}:${this.ctx.addresses.agenticID.toLowerCase()}:${seal}`;
-  }
-
-  private markKey(seal: Hash): string {
-    return `${this.legacyMarkKey(seal)}:${this.holder()}`;
+  private setOwner(): Address {
+    if (this.ctx.walletClient && this.ctx.account) return this.ctx.account.address;
+    if (this.ctx.delegation) return this.ctx.delegation.record.owner;
+    throw new Error('credentials: a wallet, or a login, is required');
   }
 
   /** The newest set this client (or, through credentialMarks, this machine) has seen. */
   private async markOf(seal: Hash): Promise<Mark | undefined> {
     const key = this.markKey(seal);
     const answer = await safely(() => this.ctx.credentialMarks?.seen(key));
-    const kept = isMark(answer) ? answer : await this.legacyMark(seal);
+    const kept = isMark(answer) ? answer : undefined;
     const mine = this.marks.get(key);
     if (!mine) return kept;
     return kept && newer(kept, mine) ? kept : mine;
-  }
-
-  private async legacyMark(seal: Hash): Promise<Mark | undefined> {
-    const answer = await safely(() => this.ctx.credentialMarks?.seen(this.legacyMarkKey(seal)));
-    if (!isMark(answer)) return undefined;
-    let owner: Address | null;
-    try {
-      owner = await this.attestor.chainOwner(seal);
-    } catch {
-      return answer;
-    }
-    return !owner || owner.toLowerCase() === this.holder() ? answer : undefined;
   }
 
   private inTurn<T>(seal: Hash, f: () => Promise<T>): Promise<T> {
@@ -557,9 +509,9 @@ export class CredentialsApi {
     if (!why) return undefined;
     const marks = this.ctx.credentialMarks;
     const clear = marks?.where
-      ? `remove this agent's records from ${marks.where}`
+      ? `remove this agent's record from ${marks.where}`
       : marks
-        ? "remove this agent's records from the client's credentialMarks store"
+        ? "remove this agent's record from the client's credentialMarks store"
         : 'start a new client';
     return `${why}. If the attestor's data was reset on purpose, ${clear} and read again`;
   }
@@ -588,10 +540,10 @@ export class CredentialsApi {
     } as const;
   }
 
-  private async ownerHeaders(message: string): Promise<Record<string, string>> {
-    const { walletClient, account } = requireWallet(this.ctx);
+  private async requestHeaders(message: string): Promise<Record<string, string>> {
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     const signature = await walletClient.signMessage({ account, message });
-    return { 'X-Auth-Message': message, 'X-Auth-Signature': signature };
+    return { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) };
   }
 
   /**
@@ -616,23 +568,19 @@ export class CredentialsApi {
   }
 
   /**
-   * Signed read of this wallet's own credential set on the agent (no values):
-   * the owner's, or that of the operator whose grant lists `credentials`.
-   * The set is checked to be one this wallet signed, down to each definition
-   * and stored value, and no older than the newest this client has seen,
-   * since every change signs the other entries again from it; one that is
-   * not throws {@link CredentialsUnverifiedError}. For the owner, `others`
-   * are the sets other holders keep on the agent, read-only, each marked
-   * `verified` when its signature recovers to its holder and its definitions
-   * and values are the signed ones.
+   * Owner-signed read of the stored set (no values). The set is checked to be
+   * one this wallet signed, down to each definition and stored value, and no
+   * older than the newest this client has seen, since every change signs the
+   * other entries again from it; one that is not throws
+   * {@link CredentialsUnverifiedError}.
    */
-  async get(sealId: Hash): Promise<{ version: number; ownerEpoch: number; document: CredentialDocument | null; definitions: CredentialDefinition[]; others: HeldCredentialSet[] }> {
+  async get(sealId: Hash): Promise<{ version: number; ownerEpoch: number; document: CredentialDocument | null; definitions: CredentialDefinition[] }> {
     this.admit('get', sealId);
     const seal = sealId.toLowerCase() as Hash;
     const message = `AgenticID.Credentials.v1:${seal}:${Math.floor(Date.now() / 1000)}:0`;
-    const r = await fetch(`${this.attestorUrl()}/credentials?seal_id=${seal}`, { headers: await this.ownerHeaders(message), signal: AbortSignal.timeout(10_000) });
+    const r = await fetch(`${this.attestorUrl()}/credentials?seal_id=${seal}`, { headers: await this.requestHeaders(message), signal: AbortSignal.timeout(10_000) });
     if (!r.ok) throw new Error(`credentials.get: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`);
-    const body = (await r.json()) as { version: number; owner_epoch: number; document: CredentialDocument | null; others?: unknown };
+    const body = (await r.json()) as { version: number; owner_epoch: number; document: CredentialDocument | null };
     // A number this client cannot hold exactly could not be kept as the
     // newest seen either.
     if (![body.version, body.owner_epoch].every((n) => Number.isSafeInteger(n) && n >= 0)) {
@@ -650,50 +598,15 @@ export class CredentialsApi {
       if (stale) throw new CredentialsUnverifiedError(stale);
       if (body.document) await this.raiseMark(seal, at);
     });
-    const others = await this.othersOf(seal, body.owner_epoch, body.others);
-    return { version: body.version, ownerEpoch: body.owner_epoch, document: body.document, definitions, others };
+    return { version: body.version, ownerEpoch: body.owner_epoch, document: body.document, definitions };
   }
 
-  private async othersOf(seal: Hash, ownerEpoch: number, raw: unknown): Promise<HeldCredentialSet[]> {
-    if (!Array.isArray(raw)) return [];
-    const me = this.holder();
-    const out: HeldCredentialSet[] = [];
-    for (const item of raw as Array<{ holder?: unknown; version?: unknown; document?: unknown }>) {
-      if (!item || typeof item !== 'object' || typeof item.holder !== 'string' || !isAddress(item.holder)) continue;
-      const holder = getAddress(item.holder);
-      if (holder.toLowerCase() === me) continue;
-      const version = Number.isSafeInteger(item.version) && (item.version as number) >= 0 ? item.version as number : 0;
-      try {
-        const v = await this.verified(seal, version, ownerEpoch, item.document as CredentialDocument, holder);
-        out.push({ holder, version, definitions: v.definitions, verified: true });
-      } catch (e) {
-        out.push({ holder, version, definitions: this.unverifiedDefinitions(item.document), verified: false, why: e instanceof CredentialsUnverifiedError ? e.why : String(e) });
-      }
-    }
-    return out;
-  }
-
-  private unverifiedDefinitions(doc: unknown): CredentialDefinition[] {
-    const defs = (doc as CredentialDocument | undefined)?.defs;
-    if (!defs || typeof defs !== 'object') return [];
-    const out: CredentialDefinition[] = [];
-    for (const raw of Object.values(defs)) {
-      try {
-        const def = JSON.parse(new TextDecoder().decode(fromB64(raw))) as CredentialDefinition;
-        if (def && typeof def.name === 'string') out.push(def);
-      } catch {
-        continue;
-      }
-    }
-    return out;
-  }
-
-  /** The definitions of a stored document `holder` (by default this wallet) signed for this agent, or throws. */
-  private async verified(seal: Hash, version: number, ownerEpoch: number, doc: CredentialDocument, holder?: Address): Promise<{ definitions: CredentialDefinition[]; digest: Hash }> {
+  /** The definitions of a stored document this wallet signed for this agent, or throws. */
+  private async verified(seal: Hash, version: number, ownerEpoch: number, doc: CredentialDocument): Promise<{ definitions: CredentialDefinition[]; digest: Hash }> {
     const fail = (why: string): never => {
       throw new CredentialsUnverifiedError(why);
     };
-    const set = doc?.set;
+    const set = doc.set;
     if (!set || !Array.isArray(set.entries)) fail('no signed set');
     if (String(set.seal_id).toLowerCase() !== seal) fail('it is for another agent');
     if (set.version !== version || set.owner_epoch !== ownerEpoch) fail(`it is signed as version ${set.version}, stored as ${version}`);
@@ -705,8 +618,7 @@ export class CredentialsApi {
     } catch {
       signer = undefined;
     }
-    const expected = holder ?? requireWallet(this.ctx).account.address;
-    if (!signer || getAddress(signer) !== getAddress(expected)) fail(holder ? `its signature is not ${getAddress(holder)}'s` : 'its signature is not this wallet\'s');
+    if (!signer || getAddress(signer) !== getAddress(this.setOwner())) fail('its signature is not this wallet\'s');
     const names = new Set<string>();
     const definitions = set.entries.map((e) => {
       if (names.has(e.name)) fail(`${e.name} is listed twice`);
@@ -734,15 +646,16 @@ export class CredentialsApi {
    * container accepts it. A stopped container loads it at the next boot.
    * If a live push fails, `pushWarning` contains the reason.
    */
-  async put(sealId: Hash, entries: CredentialInput[], opts: { baseVersion: number; agentUrl?: string }): Promise<{ version: number; applied: boolean; pushWarning?: string; notice?: string }> {
+  async put(sealId: Hash, entries: CredentialInput[], opts: { baseVersion: number; agentUrl?: string }): Promise<{ version: number; applied: boolean; pushWarning?: string }> {
     this.admit('put', sealId);
+    this.requireSetSigner();
     const doc = await this.buildDocument(sealId, entries, opts.baseVersion);
     const version = await this.store(sealId, doc, opts.baseVersion);
     try {
       const applied = await this.push(sealId, doc, opts.agentUrl);
-      return { version, applied, ...this.noticeOf(doc) };
+      return { version, applied };
     } catch (e) {
-      return { version, applied: false, pushWarning: String(e instanceof Error ? e.message : e), ...this.noticeOf(doc) };
+      return { version, applied: false, pushWarning: String(e instanceof Error ? e.message : e) };
     }
   }
 
@@ -752,8 +665,9 @@ export class CredentialsApi {
    * running container did not take it (it then applies at the next boot).
    * Revoke the key at its provider as well: removing it here does not.
    */
-  async remove(sealId: Hash, name: string, opts?: { agentUrl?: string }): Promise<{ version: number; pushWarning?: string; notice?: string }> {
+  async remove(sealId: Hash, name: string, opts?: { agentUrl?: string }): Promise<{ version: number; pushWarning?: string }> {
     this.admit('remove', sealId);
+    this.requireSetSigner();
     const current = await this.get(sealId);
     const keep = current.definitions.filter((d) => d.name !== name).map((d) => inputOf(d));
     const doc = await this.buildDocument(sealId, keep, current.version, current);
@@ -761,12 +675,13 @@ export class CredentialsApi {
     // attestor never stored would refuse the attestor's set at its next boot.
     const version = await this.store(sealId, doc, current.version);
     const pushWarning = await this.push(sealId, doc, opts?.agentUrl).then(() => undefined, (e: unknown) => String(e instanceof Error ? e.message : e));
-    return { version, pushWarning, ...this.noticeOf(doc) };
+    return { version, pushWarning };
   }
 
   /** Turn advance permission to reveal one entry on or off. */
-  async setAllowReveal(sealId: Hash, name: string, allow: boolean, opts?: { agentUrl?: string }): Promise<{ version: number; pushWarning?: string; notice?: string }> {
+  async setAllowReveal(sealId: Hash, name: string, allow: boolean, opts?: { agentUrl?: string }): Promise<{ version: number; pushWarning?: string }> {
     this.admit('setAllowReveal', sealId);
+    this.requireSetSigner();
     const current = await this.get(sealId);
     const def = current.definitions.find((d) => d.name === name);
     if (!def) throw new Error(`credentials: no entry named ${name}`);
@@ -811,8 +726,9 @@ export class CredentialsApi {
     provider: string,
     value: string | SealedModelKey,
     opts?: { agentUrl?: string; push?: boolean; newAgent?: boolean },
-  ): Promise<{ version: number; valueHash: Hash; pushWarning?: string; sealedTo?: Address; notice?: string }> {
+  ): Promise<{ version: number; valueHash: Hash; pushWarning?: string; sealedTo?: Address }> {
     this.admit('setModelKey', sealId);
+    this.requireSetSigner();
     const seal = sealId.toLowerCase() as Hash;
     const name = modelKeyNameOf(provider);
     const given = typeof value === 'string'
@@ -831,7 +747,7 @@ export class CredentialsApi {
     let written: Awaited<ReturnType<typeof write>>;
     if (opts?.newAgent) {
       try {
-        written = await write({ version: 0, ownerEpoch: 0, document: null, definitions: [], others: [] });
+        written = await write({ version: 0, ownerEpoch: 0, document: null, definitions: [] });
       } catch (e) {
         if (!(e instanceof CredentialsConflictError)) throw e;
         written = await write(await this.get(seal));
@@ -843,7 +759,7 @@ export class CredentialsApi {
     // `push: false`: a container about to be recreated takes it at its boot.
     const pushWarning = opts?.push === false ? undefined
       : await this.push(seal, doc, opts?.agentUrl).then(() => undefined, (e: unknown) => String(e instanceof Error ? e.message : e));
-    return { version, valueHash: keccak256(fromB64(doc.values[name])), pushWarning, ...(sealing ? { sealedTo: sealing.address } : {}), ...this.noticeOf(doc) };
+    return { version, valueHash: keccak256(fromB64(doc.values[name])), pushWarning, ...(sealing ? { sealedTo: sealing.address } : {}) };
   }
 
   /**
@@ -854,36 +770,34 @@ export class CredentialsApi {
    * {@link setModelKey} or passes to `start` / `reset` / `retry` as
    * `sealedModelKey`. The key never reaches the owner.
    *
-   * The value is bound, as every value in the set, to the holder of the set
-   * it goes into, the agent, the chain and the entry `model.<provider>`:
-   * `holder` when the agent's operator stores it in its own set, else
-   * `owner`. Once the agent is minted, `owner` must be its on-chain owner (a
-   * {@link SecretEnvRefusedError} otherwise). LEGACY(model-key):
-   * `sealedImage` matters only for the request copy older images read
-   * (`secretEnv`), bound to `owner`, and goes with it.
+   * The value is bound, as every value in the set, to `owner`, the agent, the
+   * chain and the entry `model.<provider>`; once the agent is minted, `owner`
+   * must be its on-chain owner (a {@link SecretEnvRefusedError} otherwise).
+   * LEGACY(model-key): `sealedImage` matters only for the request copy older
+   * images read (`secretEnv`), and goes with it.
    */
   async sealModelKey(
     sealId: Hash,
-    opts: { owner: Address; holder?: Address; apiKey: string; provider?: string; sealedImage?: string },
+    opts: { owner: Address; apiKey: string; provider?: string; sealedImage?: string },
   ): Promise<SealedModelKey> {
     this.admit('sealModelKey', sealId);
+    if (!this.ctx.walletClient && this.ctx.delegation) throw new OwnerWalletRequiredError(CREDENTIAL_SETS_WALLET_MESSAGE);
     const seal = sealId.toLowerCase() as Hash;
     const provider = opts.provider ?? '0g-compute';
     const name = modelKeyNameOf(provider);
     const apiKey = checkModelKey(opts.apiKey);
     if (!isAddress(opts.owner)) throw new Error('credentials: sealModelKey: owner is not an address');
-    if (opts.holder !== undefined && !isAddress(opts.holder)) throw new Error('credentials: sealModelKey: holder is not an address');
     const owner = getAddress(opts.owner);
-    const holder = opts.holder === undefined ? owner : getAddress(opts.holder);
     const pubkey = hexToBytes(await this.attestor.agentSealPubkeyFor(seal, owner, 'sealModelKey'));
-    const value = b64(eciesEncrypt(pubkey, toBytes(credentialPlaintext({ owner: holder, sealId: seal, chainId: this.ctx.chain.id, name, value: apiKey }))));
+    const value = b64(eciesEncrypt(pubkey, toBytes(credentialPlaintext({ owner, sealId: seal, chainId: this.ctx.chain.id, name, value: apiKey }))));
     const secretEnv = await requestSecretEnv(this.attestor, { sealId: seal, owner, apiKey, provider, sealedImage: opts.sealedImage });
-    return { v: 1, sealId: seal, owner, ...(holder !== owner ? { holder } : {}), provider, value, ...(secretEnv ? { secretEnv } : {}) };
+    return { v: 1, sealId: seal, owner, provider, value, ...(secretEnv ? { secretEnv } : {}) };
   }
 
   /** Remove the agent's model key for one provider (see {@link setModelKey}). */
   async removeModelKey(sealId: Hash, provider: string, opts?: { agentUrl?: string }): Promise<{ version: number; pushWarning?: string }> {
     this.admit('removeModelKey', sealId);
+    this.requireSetSigner();
     return this.remove(sealId, modelKeyName(provider), opts);
   }
 
@@ -950,8 +864,6 @@ export class CredentialsApi {
     const seal = sealId.toLowerCase() as Hash;
     const cur = current ?? (await this.get(seal));
     if (cur.version !== baseVersion) throw new CredentialsConflictError(cur.version, cur.ownerEpoch);
-    const { dropped } = await this.withoutOperatorWebLogins(seal, entries, cur);
-    entries = entries.filter((e) => !dropped.includes(e.name));
     const names = new Set<string>();
     const needsSealing = entries.some((e) => e.value !== undefined);
     const pubkey = needsSealing ? (sealing ?? (await this.sealingKey(seal))).bytes : undefined;
@@ -1023,15 +935,7 @@ export class CredentialsApi {
         entries: doc.set.entries.map((x) => ({ name: x.name, defHash: x.def_hash as Hash })),
       },
     });
-    if (dropped.length) {
-      this.notices.set(doc, `left out the web login${dropped.length > 1 ? 's' : ''} ${dropped.join(', ')}: a web login is the owner's alone, and the agent does not load one from an operator's credential set`);
-    }
     return doc;
-  }
-
-  private noticeOf(doc: CredentialDocument): { notice?: string } {
-    const notice = this.notices.get(doc);
-    return notice ? { notice } : {};
   }
 
   private async store(sealId: Hash, doc: CredentialDocument, baseVersion: number): Promise<number> {
@@ -1040,7 +944,7 @@ export class CredentialsApi {
     const message = `AgenticID.Credentials.v1:${seal}:${Math.floor(Date.now() / 1000)}:${baseVersion}:${await sha256Hex(body)}`;
     const r = await fetch(`${this.attestorUrl()}/credentials`, {
       method: 'POST',
-      headers: { ...(await this.ownerHeaders(message)), 'content-type': 'application/json' },
+      headers: { ...(await this.requestHeaders(message)), 'content-type': 'application/json' },
       body,
       signal: AbortSignal.timeout(20_000),
     });
@@ -1054,7 +958,7 @@ export class CredentialsApi {
     return version;
   }
 
-  /** Signed request to the running container (`/_seal/...`): the owner's, or the operator's holding `credentials`. */
+  /** Owner-signed request to the running container (`/_seal/...`). */
   private async sealRequest(sealId: Hash, base: string, tag: string, path: string, body?: string): Promise<Response> {
     const audience = new URL(base).origin;
     const ts = Math.floor(Date.now() / 1000);
@@ -1062,7 +966,7 @@ export class CredentialsApi {
     const message = body !== undefined ? `${tag}:${sealId.toLowerCase()}:${ts}:${await sha256Hex(body)}:${audience}` : `${tag}:${sealId.toLowerCase()}:${ts}:${audience}`;
     return fetch(`${base}${path}`, {
       method: body !== undefined ? 'POST' : 'GET',
-      headers: { ...(await this.ownerHeaders(message)), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      headers: { ...(await this.requestHeaders(message)), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
       body,
       signal: AbortSignal.timeout(20_000),
     });
@@ -1103,7 +1007,6 @@ export class CredentialsApi {
    */
   async loginInBrowser(sealId: Hash, name: string, opts?: { agentUrl?: string }): Promise<{ standbyUrl: string }> {
     this.admit('loginInBrowser', sealId);
-    await this.refuseOperatorWebLogin(sealId.toLowerCase() as Hash);
     const base = opts?.agentUrl ?? (await this.agentUrl(sealId));
     const r = await this.sealRequest(sealId, base, '0GSealCredLogin', '/_seal/credentials/login', JSON.stringify({ name }));
     if (!r.ok) throw new Error(`credentials.loginInBrowser: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`);
@@ -1122,11 +1025,10 @@ export class CredentialsApi {
    */
   async saveBrowserLogin(sealId: Hash, name: string, state: unknown, opts?: { agentUrl?: string }): Promise<LoadedCredentials['entries'][number]> {
     this.admit('saveBrowserLogin', sealId);
-    const { account } = requireWallet(this.ctx);
+    const owner = this.setOwner();
     const seal = sealId.toLowerCase() as Hash;
-    await this.refuseOperatorWebLogin(seal);
     const { bytes } = await this.sealingKey(seal);
-    const value = b64(eciesEncrypt(bytes, toBytes(credentialPlaintext({ owner: account.address, sealId: seal, chainId: this.ctx.chain.id, name, value: JSON.stringify(state) }))));
+    const value = b64(eciesEncrypt(bytes, toBytes(credentialPlaintext({ owner, sealId: seal, chainId: this.ctx.chain.id, name, value: JSON.stringify(state) }))));
     const base = opts?.agentUrl ?? (await this.agentUrl(seal));
     const r = await this.sealRequest(seal, base, '0GSealCredBrowser', '/_seal/credentials/browser', JSON.stringify({ name, value }));
     const text = await r.text().catch(() => '');
@@ -1145,7 +1047,7 @@ export class CredentialsApi {
    * server confirmed; `note` says why not (no revocation endpoint, the agent
    * not running, …), in which case revoke the app's access at the service.
    */
-  async disconnect(sealId: Hash, name: string, opts?: { agentUrl?: string }): Promise<{ version: number; revoked: boolean; forgotten: boolean; changed?: boolean; note?: string; pushWarning?: string }> {
+  async disconnect(sealId: Hash, name: string, opts?: { agentUrl?: string }): Promise<{ version: number; revoked: boolean; forgotten: boolean; removed: boolean; changed?: boolean; note?: string; pushWarning?: string }> {
     this.admit('disconnect', sealId);
     let revoked = false;
     let changed = false; // the entry changed while the agent disconnected it
@@ -1173,8 +1075,12 @@ export class CredentialsApi {
     } catch (e) {
       note = `the agent could not be reached (${e instanceof Error ? e.message : String(e)}): revoke the app's access at the service`;
     }
+    if (!this.ctx.walletClient && this.ctx.delegation) {
+      const { version } = await this.get(sealId);
+      return { version, revoked, forgotten, removed: false, ...(changed ? { changed } : {}), ...(note ? { note } : {}) };
+    }
     const { version, pushWarning } = await this.remove(sealId, name, opts);
-    return { version, revoked, forgotten, ...(changed ? { changed } : {}), note, pushWarning };
+    return { version, revoked, forgotten, removed: true, ...(changed ? { changed } : {}), note, pushWarning };
   }
 
   /**
@@ -1199,12 +1105,11 @@ export class CredentialsApi {
     return (await r.json()) as PendingCredentialRequest[];
   }
 
-  /** Pending counts across every agent the wallet owns, or operates with the `credentials` permission (from the attestor). */
+  /** Pending counts across every agent the wallet owns (from the attestor). */
   async pendingCounts(): Promise<Array<{ seal_id: string; agent_id: string | null; pending: number; updated_at: number }>> {
     this.admit('pendingCounts');
-    const { account } = requireWallet(this.ctx);
-    const message = `AgenticID.CredentialsPending.v1:${account.address.toLowerCase()}:${Math.floor(Date.now() / 1000)}`;
-    const r = await fetch(`${this.attestorUrl()}/credentials/pending`, { headers: await this.ownerHeaders(message), signal: AbortSignal.timeout(10_000) });
+    const message = `AgenticID.CredentialsPending.v1:${this.setOwner().toLowerCase()}:${Math.floor(Date.now() / 1000)}`;
+    const r = await fetch(`${this.attestorUrl()}/credentials/pending`, { headers: await this.requestHeaders(message), signal: AbortSignal.timeout(10_000) });
     if (!r.ok) throw new Error(`credentials.pendingCounts: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`);
     return (await r.json()) as Array<{ seal_id: string; agent_id: string | null; pending: number; updated_at: number }>;
   }
@@ -1212,9 +1117,8 @@ export class CredentialsApi {
   /** Where the attestor emails this wallet about pending requests, and whether it sends any. */
   async notifyAddress(): Promise<{ email: string | null; enabled: boolean }> {
     this.admit('notifyAddress');
-    const { account } = requireWallet(this.ctx);
-    const message = `AgenticID.CredentialsNotify.v1:${account.address.toLowerCase()}:${Math.floor(Date.now() / 1000)}`;
-    const r = await fetch(`${this.attestorUrl()}/credentials/notify`, { headers: await this.ownerHeaders(message), signal: AbortSignal.timeout(10_000) });
+    const message = `AgenticID.CredentialsNotify.v1:${this.setOwner().toLowerCase()}:${Math.floor(Date.now() / 1000)}`;
+    const r = await fetch(`${this.attestorUrl()}/credentials/notify`, { headers: await this.requestHeaders(message), signal: AbortSignal.timeout(10_000) });
     if (!r.ok) throw new Error(`credentials.notifyAddress: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`);
     return (await r.json()) as { email: string | null; enabled: boolean };
   }
@@ -1227,7 +1131,7 @@ export class CredentialsApi {
     const message = `AgenticID.CredentialsNotify.v1:${account.address.toLowerCase()}:${Math.floor(Date.now() / 1000)}:${await sha256Hex(body)}`;
     const r = await fetch(`${this.attestorUrl()}/credentials/notify`, {
       method: 'POST',
-      headers: { ...(await this.ownerHeaders(message)), 'content-type': 'application/json' },
+      headers: { ...(await this.requestHeaders(message)), 'content-type': 'application/json' },
       body,
       signal: AbortSignal.timeout(10_000),
     });
@@ -1243,7 +1147,7 @@ export class CredentialsApi {
    */
   async approveOnce(sealId: Hash, authReqId: string, opts?: { agentUrl?: string; ttlSeconds?: number }): Promise<void> {
     this.admit('approveOnce', sealId);
-    const { walletClient, account } = requireWallet(this.ctx);
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     const base = opts?.agentUrl ?? (await this.agentUrl(sealId));
     const item = (await this.pending(sealId, { agentUrl: base })).find((p) => p.auth_req_id.toLowerCase() === authReqId.toLowerCase());
     if (!item) throw new Error(`credentials: no pending request ${authReqId}`);

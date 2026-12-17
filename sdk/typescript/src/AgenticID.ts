@@ -40,11 +40,11 @@ import { assertOperatorKeyOptions, type OperatorOptions, type OperatorState, typ
 import { ServeSession, captureProof, proofFromResponse, parseServeProofHeader, type TaskExchange } from './ServeSession';
 import { listedHashes, trustRegistryOf } from './TrustRegistry';
 import { mergeStatusOf, mergedRoleHashes, upstreamDigest, upstreamRecordOf, type MergeStatus, type UpstreamInfo } from './UpstreamMerge';
-import { SEALED_TAG_PERMISSIONS, delegationHeaders, type DelegationRecord, type ListedDelegation } from './Delegations';
+import { SEALED_TAG_PERMISSIONS, type DelegationRecord, type ListedDelegation } from './Delegations';
 import type { StoredLogin } from './DelegationLogin';
 import { agentMigrationOf, fetchReleases, type AgentMigration, type ReleaseNotice } from './Releases';
 import {
-  buildCtx, requireDelegatedAgent, requireDelegatedPermission, requireWallet, requireRequestSigner,
+  buildCtx, recordHeaders, requireDelegatedAgent, requireDelegatedPermission, requireWallet, requireRequestSigner,
   type AgenticIDConfig, type Ctx,
 } from './context';
 import { makeAgentClient, type AgentClient, type AgentServiceEntry, type AgentRoute } from './AgentClient';
@@ -222,8 +222,7 @@ export class AgentApi {
     if (provider === '0g-compute') return { keyInCredentials: false };
     if (authority.binding) return { keyInCredentials: true };
     const cur = await this.credentials.get(sealId).catch(() => undefined);
-    const holds = (defs: Array<{ inference?: { provider: string } }>) => defs.some((d) => d.inference?.provider === provider);
-    return { keyInCredentials: !!cur && (holds(cur.definitions) || (cur.others ?? []).some((o) => o.verified && holds(o.definitions))) };
+    return { keyInCredentials: !!cur?.definitions.some((d) => d.inference?.provider === provider) };
   }
 
   /**
@@ -241,7 +240,6 @@ export class AgentApi {
     try {
       const stored = await this.credentials.setModelKey(sealId, provider, key, { push: false, newAgent: opts.newAgent });
       if (stored.sealedTo) opts.sealedTo?.(stored.sealedTo);
-      if (stored.notice) opts.onWarn?.(stored.notice);
       return true;
     } catch (e) {
       if (opts.required) throw e;
@@ -667,7 +665,7 @@ export class AgentApi {
     }
     const owner = agentId !== undefined && this.hasAccount();
     const reauth = owner ? () => this.mintToken(base, agentId!) : undefined;
-    const logAuth = owner ? async () => ({ ...(await this.signOwner('0GSealLog', base, agentId!, 'logs')), headers: delegationHeaders(this.ctx.delegation) }) : undefined;
+    const logAuth = owner ? async () => ({ ...(await this.signOwner('0GSealLog', base, agentId!, 'logs')), headers: recordHeaders(this.ctx) }) : undefined;
     return makeAgentClient({ base, services: disc.services, routes: disc.routes, reauth, logAuth, clientAddress: this.ctx.delegation?.account.address ?? this.ctx.account?.address, instanceId: opts?.instanceId });
   }
 
@@ -699,7 +697,7 @@ export class AgentApi {
     return makeAgentClient({
       base, services: disc.services, routes: disc.routes, token,
       reauth: () => this.mintToken(base, agentId),
-      logAuth: async () => ({ ...(await this.signOwner('0GSealLog', base, agentId, 'logs')), headers: delegationHeaders(this.ctx.delegation) }),
+      logAuth: async () => ({ ...(await this.signOwner('0GSealLog', base, agentId, 'logs')), headers: recordHeaders(this.ctx) }),
       clientAddress: this.ctx.delegation?.account.address ?? this.ctx.account?.address,
     });
   }
@@ -781,7 +779,7 @@ export class AgentApi {
       headers: {
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
-        ...delegationHeaders(this.ctx.delegation),
+        ...recordHeaders(this.ctx),
         'content-type': 'application/json',
       },
       body,
@@ -815,7 +813,7 @@ export class AgentApi {
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
         'content-type': 'application/json',
-        ...delegationHeaders(this.ctx.delegation),
+        ...recordHeaders(this.ctx),
       },
       body,
     });
@@ -848,7 +846,7 @@ export class AgentApi {
       headers: {
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
-        ...delegationHeaders(this.ctx.delegation),
+        ...recordHeaders(this.ctx),
         'content-type': 'application/json',
         ...(instanceId ? { 'X-Client-Instance': instanceId } : {}),
       },
@@ -894,7 +892,7 @@ export class AgentApi {
       headers: {
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
-        ...delegationHeaders(this.ctx.delegation),
+        ...recordHeaders(this.ctx),
         'content-type': 'application/json',
         ...(instanceId ? { 'X-Client-Instance': instanceId } : {}),
       },
@@ -937,7 +935,7 @@ export class AgentApi {
       headers: {
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
-        ...delegationHeaders(this.ctx.delegation),
+        ...recordHeaders(this.ctx),
         'content-type': 'application/json',
         ...(instanceId ? { 'X-Client-Instance': instanceId } : {}),
       },
@@ -977,7 +975,7 @@ export class AgentApi {
       headers: {
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
-        ...delegationHeaders(this.ctx.delegation),
+        ...recordHeaders(this.ctx),
         'content-type': 'application/json',
         ...(instanceId ? { 'X-Client-Instance': instanceId } : {}),
       },
@@ -1003,7 +1001,7 @@ export class AgentApi {
   async upstreamMergeStatus(base: string, agentId: bigint): Promise<MergeStatus | null> {
     const { message, signature } = await this.signOwner('0GSealMerge', base, agentId, 'upstreamMergeStatus');
     const r = await fetch(`${base}/_seal/merge`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
       signal: AbortSignal.timeout(20_000),
     });
     if (!r.ok) {
@@ -1055,7 +1053,7 @@ export class AgentApi {
     const { message, signature } = await this.signOwner('0GSealSignatures', base, agentId, 'signatures');
     const query = opts?.after !== undefined ? `?after=${opts.after}` : '';
     const r = await fetch(`${base}/_seal/signatures${query}`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
       signal: AbortSignal.timeout(20_000),
     });
     if (!r.ok) throw new Error(`signatures: HTTP ${r.status}: ${plainText(await r.text())}`);
@@ -1067,7 +1065,7 @@ export class AgentApi {
     const { message, signature } = await this.signOwner('0GSealAuth', base, agentId, 'authenticate');
     const r = await fetch(`${base}/_seal/auth`, {
       method: 'POST',
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
     });
     if (!r.ok) throw new Error(`authenticate: HTTP ${r.status}: ${plainText(await r.text())}`);
     return ((await r.json()) as { token: string }).token;
@@ -1296,7 +1294,7 @@ export class AgentApi {
     const message = `0GDeployments:${owner}:${Math.floor(Date.now() / 1000)}`;
     const signature = await walletClient.signMessage({ account, message });
     const res = await fetch(`${this.attestorBase()}/deployments?owner=${owner}&slim=1`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
     });
     if (!res.ok) throw new Error(`listMyDeployments: HTTP ${res.status}: ${await res.text()}`);
     const rows = (await res.json()) as Array<Record<string, unknown>>;
@@ -1312,7 +1310,7 @@ export class AgentApi {
     const message = `0GDeployments:${operator}:${Math.floor(Date.now() / 1000)}`;
     const signature = await walletClient.signMessage({ account, message });
     const res = await fetch(`${this.attestorBase()}/deployments?operator=${operator}&slim=1`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
     });
     if (!res.ok) throw new Error(`listOperatedDeployments: HTTP ${res.status}: ${await res.text()}`);
     const rows = (await res.json()) as unknown;

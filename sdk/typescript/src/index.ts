@@ -53,7 +53,7 @@ export type { DeploymentFacts } from './AttestorClient';
 export type { DefaultIDataParams } from './AttestorClient';
 export type { AgenticIDConfig as AgentDNAConfig, AgenticIDConfig, CredentialMarkRecord } from './context';
 export {
-  AgentOutOfScopeError, MissingPermissionError, OwnerWalletRequiredError, requireDelegatedAgent, requireDelegatedPermission,
+  AgentOutOfScopeError, MissingPermissionError, OwnerWalletRequiredError, recordHeaders, requireDelegatedAgent, requireDelegatedPermission,
 } from './context';
 
 // ── Namespace implementation classes (advanced / typing) ──
@@ -142,10 +142,10 @@ export {
   MAX_WEB_LOGIN_SITES,
   CREDENTIALS_DOMAIN_NAME,
   CREDENTIALS_DOMAIN_VERSION,
+  CREDENTIAL_SETS_WALLET_MESSAGE,
 } from './Credentials';
 export type {
   CredentialSigner,
-  HeldCredentialSet,
   CredentialMCP,
   CredentialBrowser,
   CredentialInput,

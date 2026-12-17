@@ -19,7 +19,7 @@ import {
 import { registerDelegation } from './DelegationRecords';
 import type { StoredLogin } from './DelegationLogin';
 import {
-  OwnerWalletRequiredError, requireDelegatedAgent, requireDelegatedPermission, requireWallet, requireRequestSigner,
+  OwnerWalletRequiredError, recordHeaders, requireDelegatedAgent, requireDelegatedPermission, requireWallet, requireRequestSigner,
   type Ctx, type AttestorPublicConfig,
 } from './context';
 import {
@@ -408,7 +408,7 @@ export class AttestorClient {
         'X-Wallet-Address': env.wallet_address,
         'X-Signed-Message': env.signed_message_b64,
         'X-Wallet-Signature': env.wallet_signature,
-        ...delegationHeaders(this.ctx.delegation),
+        ...recordHeaders(this.ctx),
       },
       signal: AbortSignal.timeout(10_000),
     });
@@ -532,7 +532,7 @@ export class AttestorClient {
     const message = `${DELEGATION_LIST_TAG}:${getAddress(who)}:${Math.floor(Date.now() / 1000)}`;
     const signature = await walletClient.signMessage({ account, message });
     const res = await fetch(`${this.baseUrl()}/delegations?owner=${getAddress(who)}`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) throw httpRefusal('/delegations', res.status, await res.text().catch(() => ''));
@@ -593,7 +593,7 @@ export class AttestorClient {
       id = this.ctx.delegation.record.id;
       signerMessage = `${DELEGATION_REVOKE_TAG}:${owner}:${id}:${ts}`;
       signerSignature = await walletClient.signMessage({ account, message: signerMessage });
-      headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature, ...delegationHeaders(this.ctx.delegation) };
+      headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature, ...recordHeaders(this.ctx) };
     }
     const res = await fetch(`${this.baseUrl()}/delegations/revoke`, {
       method: 'POST',
@@ -1476,7 +1476,7 @@ export class AttestorClient {
     const path = op === 'reset' ? '/reset' : `/${op}`;
     const res = await fetch(`${this.baseUrl()}${path}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...delegationHeaders(this.ctx.delegation) },
+      headers: { 'content-type': 'application/json', ...recordHeaders(this.ctx) },
       // A create names the framework the new container runs, which the
       // attestor records on the agent's row: an agent recorded on a retired
       // framework is converted at this boot (from an attestor before 0.6.0
@@ -1526,7 +1526,7 @@ export class AttestorClient {
     const message = settingsAuthMessage(seal, Math.floor(Date.now() / 1000), 0);
     const signature = await walletClient.signMessage({ account, message });
     const res = await fetch(`${this.baseUrl()}/settings?seal_id=${seal}`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
@@ -1622,7 +1622,7 @@ export class AttestorClient {
         'content-type': 'application/json',
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
-        ...delegationHeaders(this.ctx.delegation),
+        ...recordHeaders(this.ctx),
       },
       // Hand-assembled so the `settings` member is byte-for-byte the string
       // that was hashed. `JSON.stringify({seal_id, settings})` would re-encode

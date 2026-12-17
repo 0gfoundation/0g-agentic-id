@@ -16,7 +16,7 @@ import {
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { ZERO_G_TESTNET, RPC_URL, type ContractAddresses } from './constants';
-import { parseDelegationRecord, type DelegationRecord } from './Delegations';
+import { delegationHeaders, parseDelegationRecord, type DelegationRecord } from './Delegations';
 
 /** A stored credential set's place in order, and its EIP-712 digest. */
 export interface CredentialMarkRecord {
@@ -210,7 +210,6 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
 export const OWNER_WALLET_REQUIRED_MESSAGE =
   'money and ownership never delegate: this call needs the owner\'s wallet — connect it (account/walletClient), or sign out of the login';
 
-/** A request the delegation record does not cover: refused before anything is signed or sent. */
 export class MissingPermissionError extends Error {
   readonly code = 'missing_permission';
 
@@ -220,7 +219,6 @@ export class MissingPermissionError extends Error {
   }
 }
 
-/** An agent the delegation record does not list: refused before anything is signed or sent. */
 export class AgentOutOfScopeError extends Error {
   readonly code = 'agent_out_of_scope';
 
@@ -230,7 +228,6 @@ export class AgentOutOfScopeError extends Error {
   }
 }
 
-/** Only the owner's wallet signs this: money, ownership, and every credential set. */
 export class OwnerWalletRequiredError extends Error {
   readonly code = 'owner_wallet_required';
 
@@ -238,6 +235,10 @@ export class OwnerWalletRequiredError extends Error {
     super(message);
     this.name = 'OwnerWalletRequiredError';
   }
+}
+
+export function recordHeaders(ctx: Ctx): Record<string, string> {
+  return ctx.delegation && !ctx.walletClient ? delegationHeaders(ctx.delegation) : {};
 }
 
 export function requireDelegatedPermission(ctx: Ctx, permission: string, what: string): void {
