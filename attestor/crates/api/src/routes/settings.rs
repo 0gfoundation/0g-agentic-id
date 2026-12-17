@@ -1593,6 +1593,66 @@ mod delegation_tests {
     }
 
     #[tokio::test]
+    async fn a_v1_operator_grant_never_reaches_the_non_lifecycle_routes() {
+        use attestor_shared::auth::operator::OperatorGrant;
+        use attestor_shared::sandbox::eip191_digest;
+        let s = make_setup();
+        let operator = PrivateKeySigner::random();
+        let canonical = serde_json::json!({
+            "domain": "AgenticID.Operator.v1", "chain_id": s.state.cfg.chain_id,
+            "contract": s.state.cfg.agentic_id_addr, "seal_id": s.seal_id,
+            "owner": s.owner.address(), "base_version": 0, "operator": operator.address(),
+            "allow_recreate": true, "expires_at": 0,
+            "issued_at": Utc::now().timestamp() - 10,
+        });
+        let bytes = serde_json::to_vec(&canonical).unwrap();
+        let signature: Vec<u8> = s
+            .owner
+            .sign_hash_sync(&B256::from(eip191_digest(&bytes)))
+            .unwrap()
+            .into();
+        s.repo
+            .compare_and_swap_operator(
+                s.seal_id,
+                0,
+                OperatorGrant {
+                    version: 1,
+                    owner: s.owner.address(),
+                    signed_message_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    signature: alloy::primitives::Bytes::from(signature),
+                    checkpoint_acceptance: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let msg = read_msg(s.seal_id);
+        let headers = auth_headers(&operator, &msg);
+        let err = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("a v1 grant holder is not the owner on /settings");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        let owner_headers = auth_headers(&s.owner, &msg);
+        let (status, _) = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            owner_headers,
+        )
+        .await
+        .expect("the owner reads as ever");
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn a_record_issued_before_the_owner_took_the_agent_is_refused() {
         let s = make_setup();
         let holder = holder();
