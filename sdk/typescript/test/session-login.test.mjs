@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { getAddress, recoverTypedDataAddress } from 'viem';
+import { getAddress, hashTypedData, recoverTypedDataAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 process.env.XDG_CONFIG_HOME ??= '/tmp/session-login-xdg';
@@ -106,6 +106,26 @@ test('a login record passes the PR 1 check and carries a wallet signature', asyn
   assert.deepEqual(verdict, { allow: true });
   assert.equal((await verifyDelegationSignature(record, login.signature, DOMAIN)).allow, true);
   assert.equal(privateKeyToAccount(login.holderKey).address, login.holder);
+});
+
+function metamaskProvider() {
+  return {
+    async request(args) {
+      if (args.method === 'eth_requestAccounts') return [OWNER.address];
+      if (args.method === 'eth_signTypedData_v4') {
+        const typed = JSON.parse(args.params[1]);
+        const types = { EIP712Domain: [], ...typed.types };
+        return OWNER.sign({ hash: hashTypedData({ domain: typed.domain, types, primaryType: typed.primaryType, message: typed.message }) });
+      }
+      throw new Error('unexpected method ' + args.method);
+    },
+  };
+}
+
+test('a wallet that takes the domain fields from the EIP712Domain type it is sent, as MetaMask does, signs a login that verifies', async () => {
+  const { createSessionLogin } = await L();
+  const login = await createSessionLogin({ provider: metamaskProvider(), domain: DOMAIN, now });
+  assert.equal((await verifyDelegationSignature(parseDelegationRecord(login.record), login.signature, DOMAIN)).allow, true);
 });
 
 test('asking for more than 7 days refuses before the wallet is asked', async () => {
