@@ -774,6 +774,32 @@ mod start_grant_tests {
     }
 
     #[tokio::test]
+    async fn an_owner_start_with_stray_record_headers_answers_as_v0_6_2() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let double = Arc::new(ConfigurableSandbox::new());
+        let s = swap_sandbox(base, double.clone(), Some(admin_hex()));
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .expect("the owner's own envelope ignores the record headers");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let calls = double.calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|c| c.method != "grant_lookup"),
+            "an owner start checks no grant even with record headers present"
+        );
+    }
+
+    #[tokio::test]
     async fn a_session_record_start_without_the_grant_is_409_and_queues_nothing() {
         let base = make_setup();
         seed_boot_authorization(&base, Some(Utc::now().timestamp()));

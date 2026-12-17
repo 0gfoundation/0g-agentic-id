@@ -631,6 +631,21 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn an_owner_signed_listing_with_stray_record_headers_answers_the_owner_tier() {
+            let (state, owner) = state();
+            let holder = key(&HOLDER_PRIV);
+            let rec = record(&owner, &holder, "session");
+            let out = list_with(
+                &state,
+                &owner,
+                auth_headers(&owner, &owner, Utc::now().timestamp(), &rec),
+            )
+            .await
+            .expect("the owner's own signature ignores the record headers");
+            assert_eq!(out.as_array().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
         async fn a_listing_record_without_auth_headers_is_refused() {
             let (state, owner) = state();
             let holder = key(&HOLDER_PRIV);

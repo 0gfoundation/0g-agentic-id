@@ -1565,6 +1565,24 @@ mod record_tests {
     }
 
     #[tokio::test]
+    async fn an_owner_signed_pending_read_with_stray_record_headers_answers_the_owner_tier() {
+        let s = setup();
+        s.creds.set_pending(s.seal_id, 3).await.unwrap();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        let msg = pending_message(s.owner.address(), Utc::now().timestamp());
+        let out = handle_pending(State(s.state.clone()), with_record(&s.owner, &msg, &rec, &s.owner))
+            .await
+            .expect("the owner's own signature ignores the record headers");
+        assert_eq!(out.0[0]["pending"], 3);
+    }
+
+    #[tokio::test]
     async fn an_operator_record_cannot_read_the_pending_counts() {
         let s = setup();
         s.creds.set_pending(s.seal_id, 2).await.unwrap();
