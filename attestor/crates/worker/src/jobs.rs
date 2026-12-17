@@ -9434,6 +9434,49 @@ mod sandbox_grant_tests {
     }
 
     #[tokio::test]
+    async fn a_v1_operator_stop_computes_no_epoch_time_backfill() {
+        use attestor_shared::credentials_repo::CredentialRepo as _;
+        let (t, owner, operator) = operator_fixture().await;
+        let seal = dummy_seal();
+        {
+            let mut rows = t.deployments.by_seal.lock().unwrap();
+            rows.get_mut(&seal).unwrap().sandbox_id = Some("sb-op-2".into());
+        }
+        t.deployments.boot_authorizations.lock().unwrap().insert(
+            seal,
+            attestor_shared::auth::status::BootAuthorization {
+                generation: 1,
+                ticket_hash: [0x55; 32],
+                ticket_issued_at: Some(Utc::now().timestamp()),
+                enabled: false,
+                started_at: 0,
+                owner: Some(owner),
+                sandbox_id: Some("sb-op-2".into()),
+                container_pubkey: None,
+                operator: Some(operator),
+                operator_version: Some(1),
+            },
+        );
+        t.ctx.credentials.set_epoch(seal, 5).await.unwrap();
+        t.deployments
+            .set_container_stage(seal, StageStatus::Confirmed { at: Utc::now() })
+            .await
+            .unwrap();
+        set_provider_state(&t, Some("running"), Some("running"));
+        run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: operator_envelope(&t, "stop", "sb-op-2", 1),
+                delegation: None,
+            },
+        )
+        .await
+        .expect("a v1 operator job reads no ownership epoch time");
+        assert_eq!(t.sandbox.stop_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn an_operator_stop_uses_the_envelope_as_today() {
         let (t, owner, operator) = operator_fixture().await;
         let seal = dummy_seal();

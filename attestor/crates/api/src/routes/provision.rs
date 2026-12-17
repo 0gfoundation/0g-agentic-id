@@ -1119,6 +1119,18 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_provision_survives_a_transfer_block_read_failure() {
+        let (state, repo, seal) = setup(None).await;
+        state.credentials.set_epoch(seal, 5).await.unwrap();
+        let before = Utc::now().timestamp();
+        let resp = call(&state, first(&repo, seal).await).await.unwrap();
+        assert!(
+            resp.owner_since >= before,
+            "owner_since is the current time when the block read fails"
+        );
+    }
+
+    #[tokio::test]
     async fn first_boot_records_the_certificate_and_later_boots_need_none() {
         let (state, repo, seal) = setup(None).await;
         assert!(certificate_required(&state, seal).await);
