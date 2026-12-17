@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/delegation"
+	"seal-verify/internal/eip712"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/opgrant"
 )
@@ -77,9 +78,9 @@ func (s *Server) verifyDelegation(w http.ResponseWriter, r *http.Request, tag, s
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return signedBy{}, false
 	}
-	sig, err := hex.DecodeString(strings.TrimPrefix(sigHex, "0x"))
-	if err != nil || len(sig) != 65 {
-		http.Error(w, "X-Delegation-Signature must be 0x + 65-byte hex", http.StatusBadRequest)
+	sig, err := eip712.DecodeSignature(sigHex)
+	if err != nil {
+		http.Error(w, "X-Delegation-Signature must be 0x + 65-byte hex with recovery id 27/28 or 0/1", http.StatusBadRequest)
 		return signedBy{}, false
 	}
 	domain := s.delegationDomain()
