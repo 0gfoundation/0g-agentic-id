@@ -448,6 +448,12 @@ pub async fn handle_pending(
             }
             out
         };
+        let mut rows: Vec<Deployment> = Vec::new();
+        for d in rows {
+            if live_owner(&state, &d).await.ok() == Some(record.owner) {
+                rows.push(d);
+            }
+        }
         if !rows.is_empty() {
             state
                 .delegations
@@ -734,7 +740,7 @@ pub(crate) mod tests {
         pub(crate) owner: PrivateKeySigner,
         pub(crate) agent_seal: PrivateKeySigner,
         pub(crate) seal_id: SealId,
-        chain: Arc<MockChain>,
+        pub(crate) chain: Arc<MockChain>,
         pub(crate) creds: Arc<InMemoryCredentialRepo>,
         pub(crate) sent: Arc<RecordingNotifier>,
     }
@@ -1469,6 +1475,34 @@ mod record_tests {
         .expect("a session holder reads the pending counts");
         assert_eq!(out.0[0]["seal_id"], serde_json::json!(s.seal_id));
         assert_eq!(out.0[0]["pending"], 2);
+    }
+
+    #[tokio::test]
+    async fn a_self_signed_record_listing_a_foreign_seal_reads_no_pending_counts() {
+        let s = setup();
+        let victim = PrivateKeySigner::random();
+        s.chain.set_owner_of(victim.address());
+        s.creds.set_pending(s.seal_id, 4).await.unwrap();
+        let attacker = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let mut rec = record(
+            &attacker,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        rec.agents = vec![format!("{:#x}", s.seal_id)];
+        let msg = pending_message(attacker.address(), Utc::now().timestamp());
+        let out = handle_pending(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &rec, &attacker),
+        )
+        .await
+        .expect("the listing answers");
+        assert!(
+            out.0.as_array().unwrap().is_empty(),
+            "an agent whose live owner is not the record's owner has no count for the holder"
+        );
     }
 
     #[tokio::test]
