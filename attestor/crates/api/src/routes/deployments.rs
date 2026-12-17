@@ -174,6 +174,32 @@ pub async fn handle(
             })?;
             {
                 let signer = verify_deployments_auth(&state, &headers, account)?;
+                if signer == account {
+                    let rows = state.deployments.list_by_owner(account).await?;
+                    let slim = matches!(p.slim.as_deref(), Some("1" | "true"));
+                    let releases = releases::load(&state.cfg.releases_file);
+                    let now = Utc::now();
+                    let dtos: Vec<OwnerDeployment> = rows
+                        .into_iter()
+                        .map(|d| {
+                            let migrate = d
+                                .container_record
+                                .as_ref()
+                                .and_then(|r| releases::migration_for(&releases, r.image_hash, now));
+                            OwnerDeployment {
+                                migrate,
+                                ..OwnerDeployment::from(d)
+                            }
+                        })
+                        .map(|mut d| {
+                            d.agent_card = slim_card(d.agent_card, slim);
+                            d
+                        })
+                        .collect();
+                    return Ok(Json(serde_json::to_value(dtos).map_err(|e| {
+                        anyhow::anyhow!("serialize owner deployments: {e}")
+                    })?));
+                }
                 if let Some(presented) = super::lifecycle_auth::presented_delegation(&headers)? {
                     let rows = delegation_scoped_rows(&state, &presented, account, signer).await?;
                     let slim = matches!(p.slim.as_deref(), Some("1" | "true"));
@@ -189,34 +215,8 @@ pub async fn handle(
                         anyhow::anyhow!("serialize owner deployments: {e}")
                     })?));
                 }
-                if signer != account {
-                    return Err(ApiError::unauthorized("signer is not the owner"));
-                }
+                return Err(ApiError::unauthorized("signer is not the owner"));
             }
-            let rows = state.deployments.list_by_owner(account).await?;
-            let slim = matches!(p.slim.as_deref(), Some("1" | "true"));
-            let releases = releases::load(&state.cfg.releases_file);
-            let now = Utc::now();
-            let dtos: Vec<OwnerDeployment> = rows
-                .into_iter()
-                .map(|d| {
-                    let migrate = d
-                        .container_record
-                        .as_ref()
-                        .and_then(|r| releases::migration_for(&releases, r.image_hash, now));
-                    OwnerDeployment {
-                        migrate,
-                        ..OwnerDeployment::from(d)
-                    }
-                })
-                .map(|mut d| {
-                    d.agent_card = slim_card(d.agent_card, slim);
-                    d
-                })
-                .collect();
-            Ok(Json(serde_json::to_value(dtos).map_err(|e| {
-                anyhow::anyhow!("serialize owner deployments: {e}")
-            })?))
         }
         None => {
             let rows = state.deployments.list_all().await?;

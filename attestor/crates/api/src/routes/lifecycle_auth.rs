@@ -186,7 +186,21 @@ pub(super) async fn authorize_runtime_lifecycle(
     permission: LifecyclePermission,
     headers: &HeaderMap,
 ) -> ApiResult<RuntimePrincipal> {
-    let presented = presented_delegation(headers)?;
+    attestor_shared::sandbox::verify_envelope(envelope, state.crypto.as_ref())
+        .map_err(|e| ApiError::unauthorized(format!("envelope: {e}")))?;
+    let live = match d.agent_id {
+        Some(agent_id) => state
+            .chain
+            .owner_of(agent_id)
+            .await
+            .map_err(|e| ApiError::unavailable(format!("owner_of: {e}")))?,
+        None => d.owner,
+    };
+    let presented = if envelope.wallet_address == live {
+        None
+    } else {
+        presented_delegation(headers)?
+    };
     let record_owner_since = match &presented {
         Some(p) => {
             presented_authorized(state, p, envelope.wallet_address, None, start_stop(permission))

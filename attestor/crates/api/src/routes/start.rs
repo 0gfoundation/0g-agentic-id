@@ -86,9 +86,9 @@ pub async fn handle(
     let principal =
         authorize_runtime_lifecycle(&state, &d, &req.sandbox_envelope, permission, &headers)
             .await?;
-    if action == "start"
-        && super::lifecycle_auth::presented_delegation(&headers)?.is_some()
-    {
+    let delegated = principal.actor != principal.owner
+        && super::lifecycle_auth::presented_delegation(&headers)?.is_some();
+    if action == "start" && delegated {
         check_sandbox_grant(&state, &principal, "start").await?;
     }
     if action == "create" {
@@ -141,8 +141,11 @@ pub async fn handle(
             attestor_shared::auth::status::NOT_RESUMABLE,
         ));
     }
-    let delegation_id =
-        super::lifecycle_auth::presented_delegation(&headers)?.map(|p| p.record.id);
+    let delegation_id = if delegated {
+        super::lifecycle_auth::presented_delegation(&headers)?.map(|p| p.record.id)
+    } else {
+        None
+    };
     let payload = if action == "start" {
         JobPayload::SandboxStart {
             seal_id: req.seal_id,

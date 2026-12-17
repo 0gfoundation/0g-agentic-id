@@ -395,7 +395,11 @@ pub async fn handle_pending(
         parse_pending_message(&msg).map_err(|e| ApiError::bad_request(e.to_string()))?;
     fresh(ts)?;
     let signer = signer_of(&state, &msg, &sig).await?;
-    let presented = super::lifecycle_auth::presented_delegation(&headers)?;
+    let presented = if signer == account {
+        None
+    } else {
+        super::lifecycle_auth::presented_delegation(&headers)?
+    };
     if presented.is_none() && signer != account {
         return Err(ApiError::unauthorized(
             "signer does not match the owner in X-Auth-Message",
