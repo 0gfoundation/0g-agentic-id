@@ -874,6 +874,10 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            err.code, "owner_has_no_deployment",
+            "the SDK keeps a first-time owner's login when it sees this code"
+        );
     }
 
     #[tokio::test]
