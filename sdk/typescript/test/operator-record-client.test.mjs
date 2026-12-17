@@ -47,7 +47,7 @@ async function recordRefusal(headers, body, permission, sealId) {
   return verdict.allow ? null : verdict.refusal;
 }
 
-const deployment = (seal, agentBase) => ({
+const deployment = (seal, agentBase, { settingsVersion = 2, sandboxId = `sbx-${seal.slice(-2)}` } = {}) => ({
   seal_id: seal,
   agent_seal_addr: AGENT_SEAL.address.toLowerCase(),
   owner: OWNER.address.toLowerCase(),
@@ -58,14 +58,14 @@ const deployment = (seal, agentBase) => ({
   storage_stage: { state: 'done' },
   mint_stage: { state: 'done' },
   container_stage: { state: 'done' },
-  sandbox_id: `sbx-${seal.slice(-2)}`,
+  sandbox_id: sandboxId,
   provisioned_at: '2025-12-16T02:26:40Z',
-  settings_version: 2,
+  settings_version: settingsVersion,
 });
 
 const LIFECYCLE_PERMISSION = { '/start': 'start', '/stop': 'stop', '/reset': 'recreate', '/retry': 'retry' };
 
-async function mockAttestor({ grant = true, agentBase = 'http://127.0.0.1:1' } = {}) {
+async function mockAttestor({ grant = true, agentBase = 'http://127.0.0.1:1', settingsVersion = 2, sandboxId } = {}) {
   const seen = [];
   const server = createServer((req, res) => {
     const chunks = [];
@@ -90,7 +90,7 @@ async function mockAttestor({ grant = true, agentBase = 'http://127.0.0.1:1' } =
       if (req.method === 'GET' && url.pathname.startsWith('/deployment/')) {
         const seal = url.pathname.slice('/deployment/'.length);
         if (seal !== SEAL && seal !== OTHER_SEAL) return json(404, { error: { code: 'not_found', message: 'deployment not found' } });
-        return json(200, deployment(seal, agentBase));
+        return json(200, deployment(seal, agentBase, { settingsVersion, ...(sandboxId === undefined ? {} : { sandboxId }) }));
       }
       if (req.method === 'GET' && url.pathname === '/deployments') {
         if (!(await admits('status'))) return;
@@ -348,6 +348,53 @@ test('a login alone is as before: reset is refused for want of the recreate perm
     const list = s.seen.find((r) => r.url.startsWith('/deployments?owner='));
     assert.equal(await signedBy(list.headers, list.body), getAddress(HOLDER.address));
     assert.ok(list.headers['x-delegation-record'] && list.headers['x-delegation-signature']);
+  } finally {
+    s.server.close();
+  }
+});
+
+test('a record never creates a sandbox: a first start or a reset is refused before anything is written or signed', async () => {
+  const s = await mockAttestor({ settingsVersion: 0, sandboxId: null });
+  try {
+    const ag = agAt(s.port, await issued('operator', TABLE.delegations.operator_allowed));
+    const wallet = (e) => e.name === 'OwnerWalletRequiredError' && e.code === 'owner_wallet_required' && e.message === "a first start or a recreate is signed by the owner's wallet";
+    await assert.rejects(ag.agent.reset(SEAL), wallet);
+    await assert.rejects(ag.agent.start(SEAL), wallet);
+    assert.ok(s.seen.length > 0, 'the agent was looked up');
+    assert.ok(s.seen.every((c) => c.method === 'GET'), 'nothing was posted');
+  } finally {
+    s.server.close();
+  }
+});
+
+test('a record without the settings permission refuses a start that would seed the default settings first, naming the agent', async () => {
+  const s = await mockAttestor({ settingsVersion: 0 });
+  try {
+    const ag = agAt(s.port, await issued('operator', ['start']));
+    await assert.rejects(
+      ag.agent.start(SEAL, 'sbx-5e'),
+      (e) => e.name === 'MissingPermissionError' && e.code === 'missing_permission' && e.permission === 'settings' &&
+        e.message === `start: agent ${SEAL} has no settings document; the owner writes its settings first`,
+    );
+    assert.ok(s.seen.every((c) => c.method === 'GET'), 'nothing was posted');
+  } finally {
+    s.server.close();
+  }
+});
+
+test('a record with the settings permission seeds the default settings first, then starts the agent, both under the record', async () => {
+  const s = await mockAttestor({ settingsVersion: 0 });
+  try {
+    const ag = agAt(s.port, await issued('operator', ['start', 'settings']));
+    await ag.agent.start(SEAL, 'sbx-5e');
+    const posts = s.seen.filter((c) => c.method === 'POST');
+    assert.deepEqual(posts.map((c) => `${c.method} ${c.url}`), ['POST /settings', 'POST /start']);
+    assert.equal(posts[0].body, `{"seal_id":"${SEAL.toLowerCase()}","base_version":0,"settings":{"provider":"0g-compute","model":"0gm-1.0-35b-a3b"}}`);
+    assert.equal(JSON.parse(Buffer.from(JSON.parse(posts[1].body).sandbox_envelope.signed_message_b64, 'base64').toString('utf8')).action, 'start');
+    for (const call of posts) {
+      assert.equal(await signedBy(call.headers, call.body), getAddress(HOLDER.address));
+      assert.ok(call.headers['x-delegation-record'] && call.headers['x-delegation-signature']);
+    }
   } finally {
     s.server.close();
   }
