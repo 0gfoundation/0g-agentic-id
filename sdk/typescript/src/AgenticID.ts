@@ -1100,11 +1100,33 @@ export class AgentApi {
     try {
       card = (await (await fetch(uri)).json()) as Record<string, unknown>;
     } catch (e) {
-      throw new Error(`agent ${agentId}: fetch AgentCard (${uri}) failed: ${(e as Error).message}`);
+      const viaAttestor = await this.provenAttestorUrl(agentId).catch((err: unknown) => (err instanceof Error ? err : new Error(String(err))));
+      if (typeof viaAttestor === 'string') return viaAttestor;
+      throw new Error(`agent ${agentId}: fetch AgentCard (${uri}) failed: ${(e as Error).message}; the attestor's URL did not prove itself either: ${viaAttestor.message}`);
     }
     const cardUrl = typeof card.url === 'string' ? card.url : '';
     if (!cardUrl) throw new Error(`agent ${agentId}: AgentCard has no serve url (not running)`);
     return new URL(cardUrl).origin;
+  }
+
+  private async provenAttestorUrl(agentId: bigint): Promise<string> {
+    if (!this.ctx.attestorUrl) throw new Error('no attestor configured');
+    const sealId = await this.id.getSealId(agentId);
+    const r = await fetch(`${this.attestorBase()}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) });
+    if (!r.ok) throw new Error(`/deployment/${sealId}: HTTP ${r.status}`);
+    const row = (await r.json()) as { url?: string; agent_card?: { url?: string } };
+    const raw = row.url ?? row.agent_card?.url;
+    if (!raw) throw new Error('the attestor lists no serve url (not running)');
+    const origin = new URL(raw).origin;
+    const res = await fetch(`${origin}/hello`, { signal: AbortSignal.timeout(10_000) });
+    const proof = proofFromResponse(res);
+    if (!proof) throw new Error(`${origin}/hello carried no X-Agent-Proof`);
+    if (proof.agentId !== agentId) throw new Error(`${origin}/hello is signed as agent ${proof.agentId}, not ${agentId}`);
+    const verdict = await new ServeSession(this.ctx).verifyProof(proof);
+    if (!verdict.signerMatches || !verdict.notExpired) {
+      throw new Error(`${origin}/hello is not signed by agent ${agentId}'s on-chain agentSeal: ${verdict.reasons.join('; ')}`);
+    }
+    return origin;
   }
 
   /**
