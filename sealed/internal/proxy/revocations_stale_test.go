@@ -350,3 +350,44 @@ func TestStaleRecordRequestCountsOnlyOnceTheRecordIsSigned(t *testing.T) {
 	}
 	waitFor(t, "the pull the signed record starts", func() bool { return pulls() >= 1 })
 }
+
+func TestRevocationPullTakesTheOwnerFromTheLiveResolver(t *testing.T) {
+	k := newDelegationKeys(t)
+	k.permissions = delegation.SessionPreset
+	s, sealID := delegationServer(t, "")
+	s.SetDelegationState(filepath.Join(t.TempDir(), "delegation-revocations.json"))
+	var asked string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/delegations/revoked" {
+			http.NotFound(w, r)
+			return
+		}
+		asked = r.URL.Query().Get("owner")
+		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": []string{}, "session_cutoff": 0, "as_of": time.Now().Unix()})
+	}))
+	t.Cleanup(ts.Close)
+	t.Setenv("ATTESTOR_ALLOW_UNPINNED_DEV", "true")
+	record := func() (*httptest.ResponseRecorder, bool) {
+		r := k.delegationRequest("0GSealLog", sealID, holderSigner(k.holderKey))
+		r.Header.Set(DelegationSignatureHeader, k.ownerSignature(s.delegationDomain()))
+		w := httptest.NewRecorder()
+		_, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, k.owner, "")
+		return w, ok
+	}
+
+	s.SetLiveOwner(func(context.Context) (string, error) { return "", errOwnerLookup })
+	s.RefreshDelegationState(context.Background(), ts.URL)
+	if asked != "" || !s.delegationsStale() {
+		t.Fatalf("while the owner is unknown the pull must neither ask the attestor (asked %q) nor count as a pull (stale=%v)", asked, s.delegationsStale())
+	}
+
+	s.SetLiveOwner(func(context.Context) (string, error) { return k.owner, nil })
+	s.RefreshDelegationState(context.Background(), ts.URL)
+	if asked != k.owner {
+		t.Fatalf("the pull asked for owner %q, want the live owner %q", asked, k.owner)
+	}
+	w, ok := record()
+	if !ok {
+		t.Fatalf("a record request after the owner lookup recovers and the next pull succeeds: got HTTP %d: %s", w.Code, w.Body.String())
+	}
+}

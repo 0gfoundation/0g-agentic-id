@@ -186,8 +186,12 @@ func (s *Server) RefreshDelegationState(ctx context.Context, attestorURL string)
 	}
 	defer s.delegationPullMu.Unlock()
 	rs := s.revocationsForDelegation()
-	_, _, _, owner, _ := s.agent.Snapshot()
-	if rs == nil || owner == "" {
+	if rs == nil {
+		return
+	}
+	_, _, _, cached, _ := s.agent.Snapshot()
+	owner, known := s.resolveOwner(ctx, cached)
+	if !known {
 		return
 	}
 	since := rs.lastFetch()
