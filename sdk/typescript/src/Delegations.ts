@@ -9,6 +9,7 @@ export const SESSION_MAX_SECONDS = 604800;
 export const ISSUED_AT_MAX_FUTURE_SECONDS = 300;
 export const RECORD_TIMESTAMP_MAX = 9007199254740991;
 export const SESSION_PRESET = ['status', 'session', 'logs', 'settings', 'credentials', 'merge', 'start', 'stop'] as const;
+export const OPERATOR_ALLOWED = ['start', 'stop', 'status', 'session', 'logs', 'settings', 'merge'] as const;
 
 export interface DelegationRecord {
   owner: Address;
@@ -121,9 +122,11 @@ export const DELEGATION_REFUSALS = [
   'agent_out_of_scope',
   'unknown_permission',
   'outside_session_preset',
+  'outside_operator_set',
   'session_expires_beyond_seven_days',
   'issued_in_future',
   'owner_not_live_owner',
+  'issued_before_owner',
   'signer_not_holder',
   'expired',
   'revoked',
@@ -199,10 +202,14 @@ export function checkDelegationRules(
   agentSealId: Hash,
   agentSeal: Address,
   liveOwner: Address,
+  ownerSince: number,
   permission: string,
   now: number,
   revoked: (id: Hash) => boolean,
 ): DelegationVerdict {
+  if (!Number.isSafeInteger(ownerSince) || ownerSince < 0) {
+    throw new RangeError('ownerSince must be unix seconds, 0 when the agent was never transferred');
+  }
   if (!wellFormed(record)) return { allow: false, refusal: 'malformed_record' };
   if (getAddress(record.holder) === getAddress(agentSeal)) return { allow: false, refusal: 'holder_is_agent_seal' };
   const kind = record.kind;
@@ -217,11 +224,15 @@ export function checkDelegationRules(
   if (kind === 'session' && !record.permissions.every((p) => (SESSION_PRESET as readonly string[]).includes(p))) {
     return { allow: false, refusal: 'outside_session_preset' };
   }
+  if (kind === 'operator' && !record.permissions.every((p) => (OPERATOR_ALLOWED as readonly string[]).includes(p))) {
+    return { allow: false, refusal: 'outside_operator_set' };
+  }
   if (kind === 'session' && (record.expires_at === 0 || record.expires_at > record.issued_at + SESSION_MAX_SECONDS)) {
     return { allow: false, refusal: 'session_expires_beyond_seven_days' };
   }
   if (record.issued_at > now + ISSUED_AT_MAX_FUTURE_SECONDS) return { allow: false, refusal: 'issued_in_future' };
   if (getAddress(record.owner) !== getAddress(liveOwner)) return { allow: false, refusal: 'owner_not_live_owner' };
+  if (record.issued_at < ownerSince) return { allow: false, refusal: 'issued_before_owner' };
   if (getAddress(signer) !== getAddress(record.holder)) return { allow: false, refusal: 'signer_not_holder' };
   if (record.expires_at !== 0 && record.expires_at <= now) return { allow: false, refusal: 'expired' };
   if (revoked(record.id)) return { allow: false, refusal: 'revoked' };
@@ -237,13 +248,17 @@ export async function checkDelegation(
   agentSealId: Hash,
   agentSeal: Address,
   liveOwner: Address,
+  ownerSince: number,
   permission: string,
   now: number,
   revoked: (id: Hash) => boolean,
 ): Promise<DelegationVerdict> {
+  if (!Number.isSafeInteger(ownerSince) || ownerSince < 0) {
+    throw new RangeError('ownerSince must be unix seconds, 0 when the agent was never transferred');
+  }
   const verified = await verifyDelegationSignature(record, signature, domain);
   if (!verified.allow) return verified;
-  return checkDelegationRules(record, signer, agentSealId, agentSeal, liveOwner, permission, now, revoked);
+  return checkDelegationRules(record, signer, agentSealId, agentSeal, liveOwner, ownerSince, permission, now, revoked);
 }
 
 export interface OperatorGrantB64 {

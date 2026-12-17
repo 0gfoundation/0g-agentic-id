@@ -48,7 +48,7 @@ test('a login record passes the PR 1 check and carries a wallet signature', asyn
   assert.ok(record.expires_at > record.issued_at && record.expires_at <= record.issued_at + SESSION_MAX_SECONDS);
   assert.equal(await recoverTypedDataAddress({ ...delegationTypedData(record, DOMAIN), signature: login.signature }), OWNER.address);
   const verdict = await checkDelegation(
-    record, login.signature, DOMAIN, login.holder, AGENT_SEAL_ID, AGENT_SEAL, OWNER.address, 'settings',
+    record, login.signature, DOMAIN, login.holder, AGENT_SEAL_ID, AGENT_SEAL, OWNER.address, 0, 'settings',
     now, () => false,
   );
   assert.deepEqual(verdict, { allow: true });

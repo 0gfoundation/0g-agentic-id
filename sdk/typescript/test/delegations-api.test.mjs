@@ -188,8 +188,8 @@ test("the shared vectors' in-scope and out-of-scope seal ids decide agent scope"
     id: '0x' + '44'.repeat(32),
   };
   const verdicts = {
-    inScope: checkDelegationRules(base, holder, inScope, agentSeal, owner, 'status', VECTORS.now, () => false),
-    outOfScope: checkDelegationRules(base, holder, outOfScope, agentSeal, owner, 'status', VECTORS.now, () => false),
+    inScope: checkDelegationRules(base, holder, inScope, agentSeal, owner, 0, 'status', VECTORS.now, () => false),
+    outOfScope: checkDelegationRules(base, holder, outOfScope, agentSeal, owner, 0, 'status', VECTORS.now, () => false),
   };
   assert.deepEqual(verdicts.inScope, { allow: true });
   assert.deepEqual(verdicts.outOfScope, { allow: false, refusal: 'agent_out_of_scope' });
