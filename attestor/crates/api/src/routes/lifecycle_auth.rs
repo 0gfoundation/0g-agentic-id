@@ -74,6 +74,38 @@ pub(super) async fn authorize_lifecycle(
     Ok(())
 }
 
+pub(crate) async fn presented_authorized(
+    state: &AppState,
+    presented: &PresentedDelegation,
+    signer: Address,
+    owner: Option<Address>,
+    permission: Permission,
+) -> ApiResult<()> {
+    attestor_shared::auth::delegation::verify_delegation_signature(
+        &presented.record,
+        &presented.signature,
+        state.cfg.chain_id,
+        state.cfg.agentic_id_addr,
+    )
+    .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+    attestor_shared::auth::delegation::check_delegation_cheap(
+        &presented.record,
+        signer,
+        owner.unwrap_or(presented.record.owner),
+        permission.as_str(),
+        chrono::Utc::now().timestamp(),
+    )
+    .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+    Ok(())
+}
+
+fn start_stop(permission: LifecyclePermission) -> Permission {
+    match permission {
+        LifecyclePermission::Stop => Permission::Stop,
+        _ => Permission::Start,
+    }
+}
+
 pub(crate) async fn owner_since(state: &AppState, seals: &[SealId]) -> ApiResult<i64> {
     let mut latest = 0i64;
     for seal_id in seals {
@@ -121,7 +153,10 @@ pub(crate) async fn authorize_operator(
 ) -> ApiResult<DelegatedSigner> {
     let presented = presented_delegation(headers)?;
     let record_owner_since = match &presented {
-        Some(_) => owner_since(state, &[d.seal_id]).await?,
+        Some(p) => {
+            presented_authorized(state, p, signer, Some(owner), permission).await?;
+            owner_since(state, &[d.seal_id]).await?
+        }
         None => 0,
     };
     attestor_shared::auth::delegation::authorize_record(
@@ -153,7 +188,11 @@ pub(super) async fn authorize_runtime_lifecycle(
 ) -> ApiResult<RuntimePrincipal> {
     let presented = presented_delegation(headers)?;
     let record_owner_since = match &presented {
-        Some(_) => owner_since(state, &[d.seal_id]).await?,
+        Some(p) => {
+            presented_authorized(state, p, envelope.wallet_address, None, start_stop(permission))
+                .await?;
+            owner_since(state, &[d.seal_id]).await?
+        }
         None => 0,
     };
     attestor_shared::auth::operator::authorize_runtime(

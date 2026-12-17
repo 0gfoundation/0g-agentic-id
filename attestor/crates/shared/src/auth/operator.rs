@@ -400,6 +400,17 @@ async fn authorize_runtime_inner(
                 contract,
             )
             .map_err(|r| anyhow::anyhow!("delegation: {r}"))?;
+            super::delegation::check_delegation_cheap(
+                record,
+                actor,
+                owner,
+                match permission {
+                    LifecyclePermission::Stop => super::delegation::route::STOP.as_str(),
+                    _ => super::delegation::route::START.as_str(),
+                },
+                chrono::Utc::now().timestamp(),
+            )
+            .map_err(|r| anyhow::anyhow!("delegation: {r}"))?;
             let revoked = delegations
                 .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
                 .await

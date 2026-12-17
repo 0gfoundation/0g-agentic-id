@@ -340,16 +340,31 @@ fn strict_seal_id(value: &str) -> Option<B256> {
     Some(B256::from(out))
 }
 
+pub const MAX_RECORD_AGENTS: usize = 64;
+
 impl DelegationWire {
     pub fn parse_strict(bytes: &[u8]) -> Result<Self, MalformedDelegation> {
         let wire: DelegationWire =
             serde_json::from_slice(bytes).map_err(|e| MalformedDelegation(e.to_string()))?;
+        let mut seen: Vec<B256> = Vec::with_capacity(wire.agents.len());
         for agent in &wire.agents {
-            if strict_seal_id(agent).is_none() {
+            let Some(id) = strict_seal_id(agent) else {
                 return Err(MalformedDelegation(format!(
                     "agents: {agent:?} is not \"0x\" followed by 32 bytes of hex"
                 )));
+            };
+            if seen.contains(&id) {
+                return Err(MalformedDelegation(format!(
+                    "agents: {agent:?} is listed more than once"
+                )));
             }
+            seen.push(id);
+        }
+        if wire.agents.len() > MAX_RECORD_AGENTS {
+            return Err(MalformedDelegation(format!(
+                "agents: a record lists at most {MAX_RECORD_AGENTS}, got {}",
+                wire.agents.len()
+            )));
         }
         if wire.expires_at < 0
             || wire.issued_at <= 0
@@ -480,6 +495,71 @@ pub fn verify_delegation_signature(
         .map_err(|_| DelegationRefusal::NotOwnerSigned)?;
     if recovered != record.owner {
         return Err(DelegationRefusal::NotOwnerSigned);
+    }
+    Ok(())
+}
+
+pub fn check_delegation_cheap(
+    record: &DelegationWire,
+    signer: Address,
+    owner: Address,
+    permission: &str,
+    now: i64,
+) -> Result<(), DelegationRefusal> {
+    if record.kind != KIND_SESSION && record.kind != KIND_OPERATOR {
+        return Err(DelegationRefusal::UnknownKind);
+    }
+    if record.kind == KIND_OPERATOR && record.agents.is_empty() {
+        return Err(DelegationRefusal::EmptyAgentsOperator);
+    }
+    if !record
+        .permissions
+        .iter()
+        .all(|p| Permission::from_name(p).is_some())
+        || Permission::from_name(permission).is_none()
+    {
+        return Err(DelegationRefusal::UnknownPermission);
+    }
+    if record.kind == KIND_SESSION {
+        let preset: std::collections::BTreeSet<String> = SESSION_PRESET
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
+        if !record.permissions.iter().all(|p| preset.contains(p)) {
+            return Err(DelegationRefusal::OutsideSessionPreset);
+        }
+        if record.expires_at == 0
+            || record
+                .issued_at
+                .checked_add(SESSION_MAX_SECONDS)
+                .is_none_or(|limit| record.expires_at > limit)
+        {
+            return Err(DelegationRefusal::SessionExpiresBeyondSevenDays);
+        }
+    }
+    if record.kind == KIND_OPERATOR {
+        let allowed: std::collections::BTreeSet<String> = OPERATOR_ALLOWED
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
+        if !record.permissions.iter().all(|p| allowed.contains(p)) {
+            return Err(DelegationRefusal::OutsideOperatorSet);
+        }
+    }
+    if record.issued_at > now.saturating_add(ISSUED_AT_MAX_FUTURE_SECONDS) {
+        return Err(DelegationRefusal::IssuedInFuture);
+    }
+    if record.owner != owner {
+        return Err(DelegationRefusal::OwnerNotLiveOwner);
+    }
+    if signer != record.holder {
+        return Err(DelegationRefusal::SignerNotHolder);
+    }
+    if record.expires_at != 0 && record.expires_at <= now {
+        return Err(DelegationRefusal::Expired);
+    }
+    if !record.permissions.iter().any(|p| p == permission) {
+        return Err(DelegationRefusal::MissingPermission);
     }
     Ok(())
 }

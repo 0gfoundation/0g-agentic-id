@@ -415,6 +415,14 @@ pub async fn handle_pending(
             state.cfg.agentic_id_addr,
         )
         .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+        attestor_shared::auth::delegation::check_delegation_cheap(
+            record,
+            signer,
+            record.owner,
+            route::CREDENTIALS.as_str(),
+            chrono::Utc::now().timestamp(),
+        )
+        .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
         let revoked = state
             .delegations
             .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
@@ -442,30 +450,35 @@ pub async fn handle_pending(
             }
             out
         };
+        let seals: Vec<SealId> = rows.iter().map(|d| d.seal_id).collect();
+        let mut pending_rows = state.credentials.pending_counts(&seals).await?;
+        pending_rows.retain(|p| p.pending > 0);
         let mut scoped: Vec<Deployment> = Vec::new();
-        for d in rows {
-            if live_owner(&state, &d).await.ok() == Some(record.owner) {
-                scoped.push(d);
+        for p in &pending_rows {
+            let Some(d) = rows.iter().find(|d| d.seal_id == p.seal_id) else {
+                continue;
+            };
+            if live_owner(&state, d).await.ok() == Some(record.owner) {
+                scoped.push(d.clone());
             }
         }
-        let rows = scoped;
-        if !rows.is_empty() {
+        if !scoped.is_empty() {
             state
                 .delegations
                 .record_seen(record, &presented.signature, chrono::Utc::now())
                 .await?;
         }
-        let seals: Vec<SealId> = rows.iter().map(|d| d.seal_id).collect();
-        let mut out = Vec::new();
-        for p in state.credentials.pending_counts(&seals).await? {
-            let Some(d) = rows.iter().find(|d| d.seal_id == p.seal_id) else {
-                continue;
-            };
-            out.push(json!({
-                "seal_id": p.seal_id, "agent_id": d.agent_id.map(|a| a.to_string()),
-                "pending": p.pending, "updated_at": p.updated_at,
-            }));
-        }
+        let out: Vec<serde_json::Value> = pending_rows
+            .iter()
+            .filter(|p| scoped.iter().any(|d| d.seal_id == p.seal_id))
+            .map(|p| {
+                let d = scoped.iter().find(|d| d.seal_id == p.seal_id).expect("scoped row");
+                json!({
+                    "seal_id": p.seal_id, "agent_id": d.agent_id.map(|a| a.to_string()),
+                    "pending": p.pending, "updated_at": p.updated_at,
+                })
+            })
+            .collect();
         return Ok(Json(json!(out)));
     }
     let rows: Vec<Deployment> = state.deployments.list_by_owner(account).await?;
@@ -528,6 +541,14 @@ pub async fn handle_notify_get(
                 "the record's owner is not the queried owner",
             ));
         }
+        attestor_shared::auth::delegation::check_delegation_cheap(
+            record,
+            signer_of(&state, &msg, &sig).await?,
+            owner,
+            attestor_shared::auth::delegation::route::DEPLOYMENTS.as_str(),
+            chrono::Utc::now().timestamp(),
+        )
+        .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
         let revoked = state
             .delegations
             .is_revoked(record.owner, &record.kind, record.issued_at, record.id)

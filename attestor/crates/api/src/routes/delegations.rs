@@ -256,6 +256,14 @@ async fn authorize_listing(state: &AppState, headers: &HeaderMap, owner: Address
         state.cfg.agentic_id_addr,
     )
     .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+    attestor_shared::auth::delegation::check_delegation_cheap(
+        record,
+        signer,
+        owner,
+        "status",
+        now_unix(),
+    )
+    .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
     let revoked = state
         .delegations
         .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
