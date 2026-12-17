@@ -745,6 +745,11 @@ mod tests {
                 hex::decode(case["signature"].as_str().expect("the signature").trim_start_matches("0x")).unwrap(),
             ),
         };
+        assert_eq!(
+            case["expiresAt"].as_i64(),
+            Some(case["nowSec"].as_i64().expect("nowSec") + 180),
+            "the SDK signs an envelope fresh for three minutes"
+        );
         let body = case["body"].as_str().expect("the body").to_string();
         let (status, _) = grant(
             State(state),
