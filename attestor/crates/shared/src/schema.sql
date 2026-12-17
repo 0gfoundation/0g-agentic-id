@@ -448,8 +448,19 @@ CREATE TABLE IF NOT EXISTS delegation_records (
     revoked_at timestamptz,
     PRIMARY KEY (owner, id)
 );
-ALTER TABLE delegation_records DROP CONSTRAINT IF EXISTS delegation_records_pkey;
-ALTER TABLE delegation_records ADD PRIMARY KEY (owner, id);
+DO $$
+DECLARE
+    pk_cols text[];
+BEGIN
+    SELECT array_agg(a.attname ORDER BY a.attname) INTO pk_cols
+      FROM pg_index i
+      JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
+     WHERE i.indrelid = 'delegation_records'::regclass AND i.indisprimary;
+    IF pk_cols IS DISTINCT FROM ARRAY['owner', 'id'] THEN
+        ALTER TABLE delegation_records DROP CONSTRAINT IF EXISTS delegation_records_pkey;
+        ALTER TABLE delegation_records ADD PRIMARY KEY (owner, id);
+    END IF;
+END $$;
 UPDATE delegation_records
    SET holder = '0x0000000000000000000000000000000000000000'
  WHERE holder = '0';
