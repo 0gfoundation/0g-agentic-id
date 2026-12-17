@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { getAddress, recoverMessageAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
-import { AgentDNA, AgentApi, checkDelegation, delegationTypedData, parseDelegationRecord } from '../dist/index.js';
+import { AgentDNA, AgentApi, SESSION_PRESET, checkDelegation, delegationTypedData, parseDelegationRecord } from '../dist/index.js';
 import { buildCtx } from '../dist/context.js';
 import { signServeProof } from '../dist/ServeProof.js';
 
@@ -454,4 +454,18 @@ test('the sealed tags map to the permissions of the shared table', async () => {
   const { SEALED_TAG_PERMISSIONS } = await import('../dist/index.js');
   assert.equal(typeof SEALED_TAG_PERMISSIONS, 'object');
   assert.deepEqual(SEALED_TAG_PERMISSIONS, TABLE.sealed_tags);
+});
+
+test('a model key handed to start under a login alone is refused: the set it would go into is the owner wallet\'s to sign', async () => {
+  const s = await mockAttestor();
+  try {
+    const ag = agAt(s.port, await issued('session', [...SESSION_PRESET], []));
+    await assert.rejects(
+      ag.agent.start(SEAL, { provider: 'anthropic', apiKey: 'sk-x' }),
+      (e) => e.name === 'OwnerWalletRequiredError' && e.message === "credential sets are signed by the owner's wallet",
+    );
+    assert.ok(s.seen.every((c) => c.method === 'GET'), 'nothing was posted');
+  } finally {
+    s.server.close();
+  }
 });

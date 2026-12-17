@@ -1,5 +1,4 @@
-import { getAddress, hashTypedData, isAddress, keccak256, recoverTypedDataAddress, type Address, type Hash, type Hex } from 'viem';
-import { OPERATOR_DOMAIN, isOperatorPermission, operatorPermissions } from './Operators';
+import { getAddress, hashTypedData, isAddress, recoverTypedDataAddress, type Address, type Hash, type Hex } from 'viem';
 
 export const DELEGATION_DOMAIN_NAME = 'AgenticID.Delegation';
 export const DELEGATION_DOMAIN_VERSION = '1';
@@ -9,7 +8,12 @@ export const SESSION_MAX_SECONDS = 604800;
 export const ISSUED_AT_MAX_FUTURE_SECONDS = 300;
 export const RECORD_TIMESTAMP_MAX = 9007199254740991;
 export const SESSION_PRESET = ['status', 'session', 'logs', 'settings', 'credentials', 'merge', 'start', 'stop'] as const;
+export const DELEGATION_PERMISSIONS = ['start', 'stop', 'recreate', 'retry', 'status', 'session', 'logs', 'settings', 'credentials', 'merge'] as const;
 export const OPERATOR_ALLOWED = ['start', 'stop', 'status', 'session', 'logs', 'settings', 'merge'] as const;
+
+export function isDelegationPermission(name: unknown): name is (typeof DELEGATION_PERMISSIONS)[number] {
+  return typeof name === 'string' && (DELEGATION_PERMISSIONS as readonly string[]).includes(name);
+}
 export const SEALED_TAG_PERMISSIONS: Readonly<Record<string, string>> = {
   '0GSealAuth': 'session',
   '0GSealClaim': 'session',
@@ -258,7 +262,7 @@ export function checkDelegationRules(
   if (record.agents.length > 0 && !record.agents.some((a) => a.toLowerCase() === agentSealId.toLowerCase())) {
     return { allow: false, refusal: 'agent_out_of_scope' };
   }
-  if (!record.permissions.every(isOperatorPermission) || !isOperatorPermission(permission)) {
+  if (!record.permissions.every(isDelegationPermission) || !isDelegationPermission(permission)) {
     return { allow: false, refusal: 'unknown_permission' };
   }
   if (kind === 'session' && !record.permissions.every((p) => (SESSION_PRESET as readonly string[]).includes(p))) {
@@ -301,42 +305,3 @@ export async function checkDelegation(
   return checkDelegationRules(record, signer, agentSealId, agentSeal, liveOwner, ownerSince, permission, now, revoked);
 }
 
-export interface OperatorGrantB64 {
-  signedMessageB64: string;
-}
-
-export function delegationFromOperatorGrant(
-  grant: OperatorGrantB64,
-  expect: { chainId: number; contract: Address },
-): DelegationRecord {
-  const bin = Buffer.from(grant.signedMessageB64, 'base64');
-  const bytes = new Uint8Array(bin);
-  let d: Record<string, unknown>;
-  try {
-    d = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) as Record<string, unknown>;
-  } catch {
-    throw new Error('operator grant message is not JSON');
-  }
-  if (d.domain !== OPERATOR_DOMAIN) throw new Error(`only a ${OPERATOR_DOMAIN} directive converts to a delegation record`);
-  if (d.chain_id !== expect.chainId) throw new Error('operator grant is for another chain');
-  if (typeof d.contract !== 'string' || !isAddress(d.contract) || getAddress(d.contract) !== getAddress(expect.contract)) {
-    throw new Error('operator grant is for another contract');
-  }
-  if (typeof d.operator !== 'string' || !isAddress(d.operator)) throw new Error('operator grant names no operator');
-  const permissions = operatorPermissions(d.permissions as unknown[]);
-  return {
-    owner: getAddress(d.owner as string),
-    holder: getAddress(d.operator),
-    kind: 'operator',
-    agents: [getAddressSeal(d.seal_id)],
-    permissions,
-    expires_at: d.expires_at as number,
-    issued_at: d.issued_at as number,
-    id: keccak256(bytes),
-  };
-}
-
-function getAddressSeal(value: unknown): Hash {
-  if (typeof value !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(value)) throw new Error('operator grant seal_id is not a 32-byte hex');
-  return value as Hash;
-}

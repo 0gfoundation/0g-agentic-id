@@ -6,7 +6,6 @@ import assert from 'node:assert/strict';
 import { AgentApi } from '../dist/index.js';
 
 const SEAL = `0x${'5e'.repeat(32)}`;
-const OWNER_AUTHORITY = { owner: `0x${'0e'.repeat(20)}` };
 
 /** An AgentApi whose attestor and credential set are recorded fakes. */
 function agentApi({ stored = [], failSet = false, failSetOnce = false, refuse = false, sealedTo } = {}) {
@@ -32,17 +31,12 @@ function agentApi({ stored = [], failSet = false, failSetOnce = false, refuse = 
     currentSandboxId: async () => null,
     lifecycle: async (op, p) => {
       if (refuse) throw new Error('refused by a check');
-      const key = await p.prepareModelKey?.(OWNER_AUTHORITY);
+      const key = await p.prepareModelKey?.();
       await p.beforeWrite?.();
       await key?.beforeWrite?.();
       calls.push(['lifecycle', op, { ...p, ...key }]);
     },
-    retry: async (p) => {
-      const key = await p.prepareModelKey?.(OWNER_AUTHORITY);
-      await p.beforeWrite?.();
-      await key?.beforeWrite?.();
-      calls.push(['retry', { ...p, ...key }]);
-    },
+    retry: async (p) => { await p.beforeWrite?.(); calls.push(['retry', p]); },
     setSettings: async (p) => { calls.push(['setSettings', p.settings.provider]); return { version: 2 }; },
     deploy: async (p) => { calls.push(['deploy', p.awaitCredentials]); return { seal_id: SEAL, agent_seal_addr: `0x${'a5'.repeat(20)}` }; },
   };

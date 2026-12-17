@@ -5,8 +5,6 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { recoverMessageAddress } from 'viem';
 import { AgentDNA, AttestorClient, OPERATOR_DOMAIN, OperatorConflictError, OperatorCheckpointSupersededError } from '../dist/index.js';
 
-const v1List = (allowRecreate) => (allowRecreate ? ['start', 'stop', 'recreate'] : ['start', 'stop']);
-
 const OWNER = privateKeyToAccount(`0x${'11'.repeat(32)}`); // fixture: privacy-check: allow
 const OPERATOR = privateKeyToAccount(`0x${'22'.repeat(32)}`); // fixture: privacy-check: allow
 const OTHER = privateKeyToAccount(`0x${'33'.repeat(32)}`); // fixture: privacy-check: allow
@@ -41,8 +39,7 @@ async function server(t, initial = {}) {
         const checkpoint = url.searchParams.get('checkpoint');
         operatorReads.push(checkpoint);
         const status = checkpoint === 'true' ? checkpointStatus : getStatus;
-        const permissions = state.operator === null ? [] : state.permissions ?? v1List(state.allow_recreate);
-        return status === 200 ? json(200, { ...state, permissions, grant: state.grant ?? null, checkpoint: checkpoint === 'true' ? state.checkpoint : null })
+        return status === 200 ? json(200, { ...state, checkpoint: checkpoint === 'true' ? state.checkpoint : null })
           : json(status, { code: 'operator_checkpoint_unavailable', error: 'operator lookup unavailable' });
       }
       if (req.method === 'PUT' && url.pathname === '/operator') {
@@ -52,10 +49,7 @@ async function server(t, initial = {}) {
         const document = JSON.parse(Buffer.from(body.signed_message_b64, 'base64').toString());
         Object.assign(state, {
           operator: document.operator, version: state.version + 1, expires_at: document.expires_at,
-          permissions: document.permissions, allow_recreate: document.permissions.includes('recreate'),
-          sandbox_id: null, sandbox_controller: null,
-          grant: document.operator === null ? null
-            : { version: state.version + 1, signed_message_b64: body.signed_message_b64, signature: body.signature },
+          allow_recreate: document.allow_recreate, sandbox_id: null, sandbox_controller: null,
         });
         return json(200, state);
       }
@@ -110,16 +104,11 @@ test('owner appoints and revokes an operator with domain-separated CAS signature
   const document = JSON.parse(message);
   assert.deepEqual(document, {
     domain: OPERATOR_DOMAIN, chain_id: 16602, contract: CONTRACT, seal_id: SEAL,
-    owner: OWNER.address, base_version: 4, operator: OTHER.address, permissions: ['start', 'stop', 'recreate'],
+    owner: OWNER.address, base_version: 4, operator: OTHER.address, allow_recreate: true,
     expires_at: expiry, issued_at: document.issued_at, checkpoint: CHECKPOINT,
   });
-  assert.equal(OPERATOR_DOMAIN, 'AgenticID.Operator.v2');
-  assert.deepEqual(Object.keys(document), ['domain', 'chain_id', 'contract', 'seal_id', 'owner', 'base_version', 'operator',
-    'permissions', 'expires_at', 'issued_at', 'checkpoint'], 'the field order of the signed bytes');
   assert.equal(await recoverMessageAddress({ message, signature: put.signature }), OWNER.address);
   assert.equal(updated.operator, OTHER.address);
-  assert.deepEqual(updated.permissions, ['start', 'stop', 'recreate']);
-  assert.equal(updated.allowRecreate, true);
   assert.equal(updated.version, 5);
   assert.equal(f.state.sandbox_id, null);
   assert.equal(f.state.sandbox_controller, null);
@@ -127,12 +116,10 @@ test('owner appoints and revokes an operator with domain-separated CAS signature
   const revoke = JSON.parse(Buffer.from(f.puts[1].signed_message_b64, 'base64').toString());
   assert.equal(revoke.base_version, 5);
   assert.equal(revoke.operator, null);
-  assert.deepEqual(revoke.permissions, []);
-  assert.equal('allow_recreate' in revoke, false);
+  assert.equal(revoke.allow_recreate, false);
   assert.equal(revoke.expires_at, 0);
   assert.equal(revoke.checkpoint, null);
   assert.equal(revoked.operator, null);
-  assert.deepEqual(revoked.permissions, []);
   assert.deepEqual(f.operatorReads, ['true', null, null, null], 'only appointment reads an anchor; revoke reads ordinary metadata');
   assert.equal(updated.checkpoint, null);
   assert.equal(revoked.checkpoint, null);
@@ -248,106 +235,50 @@ test('operator pays under its signature while boot authority stays bound to the 
   assert.equal(f.signed.length, 1, 'no owner settings or credential signature');
 });
 
-test('an operator holding recreate but not start creates the first sandbox with start; resuming still needs start', async (t) => {
-  const f = await server(t, { permissions: ['recreate'] });
-  const c = f.client(OPERATOR);
-  await c.lifecycle('start', { sealId: SEAL });
-  assert.equal(JSON.parse(envelope(f.posts[0]).message).action, 'create');
-  await assert.rejects(c.lifecycle('start', { sealId: SEAL, sandboxId: 'sandbox-operated' }), /does not include the start permission/);
-  await c.lifecycle('reset', { sealId: SEAL });
-  assert.equal(f.posts.length, 2);
-  const g = await server(t, { permissions: ['start', 'stop'] });
-  await g.client(OPERATOR).lifecycle('start', { sealId: SEAL });
-  await assert.rejects(g.client(OPERATOR).lifecycle('reset', { sealId: SEAL }), /does not include the recreate permission/);
-  assert.equal(g.posts.length, 1);
-});
-
-test('an operator without credentials is refused a model key before anything is signed', async (t) => {
+test('operator lifecycle refuses owner configuration options before any write or signature', async (t) => {
   const f = await server(t);
-  const ag = new AgentDNA({ attestorUrl: f.base, account: OPERATOR, addresses: { agenticID: CONTRACT } });
-  const touched = [];
-  ag.agent.credentials = {
-    get: async () => { touched.push('get'); throw new Error('needs credentials'); },
-    setModelKey: async () => { touched.push('setModelKey'); throw new Error('needs credentials'); },
-  };
-  await assert.rejects(ag.agent.start(SEAL, { apiKey: 'fixture-model-key' }), /credentials permission/);
-  await assert.rejects(ag.agent.start(SEAL, { sealedModelKey: { v: 1, provider: 'openai' } }), /credentials permission/);
-  assert.deepEqual(touched, []);
+  const c = f.client(OPERATOR);
+  let ranOwnerWrite = false;
+  for (const options of [
+    { apiKey: 'fixture-model-key' },
+    { sealedSecretEnv: 'fixture-sealed-key' },
+    { provider: 'openai' },
+    { beforeWrite: async () => { ranOwnerWrite = true; } },
+  ]) {
+    await assert.rejects(c.lifecycle('start', { sealId: SEAL, ...options }), /compute only/);
+  }
+  assert.equal(ranOwnerWrite, false);
   assert.equal(f.signed.length, 0);
   assert.equal(f.posts.length, 0);
 });
 
-test('operator lifecycle plans the model key with the operator authority it resolved', async (t) => {
-  const f = await server(t, { permissions: ['start', 'stop', 'credentials'] });
-  const seen = [];
-  await f.client(OPERATOR).lifecycle('start', { sealId: SEAL, prepareModelKey: async (authority) => {
-    seen.push(authority);
-    return { keyInCredentials: true };
+test('operator lifecycle never runs the owner-only model planning callback', async (t) => {
+  const f = await server(t);
+  let planned = false;
+  await f.client(OPERATOR).lifecycle('start', { sealId: SEAL, prepareModelKey: async () => {
+    planned = true;
+    throw new Error('owner callback must not run');
   } });
-  assert.equal(seen.length, 1);
-  assert.equal(seen[0].owner, OWNER.address);
-  assert.deepEqual(seen[0].permissions, ['start', 'stop', 'credentials']);
-  assert.deepEqual(seen[0].binding, { chain_id: 16602, contract: CONTRACT, seal_id: SEAL, operator_version: 4 });
+  assert.equal(planned, false);
   assert.deepEqual(f.posts.map((p) => p.path), ['/start']);
 });
 
-test('an operator without credentials neither reads nor writes the set; one holding credentials stores the key it is given', async (t) => {
+test('operator facade never reads or writes the owner credential set', async (t) => {
   const f = await server(t, { allow_recreate: true });
   const ag = new AgentDNA({ attestorUrl: f.base, account: OPERATOR, addresses: { agenticID: CONTRACT } });
   const readsOrWrites = [];
   ag.agent.credentials = {
-    get: async () => { readsOrWrites.push('get'); return { definitions: [] }; },
-    setModelKey: async (seal, provider, key) => { readsOrWrites.push(['setModelKey', provider, key]); return { version: 1, valueHash: '0x1' }; },
+    get: async () => { readsOrWrites.push('get'); throw new Error('owner only'); },
+    setModelKey: async () => { readsOrWrites.push('setModelKey'); throw new Error('owner only'); },
   };
   await ag.agent.start(SEAL);
   await ag.agent.reset(SEAL);
-  await ag.agent.reset(SEAL, { provider: 'openai' });
-  await ag.agent.start(SEAL, { keepStoredModelKey: true });
+  await assert.rejects(ag.agent.start(SEAL, { apiKey: 'fixture-model-key' }), /compute only/);
+  await assert.rejects(ag.agent.reset(SEAL, { sealedModelKey: { provider: 'openai' } }), /compute only/);
+  await assert.rejects(ag.agent.start(SEAL, { keepStoredModelKey: true }), /compute only/);
   assert.deepEqual(readsOrWrites, []);
-  f.state.permissions = ['start', 'stop', 'recreate', 'credentials'];
-  await ag.agent.reset(SEAL, { apiKey: 'fixture-model-key', secretEnv: 'plaintext' });
-  assert.deepEqual(readsOrWrites, [['setModelKey', '0g-compute', 'fixture-model-key']]);
-  assert.deepEqual(f.posts.map((p) => p.path), ['/start', '/reset', '/reset', '/start', '/reset']);
+  assert.deepEqual(f.posts.map((p) => p.path), ['/start', '/reset']);
   for (const post of f.posts) assert.equal(post.body.sandbox_envelope.wallet_address, OPERATOR.address);
-});
-
-test('operator lifecycle is refused before signing when the grant lacks the permission', async (t) => {
-  const f = await server(t, { sandbox_id: 'current-runtime', permissions: ['session'] });
-  const ag = new AgentDNA({ attestorUrl: f.base, account: OPERATOR, addresses: { agenticID: CONTRACT } });
-  await assert.rejects(ag.agent.start(SEAL), /start: .*does not include the start permission/);
-  await assert.rejects(ag.agent.stop(SEAL), /stop: .*does not include the stop permission/);
-  await assert.rejects(ag.agent.reset(SEAL), /reset: .*does not include the recreate permission/);
-  await assert.rejects(ag.agent.retry(SEAL), /retry: .*does not include the retry permission/);
-  assert.equal(f.signed.length, 0);
-  assert.equal(f.posts.length, 0);
-});
-
-test('an operator holding retry signs a bound create envelope for /retry, naming the NFT owner', async (t) => {
-  const f = await server(t, { permissions: ['retry'] });
-  const ag = new AgentDNA({ attestorUrl: f.base, account: OPERATOR, addresses: { agenticID: CONTRACT } });
-  await ag.agent.retry(SEAL);
-  const [post] = f.posts;
-  assert.equal(post.path, '/retry');
-  assert.equal(post.body.owner, OWNER.address);
-  const { env, message } = envelope(post);
-  assert.equal(env.wallet_address, OPERATOR.address);
-  const canonical = JSON.parse(message);
-  assert.equal(canonical.action, 'create');
-  assert.deepEqual(canonical.agentic_id, { chain_id: 16602, contract: CONTRACT, seal_id: SEAL, operator_version: 4 });
-});
-
-test('an operator holding settings seeds the default settings an owner start would', async (t) => {
-  const f = await server(t, { permissions: ['start', 'stop', 'settings'] });
-  const settingsWrites = [];
-  const c = f.client(OPERATOR);
-  c.setSettings = async (p) => { settingsWrites.push(p); return { version: 1 }; };
-  c.getSettings = async () => ({ settings: null, version: 0 });
-  await c.lifecycle('start', { sealId: SEAL });
-  assert.equal(settingsWrites.length, 1);
-  f.state.permissions = ['start', 'stop'];
-  await c.lifecycle('start', { sealId: SEAL });
-  assert.equal(settingsWrites.length, 1, 'without settings, the operator writes none');
-  assert.deepEqual(f.posts.map((p) => p.path), ['/start', '/start']);
 });
 
 test('owner pre-mint stop, reset and retry accept a non-delegated summary without a checkpoint', async (t) => {
@@ -382,7 +313,7 @@ test('owner compatibility only tolerates an absent operator endpoint, not arbitr
 test('each lifecycle call reads authority and deployment once, without caching across calls', async (t) => {
   for (const account of [OWNER, OPERATOR]) {
     for (const action of ['start', 'reset', 'stop']) {
-      const f = await server(t, { sandbox_id: 'current-runtime', settings_version: 1, allow_recreate: true });
+      const f = await server(t, { sandbox_id: 'current-runtime', settings_version: 1 });
       const ag = new AgentDNA({ attestorUrl: f.base, account, addresses: { agenticID: CONTRACT } });
       await ag.agent[action](SEAL);
       assert.equal(f.reads.filter((p) => p === '/operator').length, 1, `${account.address} ${action}: one authority read`);

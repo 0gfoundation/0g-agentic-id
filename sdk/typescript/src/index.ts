@@ -65,14 +65,8 @@ export type { IntelligentDataResult } from './AgenticIDClient';
 export { ReputationClient, MAX_ABS_FEEDBACK_VALUE } from './ReputationClient';
 export { AttestorClient, CLONE_DOMAIN, CLONE_CONTRACT_DOMAIN, DEPLOY_DOMAIN, b64encode } from './AttestorClient';
 export type { CloneParams, DeployParams, IDataInput, DeployCloneResponse } from './AttestorClient';
-export {
-  OPERATOR_DOMAIN, OPERATOR_DOMAIN_V1, OPERATOR_PERMISSIONS, OperatorConflictError, OperatorCheckpointSupersededError,
-  isOperatorPermission, operatorPermissions, v1AllowRecreate, v1OperatorPermissions, verifyOperatorGrant,
-} from './Operators';
-export type {
-  OperatorState, OperatorOptions, OperatorCheckpoint, OperatorGrantProof, OperatorPermission, RuntimeAuthority, RuntimeBinding,
-  VerifiedOperatorGrant,
-} from './Operators';
+export { OPERATOR_DOMAIN, OperatorConflictError, OperatorCheckpointSupersededError } from './Operators';
+export type { OperatorState, OperatorOptions, OperatorCheckpoint, RuntimeBinding } from './Operators';
 export {
   DELEGATION_DOMAIN_NAME,
   DELEGATION_DOMAIN_VERSION,
@@ -86,13 +80,14 @@ export {
   SESSION_MAX_SECONDS,
   SESSION_PRESET,
   OPERATOR_ALLOWED,
+  DELEGATION_PERMISSIONS,
+  isDelegationPermission,
   SEALED_TAG_PERMISSIONS,
   ISSUED_AT_MAX_FUTURE_SECONDS,
   RECORD_TIMESTAMP_MAX,
   delegationTypedData,
   delegationTypes,
   delegationDigest,
-  delegationFromOperatorGrant,
   parseDelegationRecord,
   parseDelegationRecordB64,
   delegationRecordWireB64,

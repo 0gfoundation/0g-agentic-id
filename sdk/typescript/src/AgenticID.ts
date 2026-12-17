@@ -32,11 +32,11 @@ import { AgenticIDClient, type IntelligentDataResult } from './AgenticIDClient';
 import { ReputationClient } from './ReputationClient';
 import { SandboxClient } from './SandboxClient';
 import { AttestorClient, deployProvider, type CloneParams, type DeployParams, type DeployCloneResponse } from './AttestorClient';
-import { CredentialsApi, checkModelKeyInput, type SealedModelKey } from './Credentials';
+import { CredentialsApi, CREDENTIAL_SETS_WALLET_MESSAGE, checkModelKeyInput, type SealedModelKey } from './Credentials';
 import { requestKey, requestOnly, storeAfterMint } from './legacy/modelKey';
 import { sha256Hex, type SettingsDoc } from './Settings';
 import { SecretEnvRefusedError, type SecretEnvMode } from './secretEnv';
-import { assertOperatorKeyOptions, type OperatorOptions, type OperatorState, type RuntimeAuthority } from './Operators';
+import { assertOperatorComputeOptions, type OperatorOptions, type OperatorState } from './Operators';
 import { ServeSession, captureProof, proofFromResponse, parseServeProofHeader, type TaskExchange } from './ServeSession';
 import { listedHashes, trustRegistryOf } from './TrustRegistry';
 import { mergeStatusOf, mergedRoleHashes, upstreamDigest, upstreamRecordOf, type MergeStatus, type UpstreamInfo } from './UpstreamMerge';
@@ -44,7 +44,7 @@ import { SEALED_TAG_PERMISSIONS, type DelegationRecord, type ListedDelegation } 
 import type { StoredLogin } from './DelegationLogin';
 import { agentMigrationOf, fetchReleases, type AgentMigration, type ReleaseNotice } from './Releases';
 import {
-  buildCtx, recordHeaders, requireDelegatedAgent, requireDelegatedPermission, requireWallet, requireRequestSigner,
+  buildCtx, OwnerWalletRequiredError, recordHeaders, requireDelegatedAgent, requireDelegatedPermission, requireWallet, requireRequestSigner,
   type AgenticIDConfig, type Ctx,
 } from './context';
 import { makeAgentClient, type AgentClient, type AgentServiceEntry, type AgentRoute } from './AgentClient';
@@ -190,14 +190,17 @@ export class AgentApi {
    * or is about to, so a create without one in the request is not refused;
    * the key a running container got with its own create does not count, as
    * the new container will not have it.
-   *
-   * `authority` is who signs this call. An operator stores a key only with
-   * the `credentials` permission, in its own set (refused before anything is
-   * signed otherwise); it reads only its own set, so a create is not refused
-   * for a key the owner may have stored in theirs.
    */
-  private async modelKeyPlan(sealId: Hash, opts: ModelKeyLifecycleOpts, authority: RuntimeAuthority): Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }> {
-    if (authority.binding) assertOperatorKeyOptions(opts, authority.permissions ?? []);
+  private async modelKeyPlan(sealId: Hash, opts: ModelKeyLifecycleOpts, ownerResolved = false): Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }> {
+    if (!this.ctx.walletClient && this.ctx.delegation && opts.keepStoredModelKey !== true && (opts.apiKey !== undefined || opts.sealedModelKey !== undefined)) {
+      throw new OwnerWalletRequiredError(CREDENTIAL_SETS_WALLET_MESSAGE);
+    }
+    if (!ownerResolved && await this.attestor.isRuntimeOperator(sealId)) {
+      assertOperatorComputeOptions(opts);
+      // Owner-provisioned credentials reach the runtime through /provision.
+      // The operator neither reads nor writes the owner's credential set.
+      return { keyInCredentials: true };
+    }
     const sealed = opts.sealedModelKey;
     if (sealed && opts.apiKey) throw new SecretEnvRefusedError('conflicting_inputs', 'pass apiKey or sealedModelKey, not both');
     if (sealed && opts.provider && opts.provider !== sealed.provider) {
@@ -220,7 +223,6 @@ export class AgentApi {
       return { keyInCredentials: required, beforeWrite: async () => { await this.storeModelKey(sealId, provider, key, { onWarn: opts.onWarn, required }); } };
     }
     if (provider === '0g-compute') return { keyInCredentials: false };
-    if (authority.binding) return { keyInCredentials: true };
     const cur = await this.credentials.get(sealId).catch(() => undefined);
     return { keyInCredentials: !!cur?.definitions.some((d) => d.inference?.provider === provider) };
   }
@@ -632,10 +634,8 @@ export class AgentApi {
    * gets `chat`/`chatStream` (the owner token is minted on first use and
    * re-minted on rotation, e.g. after a `reset` — you never pass or refresh a
    * token); a read-only `ag` gets a public client (`fetch`/`fetchWithProof`
-   * against `/api/*`). Being the ACTUAL owner (or its operator holding the
-   * `session` permission, which signs the same messages) is verified only
-   * when an owner op runs (chat throws for anyone else); `/hello` and
-   * `/api/*` work regardless.
+   * against `/api/*`). Being the ACTUAL owner is verified only when an owner op
+   * runs (chat throws for a non-owner); `/hello` and `/api/*` work regardless.
    *
    * With an `agentUrl`, the agentId comes from `/hello`'s proof envelope — which
    * is absent when the runtime signs nothing (no `VERIFIED_FEEDBACK_ADDR`).
@@ -1304,25 +1304,6 @@ export class AgentApi {
       .map((r) => this.normalizeDeploymentRow(r));
   }
 
-  async listOperatedDeployments(): Promise<Awaited<ReturnType<AgentApi['listDeployments']>>> {
-    const { walletClient, account } = requireRequestSigner(this.ctx);
-    const operator = account.address;
-    const message = `0GDeployments:${operator}:${Math.floor(Date.now() / 1000)}`;
-    const signature = await walletClient.signMessage({ account, message });
-    const res = await fetch(`${this.attestorBase()}/deployments?operator=${operator}&slim=1`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
-    });
-    if (!res.ok) throw new Error(`listOperatedDeployments: HTTP ${res.status}: ${await res.text()}`);
-    const rows = (await res.json()) as unknown;
-    const ownerTier = (r: unknown): r is Record<string, unknown> => !!r && typeof r === 'object'
-      && typeof (r as Record<string, unknown>).owner === 'string'
-      && !!(r as Record<string, unknown>).mint_stage && typeof (r as Record<string, unknown>).mint_stage === 'object';
-    if (!Array.isArray(rows) || !rows.every(ownerTier)) {
-      throw new Error('listOperatedDeployments: the attestor answered with public rows, not the agents this wallet operates (it predates GET /deployments?operator=)');
-    }
-    return rows.map((r) => this.normalizeDeploymentRow(r));
-  }
-
   /** Map one raw attestor deployment row to the normalized SDK shape. Shared
    *  by the public {@link AgentApi.listDeployments} and the owner-scoped
    *  {@link AgentApi.listMyDeployments}; whatever the tier omits simply
@@ -1390,20 +1371,12 @@ export class AgentApi {
     };
   }
 
-  /**
-   * Public runtime delegation: the operator, its permissions and the
-   * owner-signed grant (see OPERATORS.md). The attestor's summary; check
-   * `grant` with `verifyOperatorGrant` before relying on it.
-   */
+  /** Public runtime delegation. NFT ownership and private settings are not delegated. */
   getOperator(sealId: Hash): Promise<OperatorState> {
     return this.attestor.getOperator(sealId);
   }
 
-  /**
-   * Owner-only. Appoints `operator` with the permissions in `opts` (an explicit
-   * list, or start/stop by default). Updating a grant retires the current
-   * runtime; its controller must provision again.
-   */
+  /** Owner-only. Updating a grant retires the current runtime; its controller must provision again. */
   setOperator(sealId: Hash, operator: Address, opts: OperatorOptions = {}): Promise<OperatorState> {
     return this.attestor.setOperator(sealId, operator, opts);
   }
@@ -1413,7 +1386,7 @@ export class AgentApi {
     return this.attestor.revokeOperator(sealId, opts);
   }
 
-  /** Stop a running sandbox with its controller wallet (the owner, or the appointed, paying operator holding `stop`). */
+  /** Stop a running sandbox with its controller wallet (the owner or appointed, paying operator). */
   async stop(sealId: Hash, sandboxId?: string): Promise<void> {
     await this.attestor.lifecycle('stop', { sealId, sandboxId, resolveSandbox: !sandboxId });
   }
@@ -1433,14 +1406,13 @@ export class AgentApi {
    *    `credentials.sealModelKey` output as `sealedModelKey` instead of
    *    `apiKey`, so the key never reaches the signer at all.
    *
-   * Like {@link reset}, it first stores the default model
+   * Owner calls, like {@link reset}, first store the default model
    * (`DEFAULT_PERSONA_INFERENCE`) as the agent's settings document when it
    * has none and could boot without a model: a clone, or an agent that has
    * provisioned before (`needsDefaultSettings`). That write is one more
-   * signature, made after every check that can refuse the call; an existing
-   * document is never replaced. An operator needs `start`; it writes the
-   * default settings only with `settings`, and stores a model key only with
-   * `credentials`.
+   * owner signature, made after every check that can refuse the call; an
+   * existing document is never replaced. Operator calls do not write settings
+   * or credentials; the owner must configure the model before delegation.
    */
   start(sealId: Hash, sandboxId: string): Promise<void>;
   start(sealId: Hash, opts?: ModelKeyLifecycleOpts): Promise<void>;
@@ -1449,14 +1421,14 @@ export class AgentApi {
     return this.attestor.lifecycle('start', { sealId, resolveSandbox: true,
       provider: arg?.provider ?? arg?.sealedModelKey?.provider, sealedImage: arg?.sealedImage,
       ...requestKey(arg ?? {}), operatorOptions: arg ?? {},
-      prepareModelKey: (authority) => this.modelKeyPlan(sealId, arg ?? {}, authority) });
+      prepareModelKey: () => this.modelKeyPlan(sealId, arg ?? {}, true) });
   }
   /**
    * Reset (recreate) an agent's container, preserving its on-chain
    * identity — a fresh boot on the 0g-harness image that re-reads iData from
    * chain; an agent minted on a retired framework is converted at that boot
-   * (LEGACY(framework-migration)). An operator needs the `recreate`
-   * permission, and `credentials` to store a model key. The new
+   * (LEGACY(framework-migration)). An operator needs the owner's
+   * `allowRecreate` permission and cannot supply model or credential changes. The new
    * container takes its model key from the agent's credential set at boot:
    * a key held there needs no `apiKey`. A given `apiKey` (or
    * `sealedModelKey`) is stored there first, as for {@link start}.
@@ -1478,7 +1450,7 @@ export class AgentApi {
     return this.attestor.lifecycle('reset', { sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider,
       sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}),
       operatorOptions: opts ?? {},
-      prepareModelKey: (authority) => this.modelKeyPlan(sealId, opts ?? {}, authority) });
+      prepareModelKey: () => this.modelKeyPlan(sealId, opts ?? {}, true) });
   }
 
   /**
@@ -1487,10 +1459,9 @@ export class AgentApi {
    * means it has never been configured; `version: 0` then, which is exactly
    * the `baseVersion` a first write takes.
    *
-   * SIGNED: the document is the owner's, not public, so this needs a wallet,
-   * and the attestor checks the signer against the LIVE on-chain owner, or
-   * the operator whose current grant lists `settings`. It is not carried on
-   * {@link listDeployments} rows or anywhere else.
+   * OWNER-SIGNED: the document is the owner's, not public, so this needs a
+   * wallet and the attestor checks it against the LIVE on-chain owner. It is
+   * not carried on {@link listDeployments} rows or anywhere else.
    *
    * Configuration deliberately does NOT live on chain: it is re-suppliable
    * (an owner re-picks a model in ten seconds), where the agent's memory is
@@ -1502,9 +1473,9 @@ export class AgentApi {
   }
 
   /**
-   * Replace the agent's settings document (signed; the attestor verifies the
-   * signer against the LIVE on-chain owner, or the operator whose current
-   * grant lists `settings`). Returns the new version.
+   * Replace the agent's settings document (owner-signed; the attestor
+   * verifies the signer against the LIVE on-chain owner). Returns the new
+   * version.
    *
    * WHOLE-DOCUMENT, COMPARE-AND-SWAP write — what you pass becomes the
    * document, and `baseVersion` is the version you read before editing:
@@ -1559,9 +1530,8 @@ export class AgentApi {
    * calls `start` / `reset` / `retry` with `{ sealedSecretEnv }`. The key
    * never reaches the browser, and the wallet prompt shows only ciphertext.
    *
-   * `owner` is the agent's on-chain owner, also when its operator signs the
-   * request; the agent's container applies the secret only while that
-   * address owns the agent on chain.
+   * `owner` must be the address that will sign; the agent's container
+   * applies the secret only while that address owns the agent on chain.
    * Requires the attestor to advertise `secret_env_scheme`. Refusals throw
    * {@link SecretEnvRefusedError}.
    */
@@ -1570,8 +1540,7 @@ export class AgentApi {
   }
 
   /**
-   * Soft-retry a stuck deployment (signed by the owner, or the operator
-   * holding `retry`), preserving its identity.
+   * Soft-retry a stuck deployment (owner-signed), preserving its identity.
    * This is the FIRST recovery step for a `phase: "failed"` row (see
    * {@link listDeployments}) — it re-runs the failed idempotent stages
    * (storage upload, mint re-fetch, setAgentURI, …) against the same sealId,
@@ -1583,9 +1552,8 @@ export class AgentApi {
    * `sealedModelKey`) is stored in the credential set as with {@link reset}.
    */
   async retry(sealId: Hash, opts?: ModelKeyLifecycleOpts): Promise<void> {
-    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}),
-      operatorOptions: opts ?? {},
-      prepareModelKey: (authority) => this.modelKeyPlan(sealId, opts ?? {}, authority) });
+    const key = await this.modelKeyPlan(sealId, opts ?? {});
+    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key });
   }
 
   /**
