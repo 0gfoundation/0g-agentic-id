@@ -1,6 +1,3 @@
-// The owner's credentials under a browser login: a session record signs the
-// reads and the agent routes as every other login request, and only the
-// owner's wallet signs a credential set.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';

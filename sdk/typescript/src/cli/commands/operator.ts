@@ -45,11 +45,12 @@ async function issue(ctx: CommandContext, holder: string | undefined, extra: str
   if (outside.length > 0) {
     throw new CliError('BAD_FLAG', `--permissions takes only ${OPERATOR_ALLOWED.join(', ')}; not ${outside.map((p) => `"${cleanCell(p)}"`).join(', ')} (an operator record never carries credentials)`, { remedy: USAGE });
   }
+  const now = Math.floor(Date.now() / 1000);
   let expiresAt: number | undefined;
   if (ctx.flags.expires !== undefined) {
     const days = Number(ctx.flags.expires);
     if (!Number.isSafeInteger(days) || days <= 0 || days > 36500) throw usage('--expires is a whole number of days (up to 36500)');
-    expiresAt = Math.floor(Date.now() / 1000) + days * DAY;
+    expiresAt = now + days * DAY;
   }
   const ag = await buildClient(ctx.env, { withWallet: true });
   const seals: Hash[] = [];
@@ -63,6 +64,7 @@ async function issue(ctx: CommandContext, holder: string | undefined, extra: str
     holder: getAddress(holder),
     agents: seals,
     permissions,
+    now,
     ...(expiresAt === undefined ? {} : { expiresAt }),
   });
   if (ctx.json) {
