@@ -28,6 +28,10 @@ pub struct AppState {
     pub jobs: Arc<dyn JobQueue>,
     pub events: Arc<dyn EventBus>,
     pub delegations: Arc<dyn DelegationRepo>,
+    /// The attestor's app identity (AdminSigner address, lowercase hex) the
+    /// owner grants lifecycle actions to at the sandbox provider. None when
+    /// no admin signer is configured.
+    pub sandbox_grantee: Option<String>,
 }
 
 #[cfg(test)]
@@ -107,5 +111,6 @@ pub(crate) fn state_for_tests() -> AppState {
         jobs: Arc::new(InMemoryJobQueue::new()),
         events: Arc::new(InMemoryEventBus::new()),
         delegations: delegation_store::in_memory(),
+        sandbox_grantee: None,
     }
 }

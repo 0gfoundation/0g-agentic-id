@@ -29,6 +29,7 @@ mod provision;
 pub(crate) mod releases;
 mod reset;
 mod retry;
+mod sandbox_grant;
 mod settings;
 mod start;
 mod status;
@@ -115,6 +116,12 @@ pub fn router(state: AppState) -> Router {
         .route("/avatar/:seed", get(avatar::keyed_avatar))
         .route("/health", get(health))
         .nest("/delegations", delegations::routes())
+        .route(
+            "/sandbox-grant",
+            get(sandbox_grant::lookup)
+                .post(sandbox_grant::grant)
+                .delete(sandbox_grant::revoke),
+        )
         .route("/config", get(config::handle))
         .route("/releases", get(releases::handle))
         .route("/inference/providers", get(providers::read))

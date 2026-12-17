@@ -335,6 +335,32 @@ pub trait SandboxClient: Send + Sync {
     /// - `Err(_)`         → transport / auth / parse failure; caller
     ///   should NOT mutate state on this (could be a flapping RPC).
     async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>>;
+
+    /// The owner's grant of lifecycle actions to `grantee` at the sandbox
+    /// provider (`GET /api/grants/:owner/:grantee`, public). `Ok(None)` when
+    /// no live grant exists; any other non-200 answer is an error.
+    async fn grant_lookup(
+        &self,
+        owner: Address,
+        grantee: Address,
+    ) -> anyhow::Result<Option<crate::sandbox::SandboxGrant>>;
+
+    /// Forward an owner-signed grant envelope unchanged to the provider
+    /// (`POST /api/grants`, or `DELETE /api/grants/:resource_id` with
+    /// `revoke`). Returns the provider's raw status and body.
+    async fn relay_grant(
+        &self,
+        envelope: &SandboxEnvelope,
+        revoke: bool,
+    ) -> anyhow::Result<(u16, String)>;
+
+    /// Start a sandbox signing as the attestor's app identity, under the
+    /// owner's grant. `POST /api/sandbox/:id/start`.
+    async fn start_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()>;
+
+    /// Stop a sandbox signing as the attestor's app identity, under the
+    /// owner's grant. `POST /api/sandbox/:id/stop`.
+    async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()>;
 }
 
 // ── Deployment repository ───────────────────────────────────────────────

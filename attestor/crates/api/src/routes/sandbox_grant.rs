@@ -1,0 +1,369 @@
+//! `/sandbox-grant` — the console's view of the owner's sandbox-provider
+//! grant to this attestor's app identity.
+
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use attestor_shared::SandboxEnvelope;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+pub struct OwnerParams {
+    pub owner: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantRequest {
+    pub sandbox_envelope: SandboxEnvelope,
+}
+
+pub(crate) async fn lookup(
+    State(state): State<AppState>,
+    Query(p): Query<OwnerParams>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let _ = (state, p);
+    Err(ApiError::internal("not implemented"))
+}
+
+pub(crate) async fn grant(
+    State(state): State<AppState>,
+    Json(req): Json<GrantRequest>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let _ = (state, req);
+    Err(ApiError::internal("not implemented"))
+}
+
+pub(crate) async fn revoke(
+    State(state): State<AppState>,
+    Json(req): Json<GrantRequest>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let _ = (state, req);
+    Err(ApiError::internal("not implemented"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::Address;
+    use attestor_shared::crypto::RealCrypto;
+    use attestor_shared::mocks::{
+        ConfigurableSandbox, InMemoryDeploymentRepo, InMemoryEventBus, InMemoryIdempotencyStore,
+        InMemoryJobQueue, MockChain,
+    };
+    use attestor_shared::sandbox::{AdminSigner, SandboxGrant};
+    use std::str::FromStr;
+    use std::sync::Arc;
+
+    const OWNER_PRIV: [u8; 32] = [0x11; 32];
+    const PROVIDER: Address = Address::repeat_byte(0x33);
+
+    fn test_config() -> attestor_shared::Config {
+        attestor_shared::Config {
+            chain_rpc: "http://localhost:0".into(),
+            chain_id: 1,
+            agentic_id_addr: Address::ZERO,
+            canonical_addr: Address::ZERO,
+            tapp_registry_addr: Address::ZERO,
+            storage_indexer: "indexer".into(),
+            sandbox_endpoint: "http://localhost:0".into(),
+            mock_sandbox: true,
+            attestor_public_url: String::new(),
+            db_url: String::new(),
+            bind: "0.0.0.0:0".into(),
+            job_retention_seconds: 3600,
+            mock_tee: true,
+            mock_app_private_key: None,
+            mock_app_eth_address: None,
+            mock_kms: true,
+            mock_app_secret: None,
+            mock_storage: true,
+            tapp_ip: "127.0.0.1".into(),
+            tapp_port: 0,
+            app_id: None,
+            kms_app_id: None,
+            sandbox_app_id: None,
+            sandbox_provider_addr: Some(PROVIDER),
+            sandbox_serving_addr: None,
+            reputation_registry_addr: None,
+            verified_feedback_addr: None,
+            feedback_batcher_addr: None,
+            clone_gate_addr: None,
+            standard_clone_authorizer_addr: None,
+            tee_data_verifier_addr: None,
+            console_enabled: true,
+            console_origins: vec![],
+            secret_env_enabled: false,
+            cli_latest: String::new(),
+            cli_notes: String::new(),
+            releases_file: String::new(),
+            sandbox_snapshot: "0g-test-sealed".into(),
+            sandbox_public_ports: vec![],
+            frameworks: vec![attestor_shared::Framework {
+                name: "0g-harness".into(),
+                image: None,
+            }],
+            tapp_socket: None,
+            chain_priority_fee_gwei: 2,
+            chain_max_fee_gwei: 10,
+            indexer_start_block: None,
+            oss_key_prefix: "test".into(),
+            sandbox_proxy_addr: "h.local:80".into(),
+            agent_serve_port: 8080,
+            agent_serve_path: "/result".into(),
+            agent_dashboard_port: 8080,
+            agent_dashboard_path: "/dashboard".into(),
+        }
+    }
+
+    fn admin_address() -> Address {
+        AdminSigner::from_priv([0x77; 32]).unwrap().address()
+    }
+
+    fn a_grant(owner: Address, grantee: Address) -> SandboxGrant {
+        SandboxGrant {
+            owner: format!("{owner:#x}"),
+            grantee: format!("{grantee:#x}"),
+            actions: vec!["start".into(), "stop".into()],
+            valid_until: 0,
+            created_at: 1,
+        }
+    }
+
+    fn make_state(sandbox: Arc<ConfigurableSandbox>, grantee: Option<String>) -> AppState {
+        AppState {
+            providers: Arc::new(
+                attestor_shared::provider_registry::MemoryProviderRegistry::default(),
+            ),
+            cfg: test_config(),
+            crypto: Arc::new(RealCrypto::new_for_test([0u8; 32])),
+            chain: Arc::new(MockChain::new()),
+            sandbox,
+            deployments: Arc::new(InMemoryDeploymentRepo::new()),
+            credentials: attestor_shared::credentials_repo::in_memory(),
+            notify: None,
+            idempotency: Arc::new(InMemoryIdempotencyStore::new()),
+            jobs: Arc::new(InMemoryJobQueue::new()),
+            events: Arc::new(InMemoryEventBus::new()),
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
+            sandbox_grantee: grantee,
+        }
+    }
+
+    fn owner_of(priv_bytes: &[u8; 32]) -> Address {
+        attestor_shared::mocks::signed_envelope(priv_bytes, "grant").wallet_address
+    }
+
+    fn envelope(action: &str, resource_id: &str, provider: Option<String>) -> SandboxEnvelope {
+        attestor_shared::mocks::signed_envelope_with_provider(
+            &OWNER_PRIV,
+            action,
+            resource_id,
+            provider,
+        )
+    }
+
+    fn query(owner: Address) -> OwnerParams {
+        OwnerParams {
+            owner: format!("{owner:#x}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_without_app_identity_is_503() {
+        let state = make_state(Arc::new(ConfigurableSandbox::new()), None);
+        let err = lookup(
+            State(state),
+            Query(query(owner_of(&OWNER_PRIV))),
+        )
+        .await
+        .err()
+        .expect("no app identity");
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(err.message.contains("no app identity"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn lookup_returns_the_grantee_and_the_grant() {
+        let owner = owner_of(&OWNER_PRIV);
+        let grantee = admin_address();
+        let sandbox = Arc::new(ConfigurableSandbox::new());
+        sandbox
+            .grants
+            .lock()
+            .unwrap()
+            .insert((owner, grantee), a_grant(owner, grantee));
+        let state = make_state(sandbox, Some(format!("{grantee:#x}")));
+        let body = lookup(State(state), Query(query(owner))).await.unwrap().0;
+        assert_eq!(body["grantee"], serde_json::json!(format!("{grantee:#x}")));
+        assert_eq!(body["grant"]["actions"], serde_json::json!(["start", "stop"]));
+        assert_eq!(body["grant"]["grantee"], serde_json::json!(format!("{grantee:#x}")));
+    }
+
+    #[tokio::test]
+    async fn lookup_without_a_grant_answers_null() {
+        let owner = owner_of(&OWNER_PRIV);
+        let grantee = admin_address();
+        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let body = lookup(State(state), Query(query(owner))).await.unwrap().0;
+        assert_eq!(body["grant"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_valid_owner_envelope_is_relayed_unchanged() {
+        let grantee = admin_address();
+        let double = Arc::new(ConfigurableSandbox::new());
+        *double.relay_grant_response.lock().unwrap() = (201, "{\"ok\":true}".to_string());
+        let state = make_state(double.clone(), Some(format!("{grantee:#x}")));
+        let env = envelope("grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
+        let (status, body) = grant(
+            State(state),
+            Json(GrantRequest {
+                sandbox_envelope: env.clone(),
+            }),
+        )
+        .await
+        .expect("the owner's grant is relayed");
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body["ok"], serde_json::json!(true));
+        let relayed = double.relayed_grants.lock().unwrap();
+        assert_eq!(relayed.len(), 1);
+        assert_eq!(relayed[0].0.signed_message_b64, env.signed_message_b64);
+        assert_eq!(relayed[0].0.wallet_signature, env.wallet_signature);
+        assert_eq!(relayed[0].0.wallet_address, env.wallet_address);
+        assert!(!relayed[0].1);
+        let calls = double.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.method == "relay_grant"));
+    }
+
+    #[tokio::test]
+    async fn a_grant_for_another_resource_is_400() {
+        let grantee = admin_address();
+        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let other = owner_of(&OWNER_PRIV);
+        let env = envelope("grant", &format!("{other:#x}"), Some(format!("{PROVIDER:#x}")));
+        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env }))
+            .await
+            .err()
+            .expect("resource_id must be the grantee");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_grant_with_an_unexpected_action_is_400() {
+        let grantee = admin_address();
+        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let env = envelope("start", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
+        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env }))
+            .await
+            .err()
+            .expect("action must be grant");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_grant_without_a_provider_binding_is_400() {
+        let grantee = admin_address();
+        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let env = envelope("grant", &format!("{grantee:#x}"), None);
+        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env }))
+            .await
+            .err()
+            .expect("the provider must be bound");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_grant_for_another_provider_is_400() {
+        let grantee = admin_address();
+        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let env = envelope(
+            "grant",
+            &format!("{grantee:#x}"),
+            Some(format!("{:#x}", Address::repeat_byte(0x44))),
+        );
+        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env }))
+            .await
+            .err()
+            .expect("the discovered provider must be named");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_grant_with_a_bad_signature_is_401() {
+        let grantee = admin_address();
+        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let mut env = envelope("grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
+        let mut sig = env.wallet_signature.to_vec();
+        sig[0] ^= 0x01;
+        env.wallet_signature = alloy::primitives::Bytes::from(sig);
+        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env }))
+            .await
+            .err()
+            .expect("the envelope must be signed by its wallet");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_revoke_is_relayed_as_a_delete() {
+        let grantee = admin_address();
+        let sandbox = Arc::new(ConfigurableSandbox::new());
+        *sandbox.relay_grant_response.lock().unwrap() = (200, "{\"gone\":true}".to_string());
+        let state = make_state(sandbox, Some(format!("{grantee:#x}")));
+        let env = envelope("revoke-grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
+        let (status, body) = revoke(
+            State(state.clone()),
+            Json(GrantRequest {
+                sandbox_envelope: env.clone(),
+            }),
+        )
+        .await
+        .expect("the revoke is relayed");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["gone"], serde_json::json!(true));
+    }
+
+    #[tokio::test]
+    async fn a_revoke_with_an_unexpected_action_is_400() {
+        let grantee = admin_address();
+        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let env = envelope("grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
+        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env }))
+            .await
+            .err()
+            .expect("action must be revoke-grant");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_bad_owner_in_the_query_is_400() {
+        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some("0x77".to_string()));
+        let err = lookup(
+            State(state),
+            Query(OwnerParams {
+                owner: "not-an-address".into(),
+            }),
+        )
+        .await
+        .err()
+        .expect("owner must be an address");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn sandbox_grant_parses_the_provider_shape() {
+        let value: SandboxGrant = serde_json::from_str(
+            r#"{"owner":"0x1111111111111111111111111111111111111111","grantee":"0x2222222222222222222222222222222222222222","actions":["start","stop"],"valid_until":0,"created_at":17}"#,
+        )
+        .unwrap();
+        assert_eq!(value.actions, vec!["start".to_string(), "stop".to_string()]);
+        assert_eq!(value.valid_until, 0);
+        assert_eq!(value.created_at, 17);
+        assert_eq!(
+            value.owner,
+            format!("{:#x}", Address::from_str("0x1111111111111111111111111111111111111111").unwrap())
+        );
+    }
+}

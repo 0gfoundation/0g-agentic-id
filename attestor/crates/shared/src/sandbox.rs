@@ -187,6 +187,18 @@ pub struct AdminSigner {
     address: Address,
 }
 
+/// An owner grant at the sandbox provider: the grantee (typically this
+/// attestor's app identity) may run the listed lifecycle actions on the
+/// owner's sandboxes, billed to the owner.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SandboxGrant {
+    pub owner: String,
+    pub grantee: String,
+    pub actions: Vec<String>,
+    pub valid_until: i64,
+    pub created_at: i64,
+}
+
 impl AdminSigner {
     pub fn address(&self) -> Address {
         self.address
@@ -864,6 +876,34 @@ impl SandboxClient for HttpSandbox {
         let info: SandboxInfo = serde_json::from_str(&body)
             .map_err(|e| anyhow::anyhow!("get_sandbox: parse response: {e}"))?;
         Ok(Some(info))
+    }
+
+    async fn grant_lookup(
+        &self,
+        owner: Address,
+        grantee: Address,
+    ) -> anyhow::Result<Option<SandboxGrant>> {
+        let _ = (owner, grantee);
+        anyhow::bail!("grant_lookup: not implemented")
+    }
+
+    async fn relay_grant(
+        &self,
+        envelope: &SandboxEnvelope,
+        revoke: bool,
+    ) -> anyhow::Result<(u16, String)> {
+        let _ = (envelope, revoke);
+        anyhow::bail!("relay_grant: not implemented")
+    }
+
+    async fn start_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        let _ = (seal_id, sandbox_id);
+        anyhow::bail!("start_as_app: not implemented")
+    }
+
+    async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        let _ = (seal_id, sandbox_id);
+        anyhow::bail!("stop_as_app: not implemented")
     }
 }
 
@@ -1694,5 +1734,78 @@ mod tests {
         assert_eq!(env["API_KEY"], "other");
         apply_boot_ticket(&mut env, None);
         assert!(!env.contains_key("SEAL_BOOT_TICKET"));
+    }
+
+    #[tokio::test]
+    async fn start_as_app_targets_the_lifecycle_path_with_the_admin_signer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_seen, request) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let read = socket.read(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf[..read]).to_string();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            let _ = request_seen.send(text);
+        });
+        let signer = AdminSigner::from_priv([0x77; 32]).unwrap();
+        let mut sandbox = HttpSandbox::new(
+            format!("http://{address}"),
+            "http://attestor.test",
+            Vec::new(),
+            Vec::new(),
+            Some(AdminSigner::from_priv([0x77; 32]).unwrap()),
+            Some(format!("{:#x}", Address::repeat_byte(0x33))),
+        );
+        sandbox.http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        sandbox
+            .start_as_app(SealId::repeat_byte(0xaa), "sb-9")
+            .await
+            .expect("the app-identity start is accepted");
+        server.abort();
+        let http = request.await.expect("the provider saw the request");
+        let request_line = http.lines().next().unwrap();
+        assert!(
+            request_line.contains("/api/sandbox/sb-9/start"),
+            "{request_line}"
+        );
+        assert!(request_line.starts_with("POST "), "{request_line}");
+        let headers: std::collections::HashMap<String, String> = http
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+            .collect();
+        let msg_bytes = base64::engine::general_purpose::STANDARD
+            .decode(headers["x-signed-message"].as_bytes())
+            .unwrap();
+        let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes).unwrap();
+        assert_eq!(canonical.action, "start");
+        assert_eq!(canonical.resource_id, "sb-9");
+        assert_eq!(canonical.payload, serde_json::json!({}));
+        assert_eq!(
+            canonical.provider.as_deref(),
+            Some(format!("{:#x}", Address::repeat_byte(0x33)).as_str())
+        );
+        let now = chrono::Utc::now().timestamp();
+        assert!(
+            canonical.expires_at > now && canonical.expires_at <= now + 240,
+            "{}",
+            canonical.expires_at
+        );
+        let sig = hex::decode(headers["x-wallet-signature"].trim_start_matches("0x")).unwrap();
+        use crate::traits::CryptoModule as _;
+        let crypto = crate::crypto::RealCrypto::new_for_test([0u8; 32]);
+        let recovered = crypto
+            .recover_signer(&eip191_digest(&msg_bytes), &sig)
+            .unwrap();
+        assert_eq!(recovered, signer.address());
+        assert_eq!(headers["x-wallet-address"], format!("{:#x}", signer.address()));
     }
 }

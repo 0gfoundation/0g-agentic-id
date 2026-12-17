@@ -9074,7 +9074,13 @@ mod tests {
         )
         .await
         .expect("the worker re-authorizes the session holder from the remembered record");
-        assert!(t.sandbox.stop_calls.load(Ordering::SeqCst) >= 1);
+        assert!(t.sandbox.app_stop_calls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(t.sandbox.stop_calls.load(Ordering::SeqCst), 0);
+        let calls = t.sandbox.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.method == "stop_as_app"
+            && c.app_identity
+            && c.sandbox_id.as_deref() == Some("sb-worker-1")));
+        drop(calls);
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(matches!(d.container_stage, StageStatus::Stopped { .. }));
     }
@@ -9111,4 +9117,203 @@ mod tests {
         assert!(t.sandbox.stop_calls.load(Ordering::SeqCst) == 0);
         let _ = err;
     }
+
+#[cfg(test)]
+mod sandbox_grant_tests {
+    use super::*;
+    use attestor_shared::mocks::SandboxCall;
+    use attestor_shared::JobPayload;
+
+    fn holder_start_envelope(t: &TestCtx, resource: &str) -> SandboxEnvelope {
+        sign_operator_json(
+            SESSION_HOLDER_KEY,
+            serde_json::json!({
+                "action": "start",
+                "expires_at": 9_999_999_999_i64,
+                "nonce": "worker-session-start-test",
+                "payload": serde_json::json!({}),
+                "resource_id": resource,
+            }),
+        )
+    }
+
+    async fn seed_session_start_state(t: &TestCtx, seal: SealId) {
+        t.deployments
+            .set_container_stage(
+                seal,
+                StageStatus::Stopped {
+                    at: Utc::now(),
+                    reason: "user".into(),
+                },
+            )
+            .await
+            .unwrap();
+        seed_boot_authorization(t, seal).await;
+    }
+
+    async fn record_seen(t: &TestCtx, record: &DelegationWire) {
+        let signature = owner_signature(record, t.ctx.cfg.chain_id, t.ctx.cfg.agentic_id_addr);
+        t.ctx
+            .delegations
+            .record_seen(record, &signature, Utc::now())
+            .await
+            .unwrap();
+    }
+
+    fn grant_warnings(t: &TestCtx) -> usize {
+        t.events
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, WsEvent::ContainerWarning { reason, .. } if reason == "sandbox_grant_missing"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_session_start_runs_as_the_app_identity() {
+        let (t, owner, holder) = session_fixture().await;
+        let seal = dummy_seal();
+        seed_session_start_state(&t, seal).await;
+        let record = session_record(owner, holder);
+        record_seen(&t, &record).await;
+        set_provider_state(&t, Some("stopped"), Some("stopped"));
+        run(
+            &t.ctx,
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: holder_start_envelope(&t, "sb-worker-1"),
+            },
+        )
+        .await
+        .expect("the session holder's start runs under the app identity");
+        assert_eq!(t.sandbox.app_start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(t.sandbox.start_calls.load(Ordering::SeqCst), 0);
+        let calls: Vec<SandboxCall> = t.sandbox.calls.lock().unwrap().clone();
+        assert!(calls.iter().any(|c| c.method == "start_as_app"
+            && c.app_identity
+            && c.sandbox_id.as_deref() == Some("sb-worker-1")));
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(matches!(d.container_stage, StageStatus::Submitted { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_owner_start_uses_the_envelope_as_today() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            None,
+            Some("sb-owner-1".into()),
+        );
+        {
+            let mut rows = t.deployments.by_seal.lock().unwrap();
+            rows.get_mut(&seal).unwrap().owner = dummy_envelope("start").wallet_address;
+        }
+        seed_session_start_state(&t, seal).await;
+        run(
+            &t.ctx,
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: dummy_envelope_for("start", "sb-owner-1"),
+            },
+        )
+        .await
+        .expect("the owner's start relays the envelope");
+        assert_eq!(t.sandbox.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(t.sandbox.app_start_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_operator_stop_uses_the_envelope_as_today() {
+        let (t, _owner, _operator) = operator_fixture().await;
+        let seal = dummy_seal();
+        {
+            let mut rows = t.deployments.by_seal.lock().unwrap();
+            rows.get_mut(&seal).unwrap().sandbox_id = Some("sb-op-1".into());
+        }
+        t.deployments
+            .set_container_stage(seal, StageStatus::Confirmed { at: Utc::now() })
+            .await
+            .unwrap();
+        set_provider_state(&t, Some("running"), Some("running"));
+        run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: operator_envelope(&t, "stop", "sb-op-1", 1),
+            },
+        )
+        .await
+        .expect("the operator's stop relays the envelope");
+        assert_eq!(t.sandbox.stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(t.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_app_start_refused_with_403_ends_stopped_with_the_grant_reason() {
+        let (t, owner, holder) = session_fixture().await;
+        let seal = dummy_seal();
+        seed_session_start_state(&t, seal).await;
+        let record = session_record(owner, holder);
+        record_seen(&t, &record).await;
+        set_provider_state(&t, Some("stopped"), Some("stopped"));
+        t.sandbox.app_start_fails.store(true, Ordering::SeqCst);
+        *t.sandbox.fail_status.lock().unwrap() = Some(403);
+        *t.sandbox.fail_msg.lock().unwrap() = Some("forbidden".into());
+        let err = run(
+            &t.ctx,
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: holder_start_envelope(&t, "sb-worker-1"),
+            },
+        )
+        .await
+        .err()
+        .expect("a revoked grant fails the start");
+        assert!(err.to_string().contains("sandbox_grant_missing"), "{err:#}");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        match d.container_stage {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "sandbox_grant_missing");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
+        assert_eq!(grant_warnings(&t), 1);
+        let calls: Vec<SandboxCall> = t.sandbox.calls.lock().unwrap().clone();
+        assert!(calls.iter().all(|c| c.method != "start"));
+    }
+
+    #[tokio::test]
+    async fn an_app_stop_refused_with_403_leaves_the_stage_and_warns_once() {
+        let (t, owner, holder) = session_fixture().await;
+        let seal = dummy_seal();
+        let record = session_record(owner, holder);
+        record_seen(&t, &record).await;
+        set_provider_state(&t, Some("running"), Some("running"));
+        t.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        *t.sandbox.fail_status.lock().unwrap() = Some(403);
+        *t.sandbox.fail_msg.lock().unwrap() = Some("forbidden".into());
+        run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: holder_stop_envelope(&t, "sb-worker-1"),
+            },
+        )
+        .await
+        .expect("a revoked grant does not flip the stage");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::Confirmed { .. }),
+            "{:?}",
+            d.container_stage
+        );
+        assert_eq!(grant_warnings(&t), 1);
+    }
+}
 }

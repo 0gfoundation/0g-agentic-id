@@ -73,12 +73,20 @@ async fn main() -> anyhow::Result<()> {
     let jobs = PostgresJobQueue::new(pool.clone());
     let events = PostgresEventBus::connect(pool.clone()).await?;
 
+    // The app identity the owner grants start/stop to at the sandbox
+    // provider: the same key that signs admin calls.
+    let admin_signer = (!cfg.mock_sandbox)
+        .then(|| AdminSigner::from_priv(app_priv).ok())
+        .flatten();
+    let sandbox_grantee = admin_signer
+        .as_ref()
+        .map(|s| format!("{:#x}", s.address()));
+
     // Authenticated discovery is shared with the worker; lifecycle mutations
     // and cleanup belong to the worker. Provision rejection stays read-only.
     let sandbox: Arc<dyn SandboxClient> = if cfg.mock_sandbox {
         Arc::new(MockSandbox)
     } else {
-        let admin_signer = AdminSigner::from_priv(app_priv).ok();
         let client = HttpSandbox::new(
             cfg.sandbox_endpoint.clone(),
             cfg.attestor_public_url.clone(),
@@ -135,6 +143,7 @@ async fn main() -> anyhow::Result<()> {
         delegations: attestor_shared::auth::delegation_store::PostgresDelegationRepo::new(
             pool.clone(),
         ),
+        sandbox_grantee,
         jobs,
         events,
     };

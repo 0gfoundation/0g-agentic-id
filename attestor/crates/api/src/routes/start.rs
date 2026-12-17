@@ -227,12 +227,12 @@ mod tests {
         }
     }
 
-    const OWNER_PRIV: [u8; 32] = [0x11; 32];
+    pub(crate) const OWNER_PRIV: [u8; 32] = [0x11; 32];
     const ATTACKER_PRIV: [u8; 32] = [0x99; 32];
 
     /// A lifecycle request whose envelope is validly signed by `priv_bytes`.
     /// A `start` names the deployment's sandbox; a `create` names none.
-    fn signed_req(
+    pub(crate) fn signed_req(
         seal_id: SealId,
         priv_bytes: &[u8; 32],
         action: &str,
@@ -256,15 +256,15 @@ mod tests {
         }
     }
 
-    struct Setup {
-        state: AppState,
-        deployments: Arc<InMemoryDeploymentRepo>,
-        jobs: Arc<InMemoryJobQueue>,
-        owner: Address,
-        seal_id: SealId,
+    pub(crate) struct Setup {
+        pub(crate) state: AppState,
+        pub(crate) deployments: Arc<InMemoryDeploymentRepo>,
+        pub(crate) jobs: Arc<InMemoryJobQueue>,
+        pub(crate) owner: Address,
+        pub(crate) seal_id: SealId,
     }
 
-    fn make_setup() -> Setup {
+    pub(crate) fn make_setup() -> Setup {
         let crypto = Arc::new(RealCrypto::new_for_test([0u8; 32]));
         let chain = Arc::new(MockChain::new());
         let deployments = Arc::new(InMemoryDeploymentRepo::new());
@@ -327,6 +327,7 @@ mod tests {
             jobs: jobs.clone(),
             events,
             delegations: attestor_shared::auth::delegation_store::in_memory(),
+            sandbox_grantee: None,
         };
         Setup {
             state,
@@ -390,7 +391,7 @@ mod tests {
         }
     }
 
-    fn seed_boot_authorization(s: &Setup, ticket_issued_at: Option<i64>) {
+    pub(crate) fn seed_boot_authorization(s: &Setup, ticket_issued_at: Option<i64>) {
         s.deployments.boot_authorizations.lock().unwrap().insert(
             s.seal_id,
             attestor_shared::auth::status::BootAuthorization {
@@ -680,5 +681,196 @@ mod tests {
         // sanity: deployment row untouched
         let d = s.deployments.get(s.seal_id).await.unwrap().expect("seeded");
         assert_eq!(d.sandbox_id.as_deref(), Some("sb-old"));
+    }
+}
+
+#[cfg(test)]
+mod start_grant_tests {
+    use super::tests::*;
+    use super::*;
+    use alloy::signers::local::PrivateKeySigner;
+    use alloy::signers::SignerSync;
+    use attestor_shared::auth::delegation::{DelegationWire, SESSION_PRESET};
+    use attestor_shared::mocks::ConfigurableSandbox;
+    use attestor_shared::sandbox::{AdminSigner, SandboxGrant};
+    use axum::http::HeaderMap;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use chrono::Utc;
+    use std::sync::Arc;
+
+    const HOLDER_PRIV: [u8; 32] = [0x55; 32];
+
+    fn key(priv_bytes: &[u8; 32]) -> PrivateKeySigner {
+        PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(*priv_bytes)).unwrap()
+    }
+
+    fn record(owner: alloy::primitives::Address, holder: alloy::primitives::Address) -> DelegationWire {
+        let now = Utc::now().timestamp();
+        DelegationWire {
+            owner,
+            holder,
+            kind: "session".into(),
+            agents: vec![],
+            permissions: SESSION_PRESET.iter().map(|p| p.to_string()).collect(),
+            expires_at: now + 86_400,
+            issued_at: now,
+            id: alloy::primitives::B256::repeat_byte(0xd1),
+        }
+    }
+
+    fn delegation_headers(record: &DelegationWire, owner: &PrivateKeySigner) -> HeaderMap {
+        let digest = record.signing_hash(1, alloy::primitives::Address::ZERO).unwrap();
+        let sig: Vec<u8> = owner.sign_hash_sync(&digest).unwrap().into();
+        let raw = serde_json::to_vec(record).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("X-Delegation-Record", B64.encode(&raw).parse().unwrap());
+        h.insert(
+            "X-Delegation-Signature",
+            format!("0x{}", hex::encode(sig)).parse().unwrap(),
+        );
+        h
+    }
+
+    fn admin_hex() -> String {
+        format!("{:#x}", AdminSigner::from_priv([0x77; 32]).unwrap().address())
+    }
+
+    fn swap_sandbox(
+        s: Setup,
+        sandbox: Arc<ConfigurableSandbox>,
+        grantee: Option<String>,
+    ) -> Setup {
+        let mut state = s.state.clone();
+        state.sandbox = sandbox;
+        state.sandbox_grantee = grantee;
+        Setup {
+            state,
+            deployments: s.deployments,
+            jobs: s.jobs,
+            owner: s.owner,
+            seal_id: s.seal_id,
+        }
+    }
+
+    fn grant_for(owner: alloy::primitives::Address, grantee: alloy::primitives::Address) -> SandboxGrant {
+        SandboxGrant {
+            owner: format!("{owner:#x}"),
+            grantee: format!("{grantee:#x}"),
+            actions: vec!["start".into(), "stop".into()],
+            valid_until: 0,
+            created_at: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_record_start_without_the_grant_is_409_and_queues_nothing() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let s = swap_sandbox(base, Arc::new(ConfigurableSandbox::new()), Some(admin_hex()));
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "start");
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("no grant, no start");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert!(
+            err.message.starts_with("sandbox_grant_missing: "),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains(&admin_hex()), "{}", err.message);
+        assert!(err.message.contains("start"), "{}", err.message);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_record_start_with_the_grant_is_202() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let double = Arc::new(ConfigurableSandbox::new());
+        let grantee = AdminSigner::from_priv([0x77; 32]).unwrap().address();
+        double
+            .grants
+            .lock()
+            .unwrap()
+            .insert((s_owner(&base), grantee), grant_for(s_owner(&base), grantee));
+        let s = swap_sandbox(base, double, Some(admin_hex()));
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "start");
+        req.owner = owner.address();
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .expect("the grant covers the start");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_grant_check_outage_is_503() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let double = Arc::new(ConfigurableSandbox::new());
+        double.grant_lookup_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let s = swap_sandbox(base, double, Some(admin_hex()));
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "start");
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("the check must fail closed");
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(err.message.contains("sandbox grant check unavailable"), "{}", err.message);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_owner_start_does_no_grant_lookup() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let double = Arc::new(ConfigurableSandbox::new());
+        let s = swap_sandbox(base, double.clone(), Some(admin_hex()));
+        let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("the owner needs no grant");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let calls = double.calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|c| c.method != "grant_lookup"),
+            "{calls:?}"
+        );
+    }
+
+    fn s_owner(s: &Setup) -> alloy::primitives::Address {
+        s.owner
     }
 }
