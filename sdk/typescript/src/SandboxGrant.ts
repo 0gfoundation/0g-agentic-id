@@ -138,7 +138,7 @@ export async function ensureSandboxGrant(opts: EnsureSandboxGrantOptions): Promi
     now,
   });
   const signature = opts.walletClient
-    ? await opts.walletClient.signMessage({ account: owner, message })
+    ? await opts.walletClient.signMessage({ account: opts.walletClient.account ?? owner, message })
     : await (opts.provider as EIP1193Provider).request({ method: 'personal_sign', params: [toHex(message), owner] }) as Hex;
   const res = await fetch(`${base}/sandbox-grant`, {
     method: 'POST',
