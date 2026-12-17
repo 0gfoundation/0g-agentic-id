@@ -143,8 +143,6 @@ type Server struct {
 	ownerSince int64
 
 	revocations *revocationState
-
-	consoleOrigins []string
 }
 
 func (s *Server) SetOwnerSince(t int64) {
@@ -398,39 +396,8 @@ func (s *Server) Listen() {
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Expose-Headers", "X-Agent-Proof")
-		s.mu.RLock()
-		origins := s.consoleOrigins
-		s.mu.RUnlock()
-		if len(origins) > 0 {
-			origin := r.Header.Get("Origin")
-			allowed := false
-			for _, o := range origins {
-				if o != "" && strings.EqualFold(o, origin) {
-					allowed = true
-					break
-				}
-			}
-			if allowed && s.consoleRoute(r.URL.Path) {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Add("Vary", "Origin")
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-				if r.Method == http.MethodOptions {
-					w.Header().Set("Access-Control-Allow-Headers", consoleAllowHeaders)
-					w.WriteHeader(http.StatusNoContent)
-					return
-				}
-			}
-		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func (s *Server) consoleRoute(path string) bool {
-	if strings.HasPrefix(path, "/_seal/") || path == "/hello" {
-		return true
-	}
-	_, ok := s.matchFrameworkRoute(path)
-	return ok
 }
 
 // ── Bootstrap-owned endpoints ───────────────────────────────────────────────
