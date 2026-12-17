@@ -275,7 +275,7 @@ owner.
 |---|---|---|---|---|
 | owner | `POST /settings` (attestor) | EIP-191 over `AgenticID.Settings.v1:0x<sealId>:<ts>:<base version>:<sha256 hex>`; ±300s; signer compared to the **live on-chain owner** | **yes** | next boot |
 | owner | `POST /_seal/settings` (container) | EIP-191 over `0GSealSettings:0x<sealID>:<ts>:<sha256(body)>:<audience>`; same live-owner rule | no | immediately |
-| the owner's runtime operator | the two endpoints above | the same messages, signed by the operator's wallet, while the owner's grant lists `settings` (`attestor/OPERATORS.md`; in the container, the grant this boot was handed: `ARCHITECTURE.md` §7) | as the owner's | as the owner's |
+| a delegation record holder | the two endpoints above | the same messages, signed by the holder's key with `X-Delegation-Record` and `X-Delegation-Signature`, under a `session` record (the session preset lists `settings`) or an `operator` record listing `settings` (`docs/delegation-permissions.json`; `ARCHITECTURE.md` §7) | as the owner's | as the owner's |
 | agent | `POST $SEAL_SIGN_SOCK/settings` | the 0600 unix socket IS the credential | no | immediately |
 | container | `POST /settings/seed` (attestor) | agentSeal signature; lands only on a row that has never been configured | yes, once | migration only (§10) |
 
@@ -572,7 +572,11 @@ required. POST checks the ticket, the private-key proof (against the
 certificate's pubkey on the first provision, the recorded one afterwards) and
 the actual sandbox identity, and rechecks the live chain owner. Replayed or
 older boot requests cannot rotate receipts. The ticket is scrubbed before
-spawning the framework.
+spawning the framework. The same answer carries `owner_since` in the clear:
+the unix time the live owner got the agent (0 when it was never transferred,
+and when the field is absent or not an integer). It is not a setting: sealed
+keeps it for the life of the boot and refuses with it every delegation record
+issued before that time (`ARCHITECTURE.md` §7).
 
 Stop and startup failures revoke receipts in the same transaction, including a
 resume the sandbox provider reports as not started; a failed resume never
