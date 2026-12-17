@@ -370,7 +370,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		})
 	}
 
-	sealedProxy.SetOwnerSince(prov.OwnerSince)
+	sealedProxy.SetOwnerSince(prov.OwnerSince, prov.OwnerSinceKnown)
 
 	// The credential proxy and store come up before the framework, so the
 	// framework's first environment already points its tools at them.

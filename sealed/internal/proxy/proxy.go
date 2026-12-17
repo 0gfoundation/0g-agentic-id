@@ -45,6 +45,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httputil"
@@ -141,7 +142,8 @@ type Server struct {
 	delegationBearers   map[string]delegationBearer
 	delegationBearerSeq uint64
 
-	ownerSince int64
+	ownerSince      int64
+	ownerSinceKnown bool
 
 	revocations        *revocationState
 	delegationPullMu   sync.Mutex
@@ -149,15 +151,20 @@ type Server struct {
 	nextStalePull      time.Time
 }
 
-func (s *Server) SetOwnerSince(t int64) {
+const ownerSinceUnknown = math.MaxInt64
+
+func (s *Server) SetOwnerSince(t int64, known bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ownerSince = t
+	s.ownerSince, s.ownerSinceKnown = t, known
 }
 
 func (s *Server) ownerSinceAtBoot() int64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if !s.ownerSinceKnown {
+		return ownerSinceUnknown
+	}
 	return s.ownerSince
 }
 

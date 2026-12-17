@@ -121,6 +121,7 @@ type Result struct {
 	// this sealed version.
 	LayeredRequired bool
 	OwnerSince      int64
+	OwnerSinceKnown bool
 }
 
 // authorization is the GET /provision answer.
@@ -485,24 +486,30 @@ func (c *claim) open(body []byte) (Result, action) {
 	} else {
 		logger.Logf("OK   provisioned agent_seal_priv (%d bytes)", len(agentKey))
 	}
-	ownerSince := ownerSinceOf(out.OwnerSince)
-	if ownerSince != 0 {
+	ownerSince, ownerSinceKnown := ownerSinceOf(out.OwnerSince)
+	if ownerSinceKnown {
 		logger.Logf("OK   provisioned owner_since %d", ownerSince)
 	}
 	return Result{AgentSealPriv: agentKey, Settings: settingsBlob, StatusToken: binding.Token,
-		BootID: "0x" + hex.EncodeToString(c.bootID[:]), Credentials: credentialsBlob, OwnerSince: ownerSince}, proceed
+		BootID: "0x" + hex.EncodeToString(c.bootID[:]), Credentials: credentialsBlob,
+		OwnerSince: ownerSince, OwnerSinceKnown: ownerSinceKnown}, proceed
 }
 
-func ownerSinceOf(raw json.RawMessage) int64 {
+func ownerSinceOf(raw json.RawMessage) (int64, bool) {
 	if len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" {
-		return 0
+		unknownOwnerSince("absent")
+		return 0, false
 	}
 	var at int64
 	if err := json.Unmarshal(raw, &at); err != nil || at < 0 {
-		logger.Logf("warn: provision: owner_since %s is not a unix time; taken as never transferred", attestorhttp.Excerpt(raw))
-		return 0
+		unknownOwnerSince(attestorhttp.Excerpt(raw))
+		return 0, false
 	}
-	return at
+	return at, true
+}
+
+func unknownOwnerSince(shape string) {
+	logger.Once("provision:owner_since", "warn: provision: owner_since is %s, not a unix time; delegation records are refused until a provision brings one", shape)
 }
 
 // decrypt opens a "0x"-prefixed hex ECIES ciphertext.

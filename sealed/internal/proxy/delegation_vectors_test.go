@@ -100,6 +100,7 @@ func vectorDelegationServer(t *testing.T, v *delegationVectors) (*Server, string
 	ag.Set(crypto.FromECDSA(priv), "http://127.0.0.1:1", sealID, v.Keys.Owner.Hex(), "30",
 		"0x"+strings.Repeat("11", 32), delegationChainID, v.Domain.VerifyingContract.Hex(), "")
 	s := New(ag, "")
+	s.SetOwnerSince(0, true)
 	freshRevocations(t, s)
 	return s, sealID
 }
@@ -245,7 +246,7 @@ func TestDelegationVectorEveryCaseThroughTheRoute(t *testing.T) {
 			}
 			s.SetDelegationState(state)
 			s.revocationsForDelegation().pulled(time.Now())
-			s.SetOwnerSince(c.OwnerSince)
+			s.SetOwnerSince(c.OwnerSince, true)
 			tag := tagAskingFor(t, c.Permission)
 			permission, _ := delegation.TagPermission(tag)
 			r := httptest.NewRequest(http.MethodGet, "/log/agent", nil)
@@ -305,12 +306,12 @@ func TestDelegationBearerCarriesTheOwnerSinceOfItsBoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.SetOwnerSince(r.IssuedAt)
+	s.SetOwnerSince(r.IssuedAt, true)
 	token := s.mintDelegationBearer(r, k.owner, r.IssuedAt)
 	if token == "" || s.delegationBearerRecord(context.Background(), token) == nil {
 		t.Fatal("a record issued when the owner took the agent keeps a live bearer")
 	}
-	s.SetOwnerSince(r.IssuedAt + 1)
+	s.SetOwnerSince(r.IssuedAt+1, true)
 	stale := s.mintDelegationBearer(r, k.owner, r.IssuedAt)
 	if stale == "" {
 		t.Fatal("mint")
