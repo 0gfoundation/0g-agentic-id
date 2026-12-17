@@ -100,6 +100,35 @@ the 7-day cap and sign-out bound that damage, and your console must serve a
 strict `Content-Security-Policy`, since nothing else walls the key off from
 scripts on the same origin.
 
+### Start and stop from a session
+
+A session record alone cannot start or stop sandboxes: those envelopes are
+owner-signed. The one-time fix is a sandbox grant — the owner's wallet signs
+once, at the attestor, that the attestor may start and stop their sandboxes.
+The console calls `createSessionLogin` and then `ensureSandboxGrant`:
+
+```ts
+import { ensureSandboxGrant } from '@0gfoundation/0g-agentdna/browser';
+
+const { grantee, prompted } = await ensureSandboxGrant({
+  attestorUrl, provider: window.ethereum,
+});
+```
+
+The wallet prompt appears only the first time ever for that owner — on a new
+device or a new login `ensureSandboxGrant` sees the stored grant and prompts
+nothing (`prompted: false`, the wallet untouched). After that,
+`ag.agent.start(sealId, sandboxId)` / `ag.agent.stop(sealId, sandboxId)` on
+the session never ask the wallet: the attestor starts and stops with its own
+identity under the grant.
+
+`agent.start` / `agent.stop` throw `SandboxGrantMissingError` (`code:
+'sandbox_grant_missing'`) when the owner revoked the grant — call
+`ensureSandboxGrant` again to re-prompt once. `ag.sandboxGrant.revoke()`
+(taken from the owner's wallet, not a session) takes the grant back;
+`ag.sandboxGrant.status(owner?)` reads it, and `ag.sandboxGrant.allow()`
+creates it outside the browser helper.
+
 ## `ag.agent` — lifecycle + reads
 
 > `iData` is the encrypted content minted for an agent (persona, skills, memory). `deploy` assembles it from `name`/`description`/`inference` via `defaultIData()` (the persona seed alone); pass your own `iData` for full control ([details in the guide](./GUIDE.md#the-runtime-image-framework-and-idata-shapes)).
