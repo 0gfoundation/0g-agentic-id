@@ -335,6 +335,22 @@ pub trait SandboxClient: Send + Sync {
     /// - `Err(_)`         → transport / auth / parse failure; caller
     ///   should NOT mutate state on this (could be a flapping RPC).
     async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>>;
+
+    async fn grant_lookup(
+        &self,
+        owner: Address,
+        grantee: Address,
+    ) -> anyhow::Result<Option<crate::sandbox::SandboxGrant>>;
+
+    async fn relay_grant(
+        &self,
+        envelope: &SandboxEnvelope,
+        revoke: bool,
+    ) -> anyhow::Result<(u16, String)>;
+
+    async fn start_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()>;
+
+    async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()>;
 }
 
 // ── Deployment repository ───────────────────────────────────────────────

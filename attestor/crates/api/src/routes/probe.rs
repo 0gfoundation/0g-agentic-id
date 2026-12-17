@@ -326,6 +326,30 @@ mod tests {
                 desired_state: None,
             }))
         }
+        async fn grant_lookup(
+            &self,
+            _owner: alloy::primitives::Address,
+            _grantee: alloy::primitives::Address,
+        ) -> anyhow::Result<Option<attestor_shared::sandbox::SandboxGrant>> {
+            unreachable!("probe never looks up grants")
+        }
+        async fn relay_grant(
+            &self,
+            _envelope: &SandboxEnvelope,
+            _revoke: bool,
+        ) -> anyhow::Result<(u16, String)> {
+            unreachable!("probe never relays grants")
+        }
+        async fn start_as_app(
+            &self,
+            _seal_id: SealId,
+            _sandbox_id: &str,
+        ) -> anyhow::Result<()> {
+            unreachable!("probe never starts")
+        }
+        async fn stop_as_app(&self, _seal_id: SealId, _sandbox_id: &str) -> anyhow::Result<()> {
+            unreachable!("probe never stops")
+        }
     }
 
     fn request() -> ProbeRequest {

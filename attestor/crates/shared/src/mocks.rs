@@ -795,6 +795,39 @@ impl StorageClient for MockStorage {
     }
 }
 
+pub fn signed_envelope_with_provider(
+    priv_bytes: &[u8; 32],
+    action: &str,
+    resource_id: &str,
+    provider: Option<String>,
+) -> SandboxEnvelope {
+    let sk = SigningKey::from_bytes(priv_bytes.into()).expect("valid signing key");
+    let encoded = sk.verifying_key().to_encoded_point(false);
+    let addr = Address::from_slice(&keccak256(&encoded.as_bytes()[1..])[12..]);
+
+    let canonical = CanonicalSignedMessage {
+        action: action.into(),
+        expires_at: 9_999_999_999,
+        nonce: "00000000000000000000000000000000".into(),
+        payload: serde_json::Value::Object(Default::default()),
+        provider,
+        resource_id: resource_id.into(),
+        agentic_id: None,
+    };
+    let msg_bytes = serde_json::to_vec(&canonical).expect("serialize canonical");
+    let digest = crate::sandbox::eip191_digest(&msg_bytes);
+    let (sig, rec_id): (Signature, RecoveryId) = sk.sign_prehash(&digest).expect("sign prehash");
+    let mut sig_65 = [0u8; 65];
+    sig_65[..64].copy_from_slice(&sig.to_bytes());
+    sig_65[64] = Into::<u8>::into(rec_id) + 27;
+
+    SandboxEnvelope {
+        wallet_address: addr,
+        signed_message_b64: base64::engine::general_purpose::STANDARD.encode(&msg_bytes),
+        wallet_signature: Bytes::from(sig_65.to_vec()),
+    }
+}
+
 // ── SandboxClient mock ──────────────────────────────────────────────────
 
 pub struct MockSandbox;
@@ -853,6 +886,30 @@ impl SandboxClient for MockSandbox {
             desired_state: Some("started".into()),
         }))
     }
+
+    async fn grant_lookup(
+        &self,
+        _owner: Address,
+        _grantee: Address,
+    ) -> anyhow::Result<Option<crate::sandbox::SandboxGrant>> {
+        Ok(None)
+    }
+
+    async fn relay_grant(
+        &self,
+        _envelope: &SandboxEnvelope,
+        _revoke: bool,
+    ) -> anyhow::Result<(u16, String)> {
+        Ok((200, "{}".to_string()))
+    }
+
+    async fn start_as_app(&self, _seal_id: SealId, _sandbox_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn stop_as_app(&self, _seal_id: SealId, _sandbox_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 // ── ConfigurableSandbox (test double with explicit behaviour) ───────────
@@ -864,6 +921,15 @@ impl SandboxClient for MockSandbox {
 
 pub struct ConfigurableSandbox {
     pub create_delay_ms: AtomicU64,
+    pub calls: Mutex<Vec<SandboxCall>>,
+    pub grants: Mutex<HashMap<(Address, Address), crate::sandbox::SandboxGrant>>,
+    pub grant_lookup_fails: AtomicBool,
+    pub relayed_grants: Mutex<Vec<(SandboxEnvelope, bool)>>,
+    pub relay_grant_response: Mutex<(u16, String)>,
+    pub app_start_calls: AtomicU64,
+    pub app_stop_calls: AtomicU64,
+    pub app_start_fails: AtomicBool,
+    pub app_stop_fails: AtomicBool,
     /// Authenticated issuer scope is opt-in; no arbitrary-signer acceptance.
     pub authenticated_identity: Mutex<Option<crate::identity::SandboxServiceIdentity>>,
     pub identity_fails: AtomicBool,
@@ -902,9 +968,26 @@ pub struct ConfigurableSandbox {
     pub create_container_pubkey: Mutex<Option<Vec<u8>>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SandboxCall {
+    pub method: &'static str,
+    pub envelope: Option<SandboxEnvelope>,
+    pub app_identity: bool,
+    pub sandbox_id: Option<String>,
+}
+
 impl ConfigurableSandbox {
     pub fn new() -> Self {
         Self {
+            calls: Mutex::new(Vec::new()),
+            grants: Mutex::new(HashMap::new()),
+            grant_lookup_fails: AtomicBool::new(false),
+            relayed_grants: Mutex::new(Vec::new()),
+            relay_grant_response: Mutex::new((200, "{}".to_string())),
+            app_start_calls: AtomicU64::new(0),
+            app_stop_calls: AtomicU64::new(0),
+            app_start_fails: AtomicBool::new(false),
+            app_stop_fails: AtomicBool::new(false),
             create_delay_ms: AtomicU64::new(0),
             authenticated_identity: Mutex::new(None),
             identity_fails: AtomicBool::new(false),
@@ -939,6 +1022,21 @@ impl ConfigurableSandbox {
     pub fn with_create_id(self, id: impl Into<String>) -> Self {
         *self.create_id.lock().unwrap() = id.into();
         self
+    }
+
+    fn record(
+        &self,
+        method: &'static str,
+        envelope: Option<SandboxEnvelope>,
+        app_identity: bool,
+        sandbox_id: Option<String>,
+    ) {
+        self.calls.lock().unwrap().push(SandboxCall {
+            method,
+            envelope,
+            app_identity,
+            sandbox_id,
+        });
     }
 
     /// The error create/start/stop return when their fail flag is set — a
@@ -994,6 +1092,7 @@ impl SandboxClient for ConfigurableSandbox {
         boot_ticket: Option<&str>,
     ) -> anyhow::Result<SandboxCreateResponse> {
         self.create_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("create", Some(_envelope.clone()), false, None);
         if let Some(ticket) = boot_ticket {
             self.boot_tickets.lock().unwrap().push(ticket.to_owned());
         }
@@ -1014,6 +1113,7 @@ impl SandboxClient for ConfigurableSandbox {
 
     async fn start(&self, _seal_id: SealId, _envelope: &SandboxEnvelope) -> anyhow::Result<()> {
         self.start_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("start", Some(_envelope.clone()), false, None);
         if self.start_fails.load(Ordering::SeqCst) {
             return Err(self.fail_error());
         }
@@ -1022,6 +1122,7 @@ impl SandboxClient for ConfigurableSandbox {
 
     async fn stop(&self, _seal_id: SealId, _envelope: &SandboxEnvelope) -> anyhow::Result<()> {
         self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("stop", Some(_envelope.clone()), false, None);
         if self.stop_fails.load(Ordering::SeqCst) {
             return Err(self.fail_error());
         }
@@ -1030,6 +1131,7 @@ impl SandboxClient for ConfigurableSandbox {
 
     async fn admin_delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
         self.admin_delete_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("admin_delete", None, false, Some(sandbox_id.to_string()));
         *self.last_admin_delete_id.lock().unwrap() = Some(sandbox_id.to_string());
         if self.admin_delete_fails.load(Ordering::SeqCst) {
             anyhow::bail!("configured to fail");
@@ -1046,6 +1148,7 @@ impl SandboxClient for ConfigurableSandbox {
 
     async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
         self.get_sandbox_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("get_sandbox", None, false, Some(sandbox_id.to_string()));
         if self.get_sandbox_fails.load(Ordering::SeqCst) {
             anyhow::bail!("configured to fail");
         }
@@ -1060,6 +1163,51 @@ impl SandboxClient for ConfigurableSandbox {
                 state,
                 desired_state,
             }))
+    }
+
+    async fn grant_lookup(
+        &self,
+        owner: Address,
+        grantee: Address,
+    ) -> anyhow::Result<Option<crate::sandbox::SandboxGrant>> {
+        self.record("grant_lookup", None, false, None);
+        if self.grant_lookup_fails.load(Ordering::SeqCst) {
+            anyhow::bail!("configured grant lookup failure");
+        }
+        Ok(self.grants.lock().unwrap().get(&(owner, grantee)).cloned())
+    }
+
+    async fn relay_grant(
+        &self,
+        envelope: &SandboxEnvelope,
+        revoke: bool,
+    ) -> anyhow::Result<(u16, String)> {
+        self.record(
+            if revoke { "relay_revoke" } else { "relay_grant" },
+            Some(envelope.clone()),
+            false,
+            None,
+        );
+        self.relayed_grants.lock().unwrap().push((envelope.clone(), revoke));
+        Ok(self.relay_grant_response.lock().unwrap().clone())
+    }
+
+    async fn start_as_app(&self, _seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        self.app_start_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("start_as_app", None, true, Some(sandbox_id.to_string()));
+        if self.app_start_fails.load(Ordering::SeqCst) {
+            return Err(self.fail_error());
+        }
+        Ok(())
+    }
+
+    async fn stop_as_app(&self, _seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        self.app_stop_calls.fetch_add(1, Ordering::SeqCst);
+        self.record("stop_as_app", None, true, Some(sandbox_id.to_string()));
+        if self.app_stop_fails.load(Ordering::SeqCst) {
+            return Err(self.fail_error());
+        }
+        Ok(())
     }
 }
 

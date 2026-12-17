@@ -233,7 +233,11 @@ attestor 记住它接受的每个记录，并提供一组 `/delegations` 端点�
 （单个 id；属主或记录自身的持有者）、`POST /delegations/revoke-sessions`
 （属主签名：调用时刻之前签发的一切 `session` 记录都被拒绝，无论是否见过）、
 `GET /delegations/revoked`（撤销的 id 与 session 截断点，供 agent 心跳拉取）。
-撤销与截断点与其余 attestor 状态一样在重启后仍然生效。
+撤销与截断点与其余 attestor 状态一样在重启后仍然生效。旁边是 sandbox
+provider 授权这一组：`GET /sandbox-grant?owner=`（grantee 与属主当前授权）、
+`POST /sandbox-grant`（转发属主签名的授权 envelope）、
+`DELETE /sandbox-grant`（转发属主签名的撤销），console 的 session 因此能以
+attestor 的 app 身份（`GET /config` 的 `sandbox_grantee`）启停属主的 agent。
 
 `ATTESTOR_CONSOLE_ORIGINS` 设置 console 来源的 CORS 允许清单
 （默认空 = 与从前一样没有 CORS 头；永不允许凭据，不从 Cookie 读取），

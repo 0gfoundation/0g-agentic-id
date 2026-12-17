@@ -7,6 +7,7 @@ use attestor_shared::auth::operator::{
 };
 use attestor_shared::{
     agent_card::{build_agent_card, AgentCardInputs},
+    auth::delegation::PresentedDelegation,
     auth::status::NOT_RESUMABLE,
     credentials_repo::CredentialRepo,
     oss::OssClient,
@@ -62,12 +63,12 @@ pub struct Ctx {
 /// Owner jobs arrive through the authenticated, encrypted queue. Delegated
 /// work additionally binds its original signature to an agent and grant
 /// revision, rechecked here so revoke/regrant cannot revive queued work.
-async fn authorize_job(
+async fn authorize_lifecycle_job(
     ctx: &Ctx,
     seal: SealId,
     envelope: &SandboxEnvelope,
     permission: LifecyclePermission,
-) -> anyhow::Result<RuntimePrincipal> {
+) -> anyhow::Result<(RuntimePrincipal, Option<PresentedDelegation>)> {
     let d = ctx
         .deployments
         .get(seal)
@@ -78,11 +79,14 @@ async fn authorize_job(
         None => envelope.wallet_address,
     };
     if owner == envelope.wallet_address {
-        return Ok(RuntimePrincipal {
-            owner,
-            actor: envelope.wallet_address,
-            operator_version: None,
-        });
+        return Ok((
+            RuntimePrincipal {
+                owner,
+                actor: envelope.wallet_address,
+                operator_version: None,
+            },
+            None,
+        ));
     }
     let grant_attempt = authorize_runtime(
         ctx.chain.as_ref(),
@@ -97,16 +101,16 @@ async fn authorize_job(
         None,
     )
     .await;
-    let principal = match grant_attempt {
-        Ok(principal) => Some(principal),
+    let (principal, presented) = match grant_attempt {
+        Ok(principal) => (principal, None),
         Err(grant_error) => {
-            let mut principal = None;
+            let mut by_record = None;
             if matches!(
                 permission,
                 LifecyclePermission::Resume | LifecyclePermission::Stop
             ) {
                 if let Some(presented) = session_record_candidates(ctx, &d, envelope).await? {
-                    if let Ok(by_record) = authorize_runtime(
+                    if let Ok(principal) = authorize_runtime(
                         ctx.chain.as_ref(),
                         ctx.crypto.as_ref(),
                         ctx.deployments.as_ref(),
@@ -120,17 +124,16 @@ async fn authorize_job(
                     )
                     .await
                     {
-                        principal = Some(by_record);
+                        by_record = Some((principal, presented));
                     }
                 }
             }
-            if principal.is_none() {
-                return Err(grant_error.into());
+            match by_record {
+                Some((principal, presented)) => (principal, Some(presented)),
+                None => return Err(grant_error.into()),
             }
-            principal
         }
-    }
-    .unwrap();
+    };
     if matches!(
         permission,
         LifecyclePermission::Provision | LifecyclePermission::Recreate
@@ -138,6 +141,16 @@ async fn authorize_job(
         let message = attestor_shared::sandbox::verify_envelope(envelope, ctx.crypto.as_ref())?;
         validate_operator_snapshot(&ctx.cfg, d.framework.as_deref(), &message.payload)?;
     }
+    Ok((principal, presented))
+}
+
+async fn authorize_job(
+    ctx: &Ctx,
+    seal: SealId,
+    envelope: &SandboxEnvelope,
+    permission: LifecyclePermission,
+) -> anyhow::Result<RuntimePrincipal> {
+    let (principal, _) = authorize_lifecycle_job(ctx, seal, envelope, permission).await?;
     Ok(principal)
 }
 
@@ -757,8 +770,9 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             seal_id,
             sandbox_envelope,
         } => {
-            let principal =
-                authorize_job(ctx, seal_id, &sandbox_envelope, LifecyclePermission::Resume).await?;
+            let (principal, presented) =
+                authorize_lifecycle_job(ctx, seal_id, &sandbox_envelope, LifecyclePermission::Resume)
+                    .await?;
             let deployment = ctx.deployments.get(seal_id).await?;
             let sandbox_id = deployment.as_ref().and_then(|d| d.sandbox_id.clone());
             match deployment.as_ref().map(|d| &d.container_stage) {
@@ -865,7 +879,43 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             ctx.events
                 .publish(WsEvent::ContainerStarting { seal_id })
                 .await?;
-            if let Err(e) = ctx.sandbox.start(seal_id, &sandbox_envelope).await {
+            let started = match &presented {
+                Some(_) => {
+                    ctx.sandbox
+                        .start_as_app(seal_id, sandbox_id.as_deref().unwrap_or_default())
+                        .await
+                }
+                None => ctx.sandbox.start(seal_id, &sandbox_envelope).await,
+            };
+            if let Err(e) = started {
+                if presented.is_some()
+                    && e.downcast_ref::<SandboxError>()
+                        .is_some_and(|se| matches!(se.status, Some(401 | 403)))
+                {
+                    if !ctx
+                        .deployments
+                        .transition_runtime(
+                            seal_id,
+                            sandbox_id.as_deref(),
+                            generation,
+                            StageStatus::Stopped {
+                                at: Utc::now(),
+                                reason: "sandbox_grant_missing".into(),
+                            },
+                            None,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                    ctx.events
+                        .publish(WsEvent::ContainerWarning {
+                            seal_id,
+                            reason: "sandbox_grant_missing".into(),
+                        })
+                        .await?;
+                    anyhow::bail!("sandbox_grant_missing: {e}");
+                }
                 // A failed resume never deletes the sandbox: it holds the
                 // agent's only container. The provider's state decides whether
                 // the start took effect despite the error (e.g. a lost response
@@ -940,8 +990,9 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             seal_id,
             sandbox_envelope,
         } => {
-            let principal =
-                authorize_job(ctx, seal_id, &sandbox_envelope, LifecyclePermission::Stop).await?;
+            let (principal, presented) =
+                authorize_lifecycle_job(ctx, seal_id, &sandbox_envelope, LifecyclePermission::Stop)
+                    .await?;
             let deployment = ctx.deployments.get(seal_id).await?;
             // Double-click guard: if a previous stop already landed,
             // skip the sandbox call entirely. The string-match fallback
@@ -985,7 +1036,27 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             // its actual row revision so the completion cannot affect a newer
             // boot, while still recording the provider's successful stop.
             let generation = ctx.deployments.runtime_generation(seal_id).await?;
-            if let Err(e) = ctx.sandbox.stop(seal_id, &sandbox_envelope).await {
+            let stopped = match &presented {
+                Some(_) => {
+                    ctx.sandbox
+                        .stop_as_app(seal_id, sandbox_id.as_deref().unwrap_or_default())
+                        .await
+                }
+                None => ctx.sandbox.stop(seal_id, &sandbox_envelope).await,
+            };
+            if let Err(e) = stopped {
+                if presented.is_some()
+                    && e.downcast_ref::<SandboxError>()
+                        .is_some_and(|se| matches!(se.status, Some(401 | 403)))
+                {
+                    ctx.events
+                        .publish(WsEvent::ContainerWarning {
+                            seal_id,
+                            reason: "sandbox_grant_missing".into(),
+                        })
+                        .await?;
+                    return Ok(());
+                }
                 let msg = e.to_string();
                 let already_stopped = msg.contains("not started")
                     || msg.contains("already stopped")
@@ -9074,7 +9145,13 @@ mod tests {
         )
         .await
         .expect("the worker re-authorizes the session holder from the remembered record");
-        assert!(t.sandbox.stop_calls.load(Ordering::SeqCst) >= 1);
+        assert!(t.sandbox.app_stop_calls.load(Ordering::SeqCst) >= 1);
+        assert_eq!(t.sandbox.stop_calls.load(Ordering::SeqCst), 0);
+        let calls = t.sandbox.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.method == "stop_as_app"
+            && c.app_identity
+            && c.sandbox_id.as_deref() == Some("sb-worker-1")));
+        drop(calls);
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(matches!(d.container_stage, StageStatus::Stopped { .. }));
     }
@@ -9111,4 +9188,237 @@ mod tests {
         assert!(t.sandbox.stop_calls.load(Ordering::SeqCst) == 0);
         let _ = err;
     }
+
+#[cfg(test)]
+mod sandbox_grant_tests {
+    use super::*;
+    use attestor_shared::mocks::SandboxCall;
+    use attestor_shared::JobPayload;
+
+    fn holder_start_envelope(t: &TestCtx, resource: &str) -> SandboxEnvelope {
+        sign_operator_json(
+            SESSION_HOLDER_KEY,
+            serde_json::json!({
+                "action": "start",
+                "expires_at": 9_999_999_999_i64,
+                "nonce": "worker-session-start-test",
+                "payload": serde_json::json!({}),
+                "resource_id": resource,
+            }),
+        )
+    }
+
+    async fn seed_session_start_state(t: &TestCtx, seal: SealId, owner: Address) {
+        t.deployments
+            .set_container_stage(
+                seal,
+                StageStatus::Stopped {
+                    at: Utc::now(),
+                    reason: "user".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let generation = t
+            .deployments
+            .prepare_status_boot(seal, Some([1u8; 32]), owner)
+            .await
+            .unwrap()
+            .expect("generation");
+        let sandbox_id = t.deployments.get(seal).await.unwrap().unwrap().sandbox_id;
+        t.deployments
+            .boot_authorizations
+            .lock()
+            .unwrap()
+            .get_mut(&seal)
+            .unwrap()
+            .sandbox_id = sandbox_id;
+        let _ = generation;
+    }
+
+    async fn record_seen(t: &TestCtx, record: &DelegationWire) {
+        let signature = owner_signature(record, t.ctx.cfg.chain_id, t.ctx.cfg.agentic_id_addr);
+        t.ctx
+            .delegations
+            .record_seen(record, &signature, Utc::now())
+            .await
+            .unwrap();
+    }
+
+    fn grant_warnings(t: &TestCtx) -> usize {
+        t.events
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, WsEvent::ContainerWarning { reason, .. } if reason == "sandbox_grant_missing"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_session_start_runs_as_the_app_identity() {
+        let (t, owner, holder) = session_fixture().await;
+        let seal = dummy_seal();
+        seed_session_start_state(&t, seal, owner).await;
+        let record = session_record(owner, holder);
+        record_seen(&t, &record).await;
+        set_provider_state(&t, Some("stopped"), Some("stopped"));
+        run(
+            &t.ctx,
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: holder_start_envelope(&t, "sb-worker-1"),
+            },
+        )
+        .await
+        .expect("the session holder's start runs under the app identity");
+        assert_eq!(t.sandbox.app_start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(t.sandbox.start_calls.load(Ordering::SeqCst), 0);
+        let calls: Vec<SandboxCall> = t.sandbox.calls.lock().unwrap().clone();
+        assert!(calls.iter().any(|c| c.method == "start_as_app"
+            && c.app_identity
+            && c.sandbox_id.as_deref() == Some("sb-worker-1")));
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(matches!(d.container_stage, StageStatus::Submitted { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_owner_start_uses_the_envelope_as_today() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            None,
+            Some("sb-owner-1".into()),
+        );
+        let owner = dummy_envelope("start").wallet_address;
+        {
+            let mut rows = t.deployments.by_seal.lock().unwrap();
+            rows.get_mut(&seal).unwrap().owner = owner;
+        }
+        seed_session_start_state(&t, seal, owner).await;
+        run(
+            &t.ctx,
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: dummy_envelope_for("start", "sb-owner-1"),
+            },
+        )
+        .await
+        .expect("the owner's start relays the envelope");
+        assert_eq!(t.sandbox.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(t.sandbox.app_start_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_operator_stop_uses_the_envelope_as_today() {
+        let (t, owner, operator) = operator_fixture().await;
+        let seal = dummy_seal();
+        {
+            let mut rows = t.deployments.by_seal.lock().unwrap();
+            rows.get_mut(&seal).unwrap().sandbox_id = Some("sb-op-1".into());
+        }
+        t.deployments.boot_authorizations.lock().unwrap().insert(
+            seal,
+            attestor_shared::auth::status::BootAuthorization {
+                generation: 1,
+                ticket_hash: [0x55; 32],
+                ticket_issued_at: Some(Utc::now().timestamp()),
+                enabled: false,
+                started_at: 0,
+                owner: Some(owner),
+                sandbox_id: Some("sb-op-1".into()),
+                container_pubkey: None,
+                operator: Some(operator),
+                operator_version: Some(1),
+            },
+        );
+        t.deployments
+            .set_container_stage(seal, StageStatus::Confirmed { at: Utc::now() })
+            .await
+            .unwrap();
+        set_provider_state(&t, Some("running"), Some("running"));
+        run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: operator_envelope(&t, "stop", "sb-op-1", 1),
+            },
+        )
+        .await
+        .expect("the operator's stop relays the envelope");
+        assert_eq!(t.sandbox.stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(t.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_app_start_refused_with_403_ends_stopped_with_the_grant_reason() {
+        let (t, owner, holder) = session_fixture().await;
+        let seal = dummy_seal();
+        seed_session_start_state(&t, seal, owner).await;
+        let record = session_record(owner, holder);
+        record_seen(&t, &record).await;
+        set_provider_state(&t, Some("stopped"), Some("stopped"));
+        t.sandbox.app_start_fails.store(true, Ordering::SeqCst);
+        *t.sandbox.fail_status.lock().unwrap() = Some(403);
+        *t.sandbox.fail_msg.lock().unwrap() = Some("forbidden".into());
+        let err = run(
+            &t.ctx,
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: holder_start_envelope(&t, "sb-worker-1"),
+            },
+        )
+        .await
+        .err()
+        .expect("a revoked grant fails the start");
+        assert!(err.to_string().contains("sandbox_grant_missing"), "{err:#}");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        match d.container_stage {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "sandbox_grant_missing");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
+        assert_eq!(grant_warnings(&t), 1);
+        let calls: Vec<SandboxCall> = t.sandbox.calls.lock().unwrap().clone();
+        assert!(calls.iter().all(|c| c.method != "start"));
+    }
+
+    #[tokio::test]
+    async fn an_app_stop_refused_with_403_leaves_the_stage_and_warns_once() {
+        let (t, owner, holder) = session_fixture().await;
+        let seal = dummy_seal();
+        let record = session_record(owner, holder);
+        record_seen(&t, &record).await;
+        t.deployments
+            .set_container_stage(seal, StageStatus::Confirmed { at: Utc::now() })
+            .await
+            .unwrap();
+        set_provider_state(&t, Some("running"), Some("running"));
+        t.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        *t.sandbox.fail_status.lock().unwrap() = Some(403);
+        *t.sandbox.fail_msg.lock().unwrap() = Some("forbidden".into());
+        run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: holder_stop_envelope(&t, "sb-worker-1"),
+            },
+        )
+        .await
+        .expect("a revoked grant does not flip the stage");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::Confirmed { .. }),
+            "{:?}",
+            d.container_stage
+        );
+        assert_eq!(grant_warnings(&t), 1);
+    }
+}
 }

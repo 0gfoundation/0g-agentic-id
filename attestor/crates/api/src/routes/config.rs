@@ -89,6 +89,7 @@ pub struct ConfigResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_registry_digest: Option<String>,
     /// This attestor's own build version (CARGO_PKG_VERSION).
+    pub sandbox_grantee: Option<String>,
     pub attestor_version: &'static str,
     /// Newest published CLI/SDK version (ATTESTOR_CLI_LATEST) — an older CLI
     /// prints an update hint. Absent when the operator has not set it.
@@ -170,6 +171,7 @@ pub async fn handle(
         provider_registry_digest: registry
             .as_ref()
             .map(|r| attestor_shared::provider_registry::accepted_digest(&r.update)),
+        sandbox_grantee: state.sandbox_grantee.clone(),
         attestor_version: env!("CARGO_PKG_VERSION"),
         cli_latest: none_if_empty(&state.cfg.cli_latest),
         cli_notes: none_if_empty(&state.cfg.cli_notes),
@@ -190,6 +192,37 @@ mod tests {
     fn none_if_empty_maps_blank_to_absent() {
         assert_eq!(none_if_empty(""), None);
         assert_eq!(none_if_empty("0.1.8"), Some("0.1.8".to_string()));
+    }
+
+    #[tokio::test]
+    async fn config_names_the_sandbox_grantee_or_null() {
+        use axum::body::Body;
+        use tower::util::ServiceExt;
+
+        let grantee = alloy::primitives::Address::repeat_byte(0x77);
+        let hex = format!("{grantee:#x}");
+        for (configured, expected) in [
+            (Some(hex.clone()), serde_json::json!(hex)),
+            (None, serde_json::Value::Null),
+        ] {
+            let mut state = crate::state::state_for_tests();
+            state.sandbox_grantee = configured;
+            let response = crate::routes::router(state)
+                .oneshot(
+                    axum::http::Request::get("/config")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body: serde_json::Value =
+                serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap())
+                    .unwrap();
+            assert_eq!(body["sandbox_grantee"], expected);
+        }
     }
 
     // The hint channel keys off cli_latest being ABSENT vs present in the
@@ -226,6 +259,7 @@ mod tests {
             provider_registry_version: 0,
             provider_registry_digest: None,
 
+            sandbox_grantee: None,
             attestor_version: "9.9.9",
             cli_latest: none_if_empty(cli_latest),
             cli_notes: none_if_empty(cli_notes),
