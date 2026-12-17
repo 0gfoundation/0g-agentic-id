@@ -7,10 +7,6 @@
 //! fails closed. Pre-mint (no `agent_id` on chain yet) the only known
 //! authority is the deployer recorded at `/deploy`.
 //!
-//! A signer that is not the live owner is accepted only as the operator the
-//! owner's current grant names, for a permission the grant lists
-//! (`attestor_shared::auth::operator::authorize_delegate`): the same check
-//! for lifecycle envelopes, settings, credentials and the listings.
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;

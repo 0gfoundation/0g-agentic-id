@@ -134,7 +134,8 @@ envelope，从不查询这项授权。
 | `GET /deployments?owner=` | `status` | 可 | 可 | 可 | 不可 |
 | `POST /start`（`action=start`，恢复）、`POST /stop` | `start` / `stop` | 可 | 可 | 可 | 同 v0.6.2 |
 | `POST /start`（`action=create`）、`POST /reset`、`POST /retry` | —（属主亲签） | 可 | 不可 | 不可 | 同 v0.6.2 |
-| `GET /delegations`、`POST /delegations/revoke-sessions` | `status` | 可 | 可 | 不可 | 不可 |
+| `GET /delegations` | `status` | 可 | 可 | 不可 | 不可 |
+| `POST /delegations/revoke-sessions` | —（属主亲签） | 可 | 不可 | 不可 | 不可 |
 | `POST /delegations`（注册） | 记录自身的签名 | | | | |
 | `POST /delegations/revoke` | — | 可 | 自己的记录 | 自己的记录 | 不可 |
 | `GET /delegations/revoked` | 无（公开的 id 与截断点） | 可 | 可 | 可 | — |

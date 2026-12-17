@@ -1,6 +1,4 @@
-//! Credential sets for sealed's credential proxy (`auth::credentials`). Each
-//! holder keeps its own set: the agent's owner, and the operator whose
-//! current grant lists `credentials` (`auth::operator::authorize_delegate`).
+//! Credential sets for sealed's credential proxy (`auth::credentials`).
 //!
 //! - `GET  /credentials?seal_id=`  holder-signed read: the signer's own set,
 //!   its writebacks, and the ownership epoch the next set must be signed
@@ -12,8 +10,7 @@
 //!   (rotated refresh token, login), signed by agentSeal, from the current
 //!   boot, for an entry in its holder's set with writebacks allowed.
 //! - `GET  /credentials/pending`   owner-signed: pending-request counts of
-//!   every agent the signer owns, and of every agent whose current operator
-//!   grant names the signer with `credentials`.
+//!   every agent the signer owns.
 //! - `GET|POST /credentials/notify` owner-signed: read or set the address the
 //!   owner is told at when an agent's pending count rises. Never delegated.
 //!
@@ -602,8 +599,8 @@ pub async fn handle_notify_post(
     ))
 }
 
-/// After a status report: tell the owner, and the operator whose grant lists
-/// `credentials`, when the agent's pending count rose (at most once per
+/// After a status report: tell the owner
+/// when the agent's pending count rose (at most once per
 /// cooldown per agent). Best effort and off the
 /// report's path; a failure is logged, never retried here (the next report
 /// claims again while the count stays above what was notified).
@@ -643,9 +640,8 @@ pub fn notify_pending(state: &AppState, seal_id: SealId) {
 const EXPIRY_NOTICE_SECS: i64 = 7 * 24 * 3600;
 
 /// Remind each holder of its credentials that expire within a week: once per
-/// entry, set version and expiry; only sets of the current ownership, the
-/// owner's while it is the live owner, the operator's while its grant lists
-/// `credentials`, and only once the holder has an address (a reminder not
+/// entry, set version and expiry; only sets of the current ownership,
+/// and only once the holder has an address (a reminder not
 /// sent is not spent). Returns how many were sent.
 pub async fn remind_expiring(state: &AppState) -> anyhow::Result<usize> {
     let Some(notify) = state.notify.clone() else {

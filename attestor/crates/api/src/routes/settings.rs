@@ -25,8 +25,7 @@
 //! recovered signer is compared against the owner read LIVE from the chain
 //! (same rule as `lifecycle_auth`), on READ as well as write: an indexed
 //! column that lags would let a seller keep reading and configuring an agent
-//! they already sold. Another signer passes only as the operator whose
-//! current grant lists `settings` (`auth::operator::authorize_delegate`). The document is the owner's, so it is not part of any
+//! they already sold. The document is the owner's, so it is not part of any
 //! public tier — `GET /deployment/:seal_id` and the `/deployments` listings
 //! do not carry it, and this route is the only way to read it.
 //!
@@ -330,8 +329,7 @@ fn owner_auth_parts(headers: &HeaderMap) -> ApiResult<(String, Vec<u8>, OwnerMes
     Ok((msg, sig, parsed))
 }
 
-/// The signature must recover to the agent's authority right now: the live
-/// owner, or the operator whose current grant lists `settings`.
+/// The signature must recover to the agent's authority right now.
 async fn authorize_owner(
     state: &AppState,
     d: &Deployment,

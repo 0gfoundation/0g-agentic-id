@@ -1,6 +1,3 @@
-//! Owner-appointed operator. The owner signs each grant mutation, naming the
-//! operator wallet and the permissions it holds; the operator funds its own
-//! sandbox. NFT authority and grant changes are never delegated.
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;

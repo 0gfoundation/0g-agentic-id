@@ -154,7 +154,8 @@ lifecycle routes, as in v0.6.2).
 | `GET /deployments?owner=` | `status` | yes | yes | yes | no |
 | `POST /start` (`action=start`, resume), `POST /stop` | `start` / `stop` | yes | yes | yes | v0.6.2 |
 | `POST /start` (`action=create`), `POST /reset`, `POST /retry` | — (owner's own signature) | yes | no | no | v0.6.2 |
-| `GET /delegations`, `POST /delegations/revoke-sessions` | `status` | yes | yes | no | no |
+| `GET /delegations` | `status` | yes | yes | no | no |
+| `POST /delegations/revoke-sessions` | — (owner's own signature) | yes | no | no | no |
 | `POST /delegations` (registration) | the record's own signature | | | | |
 | `POST /delegations/revoke` | — | yes | its own record | its own record | no |
 | `GET /delegations/revoked` | none (public ids and cutoff) | yes | yes | yes | — |

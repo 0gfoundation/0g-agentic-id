@@ -104,17 +104,16 @@
     "POST /stop": "stop",
     "POST /reset": "recreate",
     "POST /retry": "retry",
-    "GET /deployments?operator=": "status",
     "GET /settings": "settings",
     "POST /settings": "settings",
     "GET /credentials": "credentials",
     "POST /credentials": "credentials",
-    "GET /credentials/pending": "credentials"
+    "GET /credentials/pending": "credentials",
+    "GET /credentials/notify": "status"
   },
   "owner_only": [
     "PUT /operator",
     "POST /clone",
-    "GET /credentials/notify",
     "POST /credentials/notify",
     "every AgenticID contract call (transfer included)"
   ]
