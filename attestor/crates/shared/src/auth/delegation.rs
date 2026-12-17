@@ -229,6 +229,9 @@ pub fn check_delegation_listing(
     if record.kind != KIND_SESSION && record.kind != KIND_OPERATOR {
         return Err(DelegationRefusal::UnknownKind);
     }
+    if record.kind == KIND_OPERATOR && record.agents.is_empty() {
+        return Err(DelegationRefusal::EmptyAgentsOperator);
+    }
     if !record
         .permissions
         .iter()

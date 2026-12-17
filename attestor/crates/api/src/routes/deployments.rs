@@ -173,9 +173,9 @@ pub async fn handle(
                 ApiError::bad_request("owner must be 0x-prefixed 20-byte hex")
             })?;
             {
-
+                let signer = verify_deployments_auth(&state, &headers, account)?;
                 if let Some(presented) = super::lifecycle_auth::presented_delegation(&headers)? {
-                    let rows = delegation_scoped_rows(&state, &presented, account).await?;
+                    let rows = delegation_scoped_rows(&state, &presented, account, signer).await?;
                     let slim = matches!(p.slim.as_deref(), Some("1" | "true"));
                     let dtos: Vec<OwnerDeployment> = rows
                         .into_iter()
@@ -189,8 +189,10 @@ pub async fn handle(
                         anyhow::anyhow!("serialize owner deployments: {e}")
                     })?));
                 }
+                if signer != account {
+                    return Err(ApiError::unauthorized("signer is not the owner"));
+                }
             }
-            verify_owner_auth(&state, &headers, account)?;
             let rows = state.deployments.list_by_owner(account).await?;
             let slim = matches!(p.slim.as_deref(), Some("1" | "true"));
             let releases = releases::load(&state.cfg.releases_file);
@@ -234,15 +236,17 @@ pub async fn handle(
     }
 }
 
-/// Verify the caller controls `<owner>` (an owner, or an operator for
-/// `?operator=`) via an EIP-191 signature over `0GDeployments:<owner>:<ts>`
-/// carried in the X-Auth-* headers. Read-only, self-scoped, so the message
-/// is domain-tagged + timestamped but not audience-bound (a replay only
+/// Verify the caller controls `<owner>` via an EIP-191 signature over
+/// `0GDeployments:<owner>:<ts>` carried in the X-Auth-* headers: the owner
+/// signs for itself, or a delegation holder signs the same message for the
+/// record it presents alongside. Read-only, self-scoped, so the message is
+/// domain-tagged + timestamped but not audience-bound (a replay only
 /// re-lists the same account's own rows).
 async fn delegation_scoped_rows(
     state: &AppState,
     presented: &attestor_shared::auth::delegation::PresentedDelegation,
     account: Address,
+    signer: Address,
 ) -> ApiResult<Vec<Deployment>> {
     let record = &presented.record;
     attestor_shared::auth::delegation::verify_delegation_signature(
@@ -258,7 +262,7 @@ async fn delegation_scoped_rows(
         .await?;
     attestor_shared::auth::delegation::check_delegation_listing(
         record,
-        record.holder,
+        signer,
         account,
         super::lifecycle_auth::owner_since_of_record(state, record).await?,
         attestor_shared::auth::delegation::route::DEPLOYMENTS.as_str(),
@@ -286,7 +290,7 @@ async fn delegation_scoped_rows(
     Ok(in_scope)
 }
 
-fn verify_owner_auth(state: &AppState, headers: &HeaderMap, owner: Address) -> ApiResult<()> {
+fn verify_deployments_auth(state: &AppState, headers: &HeaderMap, owner: Address) -> ApiResult<Address> {
     let msg = headers
         .get("X-Auth-Message")
         .and_then(|v| v.to_str().ok())
@@ -327,10 +331,7 @@ fn verify_owner_auth(state: &AppState, headers: &HeaderMap, owner: Address) -> A
         .crypto
         .recover_signer(&digest, &sig)
         .map_err(|e| ApiError::unauthorized(format!("signature recover failed: {e}")))?;
-    if recovered != owner {
-        return Err(ApiError::unauthorized("signer is not the owner"));
-    }
-    Ok(())
+    Ok(recovered)
 }
 
 #[cfg(test)]
@@ -369,6 +370,335 @@ mod tests {
             settings_attempts: 0,
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    mod delegation_listing {
+        use super::*;
+        use attestor_shared::auth::delegation::{DelegationWire, SESSION_PRESET};
+        use attestor_shared::auth::delegation_store::in_memory;
+        use attestor_shared::crypto::RealCrypto;
+        use attestor_shared::mocks::{
+            InMemoryDeploymentRepo, InMemoryEventBus, InMemoryIdempotencyStore, InMemoryJobQueue,
+            MockChain, MockSandbox,
+        };
+        use attestor_shared::auth::delegation::route::DEPLOYMENTS;
+        use base64::Engine as _;
+        use attestor_shared::{Config, DeploymentPhase, SealId};
+        use alloy::primitives::B256;
+        use alloy::signers::local::PrivateKeySigner;
+        use alloy::signers::SignerSync;
+        use chrono::Utc;
+        use std::sync::Arc;
+
+        const OWNER_PRIV: [u8; 32] = [0x11; 32];
+        const HOLDER_PRIV: [u8; 32] = [0x55; 32];
+        const OTHER_PRIV: [u8; 32] = [0x66; 32];
+
+        fn key(priv_bytes: &[u8; 32]) -> PrivateKeySigner {
+            PrivateKeySigner::from_bytes(&B256::from(*priv_bytes)).unwrap()
+        }
+
+        fn state() -> (AppState, PrivateKeySigner) {
+            let delegations = in_memory();
+            let owner = key(&OWNER_PRIV);
+            let repo = Arc::new(InMemoryDeploymentRepo::new());
+            let now = Utc::now();
+            repo.seed(Deployment {
+                seal_id: SealId::repeat_byte(9),
+                agent_seal_addr: Address::repeat_byte(3),
+                owner: owner.address(),
+                agent_id: None,
+                agent_uri: String::new(),
+                agent_card: serde_json::Value::Object(Default::default()),
+                i_data: Vec::new(),
+                framework: None,
+                clone_params: None,
+                phase: DeploymentPhase::Running,
+                storage_stage: StageStatus::Confirmed { at: now },
+                mint_stage: StageStatus::Confirmed { at: now },
+                container_stage: StageStatus::Confirmed { at: now },
+                sandbox_id: Some("sbx".into()),
+                provisioned_at: Some(now),
+                container_record: None,
+                provision_deadline: None,
+                last_provision_error: None,
+                last_provision_error_at: None,
+                container_status: None,
+                settings: None,
+                settings_last_good: None,
+                settings_version: 1,
+                settings_confirmed_version: 1,
+                settings_attempts: 0,
+                created_at: now,
+                updated_at: now,
+            });
+            let config = Config {
+                chain_rpc: "http://localhost:0".into(),
+                chain_id: 1,
+                agentic_id_addr: Address::ZERO,
+                canonical_addr: Address::ZERO,
+                tapp_registry_addr: Address::ZERO,
+                storage_indexer: "indexer".into(),
+                sandbox_endpoint: "http://localhost:0".into(),
+                mock_sandbox: true,
+                attestor_public_url: String::new(),
+                db_url: String::new(),
+                bind: "0.0.0.0:0".into(),
+                job_retention_seconds: 3600,
+                mock_tee: true,
+                mock_app_private_key: None,
+                mock_app_eth_address: None,
+                mock_kms: true,
+                mock_app_secret: None,
+                mock_storage: true,
+                tapp_ip: "127.0.0.1".into(),
+                tapp_port: 0,
+                app_id: None,
+                kms_app_id: None,
+                sandbox_app_id: None,
+                sandbox_provider_addr: None,
+                sandbox_serving_addr: None,
+                reputation_registry_addr: None,
+                verified_feedback_addr: None,
+                feedback_batcher_addr: None,
+                standard_clone_authorizer_addr: None,
+                tee_data_verifier_addr: None,
+                clone_gate_addr: None,
+                console_enabled: false,
+                console_origins: vec![],
+                secret_env_enabled: false,
+                cli_latest: String::new(),
+                cli_notes: String::new(),
+                releases_file: String::new(),
+                frameworks: vec![],
+                sandbox_snapshot: "0g-test-sealed".into(),
+                sandbox_public_ports: vec![],
+                tapp_socket: None,
+                chain_priority_fee_gwei: 2,
+                chain_max_fee_gwei: 10,
+                indexer_start_block: None,
+                oss_key_prefix: "test".into(),
+                sandbox_proxy_addr: "h.local:80".into(),
+                agent_serve_port: 8080,
+                agent_serve_path: "/hello".into(),
+                agent_dashboard_port: 8080,
+                agent_dashboard_path: "/dashboard".into(),
+            };
+            (
+                AppState {
+                    providers: Arc::new(
+                        attestor_shared::provider_registry::MemoryProviderRegistry::default(),
+                    ),
+                    cfg: config,
+                    crypto: Arc::new(RealCrypto::new_for_test([0u8; 32])),
+                    chain: Arc::new(MockChain::new()),
+                    sandbox: Arc::new(MockSandbox),
+                    deployments: repo.clone(),
+                    credentials: attestor_shared::credentials_repo::in_memory(),
+                    notify: None,
+                    idempotency: Arc::new(InMemoryIdempotencyStore::new()),
+                    jobs: Arc::new(InMemoryJobQueue::new()),
+                    events: Arc::new(InMemoryEventBus::new()),
+                    delegations,
+                    sandbox_grantee: None,
+                },
+                owner,
+            )
+        }
+
+        fn record(owner: &PrivateKeySigner, holder: &PrivateKeySigner, kind: &str) -> DelegationWire {
+            let now = Utc::now().timestamp();
+            DelegationWire {
+                owner: owner.address(),
+                holder: holder.address(),
+                kind: kind.into(),
+                agents: match kind {
+                    "operator" => vec![format!("{:#x}", SealId::repeat_byte(9))],
+                    _ => vec![],
+                },
+                permissions: if kind == "operator" {
+                    vec!["status".into()]
+                } else {
+                    SESSION_PRESET
+                        .iter()
+                        .map(|p| p.as_str().to_string())
+                        .collect()
+                },
+                expires_at: if kind == "operator" { 0 } else { now + 86_400 },
+                issued_at: now,
+                id: B256::repeat_byte(0xd1),
+            }
+        }
+
+        fn auth_headers(
+            signer: &PrivateKeySigner,
+            owner: &PrivateKeySigner,
+            at: i64,
+            record: &DelegationWire,
+        ) -> HeaderMap {
+            let msg = format!("0GDeployments:{:#x}:{at}", owner.address());
+            let sig: Vec<u8> = signer
+                .sign_hash_sync(&B256::from(eip191_digest(msg.as_bytes())))
+                .unwrap()
+                .into();
+            let digest = record.signing_hash(1, Address::ZERO).unwrap();
+            let record_sig: Vec<u8> = owner.sign_hash_sync(&digest).unwrap().into();
+            let raw = serde_json::to_vec(record).unwrap();
+            let mut h = HeaderMap::new();
+            h.insert("X-Auth-Message", msg.parse().unwrap());
+            h.insert("X-Auth-Signature", format!("0x{}", hex::encode(sig)).parse().unwrap());
+            h.insert(
+                "X-Delegation-Record",
+                base64::engine::general_purpose::STANDARD
+                    .encode(&raw)
+                    .parse()
+                    .unwrap(),
+            );
+            h.insert(
+                "X-Delegation-Signature",
+                format!("0x{}", hex::encode(record_sig)).parse().unwrap(),
+            );
+            h
+        }
+
+        fn mismatched_auth_headers(
+            owner: &PrivateKeySigner,
+            record: &DelegationWire,
+            record_signer: &PrivateKeySigner,
+            at: i64,
+        ) -> HeaderMap {
+            let msg = format!("0GDeployments:{:#x}:{at}", owner.address());
+            let other = key(&OTHER_PRIV);
+            let sig: Vec<u8> = other
+                .sign_hash_sync(&B256::from(eip191_digest(msg.as_bytes())))
+                .unwrap()
+                .into();
+            let digest = record.signing_hash(1, Address::ZERO).unwrap();
+            let record_sig: Vec<u8> = record_signer.sign_hash_sync(&digest).unwrap().into();
+            let raw = serde_json::to_vec(record).unwrap();
+            let mut h = HeaderMap::new();
+            h.insert("X-Auth-Message", msg.parse().unwrap());
+            h.insert("X-Auth-Signature", format!("0x{}", hex::encode(sig)).parse().unwrap());
+            h.insert(
+                "X-Delegation-Record",
+                base64::engine::general_purpose::STANDARD
+                    .encode(&raw)
+                    .parse()
+                    .unwrap(),
+            );
+            h.insert(
+                "X-Delegation-Signature",
+                format!("0x{}", hex::encode(record_sig)).parse().unwrap(),
+            );
+            h
+        }
+
+        async fn list_with(
+            state: &AppState,
+            owner: &PrivateKeySigner,
+            headers: HeaderMap,
+        ) -> Result<serde_json::Value, crate::error::ApiError> {
+            handle(
+                State(state.clone()),
+                Query(Params {
+                    owner: Some(format!("{:#x}", owner.address())),
+                    slim: None,
+                }),
+                headers,
+            )
+            .await
+            .map(|Json(v)| v)
+        }
+
+        #[tokio::test]
+        async fn a_listing_holder_signs_the_same_deployments_message_as_the_owner() {
+            let (state, owner) = state();
+            let holder = key(&HOLDER_PRIV);
+            let rec = record(&owner, &holder, "session");
+            let out = list_with(
+                &state,
+                &owner,
+                auth_headers(&holder, &owner, Utc::now().timestamp(), &rec),
+            )
+            .await
+            .expect("the holder lists with its own fresh signature");
+            assert_eq!(out.as_array().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_listing_record_without_auth_headers_is_refused() {
+            let (state, owner) = state();
+            let holder = key(&HOLDER_PRIV);
+            let rec = record(&owner, &holder, "session");
+            let mut headers = auth_headers(&holder, &owner, Utc::now().timestamp(), &rec);
+            headers.remove("X-Auth-Message");
+            headers.remove("X-Auth-Signature");
+            let err = list_with(&state, &owner, headers)
+                .await
+                .err()
+                .expect("copied delegation headers are not a bearer token");
+            assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        }
+
+        #[tokio::test]
+        async fn a_listing_record_signed_by_another_key_is_refused() {
+            let (state, owner) = state();
+            let holder = key(&HOLDER_PRIV);
+            let rec = record(&owner, &holder, "session");
+            let err = list_with(
+                &state,
+                &owner,
+                mismatched_auth_headers(&owner, &rec, &owner, Utc::now().timestamp()),
+            )
+            .await
+            .err()
+            .expect("the recovered signer must be the holder");
+            assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+            assert!(
+                err.message.contains("signer_not_holder"),
+                "the refusal names signer_not_holder: {}",
+                err.message
+            );
+        }
+
+        #[tokio::test]
+        async fn a_listing_record_with_a_stale_timestamp_is_refused() {
+            let (state, owner) = state();
+            let holder = key(&HOLDER_PRIV);
+            let rec = record(&owner, &holder, "session");
+            let stale = Utc::now().timestamp() - AUTH_WINDOW_SECS - 5;
+            let err = list_with(
+                &state,
+                &owner,
+                auth_headers(&holder, &owner, stale, &rec),
+            )
+            .await
+            .err()
+            .expect("a logged signature cannot be replayed forever");
+            assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        }
+
+        #[tokio::test]
+        async fn an_operator_listing_record_without_agents_is_refused() {
+            let (state, owner) = state();
+            let holder = key(&HOLDER_PRIV);
+            let mut rec = record(&owner, &holder, "operator");
+            rec.agents = vec![];
+            let err = list_with(
+                &state,
+                &owner,
+                auth_headers(&holder, &owner, Utc::now().timestamp(), &rec),
+            )
+            .await
+            .err()
+            .expect("an operator record with empty agents is all agents, which the listing refuses");
+            assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+            assert!(
+                err.message.contains("empty_agents_operator"),
+                "the refusal names empty_agents_operator: {}",
+                err.message
+            );
         }
     }
 
