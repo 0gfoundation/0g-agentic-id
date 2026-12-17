@@ -107,10 +107,44 @@ fn state_with(
         .expect("vector contract")
         .parse()
         .expect("vector contract address");
+    let vector_owner: Address = vectors["keys"]["owner"]
+        .as_str()
+        .expect("vector owner address")
+        .parse()
+        .expect("vector owner address parses");
     repo.seed(Deployment {
         seal_id: SealId::repeat_byte(1),
         agent_seal_addr: Address::repeat_byte(3),
         owner: Address::repeat_byte(9),
+        agent_id: None,
+        agent_uri: String::new(),
+        agent_card: serde_json::Value::Object(Default::default()),
+        i_data: Vec::new(),
+        framework: None,
+        clone_params: None,
+        phase: attestor_shared::DeploymentPhase::Deploying,
+        storage_stage: StageStatus::NotStarted,
+        mint_stage: StageStatus::NotStarted,
+        container_stage: StageStatus::NotStarted,
+        sandbox_id: None,
+        provisioned_at: None,
+        container_record: None,
+        provision_deadline: None,
+        last_provision_error: None,
+        last_provision_error_at: None,
+        container_status: None,
+        settings: None,
+        settings_last_good: None,
+        settings_version: 0,
+        settings_confirmed_version: 0,
+        settings_attempts: 0,
+        created_at: now,
+        updated_at: now,
+    });
+    repo.seed(Deployment {
+        seal_id: SealId::repeat_byte(4),
+        agent_seal_addr: Address::repeat_byte(3),
+        owner: vector_owner,
         agent_id: None,
         agent_uri: String::new(),
         agent_card: serde_json::Value::Object(Default::default()),

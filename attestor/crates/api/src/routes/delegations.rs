@@ -146,10 +146,19 @@ pub(crate) async fn register(
     }
     let at = chrono::DateTime::<chrono::Utc>::from_timestamp(now, 0)
         .ok_or_else(|| ApiError::internal("now is not a valid timestamp"))?;
-    state
+    match state
         .delegations
         .record_seen(&record, &signature, at)
-        .await?;
+        .await?
+    {
+        attestor_shared::auth::delegation_store::RecordInsert::Capped => {
+            return Err(ApiError::too_many(
+                "too_many_records",
+                format!("the owner already holds {} records", MAX_DELEGATION_RECORDS),
+            ));
+        }
+        _ => {}
+    }
     let stored = state
         .delegations
         .get(record.owner, record.id)
@@ -376,7 +385,28 @@ pub(crate) async fn revoke(
                 .await?;
         }
     }
-    state.delegations.revoke(id, owner, Utc::now()).await?;
+    if state.delegations.get(owner, id).await?.is_none()
+        && state
+            .deployments
+            .list_by_owner(owner)
+            .await?
+            .is_empty()
+    {
+        return Err(ApiError::with_code(
+            axum::http::StatusCode::FORBIDDEN,
+            "owner_has_no_deployment",
+            "the owner of this record has no deployment",
+        ));
+    }
+    if matches!(
+        state.delegations.revoke(id, owner, Utc::now()).await?,
+        attestor_shared::auth::delegation_store::RecordInsert::Capped
+    ) {
+        return Err(ApiError::too_many(
+            "too_many_records",
+            format!("the owner already holds {} records", MAX_DELEGATION_RECORDS),
+        ));
+    }
     tracing::info!(?id, %owner, "delegation revoked");
     Ok(Json(
         json!({"ok": true, "id": format!("{id:#x}"), "revoked": true}),
@@ -1189,8 +1219,8 @@ mod tests {
     #[tokio::test]
     async fn the_owner_and_the_record_s_own_holder_revoke_it() {
         let delegations = in_memory();
-        let state = state_with(delegations.clone());
         let owner = PrivateKeySigner::random();
+        let state = state_with_owner(delegations.clone(), &owner.address());
         let holder = PrivateKeySigner::random();
         let rec = record(
             &owner,
@@ -1562,8 +1592,8 @@ mod tests {
     #[tokio::test]
     async fn an_owner_revoke_of_an_unseen_id_stores_the_row_under_the_signer() {
         let delegations = in_memory();
-        let state = state_with(delegations.clone());
         let owner = PrivateKeySigner::random();
+        let state = state_with_owner(delegations.clone(), &owner.address());
         let id = B256::repeat_byte(0x41);
         let msg = format!(
             "0GDelegationRevoke:{:#x}:{:#x}:{}",
@@ -1714,8 +1744,8 @@ mod tests {
     #[tokio::test]
     async fn revocations_survive_a_fresh_process_on_the_same_store() {
         let delegations = in_memory();
-        let state = state_with(delegations.clone());
         let owner = PrivateKeySigner::random();
+        let state = state_with_owner(delegations.clone(), &owner.address());
         let holder = PrivateKeySigner::random();
         let rec = record(
             &owner,
@@ -1773,8 +1803,8 @@ mod tests {
     #[tokio::test]
     async fn revoked_lists_only_ids_revoked_since_the_request() {
         let delegations = in_memory();
-        let state = state_with(delegations.clone());
         let owner = PrivateKeySigner::random();
+        let state = state_with_owner(delegations.clone(), &owner.address());
         let holder = PrivateKeySigner::random();
         let rec = record(
             &owner,

@@ -5,6 +5,16 @@ use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+pub const MAX_STORED_RECORDS: usize = 500;
+pub const RECORD_RETENTION_SECS: i64 = 7 * 86_400;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordInsert {
+    Stored,
+    Updated,
+    Capped,
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct SeenDelegation {
     pub owner: Address,
@@ -74,7 +84,7 @@ pub trait DelegationRepo: Send + Sync {
         record: &DelegationWire,
         signature: &[u8],
         at: chrono::DateTime<chrono::Utc>,
-    ) -> anyhow::Result<()>;
+    ) -> anyhow::Result<RecordInsert>;
     async fn get(&self, owner: Address, id: B256) -> anyhow::Result<Option<SeenDelegation>>;
     async fn list_by_owner(&self, owner: Address) -> anyhow::Result<Vec<SeenDelegation>>;
     async fn by_holder_for_agent(
@@ -82,8 +92,12 @@ pub trait DelegationRepo: Send + Sync {
         holder: Address,
         seal_id: B256,
     ) -> anyhow::Result<Vec<SeenDelegation>>;
-    async fn revoke(&self, id: B256, owner: Address, at: chrono::DateTime<chrono::Utc>)
-        -> anyhow::Result<()>;
+    async fn revoke(
+        &self,
+        id: B256,
+        owner: Address,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<RecordInsert>;
     async fn revoke_sessions_of(&self, owner: Address, at: chrono::DateTime<chrono::Utc>)
         -> anyhow::Result<()>;
     async fn session_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>>;
@@ -156,18 +170,50 @@ impl DelegationRepo for PostgresDelegationRepo {
         record: &DelegationWire,
         signature: &[u8],
         at: chrono::DateTime<chrono::Utc>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<RecordInsert> {
+        let owner = format!("{:#x}", record.owner);
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(&owner)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
+            "DELETE FROM delegation_records
+             WHERE owner = $1 AND expires_at <> 0 AND expires_at < $2",
+        )
+        .bind(&owner)
+        .bind(at.timestamp() - RECORD_RETENTION_SECS)
+        .execute(&mut *tx)
+        .await?;
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM delegation_records WHERE owner = $1",
+        )
+        .bind(&owner)
+        .fetch_one(&mut *tx)
+        .await?;
+        let exists = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM delegation_records WHERE owner = $1 AND id = $2",
+        )
+        .bind(&owner)
+        .bind(record.id.0.as_slice())
+        .fetch_one(&mut *tx)
+        .await?;
+        if exists == 0 && count >= MAX_STORED_RECORDS as i64 {
+            tx.commit().await?;
+            return Ok(RecordInsert::Capped);
+        }
+        let inserted_fresh = sqlx::query_scalar::<_, bool>(
             "INSERT INTO delegation_records
                (id, owner, holder, kind, agents, permissions, issued_at, expires_at,
                 signature, first_seen, last_seen, revoked, revoked_at)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,false,NULL)
              ON CONFLICT (owner, id) DO UPDATE
                SET signature = EXCLUDED.signature,
-                   last_seen = EXCLUDED.last_seen",
+                   last_seen = EXCLUDED.last_seen
+             RETURNING (xmax = 0)",
         )
         .bind(record.id.0.as_slice())
-        .bind(format!("{:#x}", record.owner))
+        .bind(&owner)
         .bind(format!("{:#x}", record.holder))
         .bind(&record.kind)
         .bind(
@@ -182,9 +228,14 @@ impl DelegationRepo for PostgresDelegationRepo {
         .bind(record.expires_at)
         .bind(signature)
         .bind(at)
-        .execute(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(if inserted_fresh {
+            RecordInsert::Stored
+        } else {
+            RecordInsert::Updated
+        })
     }
 
     async fn get(&self, owner: Address, id: B256) -> anyhow::Result<Option<SeenDelegation>> {
@@ -236,9 +287,41 @@ impl DelegationRepo for PostgresDelegationRepo {
     }
 
     async fn revoke(&self, id: B256, owner: Address, at: chrono::DateTime<chrono::Utc>)
-        -> anyhow::Result<()> {
+        -> anyhow::Result<RecordInsert> {
         let owner = format!("{owner:#x}");
         let zero_holder = format!("{:#x}", Address::ZERO);
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(&owner)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM delegation_records
+             WHERE owner = $1 AND expires_at <> 0 AND expires_at < $2",
+        )
+        .bind(&owner)
+        .bind(at.timestamp() - RECORD_RETENTION_SECS)
+        .execute(&mut *tx)
+        .await?;
+        let exists = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM delegation_records WHERE owner = $1 AND id = $2",
+        )
+        .bind(&owner)
+        .bind(id.0.as_slice())
+        .fetch_one(&mut *tx)
+        .await?;
+        if exists == 0 {
+            let count = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM delegation_records WHERE owner = $1",
+            )
+            .bind(&owner)
+            .fetch_one(&mut *tx)
+            .await?;
+            if count >= MAX_STORED_RECORDS as i64 {
+                tx.commit().await?;
+                return Ok(RecordInsert::Capped);
+            }
+        }
         sqlx::query(
             "INSERT INTO delegation_records
                (id, owner, holder, kind, agents, permissions, issued_at, expires_at,
@@ -251,9 +334,14 @@ impl DelegationRepo for PostgresDelegationRepo {
         .bind(&owner)
         .bind(&zero_holder)
         .bind(at)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(if exists > 0 {
+            RecordInsert::Updated
+        } else {
+            RecordInsert::Stored
+        })
     }
 
     async fn revoke_sessions_of(
@@ -427,6 +515,17 @@ fn seen_from_row(row: &sqlx::postgres::PgRow) -> anyhow::Result<SeenDelegation> 
     })
 }
 
+fn prune_owner_rows(
+    rows: &mut HashMap<(Address, B256), SeenDelegation>,
+    owner: Address,
+    at: chrono::DateTime<chrono::Utc>,
+) {
+    let cutoff = at.timestamp() - RECORD_RETENTION_SECS;
+    rows.retain(|_, row| {
+        row.owner != owner || row.expires_at == 0 || row.expires_at >= cutoff
+    });
+}
+
 pub fn in_memory() -> Arc<dyn DelegationRepo> {
     Arc::new(InMemoryDelegationRepo {
         rows: Mutex::new(HashMap::new()),
@@ -450,21 +549,27 @@ impl DelegationRepo for InMemoryDelegationRepo {
         record: &DelegationWire,
         signature: &[u8],
         at: chrono::DateTime<chrono::Utc>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<RecordInsert> {
         let mut rows = self.rows.lock().unwrap();
-        match rows.get_mut(&(record.owner, record.id)) {
-            Some(row) => {
-                row.signature = signature.to_vec();
-                row.last_seen = at;
-            }
-            None => {
-                rows.insert(
-                    (record.owner, record.id),
-                    SeenDelegation::from_wire(record, signature, at),
-                );
-            }
+        prune_owner_rows(&mut rows, record.owner, at);
+        if let Some(row) = rows.get_mut(&(record.owner, record.id)) {
+            row.signature = signature.to_vec();
+            row.last_seen = at;
+            return Ok(RecordInsert::Updated);
         }
-        Ok(())
+        if rows
+            .values()
+            .filter(|row| row.owner == record.owner)
+            .count()
+            >= MAX_STORED_RECORDS
+        {
+            return Ok(RecordInsert::Capped);
+        }
+        rows.insert(
+            (record.owner, record.id),
+            SeenDelegation::from_wire(record, signature, at),
+        );
+        Ok(RecordInsert::Stored)
     }
 
     async fn get(&self, owner: Address, id: B256) -> anyhow::Result<Option<SeenDelegation>> {
@@ -509,35 +614,41 @@ impl DelegationRepo for InMemoryDelegationRepo {
     }
 
     async fn revoke(&self, id: B256, owner: Address, at: chrono::DateTime<chrono::Utc>)
-        -> anyhow::Result<()> {
+        -> anyhow::Result<RecordInsert> {
         let mut rows = self.rows.lock().unwrap();
-        match rows.get_mut(&(owner, id)) {
-            Some(row) => {
-                row.revoked = true;
-                row.revoked_at = Some(at);
-            }
-            None => {
-                rows.insert(
-                    (owner, id),
-                    SeenDelegation {
-                        owner,
-                        holder: alloy::primitives::Address::ZERO,
-                        kind: "unknown".into(),
-                        agents: vec![],
-                        permissions: vec![],
-                        issued_at: 0,
-                        expires_at: 0,
-                        id,
-                        signature: vec![],
-                        first_seen: at,
-                        last_seen: at,
-                        revoked: true,
-                        revoked_at: Some(at),
-                    },
-                );
-            }
+        prune_owner_rows(&mut rows, owner, at);
+        if let Some(row) = rows.get_mut(&(owner, id)) {
+            row.revoked = true;
+            row.revoked_at = Some(at);
+            return Ok(RecordInsert::Updated);
         }
-        Ok(())
+        if rows
+            .values()
+            .filter(|row| row.owner == owner)
+            .count()
+            >= MAX_STORED_RECORDS
+        {
+            return Ok(RecordInsert::Capped);
+        }
+        rows.insert(
+            (owner, id),
+            SeenDelegation {
+                owner,
+                holder: alloy::primitives::Address::ZERO,
+                kind: "unknown".into(),
+                agents: vec![],
+                permissions: vec![],
+                issued_at: 0,
+                expires_at: 0,
+                id,
+                signature: vec![],
+                first_seen: at,
+                last_seen: at,
+                revoked: true,
+                revoked_at: Some(at),
+            },
+        );
+        Ok(RecordInsert::Stored)
     }
 
     async fn revoke_sessions_of(
@@ -1170,6 +1281,11 @@ mod tests {
             "two inserts at 499 cannot both pass the cap"
         );
 
+        sqlx::query("DELETE FROM delegation_records WHERE owner = $1")
+            .bind(format!("{owner:#x}"))
+            .execute(&repo.pool)
+            .await
+            .unwrap();
         let old = DelegationWire {
             expires_at: Utc::now().timestamp() - 8 * 86_400,
             issued_at: Utc::now().timestamp() - 9 * 86_400,
