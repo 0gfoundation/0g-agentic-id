@@ -43,10 +43,14 @@ function mockAttestor(register) {
     req.on('end', () => {
       const body = Buffer.concat(chunks).toString('utf8');
       seen.push({ method: req.method, url: req.url, body, headers: req.headers });
-      const row = register === 'refused' ? null : JSON.parse(body).record;
+      const row = register == null ? null : JSON.parse(body).record;
       if (register === 'refused') {
         res.writeHead(403, { 'content-type': 'application/json' });
         return res.end(JSON.stringify({ error: 'the owner of this record has no deployment' }));
+      }
+      if (register === 'owner_has_no_deployment' || register === 'other_code') {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: { code: register === 'owner_has_no_deployment' ? 'owner_has_no_deployment' : 'owner_not_live_owner', message: 'the owner of this record has no deployment' } }));
       }
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ...row, revoked: false, revoked_at: null, first_seen: 't', last_seen: 't', state: 'active' }));
@@ -67,6 +71,29 @@ test('createSessionLogin registers the login right after the wallet signs it', a
       assert.equal(s.seen[0].headers[h], undefined, h);
     }
     assert.deepEqual(calls, ['eth_requestAccounts', 'eth_signTypedData_v4']);
+    assert.equal(login.registered, true);
+  } finally {
+    s.server.close();
+  }
+});
+
+test('a login made without an attestor is not registered anywhere', async () => {
+  const { createSessionLogin } = await L();
+  const login = await createSessionLogin({ provider: mockProvider().provider, domain: DOMAIN, now });
+  assert.equal(login.registered, false);
+});
+
+test('a first-time owner the attestor answers owner_has_no_deployment gets the login back, unregistered', async () => {
+  const { createSessionLogin } = await L();
+  const s = await mockAttestor('owner_has_no_deployment');
+  try {
+    const { provider, calls } = mockProvider();
+    const login = await createSessionLogin({ provider, domain: DOMAIN, now, attestorUrl: `http://127.0.0.1:${s.port}` });
+    assert.equal(login.registered, false);
+    assert.equal(s.seen.map((r) => `${r.method} ${r.url}`).join(','), 'POST /delegations');
+    assert.equal(s.seen[0].body, JSON.stringify({ record: login.record, signature: login.signature }));
+    assert.deepEqual(calls, ['eth_requestAccounts', 'eth_signTypedData_v4']);
+    assert.equal((await verifyDelegationSignature(parseDelegationRecord(login.record), login.signature, DOMAIN)).allow, true);
   } finally {
     s.server.close();
   }
@@ -83,6 +110,16 @@ test('createSessionLogin refuses when the attestor does not take the registratio
     );
   } finally {
     s.server.close();
+  }
+  const coded = await mockAttestor('other_code');
+  try {
+    const { provider } = mockProvider();
+    await assert.rejects(
+      createSessionLogin({ provider, domain: DOMAIN, now, attestorUrl: `http://127.0.0.1:${coded.port}` }),
+      /HTTP 403.*owner_not_live_owner/,
+    );
+  } finally {
+    coded.server.close();
   }
 });
 

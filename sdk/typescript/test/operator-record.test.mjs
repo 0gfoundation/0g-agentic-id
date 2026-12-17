@@ -171,7 +171,7 @@ function mockAttestor(opts = {}) {
         res.writeHead(code, { 'content-type': 'application/json' });
         res.end(JSON.stringify(o));
       };
-      const row = SEALS.find((s) => url.pathname === `/deployment/${s.seal}`);
+      const row = opts.anyAgent ? { seal: url.pathname.slice('/deployment/'.length), agentSeal: SEALS[0].agentSeal } : SEALS.find((s) => url.pathname === `/deployment/${s.seal}`);
       if (row && req.method === 'GET') {
         return json(200, opts.deployment ? opts.deployment(row) : { seal_id: row.seal, agent_seal_addr: row.agentSeal, owner: OWNER.address, agent_id: 7, phase: 'running' });
       }
@@ -285,6 +285,44 @@ test("createOperatorRecord refuses before the wallet is asked: no agents, a perm
     await refused({ agents: ['0x1234'], permissions: ['start'] }, /agents/);
     assert.deepEqual(calls, []);
     assert.equal(s.seen.some((r) => r.method === 'POST'), false);
+  } finally {
+    s.server.close();
+  }
+});
+
+test('createOperatorRecord refuses a repeated agent, in either case, and more than 64 agents, before any request or signature', async () => {
+  const { createOperatorRecord } = await import('../dist/browser.js');
+  assert.equal(typeof createOperatorRecord, 'function');
+  const s = await mockAttestor();
+  try {
+    const { provider, calls } = mockProvider();
+    const common = { attestorUrl: base(s.port), provider, domain: DOMAIN, holder: HOLDER, permissions: ['start'], now };
+    await assert.rejects(
+      createOperatorRecord({ ...common, agents: [SEALS[0].seal, SEALS[1].seal, `0x${SEALS[0].seal.slice(2).toUpperCase()}`] }),
+      new RegExp(`lists each agent once.*${SEALS[0].seal}`),
+    );
+    const many = Array.from({ length: 65 }, (_, i) => '0x' + i.toString(16).padStart(2, '0').repeat(32));
+    await assert.rejects(createOperatorRecord({ ...common, agents: many }), /at most 64 agents.*65/);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(s.seen, []);
+  } finally {
+    s.server.close();
+  }
+});
+
+test('an operator record takes up to 64 agents', async () => {
+  const { createOperatorRecord } = await import('../dist/browser.js');
+  assert.equal(typeof createOperatorRecord, 'function');
+  const s = await mockAttestor({ anyAgent: true });
+  try {
+    const agents = Array.from({ length: 64 }, (_, i) => '0x' + (i + 1).toString(16).padStart(2, '0').repeat(32));
+    const out = await createOperatorRecord({
+      attestorUrl: base(s.port), walletClient: { signTypedData: (args) => OWNER.signTypedData(args) }, owner: OWNER.address,
+      domain: DOMAIN, holder: HOLDER, agents, permissions: ['start'], now,
+    });
+    assert.deepEqual(out.record.agents, agents);
+    assert.equal(s.seen.filter((r) => r.method === 'GET').length, 64);
+    assert.equal(s.seen.filter((r) => r.method === 'POST').length, 1);
   } finally {
     s.server.close();
   }

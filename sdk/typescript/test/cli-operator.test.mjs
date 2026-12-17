@@ -205,6 +205,24 @@ test('operator list shows the owner\'s operator records with their state, leavin
   }
 });
 
+test('operator revoke refuses an id the owner has no record of, and stores no revocation', async () => {
+  const s = await mockAttestor();
+  try {
+    const id = `0x${'99'.repeat(32)}`;
+    const r = await run(['operator', 'revoke', id, '--json'], envOf(s.server.address().port));
+    assert.equal(r.code, 2, r.stderr);
+    const out = JSON.parse(r.stdout);
+    assert.equal(out.ok, false);
+    assert.equal(out.error.code, 'BAD_FLAG');
+    assert.equal(out.error.message, `no operator record ${id}; operator list shows yours`);
+    assert.ok(s.seen.some((c) => c.method === 'GET' && c.url.startsWith('/delegations?owner=')), 'the records were listed first');
+    assert.equal(s.seen.some((c) => c.url === '/delegations/revoke'), false, 'no revocation was stored');
+  } finally {
+    s.server.closeAllConnections?.();
+    s.server.close();
+  }
+});
+
 test('operator revoke revokes one record with the owner\'s signature', async () => {
   const s = await mockAttestor();
   try {
