@@ -66,6 +66,7 @@ fn cors_layer(state: &AppState) -> tower_http::cors::CorsLayer {
             axum::http::Method::GET,
             axum::http::Method::POST,
             axum::http::Method::PUT,
+            axum::http::Method::DELETE,
         ])
         .allow_headers([
             axum::http::header::CONTENT_TYPE,
@@ -73,6 +74,7 @@ fn cors_layer(state: &AppState) -> tower_http::cors::CorsLayer {
             axum::http::HeaderName::from_static("x-auth-signature"),
             axum::http::HeaderName::from_static("x-delegation-record"),
             axum::http::HeaderName::from_static("x-delegation-signature"),
+            axum::http::HeaderName::from_static("x-agentic-client"),
         ])
 }
 
@@ -315,7 +317,7 @@ mod cors_tests {
                 .headers()
                 .get("Access-Control-Allow-Methods")
                 .unwrap(),
-            "GET,POST,PUT"
+            "GET,POST,PUT,DELETE"
         );
         assert!(response
             .headers()
@@ -335,6 +337,38 @@ mod cors_tests {
             .headers()
             .get("Access-Control-Allow-Credentials")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_browser_may_revoke_the_sandbox_grant_and_send_the_client_header() {
+        let app = router(state_with_origins(vec!["https://console.example"]));
+        let response = app
+            .oneshot(
+                Request::options("/sandbox-grant")
+                    .header("Origin", "https://console.example")
+                    .header("Access-Control-Request-Method", "DELETE")
+                    .header("Access-Control-Request-Headers", "content-type,x-agentic-client")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let methods = response
+            .headers()
+            .get("Access-Control-Allow-Methods")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(methods.split(',').any(|m| m == "DELETE"), "{methods}");
+        let headers = response
+            .headers()
+            .get("Access-Control-Allow-Headers")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(headers.split(',').any(|h| h == "x-agentic-client"), "{headers}");
     }
 
     #[tokio::test]
