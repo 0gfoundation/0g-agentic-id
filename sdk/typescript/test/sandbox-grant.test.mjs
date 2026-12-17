@@ -358,6 +358,38 @@ test('ensureSandboxGrant: a refused POST names the status and body', async () =>
   }
 });
 
+test('revoke surfaces a non-2xx DELETE as an httpRefusal', async () => {
+  const s = await new Promise((resolve) => {
+    const server = createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const url = new URL(req.url, 'http://x');
+        if (req.method === 'GET' && url.pathname === '/config') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          return res.end(JSON.stringify({ sandbox_grantee: GRANTEE, sandbox_provider_addr: PROVIDER }));
+        }
+        if (req.method === 'DELETE' && url.pathname === '/sandbox-grant') {
+          res.writeHead(500, { 'content-type': 'text/plain' });
+          return res.end('the provider is down');
+        }
+        res.writeHead(404).end('{}');
+      });
+    });
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+  });
+  try {
+    const ag = agAt(s.port);
+    await assert.rejects(ag.sandboxGrant.revoke(), (e) => {
+      assert.equal(e.httpStatus, 500);
+      assert.match(e.message, /HTTP 500.*the provider is down/);
+      return true;
+    });
+  } finally {
+    s.server.close();
+  }
+});
+
 test('agent.stop and agent.start answered 409 sandbox_grant_missing throw SandboxGrantMissingError', async () => {
   await withMock({ startStopStatus: 409, startStopBody: 'sandbox_grant_missing: the owner has not granted this attestor' }, async (s) => {
     const ag = agAt(s.port);
