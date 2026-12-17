@@ -131,10 +131,9 @@ The boot fence has one authority for records: the owner. A record's start or
 stop speaks for the owner and never names an operator's sandbox; a sandbox
 whose boot names an operator is recreated by that operator, not by a record.
 A timestamp beyond 9007199254740991 (2^53-1, the JSON safe-integer bound) is
-part of `malformed_records`: `issued_at` near i64::MAX overflowed
-`issued_at + 7 days` inside the rules, so no parser accepts one and the
-arithmetic is checked everywhere (`record_timestamp_max` in the shared table
-and the vectors file).
+part of `malformed_records`: no parser accepts one and the arithmetic is
+checked everywhere (`record_timestamp_max` in the shared table and the
+vectors file).
 
 ## On the wire (the attestor)
 
