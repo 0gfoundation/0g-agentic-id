@@ -347,10 +347,11 @@ BEGIN
     ) THEN
         DELETE FROM credential_sets WHERE holder <> owner;
         DELETE FROM credential_sets c
-         WHERE c.holder = c.owner
-           AND c.version < (SELECT max(b.version) FROM credential_sets b
-                             WHERE b.seal_id = c.seal_id
-                               AND b.holder = b.owner);
+         WHERE c.ctid NOT IN (
+             SELECT DISTINCT ON (b.seal_id) b.ctid FROM credential_sets b
+              WHERE b.holder = b.owner
+              ORDER BY b.seal_id, b.owner_epoch DESC, b.version DESC
+         );
         ALTER TABLE credential_sets DROP CONSTRAINT IF EXISTS credential_sets_pkey;
         ALTER TABLE credential_sets ADD PRIMARY KEY (seal_id);
         ALTER TABLE credential_sets DROP COLUMN holder;
