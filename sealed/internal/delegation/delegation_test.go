@@ -155,19 +155,20 @@ func TestConstantsMatchTheVectorsAndTheSharedTable(t *testing.T) {
 	if _, ok := TagPermission("0GSealNope"); ok {
 		t.Error("a tag outside the table answers a permission")
 	}
-	if !reflect.DeepEqual(table.SealedTags, SealedTags) {
-		t.Fatalf("sealed tags: table %v, module %v", table.SealedTags, SealedTags)
+	var signatures struct {
+		SealedSignatures map[string]string `json:"sealed_signatures"`
 	}
-	for tag, p := range SealedTags {
-		if !lists(Permissions, p) {
-			t.Errorf("tag %s asks %q, which the table does not list", tag, p)
-		}
-		if _, ok := TagPermission(tag); !ok || SealedTags[tag] != p {
-			t.Errorf("tag %s does not answer its own permission", tag)
-		}
+	if err := json.Unmarshal(raw, &signatures); err != nil {
+		t.Fatalf("parse shared table signatures: %v", err)
 	}
-	if _, ok := TagPermission("0GSealNope"); ok {
-		t.Error("a tag outside the table answers a permission")
+	if !reflect.DeepEqual(signatures.SealedSignatures, SealedSignatures) {
+		t.Fatalf("sealed signatures: table %v, module %v", signatures.SealedSignatures, SealedSignatures)
+	}
+	if SealedSignatures["CredentialSet"] != "owner" {
+		t.Fatalf("the table lets %s sign a credential set, only the owner's own wallet may", SealedSignatures["CredentialSet"])
+	}
+	if !lists(Permissions, SealedSignatures["Approval"]) {
+		t.Fatalf("the table lets the holder of %q sign an approval, which is not a permission", SealedSignatures["Approval"])
 	}
 	all := []Verdict{
 		VerdictMalformedRecord, VerdictNotOwnerSigned, VerdictHolderIsAgentSeal, VerdictUnknownKind,

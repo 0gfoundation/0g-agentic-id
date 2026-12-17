@@ -1131,10 +1131,30 @@ func (s *Store) PendingCount() int {
 // ErrUnknownRequest is returned for a decision on a request that is not open.
 var ErrUnknownRequest = errors.New("no such pending request")
 
-// Decide records the owner's decision on a pending request. "once" carries
-// an EIP-712 Approval signed by the live owner, bound to this boot, this
-// request and its digest.
-func (s *Store) Decide(ctx context.Context, authReqID, decision string, a *Approval, sig string) error {
+// OwnerSigned reports whether doc's EIP-712 signature recovers to the live
+// owner: ErrWrongSigner when it does not, ErrOwnerLookup when the owner could
+// not be looked up.
+func (s *Store) OwnerSigned(ctx context.Context, doc Document) error {
+	owner, _, err := s.lookupOwner(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrOwnerLookup, err)
+	}
+	digest, err := doc.Set.Digest(s.env.Domain)
+	if err != nil {
+		return err
+	}
+	signer, err := Recover(digest, doc.Signature)
+	if err != nil || signer != owner {
+		return ErrWrongSigner
+	}
+	return nil
+}
+
+// Decide records the decision on a pending request, signed by requestSigner:
+// the owner, or a session delegation holder the route verified for the
+// credentials permission. "once" carries an EIP-712 Approval signed by the
+// same signer, bound to this boot, this request and its digest.
+func (s *Store) Decide(ctx context.Context, requestSigner common.Address, authReqID, decision string, a *Approval, sig string) error {
 	s.mu.Lock()
 	p, ok := s.pending[authReqID]
 	open := ok && p.Status == "pending" && p.ExpiresAt >= s.now().Unix()
@@ -1180,19 +1200,19 @@ func (s *Store) Decide(ctx context.Context, authReqID, decision string, a *Appro
 	if err != nil {
 		return err
 	}
+	if signer != requestSigner {
+		return ErrWrongSigner
+	}
 	// A new owner never decides on what the previous owner's state holds.
 	owner, _, err := s.lookupOwner(ctx)
 	if err != nil {
 		return err
 	}
-	if signer != owner {
-		return ErrWrongSigner
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// The signer must be the owner as recorded, not only the answer of a
-	// lookup another one overtook.
-	if !still() || s.owner != signer {
+	// The owner looked up must be the owner as recorded, not only the answer
+	// of a lookup another one overtook.
+	if !still() || s.owner != owner {
 		return ErrUnknownRequest
 	}
 	s.approvals[p.RequestDigest] = *a

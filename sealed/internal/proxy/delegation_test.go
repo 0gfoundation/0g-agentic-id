@@ -35,6 +35,7 @@ type delegationKeys struct {
 	issuedAt    int64
 	permissions []string
 	kind        string
+	agents      []string
 }
 
 func newDelegationKeys(t *testing.T) *delegationKeys {

@@ -28,7 +28,10 @@ type CredentialService interface {
 	Version() uint64
 	List() []credentials.EntryInfo
 	PendingList() []credentials.Pending
-	Decide(ctx context.Context, authReqID, decision string, a *credentials.Approval, sig string) error
+	// OwnerSigned reports whether a credential set's EIP-712 signature
+	// recovers to the live owner (credentials.ErrWrongSigner when it does not).
+	OwnerSigned(ctx context.Context, doc credentials.Document) error
+	Decide(ctx context.Context, signer common.Address, authReqID, decision string, a *credentials.Approval, sig string) error
 	AuditSince(after int64) []credentials.AuditRecord
 	// ModelInUse says which model key the framework runs on.
 	ModelInUse() credentials.ModelInUse
@@ -136,39 +139,41 @@ func (s *Server) credentialService(w http.ResponseWriter) (CredentialService, st
 	return c, sealID, owner, true
 }
 
-// verifyCredOwner checks an owner-signed credential request (digest is the
-// body's, or "" for a read) and records its signer as the owner.
-func (s *Server) verifyCredOwner(w http.ResponseWriter, r *http.Request, c CredentialService, tag, sealID, owner, digest string) bool {
+// verifyCredOwner checks a credential request (digest is the body's, or ""
+// for a read) signed by the owner or by a delegation record listing the
+// tag's permission, and returns who signed it.
+func (s *Server) verifyCredOwner(w http.ResponseWriter, r *http.Request, c CredentialService, tag, sealID, owner, digest string) (common.Address, bool) {
 	l := c.BeginOwnerLookup() // before the signature check looks the owner up
 	by, ok := s.verifyOwnerSigAs(w, r, tag, sealID, owner, digest)
 	if !ok {
-		return false
+		return common.Address{}, false
 	}
 	// An answer a later lookup overtook, naming someone else, confirms
 	// nothing: the request is not served on it.
 	if !c.ObserveOwnerLookup(l, common.HexToAddress(by.owner)) {
 		http.Error(w, "owner lookup unavailable, retry", http.StatusServiceUnavailable)
-		return false
+		return common.Address{}, false
 	}
-	return true
+	return common.HexToAddress(by.signer), true
 }
 
-func readSignedBody(w http.ResponseWriter, r *http.Request, s *Server, tag, sealID, owner string) ([]byte, bool) {
+func readSignedBody(w http.ResponseWriter, r *http.Request, s *Server, tag, sealID, owner string) ([]byte, common.Address, bool) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxCredentialBody+1))
 	if err != nil {
 		http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
-		return nil, false
+		return nil, common.Address{}, false
 	}
 	if len(body) > maxCredentialBody {
 		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
-		return nil, false
+		return nil, common.Address{}, false
 	}
 	sum := sha256.Sum256(body)
 	s.mu.RLock()
 	c := s.credentials
 	s.mu.RUnlock()
-	if !s.verifyCredOwner(w, r, c, tag, sealID, owner, hex.EncodeToString(sum[:])) {
-		return nil, false
+	signer, ok := s.verifyCredOwner(w, r, c, tag, sealID, owner, hex.EncodeToString(sum[:]))
+	if !ok {
+		return nil, common.Address{}, false
 	}
 	// A signed request is taken once: replayed within its freshness window
 	// (a login started again, a decision sent again) it is refused. Keyed on
@@ -176,9 +181,9 @@ func readSignedBody(w http.ResponseWriter, r *http.Request, s *Server, tag, seal
 	used := sha256.Sum256([]byte(r.Header.Get("X-Auth-Message")))
 	if !s.credUsed.take(hex.EncodeToString(used[:])) {
 		http.Error(w, "this signed request was already used; sign a fresh one", http.StatusConflict)
-		return nil, false
+		return nil, common.Address{}, false
 	}
-	return body, true
+	return body, signer, true
 }
 
 // usedMessages remembers accepted signed messages for as long as their
@@ -210,9 +215,9 @@ func (u *usedMessages) take(key string) bool {
 }
 
 // handleCredentials: GET lists the loaded entries (never values); POST loads
-// a credential set the owner signed. The request signature proves who pushes;
-// the set's EIP-712 signature, checked again inside, is what makes the
-// entries the owner's.
+// a credential set signed by the owner's own wallet, whoever pushes it: the
+// request signature proves who pushes, the set's EIP-712 signature must
+// recover to the live owner.
 func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 	c, sealID, owner, ok := s.credentialService(w)
 	if !ok {
@@ -220,7 +225,7 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		if !s.verifyCredOwner(w, r, c, "0GSealCredentials", sealID, owner, "") {
+		if _, ok := s.verifyCredOwner(w, r, c, "0GSealCredentials", sealID, owner, ""); !ok {
 			return
 		}
 		entries := c.List()
@@ -229,13 +234,24 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"version": c.Version(), "entries": entries, "model": c.ModelInUse()})
 	case http.MethodPost:
-		body, ok := readSignedBody(w, r, s, "0GSealCredentials", sealID, owner)
+		body, _, ok := readSignedBody(w, r, s, "0GSealCredentials", sealID, owner)
 		if !ok {
 			return
 		}
 		var doc credentials.Document
 		if err := json.Unmarshal(body, &doc); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request", "message": "invalid credential set document"})
+			return
+		}
+		if err := c.OwnerSigned(r.Context(), doc); err != nil {
+			switch {
+			case errors.Is(err, credentials.ErrOwnerLookup):
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "owner_unknown", "message": "the agent's owner could not be looked up; retry"})
+			case errors.Is(err, credentials.ErrWrongSigner):
+				writeJSON(w, http.StatusForbidden, map[string]string{"code": "owner_signature_required", "message": "credential sets are signed by the owner's wallet"})
+			default:
+				writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_set", "message": err.Error()})
+			}
 			return
 		}
 		opened, err := c.Load(r.Context(), doc, 0)
@@ -245,6 +261,9 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 			return
 		case errors.Is(err, credentials.ErrOwnerLookup):
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "owner_unknown", "message": "the agent's owner could not be looked up; retry"})
+			return
+		case errors.Is(err, credentials.ErrWrongSigner):
+			writeJSON(w, http.StatusForbidden, map[string]string{"code": "owner_signature_required", "message": "credential sets are signed by the owner's wallet"})
 			return
 		case err != nil:
 			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_set", "message": err.Error()})
@@ -265,7 +284,7 @@ func (s *Server) handleCredentialPending(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.verifyCredOwner(w, r, c, "0GSealCredPending", sealID, owner, "") {
+	if _, ok := s.verifyCredOwner(w, r, c, "0GSealCredPending", sealID, owner, ""); !ok {
 		return
 	}
 	list := c.PendingList()
@@ -284,7 +303,7 @@ func (s *Server) handleCredentialDecide(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, ok := readSignedBody(w, r, s, "0GSealCredDecide", sealID, owner)
+	body, signer, ok := readSignedBody(w, r, s, "0GSealCredDecide", sealID, owner)
 	if !ok {
 		return
 	}
@@ -298,7 +317,7 @@ func (s *Server) handleCredentialDecide(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request", "message": "invalid decision"})
 		return
 	}
-	if err := c.Decide(r.Context(), in.AuthReqID, in.Decision, in.Approval, in.Signature); err != nil {
+	if err := c.Decide(r.Context(), signer, in.AuthReqID, in.Decision, in.Approval, in.Signature); err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, credentials.ErrUnknownRequest) {
 			status = http.StatusNotFound
@@ -318,7 +337,7 @@ func (s *Server) handleCredentialAudit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !s.verifyCredOwner(w, r, c, "0GSealCredAudit", sealID, owner, "") {
+	if _, ok := s.verifyCredOwner(w, r, c, "0GSealCredAudit", sealID, owner, ""); !ok {
 		return
 	}
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
@@ -340,7 +359,7 @@ func (s *Server) handleCredentialDisconnect(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, ok := readSignedBody(w, r, s, "0GSealCredDisconnect", sealID, owner)
+	body, _, ok := readSignedBody(w, r, s, "0GSealCredDisconnect", sealID, owner)
 	if !ok {
 		return
 	}
@@ -377,7 +396,7 @@ func (s *Server) handleCredentialBrowser(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, ok := readSignedBody(w, r, s, "0GSealCredBrowser", sealID, owner)
+	body, _, ok := readSignedBody(w, r, s, "0GSealCredBrowser", sealID, owner)
 	if !ok {
 		return
 	}
@@ -424,7 +443,7 @@ func (s *Server) handleCredentialLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, ok := readSignedBody(w, r, s, "0GSealCredLogin", sealID, owner)
+	body, _, ok := readSignedBody(w, r, s, "0GSealCredLogin", sealID, owner)
 	if !ok {
 		return
 	}

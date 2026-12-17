@@ -256,7 +256,7 @@ func TestNewOwnerCannotApprovePreviousOwnersValue(t *testing.T) {
 	o.set(crypto.PubkeyToAddress(next.PublicKey), nil) // transferred; the watcher has not run
 	a, _ := f.approve(t, s, e.Message)
 	digest, _ := a.Digest(f.domain)
-	if err := s.Decide(context.Background(), e.Message, "once", a, f.sign(t, digest, next)); !errors.Is(err, ErrUnknownRequest) {
+	if err := s.Decide(context.Background(), signerOf(next), e.Message, "once", a, f.sign(t, digest, next)); !errors.Is(err, ErrUnknownRequest) {
 		t.Fatalf("the new owner decided on the previous owner's request: %v", err)
 	}
 	if v, e := s.Reveal(context.Background(), "github", ""); v != nil || e == nil || e.Code != "unknown_entry" {
@@ -308,7 +308,7 @@ func TestRevealApprovalBoundToValue(t *testing.T) {
 	}
 	_, e := s.Reveal(context.Background(), "derived:g.access_token", "")
 	a, sig := f.approve(t, s, e.Message)
-	if err := s.Decide(context.Background(), e.Message, "once", a, sig); err != nil {
+	if err := s.Decide(context.Background(), signerOf(f.owner), e.Message, "once", a, sig); err != nil {
 		t.Fatal(err)
 	}
 	if _, e := s.Token(context.Background(), "g", map[string]string{"scope": "admin"}); e != nil {
@@ -403,7 +403,10 @@ func TestDecideTakesOneApprovalOnce(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
-		go func() { defer wg.Done(); errs <- s.Decide(context.Background(), e.Message, "once", a, sig) }()
+		go func() {
+			defer wg.Done()
+			errs <- s.Decide(context.Background(), signerOf(f.owner), e.Message, "once", a, sig)
+		}()
 	}
 	wg.Wait()
 	close(errs)

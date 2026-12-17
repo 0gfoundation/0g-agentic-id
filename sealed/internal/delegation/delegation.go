@@ -59,6 +59,11 @@ func TagPermission(tag string) (permission string, ok bool) {
 	return permission, ok
 }
 
+var SealedSignatures = map[string]string{
+	"CredentialSet": "owner",
+	"Approval":      "credentials",
+}
+
 var recordTypeHash = crypto.Keccak256Hash([]byte(
 	"Delegation(address owner,address holder,string kind,bytes32[] agents,string[] permissions,uint64 expiresAt,uint64 issuedAt,bytes32 id)"))
 
