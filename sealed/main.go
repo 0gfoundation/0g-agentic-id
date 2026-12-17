@@ -380,6 +380,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 	}
 	grant := bootOperatorGrant(prov.OperatorGrant, grantChain, grantContract, cfg.Attestation.SealID, res.owner, grantSeal)
 	sealedProxy.SetOperatorGrant(grant)
+	sealedProxy.SetOwnerSince(prov.OwnerSince)
 
 	// The credential proxy and store come up before the framework, so the
 	// framework's first environment already points its tools at them.

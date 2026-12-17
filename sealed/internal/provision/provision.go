@@ -122,6 +122,10 @@ type Result struct {
 	// the image, would not name the sealed that serves. The cause is outside
 	// this sealed version.
 	LayeredRequired bool
+	// OwnerSince is the unix time the live owner got the agent, 0 when the
+	// attestor does not say. A delegation record issued before it is refused
+	// for the rest of this boot.
+	OwnerSince int64
 }
 
 // authorization is the GET /provision answer.
@@ -144,11 +148,12 @@ type provisionRequest struct {
 }
 
 type provisionResponse struct {
-	EncryptedAgentSealPriv string        `json:"encrypted_agent_seal_priv"`
-	EncryptedSettings      string        `json:"encrypted_settings"`
-	EncryptedStatusBinding string        `json:"encrypted_status_binding"`
-	EncryptedCredentials   string        `json:"encrypted_credentials,omitempty"`
-	OperatorGrant          *opgrant.Wire `json:"operator_grant,omitempty"`
+	EncryptedAgentSealPriv string          `json:"encrypted_agent_seal_priv"`
+	EncryptedSettings      string          `json:"encrypted_settings"`
+	EncryptedStatusBinding string          `json:"encrypted_status_binding"`
+	EncryptedCredentials   string          `json:"encrypted_credentials,omitempty"`
+	OperatorGrant          *opgrant.Wire   `json:"operator_grant,omitempty"`
+	OwnerSince             json.RawMessage `json:"owner_since,omitempty"`
 }
 
 // action is what the retry loop does after an attestor answer.
@@ -489,8 +494,25 @@ func (c *claim) open(body []byte) (Result, action) {
 	if out.OperatorGrant != nil {
 		logger.Logf("OK   provisioned the owner's operator grant v%d (checked once the chain is dialled)", out.OperatorGrant.Version)
 	}
+	ownerSince := ownerSinceOf(out.OwnerSince)
+	if ownerSince != 0 {
+		logger.Logf("OK   provisioned owner_since %d", ownerSince)
+	}
 	return Result{AgentSealPriv: agentKey, Settings: settingsBlob, StatusToken: binding.Token,
-		BootID: "0x" + hex.EncodeToString(c.bootID[:]), Credentials: credentialsBlob, OperatorGrant: out.OperatorGrant}, proceed
+		BootID: "0x" + hex.EncodeToString(c.bootID[:]), Credentials: credentialsBlob, OperatorGrant: out.OperatorGrant,
+		OwnerSince: ownerSince}, proceed
+}
+
+func ownerSinceOf(raw json.RawMessage) int64 {
+	if len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		return 0
+	}
+	var at int64
+	if err := json.Unmarshal(raw, &at); err != nil || at < 0 {
+		logger.Logf("warn: provision: owner_since %s is not a unix time; taken as never transferred", attestorhttp.Excerpt(raw))
+		return 0
+	}
+	return at
 }
 
 // decrypt opens a "0x"-prefixed hex ECIES ciphertext.

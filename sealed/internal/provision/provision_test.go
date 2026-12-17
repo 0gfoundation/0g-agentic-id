@@ -669,3 +669,41 @@ func TestProvisionCarriesTheOperatorGrant(t *testing.T) {
 		})
 	}
 }
+
+func TestProvisionReadsOwnerSince(t *testing.T) {
+	vector := loadCertificateVector(t)
+	for name, c := range map[string]struct {
+		field any
+		want  int64
+	}{
+		"present":            {1765851400, 1765851400},
+		"absent":             {"absent", 0},
+		"null":               {nil, 0},
+		"zero":               {0, 0},
+		"negative":           {-5, 0},
+		"fraction":           {1.5, 0},
+		"a string":           {"1765851400", 0},
+		"beyond int64":       {1e19, 0},
+		"the json error tag": {"boom", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := useFakeClock(t)
+			m, server := newMockAttestor(t, vector.containerKey(t), []answer{gen(1, true)}, []answer{{200, nil}})
+			body := map[string]any{}
+			for k, v := range m.payload {
+				body[k] = v
+			}
+			if c.field != "absent" {
+				body["owner_since"] = c.field
+			}
+			m.posts = []answer{{200, body}}
+			result := FromAttestor(testBoot(t, server.URL, f.now))
+			if result.AgentSealPriv == nil {
+				t.Fatal("provision failed")
+			}
+			if result.OwnerSince != c.want {
+				t.Fatalf("owner_since %d from %v, want %d", result.OwnerSince, c.field, c.want)
+			}
+		})
+	}
+}
