@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
-import { getAddress, hashTypedData, recoverTypedDataAddress } from 'viem';
+import { createWalletClient, getAddress, hashTypedData, http, recoverTypedDataAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 process.env.XDG_CONFIG_HOME ??= '/tmp/operator-record-xdg';
@@ -107,6 +107,53 @@ test('a wallet that takes the domain fields from the EIP712Domain type it is sen
     assert.deepEqual(s.seen.map((r) => `${r.method} ${r.path}`), [`GET /deployment/${SEALS[0].seal}`, 'POST /delegations']);
     assert.equal(s.seen[1].body, JSON.stringify({ record: out.record, signature: out.signature }));
   } finally {
+    s.server.close();
+  }
+});
+
+function refuseRpcToWalletClient(rpc) {
+  const original = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('http://127.0.0.1:1')) {
+      rpc.push(url);
+      return Promise.reject(new Error('the walletClient was asked for a JSON-RPC call'));
+    }
+    return original(input, init);
+  };
+  return () => {
+    globalThis.fetch = original;
+  };
+}
+
+test('a viem walletClient with a local account issues an operator record with no owner given, and no RPC call is made', async () => {
+  const { createOperatorRecord } = await import('../dist/browser.js');
+  assert.equal(typeof createOperatorRecord, 'function');
+  const s = await mockAttestor();
+  const rpc = [];
+  const restore = refuseRpcToWalletClient(rpc);
+  try {
+    const walletClient = createWalletClient({ account: privateKeyToAccount('0x' + 'ef'.repeat(32)), transport: http('http://127.0.0.1:1') });
+    const out = await createOperatorRecord({
+      attestorUrl: base(s.port), walletClient, domain: DOMAIN, holder: HOLDER, agents: [SEALS[0].seal], permissions: ['start'], now,
+    });
+    const owner = getAddress(walletClient.account.address);
+    assert.equal(getAddress(out.record.owner), owner);
+    assert.equal(getAddress(await recoverTypedDataAddress({ ...delegationTypedData(out.record, DOMAIN), signature: out.signature })), owner);
+    assert.deepEqual(rpc, []);
+    assert.deepEqual(s.seen.map((r) => `${r.method} ${r.path}`), [`GET /deployment/${SEALS[0].seal}`, 'POST /delegations']);
+    const again = await createOperatorRecord({
+      attestorUrl: base(s.port), walletClient, owner: walletClient.account.address, domain: DOMAIN, holder: HOLDER, agents: [SEALS[0].seal], permissions: ['start'], now,
+    });
+    assert.equal(getAddress(again.record.owner), owner);
+    assert.deepEqual(rpc, []);
+    await assert.rejects(
+      createOperatorRecord({ attestorUrl: base(s.port), walletClient, owner: OWNER.address, domain: DOMAIN, holder: HOLDER, agents: [SEALS[0].seal], permissions: ['start'], now }),
+      /JSON-RPC call/,
+    );
+    assert.equal(rpc.length, 1);
+  } finally {
+    restore();
     s.server.close();
   }
 });

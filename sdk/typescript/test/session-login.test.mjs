@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { getAddress, hashTypedData, recoverTypedDataAddress } from 'viem';
+import { createWalletClient, getAddress, hashTypedData, http, recoverTypedDataAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 process.env.XDG_CONFIG_HOME ??= '/tmp/session-login-xdg';
@@ -166,6 +166,56 @@ test('a viem-shaped wallet client can sign the record instead of an EIP-1193 pro
   });
   const record = parseDelegationRecord(login.record);
   assert.equal(await recoverTypedDataAddress({ ...delegationTypedData(record, DOMAIN), signature: login.signature }), OWNER.address);
+});
+
+function refuseRpcToWalletClient(rpc) {
+  const original = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('http://127.0.0.1:1')) {
+      rpc.push(url);
+      return Promise.reject(new Error('the walletClient was asked for a JSON-RPC call'));
+    }
+    return original(input, init);
+  };
+  return () => {
+    globalThis.fetch = original;
+  };
+}
+
+test('a viem walletClient with a local account signs a login with no owner given, and no RPC call is made', async () => {
+  const { createSessionLogin } = await L();
+  const rpc = [];
+  const restore = refuseRpcToWalletClient(rpc);
+  try {
+    const walletClient = createWalletClient({ account: privateKeyToAccount('0x' + 'ef'.repeat(32)), transport: http('http://127.0.0.1:1') });
+    const login = await createSessionLogin({ walletClient, domain: DOMAIN, now });
+    const record = parseDelegationRecord(login.record);
+    assert.equal(getAddress(record.owner), getAddress(walletClient.account.address));
+    assert.equal(
+      getAddress(await recoverTypedDataAddress({ ...delegationTypedData(record, DOMAIN), signature: login.signature })),
+      getAddress(walletClient.account.address),
+    );
+    assert.deepEqual(rpc, []);
+  } finally {
+    restore();
+  }
+});
+
+test('a viem walletClient with a local account signs for an owner equal to that account, and asks its RPC for any other owner', async () => {
+  const { createSessionLogin } = await L();
+  const rpc = [];
+  const restore = refuseRpcToWalletClient(rpc);
+  try {
+    const walletClient = createWalletClient({ account: privateKeyToAccount('0x' + 'ef'.repeat(32)), transport: http('http://127.0.0.1:1') });
+    const login = await createSessionLogin({ walletClient, owner: walletClient.account.address, domain: DOMAIN, now });
+    assert.equal(getAddress(parseDelegationRecord(login.record).owner), getAddress(walletClient.account.address));
+    assert.deepEqual(rpc, []);
+    await assert.rejects(createSessionLogin({ walletClient, owner: OWNER.address, domain: DOMAIN, now }), /JSON-RPC call/);
+    assert.equal(rpc.length, 1);
+  } finally {
+    restore();
+  }
 });
 
 test('the in-memory store round-trips a login and clears it', async () => {
