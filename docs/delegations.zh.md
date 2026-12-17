@@ -90,6 +90,23 @@ SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一
 请求本身，因此 sealed 与 SDK 按示例对接；改了路由而不改这一节，attestor 的
 测试会失败。
 
+## 从 session 启动与停止
+
+session 记录的启动与停止请求以 attestor 自身的 app 身份送达 sandbox
+provider，持有者因此不需要属主的钱包。属主只需在 provider 处一次性授权：
+把 `start` 与 `stop` 授予 `GET /config` 以 `sandbox_grantee` 公布的地址
+（attestor 的 admin 签名者；未配置时为 `null`）。console 通过
+`POST /sandbox-grant` 替属主完成这件事，转发属主签名的授权 envelope；
+`GET /sandbox-grant?owner=` 查看当前授权，`DELETE /sandbox-grant` 以同样的
+方式撤销。
+
+有了授权，session 记录的 `POST /start` 与 `POST /stop` 即被接受，以
+attestor 的身份执行，费用记在属主名下。没有授权时，它们在排队之前就以
+409 `sandbox_grant_missing` 拒绝；若属主在 API 检查之后、worker 调用之前
+撤销授权，启动会以停止告终、停止则保持 agent 原状态，各发出一条
+`sandbox_grant_missing` 警告。属主签名与操作者授权的请求不受影响：与从前
+一样转发各自的 envelope，从不查询这项授权。
+
 ## 读取 0.6.3 操作者授权
 
 已存储的 `AgenticID.Operator.v2` 指令可读取为其唯一 agent 的 `kind: operator`

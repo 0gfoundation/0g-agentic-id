@@ -104,6 +104,26 @@ request per route made with the vector keys. The attestor's route tests send
 those exact requests, so sealed and the SDK implement against the examples and
 a route change without a section change fails the attestor's tests.
 
+## Start and stop from a session
+
+A session start or stop reaches the sandbox provider under the attestor's
+own app identity, so the holder never needs the owner's wallet. The owner
+enables this once at the provider: a grant of `start` and `stop` to the
+address `GET /config` publishes as `sandbox_grantee` (the attestor's admin
+signer; `null` when the attestor has none). The console does this for the
+owner through `POST /sandbox-grant`, relaying the owner-signed grant
+envelope; `GET /sandbox-grant?owner=` shows the current grant, and
+`DELETE /sandbox-grant` revokes it the same way.
+
+With the grant, a session record's `POST /start` and `POST /stop` are
+accepted and run as the attestor, billed to the owner. Without it they
+answer 409 `sandbox_grant_missing` before anything is queued, and if the
+owner revokes between the API check and the worker's call, the start ends
+stopped and the stop leaves the agent running, with one
+`sandbox_grant_missing` warning in each case. Owner-signed and
+operator-grant requests are unchanged: they relay the owner's or the
+operator's envelope as before and never consult the grant.
+
 ## Reading a 0.6.3 operator grant
 
 A stored `AgenticID.Operator.v2` grant directive reads as a `kind: operator`

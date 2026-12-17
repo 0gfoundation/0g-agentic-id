@@ -283,7 +283,12 @@ The attestor remembers each record it accepts and exposes the family of
 issued before the call is refused, seen or not) and
 `GET /delegations/revoked` (the revoked ids and the session cutoff, for the
 agents' heartbeat pull). Revocations survive a restart like the rest of the
-attestor state.
+attestor state. The sandbox-provider grant family sits beside them:
+`GET /sandbox-grant?owner=` (the grantee and the owner's current grant),
+`POST /sandbox-grant` (relays the owner-signed grant envelope) and
+`DELETE /sandbox-grant` (relays the owner-signed revoke), so a console
+session can start and stop the owner's agents under the attestor's app
+identity (`sandbox_grantee` in `GET /config`).
 
 `ATTESTOR_CONSOLE_ORIGINS` sets the CORS allow-list for console origins
 (empty by default = no CORS headers, as before; never credentials, nothing in
