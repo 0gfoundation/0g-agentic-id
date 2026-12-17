@@ -1,6 +1,5 @@
 import type { Address, Hash } from 'viem';
 
-/** Owner-signed, agent-scoped runtime delegation (not an NFT approval). */
 export const OPERATOR_DOMAIN = 'AgenticID.Operator.v1';
 
 /** End-of-block ownership checkpoint covered by the owner's grant signature. */
@@ -25,7 +24,6 @@ export interface OperatorState {
 export interface OperatorOptions {
   /** Unix seconds; omitted/0 means until replaced or revoked. */
   expiresAt?: number;
-  /** Permit replacing an existing runtime, in addition to first provision and start/stop. Default false. */
   allowRecreate?: boolean;
   /** Optional compare-and-swap version. Omitted: read the current version before signing. */
   baseVersion?: number;
@@ -39,7 +37,6 @@ export interface RuntimeBinding {
   operator_version: number;
 }
 
-/** Runtime delegation does not authorize owner settings or credential writes. */
 export function assertOperatorComputeOptions(options: {
   apiKey?: unknown; sealedModelKey?: unknown; sealedSecretEnv?: unknown;
   provider?: unknown; beforeWrite?: unknown; keepStoredModelKey?: unknown;

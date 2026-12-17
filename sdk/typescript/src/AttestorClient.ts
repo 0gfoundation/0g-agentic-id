@@ -624,13 +624,11 @@ export class AttestorClient {
     };
   }
 
-  /** Owner-only. A successful grant update retires the current runtime; provision again with its controller wallet. */
   async setOperator(sealId: `0x${string}`, operator: Address, opts: OperatorOptions = {}): Promise<OperatorState> {
     if (!isAddress(operator) || /^0x0{40}$/i.test(operator)) throw new Error('setOperator: operator must be a nonzero wallet address');
     return this.writeOperator(sealId, getAddress(operator), opts);
   }
 
-  /** Owner-only. Revokes future operations and retires the current runtime. */
   async revokeOperator(sealId: `0x${string}`, opts: { baseVersion?: number } = {}): Promise<OperatorState> {
     return this.writeOperator(sealId, null, opts);
   }
@@ -1274,9 +1272,7 @@ export class AttestorClient {
       /** Run once every check that can refuse has passed, before the first
        *  write or signature (the model key going into the credential set). */
       beforeWrite?: () => Promise<void>;
-      /** SDK owner-only model-key planning after runtime identity has been resolved. Never run for an operator. */
       prepareModelKey?: () => Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }>;
-      /** Original facade options, checked without running owner callbacks for an operator. */
       operatorOptions?: Parameters<typeof assertOperatorComputeOptions>[0];
       /** LEGACY(model-key): the key already sealed to this agent (the value
        *  {@link sealApiKey} returned, e.g. on an integrator's server), in place

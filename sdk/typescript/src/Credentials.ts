@@ -601,7 +601,6 @@ export class CredentialsApi {
     return { version: body.version, ownerEpoch: body.owner_epoch, document: body.document, definitions };
   }
 
-  /** The definitions of a stored document this wallet signed for this agent, or throws. */
   private async verified(seal: Hash, version: number, ownerEpoch: number, doc: CredentialDocument): Promise<{ definitions: CredentialDefinition[]; digest: Hash }> {
     const fail = (why: string): never => {
       throw new CredentialsUnverifiedError(why);
@@ -958,7 +957,6 @@ export class CredentialsApi {
     return version;
   }
 
-  /** Owner-signed request to the running container (`/_seal/...`). */
   private async sealRequest(sealId: Hash, base: string, tag: string, path: string, body?: string): Promise<Response> {
     const audience = new URL(base).origin;
     const ts = Math.floor(Date.now() / 1000);
@@ -1105,7 +1103,6 @@ export class CredentialsApi {
     return (await r.json()) as PendingCredentialRequest[];
   }
 
-  /** Pending counts across every agent the wallet owns (from the attestor). */
   async pendingCounts(): Promise<Array<{ seal_id: string; agent_id: string | null; pending: number; updated_at: number }>> {
     this.admit('pendingCounts');
     const message = `AgenticID.CredentialsPending.v1:${this.setOwner().toLowerCase()}:${Math.floor(Date.now() / 1000)}`;

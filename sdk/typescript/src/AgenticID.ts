@@ -197,8 +197,6 @@ export class AgentApi {
     }
     if (!ownerResolved && await this.attestor.isRuntimeOperator(sealId)) {
       assertOperatorComputeOptions(opts);
-      // Owner-provisioned credentials reach the runtime through /provision.
-      // The operator neither reads nor writes the owner's credential set.
       return { keyInCredentials: true };
     }
     const sealed = opts.sealedModelKey;
@@ -1371,12 +1369,10 @@ export class AgentApi {
     };
   }
 
-  /** Public runtime delegation. NFT ownership and private settings are not delegated. */
   getOperator(sealId: Hash): Promise<OperatorState> {
     return this.attestor.getOperator(sealId);
   }
 
-  /** Owner-only. Updating a grant retires the current runtime; its controller must provision again. */
   setOperator(sealId: Hash, operator: Address, opts: OperatorOptions = {}): Promise<OperatorState> {
     return this.attestor.setOperator(sealId, operator, opts);
   }
@@ -1386,7 +1382,6 @@ export class AgentApi {
     return this.attestor.revokeOperator(sealId, opts);
   }
 
-  /** Stop a running sandbox with its controller wallet (the owner or appointed, paying operator). */
   async stop(sealId: Hash, sandboxId?: string): Promise<void> {
     await this.attestor.lifecycle('stop', { sealId, sandboxId, resolveSandbox: !sandboxId });
   }
