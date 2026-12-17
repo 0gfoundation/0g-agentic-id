@@ -1747,6 +1747,11 @@ export class AgenticID {
   readonly admin: AdminApi;
   readonly reputation: ReputationApi;
   readonly delegations: DelegationsApi;
+  readonly sandboxGrant: {
+    status(owner?: Address): Promise<import('./SandboxGrant').SandboxGrantStatus>;
+    allow(opts?: { actions?: ('start' | 'stop')[]; validUntil?: number }): Promise<void>;
+    revoke(): Promise<void>;
+  };
   /** Owner credentials served by the agent's sealed credential proxy. */
   readonly credentials: CredentialsApi;
   private readonly infra: SandboxClient;
@@ -1769,6 +1774,15 @@ export class AgenticID {
       revoked: (since) => this.attestor.revokedDelegationRecords(undefined, since),
       revoke: (target) => this.attestor.revokeDelegation(target),
       revokeSessions: () => this.attestor.revokeDelegationSessions(),
+    };
+    this.sandboxGrant = {
+      status: (owner) => {
+        const who = owner ?? this.ctx.delegation?.record.owner ?? this.ctx.account?.address;
+        if (!who) throw new Error('sandboxGrant.status: pass the owner, or construct the client with a wallet or a login');
+        return this.attestor.sandboxGrantStatus(who);
+      },
+      allow: (opts) => this.attestor.allowSandboxGrant(opts),
+      revoke: () => this.attestor.revokeSandboxGrant(),
     };
   }
 
