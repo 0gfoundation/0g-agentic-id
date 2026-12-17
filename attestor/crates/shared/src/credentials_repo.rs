@@ -928,6 +928,104 @@ mod tests {
 
     #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
     #[tokio::test]
+    async fn the_credential_sets_collapse_keeps_exactly_one_row_per_seal_on_a_tie() {
+        let url = test_database_url();
+        let admin = PgPool::connect(&url).await.unwrap();
+        let name = format!("agentdna_collapse_{}", hex::encode(rand::random::<[u8; 8]>()));
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let db_url = format!(
+            "{}/{name}",
+            url.trim_end_matches('/')
+                .rsplit_once('/')
+                .expect("a database in the URL")
+                .0
+        );
+        {
+            let pool = PgPool::connect(&db_url).await.unwrap();
+            sqlx::raw_sql(
+                "CREATE TABLE credential_sets (
+                     seal_id     BYTEA  NOT NULL,
+                     holder      BYTEA  NOT NULL,
+                     owner       BYTEA  NOT NULL,
+                     owner_epoch BIGINT NOT NULL DEFAULT 0,
+                     version     BIGINT NOT NULL DEFAULT 0,
+                     document    JSONB  NOT NULL,
+                     writebacks  JSONB  NOT NULL DEFAULT '{}'::jsonb,
+                     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+                     PRIMARY KEY (seal_id, holder)
+                 );",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let seal = [0x5au8; 32];
+            for owner_byte in [0x21u8, 0x22] {
+                let owner = [owner_byte; 20];
+                sqlx::query(
+                    "INSERT INTO credential_sets
+                         (seal_id, holder, owner, owner_epoch, version, document)
+                     VALUES ($1,$2,$2,7,3,'{}'::jsonb)",
+                )
+                .bind(seal.as_slice())
+                .bind(owner.as_slice())
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            sqlx::query(
+                "INSERT INTO credential_sets
+                     (seal_id, holder, owner, owner_epoch, version, document)
+                 VALUES ($1,$2,$2,3,1,'{}'::jsonb)",
+            )
+            .bind([0x5bu8; 32].as_slice())
+            .bind([0x23u8; 20].as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO credential_sets
+                     (seal_id, holder, owner, owner_epoch, version, document)
+                 VALUES ($1,$2,$2,4,9,'{}'::jsonb)",
+            )
+            .bind([0x5bu8; 32].as_slice())
+            .bind([0x24u8; 20].as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+        connect(&db_url).await.unwrap();
+        let pool = PgPool::connect(&db_url).await.unwrap();
+        let kept = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM credential_sets",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kept, 2, "exactly one row per seal survives the collapse");
+        for seal in [[0x5au8; 32], [0x5bu8; 32]] {
+            let one = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM credential_sets WHERE seal_id = $1",
+            )
+            .bind(seal.as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(one, 1);
+        }
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+    }
+
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
     async fn schema_runs_idempotently_on_both_starting_shapes() {
         let url = test_database_url();
         let admin = PgPool::connect(&url).await.unwrap();
