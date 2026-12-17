@@ -41,6 +41,7 @@ type caseVector struct {
 	Now         int64           `json:"now"`
 	Revoked     []string        `json:"revoked"`
 	Expect      string          `json:"expect"`
+	OwnerSince  int64           `json:"owner_since"`
 }
 
 type vectorsFile struct {
@@ -133,6 +134,7 @@ func TestConstantsMatchTheVectorsAndTheSharedTable(t *testing.T) {
 		t.Fatalf("read shared table: %v", err)
 	}
 	var table struct {
+		Permissions []string `json:"permissions"`
 		Delegations struct {
 			Domain                    string   `json:"domain"`
 			Version                   string   `json:"version"`
@@ -141,6 +143,7 @@ func TestConstantsMatchTheVectorsAndTheSharedTable(t *testing.T) {
 			SessionMaxDurationSeconds int64    `json:"session_max_duration_seconds"`
 			IssuedAtMaxFutureSeconds  int64    `json:"issued_at_max_future_seconds"`
 			Refusals                  []string `json:"refusals"`
+			OperatorAllowed           []string `json:"operator_allowed"`
 		} `json:"delegations"`
 	}
 	if err := json.Unmarshal(raw, &table); err != nil {
@@ -161,12 +164,28 @@ func TestConstantsMatchTheVectorsAndTheSharedTable(t *testing.T) {
 	if strings.Join(table.Delegations.Kinds, ",") != "session,operator" {
 		t.Fatalf("table kinds %v", table.Delegations.Kinds)
 	}
+	if strings.Join(table.Permissions, ",") != strings.Join(Permissions, ",") {
+		t.Fatalf("table permissions %v, module %v", table.Permissions, Permissions)
+	}
+	if strings.Join(table.Delegations.OperatorAllowed, ",") != strings.Join(OperatorAllowed, ",") {
+		t.Fatalf("table operator_allowed %v, module %v", table.Delegations.OperatorAllowed, OperatorAllowed)
+	}
+	for _, set := range [][]string{OperatorAllowed, SessionPreset} {
+		for _, p := range set {
+			if !lists(Permissions, p) {
+				t.Fatalf("permission %q is not in the table's permissions", p)
+			}
+		}
+	}
+	if lists(OperatorAllowed, "credentials") {
+		t.Fatal("an operator record never carries credentials")
+	}
 	all := []Verdict{
 		VerdictMalformedRecord, VerdictNotOwnerSigned, VerdictHolderIsAgentSeal, VerdictUnknownKind,
 		VerdictEmptyAgentsOperator, VerdictAgentOutOfScope, VerdictUnknownPermission,
-		VerdictOutsideSessionPreset, VerdictSessionExpiresBeyondSevenDays, VerdictIssuedInFuture,
-		VerdictOwnerNotLiveOwner, VerdictSignerNotHolder, VerdictExpired, VerdictRevoked,
-		VerdictMissingPermission,
+		VerdictOutsideSessionPreset, VerdictOutsideOperatorSet, VerdictSessionExpiresBeyondSevenDays,
+		VerdictIssuedInFuture, VerdictOwnerNotLiveOwner, VerdictIssuedBeforeOwner, VerdictSignerNotHolder,
+		VerdictExpired, VerdictRevoked, VerdictMissingPermission,
 	}
 	if len(all) != len(table.Delegations.Refusals) {
 		t.Fatalf("table refusals %v", table.Delegations.Refusals)
@@ -185,43 +204,49 @@ func TestEveryVectorCaseAnswersWithThePinnedVerdict(t *testing.T) {
 		t.Fatalf("contract: %v", err)
 	}
 	d := Domain{ChainID: v.Domain.ChainID, Contract: contract}
+	if len(v.Cases) != 29 {
+		t.Fatalf("the vectors file holds %d cases, the shared check is pinned by 29", len(v.Cases))
+	}
 	for _, c := range v.Cases {
-		r, err := Parse(c.Record)
-		if err != nil {
-			t.Fatalf("%s: parse record: %v", c.Name, err)
-		}
-		digest, err := r.Digest(d)
-		if err != nil {
-			t.Fatalf("%s: digest: %v", c.Name, err)
-		}
-		if digest.Hex() != strings.ToLower(c.Digest) {
-			t.Fatalf("%s: digest %s, pinned %s", c.Name, digest.Hex(), c.Digest)
-		}
-		sig, err := eip712.DecodeSignature(c.Signature)
-		if err != nil {
-			t.Fatalf("%s: signature: %v", c.Name, err)
-		}
-		signer, err := eip712.Address(c.Signer)
-		if err != nil {
-			t.Fatalf("%s: signer: %v", c.Name, err)
-		}
-		agentSeal, err := eip712.Address(c.AgentSeal)
-		if err != nil {
-			t.Fatalf("%s: agent seal: %v", c.Name, err)
-		}
-		liveOwner, err := eip712.Address(c.LiveOwner)
-		if err != nil {
-			t.Fatalf("%s: live owner: %v", c.Name, err)
-		}
-		revoked := map[string]bool{}
-		for _, id := range c.Revoked {
-			revoked[strings.ToLower(id)] = true
-		}
-		verdict := Check(r, sig, d, signer, c.AgentSealID, agentSeal, liveOwner, c.Permission,
-			time.Unix(c.Now, 0).UTC(), func(id string) bool { return revoked[strings.ToLower(id)] })
-		if verdict.String() != c.Expect {
-			t.Fatalf("%s: verdict %s, expect %s", c.Name, verdict.String(), c.Expect)
-		}
+		c := c
+		t.Run(c.Name, func(t *testing.T) {
+			r, err := Parse(c.Record)
+			if err != nil {
+				t.Fatalf("parse record: %v", err)
+			}
+			digest, err := r.Digest(d)
+			if err != nil {
+				t.Fatalf("digest: %v", err)
+			}
+			if digest.Hex() != strings.ToLower(c.Digest) {
+				t.Errorf("digest %s, pinned %s", digest.Hex(), c.Digest)
+			}
+			sig, err := eip712.DecodeSignature(c.Signature)
+			if err != nil {
+				t.Fatalf("signature: %v", err)
+			}
+			signer, err := eip712.Address(c.Signer)
+			if err != nil {
+				t.Fatalf("signer: %v", err)
+			}
+			agentSeal, err := eip712.Address(c.AgentSeal)
+			if err != nil {
+				t.Fatalf("agent seal: %v", err)
+			}
+			liveOwner, err := eip712.Address(c.LiveOwner)
+			if err != nil {
+				t.Fatalf("live owner: %v", err)
+			}
+			revoked := map[string]bool{}
+			for _, id := range c.Revoked {
+				revoked[strings.ToLower(id)] = true
+			}
+			verdict := Check(r, sig, d, signer, c.AgentSealID, agentSeal, liveOwner, c.OwnerSince, c.Permission,
+				time.Unix(c.Now, 0).UTC(), func(id string) bool { return revoked[strings.ToLower(id)] })
+			if verdict.String() != c.Expect {
+				t.Errorf("verdict %s, expect %s", verdict.String(), c.Expect)
+			}
+		})
 	}
 }
 
@@ -250,9 +275,9 @@ func TestAgentsScopeVectorNamesRefuseAnAgentOutsideTheRecord(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%s: live owner: %v", allow.Name, err)
 	}
-	inScope := CheckRules(r, common.Address{}, v.Agents.InScope, agentSeal, liveOwner, allow.Permission,
+	inScope := CheckRules(r, common.Address{}, v.Agents.InScope, agentSeal, liveOwner, allow.OwnerSince, allow.Permission,
 		time.Unix(allow.Now, 0).UTC(), nil)
-	outOfScope := CheckRules(r, common.Address{}, v.Agents.OutOfScope, agentSeal, liveOwner, allow.Permission,
+	outOfScope := CheckRules(r, common.Address{}, v.Agents.OutOfScope, agentSeal, liveOwner, allow.OwnerSince, allow.Permission,
 		time.Unix(allow.Now, 0).UTC(), nil)
 	if inScope == VerdictAgentOutOfScope {
 		t.Fatalf("the in_scope agent id must fall inside the record's agents")
@@ -325,7 +350,7 @@ func TestTheCheckIsSplitIntoSignatureAndRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := CheckRules(rAllow, rulesAllow, allow.AgentSealID, agentSeal, liveOwner, allow.Permission,
+	if got := CheckRules(rAllow, rulesAllow, allow.AgentSealID, agentSeal, liveOwner, allow.OwnerSince, allow.Permission,
 		time.Unix(allow.Now, 0).UTC(), nil); got != VerdictAllow {
 		t.Fatalf("rules allow: %s", got)
 	}
@@ -374,7 +399,7 @@ func runGrantCheck(t *testing.T, c checkCase) Verdict {
 	for _, id := range c.Revoked {
 		revoked[strings.ToLower(id)] = true
 	}
-	return CheckRules(r, signer, c.AgentSealID, agentSeal, liveOwner, c.Permission,
+	return CheckRules(r, signer, c.AgentSealID, agentSeal, liveOwner, 0, c.Permission,
 		time.Unix(c.Now, 0).UTC(), func(id string) bool { return revoked[strings.ToLower(id)] })
 }
 
