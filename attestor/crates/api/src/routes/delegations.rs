@@ -356,10 +356,17 @@ pub(crate) async fn revoke(
                 "revoking another record needs the owner's signature",
             ));
         }
-        state
-            .delegations
-            .record_seen(record, &presented.signature, Utc::now())
-            .await?;
+        if !state
+            .deployments
+            .list_by_owner(owner)
+            .await?
+            .is_empty()
+        {
+            state
+                .delegations
+                .record_seen(record, &presented.signature, Utc::now())
+                .await?;
+        }
     }
     state.delegations.revoke(id, owner, Utc::now()).await?;
     tracing::info!(?id, %owner, "delegation revoked");
