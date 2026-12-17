@@ -833,15 +833,31 @@ shared table is `docs/delegation-permissions.json`; sealed carries its lists in
 `internal/delegation` and its tests pin every one of them against the file.
 
 `/provision` answers `owner_since`, the unix time the live owner got the agent
-(0 when it was never transferred, and for an absent or malformed value). sealed
-keeps it for the life of the boot and every record check takes it: a record
-issued before it is refused (`issued_before_owner`), so a record signed before
-the agent last changed hands never applies again. The bearer `/_seal/auth`
-mints under a record carries it too. The bearer is bound to the record id,
-expires with the record and is re-checked on every framework route against the
-live on-chain owner and the revocation state: a transfer refuses it at once, a
-revocation within one heartbeat (5 min) plus the fetch, and a mint drops the
-expired and revoked entries from the table.
+(0 when it was never transferred). sealed keeps it for the life of the boot and
+every record check takes it: a record issued before it is refused
+(`issued_before_owner`), so a record signed before the agent last changed hands
+never applies again. An absent, null or malformed value is unknown, not 0:
+every record is then refused as `issued_before_owner` until a provision brings
+a unix time, and sealed logs that once. The owner's own requests are not
+affected. The bearer `/_seal/auth` mints under a record carries it too.
+`/_seal/auth` under a record is taken once per signature: a replay within the
+signature's window answers 409, as a replayed holder-signed POST does. A record
+keeps at most 8 bearers and the table at most 4096 (the newest stay). The
+bearer is bound to the record id, expires with the record and is re-checked on
+every framework route against the live on-chain owner and the revocation
+state: a transfer refuses it at once, a revocation within one heartbeat (5 min)
+plus the fetch, and a mint drops the expired and revoked entries from the
+table. A request or stream in flight under a record (an SSE feed or a WebSocket
+upgrade included) is cancelled when a pull marks the record revoked, a session
+cutoff covers it, or the record expires. The owner's own bearer is checked
+first and never waits on that table. The public `/log` takes one line per
+record per hour, naming only the record's kind and the route, never the holder
+or the record id, and keeps its last 5000 lines.
+
+A credential set pushed under a record must be signed by the owner's wallet
+(403 `owner_signature_required`); one the owner's own signature pushes is
+checked as before this contract: a set signed by another key or made for
+another agent answers 400 `invalid_set`, a stale one 409 `stale_version`.
 
 **Revocations.** The boot and then the status heartbeat fetch the attestor's
 `GET /delegations/revoked?owner=<owner>&since=<next>` (the revoked ids and the
@@ -851,14 +867,19 @@ restart. The answer's `as_of` is the attestor's clock when it read them; the
 next pull asks from `as_of` minus 60 seconds, so a revocation written while
 the answer travels is not missed. Without `as_of` (an older attestor) the next
 pull asks from the request's own start minus 60 seconds; the value is never
-later than the request's start and never below 0. While the last successful
-pull is older than 10 minutes, or none has succeeded since boot, a
-record-signed request and a record bearer answer 503
-`{"code":"revocations_stale"}` instead of being checked against revocations
-that may be out of date. Such a request also starts one pull at once, at
-most one every 30 seconds, so the refusal ends with that pull and not with
-the next heartbeat; the next request after a successful pull goes through,
-and the owner's own signature and bearer are never affected.
+later than the request's start and never below 0. At most one pull runs at a
+time: a trigger while one runs does nothing, the heartbeat skips its pull while
+one runs, and a pull gives up after 20 seconds, so an attestor that does not
+answer holds neither the pulls nor the heartbeat. The pull asks for the live
+owner the owner routes resolve, and while that lookup fails it waits for the
+next pull. While the last successful pull is older than 10 minutes, or none
+has succeeded since boot, a record-signed request and a record bearer answer
+503 `{"code":"revocations_stale"}` instead of being checked against
+revocations that may be out of date. Such a request also starts one pull at
+once, at most one every 30 seconds (a record is counted only once its own
+signature verified), so the refusal ends with that pull and not with the next
+heartbeat; the next request after a successful pull goes through, and the
+owner's own signature and bearer are never affected.
 
 The sandbox's preview proxy answers CORS: it sits in front of sealed's `:8080`
 and answers every origin and every preflight. sealed adds only
