@@ -122,6 +122,7 @@ pub(crate) async fn authorize_operator(
         state.cfg.agentic_id_addr,
         d,
         owner,
+        0,
         signer,
         permission,
         presented.as_ref(),

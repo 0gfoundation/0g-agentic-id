@@ -23,6 +23,15 @@ pub const SESSION_PRESET: [Permission; 8] = [
     Permission::Start,
     Permission::Stop,
 ];
+pub const OPERATOR_ALLOWED: [Permission; 7] = [
+    Permission::Start,
+    Permission::Stop,
+    Permission::Status,
+    Permission::Session,
+    Permission::Logs,
+    Permission::Settings,
+    Permission::Merge,
+];
 
 alloy::sol! {
     struct Delegation {
@@ -227,9 +236,11 @@ pub enum DelegationRefusal {
     AgentOutOfScope,
     UnknownPermission,
     OutsideSessionPreset,
+    OutsideOperatorSet,
     SessionExpiresBeyondSevenDays,
     IssuedInFuture,
     OwnerNotLiveOwner,
+    IssuedBeforeOwner,
     SignerNotHolder,
     Expired,
     Revoked,
@@ -237,7 +248,7 @@ pub enum DelegationRefusal {
 }
 
 impl DelegationRefusal {
-    pub const ALL: [DelegationRefusal; 15] = [
+    pub const ALL: [DelegationRefusal; 17] = [
         DelegationRefusal::MalformedRecord,
         DelegationRefusal::NotOwnerSigned,
         DelegationRefusal::HolderIsAgentSeal,
@@ -246,9 +257,11 @@ impl DelegationRefusal {
         DelegationRefusal::AgentOutOfScope,
         DelegationRefusal::UnknownPermission,
         DelegationRefusal::OutsideSessionPreset,
+        DelegationRefusal::OutsideOperatorSet,
         DelegationRefusal::SessionExpiresBeyondSevenDays,
         DelegationRefusal::IssuedInFuture,
         DelegationRefusal::OwnerNotLiveOwner,
+        DelegationRefusal::IssuedBeforeOwner,
         DelegationRefusal::SignerNotHolder,
         DelegationRefusal::Expired,
         DelegationRefusal::Revoked,
@@ -265,9 +278,11 @@ impl DelegationRefusal {
             DelegationRefusal::AgentOutOfScope => "agent_out_of_scope",
             DelegationRefusal::UnknownPermission => "unknown_permission",
             DelegationRefusal::OutsideSessionPreset => "outside_session_preset",
+            DelegationRefusal::OutsideOperatorSet => "outside_operator_set",
             DelegationRefusal::SessionExpiresBeyondSevenDays => "session_expires_beyond_seven_days",
             DelegationRefusal::IssuedInFuture => "issued_in_future",
             DelegationRefusal::OwnerNotLiveOwner => "owner_not_live_owner",
+            DelegationRefusal::IssuedBeforeOwner => "issued_before_owner",
             DelegationRefusal::SignerNotHolder => "signer_not_holder",
             DelegationRefusal::Expired => "expired",
             DelegationRefusal::Revoked => "revoked",
@@ -318,6 +333,7 @@ pub fn check_delegation_rules(
     agent_seal_id: SealId,
     agent_seal_addr: Address,
     live_owner: Address,
+    owner_since: i64,
     permission: &str,
     now: i64,
     is_revoked: impl Fn(B256) -> bool,
@@ -358,6 +374,15 @@ pub fn check_delegation_rules(
             return Err(DelegationRefusal::OutsideSessionPreset);
         }
     }
+    if record.kind == KIND_OPERATOR {
+        let allowed: std::collections::BTreeSet<String> = OPERATOR_ALLOWED
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
+        if !record.permissions.iter().all(|p| allowed.contains(p)) {
+            return Err(DelegationRefusal::OutsideOperatorSet);
+        }
+    }
     if record.kind == KIND_SESSION
         && (record.expires_at == 0
             || record
@@ -372,6 +397,9 @@ pub fn check_delegation_rules(
     }
     if record.owner != live_owner {
         return Err(DelegationRefusal::OwnerNotLiveOwner);
+    }
+    if owner_since > 0 && record.issued_at < owner_since {
+        return Err(DelegationRefusal::IssuedBeforeOwner);
     }
     if signer != record.holder {
         return Err(DelegationRefusal::SignerNotHolder);
@@ -397,6 +425,7 @@ pub fn check_delegation(
     agent_seal_id: SealId,
     agent_seal_addr: Address,
     live_owner: Address,
+    owner_since: i64,
     permission: &str,
     now: i64,
     is_revoked: impl Fn(B256) -> bool,
@@ -408,6 +437,7 @@ pub fn check_delegation(
         agent_seal_id,
         agent_seal_addr,
         live_owner,
+        owner_since,
         permission,
         now,
         is_revoked,

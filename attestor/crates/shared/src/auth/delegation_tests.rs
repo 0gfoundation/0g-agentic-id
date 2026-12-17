@@ -42,6 +42,14 @@ fn constants_match_the_vectors_and_the_shared_table() {
         table["delegations"]["session_preset"],
         serde_json::json!(preset)
     );
+    let operator_allowed: Vec<String> = OPERATOR_ALLOWED
+        .iter()
+        .map(|p| p.as_str().into())
+        .collect();
+    assert_eq!(
+        table["delegations"]["operator_allowed"],
+        serde_json::json!(operator_allowed)
+    );
     assert_eq!(
         table["delegations"]["session_max_duration_seconds"],
         SESSION_MAX_SECONDS
@@ -134,6 +142,7 @@ fn every_vector_case_answers_with_the_pinned_verdict() {
         let agent_seal_id = SealId::from_str(case["agent_seal_id"].as_str().unwrap()).unwrap();
         let agent_seal = address(case["agent_seal"].as_str().unwrap());
         let live_owner = address(case["live_owner"].as_str().unwrap());
+        let owner_since = case["owner_since"].as_i64().unwrap_or(0);
         let now = case["now"].as_i64().unwrap();
         let permission = case["permission"].as_str().unwrap();
         let revoked: Vec<String> = case["revoked"]
@@ -151,6 +160,7 @@ fn every_vector_case_answers_with_the_pinned_verdict() {
             agent_seal_id,
             agent_seal,
             live_owner,
+            owner_since,
             permission,
             now,
             |id| revoked.contains(&format!("{id:#x}")),
@@ -217,6 +227,7 @@ fn timestamps_beyond_the_safe_integer_bound_are_refused_everywhere() {
         SealId::repeat_byte(1),
         Address::ZERO,
         record.owner,
+        0,
         "status",
         1_000,
         |_| false,
@@ -273,6 +284,7 @@ fn the_check_is_split_into_signature_and_rules() {
             SealId::from_str(allow["agent_seal_id"].as_str().unwrap()).unwrap(),
             address(allow["agent_seal"].as_str().unwrap()),
             address(allow["live_owner"].as_str().unwrap()),
+            0,
             allow["permission"].as_str().unwrap(),
             allow["now"].as_i64().unwrap(),
             |_| false,
@@ -311,6 +323,7 @@ fn a_converted_grant_is_verified_by_the_grant_code_and_goes_through_the_rules() 
             seal_id,
             address(case["agent_seal"].as_str().unwrap()),
             address(case["live_owner"].as_str().unwrap()),
+            0,
             case["permission"].as_str().unwrap(),
             case["now"].as_i64().unwrap(),
             |id| {

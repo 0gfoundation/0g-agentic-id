@@ -653,6 +653,7 @@ pub async fn authorize_delegate(
     contract: Address,
     d: &Deployment,
     owner: Address,
+    owner_since: i64,
     signer: Address,
     permission: Permission,
     presented: Option<&PresentedDelegation>,
@@ -678,6 +679,7 @@ pub async fn authorize_delegate(
                 d.seal_id,
                 d.agent_seal_addr,
                 owner,
+                owner_since,
                 permission.as_str(),
                 now,
                 |id| id == record.id && revoked,
@@ -710,6 +712,7 @@ pub async fn authorize_delegate(
             d.seal_id,
             d.agent_seal_addr,
             owner,
+            0,
             permission.as_str(),
             now,
             |id| id == record.id && revoked,
@@ -840,6 +843,7 @@ async fn authorize_runtime_inner(
                 d.seal_id,
                 d.agent_seal_addr,
                 owner,
+                0,
                 match permission {
                     LifecyclePermission::Stop => route::STOP.as_str(),
                     _ => route::START.as_str(),
@@ -1015,6 +1019,7 @@ pub async fn operated_deployments(
                 contract,
                 &d,
                 owner,
+                0,
                 operator,
                 permission,
                 None,
@@ -1274,17 +1279,20 @@ mod tests {
         assert!(LifecyclePermission::Stop.permitted(&BTreeSet::from([route::STOP])));
         assert!(LifecyclePermission::Recreate.permitted(&BTreeSet::from([route::RESET])));
 
-        for (_, name) in table["sealed_tags"]
-            .as_object()
-            .unwrap()
-            .iter()
-            .chain(table["sealed_signatures"].as_object().unwrap().iter())
-        {
+        for (_, name) in table["sealed_tags"].as_object().unwrap().iter() {
             assert!(
                 Permission::from_name(name.as_str().unwrap()).is_some(),
                 "{name}"
             );
         }
+        let signatures = table["sealed_signatures"].as_object().unwrap();
+        assert_eq!(signatures.len(), 2);
+        assert_eq!(
+            signatures["CredentialSet"].as_str().unwrap(),
+            "owner",
+            "a credential set is always signed by the owner's own wallet"
+        );
+        assert_eq!(signatures["Approval"].as_str().unwrap(), "credentials");
         for owner_only in names(&table["owner_only"]) {
             assert!(
                 !route::TABLE.iter().any(|(r, _)| *r == owner_only),
