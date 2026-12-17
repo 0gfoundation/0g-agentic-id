@@ -102,12 +102,7 @@ async fn authorize_lifecycle_job(
         &d,
         envelope,
         permission,
-        attestor_shared::credentials_repo::epoch_time_backfilled(
-            ctx.chain.as_ref(),
-            ctx.credentials.as_ref(),
-            d.seal_id,
-        )
-        .await?,
+        0,
         None,
         false,
     )

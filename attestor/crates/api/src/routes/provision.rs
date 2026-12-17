@@ -482,7 +482,14 @@ async fn provision(
             req.seal_id,
         )
         .await
-        .map_err(|e| ApiError::internal(format!("ownership epoch time: {e}")))?,
+        .unwrap_or_else(|e| {
+            tracing::warn!(
+                seal_id = ?req.seal_id,
+                error = %e,
+                "the transfer block time is unreadable; every record issued before now is refused until a later provision reads it"
+            );
+            Utc::now().timestamp()
+        }),
     })
 }
 
