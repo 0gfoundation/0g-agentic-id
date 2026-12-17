@@ -25,7 +25,6 @@
 //! recovered signer is compared against the owner read LIVE from the chain
 //! (same rule as `lifecycle_auth`), on READ as well as write: an indexed
 //! column that lags would let a seller keep reading and configuring an agent
-//! they already sold.
 //!
 //! A write is compare-and-swap on `settings_version` (`base version` in the
 //! signed message, 0 meaning "I believe there is no document yet"). A stale
