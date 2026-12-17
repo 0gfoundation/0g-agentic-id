@@ -976,23 +976,36 @@ mod tests {
     #[tokio::test]
     async fn upper_case_agent_ids_are_stored_lower_case() {
         let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
-        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        let name = format!(
+            "agentdna_deleg_upper_{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        );
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let db_url = format!(
+            "{}/{name}",
+            url.trim_end_matches('/')
+                .rsplit_once('/')
+                .expect("a database in the URL")
+                .0
+        );
+        let pool = crate::repo::connect(&db_url).await.unwrap();
         let repo = PostgresDelegationRepo::new(pool);
-        let seed: [u8; 32] = rand::random();
         let holder = Address::repeat_byte(2);
         let seal = B256::repeat_byte(0xab);
         let upper = format!("0x{}", hex::encode_upper(seal.0));
-        let owner = Address::from_slice(&seed[..20]);
         let record = DelegationWire {
-            owner,
             agents: vec![upper],
-            ..record(seed, KIND_OPERATOR, vec![])
+            ..record([0xabu8; 32], KIND_OPERATOR, vec![])
         };
         repo.record_seen(&record, &[9u8; 65], Utc::now())
             .await
             .unwrap();
         let stored = repo
-            .get(owner, B256::from(seed))
+            .get(Address::repeat_byte(1), B256::from([0xabu8; 32]))
             .await
             .unwrap()
             .expect("the record is stored");
@@ -1007,6 +1020,11 @@ mod tests {
             1,
             "the stored lower-case agent id matches the searched seal byte for byte"
         );
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
     }
 
     #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
