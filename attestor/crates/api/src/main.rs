@@ -73,8 +73,6 @@ async fn main() -> anyhow::Result<()> {
     let jobs = PostgresJobQueue::new(pool.clone());
     let events = PostgresEventBus::connect(pool.clone()).await?;
 
-    // The app identity the owner grants start/stop to at the sandbox
-    // provider: the same key that signs admin calls.
     let admin_signer = (!cfg.mock_sandbox)
         .then(|| AdminSigner::from_priv(app_priv).ok())
         .flatten();

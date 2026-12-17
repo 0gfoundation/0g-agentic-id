@@ -187,9 +187,6 @@ pub struct AdminSigner {
     address: Address,
 }
 
-/// An owner grant at the sandbox provider: the grantee (typically this
-/// attestor's app identity) may run the listed lifecycle actions on the
-/// owner's sandboxes, billed to the owner.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SandboxGrant {
     pub owner: String,

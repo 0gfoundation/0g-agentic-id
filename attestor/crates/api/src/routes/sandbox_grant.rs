@@ -1,5 +1,3 @@
-//! `/sandbox-grant` — the console's view of the owner's sandbox-provider
-//! grant to this attestor's app identity.
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;

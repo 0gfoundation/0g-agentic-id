@@ -795,8 +795,6 @@ impl StorageClient for MockStorage {
     }
 }
 
-/// [`signed_envelope_for`] carrying an explicit `provider` binding, as the
-/// console signs grant envelopes against the discovered provider.
 pub fn signed_envelope_with_provider(
     priv_bytes: &[u8; 32],
     action: &str,
@@ -923,11 +921,7 @@ impl SandboxClient for MockSandbox {
 
 pub struct ConfigurableSandbox {
     pub create_delay_ms: AtomicU64,
-    /// Every SandboxClient call, in order: the method, the envelope when one
-    /// was relayed, whether the call spoke with the attestor's app identity,
-    /// and the sandbox id it targeted.
     pub calls: Mutex<Vec<SandboxCall>>,
-    /// The grants `grant_lookup` answers, keyed by (owner, grantee).
     pub grants: Mutex<HashMap<(Address, Address), crate::sandbox::SandboxGrant>>,
     pub grant_lookup_fails: AtomicBool,
     pub relayed_grants: Mutex<Vec<(SandboxEnvelope, bool)>>,
@@ -974,7 +968,6 @@ pub struct ConfigurableSandbox {
     pub create_container_pubkey: Mutex<Option<Vec<u8>>>,
 }
 
-/// One recorded SandboxClient call.
 #[derive(Debug, Clone)]
 pub struct SandboxCall {
     pub method: &'static str,

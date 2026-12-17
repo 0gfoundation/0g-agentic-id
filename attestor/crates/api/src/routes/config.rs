@@ -89,9 +89,6 @@ pub struct ConfigResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_registry_digest: Option<String>,
     /// This attestor's own build version (CARGO_PKG_VERSION).
-    /// The attestor's app identity (AdminSigner address, lowercase hex) the
-    /// owner grants start/stop to at the sandbox provider. Null when no
-    /// admin signer is configured.
     pub sandbox_grantee: Option<String>,
     pub attestor_version: &'static str,
     /// Newest published CLI/SDK version (ATTESTOR_CLI_LATEST) — an older CLI

@@ -159,9 +159,6 @@ pub(super) async fn authorize_runtime_lifecycle(
     .map_err(runtime_authorization_error)
 }
 
-/// A record-authorized start or stop runs under the attestor's app identity,
-/// so the owner must have granted that identity the action at the sandbox
-/// provider. No grant, no job: the provider would only refuse the call later.
 pub(super) async fn check_sandbox_grant(
     state: &AppState,
     principal: &RuntimePrincipal,

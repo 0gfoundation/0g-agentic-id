@@ -28,9 +28,6 @@ pub struct AppState {
     pub jobs: Arc<dyn JobQueue>,
     pub events: Arc<dyn EventBus>,
     pub delegations: Arc<dyn DelegationRepo>,
-    /// The attestor's app identity (AdminSigner address, lowercase hex) the
-    /// owner grants lifecycle actions to at the sandbox provider. None when
-    /// no admin signer is configured.
     pub sandbox_grantee: Option<String>,
 }
 
