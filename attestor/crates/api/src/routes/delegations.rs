@@ -138,6 +138,7 @@ async fn authorize_listing(state: &AppState, headers: &HeaderMap, owner: Address
         record,
         signer,
         owner,
+        super::lifecycle_auth::owner_since_of_record(&state, record).await?,
         "status",
         now_unix(),
         |id| id == record.id && revoked,

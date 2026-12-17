@@ -487,6 +487,11 @@ async fn provision(
         encrypted_credentials,
         encrypted_status_binding: encrypted_status_binding.into(),
         operator_grant: grant.map(|g| g.grant.signed()),
+        owner_since: state
+            .credentials
+            .epoch_time(req.seal_id)
+            .await
+            .map_err(|e| ApiError::internal(format!("ownership epoch time: {e}")))?,
     })
 }
 

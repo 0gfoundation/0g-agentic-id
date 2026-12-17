@@ -80,6 +80,7 @@ pub fn check_delegation_listing(
     record: &DelegationWire,
     signer: Address,
     owner: Address,
+    owner_since: i64,
     permission: &str,
     now: i64,
     is_revoked: impl Fn(B256) -> bool,
@@ -112,11 +113,23 @@ pub fn check_delegation_listing(
             return Err(DelegationRefusal::SessionExpiresBeyondSevenDays);
         }
     }
+    if record.kind == KIND_OPERATOR {
+        let allowed: std::collections::BTreeSet<String> = OPERATOR_ALLOWED
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
+        if !record.permissions.iter().all(|p| allowed.contains(p)) {
+            return Err(DelegationRefusal::OutsideOperatorSet);
+        }
+    }
     if record.issued_at > now.saturating_add(ISSUED_AT_MAX_FUTURE_SECONDS) {
         return Err(DelegationRefusal::IssuedInFuture);
     }
     if record.owner != owner {
         return Err(DelegationRefusal::OwnerNotLiveOwner);
+    }
+    if owner_since > 0 && record.issued_at < owner_since {
+        return Err(DelegationRefusal::IssuedBeforeOwner);
     }
     if signer != record.holder {
         return Err(DelegationRefusal::SignerNotHolder);

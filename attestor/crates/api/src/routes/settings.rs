@@ -1593,6 +1593,70 @@ mod delegation_tests {
     }
 
     #[tokio::test]
+    async fn a_record_issued_before_the_owner_took_the_agent_is_refused() {
+        let s = make_setup();
+        let holder = holder();
+        let mut record = record(&s.owner, &holder, "session", vec![], preset());
+        s.state
+            .credentials
+            .advance_ownership_epoch(s.seal_id, 100, record.issued_at + 1)
+            .await
+            .unwrap();
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let err = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("a record from before the transfer never applies");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        record.issued_at += 1;
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let (status, _) = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .expect("a record issued at or after the transfer applies");
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_operator_record_outside_the_operator_set_is_refused() {
+        let s = make_setup();
+        let holder = holder();
+        let record = record(
+            &s.owner,
+            &holder,
+            "operator",
+            vec![format!("0x{}", hex::encode(SEAL))],
+            vec!["settings".into(), "credentials".into()],
+        );
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let err = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("an operator record never carries credentials");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn a_record_without_settings_is_refused() {
         let s = make_setup();
         let holder = holder();

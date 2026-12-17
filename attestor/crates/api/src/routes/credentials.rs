@@ -463,6 +463,7 @@ pub async fn handle_pending(
             record,
             account,
             record.owner,
+            super::lifecycle_auth::owner_since_of_record(&state, record).await?,
             route::CREDENTIALS.as_str(),
             chrono::Utc::now().timestamp(),
             |id| id == record.id && revoked,

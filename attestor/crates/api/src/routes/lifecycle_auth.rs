@@ -20,7 +20,7 @@ use attestor_shared::auth::operator::{
     DelegatedSigner, LifecyclePermission, Permission, RuntimeAuthorizationError, RuntimePrincipal,
 };
 use attestor_shared::sandbox::verify_envelope;
-use attestor_shared::{Deployment, SandboxEnvelope};
+use attestor_shared::{Deployment, SandboxEnvelope, SealId};
 use axum::http::HeaderMap;
 use base64::Engine;
 
@@ -104,6 +104,41 @@ pub(super) async fn authorize_retry_lifecycle(
     .map_err(runtime_authorization_error)
 }
 
+pub(crate) async fn owner_since(state: &AppState, seals: &[SealId]) -> ApiResult<i64> {
+    let mut latest = 0i64;
+    for seal_id in seals {
+        let at = state
+            .credentials
+            .epoch_time(*seal_id)
+            .await
+            .map_err(|e| ApiError::internal(format!("ownership epoch time: {e}")))?;
+        latest = latest.max(at);
+    }
+    Ok(latest)
+}
+
+pub(crate) async fn owner_since_of_record(
+    state: &AppState,
+    record: &attestor_shared::auth::delegation::DelegationWire,
+) -> ApiResult<i64> {
+    let seals = if record.agents.is_empty() {
+        state
+            .deployments
+            .list_by_owner(record.owner)
+            .await?
+            .iter()
+            .map(|d| d.seal_id)
+            .collect::<Vec<_>>()
+    } else {
+        record
+            .agents
+            .iter()
+            .filter_map(|a| a.parse().ok())
+            .collect::<Vec<_>>()
+    };
+    owner_since(state, &seals).await
+}
+
 pub(crate) async fn authorize_operator(
     state: &AppState,
     d: &Deployment,
@@ -122,7 +157,7 @@ pub(crate) async fn authorize_operator(
         state.cfg.agentic_id_addr,
         d,
         owner,
-        0,
+        owner_since(state, &[d.seal_id]).await?,
         signer,
         permission,
         presented.as_ref(),
@@ -154,6 +189,7 @@ pub(super) async fn authorize_runtime_lifecycle(
         d,
         envelope,
         permission,
+        owner_since(state, &[d.seal_id]).await?,
         presented.as_ref(),
     )
     .await

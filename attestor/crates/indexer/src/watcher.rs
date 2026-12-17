@@ -409,8 +409,9 @@ impl Watcher {
         if let Some(d) = self.deployments.get_by_agent_id(ev.tokenId).await? {
             let epoch = i64::try_from(block)
                 .map_err(|_| anyhow::anyhow!("ownership block exceeds epoch range"))?;
+            let block_time = self.block_timestamp(block).await?;
             self.credentials
-                .advance_ownership_epoch(d.seal_id, epoch)
+                .advance_ownership_epoch(d.seal_id, epoch, block_time)
                 .await?;
         }
         // Drop the container pubkey binding so the prior owner's resumed
@@ -454,6 +455,17 @@ impl Watcher {
             }
         }
         Ok(())
+    }
+
+    async fn block_timestamp(&self, block: u64) -> anyhow::Result<i64> {
+        let header = self
+            .provider
+            .get_block_by_number(BlockNumberOrTag::Number(block), false)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("transfer block {block} is not readable"))?
+            .header;
+        i64::try_from(header.timestamp)
+            .map_err(|_| anyhow::anyhow!("transfer block timestamp exceeds range"))
     }
 
     // ── AgentSealSet ─────────────────────────────────────────────────
@@ -1005,7 +1017,9 @@ mod tests {
         seed_bound(&deployments, seal_id, agent_id, seller);
 
         let jobs = Arc::new(InMemoryJobQueue::new());
-        let w = test_watcher(deployments.clone(), events.clone(), jobs.clone());
+        let (provider, rpc) = serve_owner(buyer).await;
+        let mut w = test_watcher(deployments.clone(), events.clone(), jobs.clone());
+        w.provider = provider;
         // The seller's credentials: a set with a writeback, a pending count
         // and a reminder already sent.
         let creds = w.credentials.clone();
@@ -1060,6 +1074,12 @@ mod tests {
             100,
             "a new ownership epoch"
         );
+        assert_eq!(
+            creds.epoch_time(seal_id).await.unwrap(),
+            1_700_000_000,
+            "the epoch carries the transfer block's time"
+        );
+        rpc.await.unwrap();
         let after = deployments.get(seal_id).await.unwrap().expect("seeded");
         assert_eq!(after.owner, buyer, "owner synced to new on-chain owner");
         assert!(
@@ -1116,22 +1136,43 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut raw = Vec::new();
-            let request = loop {
-                let mut b = [0; 2048];
-                let n = stream.read(&mut b).await.unwrap();
-                assert!(n > 0);
-                raw.extend_from_slice(&b[..n]);
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw[pos + 4..])
-                    {
-                        break value;
+            loop {
+                let (mut stream, _) = match tokio::time::timeout(
+                    Duration::from_secs(1),
+                    listener.accept(),
+                )
+                .await
+                {
+                    Ok(accepted) => accepted.unwrap(),
+                    Err(_) => break,
+                };
+                let mut raw = Vec::new();
+                let request = loop {
+                    let mut b = [0; 2048];
+                    let n = stream.read(&mut b).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&b[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw[pos + 4..])
+                        {
+                            break value;
+                        }
                     }
-                }
-            };
-            let body=serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":format!("0x{}{}","00".repeat(12),hex::encode(owner))}).to_string();
-            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+                };
+                let response = match request["method"].as_str().unwrap() {
+                    "eth_call" => serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":format!("0x{}{}","00".repeat(12),hex::encode(owner))}),
+                    "eth_getBlockByNumber" => {
+                        let mut block =
+                            alloy::rpc::types::Block::<alloy::rpc::types::Transaction>::default();
+                        block.header.number = 100;
+                        block.header.timestamp = 1_700_000_000;
+                        serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":block})
+                    }
+                    method => panic!("unexpected method {method}"),
+                };
+                let body = response.to_string();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+            }
         });
         (
             ProviderBuilder::new().on_http(format!("http://{}", address).parse().unwrap()),
@@ -1149,8 +1190,16 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().await.unwrap();
+            for _ in 0..8 {
+                let (mut stream, _) = match tokio::time::timeout(
+                    Duration::from_secs(1),
+                    listener.accept(),
+                )
+                .await
+                {
+                    Ok(accepted) => accepted.unwrap(),
+                    Err(_) => break,
+                };
                 let mut raw = Vec::new();
                 let request = loop {
                     let mut b = [0; 4096];
@@ -1177,6 +1226,7 @@ mod tests {
                         let mut block =
                             alloy::rpc::types::Block::<alloy::rpc::types::Transaction>::default();
                         block.header.number = checkpoint.number;
+                        block.header.timestamp = 1_700_000_000;
                         block.header.hash = if canonical {
                             checkpoint.hash
                         } else {
@@ -1298,7 +1348,9 @@ mod tests {
         let seller = Address::repeat_byte(0x11);
         let buyer = Address::repeat_byte(0x22);
         seed_bound(&deployments, seal, agent, seller);
-        let watcher = test_watcher(deployments, events, jobs);
+        let (provider, rpc) = serve_owner(buyer).await;
+        let mut watcher = test_watcher(deployments, events, jobs);
+        watcher.provider = provider;
         let event = || AgenticID::Transfer {
             from: seller,
             to: buyer,
@@ -1306,6 +1358,11 @@ mod tests {
         };
         watcher.on_transfer(event(), 100).await.unwrap();
         assert_eq!(watcher.credentials.epoch(seal).await.unwrap(), 100);
+        assert_eq!(
+            watcher.credentials.epoch_time(seal).await.unwrap(),
+            1_700_000_000,
+            "the epoch carries the transfer block's time"
+        );
         watcher
             .credentials
             .put(
@@ -1503,6 +1560,8 @@ mod tests {
         seed_bound(&deployments, seal, agent, seller);
         let mut watcher =
             test_watcher(deployments.clone(), Arc::new(InMemoryEventBus::new()), jobs);
+        let (provider, rpc) = serve_owner(buyer).await;
+        watcher.provider = provider;
         watcher.canonical_addr = Address::repeat_byte(0x99);
         let sink = Arc::new(MemoryMetadataDeadletters::default());
         watcher.metadata_deadletters = sink.clone();
@@ -1519,6 +1578,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(deployments.get(seal).await.unwrap().unwrap().owner, buyer);
+        rpc.await.unwrap();
         let rows = sink.rows.lock().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, "malformed_entry_updated");

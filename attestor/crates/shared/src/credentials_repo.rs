@@ -118,7 +118,13 @@ pub trait CredentialRepo: Send + Sync {
     /// Atomically advance the ownership epoch and discard every set of the
     /// previous ownership, writebacks, pending count and reminders. Replayed or older
     /// events do nothing, preserving data stored under the current epoch.
-    async fn advance_ownership_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<bool>;
+    async fn advance_ownership_epoch(
+        &self,
+        seal_id: SealId,
+        epoch: i64,
+        epoch_time: i64,
+    ) -> anyhow::Result<bool>;
+    async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<i64>;
     /// The boot id of the container currently bound to this seal.
     async fn current_boot_id(&self, seal_id: SealId) -> anyhow::Result<Option<B256>>;
 }
@@ -416,6 +422,15 @@ impl CredentialRepo for PostgresCredentialRepo {
         Ok(v.unwrap_or(0))
     }
 
+    async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<i64> {
+        let v: Option<i64> =
+            sqlx::query_scalar("SELECT epoch_time FROM credential_epochs WHERE seal_id = $1")
+                .bind(seal_id.as_slice())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(v.unwrap_or(0))
+    }
+
     async fn set_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO credential_epochs (seal_id, epoch) VALUES ($1, $2)
@@ -428,19 +443,26 @@ impl CredentialRepo for PostgresCredentialRepo {
         Ok(())
     }
 
-    async fn advance_ownership_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<bool> {
+    async fn advance_ownership_epoch(
+        &self,
+        seal_id: SealId,
+        epoch: i64,
+        epoch_time: i64,
+    ) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
         // The conditional upsert serializes simultaneous transfer events for
         // this seal. An absent epoch is equivalent to zero, as in epoch().
         let advanced: Option<i64> = sqlx::query_scalar(
-            "INSERT INTO credential_epochs (seal_id, epoch)
-             SELECT $1, $2::BIGINT WHERE $2::BIGINT > 0
-             ON CONFLICT (seal_id) DO UPDATE SET epoch = EXCLUDED.epoch
+            "INSERT INTO credential_epochs (seal_id, epoch, epoch_time)
+             SELECT $1, $2::BIGINT, $3::BIGINT WHERE $2::BIGINT > 0
+             ON CONFLICT (seal_id) DO UPDATE SET epoch = EXCLUDED.epoch,
+               epoch_time = EXCLUDED.epoch_time
                WHERE credential_epochs.epoch < EXCLUDED.epoch
              RETURNING epoch",
         )
         .bind(seal_id.as_slice())
         .bind(epoch)
+        .bind(epoch_time)
         .fetch_optional(&mut *tx)
         .await?;
         if advanced.is_some() {
@@ -499,6 +521,7 @@ struct InMemoryState {
     pending: HashMap<SealId, PendingState>,
     notify: HashMap<Address, String>,
     epochs: HashMap<SealId, i64>,
+    epoch_times: HashMap<SealId, i64>,
     boots: HashMap<SealId, B256>,
 }
 
@@ -728,6 +751,17 @@ impl CredentialRepo for InMemoryCredentialRepo {
             .unwrap_or(0))
     }
 
+    async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<i64> {
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .epoch_times
+            .get(&seal_id)
+            .copied()
+            .unwrap_or(0))
+    }
+
     async fn set_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<()> {
         let mut s = self.inner.lock().unwrap();
         let e = s.epochs.entry(seal_id).or_insert(0);
@@ -735,12 +769,18 @@ impl CredentialRepo for InMemoryCredentialRepo {
         Ok(())
     }
 
-    async fn advance_ownership_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<bool> {
+    async fn advance_ownership_epoch(
+        &self,
+        seal_id: SealId,
+        epoch: i64,
+        epoch_time: i64,
+    ) -> anyhow::Result<bool> {
         let mut state = self.inner.lock().unwrap();
         if epoch <= state.epochs.get(&seal_id).copied().unwrap_or(0) {
             return Ok(false);
         }
         state.epochs.insert(seal_id, epoch);
+        state.epoch_times.insert(seal_id, epoch_time);
         state.sets.retain(|(seal, _), _| *seal != seal_id);
         state.pending.remove(&seal_id);
         state.reminders.retain(|reminder| reminder.0 != seal_id);
@@ -785,7 +825,8 @@ mod tests {
         let owner = Address::from(rand::random::<[u8; 20]>());
         let expires_at = 1_900_000_000;
         assert_eq!(repo.epoch(seal).await.unwrap(), 0);
-        assert!(!repo.advance_ownership_epoch(seal, 0).await.unwrap());
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), 0);
+        assert!(!repo.advance_ownership_epoch(seal, 0, 0).await.unwrap());
         repo.put(
             seal,
             owner,
@@ -804,8 +845,9 @@ mod tests {
             .await
             .unwrap());
 
-        assert!(repo.advance_ownership_epoch(seal, 100).await.unwrap());
+        assert!(repo.advance_ownership_epoch(seal, 100, 1_700).await.unwrap());
         assert_eq!(repo.epoch(seal).await.unwrap(), 100);
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_700);
         assert!(repo.get(seal, owner).await.unwrap().is_none());
         assert!(repo.pending_counts(&[seal]).await.unwrap().is_empty());
         assert!(repo
@@ -834,8 +876,9 @@ mod tests {
         let current = repo.get(seal, owner).await.unwrap();
         let pending = repo.pending_counts(&[seal]).await.unwrap();
         for epoch in [100, 50] {
-            assert!(!repo.advance_ownership_epoch(seal, epoch).await.unwrap());
+            assert!(!repo.advance_ownership_epoch(seal, epoch, 1_700).await.unwrap());
             assert_eq!(repo.epoch(seal).await.unwrap(), 100);
+            assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_700);
             assert_eq!(repo.get(seal, owner).await.unwrap(), current);
             assert_eq!(repo.pending_counts(&[seal]).await.unwrap(), pending);
             assert_eq!(repo.claim_notification(seal, 3600).await.unwrap(), None);
@@ -845,8 +888,9 @@ mod tests {
                 .unwrap());
         }
 
-        assert!(repo.advance_ownership_epoch(seal, 101).await.unwrap());
+        assert!(repo.advance_ownership_epoch(seal, 101, 1_800).await.unwrap());
         assert_eq!(repo.epoch(seal).await.unwrap(), 101);
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_800);
         assert!(repo.get(seal, owner).await.unwrap().is_none());
         assert!(repo.pending_counts(&[seal]).await.unwrap().is_empty());
         assert!(repo
@@ -969,7 +1013,7 @@ mod tests {
         );
         assert_eq!(repo.get(seal, owner).await.unwrap().unwrap().owner_epoch, 0);
 
-        assert!(repo.advance_ownership_epoch(seal, 20).await.unwrap());
+        assert!(repo.advance_ownership_epoch(seal, 20, 0).await.unwrap());
         assert!(repo.sets(seal).await.unwrap().is_empty());
         repo.put(seal, owner, owner, 20, 0, json!({}), json!({}))
             .await

@@ -737,6 +737,7 @@ pub async fn authorize_runtime(
     d: &Deployment,
     envelope: &SandboxEnvelope,
     permission: LifecyclePermission,
+    owner_since: i64,
     presented: Option<&PresentedDelegation>,
 ) -> Result<RuntimePrincipal, RuntimeAuthorizationError> {
     authorize_runtime_inner(
@@ -749,6 +750,7 @@ pub async fn authorize_runtime(
         d,
         envelope,
         permission,
+        owner_since,
         false,
         presented,
     )
@@ -776,6 +778,7 @@ pub async fn authorize_retry(
         d,
         envelope,
         create_permission(d),
+        0,
         true,
         None,
     )
@@ -793,6 +796,7 @@ async fn authorize_runtime_inner(
     d: &Deployment,
     envelope: &SandboxEnvelope,
     permission: LifecyclePermission,
+    owner_since: i64,
     retry: bool,
     presented: Option<&PresentedDelegation>,
 ) -> anyhow::Result<RuntimePrincipal> {
@@ -843,7 +847,7 @@ async fn authorize_runtime_inner(
                 d.seal_id,
                 d.agent_seal_addr,
                 owner,
-                0,
+                owner_since,
                 match permission {
                     LifecyclePermission::Stop => route::STOP.as_str(),
                     _ => route::START.as_str(),

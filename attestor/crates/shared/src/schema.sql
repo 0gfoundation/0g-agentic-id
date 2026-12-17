@@ -358,9 +358,11 @@ END $$;
 -- never transferred). A set signed for an earlier epoch is refused, so a set
 -- the agent's earlier owner signed can never be reinstated.
 CREATE TABLE IF NOT EXISTS credential_epochs (
-    seal_id BYTEA PRIMARY KEY,
-    epoch   BIGINT NOT NULL
+    seal_id    BYTEA  PRIMARY KEY,
+    epoch      BIGINT NOT NULL,
+    epoch_time BIGINT NOT NULL DEFAULT 0
 );
+ALTER TABLE credential_epochs ADD COLUMN IF NOT EXISTS epoch_time BIGINT NOT NULL DEFAULT 0;
 -- The container's last reported count of requests waiting for the owner
 -- (signed status reports), and the count last notified, so the owner is
 -- told when it rises, not on every report.

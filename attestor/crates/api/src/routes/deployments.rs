@@ -288,6 +288,7 @@ async fn delegation_scoped_rows(
         record,
         record.holder,
         account,
+        super::lifecycle_auth::owner_since_of_record(state, record).await?,
         attestor_shared::auth::operator::route::DEPLOYMENTS.as_str(),
         chrono::Utc::now().timestamp(),
         |id| id == record.id && revoked,

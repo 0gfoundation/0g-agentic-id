@@ -98,6 +98,7 @@ async fn authorize_lifecycle_job(
         &d,
         envelope,
         permission,
+        ctx.credentials.epoch_time(d.seal_id).await?,
         None,
     )
     .await;
@@ -120,6 +121,7 @@ async fn authorize_lifecycle_job(
                         &d,
                         envelope,
                         permission,
+                        ctx.credentials.epoch_time(d.seal_id).await?,
                         Some(&presented),
                     )
                     .await
