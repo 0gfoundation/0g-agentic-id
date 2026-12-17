@@ -324,34 +324,29 @@ ALTER TABLE inference_provider_registry ADD COLUMN IF NOT EXISTS publisher BYTEA
 ALTER TABLE inference_provider_registry DROP COLUMN IF EXISTS acceptance_mac;
 
 -- ── Credential sets (sealed credential proxy) ────────────────────────────
--- One row per seal and holder: the set its holder signed (auth::credentials)
--- as posted and the values the container wrote back for that version. The
--- holder is the agent's owner, or the operator its grant lets keep a set.
--- Every holder's set is deleted when the agent changes hands.
+-- One row per seal: the set the owner signed as posted and the values the
+-- container wrote back for that version. The set is deleted when the agent
+-- changes hands.
 CREATE TABLE IF NOT EXISTS credential_sets (
-    seal_id     BYTEA  NOT NULL,
-    holder      BYTEA  NOT NULL,
+    seal_id     BYTEA  PRIMARY KEY,
     owner       BYTEA  NOT NULL,
     owner_epoch BIGINT NOT NULL DEFAULT 0,
     version     BIGINT NOT NULL DEFAULT 0,
     document    JSONB  NOT NULL,
     writebacks  JSONB  NOT NULL DEFAULT '{}'::jsonb,
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (seal_id, holder)
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_credential_sets_owner ON credential_sets (owner);
-ALTER TABLE credential_sets ADD COLUMN IF NOT EXISTS holder BYTEA;
-UPDATE credential_sets SET holder = owner WHERE holder IS NULL;
-ALTER TABLE credential_sets ALTER COLUMN holder SET NOT NULL;
 DO $$
 BEGIN
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_index i
-        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
-        WHERE i.indrelid = 'credential_sets'::regclass AND i.indisprimary AND a.attname = 'holder'
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_name = 'credential_sets' AND column_name = 'holder'
     ) THEN
+        DELETE FROM credential_sets WHERE holder <> owner;
         ALTER TABLE credential_sets DROP CONSTRAINT IF EXISTS credential_sets_pkey;
-        ALTER TABLE credential_sets ADD PRIMARY KEY (seal_id, holder);
+        ALTER TABLE credential_sets ADD PRIMARY KEY (seal_id);
+        ALTER TABLE credential_sets DROP COLUMN holder;
     END IF;
 END $$;
 -- Ownership epoch per seal: the block of the agent's last transfer (0 =

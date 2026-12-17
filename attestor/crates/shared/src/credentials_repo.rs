@@ -12,6 +12,7 @@ use crate::types::SealId;
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
+use crate::repo::connect;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -830,6 +831,129 @@ mod tests {
             .claim_reminder(seal, "rt", 1, expires_at)
             .await
             .unwrap());
+    }
+
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
+    async fn schema_runs_idempotently_on_both_starting_shapes() {
+        let url = test_database_url();
+        let admin = PgPool::connect(&url).await.unwrap();
+        let name = format!("agentdna_schema_{}", hex::encode(rand::random::<[u8; 8]>()));
+        let db_base = url
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .expect("a database in the URL")
+            .0
+            .to_string();
+        for holder_shape in [true, false] {
+            let shape_name = format!("{name}_{}", if holder_shape { "dev" } else { "v062" });
+            sqlx::query(&format!("CREATE DATABASE {shape_name}"))
+                .execute(&admin)
+                .await
+                .unwrap();
+            let db_url = format!("{db_base}/{shape_name}");
+            let pool = PgPool::connect(&db_url).await.unwrap();
+            if holder_shape {
+                sqlx::raw_sql(
+                    "CREATE TABLE credential_sets (
+                        seal_id     BYTEA  NOT NULL,
+                        holder      BYTEA  NOT NULL,
+                        owner       BYTEA  NOT NULL,
+                        owner_epoch BIGINT NOT NULL DEFAULT 0,
+                        version     BIGINT NOT NULL DEFAULT 0,
+                        document    JSONB  NOT NULL,
+                        writebacks  JSONB  NOT NULL DEFAULT '{}'::jsonb,
+                        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        PRIMARY KEY (seal_id, holder)
+                    );",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            } else {
+                sqlx::raw_sql(
+                    "CREATE TABLE credential_sets (
+                        seal_id     BYTEA  PRIMARY KEY,
+                        owner       BYTEA  NOT NULL,
+                        owner_epoch BIGINT NOT NULL DEFAULT 0,
+                        version     BIGINT NOT NULL DEFAULT 0,
+                        document    JSONB  NOT NULL,
+                        writebacks  JSONB  NOT NULL DEFAULT '{}'::jsonb,
+                        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+                    );",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            let owner = Address::from(rand::random::<[u8; 20]>());
+            if holder_shape {
+                sqlx::query("INSERT INTO credential_sets (seal_id, holder, owner, version, document) VALUES ($1,$2,$3,1,'{}')")
+                    .bind(B256::repeat_byte(1).as_slice())
+                    .bind(owner.as_slice())
+                    .bind(owner.as_slice())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                let operator = Address::from(rand::random::<[u8; 20]>());
+                sqlx::query("INSERT INTO credential_sets (seal_id, holder, owner, version, document) VALUES ($1,$2,$3,2,'{}')")
+                    .bind(B256::repeat_byte(1).as_slice())
+                    .bind(operator.as_slice())
+                    .bind(owner.as_slice())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query("INSERT INTO credential_sets (seal_id, owner, version, document) VALUES ($1,$2,1,'{}')")
+                    .bind(B256::repeat_byte(1).as_slice())
+                    .bind(owner.as_slice())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            pool.close().await;
+            connect(&db_url).await.unwrap();
+            connect(&db_url).await.unwrap();
+            let pool = PgPool::connect(&db_url).await.unwrap();
+            let columns: Vec<String> = sqlx::query_scalar(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'credential_sets' ORDER BY ordinal_position",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                columns,
+                vec![
+                    "seal_id".to_string(),
+                    "owner".to_string(),
+                    "owner_epoch".to_string(),
+                    "version".to_string(),
+                    "document".to_string(),
+                    "writebacks".to_string(),
+                    "updated_at".to_string(),
+                ],
+                "the holder column is gone after the run on the {} shape",
+                if holder_shape { "dev" } else { "v0.6.2" }
+            );
+            let pk: String = sqlx::query_scalar(
+                "SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) WHERE i.indrelid = 'credential_sets'::regclass AND i.indisprimary",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(pk, "seal_id");
+            let rows = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM credential_sets")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(rows, 1, "only the owner's row survives");
+            pool.close().await;
+            sqlx::query(&format!("DROP DATABASE {shape_name}"))
+                .execute(&admin)
+                .await
+                .unwrap();
+        }
+        admin.close().await;
     }
 
     #[tokio::test]
