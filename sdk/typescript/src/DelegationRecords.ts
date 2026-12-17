@@ -1,4 +1,4 @@
-import { getAddress, isAddress, type Address, type Hex } from 'viem';
+import { getAddress, getTypesForEIP712Domain, isAddress, type Address, type Hex } from 'viem';
 import {
   OPERATOR_ALLOWED,
   delegationTypedData,
@@ -39,7 +39,10 @@ export async function walletSignRecord(
     return signer.walletClient.signTypedData({ account: owner, ...typedData });
   }
   if (signer.provider) {
-    const wire = JSON.stringify(typedData, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
+    const wire = JSON.stringify(
+      { ...typedData, types: { EIP712Domain: getTypesForEIP712Domain({ domain: typedData.domain }), ...typedData.types } },
+      (_k, v) => (typeof v === 'bigint' ? v.toString() : v),
+    );
     return (await signer.provider.request({
       method: 'eth_signTypedData_v4',
       params: [owner, wire],

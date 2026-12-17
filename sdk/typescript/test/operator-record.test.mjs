@@ -175,7 +175,18 @@ test('createOperatorRecord asks the wallet for one signature, then registers the
     assert.equal(calls[1].params[0], OWNER.address);
     const typed = JSON.parse(calls[1].params[1]);
     const expected = JSON.parse(JSON.stringify(delegationTypedData(record, DOMAIN), (_k, v) => (typeof v === 'bigint' ? v.toString() : v)));
-    assert.deepEqual(typed, expected);
+    assert.deepEqual(typed, {
+      ...expected,
+      types: {
+        EIP712Domain: [
+          { name: 'name', type: 'string' },
+          { name: 'version', type: 'string' },
+          { name: 'chainId', type: 'uint256' },
+          { name: 'verifyingContract', type: 'address' },
+        ],
+        ...expected.types,
+      },
+    });
     assert.equal(getAddress(await recoverTypedDataAddress({ ...delegationTypedData(record, DOMAIN), signature: out.signature })), OWNER.address);
     assert.deepEqual(s.seen.map((r) => `${r.method} ${r.path}`), [
       `GET /deployment/${SEALS[1].seal}`,
