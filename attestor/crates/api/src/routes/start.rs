@@ -979,6 +979,163 @@ mod start_grant_tests {
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 
+    struct EpochlessCreds {
+        inner: std::sync::Arc<dyn attestor_shared::credentials_repo::CredentialRepo>,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::credentials_repo::CredentialRepo for EpochlessCreds {
+        async fn get(
+            &self,
+            seal_id: attestor_shared::SealId,
+        ) -> anyhow::Result<Option<attestor_shared::credentials_repo::StoredCredentials>> {
+            self.inner.get(seal_id).await
+        }
+        async fn put(
+            &self,
+            seal_id: attestor_shared::SealId,
+            owner: alloy::primitives::Address,
+            owner_epoch: i64,
+            base_version: i64,
+            document: serde_json::Value,
+            writebacks: serde_json::Value,
+        ) -> anyhow::Result<Option<i64>> {
+            self.inner
+                .put(seal_id, owner, owner_epoch, base_version, document, writebacks)
+                .await
+        }
+        async fn put_writeback(
+            &self,
+            seal_id: attestor_shared::SealId,
+            name: &str,
+            set_version: i64,
+            writeback: serde_json::Value,
+        ) -> anyhow::Result<bool> {
+            self.inner
+                .put_writeback(seal_id, name, set_version, writeback)
+                .await
+        }
+        async fn pending_counts(
+            &self,
+            seals: &[attestor_shared::SealId],
+        ) -> anyhow::Result<Vec<attestor_shared::credentials_repo::PendingCount>> {
+            self.inner.pending_counts(seals).await
+        }
+        async fn set_pending(
+            &self,
+            seal_id: attestor_shared::SealId,
+            pending: i32,
+        ) -> anyhow::Result<()> {
+            self.inner.set_pending(seal_id, pending).await
+        }
+        async fn claim_notification(
+            &self,
+            seal_id: attestor_shared::SealId,
+            cooldown_secs: i64,
+        ) -> anyhow::Result<Option<i32>> {
+            self.inner.claim_notification(seal_id, cooldown_secs).await
+        }
+        async fn notify_address(
+            &self,
+            owner: alloy::primitives::Address,
+        ) -> anyhow::Result<Option<String>> {
+            self.inner.notify_address(owner).await
+        }
+        async fn set_notify_address(
+            &self,
+            owner: alloy::primitives::Address,
+            email: Option<&str>,
+        ) -> anyhow::Result<()> {
+            self.inner.set_notify_address(owner, email).await
+        }
+        async fn all_sets(
+            &self,
+        ) -> anyhow::Result<Vec<(
+            attestor_shared::SealId,
+            attestor_shared::credentials_repo::StoredCredentials,
+        )>> {
+            self.inner.all_sets().await
+        }
+        async fn claim_reminder(
+            &self,
+            seal_id: attestor_shared::SealId,
+            name: &str,
+            version: i64,
+            expires_at: i64,
+        ) -> anyhow::Result<bool> {
+            self.inner
+                .claim_reminder(seal_id, name, version, expires_at)
+                .await
+        }
+        async fn claim_release_notice(
+            &self,
+            owner: alloy::primitives::Address,
+            version: &str,
+            kind: &str,
+        ) -> anyhow::Result<bool> {
+            self.inner.claim_release_notice(owner, version, kind).await
+        }
+        async fn unclaim_release_notice(
+            &self,
+            owner: alloy::primitives::Address,
+            version: &str,
+            kind: &str,
+        ) -> anyhow::Result<()> {
+            self.inner.unclaim_release_notice(owner, version, kind).await
+        }
+        async fn clear(&self, seal_id: attestor_shared::SealId) -> anyhow::Result<()> {
+            self.inner.clear(seal_id).await
+        }
+        async fn epoch(&self, seal_id: attestor_shared::SealId) -> anyhow::Result<i64> {
+            self.inner.epoch(seal_id).await
+        }
+        async fn set_epoch(
+            &self,
+            seal_id: attestor_shared::SealId,
+            epoch: i64,
+        ) -> anyhow::Result<()> {
+            self.inner.set_epoch(seal_id, epoch).await
+        }
+        async fn advance_ownership_epoch(
+            &self,
+            seal_id: attestor_shared::SealId,
+            epoch: i64,
+            epoch_time: i64,
+        ) -> anyhow::Result<bool> {
+            self.inner
+                .advance_ownership_epoch(seal_id, epoch, epoch_time)
+                .await
+        }
+        async fn epoch_time(&self, _seal_id: attestor_shared::SealId) -> anyhow::Result<i64> {
+            anyhow::bail!("epoch_time must not be read without a presented record")
+        }
+        async fn current_boot_id(
+            &self,
+            seal_id: attestor_shared::SealId,
+        ) -> anyhow::Result<Option<alloy::primitives::B256>> {
+            self.inner.current_boot_id(seal_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_v1_owner_start_reads_no_owner_since() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let s = swap_sandbox(base, Arc::new(ConfigurableSandbox::new()), Some(admin_hex()));
+        let mut state = s.state.clone();
+        state.credentials = std::sync::Arc::new(EpochlessCreds {
+            inner: s.state.credentials.clone(),
+        });
+        let (status, _) = handle(
+            axum::extract::State(state.clone()),
+            HeaderMap::new(),
+            Json(signed_req(s.seal_id, &OWNER_PRIV, "start")),
+        )
+        .await
+        .expect("a v1 owner start gains no new database read");
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
     #[tokio::test]
     async fn an_owner_start_does_no_grant_lookup() {
         let base = make_setup();

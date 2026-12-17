@@ -122,13 +122,17 @@ pub(crate) async fn authorize_operator(
     headers: &HeaderMap,
 ) -> ApiResult<DelegatedSigner> {
     let presented = presented_delegation(headers)?;
+    let record_owner_since = match &presented {
+        Some(_) => owner_since(state, &[d.seal_id]).await?,
+        None => 0,
+    };
     attestor_shared::auth::delegation::authorize_record(
         state.delegations.as_ref(),
         state.cfg.chain_id,
         state.cfg.agentic_id_addr,
         d,
         owner,
-        owner_since(state, &[d.seal_id]).await?,
+        record_owner_since,
         signer,
         permission,
         presented.as_ref(),
@@ -150,6 +154,10 @@ pub(super) async fn authorize_runtime_lifecycle(
     headers: &HeaderMap,
 ) -> ApiResult<RuntimePrincipal> {
     let presented = presented_delegation(headers)?;
+    let record_owner_since = match &presented {
+        Some(_) => owner_since(state, &[d.seal_id]).await?,
+        None => 0,
+    };
     attestor_shared::auth::operator::authorize_runtime(
         state.chain.as_ref(),
         state.crypto.as_ref(),
@@ -160,7 +168,7 @@ pub(super) async fn authorize_runtime_lifecycle(
         d,
         envelope,
         permission,
-        owner_since(state, &[d.seal_id]).await?,
+        record_owner_since,
         presented.as_ref(),
         true,
     )

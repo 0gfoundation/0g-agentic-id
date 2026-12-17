@@ -174,16 +174,6 @@ pub async fn handle_set(
             "operator must be a nonzero wallet address or null",
         ));
     }
-    if directive.operator == Some(deployment.agent_seal_addr) {
-        return Err(ApiError::bad_request(
-            "the operator cannot be the agent's own seal address",
-        ));
-    }
-    if directive.operator == Some(owner) {
-        return Err(ApiError::bad_request(
-            "the operator cannot be the agent's owner",
-        ));
-    }
     if directive.expires_at < 0 || (directive.expires_at != 0 && directive.expires_at <= now) {
         return Err(ApiError::bad_request(
             "expires_at must be 0 or a future Unix timestamp",
@@ -656,6 +646,29 @@ mod tests {
             },
             framework: None,
         }
+    }
+
+    #[tokio::test]
+    async fn v062_accepts_an_operator_equal_to_the_owner_or_the_agent_seal_address() {
+        let s = setup();
+        let as_owner =
+            handle_set(State(s.state.clone()), Json(request(&s, &OWNER_KEY, &directive(&s, 0, Some(s.owner), false))))
+                .await
+                .unwrap()
+                .0;
+        assert_eq!(as_owner.operator, Some(s.owner));
+        let as_seal = handle_set(
+            State(s.state.clone()),
+            Json(request(
+                &s,
+                &OWNER_KEY,
+                &directive(&s, 1, Some(Address::from([0x22; 20])), false),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(as_seal.operator, Some(Address::from([0x22; 20])));
     }
 
     #[tokio::test]
