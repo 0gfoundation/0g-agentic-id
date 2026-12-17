@@ -41,9 +41,16 @@ var (
 func Logf(format string, a ...any) {
 	msg := "[" + time.Now().Format(tsLayout) + "] " + neutralize(fmt.Sprintf(format, a...))
 	fmt.Println(msg)
+	appendLine(msg)
+}
+
+func appendLine(msg string) {
 	mu.Lock()
+	defer mu.Unlock()
 	lines = append(lines, msg)
-	mu.Unlock()
+	if len(lines) > maxLogLines {
+		lines = append(lines[:0], lines[len(lines)-maxLogLines:]...)
+	}
 }
 
 // continuation is what neutralize puts after each newline in a message.
@@ -130,9 +137,7 @@ func Once(key, format string, a ...any) bool {
 func Fail(format string, a ...any) {
 	msg := "[" + time.Now().Format(tsLayout) + "] FAIL: " + neutralize(fmt.Sprintf(format, a...))
 	fmt.Fprintln(os.Stderr, msg)
-	mu.Lock()
-	lines = append(lines, msg)
-	mu.Unlock()
+	appendLine(msg)
 	Flush()
 	os.Exit(1)
 }
@@ -171,4 +176,41 @@ func Lines() []string {
 	out := make([]string, len(lines))
 	copy(out, lines)
 	return out
+}
+
+const maxLogLines = 5000
+
+const maxRateKeys = 1024
+
+var (
+	clock   = time.Now
+	rateMu  sync.Mutex
+	rateKey = map[string]time.Time{}
+)
+
+func AtMostEvery(key string, every time.Duration, format string, a ...any) bool {
+	now := clock()
+	rateMu.Lock()
+	if last, seen := rateKey[key]; seen {
+		if now.Sub(last) < every {
+			rateMu.Unlock()
+			return false
+		}
+	} else {
+		if len(rateKey) >= maxRateKeys {
+			for k, at := range rateKey {
+				if now.Sub(at) >= every {
+					delete(rateKey, k)
+				}
+			}
+		}
+		if len(rateKey) >= maxRateKeys {
+			rateMu.Unlock()
+			return false
+		}
+	}
+	rateKey[key] = now
+	rateMu.Unlock()
+	Logf(format, a...)
+	return true
 }

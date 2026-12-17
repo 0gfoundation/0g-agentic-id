@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Once logs a key once, and a flood of keys in one namespace neither grows
@@ -56,4 +57,68 @@ func TestLogfCannotForgeAnEntry(t *testing.T) {
 	if !strings.Contains(got[1], `\x0d`) || !strings.Contains(got[1], `\x1b`) || !strings.Contains(got[1], `\u2028`) || !strings.Contains(got[1], "\tend") {
 		t.Fatalf("control characters not escaped as expected: %q", got[1])
 	}
+}
+
+func useClock(t *testing.T, at time.Time) *time.Time {
+	t.Helper()
+	held := at
+	clock = func() time.Time { return held }
+	t.Cleanup(func() { clock = time.Now })
+	return &held
+}
+
+func TestLogKeepsTheLastLines(t *testing.T) {
+	total := maxLogLines + 1500
+	for i := 0; i < total; i++ {
+		Logf("flood %d", i)
+	}
+	lines := Lines()
+	if len(lines) != maxLogLines {
+		t.Fatalf("/log holds %d lines after %d were written, want the last %d", len(lines), total, maxLogLines)
+	}
+	if !strings.HasSuffix(lines[0], "flood 1500") || !strings.HasSuffix(lines[len(lines)-1], fmt.Sprintf("flood %d", total-1)) {
+		t.Fatalf("the oldest lines must go first: first %q, last %q", lines[0], lines[len(lines)-1])
+	}
+}
+
+func TestAtMostEveryLogsOncePerKeyPerInterval(t *testing.T) {
+	at := useClock(t, time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC))
+	forgetRateKeys()
+	if !AtMostEvery("rate:a", time.Hour, "first") || AtMostEvery("rate:a", time.Hour, "again") {
+		t.Fatal("a key must log once per interval")
+	}
+	*at = at.Add(59 * time.Minute)
+	if AtMostEvery("rate:a", time.Hour, "too soon") {
+		t.Fatal("a key logged again before its interval passed")
+	}
+	*at = at.Add(time.Minute)
+	if !AtMostEvery("rate:a", time.Hour, "an hour later") {
+		t.Fatal("a key did not log again once its interval passed")
+	}
+	if !AtMostEvery("rate:b", time.Hour, "another key") {
+		t.Fatal("one key's interval silenced another key")
+	}
+}
+
+func TestAtMostEveryKeepsItsKeysBounded(t *testing.T) {
+	at := useClock(t, time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC))
+	forgetRateKeys()
+	for i := 0; i < maxRateKeys; i++ {
+		if !AtMostEvery(fmt.Sprintf("rate-flood:%d", i), time.Hour, "flood %d", i) {
+			t.Fatalf("key %d below the cap did not log", i)
+		}
+	}
+	if AtMostEvery("rate-flood:past", time.Hour, "a key past the cap") {
+		t.Fatal("a key past the cap must not grow the table")
+	}
+	*at = at.Add(time.Hour)
+	if !AtMostEvery("rate-flood:past", time.Hour, "a key past the cap, an hour later") {
+		t.Fatal("a key past the cap must log once the remembered keys are stale")
+	}
+}
+
+func forgetRateKeys() {
+	rateMu.Lock()
+	rateKey = map[string]time.Time{}
+	rateMu.Unlock()
 }

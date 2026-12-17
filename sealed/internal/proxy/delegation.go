@@ -23,6 +23,8 @@ const (
 	DelegationSignatureHeader = "X-Delegation-Signature"
 
 	maxDelegationRecord = 8 << 10
+
+	delegationLogEvery = time.Hour
 )
 
 func (s *Server) delegationDomain() delegation.Domain {
@@ -97,7 +99,7 @@ func (s *Server) verifyDelegation(w http.ResponseWriter, r *http.Request, tag, s
 		http.Error(w, "delegation refused: "+verdict.String(), http.StatusUnauthorized)
 		return signedBy{}, false
 	}
-	logger.Logf("proxy: %s signed by the delegation holder %s (record %s, kind %s)", tag, record.Holder.Hex(), record.ID.Hex(), record.Kind)
+	logger.AtMostEvery(record.ID.Hex(), delegationLogEvery, "proxy: %s served under a %s delegation record", tag, record.Kind)
 	return signedBy{now: now, owner: owner, signer: signer.Hex(), delegation: record}, true
 }
 
