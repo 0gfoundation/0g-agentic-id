@@ -363,8 +363,9 @@ the harness runs only official versions, they can ship on their own (§8):
    reaches models only through sealed. The platform doc is not handed to the
    harness as a file, so no role holds platform text and nothing needs
    stripping before upload.
-2. Only the owner can use the harness's interfaces: the entry checks the owner
-   token, and the harness never gets it.
+2. Only the owner, and the operator the owner granted `session`, can use the
+   harness's interfaces: the entry checks the owner token, which `/_seal/auth`
+   hands to either, and the harness never gets it.
 3. Which interfaces are reachable from outside: the adapter lists the routes
    and methods, and sealed lets only those through. An interface the harness
    adds on its own is not reachable.

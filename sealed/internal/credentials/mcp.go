@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"seal-verify/internal/credproxy"
 )
 
@@ -120,12 +122,23 @@ func loginErr(format string, args ...any) error { return &LoginError{fmt.Sprintf
 // redirects to redirectURI (this agent's /_seal/oauth/callback), where
 // FinishLogin completes it. The PKCE verifier never leaves sealed.
 func (s *Store) StartLogin(ctx context.Context, name, redirectURI string) (string, error) {
+	return s.StartLoginAs(ctx, common.Address{}, name, redirectURI)
+}
+
+func (s *Store) StartLoginAs(ctx context.Context, viewer common.Address, name, redirectURI string) (string, error) {
 	if cerr := s.ensureOwner(ctx); cerr != nil {
 		return "", loginErr("%s", cerr.Message)
 	}
 	s.mu.Lock()
+	if viewer == (common.Address{}) {
+		viewer = s.owner
+	}
 	web := s.defs[name] != nil && s.defs[name].Browser != nil
+	mine := s.heldByLocked(viewer, name)
 	s.mu.Unlock()
+	if !mine {
+		return "", loginErr("no login entry named %q among the signer's entries", name)
+	}
 	if web {
 		// A web login: the owner logs in in the agent's browser, on its
 		// standby page, which is on this agent's public origin.
@@ -133,11 +146,14 @@ func (s *Store) StartLogin(ctx context.Context, name, redirectURI string) (strin
 		if err != nil || u.Host == "" {
 			return "", loginErr("this agent has no public address for the standby page")
 		}
-		return s.startBrowserLogin(ctx, name, u.Scheme+"://"+u.Host)
+		return s.startBrowserLogin(ctx, viewer, name, u.Scheme+"://"+u.Host)
 	}
 	s.mu.Lock()
 	def, gen := s.defs[name], s.gen
 	s.mu.Unlock()
+	if def != nil && def.holder != viewer {
+		return "", errHolderChanged
+	}
 	if def == nil || def.MCP == nil {
 		return "", loginErr("no login entry named %q", name)
 	}
@@ -257,7 +273,7 @@ func (s *Store) FinishLogin(ctx context.Context, state, code, oauthError, iss st
 		s.mu.Lock()
 		cur := s.defs[a.name]
 		s.mu.Unlock()
-		if cur == nil || cur.Binding() != a.def.Binding() {
+		if !sameEntry(cur, a.def) {
 			return a.name, loginErr("the entry changed while the login ran; start the login again")
 		}
 		var serr error
@@ -448,6 +464,9 @@ func (s *Store) entrySecret(def *Definition, tokenURL string) (secret string, fr
 	se := def.MCP.ClientSecretEntry
 	s.mu.Lock()
 	sd := s.defs[se]
+	if sd != nil && sd.holder != def.holder {
+		sd = nil
+	}
 	v := usableValue(sd, s.values[se])
 	s.mu.Unlock()
 	switch {
@@ -496,20 +515,34 @@ var loggedOut = []byte(`{"v":1,"type":"mcp_logout"}`)
 // for a new login, across restarts too. The owner removes the entry after.
 // revoked says whether the server confirmed; note, when it did not, why.
 func (s *Store) Disconnect(ctx context.Context, name string) (revoked bool, note string, err error) {
+	return s.DisconnectAs(ctx, common.Address{}, name)
+}
+
+func (s *Store) DisconnectAs(ctx context.Context, viewer common.Address, name string) (revoked bool, note string, err error) {
 	s.mu.Lock()
+	if viewer == (common.Address{}) {
+		viewer = s.owner
+	}
 	_, defined := s.defs[name]
+	mine := s.heldByLocked(viewer, name)
 	s.mu.Unlock()
 	if !defined {
 		return false, "", loginErr("no login entry named %q", name)
+	}
+	if !mine {
+		return false, "", loginErr("no login entry named %q among the signer's entries", name)
 	}
 	lock := s.lockFor(name) // not while a refresh or a login applies tokens
 	lock.Lock()
 	defer lock.Unlock()
 	s.mu.Lock()
-	def, raw, owner, gen := s.defs[name], s.values[name], s.owner, s.gen
+	def, raw, gen := s.defs[name], s.values[name], s.gen
 	s.mu.Unlock()
+	if def != nil && def.holder != viewer {
+		return false, "", errHolderChanged
+	}
 	if def != nil && def.Browser != nil {
-		note, err := s.disconnectBrowser(ctx, name, def, raw, owner, gen)
+		note, err := s.disconnectBrowser(ctx, name, def, raw, gen)
 		return false, note, err
 	}
 	if def == nil || def.MCP == nil {
@@ -533,7 +566,7 @@ func (s *Store) Disconnect(ctx context.Context, name string) (revoked bool, note
 		}
 	}
 	s.mu.Lock()
-	if cur := s.defs[name]; s.gen != gen || cur == nil || cur.Binding() != def.Binding() {
+	if cur := s.defs[name]; s.gen != gen || !sameEntry(cur, def) {
 		// Cleared, or a new login definition, while the server was asked:
 		// what is there now is not this login's to forget.
 		s.mu.Unlock()
@@ -545,14 +578,14 @@ func (s *Store) Disconnect(ctx context.Context, name string) (revoked bool, note
 		delete(s.refreshTimers, name)
 	}
 	if raw != nil {
-		s.values[name] = nil
+		s.setValueLocked(name, nil)
 		s.events.add(Event{Type: "entry_removed", Name: name})
 	}
 	s.syncRegistryLocked()
 	s.mu.Unlock()
 	if raw != nil && def.Writeback && s.env.Writeback != nil {
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		werr := s.writeBackOnce(wctx, name, def.Binding(), owner, loggedOut)
+		werr := s.writeBackOnce(wctx, name, def.Binding(), def.holder, loggedOut)
 		cancel()
 		if werr != nil {
 			note = strings.TrimPrefix(note+"; the attestor still holds the login until the entry is removed", "; ")

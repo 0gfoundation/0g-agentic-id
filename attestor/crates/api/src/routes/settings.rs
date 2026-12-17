@@ -25,7 +25,8 @@
 //! recovered signer is compared against the owner read LIVE from the chain
 //! (same rule as `lifecycle_auth`), on READ as well as write: an indexed
 //! column that lags would let a seller keep reading and configuring an agent
-//! they already sold. The document is the owner's, so it is not part of any
+//! they already sold. Another signer passes only as the operator whose
+//! current grant lists `settings` (`auth::operator::authorize_delegate`). The document is the owner's, so it is not part of any
 //! public tier — `GET /deployment/:seal_id` and the `/deployments` listings
 //! do not carry it, and this route is the only way to read it.
 //!
@@ -36,6 +37,7 @@
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::Address;
+use attestor_shared::auth::operator::route;
 use attestor_shared::auth::settings::{
     parse_owner_message, settings_digest_hex, verify_seed_signature, OwnerMessage,
 };
@@ -328,17 +330,18 @@ fn owner_auth_parts(headers: &HeaderMap) -> ApiResult<(String, Vec<u8>, OwnerMes
     Ok((msg, sig, parsed))
 }
 
-/// The signature must recover to the agent's authority right now.
+/// The signature must recover to the agent's authority right now: the live
+/// owner, or the operator whose current grant lists `settings`.
 async fn authorize_owner(state: &AppState, d: &Deployment, msg: &str, sig: &[u8]) -> ApiResult<()> {
     let digest = eip191_digest(msg.as_bytes());
     let signer = state
         .crypto
         .recover_signer(&digest, sig)
         .map_err(|e| ApiError::unauthorized(format!("signature recover failed: {e}")))?;
-    if signer != live_owner(state, d).await? {
-        return Err(ApiError::unauthorized(
-            "signer is not the current owner of this agent",
-        ));
+    let owner = live_owner(state, d).await?;
+    if signer != owner {
+        super::lifecycle_auth::authorize_operator(state, d, owner, signer, route::SETTINGS).await?;
+        tracing::info!(seal_id = ?d.seal_id, operator = %signer, "settings access by the operator");
     }
     Ok(())
 }

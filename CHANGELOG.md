@@ -12,6 +12,19 @@ loses `(unreleased)` when the version ships.
   (`attestor/scripts/release-entry.mjs`; attestor README, "Announcing a
   release").
 
+## 0.7.0 (unreleased)
+
+Sign in once from a browser and run your agents with no further wallet prompts, and appoint operators with exactly the permissions you choose.
+
+- Sign in from a browser: your wallet signs one session record for a key the browser keeps, valid for up to 7 days. With it the browser does the daily work on every agent you own (status, the agent's session, logs, settings, credentials, upgrades, start and stop) and the wallet is not asked again. Deploying, cloning, transfers, operators and deposits always ask the wallet. Sign one browser out without the wallet, or every browser with it: the attestor refuses a signed-out key at once, each agent within minutes. SDK: `createSessionLogin`, `AgentDNA.fromAttestor(url, { delegation })`, `delegations.list`, `delegations.revoke`, `delegations.revokeSessions` (`docs/delegations.md`).
+- Start and stop from a signed-in browser: you allow AgentDNA once, with one wallet signature, to start and stop your agents' sandboxes. The sandbox provider keeps that permission and bills you as before; revoke it at any time. SDK: `ensureSandboxGrant`, `sandboxGrant.status`, `sandboxGrant.allow`, `sandboxGrant.revoke`; a start or stop without it fails with `SandboxGrantMissingError`.
+- Operator permissions: the grant you sign lists what the operator may do, by name: `start`, `stop`, `recreate`, `retry`, `status`, `session`, `logs`, `settings`, `credentials`, `merge`. With one grant it can wake the agent when a task arrives, drive the task and stop the sandbox afterwards, with no further signature from you. With every permission it does off-chain what you do with the agent, except take your credentials: the agent can use them, the operator never reads, changes or approves the reveal of them. The NFT, cloning, the grant itself, your notification address and every contract call stay yours. A grant signed before keeps its meaning: start and stop, plus recreate when you allowed it. SDK: `setOperator(sealId, operator, { permissions })`, the names in `OPERATOR_PERMISSIONS` (`sdk/typescript/OPERATORS.md`).
+- Operator credentials: with `credentials` the operator keeps a credential set of its own on the agent, beside yours, and only it can change it. The agent uses both; where both have an entry of the same name, yours is used. Web logins stay yours. Each holder reveals, logs in and decides requests for its own entries only. `0g-agentdna cred <agent>` lists the operator's set below yours, read-only.
+- Operator email: an operator registers its own address with its own wallet (`cred notify`, SDK `credentials.setNotifyAddress`) and is emailed beside you: the agent's waiting credential requests while its grant lists `credentials`, its own credentials a week before they expire, and releases that ask to move the agent while its grant lists `recreate`.
+- CLI: an agent run by an operator shows the permissions you granted it.
+
+What to do: install the CLI with `npm install -g @0gfoundation/0g-agentdna@0.7.0`. No reset is needed. A running agent moves to the new runtime by itself within five minutes once the earlier one is delisted, or now when you pick it in its settings (`/settings versions`). To give an operator you appointed before more than start and stop, sign a new grant; a new grant ends the agent's current sandbox, and the operator starts a new one. Starting and stopping from a browser needs a sandbox provider that keeps owner grants.
+
 ## 0.6.2
 
 Skills can carry their own checks and tools, the agent proposes skill changes from its hired work, and background tasks take images, keep a plan you can follow, answer you while they work and reopen when you write to them.

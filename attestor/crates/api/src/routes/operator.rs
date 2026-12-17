@@ -1,12 +1,13 @@
-//! Owner-appointed, operator-funded runtime control. The owner signs each
-//! grant mutation; no sandbox spending or NFT/settings authority is delegated.
+//! Owner-appointed operator. The owner signs each grant mutation, naming the
+//! operator wallet and the permissions it holds; the operator funds its own
+//! sandbox. NFT authority and grant changes are never delegated.
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::{Address, Bytes};
 use attestor_shared::auth::operator::{
-    checkpoint_acceptance_digest, verify_operator_directive, verify_operator_grant,
-    OperatorCheckpoint, OperatorGrant,
+    active_grant, checkpoint_acceptance_digest, verify_operator_directive, MalformedDirective,
+    OperatorCheckpoint, OperatorGrant, Permission, RuntimeAuthorizationError, SignedOperatorGrant,
 };
 use attestor_shared::traits::{OperatorCheckpointSuperseded, OperatorContinuity};
 use attestor_shared::{Deployment, SealId};
@@ -31,8 +32,10 @@ pub struct WriteRequest {
     pub signature: Bytes,
 }
 
-/// Public routing/authorization metadata only. Neither owner signature bytes
-/// nor container credentials, settings or workload data are returned.
+/// Public routing/authorization metadata, plus the owner-signed grant itself
+/// so a client can verify the owner's signature instead of trusting this
+/// summary. No credentials, settings, workload data or container proof
+/// material are returned.
 #[derive(Debug, Serialize)]
 pub struct OperatorSummary {
     pub seal_id: SealId,
@@ -40,7 +43,9 @@ pub struct OperatorSummary {
     pub operator: Option<Address>,
     pub version: i64,
     pub expires_at: i64,
+    pub permissions: Vec<Permission>,
     pub allow_recreate: bool,
+    pub grant: Option<SignedOperatorGrant>,
     pub checkpoint: Option<OperatorCheckpoint>,
 }
 
@@ -79,35 +84,38 @@ pub async fn handle_get(
         operator: None,
         version: grant.as_ref().map_or(0, |grant| grant.version),
         expires_at: 0,
+        permissions: Vec::new(),
         allow_recreate: false,
+        grant: None,
         checkpoint,
     };
-    if deployment.agent_id.is_none() {
+    if deployment.agent_id.is_none() || grant.is_none() {
         return Ok(Json(summary));
     }
-    if let Some(grant) = grant {
-        // A seller's old grant and a corrupted/foreign record grant no
-        // authority. Preserve the stored version so the current owner can
-        // replace it with a fresh compare-and-swap write.
-        if grant.owner != owner {
-            return Ok(Json(summary));
+    match active_grant(
+        state.chain.as_ref(),
+        state.crypto.as_ref(),
+        state.deployments.as_ref(),
+        state.cfg.chain_id,
+        state.cfg.agentic_id_addr,
+        &deployment,
+        owner,
+    )
+    .await
+    {
+        Ok(active) => {
+            summary.expires_at = active.directive.expires_at;
+            summary.operator = Some(active.operator);
+            summary.allow_recreate = active.permits(Permission::Recreate);
+            summary.permissions = active.permissions.into_iter().collect();
+            summary.grant = Some(active.grant.signed());
         }
-        if let Ok(directive) = verify_operator_grant(
-            &grant,
-            owner,
-            state.cfg.chain_id,
-            state.cfg.agentic_id_addr,
-            query.seal_id,
-            state.crypto.as_ref(),
-        ) {
-            if directive.base_version.checked_add(1) == Some(grant.version) {
-                summary.expires_at = directive.expires_at;
-                if directive.expires_at == 0 || directive.expires_at > Utc::now().timestamp() {
-                    summary.operator = directive.operator;
-                    summary.allow_recreate =
-                        directive.operator.is_some() && directive.allow_recreate;
-                }
-            }
+        Err(RuntimeAuthorizationError::Denied(_)) => {}
+        Err(RuntimeAuthorizationError::ChainUnavailable(error)) => {
+            return Err(checkpoint_unavailable(error))
+        }
+        Err(RuntimeAuthorizationError::StoreUnavailable(error)) => {
+            return Err(ApiError::internal(format!("operator grant: {error}")))
         }
     }
     Ok(Json(summary))
@@ -154,7 +162,10 @@ pub async fn handle_set(
         request.seal_id,
         state.crypto.as_ref(),
     )
-    .map_err(|e| ApiError::unauthorized(format!("operator authorization: {e}")))?;
+    .map_err(|e| match e.downcast_ref::<MalformedDirective>() {
+        Some(malformed) => ApiError::bad_request(malformed.to_string()),
+        None => ApiError::unauthorized(format!("operator authorization: {e}")),
+    })?;
     let now = Utc::now().timestamp();
     if now.abs_diff(directive.issued_at) > 300 {
         return Err(ApiError::unauthorized(
@@ -171,16 +182,31 @@ pub async fn handle_set(
             "operator must be a nonzero wallet address or null",
         ));
     }
+    if directive.operator == Some(deployment.agent_seal_addr) {
+        return Err(ApiError::bad_request(
+            "the operator cannot be the agent's own seal address",
+        ));
+    }
+    if directive.operator == Some(owner) {
+        return Err(ApiError::bad_request(
+            "the operator cannot be the agent's owner",
+        ));
+    }
     if directive.expires_at < 0 || (directive.expires_at != 0 && directive.expires_at <= now) {
         return Err(ApiError::bad_request(
             "expires_at must be 0 or a future Unix timestamp",
         ));
     }
-    if directive.operator.is_none() && (directive.allow_recreate || directive.expires_at != 0) {
+    if directive.operator.is_none()
+        && (directive.allow_recreate == Some(true) || directive.expires_at != 0)
+    {
         return Err(ApiError::bad_request(
             "revocation requires allow_recreate=false and expires_at=0",
         ));
     }
+    let permissions = directive
+        .effective_permissions()
+        .map_err(|e| ApiError::bad_request(format!("operator permissions: {e}")))?;
     if directive.operator.is_none() && directive.checkpoint.is_some() {
         return Err(ApiError::bad_request("revocation requires checkpoint=null"));
     }
@@ -221,6 +247,7 @@ pub async fn handle_set(
     if directive.operator.is_some() {
         grant.checkpoint_acceptance = Some(checkpoint_acceptance_digest(&grant)?);
     }
+    let signed = grant.signed();
     let Some(update) = state
         .deployments
         .compare_and_swap_operator(request.seal_id, directive.base_version, grant)
@@ -251,7 +278,9 @@ pub async fn handle_set(
         operator: directive.operator,
         version: update.version,
         expires_at: directive.expires_at,
-        allow_recreate: directive.allow_recreate,
+        allow_recreate: permissions.contains(&Permission::Recreate),
+        permissions: permissions.into_iter().collect(),
+        grant: directive.operator.map(|_| signed),
         checkpoint: directive.checkpoint,
     }))
 }
@@ -782,7 +811,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn routing_summary_does_not_replace_runtime_canonical_validation() {
+    async fn a_grant_whose_checkpoint_is_no_longer_canonical_is_not_published() {
         let s = setup();
         appoint(&s, 0, false).await;
         s.chain.set_operator_checkpoint(OperatorCheckpoint {
@@ -799,7 +828,8 @@ mod tests {
         .await
         .unwrap()
         .0;
-        assert_eq!(summary.operator, Some(s.operator));
+        assert_eq!(summary.operator, None);
+        assert!(summary.grant.is_none() && summary.permissions.is_empty());
         assert_eq!(summary.checkpoint, None);
         assert_eq!(summary.version, 1);
         let error =
@@ -1090,11 +1120,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_checkpoint_headers_block_execution_but_not_routing_metadata() {
+    async fn unavailable_checkpoint_headers_block_execution_and_the_summary() {
         let s = setup();
         appoint(&s, 0, false).await;
         s.chain.set_checkpoint_canonical_failure(true);
-        let summary = handle_get(
+        let error = handle_get(
             State(s.state.clone()),
             Query(ReadParams {
                 seal_id: s.seal_id,
@@ -1102,9 +1132,8 @@ mod tests {
             }),
         )
         .await
-        .unwrap()
-        .0;
-        assert_eq!(summary.operator, Some(s.operator));
+        .unwrap_err();
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         let error =
             super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
                 .await
@@ -1432,6 +1461,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_agents_own_seal_address_cannot_be_its_operator() {
+        let s = setup();
+        let seal_addr = s.deployments.get(s.seal_id).await.unwrap().unwrap().agent_seal_addr;
+        let value = super::test_support::v2_directive(
+            &s.state,
+            s.seal_id,
+            s.owner,
+            0,
+            Some(seal_addr),
+            &["start"],
+        )
+        .await;
+        let error = super::test_support::put_signed(&s.state, s.seal_id, &owner_signer(), &value)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST, "{}", error.message);
+        assert!(s.deployments.operator_grant(s.seal_id).await.unwrap().is_none());
+
+        let (signed_message_b64, signature) = signed_value(&OWNER_KEY, &value);
+        let mut grant = OperatorGrant {
+            version: 1,
+            owner: s.owner,
+            signed_message_b64,
+            signature,
+            checkpoint_acceptance: None,
+        };
+        grant.checkpoint_acceptance = Some(checkpoint_acceptance_digest(&grant).unwrap());
+        s.deployments
+            .compare_and_swap_operator(s.seal_id, 0, grant)
+            .await
+            .unwrap()
+            .unwrap();
+        let summary = summary(&s).await;
+        assert_eq!(summary.operator, None, "a stored grant naming the seal is never honoured");
+        assert!(attestor_shared::auth::operator::active_grant(
+            s.state.chain.as_ref(),
+            s.state.crypto.as_ref(),
+            s.state.deployments.as_ref(),
+            s.state.cfg.chain_id,
+            s.state.cfg.agentic_id_addr,
+            &s.deployments.get(s.seal_id).await.unwrap().unwrap(),
+            s.owner,
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn the_owner_cannot_be_its_own_operator() {
+        let s = setup();
+        let value = super::test_support::v2_directive(
+            &s.state,
+            s.seal_id,
+            s.owner,
+            0,
+            Some(s.owner),
+            &["start"],
+        )
+        .await;
+        let error = super::test_support::put_signed(&s.state, s.seal_id, &owner_signer(), &value)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST, "{}", error.message);
+        assert!(s.deployments.operator_grant(s.seal_id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn directives_shaped_unlike_sealed_reads_them_are_400() {
+        let s = setup();
+        let base = super::test_support::v2_directive(
+            &s.state,
+            s.seal_id,
+            s.owner,
+            0,
+            Some(s.operator),
+            &["start"],
+        )
+        .await;
+        let no_prefix = |v: &Value| json!(v.as_str().unwrap().trim_start_matches("0x"));
+        for (field, value) in [
+            ("permissions", json!([1])),
+            ("permissions", json!([{"name": "start"}])),
+            ("operator", no_prefix(&base["operator"])),
+            ("contract", no_prefix(&base["contract"])),
+            ("seal_id", no_prefix(&base["seal_id"])),
+            ("owner", json!(s.owner.to_vec())),
+        ] {
+            let mut bad = base.clone();
+            bad[field] = value;
+            let error = super::test_support::put_signed(&s.state, s.seal_id, &owner_signer(), &bad)
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{field}: {}", error.message);
+            assert!(s.deployments.operator_grant(s.seal_id).await.unwrap().is_none());
+        }
+        super::test_support::put_signed(&s.state, s.seal_id, &owner_signer(), &base)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn directives_are_bound_to_environment_and_fresh_owner_intent() {
         for (key, value) in [
             ("chain_id", json!(999)),
@@ -1676,5 +1806,688 @@ mod tests {
             *chain.acknowledgement_queries.lock().unwrap(),
             vec![s.owner; 3]
         );
+    }
+
+    fn owner_signer() -> PrivateKeySigner {
+        signer(&OWNER_KEY)
+    }
+
+    async fn appoint_with(s: &Setup, base: i64, permissions: &[&str]) -> OperatorSummary {
+        super::test_support::appoint_v2(
+            &s.state,
+            s.seal_id,
+            &owner_signer(),
+            base,
+            s.operator,
+            permissions,
+        )
+        .await
+    }
+
+    async fn summary(s: &Setup) -> OperatorSummary {
+        handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: s.seal_id,
+                checkpoint: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .0
+    }
+
+    fn auth_headers(key: &[u8; 32], message: &str) -> axum::http::HeaderMap {
+        let digest = B256::from(attestor_shared::sandbox::eip191_digest(message.as_bytes()));
+        let signature: Vec<u8> = signer(key).sign_hash_sync(&digest).unwrap().into();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("X-Auth-Message", message.parse().unwrap());
+        headers.insert(
+            "X-Auth-Signature",
+            format!("0x{}", hex::encode(signature)).parse().unwrap(),
+        );
+        headers
+    }
+
+    async fn read_settings(s: &Setup, key: &[u8; 32]) -> crate::error::ApiResult<i64> {
+        let message = attestor_shared::auth::settings::owner_read_message(
+            s.seal_id,
+            Utc::now().timestamp(),
+            0,
+        );
+        let params =
+            serde_json::from_value(json!({"seal_id": format!("{:#x}", s.seal_id)})).unwrap();
+        super::super::settings::handle_get(
+            State(s.state.clone()),
+            Query(params),
+            auth_headers(key, &message),
+        )
+        .await
+        .map(|(_, body)| body.0["version"].as_i64().unwrap())
+    }
+
+    async fn write_settings(s: &Setup, key: &[u8; 32], base: i64) -> crate::error::ApiResult<i64> {
+        let raw = r#"{"model":"operator-pick"}"#;
+        let message = attestor_shared::auth::settings::owner_message(
+            s.seal_id,
+            Utc::now().timestamp(),
+            base,
+            &attestor_shared::auth::settings::settings_digest_hex(raw.as_bytes()),
+        );
+        let body: attestor_shared::SettingsWriteRequest = serde_json::from_value(
+            json!({"seal_id": s.seal_id, "settings": serde_json::from_str::<Value>(raw).unwrap()}),
+        )
+        .unwrap();
+        super::super::settings::handle(
+            State(s.state.clone()),
+            auth_headers(key, &message),
+            Json(body),
+        )
+        .await
+        .map(|(_, body)| body.0["version"].as_i64().unwrap())
+    }
+
+    #[tokio::test]
+    async fn v2_grant_lists_permissions_and_publishes_the_owner_signed_grant() {
+        let s = setup();
+        let appointed = appoint_with(&s, 0, &["session", "stop", "start"]).await;
+        assert_eq!(
+            appointed.permissions,
+            vec![Permission::Start, Permission::Stop, Permission::Session]
+        );
+        assert!(!appointed.allow_recreate);
+        let stored = s
+            .deployments
+            .operator_grant(s.seal_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(appointed.grant, Some(stored.signed()));
+
+        let read = summary(&s).await;
+        assert_eq!(read.operator, Some(s.operator));
+        assert_eq!(read.permissions, appointed.permissions);
+        let grant = read.grant.clone().expect("the current grant is published");
+        assert_eq!(grant, stored.signed());
+        let bytes = B64.decode(&grant.signed_message_b64).unwrap();
+        let recovered = s
+            .state
+            .crypto
+            .recover_signer(
+                &attestor_shared::sandbox::eip191_digest(&bytes),
+                &grant.signature,
+            )
+            .unwrap();
+        assert_eq!(recovered, s.owner);
+        let signed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(signed["operator"], json!(s.operator));
+        assert_eq!(signed["permissions"], json!(["session", "stop", "start"]));
+        let encoded = serde_json::to_value(&read).unwrap();
+        assert_eq!(encoded["permissions"], json!(["start", "stop", "session"]));
+        assert_eq!(encoded["grant"]["version"], 1);
+        assert!(encoded["grant"]["signature"]
+            .as_str()
+            .unwrap()
+            .starts_with("0x"));
+        assert!(encoded["grant"].get("checkpoint_acceptance").is_none());
+
+        let revoke =
+            super::test_support::v2_directive(&s.state, s.seal_id, s.owner, 1, None, &[]).await;
+        let revoked =
+            super::test_support::put_signed(&s.state, s.seal_id, &owner_signer(), &revoke)
+                .await
+                .unwrap();
+        assert_eq!(revoked.operator, None);
+        assert!(revoked.permissions.is_empty() && revoked.grant.is_none());
+        let read = summary(&s).await;
+        assert!(read.operator.is_none() && read.permissions.is_empty() && read.grant.is_none());
+        assert_eq!(serde_json::to_value(&read).unwrap()["grant"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn invalid_permission_lists_are_400_and_store_nothing() {
+        let s = setup();
+        let base = super::test_support::v2_directive(
+            &s.state,
+            s.seal_id,
+            s.owner,
+            0,
+            Some(s.operator),
+            &["start"],
+        )
+        .await;
+        let mut cases: Vec<(&str, Value)> = Vec::new();
+        for (name, list) in [
+            ("unknown name", json!(["start", "transfer"])),
+            ("duplicate", json!(["start", "stop", "start"])),
+            ("empty list for an operator", json!([])),
+            ("wildcard", json!(["all"])),
+            ("star", json!(["*"])),
+            ("operator change", json!(["operator"])),
+        ] {
+            let mut value = base.clone();
+            value["permissions"] = list;
+            cases.push((name, value));
+        }
+        let mut v2_with_allow_recreate = base.clone();
+        v2_with_allow_recreate["allow_recreate"] = json!(true);
+        cases.push(("v2 with allow_recreate", v2_with_allow_recreate));
+        let mut v2_without_list = base.clone();
+        v2_without_list
+            .as_object_mut()
+            .unwrap()
+            .remove("permissions");
+        cases.push(("v2 without permissions", v2_without_list));
+        let mut v1_with_list = directive(&s, 0, Some(s.operator), false);
+        v1_with_list["permissions"] = json!(["start"]);
+        cases.push(("v1 with permissions", v1_with_list));
+        let mut revocation_with_list =
+            super::test_support::v2_directive(&s.state, s.seal_id, s.owner, 0, None, &["start"])
+                .await;
+        revocation_with_list["checkpoint"] = Value::Null;
+        cases.push(("revocation with permissions", revocation_with_list));
+
+        for (name, value) in cases {
+            let error =
+                super::test_support::put_signed(&s.state, s.seal_id, &owner_signer(), &value)
+                    .await
+                    .unwrap_err();
+            assert_eq!(
+                error.status,
+                StatusCode::BAD_REQUEST,
+                "{name}: {}",
+                error.message
+            );
+            assert!(
+                s.deployments
+                    .operator_grant(s.seal_id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{name}"
+            );
+        }
+        super::test_support::put_signed(&s.state, s.seal_id, &owner_signer(), &base)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v1_grants_read_as_start_stop_and_optional_recreate() {
+        let s = setup();
+        let appointed = appoint(&s, 0, false).await;
+        assert_eq!(
+            appointed.permissions,
+            vec![Permission::Start, Permission::Stop]
+        );
+        assert!(!appointed.allow_recreate);
+        let read = summary(&s).await;
+        assert_eq!(read.permissions, vec![Permission::Start, Permission::Stop]);
+        assert!(read.grant.is_some());
+        assert_eq!(
+            read_settings(&s, &OPERATOR_KEY).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+        appoint(&s, 1, true).await;
+        let read = summary(&s).await;
+        assert_eq!(
+            read.permissions,
+            vec![Permission::Start, Permission::Stop, Permission::Recreate]
+        );
+        assert!(read.allow_recreate);
+    }
+
+    #[tokio::test]
+    async fn operator_lifecycle_needs_each_listed_permission() {
+        let s = setup();
+        appoint_with(&s, 0, &["stop", "settings"]).await;
+        let error =
+            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
+                .await
+                .unwrap_err();
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+        assert!(
+            error.message.contains("not authorized to create"),
+            "{}",
+            error.message
+        );
+
+        appoint_with(&s, 1, &["recreate"]).await;
+        let (status, _) =
+            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 2)))
+                .await
+                .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        appoint_with(&s, 2, &["start", "stop"]).await;
+        let error =
+            super::super::reset::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 3)))
+                .await
+                .unwrap_err();
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+        appoint_with(&s, 3, &["recreate"]).await;
+        let (status, _) =
+            super::super::reset::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 4)))
+                .await
+                .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        appoint_with(&s, 4, &["start"]).await;
+        let generation = s
+            .deployments
+            .prepare_operator_boot(s.seal_id, Some([9; 32]), s.owner, s.operator, 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(s
+            .deployments
+            .bind_runtime_sandbox(
+                s.seal_id,
+                "sb-operator".into(),
+                generation,
+                Some(vec![2; 33])
+            )
+            .await
+            .unwrap());
+        let error =
+            super::super::stop::handle(State(s.state.clone()), Json(lifecycle(&s, "stop", 5)))
+                .await
+                .unwrap_err();
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+        assert!(
+            error.message.contains("not authorized to stop"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn operator_stop_with_stop_permission_is_accepted() {
+        let s = setup();
+        appoint_with(&s, 0, &["stop"]).await;
+        let generation = s
+            .deployments
+            .prepare_operator_boot(s.seal_id, Some([9; 32]), s.owner, s.operator, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(s
+            .deployments
+            .bind_runtime_sandbox(
+                s.seal_id,
+                "sb-operator".into(),
+                generation,
+                Some(vec![2; 33])
+            )
+            .await
+            .unwrap());
+        let (status, _) =
+            super::super::stop::handle(State(s.state.clone()), Json(lifecycle(&s, "stop", 1)))
+                .await
+                .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    fn retry_request(s: &Setup, version: i64) -> attestor_shared::RetryRequest {
+        attestor_shared::RetryRequest {
+            seal_id: s.seal_id,
+            owner: s.owner,
+            sandbox_envelope: Some(lifecycle(s, "create", version).sandbox_envelope),
+        }
+    }
+
+    #[tokio::test]
+    async fn operator_retry_needs_retry_and_the_create_permission_when_it_creates() {
+        let s = setup();
+        appoint_with(&s, 0, &["start", "stop"]).await;
+        let error = super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 1)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+        assert!(
+            error.message.contains("not authorized to retry"),
+            "{}",
+            error.message
+        );
+
+        appoint_with(&s, 1, &["retry"]).await;
+        let error = super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 2)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+
+        appoint_with(&s, 2, &["retry", "start"]).await;
+        let error = super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 2)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+        let (status, _) =
+            super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 3)))
+                .await
+                .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        match &s.jobs.submitted.lock().unwrap()[0] {
+            JobPayload::ResumeDeploy {
+                sandbox_envelope: Some(envelope),
+                ..
+            } => assert_eq!(envelope.wallet_address, s.operator),
+            other => panic!("unexpected job: {other:?}"),
+        }
+
+        let set_container = |sandbox: &str, stage: StageStatus| {
+            let mut d = s
+                .deployments
+                .by_seal
+                .lock()
+                .unwrap()
+                .get(&s.seal_id)
+                .unwrap()
+                .clone();
+            d.sandbox_id = Some(sandbox.into());
+            d.container_stage = stage;
+            s.deployments.seed(d);
+        };
+        appoint_with(&s, 3, &["retry"]).await;
+        set_container("sb-serving", StageStatus::Confirmed { at: Utc::now() });
+        let (status, _) =
+            super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 4)))
+                .await
+                .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let failed = || StageStatus::Failed {
+            at: Utc::now(),
+            reason: "x".into(),
+        };
+        appoint_with(&s, 4, &["retry", "start"]).await;
+        set_container("sb-failed", failed());
+        let error = super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 5)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+        assert!(
+            error.message.contains("not authorized to recreate"),
+            "{}",
+            error.message
+        );
+        appoint_with(&s, 5, &["retry", "recreate"]).await;
+        set_container("sb-failed", failed());
+        let (status, _) =
+            super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 6)))
+                .await
+                .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn a_queued_operator_retry_is_checked_again_when_it_runs() {
+        use attestor_shared::auth::operator::revalidate_retry;
+        let s = setup();
+        let recheck = |envelope: SandboxEnvelope| {
+            let s = &s;
+            async move {
+                let d = s.deployments.get(s.seal_id).await.unwrap().unwrap();
+                revalidate_retry(
+                    s.state.chain.as_ref(),
+                    s.state.crypto.as_ref(),
+                    s.state.deployments.as_ref(),
+                    s.state.cfg.chain_id,
+                    s.state.cfg.agentic_id_addr,
+                    &d,
+                    &envelope,
+                )
+                .await
+            }
+        };
+        appoint_with(&s, 0, &["retry", "start"]).await;
+        let queued = retry_request(&s, 1).sandbox_envelope.unwrap();
+        let principal = recheck(queued.clone()).await.unwrap();
+        assert_eq!((principal.actor, principal.operator_version), (s.operator, Some(1)));
+
+        appoint_with(&s, 1, &["retry", "start"]).await;
+        assert!(recheck(queued.clone()).await.is_err(), "bound to a replaced grant");
+        let queued = retry_request(&s, 2).sandbox_envelope.unwrap();
+        appoint_with(&s, 2, &["start"]).await;
+        assert!(recheck(retry_request(&s, 3).sandbox_envelope.unwrap()).await.is_err(), "retry withdrawn");
+        assert!(recheck(queued).await.is_err());
+        appoint_with(&s, 3, &["retry", "start"]).await;
+        let queued = retry_request(&s, 4).sandbox_envelope.unwrap();
+        s.chain.set_owner_of(Address::repeat_byte(0x99));
+        assert!(recheck(queued).await.is_err(), "the agent changed hands");
+        s.chain.set_owner_of(s.owner);
+        let owner_retry = SandboxEnvelope {
+            wallet_address: s.owner,
+            signed_message_b64: String::new(),
+            wallet_signature: Bytes::new(),
+        };
+        assert_eq!(recheck(owner_retry).await.unwrap().operator_version, None);
+    }
+
+    #[tokio::test]
+    async fn operator_settings_access_needs_settings_and_owner_access_is_unchanged() {
+        let s = setup();
+        appoint_with(&s, 0, &["start", "stop"]).await;
+        for result in [
+            read_settings(&s, &OPERATOR_KEY).await,
+            write_settings(&s, &OPERATOR_KEY, 0).await,
+        ] {
+            assert_eq!(result.unwrap_err().status, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(read_settings(&s, &OWNER_KEY).await.unwrap(), 0);
+
+        appoint_with(&s, 1, &["settings"]).await;
+        assert_eq!(read_settings(&s, &OPERATOR_KEY).await.unwrap(), 0);
+        assert_eq!(write_settings(&s, &OPERATOR_KEY, 0).await.unwrap(), 1);
+        assert_eq!(read_settings(&s, &OWNER_KEY).await.unwrap(), 1);
+        assert_eq!(write_settings(&s, &OWNER_KEY, 1).await.unwrap(), 2);
+        assert_eq!(
+            read_settings(&s, &[0x77; 32]).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+        let revoke =
+            super::test_support::v2_directive(&s.state, s.seal_id, s.owner, 2, None, &[]).await;
+        super::test_support::put_signed(&s.state, s.seal_id, &owner_signer(), &revoke)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_settings(&s, &OPERATOR_KEY).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_grant_grants_nothing() {
+        let s = setup();
+        let mut value = super::test_support::v2_directive(
+            &s.state,
+            s.seal_id,
+            s.owner,
+            0,
+            Some(s.operator),
+            &["settings", "status"],
+        )
+        .await;
+        value["expires_at"] = json!(Utc::now().timestamp() - 1);
+        let error = super::test_support::put_signed(&s.state, s.seal_id, &owner_signer(), &value)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        let (signed_message_b64, signature) = signed_value(&OWNER_KEY, &value);
+        let mut grant = OperatorGrant {
+            version: 1,
+            owner: s.owner,
+            signed_message_b64,
+            signature,
+            checkpoint_acceptance: None,
+        };
+        grant.checkpoint_acceptance = Some(checkpoint_acceptance_digest(&grant).unwrap());
+        s.deployments
+            .operator_grants
+            .lock()
+            .unwrap()
+            .insert(s.seal_id, grant);
+        let read = summary(&s).await;
+        assert!(read.operator.is_none() && read.grant.is_none() && read.permissions.is_empty());
+        assert_eq!(
+            read_settings(&s, &OPERATOR_KEY).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(list_operated(&s, &OPERATOR_KEY).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_transfer_ends_the_operators_access_at_once() {
+        let s = setup();
+        appoint_with(&s, 0, &["settings"]).await;
+        read_settings(&s, &OPERATOR_KEY).await.unwrap();
+        let buyer = Address::repeat_byte(0x99);
+        s.chain.set_owner_of(buyer);
+        assert_eq!(
+            read_settings(&s, &OPERATOR_KEY).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(summary(&s).await.grant.is_none());
+        s.chain.set_owner_of(s.owner);
+        read_settings(&s, &OPERATOR_KEY).await.unwrap();
+        s.deployments
+            .invalidate_operator_for_transfer(alloy::primitives::U256::from(1), s.owner)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_settings(&s, &OPERATOR_KEY).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(summary(&s).await.grant.is_none());
+    }
+
+    async fn list_operated(s: &Setup, key: &[u8; 32]) -> crate::error::ApiResult<Vec<Value>> {
+        let address = signer(key).address();
+        let message = format!("0GDeployments:{address:#x}:{}", Utc::now().timestamp());
+        let params =
+            serde_json::from_value(json!({"operator": format!("{:#x}", s.operator)})).unwrap();
+        super::super::deployments::handle(
+            State(s.state.clone()),
+            Query(params),
+            auth_headers(key, &message),
+        )
+        .await
+        .map(|body| body.0.as_array().unwrap().clone())
+    }
+
+    #[tokio::test]
+    async fn operator_listing_shows_the_agents_whose_grant_lists_status() {
+        let s = setup();
+        assert!(list_operated(&s, &OPERATOR_KEY).await.unwrap().is_empty());
+        appoint_with(&s, 0, &["start", "stop"]).await;
+        assert!(list_operated(&s, &OPERATOR_KEY).await.unwrap().is_empty());
+        appoint_with(&s, 1, &["status"]).await;
+        let rows = list_operated(&s, &OPERATOR_KEY).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["seal_id"], json!(s.seal_id));
+        assert_eq!(rows[0]["owner"], json!(s.owner));
+        assert!(rows[0].get("container_stage").is_some());
+        assert!(rows[0].get("settings").is_none());
+        assert_eq!(
+            list_operated(&s, &OWNER_KEY).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+        let params = serde_json::from_value(
+            json!({"operator": format!("{:#x}", s.operator), "owner": format!("{:#x}", s.owner)}),
+        )
+        .unwrap();
+        let error = super::super::deployments::handle(
+            State(s.state.clone()),
+            Query(params),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        s.chain.set_checkpoint_canonical_failure(true);
+        assert_eq!(
+            list_operated(&s, &OPERATOR_KEY).await.unwrap_err().status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no row could be checked"
+        );
+        s.chain.set_checkpoint_canonical_failure(false);
+        s.chain.set_owner_of(Address::repeat_byte(0x99));
+        assert!(list_operated(&s, &OPERATOR_KEY).await.unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use alloy::primitives::B256;
+    use alloy::signers::{local::PrivateKeySigner, SignerSync};
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use serde_json::{json, Value};
+
+    pub(crate) async fn put_signed(
+        state: &AppState,
+        seal_id: SealId,
+        signer: &PrivateKeySigner,
+        value: &Value,
+    ) -> ApiResult<OperatorSummary> {
+        let data = serde_json::to_vec(value).unwrap();
+        let digest = B256::from(attestor_shared::sandbox::eip191_digest(&data));
+        let signature: Vec<u8> = signer.sign_hash_sync(&digest).unwrap().into();
+        handle_set(
+            State(state.clone()),
+            Json(WriteRequest {
+                seal_id,
+                signed_message_b64: B64.encode(data),
+                signature: signature.into(),
+            }),
+        )
+        .await
+        .map(|json| json.0)
+    }
+
+    pub(crate) async fn v2_directive(
+        state: &AppState,
+        seal_id: SealId,
+        owner: Address,
+        base_version: i64,
+        operator: Option<Address>,
+        permissions: &[&str],
+    ) -> Value {
+        let checkpoint = match operator {
+            Some(_) => Some(state.chain.operator_checkpoint().await.unwrap()),
+            None => None,
+        };
+        json!({
+            "domain": "AgenticID.Operator.v2",
+            "chain_id": state.cfg.chain_id,
+            "contract": state.cfg.agentic_id_addr,
+            "seal_id": seal_id,
+            "owner": owner,
+            "base_version": base_version,
+            "operator": operator,
+            "permissions": permissions,
+            "expires_at": 0,
+            "issued_at": Utc::now().timestamp(),
+            "checkpoint": checkpoint,
+        })
+    }
+
+    pub(crate) async fn appoint_v2(
+        state: &AppState,
+        seal_id: SealId,
+        owner: &PrivateKeySigner,
+        base_version: i64,
+        operator: Address,
+        permissions: &[&str],
+    ) -> OperatorSummary {
+        let value = v2_directive(
+            state,
+            seal_id,
+            owner.address(),
+            base_version,
+            Some(operator),
+            permissions,
+        )
+        .await;
+        put_signed(state, seal_id, owner, &value).await.unwrap()
     }
 }

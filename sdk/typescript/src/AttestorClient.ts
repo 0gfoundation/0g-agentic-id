@@ -13,7 +13,13 @@ import { getAddress, hexToBytes, isAddress, keccak256 } from 'viem';
 import { requireWallet, type Ctx, type AttestorPublicConfig } from './context';
 import { listInferenceProviders, ProviderRegistryClient, routeHash, registrySigningMessage, acceptedRegistryDigest, validateProvider, type InferenceProvider, type ProviderRegistrySnapshot } from './Providers';
 import { SDK_VERSION } from './constants';
-import { OPERATOR_DOMAIN, OperatorConflictError, OperatorCheckpointSupersededError, assertOperatorComputeOptions, type OperatorOptions, type OperatorState, type RuntimeBinding } from './Operators';
+import {
+  OPERATOR_DOMAIN, OPERATOR_DOMAIN_V1, OperatorConflictError, OperatorCheckpointSupersededError, assertOperatorKeyOptions, grantPermissions,
+  isOperatorPermission, permits, requireOperatorPermission, v1AllowRecreate, v1OperatorPermissions,
+  verifyOperatorGrant,
+  type OperatorGrantProof, type OperatorOptions, type OperatorPermission, type OperatorState, type RuntimeAuthority, type RuntimeBinding,
+  type VerifiedOperatorGrant,
+} from './Operators';
 import { agenticIDAbi, cloneGateAbi, tappRegistryAbi } from './abi';
 import {
   canonicalSettings, modelAdvisory, settingsAuthMessage, SettingsConflictError, sha256Hex,
@@ -467,6 +473,10 @@ export class AttestorClient {
   }
 
   private async fetchOperator(sealId: `0x${string}`, checkpoint = false): Promise<OperatorState> {
+    return (await this.readOperator(sealId, checkpoint)).state;
+  }
+
+  private async readOperator(sealId: `0x${string}`, checkpoint: boolean): Promise<{ state: OperatorState; permissionLists: boolean }> {
     const res = await fetch(`${this.baseUrl()}/operator?seal_id=${encodeURIComponent(sealId)}${checkpoint ? '&checkpoint=true' : ''}`, {
       signal: AbortSignal.timeout(10_000),
     });
@@ -478,40 +488,93 @@ export class AttestorClient {
     const body = await res.json() as {
       owner: Address; operator: Address | null; version: number; allow_recreate: boolean;
       expires_at: number;
+      permissions?: unknown;
       checkpoint?: { number?: unknown; hash?: unknown } | null;
+      grant?: { version?: unknown; signed_message_b64?: unknown; signature?: unknown } | null;
     };
     const anchor = body.checkpoint;
     if (!isAddress(body.owner) || (body.operator !== null && !isAddress(body.operator)) ||
         !Number.isSafeInteger(body.version) || body.version < 0 ||
         !Number.isSafeInteger(body.expires_at) || body.expires_at < 0 ||
         typeof body.allow_recreate !== 'boolean' ||
+        (body.permissions !== undefined && (!Array.isArray(body.permissions) || body.permissions.some((p) => typeof p !== 'string'))) ||
         (anchor != null && (!Number.isSafeInteger(anchor.number) || Number(anchor.number) < 0 ||
           typeof anchor.hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(anchor.hash)))) {
       throw new Error('/operator returned an invalid authorization summary');
     }
-    return {
+    const permissions: OperatorPermission[] = body.operator === null ? []
+      : Array.isArray(body.permissions) ? (body.permissions as unknown[]).filter(isOperatorPermission)
+        : v1OperatorPermissions(body.allow_recreate);
+    const g = body.grant;
+    const grant: OperatorGrantProof | null = g && Number.isSafeInteger(g.version) && (g.version as number) >= 0 &&
+      typeof g.signed_message_b64 === 'string' && typeof g.signature === 'string' && /^0x[0-9a-fA-F]+$/.test(g.signature)
+      ? { version: g.version as number, signedMessageB64: g.signed_message_b64, signature: g.signature as `0x${string}` }
+      : null;
+    const state: OperatorState = {
       sealId, owner: getAddress(body.owner), operator: body.operator === null ? null : getAddress(body.operator),
-      version: body.version, allowRecreate: body.allow_recreate, expiresAt: body.expires_at,
+      version: body.version, permissions, allowRecreate: body.allow_recreate, expiresAt: body.expires_at,
       checkpoint: anchor == null ? null : {
         number: anchor.number as number, hash: anchor.hash as `0x${string}`,
       },
+      grant,
     };
+    return { state, permissionLists: Array.isArray(body.permissions) };
   }
 
-  /** Owner-only. A successful grant update retires the current runtime; provision again with its controller wallet. */
+  async verifiedOperator(sealId: `0x${string}`): Promise<{ owner: Address | null; grant: VerifiedOperatorGrant | null }> {
+    const owner = await this.chainOwner(sealId);
+    if (!owner) return { owner: null, grant: null };
+    const state = await this.getOperator(sealId).catch(() => null);
+    if (!state?.grant) return { owner, grant: null };
+    try {
+      const grant = await verifyOperatorGrant(state.grant, {
+        owner, chainId: this.ctx.chain.id, contract: this.ctx.addresses.agenticID, sealId,
+      });
+      return { owner, grant };
+    } catch {
+      return { owner, grant: null };
+    }
+  }
+
+  async chainOwner(sealId: `0x${string}`): Promise<Address | null> {
+    const onChain = await this.onChainAgent(sealId);
+    if (!onChain) return null;
+    try {
+      const owner = (await this.ctx.publicClient.readContract({
+        address: this.ctx.addresses.agenticID,
+        abi: agenticIDAbi,
+        functionName: 'ownerOf',
+        args: [onChain.agentId],
+      })) as Address;
+      return getAddress(owner);
+    } catch (e) {
+      throw new SecretEnvRefusedError('chain_read_failed', `ownerOf failed: ${errMsg(e)}`, { cause: e });
+    }
+  }
+
+  /**
+   * Owner-only. A successful grant update retires the current runtime; provision
+   * again with its controller wallet. Signs an `AgenticID.Operator.v2` grant
+   * whose `permissions` is the explicit list from `opts` (see {@link OperatorOptions}).
+   */
   async setOperator(sealId: `0x${string}`, operator: Address, opts: OperatorOptions = {}): Promise<OperatorState> {
     if (!isAddress(operator) || /^0x0{40}$/i.test(operator)) throw new Error('setOperator: operator must be a nonzero wallet address');
     return this.writeOperator(sealId, getAddress(operator), opts);
   }
 
-  /** Owner-only. Revokes future operations and retires the current runtime. */
+  /** Owner-only. Revokes future operations and retires the current runtime (signs `operator: null`, `permissions: []`). */
   async revokeOperator(sealId: `0x${string}`, opts: { baseVersion?: number } = {}): Promise<OperatorState> {
-    return this.writeOperator(sealId, null, opts);
+    return this.writeOperator(sealId, null, { baseVersion: opts.baseVersion });
   }
 
   private async writeOperator(sealId: `0x${string}`, operator: Address | null, opts: OperatorOptions): Promise<OperatorState> {
     const { account, walletClient } = requireWallet(this.ctx);
-    const current = await this.fetchOperator(sealId, operator !== null);
+    const permissions = operator === null ? [] : grantPermissions(opts);
+    const { state: current, permissionLists } = await this.readOperator(sealId, operator !== null);
+    const allowRecreate = operator === null ? false : v1AllowRecreate(permissions);
+    if (!permissionLists && allowRecreate === null) {
+      throw new Error(`this attestor predates operator permission lists: it takes only start and stop (and recreate), not [${permissions.join(', ')}]; appoint with those, or wait for the attestor upgrade`);
+    }
     if (getAddress(account.address) !== current.owner) throw new Error('operator authorization requires the current NFT owner');
     if (operator !== null && !current.checkpoint) {
       throw new Error('operator authorization requires a minted agent and an ownership checkpoint from the attestor');
@@ -522,21 +585,24 @@ export class AttestorClient {
     if (!Number.isSafeInteger(expiry) || expiry < 0 || (expiry !== 0 && expiry <= Math.floor(Date.now() / 1000))) {
       throw new Error('operator expiresAt must be 0 or a future Unix timestamp');
     }
-    if (opts.allowRecreate !== undefined && typeof opts.allowRecreate !== 'boolean') {
-      throw new Error('operator allowRecreate must be a boolean');
-    }
     const contract = this.ctx.addresses?.agenticID;
     const chainId = this.ctx.chain?.id;
     if (!contract || !isAddress(contract) || !Number.isSafeInteger(chainId) || chainId <= 0) {
       throw new Error('operator authorization requires an AgenticID contract and chain');
     }
-    const canonical = JSON.stringify({
-      domain: OPERATOR_DOMAIN, chain_id: chainId, contract, seal_id: sealId,
-      owner: account.address, base_version: base, operator,
-      allow_recreate: operator === null ? false : opts.allowRecreate ?? false,
-      expires_at: expiry, issued_at: Math.floor(Date.now() / 1000),
-      checkpoint: operator === null ? null : current.checkpoint,
-    });
+    const issuedAt = Math.floor(Date.now() / 1000);
+    const checkpoint = operator === null ? null : current.checkpoint;
+    const canonical = permissionLists
+      ? JSON.stringify({
+        domain: OPERATOR_DOMAIN, chain_id: chainId, contract, seal_id: sealId,
+        owner: account.address, base_version: base, operator, permissions,
+        expires_at: expiry, issued_at: issuedAt, checkpoint,
+      })
+      : JSON.stringify({
+        domain: OPERATOR_DOMAIN_V1, chain_id: chainId, contract, seal_id: sealId,
+        owner: account.address, base_version: base, operator, allow_recreate: allowRecreate,
+        expires_at: expiry, issued_at: issuedAt, checkpoint,
+      });
     const signature = await walletClient.signMessage({ account, message: canonical });
     const res = await fetch(`${this.baseUrl()}/operator`, {
       method: 'PUT', headers: { 'content-type': 'application/json' },
@@ -560,7 +626,7 @@ export class AttestorClient {
     return this.getOperator(sealId);
   }
 
-  private async runtimeAuthority(sealId: `0x${string}`): Promise<{ owner: Address; binding?: RuntimeBinding }> {
+  private async runtimeAuthority(sealId: `0x${string}`): Promise<RuntimeAuthority> {
     const { account } = requireWallet(this.ctx);
     let state: OperatorState;
     try {
@@ -580,7 +646,7 @@ export class AttestorClient {
     if (!contract || !isAddress(contract) || !Number.isSafeInteger(chainId) || chainId <= 0) {
       throw new Error('operator lifecycle requires an AgenticID contract and chain');
     }
-    return { owner: state.owner, binding: {
+    return { owner: state.owner, permissions: state.permissions, binding: {
       chain_id: chainId, contract, seal_id: sealId, operator_version: state.version,
     } };
   }
@@ -862,9 +928,10 @@ export class AttestorClient {
    * wallet prompt shows only ciphertext.
    *
    * Needs no wallet: a read-only client (`attestorUrl`, `addresses`, RPC) is
-   * enough. `owner` is the address that will sign the envelope; the agent's
-   * container applies the secret only while that address is its on-chain
-   * owner, so once the agent is minted this checks `ownerOf` first. It also
+   * enough. `owner` is the agent's owner (also when its operator signs the
+   * envelope); the agent's container applies the secret only while that
+   * address is its on-chain owner, so once the agent is minted this checks
+   * `ownerOf` first. It also
    * requires the attestor to advertise `secret_env_scheme` (a fresh read of
    * `GET /config`) and verifies the agentSeal key as {@link agentSealPubkey}
    * does. Throws {@link SecretEnvRefusedError}; returns the base64 value for
@@ -1014,10 +1081,11 @@ export class AttestorClient {
     provider?: string;
     sealedSecretEnv?: string;
     mode?: SecretEnvMode;
+    owner?: Address;
   }): Promise<Record<string, string>> {
     const env: Record<string, string> = {};
     if (p.apiKey || p.sealedSecretEnv !== undefined) {
-      Object.assign(env, await this.keyEnv(p.apiKey, p.sealedSecretEnv, p.mode ?? 'auto', p.sealId, p.provider, p.image));
+      Object.assign(env, await this.keyEnv(p.apiKey, p.sealedSecretEnv, p.mode ?? 'auto', p.sealId, p.provider, p.image, p.owner));
     }
     return env;
   }
@@ -1040,7 +1108,9 @@ export class AttestorClient {
    *    unless `mode` is `'sealed'`, which throws instead.
    * Once sealing is chosen, every error throws: nothing falls back to clear
    * text after the fact. Every throw is a {@link SecretEnvRefusedError}
-   * raised before anything is signed.
+   * raised before anything is signed. A sealed key is bound to `owner`, the
+   * NFT owner (the container applies it only while that address owns the
+   * agent), also when an operator signs the request.
    */
   private async keyEnv(
     apiKey: string | undefined,
@@ -1049,6 +1119,7 @@ export class AttestorClient {
     sealId?: `0x${string}`,
     provider = '0g-compute',
     image?: string,
+    owner?: Address,
   ): Promise<Record<string, string>> {
     assertSecretEnvMode(mode);
     const boundRoute = await this.credentialRoute(provider, image, sealId);
@@ -1086,7 +1157,7 @@ export class AttestorClient {
     }
     const { account } = requireWallet(this.ctx);
     const pubkey = await this.agentSealPubkey(sealId);
-    return { [SECRET_ENV_VAR]: sealSecretEnv(pubkey, account.address, { API_KEY: apiKey }, boundRoute || provider !== '0g-compute' ? provider : undefined, boundRoute?.hash, boundRoute?.registry) };
+    return { [SECRET_ENV_VAR]: sealSecretEnv(pubkey, owner ?? account.address, { API_KEY: apiKey }, boundRoute || provider !== '0g-compute' ? provider : undefined, boundRoute?.hash, boundRoute?.registry) };
   }
 
   /** Sandbox "create" envelope for deploy (relayed to the provider). */
@@ -1111,14 +1182,16 @@ export class AttestorClient {
    * unconditional recreate (action="create", empty resource_id) that
    * preserves the on-chain identity and replaces only the container —
    * the way to force a fresh boot (e.g. after a new sealed image, or
-   * stuck-state recovery). All are owner-signed; the attestor + sandbox
-   * both re-verify.
+   * stuck-state recovery). Each is signed by the owner, or by the appointed
+   * operator holding `stop`, `start` (resume and first provision) or
+   * `recreate` (reset); the attestor + sandbox both re-verify.
    *
    * `start` and `reset` first read the agent's public deployment row. When
    * the agent has no settings document and is a clone or has provisioned
    * before ({@link needsDefaultSettings}), the boot would come up with no
    * model, so {@link DEFAULT_PERSONA_INFERENCE} is stored as its first
-   * document (one more owner signature) before the envelope is signed. That
+   * document (one more signature) before the envelope is signed; an operator
+   * does so only with the `settings` permission. That
    * write comes after every check that can refuse the call, so a refused
    * call writes nothing; a document that already exists is never replaced.
    * Such an agent cannot be started on another `provider` until its settings
@@ -1147,10 +1220,10 @@ export class AttestorClient {
       /** Run once every check that can refuse has passed, before the first
        *  write or signature (the model key going into the credential set). */
       beforeWrite?: () => Promise<void>;
-      /** SDK owner-only model-key planning after runtime identity has been resolved. Never run for an operator. */
-      prepareModelKey?: () => Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }>;
-      /** Original facade options, checked without running owner callbacks for an operator. */
-      operatorOptions?: Parameters<typeof assertOperatorComputeOptions>[0];
+      /** Model-key planning, run once the signer's authority is resolved (owner, or operator with its permissions). */
+      prepareModelKey?: (authority: RuntimeAuthority) => Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }>;
+      /** Original facade options: an operator's model key going into the set needs `credentials`, checked before anything is signed. */
+      operatorOptions?: Parameters<typeof assertOperatorKeyOptions>[0];
       /** LEGACY(model-key): the key already sealed to this agent (the value
        *  {@link sealApiKey} returned, e.g. on an integrator's server), in place
        *  of `apiKey`: signed verbatim as `SEAL_SECRET_ENV`, so the key never
@@ -1171,13 +1244,6 @@ export class AttestorClient {
         ? this.deploymentRow(params.sealId, deploymentPurpose)
         : Promise.resolve(undefined),
     ]);
-    const operator = !!authority.binding;
-    if (operator) {
-      assertOperatorComputeOptions(params);
-      assertOperatorComputeOptions(params.operatorOptions ?? {});
-    }
-    const keyPlan = operator ? undefined : await params.prepareModelKey?.();
-    const keyInCredentials = keyPlan?.keyInCredentials ?? params.keyInCredentials;
     const sandboxId = params.sandboxId ?? (params.resolveSandbox ? row?.sandbox_id as string | undefined : undefined);
     const ttl = params.envelopeTtlSec ?? 180;
     // `reset`, OR a first-time `start` of a never-provisioned (mint-only)
@@ -1185,8 +1251,17 @@ export class AttestorClient {
     // WITH a sandboxId resumes an existing (stopped) container instead.
     const create = op === 'reset' || (op === 'start' && !sandboxId);
     if (!create && !sandboxId) throw new Error(`${op}: sandboxId is required`);
+    if (authority.binding) {
+      const firstCreate = op === 'start' && create;
+      if (!(firstCreate && permits(authority, 'recreate'))) {
+        requireOperatorPermission(authority, op === 'stop' ? 'stop' : op === 'reset' ? 'recreate' : 'start', op);
+      }
+      assertOperatorKeyOptions(params.operatorOptions ?? {}, authority.permissions ?? []);
+    }
+    const keyPlan = await params.prepareModelKey?.(authority);
+    const keyInCredentials = keyPlan?.keyInCredentials ?? params.keyInCredentials;
     const requestKey = carriesRequestKey(params);
-    if (create && !operator && params.provider && params.provider !== '0g-compute' && !requestKey && !keyInCredentials) {
+    if (create && params.provider && params.provider !== '0g-compute' && !requestKey && !keyInCredentials) {
       throw new SecretEnvRefusedError('invalid_input', `reset/start for ${params.provider} requires its API key`);
     }
     // Every boot a start or reset brings about is served the agent's settings
@@ -1195,7 +1270,7 @@ export class AttestorClient {
     // check below that can refuse runs, before anything is written or signed.
     let seed: { provider: string; model: string } | null = null;
     if (op !== 'stop') {
-      seed = operator ? null : this.defaultSettingsFor(row!);
+      seed = permits(authority, 'settings') ? this.defaultSettingsFor(row!) : null;
       if (seed && params.provider && params.provider !== seed.provider) {
         throw new Error(
           `${op}: agent ${params.sealId} has no settings document and could boot with no model; ` +
@@ -1227,15 +1302,14 @@ export class AttestorClient {
                 apiKey: params.apiKey,
                 sealedSecretEnv: params.sealedSecretEnv,
                 mode: params.secretEnv,
+                owner: authority.owner,
               }),
             }
           : {}),
       };
     }
-    if (!operator) {
-      await params.beforeWrite?.();
-      await keyPlan?.beforeWrite?.();
-    }
+    await params.beforeWrite?.();
+    await keyPlan?.beforeWrite?.();
     if (seed) {
       await storeDefaultSettings(
         { setSettings: (sealId, settings, opts) => this.setSettings({ sealId, settings, baseVersion: opts.baseVersion }) },
@@ -1275,12 +1349,13 @@ export class AttestorClient {
    * never been configured — not an error — and `version: 0` is exactly the
    * `baseVersion` such a first write takes.
    *
-   * OWNER-SIGNED, like the write, and against the same LIVE on-chain owner:
-   * the document is the owner's, it can name a private endpoint or a paid
-   * model, and it is no more public than the wallet that authored it. It is
-   * therefore NOT on the deployment row and NOT in any listing —
-   * `GET /settings?seal_id=…` with an owner signature is the only way to read
-   * it. The message is the write's minus the digest (there is no body), so it
+   * OWNER-SIGNED, like the write, and against the same LIVE on-chain owner
+   * (or the appointed operator holding the `settings` permission, with the
+   * same message): the document is the owner's, it can name a private
+   * endpoint or a paid model, and it is no more public than the wallet that
+   * authored it. It is therefore NOT on the deployment row and NOT in any
+   * listing — `GET /settings?seal_id=…` with such a signature is the only way
+   * to read it. The message is the write's minus the digest (there is no body), so it
    * ends at the base version, which a reader sends as 0.
    *
    * Requires a wallet.
@@ -1298,7 +1373,7 @@ export class AttestorClient {
       const text = await res.text().catch(() => '');
       if (res.status === 401) {
         throw new Error(
-          `getSettings: rejected (HTTP 401) — ${account.address} is not agent ${seal}'s current on-chain owner. ${text}`,
+          `getSettings: rejected (HTTP 401) — ${account.address} is neither agent ${seal}'s current on-chain owner nor its operator holding the settings permission. ${text}`,
         );
       }
       throw new Error(`getSettings: /settings HTTP ${res.status} ${text}`);
@@ -1307,7 +1382,8 @@ export class AttestorClient {
   }
 
   /**
-   * Write a new settings document (owner-signed, compare-and-swap).
+   * Write a new settings document (owner-signed, compare-and-swap; the
+   * appointed operator holding `settings` signs the same message).
    *
    * The wire contract, exactly:
    *   - body   `{"seal_id": "0x…", "base_version": <n>, "settings": <the document>}`
@@ -1394,7 +1470,7 @@ export class AttestorClient {
       const text = await res.text().catch(() => '');
       if (res.status === 401) {
         throw new Error(
-          `setSettings: rejected (HTTP 401) — ${account.address} is not agent ${sealId}'s current on-chain owner. ${text}`,
+          `setSettings: rejected (HTTP 401) — ${account.address} is neither agent ${sealId}'s current on-chain owner nor its operator holding the settings permission. ${text}`,
         );
       }
       if (res.status === 409) {
@@ -1419,15 +1495,18 @@ export class AttestorClient {
   }
 
   /**
-   * Soft-retry a stuck deployment (owner-signed) instead of redeploying —
-   * which would orphan an already-minted identity. The attestor re-runs every
-   * failed idempotent stage (storage upload from persisted ciphertext, mint
-   * receipt re-fetch, setAgentURI, …) against the SAME seal_id.
+   * Soft-retry a stuck deployment instead of redeploying — which would orphan
+   * an already-minted identity. The attestor re-runs every failed idempotent
+   * stage (storage upload from persisted ciphertext, mint receipt re-fetch,
+   * setAgentURI, …) against the SAME seal_id.
    *
-   * Every retry carries the same owner-signed "create" envelope reset uses
+   * Every retry carries the same signed "create" envelope reset uses
    * (optionally with `sealedImage`); the attestor refuses a retry without
-   * it. When the container failed or was stopped, the worker continues past
-   * the idempotent stages into container creation with that envelope; the
+   * it. The owner signs it, or the appointed operator holding `retry` (with
+   * the binding its reset envelope carries; a retry that recreates an
+   * existing sandbox also needs `recreate`, which the attestor checks). When
+   * the container failed or was stopped, the worker continues past the
+   * idempotent stages into container creation with that envelope; the
    * container takes the model key from the credential set at its boot.
    * LEGACY(model-key): `apiKey` / `sealedSecretEnv` also ride the request.
    */
@@ -1448,14 +1527,22 @@ export class AttestorClient {
     keyInCredentials?: boolean;
     /** As for {@link lifecycle}: run before the first write or signature. */
     beforeWrite?: () => Promise<void>;
+    prepareModelKey?: (authority: RuntimeAuthority) => Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }>;
+    operatorOptions?: Parameters<typeof assertOperatorKeyOptions>[0];
     envelopeTtlSec?: number;
   }): Promise<void> {
+    const authority = await this.runtimeAuthority(params.sealId);
+    if (authority.binding) {
+      requireOperatorPermission(authority, 'retry', 'retry');
+      assertOperatorKeyOptions(params.operatorOptions ?? {}, authority.permissions ?? []);
+    }
+    const keyPlan = await params.prepareModelKey?.(authority);
+    const keyInCredentials = keyPlan?.keyInCredentials ?? params.keyInCredentials;
     const requestKey = carriesRequestKey(params);
-    if (params.provider && params.provider !== '0g-compute' && !requestKey && !params.keyInCredentials) {
+    if (params.provider && params.provider !== '0g-compute' && !requestKey && !keyInCredentials) {
       throw new SecretEnvRefusedError('invalid_input', `retry for ${params.provider} requires its API key`);
     }
-    const { account } = requireWallet(this.ctx);
-    const body: Record<string, unknown> = { seal_id: params.sealId, owner: account.address };
+    const body: Record<string, unknown> = { seal_id: params.sealId, owner: authority.owner };
     const { image: snapshot } = await this.createTarget(params.sealId, params.sealedImage);
     // LEGACY(model-key): the request copy; a key in the set reaches the
     // container through /provision.
@@ -1467,10 +1554,12 @@ export class AttestorClient {
           apiKey: params.apiKey,
           sealedSecretEnv: params.sealedSecretEnv,
           mode: params.secretEnv,
+          owner: authority.owner,
         })
       : undefined;
     await params.beforeWrite?.();
-    body.sandbox_envelope = await this.signEnvelope('create', '', { snapshot, sealed: true, ...(env ? { env } : {}) }, params.envelopeTtlSec ?? 180);
+    await keyPlan?.beforeWrite?.();
+    body.sandbox_envelope = await this.signEnvelope('create', '', { snapshot, sealed: true, ...(env ? { env } : {}) }, params.envelopeTtlSec ?? 180, authority.binding);
     const res = await fetch(`${this.baseUrl()}/retry`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

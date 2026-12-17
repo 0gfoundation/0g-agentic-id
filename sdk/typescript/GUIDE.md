@@ -247,8 +247,9 @@ await ag.agent.reset(sealId, { apiKey });   // recreate an EXISTING container on
 // signature, after every check that can refuse the call; an existing document is
 // never replaced. To start such an agent on another provider, write its settings
 // (setSettings) first. The CLI's reset applies the same rule (needsDefaultSettings).
-// Operators call start(sealId)/stop(sealId) after owner configuration; they cannot
-// supply model-key options or write settings/credentials. See OPERATORS.md.
+// An operator calls start(sealId)/stop(sealId)/reset(sealId)/retry(sealId) with the
+// matching permission; it seeds default settings only with `settings` and stores a
+// model key only with `credentials`. See OPERATORS.md.
 await ag.agent.listDeployments();
 // → [{ agentId, sealId, phase, sandboxId, url, owner, name, createdAt, lastProvisionError,
 //      containerStatus }, …]

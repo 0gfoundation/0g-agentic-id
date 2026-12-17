@@ -286,12 +286,12 @@ test('settingsAuthMessage: write form carries the base version, read form stops 
   );
 });
 
-test('setSettings: 401 names the real cause (signer is not the live owner)', async () => {
+test('setSettings: 401 names the real cause (signer is neither the live owner nor a settings operator)', async () => {
   const cap = await mockAttestor({ status: 401 });
   try {
     await assert.rejects(
       () => clientAt(cap.port).setSettings({ sealId: SEAL, settings: { model: 'm' }, baseVersion: 0 }),
-      (e) => /not agent .* current on-chain owner/.test(e.message) && e.message.includes(ACCOUNT.address),
+      (e) => /neither agent .* current on-chain owner nor its operator holding the settings permission/.test(e.message) && e.message.includes(ACCOUNT.address),
     );
   } finally {
     cap.server.closeAllConnections?.();

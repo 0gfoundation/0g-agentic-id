@@ -1,41 +1,36 @@
-//! Owner authorization for the create-capable lifecycle endpoints
-//! (`/reset`, `/retry`-with-envelope, `/start`).
+//! Owner and operator authorization for the attestor routes.
 //!
-//! These endpoints previously gated only on `req.owner == deployment.owner`.
-//! That `req.owner` is an unsigned, attacker-supplied field and
-//! `deployment.owner` is the public on-chain owner, so the check was
-//! forgeable: anyone could trigger a recreate, and — post-transfer — a stale
-//! seller could spin a fresh-attestation container and re-acquire
-//! `agentSeal_priv` through `/provision`.
+//! Lifecycle envelopes (`/start`, `/stop`, `/reset`, `/retry`) are checked
+//! against the CURRENT on-chain owner, read live via `owner_of` rather than
+//! the cached `deployment.owner` (the unsigned `req.owner` field is never
+//! trusted, and an indexer that lags cannot be exploited). The chain read
+//! fails closed. Pre-mint (no `agent_id` on chain yet) the only known
+//! authority is the deployer recorded at `/deploy`.
 //!
-//! This enforces the real authorization:
-//!   1. the sandbox envelope is actually signed by its declared
-//!      `wallet_address` (`verify_envelope` — previously only `/deploy` did
-//!      this), and
-//!   2. that wallet is the CURRENT on-chain owner, read live via `owner_of`
-//!      rather than the cached `deployment.owner`, so the gate can't be beaten
-//!      by lagging the indexer. The chain read fails closed.
-//!
-//! Pre-mint (no `agent_id` on chain yet) there is no on-chain owner, so the
-//! only known authority is the deployer recorded at `/deploy`; the gate falls
-//! back to `deployment.owner` for that window.
+//! A signer that is not the live owner is accepted only as the operator the
+//! owner's current grant names, for a permission the grant lists
+//! (`attestor_shared::auth::operator::authorize_delegate`): the same check
+//! for lifecycle envelopes, settings, credentials and the listings.
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+use alloy::primitives::Address;
 use attestor_shared::auth::operator::{
-    LifecyclePermission, RuntimeAuthorizationError, RuntimePrincipal,
+    ActiveGrant, LifecyclePermission, Permission, RuntimeAuthorizationError, RuntimePrincipal,
 };
 use attestor_shared::sandbox::verify_envelope;
 use attestor_shared::{Deployment, SandboxEnvelope};
 
-/// Verify `envelope` is signed by the current owner of `d`'s agent. Returns
-/// `unauthorized` if the signature is invalid or the signer is not the owner;
-/// `internal` if the on-chain owner can't be read (fail closed).
-pub(super) async fn authorize_lifecycle(
+/// `/retry`'s gate. The current owner's signed envelope passes as before;
+/// another signer must be the operator holding `retry` (and the create's
+/// permission when the retry creates a sandbox), with an operator create
+/// envelope. `401` for a bad signature or any other signer, `500` when the
+/// on-chain owner can't be read (fail closed).
+pub(super) async fn authorize_retry_lifecycle(
     state: &AppState,
     d: &Deployment,
     envelope: &SandboxEnvelope,
-) -> ApiResult<()> {
+) -> ApiResult<RuntimePrincipal> {
     // 1. The envelope must be a valid EIP-191 signature by its declared
     //    wallet_address (defeats a forged "wallet = owner" claim).
     verify_envelope(envelope, state.crypto.as_ref())
@@ -52,17 +47,58 @@ pub(super) async fn authorize_lifecycle(
             .map_err(|e| ApiError::internal(format!("owner_of: {e}")))?,
         None => d.owner,
     };
-
-    if envelope.wallet_address != owner {
+    if envelope.wallet_address == owner {
+        return Ok(RuntimePrincipal {
+            owner,
+            actor: owner,
+            operator_version: None,
+        });
+    }
+    if d.agent_id.is_none() {
         return Err(ApiError::unauthorized(
             "envelope signer is not the current owner",
         ));
     }
-    Ok(())
+    attestor_shared::auth::operator::authorize_retry(
+        state.chain.as_ref(),
+        state.crypto.as_ref(),
+        state.deployments.as_ref(),
+        state.cfg.chain_id,
+        state.cfg.agentic_id_addr,
+        d,
+        envelope,
+    )
+    .await
+    .map_err(runtime_authorization_error)
 }
 
-/// Runtime control may be delegated, whereas asset/settings mutations and
-/// deployment recovery keep their owner-only authorization above.
+pub(crate) async fn authorize_operator(
+    state: &AppState,
+    d: &Deployment,
+    owner: Address,
+    signer: Address,
+    permission: Permission,
+) -> ApiResult<ActiveGrant> {
+    attestor_shared::auth::operator::authorize_delegate(
+        state.chain.as_ref(),
+        state.crypto.as_ref(),
+        state.deployments.as_ref(),
+        state.cfg.chain_id,
+        state.cfg.agentic_id_addr,
+        d,
+        owner,
+        signer,
+        permission,
+    )
+    .await
+    .map_err(|error| match error {
+        RuntimeAuthorizationError::Denied(error) => ApiError::unauthorized(format!(
+            "signer is not the current owner of this agent, nor its operator holding {permission}: {error}"
+        )),
+        error => runtime_authorization_error(error),
+    })
+}
+
 pub(super) async fn authorize_runtime_lifecycle(
     state: &AppState,
     d: &Deployment,

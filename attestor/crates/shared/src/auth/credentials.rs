@@ -1,24 +1,26 @@
-//! Owner credential sets for sealed's credential proxy.
+//! Credential sets for sealed's credential proxy.
 //!
-//! The owner signs one EIP-712 `CredentialSet` per agent: the agent's seal,
+//! Each holder (the agent's owner, or the operator whose grant lists
+//! `credentials`) signs its own EIP-712 `CredentialSet` per agent: the agent's seal,
 //! the ownership epoch (block of the agent's last transfer, 0 if never
 //! transferred), a version, and each entry's name with the keccak of its
 //! definition bytes. Each definition names the keccak of its value's
 //! ciphertext, sealed to the agent's agentSeal key (attestor cannot open it).
 //! One signature therefore covers every entry and value.
 //!
-//! attestor keeps the document and hands it to the container at boot; it
-//! checks what it can without the plaintext: the signer is the live owner,
-//! the set is for this seal and this ownership, the version advances by one,
-//! and every definition and value matches the hash the owner signed. The
-//! container checks all of it again (sealed/internal/credentials).
+//! attestor keeps each holder's document and hands it to the container at
+//! boot; it checks what it can without the plaintext: the signer is the
+//! holder, the set is for this seal and this ownership, the version advances
+//! by one, and every definition and value matches the hash the holder
+//! signed. The container checks all of it again (sealed/internal/credentials).
 //!
 //! sealed writes back values it obtained itself (a rotated refresh token, a
 //! login), signed by agentSeal over
-//! `"CredentialWriteback.v2:<seal>:<name>:<binding>:<boot id>:<keccak(ct)>"`
-//! with raw keccak256 and no EIP-191 prefix, like `/status`. The binding
-//! names what the value stands for; sealed checks it against the definition
-//! at boot.
+//! `"CredentialWriteback.v3:<seal>:<holder>:<name>:<binding>:<boot id>:<keccak(ct)>"`
+//! (`v2` without the holder, from images before holders: the owner's) with
+//! raw keccak256 and no EIP-191 prefix, like `/status`. The binding names
+//! what the value stands for; sealed checks it against the definition at
+//! boot.
 //!
 //! The request formats mirror the settings channel (`auth::settings`): the
 //! owner signs `"<tag>:0x<sealId>:<unix seconds>:<base version>[:<sha256 hex>]"`
@@ -169,17 +171,22 @@ impl SetWire {
     }
 }
 
-/// What a write must satisfy besides the owner's request signature.
+/// What a write must satisfy besides the request signature.
 pub struct Expect {
     pub seal_id: SealId,
     pub chain_id: u64,
     pub contract: Address,
-    pub owner: Address,
+    pub holder: Address,
     pub owner_epoch: u64,
     pub base_version: u64,
 }
 
-/// Check a document the owner posts. Returns the parsed definitions by name.
+pub fn set_signer(doc: &Document, chain_id: u64, contract: Address) -> anyhow::Result<Address> {
+    let digest = doc.set.signing_hash(chain_id, contract)?;
+    recover_prehash_signer(&digest.0, &signature_bytes(&doc.signature)?)
+}
+
+/// Check a document a holder posts. Returns the parsed definitions by name.
 pub fn validate_document(
     doc: &Document,
     e: &Expect,
@@ -199,11 +206,9 @@ pub fn validate_document(
         "the credential set version must be {}",
         e.base_version + 1
     );
-    let digest = doc.set.signing_hash(e.chain_id, e.contract)?;
-    let signer = recover_prehash_signer(&digest.0, &signature_bytes(&doc.signature)?)?;
     anyhow::ensure!(
-        signer == e.owner,
-        "the credential set is not signed by the agent's owner"
+        set_signer(doc, e.chain_id, e.contract)? == e.holder,
+        "the credential set is not signed by the wallet that posts it"
     );
     anyhow::ensure!(
         doc.writebacks.is_empty(),
@@ -258,19 +263,24 @@ pub fn validate_document(
     Ok(defs)
 }
 
-/// The exact message agentSeal signs for a writeback.
+/// The exact message agentSeal signs for a writeback: `v3` names the holder
+/// of the set the entry is in, `v2` (no holder) is the owner's.
 pub fn writeback_message(
     seal_id: SealId,
+    holder: Option<Address>,
     name: &str,
     binding: &str,
     boot_id: &str,
     ciphertext: &[u8],
 ) -> String {
-    format!(
-        "CredentialWriteback.v2:0x{}:{name}:{binding}:{boot_id}:{}",
-        hex::encode(seal_id.as_slice()),
-        keccak256(ciphertext)
-    )
+    let seal = hex::encode(seal_id.as_slice());
+    let digest = keccak256(ciphertext);
+    match holder {
+        Some(holder) => format!(
+            "CredentialWriteback.v3:0x{seal}:{holder:#x}:{name}:{binding}:{boot_id}:{digest}"
+        ),
+        None => format!("CredentialWriteback.v2:0x{seal}:{name}:{binding}:{boot_id}:{digest}"),
+    }
 }
 
 /// A binding as sealed writes it: `value:0x<64 hex>`, `mcp:0x<64 hex>` or
@@ -283,9 +293,11 @@ fn valid_binding(b: &str) -> bool {
     matches!(hex, Some(h) if h.len() == 64 && h.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
 }
 
-/// Verify a writeback was signed by `agent_seal` for this seal, entry and boot.
+/// Verify a writeback was signed by `agent_seal` for this seal, holder,
+/// entry and boot.
 pub fn verify_writeback(
     seal_id: SealId,
+    holder: Option<Address>,
     name: &str,
     w: &Writeback,
     agent_seal: Address,
@@ -295,7 +307,7 @@ pub fn verify_writeback(
         "the writeback's binding is not one sealed writes"
     );
     let ct = b64(&w.ciphertext)?;
-    let msg = writeback_message(seal_id, name, &w.binding, &w.boot_id, &ct);
+    let msg = writeback_message(seal_id, holder, name, &w.binding, &w.boot_id, &ct);
     let signer = recover_prehash_signer(
         &keccak256(msg.as_bytes()).0,
         &signature_bytes(&w.signature)?,
@@ -485,15 +497,29 @@ mod tests {
         }
     }
 
-    fn expect(owner: Address, base: u64, epoch: u64) -> Expect {
+    fn expect(holder: Address, base: u64, epoch: u64) -> Expect {
         Expect {
             seal_id: B256::from_str(SEAL).unwrap(),
             chain_id: 16602,
             contract: contract(),
-            owner,
+            holder,
             owner_epoch: epoch,
             base_version: base,
         }
+    }
+
+    #[test]
+    fn a_set_counts_only_for_the_holder_that_signed_it() {
+        let owner = PrivateKeySigner::random();
+        let operator = PrivateKeySigner::random();
+        let doc = signed_doc(&operator, 1, 0);
+        assert_eq!(
+            set_signer(&doc, 16602, contract()).unwrap(),
+            operator.address()
+        );
+        validate_document(&doc, &expect(operator.address(), 0, 0)).unwrap();
+        assert!(validate_document(&doc, &expect(owner.address(), 0, 0)).is_err());
+        assert!(validate_document(&signed_doc(&owner, 1, 0), &expect(operator.address(), 0, 0)).is_err());
     }
 
     #[test]
@@ -585,7 +611,7 @@ mod tests {
             ("browser:0xab", false),
             ("browsers:0xab00000000000000000000000000000000000000000000000000000000000001", false),
         ] {
-            let msg = writeback_message(seal_id, "w", binding, "0xboot", &ct);
+            let msg = writeback_message(seal_id, None, "w", binding, "0xboot", &ct);
             let sig = seal_key.sign_hash_sync(&keccak256(msg.as_bytes())).unwrap();
             let w = Writeback {
                 ciphertext: b64e(&ct),
@@ -593,7 +619,7 @@ mod tests {
                 boot_id: "0xboot".into(),
                 signature: format!("0x{}", hex::encode(sig.as_bytes())),
             };
-            assert_eq!(verify_writeback(seal_id, "w", &w, seal_key.address()).is_ok(), ok, "{binding}");
+            assert_eq!(verify_writeback(seal_id, None, "w", &w, seal_key.address()).is_ok(), ok, "{binding}");
         }
     }
 
@@ -603,8 +629,7 @@ mod tests {
         let seal_id = B256::from_str(SEAL).unwrap();
         let ct = b"rotated".to_vec();
         let binding = "value:0xab00000000000000000000000000000000000000000000000000000000000001";
-        let msg = writeback_message(seal_id, "gcp", binding, "0xboot", &ct);
-        // The same string sealed's WritebackMessage produces.
+        let msg = writeback_message(seal_id, None, "gcp", binding, "0xboot", &ct);
         assert_eq!(
             msg,
             "CredentialWriteback.v2:0x0fb3604de692a0a2ceae1d9e655d0dc28a8a81340534df4ba5c9a66a375f7c8f:gcp:value:0xab00000000000000000000000000000000000000000000000000000000000001:0xboot:0xeacb26800d47aea80d40d70980c9726defc50d7b4f14e3ad1d74ae435ef5948e"
@@ -616,16 +641,43 @@ mod tests {
             boot_id: "0xboot".into(),
             signature: format!("0x{}", hex::encode(sig.as_bytes())),
         };
-        verify_writeback(seal_id, "gcp", &w, seal_key.address()).unwrap();
+        verify_writeback(seal_id, None, "gcp", &w, seal_key.address()).unwrap();
         assert!(
-            verify_writeback(seal_id, "gcp", &w, PrivateKeySigner::random().address()).is_err()
+            verify_writeback(seal_id, None, "gcp", &w, PrivateKeySigner::random().address()).is_err()
         );
-        assert!(verify_writeback(seal_id, "other", &w, seal_key.address()).is_err());
+        assert!(verify_writeback(seal_id, None, "other", &w, seal_key.address()).is_err());
+        assert!(
+            verify_writeback(seal_id, Some(Address::repeat_byte(0x22)), "gcp", &w, seal_key.address()).is_err(),
+            "a v2 signature is not a v3 one"
+        );
         let odd = Writeback {
             binding: "anything:goes".into(),
             ..w
         };
-        assert!(verify_writeback(seal_id, "gcp", &odd, seal_key.address()).is_err());
+        assert!(verify_writeback(seal_id, None, "gcp", &odd, seal_key.address()).is_err());
+    }
+
+    #[test]
+    fn writeback_v3_names_the_holder() {
+        let seal_id = B256::repeat_byte(0x11);
+        let holder = Address::repeat_byte(0x22);
+        let binding = format!("value:0x{}", "3".repeat(64));
+        let msg = writeback_message(seal_id, Some(holder), "gh", &binding, "boot-1", b"ct");
+        assert_eq!(
+            msg,
+            "CredentialWriteback.v3:0x1111111111111111111111111111111111111111111111111111111111111111:0x2222222222222222222222222222222222222222:gh:value:0x3333333333333333333333333333333333333333333333333333333333333333:boot-1:0xea3da6c374fc6ee4ae22a59b7da25425eab49381437d499a0fcfdcf643832546"
+        );
+        let seal_key = PrivateKeySigner::random();
+        let sig = seal_key.sign_hash_sync(&keccak256(msg.as_bytes())).unwrap();
+        let w = Writeback {
+            ciphertext: b64e(b"ct"),
+            binding,
+            boot_id: "boot-1".into(),
+            signature: format!("0x{}", hex::encode(sig.as_bytes())),
+        };
+        verify_writeback(seal_id, Some(holder), "gh", &w, seal_key.address()).unwrap();
+        assert!(verify_writeback(seal_id, None, "gh", &w, seal_key.address()).is_err());
+        assert!(verify_writeback(seal_id, Some(Address::repeat_byte(0x23)), "gh", &w, seal_key.address()).is_err());
     }
 
     #[test]

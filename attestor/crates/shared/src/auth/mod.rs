@@ -39,6 +39,10 @@ pub trait Canonical: serde::de::DeserializeOwned {
     /// The domain field carried in the signed payload. Required to
     /// match `DOMAIN` for the envelope to be accepted.
     fn domain(&self) -> &str;
+
+    fn accepts_domain(&self) -> bool {
+        self.domain() == Self::DOMAIN
+    }
 }
 
 /// Generic verifier: base64-decode `signed_b64`, EIP-191 recover the
@@ -67,7 +71,7 @@ pub fn verify_eip191_envelope<T: Canonical>(
 
     let canon: T = serde_json::from_slice(&bytes)
         .map_err(|e| anyhow::anyhow!("envelope: JSON parse failed: {e}"))?;
-    if canon.domain() != T::DOMAIN {
+    if !canon.accepts_domain() {
         anyhow::bail!(
             "envelope: domain {} does not match expected {}",
             canon.domain(),

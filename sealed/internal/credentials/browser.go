@@ -87,6 +87,7 @@ func parseBrowserState(b []byte) (*browserState, bool) {
 // and has not finished.
 type browserLogin struct {
 	id, name, binding string
+	holder            common.Address
 	gen               uint64
 	expires           time.Time
 	answer            chan string // the browser's standby link ("" when it could not hand itself over)
@@ -305,16 +306,18 @@ const writebackBudget = 384 << 10
 
 // writebackTotal is what the writeback entries' values take sealed
 // (sealedLen), name holding value.
-func (s *Store) writebackTotal(name string, value []byte) int {
+func (s *Store) writebackTotal(holder common.Address, name string, value []byte) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	total := sealedLen(common.Address{}, s.env.SealID, s.env.Domain.ChainID, name, value)
-	for n, def := range s.defs {
-		if n == name || def == nil || !def.Writeback {
-			continue
-		}
-		if v, ok := s.values[n]; ok && len(v) > 0 {
-			total += sealedLen(common.Address{}, s.env.SealID, s.env.Domain.ChainID, n, v)
+	for h, hs := range s.sets {
+		for n, def := range hs.defs {
+			if h == holder && n == name || def == nil || !def.Writeback {
+				continue
+			}
+			if v, ok := hs.values[n]; ok && len(v) > 0 {
+				total += sealedLen(common.Address{}, s.env.SealID, s.env.Domain.ChainID, n, v)
+			}
 		}
 	}
 	return total
@@ -340,12 +343,16 @@ func browserBinding(b *BrowserSpec) string {
 // for a login to name's sites, and returns the standby link the owner
 // opens: the browser answers through BrowserHandoff. origin is this agent's
 // public origin; the link must be on it.
-func (s *Store) startBrowserLogin(ctx context.Context, name, origin string) (string, error) {
+func (s *Store) startBrowserLogin(ctx context.Context, viewer common.Address, name, origin string) (string, error) {
 	s.mu.Lock()
 	def := s.defs[name]
 	if def == nil || def.Browser == nil {
 		s.mu.Unlock()
 		return "", loginErr("no login entry named %q", name)
+	}
+	if def.holder != s.owner || def.holder != viewer {
+		s.mu.Unlock()
+		return "", errHolderChanged
 	}
 	if def.ExpiresAt > 0 && s.now().Unix() > def.ExpiresAt {
 		s.mu.Unlock()
@@ -360,7 +367,7 @@ func (s *Store) startBrowserLogin(ctx context.Context, name, origin string) (str
 			delete(s.browserLogins, id)
 		}
 	}
-	a := &browserLogin{id: newID(), name: name, binding: def.Binding(), gen: s.gen, expires: now.Add(browserLoginTTL), answer: make(chan string, 1)}
+	a := &browserLogin{id: newID(), name: name, binding: def.Binding(), holder: def.holder, gen: s.gen, expires: now.Add(browserLoginTTL), answer: make(chan string, 1)}
 	s.browserLogins[a.id] = a
 	s.browserOrigin = origin
 	delete(s.loginEnds, name)
@@ -449,7 +456,7 @@ func (s *Store) SaveBrowser(ctx context.Context, name string, state json.RawMess
 		// A save naming an owner login that is over (ended, expired, or for
 		// another entry) is refused, not kept as the agent's. The login ends
 		// once the save is kept: a refused one (too large) can be saved again.
-		if a := s.browserLogins[login]; a != nil && a.name == name && a.gen == gen && !s.now().After(a.expires) {
+		if a := s.browserLogins[login]; a != nil && a.name == name && a.gen == gen && s.holders[name] == a.holder && !s.now().After(a.expires) {
 			return true, func() { delete(s.browserLogins, login) }, nil
 		}
 		return false, nil, &credproxy.Error{Status: http.StatusConflict, Code: "login_over", Message: "that owner login is over; nothing saved"}
@@ -478,17 +485,32 @@ func (s *Store) RenewBrowser(ctx context.Context, name string, state json.RawMes
 // owner login waiting for the entry, if any, ends with it, and the browser
 // installs it ("browser_saved").
 func (s *Store) PutBrowserLogin(ctx context.Context, name string, sealed []byte) (*EntryInfo, error) {
+	return s.PutBrowserLoginAs(ctx, common.Address{}, name, sealed)
+}
+
+func (s *Store) PutBrowserLoginAs(ctx context.Context, viewer common.Address, name string, sealed []byte) (*EntryInfo, error) {
 	if err := s.ensureOwner(ctx); err != nil {
 		return nil, err
 	}
 	s.mu.Lock()
 	owner := s.owner
-	s.mu.Unlock()
-	pt, err := openValue(sealed, name, Check{Domain: s.env.Domain, SealID: s.env.SealID, Owner: owner, AgentSealPriv: s.env.AgentSealPriv})
-	if err != nil {
-		return nil, &credproxy.Error{Status: http.StatusBadRequest, Code: "bad_request", Message: "the login is not this owner's, sealed to this agent for " + name + ": " + err.Error()}
+	if viewer == (common.Address{}) {
+		viewer = owner
 	}
-	info, cerr := s.saveBrowser(ctx, name, json.RawMessage(pt), browserPushed, 0, func(uint64) (bool, func(), *credproxy.Error) { return true, nil, nil }, nil)
+	s.mu.Unlock()
+	if viewer != owner {
+		return nil, &credproxy.Error{Status: http.StatusNotFound, Code: "unknown_entry", Message: "no web login named " + name + " among the signer's entries: a web login is the owner's"}
+	}
+	pt, err := openValue(sealed, name, owner, Check{Domain: s.env.Domain, SealID: s.env.SealID, Owner: owner, AgentSealPriv: s.env.AgentSealPriv})
+	if err != nil {
+		return nil, &credproxy.Error{Status: http.StatusBadRequest, Code: "bad_request", Message: "the login is not this holder's, sealed to this agent for " + name + ": " + err.Error()}
+	}
+	info, cerr := s.saveBrowser(ctx, name, json.RawMessage(pt), browserPushed, 0, func(gen uint64) (bool, func(), *credproxy.Error) {
+		if s.owner != viewer {
+			return false, nil, &credproxy.Error{Status: http.StatusConflict, Code: "changed", Message: errHolderChanged.Error()}
+		}
+		return true, nil, nil
+	}, nil)
 	if cerr != nil {
 		return nil, cerr
 	}
@@ -531,6 +553,10 @@ func (s *Store) saveBrowser(ctx context.Context, name string, state json.RawMess
 	if def.Browser == nil {
 		s.mu.Unlock()
 		return nil, &credproxy.Error{Status: http.StatusForbidden, Code: "not_allowed", Message: "credential " + name + " is not a web login"}
+	}
+	if def.holder != s.owner {
+		s.mu.Unlock()
+		return nil, &credproxy.Error{Status: http.StatusConflict, Code: "changed", Message: errHolderChanged.Error()}
 	}
 	if def.ExpiresAt > 0 && s.now().Unix() > def.ExpiresAt {
 		s.mu.Unlock()
@@ -589,7 +615,7 @@ func (s *Store) saveBrowser(ctx context.Context, name string, state json.RawMess
 		return nil, &credproxy.Error{Status: http.StatusRequestEntityTooLarge, Code: "too_large",
 			Message: fmt.Sprintf("the login state is %d bytes saved, over the %d sealed keeps: keep fewer localStorage items", len(value), credproxy.MaxValueLen)}
 	}
-	if total := s.writebackTotal(name, value); total > writebackBudget {
+	if total := s.writebackTotal(def.holder, name, value); total > writebackBudget {
 		return nil, &credproxy.Error{Status: http.StatusRequestEntityTooLarge, Code: "too_large",
 			Message: fmt.Sprintf("the saved logins would take %d bytes sealed together, over the %d every boot can carry: keep fewer localStorage items, or ask your owner to disconnect a web login", total, writebackBudget)}
 	}
@@ -655,16 +681,16 @@ func cleanHosts(cleared []string) []string {
 
 // disconnectBrowser forgets a web login and writes that back. The site's
 // session itself is not ended: that is the site's to do.
-func (s *Store) disconnectBrowser(ctx context.Context, name string, def *Definition, raw []byte, owner common.Address, gen uint64) (string, error) {
+func (s *Store) disconnectBrowser(ctx context.Context, name string, def *Definition, raw []byte, gen uint64) (string, error) {
 	note := "the agent's browser forgets the login; the session at the site is not ended (sign out of other sessions there to end it)"
 	s.mu.Lock()
-	if cur := s.defs[name]; s.gen != gen || cur == nil || cur.Binding() != def.Binding() {
+	if cur := s.defs[name]; s.gen != gen || !sameEntry(cur, def) {
 		s.mu.Unlock()
 		s.audit("disconnect", name, "", "the entry changed meanwhile; nothing forgotten")
 		return "", ErrEntryChanged
 	}
 	if raw != nil {
-		s.values[name] = nil
+		s.setValueLocked(name, nil)
 		s.events.add(Event{Type: "entry_removed", Name: name})
 	}
 	for id, a := range s.browserLogins {
@@ -677,7 +703,7 @@ func (s *Store) disconnectBrowser(ctx context.Context, name string, def *Definit
 		note = "not logged in: there was nothing to forget"
 	} else if s.env.Writeback != nil {
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		werr := s.writeBackOnce(wctx, name, def.Binding(), owner, browserLoggedOut)
+		werr := s.writeBackOnce(wctx, name, def.Binding(), def.holder, browserLoggedOut)
 		cancel()
 		if werr != nil {
 			note += "; the attestor still holds the login until the entry is removed"

@@ -8,10 +8,13 @@ owner 把第三方凭据（API key、token、refresh token、签名密钥、MCP 
 
 | 角色 | 能看到 |
 |---|---|
-| owner（客户端） | 自己设置的全部内容；agent 的申请和使用记录 |
-| attestor | 签名的凭据集和定义；值只以加密给 agent 的密文形式出现 |
+| owner（客户端） | 自己设置的全部内容，以及 operator 的条目（不含值）；agent 的申请和全部使用记录 |
+| owner 的运行 operator（客户端） | 自己设置的全部内容；关于自己条目的申请和使用记录 |
+| attestor | 签名的各凭据集和定义；值只以加密给 agent 的密文形式出现 |
 | sealed | 值，在内存中 |
 | 框架 / agent | 名字、域名、位置、占位符；只有交出后才看到值 |
+
+**持有人。** 给 agent 提供密钥的每一方都是一个*持有人*，各有一份自己的凭据集：owner，以及 operator 授权列出 `credentials` 时 owner 的运行 operator（`attestor/OPERATORS.zh.md`）。持有人只签自己的凭据集，只能操作自己的条目：下文说 owner 对条目做的事（登录、断开、对申请的决定），operator 对自己的条目也同样能做，并且只有条目的持有人能做。agent 同样使用 owner 和 operator 的条目；两份凭据集里有同名条目时，以 owner 的为准，operator 的那条跳过。网页登录只属于 owner：agent 只有一个浏览器，在它的待命页上登录等于把整个浏览器交出去，所以 operator 凭据集里的网页登录会被跳过。operator 的换 token 请求得到的派生条目只用默认名字（`derived:<条目>.<字段>`，模板另起名字的条目会被跳过）；派生名字与 owner 的相同时，以 owner 的为准。条目只能引用同一持有人的条目（换 token 请求里的 `{cred:<名字>}` 和 `basic_auth`、登录条目的 `client_secret_entry`、签名器的 `session_token_entry`）：其他持有人的条目在这些地方视为不存在。
 
 ## 条目与签名凭据集
 
@@ -34,9 +37,9 @@ owner 把第三方凭据（API key、token、refresh token、签名密钥、MCP 
 
 一个条目是一个值，可以用在多个地方：条目的填写位置对它的每个域名都生效。例如一个 GitHub token，条目同时写上两个域名和两种位置，就既能用于 API（`api.github.com`，`Authorization: Bearer`），也能用于 git（`github.com`，Basic）。预设（CLI 里的 `preset=<名字>`；`cred presets` 列出全部预设及各自的密钥创建地址）是快捷方式，由客户端展开成域名、位置和说明；sealed 看不到预设。
 
-**值**（最大 16 KiB，sealed 获得的值也一样）在客户端用 ECIES 加密给 agent 的 agentSeal 公钥。明文绑定了归属：`{"v":1,"type":"credential","owner","seal_id","chain_id","name","value"}`；绑定到其他 owner、agent、链或名字的值，sealed 一律拒绝。
+**值**（最大 16 KiB，sealed 获得的值也一样）在客户端用 ECIES 加密给 agent 的 agentSeal 公钥。明文绑定了归属：`{"v":1,"type":"credential","owner","seal_id","chain_id","name","value"}`，其中 `owner` 是这个值所在凭据集的持有人（agent 的链上 owner；operator 的凭据集里是 operator）；绑定到其他持有人、agent、链或名字的值，sealed 一律拒绝，所以一个持有人的密文放进另一个持有人的凭据集里打不开。
 
-owner 对整个凭据集签一次名，EIP-712：
+每个持有人对自己的整个凭据集签名，EIP-712；凭据集的签名者就是它的持有人：
 
 ```
 domain   {name: "AgentDNA Credentials", version: "1", chainId, verifyingContract: AgenticID}
@@ -46,11 +49,11 @@ Entry(string name,bytes32 defHash)
 
 同一个 digest 在 sealed（`TestDigestVectors`）、attestor 和 SDK 中用同一组向量固定。
 
-- **版本号**：每次写入为 `version + 1`，在 attestor 处做比较并交换。sealed 按（所有权纪元，版本号）连同凭据集的 digest 记住加载过的最新凭据集（存在状态目录，stop/start 后保留），拒绝更旧的，也拒绝同一（所有权纪元，版本号）下的另一个凭据集；新 owner 的第一个凭据集比前任 owner 的所有凭据集都新。
-- **所有权纪元**：agent 最近一次转让所在的区块号。为更早纪元签名的凭据集在各处都被拒绝，前任 owner 的凭据集无法被恢复。转让时 attestor 删除凭据集，sealed 清空所有条目、待办、授权和使用记录，以及它保管的框架推理 key。sealed 每 10 秒查一次链上 owner；交出、换 token、钱包签名、登录之前，如果距上次确认 owner 已超过 10 秒，会先再查一次（查询失败则拒绝）；一旦发现 owner 变了，sealed 就清掉前任 owner 的状态，容器随之关闭（见下一条）。状态被清空时，或 owner 给条目设了新值时，仍在进行的换 token、刷新、登录的结果一概不保留。
+- **版本号**：每个持有人的凭据集各有自己的版本号；每次写入为 `version + 1`，在 attestor 处做比较并交换。sealed 为每个持有人按（所有权纪元，版本号）连同凭据集的 digest 记住加载过的最新凭据集（存在状态目录，stop/start 后保留），拒绝更旧的，也拒绝同一（所有权纪元，版本号）下的另一个凭据集；新 owner 的第一个凭据集比前任 owner 的所有凭据集都新。
+- **所有权纪元**：agent 最近一次转让所在的区块号。为更早纪元签名的凭据集在各处都被拒绝，以前所有权下的凭据集（包括 operator 的）无法被恢复。转让时 attestor 删除所有持有人的凭据集，sealed 清空所有条目、待办、授权和使用记录，以及它保管的框架推理 key。sealed 每 10 秒查一次链上 owner；交出、换 token、钱包签名、登录之前，如果距上次确认 owner 已超过 10 秒，会先再查一次（查询失败则拒绝）；一旦发现 owner 变了，sealed 就清掉前任 owner 的状态，容器随之关闭（见下一条）。状态被清空时，或 owner 给条目设了新值时，仍在进行的换 token、刷新、登录的结果一概不保留。
 - **容器只为启动时的 owner 服务**：一旦链上显示 owner 变了（sealed 每 10 秒查一次，每个 owner 签名的请求也会查；查不到结果或返回零地址都不算 owner），容器就永久关闭。进行中的请求被终止，包括流式输出和已升级的连接；除 `/hello`、`/healthz` 和公开的 `/log`、`/log.html` 之外的路由都返回 423 `owner_changed`；agent 的签名 socket 拒绝签名；状态不再写回链上，正在进行的上传也不提交。框架进程继续运行，但没有凭据，也没有推理 key。前任 owner 和新 owner 都不能再操作这个容器，即使 agent 转回原 owner 也不会重新打开；owner 通过 reset 运行这个 agent。
-- **逐条检查**：定义与签名 hash 不符、值与 `value_hash` 不符、或者代理无法使用的条目会被跳过并给出原因，其余条目照常加载。
-- **owner 客户端**：每次修改都会重新签名整个凭据集，所以 SDK 只在存储的凭据集由当前钱包为这个 agent 按存储的版本号签名、每个定义和存储的值都与签名一致、并且不比这个客户端见过的最新凭据集旧、也不是同一版本下的另一个凭据集（先比所有权纪元，再比版本号，并比对凭据集的 digest；CLI 把它记在配置目录的 `credential-marks.json` 里，所以同一台机器上跨次运行也成立）时才使用它；否则什么都不签（`CredentialsUnverifiedError`）。所有权纪元由 attestor 提供：编造一个更晚的纪元会让真实的凭据集显得更旧，这时报错会说明要删除哪条记录（CLI 会给出文件路径）。
+- **逐条检查**：定义与签名 hash 不符、值与 `value_hash` 不符、或者代理无法使用的条目会被跳过并给出原因，与 owner 条目同名、或 `sigv4` 的 access key id 与 owner 条目相同的 operator 条目也会被跳过；其余条目照常加载。
+- **持有人客户端**：每次修改都会重新签名该持有人的整个凭据集，所以 SDK 只在存储的凭据集由当前钱包为这个 agent 按存储的版本号签名、每个定义和存储的值都与签名一致、并且不比这个客户端见过的该持有人最新凭据集旧、也不是同一版本下的另一个凭据集（先比所有权纪元，再比版本号，并比对凭据集的 digest；CLI 把它记在配置目录的 `credential-marks.json` 里，所以同一台机器上跨次运行也成立）时才使用它；否则不读取其中任何内容（`CredentialsUnverifiedError`）。所有权纪元由 attestor 提供：编造一个更晚的纪元会让真实的凭据集显得更旧，这时报错会说明要删除哪条记录（CLI 会给出文件路径）。owner 客户端还会只读地列出 operator 的条目，取自 operator 签名的凭据集。
 
 ## agent 如何使用凭据
 
@@ -88,7 +91,7 @@ Entry(string name,bytes32 defHash)
 
 | 路由 | |
 |---|---|
-| `GET /credentials` | 条目列表：`name`、`description`、`source`（`owner` 或 `derived`）、`use`、`hosts`、`positions`、`signer`、`expires_at`、`logged_in_at`（登录条目；网页登录为保存登录状态的时间）、`allow_reveal`、`placeholder`（网页登录为空）；owner 还没完成登录的登录条目、还没保存登录状态的网页登录带 `status: awaiting_login`，暂时不能用；网页登录还有 `sites`、`saved_by`（`owner` 或 `agent`）、`renewed_at`（浏览器最近一次更新它的登录状态的时间）和 `login_ended`（owner 上一次在待命页上的登录没保存就结束时，是怎么结束的） |
+| `GET /credentials` | 条目列表：`name`、`description`、`source`（`owner`、`operator` 或 `derived`）、`use`、`hosts`、`positions`、`signer`、`expires_at`、`logged_in_at`（登录条目；网页登录为保存登录状态的时间）、`allow_reveal`、`placeholder`（网页登录为空）；owner 还没完成登录的登录条目、还没保存登录状态的网页登录带 `status: awaiting_login`，暂时不能用；网页登录还有 `sites`、`saved_by`（`owner` 或 `agent`）、`renewed_at`（浏览器最近一次更新它的登录状态的时间）和 `login_ended`（owner 上一次在待命页上的登录没保存就结束时，是怎么结束的） |
 | `GET /credentials/git?host=` | git helper 的应答：该域名下允许 Basic 的条目的 `username=…` 和 `password=[[credential:…]]`；没有则 404 |
 | `POST /credentials/token` | `{name, params}`：执行条目的换 token 模板，返回换出的条目 |
 | `POST /credentials/sign` | `{name, personal_sign \| typed_data \| transaction}`：用钱包条目签名 |
@@ -109,10 +112,10 @@ Entry(string name,bytes32 defHash)
 
 框架调用模型用的 key 来自两处之一：
 
-- **凭据集**：名为 `model.<provider>`、带 `inference: {provider, route_hash?, registry?}` 的条目（`cred <agent> set model`）。凭据集可以同时存好几家的 key；用哪家由 agent 的设置决定，sealed 取那一家的 key。设置里没写 provider 时，凭据集里只有一家的 key 就用这一家；有好几家就都不用，并在下面的 `issue` 里说明。它的 `use` 是 `model`，模型 key 出现之前的镜像不认识这个值，会跳过这一条。定义里只有这些，别的都不能有（域名、位置、交出、写回、到期、模板、签名方式；带了的条目会被跳过）；值是一行可打印字符。`route_hash` 和 `registry` 对 key 的绑定方式与创建/重置时交的 key 相同：没有这两项，用镜像内置的路由；有这两项，用那一版已接受的注册表里这家服务的路由，sealed 读回并核对后才用这个 key。模型 key 不会进入代理的条目，不会出现在 harness 的列表里，也不能交出。
+- **凭据集**：owner 或 operator 的凭据集里名为 `model.<provider>`、带 `inference: {provider, route_hash?, registry?}` 的条目（`cred <agent> set model`；两边都有同一家的 key 时以 owner 的为准）。凭据集可以同时存好几家的 key；用哪家由 agent 的设置决定，sealed 取那一家的 key。设置里没写 provider 时，凭据集里只有一家的 key 就用这一家；有好几家就都不用，并在下面的 `issue` 里说明。它的 `use` 是 `model`，模型 key 出现之前的镜像不认识这个值，会跳过这一条。定义里只有这些，别的都不能有（域名、位置、交出、写回、到期、模板、签名方式；带了的条目会被跳过）；值是一行可打印字符。`route_hash` 和 `registry` 对 key 的绑定方式与创建/重置时交的 key 相同：没有这两项，用镜像内置的路由；有这两项，用那一版已接受的注册表里这家服务的路由，sealed 读回并核对后才用这个 key。模型 key 不会进入代理的条目，不会出现在 harness 的列表里，也不能交出。
 - **创建/重置时交的 key**（owner 的 `SEAL_SECRET_ENV`，加密给 agentSeal、provision 之后由 sealed 解开；或旧的明文 `API_KEY`）：凭据集里没有设置所选那家的 key 时使用。
 
-owner 推送的模型 key 立即生效。sealed 为框架保管着 key（见下文）并且只有 key 变了（同一家服务、同一路由）时，就地替换，框架不重启；其他情况下，sealed 用新 key 渲染框架的设置并重启框架，和推送设置时一样。不是设置所选那家的 key 只保存，不使用。设置所选的 key 用不了时（删掉了正在用的 key 而这家没有别的 key，或者读不到它绑定的注册表版本），sealed 让框架停下，不让它继续用 owner 已经不选的 key；之后自动重试，间隔逐步拉长到每 10 分钟一次，owner 再推送也会立即应用。每次框架启动前，sealed 先释放它为上一个进程保管的 key，新进程需要时再重新保管。推送设置切换 provider 时，要有新那家的 key 才接受（否则返回 409 `CREDENTIAL_PROVIDER_MISMATCH`）。`GET /_seal/credentials` 说明框架正在用哪个 key（框架换上之后才更新）：`model: {provider, source, value_hash?, issue?, deploy_provider?}`，`source` 为 `credentials`（凭据集里的条目，带它的 `value_hash`）、`deploy`（创建/重置时交的 key）或 `none`；`issue` 说明设置所选的 key 为什么没在用；`deploy_provider` 是创建/重置时交的 key 所属的服务（这个 key 可用时才有），切换到这家服务不需要在凭据集里加 key。owner 的使用记录会记下每次启动加载的模型 key，以及运行期间每次设置或删除（`model`）。
+owner 推送的模型 key 立即生效。sealed 为框架保管着 key（见下文）并且只有 key 变了（同一家服务、同一路由）时，就地替换，框架不重启；其他情况下，sealed 用新 key 渲染框架的设置并重启框架，和推送设置时一样。不是设置所选那家的 key 只保存，不使用。设置所选的 key 用不了时（删掉了正在用的 key 而这家没有别的 key，或者读不到它绑定的注册表版本），sealed 让框架停下，不让它继续用 owner 已经不选的 key；之后自动重试，间隔逐步拉长到每 10 分钟一次，owner 再推送也会立即应用。每次框架启动前，sealed 先释放它为上一个进程保管的 key，新进程需要时再重新保管。推送设置切换 provider 时，要有新那家的 key 才接受（否则返回 409 `CREDENTIAL_PROVIDER_MISMATCH`）。`GET /_seal/credentials` 说明框架正在用哪个 key（框架换上之后才更新）：`model: {provider, source, value_hash?, issue?, deploy_provider?}`，`source` 为 `credentials`（某个持有人凭据集里的条目，带它的 `holder` 和 `value_hash`）、`deploy`（创建/重置时交的 key）或 `none`；`issue` 说明设置所选的 key 为什么没在用；`deploy_provider` 是创建/重置时交的 key 所属的服务（这个 key 可用时才有），切换到这家服务不需要在凭据集里加 key。owner 的使用记录会记下每次启动加载的模型 key，以及运行期间每次设置或删除（`model`）。
 
 key 的去向：只要 sealed 知道设置里这家服务的地址，就由 sealed 保管——走平台路由的模型（0g-compute）用服务列表里的地址，`openai` 和 `anthropic` 用官方地址（`inference.NativeEndpoint`）：它成为条目 `sealed:inference`，只以 `Authorization: Bearer {v}` 或 `x-api-key: {v}` 填写，只发往那个地址的域名。0g-harness 通过 sealed 的推理路由调用模型，拿到的是占位 key `sealed-inference-route` 和路由地址，因此它和它运行的任何工具都读不到 key。这个条目不能交出。owner 变更时和其他条目一起清掉，之后框架重启也不会再保管它：0g-harness 在没有 key 的情况下启动，直到新 owner reset 这个 agent。adapter 通过 `RuntimeContext.CredHold` 做到这一点。
 
@@ -140,10 +143,10 @@ key 的去向：只要 sealed 知道设置里这家服务的地址，就由 seal
 **写回。** sealed 自己获得的值（轮换得到的 refresh token、登录结果）加密给 agentSeal 后提交给 attestor，并由 agentSeal 对下面的消息签名：
 
 ```
-CredentialWriteback.v2:<seal_id>:<name>:<binding>:<boot_id>:<keccak256(ciphertext)>
+CredentialWriteback.v3:<seal_id>:<holder>:<name>:<binding>:<boot_id>:<keccak256(ciphertext)>
 ```
 
-（keccak256，不加 EIP-191 前缀；sign socket 签不出这种签名。）binding 表示这个值对应的是什么：有 owner 值的条目为 `value:<value_hash>`，登录条目为 `mcp:<服务器 URL、client_id、client_secret_entry、scopes 的 keccak256>`，网页登录为 `browser:<"browser" 加上排序后的各个网站、每个一行的 keccak256>`。只要条目的 binding 不变，写回就一直有效：owner 修改说明、域名、位置、过期时间或 `allow_reveal`，轮换结果和登录都保留；换了新值或换成另一个登录则失效。写回加密时绑定获得它时的 owner，换了 owner 打不开。attestor 只接受来自当前启动的容器、凭据集中带 `writeback: true` 的条目的写回，并在新凭据集里保留它，只要上述条件仍成立；开机时 sealed 对 binding 与定义一致的写回，优先于 owner 的值使用。写回失败会在后台重试；重试成功前容器重启，该值丢失。
+（keccak256，不加 EIP-191 前缀；sign socket 签不出这种签名。）binding 表示这个值对应的是什么：有 owner 值的条目为 `value:<value_hash>`，登录条目为 `mcp:<服务器 URL、client_id、client_secret_entry、scopes 的 keccak256>`，网页登录为 `browser:<"browser" 加上排序后的各个网站、每个一行的 keccak256>`。只要条目的 binding 不变，写回就一直有效：owner 修改说明、域名、位置、过期时间或 `allow_reveal`，轮换结果和登录都保留；换了新值或换成另一个登录则失效。写回加密时绑定条目的持有人（明文里的 `owner`），换了人打不开。attestor 只接受来自当前启动的容器、该持有人凭据集中带 `writeback: true` 的条目的写回，并在该持有人的新凭据集里保留它，只要上述条件仍成立；开机时 sealed 对 binding 与定义一致的写回，优先于持有人的值使用。来自较早镜像、不带持有人的 `v2` 消息，attestor 仍然接受，记入 owner 的凭据集。写回失败会在后台重试；重试成功前容器重启，该值丢失。
 
 ## 签名密钥
 
@@ -154,7 +157,7 @@ CredentialWriteback.v2:<seal_id>:<name>:<binding>:<boot_id>:<keccak256(ciphertex
 | `sigv4` | `access_key_id`、`region`、`service`、`session_token_entry?` | 请求带 `X-Seal-Sign: <名字>` 时由代理签名；AWS 工具用这个 `access_key_id` 和占位符作为 secret 签过的请求，代理用真值重签（只对条目的域名）。用 aws-sdk-go 签名器的输出做了对照。 |
 | `hmac` | `message`（可用 `{method}` `{path}` `{query}` `{body}` `{timestamp}` `{header:<名字>}`）、`header` 或 `param`、`algorithm`（`sha256`、`sha512`、`sha1`）、`encoding`（`hex`、`base64`）、`prefix`、`timestamp_header` | 请求带 `X-Seal-Sign: <名字>` 时由代理签名。 |
 | `jwt` | `alg`（`RS256`、`ES256`、`HS256`）、`kid`、`claims`、`ttl`（≤ 86400） | 占位符代表用密钥现签的令牌，可用于请求和换 token 模板（如服务账号的 `jwt-bearer` assertion）。填进请求的现签令牌和值一样会被遮盖，并在过期前一直从上链数据和响应中去掉（最近 256 个）。 |
-| `wallet` | — | `POST /credentials/sign`，形状与 sign socket 相同（personal message、EIP-712、交易）；只返回签名。使用记录写明签了什么：交易的链、接收方、金额和函数选择器；typed data 的主类型、domain 名称、链和合约；消息的长度。持有 owner 自己私钥的钱包条目会被跳过：否则 agent 可以以 owner 的身份签名。 |
+| `wallet` | — | `POST /credentials/sign`，形状与 sign socket 相同（personal message、EIP-712、交易）；只返回签名。使用记录写明签了什么：交易的链、接收方、金额和函数选择器；typed data 的主类型、domain 名称、链和合约；消息的长度。持有 owner 自己私钥的钱包条目会被跳过：否则 agent 可以以 owner 的身份签名。持有本次启动 operator 授权所指定 operator 私钥的钱包条目同样跳过，无论授权列出哪些权限。 |
 
 ## MCP 登录
 
@@ -189,31 +192,33 @@ agent 在 MCP 配置中给该服务器加请求头 `Authorization: Bearer [[cred
 
 ## owner 一侧
 
-agent 上的 owner 路由（`/_seal/*`，经 `:8080`）使用 `X-Auth-Message` / `X-Auth-Signature`（链上现任 owner 的 EIP-191 签名），格式为 `<tag>:0x<sealId>:<unix 秒>[:<sha256(body)>]:<audience>`。签名的 `POST` 只接受一次：在有效时间窗内再次发送同一条消息返回 409。每个请求都把签名者记为 owner，所以新 owner 的第一个请求（包括读取）会先清掉前任 owner 的状态，再返回任何内容；owner 查询被更晚开始的查询超越、且结果是另一个人时，请求返回 503。
+agent 上的 owner 路由（`/_seal/*`，经 `:8080`）使用 `X-Auth-Message` / `X-Auth-Signature`（链上现任 owner 的 EIP-191 签名），格式为 `<tag>:0x<sealId>:<unix 秒>[:<sha256(body)>]:<audience>`。签名的 `POST` 只接受一次：在有效时间窗内再次发送同一条消息返回 409。每个请求都把校验时查到的链上 owner 记为 owner，所以新 owner 的第一个请求（包括读取）会先清掉前任 owner 的状态，再返回任何内容；owner 查询被更晚开始的查询超越、且结果是另一个人时，请求返回 503。
+
+**owner 的运行 operator**（`attestor/OPERATORS.zh.md`）在本次启动的 operator 授权列出 `credentials` 时，用自己的钱包签同样的消息和文档：自己凭据集的 EIP-712 签名、`Approval`，以及 tag 为 `0GSealCredentials`、`0GSealCredAudit`、`0GSealCredLogin`、`0GSealCredBrowser`、`0GSealCredDisconnect`、`0GSealCredPending`、`0GSealCredDecide` 的路由（`docs/operator-permissions.json`，`sealed/ARCHITECTURE.zh.md` §7）。它只能操作自己的凭据集：推送和列出自己的条目，读取关于这些条目的使用记录，看到关于这些条目的申请以及 agent 新增条目的申请，只对自己的条目做决定、登录和断开。operator 授权是 `/provision` 交给本次启动的那一份；只在它的签名者仍是链上实时 owner、且未到 `expires_at` 时有效，到期时 sealed 卸下 operator 的凭据集。新的授权意味着新的一次启动，只有这份授权以 `credentials` 指定该 operator 时，才会加载它的凭据集。owner 能看到所有持有人的条目（每条带 `holder`）、所有申请和全部使用记录，只对自己的条目做决定。
 
 | 路由 | Tag | |
 |---|---|---|
-| `GET` / `POST /_seal/credentials` | `0GSealCredentials` | 列出已加载条目和当前用的模型 key（`model`）/ 加载签名凭据集（更旧的版本返回 409 `stale_version`） |
-| `GET /_seal/credentials/pending` | `0GSealCredPending` | 待办：sealed 记录的 `facts` 与 agent 给出的 `reason` 分开展示 |
-| `POST /_seal/credentials/decide` | `0GSealCredDecide` | `{auth_req_id, decision: "once" \| "deny", approval?, signature?}` |
-| `GET /_seal/credentials/audit?after=` | `0GSealCredAudit` | agent 做了什么（代填、换 token、签名、交出、登录、写回），以及凭据集里哪些条目被跳过、原因是什么，不含值。按时间从旧到新，分三份各保留最近 1000 条：代理使用；钱包签名；其余记录（owner 的决定、登录、断开、加载、sealed 自己做的事），所以 agent 能引发的记录不会把 owner 的记录挤掉。从某份里挤出的记录按类（操作、条目、域名、结果）计数，不会不留痕迹地丢掉。agent 可以随意重复的操作（换 token、刷新、写回、失败的签名、预先允许的交出）以及 sealed 自己提供的值（`sealed:` 条目，如框架的推理 key）的成功使用，每类合并为一条记录，带 `count`、`first` 和最近一次的 `ts`；每种操作的每种结果（冒号之前的部分）各有 32 类的额度，再多的只按结果合并计数，所以对一种结果的大量请求只会让这种结果之后的记录变模糊；总数超过 1024 类后，所有操作的新类别都只按结果合并计数。域名和条目名截到有限长度，控制字符和格式字符显示为 `?`，标准 HTTP 方法以外的方法记为 `OTHER`。stop/start 后保留，并记下属于哪个 owner，只为同一个 owner 恢复；启动时读不了的已保存记录原样保留，不会被覆盖 |
-| `POST /_seal/credentials/login` | `0GSealCredLogin` | 发起 MCP 登录，或 owner 在 agent 浏览器里对网页登录的登录；返回 `{authorize_url}`（网页登录为浏览器的待命页） |
-| `POST /_seal/credentials/browser` | `0GSealCredBrowser` | owner 自己浏览器里对网页登录的登录：`{name, value}`，状态加密给 agent（见网页登录）；返回 `GET` 列出的该条目 |
+| `GET` / `POST /_seal/credentials` | `0GSealCredentials` | 列出已加载条目（owner：所有持有人的，每条带 `holder`；operator：自己的）、签名者凭据集的 `version`，以及当前用的模型 key（`model`，带 `holder`；operator 只在它是自己的 key 时看到）/ 加载签名者自己的签名凭据集（其他持有人签的返回 403 `not_your_set`；更旧的版本返回 409 `stale_version`） |
+| `GET /_seal/credentials/pending` | `0GSealCredPending` | 待办：sealed 记录的 `facts` 与 agent 给出的 `reason` 分开展示，并带所涉条目的持有人 `holder`（operator：关于自己条目的申请，以及新增条目的申请） |
+| `POST /_seal/credentials/decide` | `0GSealCredDecide` | `{auth_req_id, decision: "once" \| "deny", approval?, signature?}`；条目持有人以外的人做决定返回 403 `invalid_decision` |
+| `GET /_seal/credentials/audit?after=` | `0GSealCredAudit` | agent 做了什么（代填、换 token、签名、交出、登录、写回），以及凭据集里哪些条目被跳过、原因是什么，不含值；每条记录带它所涉的持有人 `holder`，operator 只能读到自己的记录。按时间从旧到新，分三份各保留最近 1000 条：代理使用；钱包签名；其余记录（owner 的决定、登录、断开、加载、sealed 自己做的事），所以 agent 能引发的记录不会把 owner 的记录挤掉。从某份里挤出的记录按类（操作、条目、域名、结果）计数，不会不留痕迹地丢掉。agent 可以随意重复的操作（换 token、刷新、写回、失败的签名、预先允许的交出）以及 sealed 自己提供的值（`sealed:` 条目，如框架的推理 key）的成功使用，每类合并为一条记录，带 `count`、`first` 和最近一次的 `ts`；每种操作的每种结果（冒号之前的部分）各有 32 类的额度，再多的只按结果合并计数，所以对一种结果的大量请求只会让这种结果之后的记录变模糊；总数超过 1024 类后，所有操作的新类别都只按结果合并计数。域名和条目名截到有限长度，控制字符和格式字符显示为 `?`，标准 HTTP 方法以外的方法记为 `OTHER`。stop/start 后保留，并记下属于哪个 owner，只为同一个 owner 恢复；启动时读不了的已保存记录原样保留，不会被覆盖 |
+| `POST /_seal/credentials/login` | `0GSealCredLogin` | 发起 MCP 登录，或 owner 在 agent 浏览器里对网页登录的登录；返回 `{authorize_url}`（网页登录为浏览器的待命页，只对 owner）；期间条目换了持有人时返回 409 `changed` |
+| `POST /_seal/credentials/browser` | `0GSealCredBrowser` | owner 自己浏览器里对网页登录的登录：`{name, value}`，状态加密给 agent（见网页登录）；返回 `GET` 列出的该条目。只对 owner（其他人返回 404） |
 | `POST /_seal/credentials/disconnect` | `0GSealCredDisconnect` | 结束 MCP 登录：服务器支持时请它作废 token，并丢掉 token（网页登录：忘掉登录状态）；返回 `{revoked, note}`，期间条目变了时返回 409 `{code: "changed", message, revoked, note}` |
 | `GET /_seal/oauth/callback` | 无 | 登录后浏览器的回跳 |
 
-**授权。** "只允许这一次"是链上现任 owner 签的 EIP-712 `Approval(bytes32 sealId,bytes32 bootId,bytes32 authReqId,bytes32 requestDigest,uint64 expiresAt)`（同一个 domain），绑定本次启动、这条申请及其摘要，只能使用一次（SDK 给 1 小时，不超过申请本身的过期时间）。sealed 只对仍在等待的申请接受决定，所以用过之后再次提交的批准会被拒绝。待办保留 72 小时，容器重启后丢失，agent 重新申请即可。新增凭据和登录的申请，通过实际去新增、去登录来应答。不表态即视为不允许。
+**授权。** "只允许这一次"是申请所涉条目的持有人签的 EIP-712 `Approval(bytes32 sealId,bytes32 bootId,bytes32 authReqId,bytes32 requestDigest,uint64 expiresAt)`（同一个 domain），绑定本次启动、这条申请及其摘要，只能使用一次（SDK 给 1 小时，不超过申请本身的过期时间）。sealed 只对仍在等待的申请接受决定，所以用过之后再次提交的批准会被拒绝。待办保留 72 小时，容器重启后丢失，agent 重新申请即可。新增凭据和登录的申请，通过实际去新增、去登录来应答；新增条目的申请还不涉及任何人的条目，owner 或 operator 都可以拒绝。不表态即视为不允许。
 
-**attestor 路由**（owner 消息为 EIP-191；见 `attestor/README.zh.md`）：
+**attestor 路由**（owner 消息为 EIP-191，operator 按 `docs/operator-permissions.json` `attestor_routes` 中的权限签同样的消息；见 `attestor/README.zh.md` 和 `attestor/OPERATORS.zh.md`）：
 
 | 路由 | 消息 | |
 |---|---|---|
-| `GET` / `POST /credentials` | `AgenticID.Credentials.v1:0x<seal>:<ts>:<base version>[:<sha256(body)>]` | 读取 / 比较并交换写入；写入时保留仍在凭据集中、带 `writeback: true` 的条目的写回 |
-| `POST /credentials/writeback` | agentSeal 签名（见上文） | 只接受当前启动的容器 |
-| `GET /credentials/pending` | `AgenticID.CredentialsPending.v1:<owner>:<ts>` | 签名者名下所有 agent 的待办数量 |
-| `GET` / `POST /credentials/notify` | `AgenticID.CredentialsNotify.v1:<owner>:<ts>[:<sha256(body)>]` | owner 的通知地址 |
+| `GET` / `POST /credentials` | `AgenticID.Credentials.v1:0x<seal>:<ts>:<base version>[:<sha256(body)>]` | 读取 / 比较并交换写入签名者自己的凭据集（写入的凭据集必须由请求的签名者签名）；写入时保留仍在凭据集中、带 `writeback: true` 的条目的写回。owner 读取时还会返回 `others`：当前 operator 授权以 `credentials` 指定 operator 时，operator 的凭据集 |
+| `POST /credentials/writeback` | agentSeal 签名（见上文） | `{seal_id, name, holder, writeback}`，只接受当前启动的容器 |
+| `GET /credentials/pending` | `AgenticID.CredentialsPending.v1:<owner>:<ts>` | 签名者名下所有 agent，以及当前 operator 授权以 `credentials` 指定签名者的所有 agent 的待办数量 |
+| `GET` / `POST /credentials/notify` | `AgenticID.CredentialsNotify.v1:<地址>:<ts>[:<sha256(body)>]` | 签名钱包自己的通知地址：owner 的，或 operator 为它运行的 agent 登记的（`attestor/OPERATORS.zh.md`） |
 
-`/provision` 在每次启动时交给容器 `{document, owner_epoch}` 及其写回，用 ECIES 加密给容器。状态上报（`StatusReport.v3`）带待办数量；数量上升时，attestor 给 owner 的地址发邮件（每个 agent 在 `ATTESTOR_NOTIFY_COOLDOWN_SECONDS` 内最多一封），只写明是哪个 agent、有几条，不包含 agent 写的内容。每小时检查一次，在条目 `expires_at` 前一周提醒 owner。
+`/provision` 在每次启动时交给容器 `{document, owner_epoch, others}`，用 ECIES 加密给容器：`document` 是 owner 的凭据集，`others` 是当前 operator 授权以 `credentials` 指定的 operator 的凭据集，各自带写回。状态上报（`StatusReport.v3`）带待办数量，即所有持有人的待办总数；数量上升时，attestor 给 owner 的地址发邮件（每个 agent 在 `ATTESTOR_NOTIFY_COOLDOWN_SECONDS` 内最多一封），只写明是哪个 agent、有几条，不包含 agent 写的内容。每小时检查一次，在 owner 凭据集里的条目到 `expires_at` 前一周提醒 owner。
 
 SDK 为 `ag.credentials`（`sdk/typescript/src/Credentials.ts`）；CLI 为 `0g-agentdna cred`（`docs/cli-reference.zh.md`）。
 
@@ -223,6 +228,7 @@ SDK 为 `ag.credentials`（`sdk/typescript/src/Credentials.ts`）；CLI 为 `0g-
 - **不经过代理的工具。** 不认 `HTTPS_PROXY` 或钉死证书的工具会带着占位符直连目标并失败；可以改用显式形式，或使用交出的值。
 - **普通 API 返回的 token。** 普通 API 调用（不是换 token）返回的 token 原样到达 agent；如果它属于代理遮盖的常见格式，agent 拿到的是 `[[redacted]]`，无法使用，要拿这类 token 需用换 token。
 - **不限制用途。** 在密钥本身的权限范围内，agent 可以做任何事，包括派生新密钥、用签名条目签任意内容。
+- **持有人给的，agent 都用。** agent 使用 operator 的条目和使用 owner 的条目一样，所以驱动 agent 的人（owner、持有 `session` 的 operator）都能让它在条目允许的域名和位置上使用任何条目，并读取允许交出的值；任何持有人都读不到别人其他的值，也改不了别人的条目。operator 应只给权限和额度有限的密钥。
 - **reset 之后的回滚。** sealed 在 stop/start 后拒绝更低的凭据集版本，但 reset 或新建 sandbox 之后，依赖 attestor 提供最新的凭据集。删除密钥时，也要在服务商那边吊销。
 - **所有权纪元来自 attestor。** owner 客户端按 attestor 报告的纪元签名凭据集，sealed 接收推送的凭据集时不检查纪元。编造的更晚纪元一旦被签名并加载，真实的凭据集就会显得更旧：在 agent 上直到 reset，在 owner 的机器上直到删除那条记录。
 - **其他通道。** 非 HTTP 协议需要交出值；网页登录的状态属于 agent 的浏览器（见上文）；响应遮盖是尽力而为。

@@ -29,6 +29,7 @@ type fakeCredentials struct {
 	logins        []string
 	observed      []common.Address
 	pushed        map[string][]byte
+	signers       []common.Address
 }
 
 func (f *fakeCredentials) BeginOwnerLookup() credentials.OwnerLookup {
@@ -39,37 +40,46 @@ func (f *fakeCredentials) ObserveOwnerLookup(_ credentials.OwnerLookup, o common
 	return true
 }
 
-func (f *fakeCredentials) Load(_ context.Context, doc credentials.Document, _ uint64) (*credentials.Opened, error) {
+func (f *fakeCredentials) LoadAs(_ context.Context, doc credentials.Document, _ uint64, pusher common.Address) (*credentials.Opened, error) {
+	f.signers = append(f.signers, pusher)
 	if f.loadErr != nil {
 		return nil, f.loadErr
 	}
 	f.loaded = append(f.loaded, doc)
 	return &credentials.Opened{Set: doc.Set}, nil
 }
-func (f *fakeCredentials) Version() uint64 { return 7 }
-func (f *fakeCredentials) List() []credentials.EntryInfo {
+func (f *fakeCredentials) VersionOf(common.Address) uint64 { return 7 }
+func (f *fakeCredentials) ListFor(viewer common.Address) []credentials.EntryInfo {
+	f.signers = append(f.signers, viewer)
 	return []credentials.EntryInfo{{Name: "github", Source: "owner"}}
 }
-func (f *fakeCredentials) PendingList() []credentials.Pending {
+func (f *fakeCredentials) PendingFor(viewer common.Address) []credentials.Pending {
+	f.signers = append(f.signers, viewer)
 	return []credentials.Pending{{AuthReqID: "0xaa", Op: "reveal", Name: "github"}}
 }
-func (f *fakeCredentials) Decide(_ context.Context, id, decision string, _ *credentials.Approval, _ string) error {
+func (f *fakeCredentials) DecideAs(_ context.Context, viewer common.Address, id, decision string, _ *credentials.Approval, _ string) error {
+	f.signers = append(f.signers, viewer)
 	if f.decideErr != nil {
 		return f.decideErr
 	}
 	f.decided = append(f.decided, id+":"+decision)
 	return nil
 }
-func (f *fakeCredentials) AuditSince(int64) []credentials.AuditRecord { return nil }
+func (f *fakeCredentials) AuditFor(viewer common.Address, _ int64) []credentials.AuditRecord {
+	f.signers = append(f.signers, viewer)
+	return nil
+}
 func (f *fakeCredentials) ModelInUse() credentials.ModelInUse {
 	return credentials.ModelInUse{Source: "none"}
 }
-func (f *fakeCredentials) StartLogin(_ context.Context, name, redirect string) (string, error) {
+func (f *fakeCredentials) StartLoginAs(_ context.Context, viewer common.Address, name, redirect string) (string, error) {
+	f.signers = append(f.signers, viewer)
 	f.loginRedirect = redirect
 	f.logins = append(f.logins, name)
 	return "https://auth.example/authorize?state=s1", nil
 }
-func (f *fakeCredentials) PutBrowserLogin(_ context.Context, name string, sealed []byte) (*credentials.EntryInfo, error) {
+func (f *fakeCredentials) PutBrowserLoginAs(_ context.Context, viewer common.Address, name string, sealed []byte) (*credentials.EntryInfo, error) {
+	f.signers = append(f.signers, viewer)
 	if name != "supabase" {
 		return nil, &credproxy.Error{Status: http.StatusNotFound, Code: "unknown_entry", Message: "no web login named " + name}
 	}
@@ -79,7 +89,8 @@ func (f *fakeCredentials) PutBrowserLogin(_ context.Context, name string, sealed
 	f.pushed[name] = sealed
 	return &credentials.EntryInfo{Name: name, Use: "browser", LoggedInAt: 1794220000, SavedBy: "owner"}, nil
 }
-func (f *fakeCredentials) Disconnect(_ context.Context, name string) (bool, string, error) {
+func (f *fakeCredentials) DisconnectAs(_ context.Context, viewer common.Address, name string) (bool, string, error) {
+	f.signers = append(f.signers, viewer)
 	if name == "moving" {
 		return true, "", credentials.ErrEntryChanged
 	}
