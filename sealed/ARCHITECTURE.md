@@ -855,8 +855,10 @@ later than the request's start and never below 0. While the last successful
 pull is older than 10 minutes, or none has succeeded since boot, a
 record-signed request and a record bearer answer 503
 `{"code":"revocations_stale"}` instead of being checked against revocations
-that may be out of date; the next successful pull lifts it, and the owner's
-own signature and bearer are never affected.
+that may be out of date. Such a request also starts one pull at once, at
+most one every 30 seconds, so the refusal ends with that pull and not with
+the next heartbeat; the next request after a successful pull goes through,
+and the owner's own signature and bearer are never affected.
 
 The sandbox's preview proxy answers CORS: it sits in front of sealed's `:8080`
 and answers every origin and every preflight. sealed adds only
