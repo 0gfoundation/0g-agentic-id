@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
-import { getAddress, recoverMessageAddress } from 'viem';
+import { createWalletClient, getAddress, http, recoverMessageAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { AgentDNA, AgentApi, SESSION_PRESET, checkDelegation, delegationTypedData, parseDelegationRecord } from '../dist/index.js';
 import { buildCtx } from '../dist/context.js';
@@ -29,19 +29,21 @@ async function issued(kind, permissions, agents = [SEAL]) {
   return { record: parseDelegationRecord(raw), signature: await OWNER.signTypedData(delegationTypedData(raw, DOMAIN)) };
 }
 
+async function signedBy(headers, body) {
+  if (headers['x-auth-message']) {
+    return getAddress(await recoverMessageAddress({ message: headers['x-auth-message'], signature: headers['x-auth-signature'] }));
+  }
+  const env = JSON.parse(body).sandbox_envelope;
+  return getAddress(await recoverMessageAddress({ message: Buffer.from(env.signed_message_b64, 'base64').toString('utf8'), signature: env.wallet_signature }));
+}
+
 async function recordRefusal(headers, body, permission, sealId) {
   const b64 = headers['x-delegation-record'];
   const sig = headers['x-delegation-signature'];
-  if (!b64 || !sig) return 'neither owner-signed nor carrying a record';
-  let signer;
-  if (headers['x-auth-message']) {
-    signer = getAddress(await recoverMessageAddress({ message: headers['x-auth-message'], signature: headers['x-auth-signature'] }));
-  } else {
-    const env = JSON.parse(body).sandbox_envelope;
-    signer = getAddress(await recoverMessageAddress({ message: Buffer.from(env.signed_message_b64, 'base64').toString('utf8'), signature: env.wallet_signature }));
-  }
+  if (!!b64 !== !!sig) return 'a record and its signature go together';
+  if (!b64) return (await signedBy(headers, body)) === getAddress(OWNER.address) ? null : 'neither owner-signed nor carrying a record';
   const record = parseDelegationRecord(JSON.parse(Buffer.from(b64, 'base64').toString('utf8')));
-  const verdict = await checkDelegation(record, sig, DOMAIN, signer, sealId ?? record.agents[0] ?? `0x${'00'.repeat(32)}`, AGENT_SEAL.address, OWNER.address, 0, permission, Math.floor(Date.now() / 1000), () => false);
+  const verdict = await checkDelegation(record, sig, DOMAIN, await signedBy(headers, body), sealId ?? record.agents[0] ?? `0x${'00'.repeat(32)}`, AGENT_SEAL.address, OWNER.address, 0, permission, Math.floor(Date.now() / 1000), () => false);
   return verdict.allow ? null : verdict.refusal;
 }
 
@@ -286,6 +288,66 @@ test('reset and retry are never allowed under a record: refused before any reque
     await assert.rejects(ag.agent.reset(SEAL), missing('recreate', 'reset'));
     await assert.rejects(ag.agent.retry(SEAL), missing('retry', 'retry'));
     assert.equal(s.seen.length, before);
+  } finally {
+    s.server.close();
+  }
+});
+
+test('a login beside a walletClient that has no account: the holder signs, the record rides the request and its limits hold', async () => {
+  const s = await mockAttestor();
+  try {
+    const login = await issued('operator', ['status']);
+    const ag = new AgentDNA({
+      attestorUrl: `http://127.0.0.1:${s.port}`, addresses: ADDRESSES,
+      walletClient: createWalletClient({ transport: http('http://127.0.0.1:1') }),
+      delegation: { record: login.record, signature: login.signature, holderKey: HOLDER_KEY },
+    });
+    assert.deepEqual((await ag.agent.listMyDeployments()).map((r) => r.sealId), [SEAL]);
+    const list = s.seen.find((r) => r.url.startsWith('/deployments?owner='));
+    assert.equal(await signedBy(list.headers, list.body), getAddress(HOLDER.address));
+    assert.ok(list.headers['x-delegation-record'] && list.headers['x-delegation-signature'], 'the record rides the request');
+  } finally {
+    s.server.close();
+  }
+});
+
+test('the owner\'s wallet beside a login signs reset, retry and listMyDeployments itself: no record, no record limits', async () => {
+  const s = await mockAttestor();
+  try {
+    const login = await issued('operator', ['status']);
+    const ag = new AgentDNA({
+      attestorUrl: `http://127.0.0.1:${s.port}`, addresses: ADDRESSES,
+      walletClient: createWalletClient({ account: OWNER, transport: http('http://127.0.0.1:1') }),
+      delegation: { record: login.record, signature: login.signature, holderKey: HOLDER_KEY },
+    });
+    await ag.agent.reset(SEAL);
+    await ag.agent.retry(SEAL);
+    for (const path of ['/reset', '/retry']) {
+      const call = s.seen.find((r) => r.url === path);
+      assert.ok(call, `${path} posted`);
+      assert.equal(await signedBy(call.headers, call.body), getAddress(OWNER.address), `${path} is signed by the owner's wallet`);
+      assert.equal(call.headers['x-delegation-record'], undefined, `${path} carries no record`);
+    }
+    assert.deepEqual((await ag.agent.listMyDeployments()).map((r) => r.sealId), [SEAL, OTHER_SEAL]);
+    const list = s.seen.find((r) => r.url.startsWith('/deployments?owner='));
+    assert.equal(await signedBy(list.headers, list.body), getAddress(OWNER.address));
+    assert.equal(list.headers['x-delegation-record'], undefined);
+  } finally {
+    s.server.close();
+  }
+});
+
+test('a login alone is as before: reset is refused for want of the recreate permission and my agents stay the record\'s', async () => {
+  const s = await mockAttestor();
+  try {
+    const ag = agAt(s.port, await issued('operator', ['status']));
+    const before = s.seen.length;
+    await assert.rejects(ag.agent.reset(SEAL), missing('recreate', 'reset'));
+    assert.equal(s.seen.length, before);
+    assert.deepEqual((await ag.agent.listMyDeployments()).map((r) => r.sealId), [SEAL]);
+    const list = s.seen.find((r) => r.url.startsWith('/deployments?owner='));
+    assert.equal(await signedBy(list.headers, list.body), getAddress(HOLDER.address));
+    assert.ok(list.headers['x-delegation-record'] && list.headers['x-delegation-signature']);
   } finally {
     s.server.close();
   }
