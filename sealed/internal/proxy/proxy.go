@@ -142,6 +142,10 @@ type Server struct {
 	delegationBearers   map[string]delegationBearer
 	delegationBearerSeq uint64
 
+	delegationHoldMu   sync.Mutex
+	delegationHolds    map[uint64]delegationHold
+	delegationHoldNext uint64
+
 	ownerSince      int64
 	ownerSinceKnown bool
 
@@ -310,9 +314,11 @@ func (s *Server) translateBearerAs(r *http.Request) (ok, stale bool) {
 		s.pullDelegationsForStaleRequest()
 		return false, true
 	}
-	if s.delegationBearerRecord(r.Context(), strings.TrimSpace(token)) == nil {
+	record := s.delegationBearerRecord(r.Context(), strings.TrimSpace(token))
+	if record == nil {
 		return false, false
 	}
+	s.holdDelegationRequest(r, record)
 	own = s.adapterOwnerToken(r.Context())
 	if own == "" {
 		return false, false

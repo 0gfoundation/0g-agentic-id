@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -215,6 +216,62 @@ func (s *Server) delegationBearerRecord(ctx context.Context, token string) *dele
 		return nil
 	}
 	return &delegation.Record{ID: b.recordID, Kind: b.kind, IssuedAt: b.issuedAt, ExpiresAt: b.expiresAt}
+}
+
+var errDelegationEnded = errors.New("the delegation record ended")
+
+type delegationHold struct {
+	bearer delegationBearer
+	cancel context.CancelCauseFunc
+	timer  *time.Timer
+}
+
+func (s *Server) holdDelegationRequest(r *http.Request, record *delegation.Record) {
+	parent := r.Context()
+	ctx, cancel := context.WithCancelCause(parent)
+	ownerSince := s.ownerSinceAtBoot()
+	s.delegationHoldMu.Lock()
+	if s.delegationHolds == nil {
+		s.delegationHolds = map[uint64]delegationHold{}
+	}
+	s.delegationHoldNext++
+	id := s.delegationHoldNext
+	hold := delegationHold{
+		bearer: delegationBearer{recordID: record.ID, kind: record.Kind, issuedAt: record.IssuedAt, expiresAt: record.ExpiresAt, ownerSince: ownerSince},
+		cancel: cancel,
+	}
+	if record.ExpiresAt != 0 {
+		hold.timer = time.AfterFunc(time.Until(time.Unix(record.ExpiresAt, 0)), func() { cancel(errDelegationEnded) })
+	}
+	s.delegationHolds[id] = hold
+	s.delegationHoldMu.Unlock()
+	context.AfterFunc(parent, func() { s.releaseDelegationHold(id) })
+	*r = *r.WithContext(ctx)
+}
+
+func (s *Server) releaseDelegationHold(id uint64) {
+	s.delegationHoldMu.Lock()
+	hold, held := s.delegationHolds[id]
+	delete(s.delegationHolds, id)
+	s.delegationHoldMu.Unlock()
+	if held && hold.timer != nil {
+		hold.timer.Stop()
+	}
+}
+
+func (s *Server) endDelegationHolds() {
+	now := time.Now().Unix()
+	var ended []context.CancelCauseFunc
+	s.delegationHoldMu.Lock()
+	for _, hold := range s.delegationHolds {
+		if !s.delegationBearerLive(now, hold.bearer) {
+			ended = append(ended, hold.cancel)
+		}
+	}
+	s.delegationHoldMu.Unlock()
+	for _, cancel := range ended {
+		cancel(errDelegationEnded)
+	}
 }
 
 func (s *Server) adapterOwnerToken(ctx context.Context) string {

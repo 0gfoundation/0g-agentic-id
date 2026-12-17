@@ -222,6 +222,7 @@ func (s *Server) RefreshDelegationState(ctx context.Context, attestorURL string)
 		logger.Logf("revocations: persist failed: %v", err)
 	}
 	rs.pulled(time.Now())
+	s.endDelegationHolds()
 	logger.Logf("revocations: %d revoked id(s), session cutoff %d, next pull since %d", len(answer.RevokedIDs), answer.SessionCutoff, next)
 }
 
