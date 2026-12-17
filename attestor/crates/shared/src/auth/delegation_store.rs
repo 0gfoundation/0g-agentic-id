@@ -1078,7 +1078,7 @@ mod tests {
             pk.sort();
             assert_eq!(pk, vec!["id".to_string(), "owner".to_string()]);
             let first_boot_oid: i64 = sqlx::query_scalar(
-                "SELECT c.oid FROM pg_constraint c WHERE c.conrelid = 'delegation_records'::regclass AND c.contype = 'p'",
+                "SELECT c.oid::bigint FROM pg_constraint c WHERE c.conrelid = 'delegation_records'::regclass AND c.contype = 'p'",
             )
             .fetch_one(&pool)
             .await
@@ -1087,7 +1087,7 @@ mod tests {
             crate::repo::connect(&db_url).await.unwrap();
             let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
             let second_boot_oid: i64 = sqlx::query_scalar(
-                "SELECT c.oid FROM pg_constraint c WHERE c.conrelid = 'delegation_records'::regclass AND c.contype = 'p'",
+                "SELECT c.oid::bigint FROM pg_constraint c WHERE c.conrelid = 'delegation_records'::regclass AND c.contype = 'p'",
             )
             .fetch_one(&pool)
             .await

@@ -456,7 +456,7 @@ BEGIN
       FROM pg_index i
       JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey)
      WHERE i.indrelid = 'delegation_records'::regclass AND i.indisprimary;
-    IF pk_cols IS DISTINCT FROM ARRAY['owner', 'id'] THEN
+    IF pk_cols IS DISTINCT FROM ARRAY['id', 'owner'] THEN
         ALTER TABLE delegation_records DROP CONSTRAINT IF EXISTS delegation_records_pkey;
         ALTER TABLE delegation_records ADD PRIMARY KEY (owner, id);
     END IF;
