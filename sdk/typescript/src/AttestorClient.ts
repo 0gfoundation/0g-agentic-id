@@ -18,6 +18,12 @@ import {
 } from './Delegations';
 import type { StoredLogin } from './DelegationLogin';
 import { requireWallet, requireRequestSigner, type Ctx, type AttestorPublicConfig } from './context';
+import {
+  sandboxCanonical,
+  SandboxGrantUnavailableError,
+  SandboxGrantMissingError,
+  type SandboxGrantStatus,
+} from './SandboxGrant';
 import { listInferenceProviders, ProviderRegistryClient, routeHash, registrySigningMessage, acceptedRegistryDigest, validateProvider, type InferenceProvider, type ProviderRegistrySnapshot } from './Providers';
 import { SDK_VERSION } from './constants';
 import {
@@ -458,21 +464,59 @@ export class AttestorClient {
     // between payload and resource_id (alphabetical), omitted when unknown —
     // the omitted form keeps the legacy byte layout.
     const provider = await this.resolveProviderAddr();
-    const canonical = JSON.stringify({
-      action,
-      ...(agenticBinding ? { agentic_id: agenticBinding } : {}),
-      expires_at: Math.floor(Date.now() / 1000) + ttlSec,
-      nonce: randHex(16),
-      payload,
-      ...(provider ? { provider } : {}),
-      resource_id: resourceId,
-    });
+    const canonical = sandboxCanonical({ action, resourceId, payload, provider, ttlSec, agenticBinding });
     const signature = await walletClient.signMessage({ account, message: canonical });
     return {
       wallet_address: account.address,
       signed_message_b64: b64encode(canonical),
       wallet_signature: signature,
     };
+  }
+
+  async sandboxGrantStatus(owner: Address): Promise<SandboxGrantStatus> {
+    if (!isAddress(owner)) throw new Error('sandboxGrantStatus: owner must be an address');
+    const res = await fetch(`${this.baseUrl()}/sandbox-grant?owner=${getAddress(owner)}`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw httpRefusal('/sandbox-grant', res.status, await res.text().catch(() => ''));
+    return await res.json() as SandboxGrantStatus;
+  }
+
+  private async requireSandboxGrantee(): Promise<string> {
+    const grantee = (await this.attestorConfig({ fresh: true })).sandbox_grantee;
+    if (!grantee || !isAddress(grantee)) throw new SandboxGrantUnavailableError();
+    return grantee;
+  }
+
+  async allowSandboxGrant(opts: { actions?: ('start' | 'stop')[]; validUntil?: number } = {}): Promise<void> {
+    if (this.ctx.delegation) throw new Error("a sandbox grant is signed by the owner's wallet");
+    const grantee = await this.requireSandboxGrantee();
+    const envelope = await this.signEnvelope(
+      'grant',
+      grantee,
+      { actions: opts.actions ?? ['start', 'stop'], valid_until: opts.validUntil ?? 0 },
+      180,
+    );
+    const res = await fetch(`${this.baseUrl()}/sandbox-grant`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sandbox_envelope: envelope }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw httpRefusal('/sandbox-grant', res.status, await res.text().catch(() => ''));
+  }
+
+  async revokeSandboxGrant(): Promise<void> {
+    if (this.ctx.delegation) throw new Error("a sandbox grant is signed by the owner's wallet");
+    const grantee = await this.requireSandboxGrantee();
+    const envelope = await this.signEnvelope('revoke-grant', grantee, {}, 180);
+    const res = await fetch(`${this.baseUrl()}/sandbox-grant`, {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sandbox_envelope: envelope }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw httpRefusal('/sandbox-grant', res.status, await res.text().catch(() => ''));
   }
 
   /** Public routing metadata; runtime requests are independently authorized by the attestor. */
@@ -1447,6 +1491,10 @@ export class AttestorClient {
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
+      if (res.status === 409 && text.startsWith('sandbox_grant_missing')) {
+        const grantee = (await this.attestorConfig()).sandbox_grantee ?? '';
+        throw new SandboxGrantMissingError(grantee, op, text);
+      }
       throw httpRefusal(path, res.status, text);
     }
   }

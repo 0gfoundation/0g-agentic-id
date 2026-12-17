@@ -106,7 +106,8 @@ function eip1193(signLog) {
       signLog.push(args);
       if (args.method === 'eth_requestAccounts') return [OWNER.address];
       assert.equal(args.method, 'personal_sign');
-      return OWNER.signMessage({ message: args.params[0] });
+      const text = Buffer.from(String(args.params[0]).slice(2), 'hex').toString('utf8');
+      return OWNER.signMessage({ message: text });
     },
   };
 }
@@ -242,7 +243,7 @@ test('allow surfaces a non-2xx POST as an httpRefusal', async () => {
 test('ensureSandboxGrant: a covering grant prompts nothing', async () => {
   await withMock({ grant: { owner: OWNER.address, grantee: GRANTEE, actions: ['start', 'stop'], valid_until: 0, created_at: FIXED_NOW } }, async (s) => {
     const signLog = [];
-    const out = await ensureSandboxGrant({ attestorUrl: `http://127.0.0.1:${s.port}`, provider: eip1193(signLog) });
+    const out = await ensureSandboxGrant({ attestorUrl: `http://127.0.0.1:${s.port}`, owner: OWNER.address, provider: eip1193(signLog) });
     assert.deepEqual(out, { grantee: GRANTEE, prompted: false });
     assert.equal(signLog.length, 0, 'the wallet was touched');
   });
@@ -254,7 +255,7 @@ test('ensureSandboxGrant: a grant expiring within 60 s is renewed', async () => 
     const signLog = [];
     const out = await ensureSandboxGrant({ attestorUrl: `http://127.0.0.1:${s.port}`, provider: eip1193(signLog) });
     assert.equal(out.prompted, true);
-    assert.equal(signLog.length, 1);
+    assert.equal(signLog.filter((r) => r.method === 'personal_sign').length, 1);
   });
 });
 
@@ -264,7 +265,7 @@ test('ensureSandboxGrant: a stop-only grant does not cover start', async () => {
     const signLog = [];
     const out = await ensureSandboxGrant({ attestorUrl: `http://127.0.0.1:${s.port}`, provider: eip1193(signLog) });
     assert.equal(out.prompted, true);
-    assert.equal(signLog.length, 1);
+    assert.equal(signLog.filter((r) => r.method === 'personal_sign').length, 1);
   });
 });
 
@@ -273,13 +274,14 @@ test('ensureSandboxGrant: no grant → one personal_sign of the canonical messag
     const signLog = [];
     const out = await ensureSandboxGrant({ attestorUrl: `http://127.0.0.1:${s.port}`, provider: eip1193(signLog) });
     assert.deepEqual(out, { grantee: GRANTEE, prompted: true });
-    assert.equal(signLog.length, 1);
-    assert.equal(signLog[0].method, 'personal_sign');
+    const signs = signLog.filter((r) => r.method === 'personal_sign');
+    assert.equal(signs.length, 1);
+    assert.equal(signLog.filter((r) => r.method === 'eth_requestAccounts').length, 1);
     const post = s.seen.find((r) => r.method === 'POST' && r.url === '/sandbox-grant');
     assert.ok(post);
     const env = post.body.sandbox_envelope;
     const message = Buffer.from(env.signed_message_b64, 'base64').toString('utf8');
-    assert.equal(signLog[0].params[0], toHex(message));
+    assert.equal(signs[0].params[0], toHex(message));
     const decoded = JSON.parse(message);
     assert.equal(decoded.action, 'grant');
     assert.equal(decoded.resource_id, GRANTEE);
@@ -303,7 +305,7 @@ test('ensureSandboxGrant: a walletClient signs once with signMessage', async () 
     const out = await ensureSandboxGrant({ attestorUrl: `http://127.0.0.1:${s.port}`, walletClient });
     assert.equal(out.prompted, true);
     assert.equal(signLog.length, 1);
-    assert.equal(signLog[0].account.address, OWNER.address);
+    assert.equal(signLog[0].account, OWNER.address);
     const post = s.seen.find((r) => r.method === 'POST' && r.url === '/sandbox-grant');
     const message = Buffer.from(post.body.sandbox_envelope.signed_message_b64, 'base64').toString('utf8');
     assert.equal(signLog[0].message, message);
@@ -348,7 +350,7 @@ test('ensureSandboxGrant: a refused POST names the status and body', async () =>
   });
   try {
     await assert.rejects(
-      ensureSandboxGrant({ attestorUrl: `http://127.0.0.1:${s.port}`, owner: OWNER.address }),
+      ensureSandboxGrant({ attestorUrl: `http://127.0.0.1:${s.port}`, owner: OWNER.address, provider: eip1193([]) }),
       /400.*the provider refused the envelope/s,
     );
   } finally {
