@@ -97,6 +97,7 @@ export interface AttestorPublicConfig {
   sandbox_endpoint?: string;
   sandbox_provider_addr?: `0x${string}`;
   sandbox_serving_addr?: `0x${string}`;
+  sandbox_grantee?: string | null;
   /** Default sealed image when a framework declares none. */
   sandbox_snapshot?: string;
   /** Selectable frameworks + the sealed image each needs (`image` omitted →

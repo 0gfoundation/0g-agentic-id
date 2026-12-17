@@ -32,6 +32,16 @@ export type { ContainerStatus, DeployAccepted, WaitLevel, ModelKeyLifecycleOpts 
 export { fetchReleases, releaseNoticeOf, agentMigrationOf } from './Releases';
 export type { ReleaseNotice, ReleaseMigration, AgentMigration, MigrationState } from './Releases';
 export { makeAgentClient } from './AgentClient';
+export {
+  sandboxCanonical,
+  ensureSandboxGrant,
+  SandboxGrantUnavailableError,
+  SandboxGrantMissingError,
+} from './SandboxGrant';
+export type {
+  SandboxGrantInfo, SandboxGrantStatus, SandboxCanonicalInput,
+  EnsureSandboxGrantOptions, EnsureSandboxGrantResult,
+} from './SandboxGrant';
 export type {
   AgentClient, AgentServiceEntry, AgentRoute, ChatMessage, ChatCompletion, AgentTask,
   AgentActivityInfo, AgentActivityStop, AgentActivityDetail, AgentStep, AgentStepText, AgentStepToolCall, AgentTurnSteps, AgentCommandOutput, HarnessTaskSteps, SkillProposal, SkillProposalState, SkillProposalSummary, AgentTaskInfo, AgentTaskStop, AgentInbox, AgentInboxMessage, AgentSchedule, AgentEvent,
