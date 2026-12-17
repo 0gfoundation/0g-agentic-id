@@ -99,7 +99,9 @@ func vectorDelegationServer(t *testing.T, v *delegationVectors) (*Server, string
 	sealID := strings.TrimPrefix(v.Agents.InScope, "0x")
 	ag.Set(crypto.FromECDSA(priv), "http://127.0.0.1:1", sealID, v.Keys.Owner.Hex(), "30",
 		"0x"+strings.Repeat("11", 32), delegationChainID, v.Domain.VerifyingContract.Hex(), "")
-	return New(ag, ""), sealID
+	s := New(ag, "")
+	freshRevocations(t, s)
+	return s, sealID
 }
 
 func vectorDelegationRequest(t *testing.T, tag, sealID string, holder *ecdsa.PrivateKey, record json.RawMessage, signature string) *http.Request {
@@ -242,6 +244,7 @@ func TestDelegationVectorEveryCaseThroughTheRoute(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.SetDelegationState(state)
+			s.revocationsForDelegation().pulled(time.Now())
 			s.SetOwnerSince(c.OwnerSince)
 			tag := tagAskingFor(t, c.Permission)
 			permission, _ := delegation.TagPermission(tag)

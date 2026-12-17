@@ -113,7 +113,9 @@ func delegationServer(t *testing.T, owner string) (*Server, string) {
 	ag := state.New()
 	sealID := strings.Repeat("ab", 32)
 	ag.Set(crypto.FromECDSA(priv), "http://127.0.0.1:1", sealID, owner, "30", "0x"+strings.Repeat("11", 32), delegationChainID, delegationContract.Hex(), "")
-	return New(ag, ""), sealID
+	s := New(ag, "")
+	freshRevocations(t, s)
+	return s, sealID
 }
 
 func (k *delegationKeys) delegationRequest(tag, sealID string, sign func(msg string) string) *http.Request {

@@ -56,6 +56,9 @@ func (s *Server) delegationRevoked(r *delegation.Record) bool {
 	return rs.blocked(r.ID.Hex(), r.Kind, r.IssuedAt)
 }
 func (s *Server) verifyDelegation(w http.ResponseWriter, r *http.Request, tag, sealID, owner string, signer common.Address, now int64) (signedBy, bool) {
+	if s.refuseStaleDelegations(w) {
+		return signedBy{}, false
+	}
 	permission, delegable := delegation.TagPermission(tag)
 	if !delegable {
 		http.Error(w, "this route does not accept a delegation record", http.StatusForbidden)
@@ -146,6 +149,13 @@ func (s *Server) mintDelegationBearer(record *delegation.Record, owner string, n
 	}
 	s.delegationBearerMu.Unlock()
 	return token
+}
+
+func (s *Server) delegationBearerHeld(token string) bool {
+	s.delegationBearerMu.Lock()
+	defer s.delegationBearerMu.Unlock()
+	_, ok := s.delegationBearers[token]
+	return ok
 }
 
 func (s *Server) delegationBearerRecord(ctx context.Context, token string) *delegation.Record {

@@ -279,27 +279,38 @@ func (s *Server) matchFrameworkRoute(path string) (framework.Route, bool) {
 // (framework.BearerTranslator). It reports false when r does not carry the
 // owner's token; other adapters' requests pass unchanged.
 func (s *Server) translateBearer(r *http.Request) bool {
-	bt, ok := s.getAdapter().(framework.BearerTranslator)
-	if !ok {
-		return true
+	ok, _ := s.translateBearerAs(r)
+	return ok
+}
+
+func (s *Server) translateBearerAs(r *http.Request) (ok, stale bool) {
+	bt, isTranslator := s.getAdapter().(framework.BearerTranslator)
+	if !isTranslator {
+		return true, false
 	}
 	token, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !found {
-		return false
+		return false, false
 	}
-	if s.delegationBearerRecord(r.Context(), strings.TrimSpace(token)) != nil {
+	if s.delegationBearerHeld(strings.TrimSpace(token)) {
+		if s.delegationsStale() {
+			return false, true
+		}
+		if s.delegationBearerRecord(r.Context(), strings.TrimSpace(token)) == nil {
+			return false, false
+		}
 		own := s.adapterOwnerToken(r.Context())
 		if own == "" {
-			return false
+			return false, false
 		}
 		token = own
 	}
 	own, ok := bt.TranslateBearer(strings.TrimSpace(token))
 	if !ok {
-		return false
+		return false, false
 	}
 	r.Header.Set("Authorization", "Bearer "+own)
-	return true
+	return true, false
 }
 
 // frameworkRoutesForHello maps the declared routes to the public /hello wire
@@ -883,9 +894,16 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if rt.Auth == "bearer" && r.Method != http.MethodOptions && !s.translateBearer(r) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
+		if rt.Auth == "bearer" && r.Method != http.MethodOptions {
+			ok, stale := s.translateBearerAs(r)
+			if stale {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "revocations_stale"})
+				return
+			}
+			if !ok {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
 		}
 		// A route may pin its own loopback backend (a framework whose
 		// surfaces are separate processes/ports); empty keeps the single

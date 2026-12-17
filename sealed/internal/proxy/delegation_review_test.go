@@ -96,6 +96,7 @@ func TestRevokedBearerDroppedOnMint(t *testing.T) {
 	s, sealID := delegationServer(t, k.owner)
 	s.adapter = authBridgeAdapter{}
 	s.revocations = newRevocationState("")
+	s.revocations.pulled(time.Now())
 	first := mintedBearer(t, k, s, sealID)
 
 	if err := s.revocations.merge([]string{k.recordID}, 0, time.Now().Unix()); err != nil {
