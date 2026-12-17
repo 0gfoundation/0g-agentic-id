@@ -277,6 +277,8 @@ NFT owner 可以给已铸造的 agent 指定一名运行时 operator（一份签
 | `POST /credentials` | 存入新的凭据集。EIP-712 `CredentialSet` 必须由 agent 的属主签署——其他钱包签的凭据集一律 `403 owner_signature_required`，即使请求带着有效的记录。按版本号比较并交换（409 带 `version`、`owner_epoch`）；新凭据集里仍带 `writeback: true` 的条目，其写回一并保留 | owner 对 `AgenticID.Credentials.v1:0x<sealId>:<ts>:<base version>:<请求体 sha256>` 的 EIP-191 签名，校验到**链上实时 owner**；mint 之前校验到部署记录里的 owner；或含 `credentials` 的 `session` 记录持有者对同一消息的签名 |
 | `GET /credentials/pending` | 签名者名下每个 agent 的凭据待办数量（逐个校验链上实时 owner）；含 `credentials` 的 `session` 记录读到同样的数量 | owner 对 `AgenticID.CredentialsPending.v1:<owner>:<ts>` 的 EIP-191 签名；`session` 记录的持有者签同一消息并附带记录头 |
 | `GET` / `POST /credentials/notify` | owner 读取或设置（`{"email": … \| null}`）自己的通知地址，何时发信见 [owner 通知](#owner-通知)；响应说明这个 attestor 是否发邮件 | owner 对 `AgenticID.CredentialsNotify.v1:<owner>:<ts>[:<请求体 sha256>]` 的 EIP-191 签名；GET 接受含 `status` 的 `session` 记录（附带记录头）；POST 只由 owner 亲签 |
+| `GET` / `POST` / `DELETE /sandbox-grant` | 属主的 sandbox provider 授权，转发给 provider。`GET ?owner=` 为公开查询（grantee 与当前授权）。`POST` 收 `{"sandbox_envelope": …, "body": "…"}`，`DELETE` 收 `{"sandbox_envelope": …}`；两个 envelope 都按请求绑定——`action` 为 `POST:/api/grants` / `DELETE:/api/grants/<grantee>`，`body_sha256` 为被转发请求体的哈希（delete 为零字节），`provider` 指明目的地——旧式动词 action 答复 400 `request_binding_required`。attestor 以自身 app 身份签名的每个 sandbox 调用（记录授权的启停、管理删除及其他 `HttpSandbox` 调用）同样按请求绑定：`METHOD:path[?query]` 加请求体哈希 | 属主的 EIP-191 签名 envelope |
+
 | `POST /probe` | 同步探活：失联容器 flip 到 `Failed`；sandbox 仍保留但没在跑的 flip 到 `Stopped`（可 Resume）| 无 |
 
 ### 容器对接（agent runtime → attestor）
