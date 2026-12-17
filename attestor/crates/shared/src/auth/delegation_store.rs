@@ -78,11 +78,15 @@ pub trait DelegationRepo: Send + Sync {
         holder: Address,
         seal_id: B256,
     ) -> anyhow::Result<Vec<SeenDelegation>>;
-    async fn revoke(&self, id: B256, at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()>;
+    async fn revoke(&self, id: B256, owner: Address, at: chrono::DateTime<chrono::Utc>)
+        -> anyhow::Result<()>;
+    async fn revoke_sessions_of(&self, owner: Address, at: chrono::DateTime<chrono::Utc>)
+        -> anyhow::Result<()>;
     async fn session_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>>;
     async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()>;
     async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>>;
     async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()>;
+    async fn count_active(&self, owner: Address, now: i64) -> anyhow::Result<usize>;
     async fn is_revoked(
         &self,
         owner: Address,
@@ -218,16 +222,36 @@ impl DelegationRepo for PostgresDelegationRepo {
         rows.iter().map(seen_from_row).collect()
     }
 
-    async fn revoke(&self, id: B256, at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()> {
+    async fn revoke(&self, id: B256, owner: Address, at: chrono::DateTime<chrono::Utc>)
+        -> anyhow::Result<()> {
+        let owner = format!("{owner:#x}");
         sqlx::query(
             "INSERT INTO delegation_records
                (id, owner, holder, kind, agents, permissions, issued_at, expires_at,
                 signature, first_seen, last_seen, revoked, revoked_at)
-             VALUES ($1,'0','0','unknown','{}','{}',0,0,'', $2, $2, true, $2)
+             VALUES ($1,$2,'0','unknown','{}','{}',0,0,'', $3, $3, true, $3)
              ON CONFLICT (id) DO UPDATE
-               SET revoked = true, revoked_at = $2",
+                SET revoked = true, revoked_at = $3",
         )
         .bind(id.0.as_slice())
+        .bind(&owner)
+        .bind(at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn revoke_sessions_of(
+        &self,
+        owner: Address,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE delegation_records
+             SET revoked = true, revoked_at = $2
+             WHERE owner = $1 AND kind = 'session' AND NOT revoked",
+        )
+        .bind(format!("{:#x}", owner))
         .bind(at)
         .execute(&self.pool)
         .await?;
@@ -277,6 +301,19 @@ impl DelegationRepo for PostgresDelegationRepo {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn count_active(&self, owner: Address, now: i64) -> anyhow::Result<usize> {
+        let count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM delegation_records
+             WHERE owner = $1 AND NOT revoked
+               AND (expires_at = 0 OR expires_at > $2)",
+        )
+        .bind(format!("{:#x}", owner))
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
     async fn is_revoked(
@@ -437,7 +474,8 @@ impl DelegationRepo for InMemoryDelegationRepo {
             .collect())
     }
 
-    async fn revoke(&self, id: B256, at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()> {
+    async fn revoke(&self, id: B256, owner: Address, at: chrono::DateTime<chrono::Utc>)
+        -> anyhow::Result<()> {
         let mut rows = self.rows.lock().unwrap();
         match rows.get_mut(&id) {
             Some(row) => {
@@ -448,7 +486,7 @@ impl DelegationRepo for InMemoryDelegationRepo {
                 rows.insert(
                     id,
                     SeenDelegation {
-                        owner: alloy::primitives::Address::ZERO,
+                        owner,
                         holder: alloy::primitives::Address::ZERO,
                         kind: "unknown".into(),
                         agents: vec![],
@@ -463,6 +501,21 @@ impl DelegationRepo for InMemoryDelegationRepo {
                         revoked_at: Some(at),
                     },
                 );
+            }
+        }
+        Ok(())
+    }
+
+    async fn revoke_sessions_of(
+        &self,
+        owner: Address,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        let mut rows = self.rows.lock().unwrap();
+        for row in rows.values_mut() {
+            if row.owner == owner && !row.revoked && row.kind == KIND_SESSION {
+                row.revoked = true;
+                row.revoked_at = Some(at);
             }
         }
         Ok(())
@@ -492,6 +545,18 @@ impl DelegationRepo for InMemoryDelegationRepo {
             .unwrap()
             .insert(owner, ts);
         Ok(())
+    }
+
+    async fn count_active(&self, owner: Address, now: i64) -> anyhow::Result<usize> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|row| {
+                row.owner == owner && !row.revoked && (row.expires_at == 0 || row.expires_at > now)
+            })
+            .count())
     }
 
     async fn is_revoked(
@@ -595,7 +660,7 @@ mod tests {
         let repo = fresh().await;
         let seal = B256::repeat_byte(3);
         let session_id = B256::from([1u8; 32]);
-        repo.revoke(session_id, Utc::now()).await.unwrap();
+        repo.revoke(session_id, Address::repeat_byte(1), Utc::now()).await.unwrap();
         assert!(
             repo.get(session_id).await.unwrap().unwrap().revoked,
             "revoking a seen record marks it"
@@ -609,7 +674,7 @@ mod tests {
             2,
             "the agent-listed operator record and the all-agents session record both match"
         );
-        repo.revoke(B256::from([9u8; 32]), Utc::now())
+        repo.revoke(B256::from([9u8; 32]), Address::repeat_byte(1), Utc::now())
             .await
             .unwrap();
         assert_eq!(
@@ -617,8 +682,8 @@ mod tests {
                 .await
                 .unwrap()
                 .len(),
-            2,
-            "revoking an unseen id stores a tombstone without listing it"
+            3,
+            "an unseen id is revoked under the signing owner and so listed with their records"
         );
         assert!(
             repo.get(B256::from([9u8; 32]))
@@ -682,7 +747,7 @@ mod tests {
     async fn revocations_are_reported_since_a_time() {
         let repo = fresh().await;
         let owner = Address::repeat_byte(1);
-        repo.revoke(B256::from([1u8; 32]), Utc::now())
+        repo.revoke(B256::from([1u8; 32]), Address::repeat_byte(1), Utc::now())
             .await
             .unwrap();
         let (ids, cutoff) = repo.revocations(owner, 0).await.unwrap();

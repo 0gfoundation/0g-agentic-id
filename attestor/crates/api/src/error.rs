@@ -89,6 +89,19 @@ impl ApiError {
         }
     }
 
+    pub fn with_code(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: msg.into(),
+            details: None,
+        }
+    }
+
+    pub fn too_many(code: &'static str, msg: impl Into<String>) -> Self {
+        Self::with_code(StatusCode::TOO_MANY_REQUESTS, code, msg)
+    }
+
     pub fn unavailable(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,

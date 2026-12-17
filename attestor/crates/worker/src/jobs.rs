@@ -9204,7 +9204,7 @@ mod tests {
             .unwrap();
         t.ctx
             .delegations
-            .revoke(record.id, Utc::now())
+            .revoke(record.id, Address::repeat_byte(1), Utc::now())
             .await
             .unwrap();
         let err = run(

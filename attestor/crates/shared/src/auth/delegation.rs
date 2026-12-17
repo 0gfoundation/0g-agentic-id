@@ -429,6 +429,53 @@ pub fn check_delegation_rules(
     Ok(())
 }
 
+pub fn check_registration_rules(record: &DelegationWire, now: i64) -> Result<(), DelegationRefusal> {
+    if record.kind != KIND_SESSION && record.kind != KIND_OPERATOR {
+        return Err(DelegationRefusal::UnknownKind);
+    }
+    if record.kind == KIND_OPERATOR && record.agents.is_empty() {
+        return Err(DelegationRefusal::EmptyAgentsOperator);
+    }
+    if !record
+        .permissions
+        .iter()
+        .all(|p| Permission::from_name(p).is_some())
+    {
+        return Err(DelegationRefusal::UnknownPermission);
+    }
+    if record.kind == KIND_SESSION {
+        let preset: std::collections::BTreeSet<String> = SESSION_PRESET
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
+        if !record.permissions.iter().all(|p| preset.contains(p)) {
+            return Err(DelegationRefusal::OutsideSessionPreset);
+        }
+    }
+    if record.kind == KIND_OPERATOR {
+        let allowed: std::collections::BTreeSet<String> = OPERATOR_ALLOWED
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
+        if !record.permissions.iter().all(|p| allowed.contains(p)) {
+            return Err(DelegationRefusal::OutsideOperatorSet);
+        }
+    }
+    if record.kind == KIND_SESSION
+        && (record.expires_at == 0
+            || record
+                .issued_at
+                .checked_add(SESSION_MAX_SECONDS)
+                .is_none_or(|limit| record.expires_at > limit))
+    {
+        return Err(DelegationRefusal::SessionExpiresBeyondSevenDays);
+    }
+    if record.issued_at > now.saturating_add(ISSUED_AT_MAX_FUTURE_SECONDS) {
+        return Err(DelegationRefusal::IssuedInFuture);
+    }
+    Ok(())
+}
+
 pub fn check_delegation(
     record: &DelegationWire,
     signature: &[u8],

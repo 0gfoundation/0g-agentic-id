@@ -53,7 +53,7 @@ pub async fn handle(
         return Err(ApiError::conflict(NOT_CURRENT_SANDBOX));
     }
 
-    let principal = authorize_runtime_lifecycle(
+    authorize_runtime_lifecycle(
         &state,
         &d,
         &req.sandbox_envelope,
@@ -336,7 +336,6 @@ mod tests {
 mod stop_delegation_tests {
     use super::tests::*;
     use super::*;
-    use std::sync::Arc;
     use alloy::primitives::{Address, B256};
     use alloy::signers::local::PrivateKeySigner;
     use alloy::signers::SignerSync;
@@ -400,34 +399,6 @@ mod stop_delegation_tests {
             attestor_shared::sandbox::AdminSigner::from_priv([0x77; 32])
                 .unwrap()
                 .address()
-        )
-    }
-
-    pub(super) fn with_grant(s: Setup, owner: Address) -> (Setup, Arc<attestor_shared::mocks::ConfigurableSandbox>) {
-        let double = Arc::new(attestor_shared::mocks::ConfigurableSandbox::new());
-        let grantee = attestor_shared::sandbox::AdminSigner::from_priv([0x77; 32])
-            .unwrap()
-            .address();
-        double.grants.lock().unwrap().insert(
-            (owner, grantee),
-            attestor_shared::sandbox::SandboxGrant {
-                owner: format!("{owner:#x}"),
-                grantee: format!("{grantee:#x}"),
-                actions: vec!["start".into(), "stop".into()],
-                valid_until: 0,
-                created_at: 1,
-            },
-        );
-        let mut state = s.state.clone();
-        state.sandbox = double.clone();
-        state.sandbox_grantee = Some(admin_hex());
-        (
-            Setup {
-                state,
-                jobs: s.jobs.clone(),
-                seal_id: s.seal_id,
-            },
-            double,
         )
     }
 
@@ -501,7 +472,7 @@ mod stop_delegation_tests {
         let headers = delegation_headers(&rec, &owner);
         s.state
             .delegations
-            .revoke(rec.id, Utc::now())
+            .revoke(rec.id, Address::repeat_byte(1), Utc::now())
             .await
             .unwrap();
         let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
@@ -612,7 +583,6 @@ mod stop_grant_tests {
             "no provider call is made at the route; the worker calls the app identity"
         );
     }
-
 
     #[tokio::test]
     async fn an_operator_stop_does_no_grant_lookup() {

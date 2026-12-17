@@ -35,10 +35,128 @@ fn now_unix() -> i64 {
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
-        .route("/", get(list))
+        .route("/", get(list).post(register))
         .route("/revoke", post(revoke))
         .route("/revoke-sessions", post(revoke_sessions))
         .route("/revoked", get(revoked))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterRequest {
+    pub record: serde_json::Value,
+    pub signature: String,
+}
+
+pub const MAX_DELEGATION_RECORDS: usize = 500;
+
+pub(crate) async fn register(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    for header in ["X-Auth-Message", "X-Auth-Signature", "X-Delegation-Record"] {
+        if headers.contains_key(header) {
+            return Err(ApiError::bad_request(format!(
+                "registration carries the record and its signature in the body, not {header}"
+            )));
+        }
+    }
+    let raw = serde_json::to_vec(&req.record)
+        .map_err(|e| ApiError::bad_request(format!("record: {e}")))?;
+    let record = attestor_shared::auth::delegation::DelegationWire::parse_strict(&raw)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let signature = hex::decode(req.signature.trim_start_matches("0x"))
+        .map_err(|_| ApiError::bad_request("signature must be hex"))?;
+    attestor_shared::auth::delegation::verify_delegation_signature(
+        &record,
+        &signature,
+        state.cfg.chain_id,
+        state.cfg.agentic_id_addr,
+    )
+    .map_err(|_| ApiError::forbidden("the record must be signed by its own owner"))?;
+    let now = now_unix();
+    attestor_shared::auth::delegation::check_registration_rules(&record, now)
+        .map_err(|r| ApiError::bad_request(format!("record: {r}")))?;
+    if record.agents.is_empty() {
+        if state
+            .deployments
+            .list_by_owner(record.owner)
+            .await?
+            .is_empty()
+        {
+            return Err(ApiError::forbidden(
+                "the owner of this record has no deployment",
+            ));
+        }
+    } else {
+        for agent in &record.agents {
+            let seal_id: attestor_shared::SealId = agent
+                .parse()
+                .map_err(|_| ApiError::bad_request("agents must be 0x-prefixed 32-byte hex"))?;
+            let d = state
+                .deployments
+                .get(seal_id)
+                .await?
+                .ok_or_else(|| ApiError::forbidden("a listed agent is unknown to the attestor"))?;
+            match d.agent_id {
+                Some(agent_id) => {
+                    let live = state
+                        .chain
+                        .owner_of(agent_id)
+                        .await
+                        .map_err(|e| ApiError::unavailable(format!("owner_of: {e}")))?;
+                    if live != record.owner {
+                        return Err(ApiError::forbidden(
+                            "the owner of this record is not the live owner of every listed agent",
+                        ));
+                    }
+                }
+                None if d.owner != record.owner => {
+                    return Err(ApiError::forbidden(
+                        "the owner of this record is not the live owner of every listed agent",
+                    ));
+                }
+                None => {}
+            }
+        }
+    }
+    if let Some(existing) = state.delegations.get(record.id).await? {
+        let row = delegation_states(vec![existing], now).pop().expect("one row");
+        return Ok(Json(serde_json::to_value(row).map_err(|e| {
+            ApiError::internal(format!("serialize delegation row: {e}"))
+        })?));
+    }
+    if state
+        .delegations
+        .count_active(record.owner, now)
+        .await?
+        >= MAX_DELEGATION_RECORDS
+    {
+        return Err(ApiError::too_many(
+            "too_many_records",
+            format!(
+                "the owner already holds {} records that are neither expired nor revoked",
+                MAX_DELEGATION_RECORDS
+            ),
+        ));
+    }
+    let at = chrono::DateTime::<chrono::Utc>::from_timestamp(now, 0)
+        .ok_or_else(|| ApiError::internal("now is not a valid timestamp"))?;
+    state
+        .delegations
+        .record_seen(&record, &signature, at)
+        .await?;
+    let stored = state
+        .delegations
+        .get(record.id)
+        .await?
+        .ok_or_else(|| ApiError::internal("the registered record is not stored"))?;
+    let row = delegation_states(vec![stored], now).pop().expect("one row");
+    Ok(Json(
+        serde_json::to_value(row)
+            .map_err(|e| ApiError::internal(format!("serialize delegation row: {e}")))?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -211,6 +329,15 @@ pub(crate) async fn revoke(
             "owner or id in X-Auth-Message does not match the body",
         ));
     }
+    if let Some(stored) = state.delegations.get(id).await? {
+        if stored.owner != owner {
+            return Err(ApiError::with_code(
+                axum::http::StatusCode::FORBIDDEN,
+                "not_your_record",
+                "the record belongs to another owner",
+            ));
+        }
+    }
     if signer != owner {
         let Some(presented) = super::lifecycle_auth::presented_delegation(&headers)? else {
             return Err(ApiError::unauthorized(
@@ -230,8 +357,12 @@ pub(crate) async fn revoke(
                 "revoking another record needs the owner's signature",
             ));
         }
+        state
+            .delegations
+            .record_seen(record, &presented.signature, Utc::now())
+            .await?;
     }
-    state.delegations.revoke(id, Utc::now()).await?;
+    state.delegations.revoke(id, owner, Utc::now()).await?;
     tracing::info!(?id, %owner, "delegation revoked");
     Ok(Json(
         json!({"ok": true, "id": format!("{id:#x}"), "revoked": true}),
@@ -283,6 +414,10 @@ pub(crate) async fn revoke_sessions(
         .await?;
     let cutoff = now_unix();
     state.delegations.set_session_cutoff(owner, cutoff).await?;
+    state
+        .delegations
+        .revoke_sessions_of(owner, Utc::now())
+        .await?;
     tracing::info!(%owner, cutoff, "every session record issued before the cutoff is refused");
     Ok(Json(
         json!({"ok": true, "owner": format!("{owner:#x}"), "session_cutoff": cutoff}),
@@ -306,6 +441,7 @@ pub(crate) async fn revoked(
         "owner": format!("{owner:#x}"),
         "revoked": ids.iter().map(|id| format!("{id:#x}")).collect::<Vec<_>>(),
         "session_cutoff": session_cutoff,
+        "as_of": now_unix(),
     })))
 }
 
@@ -422,15 +558,37 @@ mod tests {
         owner.sign_hash_sync(&digest).unwrap().into()
     }
 
+    fn owner_fixture() -> &'static alloy::primitives::Address {
+        static OWNER: std::sync::OnceLock<alloy::primitives::Address> =
+            std::sync::OnceLock::new();
+        OWNER.get_or_init(|| key_from(&owner_fixture_priv()).address())
+    }
+
+    fn owner_fixture_priv() -> &'static [u8; 32] {
+        static PRIV: [u8; 32] = [0x5f; 32];
+        &PRIV
+    }
+
+    fn key_from(priv_bytes: &[u8; 32]) -> PrivateKeySigner {
+        PrivateKeySigner::from_bytes(&B256::from(*priv_bytes)).unwrap()
+    }
+
     fn state_with(
         delegations: Arc<dyn attestor_shared::auth::delegation_store::DelegationRepo>,
+    ) -> AppState {
+        state_with_owner(delegations, &Address::repeat_byte(9))
+    }
+
+    fn state_with_owner(
+        delegations: Arc<dyn attestor_shared::auth::delegation_store::DelegationRepo>,
+        owner: &Address,
     ) -> AppState {
         let now = Utc::now();
         let repo = Arc::new(InMemoryDeploymentRepo::new());
         repo.seed(Deployment {
             seal_id: SealId::repeat_byte(1),
             agent_seal_addr: Address::repeat_byte(3),
-            owner: Address::repeat_byte(9),
+            owner: *owner,
             agent_id: None,
             agent_uri: String::new(),
             agent_card: serde_json::Value::Object(Default::default()),
@@ -506,6 +664,237 @@ mod tests {
             );
         }
         h
+    }
+
+    fn register_body(
+        record: &DelegationWire,
+        signature: &[u8],
+    ) -> RegisterRequest {
+        RegisterRequest {
+            record: serde_json::to_value(record).unwrap(),
+            signature: format!("0x{}", hex::encode(signature)),
+        }
+    }
+
+    async fn register_one(
+        state: &AppState,
+        record: &DelegationWire,
+        signature: &[u8],
+    ) -> ApiResult<Json<serde_json::Value>> {
+        register(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(register_body(record, signature)),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_owner_registers_a_record_and_the_same_id_answers_the_same_row() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x21u8; 32],
+        );
+        let sig = delegation_signature(&rec, &owner);
+        let first = register_one(&state, &rec, &sig).await.unwrap().0;
+        assert_eq!(first["id"], format!("{:#x}", rec.id));
+        assert_eq!(first["state"], "active");
+        let second = register_one(&state, &rec, &sig).await.unwrap().0;
+        assert_eq!(first, second, "re-registration answers the same stored row");
+        assert_eq!(
+            delegations.list_by_owner(owner.address()).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_record_signed_by_a_non_owner_is_refused() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let other = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x22u8; 32],
+        );
+        let forgery = delegation_signature(&rec, &other);
+        let err = register_one(&state, &rec, &forgery).await.err().unwrap();
+        assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn an_operator_record_without_agents_or_outside_the_operator_set_is_refused() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let empty_agents = DelegationWire {
+            agents: vec![],
+            ..record(
+                &owner,
+                &holder,
+                "operator",
+                vec!["status".into()],
+                Utc::now().timestamp(),
+                [0x23u8; 32],
+            )
+        };
+        let err = register_one(
+            &state,
+            &empty_agents,
+            &delegation_signature(&empty_agents, &owner),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        let outside_set = record(
+            &owner,
+            &holder,
+            "operator",
+            vec!["status".into(), "credentials".into()],
+            Utc::now().timestamp(),
+            [0x24u8; 32],
+        );
+        let err = register_one(
+            &state,
+            &outside_set,
+            &delegation_signature(&outside_set, &owner),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_session_record_beyond_seven_days_or_issued_in_the_future_is_refused() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let now = Utc::now().timestamp();
+        let beyond = DelegationWire {
+            expires_at: now + 604_801,
+            ..record(&owner, &holder, "session", vec!["status".into()], now, [0x25u8; 32])
+        };
+        let err = register_one(&state, &beyond, &delegation_signature(&beyond, &owner))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        let future = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            now + 301,
+            [0x26u8; 32],
+        );
+        let err = register_one(&state, &future, &delegation_signature(&future, &owner))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn an_owner_with_no_deployment_cannot_register_an_agent_less_session_record() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x27u8; 32],
+        );
+        let err = register_one(&state, &rec, &delegation_signature(&rec, &owner))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn a_listed_agent_the_owner_does_not_own_is_refused() {
+        let delegations = in_memory();
+        let state = state_with(delegations);
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = DelegationWire {
+            agents: vec![format!("{:#x}", SealId::repeat_byte(1))],
+            ..record(
+                &owner,
+                &holder,
+                "operator",
+                vec!["status".into()],
+                Utc::now().timestamp(),
+                [0x28u8; 32],
+            )
+        };
+        let err = register_one(&state, &rec, &delegation_signature(&rec, &owner))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_501st_active_record_is_refused_with_429_too_many_records() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let now = Utc::now().timestamp();
+        for n in 0..MAX_DELEGATION_RECORDS {
+            let row = record(
+                &owner,
+                &holder,
+                "session",
+                vec!["status".into()],
+                now,
+                [(n % 256) as u8; 32],
+            );
+            let mut id = row.id;
+            id[0] = (n >> 8) as u8;
+            id[1] = (n & 0xff) as u8;
+            let row = DelegationWire { id, ..row };
+            delegations
+                .record_seen(&row, &delegation_signature(&row, &owner), Utc::now())
+                .await
+                .unwrap();
+        }
+        let one_too_many = DelegationWire {
+            id: B256::repeat_byte(0x99),
+            ..record(&owner, &holder, "session", vec!["status".into()], now, [0x99u8; 32])
+        };
+        let err = register_one(
+            &state,
+            &one_too_many,
+            &delegation_signature(&one_too_many, &owner),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code, "too_many_records");
     }
 
     #[tokio::test]
@@ -853,7 +1242,115 @@ mod tests {
         );
         let (ids, stored_cutoff) = delegations.revocations(owner.address(), 0).await.unwrap();
         assert_eq!(stored_cutoff, Some(cutoff));
-        assert!(ids.is_empty(), "the cutoff alone revokes no id");
+        assert_eq!(
+            ids,
+            vec![older.id],
+            "the cutoff refuses unseen records and the seen ones are revoked by id"
+        );
+    }
+
+    #[tokio::test]
+    async fn revoking_a_record_stored_for_another_owner_is_403_not_your_record() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let other_owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &other_owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x31u8; 32],
+        );
+        delegations
+            .record_seen(&rec, &delegation_signature(&rec, &other_owner), Utc::now())
+            .await
+            .unwrap();
+        let msg = format!(
+            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            owner.address(),
+            rec.id,
+            Utc::now().timestamp()
+        );
+        let err = revoke(
+            State(state),
+            signed_headers(&owner, &msg, None),
+            Json(RevokeRequest {
+                owner: format!("{:#x}", owner.address()),
+                id: format!("{:#x}", rec.id),
+            }),
+        )
+        .await
+        .err()
+        .expect("one owner never revokes another owner's record");
+        assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "not_your_record");
+        assert!(!delegations.get(rec.id).await.unwrap().unwrap().revoked);
+    }
+
+    #[tokio::test]
+    async fn a_holder_revoke_stores_the_presented_record_before_revoking_it() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x32u8; 32],
+        );
+        let msg = format!(
+            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            owner.address(),
+            rec.id,
+            Utc::now().timestamp()
+        );
+        revoke(
+            State(state),
+            signed_headers(&holder, &msg, Some((&rec, &owner))),
+            Json(RevokeRequest {
+                owner: format!("{:#x}", owner.address()),
+                id: format!("{:#x}", rec.id),
+            }),
+        )
+        .await
+        .expect("the holder revokes with the record presented");
+        let stored = delegations.get(rec.id).await.unwrap().expect("stored");
+        assert_eq!(stored.owner, owner.address());
+        assert_eq!(stored.holder, holder.address());
+        assert!(stored.revoked);
+    }
+
+    #[tokio::test]
+    async fn an_owner_revoke_of_an_unseen_id_stores_the_row_under_the_signer() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let id = B256::repeat_byte(0x41);
+        let msg = format!(
+            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            owner.address(),
+            id,
+            Utc::now().timestamp()
+        );
+        revoke(
+            State(state),
+            signed_headers(&owner, &msg, None),
+            Json(RevokeRequest {
+                owner: format!("{:#x}", owner.address()),
+                id: format!("{:#x}", id),
+            }),
+        )
+        .await
+        .unwrap();
+        let stored = delegations.get(id).await.unwrap().expect("a tombstone row");
+        assert_eq!(stored.owner, owner.address());
+        assert!(stored.revoked, "the unseen id is refused when seen later");
     }
 
     #[tokio::test]

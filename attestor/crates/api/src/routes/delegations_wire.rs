@@ -1,6 +1,6 @@
 use crate::routes::delegations::{
-    freeze_now, list, revoke, revoke_sessions, revoked, OwnerParams, RevokeRequest,
-    RevokeSessionsRequest, RevokedParams,
+    freeze_now, list, register, revoke, revoke_sessions, revoked, OwnerParams, RegisterRequest,
+    RevokeRequest, RevokeSessionsRequest, RevokedParams,
 };
 use crate::state::AppState;
 use alloy::primitives::{Address, B256};
@@ -85,6 +85,18 @@ fn state_with_vectors_domain(
     delegations: Arc<dyn attestor_shared::auth::delegation_store::DelegationRepo>,
     vectors: &serde_json::Value,
 ) -> AppState {
+    state_with(
+        delegations,
+        vectors,
+        Arc::new(InMemoryDeploymentRepo::new()),
+    )
+}
+
+fn state_with(
+    delegations: Arc<dyn attestor_shared::auth::delegation_store::DelegationRepo>,
+    vectors: &serde_json::Value,
+    repo: Arc<InMemoryDeploymentRepo>,
+) -> AppState {
     let now = Utc::now();
     let mut cfg = config_stub();
     cfg.chain_id = vectors["domain"]["chain_id"]
@@ -95,7 +107,6 @@ fn state_with_vectors_domain(
         .expect("vector contract")
         .parse()
         .expect("vector contract address");
-    let repo = Arc::new(InMemoryDeploymentRepo::new());
     repo.seed(Deployment {
         seal_id: SealId::repeat_byte(1),
         agent_seal_addr: Address::repeat_byte(3),
@@ -274,6 +285,77 @@ async fn the_owner_lists_with_the_pinned_wire_request() {
         actual, r["response"],
         "GET /delegations drifted from the pinned response"
     );
+}
+
+#[tokio::test]
+async fn the_owner_registers_with_the_pinned_wire_request() {
+    let v = vectors();
+    let _frozen = FrozenNow::at(&v);
+    let delegations = in_memory();
+    let repo = Arc::new(InMemoryDeploymentRepo::new());
+    let vector_owner: Address = v["keys"]["owner"]
+        .as_str()
+        .expect("vector owner address")
+        .parse()
+        .expect("vector owner address parses");
+    let repo = Arc::new(InMemoryDeploymentRepo::new());
+    let now = Utc::now();
+    repo.seed(Deployment {
+        seal_id: SealId::repeat_byte(7),
+        agent_seal_addr: Address::repeat_byte(3),
+        owner: vector_owner,
+        agent_id: None,
+        agent_uri: String::new(),
+        agent_card: serde_json::Value::Object(Default::default()),
+        i_data: Vec::new(),
+        framework: None,
+        clone_params: None,
+        phase: attestor_shared::DeploymentPhase::Deploying,
+        storage_stage: StageStatus::NotStarted,
+        mint_stage: StageStatus::NotStarted,
+        container_stage: StageStatus::NotStarted,
+        sandbox_id: None,
+        provisioned_at: None,
+        container_record: None,
+        provision_deadline: None,
+        last_provision_error: None,
+        last_provision_error_at: None,
+        container_status: None,
+        settings: None,
+        settings_last_good: None,
+        settings_version: 0,
+        settings_confirmed_version: 0,
+        settings_attempts: 0,
+        created_at: now,
+        updated_at: now,
+    });
+    let state = state_with(delegations.clone(), &v, repo);
+    let r = route(&v, "register");
+    let body: RegisterRequest =
+        serde_json::from_value(r["body"].clone()).expect("pinned register body");
+    let actual = register(State(state), HeaderMap::new(), Json(body))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        actual, r["response"],
+        "POST /delegations drifted from the pinned response"
+    );
+    let again = serde_json::from_value::<RegisterRequest>(r["body"].clone()).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("x-auth-message"),
+        HeaderValue::from_static("0GDelegations:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:1765855000"),
+    );
+    let err = register(
+        State(state_with_vectors_domain(delegations.clone(), &v)),
+        headers,
+        Json(again),
+    )
+    .await
+    .err()
+    .expect("registration never carries auth headers");
+    assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]
