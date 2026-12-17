@@ -118,14 +118,30 @@ the owner's wallet. A start needs the owner's sandbox grant: the address
 `null` when the attestor has none) with the owner's grant of `start`. The
 console does this for the owner through `POST /sandbox-grant`, relaying the
 owner-signed grant envelope; `GET /sandbox-grant?owner=` shows the current
-grant, and `DELETE /sandbox-grant` revokes it the same way. Without the
+grant, and `DELETE /sandbox-grant` revokes it the same way. The relays take
+request-bound envelopes: `POST /sandbox-grant` carries the grant body beside
+the envelope (`{"sandbox_envelope": …, "body": "…"}`), the envelope's
+`action` is `POST:/api/grants`, its `body_sha256` the hash of that exact body
+string, and the body is forwarded to the provider byte for byte;
+`DELETE /sandbox-grant` takes only the envelope, whose `action` is
+`DELETE:/api/grants/<resource_id>` — the envelope's own string, byte for
+byte — and whose `body_sha256` is the hash of zero bytes; both name the
+provider and are refused with 400 `request_binding_required` when they carry
+a legacy verb action. `GET /sandbox-grant?owner=` is unchanged. Without the
 grant a record's `POST /start` answers 409 `sandbox_grant_missing` before
 anything is queued, and a revoked-between-check-and-call start ends stopped
 with one `sandbox_grant_missing` warning. A stop needs no grant: the
 provider accepts the attestor's app identity as an admin of `/stop`, and a
 refused stop is a real failure. Owner-signed requests and the v1 operator
 (`AgenticID.Operator.v1`) relay the owner's or the operator's envelope as
-before and never consult the grant.
+before and never consult the grant. Every envelope the attestor signs with
+its own app identity — the record-authorized start and stop, the admin
+deletes, the archive and every other `HttpSandbox` call — is request-bound
+the same way: `action` is the exact `METHOD:path[?query]` sent and
+`body_sha256` the hash of the exact body bytes (of zero bytes when there is
+no body). A record-signed start or stop envelope is fresh for at most 300
+seconds and carries a non-empty nonce, used once and at most 128 characters
+long.
 
 The boot fence has one authority for records: the owner. A record's start or
 stop speaks for the owner and never names an operator's sandbox; a sandbox
@@ -185,15 +201,26 @@ most `now + 300`), and when that owner is the live owner of every listed
 agent — or, for a `session` record with empty `agents`, owns at least one
 deployment. The answer is the stored row exactly as one row of
 `GET /delegations`, and registering the same `id` again answers the same
-row. An owner with 500 records that are neither expired nor revoked gets
-429 `too_many_records`.
+row. Registration is refused with 400 for a record that has expired, lists
+more than 64 agents or lists one agent twice, and with 403
+`owner_has_no_deployment` when a `session` record lists no agents and its
+owner holds no deployment. The owner's cap counts every stored row — a
+registration, a record first seen on another route, a tombstone — and is
+checked and inserted atomically; at 500 the registration and a tombstone
+answer 429 `too_many_records`, while the other routes still authorize and
+store nothing. Rows whose record expired more than 7 days ago are pruned, so
+the cap counts recent rows; a revoked record that never expires stays.
 
 `POST /delegations/revoke` revokes one id, owner-signed, or signed by that
 record's own holder with the record's headers (a holder may revoke itself;
-revoking a record stored under another owner answers 403
-`not_your_record`). A revoke of an unseen id stores a row for it under the
-signing owner, so the id is refused if it is ever presented. A holder's
-revoke stores the presented record itself before revoking it.
+revoking a record stored under another owner answers 401). A revoke of an
+unseen id stores a tombstone row for it under the signing owner, so the id
+is refused if it is ever presented; a tombstone needs its owner to hold a
+deployment and answers 403 `owner_has_no_deployment` otherwise, and 429
+`too_many_records` at the cap. A holder's revoke stores the presented record
+only when its owner holds a deployment. Tombstones appear in
+`GET /delegations/revoked`, never in the owner's listing, which shows only
+records the attestor has seen.
 `POST /delegations/revoke-sessions` is owner-signed and revokes by id every
 `session` record of that owner the attestor has seen, beside the cutoff that
 refuses every `session` record of that owner issued before the call, seen or

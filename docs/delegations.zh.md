@@ -103,13 +103,25 @@ provider，费用记在属主名下，持有者因此不需要属主的钱包。
 （attestor 的 admin 签名者；未配置时为 `null`）。console 通过
 `POST /sandbox-grant` 替属主完成这件事，转发属主签名的授权 envelope；
 `GET /sandbox-grant?owner=` 查看当前授权，`DELETE /sandbox-grant` 以同样的
-方式撤销。没有授权时，记录的 `POST /start` 在排队之前就以
+方式撤销。两个中继都收请求绑定的 envelope：`POST /sandbox-grant` 在
+envelope 之外附带授权请求体（`{"sandbox_envelope": …, "body": "…"}`），
+envelope 的 `action` 为 `POST:/api/grants`，`body_sha256` 是该请求体字符串的
+哈希，请求体逐字节转发给 provider；`DELETE /sandbox-grant` 只收 envelope，
+其 `action` 为 `DELETE:/api/grants/<resource_id>`（envelope 里的原字符串，
+逐字节一致），`body_sha256` 为零字节的哈希；两者都要指明 provider，携带
+旧式动词 action 时以 400 `request_binding_required` 拒绝。
+`GET /sandbox-grant?owner=` 不变。没有授权时，记录的 `POST /start` 在排队之前就以
 409 `sandbox_grant_missing` 拒绝；属主在 API 检查之后、worker 调用之前撤销
 授权时，启动会以停止告终，发出一条 `sandbox_grant_missing` 警告。
 停止不需要授权：provider 接受 attestor 的 app 身份作为 `/stop` 的管理员，
 被拒绝的停止是一次真实失败。属主签名与 v1 操作者
 （`AgenticID.Operator.v1`）的请求不受影响：与从前一样转发各自的
-envelope，从不查询这项授权。
+envelope，从不查询这项授权。attestor 以自身 app 身份签名的每个调用——
+记录授权的启动与停止、管理删除、archive 及其他一切 `HttpSandbox`
+调用——同样按请求绑定：`action` 是实际发送的 `METHOD:path[?query]`，
+`body_sha256` 是实际请求体字节的哈希（无请求体时为零字节的哈希）。记录
+签名的启停 envelope 最多 300 秒内有效，且带一个非空 nonce：只用一次，
+至多 128 个字符。
 
 启动围栏对记录只有一个权威：属主。记录的启动或停止以属主的名义行事，
 从不制造"操作者的沙箱"；boot 记录了操作者的沙箱由该操作者重建，与记录无关。
@@ -161,10 +173,20 @@ session 预设、`operator_allowed`、session 七天上限、`issued_at` 最多
 `GET /delegations` 的一行完全一致；再次注册同一 `id` 答复同一行。持有
 500 条既未过期也未撤销记录的属主得到 429 `too_many_records`。
 
+注册拒绝：已过期的记录、多于 64 个 agent、重复列出同一 agent，一律 400；
+不带 `agents` 的 `session` 记录且其属主没有部署时为 403
+`owner_has_no_deployment`。属主的容量按存储的每一行计数——注册、在别的
+路由上首次见到、墓碑行——检查与插入是原子的；到达 500 行时注册与墓碑
+答复 429 `too_many_records`，其余路由仍照常授权但不再存储。记录过期超过
+7 天的行会被清理，容量因此只计近期的行；永不过期且已撤销的记录留存。
+
 `POST /delegations/revoke` 撤销一个 id：属主签名，或由该记录自身的持有
-者携带记录头签名（持有者可撤销自己；撤销存储在另一属主名下的记录得到 403
-`not_your_record`）。撤销未见过的 id 时以签名属主为该行存下记录，日后该 id
-一旦出现即被拒绝；持有者签署的撤销先把呈交的记录存入再撤销。
+者携带记录头签名（持有者可撤销自己；撤销存储在另一属主名下的记录得到
+401）。撤销未见过的 id 时以签名属主为该行存下墓碑记录，日后该 id 一旦出现
+即被拒绝；墓碑要求其属主拥有部署，否则答复 403 `owner_has_no_deployment`，
+容量已满时答复 429 `too_many_records`。持有者签署的撤销只在其属主拥有部署
+时才存入呈交的记录。墓碑只出现在 `GET /delegations/revoked`，绝不进入属主
+的列表——列表只显示 attestor 见过的记录。
 `POST /delegations/revoke-sessions` 仅属主签名，按 id 撤销 attestor 见过的该
 属主的每一条 `session` 记录，并以截断点拒绝该属主在调用时刻之前签发的一切
 `session` 记录，无论是否见过；其时间戳必须严格晚于该属主上一次被接受的

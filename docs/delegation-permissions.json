@@ -109,6 +109,7 @@
     "GET /credentials": "credentials",
     "POST /credentials": "credentials",
     "GET /credentials/pending": "credentials",
+    "GET /deployments?owner=": "status",
     "GET /credentials/notify": "status"
   },
   "owner_only": [
