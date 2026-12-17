@@ -25,6 +25,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 
 pub mod clone;
 pub mod credentials;
+pub mod delegation;
 pub mod deploy;
 pub mod merge;
 pub mod operator;

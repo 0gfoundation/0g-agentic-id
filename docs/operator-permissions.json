@@ -27,6 +27,44 @@
       "recreate"
     ]
   },
+  "delegations": {
+    "domain": "AgenticID.Delegation",
+    "version": "1",
+    "kinds": [
+      "session",
+      "operator"
+    ],
+    "session_preset": [
+      "status",
+      "session",
+      "logs",
+      "settings",
+      "credentials",
+      "merge",
+      "start",
+      "stop"
+    ],
+    "session_max_duration_seconds": 604800,
+    "issued_at_max_future_seconds": 300,
+    "refusals": [
+      "malformed_record",
+      "not_owner_signed",
+      "holder_is_agent_seal",
+      "unknown_kind",
+      "empty_agents_operator",
+      "agent_out_of_scope",
+      "unknown_permission",
+      "outside_session_preset",
+      "session_expires_beyond_seven_days",
+      "issued_in_future",
+      "owner_not_live_owner",
+      "signer_not_holder",
+      "expired",
+      "revoked",
+      "missing_permission"
+    ],
+    "check": "one entry point runs the signature half then the rules half in this order; a converted AgenticID.Operator.v2 grant enters with the grant's own 0.6.3 verification and runs the rules half directly"
+  },
   "sealed_tags": {
     "0GSealAuth": "session",
     "0GSealClaim": "session",
