@@ -165,7 +165,9 @@ attestor 状态一样存在自己的表里。`GET /delegations?owner=0x…`
 的一切 `session` 记录，无论 attestor 是否见过；其时间戳必须严格晚于该属主上一次
 被接受的 `revoke-sessions` 请求的时间戳（同样跨重启保存），截获的请求因此无法
 重放来再次登出属主。`GET /delegations/revoked?owner=&since=`
-返回撤销的 id 与 session 截断点，供心跳拉取。撤销与截断点在重启后仍然生效。
+返回撤销的 id、session 截断点和 `as_of`（attestor 读取它们时的时钟），供心跳拉取；
+下一次拉取从 `as_of` 减 60 秒开始，答复在路上时写入的撤销不会漏掉。撤销与截断点在
+重启后仍然生效。
 
 消息为 EIP-191，300 秒窗口：`0GDelegations:<owner>:<ts>`（列表）、
 `0GDelegationRevoke:<owner>:<id>:<ts>`（撤销）、

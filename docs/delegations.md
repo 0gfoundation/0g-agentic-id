@@ -192,8 +192,10 @@ the call, seen or not; its timestamp must be strictly later than the last
 `revoke-sessions` request accepted for that owner (also kept across a
 restart), so a captured request cannot be replayed to sign the owner out
 again. `GET /delegations/revoked?owner=&since=` returns the
-revoked ids and the session cutoff for the heartbeat pull. Revocations and
-the cutoff survive a restart.
+revoked ids, the session cutoff and `as_of` (the attestor's clock when it read
+them) for the heartbeat pull; the next pull asks from `as_of` minus 60 seconds,
+so a revocation written while the answer travels is not missed. Revocations
+and the cutoff survive a restart.
 
 The messages are EIP-191 with a 300-second window: `0GDelegations:<owner>:<ts>`
 (listing), `0GDelegationRevoke:<owner>:<id>:<ts>` (revoke),
