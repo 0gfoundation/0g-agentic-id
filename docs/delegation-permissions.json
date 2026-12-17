@@ -96,7 +96,7 @@
     "0GSealMerge": "merge"
   },
   "sealed_signatures": {
-    "CredentialSet": "credentials",
+    "CredentialSet": "owner",
     "Approval": "credentials"
   },
   "attestor_routes": {
