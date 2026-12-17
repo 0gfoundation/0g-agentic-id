@@ -52,6 +52,9 @@ export { AGENT_FRAMEWORK, defaultIData, DEFAULT_PERSONA_INFERENCE, deploymentFac
 export type { DeploymentFacts } from './AttestorClient';
 export type { DefaultIDataParams } from './AttestorClient';
 export type { AgenticIDConfig as AgentDNAConfig, AgenticIDConfig, CredentialMarkRecord } from './context';
+export {
+  AgentOutOfScopeError, MissingPermissionError, OwnerWalletRequiredError, requireDelegatedAgent, requireDelegatedPermission,
+} from './context';
 
 // ── Namespace implementation classes (advanced / typing) ──
 export { SandboxClient } from './SandboxClient';
@@ -81,6 +84,7 @@ export {
   SESSION_MAX_SECONDS,
   SESSION_PRESET,
   OPERATOR_ALLOWED,
+  SEALED_TAG_PERMISSIONS,
   ISSUED_AT_MAX_FUTURE_SECONDS,
   RECORD_TIMESTAMP_MAX,
   delegationTypedData,

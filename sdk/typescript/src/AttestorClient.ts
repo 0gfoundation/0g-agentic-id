@@ -18,7 +18,10 @@ import {
 } from './Delegations';
 import { registerDelegation } from './DelegationRecords';
 import type { StoredLogin } from './DelegationLogin';
-import { requireWallet, requireRequestSigner, type Ctx, type AttestorPublicConfig } from './context';
+import {
+  OwnerWalletRequiredError, requireDelegatedAgent, requireDelegatedPermission, requireWallet, requireRequestSigner,
+  type Ctx, type AttestorPublicConfig,
+} from './context';
 import {
   sandboxCanonical,
   sandboxGrantMissingRefusal,
@@ -491,7 +494,7 @@ export class AttestorClient {
   }
 
   async allowSandboxGrant(opts: { actions?: ('start' | 'stop')[]; validUntil?: number } = {}): Promise<void> {
-    if (this.ctx.delegation) throw new Error("a sandbox grant is signed by the owner's wallet");
+    if (this.ctx.delegation && !this.ctx.walletClient) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
     const grantee = await this.requireSandboxGrantee();
     const envelope = await this.signEnvelope(
       'grant',
@@ -509,7 +512,7 @@ export class AttestorClient {
   }
 
   async revokeSandboxGrant(): Promise<void> {
-    if (this.ctx.delegation) throw new Error("a sandbox grant is signed by the owner's wallet");
+    if (this.ctx.delegation && !this.ctx.walletClient) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
     const grantee = await this.requireSandboxGrantee();
     const envelope = await this.signEnvelope('revoke-grant', grantee, {}, 180);
     const res = await fetch(`${this.baseUrl()}/sandbox-grant`, {
@@ -1382,6 +1385,10 @@ export class AttestorClient {
       envelopeTtlSec?: number;
     },
   ): Promise<void> {
+    if (this.ctx.delegation) {
+      requireDelegatedAgent(this.ctx, params.sealId, op);
+      requireDelegatedPermission(this.ctx, op === 'stop' ? 'stop' : op === 'reset' ? 'recreate' : 'start', op);
+    }
     // Resolve identity and deployment once for this call. Never reuse a grant
     // across calls; API and worker still revalidate at their own boundaries.
     const deploymentPurpose = op === 'stop' ? 'resolve the sandbox' : "check the agent's settings";
@@ -1512,6 +1519,8 @@ export class AttestorClient {
    * Requires a wallet.
    */
   async getSettings(sealId: `0x${string}`): Promise<{ settings: SettingsDoc | null; version: number }> {
+    requireDelegatedAgent(this.ctx, sealId, 'getSettings');
+    requireDelegatedPermission(this.ctx, 'settings', 'getSettings');
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const seal = sealId.toLowerCase() as `0x${string}`;
     const message = settingsAuthMessage(seal, Math.floor(Date.now() / 1000), 0);
@@ -1571,6 +1580,8 @@ export class AttestorClient {
     baseVersion: number;
     onWarn?: (warning: string) => void;
   }): Promise<{ version: number }> {
+    requireDelegatedAgent(this.ctx, params.sealId, 'setSettings');
+    requireDelegatedPermission(this.ctx, 'settings', 'setSettings');
     const { walletClient, account } = requireRequestSigner(this.ctx);
     // The container refuses any other level (Go settings.Levels, compared
     // case-insensitively); storing one would only fail the live push and
@@ -1683,6 +1694,10 @@ export class AttestorClient {
     operatorOptions?: Parameters<typeof assertOperatorKeyOptions>[0];
     envelopeTtlSec?: number;
   }): Promise<void> {
+    if (this.ctx.delegation) {
+      requireDelegatedAgent(this.ctx, params.sealId, 'retry');
+      requireDelegatedPermission(this.ctx, 'retry', 'retry');
+    }
     const authority = await this.runtimeAuthority(params.sealId);
     if (authority.binding) {
       requireOperatorPermission(authority, 'retry', 'retry');

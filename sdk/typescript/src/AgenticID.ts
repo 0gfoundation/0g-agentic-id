@@ -40,10 +40,13 @@ import { assertOperatorKeyOptions, type OperatorOptions, type OperatorState, typ
 import { ServeSession, captureProof, proofFromResponse, parseServeProofHeader, type TaskExchange } from './ServeSession';
 import { listedHashes, trustRegistryOf } from './TrustRegistry';
 import { mergeStatusOf, mergedRoleHashes, upstreamDigest, upstreamRecordOf, type MergeStatus, type UpstreamInfo } from './UpstreamMerge';
-import { delegationHeaders, type DelegationRecord, type ListedDelegation } from './Delegations';
+import { SEALED_TAG_PERMISSIONS, delegationHeaders, type DelegationRecord, type ListedDelegation } from './Delegations';
 import type { StoredLogin } from './DelegationLogin';
 import { agentMigrationOf, fetchReleases, type AgentMigration, type ReleaseNotice } from './Releases';
-import { buildCtx, requireWallet, requireRequestSigner, type AgenticIDConfig, type Ctx } from './context';
+import {
+  buildCtx, requireDelegatedAgent, requireDelegatedPermission, requireWallet, requireRequestSigner,
+  type AgenticIDConfig, type Ctx,
+} from './context';
 import { makeAgentClient, type AgentClient, type AgentServiceEntry, type AgentRoute } from './AgentClient';
 import type {
   ServeProof, GiveFeedbackParams, GiveFeedbackResult, AppendResponseParams,
@@ -664,7 +667,7 @@ export class AgentApi {
     }
     const owner = agentId !== undefined && this.hasAccount();
     const reauth = owner ? () => this.mintToken(base, agentId!) : undefined;
-    const logAuth = owner ? async () => ({ ...(await this.signOwner('0GSealLog', base, agentId!)), headers: delegationHeaders(this.ctx.delegation) }) : undefined;
+    const logAuth = owner ? async () => ({ ...(await this.signOwner('0GSealLog', base, agentId!, 'logs')), headers: delegationHeaders(this.ctx.delegation) }) : undefined;
     return makeAgentClient({ base, services: disc.services, routes: disc.routes, reauth, logAuth, clientAddress: this.ctx.delegation?.account.address ?? this.ctx.account?.address, instanceId: opts?.instanceId });
   }
 
@@ -696,7 +699,7 @@ export class AgentApi {
     return makeAgentClient({
       base, services: disc.services, routes: disc.routes, token,
       reauth: () => this.mintToken(base, agentId),
-      logAuth: async () => ({ ...(await this.signOwner('0GSealLog', base, agentId)), headers: delegationHeaders(this.ctx.delegation) }),
+      logAuth: async () => ({ ...(await this.signOwner('0GSealLog', base, agentId, 'logs')), headers: delegationHeaders(this.ctx.delegation) }),
       clientAddress: this.ctx.delegation?.account.address ?? this.ctx.account?.address,
     });
   }
@@ -721,9 +724,11 @@ export class AgentApi {
    * happens to share the owner. Shared by {@link mintToken} (tag `0GSealAuth`)
    * and the `/log/agent` reader (tag `0GSealLog`).
    */
-  private async signOwner(tag: string, base: string, agentId: bigint): Promise<{ message: string; signature: string }> {
+  private async signOwner(tag: string, base: string, agentId: bigint, what: string): Promise<{ message: string; signature: string }> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const sealId = await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, what);
+    requireDelegatedPermission(this.ctx, SEALED_TAG_PERMISSIONS[tag] ?? 'session', what);
     // Audience is the origin (scheme://host[:port]) — that's what the runtime
     // composes as its own public URL, so a base carrying a path still matches.
     const audience = new URL(base).origin;
@@ -758,6 +763,8 @@ export class AgentApi {
   async pushSettingsToContainer(base: string, agentId: bigint, doc: unknown): Promise<{ note?: string }> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const sealId = await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, 'pushSettingsToContainer');
+    requireDelegatedPermission(this.ctx, 'settings', 'pushSettingsToContainer');
     const body = JSON.stringify(doc);
     const digest = await sha256Hex(body);
     const audience = new URL(base).origin;
@@ -795,6 +802,8 @@ export class AgentApi {
   async claimAgent(base: string, agentId: bigint, instanceId: string): Promise<{ displaced?: boolean }> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const sealId = await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, 'claimAgent');
+    requireDelegatedPermission(this.ctx, 'session', 'claimAgent');
     const body = JSON.stringify({ instance: instanceId });
     const digest = await sha256Hex(body);
     const audience = new URL(base).origin;
@@ -827,6 +836,8 @@ export class AgentApi {
   async clearConversation(base: string, agentId: bigint, instanceId?: string): Promise<{ note?: string }> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const sealId = await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, 'clearConversation');
+    requireDelegatedPermission(this.ctx, 'session', 'clearConversation');
     const body = '{}';
     const digest = await sha256Hex(body);
     const audience = new URL(base).origin;
@@ -871,6 +882,8 @@ export class AgentApi {
   async compactConversation(base: string, agentId: bigint, instanceId?: string): Promise<{ note?: string }> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const sealId = await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, 'compactConversation');
+    requireDelegatedPermission(this.ctx, 'session', 'compactConversation');
     const body = '{}';
     const digest = await sha256Hex(body);
     const audience = new URL(base).origin;
@@ -912,6 +925,8 @@ export class AgentApi {
   ): Promise<{ note?: string }> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const sealId = await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, 'restartRuntime');
+    requireDelegatedPermission(this.ctx, 'session', 'restartRuntime');
     const body = JSON.stringify({ layer });
     const digest = await sha256Hex(body);
     const audience = new URL(base).origin;
@@ -950,6 +965,8 @@ export class AgentApi {
   async mergeUpstream(base: string, agentId: bigint, instanceId?: string): Promise<MergeStatus> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const sealId = await this.id.getSealId(agentId);
+    requireDelegatedAgent(this.ctx, sealId, 'mergeUpstream');
+    requireDelegatedPermission(this.ctx, 'merge', 'mergeUpstream');
     const body = '{}';
     const digest = await sha256Hex(body);
     const audience = new URL(base).origin;
@@ -984,7 +1001,7 @@ export class AgentApi {
    * from before upstream merge.
    */
   async upstreamMergeStatus(base: string, agentId: bigint): Promise<MergeStatus | null> {
-    const { message, signature } = await this.signOwner('0GSealMerge', base, agentId);
+    const { message, signature } = await this.signOwner('0GSealMerge', base, agentId, 'upstreamMergeStatus');
     const r = await fetch(`${base}/_seal/merge`, {
       headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
       signal: AbortSignal.timeout(20_000),
@@ -1035,7 +1052,7 @@ export class AgentApi {
    * `0GSealSignatures`, the read-only grammar).
    */
   async signatures(base: string, agentId: bigint, opts?: { after?: number }): Promise<SignatureRecord[]> {
-    const { message, signature } = await this.signOwner('0GSealSignatures', base, agentId);
+    const { message, signature } = await this.signOwner('0GSealSignatures', base, agentId, 'signatures');
     const query = opts?.after !== undefined ? `?after=${opts.after}` : '';
     const r = await fetch(`${base}/_seal/signatures${query}`, {
       headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
@@ -1047,7 +1064,7 @@ export class AgentApi {
 
   /** Sign `0GSealAuth` (audience-bound) and exchange it at `{base}/_seal/auth` for a token. */
   private async mintToken(base: string, agentId: bigint): Promise<string> {
-    const { message, signature } = await this.signOwner('0GSealAuth', base, agentId);
+    const { message, signature } = await this.signOwner('0GSealAuth', base, agentId, 'authenticate');
     const r = await fetch(`${base}/_seal/auth`, {
       method: 'POST',
       headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
@@ -1273,6 +1290,7 @@ export class AgentApi {
    * {@link AgentApi.stop}/{@link AgentApi.start}.
    */
   async listMyDeployments(): Promise<Awaited<ReturnType<AgentApi['listDeployments']>>> {
+    requireDelegatedPermission(this.ctx, 'status', 'listMyDeployments');
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const owner = this.ctx.delegation ? this.ctx.delegation.record.owner : account.address;
     const message = `0GDeployments:${owner}:${Math.floor(Date.now() / 1000)}`;
@@ -1282,7 +1300,10 @@ export class AgentApi {
     });
     if (!res.ok) throw new Error(`listMyDeployments: HTTP ${res.status}: ${await res.text()}`);
     const rows = (await res.json()) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.normalizeDeploymentRow(r));
+    const agents = this.ctx.delegation?.record.agents ?? [];
+    return rows
+      .filter((r) => agents.length === 0 || agents.some((a) => typeof r.seal_id === 'string' && a.toLowerCase() === r.seal_id.toLowerCase()))
+      .map((r) => this.normalizeDeploymentRow(r));
   }
 
   async listOperatedDeployments(): Promise<Awaited<ReturnType<AgentApi['listDeployments']>>> {

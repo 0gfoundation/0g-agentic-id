@@ -10,6 +10,24 @@ export const ISSUED_AT_MAX_FUTURE_SECONDS = 300;
 export const RECORD_TIMESTAMP_MAX = 9007199254740991;
 export const SESSION_PRESET = ['status', 'session', 'logs', 'settings', 'credentials', 'merge', 'start', 'stop'] as const;
 export const OPERATOR_ALLOWED = ['start', 'stop', 'status', 'session', 'logs', 'settings', 'merge'] as const;
+export const SEALED_TAG_PERMISSIONS: Readonly<Record<string, string>> = {
+  '0GSealAuth': 'session',
+  '0GSealClaim': 'session',
+  '0GSealClear': 'session',
+  '0GSealCompact': 'session',
+  '0GSealRestart': 'session',
+  '0GSealSettings': 'settings',
+  '0GSealCredentials': 'credentials',
+  '0GSealCredAudit': 'credentials',
+  '0GSealCredBrowser': 'credentials',
+  '0GSealCredDisconnect': 'credentials',
+  '0GSealCredLogin': 'credentials',
+  '0GSealCredPending': 'credentials',
+  '0GSealCredDecide': 'credentials',
+  '0GSealLog': 'logs',
+  '0GSealSignatures': 'logs',
+  '0GSealMerge': 'merge',
+};
 
 export interface DelegationRecord {
   owner: Address;

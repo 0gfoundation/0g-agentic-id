@@ -4,7 +4,7 @@
  * internal per-contract clients. Constructed once; passed to each sub-client.
  */
 
-import { getAddress } from 'viem';
+import { getAddress, type Hash } from 'viem';
 import {
   createPublicClient,
   createWalletClient,
@@ -207,15 +207,58 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
   };
 }
 
+export const OWNER_WALLET_REQUIRED_MESSAGE =
+  'money and ownership never delegate: this call needs the owner\'s wallet — connect it (account/walletClient), or sign out of the login';
+
+/** A request the delegation record does not cover: refused before anything is signed or sent. */
+export class MissingPermissionError extends Error {
+  readonly code = 'missing_permission';
+
+  constructor(readonly permission: string, what: string) {
+    super(`${what}: the delegation record does not list the ${permission} permission`);
+    this.name = 'MissingPermissionError';
+  }
+}
+
+/** An agent the delegation record does not list: refused before anything is signed or sent. */
+export class AgentOutOfScopeError extends Error {
+  readonly code = 'agent_out_of_scope';
+
+  constructor(readonly agent: Hash, what: string) {
+    super(`${what}: agent ${agent} is not among the delegation record's agents`);
+    this.name = 'AgentOutOfScopeError';
+  }
+}
+
+/** Only the owner's wallet signs this: money, ownership, and every credential set. */
+export class OwnerWalletRequiredError extends Error {
+  readonly code = 'owner_wallet_required';
+
+  constructor(message: string = OWNER_WALLET_REQUIRED_MESSAGE) {
+    super(message);
+    this.name = 'OwnerWalletRequiredError';
+  }
+}
+
+export function requireDelegatedPermission(ctx: Ctx, permission: string, what: string): void {
+  const delegation = ctx.delegation;
+  if (!delegation || delegation.record.permissions.includes(permission)) return;
+  throw new MissingPermissionError(permission, what);
+}
+
+export function requireDelegatedAgent(ctx: Ctx, sealId: Hash, what: string): void {
+  const agents = ctx.delegation?.record.agents ?? [];
+  if (agents.length === 0 || agents.some((a) => a.toLowerCase() === sealId.toLowerCase())) return;
+  throw new AgentOutOfScopeError(sealId, what);
+}
+
 /** Guard used by write methods. */
 export function requireWallet(ctx: Ctx): { walletClient: WalletClient; account: Account } {
   if (ctx.walletClient && ctx.account) {
     return { walletClient: ctx.walletClient, account: ctx.account };
   }
   if (ctx.delegation) {
-    throw new Error(
-      'money and ownership never delegate: this call needs the owner\'s wallet — connect it (account/walletClient), or sign out of the login',
-    );
+    throw new OwnerWalletRequiredError();
   }
   throw new Error('a walletClient + account are required for write operations');
 }
