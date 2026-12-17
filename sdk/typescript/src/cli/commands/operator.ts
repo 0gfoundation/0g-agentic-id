@@ -107,6 +107,8 @@ async function revoke(ctx: CommandContext, id: string | undefined, extra: string
   if (extra.length > 0) throw usage('operator revoke takes one argument, the record\'s id');
   if (!id || !ID.test(id)) throw usage('operator revoke needs the record\'s id: operator revoke <id> (0x…, 32 bytes; operator list shows it)');
   const ag = await buildClient(ctx.env, { withWallet: true });
+  const mine = await ag.delegations.list();
+  if (!mine.some((r) => r.record.id.toLowerCase() === id.toLowerCase())) throw usage(`no operator record ${id}; operator list shows yours`);
   await ag.delegations.revoke(id as `0x${string}`);
   if (ctx.json) emitOk({ id, revoked: true });
   else print(`revoked operator record ${id}`);

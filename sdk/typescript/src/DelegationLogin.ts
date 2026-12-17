@@ -15,6 +15,7 @@ export interface SessionLogin {
   signature: Hex;
   holder: Address;
   holderKey: Hex;
+  registered: boolean;
 }
 
 export type SessionLoginRefusalCode =
@@ -82,8 +83,16 @@ export async function createSessionLogin(opts: CreateSessionLoginOptions): Promi
   }
   const verified = await verifyDelegationSignature(record, signature as Hex, opts.domain);
   if (!verified.allow) throw new SessionLoginRefusedError('not_owner_signed', `the wallet's signature does not recover to the owner (${verified.refusal})`);
-  if (opts.attestorUrl) await registerDelegation(opts.attestorUrl, record, signature as Hex);
-  return { record: parseDelegationRecord(record), signature: signature as Hex, holder, holderKey };
+  let registered = false;
+  if (opts.attestorUrl) {
+    try {
+      await registerDelegation(opts.attestorUrl, record, signature as Hex);
+      registered = true;
+    } catch (e) {
+      if ((e as { httpErrorCode?: unknown }).httpErrorCode !== 'owner_has_no_deployment') throw e;
+    }
+  }
+  return { record: parseDelegationRecord(record), signature: signature as Hex, holder, holderKey, registered };
 }
 
 export interface StoredLogin {

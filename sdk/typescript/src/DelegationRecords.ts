@@ -1,6 +1,7 @@
 import { getAddress, getTypesForEIP712Domain, isAddress, type Address, type Hex, type WalletClient } from 'viem';
 import {
   OPERATOR_ALLOWED,
+  OPERATOR_MAX_AGENTS,
   delegationTypedData,
   listedDelegationOf,
   parseDelegationRecord,
@@ -79,9 +80,19 @@ export async function registerDelegation(attestorUrl: string, record: Delegation
   });
   const text = await res.text().catch(() => '');
   if (!res.ok) {
-    throw Object.assign(new Error(`/delegations failed: HTTP ${res.status} ${text}`), { httpStatus: res.status, httpWhat: '/delegations', httpBody: text });
+    const refusal = refusalCodeOf(text);
+    throw Object.assign(new Error(`/delegations failed: HTTP ${res.status} ${text}`), { httpStatus: res.status, httpWhat: '/delegations', httpBody: text, ...(refusal ? { httpErrorCode: refusal } : {}) });
   }
   return listedDelegationOf(JSON.parse(text));
+}
+
+function refusalCodeOf(text: string): string | undefined {
+  try {
+    const code = (JSON.parse(text) as { error?: { code?: unknown } }).error?.code;
+    return typeof code === 'string' ? code : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export interface CreateOperatorRecordOptions extends RecordSigner {
@@ -108,6 +119,13 @@ export async function createOperatorRecord(opts: CreateOperatorRecordOptions): P
   }
   if (!Array.isArray(opts.agents) || opts.agents.length === 0) refuse('an operator record lists at least one agent');
   if (!opts.agents.every(isSealId)) refuse('agents are seal ids, 0x-prefixed 32-byte hex');
+  const listed = new Set<string>();
+  for (const agent of opts.agents) {
+    const key = agent.toLowerCase();
+    if (listed.has(key)) refuse(`an operator record lists each agent once: ${agent} twice`);
+    listed.add(key);
+  }
+  if (opts.agents.length > OPERATOR_MAX_AGENTS) refuse(`an operator record lists at most ${OPERATOR_MAX_AGENTS} agents; got ${opts.agents.length}`);
   const outside = opts.permissions.filter((p) => !(OPERATOR_ALLOWED as readonly string[]).includes(p));
   if (outside.length > 0) {
     refuse(`a permission outside operator_allowed (${OPERATOR_ALLOWED.join(', ')}): ${outside.map((p) => JSON.stringify(p)).join(', ')}; an operator record never carries credentials`);
