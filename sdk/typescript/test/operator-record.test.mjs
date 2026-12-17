@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
-import { getAddress, recoverTypedDataAddress } from 'viem';
+import { getAddress, hashTypedData, recoverTypedDataAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 process.env.XDG_CONFIG_HOME ??= '/tmp/operator-record-xdg';
@@ -79,6 +79,37 @@ function mockProvider({ signer = OWNER } = {}) {
     },
   };
 }
+
+function metamaskProvider() {
+  return {
+    async request(args) {
+      if (args.method === 'eth_requestAccounts') return [OWNER.address];
+      if (args.method === 'eth_signTypedData_v4') {
+        const typed = JSON.parse(args.params[1]);
+        const types = { EIP712Domain: [], ...typed.types };
+        return OWNER.sign({ hash: hashTypedData({ domain: typed.domain, types, primaryType: typed.primaryType, message: typed.message }) });
+      }
+      throw new Error('unexpected method ' + args.method);
+    },
+  };
+}
+
+test('a wallet that takes the domain fields from the EIP712Domain type it is sent, as MetaMask does, signs an operator record that verifies and is registered', async () => {
+  const { createOperatorRecord } = await import('../dist/browser.js');
+  assert.equal(typeof createOperatorRecord, 'function');
+  const s = await mockAttestor();
+  try {
+    const out = await createOperatorRecord({
+      attestorUrl: base(s.port), provider: metamaskProvider(), domain: DOMAIN, holder: HOLDER,
+      agents: [SEALS[0].seal], permissions: ['start'], now,
+    });
+    assert.equal(getAddress(await recoverTypedDataAddress({ ...delegationTypedData(out.record, DOMAIN), signature: out.signature })), OWNER.address);
+    assert.deepEqual(s.seen.map((r) => `${r.method} ${r.path}`), [`GET /deployment/${SEALS[0].seal}`, 'POST /delegations']);
+    assert.equal(s.seen[1].body, JSON.stringify({ record: out.record, signature: out.signature }));
+  } finally {
+    s.server.close();
+  }
+});
 
 function mockAttestor(opts = {}) {
   const seen = [];
