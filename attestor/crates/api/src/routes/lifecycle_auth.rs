@@ -159,6 +159,36 @@ pub(super) async fn authorize_runtime_lifecycle(
     .map_err(runtime_authorization_error)
 }
 
+pub(super) async fn check_sandbox_grant(
+    state: &AppState,
+    principal: &RuntimePrincipal,
+    action: &str,
+) -> ApiResult<()> {
+    let grantee = state.sandbox_grantee.clone().ok_or_else(|| {
+        ApiError::conflict(format!(
+            "sandbox_grant_missing: this attestor has no app identity to {action} with"
+        ))
+    })?;
+    let grantee_addr: Address = grantee
+        .parse()
+        .map_err(|e| ApiError::internal(format!("sandbox_grantee: {e}")))?;
+    let grant = state
+        .sandbox
+        .grant_lookup(principal.owner, grantee_addr)
+        .await
+        .map_err(|_| ApiError::unavailable("sandbox grant check unavailable"))?;
+    if grant.is_none_or(|g| {
+        !g.actions
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(action))
+    }) {
+        return Err(ApiError::conflict(format!(
+            "sandbox_grant_missing: {grantee} may not {action} this owner's sandboxes"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn runtime_authorization_error(error: RuntimeAuthorizationError) -> ApiError {
     match error {
         RuntimeAuthorizationError::Denied(error) => {

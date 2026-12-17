@@ -138,6 +138,7 @@ fn state_with_vectors_domain(
         jobs: Arc::new(InMemoryJobQueue::new()),
         events: Arc::new(InMemoryEventBus::new()),
         delegations,
+        sandbox_grantee: None,
     }
 }
 

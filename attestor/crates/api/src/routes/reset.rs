@@ -296,6 +296,7 @@ mod tests {
             jobs: jobs.clone(),
             events,
             delegations: attestor_shared::auth::delegation_store::in_memory(),
+            sandbox_grantee: None,
         };
         Setup {
             state,

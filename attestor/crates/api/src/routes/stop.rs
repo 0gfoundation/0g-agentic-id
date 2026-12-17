@@ -53,7 +53,7 @@ pub async fn handle(
         return Err(ApiError::conflict(NOT_CURRENT_SANDBOX));
     }
 
-    authorize_runtime_lifecycle(
+    let principal = authorize_runtime_lifecycle(
         &state,
         &d,
         &req.sandbox_envelope,
@@ -61,6 +61,9 @@ pub async fn handle(
         &headers,
     )
     .await?;
+    if super::lifecycle_auth::presented_delegation(&headers)?.is_some() {
+        super::lifecycle_auth::check_sandbox_grant(&state, &principal, "stop").await?;
+    }
 
     state
         .jobs
@@ -243,6 +246,7 @@ mod tests {
             jobs: jobs.clone(),
             events,
             delegations: attestor_shared::auth::delegation_store::in_memory(),
+            sandbox_grantee: None,
         };
         Setup {
             state,
@@ -335,6 +339,7 @@ mod tests {
 mod stop_delegation_tests {
     use super::tests::*;
     use super::*;
+    use std::sync::Arc;
     use alloy::primitives::{Address, B256};
     use alloy::signers::local::PrivateKeySigner;
     use alloy::signers::SignerSync;
@@ -348,11 +353,11 @@ mod stop_delegation_tests {
     const HOLDER_PRIV: [u8; 32] = [0x55; 32];
     const OTHER_HOLDER_PRIV: [u8; 32] = [0x66; 32];
 
-    fn key(priv_bytes: &[u8; 32]) -> PrivateKeySigner {
+    pub(super) fn key(priv_bytes: &[u8; 32]) -> PrivateKeySigner {
         PrivateKeySigner::from_bytes(&B256::from(*priv_bytes)).unwrap()
     }
 
-    fn record(
+    pub(super) fn record(
         owner: Address,
         holder: Address,
         kind: &str,
@@ -372,7 +377,7 @@ mod stop_delegation_tests {
         }
     }
 
-    fn delegation_headers(record: &DelegationWire, owner: &PrivateKeySigner) -> HeaderMap {
+    pub(super) fn delegation_headers(record: &DelegationWire, owner: &PrivateKeySigner) -> HeaderMap {
         let digest = record.signing_hash(1, Address::ZERO).unwrap();
         let sig: Vec<u8> = owner.sign_hash_sync(&digest).unwrap().into();
         let raw = serde_json::to_vec(record).unwrap();
@@ -385,18 +390,56 @@ mod stop_delegation_tests {
         h
     }
 
-    fn preset() -> Vec<String> {
+    pub(super) fn preset() -> Vec<String> {
         SESSION_PRESET
             .iter()
             .map(|p| p.as_str().to_string())
             .collect()
     }
 
+    pub(super) fn admin_hex() -> String {
+        format!(
+            "{:#x}",
+            attestor_shared::sandbox::AdminSigner::from_priv([0x77; 32])
+                .unwrap()
+                .address()
+        )
+    }
+
+    pub(super) fn with_grant(s: Setup, owner: Address) -> (Setup, Arc<attestor_shared::mocks::ConfigurableSandbox>) {
+        let double = Arc::new(attestor_shared::mocks::ConfigurableSandbox::new());
+        let grantee = attestor_shared::sandbox::AdminSigner::from_priv([0x77; 32])
+            .unwrap()
+            .address();
+        double.grants.lock().unwrap().insert(
+            (owner, grantee),
+            attestor_shared::sandbox::SandboxGrant {
+                owner: format!("{owner:#x}"),
+                grantee: format!("{grantee:#x}"),
+                actions: vec!["start".into(), "stop".into()],
+                valid_until: 0,
+                created_at: 1,
+            },
+        );
+        let mut state = s.state.clone();
+        state.sandbox = double.clone();
+        state.sandbox_grantee = Some(admin_hex());
+        (
+            Setup {
+                state,
+                jobs: s.jobs.clone(),
+                seal_id: s.seal_id,
+            },
+            double,
+        )
+    }
+
     #[tokio::test]
     async fn a_session_record_holder_stops_the_owner_s_agent() {
-        let s = make_setup();
+        let base = make_setup();
         let owner = key(&OWNER_PRIV);
         let holder = key(&HOLDER_PRIV);
+        let (s, _double) = with_grant(base, owner.address());
         let rec = record(
             owner.address(),
             holder.address(),
@@ -520,5 +563,229 @@ mod stop_delegation_tests {
             .err()
             .expect("an expired record authorizes nothing");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[cfg(test)]
+mod stop_grant_tests {
+    use super::stop_delegation_tests::{admin_hex, delegation_headers, key, preset, record};
+    use super::tests::*;
+    use super::*;
+    use alloy::primitives::{Address, B256, U256};
+    use alloy::signers::SignerSync as _;
+    use attestor_shared::{derive_phase, Deployment, StageStatus};
+    use attestor_shared::mocks::ConfigurableSandbox;
+    use axum::http::HeaderMap;
+    use chrono::Utc;
+    use std::sync::Arc;
+
+    const HOLDER_PRIV: [u8; 32] = [0x55; 32];
+    const OPERATOR_KEY: [u8; 32] = [0x22; 32];
+
+    #[tokio::test]
+    async fn a_session_record_stop_without_the_grant_is_409_and_queues_nothing() {
+        let base = make_setup();
+        let mut state = base.state.clone();
+        state.sandbox = Arc::new(ConfigurableSandbox::new());
+        state.sandbox_grantee = Some(admin_hex());
+        let s = Setup {
+            state,
+            jobs: base.jobs.clone(),
+            seal_id: base.seal_id,
+        };
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address(), "session", vec![], preset());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("no grant, no stop");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert!(
+            err.message.starts_with("sandbox_grant_missing: "),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("stop"), "{}", err.message);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_grant_check_outage_on_stop_is_503() {
+        let base = make_setup();
+        let double = Arc::new(ConfigurableSandbox::new());
+        double
+            .grant_lookup_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut state = base.state.clone();
+        state.sandbox = double;
+        state.sandbox_grantee = Some(admin_hex());
+        let s = Setup {
+            state,
+            jobs: base.jobs.clone(),
+            seal_id: base.seal_id,
+        };
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address(), "session", vec![], preset());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("the check must fail closed");
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            err.message.contains("sandbox grant check unavailable"),
+            "{}",
+            err.message
+        );
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_operator_stop_does_no_grant_lookup() {
+        let deployments = Arc::new(attestor_shared::mocks::InMemoryDeploymentRepo::new());
+        let chain = Arc::new(attestor_shared::mocks::MockChain::new());
+        let jobs = Arc::new(attestor_shared::mocks::InMemoryJobQueue::new());
+        let seal_id = B256::repeat_byte(0xaa);
+        let owner = key(&OWNER_PRIV).address();
+        let operator = key(&OPERATOR_KEY).address();
+        let now = Utc::now();
+        let mut d = Deployment {
+            seal_id,
+            agent_seal_addr: Address::from([0x22; 20]),
+            owner,
+            agent_id: Some(U256::from(1u64)),
+            agent_uri: String::new(),
+            agent_card: serde_json::Value::Object(Default::default()),
+            i_data: Vec::new(),
+            framework: None,
+            clone_params: None,
+            phase: derive_phase(
+                &StageStatus::NotStarted,
+                &StageStatus::NotStarted,
+                &StageStatus::NotStarted,
+            ),
+            storage_stage: StageStatus::NotStarted,
+            mint_stage: StageStatus::NotStarted,
+            container_stage: StageStatus::NotStarted,
+            sandbox_id: Some("sb-old".into()),
+            provisioned_at: None,
+            container_record: None,
+            provision_deadline: None,
+            last_provision_error: None,
+            last_provision_error_at: None,
+            container_status: None,
+            settings: None,
+            settings_last_good: None,
+            settings_version: 0,
+            settings_confirmed_version: 0,
+            settings_attempts: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        d.owner = owner;
+        deployments.seed(d);
+        chain.set_owner_of(owner);
+
+        let double = Arc::new(ConfigurableSandbox::new());
+        let mut state = crate::state::state_for_tests();
+        state.chain = chain.clone();
+        state.deployments = deployments.clone();
+        state.jobs = jobs.clone();
+        state.sandbox = double.clone();
+        state.sandbox_grantee = Some(admin_hex());
+        state.cfg.sandbox_provider_addr = Some(Address::repeat_byte(0x33));
+
+        super::super::operator::test_support::appoint_v2(
+            &state,
+            seal_id,
+            &key(&OWNER_PRIV),
+            0,
+            operator,
+            &["stop"],
+        )
+        .await;
+        deployments
+            .by_seal
+            .lock()
+            .unwrap()
+            .get_mut(&seal_id)
+            .unwrap()
+            .sandbox_id = Some("sb-old".into());
+        deployments.boot_authorizations.lock().unwrap().insert(
+            seal_id,
+            attestor_shared::auth::status::BootAuthorization {
+                generation: 1,
+                ticket_hash: [0x55; 32],
+                ticket_issued_at: Some(Utc::now().timestamp()),
+                enabled: false,
+                started_at: 0,
+                owner: Some(owner),
+                sandbox_id: Some("sb-old".into()),
+                container_pubkey: None,
+                operator: Some(operator),
+                operator_version: Some(1),
+            },
+        );
+
+        let canonical = serde_json::json!({
+            "action": "stop",
+            "expires_at": Utc::now().timestamp() + 180,
+            "nonce": "stop-grant-test-nonce",
+            "payload": {},
+            "provider": Address::repeat_byte(0x33),
+            "resource_id": "sb-old",
+            "agentic_id": {
+                "chain_id": state.cfg.chain_id,
+                "contract": state.cfg.agentic_id_addr,
+                "seal_id": seal_id,
+                "operator_version": 1,
+            },
+        });
+        let bytes = serde_json::to_vec(&canonical).unwrap();
+        let digest = attestor_shared::sandbox::eip191_digest(&bytes);
+        let sig: Vec<u8> = key(&OPERATOR_KEY)
+            .sign_hash_sync(&B256::from(digest))
+            .unwrap()
+            .into();
+        let envelope = attestor_shared::SandboxEnvelope {
+            wallet_address: operator,
+            signed_message_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            wallet_signature: alloy::primitives::Bytes::from(sig),
+        };
+        let req = attestor_shared::LifecycleRequest {
+            seal_id,
+            owner,
+            sandbox_envelope: envelope,
+            framework: None,
+        };
+        let (status, _) = handle(
+            axum::extract::State(state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("an operator stops under its grant, not the sandbox grant");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(jobs.submitted.lock().unwrap().len(), 1);
+        let calls = double.calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|c| c.method != "grant_lookup"),
+            "{calls:?}"
+        );
     }
 }
