@@ -448,12 +448,13 @@ pub async fn handle_pending(
             }
             out
         };
-        let mut rows: Vec<Deployment> = Vec::new();
+        let mut scoped: Vec<Deployment> = Vec::new();
         for d in rows {
             if live_owner(&state, &d).await.ok() == Some(record.owner) {
-                rows.push(d);
+                scoped.push(d);
             }
         }
+        let rows = scoped;
         if !rows.is_empty() {
             state
                 .delegations
