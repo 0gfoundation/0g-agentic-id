@@ -779,12 +779,12 @@ mod tests {
             JobPayload::SandboxStart {
                 seal_id: seal,
                 sandbox_envelope: envelope("x"),
-            delegation_id: None,
+            delegation: None,
             },
             JobPayload::SandboxStop {
                 seal_id: seal,
                 sandbox_envelope: envelope("x"),
-            delegation_id: None,
+            delegation: None,
             },
             JobPayload::SandboxRecreate {
                 seal_id: seal,
@@ -974,7 +974,7 @@ mod tests {
                 JobPayload::SandboxStart {
                     seal_id: seal,
                     sandbox_envelope: env.clone(),
-                delegation_id: None,
+                delegation: None,
                 },
                 Some(1_800_000_000),
             ),
@@ -982,7 +982,7 @@ mod tests {
                 JobPayload::SandboxStop {
                     seal_id: seal,
                     sandbox_envelope: env.clone(),
-                delegation_id: None,
+                delegation: None,
                 },
                 Some(1_800_000_000),
             ),
@@ -1030,7 +1030,7 @@ mod tests {
         assert!(JobPayload::SandboxStop {
             seal_id: seal,
             sandbox_envelope: unreadable,
-        delegation_id: None,
+        delegation: None,
         }
         .expires_at()
         .is_err());
@@ -1703,7 +1703,7 @@ pub enum JobPayload {
         seal_id: SealId,
         sandbox_envelope: SandboxEnvelope,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        delegation_id: Option<B256>,
+        delegation: Option<(Address, B256)>,
     },
     /// Stop a running sandbox. Worker calls
     /// `SandboxClient::stop(seal_id, envelope)` which relays to
@@ -1712,7 +1712,7 @@ pub enum JobPayload {
         seal_id: SealId,
         sandbox_envelope: SandboxEnvelope,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        delegation_id: Option<B256>,
+        delegation: Option<(Address, B256)>,
     },
     /// Recreate the sandbox from scratch — used to recover an
     /// `inactive` agent whose previous sandbox never completed

@@ -32,7 +32,11 @@ impl SeenDelegation {
             owner: record.owner,
             holder: record.holder,
             kind: record.kind.clone(),
-            agents: record.agents.clone(),
+            agents: record
+                .agents
+                .iter()
+                .map(|a| a.to_ascii_lowercase())
+                .collect(),
             permissions: record.permissions.clone(),
             issued_at: record.issued_at,
             expires_at: record.expires_at,
@@ -166,7 +170,13 @@ impl DelegationRepo for PostgresDelegationRepo {
         .bind(format!("{:#x}", record.owner))
         .bind(format!("{:#x}", record.holder))
         .bind(&record.kind)
-        .bind(&record.agents)
+        .bind(
+            record
+                .agents
+                .iter()
+                .map(|a| a.to_ascii_lowercase())
+                .collect::<Vec<_>>(),
+        )
         .bind(&record.permissions)
         .bind(record.issued_at)
         .bind(record.expires_at)
@@ -846,18 +856,21 @@ mod tests {
         let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
         let repo = PostgresDelegationRepo::new(pool);
+        let seed: [u8; 32] = rand::random();
         let holder = Address::repeat_byte(2);
         let seal = B256::repeat_byte(0xab);
         let upper = format!("0x{}", hex::encode_upper(seal.0));
+        let owner = Address::from_slice(&seed[..20]);
         let record = DelegationWire {
+            owner,
             agents: vec![upper],
-            ..record([0xabu8; 32], KIND_OPERATOR, vec![])
+            ..record(seed, KIND_OPERATOR, vec![])
         };
         repo.record_seen(&record, &[9u8; 65], Utc::now())
             .await
             .unwrap();
         let stored = repo
-            .get(Address::repeat_byte(1), B256::from([0xabu8; 32]))
+            .get(owner, B256::from(seed))
             .await
             .unwrap()
             .expect("the record is stored");

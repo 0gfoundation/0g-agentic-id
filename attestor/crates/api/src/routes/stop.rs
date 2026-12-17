@@ -53,7 +53,7 @@ pub async fn handle(
         return Err(ApiError::conflict(NOT_CURRENT_SANDBOX));
     }
 
-    authorize_runtime_lifecycle(
+    let principal = authorize_runtime_lifecycle(
         &state,
         &d,
         &req.sandbox_envelope,
@@ -67,8 +67,12 @@ pub async fn handle(
         .submit(JobPayload::SandboxStop {
             seal_id: req.seal_id,
             sandbox_envelope: req.sandbox_envelope,
-            delegation_id: super::lifecycle_auth::presented_delegation(&headers)?
-                .map(|p| p.record.id),
+            delegation: if principal.actor != principal.owner {
+                super::lifecycle_auth::presented_delegation(&headers)?
+                    .map(|p| (p.record.owner, p.record.id))
+            } else {
+                None
+            },
         })
         .await?;
 

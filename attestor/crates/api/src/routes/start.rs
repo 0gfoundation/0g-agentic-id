@@ -141,8 +141,9 @@ pub async fn handle(
             attestor_shared::auth::status::NOT_RESUMABLE,
         ));
     }
-    let delegation_id = if delegated {
-        super::lifecycle_auth::presented_delegation(&headers)?.map(|p| p.record.id)
+    let delegation = if delegated {
+        super::lifecycle_auth::presented_delegation(&headers)?
+            .map(|p| (p.record.owner, p.record.id))
     } else {
         None
     };
@@ -150,7 +151,7 @@ pub async fn handle(
         JobPayload::SandboxStart {
             seal_id: req.seal_id,
             sandbox_envelope: req.sandbox_envelope,
-            delegation_id,
+            delegation,
         }
     } else {
         JobPayload::SandboxRecreate {
@@ -980,10 +981,10 @@ mod start_grant_tests {
         let submitted = s.jobs.submitted.lock().unwrap();
         assert_eq!(submitted.len(), 1);
         match &submitted[0] {
-            JobPayload::SandboxStart { delegation_id, .. } => assert_eq!(
-                *delegation_id,
-                Some(rec.id),
-                "the queued start job re-checks the record that authorized it"
+            JobPayload::SandboxStart { delegation, .. } => assert_eq!(
+                *delegation,
+                Some((rec.owner, rec.id)),
+                "the queued start job re-checks the record that authorized it by owner and id"
             ),
             other => panic!("expected SandboxStart, got {other:?}"),
         }

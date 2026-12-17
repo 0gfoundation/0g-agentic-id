@@ -68,7 +68,10 @@ async fn authorize_lifecycle_job(
     seal: SealId,
     envelope: &SandboxEnvelope,
     permission: LifecyclePermission,
-    delegation_id: Option<B256>,
+    delegation: Option<(
+        alloy::primitives::Address,
+        alloy::primitives::B256,
+    )>,
 ) -> anyhow::Result<(RuntimePrincipal, Option<PresentedDelegation>)> {
     let d = ctx
         .deployments
@@ -118,7 +121,7 @@ async fn authorize_lifecycle_job(
                 LifecyclePermission::Resume | LifecyclePermission::Stop
             ) {
                 if let Some(presented) =
-                    session_record_candidates(ctx, &d, envelope, delegation_id).await?
+                    session_record_candidates(ctx, &d, envelope, delegation).await?
                 {
                     if let Ok(principal) = authorize_runtime(
                         ctx.chain.as_ref(),
@@ -175,22 +178,23 @@ async fn session_record_candidates(
     ctx: &Ctx,
     d: &Deployment,
     envelope: &SandboxEnvelope,
-    delegation_id: Option<B256>,
+    delegation: Option<(
+        alloy::primitives::Address,
+        alloy::primitives::B256,
+    )>,
 ) -> anyhow::Result<Option<attestor_shared::auth::delegation::PresentedDelegation>> {
     let actor = envelope.wallet_address;
     if actor == d.owner {
         return Ok(None);
     }
-    let seen = ctx
-        .delegations
-        .by_holder_for_agent(actor, d.seal_id)
-        .await?;
+    let seen: Vec<attestor_shared::auth::delegation_store::SeenDelegation> = match delegation {
+        Some((owner, id)) => ctx.delegations.get(owner, id).await?.into_iter().collect(),
+        None => ctx
+            .delegations
+            .by_holder_for_agent(actor, d.seal_id)
+            .await?,
+    };
     for row in seen {
-        if let Some(wanted) = delegation_id {
-            if row.id != wanted {
-                continue;
-            }
-        }
         let record = attestor_shared::auth::delegation::DelegationWire {
             owner: row.owner,
             holder: row.holder,
@@ -792,14 +796,14 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
         JobPayload::SandboxStart {
             seal_id,
             sandbox_envelope,
-            delegation_id,
+            delegation,
         } => {
             let (principal, presented) = authorize_lifecycle_job(
                 ctx,
                 seal_id,
                 &sandbox_envelope,
                 LifecyclePermission::Resume,
-                delegation_id,
+                delegation,
             )
             .await?;
             let deployment = ctx.deployments.get(seal_id).await?;
@@ -1018,14 +1022,14 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
         JobPayload::SandboxStop {
             seal_id,
             sandbox_envelope,
-            delegation_id,
+            delegation,
         } => {
             let (principal, presented) = authorize_lifecycle_job(
                 ctx,
                 seal_id,
                 &sandbox_envelope,
                 LifecyclePermission::Stop,
-                delegation_id,
+                delegation,
             )
             .await?;
             let deployment = ctx.deployments.get(seal_id).await?;
@@ -4107,7 +4111,7 @@ mod tests {
             JobPayload::SandboxStop {
                 seal_id: dummy_seal(),
                 sandbox_envelope: operator_envelope(&t, "stop", &result.sandbox_id, 1),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -4166,7 +4170,7 @@ mod tests {
             JobPayload::SandboxStop {
                 seal_id: dummy_seal(),
                 sandbox_envelope: operator_envelope(&t, "stop", &id, 1),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -4185,7 +4189,7 @@ mod tests {
             JobPayload::SandboxStart {
                 seal_id: dummy_seal(),
                 sandbox_envelope: operator_envelope(&t, "start", &id, 1),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -6399,7 +6403,7 @@ mod tests {
             JobPayload::SandboxStart {
                 seal_id: seal,
                 sandbox_envelope: dummy_envelope_for("start", "sb-broke"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -6474,7 +6478,7 @@ mod tests {
             JobPayload::SandboxStart {
                 seal_id: seal,
                 sandbox_envelope: dummy_envelope_for("start", "sb-backing-up"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -6597,7 +6601,7 @@ mod tests {
             JobPayload::SandboxStart {
                 seal_id: seal,
                 sandbox_envelope: dummy_envelope_for("start", &sandbox),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -6610,7 +6614,7 @@ mod tests {
             JobPayload::SandboxStop {
                 seal_id: seal,
                 sandbox_envelope: dummy_envelope_for("stop", &sandbox),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -6630,7 +6634,7 @@ mod tests {
             JobPayload::SandboxStart {
                 seal_id: seal,
                 sandbox_envelope: dummy_envelope_for("start", "sb-old"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -6657,7 +6661,7 @@ mod tests {
             JobPayload::SandboxStop {
                 seal_id: seal,
                 sandbox_envelope: dummy_envelope_for("stop", "sb-old"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -7079,7 +7083,7 @@ mod tests {
             JobPayload::SandboxStart {
                 seal_id: seal,
                 sandbox_envelope: dummy_envelope_for("start", "sb-stopped"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -7522,7 +7526,7 @@ mod tests {
             JobPayload::SandboxStop {
                 seal_id: seal,
                 sandbox_envelope: dummy_envelope_for("stop", "sb-x"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -7707,7 +7711,7 @@ mod tests {
             JobPayload::SandboxStop {
                 seal_id: seal,
                 sandbox_envelope: dummy_envelope_for("stop", "sb-running"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -8824,7 +8828,7 @@ mod tests {
             JobPayload::SandboxStop {
                 seal_id: seal,
                 sandbox_envelope: named.clone(),
-                delegation_id: None,
+                delegation: None,
             }
         )
         .await
@@ -8845,7 +8849,7 @@ mod tests {
             JobPayload::SandboxStart {
                 seal_id: seal,
                 sandbox_envelope: named,
-                delegation_id: None,
+                delegation: None,
             }
         )
         .await
@@ -9114,7 +9118,7 @@ mod tests {
             JobPayload::SandboxStop {
                 seal_id: seal,
                 sandbox_envelope: holder_stop_envelope(&t, "sb-worker-1"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -9150,7 +9154,7 @@ mod tests {
             JobPayload::SandboxStop {
                 seal_id: seal,
                 sandbox_envelope: holder_stop_envelope(&t, "sb-worker-1"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -9198,7 +9202,7 @@ mod tests {
             &t.ctx,
             JobPayload::SandboxStop {
                 seal_id: seal,
-                delegation_id: Some(authorizing.id),
+                delegation: Some((owner, authorizing.id)),
                 sandbox_envelope: holder_stop_envelope(&t, "sb-worker-1"),
             },
         )
@@ -9238,7 +9242,7 @@ mod tests {
             &t.ctx,
             JobPayload::SandboxStop {
                 seal_id: seal,
-                delegation_id: Some(authorizing.id),
+                delegation: Some((owner, authorizing.id)),
                 sandbox_envelope: holder_stop_envelope(&t, "sb-worker-1"),
             },
         )
@@ -9271,7 +9275,7 @@ mod tests {
             JobPayload::SandboxStop {
                 seal_id: seal,
                 sandbox_envelope: holder_stop_envelope(&t, "sb-worker-1"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -9360,7 +9364,7 @@ mod sandbox_grant_tests {
             JobPayload::SandboxStart {
                 seal_id: seal,
                 sandbox_envelope: holder_start_envelope(&t, "sb-worker-1"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -9381,7 +9385,7 @@ mod sandbox_grant_tests {
             JobPayload::SandboxStart {
                 seal_id: seal,
                 sandbox_envelope: holder_start_envelope(&t, "sb-worker-1"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -9420,7 +9424,7 @@ mod sandbox_grant_tests {
             JobPayload::SandboxStart {
                 seal_id: seal,
                 sandbox_envelope: dummy_envelope_for("start", "sb-owner-1"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -9462,7 +9466,7 @@ mod sandbox_grant_tests {
             JobPayload::SandboxStop {
                 seal_id: seal,
                 sandbox_envelope: operator_envelope(&t, "stop", "sb-op-1", 1),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -9487,7 +9491,7 @@ mod sandbox_grant_tests {
             JobPayload::SandboxStart {
                 seal_id: seal,
                 sandbox_envelope: holder_start_envelope(&t, "sb-worker-1"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await
@@ -9525,7 +9529,7 @@ mod sandbox_grant_tests {
             JobPayload::SandboxStop {
                 seal_id: seal,
                 sandbox_envelope: holder_stop_envelope(&t, "sb-worker-1"),
-            delegation_id: None,
+            delegation: None,
             },
         )
         .await

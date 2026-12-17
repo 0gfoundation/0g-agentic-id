@@ -256,7 +256,7 @@ mod tests {
                 signed_message_b64: base64::engine::general_purpose::STANDARD.encode(signed),
                 wallet_signature: Bytes::new(),
             },
-            delegation_id: None,
+            delegation: None,
         }
     }
 
