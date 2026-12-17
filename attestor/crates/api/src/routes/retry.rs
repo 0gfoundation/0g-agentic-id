@@ -11,15 +11,13 @@
 //! prior tx actually landed and we just record it.
 //!
 //! Authorisation: the request must carry a create envelope signed by the
-//! current on-chain owner, or an operator create envelope from the operator
-//! whose grant lists `retry` (and, when the retry creates a sandbox, the
-//! create's permission: `start` or `recreate` for the first sandbox,
-//! `recreate` to replace one). The worker may escalate ResumeDeploy →
-//! SandboxRecreate (a fresh container) with that envelope, and every retry
-//! spends attestor gas or work, so a request without one is a `401`. The
-//! body's `owner` field is not used for authorisation.
+//! current on-chain owner (`authorize_lifecycle`); operators are refused.
+//! The worker may escalate ResumeDeploy → SandboxRecreate (a fresh
+//! container) with that envelope, and every retry spends attestor gas or
+//! work, so a request without one is a `401`. The body's `owner` field is
+//! not used for authorisation.
 
-use super::lifecycle_auth::{authorize_retry_lifecycle, validate_operator_create};
+use super::lifecycle_auth::authorize_lifecycle;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use attestor_shared::sandbox::{check_owner_env, CanonicalSignedMessage};
@@ -42,16 +40,21 @@ pub async fn handle(
         .get(req.seal_id)
         .await?
         .ok_or_else(|| ApiError::not_found("unknown seal_id"))?;
+    if headers.contains_key("X-Delegation-Record") {
+        return Err(ApiError::unauthorized(
+            "a delegation record cannot authorize a retry; the owner's own signature is required",
+        ));
+    }
     // The worker may escalate ResumeDeploy → SandboxRecreate (a fresh
     // container) with this envelope, so it must be signed by the current
-    // on-chain owner or the operator holding `retry` — see {lifecycle_auth}.
-    // The unsigned `owner` field is never trusted.
+    // on-chain owner — see {lifecycle_auth}. The unsigned `owner` field is
+    // never trusted.
     let Some(env) = &req.sandbox_envelope else {
         return Err(ApiError::unauthorized(
-            "retry needs a create envelope signed by the agent's owner or its operator",
+            "retry needs a create envelope signed by the agent's owner",
         ));
     };
-    let principal = authorize_retry_lifecycle(&state, &d, env, &headers).await?;
+    authorize_lifecycle(&state, &d, env).await?;
     // The worker may create a container from it: only the inference key may
     // ride the owner's env, refused here rather than at the sandbox create.
     let msg_bytes = base64::engine::general_purpose::STANDARD
@@ -61,7 +64,6 @@ pub async fn handle(
         .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
     check_owner_env(&canonical.payload)
         .map_err(|e| ApiError::bad_request(format!("sandbox envelope: {e}")))?;
-    validate_operator_create(&state, &d, &principal, None, &canonical.payload)?;
 
     // Carry the resume context (ciphertext/root/sealed_key) in the job. It's
     // derived from a random dataKey and can't be recomputed, so any track that

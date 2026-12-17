@@ -364,12 +364,6 @@ pub trait DeploymentRepo: Send + Sync {
         Ok(None)
     }
 
-    async fn list_operator_grants(
-        &self,
-    ) -> anyhow::Result<Vec<(SealId, crate::auth::operator::OperatorGrant)>> {
-        Ok(Vec::new())
-    }
-
     async fn observe_operator_transfer(&self, _agent: AgentId, _block: u64) -> anyhow::Result<()> {
         anyhow::bail!("operator ownership admission fencing is not implemented")
     }

@@ -639,15 +639,7 @@ mod stop_grant_tests {
         state.sandbox_grantee = Some(admin_hex());
         state.cfg.sandbox_provider_addr = Some(Address::repeat_byte(0x33));
 
-        super::super::operator::test_support::appoint_v2(
-            &state,
-            seal_id,
-            &key(&OWNER_PRIV),
-            0,
-            operator,
-            &["stop"],
-        )
-        .await;
+        super::super::operator::test_support::appoint_v1(&state, seal_id, &key(&OWNER_PRIV), 0, operator, false).await;
         deployments
             .by_seal
             .lock()

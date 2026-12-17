@@ -1263,20 +1263,6 @@ async fn handle_resume_deploy(
         .get(seal_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("resume: deployment vanished"))?;
-    if let Some(envelope) = sandbox_envelope.as_ref() {
-        attestor_shared::auth::operator::revalidate_retry(
-            ctx.chain.as_ref(),
-            ctx.crypto.as_ref(),
-            ctx.deployments.as_ref(),
-            ctx.cfg.chain_id,
-            ctx.cfg.agentic_id_addr,
-            &d,
-            envelope,
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("resume: retry authorization: {error}"))?;
-    }
-
     // Reconcile a known submitted mint before either deploy or clone
     // retry dispatch. A receipt transport failure never authorizes another
     // registerWithSeal/cloneFrom, even if the indexer already filled agent_id.
@@ -1456,7 +1442,11 @@ async fn handle_resume_deploy(
     //    handle_sandbox_recreate treats a None old_sandbox_id as a fresh
     //    spawn and skips orphan cleanup.
     //    Without the envelope we can't (Daytona auth), so log + return.
-    let needs_fresh_sandbox = attestor_shared::auth::operator::retry_creates_sandbox(&d);
+    let needs_fresh_sandbox = matches!(
+        d.container_stage,
+        StageStatus::Failed { .. } | StageStatus::Stopped { .. }
+    ) || (matches!(d.container_stage, StageStatus::NotStarted)
+        && d.sandbox_id.is_none());
     if needs_fresh_sandbox {
         if let Some(env) = sandbox_envelope {
             tracing::info!(
@@ -1976,44 +1966,7 @@ async fn credential_set_stored(ctx: &Ctx, seal_id: SealId) -> bool {
     let Ok(epoch) = ctx.credentials.epoch(seal_id).await else {
         return false;
     };
-    let Ok(sets) = ctx.credentials.sets(seal_id).await else {
-        return false;
-    };
-    let holders: Vec<Address> = sets
-        .iter()
-        .filter(|c| c.owner_epoch == epoch)
-        .map(|c| c.holder)
-        .collect();
-    if holders.is_empty() {
-        return false;
-    }
-    let Ok(Some(d)) = ctx.deployments.get(seal_id).await else {
-        return false;
-    };
-    let Ok(owner) = attestor_shared::auth::operator::live_owner(ctx.chain.as_ref(), &d).await
-    else {
-        return false;
-    };
-    if holders.contains(&owner) {
-        return true;
-    }
-    if d.agent_id.is_none() {
-        return false;
-    }
-    matches!(
-        attestor_shared::auth::operator::active_grant(
-            ctx.chain.as_ref(),
-            ctx.crypto.as_ref(),
-            ctx.deployments.as_ref(),
-            ctx.cfg.chain_id,
-            ctx.cfg.agentic_id_addr,
-            &d,
-            owner,
-        )
-        .await,
-        Ok(grant) if grant.permits(attestor_shared::auth::operator::route::CREDENTIALS)
-            && holders.contains(&grant.operator)
-    )
+    matches!(ctx.credentials.get(seal_id).await, Ok(Some(c)) if c.owner_epoch == epoch)
 }
 
 async fn handle_deploy(
@@ -4501,7 +4454,6 @@ mod tests {
             .put(
                 seal,
                 Address::from([0x66; 20]),
-                Address::from([0x66; 20]),
                 epoch,
                 0,
                 serde_json::json!({"set": {}}),
@@ -4585,35 +4537,6 @@ mod tests {
             wait_for_credentials(&t.ctx, earlier, mint_ending(None), GRACE, CAP).await,
             CredentialWait::Cap,
             "an earlier ownership's set is not"
-        );
-
-        let foreign = B256::repeat_byte(0x24);
-        seed_deployment(
-            &t.deployments,
-            foreign,
-            Vec::new(),
-            StageStatus::NotStarted,
-            StageStatus::NotStarted,
-            None,
-            None,
-        );
-        t.ctx
-            .credentials
-            .put(
-                foreign,
-                Address::from([0x77; 20]),
-                Address::from([0x66; 20]),
-                0,
-                0,
-                serde_json::json!({"set": {}}),
-                serde_json::json!({}),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            wait_for_credentials(&t.ctx, foreign, mint_ending(None), GRACE, CAP).await,
-            CredentialWait::Cap,
-            "a set no boot would be served does not count"
         );
 
         let later = B256::repeat_byte(0x23);

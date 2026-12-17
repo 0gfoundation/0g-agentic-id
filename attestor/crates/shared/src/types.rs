@@ -1420,8 +1420,6 @@ pub struct ProvisionResponse {
     /// ECIES-encrypted `{"token":"<64 lowercase hex>"}`: the opaque per-boot
     /// status token. The attestor stores only its SHA-256.
     pub encrypted_status_binding: Bytes,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operator_grant: Option<crate::auth::operator::SignedOperatorGrant>,
     /// Unix seconds the live owner acquired the agent (0 = never transferred).
     pub owner_since: i64,
 }

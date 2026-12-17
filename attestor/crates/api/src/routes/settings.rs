@@ -37,7 +37,7 @@
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::Address;
-use attestor_shared::auth::operator::route;
+use attestor_shared::auth::delegation::route;
 use attestor_shared::auth::settings::{
     parse_owner_message, settings_digest_hex, verify_seed_signature, OwnerMessage,
 };

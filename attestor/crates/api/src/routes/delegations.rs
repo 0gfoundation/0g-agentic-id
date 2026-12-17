@@ -241,6 +241,11 @@ async fn authorize_listing(state: &AppState, headers: &HeaderMap, owner: Address
         return Err(ApiError::unauthorized("signer is not the owner"));
     };
     let record = &presented.record;
+    if record.kind != attestor_shared::auth::delegation::KIND_SESSION {
+        return Err(ApiError::unauthorized(
+            "a session record lists the delegations, not an operator record",
+        ));
+    }
     attestor_shared::auth::delegation::verify_delegation_signature(
         record,
         &presented.signature,
@@ -997,7 +1002,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_operator_record_with_status_lists_the_owner_s_delegations() {
+    async fn an_operator_record_with_status_cannot_list_the_delegations() {
         let delegations = in_memory();
         let state = state_with(delegations.clone());
         let owner = PrivateKeySigner::random();
@@ -1015,7 +1020,7 @@ mod tests {
             owner.address(),
             Utc::now().timestamp()
         );
-        let resp = list(
+        let err = list(
             State(state.clone()),
             Query(OwnerParams {
                 owner: format!("{:#x}", owner.address()),
@@ -1023,8 +1028,9 @@ mod tests {
             signed_headers(&holder, &msg, Some((&rec, &owner))),
         )
         .await
-        .expect("a record carrying status may list, both kinds");
-        assert!(resp["delegations"].is_array());
+        .err()
+        .expect("only a session record lists the delegations");
+        assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

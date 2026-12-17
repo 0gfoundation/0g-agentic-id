@@ -41,8 +41,6 @@ const AUTH_WINDOW_SECS: i64 = 300;
 pub struct Params {
     #[serde(default)]
     owner: Option<String>,
-    #[serde(default)]
-    operator: Option<String>,
     /// `slim=1` drops `agent_card.image` from every row: the embedded avatar
     /// data-URI is ~95% of the listing payload and terminal/CLI consumers
     /// never render it (the avatar stays available at /avatar/:seed and in
@@ -169,24 +167,13 @@ pub async fn handle(
     Query(p): Query<Params>,
     headers: HeaderMap,
 ) -> ApiResult<Json<serde_json::Value>> {
-    if p.owner.is_some() && p.operator.is_some() {
-        return Err(ApiError::bad_request("pass owner or operator, not both"));
-    }
-    let account = match (&p.owner, &p.operator) {
-        (Some(owner), None) => Some((owner, false)),
-        (None, Some(operator)) => Some((operator, true)),
-        _ => None,
-    };
-    match account {
-        Some((account_str, operator)) => {
+    match p.owner {
+        Some(account_str) => {
             let account: Address = account_str.parse().map_err(|_| {
-                ApiError::bad_request(if operator {
-                    "operator must be 0x-prefixed 20-byte hex"
-                } else {
-                    "owner must be 0x-prefixed 20-byte hex"
-                })
+                ApiError::bad_request("owner must be 0x-prefixed 20-byte hex")
             })?;
-            if !operator {
+            {
+
                 if let Some(presented) = super::lifecycle_auth::presented_delegation(&headers)? {
                     let rows = delegation_scoped_rows(&state, &presented, account).await?;
                     let slim = matches!(p.slim.as_deref(), Some("1" | "true"));
@@ -204,22 +191,7 @@ pub async fn handle(
                 }
             }
             verify_owner_auth(&state, &headers, account)?;
-            let rows = if operator {
-                attestor_shared::auth::operator::operated_deployments(
-                    state.chain.as_ref(),
-                    state.crypto.as_ref(),
-                    state.deployments.as_ref(),
-                    state.delegations.as_ref(),
-                    state.cfg.chain_id,
-                    state.cfg.agentic_id_addr,
-                    account,
-                    attestor_shared::auth::operator::route::DEPLOYMENTS,
-                )
-                .await
-                .map_err(super::lifecycle_auth::runtime_authorization_error)?
-            } else {
-                state.deployments.list_by_owner(account).await?
-            };
+            let rows = state.deployments.list_by_owner(account).await?;
             let slim = matches!(p.slim.as_deref(), Some("1" | "true"));
             let releases = releases::load(&state.cfg.releases_file);
             let now = Utc::now();
@@ -289,7 +261,7 @@ async fn delegation_scoped_rows(
         record.holder,
         account,
         super::lifecycle_auth::owner_since_of_record(state, record).await?,
-        attestor_shared::auth::operator::route::DEPLOYMENTS.as_str(),
+        attestor_shared::auth::delegation::route::DEPLOYMENTS.as_str(),
         chrono::Utc::now().timestamp(),
         |id| id == record.id && revoked,
     )

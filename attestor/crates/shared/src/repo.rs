@@ -356,23 +356,6 @@ fn grant_checkpoint_number(grant: &crate::auth::operator::OperatorGrant) -> Opti
         .map(|checkpoint| checkpoint.number)
 }
 
-fn operator_grant_from_row(
-    row: &sqlx::postgres::PgRow,
-) -> anyhow::Result<crate::auth::operator::OperatorGrant> {
-    let owner: Vec<u8> = row.try_get("owner")?;
-    anyhow::ensure!(owner.len() == 20, "invalid operator grant owner");
-    Ok(crate::auth::operator::OperatorGrant {
-        version: row.try_get("version")?,
-        owner: Address::from_slice(&owner),
-        signed_message_b64: row.try_get("signed_message_b64")?,
-        signature: row.try_get::<Vec<u8>, _>("signature")?.into(),
-        checkpoint_acceptance: row
-            .try_get::<Option<Vec<u8>>, _>("checkpoint_acceptance")?
-            .map(|bytes| B256::try_from(bytes.as_slice()))
-            .transpose()?,
-    })
-}
-
 /// Commit the exact cleanup target and all runtime retirement state together.
 /// Callers hold the deployment row before touching grants, boots or the outbox.
 async fn retire_runtime(
@@ -515,24 +498,21 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         .bind(seal.as_slice())
         .fetch_optional(&self.pool)
         .await?;
-        row.map(|row| operator_grant_from_row(&row)).transpose()
-    }
-
-    async fn list_operator_grants(
-        &self,
-    ) -> anyhow::Result<Vec<(SealId, crate::auth::operator::OperatorGrant)>> {
-        let rows = sqlx::query(
-            "SELECT seal_id,version,owner,signed_message_b64,signature,checkpoint_acceptance FROM operator_grants",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|row| {
-                let seal: Vec<u8> = row.try_get("seal_id")?;
-                anyhow::ensure!(seal.len() == 32, "invalid operator grant seal_id");
-                Ok((B256::from_slice(&seal), operator_grant_from_row(row)?))
+        row.map(|row| {
+            let owner: Vec<u8> = row.try_get("owner")?;
+            anyhow::ensure!(owner.len() == 20, "invalid operator grant owner");
+            Ok(crate::auth::operator::OperatorGrant {
+                version: row.try_get("version")?,
+                owner: Address::from_slice(&owner),
+                signed_message_b64: row.try_get("signed_message_b64")?,
+                signature: row.try_get::<Vec<u8>, _>("signature")?.into(),
+                checkpoint_acceptance: row
+                    .try_get::<Option<Vec<u8>>, _>("checkpoint_acceptance")?
+                    .map(|bytes| B256::try_from(bytes.as_slice()))
+                    .transpose()?,
             })
-            .collect()
+        })
+        .transpose()
     }
 
     async fn observe_operator_transfer(&self, agent: AgentId, block: u64) -> anyhow::Result<()> {
@@ -4351,57 +4331,6 @@ mod operator_storage_tests {
         let seal = B256::from(rand::random::<[u8; 32]>());
         let agent = U256::from_be_bytes(rand::random::<[u8; 32]>());
         exercise_stale_resume(repo.as_ref(), seal, agent).await;
-        sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
-            .bind(seal.as_slice())
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-
-    async fn exercise_list_operator_grants(
-        repo: &dyn DeploymentRepo,
-        seal: SealId,
-        agent: AgentId,
-    ) {
-        let owner = Address::repeat_byte(0xa2);
-        repo.insert(&deployment(seal, agent, owner)).await.unwrap();
-        assert!(!repo
-            .list_operator_grants()
-            .await
-            .unwrap()
-            .iter()
-            .any(|(s, _)| *s == seal));
-        repo.compare_and_swap_operator(seal, 0, grant(owner, 1))
-            .await
-            .unwrap()
-            .unwrap();
-        let listed = repo.list_operator_grants().await.unwrap();
-        let (_, stored) = listed.iter().find(|(s, _)| *s == seal).unwrap();
-        assert_eq!(stored.version, 1);
-        assert_eq!(stored.owner, owner);
-        assert_eq!(stored.signed_message_b64, "storage-test-proof");
-        assert_eq!(stored.signature, grant(owner, 1).signature);
-    }
-
-    #[tokio::test]
-    async fn mock_lists_operator_grants() {
-        exercise_list_operator_grants(
-            &InMemoryDeploymentRepo::new(),
-            B256::repeat_byte(0x72),
-            U256::from(72),
-        )
-        .await;
-    }
-
-    #[tokio::test]
-    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
-    async fn postgres_lists_operator_grants() {
-        let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
-        let pool = connect(&url).await.unwrap();
-        let repo = PostgresDeploymentRepo::new(pool.clone());
-        let seal = B256::from(rand::random::<[u8; 32]>());
-        let agent = U256::from_be_bytes(rand::random::<[u8; 32]>());
-        exercise_list_operator_grants(repo.as_ref(), seal, agent).await;
         sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
             .bind(seal.as_slice())
             .execute(&pool)

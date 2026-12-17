@@ -201,7 +201,7 @@ async fn provision(
             "authorized sandbox ID is not persisted yet",
         ));
     }
-    let owner = match d.agent_id {
+    let _owner = match d.agent_id {
         Some(agent) => {
             let owner = state.chain.owner_of(agent).await?;
             if auth.owner != Some(owner) {
@@ -418,20 +418,10 @@ async fn provision(
         None => None,
     };
 
-    // The operator grant current at this provision: the container keeps it
-    // for the life of the boot and verifies the owner's signature itself.
-    let grant = current_operator_grant(state, &d, owner, auth.operator.is_some()).await?;
-
-    // The owner's credential set and the set of the grant's operator holding
-    // `credentials`, sealed to the same key, each with the values the
-    // container wrote back merged in. Only sets signed for the current
-    // ownership by their holder are served. Like settings, a failure here
-    // never stops a boot.
-    let operator = grant
-        .as_ref()
-        .filter(|g| g.permits(attestor_shared::auth::operator::route::CREDENTIALS))
-        .map(|g| g.operator);
-    let encrypted_credentials = credentials_for_boot(state, req.seal_id, owner, operator)
+    // The owner's credential set, sealed to the same key, with the values
+    // the container wrote back merged in. Only a set signed for the current
+    // ownership is served. Like settings, a failure here never stops a boot.
+    let encrypted_credentials = credentials_for_boot(state, req.seal_id)
         .await
         .and_then(
             |bytes| match state.crypto.ecies_encrypt(&bytes, &record.pubkey) {
@@ -486,7 +476,6 @@ async fn provision(
         encrypted_settings,
         encrypted_credentials,
         encrypted_status_binding: encrypted_status_binding.into(),
-        operator_grant: grant.map(|g| g.grant.signed()),
         owner_since: state
             .credentials
             .epoch_time(req.seal_id)
@@ -495,51 +484,9 @@ async fn provision(
     })
 }
 
-/// The active operator grant ([`attestor_shared::auth::operator::active_grant`]),
-/// or None when no current, valid grant names an operator. For a boot the
-/// operator runs, a chain outage is a 503 (sealed retries) and a store
-/// failure a 500; the owner's boot goes on without the grant.
-async fn current_operator_grant(
-    state: &AppState,
-    d: &attestor_shared::Deployment,
-    owner: alloy::primitives::Address,
-    operator_boot: bool,
-) -> ApiResult<Option<attestor_shared::auth::operator::ActiveGrant>> {
-    use attestor_shared::auth::operator::RuntimeAuthorizationError;
-    if d.agent_id.is_none() {
-        return Ok(None);
-    }
-    match attestor_shared::auth::operator::active_grant(
-        state.chain.as_ref(),
-        state.crypto.as_ref(),
-        state.deployments.as_ref(),
-        state.cfg.chain_id,
-        state.cfg.agentic_id_addr,
-        d,
-        owner,
-    )
-    .await
-    {
-        Ok(grant) => Ok(Some(grant)),
-        Err(RuntimeAuthorizationError::Denied(_)) => Ok(None),
-        Err(error) if !operator_boot => {
-            tracing::warn!(seal_id = ?d.seal_id, %error, "operator grant check unavailable; the owner's boot is provisioned without the grant and the operator's credential set");
-            Ok(None)
-        }
-        Err(error) => Err(super::lifecycle_auth::runtime_authorization_error(error)),
-    }
-}
-
-/// The credential sets to hand this boot: `{"document": <the owner's>,
-/// "owner_epoch": n, "others": [<the operator's>]}`, `document` omitted when
-/// the owner has none, `others` holding the set of `operator` (the grant's
-/// operator holding `credentials`). None when there is neither.
-async fn credentials_for_boot(
-    state: &AppState,
-    seal_id: SealId,
-    owner: alloy::primitives::Address,
-    operator: Option<alloy::primitives::Address>,
-) -> Option<Vec<u8>> {
+/// The credential set to hand this boot: `{"document": …, "owner_epoch": n}`,
+/// or None when there is none for the current ownership.
+async fn credentials_for_boot(state: &AppState, seal_id: SealId) -> Option<Vec<u8>> {
     let epoch = match state.credentials.epoch(seal_id).await {
         Ok(e) => e,
         Err(e) => {
@@ -547,57 +494,17 @@ async fn credentials_for_boot(
             return None;
         }
     };
-    let stored = match state.credentials.sets(seal_id).await {
-        Ok(sets) => sets,
+    let stored = match state.credentials.get(seal_id).await {
+        Ok(Some(c)) if c.owner_epoch == epoch => c,
+        Ok(_) => return None,
         Err(e) => {
             tracing::warn!(seal_id = ?seal_id, error = %e, "credential lookup failed");
             return None;
         }
     };
-    let served = |holder: alloy::primitives::Address| -> Option<serde_json::Value> {
-        let c = stored
-            .iter()
-            .find(|c| c.holder == holder && c.owner_epoch == epoch)?;
-        let signer = serde_json::from_value::<attestor_shared::auth::credentials::Document>(
-            c.document.clone(),
-        )
-        .map_err(anyhow::Error::from)
-        .and_then(|doc| {
-            attestor_shared::auth::credentials::set_signer(
-                &doc,
-                state.cfg.chain_id,
-                state.cfg.agentic_id_addr,
-            )
-        });
-        match signer {
-            Ok(signer) if signer == holder => {}
-            Ok(signer) => {
-                tracing::warn!(seal_id = ?seal_id, %holder, %signer, "stored credential set not signed by its holder; provisioning without it");
-                return None;
-            }
-            Err(e) => {
-                tracing::warn!(seal_id = ?seal_id, %holder, error = %e, "stored credential set unreadable; provisioning without it");
-                return None;
-            }
-        }
-        let mut document = c.document.clone();
-        document["writebacks"] = c.writebacks.clone();
-        Some(document)
-    };
-    let document = served(owner);
-    let others: Vec<serde_json::Value> = operator
-        .filter(|operator| *operator != owner)
-        .and_then(served)
-        .into_iter()
-        .collect();
-    if document.is_none() && others.is_empty() {
-        return None;
-    }
-    let mut out = serde_json::json!({"owner_epoch": epoch, "others": others});
-    if let Some(document) = document {
-        out["document"] = document;
-    }
-    serde_json::to_vec(&out).ok()
+    let mut document = stored.document;
+    document["writebacks"] = stored.writebacks;
+    serde_json::to_vec(&serde_json::json!({"document": document, "owner_epoch": epoch})).ok()
 }
 
 /// `validFrameworkHashes` membership. A chain error (wrong contract, RPC
@@ -1118,296 +1025,13 @@ pub(crate) mod tests {
         (state, repo, seal, owner, operator)
     }
 
-    async fn operator_setup_with(
-        permissions: &[&str],
-    ) -> (
-        AppState,
-        Arc<InMemoryDeploymentRepo>,
-        B256,
-        PrivateKeySigner,
-        PrivateKeySigner,
-    ) {
-        let (mut state, repo, seal) = setup(None).await;
-        let owner = PrivateKeySigner::random();
-        let operator = PrivateKeySigner::random();
-        let chain = Arc::new(MockChain::new());
-        chain.set_owner_of(owner.address());
-        state.chain = chain;
-        let mut d = repo.get(seal).await.unwrap().unwrap();
-        d.owner = owner.address();
-        d.agent_id = Some(alloy::primitives::U256::from(7));
-        d.framework = Some("0g-harness".into());
-        repo.seed(d);
-        crate::routes::operator::test_support::appoint_v2(
-            &state,
-            seal,
-            &owner,
-            0,
-            operator.address(),
-            permissions,
-        )
-        .await;
-        let generation = repo
-            .prepare_operator_boot(
-                seal,
-                Some(binding_hash(&ticket())),
-                owner.address(),
-                operator.address(),
-                1,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(repo
-            .bind_runtime_sandbox(
-                seal,
-                "operator-runtime".into(),
-                generation,
-                Some(pubkey(CONTAINER_PRIV))
-            )
-            .await
-            .unwrap());
-        repo.set_container_stage(
-            seal,
-            StageStatus::Submitted {
-                tx_hash: None,
-                at: Utc::now(),
-            },
-        )
-        .await
-        .unwrap();
-        (state, repo, seal, owner, operator)
-    }
 
-    async fn store_set(state: &AppState, seal: B256, owner: Address, signer: &PrivateKeySigner) {
-        store_set_as(state, seal, owner, signer.address(), signer).await
-    }
 
-    async fn store_set_as(
-        state: &AppState,
-        seal: B256,
-        owner: Address,
-        holder: Address,
-        signer: &PrivateKeySigner,
-    ) {
-        use attestor_shared::auth::credentials::{Document, SetWire};
-        let set = SetWire {
-            seal_id: format!("{seal:#x}"),
-            owner_epoch: 0,
-            version: 1,
-            entries: Vec::new(),
-        };
-        let digest = set
-            .signing_hash(state.cfg.chain_id, state.cfg.agentic_id_addr)
-            .unwrap();
-        let document = Document {
-            set,
-            signature: format!(
-                "0x{}",
-                hex::encode(signer.sign_hash_sync(&digest).unwrap().as_bytes())
-            ),
-            defs: Default::default(),
-            values: Default::default(),
-            writebacks: Default::default(),
-        };
-        let epoch = state.credentials.epoch(seal).await.unwrap();
-        state
-            .credentials
-            .put(
-                seal,
-                holder,
-                owner,
-                epoch,
-                0,
-                serde_json::to_value(document).unwrap(),
-                serde_json::json!({"x": {"from": format!("{holder:#x}")}}),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-    }
 
-    fn served_credentials(
-        state: &AppState,
-        response: &ProvisionResponse,
-    ) -> Option<serde_json::Value> {
-        response
-            .encrypted_credentials
-            .as_ref()
-            .map(|ct| serde_json::from_slice(&decrypt(state, ct, CONTAINER_PRIV)).unwrap())
-    }
 
-    #[tokio::test]
-    async fn provision_hands_the_grant_and_each_holders_set() {
-        for (permissions, owner_set, operator_set, want_document, want_others) in [
-            (&["start", "credentials"][..], true, true, true, 1),
-            (&["start", "credentials"][..], false, true, false, 1),
-            (&["start", "credentials"][..], true, false, true, 0),
-            (&["start"][..], true, true, true, 0),
-            (&["start"][..], false, true, false, 0),
-        ] {
-            let (state, repo, seal, owner, operator) = operator_setup_with(permissions).await;
-            if owner_set {
-                store_set(&state, seal, owner.address(), &owner).await;
-            }
-            if operator_set {
-                store_set(&state, seal, owner.address(), &operator).await;
-            }
-            let response = call(&state, first(&repo, seal).await).await.unwrap();
-            let grant = repo.operator_grant(seal).await.unwrap().unwrap();
-            assert_eq!(response.operator_grant, Some(grant.signed()));
-            let case = format!("{permissions:?} owner set {owner_set} operator set {operator_set}");
-            match served_credentials(&state, &response) {
-                None => assert!(!want_document && want_others == 0, "{case}"),
-                Some(served) => {
-                    assert_eq!(served["owner_epoch"], 0, "{case}");
-                    assert_eq!(served.get("document").is_some(), want_document, "{case}");
-                    if want_document {
-                        assert_eq!(
-                            served["document"]["writebacks"]["x"]["from"],
-                            format!("{:#x}", owner.address()),
-                            "{case}"
-                        );
-                    }
-                    let others = served["others"].as_array().unwrap();
-                    assert_eq!(others.len(), want_others, "{case}");
-                    if want_others == 1 {
-                        assert_eq!(
-                            others[0]["writebacks"]["x"]["from"],
-                            format!("{:#x}", operator.address()),
-                            "{case}"
-                        );
-                    }
-                }
-            }
-            let wire = serde_json::to_value(&response).unwrap();
-            assert_eq!(wire["operator_grant"]["version"], 1);
-            assert_eq!(
-                wire["operator_grant"]["signed_message_b64"],
-                grant.signed_message_b64
-            );
-            assert!(wire["operator_grant"]["signature"]
-                .as_str()
-                .unwrap()
-                .starts_with("0x"));
-        }
-    }
 
-    async fn owner_boot_with_grant(
-        permissions: &[&str],
-    ) -> (
-        AppState,
-        Arc<InMemoryDeploymentRepo>,
-        B256,
-        PrivateKeySigner,
-        PrivateKeySigner,
-        Arc<MockChain>,
-    ) {
-        let (mut state, repo, seal) = setup(None).await;
-        let owner = PrivateKeySigner::random();
-        let operator = PrivateKeySigner::random();
-        let chain = Arc::new(MockChain::new());
-        chain.set_owner_of(owner.address());
-        state.chain = chain.clone();
-        let mut d = repo.get(seal).await.unwrap().unwrap();
-        d.owner = owner.address();
-        d.agent_id = Some(alloy::primitives::U256::from(7));
-        d.framework = Some("0g-harness".into());
-        repo.seed(d);
-        crate::routes::operator::test_support::appoint_v2(
-            &state,
-            seal,
-            &owner,
-            0,
-            operator.address(),
-            permissions,
-        )
-        .await;
-        repo.prepare_status_boot(seal, Some(binding_hash(&ticket())), owner.address())
-            .await
-            .unwrap();
-        repo.set_sandbox_id(seal, "sb-1".into(), Some(pubkey(CONTAINER_PRIV)))
-            .await
-            .unwrap();
-        repo.set_container_stage(
-            seal,
-            StageStatus::Submitted {
-                tx_hash: None,
-                at: Utc::now(),
-            },
-        )
-        .await
-        .unwrap();
-        (state, repo, seal, owner, operator, chain)
-    }
 
-    #[tokio::test]
-    async fn an_owner_boot_goes_on_without_the_grant_when_it_cannot_be_checked() {
-        let (state, repo, seal, owner, operator, _) =
-            owner_boot_with_grant(&["start", "credentials"]).await;
-        store_set(&state, seal, owner.address(), &owner).await;
-        store_set(&state, seal, owner.address(), &operator).await;
-        let response = call(&state, first(&repo, seal).await).await.unwrap();
-        assert!(response.operator_grant.is_some());
-        assert_eq!(
-            served_credentials(&state, &response).unwrap()["others"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
 
-        let (state, repo, seal, owner, operator, chain) =
-            owner_boot_with_grant(&["start", "credentials"]).await;
-        store_set(&state, seal, owner.address(), &owner).await;
-        store_set(&state, seal, owner.address(), &operator).await;
-        chain.set_checkpoint_canonical_failure(true);
-        let response = call(&state, first(&repo, seal).await).await.unwrap();
-        assert!(response.operator_grant.is_none());
-        let served = served_credentials(&state, &response).unwrap();
-        assert!(served.get("document").is_some());
-        assert_eq!(served["others"], serde_json::json!([]));
-    }
-
-    #[tokio::test]
-    async fn an_operator_boot_fails_closed_when_the_grant_cannot_be_checked() {
-        let (state, repo, seal, _owner, _operator) =
-            operator_setup_with(&["start", "credentials"]).await;
-        let chain = Arc::new(MockChain::new());
-        chain.set_owner_of(
-            repo.boot_authorization(seal)
-                .await
-                .unwrap()
-                .unwrap()
-                .owner
-                .unwrap(),
-        );
-        chain.set_checkpoint_canonical_failure(true);
-        let state = AppState { chain, ..state };
-        let error = call(&state, first(&repo, seal).await).await.unwrap_err();
-        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
-    }
-
-    #[tokio::test]
-    async fn a_set_stored_under_another_holder_than_its_signer_is_not_served() {
-        let (state, repo, seal, owner, operator) =
-            operator_setup_with(&["start", "credentials"]).await;
-        store_set_as(&state, seal, owner.address(), owner.address(), &operator).await;
-        store_set_as(&state, seal, owner.address(), operator.address(), &owner).await;
-        let response = call(&state, first(&repo, seal).await).await.unwrap();
-        assert!(served_credentials(&state, &response).is_none());
-    }
-
-    #[tokio::test]
-    async fn a_boot_without_a_current_grant_gets_no_operator_grant() {
-        let (state, repo, seal) = setup(None).await;
-        let response = call(&state, first(&repo, seal).await).await.unwrap();
-        assert!(response.operator_grant.is_none());
-        assert!(serde_json::to_value(&response)
-            .unwrap()
-            .get("operator_grant")
-            .is_none());
-    }
 
     #[tokio::test]
     async fn delegated_v3_provision_keeps_nft_owner_and_container_proof() {

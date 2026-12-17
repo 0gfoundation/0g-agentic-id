@@ -153,20 +153,6 @@ pub fn pending_notice(agent: &str, pending: i32) -> (String, String) {
     (subject, text)
 }
 
-pub fn operator_pending_notice(agent: &str, pending: i32) -> (String, String) {
-    let subject = format!("Agent {agent}: {pending} credential request(s) waiting");
-    let text = format!(
-        "Agent {agent}, which you run as its operator, has {pending} credential request(s) waiting. \
-         Requests about your own credentials wait for your decision; the rest wait for the agent's owner.\n\n\
-         Review yours, with the facts the runtime recorded and the agent's reason, and decide:\n\n  \
-         0g-agentdna cred {agent} pending\n\n\
-         A request left undecided is refused when it expires.\n\n\
-         You get this because you registered this address for credential notifications. \
-         To stop: 0g-agentdna cred notify off\n"
-    );
-    (subject, text)
-}
-
 /// The message about one credential that expires soon.
 pub fn expiry_notice(agent: &str, name: &str, expires_at: i64) -> (String, String) {
     let when = chrono::DateTime::from_timestamp(expires_at, 0)
@@ -207,13 +193,5 @@ mod tests {
         ] {
             assert!(!valid_email(bad), "{bad}");
         }
-    }
-
-    #[test]
-    fn the_operator_notice_says_whose_requests_wait() {
-        let (subject, text) = operator_pending_notice("7", 2);
-        assert_eq!(subject, "Agent 7: 2 credential request(s) waiting");
-        assert!(text.contains("as its operator") && text.contains("the agent's owner"));
-        assert!(text.contains("0g-agentdna cred 7 pending"));
     }
 }

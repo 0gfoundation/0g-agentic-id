@@ -1,7 +1,7 @@
-use super::operator::{OperatorDirective, Permission, OPERATOR_DOMAIN_V2};
+use super::operator::RuntimeAuthorizationError;
 use crate::crypto::recover_prehash_signer;
-use crate::SealId;
-use alloy::primitives::{keccak256, Address, B256, U256};
+use crate::{Deployment, SealId};
+use alloy::primitives::{Address, B256, U256};
 use alloy::sol_types::{Eip712Domain, SolStruct};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -32,6 +32,147 @@ pub const OPERATOR_ALLOWED: [Permission; 7] = [
     Permission::Settings,
     Permission::Merge,
 ];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    Start,
+    Stop,
+    Recreate,
+    Retry,
+    Status,
+    Session,
+    Logs,
+    Settings,
+    Credentials,
+    Merge,
+}
+
+impl Permission {
+    pub const ALL: [Permission; 10] = [
+        Permission::Start,
+        Permission::Stop,
+        Permission::Recreate,
+        Permission::Retry,
+        Permission::Status,
+        Permission::Session,
+        Permission::Logs,
+        Permission::Settings,
+        Permission::Credentials,
+        Permission::Merge,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Permission::Start => "start",
+            Permission::Stop => "stop",
+            Permission::Recreate => "recreate",
+            Permission::Retry => "retry",
+            Permission::Status => "status",
+            Permission::Session => "session",
+            Permission::Logs => "logs",
+            Permission::Settings => "settings",
+            Permission::Credentials => "credentials",
+            Permission::Merge => "merge",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == name)
+    }
+}
+
+impl std::fmt::Display for Permission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub mod route {
+    use super::Permission;
+
+    pub const START: Permission = Permission::Start;
+    pub const STOP: Permission = Permission::Stop;
+    pub const RESET: Permission = Permission::Recreate;
+    pub const DEPLOYMENTS: Permission = Permission::Status;
+    pub const SETTINGS: Permission = Permission::Settings;
+    pub const CREDENTIALS: Permission = Permission::Credentials;
+    pub const CREDENTIALS_PENDING: Permission = Permission::Credentials;
+
+    pub const TABLE: [(&str, Permission); 8] = [
+        ("POST /start", START),
+        ("POST /stop", STOP),
+        ("POST /reset", RESET),
+        ("GET /settings", SETTINGS),
+        ("POST /settings", SETTINGS),
+        ("GET /credentials", CREDENTIALS),
+        ("POST /credentials", CREDENTIALS),
+        ("GET /credentials/pending", CREDENTIALS_PENDING),
+    ];
+}
+
+#[derive(Clone, Debug)]
+pub struct DelegatedSigner {
+    pub holder: Address,
+    pub via_record: bool,
+}
+
+fn delegation_denied(refusal: DelegationRefusal, scope: &str) -> RuntimeAuthorizationError {
+    RuntimeAuthorizationError::Denied(anyhow::anyhow!("{scope}: {refusal}"))
+}
+
+/// A presented record's authority for a route permission: the signature,
+/// the record's own rules and the owner_since fence, then the record is
+/// remembered. A holder that presents no record is not authorized at all;
+/// the v1 operator never reaches the non-lifecycle routes.
+pub async fn authorize_record(
+    delegations: &dyn super::delegation_store::DelegationRepo,
+    chain_id: u64,
+    contract: Address,
+    d: &Deployment,
+    owner: Address,
+    owner_since: i64,
+    signer: Address,
+    permission: Permission,
+    presented: Option<&PresentedDelegation>,
+) -> Result<DelegatedSigner, RuntimeAuthorizationError> {
+    async {
+        let presented = presented.ok_or_else(|| {
+            RuntimeAuthorizationError::Denied(anyhow::anyhow!(
+                "signer is not the current owner of this agent"
+            ))
+        })?;
+        let record = &presented.record;
+        verify_delegation_signature(record, &presented.signature, chain_id, contract)
+            .map_err(|r| delegation_denied(r, "delegation"))?;
+        let revoked = delegations
+            .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
+            .await
+            .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
+        check_delegation_rules(
+            record,
+            signer,
+            d.seal_id,
+            d.agent_seal_addr,
+            owner,
+            owner_since,
+            permission.as_str(),
+            chrono::Utc::now().timestamp(),
+            |id| id == record.id && revoked,
+        )
+        .map_err(|r| delegation_denied(r, "delegation"))?;
+        delegations
+            .record_seen(record, &presented.signature, chrono::Utc::now())
+            .await
+            .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
+        Ok(DelegatedSigner {
+            holder: record.holder,
+            via_record: true,
+        })
+    }
+    .await
+    .map_err(RuntimeAuthorizationError::classify)
+}
 
 alloy::sol! {
     struct Delegation {
@@ -502,34 +643,6 @@ pub fn check_delegation(
         now,
         is_revoked,
     )
-}
-
-pub fn from_operator_directive(
-    directive: &OperatorDirective,
-    message_bytes: &[u8],
-) -> anyhow::Result<DelegationWire> {
-    anyhow::ensure!(
-        directive.domain == OPERATOR_DOMAIN_V2,
-        "only a {OPERATOR_DOMAIN_V2} directive converts to a delegation record"
-    );
-    let holder = directive
-        .operator
-        .ok_or_else(|| anyhow::anyhow!("a revocation converts to no delegation record"))?;
-    let permissions: Vec<String> = directive
-        .effective_permissions()?
-        .iter()
-        .map(|p| p.as_str().to_string())
-        .collect();
-    Ok(DelegationWire {
-        owner: directive.owner,
-        holder,
-        kind: KIND_OPERATOR.into(),
-        agents: vec![format!("{:#x}", directive.seal_id)],
-        permissions,
-        expires_at: directive.expires_at,
-        issued_at: directive.issued_at,
-        id: keccak256(message_bytes),
-    })
 }
 
 #[cfg(test)]

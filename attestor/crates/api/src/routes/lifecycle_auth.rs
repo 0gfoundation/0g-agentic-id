@@ -16,8 +16,9 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::Address;
 use attestor_shared::auth::delegation::{DelegationWire, PresentedDelegation};
+use attestor_shared::auth::delegation::{DelegatedSigner, Permission};
 use attestor_shared::auth::operator::{
-    DelegatedSigner, LifecyclePermission, Permission, RuntimeAuthorizationError, RuntimePrincipal,
+    LifecyclePermission, RuntimeAuthorizationError, RuntimePrincipal,
 };
 use attestor_shared::sandbox::verify_envelope;
 use attestor_shared::{Deployment, SandboxEnvelope, SealId};
@@ -51,25 +52,16 @@ pub(crate) fn presented_delegation(headers: &HeaderMap) -> ApiResult<Option<Pres
     Ok(Some(PresentedDelegation { record, signature }))
 }
 
-pub(super) async fn authorize_retry_lifecycle(
+/// Verify `envelope` is signed by the current owner of `d`'s agent; the
+/// owner-only recovery paths (`/retry`, `/clone`…) never accept an operator
+/// or a delegation record.
+pub(super) async fn authorize_lifecycle(
     state: &AppState,
     d: &Deployment,
     envelope: &SandboxEnvelope,
-    headers: &HeaderMap,
-) -> ApiResult<RuntimePrincipal> {
-    if headers.contains_key("X-Delegation-Record") {
-        return Err(ApiError::unauthorized(
-            "a delegation record cannot authorize a retry; the owner's own signature is required",
-        ));
-    }
-    // 1. The envelope must be a valid EIP-191 signature by its declared
-    //    wallet_address (defeats a forged "wallet = owner" claim).
+) -> ApiResult<()> {
     verify_envelope(envelope, state.crypto.as_ref())
         .map_err(|e| ApiError::unauthorized(format!("envelope: {e}")))?;
-
-    // 2. That wallet must be the current on-chain owner. Read live so the
-    //    gate doesn't depend on indexer freshness; pre-mint there is no
-    //    on-chain owner, so fall back to the deployer recorded at /deploy.
     let owner = match d.agent_id {
         Some(agent_id) => state
             .chain
@@ -78,30 +70,12 @@ pub(super) async fn authorize_retry_lifecycle(
             .map_err(|e| ApiError::internal(format!("owner_of: {e}")))?,
         None => d.owner,
     };
-    if envelope.wallet_address == owner {
-        return Ok(RuntimePrincipal {
-            owner,
-            actor: owner,
-            operator_version: None,
-        });
-    }
-    if d.agent_id.is_none() {
+    if envelope.wallet_address != owner {
         return Err(ApiError::unauthorized(
             "envelope signer is not the current owner",
         ));
     }
-    attestor_shared::auth::operator::authorize_retry(
-        state.chain.as_ref(),
-        state.crypto.as_ref(),
-        state.deployments.as_ref(),
-        state.delegations.as_ref(),
-        state.cfg.chain_id,
-        state.cfg.agentic_id_addr,
-        d,
-        envelope,
-    )
-    .await
-    .map_err(runtime_authorization_error)
+    Ok(())
 }
 
 pub(crate) async fn owner_since(state: &AppState, seals: &[SealId]) -> ApiResult<i64> {
@@ -148,10 +122,7 @@ pub(crate) async fn authorize_operator(
     headers: &HeaderMap,
 ) -> ApiResult<DelegatedSigner> {
     let presented = presented_delegation(headers)?;
-    attestor_shared::auth::operator::authorize_delegate(
-        state.chain.as_ref(),
-        state.crypto.as_ref(),
-        state.deployments.as_ref(),
+    attestor_shared::auth::delegation::authorize_record(
         state.delegations.as_ref(),
         state.cfg.chain_id,
         state.cfg.agentic_id_addr,
