@@ -884,6 +884,13 @@ mod tests {
                     .execute(&pool)
                     .await
                     .unwrap();
+                sqlx::query("INSERT INTO delegation_records (id, owner, holder, kind, issued_at, expires_at, first_seen, last_seen) VALUES ($1,$2,$3,'session',1000,2000,now(),now())")
+                    .bind(B256::repeat_byte(0x43).as_slice())
+                    .bind(format!("{:#x}", Address::repeat_byte(6)))
+                    .bind("0")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
             }
             pool.close().await;
             crate::repo::connect(&db_url).await.unwrap();
@@ -904,7 +911,20 @@ mod tests {
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-                assert_eq!(kept, 1);
+                assert_eq!(kept, 2);
+                let legacy = PostgresDelegationRepo::new(
+                    crate::repo::connect(&db_url).await.unwrap(),
+                );
+                let old_holder_rows = legacy
+                    .list_by_owner(Address::repeat_byte(6))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    old_holder_rows.len(),
+                    1,
+                    "a row the previous build stored with holder '0' boots and lists"
+                );
+                assert_eq!(old_holder_rows[0].holder, alloy::primitives::Address::ZERO);
             }
             pool.close().await;
         }
@@ -950,14 +970,17 @@ mod tests {
         let listed = repo.list_by_owner(owner_b).await.unwrap();
         assert_eq!(
             listed.len(),
-            2,
-            "a tombstone row for an unseen id lists with the owner's other records"
+            1,
+            "a tombstone row for an unseen id is not in the listing"
         );
         assert!(
-            listed
-                .iter()
-                .any(|row| row.id == B256::repeat_byte(0x77) && row.revoked),
-            "the tombstone row is listed as revoked"
+            listed.iter().all(|row| row.id != B256::repeat_byte(0x77)),
+            "only the seen record is listed"
+        );
+        let (b_revoked, _) = repo.revocations(owner_b, 0).await.unwrap();
+        assert!(
+            b_revoked.contains(&B256::repeat_byte(0x77)),
+            "the tombstone row is in the revoked feed"
         );
         for shape in [format!("{name}_id_pk"), format!("{name}_fresh")] {
             sqlx::query(&format!("DROP DATABASE {shape} WITH (FORCE)"))
@@ -966,6 +989,21 @@ mod tests {
                 .unwrap();
         }
         admin.close().await;
+    }
+
+    #[tokio::test]
+    async fn tombstones_are_not_listed_and_stay_in_the_revoked_feed() {
+        let repo = fresh().await;
+        let owner = Address::repeat_byte(1);
+        let unseen = B256::repeat_byte(0x77);
+        repo.revoke(unseen, owner, Utc::now()).await.unwrap();
+        let listed = repo.list_by_owner(owner).await.unwrap();
+        assert!(
+            listed.iter().all(|row| row.id != unseen),
+            "a tombstone of an unseen id is not in the listing, only seen records are"
+        );
+        let (ids, _) = repo.revocations(owner, 0).await.unwrap();
+        assert_eq!(ids, vec![unseen]);
     }
 
     #[tokio::test]
