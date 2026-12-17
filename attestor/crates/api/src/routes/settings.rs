@@ -496,6 +496,7 @@ mod tests {
         pub(crate) agent_seal: PrivateKeySigner,
         pub(crate) seal_id: SealId,
         pub(crate) repo: Arc<InMemoryDeploymentRepo>,
+        pub(crate) chain: Arc<MockChain>,
     }
 
     pub(crate) fn make_setup() -> Setup {
@@ -539,13 +540,14 @@ mod tests {
             created_at: now,
             updated_at: now,
         });
+        let chain = Arc::new(MockChain::new());
         let state = AppState {
             providers: Arc::new(
                 attestor_shared::provider_registry::MemoryProviderRegistry::default(),
             ),
             cfg: test_config(),
             crypto: Arc::new(RealCrypto::new_for_test([0u8; 32])),
-            chain: Arc::new(MockChain::new()),
+            chain: chain.clone(),
             sandbox: Arc::new(MockSandbox),
             deployments: repo.clone(),
             credentials: attestor_shared::credentials_repo::in_memory(),
@@ -555,13 +557,14 @@ mod tests {
             events: Arc::new(InMemoryEventBus::new()),
             delegations: attestor_shared::auth::delegation_store::in_memory(),
             sandbox_grantee: None,
-        };
+            };
         Setup {
             state,
             owner,
             agent_seal,
             seal_id,
             repo,
+            chain,
         }
     }
 
@@ -1647,6 +1650,51 @@ mod delegation_tests {
         )
         .await
         .expect("the owner reads as ever");
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_record_issued_before_a_transfer_that_predates_epoch_time_is_refused() {
+        let s = make_setup();
+        let holder = holder();
+        let record = record(&s.owner, &holder, "session", vec![], preset());
+        s.state
+            .credentials
+            .set_epoch(s.seal_id, 100)
+            .await
+            .unwrap();
+        s.chain.set_block_timestamp(100, record.issued_at + 1);
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let err = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("a record from before a transfer recorded without its timestamp never applies");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            s.state.credentials.epoch_time(s.seal_id).await.unwrap(),
+            record.issued_at + 1,
+            "the missing timestamp is read once and stored"
+        );
+        let mut later = record.clone();
+        later.issued_at += 2;
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &later, &s.owner);
+        let (status, _) = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .expect("a record issued at or after the transfer applies");
         assert_eq!(status, StatusCode::OK);
     }
 

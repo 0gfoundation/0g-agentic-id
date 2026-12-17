@@ -242,6 +242,7 @@ pub struct MockChain {
     operator_continuity_rejection: Mutex<Option<crate::traits::OperatorContinuityRejection>>,
     operator_transfers: Mutex<HashMap<AgentId, Vec<u64>>>,
     operator_checkpoint: Mutex<crate::auth::operator::OperatorCheckpoint>,
+    block_timestamps: Mutex<HashMap<u64, i64>>,
     checkpoint_hashes: Mutex<HashMap<u64, B256>>,
     checkpoint_owner: Mutex<Option<Option<Address>>>,
     operator_checkpoint_failure: AtomicBool,
@@ -353,6 +354,7 @@ impl MockChain {
                 number: 1,
                 hash: B256::repeat_byte(1),
             }),
+            block_timestamps: Mutex::new(HashMap::new()),
             checkpoint_hashes: Mutex::new(HashMap::from([(1, B256::repeat_byte(1))])),
             checkpoint_owner: Mutex::new(None),
             operator_checkpoint_failure: AtomicBool::new(false),
@@ -416,6 +418,10 @@ impl MockChain {
         *self.owner.lock().unwrap() = addr;
     }
 
+    pub fn set_block_timestamp(&self, block: u64, ts: i64) {
+        self.block_timestamps.lock().unwrap().insert(block, ts);
+    }
+
     /// Seed the authorizer `clone_authorizer_of` returns (test-only; 0 =
     /// none configured → contract-mode clone must fail closed).
     pub fn set_clone_authorizer(&self, addr: Address) {
@@ -451,6 +457,14 @@ impl Default for MockChain {
 
 #[async_trait]
 impl ChainClient for MockChain {
+    async fn block_timestamp(&self, block: u64) -> anyhow::Result<i64> {
+        self.block_timestamps
+            .lock()
+            .unwrap()
+            .get(&block)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("block {block} timestamp is not stubbed"))
+    }
     async fn tapp_app_owner(&self, _registry: Address, _app_id: &str) -> anyhow::Result<Address> {
         anyhow::ensure!(
             !self.tapp_owner_failure.load(Ordering::SeqCst),

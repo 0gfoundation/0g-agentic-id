@@ -77,11 +77,13 @@ pub(super) async fn authorize_lifecycle(
 pub(crate) async fn owner_since(state: &AppState, seals: &[SealId]) -> ApiResult<i64> {
     let mut latest = 0i64;
     for seal_id in seals {
-        let at = state
-            .credentials
-            .epoch_time(*seal_id)
-            .await
-            .map_err(|e| ApiError::internal(format!("ownership epoch time: {e}")))?;
+        let at = attestor_shared::credentials_repo::epoch_time_backfilled(
+            state.chain.as_ref(),
+            state.credentials.as_ref(),
+            *seal_id,
+        )
+        .await
+        .map_err(|e| ApiError::internal(format!("ownership epoch time: {e}")))?;
         latest = latest.max(at);
     }
     Ok(latest)

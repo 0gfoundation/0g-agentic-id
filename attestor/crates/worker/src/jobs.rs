@@ -99,7 +99,12 @@ async fn authorize_lifecycle_job(
         &d,
         envelope,
         permission,
-        ctx.credentials.epoch_time(d.seal_id).await?,
+        attestor_shared::credentials_repo::epoch_time_backfilled(
+            ctx.chain.as_ref(),
+            ctx.credentials.as_ref(),
+            d.seal_id,
+        )
+        .await?,
         None,
         false,
     )
@@ -125,7 +130,12 @@ async fn authorize_lifecycle_job(
                         &d,
                         envelope,
                         permission,
-                        ctx.credentials.epoch_time(d.seal_id).await?,
+                        attestor_shared::credentials_repo::epoch_time_backfilled(
+                            ctx.chain.as_ref(),
+                            ctx.credentials.as_ref(),
+                            d.seal_id,
+                        )
+                        .await?,
                         Some(&presented),
                         false,
                     )

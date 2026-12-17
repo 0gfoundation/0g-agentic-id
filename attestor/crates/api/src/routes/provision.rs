@@ -476,11 +476,13 @@ async fn provision(
         encrypted_settings,
         encrypted_credentials,
         encrypted_status_binding: encrypted_status_binding.into(),
-        owner_since: state
-            .credentials
-            .epoch_time(req.seal_id)
-            .await
-            .map_err(|e| ApiError::internal(format!("ownership epoch time: {e}")))?,
+        owner_since: attestor_shared::credentials_repo::epoch_time_backfilled(
+            state.chain.as_ref(),
+            state.credentials.as_ref(),
+            req.seal_id,
+        )
+        .await
+        .map_err(|e| ApiError::internal(format!("ownership epoch time: {e}")))?,
     })
 }
 

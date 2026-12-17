@@ -107,6 +107,7 @@ pub trait CredentialRepo: Send + Sync {
     async fn clear(&self, seal_id: SealId) -> anyhow::Result<()>;
     async fn epoch(&self, seal_id: SealId) -> anyhow::Result<i64>;
     async fn set_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<()>;
+    async fn set_epoch_time(&self, seal_id: SealId, epoch_time: i64) -> anyhow::Result<()>;
     /// Atomically advance the ownership epoch and discard the previous
     /// owner's set, writebacks, pending count and reminders. Replayed or older
     /// events do nothing, preserving data stored under the current epoch.
@@ -119,6 +120,24 @@ pub trait CredentialRepo: Send + Sync {
     async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<i64>;
     /// The boot id of the container currently bound to this seal.
     async fn current_boot_id(&self, seal_id: SealId) -> anyhow::Result<Option<B256>>;
+}
+
+pub async fn epoch_time_backfilled(
+    chain: &dyn crate::traits::ChainClient,
+    repo: &dyn CredentialRepo,
+    seal_id: SealId,
+) -> anyhow::Result<i64> {
+    let stored = repo.epoch_time(seal_id).await?;
+    if stored != 0 {
+        return Ok(stored);
+    }
+    let epoch = repo.epoch(seal_id).await?;
+    if epoch <= 0 {
+        return Ok(0);
+    }
+    let ts = chain.block_timestamp(epoch as u64).await?;
+    repo.set_epoch_time(seal_id, ts).await?;
+    Ok(ts)
 }
 
 pub struct PostgresCredentialRepo {
@@ -433,6 +452,15 @@ impl CredentialRepo for PostgresCredentialRepo {
         Ok(())
     }
 
+    async fn set_epoch_time(&self, seal_id: SealId, epoch_time: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE credential_epochs SET epoch_time = $2 WHERE seal_id = $1")
+            .bind(seal_id.as_slice())
+            .bind(epoch_time)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn advance_ownership_epoch(
         &self,
         seal_id: SealId,
@@ -709,6 +737,11 @@ impl CredentialRepo for InMemoryCredentialRepo {
         let mut s = self.inner.lock().unwrap();
         let e = s.epochs.entry(seal_id).or_insert(0);
         *e = (*e).max(epoch);
+        Ok(())
+    }
+
+    async fn set_epoch_time(&self, seal_id: SealId, epoch_time: i64) -> anyhow::Result<()> {
+        self.inner.lock().unwrap().epoch_times.insert(seal_id, epoch_time);
         Ok(())
     }
 

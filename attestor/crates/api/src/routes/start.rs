@@ -851,7 +851,7 @@ mod start_grant_tests {
         let mut req = timed_record_req(
             s.seal_id,
             "start",
-            Utc::now().timestamp() + 301,
+            Utc::now().timestamp() + 600,
             "nonce-1",
         );
         req.owner = owner.address();
@@ -1109,6 +1109,13 @@ mod start_grant_tests {
         }
         async fn epoch_time(&self, _seal_id: attestor_shared::SealId) -> anyhow::Result<i64> {
             anyhow::bail!("epoch_time must not be read without a presented record")
+        }
+        async fn set_epoch_time(
+            &self,
+            seal_id: attestor_shared::SealId,
+            epoch_time: i64,
+        ) -> anyhow::Result<()> {
+            self.inner.set_epoch_time(seal_id, epoch_time).await
         }
         async fn current_boot_id(
             &self,

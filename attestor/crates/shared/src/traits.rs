@@ -76,6 +76,9 @@ pub trait ChainClient: Send + Sync {
         anyhow::bail!("historical operator ownership is not implemented")
     }
 
+    async fn block_timestamp(&self, _block: u64) -> anyhow::Result<i64> {
+        anyhow::bail!("block timestamps are not implemented")
+    }
     async fn is_valid_framework_hash(&self, hash: ImageHash) -> anyhow::Result<bool>;
     async fn is_trusted_attestor(&self, addr: Address) -> anyhow::Result<bool>;
 
