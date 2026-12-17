@@ -477,6 +477,160 @@ mod tests {
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 
+    fn raw_envelope(priv_bytes: &[u8; 32], message: &str) -> SandboxEnvelope {
+        use alloy::signers::{local::PrivateKeySigner, SignerSync as _};
+        let signer = PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(*priv_bytes)).unwrap();
+        let digest = attestor_shared::sandbox::eip191_digest(message.as_bytes());
+        let sig: Vec<u8> = signer
+            .sign_hash_sync(&alloy::primitives::B256::from(digest))
+            .unwrap()
+            .into();
+        SandboxEnvelope {
+            wallet_address: signer.address(),
+            signed_message_b64: base64::engine::general_purpose::STANDARD
+                .encode(message.as_bytes())
+                .parse()
+                .unwrap(),
+            wallet_signature: alloy::primitives::Bytes::from(sig),
+        }
+    }
+
+    fn bound_message(action: &str, resource_id: &str, body_sha256: &str, provider: &str) -> String {
+        format!(
+            "{{\"action\":\"{action}\",\"body_sha256\":\"{body_sha256}\",\"expires_at\":1893450180,\"nonce\":\"000102030405060708090a0b0c0d0e0f\",\"payload\":{{}},\"provider\":\"{provider}\",\"resource_id\":\"{resource_id}\"}}"
+        )
+    }
+
+    fn grant_body() -> Vec<u8> {
+        br#"{\"actions\":[\"start\",\"stop\"],\"valid_until\":0}"#.to_vec()
+    }
+
+    async fn relay(
+        state: AppState,
+        method: &str,
+        body: Option<Vec<u8>>,
+    ) -> axum::http::StatusCode {
+        use tower::util::ServiceExt as _;
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri("/sandbox-grant")
+            .header("Content-Type", "application/json")
+            .body(axum::body::Body::from(body.unwrap_or_default()))
+            .unwrap();
+        let response = crate::routes::router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        response.status()
+    }
+
+    fn request_json(sandbox_envelope: SandboxEnvelope, body: Option<&[u8]>) -> Vec<u8> {
+        let mut envelope = serde_json::to_value(&sandbox_envelope).unwrap();
+        let mut obj = serde_json::Map::new();
+        obj.insert("sandbox_envelope".into(), envelope.take());
+        if let Some(body) = body {
+            obj.insert("body".into(), serde_json::Value::String(String::from_utf8(body.to_vec()).unwrap()));
+        }
+        serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_request_bound_grant_is_relayed_byte_for_byte() {
+        let grantee = admin_address();
+        let double = Arc::new(ConfigurableSandbox::new());
+        *double.relay_grant_response.lock().unwrap() = (201, "{\"granted\":true}".to_string());
+        let state = make_state(double.clone(), Some(format!("{grantee:#x}")));
+        let body = grant_body();
+        let message = bound_message(
+            "POST:/api/grants",
+            &format!("{grantee:#x}"),
+            &format!("0x{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body))),
+            &format!("{PROVIDER:#x}"),
+        );
+        let env = raw_envelope(&OWNER_PRIV, &message);
+        let status = relay(state, "POST", Some(request_json(env.clone(), Some(&body)))).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(double.relayed_grants.lock().unwrap().len(), 1);
+        assert_eq!(
+            double.relayed_grants.lock().unwrap()[0].0.signed_message_b64,
+            env.signed_message_b64
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grant_body_that_does_not_match_its_hash_is_refused_before_the_provider() {
+        let grantee = admin_address();
+        let double = Arc::new(ConfigurableSandbox::new());
+        *double.relay_grant_response.lock().unwrap() = (201, "{}".to_string());
+        let state = make_state(double.clone(), Some(format!("{grantee:#x}")));
+        let body = grant_body();
+        let message = bound_message(
+            "POST:/api/grants",
+            &format!("{grantee:#x}"),
+            &format!("0x{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"other bytes"))),
+            &format!("{PROVIDER:#x}"),
+        );
+        let env = raw_envelope(&OWNER_PRIV, &message);
+        let status = relay(state, "POST", Some(request_json(env, Some(&body)))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            double.relayed_grants.lock().unwrap().is_empty(),
+            "the provider is not called when the body does not match the signed hash"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_bound_revoke_is_relayed_with_the_envelope_s_own_resource_string() {
+        let grantee = admin_address();
+        let double = Arc::new(ConfigurableSandbox::new());
+        *double.relay_grant_response.lock().unwrap() = (200, "{\"revoked\":true}".to_string());
+        let state = make_state(double.clone(), Some(format!("{grantee:#x}")));
+        let message = bound_message(
+            &format!("DELETE:/api/grants/{grantee:#x}"),
+            &format!("{grantee:#x}"),
+            &format!("0x{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b""))),
+            &format!("{PROVIDER:#x}"),
+        );
+        let env = raw_envelope(&OWNER_PRIV, &message);
+        let status = relay(state, "DELETE", Some(request_json(env, None))).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(double.relayed_grants.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_delete_whose_action_names_another_grantee_is_refused() {
+        let grantee = admin_address();
+        let other = owner_of(&OWNER_PRIV);
+        let double = Arc::new(ConfigurableSandbox::new());
+        let state = make_state(double.clone(), Some(format!("{grantee:#x}")));
+        let message = bound_message(
+            &format!("DELETE:/api/grants/{other:#x}"),
+            &format!("{grantee:#x}"),
+            &format!("0x{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b""))),
+            &format!("{PROVIDER:#x}"),
+        );
+        let env = raw_envelope(&OWNER_PRIV, &message);
+        let status = relay(state, "DELETE", Some(request_json(env, None))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(double.relayed_grants.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_legacy_grant_action_is_refused_with_request_binding_required() {
+        let grantee = admin_address();
+        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let env = envelope("grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
+        let err = grant(
+            State(state),
+            Json(GrantRequest { sandbox_envelope: env }),
+        )
+        .await
+        .err()
+        .expect("legacy actions are refused");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "request_binding_required");
+    }
+
     #[tokio::test]
     async fn a_bad_owner_in_the_query_is_400() {
         let state = make_state(Arc::new(ConfigurableSandbox::new()), Some("0x77".to_string()));

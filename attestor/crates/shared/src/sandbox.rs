@@ -1888,6 +1888,121 @@ mod tests {
         assert!(!env.contains_key("SEAL_BOOT_TICKET"));
     }
 
+    #[test]
+    fn the_rust_encoder_round_trips_0g_sandbox_signed_messages_byte_for_byte() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../testdata/0g-sandbox-signer-vectors.json"
+        ))
+        .expect("the 0g-sandbox signer vectors");
+        for case in vectors.as_array().expect("cases") {
+            let message = case["message"].as_str().expect("the exact message bytes");
+            let parsed: CanonicalSignedMessage =
+                serde_json::from_str(message).expect("the message parses");
+            let reencoded = serde_json::to_vec(&parsed).expect("re-encode");
+            assert_eq!(
+                reencoded.as_slice(),
+                message.as_bytes(),
+                "the case {:?} re-encodes to the same bytes 0g-sandbox signed",
+                case["name"].as_str().unwrap()
+            );
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&reencoded);
+            assert_eq!(b64, case["messageB64"].as_str().unwrap());
+        }
+    }
+
+    async fn bound_admin_request_capture(op: BoundAdminOp) -> serde_json::Value {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_seen, request) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let read = socket.read(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf[..read]).to_string();
+            let body = match op {
+                BoundAdminOp::Get => "{\"id\":\"sb-4\",\"state\":\"stopped\"}",
+                _ => "{}",
+            };
+            socket
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes())
+                .await
+                .unwrap();
+            let _ = request_seen.send(text);
+        });
+        let mut sandbox = HttpSandbox::new(
+            format!("http://{address}"),
+            "http://attestor.test",
+            Vec::new(),
+            Vec::new(),
+            Some(AdminSigner::from_priv([0x77; 32]).unwrap()),
+            Some(format!("{:#x}", Address::repeat_byte(0x33))),
+        );
+        sandbox.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let seal = SealId::repeat_byte(0xaa);
+        match op {
+            BoundAdminOp::Start => sandbox.start_as_app(seal, "sb-9").await.unwrap(),
+            BoundAdminOp::Delete => sandbox.admin_delete("sb-4").await.unwrap(),
+            BoundAdminOp::Get => {
+                sandbox.get_sandbox("sb-4").await.unwrap();
+            }
+        }
+        server.abort();
+        let http = request.await.expect("the provider saw the request");
+        let headers: std::collections::HashMap<String, String> = http
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+            .collect();
+        let msg_bytes = base64::engine::general_purpose::STANDARD
+            .decode(headers["x-signed-message"].as_bytes())
+            .unwrap();
+        serde_json::from_slice(&msg_bytes).unwrap()
+    }
+
+    #[derive(Clone, Copy)]
+    enum BoundAdminOp {
+        Start,
+        Delete,
+        Get,
+    }
+
+    fn empty_body_sha256() -> String {
+        use sha2::Digest as _;
+        format!("0x{}", hex::encode(sha2::Sha256::digest(b"")))
+    }
+
+    #[tokio::test]
+    async fn an_app_identity_start_is_request_bound() {
+        let canonical = bound_admin_request_capture(BoundAdminOp::Start).await;
+        assert_eq!(canonical["action"], serde_json::json!("POST:/api/sandbox/sb-9/start"));
+        assert_eq!(
+            canonical["body_sha256"].as_str().unwrap_or_default(),
+            empty_body_sha256()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admin_delete_is_request_bound() {
+        let canonical = bound_admin_request_capture(BoundAdminOp::Delete).await;
+        assert_eq!(canonical["action"], serde_json::json!("DELETE:/api/sandbox/sb-4/force"));
+        assert_eq!(
+            canonical["body_sha256"].as_str().unwrap_or_default(),
+            empty_body_sha256()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_get_sandbox_is_request_bound() {
+        let canonical = bound_admin_request_capture(BoundAdminOp::Get).await;
+        assert_eq!(canonical["action"], serde_json::json!("GET:/api/sandbox/sb-4"));
+        assert_eq!(
+            canonical["body_sha256"].as_str().unwrap_or_default(),
+            empty_body_sha256()
+        );
+    }
+
     #[tokio::test]
     async fn start_as_app_targets_the_lifecycle_path_with_the_admin_signer() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
