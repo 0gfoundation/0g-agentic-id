@@ -1523,6 +1523,39 @@ mod record_tests {
     }
 
     #[tokio::test]
+    async fn a_session_record_cannot_write_the_notify_address() {
+        let s = setup();
+        {
+            let body = br#"{"email":"owner@example.org"}"#;
+            let msg = notify_message(
+                s.owner.address(),
+                Utc::now().timestamp(),
+                Some(&settings_digest_hex(body)),
+            );
+            let holder = PrivateKeySigner::random();
+            let rec = record(
+                &s.owner,
+                &holder,
+                "session",
+                SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+            );
+            let err = handle_notify_post(
+                State(s.state.clone()),
+                with_record(&holder, &msg, &rec, &s.owner),
+                axum::body::Bytes::from(body.to_vec()),
+            )
+            .await
+            .err()
+            .expect("POST /credentials/notify is the owner's own signature");
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+            assert!(
+                s.creds.notify_address(s.owner.address()).await.unwrap().is_none(),
+                "nothing was stored"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_set_signed_by_anyone_but_the_owner_is_refused_even_with_a_record() {
         let s = setup();
         let holder = PrivateKeySigner::random();
