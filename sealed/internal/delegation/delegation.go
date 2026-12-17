@@ -318,6 +318,9 @@ func CheckRules(
 	if r.Owner != liveOwner {
 		return VerdictOwnerNotLiveOwner
 	}
+	if r.IssuedAt < ownerSince {
+		return VerdictIssuedBeforeOwner
+	}
 	if signer != r.Holder {
 		return VerdictSignerNotHolder
 	}

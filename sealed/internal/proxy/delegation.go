@@ -93,7 +93,7 @@ func (s *Server) verifyDelegation(w http.ResponseWriter, r *http.Request, tag, s
 	}
 	verdict := delegation.Check(
 		record, sig, domain, signer, "0x"+sealID, s.agentSealAddress(),
-		common.HexToAddress(owner), permission, time.Unix(now, 0), revoked,
+		common.HexToAddress(owner), s.ownerSinceAtBoot(), permission, time.Unix(now, 0), revoked,
 	)
 	if verdict != delegation.VerdictAllow {
 		http.Error(w, "delegation refused: "+verdict.String(), http.StatusUnauthorized)
@@ -104,15 +104,19 @@ func (s *Server) verifyDelegation(w http.ResponseWriter, r *http.Request, tag, s
 }
 
 type delegationBearer struct {
-	recordID  common.Hash
-	kind      string
-	owner     string
-	issuedAt  int64
-	expiresAt int64
+	recordID   common.Hash
+	kind       string
+	owner      string
+	issuedAt   int64
+	expiresAt  int64
+	ownerSince int64
 }
 
 func (s *Server) delegationBearerLive(now int64, b delegationBearer) bool {
 	if b.expiresAt != 0 && b.expiresAt <= now {
+		return false
+	}
+	if b.issuedAt < b.ownerSince {
 		return false
 	}
 	return !s.delegationRevoked(&delegation.Record{ID: b.recordID, Kind: b.kind, IssuedAt: b.issuedAt, ExpiresAt: b.expiresAt})
@@ -134,11 +138,12 @@ func (s *Server) mintDelegationBearer(record *delegation.Record, owner string, n
 		}
 	}
 	s.delegationBearers[token] = delegationBearer{
-		recordID:  record.ID,
-		kind:      record.Kind,
-		owner:     owner,
-		issuedAt:  record.IssuedAt,
-		expiresAt: record.ExpiresAt,
+		recordID:   record.ID,
+		kind:       record.Kind,
+		owner:      owner,
+		issuedAt:   record.IssuedAt,
+		expiresAt:  record.ExpiresAt,
+		ownerSince: s.ownerSinceAtBoot(),
 	}
 	s.delegationBearerMu.Unlock()
 	return token

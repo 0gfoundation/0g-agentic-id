@@ -145,9 +145,26 @@ type Server struct {
 	delegationBearerMu sync.Mutex
 	delegationBearers  map[string]delegationBearer
 
+	ownerSince int64
+
 	revocations *revocationState
 
 	consoleOrigins []string
+}
+
+// SetOwnerSince records the unix time the live owner got the agent (0 when
+// it was never transferred). A delegation record issued before it is
+// refused for the rest of this boot.
+func (s *Server) SetOwnerSince(t int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ownerSince = t
+}
+
+func (s *Server) ownerSinceAtBoot() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.ownerSince
 }
 
 // OwnerResolver returns the agent's owner as of right now, by reading the

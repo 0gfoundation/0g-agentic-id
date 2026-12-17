@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -353,6 +354,108 @@ func TestTheCheckIsSplitIntoSignatureAndRules(t *testing.T) {
 	if got := CheckRules(rAllow, rulesAllow, allow.AgentSealID, agentSeal, liveOwner, allow.OwnerSince, allow.Permission,
 		time.Unix(allow.Now, 0).UTC(), nil); got != VerdictAllow {
 		t.Fatalf("rules allow: %s", got)
+	}
+}
+
+func rulesRecord(kind string, permissions ...string) *Record {
+	return &Record{
+		Owner:       common.HexToAddress("0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A"),
+		Holder:      common.HexToAddress("0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7"),
+		Kind:        kind,
+		Agents:      []common.Hash{common.HexToHash("0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1")},
+		Permissions: permissions,
+		ExpiresAt:   0,
+		IssuedAt:    1765851400,
+		ID:          common.HexToHash("0x2222222222222222222222222222222222222222222222222222222222222201"),
+	}
+}
+
+func TestIssuedBeforeOwnerRefusesARecordOlderThanTheLiveOwner(t *testing.T) {
+	issued := int64(1765851400)
+	now := time.Unix(1765855000, 0).UTC()
+	seal := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
+	r := rulesRecord(KindOperator, "start")
+	for _, c := range []struct {
+		name       string
+		ownerSince int64
+		want       Verdict
+	}{
+		{"never transferred", 0, VerdictAllow},
+		{"owner got the agent one second after the record", issued + 1, VerdictIssuedBeforeOwner},
+		{"owner got the agent when the record was issued", issued, VerdictAllow},
+		{"owner got the agent long before the record", issued - 1000, VerdictAllow},
+		{"owner dated before the epoch", -1, VerdictAllow},
+		{"owner dated at the end of time", math.MaxInt64, VerdictIssuedBeforeOwner},
+	} {
+		if got := CheckRules(r, r.Holder, seal, common.Address{}, r.Owner, c.ownerSince, "start", now, nil); got != c.want {
+			t.Errorf("%s: owner_since %d: verdict %s, want %s", c.name, c.ownerSince, got, c.want)
+		}
+	}
+}
+
+func TestIssuedBeforeOwnerSitsBetweenTheLiveOwnerAndTheSigner(t *testing.T) {
+	now := time.Unix(1765855000, 0).UTC()
+	seal := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
+	ownerSince := int64(1765851500)
+	r := rulesRecord(KindOperator, "start")
+	other := common.HexToAddress("0xBf6a3a0eEe84533938301A056A8d5Ca23E715Dec")
+	if got := CheckRules(r, other, seal, common.Address{}, r.Owner, ownerSince, "start", now, nil); got != VerdictIssuedBeforeOwner {
+		t.Errorf("wrong signer and an old record: verdict %s, want issued_before_owner", got)
+	}
+	if got := CheckRules(r, r.Holder, seal, common.Address{}, other, ownerSince, "start", now, nil); got != VerdictOwnerNotLiveOwner {
+		t.Errorf("another live owner and an old record: verdict %s, want owner_not_live_owner", got)
+	}
+	expired := rulesRecord(KindOperator, "start")
+	expired.ExpiresAt = 1765851400
+	if got := CheckRules(expired, r.Holder, seal, common.Address{}, r.Owner, ownerSince, "start", now, nil); got != VerdictIssuedBeforeOwner {
+		t.Errorf("expired and old: verdict %s, want issued_before_owner", got)
+	}
+	if got := CheckRules(expired, r.Holder, seal, common.Address{}, r.Owner, 0, "start", now, nil); got != VerdictExpired {
+		t.Errorf("expired only: verdict %s, want expired", got)
+	}
+	revokedID := func(id string) bool { return true }
+	if got := CheckRules(r, r.Holder, seal, common.Address{}, r.Owner, ownerSince, "start", now, revokedID); got != VerdictIssuedBeforeOwner {
+		t.Errorf("revoked and old: verdict %s, want issued_before_owner", got)
+	}
+	future := rulesRecord(KindOperator, "start")
+	future.IssuedAt = 1797391000
+	if got := CheckRules(future, r.Holder, seal, common.Address{}, r.Owner, math.MaxInt64, "start", now, nil); got != VerdictIssuedInFuture {
+		t.Errorf("future and older than any owner: verdict %s, want issued_in_future", got)
+	}
+}
+
+func TestOperatorSetRuleReadsTheTableAndKeepsItsPlace(t *testing.T) {
+	now := time.Unix(1765855000, 0).UTC()
+	seal := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
+	agentSeal := common.Address{}
+	check := func(r *Record, permission string) Verdict {
+		return CheckRules(r, r.Holder, seal, agentSeal, r.Owner, 0, permission, now, nil)
+	}
+	for _, p := range Permissions {
+		want := VerdictAllow
+		if !lists(OperatorAllowed, p) {
+			want = VerdictOutsideOperatorSet
+		}
+		if got := check(rulesRecord(KindOperator, p), p); got != want {
+			t.Errorf("operator record listing %s: verdict %s, want %s", p, got, want)
+		}
+	}
+	if got := check(rulesRecord(KindSession, "recreate"), "recreate"); got != VerdictOutsideSessionPreset {
+		t.Errorf("session record listing recreate: verdict %s, want outside_session_preset", got)
+	}
+	if got := check(rulesRecord(KindOperator, "start"), "credentials"); got != VerdictMissingPermission {
+		t.Errorf("operator record without credentials asked for credentials: verdict %s, want missing_permission", got)
+	}
+	if got := check(rulesRecord(KindOperator, "start", "bogus"), "start"); got != VerdictUnknownPermission {
+		t.Errorf("operator record listing an unknown name: verdict %s, want unknown_permission", got)
+	}
+	if got := check(rulesRecord(KindOperator, "credentials", "start"), "start"); got != VerdictOutsideOperatorSet {
+		t.Errorf("operator record listing credentials: verdict %s, want outside_operator_set", got)
+	}
+	rec := rulesRecord(KindOperator, "credentials")
+	outOfScope := CheckRules(rec, rec.Holder, loadVectors(t).Agents.OutOfScope, agentSeal, rec.Owner, 0, "status", now, nil)
+	if outOfScope != VerdictAgentOutOfScope {
+		t.Errorf("out-of-scope agent and credentials listed: verdict %s, want agent_out_of_scope", outOfScope)
 	}
 }
 
