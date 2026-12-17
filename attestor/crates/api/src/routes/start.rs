@@ -18,7 +18,9 @@
 //! container cannot provision, so only a `create` brings the agent back. A
 //! `start` signed for a sandbox other than the deployment's is also 409.
 
-use super::lifecycle_auth::{authorize_runtime_lifecycle, validate_operator_create};
+use super::lifecycle_auth::{
+    authorize_runtime_lifecycle, check_sandbox_grant, validate_operator_create,
+};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use attestor_shared::auth::operator::LifecyclePermission;
@@ -84,6 +86,11 @@ pub async fn handle(
     let principal =
         authorize_runtime_lifecycle(&state, &d, &req.sandbox_envelope, permission, &headers)
             .await?;
+    if action == "start"
+        && super::lifecycle_auth::presented_delegation(&headers)?.is_some()
+    {
+        check_sandbox_grant(&state, &principal, "start").await?;
+    }
     if action == "create" {
         validate_operator_create(
             &state,
