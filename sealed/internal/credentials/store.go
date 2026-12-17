@@ -1131,9 +1131,6 @@ func (s *Store) PendingCount() int {
 // ErrUnknownRequest is returned for a decision on a request that is not open.
 var ErrUnknownRequest = errors.New("no such pending request")
 
-// OwnerSigned reports whether doc's EIP-712 signature recovers to the live
-// owner: ErrWrongSigner when it does not, ErrOwnerLookup when the owner could
-// not be looked up.
 func (s *Store) OwnerSigned(ctx context.Context, doc Document) error {
 	owner, _, err := s.lookupOwner(ctx)
 	if err != nil {
@@ -1150,10 +1147,6 @@ func (s *Store) OwnerSigned(ctx context.Context, doc Document) error {
 	return nil
 }
 
-// Decide records the decision on a pending request, signed by requestSigner:
-// the owner, or a session delegation holder the route verified for the
-// credentials permission. "once" carries an EIP-712 Approval signed by the
-// same signer, bound to this boot, this request and its digest.
 func (s *Store) Decide(ctx context.Context, requestSigner common.Address, authReqID, decision string, a *Approval, sig string) error {
 	s.mu.Lock()
 	p, ok := s.pending[authReqID]
@@ -1210,8 +1203,6 @@ func (s *Store) Decide(ctx context.Context, requestSigner common.Address, authRe
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// The owner looked up must be the owner as recorded, not only the answer
-	// of a lookup another one overtook.
 	if !still() || s.owner != owner {
 		return ErrUnknownRequest
 	}

@@ -147,9 +147,6 @@ type Server struct {
 	consoleOrigins []string
 }
 
-// SetOwnerSince records the unix time the live owner got the agent (0 when
-// it was never transferred). A delegation record issued before it is
-// refused for the rest of this boot.
 func (s *Server) SetOwnerSince(t int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

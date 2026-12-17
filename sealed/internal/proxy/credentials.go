@@ -28,8 +28,6 @@ type CredentialService interface {
 	Version() uint64
 	List() []credentials.EntryInfo
 	PendingList() []credentials.Pending
-	// OwnerSigned reports whether a credential set's EIP-712 signature
-	// recovers to the live owner (credentials.ErrWrongSigner when it does not).
 	OwnerSigned(ctx context.Context, doc credentials.Document) error
 	Decide(ctx context.Context, signer common.Address, authReqID, decision string, a *credentials.Approval, sig string) error
 	AuditSince(after int64) []credentials.AuditRecord
@@ -139,9 +137,6 @@ func (s *Server) credentialService(w http.ResponseWriter) (CredentialService, st
 	return c, sealID, owner, true
 }
 
-// verifyCredOwner checks a credential request (digest is the body's, or ""
-// for a read) signed by the owner or by a delegation record listing the
-// tag's permission, and returns who signed it.
 func (s *Server) verifyCredOwner(w http.ResponseWriter, r *http.Request, c CredentialService, tag, sealID, owner, digest string) (common.Address, bool) {
 	l := c.BeginOwnerLookup() // before the signature check looks the owner up
 	by, ok := s.verifyOwnerSigAs(w, r, tag, sealID, owner, digest)
@@ -214,10 +209,6 @@ func (u *usedMessages) take(key string) bool {
 	return true
 }
 
-// handleCredentials: GET lists the loaded entries (never values); POST loads
-// a credential set signed by the owner's own wallet, whoever pushes it: the
-// request signature proves who pushes, the set's EIP-712 signature must
-// recover to the live owner.
 func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 	c, sealID, owner, ok := s.credentialService(w)
 	if !ok {

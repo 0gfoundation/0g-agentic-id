@@ -120,10 +120,7 @@ type Result struct {
 	// the image, would not name the sealed that serves. The cause is outside
 	// this sealed version.
 	LayeredRequired bool
-	// OwnerSince is the unix time the live owner got the agent, 0 when the
-	// attestor does not say. A delegation record issued before it is refused
-	// for the rest of this boot.
-	OwnerSince int64
+	OwnerSince      int64
 }
 
 // authorization is the GET /provision answer.
