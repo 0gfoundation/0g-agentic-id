@@ -341,9 +341,16 @@ DO $$
 BEGIN
     IF EXISTS (
         SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'credential_sets' AND column_name = 'holder'
+        WHERE table_schema = current_schema()
+          AND table_name = 'credential_sets'
+          AND column_name = 'holder'
     ) THEN
         DELETE FROM credential_sets WHERE holder <> owner;
+        DELETE FROM credential_sets c
+         WHERE c.holder = c.owner
+           AND c.version < (SELECT max(b.version) FROM credential_sets b
+                             WHERE b.seal_id = c.seal_id
+                               AND b.holder = b.owner);
         ALTER TABLE credential_sets DROP CONSTRAINT IF EXISTS credential_sets_pkey;
         ALTER TABLE credential_sets ADD PRIMARY KEY (seal_id);
         ALTER TABLE credential_sets DROP COLUMN holder;

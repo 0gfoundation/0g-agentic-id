@@ -845,6 +845,41 @@ mod tests {
             .expect("a database in the URL")
             .0
             .to_string();
+        let other_shape = format!("{name}_other_schema");
+        sqlx::query(&format!("CREATE DATABASE {other_shape}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        {
+            let db_url = format!("{db_base}/{other_shape}");
+            let pool = PgPool::connect(&db_url).await.unwrap();
+            sqlx::raw_sql(
+                "CREATE SCHEMA elsewhere;
+                 CREATE TABLE elsewhere.credential_sets (
+                     seal_id     BYTEA  NOT NULL,
+                     holder      BYTEA  NOT NULL,
+                     owner       BYTEA  NOT NULL,
+                     version     BIGINT NOT NULL DEFAULT 0,
+                     document    JSONB  NOT NULL,
+                     PRIMARY KEY (seal_id, holder)
+                 );",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+            connect(&db_url).await.unwrap();
+            let pool = PgPool::connect(&db_url).await.unwrap();
+            let holder_columns: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM information_schema.columns
+                  WHERE table_schema = 'elsewhere' AND table_name = 'credential_sets'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(holder_columns, 5, "the other schema's table is untouched");
+            pool.close().await;
+        }
         for holder_shape in [true, false] {
             let shape_name = format!("{name}_{}", if holder_shape { "dev" } else { "v062" });
             sqlx::query(&format!("CREATE DATABASE {shape_name}"))
@@ -863,8 +898,7 @@ mod tests {
                         version     BIGINT NOT NULL DEFAULT 0,
                         document    JSONB  NOT NULL,
                         writebacks  JSONB  NOT NULL DEFAULT '{}'::jsonb,
-                        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-                        PRIMARY KEY (seal_id, holder)
+                        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
                     );",
                 )
                 .execute(&pool)
@@ -889,6 +923,13 @@ mod tests {
             let owner = Address::from(rand::random::<[u8; 20]>());
             if holder_shape {
                 sqlx::query("INSERT INTO credential_sets (seal_id, holder, owner, version, document) VALUES ($1,$2,$3,1,'{}')")
+                    .bind(B256::repeat_byte(1).as_slice())
+                    .bind(owner.as_slice())
+                    .bind(owner.as_slice())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO credential_sets (seal_id, holder, owner, version, document) VALUES ($1,$2,$3,3,'{}')")
                     .bind(B256::repeat_byte(1).as_slice())
                     .bind(owner.as_slice())
                     .bind(owner.as_slice())
@@ -947,12 +988,25 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(rows, 1, "only the owner's row survives");
+            if holder_shape {
+                let version: i64 =
+                    sqlx::query_scalar("SELECT version FROM credential_sets WHERE seal_id = $1")
+                        .bind(B256::repeat_byte(1).as_slice())
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(version, 3, "the highest owner-held version survives");
+            }
             pool.close().await;
             sqlx::query(&format!("DROP DATABASE {shape_name}"))
                 .execute(&admin)
                 .await
                 .unwrap();
         }
+        sqlx::query(&format!("DROP DATABASE {other_shape} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
         admin.close().await;
     }
 
