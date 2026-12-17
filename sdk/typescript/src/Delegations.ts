@@ -62,6 +62,13 @@ export interface ListedDelegation {
   revokedAt?: number;
 }
 
+const RFC3339_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function revokedAtOf(value: unknown): { revokedAt?: number } {
+  const seconds = typeof value === 'number' ? value : typeof value === 'string' && RFC3339_TIME.test(value) ? Math.floor(Date.parse(value) / 1000) : NaN;
+  return Number.isSafeInteger(seconds) && seconds > 0 ? { revokedAt: seconds } : {};
+}
+
 export function listedDelegationOf(row: unknown): ListedDelegation {
   if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('a delegation row must be an object');
   const r = row as Record<string, unknown>;
@@ -76,12 +83,7 @@ export function listedDelegationOf(row: unknown): ListedDelegation {
     id: r.id,
   });
   if (typeof r.state !== 'string' || r.state.length === 0) throw new Error('a delegation row carries no state');
-  const revokedAt = r.revoked_at;
-  return {
-    record,
-    state: r.state,
-    ...(Number.isSafeInteger(revokedAt) && (revokedAt as number) > 0 ? { revokedAt: revokedAt as number } : {}),
-  };
+  return { record, state: r.state, ...revokedAtOf(r.revoked_at) };
 }
 
 const b64of = (bytes: Uint8Array): string => {
