@@ -17,6 +17,7 @@ pub struct OwnerParams {
 #[serde(deny_unknown_fields)]
 pub struct GrantRequest {
     pub sandbox_envelope: SandboxEnvelope,
+    pub body: Option<String>,
 }
 
 pub(crate) async fn lookup(
@@ -60,30 +61,17 @@ async fn discovered_provider(state: &AppState) -> ApiResult<Option<alloy::primit
         .unwrap_or(state.cfg.sandbox_provider_addr))
 }
 
-fn check_grant_envelope(
-    state: &AppState,
-    envelope: &SandboxEnvelope,
-    action: &str,
-    provider: Option<alloy::primitives::Address>,
-) -> ApiResult<attestor_shared::sandbox::CanonicalSignedMessage> {
-    let grantee = app_identity(state)?;
+fn canonical_of(envelope: &SandboxEnvelope) -> ApiResult<attestor_shared::sandbox::CanonicalSignedMessage> {
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(envelope.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
-    let canonical: attestor_shared::sandbox::CanonicalSignedMessage =
-        serde_json::from_slice(&msg_bytes)
-            .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
-    if canonical.action != action {
-        return Err(ApiError::bad_request(format!(
-            "envelope action must be {action:?}, got {:?}",
-            canonical.action
-        )));
-    }
-    if !canonical.resource_id.eq_ignore_ascii_case(&grantee) {
-        return Err(ApiError::bad_request(
-            "envelope resource_id must be the attestor's app identity",
-        ));
-    }
+    serde_json::from_slice(&msg_bytes).map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))
+}
+
+fn provider_matches(
+    canonical: &attestor_shared::sandbox::CanonicalSignedMessage,
+    provider: Option<alloy::primitives::Address>,
+) -> ApiResult<()> {
     match provider {
         Some(expected) => {
             let expected = format!("{expected:#x}");
@@ -105,41 +93,103 @@ fn check_grant_envelope(
             }
         }
     }
-    Ok(canonical)
+    Ok(())
+}
+
+fn refuse_legacy_action(action: &str) -> ApiResult<()> {
+    if !action.contains(':') {
+        return Err(ApiError::with_code(
+            StatusCode::BAD_REQUEST,
+            "request_binding_required",
+            "grant endpoints take a request-bound envelope: action \"METHOD:path\" and body_sha256",
+        ));
+    }
+    Ok(())
+}
+
+fn body_hash_matches(
+    canonical: &attestor_shared::sandbox::CanonicalSignedMessage,
+    body: &str,
+) -> ApiResult<()> {
+    if !canonical
+        .body_sha256
+        .as_deref()
+        .is_some_and(|signed| signed.eq_ignore_ascii_case(&attestor_shared::sandbox::sha256_hex(body.as_bytes())))
+    {
+        return Err(ApiError::bad_request(
+            "the signed body hash must be the relayed body's",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) async fn grant(
     State(state): State<AppState>,
     Json(req): Json<GrantRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    relay(&state, &req.sandbox_envelope, "grant", false).await
+    let grantee = app_identity(&state)?;
+    let provider = discovered_provider(&state).await?;
+    let canonical = canonical_of(&req.sandbox_envelope)?;
+    refuse_legacy_action(&canonical.action)?;
+    let body = req.body.as_deref().ok_or_else(|| {
+        ApiError::bad_request("a grant carries the body the owner signed")
+    })?;
+    if canonical.action != "POST:/api/grants" {
+        return Err(ApiError::bad_request(format!(
+            "envelope action must be \"POST:/api/grants\", got {:?}",
+            canonical.action
+        )));
+    }
+    provider_matches(&canonical, provider)?;
+    body_hash_matches(&canonical, body)?;
+    if !canonical.resource_id.eq_ignore_ascii_case(&grantee) {
+        return Err(ApiError::bad_request(
+            "envelope resource_id must be the attestor's app identity",
+        ));
+    }
+    attestor_shared::sandbox::verify_envelope(&req.sandbox_envelope, state.crypto.as_ref())
+        .map_err(|e| ApiError::unauthorized(format!("envelope: {e}")))?;
+    let (status, out) = state
+        .sandbox
+        .relay_grant(&req.sandbox_envelope, Some(body), false)
+        .await
+        .map_err(|_| ApiError::unavailable("sandbox grant relay unavailable"))?;
+    let code = StatusCode::from_u16(status)
+        .map_err(|e| ApiError::internal(format!("provider status {status}: {e}")))?;
+    let value = serde_json::from_str(&out).unwrap_or(serde_json::Value::String(out));
+    Ok((code, Json(value)))
 }
 
 pub(crate) async fn revoke(
     State(state): State<AppState>,
     Json(req): Json<GrantRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    relay(&state, &req.sandbox_envelope, "revoke-grant", true).await
-}
-
-async fn relay(
-    state: &AppState,
-    envelope: &SandboxEnvelope,
-    action: &str,
-    revoke: bool,
-) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let provider = discovered_provider(state).await?;
-    check_grant_envelope(state, envelope, action, provider)?;
-    attestor_shared::sandbox::verify_envelope(envelope, state.crypto.as_ref())
+    let grantee = app_identity(&state)?;
+    let provider = discovered_provider(&state).await?;
+    let canonical = canonical_of(&req.sandbox_envelope)?;
+    refuse_legacy_action(&canonical.action)?;
+    if !canonical.resource_id.eq_ignore_ascii_case(&grantee) {
+        return Err(ApiError::bad_request(
+            "envelope resource_id must be the attestor's app identity",
+        ));
+    }
+    if canonical.action != format!("DELETE:/api/grants/{}", canonical.resource_id) {
+        return Err(ApiError::bad_request(
+            "the signed action must name the same grantee the envelope carries",
+        ));
+    }
+    provider_matches(&canonical, provider)?;
+    body_hash_matches(&canonical, "")?;
+    attestor_shared::sandbox::verify_envelope(&req.sandbox_envelope, state.crypto.as_ref())
         .map_err(|e| ApiError::unauthorized(format!("envelope: {e}")))?;
-    let (status, body) = state
+    let (status, out) = state
         .sandbox
-        .relay_grant(envelope, revoke)
+        .relay_grant(&req.sandbox_envelope, None, true)
         .await
         .map_err(|_| ApiError::unavailable("sandbox grant relay unavailable"))?;
     let code = StatusCode::from_u16(status)
         .map_err(|e| ApiError::internal(format!("provider status {status}: {e}")))?;
-    let value = serde_json::from_str(&body).unwrap_or(serde_json::Value::String(body));
+    let value = serde_json::from_str(&out).unwrap_or(serde_json::Value::String(out));
     Ok((code, Json(value)))
 }
 
@@ -316,23 +366,32 @@ mod tests {
         let double = Arc::new(ConfigurableSandbox::new());
         *double.relay_grant_response.lock().unwrap() = (201, "{\"ok\":true}".to_string());
         let state = make_state(double.clone(), Some(format!("{grantee:#x}")));
-        let env = envelope("grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
-        let (status, body) = grant(
+        let body = bound_body();
+        let message = bound_message(
+            "POST:/api/grants",
+            &format!("{grantee:#x}"),
+            &attestor_shared::sandbox::sha256_hex(body.as_bytes()),
+            &format!("{PROVIDER:#x}"),
+        );
+        let env = raw_envelope(&OWNER_PRIV, &message);
+        let (status, out) = grant(
             State(state),
             Json(GrantRequest {
                 sandbox_envelope: env.clone(),
+                body: Some(body.clone()),
             }),
         )
         .await
         .expect("the owner's grant is relayed");
         assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(body["ok"], serde_json::json!(true));
+        assert_eq!(out["ok"], serde_json::json!(true));
         let relayed = double.relayed_grants.lock().unwrap();
         assert_eq!(relayed.len(), 1);
         assert_eq!(relayed[0].0.signed_message_b64, env.signed_message_b64);
         assert_eq!(relayed[0].0.wallet_signature, env.wallet_signature);
         assert_eq!(relayed[0].0.wallet_address, env.wallet_address);
-        assert!(!relayed[0].1);
+        assert_eq!(relayed[0].1.as_deref(), Some(body.as_str()));
+        assert!(!relayed[0].2);
         let calls = double.calls.lock().unwrap();
         assert!(calls.iter().any(|c| c.method == "relay_grant"));
     }
@@ -343,7 +402,7 @@ mod tests {
         let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
         let other = owner_of(&OWNER_PRIV);
         let env = envelope("grant", &format!("{other:#x}"), Some(format!("{PROVIDER:#x}")));
-        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env }))
+        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
             .await
             .err()
             .expect("resource_id must be the grantee");
@@ -355,7 +414,7 @@ mod tests {
         let grantee = admin_address();
         let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
         let env = envelope("start", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
-        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env }))
+        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
             .await
             .err()
             .expect("action must be grant");
@@ -367,7 +426,7 @@ mod tests {
         let grantee = admin_address();
         let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
         let env = envelope("grant", &format!("{grantee:#x}"), None);
-        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env }))
+        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
             .await
             .err()
             .expect("the provider must be bound");
@@ -383,7 +442,7 @@ mod tests {
             &format!("{grantee:#x}"),
             Some(format!("{:#x}", Address::repeat_byte(0x44))),
         );
-        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env }))
+        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
             .await
             .err()
             .expect("the discovered provider must be named");
@@ -394,14 +453,27 @@ mod tests {
     async fn a_grant_with_a_bad_signature_is_401() {
         let grantee = admin_address();
         let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
-        let mut env = envelope("grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
+        let body = bound_body();
+        let message = bound_message(
+            "POST:/api/grants",
+            &format!("{grantee:#x}"),
+            &attestor_shared::sandbox::sha256_hex(body.as_bytes()),
+            &format!("{PROVIDER:#x}"),
+        );
+        let mut env = raw_envelope(&OWNER_PRIV, &message);
         let mut sig = env.wallet_signature.to_vec();
         sig[0] ^= 0x01;
         env.wallet_signature = alloy::primitives::Bytes::from(sig);
-        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env }))
-            .await
-            .err()
-            .expect("the envelope must be signed by its wallet");
+        let err = grant(
+            State(state),
+            Json(GrantRequest {
+                sandbox_envelope: env,
+                body: Some(body),
+            }),
+        )
+        .await
+        .err()
+        .expect("the envelope must be signed by its wallet");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 
@@ -411,11 +483,18 @@ mod tests {
         let sandbox = Arc::new(ConfigurableSandbox::new());
         *sandbox.relay_grant_response.lock().unwrap() = (200, "{\"gone\":true}".to_string());
         let state = make_state(sandbox, Some(format!("{grantee:#x}")));
-        let env = envelope("revoke-grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
+        let message = bound_message(
+            &format!("DELETE:/api/grants/{grantee:#x}"),
+            &format!("{grantee:#x}"),
+            &attestor_shared::sandbox::sha256_hex(b""),
+            &format!("{PROVIDER:#x}"),
+        );
+        let env = raw_envelope(&OWNER_PRIV, &message);
         let (status, body) = revoke(
             State(state.clone()),
             Json(GrantRequest {
-                sandbox_envelope: env.clone(),
+                sandbox_envelope: env,
+                body: None,
             }),
         )
         .await
@@ -429,7 +508,7 @@ mod tests {
         let grantee = admin_address();
         let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
         let env = envelope("grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
-        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env }))
+        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
             .await
             .err()
             .expect("action must be revoke-grant");
@@ -442,7 +521,7 @@ mod tests {
         let other = owner_of(&OWNER_PRIV);
         let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
         let env = envelope("revoke-grant", &format!("{other:#x}"), Some(format!("{PROVIDER:#x}")));
-        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env }))
+        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
             .await
             .err()
             .expect("resource_id must be the grantee");
@@ -454,7 +533,7 @@ mod tests {
         let grantee = admin_address();
         let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
         let env = envelope("revoke-grant", &format!("{grantee:#x}"), None);
-        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env }))
+        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
             .await
             .err()
             .expect("the provider must be bound");
@@ -465,15 +544,26 @@ mod tests {
     async fn a_revoke_with_a_bad_signature_is_401() {
         let grantee = admin_address();
         let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
-        let mut env =
-            envelope("revoke-grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
+        let message = bound_message(
+            &format!("DELETE:/api/grants/{grantee:#x}"),
+            &format!("{grantee:#x}"),
+            &attestor_shared::sandbox::sha256_hex(b""),
+            &format!("{PROVIDER:#x}"),
+        );
+        let mut env = raw_envelope(&OWNER_PRIV, &message);
         let mut sig = env.wallet_signature.to_vec();
         sig[0] ^= 0x01;
         env.wallet_signature = alloy::primitives::Bytes::from(sig);
-        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env }))
-            .await
-            .err()
-            .expect("the revoke must be signed by its wallet");
+        let err = revoke(
+            State(state),
+            Json(GrantRequest {
+                sandbox_envelope: env,
+                body: None,
+            }),
+        )
+        .await
+        .err()
+        .expect("the revoke must be signed by its wallet");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 
@@ -493,6 +583,10 @@ mod tests {
                 .unwrap(),
             wallet_signature: alloy::primitives::Bytes::from(sig),
         }
+    }
+
+    fn bound_body() -> String {
+        "{\"actions\":[\"start\",\"stop\"],\"valid_until\":0}".to_string()
     }
 
     fn bound_message(action: &str, resource_id: &str, body_sha256: &str, provider: &str) -> String {
@@ -615,6 +709,57 @@ mod tests {
         assert!(double.relayed_grants.lock().unwrap().is_empty());
     }
 
+    fn grant_vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../testdata/sandbox-grant-vectors.json"))
+            .expect("the SDK grant vectors")
+    }
+
+    #[tokio::test]
+    async fn the_sdk_s_grant_message_relays_byte_for_byte() {
+        let v = grant_vectors();
+        let case = v["cases"]
+            .as_array()
+            .expect("cases")
+            .iter()
+            .find(|c| c["name"] == "grant-create")
+            .expect("the grant-create case");
+        let double = Arc::new(ConfigurableSandbox::new());
+        *double.relay_grant_response.lock().unwrap() = (201, "{}".to_string());
+        let mut belonging_config = test_config();
+        belonging_config.sandbox_provider_addr = Some(
+            case["provider"]
+                .as_str()
+                .expect("the case's provider")
+                .parse()
+                .expect("the case's provider parses"),
+        );
+        let state = AppState {
+            cfg: belonging_config,
+            sandbox_grantee: Some(case["resourceId"].as_str().expect("the grantee").to_string()),
+            ..make_state(double.clone(), None)
+        };
+        let envelope = SandboxEnvelope {
+            wallet_address: case["address"].as_str().expect("the signer").parse().unwrap(),
+            signed_message_b64: case["messageB64"].as_str().expect("the signed message").to_string(),
+            wallet_signature: alloy::primitives::Bytes::from(
+                hex::decode(case["signature"].as_str().expect("the signature").trim_start_matches("0x")).unwrap(),
+            ),
+        };
+        let body = case["body"].as_str().expect("the body").to_string();
+        let (status, _) = grant(
+            State(state),
+            Json(GrantRequest {
+                sandbox_envelope: envelope,
+                body: Some(body.clone()),
+            }),
+        )
+        .await
+        .expect("the SDK's message relays");
+        assert_eq!(status, StatusCode::CREATED);
+        let relayed = double.relayed_grants.lock().unwrap();
+        assert_eq!(relayed[0].1.as_deref(), Some(body.as_str()));
+    }
+
     #[tokio::test]
     async fn a_legacy_grant_action_is_refused_with_request_binding_required() {
         let grantee = admin_address();
@@ -622,7 +767,7 @@ mod tests {
         let env = envelope("grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
         let err = grant(
             State(state),
-            Json(GrantRequest { sandbox_envelope: env }),
+            Json(GrantRequest { sandbox_envelope: env, body: None }),
         )
         .await
         .err()

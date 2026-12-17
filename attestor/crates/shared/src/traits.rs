@@ -348,6 +348,7 @@ pub trait SandboxClient: Send + Sync {
     async fn relay_grant(
         &self,
         envelope: &SandboxEnvelope,
+        body: Option<&str>,
         revoke: bool,
     ) -> anyhow::Result<(u16, String)>;
 

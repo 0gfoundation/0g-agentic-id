@@ -94,6 +94,8 @@ impl std::error::Error for SandboxError {}
 pub struct CanonicalSignedMessage {
     pub action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agentic_id: Option<crate::auth::operator::RuntimeBinding>,
     pub expires_at: i64,
     pub nonce: String,
@@ -132,6 +134,11 @@ pub fn envelope_names_sandbox(envelope: &SandboxEnvelope, sandbox_id: Option<&st
 /// Compute the EIP-191 `personal_sign` digest for arbitrary bytes.
 ///
 /// digest = keccak256("\x19Ethereum Signed Message:\n{len}" || msg)
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("0x{}", hex::encode(sha2::Sha256::digest(bytes)))
+}
+
 pub fn eip191_digest(msg: &[u8]) -> [u8; 32] {
     let prefix = format!("\x19Ethereum Signed Message:\n{}", msg.len());
     let mut buf = Vec::with_capacity(prefix.len() + msg.len());
@@ -593,7 +600,8 @@ impl HttpSandbox {
         };
         let canonical = CanonicalSignedMessage {
             agentic_id: None,
-            action: verb.into(),
+            action: format!("POST:/api/sandbox/{sandbox_id}/{verb}"),
+            body_sha256: Some(sha256_hex(&[])),
             expires_at: chrono::Utc::now().timestamp() + 240,
             nonce,
             payload: serde_json::Value::Object(Default::default()),
@@ -809,7 +817,8 @@ impl SandboxClient for HttpSandbox {
         };
         let canonical = CanonicalSignedMessage {
             agentic_id: None,
-            action: "stop".into(),
+            action: format!("DELETE:/api/sandbox/{sandbox_id}/force"),
+            body_sha256: Some(sha256_hex(&[])),
             expires_at: chrono::Utc::now().timestamp() + 240,
             nonce,
             payload: serde_json::Value::Object(Default::default()),
@@ -899,7 +908,8 @@ impl SandboxClient for HttpSandbox {
         };
         let canonical = CanonicalSignedMessage {
             agentic_id: None,
-            action: "get_sandbox".into(),
+            action: format!("GET:/api/sandbox/{sandbox_id}"),
+            body_sha256: Some(sha256_hex(&[])),
             expires_at: chrono::Utc::now().timestamp() + 240,
             nonce,
             payload: serde_json::Value::Object(Default::default()),
@@ -994,6 +1004,7 @@ impl SandboxClient for HttpSandbox {
     async fn relay_grant(
         &self,
         envelope: &SandboxEnvelope,
+        body: Option<&str>,
         revoke: bool,
     ) -> anyhow::Result<(u16, String)> {
         let msg_bytes = base64::engine::general_purpose::STANDARD
@@ -1030,14 +1041,16 @@ impl SandboxClient for HttpSandbox {
             })
             .await
         } else {
-            send_text_in_snapshot(&connection, op, RetryPolicy::Strict, || {
-                connection
-                    .http
-                    .post(&url)
-                    .header("Content-Length", "0")
+            let body = body.unwrap_or_default().to_string();
+            let http = connection.http.clone();
+            let signed = envelope.signed_message_b64.clone();
+            send_text_in_snapshot(&connection, op, RetryPolicy::Strict, move || {
+                http.post(&url)
+                    .header("Content-Type", "application/json")
                     .header("X-Wallet-Address", &addr_hex)
-                    .header("X-Signed-Message", &envelope.signed_message_b64)
+                    .header("X-Signed-Message", &signed)
                     .header("X-Wallet-Signature", &sig_hex)
+                    .body(body.clone())
             })
             .await
         };
@@ -1444,6 +1457,7 @@ mod tests {
         let canonical = CanonicalSignedMessage {
             agentic_id: None,
             action: "start".into(),
+            body_sha256: None,
             expires_at: 9_999_999_999,
             nonce: "0123456789abcdef0123456789abcdef".into(),
             payload: serde_json::json!({}),
@@ -1544,6 +1558,7 @@ mod tests {
         let canonical = CanonicalSignedMessage {
             agentic_id: None,
             action: "create".to_string(),
+            body_sha256: None,
             expires_at: 9_999_999_999,
             nonce: "0123456789abcdef0123456789abcdef".to_string(),
             payload: serde_json::json!({
@@ -1833,7 +1848,8 @@ mod tests {
 
         let canonical = CanonicalSignedMessage {
             agentic_id: None,
-            action: "stop".into(),
+            action: "POST:/api/sandbox/sb-orphan-xyz/stop".into(),
+            body_sha256: Some(sha256_hex(&[])),
             expires_at: 9_999_999_999,
             nonce: "deadbeefcafebabedeadbeefcafebabe".into(),
             payload: serde_json::Value::Object(Default::default()),
@@ -1855,7 +1871,7 @@ mod tests {
         };
         let crypto = crypto_for_tests();
         let parsed = verify_envelope(&envelope, &crypto).expect("must verify");
-        assert_eq!(parsed.action, "stop");
+        assert_eq!(parsed.action, "POST:/api/sandbox/sb-orphan-xyz/stop");
         assert_eq!(parsed.resource_id, "sb-orphan-xyz");
         // Most important: AdminSigner.address == envelope's wallet_address
         // == recovered address.
@@ -1894,7 +1910,12 @@ mod tests {
             "../testdata/0g-sandbox-signer-vectors.json"
         ))
         .expect("the 0g-sandbox signer vectors");
-        for case in vectors.as_array().expect("cases") {
+        for case in vectors
+            .as_array()
+            .expect("cases")
+            .iter()
+            .filter(|c| c.get("bodySha256").is_some())
+        {
             let message = case["message"].as_str().expect("the exact message bytes");
             let parsed: CanonicalSignedMessage =
                 serde_json::from_str(message).expect("the message parses");
@@ -2053,7 +2074,7 @@ mod tests {
             .decode(headers["x-signed-message"].as_bytes())
             .unwrap();
         let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes).unwrap();
-        assert_eq!(canonical.action, "start");
+        assert_eq!(canonical.action, "POST:/api/sandbox/sb-9/start");
         assert_eq!(canonical.resource_id, "sb-9");
         assert_eq!(canonical.payload, serde_json::json!({}));
         assert_eq!(

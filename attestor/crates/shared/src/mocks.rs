@@ -72,6 +72,7 @@ pub fn signed_envelope_full(
 
     let canonical = CanonicalSignedMessage {
         action: action.into(),
+        body_sha256: None,
         expires_at,
         nonce: nonce.into(),
         payload,
@@ -839,6 +840,7 @@ pub fn signed_envelope_with_provider(
 
     let canonical = CanonicalSignedMessage {
         action: action.into(),
+        body_sha256: None,
         expires_at: 9_999_999_999,
         nonce: "00000000000000000000000000000000".into(),
         payload: serde_json::Value::Object(Default::default()),
@@ -858,6 +860,16 @@ pub fn signed_envelope_with_provider(
         signed_message_b64: base64::engine::general_purpose::STANDARD.encode(&msg_bytes),
         wallet_signature: Bytes::from(sig_65.to_vec()),
     }
+}
+
+pub fn sandbox_action_matches(action: &str, method: &str, path_and_query: &str) -> bool {
+    let Some((signed_method, target)) = action.split_once(':') else {
+        return false;
+    };
+    if signed_method != method {
+        return false;
+    }
+    target == path_and_query
 }
 
 // ── SandboxClient mock ──────────────────────────────────────────────────
@@ -930,6 +942,7 @@ impl SandboxClient for MockSandbox {
     async fn relay_grant(
         &self,
         _envelope: &SandboxEnvelope,
+        _body: Option<&str>,
         _revoke: bool,
     ) -> anyhow::Result<(u16, String)> {
         Ok((200, "{}".to_string()))
@@ -956,7 +969,7 @@ pub struct ConfigurableSandbox {
     pub calls: Mutex<Vec<SandboxCall>>,
     pub grants: Mutex<HashMap<(Address, Address), crate::sandbox::SandboxGrant>>,
     pub grant_lookup_fails: AtomicBool,
-    pub relayed_grants: Mutex<Vec<(SandboxEnvelope, bool)>>,
+    pub relayed_grants: Mutex<Vec<(SandboxEnvelope, Option<String>, bool)>>,
     pub relay_grant_response: Mutex<(u16, String)>,
     pub app_start_calls: AtomicU64,
     pub app_stop_calls: AtomicU64,
@@ -1212,15 +1225,43 @@ impl SandboxClient for ConfigurableSandbox {
     async fn relay_grant(
         &self,
         envelope: &SandboxEnvelope,
+        body: Option<&str>,
         revoke: bool,
     ) -> anyhow::Result<(u16, String)> {
+        let msg_bytes = base64::engine::general_purpose::STANDARD
+            .decode(envelope.signed_message_b64.as_bytes())
+            .expect("relay canonical base64");
+        let canonical: crate::sandbox::CanonicalSignedMessage =
+            serde_json::from_slice(&msg_bytes).expect("relay canonical json");
+        let path = if revoke {
+            format!("/api/grants/{}", canonical.resource_id)
+        } else {
+            "/api/grants".to_string()
+        };
+        let method = if revoke { "DELETE" } else { "POST" };
+        anyhow::ensure!(
+            sandbox_action_matches(&canonical.action, method, &path),
+            "the signed action must be {method}:{path}"
+        );
+        let body_bytes = body.unwrap_or_default().as_bytes();
+        anyhow::ensure!(
+            canonical
+                .body_sha256
+                .as_deref()
+                .is_some_and(|signed| signed.eq_ignore_ascii_case(&crate::sandbox::sha256_hex(body_bytes))),
+            "the signed body hash must be the request body's"
+        );
         self.record(
             if revoke { "relay_revoke" } else { "relay_grant" },
             Some(envelope.clone()),
             false,
             None,
         );
-        self.relayed_grants.lock().unwrap().push((envelope.clone(), revoke));
+        self.relayed_grants.lock().unwrap().push((
+            envelope.clone(),
+            body.map(str::to_string),
+            revoke,
+        ));
         Ok(self.relay_grant_response.lock().unwrap().clone())
     }
 
