@@ -14,7 +14,7 @@ sandbox protocol or contract change is needed. See the [SDK workflow](../sdk/typ
 ## Permissions
 
 The owner names each permission in the signed grant; there is no wildcard. The
-names are the shared table [`docs/operator-permissions.json`](../docs/operator-permissions.json),
+names are the shared table [`docs/delegation-permissions.json`](../docs/delegation-permissions.json),
 which the attestor, sealed and the SDK each test against.
 
 | Permission | Attestor | sealed (see [sealed/ARCHITECTURE.md](../sealed/ARCHITECTURE.md) §7) |

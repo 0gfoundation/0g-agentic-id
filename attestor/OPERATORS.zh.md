@@ -12,7 +12,7 @@ owner 的通知地址和所有合约调用仍由 owner 掌握。不需要修改 
 ## 权限
 
 owner 在签名授权中逐项写明每个权限，没有通配符。权限名来自共享表
-[`docs/operator-permissions.json`](../docs/operator-permissions.json)，attestor、sealed
+[`docs/delegation-permissions.json`](../docs/delegation-permissions.json)，attestor、sealed
 和 SDK 各自的测试都以它为准。
 
 | 权限 | attestor | sealed（见 [sealed/ARCHITECTURE.zh.md](../sealed/ARCHITECTURE.zh.md) §7） |

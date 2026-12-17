@@ -194,7 +194,7 @@ agent 在 MCP 配置中给该服务器加请求头 `Authorization: Bearer [[cred
 
 agent 上的 owner 路由（`/_seal/*`，经 `:8080`）使用 `X-Auth-Message` / `X-Auth-Signature`（链上现任 owner 的 EIP-191 签名），格式为 `<tag>:0x<sealId>:<unix 秒>[:<sha256(body)>]:<audience>`。签名的 `POST` 只接受一次：在有效时间窗内再次发送同一条消息返回 409。每个请求都把校验时查到的链上 owner 记为 owner，所以新 owner 的第一个请求（包括读取）会先清掉前任 owner 的状态，再返回任何内容；owner 查询被更晚开始的查询超越、且结果是另一个人时，请求返回 503。
 
-**owner 的运行 operator**（`attestor/OPERATORS.zh.md`）在本次启动的 operator 授权列出 `credentials` 时，用自己的钱包签同样的消息和文档：自己凭据集的 EIP-712 签名、`Approval`，以及 tag 为 `0GSealCredentials`、`0GSealCredAudit`、`0GSealCredLogin`、`0GSealCredBrowser`、`0GSealCredDisconnect`、`0GSealCredPending`、`0GSealCredDecide` 的路由（`docs/operator-permissions.json`，`sealed/ARCHITECTURE.zh.md` §7）。它只能操作自己的凭据集：推送和列出自己的条目，读取关于这些条目的使用记录，看到关于这些条目的申请以及 agent 新增条目的申请，只对自己的条目做决定、登录和断开。operator 授权是 `/provision` 交给本次启动的那一份；只在它的签名者仍是链上实时 owner、且未到 `expires_at` 时有效，到期时 sealed 卸下 operator 的凭据集。新的授权意味着新的一次启动，只有这份授权以 `credentials` 指定该 operator 时，才会加载它的凭据集。owner 能看到所有持有人的条目（每条带 `holder`）、所有申请和全部使用记录，只对自己的条目做决定。
+**owner 的运行 operator**（`attestor/OPERATORS.zh.md`）在本次启动的 operator 授权列出 `credentials` 时，用自己的钱包签同样的消息和文档：自己凭据集的 EIP-712 签名、`Approval`，以及 tag 为 `0GSealCredentials`、`0GSealCredAudit`、`0GSealCredLogin`、`0GSealCredBrowser`、`0GSealCredDisconnect`、`0GSealCredPending`、`0GSealCredDecide` 的路由（`docs/delegation-permissions.json`，`sealed/ARCHITECTURE.zh.md` §7）。它只能操作自己的凭据集：推送和列出自己的条目，读取关于这些条目的使用记录，看到关于这些条目的申请以及 agent 新增条目的申请，只对自己的条目做决定、登录和断开。operator 授权是 `/provision` 交给本次启动的那一份；只在它的签名者仍是链上实时 owner、且未到 `expires_at` 时有效，到期时 sealed 卸下 operator 的凭据集。新的授权意味着新的一次启动，只有这份授权以 `credentials` 指定该 operator 时，才会加载它的凭据集。owner 能看到所有持有人的条目（每条带 `holder`）、所有申请和全部使用记录，只对自己的条目做决定。
 
 | 路由 | Tag | |
 |---|---|---|
@@ -209,7 +209,7 @@ agent 上的 owner 路由（`/_seal/*`，经 `:8080`）使用 `X-Auth-Message` /
 
 **授权。** "只允许这一次"是申请所涉条目的持有人签的 EIP-712 `Approval(bytes32 sealId,bytes32 bootId,bytes32 authReqId,bytes32 requestDigest,uint64 expiresAt)`（同一个 domain），绑定本次启动、这条申请及其摘要，只能使用一次（SDK 给 1 小时，不超过申请本身的过期时间）。sealed 只对仍在等待的申请接受决定，所以用过之后再次提交的批准会被拒绝。待办保留 72 小时，容器重启后丢失，agent 重新申请即可。新增凭据和登录的申请，通过实际去新增、去登录来应答；新增条目的申请还不涉及任何人的条目，owner 或 operator 都可以拒绝。不表态即视为不允许。
 
-**attestor 路由**（owner 消息为 EIP-191，operator 按 `docs/operator-permissions.json` `attestor_routes` 中的权限签同样的消息；见 `attestor/README.zh.md` 和 `attestor/OPERATORS.zh.md`）：
+**attestor 路由**（owner 消息为 EIP-191，operator 按 `docs/delegation-permissions.json` `attestor_routes` 中的权限签同样的消息；见 `attestor/README.zh.md` 和 `attestor/OPERATORS.zh.md`）：
 
 | 路由 | 消息 | |
 |---|---|---|

@@ -686,7 +686,7 @@ mint 时的 `persona` seed 里恢复 pin，adapter 再经 `framework.LegacySetti
 **owner 的运行 operator。** owner 路由也接受 owner 指定的 operator
 （`attestor/OPERATORS.zh.md`）的签名：同样的 `X-Auth-Message`，由 operator 的
 钱包签，前提是本次启动的授权列出了该路由 tag 所需的权限（见上表“谁用”一列；
-对照表是 `docs/operator-permissions.json` 的 `sealed_tags`，与 attestor 和 SDK
+对照表是 `docs/delegation-permissions.json` 的 `sealed_tags`，与 attestor 和 SDK
 共用）。`/provision` 把 owner 当前的授权交给这次启动：owner 对
 `AgenticID.Operator.v1` 或 `.v2` 指令原始字节的 EIP-191 签名。链连上后 sealed
 校验它：指令针对本链、本 AgenticID 合约和本 seal，由指令里写的 owner 签名，且

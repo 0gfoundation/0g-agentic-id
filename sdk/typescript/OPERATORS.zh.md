@@ -15,7 +15,7 @@ agent 使用，但不能读取、修改或批准交出。NFT、克隆、operator
 ## 权限
 
 owner 签署一份明确的权限列表。每个名称开放下表中的路由；共享表
-[`docs/operator-permissions.json`](../../docs/operator-permissions.json) 是 attestor、
+[`docs/delegation-permissions.json`](../../docs/delegation-permissions.json) 是 attestor、
 sealed 和本 SDK 各自测试所依据的来源。
 
 | 权限 | Attestor | Agent 容器（`/_seal/*` 标签或签名文档） |

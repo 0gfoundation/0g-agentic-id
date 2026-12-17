@@ -14,7 +14,7 @@ const {
 const { verifyOperatorGrant } = await import('../dist/index.js');
 
 const VECTORS = JSON.parse(readFileSync(new URL('../../../docs/delegation-vectors.json', import.meta.url), 'utf8'));
-const TABLE = JSON.parse(readFileSync(new URL('../../../docs/operator-permissions.json', import.meta.url), 'utf8'));
+const TABLE = JSON.parse(readFileSync(new URL('../../../docs/delegation-permissions.json', import.meta.url), 'utf8'));
 
 test('the vectors file and the shared table agree with the module constants', () => {
   assert.ok(VECTORS.domain.name === DELEGATION_DOMAIN_NAME);

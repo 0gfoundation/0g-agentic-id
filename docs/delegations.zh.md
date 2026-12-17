@@ -23,15 +23,17 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 | `holder` | 在该记录下签署请求的地址（绝不能是某个 agentSeal 地址） |
 | `kind` | `session` 或 `operator` |
 | `agents` | 记录覆盖的 seal id；为空 = 校验时 `owner` 名下的全部 agent（仅限 `session`） |
-| `permissions` | [`operator-permissions.json`](./operator-permissions.json) 中的名字 |
+| `permissions` | [`delegation-permissions.json`](./delegation-permissions.json) 中的名字 |
 | `expires_at` | Unix 秒；`session` 最多 `issued_at` + 7 天；`operator` 0 = 无期限 |
 | `issued_at` | Unix 秒 |
 | `id` | 创建方选择的 32 随机字节；撤销按名字引用它 |
 
 `session` 类型是属主自己的浏览器密钥：以属主身份行事，权限固定为共享表
 `delegations.session_preset` 的一组（`status`、`session`、`logs`、`settings`、
-`credentials`、`merge`、`start`、`stop`）。`operator` 类型是另一方的钱包，以
-自身身份行事，与 0.6.3 的运行时操作者一致。
+`credentials`、`merge`、`start`、`stop`）。`operator` 类型是平台或其他人的密钥，
+在列出的 agent 上代表属主行事，权限只能取自 `delegations.operator_allowed`（`start`、
+`stop`、`status`、`session`、`logs`、`settings`、`merge`）：operator 记录永远不含
+`credentials`。
 
 资金与所有权不委托：所有 AgenticID 合约调用（含转账）、`POST /clone`、授权写入与
 通知地址，始终只认属主自己的签名。
@@ -41,7 +43,8 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 三种语言各有一个纯函数（attestor 的 `check_delegation`、sealed 的 `Check`、SDK 的
 `checkDelegation`）：函数内部不访问网络与链，现任属主由调用方传入，撤销是查询。
 输入：记录、其 65 字节签名、请求签署者、目标 agent 的 seal id 与 agentSeal 地址、
-现任属主、动作的权限名、当前时间、EIP-712 域，以及撤销 id 查询。当以下规则全部成立时，
+现任属主、`owner_since`（现任属主得到该 agent 的 Unix 时间；从未转让为 0）、动作的
+权限名、当前时间、EIP-712 域，以及撤销 id 查询。当以下规则全部成立时，
 `holder` 签署的请求被允许：
 
 1. 记录格式合法；
@@ -52,9 +55,11 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 1. `agents` 非空时目标 agent 在其中；
 1. 所有权限名（记录中的与请求的）都在共享表中；
 1. `session` 记录只列 session 预设内的权限（子集可以）；
+1. `operator` 记录只列 `operator_allowed` 内的权限；
 1. `session` 记录在签发后 7 天内到期，且必须有到期时间；
 1. `issued_at` 最多比 `now` 早 300 秒（容忍时钟偏差），两种类型都查；
 1. `owner` 是传入的现任属主；
+1. `issued_at` 不早于 `owner_since`（agent 上次易手之前签的记录不再生效）；
 1. 请求签署者是 `holder`；
 1. `now < expires_at`（0 = 无期限，仅限 `operator`）；
 1. `id` 未被撤销；
@@ -63,8 +68,9 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 第一条不成立的规则即为拒绝原因：`malformed_record`、`not_owner_signed`、
 `holder_is_agent_seal`、`unknown_kind`、`empty_agents_operator`、
 `agent_out_of_scope`、`unknown_permission`、`outside_session_preset`、
-`session_expires_beyond_seven_days`、`issued_in_future`、`owner_not_live_owner`、
-`signer_not_holder`、`expired`、`revoked`、`missing_permission`。三种语言的校验按
+`outside_operator_set`、`session_expires_beyond_seven_days`、`issued_in_future`、
+`owner_not_live_owner`、`issued_before_owner`、`signer_not_holder`、`expired`、
+`revoked`、`missing_permission`。三种语言的校验按
 同一顺序实现。
 
 校验分两半实现。一半验签名（`malformed_record`、`not_owner_signed`：attestor 与

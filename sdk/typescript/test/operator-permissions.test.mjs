@@ -22,7 +22,7 @@ const {
 const { agentCardView, operatorGrantText, operatorRunsText } = await import('../dist/cli/commands/interactive.js');
 const { renderCredentials } = await import('../dist/cli/credentials.js');
 
-const TABLE = JSON.parse(readFileSync(new URL('../../../docs/operator-permissions.json', import.meta.url), 'utf8'));
+const TABLE = JSON.parse(readFileSync(new URL('../../../docs/delegation-permissions.json', import.meta.url), 'utf8'));
 
 const OWNER = privateKeyToAccount(`0x${'11'.repeat(32)}`); // fixture: privacy-check: allow
 const OPERATOR = privateKeyToAccount(`0x${'22'.repeat(32)}`); // fixture: privacy-check: allow

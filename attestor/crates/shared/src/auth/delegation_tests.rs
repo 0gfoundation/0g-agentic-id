@@ -9,7 +9,7 @@ const VECTORS_PATH: &str = concat!(
 );
 const TABLE_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../docs/operator-permissions.json"
+    "/../../../docs/delegation-permissions.json"
 );
 
 fn vectors() -> Value {

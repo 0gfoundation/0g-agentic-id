@@ -818,7 +818,7 @@ container's `:8080`.
 of the operator the owner appointed (`attestor/OPERATORS.md`): the same
 `X-Auth-Message`, signed by the operator's wallet, when this boot's grant
 lists the permission the route's tag needs (the **Used by** column above;
-the table is `docs/operator-permissions.json` `sealed_tags`, shared with the
+the table is `docs/delegation-permissions.json` `sealed_tags`, shared with the
 attestor and the SDK). `/provision` hands the boot the owner's current
 grant, the owner's EIP-191 signature over the exact bytes of an
 `AgenticID.Operator.v1` or `.v2` directive. sealed takes it once the chain is

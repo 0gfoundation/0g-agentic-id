@@ -20,7 +20,7 @@ import (
 	"seal-verify/internal/opgrant"
 )
 
-const operatorTablePath = "../../../docs/operator-permissions.json"
+const operatorTablePath = "../../../docs/delegation-permissions.json"
 
 var ownerOnlyTags = map[string]bool{}
 
@@ -129,7 +129,7 @@ func TestOperatorTagsCoverTheRoutes(t *testing.T) {
 	sort.Strings(missing)
 	sort.Strings(unused)
 	if len(missing) > 0 {
-		t.Errorf("tags not in docs/operator-permissions.json sealed_tags (add them, or to ownerOnlyTags): %v", missing)
+		t.Errorf("tags not in docs/delegation-permissions.json sealed_tags (add them, or to ownerOnlyTags): %v", missing)
 	}
 	if len(unused) > 0 {
 		t.Errorf("table tags no route here uses: %v", unused)

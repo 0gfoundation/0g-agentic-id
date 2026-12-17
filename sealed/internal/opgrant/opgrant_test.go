@@ -16,7 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-const tablePath = "../../../docs/operator-permissions.json"
+const tablePath = "../../../docs/delegation-permissions.json"
 
 type table struct {
 	DirectiveDomains map[string]string   `json:"directive_domains"`

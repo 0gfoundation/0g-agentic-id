@@ -26,7 +26,7 @@ func keccak(b []byte) []byte {
 }
 
 const vectorsPath = "../../../docs/delegation-vectors.json"
-const tablePath = "../../../docs/operator-permissions.json"
+const tablePath = "../../../docs/delegation-permissions.json"
 
 type caseVector struct {
 	Name        string          `json:"name"`

@@ -6,7 +6,7 @@ export const OPERATOR_DOMAIN_V1 = 'AgenticID.Operator.v1';
 
 /**
  * Every permission an owner can grant an operator, in the order of the shared
- * table (`docs/operator-permissions.json`). Transfer, clone, operator changes,
+ * table (`docs/delegation-permissions.json`). Transfer, clone, operator changes,
  * notification settings and contract calls are not on it: they cannot be granted.
  */
 export const OPERATOR_PERMISSIONS = [

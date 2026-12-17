@@ -1209,7 +1209,7 @@ mod tests {
     fn shared_table() -> serde_json::Value {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../docs/operator-permissions.json"
+            "/../../../docs/delegation-permissions.json"
         );
         serde_json::from_str(&std::fs::read_to_string(path).expect("shared permission table"))
             .expect("shared permission table is JSON")

@@ -24,7 +24,7 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 | `holder` | the address that signs requests under this record (never an agentSeal address) |
 | `kind` | `session` or `operator` |
 | `agents` | seal ids the record covers; empty = every agent `owner` owns at check time (`session` only) |
-| `permissions` | names from [`operator-permissions.json`](./operator-permissions.json) |
+| `permissions` | names from [`delegation-permissions.json`](./delegation-permissions.json) |
 | `expires_at` | unix seconds; `session` = at most `issued_at` + 7 days; `operator` 0 = no limit |
 | `issued_at` | unix seconds |
 | `id` | 32 random bytes chosen by the creator; revocation names it |
@@ -32,8 +32,10 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 The `session` kind is the owner's own browser key: it acts as the owner and
 always carries the fixed preset (`status`, `session`, `logs`, `settings`,
 `credentials`, `merge`, `start`, `stop`; the `delegations.session_preset` list in
-the shared table). The `operator` kind is another party's wallet acting as
-itself, like a 0.6.3 runtime operator.
+the shared table). The `operator` kind is a platform's or another person's key
+acting for the owner on the listed agents, with permissions taken only from
+`delegations.operator_allowed` (`start`, `stop`, `status`, `session`, `logs`,
+`settings`, `merge`): an operator record never carries `credentials`.
 
 Money and ownership never delegate: every AgenticID contract call (transfer
 included), `POST /clone`, writing authorizations and the notification address
@@ -46,8 +48,10 @@ One pure function per language (`check_delegation` in
 `sealed/internal/delegation`, `checkDelegation` in the SDK): no network or chain
 access inside, the live owner is passed in by the caller, revocation is a
 lookup. Its inputs: the record, its 65-byte signature, the request signer, the
-target agent's seal id and agentSeal address, the live owner, the action's
-permission name, the current time, the EIP-712 domain, and a revoked-id lookup.
+target agent's seal id and agentSeal address, the live owner, `owner_since`
+(the unix time the live owner acquired the agent; 0 when it was never
+transferred), the action's permission name, the current time, the EIP-712
+domain, and a revoked-id lookup.
 A request signed by `holder` is allowed when every rule holds:
 
 1. the record is well formed;
@@ -58,9 +62,11 @@ A request signed by `holder` is allowed when every rule holds:
 1. the target agent is listed when `agents` is non-empty;
 1. every permission name (the record's and the request's) is in the shared table;
 1. a `session` record lists only permissions from the session preset (a subset is fine);
+1. an `operator` record lists only permissions from `operator_allowed`;
 1. a `session` record expires within 7 days of its `issued_at` and never lacks an expiry;
 1. `issued_at` is at most `now + 300` seconds (clock skew), both kinds;
 1. `owner` is the live owner passed in;
+1. `issued_at` is not before `owner_since` (a record signed before the agent last changed hands never applies again);
 1. the request signer is `holder`;
 1. `now < expires_at` (expires 0 = no limit, `operator` only);
 1. `id` is not revoked;
@@ -69,8 +75,9 @@ A request signed by `holder` is allowed when every rule holds:
 The first failing rule names the refusal: `malformed_record`,
 `not_owner_signed`, `holder_is_agent_seal`, `unknown_kind`,
 `empty_agents_operator`, `agent_out_of_scope`, `unknown_permission`,
-`outside_session_preset`, `session_expires_beyond_seven_days`,
-`issued_in_future`, `owner_not_live_owner`, `signer_not_holder`, `expired`,
+`outside_session_preset`, `outside_operator_set`,
+`session_expires_beyond_seven_days`, `issued_in_future`,
+`owner_not_live_owner`, `issued_before_owner`, `signer_not_holder`, `expired`,
 `revoked`, `missing_permission`. The check is identical in code across the
 three languages, in this order.
 

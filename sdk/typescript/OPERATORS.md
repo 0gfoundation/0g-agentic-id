@@ -19,7 +19,7 @@ global administrator role is required.
 ## Permissions
 
 The owner signs an explicit list. Each name opens the routes below; the shared
-table [`docs/operator-permissions.json`](../../docs/operator-permissions.json)
+table [`docs/delegation-permissions.json`](../../docs/delegation-permissions.json)
 is the source the attestor, sealed and this SDK each test against.
 
 | Permission | Attestor | Agent container (`/_seal/*` tag or signed document) |
