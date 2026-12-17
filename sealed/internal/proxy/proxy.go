@@ -142,7 +142,10 @@ type Server struct {
 
 	ownerSince int64
 
-	revocations *revocationState
+	revocations        *revocationState
+	delegationPullMu   sync.Mutex
+	delegationAttestor string
+	nextStalePull      time.Time
 }
 
 func (s *Server) SetOwnerSince(t int64) {
@@ -289,6 +292,7 @@ func (s *Server) translateBearerAs(r *http.Request) (ok, stale bool) {
 	}
 	if s.delegationBearerHeld(strings.TrimSpace(token)) {
 		if s.delegationsStale() {
+			s.pullDelegationsForStaleRequest()
 			return false, true
 		}
 		if s.delegationBearerRecord(r.Context(), strings.TrimSpace(token)) == nil {

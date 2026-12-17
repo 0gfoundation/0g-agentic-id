@@ -24,6 +24,8 @@ const revocationsMaxAge = 10 * time.Minute
 
 const revocationOverlap = 60
 
+const stalePullEvery = 30 * time.Second
+
 type revocationState struct {
 	mu     sync.Mutex
 	ids    map[string]bool
@@ -157,7 +159,28 @@ func (s *Server) SetDelegationState(file string) {
 	s.mu.Unlock()
 }
 
+func (s *Server) SetDelegationAttestor(url string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.delegationAttestor = url
+}
+
+func (s *Server) pullDelegationsForStaleRequest() {
+	now := time.Now()
+	s.mu.Lock()
+	if s.delegationAttestor == "" || now.Before(s.nextStalePull) {
+		s.mu.Unlock()
+		return
+	}
+	s.nextStalePull = now.Add(stalePullEvery)
+	attestor := s.delegationAttestor
+	s.mu.Unlock()
+	go s.RefreshDelegationState(context.Background(), attestor)
+}
+
 func (s *Server) RefreshDelegationState(ctx context.Context, attestorURL string) {
+	s.delegationPullMu.Lock()
+	defer s.delegationPullMu.Unlock()
 	rs := s.revocationsForDelegation()
 	_, _, _, owner, _ := s.agent.Snapshot()
 	if rs == nil || owner == "" {
@@ -200,6 +223,7 @@ func (s *Server) refuseStaleDelegations(w http.ResponseWriter) bool {
 	if !s.delegationsStale() {
 		return false
 	}
+	s.pullDelegationsForStaleRequest()
 	writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "revocations_stale"})
 	return true
 }

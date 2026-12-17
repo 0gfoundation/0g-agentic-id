@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,6 +25,35 @@ func revocationsAt(s *Server, at time.Time) {
 	rs.mu.Lock()
 	rs.lastOK = at
 	rs.mu.Unlock()
+}
+
+func stalePullsAllowedSince(s *Server, at time.Time) {
+	s.mu.Lock()
+	s.nextStalePull = at
+	s.mu.Unlock()
+}
+
+func countingAttestor(t *testing.T) (*httptest.Server, func() int32) {
+	t.Helper()
+	var pulls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/delegations/revoked" {
+			http.NotFound(w, r)
+			return
+		}
+		pulls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": []string{}, "session_cutoff": 0, "as_of": time.Now().Unix()})
+	}))
+	t.Cleanup(ts.Close)
+	t.Setenv("ATTESTOR_ALLOW_UNPINNED_DEV", "true")
+	return ts, pulls.Load
+}
+
+func staleRefusal(t *testing.T, w *httptest.ResponseRecorder, ok bool, why string) {
+	t.Helper()
+	if ok || w.Code != http.StatusServiceUnavailable || strings.TrimSpace(w.Body.String()) != `{"code":"revocations_stale"}` {
+		t.Fatalf("%s: want 503 {\"code\":\"revocations_stale\"} for a record-signed request, got ok=%v HTTP %d: %s", why, ok, w.Code, w.Body.String())
+	}
 }
 
 func TestDelegationRefusedWhileRevocationsAreStale(t *testing.T) {
@@ -156,5 +186,75 @@ func TestRefreshDelegationStateResumesFromAsOfMinusSixty(t *testing.T) {
 				t.Fatalf("the next pull asks since=%s, want the kept %d", got, since)
 			}
 		})
+	}
+}
+
+func TestStaleRecordRequestPullsAtOnce(t *testing.T) {
+	k := newDelegationKeys(t)
+	k.permissions = delegation.SessionPreset
+	s, sealID := delegationServer(t, k.owner)
+	ts, pulls := countingAttestor(t)
+	s.SetDelegationAttestor(ts.URL)
+	s.SetDelegationState(filepath.Join(t.TempDir(), "delegation-revocations.json"))
+	record := func() (*httptest.ResponseRecorder, bool) {
+		r := k.delegationRequest("0GSealLog", sealID, holderSigner(k.holderKey))
+		r.Header.Set(DelegationSignatureHeader, k.ownerSignature(s.delegationDomain()))
+		w := httptest.NewRecorder()
+		_, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, k.owner, "")
+		return w, ok
+	}
+	accepted := func(why string) {
+		t.Helper()
+		waitFor(t, why, func() bool {
+			_, ok := record()
+			return ok
+		})
+	}
+
+	w, ok := record()
+	staleRefusal(t, w, ok, "no pull since boot")
+	waitFor(t, "the pull a stale record request starts", func() bool { return pulls() >= 1 })
+	accepted("the record request after the successful pull goes through")
+	if got := pulls(); got != 1 {
+		t.Fatalf("%d pulls, want the one the stale request started", got)
+	}
+
+	revocationsAt(s, time.Now().Add(-11*time.Minute))
+	w, ok = record()
+	staleRefusal(t, w, ok, "stale again within 30 seconds of the first pull")
+	if got := pulls(); got != 1 {
+		t.Fatalf("%d pulls: a stale request within 30 seconds of the last pull starts none", got)
+	}
+
+	stalePullsAllowedSince(s, time.Now().Add(-time.Second))
+	w, ok = record()
+	staleRefusal(t, w, ok, "stale again 30 seconds after the first pull")
+	waitFor(t, "the pull a stale request starts once 30 seconds have passed", func() bool { return pulls() >= 2 })
+	accepted("the record request after the second successful pull goes through")
+	if got := pulls(); got != 2 {
+		t.Fatalf("%d pulls, want two", got)
+	}
+}
+
+func TestStaleRecordBearerPullsAtOnce(t *testing.T) {
+	k := newDelegationKeys(t)
+	k.permissions = delegation.SessionPreset
+	s, sealID := delegationServer(t, k.owner)
+	s.adapter = authBridgeAdapter{}
+	token := mintedBearer(t, k, s, sealID)
+	ts, pulls := countingAttestor(t)
+	s.SetDelegationAttestor(ts.URL)
+
+	revocationsAt(s, time.Now().Add(-11*time.Minute))
+	if ok, stale := s.translateBearerAs(bearerRequest(token)); ok || !stale {
+		t.Fatalf("a record bearer with a stale revocation pull: want refused as stale, got ok=%v stale=%v", ok, stale)
+	}
+	waitFor(t, "the pull a stale record bearer starts", func() bool { return pulls() >= 1 })
+	waitFor(t, "the record bearer after the successful pull goes through", func() bool {
+		ok, _ := s.translateBearerAs(bearerRequest(token))
+		return ok
+	})
+	if got := pulls(); got != 1 {
+		t.Fatalf("%d pulls, want the one the stale bearer started", got)
 	}
 }

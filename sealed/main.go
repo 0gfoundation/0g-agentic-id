@@ -177,6 +177,7 @@ func main() {
 	//   is loaded into state.Agent.
 	sealedProxy := proxy.New(agent, cfg.PublicURL)
 	sealedProxy.SetDelegationState(privsep.StateDir + "/delegation-revocations.json")
+	sealedProxy.SetDelegationAttestor(cfg.AttestorURL)
 	// For an adapter that declares framework.SigningRules (0g-harness), what
 	// the sign socket signs is recorded for the owner and it does not sign
 	// AgenticID's iData writes (the watcher's); both are set up before it
