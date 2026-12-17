@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { getAddress, recoverMessageAddress, toHex } from 'viem';
+import { createWalletClient, getAddress, http, recoverMessageAddress, toHex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 process.env.XDG_CONFIG_HOME ??= '/tmp/sandbox-grant-xdg';
@@ -305,10 +305,35 @@ test('ensureSandboxGrant: a walletClient signs once with signMessage', async () 
     const out = await ensureSandboxGrant({ attestorUrl: `http://127.0.0.1:${s.port}`, walletClient });
     assert.equal(out.prompted, true);
     assert.equal(signLog.length, 1);
-    assert.equal(signLog[0].account, OWNER.address);
+    assert.equal(signLog[0].account.address, OWNER.address);
     const post = s.seen.find((r) => r.method === 'POST' && r.url === '/sandbox-grant');
     const message = Buffer.from(post.body.sandbox_envelope.signed_message_b64, 'base64').toString('utf8');
     assert.equal(signLog[0].message, message);
+  });
+});
+
+test('ensureSandboxGrant: a local-account walletClient signs locally, not over its transport', async () => {
+  await withMock({}, async (s) => {
+    const transportCalls = [];
+    const walletClient = createWalletClient({
+      account: OWNER,
+      transport: http('http://127.0.0.1:9/', {
+        fetch: async (...args) => {
+          transportCalls.push(String(args[0]));
+          throw new Error('the transport must not be used');
+        },
+      }),
+    });
+    const out = await ensureSandboxGrant({ attestorUrl: `http://127.0.0.1:${s.port}`, owner: OWNER.address, walletClient });
+    assert.equal(out.prompted, true);
+    assert.equal(transportCalls.length, 0, 'a personal_sign went over the transport');
+    const post = s.seen.find((r) => r.method === 'POST' && r.url === '/sandbox-grant');
+    const env = post.body.sandbox_envelope;
+    const message = Buffer.from(env.signed_message_b64, 'base64').toString('utf8');
+    assert.equal(
+      getAddress(await recoverMessageAddress({ message, signature: env.wallet_signature })),
+      getAddress(OWNER.address),
+    );
   });
 });
 
@@ -388,6 +413,61 @@ test('revoke surfaces a non-2xx DELETE as an httpRefusal', async () => {
   } finally {
     s.server.close();
   }
+});
+
+test('a 409 whose error.message starts with sandbox_grant_missing (code conflict) throws SandboxGrantMissingError on stop', async () => {
+  const body = JSON.stringify({ error: { code: 'conflict', message: `sandbox_grant_missing: the owner has not allowed ${OWNER.address} to stop their sandboxes` } });
+  await withMock({ startStopStatus: 409, startStopBody: body }, async (s) => {
+    const ag = agAt(s.port);
+    await assert.rejects(ag.agent.stop(SEAL, 'sb-1'), (e) => {
+      assert.ok(e instanceof SandboxGrantMissingError);
+      assert.equal(e.code, 'sandbox_grant_missing');
+      assert.equal(e.grantee, GRANTEE);
+      assert.equal(e.action, 'stop');
+      assert.match(e.message, /sandbox_grant_missing/);
+      return true;
+    });
+  });
+});
+
+test('a 409 whose error.message starts with sandbox_grant_missing (code conflict) throws SandboxGrantMissingError on start', async () => {
+  const body = JSON.stringify({ error: { code: 'conflict', message: `sandbox_grant_missing: the owner has not allowed ${OWNER.address} to start their sandboxes` } });
+  await withMock({ startStopStatus: 409, startStopBody: body }, async (s) => {
+    const ag = agAt(s.port);
+    await assert.rejects(ag.agent.start(SEAL, 'sb-1'), (e) => {
+      assert.ok(e instanceof SandboxGrantMissingError);
+      assert.equal(e.grantee, GRANTEE);
+      assert.equal(e.action, 'start');
+      return true;
+    });
+  });
+});
+
+test('a 409 with error.code sandbox_grant_missing throws SandboxGrantMissingError even when the message differs', async () => {
+  const body = JSON.stringify({ error: { code: 'sandbox_grant_missing', message: 'the owner has not allowed this attestor yet' } });
+  await withMock({ startStopStatus: 409, startStopBody: body }, async (s) => {
+    const ag = agAt(s.port);
+    await assert.rejects(ag.agent.stop(SEAL, 'sb-1'), (e) => {
+      assert.ok(e instanceof SandboxGrantMissingError);
+      assert.equal(e.action, 'stop');
+      return true;
+    });
+  });
+});
+
+test('a 409 with any other error body is the usual httpRefusal', async () => {
+  const body = JSON.stringify({ error: { code: 'conflict', message: 'sandbox_id_mismatch: another attestor owns this sandbox' } });
+  await withMock({ startStopStatus: 409, startStopBody: body }, async (s) => {
+    const ag = agAt(s.port);
+    await assert.rejects(ag.agent.stop(SEAL, 'sb-1'), (e) => {
+      assert.ok(!(e instanceof SandboxGrantMissingError));
+      assert.equal(e.httpStatus, 409);
+      assert.equal(e.httpWhat, '/stop');
+      assert.match(e.message, /HTTP 409/);
+      assert.match(e.httpBody ?? e.message, /sandbox_id_mismatch/);
+      return true;
+    });
+  });
 });
 
 test('agent.stop and agent.start answered 409 sandbox_grant_missing throw SandboxGrantMissingError', async () => {

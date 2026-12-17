@@ -37,6 +37,17 @@ export class SandboxGrantMissingError extends Error {
   }
 }
 
+export function sandboxGrantMissingRefusal(body: string): boolean {
+  try {
+    const parsed = JSON.parse(body) as { error?: { code?: unknown; message?: unknown } };
+    if (parsed?.error?.code === 'sandbox_grant_missing') return true;
+    if (typeof parsed?.error?.message === 'string' && parsed.error.message.startsWith('sandbox_grant_missing')) return true;
+    return false;
+  } catch {
+    return body.startsWith('sandbox_grant_missing');
+  }
+}
+
 export interface SandboxCanonicalInput {
   action: string;
   resourceId: string;

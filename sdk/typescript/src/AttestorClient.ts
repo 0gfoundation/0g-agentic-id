@@ -20,6 +20,7 @@ import type { StoredLogin } from './DelegationLogin';
 import { requireWallet, requireRequestSigner, type Ctx, type AttestorPublicConfig } from './context';
 import {
   sandboxCanonical,
+  sandboxGrantMissingRefusal,
   SandboxGrantUnavailableError,
   SandboxGrantMissingError,
   type SandboxGrantStatus,
@@ -1491,7 +1492,7 @@ export class AttestorClient {
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      if (res.status === 409 && text.startsWith('sandbox_grant_missing')) {
+      if (res.status === 409 && sandboxGrantMissingRefusal(text)) {
         const grantee = (await this.attestorConfig()).sandbox_grantee ?? '';
         throw new SandboxGrantMissingError(grantee, op, text);
       }
