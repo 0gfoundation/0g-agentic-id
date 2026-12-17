@@ -399,6 +399,14 @@ mod tests {
         const HOLDER_PRIV: [u8; 32] = [0x55; 32];
         const OTHER_PRIV: [u8; 32] = [0x66; 32];
 
+        fn cap_record_signature(
+            record: &DelegationWire,
+            owner: &PrivateKeySigner,
+        ) -> Vec<u8> {
+            let digest = record.signing_hash(1, Address::ZERO).unwrap();
+            owner.sign_hash_sync(&digest).unwrap().into()
+        }
+
         fn key(priv_bytes: &[u8; 32]) -> PrivateKeySigner {
             PrivateKeySigner::from_bytes(&B256::from(*priv_bytes)).unwrap()
         }
@@ -643,6 +651,47 @@ mod tests {
             .await
             .expect("the owner's own signature ignores the record headers");
             assert_eq!(out.as_array().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_record_first_seen_beyond_the_500_row_cap_still_authorizes_and_is_not_stored() {
+            let (state, owner) = state();
+            let holder = key(&HOLDER_PRIV);
+            let now = Utc::now().timestamp();
+            let mut cap_record = record(&owner, &holder, "operator");
+            for n in 0..500 {
+                let mut id = [(n % 256) as u8; 32];
+                id[0] = (n >> 8) as u8;
+                id[1] = (n & 0xff) as u8;
+                cap_record.id = B256::from(id);
+                state
+                    .delegations
+                    .record_seen(
+                        &cap_record,
+                        &cap_record_signature(&cap_record, &owner),
+                        Utc::now(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let one_too_many = record(&owner, &holder, "operator");
+            let out = list_with(
+                &state,
+                &owner,
+                auth_headers(&holder, &owner, Utc::now().timestamp(), &one_too_many),
+            )
+            .await
+            .expect("a record past the cap still authorizes");
+            assert_eq!(out.as_array().unwrap().len(), 1);
+            assert!(
+                state
+                    .delegations
+                    .get(one_too_many.owner, one_too_many.id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "the capped record is not stored"
+            );
         }
 
         #[tokio::test]

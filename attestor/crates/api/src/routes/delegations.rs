@@ -1470,6 +1470,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_owner_revoke_of_an_unseen_id_without_a_deployment_is_refused() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let id = B256::repeat_byte(0x52);
+        let msg = format!(
+            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            owner.address(),
+            id,
+            Utc::now().timestamp()
+        );
+        let err = revoke(
+            State(state),
+            signed_headers(&owner, &msg, None),
+            Json(RevokeRequest {
+                owner: format!("{:#x}", owner.address()),
+                id: format!("{:#x}", id),
+            }),
+        )
+        .await
+        .err()
+        .expect("a tombstone needs an owner who holds a deployment");
+        assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "owner_has_no_deployment");
+        assert!(
+            delegations
+                .get(owner.address(), id)
+                .await
+                .unwrap()
+                .is_none(),
+            "no row is stored for the refusal"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tombstone_at_the_500_row_cap_is_refused_with_429() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let now = Utc::now().timestamp();
+        for n in 0..MAX_DELEGATION_RECORDS {
+            let row = record(
+                &owner,
+                &holder,
+                "operator",
+                vec!["status".into()],
+                now,
+                [(n % 256) as u8; 32],
+            );
+            let mut id = row.id;
+            id[0] = (n >> 8) as u8;
+            id[1] = (n & 0xff) as u8;
+            let row = DelegationWire { id, ..row };
+            delegations
+                .record_seen(&row, &delegation_signature(&row, &owner), Utc::now())
+                .await
+                .unwrap();
+        }
+        let id = B256::repeat_byte(0x53);
+        let msg = format!(
+            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            owner.address(),
+            id,
+            Utc::now().timestamp()
+        );
+        let err = revoke(
+            State(state),
+            signed_headers(&owner, &msg, None),
+            Json(RevokeRequest {
+                owner: format!("{:#x}", owner.address()),
+                id: format!("{:#x}", id),
+            }),
+        )
+        .await
+        .err()
+        .expect("a tombstone beyond 500 stored rows is refused");
+        assert_eq!(err.status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code, "too_many_records");
+        assert!(
+            delegations
+                .get(owner.address(), id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the capped tombstone is not stored"
+        );
+    }
+
+    #[tokio::test]
     async fn an_owner_revoke_of_an_unseen_id_stores_the_row_under_the_signer() {
         let delegations = in_memory();
         let state = state_with(delegations.clone());

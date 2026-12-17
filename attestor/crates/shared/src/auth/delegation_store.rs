@@ -1058,6 +1058,173 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rows_expired_over_seven_days_are_pruned_but_never_expiring_revoked_ones_stay() {
+        let repo = in_memory();
+        let owner = Address::repeat_byte(1);
+        let now = Utc::now().timestamp();
+        let old = DelegationWire {
+            expires_at: now - 8 * 86_400,
+            issued_at: now - 9 * 86_400,
+            ..record([0x71u8; 32], KIND_SESSION, vec![])
+        };
+        repo.record_seen(&old, &[1u8; 65], Utc::now())
+            .await
+            .unwrap();
+        let keeper = record(
+            [0x72u8; 32],
+            KIND_OPERATOR,
+            vec![format!("{:#x}", B256::repeat_byte(3))],
+        );
+        repo.record_seen(&keeper, &[2u8; 65], Utc::now())
+            .await
+            .unwrap();
+        repo.revoke(keeper.id, owner, Utc::now()).await.unwrap();
+        let fresh = DelegationWire {
+            expires_at: now + 60,
+            ..record([0x73u8; 32], KIND_SESSION, vec![])
+        };
+        repo.record_seen(&fresh, &[3u8; 65], Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            repo.get(owner, old.id).await.unwrap().is_none(),
+            "a row whose record expired more than seven days ago is pruned"
+        );
+        assert!(
+            repo.get(owner, keeper.id).await.unwrap().is_some(),
+            "a revoked record that never expires stays"
+        );
+        assert!(
+            repo.get(owner, fresh.id).await.unwrap().is_some(),
+            "a row whose record is still fresh stays"
+        );
+    }
+
+    const ROW_CAP: usize = 500;
+
+    fn capped_row(n: usize) -> DelegationWire {
+        let mut id = [(n % 256) as u8; 32];
+        id[0] = (n >> 8) as u8;
+        id[1] = (n & 0xff) as u8;
+        record(id, KIND_OPERATOR, vec![format!("{:#x}", B256::repeat_byte(3))])
+    }
+
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
+    async fn postgres_cap_prune_and_atomic_check_and_insert() {
+        let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let name = format!("agentdna_deleg_cap_{}", hex::encode(rand::random::<[u8; 8]>()));
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let db_url = format!(
+            "{}/{name}",
+            url.trim_end_matches('/')
+                .rsplit_once('/')
+                .expect("a database in the URL")
+                .0
+        );
+        let boot = crate::repo::connect(&db_url).await.unwrap();
+        let repo = PostgresDelegationRepo::new(boot);
+        let owner = Address::repeat_byte(1);
+        for n in 0..ROW_CAP {
+            repo.record_seen(&capped_row(n), &[1u8; 65], Utc::now())
+                .await
+                .unwrap();
+        }
+        repo.record_seen(&capped_row(ROW_CAP), &[1u8; 65], Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.stored_count(owner).await.unwrap(),
+            ROW_CAP,
+            "the 501st row is not stored"
+        );
+        assert!(
+            repo.get(owner, capped_row(ROW_CAP).id).await.unwrap().is_none()
+        );
+
+        sqlx::query("DELETE FROM delegation_records WHERE owner = $1")
+            .bind(format!("{owner:#x}"))
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+        for n in 0..ROW_CAP - 1 {
+            repo.record_seen(&capped_row(n), &[1u8; 65], Utc::now())
+                .await
+                .unwrap();
+        }
+        let a = capped_row(ROW_CAP);
+        let b = capped_row(ROW_CAP + 1);
+        let (ra, rb) = tokio::join!(
+            repo.record_seen(&a, &[1u8; 65], Utc::now()),
+            repo.record_seen(&b, &[1u8; 65], Utc::now())
+        );
+        ra.unwrap();
+        rb.unwrap();
+        assert_eq!(
+            repo.stored_count(owner).await.unwrap(),
+            ROW_CAP,
+            "two inserts at 499 cannot both pass the cap"
+        );
+
+        let old = DelegationWire {
+            expires_at: Utc::now().timestamp() - 8 * 86_400,
+            issued_at: Utc::now().timestamp() - 9 * 86_400,
+            ..record([0x71u8; 32], KIND_SESSION, vec![])
+        };
+        repo.record_seen(&old, &[1u8; 65], Utc::now())
+            .await
+            .unwrap();
+        let fresh = DelegationWire {
+            expires_at: Utc::now().timestamp() + 60,
+            ..record([0x73u8; 32], KIND_SESSION, vec![])
+        };
+        repo.record_seen(&fresh, &[1u8; 65], Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            repo.get(owner, old.id).await.unwrap().is_none(),
+            "a row expired over seven days ago is pruned"
+        );
+        assert!(repo.get(owner, fresh.id).await.unwrap().is_some());
+
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn tombstones_at_the_row_cap_are_not_stored() {
+        let repo = in_memory();
+        let owner = Address::repeat_byte(1);
+        for n in 0..ROW_CAP {
+            let mut id = [(n % 256) as u8; 32];
+            id[0] = (n >> 8) as u8;
+            id[1] = (n & 0xff) as u8;
+            let id = B256::from(id);
+            let row = record(
+                id.0,
+                KIND_OPERATOR,
+                vec![format!("{:#x}", B256::repeat_byte(3))],
+            );
+            repo.record_seen(&row, &[1u8; 65], Utc::now())
+                .await
+                .unwrap();
+        }
+        let tombstone = B256::repeat_byte(0x75);
+        repo.revoke(tombstone, owner, Utc::now()).await.unwrap();
+        assert!(
+            repo.get(owner, tombstone).await.unwrap().is_none(),
+            "a tombstone beyond 500 stored rows is not stored"
+        );
+    }
+
+    #[tokio::test]
     async fn states_are_active_expired_and_revoked() {
         let now = 1_500_000_000i64;
         let base =
