@@ -426,7 +426,7 @@ mod stop_delegation_tests {
         let seen = s
             .state
             .delegations
-            .get(B256::repeat_byte(0xd1))
+            .get(rec.owner, B256::repeat_byte(0xd1))
             .await
             .unwrap()
             .expect("the accepted record is remembered");
@@ -472,7 +472,7 @@ mod stop_delegation_tests {
         let headers = delegation_headers(&rec, &owner);
         s.state
             .delegations
-            .revoke(rec.id, Address::repeat_byte(1), Utc::now())
+            .revoke(rec.id, rec.owner, Utc::now())
             .await
             .unwrap();
         let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");

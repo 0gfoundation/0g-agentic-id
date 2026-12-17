@@ -1420,7 +1420,7 @@ mod record_tests {
         assert!(
             s.state
                 .delegations
-                .get(rec.id)
+                .get(rec.owner, rec.id)
                 .await
                 .unwrap()
                 .is_some(),

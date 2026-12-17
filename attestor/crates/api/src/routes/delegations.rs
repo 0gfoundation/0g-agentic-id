@@ -121,7 +121,7 @@ pub(crate) async fn register(
             }
         }
     }
-    if let Some(existing) = state.delegations.get(record.id).await? {
+    if let Some(existing) = state.delegations.get(record.owner, record.id).await? {
         let row = delegation_states(vec![existing], now).pop().expect("one row");
         return Ok(Json(serde_json::to_value(row).map_err(|e| {
             ApiError::internal(format!("serialize delegation row: {e}"))
@@ -149,7 +149,7 @@ pub(crate) async fn register(
         .await?;
     let stored = state
         .delegations
-        .get(record.id)
+        .get(record.owner, record.id)
         .await?
         .ok_or_else(|| ApiError::internal("the registered record is not stored"))?;
     let row = delegation_states(vec![stored], now).pop().expect("one row");
@@ -333,15 +333,6 @@ pub(crate) async fn revoke(
         return Err(ApiError::unauthorized(
             "owner or id in X-Auth-Message does not match the body",
         ));
-    }
-    if let Some(stored) = state.delegations.get(id).await? {
-        if stored.owner != owner {
-            return Err(ApiError::with_code(
-                axum::http::StatusCode::FORBIDDEN,
-                "not_your_record",
-                "the record belongs to another owner",
-            ));
-        }
     }
     if signer != owner {
         let Some(presented) = super::lifecycle_auth::presented_delegation(&headers)? else {
@@ -1099,7 +1090,7 @@ mod tests {
         )
         .await
         .expect("the owner revokes");
-        assert!(delegations.get(rec.id).await.unwrap().unwrap().revoked);
+        assert!(delegations.get(rec.owner, rec.id).await.unwrap().unwrap().revoked);
         let second = record(
             &owner,
             &holder,
@@ -1128,7 +1119,7 @@ mod tests {
         )
         .await
         .expect("a holder revokes itself with its own record presented");
-        assert!(delegations.get(second.id).await.unwrap().unwrap().revoked);
+        assert!(delegations.get(second.owner, second.id).await.unwrap().unwrap().revoked);
     }
 
     #[tokio::test]
@@ -1176,7 +1167,7 @@ mod tests {
         .err()
         .expect("revoking another record needs the owner");
         assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
-        assert!(!delegations.get(rec_a.id).await.unwrap().unwrap().revoked);
+        assert!(!delegations.get(rec_a.owner, rec_a.id).await.unwrap().unwrap().revoked);
     }
 
     #[tokio::test]
@@ -1256,44 +1247,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoking_a_record_stored_for_another_owner_is_403_not_your_record() {
+    async fn the_same_id_under_two_owners_is_scoped_to_its_owner() {
         let delegations = in_memory();
-        let state = state_with(delegations.clone());
-        let owner = PrivateKeySigner::random();
-        let other_owner = PrivateKeySigner::random();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let b = key_from(&owner_fixture_priv());
+        let m = PrivateKeySigner::random();
         let holder = PrivateKeySigner::random();
-        let rec = record(
-            &other_owner,
+        let now = Utc::now().timestamp();
+        let squatted = record(
+            &m,
             &holder,
             "session",
             vec!["status".into()],
-            Utc::now().timestamp(),
-            [0x31u8; 32],
+            now,
+            [0x41u8; 32],
         );
         delegations
-            .record_seen(&rec, &delegation_signature(&rec, &other_owner), Utc::now())
+            .record_seen(&squatted, &delegation_signature(&squatted, &m), Utc::now())
             .await
             .unwrap();
+        let real = record(&b, &holder, "session", vec!["status".into()], now, [0x41u8; 32]);
         let msg = format!(
             "0GDelegationRevoke:{:#x}:{:#x}:{}",
-            owner.address(),
-            rec.id,
+            b.address(),
+            real.id,
             Utc::now().timestamp()
         );
-        let err = revoke(
+        revoke(
             State(state),
-            signed_headers(&owner, &msg, None),
+            signed_headers(&b, &msg, None),
             Json(RevokeRequest {
-                owner: format!("{:#x}", owner.address()),
-                id: format!("{:#x}", rec.id),
+                owner: format!("{:#x}", b.address()),
+                id: format!("{:#x}", real.id),
             }),
         )
         .await
-        .err()
-        .expect("one owner never revokes another owner's record");
-        assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
-        assert_eq!(err.code, "not_your_record");
-        assert!(!delegations.get(rec.id).await.unwrap().unwrap().revoked);
+        .expect("the squatted row under another owner never stops the owner's revoke");
+        assert!(
+            delegations
+                .is_revoked(b.address(), "session", real.issued_at, real.id)
+                .await
+                .unwrap(),
+            "the owner's revoked id is refused when its real record is presented"
+        );
+        assert!(
+            !delegations
+                .is_revoked(m.address(), "session", squatted.issued_at, squatted.id)
+                .await
+                .unwrap(),
+            "the other owner's row with the same id is untouched"
+        );
+        let (b_ids, _) = delegations.revocations(b.address(), 0).await.unwrap();
+        assert_eq!(b_ids, vec![real.id]);
+        let (m_ids, _) = delegations.revocations(m.address(), 0).await.unwrap();
+        assert!(m_ids.is_empty(), "the squatter's feed stays empty");
     }
 
     #[tokio::test]
@@ -1326,7 +1333,7 @@ mod tests {
         )
         .await
         .expect("the holder revokes with the record presented");
-        let stored = delegations.get(rec.id).await.unwrap().expect("stored");
+        let stored = delegations.get(rec.owner, rec.id).await.unwrap().expect("stored");
         assert_eq!(stored.owner, owner.address());
         assert_eq!(stored.holder, holder.address());
         assert!(stored.revoked);
@@ -1354,7 +1361,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let stored = delegations.get(id).await.unwrap().expect("a tombstone row");
+        let stored = delegations.get(owner.address(), id).await.unwrap().expect("a tombstone row");
         assert_eq!(stored.owner, owner.address());
         assert!(stored.revoked, "the unseen id is refused when seen later");
     }

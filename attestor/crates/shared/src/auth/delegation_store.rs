@@ -71,7 +71,7 @@ pub trait DelegationRepo: Send + Sync {
         signature: &[u8],
         at: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<()>;
-    async fn get(&self, id: B256) -> anyhow::Result<Option<SeenDelegation>>;
+    async fn get(&self, owner: Address, id: B256) -> anyhow::Result<Option<SeenDelegation>>;
     async fn list_by_owner(&self, owner: Address) -> anyhow::Result<Vec<SeenDelegation>>;
     async fn by_holder_for_agent(
         &self,
@@ -157,7 +157,7 @@ impl DelegationRepo for PostgresDelegationRepo {
                (id, owner, holder, kind, agents, permissions, issued_at, expires_at,
                 signature, first_seen, last_seen, revoked, revoked_at)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,false,NULL)
-             ON CONFLICT (id) DO UPDATE
+             ON CONFLICT (owner, id) DO UPDATE
                SET signature = EXCLUDED.signature,
                    last_seen = EXCLUDED.last_seen",
         )
@@ -176,12 +176,13 @@ impl DelegationRepo for PostgresDelegationRepo {
         Ok(())
     }
 
-    async fn get(&self, id: B256) -> anyhow::Result<Option<SeenDelegation>> {
+    async fn get(&self, owner: Address, id: B256) -> anyhow::Result<Option<SeenDelegation>> {
         let row = sqlx::query(
             "SELECT id, owner, holder, kind, agents, permissions, issued_at, expires_at,
                     signature, first_seen, last_seen, revoked, revoked_at
-             FROM delegation_records WHERE id = $1",
+             FROM delegation_records WHERE owner = $1 AND id = $2",
         )
+        .bind(format!("{:#x}", owner))
         .bind(id.0.as_slice())
         .fetch_optional(&self.pool)
         .await?;
@@ -230,7 +231,7 @@ impl DelegationRepo for PostgresDelegationRepo {
                (id, owner, holder, kind, agents, permissions, issued_at, expires_at,
                 signature, first_seen, last_seen, revoked, revoked_at)
              VALUES ($1,$2,'0','unknown','{}','{}',0,0,'', $3, $3, true, $3)
-             ON CONFLICT (id) DO UPDATE
+             ON CONFLICT (owner, id) DO UPDATE
                 SET revoked = true, revoked_at = $3",
         )
         .bind(id.0.as_slice())
@@ -324,8 +325,9 @@ impl DelegationRepo for PostgresDelegationRepo {
         id: B256,
     ) -> anyhow::Result<bool> {
         let revoked_row = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
-            "SELECT revoked_at FROM delegation_records WHERE id = $1",
+            "SELECT revoked_at FROM delegation_records WHERE owner = $1 AND id = $2",
         )
+        .bind(format!("{:#x}", owner))
         .bind(id.0.as_slice())
         .fetch_optional(&self.pool)
         .await?
@@ -412,7 +414,7 @@ pub fn in_memory() -> Arc<dyn DelegationRepo> {
 }
 
 struct InMemoryDelegationRepo {
-    rows: Mutex<HashMap<B256, SeenDelegation>>,
+    rows: Mutex<HashMap<(Address, B256), SeenDelegation>>,
     cutoffs: Mutex<HashMap<Address, i64>>,
     revoke_sessions_watermarks: Mutex<HashMap<Address, i64>>,
 }
@@ -426,20 +428,23 @@ impl DelegationRepo for InMemoryDelegationRepo {
         at: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<()> {
         let mut rows = self.rows.lock().unwrap();
-        match rows.get_mut(&record.id) {
+        match rows.get_mut(&(record.owner, record.id)) {
             Some(row) => {
                 row.signature = signature.to_vec();
                 row.last_seen = at;
             }
             None => {
-                rows.insert(record.id, SeenDelegation::from_wire(record, signature, at));
+                rows.insert(
+                    (record.owner, record.id),
+                    SeenDelegation::from_wire(record, signature, at),
+                );
             }
         }
         Ok(())
     }
 
-    async fn get(&self, id: B256) -> anyhow::Result<Option<SeenDelegation>> {
-        Ok(self.rows.lock().unwrap().get(&id).cloned())
+    async fn get(&self, owner: Address, id: B256) -> anyhow::Result<Option<SeenDelegation>> {
+        Ok(self.rows.lock().unwrap().get(&(owner, id)).cloned())
     }
 
     async fn list_by_owner(&self, owner: Address) -> anyhow::Result<Vec<SeenDelegation>> {
@@ -477,14 +482,14 @@ impl DelegationRepo for InMemoryDelegationRepo {
     async fn revoke(&self, id: B256, owner: Address, at: chrono::DateTime<chrono::Utc>)
         -> anyhow::Result<()> {
         let mut rows = self.rows.lock().unwrap();
-        match rows.get_mut(&id) {
+        match rows.get_mut(&(owner, id)) {
             Some(row) => {
                 row.revoked = true;
                 row.revoked_at = Some(at);
             }
             None => {
                 rows.insert(
-                    id,
+                    (owner, id),
                     SeenDelegation {
                         owner,
                         holder: alloy::primitives::Address::ZERO,
@@ -566,7 +571,13 @@ impl DelegationRepo for InMemoryDelegationRepo {
         issued_at: i64,
         id: B256,
     ) -> anyhow::Result<bool> {
-        if self.rows.lock().unwrap().get(&id).map(|row| row.revoked) == Some(true) {
+        if self
+            .rows
+            .lock()
+            .unwrap()
+            .get(&(owner, id))
+            .is_some_and(|row| row.revoked)
+        {
             return Ok(true);
         }
         if kind == KIND_SESSION {
@@ -643,7 +654,7 @@ mod tests {
         let later = Utc::now() + chrono::Duration::seconds(50);
         let session = record([1u8; 32], KIND_SESSION, vec![]);
         repo.record_seen(&session, &[7u8; 65], later).await.unwrap();
-        let row = repo.get(B256::from([1u8; 32])).await.unwrap().unwrap();
+        let row = repo.get(Address::repeat_byte(1), B256::from([1u8; 32])).await.unwrap().unwrap();
         assert!(row.last_seen > row.first_seen);
         assert_eq!(row.signature, vec![7u8; 65]);
         assert_eq!(
@@ -662,7 +673,7 @@ mod tests {
         let session_id = B256::from([1u8; 32]);
         repo.revoke(session_id, Address::repeat_byte(1), Utc::now()).await.unwrap();
         assert!(
-            repo.get(session_id).await.unwrap().unwrap().revoked,
+            repo.get(Address::repeat_byte(1), session_id).await.unwrap().unwrap().revoked,
             "revoking a seen record marks it"
         );
         let holder_rows = repo
@@ -686,7 +697,7 @@ mod tests {
             "an unseen id is revoked under the signing owner and so listed with their records"
         );
         assert!(
-            repo.get(B256::from([9u8; 32]))
+            repo.get(Address::repeat_byte(1), B256::from([9u8; 32]))
                 .await
                 .unwrap()
                 .unwrap()
@@ -758,6 +769,167 @@ mod tests {
             .await
             .unwrap();
         assert!(later.is_empty(), "nothing revoked after a future time");
+    }
+
+    #[tokio::test]
+    async fn the_same_id_is_scoped_to_its_owner() {
+        let repo = in_memory();
+        let owner_b = Address::repeat_byte(1);
+        let owner_m = Address::repeat_byte(5);
+        let squatted = DelegationWire {
+            owner: owner_m,
+            holder: Address::repeat_byte(2),
+            ..record([0x41u8; 32], KIND_SESSION, vec![])
+        };
+        repo.record_seen(&squatted, &[1u8; 65], Utc::now())
+            .await
+            .unwrap();
+        let real = DelegationWire {
+            owner: owner_b,
+            holder: Address::repeat_byte(3),
+            ..record([0x41u8; 32], KIND_SESSION, vec![])
+        };
+        repo.record_seen(&real, &[2u8; 65], Utc::now())
+            .await
+            .unwrap();
+        let m_row = repo.get(owner_m, squatted.id).await.unwrap().unwrap();
+        let b_row = repo.get(owner_b, real.id).await.unwrap().unwrap();
+        assert_eq!(m_row.owner, owner_m);
+        assert_eq!(b_row.owner, owner_b);
+        assert!(!repo
+            .is_revoked(owner_b, KIND_SESSION, real.issued_at, real.id)
+            .await
+            .unwrap());
+        repo.revoke(real.id, owner_b, Utc::now()).await.unwrap();
+        assert!(repo
+            .is_revoked(owner_b, KIND_SESSION, real.issued_at, real.id)
+            .await
+            .unwrap());
+        assert!(!repo
+            .is_revoked(owner_m, KIND_SESSION, squatted.issued_at, squatted.id)
+            .await
+            .unwrap());
+        let (b_ids, _) = repo.revocations(owner_b, 0).await.unwrap();
+        assert_eq!(b_ids, vec![real.id]);
+        let (m_ids, _) = repo.revocations(owner_m, 0).await.unwrap();
+        assert!(m_ids.is_empty());
+    }
+
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
+    async fn postgres_delegation_records_key_on_owner_and_id_on_both_shapes() {
+        let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        let name = format!("agentdna_deleg_{}", hex::encode(rand::random::<[u8; 8]>()));
+        let db_base = url
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .expect("a database in the URL")
+            .0
+            .to_string();
+        for legacy_pk in [true, false] {
+            let shape = format!("{name}_{}", if legacy_pk { "id_pk" } else { "fresh" });
+            sqlx::query(&format!("CREATE DATABASE {shape}"))
+                .execute(&admin)
+                .await
+                .unwrap();
+            let db_url = format!("{db_base}/{shape}");
+            let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
+            if legacy_pk {
+                sqlx::raw_sql(
+                    "CREATE TABLE delegation_records (
+                        id bytea PRIMARY KEY,
+                        owner text NOT NULL,
+                        holder text NOT NULL,
+                        kind text NOT NULL,
+                        agents text[] NOT NULL DEFAULT '{}',
+                        permissions text[] NOT NULL DEFAULT '{}',
+                        issued_at bigint NOT NULL,
+                        expires_at bigint NOT NULL,
+                        signature bytea NOT NULL DEFAULT '\\x',
+                        first_seen timestamptz NOT NULL,
+                        last_seen timestamptz NOT NULL,
+                        revoked boolean NOT NULL DEFAULT false,
+                        revoked_at timestamptz
+                    );",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query("INSERT INTO delegation_records (id, owner, holder, kind, issued_at, expires_at, first_seen, last_seen) VALUES ($1,$2,$3,'session',1000,2000,now(),now())")
+                    .bind(B256::repeat_byte(0x42).as_slice())
+                    .bind(format!("{:#x}", Address::repeat_byte(1)))
+                    .bind(format!("{:#x}", Address::repeat_byte(2)))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            pool.close().await;
+            crate::repo::connect(&db_url).await.unwrap();
+            crate::repo::connect(&db_url).await.unwrap();
+            let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
+            let mut pk: Vec<String> = sqlx::query_scalar(
+                "SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) WHERE i.indrelid = 'delegation_records'::regclass AND i.indisprimary",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            pk.sort();
+            assert_eq!(pk, vec!["id".to_string(), "owner".to_string()]);
+            if legacy_pk {
+                let kept = sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM delegation_records",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(kept, 1);
+            }
+            pool.close().await;
+        }
+        let repo = PostgresDelegationRepo::new(
+            crate::repo::connect(&format!("{db_base}/{name}_fresh"))
+                .await
+                .unwrap(),
+        );
+        let owner_b = Address::repeat_byte(1);
+        let owner_m = Address::repeat_byte(5);
+        let squatted = DelegationWire {
+            owner: owner_m,
+            holder: Address::repeat_byte(2),
+            ..record([0x41u8; 32], KIND_SESSION, vec![])
+        };
+        repo.record_seen(&squatted, &[1u8; 65], Utc::now())
+            .await
+            .unwrap();
+        let real = DelegationWire {
+            owner: owner_b,
+            holder: Address::repeat_byte(3),
+            ..record([0x41u8; 32], KIND_SESSION, vec![])
+        };
+        repo.record_seen(&real, &[2u8; 65], Utc::now())
+            .await
+            .unwrap();
+        repo.revoke(real.id, owner_b, Utc::now()).await.unwrap();
+        assert!(repo
+            .is_revoked(owner_b, KIND_SESSION, real.issued_at, real.id)
+            .await
+            .unwrap());
+        assert!(!repo
+            .is_revoked(owner_m, KIND_SESSION, squatted.issued_at, squatted.id)
+            .await
+            .unwrap());
+        let (b_ids, _) = repo.revocations(owner_b, 0).await.unwrap();
+        assert_eq!(b_ids, vec![real.id]);
+        let (m_ids, _) = repo.revocations(owner_m, 0).await.unwrap();
+        assert!(m_ids.is_empty());
+        for shape in [format!("{name}_id_pk"), format!("{name}_fresh")] {
+            sqlx::query(&format!("DROP DATABASE {shape} WITH (FORCE)"))
+                .execute(&admin)
+                .await
+                .unwrap();
+        }
+        admin.close().await;
     }
 
     #[tokio::test]

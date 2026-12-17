@@ -426,7 +426,7 @@ CREATE TABLE IF NOT EXISTS runtime_create_results (
 ALTER TABLE runtime_create_results ADD COLUMN IF NOT EXISTS last_attempt TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS delegation_records (
-    id bytea PRIMARY KEY,
+    id bytea NOT NULL,
     owner text NOT NULL,
     holder text NOT NULL,
     kind text NOT NULL,
@@ -438,9 +438,11 @@ CREATE TABLE IF NOT EXISTS delegation_records (
     first_seen timestamptz NOT NULL,
     last_seen timestamptz NOT NULL,
     revoked boolean NOT NULL DEFAULT false,
-    revoked_at timestamptz
+    revoked_at timestamptz,
+    PRIMARY KEY (owner, id)
 );
-
+ALTER TABLE delegation_records DROP CONSTRAINT IF EXISTS delegation_records_pkey;
+ALTER TABLE delegation_records ADD PRIMARY KEY (owner, id);
 CREATE INDEX IF NOT EXISTS delegation_records_owner ON delegation_records (owner);
 CREATE INDEX IF NOT EXISTS delegation_records_holder ON delegation_records (holder);
 

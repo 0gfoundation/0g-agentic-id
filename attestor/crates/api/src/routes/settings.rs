@@ -1560,7 +1560,7 @@ mod delegation_tests {
         let seen = s
             .state
             .delegations
-            .get(record.id)
+            .get(record.owner, record.id)
             .await
             .unwrap()
             .expect("the record is remembered");

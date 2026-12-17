@@ -392,9 +392,14 @@ async fn the_holder_revokes_its_own_record_with_the_pinned_wire_request() {
         .0;
     assert_eq!(actual, r["response"]);
     let id: B256 = serde_json::from_value(r["body"]["id"].clone()).unwrap();
+    let record_owner: Address = r["body"]["owner"]
+        .as_str()
+        .expect("pinned revoke body owner")
+        .parse()
+        .expect("pinned revoke body owner parses");
     assert!(
         delegations
-            .get(id)
+            .get(record_owner, id)
             .await
             .unwrap()
             .expect("revoked row")
