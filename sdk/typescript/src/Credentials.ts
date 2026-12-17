@@ -23,7 +23,8 @@
 import { plainText } from './AgentClient';
 import { getAddress, hashTypedData, hexToBytes, isAddress, keccak256, recoverAddress, toBytes, type Account, type Address, type Hash, type Hex, type WalletClient } from 'viem';
 import {
-  OwnerWalletRequiredError, recordHeaders, requireDelegatedAgent, requireDelegatedPermission, requireRequestSigner, requireWallet, type Ctx,
+  OwnerWalletRequiredError, holderSigns, recordHeaders, requestOwner, requireDelegatedAgent, requireDelegatedPermission, requireRequestSigner,
+  requireWallet, type Ctx,
 } from './context';
 import { eciesEncrypt, publicKeyToAddress } from './secretEnv';
 import { sha256Hex } from './Settings';
@@ -463,13 +464,13 @@ export class CredentialsApi {
   }
 
   private requireSetSigner(): { walletClient: WalletClient; account: Account } {
-    if (!this.ctx.walletClient && this.ctx.delegation) throw new OwnerWalletRequiredError(CREDENTIAL_SETS_WALLET_MESSAGE);
+    if (holderSigns(this.ctx)) throw new OwnerWalletRequiredError(CREDENTIAL_SETS_WALLET_MESSAGE);
     return requireWallet(this.ctx);
   }
 
   private setOwner(): Address {
-    if (this.ctx.walletClient && this.ctx.account) return this.ctx.account.address;
-    if (this.ctx.delegation) return this.ctx.delegation.record.owner;
+    const owner = requestOwner(this.ctx);
+    if (owner) return owner;
     throw new Error('credentials: a wallet, or a login, is required');
   }
 
@@ -780,7 +781,7 @@ export class CredentialsApi {
     opts: { owner: Address; apiKey: string; provider?: string; sealedImage?: string },
   ): Promise<SealedModelKey> {
     this.admit('sealModelKey', sealId);
-    if (!this.ctx.walletClient && this.ctx.delegation) throw new OwnerWalletRequiredError(CREDENTIAL_SETS_WALLET_MESSAGE);
+    if (holderSigns(this.ctx)) throw new OwnerWalletRequiredError(CREDENTIAL_SETS_WALLET_MESSAGE);
     const seal = sealId.toLowerCase() as Hash;
     const provider = opts.provider ?? '0g-compute';
     const name = modelKeyNameOf(provider);
@@ -1073,7 +1074,7 @@ export class CredentialsApi {
     } catch (e) {
       note = `the agent could not be reached (${e instanceof Error ? e.message : String(e)}): revoke the app's access at the service`;
     }
-    if (!this.ctx.walletClient && this.ctx.delegation) {
+    if (holderSigns(this.ctx)) {
       const { version } = await this.get(sealId);
       return { version, revoked, forgotten, removed: false, ...(changed ? { changed } : {}), ...(note ? { note } : {}) };
     }

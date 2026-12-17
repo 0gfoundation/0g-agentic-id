@@ -19,8 +19,8 @@ import {
 import { registerDelegation } from './DelegationRecords';
 import type { StoredLogin } from './DelegationLogin';
 import {
-  OwnerWalletRequiredError, recordHeaders, requireDelegatedAgent, requireDelegatedPermission, requireWallet, requireRequestSigner,
-  type Ctx, type AttestorPublicConfig,
+  OwnerWalletRequiredError, holderSigns, recordHeaders, requestOwner, requireDelegatedAgent, requireDelegatedPermission, requireWallet,
+  requireRequestSigner, type Ctx, type AttestorPublicConfig,
 } from './context';
 import {
   sandboxCanonical,
@@ -482,7 +482,7 @@ export class AttestorClient {
   }
 
   async allowSandboxGrant(opts: { actions?: ('start' | 'stop')[]; validUntil?: number } = {}): Promise<void> {
-    if (this.ctx.delegation && !this.ctx.walletClient) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
+    if (holderSigns(this.ctx)) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
     await sandboxGrantRequest(
       { attestorUrl: this.baseUrl(), walletClient: this.ctx.walletClient, owner: this.ctx.account?.address },
       'grant',
@@ -492,14 +492,14 @@ export class AttestorClient {
   }
 
   async revokeSandboxGrant(): Promise<void> {
-    if (this.ctx.delegation && !this.ctx.walletClient) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
+    if (holderSigns(this.ctx)) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
     await sandboxGrantRequest({ attestorUrl: this.baseUrl(), walletClient: this.ctx.walletClient, owner: this.ctx.account?.address }, 'revoke');
   }
 
   async listDelegationRecords(owner?: Address): Promise<ListedDelegation[]> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
-    const who = owner ?? this.ctx.delegation?.record.owner ?? account.address;
-    if (!isAddress(who)) throw new Error('listDelegations: owner must be an address');
+    const who = owner ?? requestOwner(this.ctx);
+    if (!who || !isAddress(who)) throw new Error('listDelegations: owner must be an address');
     const message = `${DELEGATION_LIST_TAG}:${getAddress(who)}:${Math.floor(Date.now() / 1000)}`;
     const signature = await walletClient.signMessage({ account, message });
     const res = await fetch(`${this.baseUrl()}/delegations?owner=${getAddress(who)}`, {
@@ -518,7 +518,7 @@ export class AttestorClient {
   }
 
   async revokedDelegationRecords(owner?: Address, since = 0): Promise<Hash[]> {
-    const who = owner ?? this.ctx.delegation?.record.owner ?? this.ctx.account?.address;
+    const who = owner ?? requestOwner(this.ctx);
     if (!who) throw new Error('revokedDelegations: pass the owner, or construct the client with a wallet or a login');
     if (!isAddress(who)) throw new Error('revokedDelegations: owner must be an address');
     if (!Number.isSafeInteger(since) || since < 0) throw new Error('revokedDelegations: since must be unix seconds');
@@ -685,7 +685,8 @@ export class AttestorClient {
   }
 
   private async runtimeAuthority(sealId: `0x${string}`): Promise<{ owner: Address; binding?: RuntimeBinding }> {
-    if (this.ctx.delegation && !this.ctx.walletClient) return { owner: this.ctx.delegation.record.owner };
+    const holder = this.ctx.delegation;
+    if (holder && holderSigns(this.ctx)) return { owner: holder.record.owner };
     const { account } = requireWallet(this.ctx);
     let state: OperatorState;
     try {

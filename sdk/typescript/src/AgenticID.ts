@@ -44,8 +44,8 @@ import { SEALED_TAG_PERMISSIONS, type DelegationRecord, type ListedDelegation } 
 import type { StoredLogin } from './DelegationLogin';
 import { agentMigrationOf, fetchReleases, type AgentMigration, type ReleaseNotice } from './Releases';
 import {
-  buildCtx, OwnerWalletRequiredError, recordHeaders, requireDelegatedAgent, requireDelegatedPermission, requireWallet, requireRequestSigner,
-  type AgenticIDConfig, type Ctx,
+  buildCtx, OwnerWalletRequiredError, holderSigns, recordHeaders, requestOwner, requestSigner, requestSignerAddress, requireDelegatedAgent,
+  requireDelegatedPermission, requireWallet, requireRequestSigner, type AgenticIDConfig, type Ctx,
 } from './context';
 import { makeAgentClient, type AgentClient, type AgentServiceEntry, type AgentRoute } from './AgentClient';
 import type {
@@ -192,7 +192,7 @@ export class AgentApi {
    * the new container will not have it.
    */
   private async modelKeyPlan(sealId: Hash, opts: ModelKeyLifecycleOpts, ownerResolved = false): Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }> {
-    if (!this.ctx.walletClient && this.ctx.delegation && opts.keepStoredModelKey !== true && (opts.apiKey !== undefined || opts.sealedModelKey !== undefined)) {
+    if (holderSigns(this.ctx) && opts.keepStoredModelKey !== true && (opts.apiKey !== undefined || opts.sealedModelKey !== undefined)) {
       throw new OwnerWalletRequiredError(CREDENTIAL_SETS_WALLET_MESSAGE);
     }
     if (!ownerResolved && await this.attestor.isRuntimeOperator(sealId)) {
@@ -664,7 +664,7 @@ export class AgentApi {
     const owner = agentId !== undefined && this.hasAccount();
     const reauth = owner ? () => this.mintToken(base, agentId!) : undefined;
     const logAuth = owner ? async () => ({ ...(await this.signOwner('0GSealLog', base, agentId!, 'logs')), headers: recordHeaders(this.ctx) }) : undefined;
-    return makeAgentClient({ base, services: disc.services, routes: disc.routes, reauth, logAuth, clientAddress: this.ctx.delegation?.account.address ?? this.ctx.account?.address, instanceId: opts?.instanceId });
+    return makeAgentClient({ base, services: disc.services, routes: disc.routes, reauth, logAuth, clientAddress: requestSignerAddress(this.ctx), instanceId: opts?.instanceId });
   }
 
   /**
@@ -696,7 +696,7 @@ export class AgentApi {
       base, services: disc.services, routes: disc.routes, token,
       reauth: () => this.mintToken(base, agentId),
       logAuth: async () => ({ ...(await this.signOwner('0GSealLog', base, agentId, 'logs')), headers: recordHeaders(this.ctx) }),
-      clientAddress: this.ctx.delegation?.account.address ?? this.ctx.account?.address,
+      clientAddress: requestSignerAddress(this.ctx),
     });
   }
 
@@ -1096,7 +1096,7 @@ export class AgentApi {
   }
 
   private hasAccount(): boolean {
-    return !!(this.ctx.walletClient && this.ctx.account) || !!this.ctx.delegation;
+    return requestSigner(this.ctx) !== 'none';
   }
 
   /**
@@ -1288,7 +1288,8 @@ export class AgentApi {
   async listMyDeployments(): Promise<Awaited<ReturnType<AgentApi['listDeployments']>>> {
     requireDelegatedPermission(this.ctx, 'status', 'listMyDeployments');
     const { walletClient, account } = requireRequestSigner(this.ctx);
-    const owner = this.ctx.delegation ? this.ctx.delegation.record.owner : account.address;
+    const owner = requestOwner(this.ctx);
+    if (!owner) throw new Error('listMyDeployments: a wallet, or a login, is required');
     const message = `0GDeployments:${owner}:${Math.floor(Date.now() / 1000)}`;
     const signature = await walletClient.signMessage({ account, message });
     const res = await fetch(`${this.attestorBase()}/deployments?owner=${owner}&slim=1`, {
@@ -1296,7 +1297,8 @@ export class AgentApi {
     });
     if (!res.ok) throw new Error(`listMyDeployments: HTTP ${res.status}: ${await res.text()}`);
     const rows = (await res.json()) as Array<Record<string, unknown>>;
-    const agents = this.ctx.delegation?.record.agents ?? [];
+    const { delegation } = this.ctx;
+    const agents = delegation && holderSigns(this.ctx) ? delegation.record.agents : [];
     return rows
       .filter((r) => agents.length === 0 || agents.some((a) => typeof r.seal_id === 'string' && a.toLowerCase() === r.seal_id.toLowerCase()))
       .map((r) => this.normalizeDeploymentRow(r));
@@ -1785,7 +1787,7 @@ export class AgenticID {
     };
     this.sandboxGrant = {
       status: (owner) => {
-        const who = owner ?? this.ctx.delegation?.record.owner ?? this.ctx.account?.address;
+        const who = owner ?? requestOwner(this.ctx);
         if (!who) throw new Error('sandboxGrant.status: pass the owner, or construct the client with a wallet or a login');
         return this.attestor.sandboxGrantStatus(who);
       },
