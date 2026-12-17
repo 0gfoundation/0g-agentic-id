@@ -1077,6 +1077,25 @@ mod tests {
             .unwrap();
             pk.sort();
             assert_eq!(pk, vec!["id".to_string(), "owner".to_string()]);
+            let first_boot_oid: i64 = sqlx::query_scalar(
+                "SELECT c.oid FROM pg_constraint c WHERE c.conrelid = 'delegation_records'::regclass AND c.contype = 'p'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+            crate::repo::connect(&db_url).await.unwrap();
+            let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
+            let second_boot_oid: i64 = sqlx::query_scalar(
+                "SELECT c.oid FROM pg_constraint c WHERE c.conrelid = 'delegation_records'::regclass AND c.contype = 'p'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                first_boot_oid, second_boot_oid,
+                "the primary key migration runs only when the key is not already (owner, id)"
+            );
             if legacy_pk {
                 let kept = sqlx::query_scalar::<_, i64>(
                     "SELECT COUNT(*) FROM delegation_records",
