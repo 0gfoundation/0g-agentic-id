@@ -168,21 +168,23 @@ COMMANDS
                    Owner-signed (all but cred presets); needs
                    AGENTIC_PRIVATE_KEY. A write is a compare-and-swap like
                    settings (CREDENTIALS_CONFLICT, exit 3).
-  operator         Delegation records a platform acts under on the owner's
-                   agents (docs/delegations.md). Signed by the owner's wallet
-                   (AGENTIC_PRIVATE_KEY) and registered at the attestor at once.
-                     operator issue <holder> --agents <id,…> --permissions <name,…> [--expires <days>]
-                                                        issue an operator record for the
-                                                        platform's wallet <holder>: one wallet
-                                                        signature, then one JSON object
-                                                        {record, signature} on stdout to hand
-                                                        to the platform. --permissions takes
-                                                        only start, stop, status, session, logs,
-                                                        settings, merge (never credentials).
-                     operator list                     the owner's operator records and their
-                                                        state (active, expired, revoked)
-                     operator revoke <id>              revoke one by its id (operator list)
-                                                        with the owner's signature
+  operator         Delegation records a platform acts under on the
+                   owner's agents (docs/delegations.md). Owner-signed
+                   (AGENTIC_PRIVATE_KEY) and registered at the attestor.
+                     operator issue <holder> --agents <id,…>
+                                    --permissions <name,…> [--expires <days>]
+                                    issue an operator record for the
+                                    platform's wallet <holder>: one wallet
+                                    signature, then one JSON object
+                                    {record, signature} on stdout to hand
+                                    to the platform. --permissions takes
+                                    only start, stop, status, session, logs,
+                                    settings, merge (never credentials).
+                     operator list   the owner's operator records and
+                                    their state (active, expired, revoked)
+                     operator revoke <id>
+                                    revoke one by its id (operator list)
+                                    with the owner's signature
   providers        Read the platform provider registry (--json for export).
   releases         The attestor's release notices: what each release
                    changed, the images it replaces and when their
@@ -249,7 +251,7 @@ EXAMPLES
   0g-agentdna settings 286 model=0gm-1.0-35b-a3b thinking=high
   echo "$GITHUB_TOKEN" | 0g-agentdna cred 286 set github preset=github
   0g-agentdna list --mine --phase failed --json | jq -r '.data[].sealId'
-  0g-agentdna operator issue 0xPlatform… --agents 286 --permissions start,stop,logs
+  0g-agentdna operator issue 0xPlatform… --agents 286 --permissions start,stop
   0g-agentdna operator list
   0g-agentdna operator revoke 0x…`;
 
