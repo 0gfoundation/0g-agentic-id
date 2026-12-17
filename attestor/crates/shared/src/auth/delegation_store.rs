@@ -478,7 +478,7 @@ impl DelegationRepo for InMemoryDelegationRepo {
         holder: Address,
         seal_id: B256,
     ) -> anyhow::Result<Vec<SeenDelegation>> {
-        Ok(self
+        let mut out: Vec<SeenDelegation> = self
             .rows
             .lock()
             .unwrap()
@@ -489,7 +489,9 @@ impl DelegationRepo for InMemoryDelegationRepo {
                         || (row.kind == KIND_SESSION && row.agents.is_empty()))
             })
             .cloned()
-            .collect())
+            .collect();
+        out.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+        Ok(out)
     }
 
     async fn revoke(&self, id: B256, owner: Address, at: chrono::DateTime<chrono::Utc>)

@@ -971,6 +971,7 @@ mod tests {
             JobPayload::SandboxStop {
                 seal_id: s.seal_id,
                 sandbox_envelope: envelope.clone(),
+            delegation_id: None,
             },
         )
         .await
@@ -993,6 +994,7 @@ mod tests {
             JobPayload::SandboxStart {
                 seal_id: s.seal_id,
                 sandbox_envelope: envelope,
+            delegation_id: None,
             },
         )
         .await

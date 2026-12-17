@@ -145,6 +145,7 @@ pub async fn handle(
         JobPayload::SandboxStart {
             seal_id: req.seal_id,
             sandbox_envelope: req.sandbox_envelope,
+        delegation_id: None,
         }
     } else {
         JobPayload::SandboxRecreate {

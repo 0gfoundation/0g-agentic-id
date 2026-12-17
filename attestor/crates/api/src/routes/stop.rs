@@ -67,6 +67,8 @@ pub async fn handle(
         .submit(JobPayload::SandboxStop {
             seal_id: req.seal_id,
             sandbox_envelope: req.sandbox_envelope,
+            delegation_id: super::lifecycle_auth::presented_delegation(&headers)?
+                .map(|p| p.record.id),
         })
         .await?;
 
