@@ -450,6 +450,9 @@ CREATE TABLE IF NOT EXISTS delegation_records (
 );
 ALTER TABLE delegation_records DROP CONSTRAINT IF EXISTS delegation_records_pkey;
 ALTER TABLE delegation_records ADD PRIMARY KEY (owner, id);
+UPDATE delegation_records
+   SET holder = '0x0000000000000000000000000000000000000000'
+ WHERE holder = '0';
 CREATE INDEX IF NOT EXISTS delegation_records_owner ON delegation_records (owner);
 CREATE INDEX IF NOT EXISTS delegation_records_holder ON delegation_records (holder);
 

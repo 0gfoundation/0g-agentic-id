@@ -195,7 +195,8 @@ impl DelegationRepo for PostgresDelegationRepo {
             "SELECT id, owner, holder, kind, agents, permissions, issued_at, expires_at,
                     signature, first_seen, last_seen, revoked, revoked_at
              FROM delegation_records
-             WHERE owner = $1 ORDER BY first_seen, id",
+             WHERE owner = $1 AND kind IN ('session', 'operator')
+             ORDER BY first_seen, id",
         )
         .bind(format!("{:#x}", owner))
         .fetch_all(&self.pool)
@@ -466,7 +467,10 @@ impl DelegationRepo for InMemoryDelegationRepo {
             .lock()
             .unwrap()
             .values()
-            .filter(|row| row.owner == owner)
+            .filter(|row| {
+                row.owner == owner
+                    && (row.kind == KIND_SESSION || row.kind == crate::auth::delegation::KIND_OPERATOR)
+            })
             .cloned()
             .collect();
         rows.sort_by(|a, b| (a.first_seen, a.id).cmp(&(b.first_seen, b.id)));
@@ -714,8 +718,8 @@ mod tests {
                 .await
                 .unwrap()
                 .len(),
-            3,
-            "an unseen id is revoked under the signing owner and so listed with their records"
+            2,
+            "an unseen id is revoked under the signing owner and still counted, but not listed"
         );
         assert!(
             repo.get(Address::repeat_byte(1), B256::from([9u8; 32]))
