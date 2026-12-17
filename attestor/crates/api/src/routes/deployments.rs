@@ -236,12 +236,6 @@ pub async fn handle(
     }
 }
 
-/// Verify the caller controls `<owner>` via an EIP-191 signature over
-/// `0GDeployments:<owner>:<ts>` carried in the X-Auth-* headers: the owner
-/// signs for itself, or a delegation holder signs the same message for the
-/// record it presents alongside. Read-only, self-scoped, so the message is
-/// domain-tagged + timestamped but not audience-bound (a replay only
-/// re-lists the same account's own rows).
 async fn delegation_scoped_rows(
     state: &AppState,
     presented: &attestor_shared::auth::delegation::PresentedDelegation,

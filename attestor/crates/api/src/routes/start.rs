@@ -141,11 +141,13 @@ pub async fn handle(
             attestor_shared::auth::status::NOT_RESUMABLE,
         ));
     }
+    let delegation_id =
+        super::lifecycle_auth::presented_delegation(&headers)?.map(|p| p.record.id);
     let payload = if action == "start" {
         JobPayload::SandboxStart {
             seal_id: req.seal_id,
             sandbox_envelope: req.sandbox_envelope,
-        delegation_id: None,
+            delegation_id,
         }
     } else {
         JobPayload::SandboxRecreate {
@@ -946,7 +948,16 @@ mod start_grant_tests {
         .await
         .expect("the grant covers the start");
         assert_eq!(status, StatusCode::ACCEPTED);
-        assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
+        let submitted = s.jobs.submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 1);
+        match &submitted[0] {
+            JobPayload::SandboxStart { delegation_id, .. } => assert_eq!(
+                *delegation_id,
+                Some(rec.id),
+                "the queued start job re-checks the record that authorized it"
+            ),
+            other => panic!("expected SandboxStart, got {other:?}"),
+        }
     }
 
     #[tokio::test]
