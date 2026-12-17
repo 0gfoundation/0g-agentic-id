@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -217,5 +218,68 @@ func TestSessionHolderKeepsTheCredentialsRoutesBesidesTheSet(t *testing.T) {
 				t.Fatalf("%s did not reach the store for the session holder", route.tag)
 			}
 		})
+	}
+}
+
+func TestOwnerSignedCredentialPushAnswersAsV062(t *testing.T) {
+	k := newDelegationKeys(t)
+	k.permissions = delegation.SessionPreset
+	s, sealID := delegationServer(t, k.owner)
+	s.publicURL = credAudience
+	owner := common.HexToAddress(k.owner)
+	domain := credentials.Domain{ChainID: 16602, Contract: delegationContract}
+	store := credentials.NewStore(credentials.Env{
+		Domain: domain, SealID: "0x" + sealID, BootID: "boot-1",
+		LiveOwner: func(context.Context) (common.Address, error) { return owner, nil },
+	}, credproxy.NewRegistry())
+	s.SetCredentials(store)
+	ownerReq := func(doc credentials.Document) *http.Request {
+		body, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := credReq(holderSigner(k.ownerKey), http.MethodPost, "/_seal/credentials", "0GSealCredentials", string(body))
+		msg := strings.Replace(r.Header.Get("X-Auth-Message"), "0xdeadbeef", "0x"+sealID, 1)
+		r.Header.Set("X-Auth-Message", msg)
+		r.Header.Set("X-Auth-Signature", holderSigner(k.ownerKey)(msg))
+		return r
+	}
+	push := func(doc credentials.Document) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		s.handleCredentials(w, ownerReq(doc))
+		return w
+	}
+	want := func(why string, w *httptest.ResponseRecorder, status int, code string) {
+		t.Helper()
+		if w.Code != status || !strings.Contains(w.Body.String(), `"code":"`+code+`"`) {
+			t.Fatalf("%s: want %d %s, got %d: %s", why, status, code, w.Code, w.Body.String())
+		}
+	}
+
+	if w := push(signedSet(t, domain, sealID, k.ownerKey, 5)); w.Code != http.StatusOK || store.Version() != 5 {
+		t.Fatalf("the owner's own set: want 200 and version 5, got %d: %s (version %d)", w.Code, w.Body.String(), store.Version())
+	}
+	want("a set signed by another key, pushed by the owner", push(signedSet(t, domain, sealID, k.holderKey, 6)), http.StatusBadRequest, "invalid_set")
+	want("a stale set signed by another key, pushed by the owner", push(signedSet(t, domain, sealID, k.holderKey, 3)), http.StatusConflict, "stale_version")
+	want("a set for another agent, pushed by the owner", push(signedSet(t, domain, strings.Repeat("ff", 32), k.holderKey, 7)), http.StatusBadRequest, "invalid_set")
+	if store.Version() != 5 {
+		t.Fatalf("version %d after three refused sets, want 5", store.Version())
+	}
+
+	body, err := json.Marshal(signedSet(t, domain, sealID, k.holderKey, 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayed := recordCredReq(t, k, s, http.MethodPost, "/_seal/credentials", "0GSealCredentials", string(body), holderSigner(k.holderKey))
+	stamped := strings.SplitN(relayed.Header.Get("X-Auth-Message"), ":", 5)
+	at, _ := strconv.ParseInt(stamped[2], 10, 64)
+	stamped[2] = itoa(at + 1)
+	relayed.Header.Set("X-Auth-Message", strings.Join(stamped, ":"))
+	relayed.Header.Set("X-Auth-Signature", holderSigner(k.holderKey)(relayed.Header.Get("X-Auth-Message")))
+	w := httptest.NewRecorder()
+	s.handleCredentials(w, relayed)
+	want("a stale set signed by the holder, relayed under a record", w, http.StatusForbidden, "owner_signature_required")
+	if store.Version() != 5 {
+		t.Fatalf("version %d after a relayed set the owner did not sign, want 5", store.Version())
 	}
 }

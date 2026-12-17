@@ -137,30 +137,30 @@ func (s *Server) credentialService(w http.ResponseWriter) (CredentialService, st
 	return c, sealID, owner, true
 }
 
-func (s *Server) verifyCredOwner(w http.ResponseWriter, r *http.Request, c CredentialService, tag, sealID, owner, digest string) (common.Address, bool) {
+func (s *Server) verifyCredOwner(w http.ResponseWriter, r *http.Request, c CredentialService, tag, sealID, owner, digest string) (signedBy, bool) {
 	l := c.BeginOwnerLookup() // before the signature check looks the owner up
 	by, ok := s.verifyOwnerSigAs(w, r, tag, sealID, owner, digest)
 	if !ok {
-		return common.Address{}, false
+		return signedBy{}, false
 	}
 	// An answer a later lookup overtook, naming someone else, confirms
 	// nothing: the request is not served on it.
 	if !c.ObserveOwnerLookup(l, common.HexToAddress(by.owner)) {
 		http.Error(w, "owner lookup unavailable, retry", http.StatusServiceUnavailable)
-		return common.Address{}, false
+		return signedBy{}, false
 	}
-	return common.HexToAddress(by.signer), true
+	return by, true
 }
 
-func readSignedBody(w http.ResponseWriter, r *http.Request, s *Server, tag, sealID, owner string) ([]byte, common.Address, bool) {
+func readSignedBody(w http.ResponseWriter, r *http.Request, s *Server, tag, sealID, owner string) ([]byte, signedBy, bool) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxCredentialBody+1))
 	if err != nil {
 		http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
-		return nil, common.Address{}, false
+		return nil, signedBy{}, false
 	}
 	if len(body) > maxCredentialBody {
 		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
-		return nil, common.Address{}, false
+		return nil, signedBy{}, false
 	}
 	sum := sha256.Sum256(body)
 	s.mu.RLock()
@@ -168,14 +168,14 @@ func readSignedBody(w http.ResponseWriter, r *http.Request, s *Server, tag, seal
 	s.mu.RUnlock()
 	signer, ok := s.verifyCredOwner(w, r, c, tag, sealID, owner, hex.EncodeToString(sum[:]))
 	if !ok {
-		return nil, common.Address{}, false
+		return nil, signedBy{}, false
 	}
 	// A signed request is taken once: replayed within its freshness window
 	// (a login started again, a decision sent again) it is refused. Keyed on
 	// the signed message, as compaction's guard is (compact.go says why).
 	if !s.signedRequestTaken(r) {
 		http.Error(w, "this signed request was already used; sign a fresh one", http.StatusConflict)
-		return nil, common.Address{}, false
+		return nil, signedBy{}, false
 	}
 	return body, signer, true
 }
@@ -229,7 +229,7 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"version": c.Version(), "entries": entries, "model": c.ModelInUse()})
 	case http.MethodPost:
-		body, _, ok := readSignedBody(w, r, s, "0GSealCredentials", sealID, owner)
+		body, by, ok := readSignedBody(w, r, s, "0GSealCredentials", sealID, owner)
 		if !ok {
 			return
 		}
@@ -238,16 +238,18 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request", "message": "invalid credential set document"})
 			return
 		}
-		if err := c.OwnerSigned(r.Context(), doc); err != nil {
-			switch {
-			case errors.Is(err, credentials.ErrOwnerLookup):
-				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "owner_unknown", "message": "the agent's owner could not be looked up; retry"})
-			case errors.Is(err, credentials.ErrWrongSigner):
-				writeJSON(w, http.StatusForbidden, map[string]string{"code": "owner_signature_required", "message": "credential sets are signed by the owner's wallet"})
-			default:
-				writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_set", "message": err.Error()})
+		if by.delegation != nil {
+			if err := c.OwnerSigned(r.Context(), doc); err != nil {
+				switch {
+				case errors.Is(err, credentials.ErrOwnerLookup):
+					writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "owner_unknown", "message": "the agent's owner could not be looked up; retry"})
+				case errors.Is(err, credentials.ErrWrongSigner):
+					writeJSON(w, http.StatusForbidden, map[string]string{"code": "owner_signature_required", "message": "credential sets are signed by the owner's wallet"})
+				default:
+					writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_set", "message": err.Error()})
+				}
+				return
 			}
-			return
 		}
 		opened, err := c.Load(r.Context(), doc, 0)
 		switch {
@@ -256,9 +258,6 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 			return
 		case errors.Is(err, credentials.ErrOwnerLookup):
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "owner_unknown", "message": "the agent's owner could not be looked up; retry"})
-			return
-		case errors.Is(err, credentials.ErrWrongSigner):
-			writeJSON(w, http.StatusForbidden, map[string]string{"code": "owner_signature_required", "message": "credential sets are signed by the owner's wallet"})
 			return
 		case err != nil:
 			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_set", "message": err.Error()})
@@ -298,7 +297,7 @@ func (s *Server) handleCredentialDecide(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, signer, ok := readSignedBody(w, r, s, "0GSealCredDecide", sealID, owner)
+	body, by, ok := readSignedBody(w, r, s, "0GSealCredDecide", sealID, owner)
 	if !ok {
 		return
 	}
@@ -312,7 +311,7 @@ func (s *Server) handleCredentialDecide(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request", "message": "invalid decision"})
 		return
 	}
-	if err := c.Decide(r.Context(), signer, in.AuthReqID, in.Decision, in.Approval, in.Signature); err != nil {
+	if err := c.Decide(r.Context(), common.HexToAddress(by.signer), in.AuthReqID, in.Decision, in.Approval, in.Signature); err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, credentials.ErrUnknownRequest) {
 			status = http.StatusNotFound
