@@ -12,6 +12,7 @@ use attestor_shared::mocks::{
     MockChain, MockSandbox,
 };
 use attestor_shared::{Config, Deployment, SealId, StageStatus};
+use alloy::signers::local::PrivateKeySigner;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::Json;
@@ -390,6 +391,50 @@ async fn the_owner_registers_with_the_pinned_wire_request() {
     .err()
     .expect("registration never carries auth headers");
     assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_pinned_no_deployment_refusal_matches_the_register_entry() {
+    let v = vectors();
+    let delegations = in_memory();
+    let state = state_with_vectors_domain(delegations, &v);
+    let r = route(&v, "register");
+    let pinned = &r["refusals"]
+        .as_array()
+        .expect("the register entry pins its refusals")[0];
+    let owner = PrivateKeySigner::random();
+    let holder = PrivateKeySigner::random();
+    let record = DelegationWire {
+        owner: owner.address(),
+        holder: holder.address(),
+        kind: "session".into(),
+        agents: vec![],
+        permissions: vec!["status".into()],
+        expires_at: Utc::now().timestamp() + 86_400,
+        issued_at: Utc::now().timestamp(),
+        id: B256::repeat_byte(0x56),
+    };
+    let err = register(State(state), HeaderMap::new(), Json(RegisterRequest {
+        record: serde_json::to_value(&record).unwrap(),
+        signature: format!("0x{}", hex::encode(delegation_sig(&record, &owner, &v))),
+    }))
+    .await
+    .err()
+    .expect("an owner with no deployment registers nothing");
+    assert_eq!(err.status, axum::http::StatusCode::from_u16(pinned["status"].as_u64().unwrap() as u16).unwrap());
+    assert_eq!(err.code, pinned["body"]["error"]["code"].as_str().unwrap());
+    assert_eq!(err.message, pinned["body"]["error"]["message"].as_str().unwrap());
+}
+
+fn delegation_sig(record: &DelegationWire, owner: &PrivateKeySigner, v: &serde_json::Value) -> Vec<u8> {
+    use alloy::signers::SignerSync;
+    let digest = record
+        .signing_hash(
+            v["domain"]["chain_id"].as_u64().unwrap(),
+            v["domain"]["verifying_contract"].as_str().unwrap().parse().unwrap(),
+        )
+        .unwrap();
+    owner.sign_hash_sync(&digest).unwrap().into()
 }
 
 #[tokio::test]

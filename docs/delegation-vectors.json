@@ -1198,6 +1198,19 @@
           "revoked_at": null,
           "state": "active"
         }
+      ,
+        "refusals": [
+          {
+            "when": "the record lists no agents and its owner holds no deployment at this attestor",
+            "status": 403,
+            "body": {
+              "error": {
+                "code": "owner_has_no_deployment",
+                "message": "the owner of this record has no deployment"
+              }
+            }
+          }
+        ]
       },
       {
         "name": "revoke_owner",

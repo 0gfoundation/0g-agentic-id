@@ -111,7 +111,9 @@ pub(crate) async fn register(
             .await?
             .is_empty()
         {
-            return Err(ApiError::forbidden(
+            return Err(ApiError::with_code(
+                axum::http::StatusCode::FORBIDDEN,
+                "owner_has_no_deployment",
                 "the owner of this record has no deployment",
             ));
         }
