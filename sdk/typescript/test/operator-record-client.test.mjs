@@ -285,7 +285,10 @@ test('reset and retry are never allowed under a record: refused before any reque
   try {
     const ag = agAt(s.port, await issued('operator', TABLE.delegations.operator_allowed));
     const before = s.seen.length;
-    await assert.rejects(ag.agent.reset(SEAL), missing('recreate', 'reset'));
+    await assert.rejects(
+      ag.agent.reset(SEAL),
+      (e) => e.name === 'OwnerWalletRequiredError' && e.code === 'owner_wallet_required' && e.message === "a first start or a recreate is signed by the owner's wallet",
+    );
     await assert.rejects(ag.agent.retry(SEAL), missing('retry', 'retry'));
     assert.equal(s.seen.length, before);
   } finally {
@@ -337,12 +340,15 @@ test('the owner\'s wallet beside a login signs reset, retry and listMyDeployment
   }
 });
 
-test('a login alone is as before: reset is refused for want of the recreate permission and my agents stay the record\'s', async () => {
+test('a login alone: the holder signs with the record, my agents stay the record\'s, and a reset is the owner\'s to sign', async () => {
   const s = await mockAttestor();
   try {
     const ag = agAt(s.port, await issued('operator', ['status']));
     const before = s.seen.length;
-    await assert.rejects(ag.agent.reset(SEAL), missing('recreate', 'reset'));
+    await assert.rejects(
+      ag.agent.reset(SEAL),
+      (e) => e.name === 'OwnerWalletRequiredError' && e.code === 'owner_wallet_required' && e.message === "a first start or a recreate is signed by the owner's wallet",
+    );
     assert.equal(s.seen.length, before);
     assert.deepEqual((await ag.agent.listMyDeployments()).map((r) => r.sealId), [SEAL]);
     const list = s.seen.find((r) => r.url.startsWith('/deployments?owner='));

@@ -19,8 +19,8 @@ import {
 import { registerDelegation } from './DelegationRecords';
 import type { StoredLogin } from './DelegationLogin';
 import {
-  OwnerWalletRequiredError, holderSigns, recordHeaders, requestOwner, requireDelegatedAgent, requireDelegatedPermission, requireWallet,
-  requireRequestSigner, type Ctx, type AttestorPublicConfig,
+  MissingPermissionError, OwnerWalletRequiredError, holderLacks, holderSigns, recordHeaders, requestOwner, requireDelegatedAgent,
+  requireDelegatedPermission, requireWallet, requireRequestSigner, type Ctx, type AttestorPublicConfig,
 } from './context';
 import {
   sandboxCanonical,
@@ -103,6 +103,8 @@ export interface IDataInput {
 
 /** The persona inference pin a fresh deploy starts from (the 0G router's own model). */
 export const DEFAULT_PERSONA_INFERENCE = { provider: '0g-compute', model: '0gm-1.0-35b-a3b' } as const;
+
+const SANDBOX_CREATE_WALLET_MESSAGE = "a first start or a recreate is signed by the owner's wallet";
 
 /** What an agent's public deployment row says about its history, for
  *  {@link needsDefaultSettings}. */
@@ -1286,9 +1288,10 @@ export class AttestorClient {
       envelopeTtlSec?: number;
     },
   ): Promise<void> {
-    if (this.ctx.delegation) {
+    if (holderSigns(this.ctx)) {
       requireDelegatedAgent(this.ctx, params.sealId, op);
-      requireDelegatedPermission(this.ctx, op === 'stop' ? 'stop' : op === 'reset' ? 'recreate' : 'start', op);
+      if (op === 'reset') throw new OwnerWalletRequiredError(SANDBOX_CREATE_WALLET_MESSAGE);
+      requireDelegatedPermission(this.ctx, op === 'stop' ? 'stop' : 'start', op);
     }
     // Resolve identity and deployment once for this call. Never reuse a grant
     // across calls; API and worker still revalidate at their own boundaries.
@@ -1312,6 +1315,7 @@ export class AttestorClient {
     // agent: both spin a FRESH container via the `create` envelope. A `start`
     // WITH a sandboxId resumes an existing (stopped) container instead.
     const create = op === 'reset' || (op === 'start' && !sandboxId);
+    if (create && holderSigns(this.ctx)) throw new OwnerWalletRequiredError(SANDBOX_CREATE_WALLET_MESSAGE);
     if (!create && !sandboxId) throw new Error(`${op}: sandboxId is required`);
     const requestKey = carriesRequestKey(params);
     if (create && !operator && params.provider && params.provider !== '0g-compute' && !requestKey && !keyInCredentials) {
@@ -1324,6 +1328,9 @@ export class AttestorClient {
     let seed: { provider: string; model: string } | null = null;
     if (op !== 'stop') {
       seed = operator ? null : this.defaultSettingsFor(row!);
+      if (seed && holderLacks(this.ctx, 'settings')) {
+        throw new MissingPermissionError('settings', op, `${op}: agent ${params.sealId} has no settings document; the owner writes its settings first`);
+      }
       if (seed && params.provider && params.provider !== seed.provider) {
         throw new Error(
           `${op}: agent ${params.sealId} has no settings document and could boot with no model; ` +

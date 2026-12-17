@@ -213,8 +213,8 @@ export const OWNER_WALLET_REQUIRED_MESSAGE =
 export class MissingPermissionError extends Error {
   readonly code = 'missing_permission';
 
-  constructor(readonly permission: string, what: string) {
-    super(`${what}: the delegation record does not list the ${permission} permission`);
+  constructor(readonly permission: string, what: string, message: string = `${what}: the delegation record does not list the ${permission} permission`) {
+    super(message);
     this.name = 'MissingPermissionError';
   }
 }
@@ -253,9 +253,13 @@ export function recordHeaders(ctx: Ctx): Record<string, string> {
   return delegation && holderSigns(ctx) ? delegationHeaders(delegation) : {};
 }
 
-export function requireDelegatedPermission(ctx: Ctx, permission: string, what: string): void {
+export function holderLacks(ctx: Ctx, permission: string): boolean {
   const { delegation } = ctx;
-  if (!delegation || !holderSigns(ctx) || delegation.record.permissions.includes(permission)) return;
+  return !!delegation && holderSigns(ctx) && !delegation.record.permissions.includes(permission);
+}
+
+export function requireDelegatedPermission(ctx: Ctx, permission: string, what: string): void {
+  if (!holderLacks(ctx, permission)) return;
   throw new MissingPermissionError(permission, what);
 }
 
