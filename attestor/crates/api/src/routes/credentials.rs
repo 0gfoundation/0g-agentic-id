@@ -1491,6 +1491,59 @@ mod record_tests {
     }
 
     #[tokio::test]
+    async fn a_record_beyond_64_agents_or_with_a_duplicate_is_refused_before_any_read() {
+        let s = setup();
+        s.creds.set_epoch(s.seal_id, 7).await.unwrap();
+        let holder = PrivateKeySigner::random();
+        let mut long = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        long.agents = (0..65)
+            .map(|n| format!("{:#x}", B256::from([n; 32])))
+            .collect();
+        long.agents[0] = format!("{:#x}", s.seal_id);
+        let msg = pending_message(s.owner.address(), Utc::now().timestamp());
+        let err = handle_pending(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &long, &s.owner),
+        )
+        .await
+        .err()
+        .expect("65 agents are refused before any read");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        let mut duplicated = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        duplicated.agents = vec![format!("{:#x}", s.seal_id), format!("{:#x}", s.seal_id)];
+        let msg = pending_message(s.owner.address(), Utc::now().timestamp());
+        let err = handle_pending(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &duplicated, &s.owner),
+        )
+        .await
+        .err()
+        .expect("a duplicated agent is refused before any read");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        for record in [&long, &duplicated] {
+            assert!(
+                s.state
+                    .delegations
+                    .get(record.owner, record.id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "a refused record is never remembered"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn an_operator_record_cannot_read_the_pending_counts() {
         let s = setup();
         s.creds.set_pending(s.seal_id, 2).await.unwrap();
