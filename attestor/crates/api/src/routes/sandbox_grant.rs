@@ -437,6 +437,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_revoke_for_another_resource_is_400() {
+        let grantee = admin_address();
+        let other = owner_of(&OWNER_PRIV);
+        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let env = envelope("revoke-grant", &format!("{other:#x}"), Some(format!("{PROVIDER:#x}")));
+        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env }))
+            .await
+            .err()
+            .expect("resource_id must be the grantee");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_revoke_without_a_provider_binding_is_400() {
+        let grantee = admin_address();
+        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let env = envelope("revoke-grant", &format!("{grantee:#x}"), None);
+        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env }))
+            .await
+            .err()
+            .expect("the provider must be bound");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_revoke_with_a_bad_signature_is_401() {
+        let grantee = admin_address();
+        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let mut env =
+            envelope("revoke-grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
+        let mut sig = env.wallet_signature.to_vec();
+        sig[0] ^= 0x01;
+        env.wallet_signature = alloy::primitives::Bytes::from(sig);
+        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env }))
+            .await
+            .err()
+            .expect("the revoke must be signed by its wallet");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
     async fn a_bad_owner_in_the_query_is_400() {
         let state = make_state(Arc::new(ConfigurableSandbox::new()), Some("0x77".to_string()));
         let err = lookup(
