@@ -9161,6 +9161,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_job_reads_its_own_record_by_owner_and_id_even_when_another_owner_squats_the_id() {
+        use alloy::signers::{local::PrivateKeySigner, SignerSync as _};
+        let (t, owner, holder) = session_fixture().await;
+        let seal = dummy_seal();
+        let authorizing = session_record(owner, holder);
+        t.ctx
+            .delegations
+            .record_seen(
+                &authorizing,
+                &owner_signature(&authorizing, t.ctx.cfg.chain_id, t.ctx.cfg.agentic_id_addr),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        let squatter = PrivateKeySigner::random();
+        let mut squatted = session_record(squatter.address(), holder);
+        squatted.id = authorizing.id;
+        let squatted_sig: Vec<u8> = {
+            let digest = squatted
+                .signing_hash(t.ctx.cfg.chain_id, t.ctx.cfg.agentic_id_addr)
+                .unwrap();
+            squatter.sign_hash_sync(&digest).unwrap().into()
+        };
+        t.ctx
+            .delegations
+            .record_seen(
+                &squatted,
+                &squatted_sig,
+                Utc::now() + chrono::Duration::seconds(10),
+            )
+            .await
+            .unwrap();
+        set_provider_state(&t, Some("running"), Some("running"));
+        run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                delegation_id: Some(authorizing.id),
+                sandbox_envelope: holder_stop_envelope(&t, "sb-worker-1"),
+            },
+        )
+        .await
+        .expect("the job reads the record its route named, not the squatter's row with the same id");
+        assert!(t.sandbox.app_stop_calls.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
     async fn the_worker_rechecks_the_job_s_own_record_not_the_latest_seen() {
         let (t, owner, holder) = session_fixture().await;
         let seal = dummy_seal();

@@ -842,6 +842,40 @@ mod tests {
 
     #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
     #[tokio::test]
+    async fn upper_case_agent_ids_are_stored_lower_case() {
+        let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let repo = PostgresDelegationRepo::new(pool);
+        let holder = Address::repeat_byte(2);
+        let seal = B256::repeat_byte(0xab);
+        let upper = format!("0x{}", hex::encode_upper(seal.0));
+        let record = DelegationWire {
+            agents: vec![upper],
+            ..record([0xabu8; 32], KIND_OPERATOR, vec![])
+        };
+        repo.record_seen(&record, &[9u8; 65], Utc::now())
+            .await
+            .unwrap();
+        let stored = repo
+            .get(Address::repeat_byte(1), B256::from([0xabu8; 32]))
+            .await
+            .unwrap()
+            .expect("the record is stored");
+        assert_eq!(
+            stored.agents,
+            vec![format!("{:#x}", seal)],
+            "agent ids are stored lower-case"
+        );
+        let rows = repo.by_holder_for_agent(holder, seal).await.unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the stored lower-case agent id matches the searched seal byte for byte"
+        );
+    }
+
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
     async fn postgres_delegation_records_key_on_owner_and_id_on_both_shapes() {
         let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
         let admin = sqlx::PgPool::connect(&url).await.unwrap();
