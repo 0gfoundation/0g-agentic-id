@@ -1211,6 +1211,51 @@ mod tests {
         );
     }
 
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
+    async fn old_nonce_rows_are_pruned_and_a_fresh_nonce_still_refuses_a_replay() {
+        let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
+        let name = format!(
+            "agentdna_deleg_nonce_{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        );
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let db_url = format!(
+            "{}/{name}",
+            url.trim_end_matches('/')
+                .rsplit_once('/')
+                .expect("a database in the URL")
+                .0
+        );
+        let pool = crate::repo::connect(&db_url).await.unwrap();
+        let repo = PostgresDelegationRepo::new(pool);
+        assert!(repo.remember_envelope_nonce("fresh").await.unwrap());
+        sqlx::query(
+            "UPDATE delegation_envelope_nonces SET seen_at = now() - interval '11 minutes'",
+        )
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        assert!(
+            repo.remember_envelope_nonce("fresh").await.unwrap(),
+            "the row older than ten minutes is gone, so the nonce is fresh again"
+        );
+        assert!(repo.remember_envelope_nonce("second").await.unwrap());
+        assert!(
+            !repo.remember_envelope_nonce("second").await.unwrap(),
+            "a fresh nonce still refuses its replay"
+        );
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+    }
+
     const ROW_CAP: usize = 500;
 
     fn capped_row(n: usize) -> DelegationWire {

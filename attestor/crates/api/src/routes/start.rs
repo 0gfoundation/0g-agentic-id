@@ -874,6 +874,32 @@ mod start_grant_tests {
     }
 
     #[tokio::test]
+    async fn a_record_signed_start_with_a_129_character_nonce_is_refused() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let long_nonce = "n".repeat(129);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            &long_nonce,
+        );
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("an envelope nonce longer than 128 characters is refused");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn a_record_signed_start_outside_the_five_minute_window_is_refused() {
         let s = granted_record_setup().await;
         let owner = key(&OWNER_PRIV);
