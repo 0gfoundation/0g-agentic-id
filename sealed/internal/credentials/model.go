@@ -8,8 +8,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ethereum/go-ethereum/common"
-
 	"seal-verify/internal/credproxy"
 	"seal-verify/internal/inference"
 )
@@ -46,7 +44,6 @@ type ModelKey struct {
 	ValueHash string
 	RouteHash string
 	Registry  *inference.RegistryPin
-	Holder    common.Address
 }
 
 // ModelInUse says which model key the framework runs on, for the owner.
@@ -63,7 +60,6 @@ type ModelInUse struct {
 	// create/reset, when that key is usable: a switch to it needs no key in
 	// the set. LEGACY(model-key).
 	DeployProvider string `json:"deploy_provider,omitempty"`
-	Holder         string `json:"holder,omitempty"`
 }
 
 var (
@@ -118,13 +114,13 @@ func modelKeysOf(defs map[string]*Definition, values map[string][]byte) (rest ma
 			continue
 		}
 		keys[d.Inference.Provider] = ModelKey{Name: name, Provider: d.Inference.Provider, Value: values[name],
-			ValueHash: strings.ToLower(d.ValueHash), RouteHash: d.Inference.RouteHash, Registry: d.Inference.Registry, Holder: d.holder}
+			ValueHash: strings.ToLower(d.ValueHash), RouteHash: d.Inference.RouteHash, Registry: d.Inference.Registry}
 	}
 	return rest, restValues, keys
 }
 
 func sameModelKey(a, b ModelKey) bool {
-	return a.Provider == b.Provider && a.Holder == b.Holder && bytes.Equal(a.Value, b.Value) && a.RouteHash == b.RouteHash && samePin(a.Registry, b.Registry)
+	return a.Provider == b.Provider && bytes.Equal(a.Value, b.Value) && a.RouteHash == b.RouteHash && samePin(a.Registry, b.Registry)
 }
 
 func samePin(a, b *inference.RegistryPin) bool {
@@ -220,7 +216,7 @@ func (s *Store) swapModelsLocked(keys map[string]ModelKey, first bool) bool {
 		old, ok := s.models[p]
 		if !ok || !sameModelKey(old, k) {
 			changed = true
-			s.auditAs(k.Holder, "model", k.Name, "", set)
+			s.audit("model", k.Name, "", set)
 			continue
 		}
 		// The same key sealed again: what the owner reads names the entry
@@ -232,7 +228,7 @@ func (s *Store) swapModelsLocked(keys map[string]ModelKey, first bool) bool {
 	for p, old := range s.models {
 		if _, ok := keys[p]; !ok {
 			changed = true
-			s.auditAs(old.Holder, "model", old.Name, "", "model key removed")
+			s.audit("model", old.Name, "", "model key removed")
 		}
 	}
 	s.models = keys

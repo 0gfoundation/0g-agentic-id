@@ -16,7 +16,6 @@ import (
 	"seal-verify/internal/delegation"
 	"seal-verify/internal/eip712"
 	"seal-verify/internal/logger"
-	"seal-verify/internal/opgrant"
 )
 
 const (
@@ -57,7 +56,7 @@ func (s *Server) delegationRevoked(r *delegation.Record) bool {
 	return rs.blocked(r.ID.Hex(), r.Kind, r.IssuedAt)
 }
 func (s *Server) verifyDelegation(w http.ResponseWriter, r *http.Request, tag, sealID, owner string, signer common.Address, now int64) (signedBy, bool) {
-	permission, delegable := opgrant.TagPermission(tag)
+	permission, delegable := delegation.TagPermission(tag)
 	if !delegable {
 		http.Error(w, "this route does not accept a delegation record", http.StatusForbidden)
 		return signedBy{}, false

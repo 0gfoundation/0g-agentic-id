@@ -2,29 +2,18 @@ package delegation
 
 import (
 	"bytes"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"math"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/eip712"
-	"seal-verify/internal/opgrant"
 )
-
-func base64Decode(s string) ([]byte, error) {
-	return base64.StdEncoding.DecodeString(s)
-}
-
-func keccak(b []byte) []byte {
-	return crypto.Keccak256(b)
-}
 
 const vectorsPath = "../../../docs/delegation-vectors.json"
 const tablePath = "../../../docs/delegation-permissions.json"
@@ -71,36 +60,6 @@ type vectorsFile struct {
 		Name   string          `json:"name"`
 		Record json.RawMessage `json:"record"`
 	} `json:"malformed_records"`
-	OperatorGrant struct {
-		SignedMessageB64 string `json:"signed_message_b64"`
-		Signature        string `json:"signature"`
-		ChainID          uint64 `json:"chain_id"`
-		Contract         string `json:"contract"`
-		SealID           string `json:"seal_id"`
-		ExpectedRecord   struct {
-			Owner       common.Address `json:"owner"`
-			Holder      common.Address `json:"holder"`
-			Kind        string         `json:"kind"`
-			Agents      []string       `json:"agents"`
-			Permissions []string       `json:"permissions"`
-			ExpiresAt   int64          `json:"expires_at"`
-			IssuedAt    int64          `json:"issued_at"`
-			ID          string         `json:"id"`
-		} `json:"expected_record"`
-		Check        checkCase `json:"check"`
-		CheckMissing checkCase `json:"check_missing"`
-	} `json:"operator_v2_grant"`
-}
-
-type checkCase struct {
-	Signer      string   `json:"signer"`
-	LiveOwner   string   `json:"live_owner"`
-	Permission  string   `json:"permission"`
-	AgentSealID string   `json:"agent_seal_id"`
-	AgentSeal   string   `json:"agent_seal"`
-	Now         int64    `json:"now"`
-	Revoked     []string `json:"revoked"`
-	Expect      string   `json:"expect"`
 }
 
 func loadVectors(t *testing.T) *vectorsFile {
@@ -135,7 +94,8 @@ func TestConstantsMatchTheVectorsAndTheSharedTable(t *testing.T) {
 		t.Fatalf("read shared table: %v", err)
 	}
 	var table struct {
-		Permissions []string `json:"permissions"`
+		Permissions []string          `json:"permissions"`
+		SealedTags  map[string]string `json:"sealed_tags"`
 		Delegations struct {
 			Domain                    string   `json:"domain"`
 			Version                   string   `json:"version"`
@@ -180,6 +140,34 @@ func TestConstantsMatchTheVectorsAndTheSharedTable(t *testing.T) {
 	}
 	if lists(OperatorAllowed, "credentials") {
 		t.Fatal("an operator record never carries credentials")
+	}
+	if !reflect.DeepEqual(table.SealedTags, SealedTags) {
+		t.Fatalf("sealed tags: table %v, module %v", table.SealedTags, SealedTags)
+	}
+	for tag, p := range SealedTags {
+		if !lists(Permissions, p) {
+			t.Errorf("tag %s asks %q, which the table does not list", tag, p)
+		}
+		if got, ok := TagPermission(tag); !ok || got != p {
+			t.Errorf("tag %s does not answer its own permission", tag)
+		}
+	}
+	if _, ok := TagPermission("0GSealNope"); ok {
+		t.Error("a tag outside the table answers a permission")
+	}
+	if !reflect.DeepEqual(table.SealedTags, SealedTags) {
+		t.Fatalf("sealed tags: table %v, module %v", table.SealedTags, SealedTags)
+	}
+	for tag, p := range SealedTags {
+		if !lists(Permissions, p) {
+			t.Errorf("tag %s asks %q, which the table does not list", tag, p)
+		}
+		if _, ok := TagPermission(tag); !ok || SealedTags[tag] != p {
+			t.Errorf("tag %s does not answer its own permission", tag)
+		}
+	}
+	if _, ok := TagPermission("0GSealNope"); ok {
+		t.Error("a tag outside the table answers a permission")
 	}
 	all := []Verdict{
 		VerdictMalformedRecord, VerdictNotOwnerSigned, VerdictHolderIsAgentSeal, VerdictUnknownKind,
@@ -468,106 +456,4 @@ func caseByName(t *testing.T, v *vectorsFile, name string) caseVector {
 	}
 	t.Fatalf("no vector case named %s", name)
 	return caseVector{}
-}
-
-func runGrantCheck(t *testing.T, c checkCase) Verdict {
-	v := loadVectors(t)
-	g := v.OperatorGrant
-	contract, err := eip712.Address(g.Contract)
-	if err != nil {
-		t.Fatalf("contract: %v", err)
-	}
-	wire := opgrant.Wire{Version: 4, SignedMessageB64: g.SignedMessageB64, Signature: g.Signature}
-	scope := opgrant.Scope{ChainID: g.ChainID, Contract: contract, SealID: g.SealID}
-	if _, err := opgrant.Parse(wire, scope); err != nil {
-		t.Fatalf("the 0.6.3 grant code refuses the pinned grant: %v", err)
-	}
-	r, err := FromOperatorGrant(wire, scope)
-	if err != nil {
-		t.Fatalf("convert: %v", err)
-	}
-	signer, err := eip712.Address(c.Signer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	agentSeal, err := eip712.Address(c.AgentSeal)
-	if err != nil {
-		t.Fatal(err)
-	}
-	liveOwner, err := eip712.Address(c.LiveOwner)
-	if err != nil {
-		t.Fatal(err)
-	}
-	revoked := map[string]bool{}
-	for _, id := range c.Revoked {
-		revoked[strings.ToLower(id)] = true
-	}
-	return CheckRules(r, signer, c.AgentSealID, agentSeal, liveOwner, 0, c.Permission,
-		time.Unix(c.Now, 0).UTC(), func(id string) bool { return revoked[strings.ToLower(id)] })
-}
-
-func TestAConvertedGrantGoesThroughTheCheckRules(t *testing.T) {
-	v := loadVectors(t)
-	for name, c := range map[string]checkCase{
-		"check":         v.OperatorGrant.Check,
-		"check_missing": v.OperatorGrant.CheckMissing,
-	} {
-		if got := runGrantCheck(t, c).String(); got != c.Expect {
-			t.Fatalf("%s: verdict %s, expect %s", name, got, c.Expect)
-		}
-	}
-}
-
-func TestAStoredOperatorGrantV2ReadsAsAnOperatorRecord(t *testing.T) {
-	v := loadVectors(t)
-	g := v.OperatorGrant
-	contract, err := eip712.Address(g.Contract)
-	if err != nil {
-		t.Fatalf("contract: %v", err)
-	}
-	wire := opgrant.Wire{Version: 4, SignedMessageB64: g.SignedMessageB64, Signature: g.Signature}
-	scope := opgrant.Scope{ChainID: g.ChainID, Contract: contract, SealID: g.SealID}
-	r, err := FromOperatorGrant(wire, scope)
-	if err != nil {
-		t.Fatalf("convert: %v", err)
-	}
-	e := g.ExpectedRecord
-	if r.Owner != e.Owner || r.Holder != e.Holder || r.Kind != e.Kind {
-		t.Fatalf("principal mismatch: %+v", r)
-	}
-	if len(r.Agents) != 1 || r.Agents[0].Hex() != strings.ToLower(e.Agents[0]) {
-		t.Fatalf("agents %v", r.Agents)
-	}
-	if strings.Join(r.Permissions, ",") != strings.Join(e.Permissions, ",") {
-		t.Fatalf("permissions %v, expected %v", r.Permissions, e.Permissions)
-	}
-	if r.ExpiresAt != e.ExpiresAt || r.IssuedAt != e.IssuedAt {
-		t.Fatalf("timestamps %d/%d", r.ExpiresAt, r.IssuedAt)
-	}
-	if r.ID.Hex() != strings.ToLower(e.ID) {
-		t.Fatalf("id %s, expected %s", r.ID.Hex(), e.ID)
-	}
-	digest, err := r.Digest(Domain{ChainID: g.ChainID, Contract: contract})
-	if err != nil {
-		t.Fatalf("digest of converted record: %v", err)
-	}
-	if len(digest) != 32 {
-		t.Fatal("digest length")
-	}
-	if _, err := FromOperatorGrant(opgrant.Wire{Version: 4, SignedMessageB64: "", Signature: g.Signature}, scope); err == nil {
-		t.Fatal("empty grant accepted")
-	}
-}
-
-func TestIdIsKeccakOfTheDirectiveBytes(t *testing.T) {
-	v := loadVectors(t)
-	g := v.OperatorGrant
-	raw, err := base64Decode(g.SignedMessageB64)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := g.ExpectedRecord.ID
-	if strings.ToLower(want) != "0x"+hex.EncodeToString(keccak(raw)) {
-		t.Fatalf("expected id %s is not keccak of the directive bytes", want)
-	}
 }

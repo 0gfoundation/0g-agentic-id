@@ -2,7 +2,6 @@ package delegation
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/eip712"
-	"seal-verify/internal/opgrant"
 )
 
 const (
@@ -36,6 +34,30 @@ var Permissions = []string{"start", "stop", "recreate", "retry", "status", "sess
 var SessionPreset = []string{"status", "session", "logs", "settings", "credentials", "merge", "start", "stop"}
 
 var OperatorAllowed = []string{"start", "stop", "status", "session", "logs", "settings", "merge"}
+
+var SealedTags = map[string]string{
+	"0GSealAuth":           "session",
+	"0GSealClaim":          "session",
+	"0GSealClear":          "session",
+	"0GSealCompact":        "session",
+	"0GSealRestart":        "session",
+	"0GSealSettings":       "settings",
+	"0GSealCredentials":    "credentials",
+	"0GSealCredAudit":      "credentials",
+	"0GSealCredBrowser":    "credentials",
+	"0GSealCredDisconnect": "credentials",
+	"0GSealCredLogin":      "credentials",
+	"0GSealCredPending":    "credentials",
+	"0GSealCredDecide":     "credentials",
+	"0GSealLog":            "logs",
+	"0GSealSignatures":     "logs",
+	"0GSealMerge":          "merge",
+}
+
+func TagPermission(tag string) (permission string, ok bool) {
+	permission, ok = SealedTags[tag]
+	return permission, ok
+}
 
 var recordTypeHash = crypto.Keccak256Hash([]byte(
 	"Delegation(address owner,address holder,string kind,bytes32[] agents,string[] permissions,uint64 expiresAt,uint64 issuedAt,bytes32 id)"))
@@ -364,39 +386,4 @@ func lists(set []string, name string) bool {
 		}
 	}
 	return false
-}
-
-func FromOperatorGrant(w opgrant.Wire, s opgrant.Scope) (*Record, error) {
-	raw, err := base64.StdEncoding.DecodeString(w.SignedMessageB64)
-	if err != nil || len(raw) == 0 {
-		return nil, errors.New("operator grant signed_message_b64 is not base64")
-	}
-	g, err := opgrant.Parse(w, s)
-	if err != nil {
-		return nil, err
-	}
-	if g.Domain != opgrant.DomainV2 {
-		return nil, fmt.Errorf("only a %s directive converts to a delegation record", opgrant.DomainV2)
-	}
-	if len(g.Unknown) > 0 {
-		return nil, fmt.Errorf("operator grant lists unknown permissions: %s", strings.Join(g.Unknown, ","))
-	}
-	return &Record{
-		Owner:       g.Owner,
-		Holder:      g.Operator,
-		Kind:        KindOperator,
-		Agents:      []common.Hash{sealHash(s.SealID)},
-		Permissions: g.Permissions,
-		ExpiresAt:   g.ExpiresAt,
-		IssuedAt:    g.IssuedAt,
-		ID:          crypto.Keccak256Hash(raw),
-	}, nil
-}
-
-func sealHash(sealID string) common.Hash {
-	h, err := exactHash(sealID)
-	if err != nil {
-		return common.Hash{}
-	}
-	return h
 }

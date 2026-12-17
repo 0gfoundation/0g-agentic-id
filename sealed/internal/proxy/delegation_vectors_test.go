@@ -21,7 +21,6 @@ import (
 
 	"seal-verify/internal/delegation"
 	"seal-verify/internal/eip712"
-	"seal-verify/internal/opgrant"
 	"seal-verify/internal/state"
 )
 
@@ -245,7 +244,7 @@ func TestDelegationVectorEveryCaseThroughTheRoute(t *testing.T) {
 			s.SetDelegationState(state)
 			s.SetOwnerSince(c.OwnerSince)
 			tag := tagAskingFor(t, c.Permission)
-			permission, _ := opgrant.TagPermission(tag)
+			permission, _ := delegation.TagPermission(tag)
 			r := httptest.NewRequest(http.MethodGet, "/log/agent", nil)
 			r.Header.Set(DelegationRecordHeader, base64.StdEncoding.EncodeToString(c.Record))
 			r.Header.Set(DelegationSignatureHeader, c.Signature)

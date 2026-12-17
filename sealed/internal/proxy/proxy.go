@@ -61,7 +61,6 @@ import (
 	"seal-verify/internal/delegation"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/logger"
-	"seal-verify/internal/opgrant"
 	"seal-verify/internal/privsep"
 	"seal-verify/internal/report"
 	"seal-verify/internal/servicehost"
@@ -119,10 +118,6 @@ type Server struct {
 	// the chain client only exists after Phase 2. See verifyOwnerSig for why
 	// the cached owner is not good enough.
 	liveOwner OwnerResolver
-
-	grant          *opgrant.Grant
-	operatorLogMu  sync.Mutex
-	operatorLogged map[string]time.Time
 
 	// chainID is the chain the bootstrap client dialled (decimal), late-bound
 	// via SetChainID; it picks the explorer the HTML log pages link to.
@@ -208,18 +203,6 @@ func (s *Server) serveWithProof(w http.ResponseWriter, r *http.Request, priv, re
 		return nil
 	}
 	return writeServeProofLayered(w, r, priv, reqBody, body, dataHashes, statusCode, agentID, frameworkHash, chainID, identityAddr, validator, layers)
-}
-
-func (s *Server) SetOperatorGrant(g *opgrant.Grant) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.grant = g
-}
-
-func (s *Server) operatorGrant() *opgrant.Grant {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.grant
 }
 
 // SetLiveOwner installs the resolver. Safe to call before or after Listen.
@@ -596,7 +579,6 @@ type signedBy struct {
 	now        int64
 	owner      string
 	signer     string
-	operator   bool
 	delegation *delegation.Record
 }
 
@@ -709,36 +691,8 @@ func (s *Server) verifyOwnerSigAs(w http.ResponseWriter, r *http.Request, tag, s
 	if r.Header.Get(DelegationRecordHeader) != "" {
 		return s.verifyDelegation(w, r, tag, sealID, owner, recovered, now)
 	}
-	grant := s.operatorGrant()
-	permission, delegable := opgrant.TagPermission(tag)
-	if !delegable || grant == nil || recovered != grant.Operator {
-		http.Error(w, "signer is not the agent owner", http.StatusUnauthorized)
-		return signedBy{}, false
-	}
-	if err := grant.Permits(recovered, common.HexToAddress(owner), permission, time.Unix(now, 0)); err != nil {
-		http.Error(w, "signer is the agent's operator, refused: "+err.Error(), http.StatusUnauthorized)
-		return signedBy{}, false
-	}
-	s.logOperator(tag, recovered, permission)
-	return signedBy{now: now, owner: owner, signer: recovered.Hex(), operator: true}, true
-}
-
-const operatorLogEvery = 5 * time.Minute
-
-func (s *Server) logOperator(tag string, operator common.Address, permission string) {
-	s.operatorLogMu.Lock()
-	last, seen := s.operatorLogged[tag]
-	now := time.Now()
-	if seen && now.Sub(last) < operatorLogEvery {
-		s.operatorLogMu.Unlock()
-		return
-	}
-	if s.operatorLogged == nil {
-		s.operatorLogged = map[string]time.Time{}
-	}
-	s.operatorLogged[tag] = now
-	s.operatorLogMu.Unlock()
-	logger.Logf("proxy: %s signed by the operator %s (permission %s)", tag, operator.Hex(), permission)
+	http.Error(w, "signer is not the agent owner", http.StatusUnauthorized)
+	return signedBy{}, false
 }
 
 // resolveOwner returns the owner to check a signature against. With a

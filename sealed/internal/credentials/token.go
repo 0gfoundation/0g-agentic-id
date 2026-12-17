@@ -110,13 +110,13 @@ func (s *Store) Token(ctx context.Context, name string, params map[string]string
 			return nil, tokenErr(http.StatusBadRequest, "bad_request", "parameter %q is too long or holds control characters", k)
 		}
 	}
-	own, oerr := s.templateValue(def, value)
+	own, oerr := s.templateValue(name, value)
 	if oerr != nil {
 		return nil, oerr
 	}
 	fields := map[string]string{}
 	for k, tmpl := range tr.Fields {
-		v, err := s.expand(tmpl, own, def.holder)
+		v, err := s.expand(tmpl, own)
 		if err != nil {
 			return nil, err
 		}
@@ -125,7 +125,7 @@ func (s *Store) Token(ctx context.Context, name string, params map[string]string
 	for k, v := range params {
 		fields[k] = v
 	}
-	req, cerr := s.buildTokenRequest(ctx, tr, fields, def.holder)
+	req, cerr := s.buildTokenRequest(ctx, tr, fields)
 	if cerr != nil {
 		return nil, cerr
 	}
@@ -164,7 +164,7 @@ func (s *Store) Token(ctx context.Context, name string, params map[string]string
 		if !strings.HasPrefix(dn, "derived:") {
 			dn = "derived:" + dn
 		}
-		e := &credproxy.Entry{Name: dn, Group: holderKey(def.holder), Hosts: append([]string(nil), t.Hosts...), Positions: t.Positions, Use: credproxy.UseInject, Value: []byte(v)}
+		e := &credproxy.Entry{Name: dn, Hosts: append([]string(nil), t.Hosts...), Positions: t.Positions, Use: credproxy.UseInject, Value: []byte(v)}
 		if t.ExpiresInField != "" {
 			if secs := expiresIn(got[t.ExpiresInField]); secs > 0 {
 				e.ExpiresAt = now.Add(time.Duration(secs) * time.Second)
@@ -186,21 +186,6 @@ func (s *Store) Token(ctx context.Context, name string, params map[string]string
 		s.auditRepeat("token", name, tr.URL, "dropped: the entry changed while the request ran")
 		return nil, tokenErr(http.StatusConflict, "changed", "credential %q changed while the token request ran; ask again", name)
 	}
-	if def.holder != s.owner {
-		for _, e := range entries {
-			d, isDerived := s.derived[e.Name]
-			if isDerived && s.holders[d.from] != def.holder || s.defs[e.Name] != nil {
-				s.mu.Unlock()
-				return nil, tokenErr(http.StatusConflict, "not_allowed", "the derived entry %q is another holder's", e.Name)
-			}
-		}
-	}
-	displaced := map[string]bool{}
-	for _, e := range entries {
-		if d, ok := s.derived[e.Name]; ok && s.holders[d.from] != def.holder {
-			displaced[e.Name] = true
-		}
-	}
 	var out []EntryInfo
 	for _, e := range entries {
 		if err := s.reg.Put(e); err != nil {
@@ -214,14 +199,6 @@ func (s *Store) Token(ctx context.Context, name string, params map[string]string
 		s.derived[e.Name] = derived{from: name, srcHash: srcHash, params: params, hosts: e.Hosts, expiresAt: exp}
 		out = append(out, EntryInfo{Name: e.Name, Source: "derived", From: name, Use: string(credproxy.UseInject), Hosts: e.Hosts,
 			Positions: e.Positions, ExpiresAt: exp, AllowReveal: def.AllowReveal, Placeholder: credproxy.Placeholder(e.Name)})
-	}
-	s.publishHoldersLocked()
-	for n := range displaced {
-		s.events.add(Event{Type: "entry_removed", Name: n})
-		s.events.add(Event{Type: "entry_added", Name: n})
-	}
-	if len(displaced) > 0 {
-		s.endStalePendingLocked()
 	}
 	s.mu.Unlock()
 	s.auditRepeat("token", name, tr.URL, "ok")
@@ -241,7 +218,7 @@ func expiresIn(v any) int64 {
 	return 0
 }
 
-func (s *Store) buildTokenRequest(ctx context.Context, tr *TokenRequest, fields map[string]string, holder common.Address) (*http.Request, *credproxy.Error) {
+func (s *Store) buildTokenRequest(ctx context.Context, tr *TokenRequest, fields map[string]string) (*http.Request, *credproxy.Error) {
 	u, err := url.Parse(tr.URL)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return nil, tokenErr(http.StatusForbidden, "not_allowed", "token endpoint must be an https URL")
@@ -268,8 +245,8 @@ func (s *Store) buildTokenRequest(ctx context.Context, tr *TokenRequest, fields 
 	req.Header.Set("Content-Type", ctype)
 	req.Header.Set("Accept", "application/json")
 	if ba := tr.BasicAuth; ba != nil {
-		user, uerr := s.refValue(ba.UsernameEntry, holder)
-		pass, perr := s.refValue(ba.PasswordEntry, holder)
+		user, uerr := s.refValue(ba.UsernameEntry)
+		pass, perr := s.refValue(ba.PasswordEntry)
 		if uerr != nil {
 			return nil, uerr
 		}
@@ -284,13 +261,13 @@ func (s *Store) buildTokenRequest(ctx context.Context, tr *TokenRequest, fields 
 // expand fills a field template: {v} is the entry's own value, {cred:<n>}
 // another owner entry's value; everything else is sent as written. One
 // pass: a value that itself reads like {cred:<n>} is sent as it is.
-func (s *Store) expand(tmpl string, own []byte, holder common.Address) (string, *credproxy.Error) {
+func (s *Store) expand(tmpl string, own []byte) (string, *credproxy.Error) {
 	var ferr *credproxy.Error
 	out := templateRe.ReplaceAllStringFunc(tmpl, func(m string) string {
 		if m == "{v}" {
 			return string(own)
 		}
-		v, err := s.refValue(templateRe.FindStringSubmatch(m)[1], holder)
+		v, err := s.refValue(templateRe.FindStringSubmatch(m)[1])
 		if err != nil {
 			ferr = err
 			return ""
@@ -300,14 +277,10 @@ func (s *Store) expand(tmpl string, own []byte, holder common.Address) (string, 
 	return out, ferr
 }
 
-func (s *Store) refValue(name string, holder common.Address) (string, *credproxy.Error) {
+func (s *Store) refValue(name string) (string, *credproxy.Error) {
 	s.mu.Lock()
-	d := s.defs[name]
 	v, ok := s.values[name]
-	v = usableValue(d, v)
-	if d == nil || d.holder != holder {
-		ok = false
-	}
+	v = usableValue(s.defs[name], v)
 	s.mu.Unlock()
 	if !ok || v == nil {
 		return "", tokenErr(http.StatusNotFound, "unknown_entry", "the template refers to %q, which is not loaded", name)
@@ -315,7 +288,7 @@ func (s *Store) refValue(name string, holder common.Address) (string, *credproxy
 	if s.expired(name) {
 		return "", tokenErr(http.StatusGone, "expired", "the template refers to %q, which has expired", name)
 	}
-	tv, err := s.templateValue(d, v)
+	tv, err := s.templateValue(name, v)
 	return string(tv), err
 }
 
@@ -323,11 +296,13 @@ func (s *Store) refValue(name string, holder common.Address) (string, *credproxy
 // or for a jwt signing entry a token freshly minted from its key. Any other
 // signing key is never sent. The owner's definition decides, not what the
 // proxy currently serves.
-func (s *Store) templateValue(d *Definition, value []byte) ([]byte, *credproxy.Error) {
+func (s *Store) templateValue(name string, value []byte) ([]byte, *credproxy.Error) {
+	s.mu.Lock()
+	d := s.defs[name]
+	s.mu.Unlock()
 	if d == nil {
-		return nil, tokenErr(http.StatusNotFound, "unknown_entry", "no such credential")
+		return nil, tokenErr(http.StatusNotFound, "unknown_entry", "no credential named %q", name)
 	}
-	name := d.Name
 	if useOf(d) != credproxy.UseSign {
 		return value, nil
 	}
@@ -384,14 +359,6 @@ func (s *Store) audit(op, name, target, result string) {
 	s.addAudit(auditRecord(s.now(), op, name, target, result))
 }
 
-func (s *Store) auditAs(holder common.Address, op, name, target, result string) {
-	r := auditRecord(s.now(), op, name, target, result)
-	if holder != (common.Address{}) {
-		r.Holder = holderKey(holder)
-	}
-	s.addAudit(r)
-}
-
 // auditRepeat records what the harness can cause as often as it likes: it is
 // counted by kind (AuditRecord.repeat).
 func (s *Store) auditRepeat(op, name, target, result string) {
@@ -433,21 +400,21 @@ func (s *Store) rotate(ctx context.Context, def *Definition, gen uint64, value [
 	}
 	s.mu.Lock()
 	cur := s.defs[def.Name]
-	if s.gen != gen || !sameEntry(cur, def) {
+	if s.gen != gen || cur == nil || cur.Binding() != def.Binding() {
 		s.mu.Unlock()
 		s.auditRepeat("rotate", def.Name, "", "dropped: the entry changed meanwhile")
 		return false, false
 	}
 	had = s.values[def.Name] != nil
-	s.setValueLocked(def.Name, value)
+	s.values[def.Name] = value
 	s.syncRegistryLocked()
-	holder, binding, writeback := cur.holder, cur.Binding(), cur.Writeback
+	owner, binding, writeback := s.owner, cur.Binding(), cur.Writeback
 	s.mu.Unlock()
 	if !writeback || s.env.Writeback == nil {
 		s.auditRepeat("rotate", def.Name, "", "kept until restart: no writeback")
 		return true, had
 	}
-	wb, err := s.signWriteback(def.Name, value, binding, holder)
+	wb, err := s.signWriteback(def.Name, value, binding, owner)
 	if err != nil {
 		s.env.Logf("credentials: a rotated value could not be sealed for writeback (the owner's audit log names it)")
 		s.audit("writeback", def.Name, "", "failed: "+err.Error())
@@ -457,30 +424,30 @@ func (s *Store) rotate(ctx context.Context, def *Definition, gen uint64, value [
 	// already rotated, and the next boot needs the new value.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
-	if s.postWriteback(ctx, holder, def.Name, wb) == nil {
+	if s.postWriteback(ctx, def.Name, wb) == nil {
 		s.auditRepeat("writeback", def.Name, "", "ok")
 		return true, had
 	}
 	s.auditRepeat("writeback", def.Name, "", "failed")
 	s.events.add(Event{Type: "writeback_failed", Name: def.Name})
-	go s.retryWriteback(holder, def.Name, wb, value)
+	go s.retryWriteback(def.Name, wb, value)
 	return true, had
 }
 
-// writeBackOnce seals value for holder, signs it for binding and posts it
-// to the attestor (three tries), with no retry after.
-func (s *Store) writeBackOnce(ctx context.Context, name, binding string, holder common.Address, value []byte) error {
-	wb, err := s.signWriteback(name, value, binding, holder)
+// writeBackOnce seals value for owner, signs it for binding and posts it to
+// the attestor (three tries), with no retry after.
+func (s *Store) writeBackOnce(ctx context.Context, name, binding string, owner common.Address, value []byte) error {
+	wb, err := s.signWriteback(name, value, binding, owner)
 	if err != nil {
 		return err
 	}
-	return s.postWriteback(ctx, holder, name, wb)
+	return s.postWriteback(ctx, name, wb)
 }
 
 // postWriteback posts wb, trying three times.
-func (s *Store) postWriteback(ctx context.Context, holder common.Address, name string, wb Writeback) (err error) {
+func (s *Store) postWriteback(ctx context.Context, name string, wb Writeback) (err error) {
 	for attempt := 0; attempt < 3; attempt++ {
-		if err = s.env.Writeback(ctx, holder, name, wb); err == nil {
+		if err = s.env.Writeback(ctx, name, wb); err == nil {
 			return nil
 		}
 		time.Sleep(time.Duration(attempt+1) * s.retryUnit)
@@ -491,46 +458,43 @@ func (s *Store) postWriteback(ctx context.Context, holder common.Address, name s
 // retryWriteback posts wb again with backoff while value is still the
 // entry's value. Under the entry's lock, like every other writeback, so a
 // later one (a new login, a rotation, a disconnect) is never overwritten.
-func (s *Store) retryWriteback(holder common.Address, name string, wb Writeback, value []byte) {
+func (s *Store) retryWriteback(name string, wb Writeback, value []byte) {
 	for backoff := 30 * s.retryUnit; backoff <= 1800*s.retryUnit; backoff *= 2 {
 		time.Sleep(backoff)
-		if s.retryOnce(holder, name, wb, value) {
+		if s.retryOnce(name, wb, value) {
 			return
 		}
 	}
 }
 
 // retryOnce reports whether the retry is over: posted, or superseded.
-func (s *Store) retryOnce(holder common.Address, name string, wb Writeback, value []byte) bool {
+func (s *Store) retryOnce(name string, wb Writeback, value []byte) bool {
 	lock := s.lockFor(name)
 	lock.Lock()
 	defer lock.Unlock()
 	s.mu.Lock()
-	var current []byte
-	if hs := s.sets[holder]; hs != nil {
-		current = hs.values[name]
-	}
+	current := s.values[name]
 	s.mu.Unlock()
 	if !bytes.Equal(current, value) {
 		return true // superseded
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if s.env.Writeback(ctx, holder, name, wb) != nil {
+	if s.env.Writeback(ctx, name, wb) != nil {
 		return false
 	}
 	s.auditRepeat("writeback", name, "", "ok after retry")
 	return true
 }
 
-// signWriteback seals value to agentSeal for the entry's holder and signs
-// it for binding.
-func (s *Store) signWriteback(name string, value []byte, binding string, holder common.Address) (Writeback, error) {
-	if holder == (common.Address{}) {
-		return Writeback{}, errors.New("the holder is not known yet")
+// signWriteback seals value to agentSeal for owner (the owner the state
+// belongs to) and signs it for binding.
+func (s *Store) signWriteback(name string, value []byte, binding string, owner common.Address) (Writeback, error) {
+	if owner == (common.Address{}) {
+		return Writeback{}, errors.New("the owner is not known yet")
 	}
 	pub := eciesgo.NewPrivateKeyFromBytes(s.env.AgentSealPriv).PublicKey
-	ct, err := SealValue(pub, holder, s.env.SealID, s.env.Domain.ChainID, name, value)
+	ct, err := SealValue(pub, owner, s.env.SealID, s.env.Domain.ChainID, name, value)
 	if err != nil {
 		return Writeback{}, err
 	}
@@ -538,7 +502,7 @@ func (s *Store) signWriteback(name string, value []byte, binding string, holder 
 	if err != nil {
 		return Writeback{}, err
 	}
-	sig, err := crypto.Sign(crypto.Keccak256(WritebackMessage(s.env.SealID, holder, name, binding, s.env.BootID, ct)), key)
+	sig, err := crypto.Sign(crypto.Keccak256(WritebackMessage(s.env.SealID, name, binding, s.env.BootID, ct)), key)
 	if err != nil {
 		return Writeback{}, err
 	}

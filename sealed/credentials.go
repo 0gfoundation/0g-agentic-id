@@ -28,7 +28,6 @@ import (
 	"seal-verify/internal/credproxy"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/logger"
-	"seal-verify/internal/opgrant"
 	"seal-verify/internal/privsep"
 	"seal-verify/internal/provision"
 	"seal-verify/internal/proxy"
@@ -52,21 +51,11 @@ const (
 
 func credStateDir() string { return framework.StatePath("credentials") }
 
-// credentialsBoot is what /provision hands over: the owner's signed set,
-// the sets of the other holders (the operator's), and the owner epoch the
-// attestor vouches for.
+// credentialsBoot is what /provision hands over: the signed set and the
+// owner epoch the attestor vouches for.
 type credentialsBoot struct {
-	Document   *credentials.Document  `json:"document,omitempty"`
-	Others     []credentials.Document `json:"others,omitempty"`
-	OwnerEpoch uint64                 `json:"owner_epoch"`
-}
-
-func (b credentialsBoot) documents() []credentials.Document {
-	var out []credentials.Document
-	if b.Document != nil {
-		out = append(out, *b.Document)
-	}
-	return append(out, b.Others...)
+	Document   credentials.Document `json:"document"`
+	OwnerEpoch uint64               `json:"owner_epoch"`
 }
 
 // startCredentials brings up the credential store, the proxy, its CA files
@@ -75,7 +64,7 @@ func (b credentialsBoot) documents() []credentials.Document {
 // values sealed keeps out of what leaves it, and the store (for the model
 // keys in the set). Any failure leaves the agent running without
 // credentials rather than not running.
-func startCredentials(cfg *config.Bootstrap, res *chainBootstrapResult, agentSealPriv []byte, prov provision.Result, sealedProxy *proxy.Server, grant *opgrant.Grant) (framework.RuntimeContext, *credproxy.Registry, *credentials.Store) {
+func startCredentials(cfg *config.Bootstrap, res *chainBootstrapResult, agentSealPriv []byte, prov provision.Result, sealedProxy *proxy.Server) (framework.RuntimeContext, *credproxy.Registry, *credentials.Store) {
 	var none framework.RuntimeContext
 	if res.client == nil || res.agentID == nil || res.client.ChainID() == nil {
 		logger.Logf("credentials: off (no chain client)")
@@ -116,7 +105,6 @@ func startCredentials(cfg *config.Bootstrap, res *chainBootstrapResult, agentSea
 		Audit:         audit.add,
 		Logf:          logger.Logf,
 		Writeback:     attestorWriteback(cfg.AttestorURL, sealID),
-		Grant:         grant,
 	}, reg)
 	audit.store = store
 	// Restored once the owner is known, and only for the owner who wrote it.
@@ -157,15 +145,18 @@ func startCredentials(cfg *config.Bootstrap, res *chainBootstrapResult, agentSea
 		var boot credentialsBoot
 		if err := json.Unmarshal(prov.Credentials, &boot); err != nil {
 			logger.Logf("warn: credentials: provisioned set is not valid JSON")
-		} else if left := loadProvisioned(store, boot.documents(), boot.OwnerEpoch, false); len(left) > 0 {
+		} else if !loadProvisioned(store, boot, false) {
+			// The owner could not be looked up: tried again in the
+			// background, so a passing chain hiccup does not leave the agent
+			// without its credentials until the owner pushes the set again.
 			go func() {
 				for wait := 5 * time.Second; wait <= 10*time.Minute; wait *= 2 {
 					time.Sleep(wait)
-					if left = loadProvisioned(store, left, boot.OwnerEpoch, true); len(left) == 0 {
+					if loadProvisioned(store, boot, true) {
 						return
 					}
 				}
-				logger.Logf("warn: credentials: the provisioned sets could not be loaded; their holders can push them again")
+				logger.Logf("warn: credentials: the provisioned set could not be loaded; the owner can push it again")
 			}()
 		}
 	}
@@ -186,33 +177,25 @@ func startCredentials(cfg *config.Bootstrap, res *chainBootstrapResult, agentSea
 	}, reg, store
 }
 
-// loadProvisioned loads the sets /provision handed over and returns the ones
-// to try again: those whose owner lookup failed. A set that does not check
-// out is refused for good.
-func loadProvisioned(store *credentials.Store, docs []credentials.Document, epoch uint64, retry bool) []credentials.Document {
-	var left []credentials.Document
-	for _, doc := range docs {
-		opened, err := store.Load(context.Background(), doc, epoch)
-		switch {
-		case errors.Is(err, credentials.ErrOwnerLookup):
-			logger.Logf("warn: credentials: the owner could not be looked up; loading the provisioned set again shortly")
-			left = append(left, doc)
-		case retry && errors.Is(err, credentials.ErrStale):
-		case errors.Is(err, credentials.ErrWrongSigner):
-			logger.Logf("warn: credentials: a provisioned set is signed by neither the owner nor an operator holding credentials; booting without it")
-			store.Note("load", "", "set refused: "+err.Error())
-		case err != nil:
-			logger.Logf("warn: credentials: a provisioned set was refused (the owner's audit log says why)")
-			store.Note("load", "", "set refused: "+err.Error())
-		default:
-			by := "the owner's"
-			if opened.Operator {
-				by = "the operator's (" + opened.Holder.Hex() + ")"
-			}
-			logger.Logf("OK   credentials: %s set v%d loaded, %d entries, %d skipped", by, opened.Set.Version, len(opened.Values), len(opened.Skipped))
-		}
+// loadProvisioned loads the set /provision handed over. It reports false
+// only when the owner could not be looked up, which is worth trying again;
+// a set that does not check out is refused for good.
+func loadProvisioned(store *credentials.Store, boot credentialsBoot, retry bool) bool {
+	opened, err := store.Load(context.Background(), boot.Document, boot.OwnerEpoch)
+	switch {
+	case errors.Is(err, credentials.ErrOwnerLookup):
+		logger.Logf("warn: credentials: the owner could not be looked up; loading the provisioned set again shortly")
+		return false
+	case retry && errors.Is(err, credentials.ErrStale):
+		// The owner pushed a newer set meanwhile: nothing left to load.
+	case err != nil:
+		// The reason may name entries: the owner reads it, the public log does not.
+		logger.Logf("warn: credentials: provisioned set refused (the owner's audit log says why)")
+		store.Note("load", "", "set refused: "+err.Error())
+	default:
+		logger.Logf("OK   credentials: set v%d loaded, %d entries, %d skipped", opened.Set.Version, len(opened.Values), len(opened.Skipped))
 	}
-	return left
+	return true
 }
 
 // credHold is RuntimeContext.CredHold: it keeps a value sealed supplies to
@@ -299,21 +282,14 @@ func reportPendingChanges(cfg *config.Bootstrap, agentSealPriv []byte, store *cr
 	}
 }
 
-// statePersist keeps each holder's newest loaded set's (owner epoch,
-// version, digest) in sealed's root-only state directory, which survives
-// stop/start: the owner's in highest-version, another holder's in
-// highest-version-<address>.
+// statePersist keeps the newest loaded set's (owner epoch, version, digest) in
+// sealed's root-only state directory, which survives stop/start.
 type statePersist struct{}
 
-func (statePersist) path(holder string) string {
-	if holder == "" {
-		return filepath.Join(credStateDir(), "highest-version")
-	}
-	return filepath.Join(credStateDir(), "highest-version-"+holder)
-}
+func (statePersist) path() string { return filepath.Join(credStateDir(), "highest-version") }
 
-func (p statePersist) LoadHighest(holder string) (credentials.Mark, error) {
-	b, err := privsep.ReadFile(p.path(holder), 512)
+func (p statePersist) LoadHighest() (credentials.Mark, error) {
+	b, err := privsep.ReadFile(p.path(), 512)
 	if errors.Is(err, fs.ErrNotExist) {
 		return credentials.Mark{}, nil
 	}
@@ -329,12 +305,12 @@ func (p statePersist) LoadHighest(holder string) (credentials.Mark, error) {
 	return credentials.Mark{Version: v}, err
 }
 
-func (p statePersist) SaveHighest(holder string, m credentials.Mark) error {
+func (p statePersist) SaveHighest(m credentials.Mark) error {
 	if err := privsep.MkdirAll(credStateDir(), 0o700); err != nil {
 		return err
 	}
 	b, _ := json.Marshal(m)
-	return privsep.WriteFile(p.path(holder), b, 0o600)
+	return privsep.WriteFile(p.path(), b, 0o600)
 }
 
 // auditSink persists the store's audit records in the state directory,
@@ -405,16 +381,16 @@ func loadAudit() (f *credentials.AuditFile, ok bool) {
 
 // attestorWriteback posts a value sealed obtained (a rotated refresh token,
 // a login) to the attestor, which keeps it for the next boot.
-func attestorWriteback(attestorURL, sealID string) func(context.Context, common.Address, string, credentials.Writeback) error {
+func attestorWriteback(attestorURL, sealID string) func(context.Context, string, credentials.Writeback) error {
 	if attestorURL == "" {
 		return nil
 	}
-	return func(ctx context.Context, holder common.Address, name string, wb credentials.Writeback) error {
+	return func(ctx context.Context, name string, wb credentials.Writeback) error {
 		client, err := attestorhttp.Client(attestorURL)
 		if err != nil {
 			return err
 		}
-		body, _ := json.Marshal(map[string]any{"seal_id": sealID, "name": name, "holder": strings.ToLower(holder.Hex()), "writeback": wb})
+		body, _ := json.Marshal(map[string]any{"seal_id": sealID, "name": name, "writeback": wb})
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, attestorURL+"/credentials/writeback", bytes.NewReader(body))
 		if err != nil {
 			return err

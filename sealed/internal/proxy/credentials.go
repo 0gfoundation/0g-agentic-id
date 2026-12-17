@@ -24,20 +24,20 @@ import (
 // CredentialService is the credential store the owner manages through
 // /_seal/credentials* (internal/credentials.Store).
 type CredentialService interface {
-	LoadAs(ctx context.Context, doc credentials.Document, ownerEpoch uint64, pusher common.Address) (*credentials.Opened, error)
-	VersionOf(holder common.Address) uint64
-	ListFor(viewer common.Address) []credentials.EntryInfo
-	PendingFor(viewer common.Address) []credentials.Pending
-	DecideAs(ctx context.Context, viewer common.Address, authReqID, decision string, a *credentials.Approval, sig string) error
-	AuditFor(viewer common.Address, after int64) []credentials.AuditRecord
+	Load(ctx context.Context, doc credentials.Document, ownerEpoch uint64) (*credentials.Opened, error)
+	Version() uint64
+	List() []credentials.EntryInfo
+	PendingList() []credentials.Pending
+	Decide(ctx context.Context, authReqID, decision string, a *credentials.Approval, sig string) error
+	AuditSince(after int64) []credentials.AuditRecord
 	// ModelInUse says which model key the framework runs on.
 	ModelInUse() credentials.ModelInUse
-	StartLoginAs(ctx context.Context, viewer common.Address, name, redirectURI string) (string, error)
+	StartLogin(ctx context.Context, name, redirectURI string) (string, error)
 	FinishLogin(ctx context.Context, state, code, oauthError, iss string) (string, error)
-	DisconnectAs(ctx context.Context, viewer common.Address, name string) (revoked bool, note string, err error)
-	// PutBrowserLoginAs keeps a holder's own login to its web login's sites,
-	// sealed to this agent (credentials.Store.PutBrowserLoginAs).
-	PutBrowserLoginAs(ctx context.Context, viewer common.Address, name string, sealed []byte) (*credentials.EntryInfo, error)
+	Disconnect(ctx context.Context, name string) (revoked bool, note string, err error)
+	// PutBrowserLogin keeps the owner's own login to a web login's sites,
+	// sealed to this agent (credentials.Store.PutBrowserLogin).
+	PutBrowserLogin(ctx context.Context, name string, sealed []byte) (*credentials.EntryInfo, error)
 	// BeginOwnerLookup and ObserveOwnerLookup record the owner a request
 	// was signed by, the live on-chain owner, in the order the lookups
 	// began: a new owner's first request clears the previous owner's state
@@ -137,41 +137,38 @@ func (s *Server) credentialService(w http.ResponseWriter) (CredentialService, st
 }
 
 // verifyCredOwner checks an owner-signed credential request (digest is the
-// body's, or "" for a read), signed by the owner or by the operator holding
-// the tag's permission, and records the live owner it was checked against.
-func (s *Server) verifyCredOwner(w http.ResponseWriter, r *http.Request, c CredentialService, tag, sealID, owner, digest string) (common.Address, bool) {
+// body's, or "" for a read) and records its signer as the owner.
+func (s *Server) verifyCredOwner(w http.ResponseWriter, r *http.Request, c CredentialService, tag, sealID, owner, digest string) bool {
 	l := c.BeginOwnerLookup() // before the signature check looks the owner up
 	by, ok := s.verifyOwnerSigAs(w, r, tag, sealID, owner, digest)
 	if !ok {
-		return common.Address{}, false
+		return false
 	}
-	// The owner looked up, never the operator who signed: the store's state
-	// is the owner's. An answer a later lookup overtook, naming someone
-	// else, confirms nothing: the request is not served on it.
+	// An answer a later lookup overtook, naming someone else, confirms
+	// nothing: the request is not served on it.
 	if !c.ObserveOwnerLookup(l, common.HexToAddress(by.owner)) {
 		http.Error(w, "owner lookup unavailable, retry", http.StatusServiceUnavailable)
-		return common.Address{}, false
+		return false
 	}
-	return common.HexToAddress(by.signer), true
+	return true
 }
 
-func readSignedBody(w http.ResponseWriter, r *http.Request, s *Server, tag, sealID, owner string) ([]byte, common.Address, bool) {
+func readSignedBody(w http.ResponseWriter, r *http.Request, s *Server, tag, sealID, owner string) ([]byte, bool) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxCredentialBody+1))
 	if err != nil {
 		http.Error(w, "read body: "+err.Error(), http.StatusBadRequest)
-		return nil, common.Address{}, false
+		return nil, false
 	}
 	if len(body) > maxCredentialBody {
 		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
-		return nil, common.Address{}, false
+		return nil, false
 	}
 	sum := sha256.Sum256(body)
 	s.mu.RLock()
 	c := s.credentials
 	s.mu.RUnlock()
-	signer, ok := s.verifyCredOwner(w, r, c, tag, sealID, owner, hex.EncodeToString(sum[:]))
-	if !ok {
-		return nil, common.Address{}, false
+	if !s.verifyCredOwner(w, r, c, tag, sealID, owner, hex.EncodeToString(sum[:])) {
+		return nil, false
 	}
 	// A signed request is taken once: replayed within its freshness window
 	// (a login started again, a decision sent again) it is refused. Keyed on
@@ -179,9 +176,9 @@ func readSignedBody(w http.ResponseWriter, r *http.Request, s *Server, tag, seal
 	used := sha256.Sum256([]byte(r.Header.Get("X-Auth-Message")))
 	if !s.credUsed.take(hex.EncodeToString(used[:])) {
 		http.Error(w, "this signed request was already used; sign a fresh one", http.StatusConflict)
-		return nil, common.Address{}, false
+		return nil, false
 	}
-	return body, signer, true
+	return body, true
 }
 
 // usedMessages remembers accepted signed messages for as long as their
@@ -212,10 +209,10 @@ func (u *usedMessages) take(key string) bool {
 	return true
 }
 
-// handleCredentials: GET lists the loaded entries the signer may see (never
-// values); POST loads the signer's own credential set. The request signature
-// proves who pushes; the set's EIP-712 signature, checked again inside, must
-// be the same holder's.
+// handleCredentials: GET lists the loaded entries (never values); POST loads
+// a credential set the owner signed. The request signature proves who pushes;
+// the set's EIP-712 signature, checked again inside, is what makes the
+// entries the owner's.
 func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 	c, sealID, owner, ok := s.credentialService(w)
 	if !ok {
@@ -223,27 +220,16 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method {
 	case http.MethodGet:
-		l := c.BeginOwnerLookup()
-		by, ok := s.verifyOwnerSigAs(w, r, "0GSealCredentials", sealID, owner, "")
-		if !ok {
+		if !s.verifyCredOwner(w, r, c, "0GSealCredentials", sealID, owner, "") {
 			return
 		}
-		if !c.ObserveOwnerLookup(l, common.HexToAddress(by.owner)) {
-			http.Error(w, "owner lookup unavailable, retry", http.StatusServiceUnavailable)
-			return
-		}
-		signer := common.HexToAddress(by.signer)
-		entries := c.ListFor(signer)
+		entries := c.List()
 		if entries == nil {
 			entries = []credentials.EntryInfo{}
 		}
-		out := map[string]any{"version": c.VersionOf(signer), "entries": entries}
-		if m := c.ModelInUse(); !by.operator || m.Holder != "" && common.HexToAddress(m.Holder) == signer {
-			out["model"] = m
-		}
-		writeJSON(w, http.StatusOK, out)
+		writeJSON(w, http.StatusOK, map[string]any{"version": c.Version(), "entries": entries, "model": c.ModelInUse()})
 	case http.MethodPost:
-		body, signer, ok := readSignedBody(w, r, s, "0GSealCredentials", sealID, owner)
+		body, ok := readSignedBody(w, r, s, "0GSealCredentials", sealID, owner)
 		if !ok {
 			return
 		}
@@ -252,16 +238,13 @@ func (s *Server) handleCredentials(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request", "message": "invalid credential set document"})
 			return
 		}
-		opened, err := c.LoadAs(r.Context(), doc, 0, signer)
+		opened, err := c.Load(r.Context(), doc, 0)
 		switch {
 		case errors.Is(err, credentials.ErrStale):
-			writeJSON(w, http.StatusConflict, map[string]any{"code": "stale_version", "message": err.Error(), "version": c.VersionOf(signer)})
+			writeJSON(w, http.StatusConflict, map[string]any{"code": "stale_version", "message": err.Error(), "version": c.Version()})
 			return
 		case errors.Is(err, credentials.ErrOwnerLookup):
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "owner_unknown", "message": "the agent's owner could not be looked up; retry"})
-			return
-		case errors.Is(err, credentials.ErrNotPusher):
-			writeJSON(w, http.StatusForbidden, map[string]string{"code": "not_your_set", "message": err.Error()})
 			return
 		case err != nil:
 			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_set", "message": err.Error()})
@@ -282,11 +265,10 @@ func (s *Server) handleCredentialPending(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	signer, ok := s.verifyCredOwner(w, r, c, "0GSealCredPending", sealID, owner, "")
-	if !ok {
+	if !s.verifyCredOwner(w, r, c, "0GSealCredPending", sealID, owner, "") {
 		return
 	}
-	list := c.PendingFor(signer)
+	list := c.PendingList()
 	if list == nil {
 		list = []credentials.Pending{}
 	}
@@ -302,7 +284,7 @@ func (s *Server) handleCredentialDecide(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, signer, ok := readSignedBody(w, r, s, "0GSealCredDecide", sealID, owner)
+	body, ok := readSignedBody(w, r, s, "0GSealCredDecide", sealID, owner)
 	if !ok {
 		return
 	}
@@ -316,12 +298,10 @@ func (s *Server) handleCredentialDecide(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request", "message": "invalid decision"})
 		return
 	}
-	if err := c.DecideAs(r.Context(), signer, in.AuthReqID, in.Decision, in.Approval, in.Signature); err != nil {
+	if err := c.Decide(r.Context(), in.AuthReqID, in.Decision, in.Approval, in.Signature); err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, credentials.ErrUnknownRequest) {
 			status = http.StatusNotFound
-		} else if errors.Is(err, credentials.ErrNotHolder) {
-			status = http.StatusForbidden
 		}
 		writeJSON(w, status, map[string]string{"code": "invalid_decision", "message": err.Error()})
 		return
@@ -338,12 +318,11 @@ func (s *Server) handleCredentialAudit(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	signer, ok := s.verifyCredOwner(w, r, c, "0GSealCredAudit", sealID, owner, "")
-	if !ok {
+	if !s.verifyCredOwner(w, r, c, "0GSealCredAudit", sealID, owner, "") {
 		return
 	}
 	after, _ := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
-	recs := c.AuditFor(signer, after)
+	recs := c.AuditSince(after)
 	if recs == nil {
 		recs = []credentials.AuditRecord{}
 	}
@@ -361,7 +340,7 @@ func (s *Server) handleCredentialDisconnect(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, signer, ok := readSignedBody(w, r, s, "0GSealCredDisconnect", sealID, owner)
+	body, ok := readSignedBody(w, r, s, "0GSealCredDisconnect", sealID, owner)
 	if !ok {
 		return
 	}
@@ -372,7 +351,7 @@ func (s *Server) handleCredentialDisconnect(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request", "message": "give the entry name"})
 		return
 	}
-	revoked, note, err := c.DisconnectAs(r.Context(), signer, in.Name)
+	revoked, note, err := c.Disconnect(r.Context(), in.Name)
 	if errors.Is(err, credentials.ErrEntryChanged) {
 		writeJSON(w, http.StatusConflict, map[string]any{"code": "changed", "message": err.Error(), "revoked": revoked, "note": note})
 		return
@@ -398,7 +377,7 @@ func (s *Server) handleCredentialBrowser(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, signer, ok := readSignedBody(w, r, s, "0GSealCredBrowser", sealID, owner)
+	body, ok := readSignedBody(w, r, s, "0GSealCredBrowser", sealID, owner)
 	if !ok {
 		return
 	}
@@ -414,7 +393,7 @@ func (s *Server) handleCredentialBrowser(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"code": "bad_request", "message": "give the entry name and its sealed value"})
 		return
 	}
-	info, err := c.PutBrowserLoginAs(r.Context(), signer, in.Name, ct)
+	info, err := c.PutBrowserLogin(r.Context(), in.Name, ct)
 	var ce *credproxy.Error
 	if errors.As(err, &ce) {
 		writeJSON(w, ce.Status, map[string]string{"code": ce.Code, "message": ce.Message})
@@ -445,7 +424,7 @@ func (s *Server) handleCredentialLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, signer, ok := readSignedBody(w, r, s, "0GSealCredLogin", sealID, owner)
+	body, ok := readSignedBody(w, r, s, "0GSealCredLogin", sealID, owner)
 	if !ok {
 		return
 	}
@@ -460,11 +439,7 @@ func (s *Server) handleCredentialLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "no_public_url", "message": "this agent has no public address for the login to return to"})
 		return
 	}
-	u, err := c.StartLoginAs(r.Context(), signer, in.Name, strings.TrimRight(s.publicURL, "/")+oauthCallbackPath)
-	if errors.Is(err, credentials.ErrEntryChanged) {
-		writeJSON(w, http.StatusConflict, map[string]string{"code": "changed", "message": err.Error()})
-		return
-	}
+	u, err := c.StartLogin(r.Context(), in.Name, strings.TrimRight(s.publicURL, "/")+oauthCallbackPath)
 	if err != nil {
 		var le *credentials.LoginError
 		status := http.StatusBadGateway
