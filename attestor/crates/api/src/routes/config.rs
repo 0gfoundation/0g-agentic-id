@@ -89,6 +89,10 @@ pub struct ConfigResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_registry_digest: Option<String>,
     /// This attestor's own build version (CARGO_PKG_VERSION).
+    /// The attestor's app identity (AdminSigner address, lowercase hex) the
+    /// owner grants start/stop to at the sandbox provider. Null when no
+    /// admin signer is configured.
+    pub sandbox_grantee: Option<String>,
     pub attestor_version: &'static str,
     /// Newest published CLI/SDK version (ATTESTOR_CLI_LATEST) — an older CLI
     /// prints an update hint. Absent when the operator has not set it.
@@ -170,6 +174,7 @@ pub async fn handle(
         provider_registry_digest: registry
             .as_ref()
             .map(|r| attestor_shared::provider_registry::accepted_digest(&r.update)),
+        sandbox_grantee: state.sandbox_grantee.clone(),
         attestor_version: env!("CARGO_PKG_VERSION"),
         cli_latest: none_if_empty(&state.cfg.cli_latest),
         cli_notes: none_if_empty(&state.cfg.cli_notes),
@@ -257,6 +262,7 @@ mod tests {
             provider_registry_version: 0,
             provider_registry_digest: None,
 
+            sandbox_grantee: None,
             attestor_version: "9.9.9",
             cli_latest: none_if_empty(cli_latest),
             cli_notes: none_if_empty(cli_notes),

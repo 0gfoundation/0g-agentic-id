@@ -7,6 +7,7 @@ use attestor_shared::SandboxEnvelope;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::Json;
+use base64::Engine as _;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -24,24 +25,124 @@ pub(crate) async fn lookup(
     State(state): State<AppState>,
     Query(p): Query<OwnerParams>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let _ = (state, p);
-    Err(ApiError::internal("not implemented"))
+    let grantee = app_identity(&state)?;
+    let owner: alloy::primitives::Address = p
+        .owner
+        .parse()
+        .map_err(|_| ApiError::bad_request("owner must be 0x-prefixed 20-byte hex"))?;
+    let grantee_addr: alloy::primitives::Address = grantee
+        .parse()
+        .map_err(|e| ApiError::internal(format!("sandbox_grantee: {e}")))?;
+    let grant = state
+        .sandbox
+        .grant_lookup(owner, grantee_addr)
+        .await
+        .map_err(|_| ApiError::unavailable("sandbox grant check unavailable"))?;
+    Ok(Json(serde_json::json!({
+        "grantee": grantee,
+        "grant": grant,
+    })))
+}
+
+fn app_identity(state: &AppState) -> ApiResult<String> {
+    state
+        .sandbox_grantee
+        .clone()
+        .ok_or_else(|| ApiError::unavailable("sandbox grants unavailable: no app identity"))
+}
+
+async fn discovered_provider(state: &AppState) -> ApiResult<Option<alloy::primitives::Address>> {
+    let connection = state
+        .sandbox
+        .service_identity()
+        .await
+        .map_err(|_| ApiError::unavailable("sandbox identity lookup unavailable"))?;
+    Ok(connection
+        .map(|(provider, _)| Some(provider))
+        .unwrap_or(state.cfg.sandbox_provider_addr))
+}
+
+fn check_grant_envelope(
+    state: &AppState,
+    envelope: &SandboxEnvelope,
+    action: &str,
+    provider: Option<alloy::primitives::Address>,
+) -> ApiResult<attestor_shared::sandbox::CanonicalSignedMessage> {
+    let grantee = app_identity(state)?;
+    let msg_bytes = base64::engine::general_purpose::STANDARD
+        .decode(envelope.signed_message_b64.as_bytes())
+        .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
+    let canonical: attestor_shared::sandbox::CanonicalSignedMessage =
+        serde_json::from_slice(&msg_bytes)
+            .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
+    if canonical.action != action {
+        return Err(ApiError::bad_request(format!(
+            "envelope action must be {action:?}, got {:?}",
+            canonical.action
+        )));
+    }
+    if !canonical.resource_id.eq_ignore_ascii_case(&grantee) {
+        return Err(ApiError::bad_request(
+            "envelope resource_id must be the attestor's app identity",
+        ));
+    }
+    match provider {
+        Some(expected) => {
+            let expected = format!("{expected:#x}");
+            if canonical
+                .provider
+                .as_deref()
+                .is_none_or(|p| !p.eq_ignore_ascii_case(&expected))
+            {
+                return Err(ApiError::bad_request(
+                    "envelope provider must be the discovered sandbox provider",
+                ));
+            }
+        }
+        None => {
+            if canonical.provider.as_deref().is_none_or(str::is_empty) {
+                return Err(ApiError::bad_request(
+                    "envelope provider must be non-empty",
+                ));
+            }
+        }
+    }
+    Ok(canonical)
 }
 
 pub(crate) async fn grant(
     State(state): State<AppState>,
     Json(req): Json<GrantRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let _ = (state, req);
-    Err(ApiError::internal("not implemented"))
+    relay(&state, &req.sandbox_envelope, "grant", false).await
 }
 
 pub(crate) async fn revoke(
     State(state): State<AppState>,
     Json(req): Json<GrantRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    let _ = (state, req);
-    Err(ApiError::internal("not implemented"))
+    relay(&state, &req.sandbox_envelope, "revoke-grant", true).await
+}
+
+async fn relay(
+    state: &AppState,
+    envelope: &SandboxEnvelope,
+    action: &str,
+    revoke: bool,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let provider = discovered_provider(state).await?;
+    check_grant_envelope(state, envelope, action, provider)?;
+    attestor_shared::sandbox::verify_envelope(envelope, state.crypto.as_ref())
+        .map_err(|e| ApiError::unauthorized(format!("envelope: {e}")))?;
+    let (status, body) = state
+        .sandbox
+        .relay_grant(envelope, revoke)
+        .await
+        .map_err(|_| ApiError::unavailable("sandbox grant relay unavailable"))?;
+    let code = StatusCode::from_u16(status)
+        .map_err(|e| ApiError::internal(format!("provider status {status}: {e}")))?;
+    let value = serde_json::from_str(&body).unwrap_or(serde_json::Value::String(body));
+    Ok((code, Json(value)))
 }
 
 #[cfg(test)]
