@@ -25,7 +25,7 @@ import {
 import {
   sandboxCanonical,
   sandboxGrantMissingRefusal,
-  SandboxGrantUnavailableError,
+  sandboxGrantRequest,
   SandboxGrantMissingError,
   type SandboxGrantStatus,
 } from './SandboxGrant';
@@ -487,44 +487,21 @@ export class AttestorClient {
     return await res.json() as SandboxGrantStatus;
   }
 
-  private async requireSandboxGrantee(): Promise<string> {
-    const grantee = (await this.attestorConfig({ fresh: true })).sandbox_grantee;
-    if (!grantee || !isAddress(grantee)) throw new SandboxGrantUnavailableError();
-    return grantee;
-  }
-
   async allowSandboxGrant(opts: { actions?: ('start' | 'stop')[]; validUntil?: number } = {}): Promise<void> {
     if (this.ctx.delegation && !this.ctx.walletClient) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
-    const grantee = await this.requireSandboxGrantee();
-    const envelope = await this.signEnvelope(
+    await sandboxGrantRequest(
+      { attestorUrl: this.baseUrl(), walletClient: this.ctx.walletClient, owner: this.ctx.account?.address },
       'grant',
-      grantee,
-      { actions: opts.actions ?? ['start', 'stop'], valid_until: opts.validUntil ?? 0 },
-      180,
+      opts.actions ?? ['start', 'stop'],
+      opts.validUntil ?? 0,
     );
-    const res = await fetch(`${this.baseUrl()}/sandbox-grant`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ sandbox_envelope: envelope }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) throw httpRefusal('/sandbox-grant', res.status, await res.text().catch(() => ''));
   }
 
   async revokeSandboxGrant(): Promise<void> {
     if (this.ctx.delegation && !this.ctx.walletClient) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
-    const grantee = await this.requireSandboxGrantee();
-    const envelope = await this.signEnvelope('revoke-grant', grantee, {}, 180);
-    const res = await fetch(`${this.baseUrl()}/sandbox-grant`, {
-      method: 'DELETE',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ sandbox_envelope: envelope }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) throw httpRefusal('/sandbox-grant', res.status, await res.text().catch(() => ''));
+    await sandboxGrantRequest({ attestorUrl: this.baseUrl(), walletClient: this.ctx.walletClient, owner: this.ctx.account?.address }, 'revoke');
   }
 
-  /** Public routing metadata; runtime requests are independently authorized by the attestor. */
   async listDelegationRecords(owner?: Address): Promise<ListedDelegation[]> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const who = owner ?? this.ctx.delegation?.record.owner ?? account.address;

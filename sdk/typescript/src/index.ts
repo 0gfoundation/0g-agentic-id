@@ -34,13 +34,15 @@ export type { ReleaseNotice, ReleaseMigration, AgentMigration, MigrationState } 
 export { makeAgentClient } from './AgentClient';
 export {
   sandboxCanonical,
+  sandboxGrantBody,
+  sandboxGrantRequest,
   ensureSandboxGrant,
   SandboxGrantUnavailableError,
   SandboxGrantMissingError,
 } from './SandboxGrant';
 export type {
-  SandboxGrantInfo, SandboxGrantStatus, SandboxCanonicalInput,
-  EnsureSandboxGrantOptions, EnsureSandboxGrantResult,
+  SandboxGrantInfo, SandboxGrantStatus, SandboxCanonicalInput, SandboxEnvelope,
+  EnsureSandboxGrantOptions, EnsureSandboxGrantResult, GrantSigner,
 } from './SandboxGrant';
 export type {
   AgentClient, AgentServiceEntry, AgentRoute, ChatMessage, ChatCompletion, AgentTask,
