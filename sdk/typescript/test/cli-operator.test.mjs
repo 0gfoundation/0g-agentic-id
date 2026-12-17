@@ -42,6 +42,7 @@ function mockAttestor() {
     { id: `0x${'11'.repeat(32)}`, kind: 'operator', owner: OWNER.address.toLowerCase(), holder: HOLDER.toLowerCase(), agents: [SEAL], permissions: ['start', 'logs'], issued_at: 1765851400, expires_at: 0, revoked: false, revoked_at: null, state: 'active' },
     { id: `0x${'22'.repeat(32)}`, kind: 'operator', owner: OWNER.address.toLowerCase(), holder: HOLDER.toLowerCase(), agents: [OTHER_SEAL], permissions: ['status'], issued_at: 1765851400, expires_at: 1765851500, revoked: false, revoked_at: null, state: 'expired' },
     { id: `0x${'33'.repeat(32)}`, kind: 'session', owner: OWNER.address.toLowerCase(), holder: HOLDER.toLowerCase(), agents: [], permissions: ['status'], issued_at: 1765851400, expires_at: 1766369800, revoked: true, revoked_at: 1765851600, state: 'revoked' },
+    { id: `0x${'44'.repeat(32)}`, kind: 'operator', owner: OWNER.address.toLowerCase(), holder: HOLDER.toLowerCase(), agents: [SEAL], permissions: ['start'], issued_at: 1765851400, expires_at: 0, revoked: true, revoked_at: '2025-12-16T02:20:00Z', state: 'revoked' },
   ];
   let registered = [];
   const server = createServer((req, res) => {
@@ -186,6 +187,7 @@ test('operator list shows the owner\'s operator records with their state, leavin
     assert.deepEqual(out.data.map((d) => [d.id, d.state, d.permissions, d.revoked_at]), [
       [`0x${'11'.repeat(32)}`, 'active', ['start', 'logs'], null],
       [`0x${'22'.repeat(32)}`, 'expired', ['status'], null],
+      [`0x${'44'.repeat(32)}`, 'revoked', ['start'], 1765851600],
     ]);
     assert.deepEqual(Object.keys(out.data[0]).sort(), ['agents', 'expires_at', 'holder', 'id', 'issued_at', 'permissions', 'revoked_at', 'state']);
     const text = await run(['operator', 'list'], envOf(port));
@@ -193,6 +195,7 @@ test('operator list shows the owner\'s operator records with their state, leavin
     assert.match(text.stdout, new RegExp(`^0x${'11'.repeat(32)}  active`, 'm'));
     assert.match(text.stdout, /expired/);
     assert.match(text.stdout, /no expiry/);
+    assert.match(text.stdout, new RegExp(`^0x${'44'.repeat(32)}  revoked .*revoked 2025-12-16T02:20:00.000Z$`, 'm'));
     assert.doesNotMatch(text.stdout, new RegExp(`0x${'33'.repeat(32)}`));
     const list = s.seen.find((c) => c.method === 'GET' && c.url.startsWith('/delegations?owner='));
     assert.ok(list.url.includes(`owner=${OWNER.address}`), list.url);

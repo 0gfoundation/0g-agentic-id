@@ -32,7 +32,7 @@ async function login() {
   });
 }
 
-function mockAttestor() {
+function mockAttestor(revokedRows = []) {
   const seen = [];
   const server = createServer((req, res) => {
     const chunks = [];
@@ -54,6 +54,7 @@ function mockAttestor() {
           delegations: [
             { ...DELEGATION_ROW, kind: 'session', state: 'active' },
             { ...DELEGATION_ROW, kind: 'operator', id: '0x' + 'ee'.repeat(32), state: 'revoked', revoked_at: 1765000000 },
+            ...revokedRows,
           ],
         });
       }
@@ -152,6 +153,36 @@ test('list parses the logins and operators the attestor has seen, with state', a
     assert.equal(listed[1].record.kind, 'operator');
     assert.equal(listed[1].state, 'revoked');
     assert.equal(listed[1].revokedAt, 1765000000);
+  } finally {
+    s.server.close();
+  }
+});
+
+test('list reads when a record was revoked from RFC3339 text as from a unix integer, and sets nothing for any other value', async () => {
+  const revoked = (id, revoked_at) => ({ ...DELEGATION_ROW, kind: 'operator', id, state: 'revoked', revoked_at });
+  const s = await mockAttestor([
+    revoked('0x' + 'bb'.repeat(32), '2025-12-06T05:46:40Z'),
+    revoked('0x' + 'cc'.repeat(32), '2025-12-06T05:46:40.500Z'),
+    revoked('0x' + 'ce'.repeat(32), '2025-12-06T13:46:40+08:00'),
+    revoked('0x' + 'cf'.repeat(32), 'yesterday'),
+    revoked('0x' + 'cd'.repeat(32), 0),
+    revoked('0x' + 'cb'.repeat(32), -1),
+  ]);
+  try {
+    const listed = await agAt(s.port, await login()).delegations.list();
+    assert.deepEqual(
+      listed.map((d) => [d.record.id, d.revokedAt]),
+      [
+        ['0x' + 'dd'.repeat(32), undefined],
+        ['0x' + 'ee'.repeat(32), 1765000000],
+        ['0x' + 'bb'.repeat(32), 1765000000],
+        ['0x' + 'cc'.repeat(32), 1765000000],
+        ['0x' + 'ce'.repeat(32), 1765000000],
+        ['0x' + 'cf'.repeat(32), undefined],
+        ['0x' + 'cd'.repeat(32), undefined],
+        ['0x' + 'cb'.repeat(32), undefined],
+      ],
+    );
   } finally {
     s.server.close();
   }
