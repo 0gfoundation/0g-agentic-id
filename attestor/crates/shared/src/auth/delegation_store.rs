@@ -226,16 +226,18 @@ impl DelegationRepo for PostgresDelegationRepo {
     async fn revoke(&self, id: B256, owner: Address, at: chrono::DateTime<chrono::Utc>)
         -> anyhow::Result<()> {
         let owner = format!("{owner:#x}");
+        let zero_holder = format!("{:#x}", Address::ZERO);
         sqlx::query(
             "INSERT INTO delegation_records
                (id, owner, holder, kind, agents, permissions, issued_at, expires_at,
                 signature, first_seen, last_seen, revoked, revoked_at)
-             VALUES ($1,$2,'0','unknown','{}','{}',0,0,'', $3, $3, true, $3)
+             VALUES ($1,$2,$3,'unknown','{}','{}',0,0,'', $4, $4, true, $4)
              ON CONFLICT (owner, id) DO UPDATE
-                SET revoked = true, revoked_at = $3",
+                SET revoked = true, revoked_at = $4",
         )
         .bind(id.0.as_slice())
         .bind(&owner)
+        .bind(&zero_holder)
         .bind(at)
         .execute(&self.pool)
         .await?;
@@ -923,6 +925,21 @@ mod tests {
         assert_eq!(b_ids, vec![real.id]);
         let (m_ids, _) = repo.revocations(owner_m, 0).await.unwrap();
         assert!(m_ids.is_empty());
+        repo.revoke(B256::repeat_byte(0x77), owner_b, Utc::now())
+            .await
+            .unwrap();
+        let listed = repo.list_by_owner(owner_b).await.unwrap();
+        assert_eq!(
+            listed.len(),
+            2,
+            "a tombstone row for an unseen id lists with the owner's other records"
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|row| row.id == B256::repeat_byte(0x77) && row.revoked),
+            "the tombstone row is listed as revoked"
+        );
         for shape in [format!("{name}_id_pk"), format!("{name}_fresh")] {
             sqlx::query(&format!("DROP DATABASE {shape} WITH (FORCE)"))
                 .execute(&admin)
