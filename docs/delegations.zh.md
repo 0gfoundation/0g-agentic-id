@@ -3,9 +3,9 @@
 [English](./delegations.md)
 
 一套授权同时覆盖浏览器登录与运行时操作者。属主签署一条委托记录；记录中指定的
-持有者签署请求；一个校验函数回答"允许"或带名字的拒绝。本文件描述记录格式与
-三端（attestor Rust、sealed Go、SDK TypeScript）共享的校验库；0.6.3 之后的
-后续 PR 再接入传输与服务（路由、撤销、浏览器流程不在本文件）。
+持有者签署请求；一个校验函数回答"允许"或带名字的拒绝。本文件描述记录格式、
+三端（attestor Rust、sealed Go、SDK TypeScript）共享的校验库，以及接受记录的
+attestor 路由。
 
 ## 记录
 
@@ -77,8 +77,7 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一半对签名
 已验证的记录按同一顺序套用其余全部规则（`check_delegation_rules` /
 `CheckRules`）。单次调用入口（`check_delegation`、`Check`、`checkDelegation`）按序
-执行两半。签署的记录走两半；转换来的 0.6.3 授权先走 0.6.3 授权自身的验证，再直接
-进入规则那一半，旧授权因此不需要新的委托签名。
+执行两半。签署的记录依次走两半。
 
 ## 测试向量
 
@@ -96,33 +95,24 @@ SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一
 请求本身，因此 sealed 与 SDK 按示例对接；改了路由而不改这一节，attestor 的
 测试会失败。
 
-## 从 session 启动与停止
+## 从记录启动与停止
 
-session 记录的启动与停止请求以 attestor 自身的 app 身份送达 sandbox
-provider，持有者因此不需要属主的钱包。属主只需在 provider 处一次性授权：
-把 `start` 与 `stop` 授予 `GET /config` 以 `sandbox_grantee` 公布的地址
+记录授权的启动与停止请求以 attestor 自身的 app 身份送达 sandbox
+provider，费用记在属主名下，持有者因此不需要属主的钱包。启动需要属主的
+沙箱授权：把 `start` 授予 `GET /config` 以 `sandbox_grantee` 公布的地址
 （attestor 的 admin 签名者；未配置时为 `null`）。console 通过
 `POST /sandbox-grant` 替属主完成这件事，转发属主签名的授权 envelope；
 `GET /sandbox-grant?owner=` 查看当前授权，`DELETE /sandbox-grant` 以同样的
-方式撤销。
+方式撤销。没有授权时，记录的 `POST /start` 在排队之前就以
+409 `sandbox_grant_missing` 拒绝；属主在 API 检查之后、worker 调用之前撤销
+授权时，启动会以停止告终，发出一条 `sandbox_grant_missing` 警告。
+停止不需要授权：provider 接受 attestor 的 app 身份作为 `/stop` 的管理员，
+被拒绝的停止是一次真实失败。属主签名与 v1 操作者
+（`AgenticID.Operator.v1`）的请求不受影响：与从前一样转发各自的
+envelope，从不查询这项授权。
 
-有了授权，session 记录的 `POST /start` 与 `POST /stop` 即被接受，以
-attestor 的身份执行，费用记在属主名下。没有授权时，它们在排队之前就以
-409 `sandbox_grant_missing` 拒绝；若属主在 API 检查之后、worker 调用之前
-撤销授权，启动会以停止告终、停止则保持 agent 原状态，各发出一条
-`sandbox_grant_missing` 警告。属主签名与操作者授权的请求不受影响：与从前
-一样转发各自的 envelope，从不查询这项授权。
-
-## 读取 0.6.3 操作者授权
-
-已存储的 `AgenticID.Operator.v2` 指令可读取为其唯一 agent 的 `kind: operator`
-记录：owner 相同，holder 为操作者，`agents` 为指令的 seal id，权限名、
-`expires_at`、`issued_at` 沿用指令，`id` = 指令精确字节的 keccak256。属主无需
-重签任何东西；0.6.3 授权的写入与提供方式不变。授权先通过 0.6.3 自身的签名验证，
-再由校验的规则那一半裁决请求（向量文件为这条路径固定了一例 `allow` 与一例
-`missing_permission`）。
-
-传输与服务如下。
+启动围栏对记录只有一个权威：属主。记录的启动或停止以属主的名义行事，
+从不制造"操作者的沙箱"；boot 记录了操作者的沙箱由该操作者重建，与记录无关。
 超出 9007199254740991（2^53-1，JSON 安全整数上界）的时间戳列入
 `malformed_records`：接近 i64::MAX 的 `issued_at` 曾在规则内让
 `issued_at + 7 天` 溢出，因此任何解析器都不接受它，且各处的加法均改为
@@ -133,38 +123,53 @@ attestor 的身份执行，费用记在属主名下。没有授权时，它们�
 持有者按属主的方式签署请求本身——同样的 `X-Auth-Message` /
 `X-Auth-Signature` 头或沙箱信封——并把记录一并呈交：
 `X-Delegation-Record`（记录 JSON 的 base64）与 `X-Delegation-Signature`
-（0x 十六进制，属主对记录的 EIP-712 签名）。属主签名的请求不变；不带记录
-头的请求行为与 0.6.3 完全一致（由已存储的授权裁决）。
+（0x 十六进制，属主对记录的 EIP-712 签名）。属主签名的请求不变；不带记录头的请求只接受属主（生命周期路由另接受 v1
+操作者的 envelope，与 v0.6.2 相同）。
 
-| attestor 路由 | 权限 | owner | session | operator（记录） | operator（0.6.3 授权） |
+| attestor 路由 | 权限 | owner | `session` 记录 | `operator` 记录 | v1 操作者 |
 |---|---|---|---|---|---|
-| `GET` / `POST /settings` | `settings` | 可 | 可 | 可 | 可 |
-| `GET` / `POST /credentials` | `credentials` | 可 | 可 | 可 | 可 |
-| `GET /credentials/pending` | `credentials` | 可 | 可 | 可 | 可 |
-| `GET /deployments?owner=` | `status` | 可 | 可 | 可 | — |
-| `POST /start`（`action=start`，恢复） | `start` | 可 | 可 | 不可 | 可 |
-| `POST /stop` | `stop` | 可 | 可 | 不可 | 可 |
-| `POST /start`（`action=create`）、`POST /reset`、`POST /retry` | `recreate`/`retry` | 可 | 不可 | 不可 | 可 |
-| `GET /delegations`（列表）、`POST /delegations/revoke-sessions` | `status` | 可 | 可 | 不可 | 不可 |
-| `POST /delegations/revoke` | — | 可 | 自己的记录 | 自己的记录 | — |
+| `GET` / `POST /settings` | `settings` | 可 | 可 | 可 | 不可 |
+| `GET` / `POST /credentials`、`GET /credentials/pending` | `credentials` | 可 | 可 | 不可 | 不可 |
+| `GET /credentials/notify` | `status` | 可 | 可 | 不可 | 不可 |
+| `POST /credentials/notify` | —（属主亲签） | 可 | 不可 | 不可 | 不可 |
+| `GET /deployments?owner=` | `status` | 可 | 可 | 可 | 不可 |
+| `POST /start`（`action=start`，恢复）、`POST /stop` | `start` / `stop` | 可 | 可 | 可 | 同 v0.6.2 |
+| `POST /start`（`action=create`）、`POST /reset`、`POST /retry` | —（属主亲签） | 可 | 不可 | 不可 | 同 v0.6.2 |
+| `GET /delegations`、`POST /delegations/revoke-sessions` | `status` | 可 | 可 | 不可 | 不可 |
+| `POST /delegations`（注册） | 记录自身的签名 | | | | |
+| `POST /delegations/revoke` | — | 可 | 自己的记录 | 自己的记录 | 不可 |
 | `GET /delegations/revoked` | 无（公开的 id 与截断点） | 可 | 可 | 可 | — |
 
 资金与所有权从不接受记录：`POST /deploy`、`POST /clone`、`PUT /operator`、
-`GET`/`POST /credentials/notify` 以及所有 AgenticID 合约调用都忽略委托头。
-`session` 记录的持有者等同属主，走属主的启动围栏；本版本不接收
-`operator` 类型记录走生命周期信封路由（运行时启动围栏绑定 0.6.3 授权版本），
-因此开通算力仍需属主亲签或 0.6.3 授权。
+`POST /credentials/notify`、`POST /retry` 以及所有 AgenticID 合约调用都忽略
+委托头。记录的持有者只能签 `POST /start`（恢复）与 `POST /stop`；创建、重建
+与重试算力仍由属主亲签（或按 v0.6.2 由 v1 操作者的 envelope）。
 
 attestor 记住它接受的每个记录（owner、holder、kind、agents、permissions、
 `issued_at`、`expires_at`、`id`、首见与末见时间、其签名），撤销状态与其余
 attestor 状态一样存在自己的表里。`GET /delegations?owner=0x…`
-列出它们及状态（`active`、`expired`、`revoked`），属主签名或由记录含
-`status` 的持有者签名。`POST /delegations/revoke` 撤销一个 id：属主签名，
-或由该记录自身的持有者签名（持有者可撤销自己；撤销他人记录需属主）。
-`POST /delegations/revoke-sessions` 仅属主签名，拒绝该属主在调用时刻之前签发
-的一切 `session` 记录，无论 attestor 是否见过；其时间戳必须严格晚于该属主上一次
-被接受的 `revoke-sessions` 请求的时间戳（同样跨重启保存），截获的请求因此无法
-重放来再次登出属主。`GET /delegations/revoked?owner=&since=`
+列出它们及状态（`active`、`expired`、`revoked`），属主签名或由含 `status` 的
+`session` 记录持有者签名。
+
+`POST /delegations` 注册 attestor 尚未见过的记录，让持有者在第一次请求之前
+即可使用：请求体为 `{"record": <记录的传输 JSON>, "signature": "0x…"}`
+（属主对记录的 EIP-712 签名），不带任何鉴权头。签名恢复为记录属主、无需请求
+上下文的规则全部成立（格式正确、kind 正确、`operator` 的 `agents` 非空、
+session 预设、`operator_allowed`、session 七天上限、`issued_at` 最多
+`now + 300`），且该属主是每个所列 agent 的在链属主——对不带 `agents` 的
+`session` 记录则是至少拥有一个部署，即被接受。答复是存储后的行，与
+`GET /delegations` 的一行完全一致；再次注册同一 `id` 答复同一行。持有
+500 条既未过期也未撤销记录的属主得到 429 `too_many_records`。
+
+`POST /delegations/revoke` 撤销一个 id：属主签名，或由该记录自身的持有
+者携带记录头签名（持有者可撤销自己；撤销存储在另一属主名下的记录得到 403
+`not_your_record`）。撤销未见过的 id 时以签名属主为该行存下记录，日后该 id
+一旦出现即被拒绝；持有者签署的撤销先把呈交的记录存入再撤销。
+`POST /delegations/revoke-sessions` 仅属主签名，按 id 撤销 attestor 见过的该
+属主的每一条 `session` 记录，并以截断点拒绝该属主在调用时刻之前签发的一切
+`session` 记录，无论是否见过；其时间戳必须严格晚于该属主上一次被接受的
+`revoke-sessions` 请求的时间戳（同样跨重启保存），截获的请求因此无法重放来
+再次登出属主。`GET /delegations/revoked?owner=&since=`
 返回撤销的 id、session 截断点和 `as_of`（attestor 读取它们时的时钟），供心跳拉取；
 下一次拉取从 `as_of` 减 60 秒开始，答复在路上时写入的撤销不会漏掉。撤销与截断点在
 重启后仍然生效。
@@ -172,6 +177,10 @@ attestor 状态一样存在自己的表里。`GET /delegations?owner=0x…`
 消息为 EIP-191，300 秒窗口：`0GDelegations:<owner>:<ts>`（列表）、
 `0GDelegationRevoke:<owner>:<id>:<ts>`（撤销）、
 `0GDelegationRevokeSessions:<owner>:<ts>`（全部登出）。
+
+`GET /provision` 在启动答复中附带第二个属主事实：`owner_since`，
+即当前属主获得该 agent 的 unix 时间，从未易主时为 0。sealed 在每次
+provision 中读取它，用于自身的记录校验。
 
 ## 浏览器来源（CORS）
 
