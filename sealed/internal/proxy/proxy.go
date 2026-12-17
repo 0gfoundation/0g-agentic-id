@@ -137,8 +137,9 @@ type Server struct {
 	// sign (signrules.go); zero turns the rule off.
 	agenticID common.Address
 
-	delegationBearerMu sync.Mutex
-	delegationBearers  map[string]delegationBearer
+	delegationBearerMu  sync.Mutex
+	delegationBearers   map[string]delegationBearer
+	delegationBearerSeq uint64
 
 	ownerSince int64
 
@@ -290,21 +291,26 @@ func (s *Server) translateBearerAs(r *http.Request) (ok, stale bool) {
 	if !found {
 		return false, false
 	}
-	if s.delegationBearerHeld(strings.TrimSpace(token)) {
-		if s.delegationsStale() {
-			s.pullDelegationsForStaleRequest()
-			return false, true
-		}
-		if s.delegationBearerRecord(r.Context(), strings.TrimSpace(token)) == nil {
-			return false, false
-		}
-		own := s.adapterOwnerToken(r.Context())
-		if own == "" {
-			return false, false
-		}
-		token = own
+	own, isOwner := bt.TranslateBearer(strings.TrimSpace(token))
+	if isOwner {
+		r.Header.Set("Authorization", "Bearer "+own)
+		return true, false
 	}
-	own, ok := bt.TranslateBearer(strings.TrimSpace(token))
+	if !s.delegationBearerHeld(strings.TrimSpace(token)) {
+		return false, false
+	}
+	if s.delegationsStale() {
+		s.pullDelegationsForStaleRequest()
+		return false, true
+	}
+	if s.delegationBearerRecord(r.Context(), strings.TrimSpace(token)) == nil {
+		return false, false
+	}
+	own = s.adapterOwnerToken(r.Context())
+	if own == "" {
+		return false, false
+	}
+	own, ok = bt.TranslateBearer(strings.TrimSpace(own))
 	if !ok {
 		return false, false
 	}
@@ -727,6 +733,10 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 
 	var envelope map[string]any
 	if by.delegation != nil {
+		if !s.signedRequestTaken(r) {
+			http.Error(w, "this signed request was already used; sign a fresh one", http.StatusConflict)
+			return
+		}
 		token := s.mintDelegationBearer(by.delegation, by.owner, by.now)
 		if token == "" {
 			http.Error(w, "mint delegation bearer: no entropy", http.StatusInternalServerError)

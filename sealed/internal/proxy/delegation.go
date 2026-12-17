@@ -25,6 +25,9 @@ const (
 	maxDelegationRecord = 8 << 10
 
 	delegationLogEvery = time.Hour
+
+	maxDelegationBearersPerRecord = 8
+	maxDelegationBearers          = 4096
 )
 
 func (s *Server) delegationDomain() delegation.Domain {
@@ -110,6 +113,7 @@ type delegationBearer struct {
 	issuedAt   int64
 	expiresAt  int64
 	ownerSince int64
+	minted     uint64
 }
 
 func (s *Server) delegationBearerLive(now int64, b delegationBearer) bool {
@@ -129,13 +133,21 @@ func (s *Server) mintDelegationBearer(record *delegation.Record, owner string, n
 	}
 	token := hex.EncodeToString(raw)
 	s.delegationBearerMu.Lock()
+	defer s.delegationBearerMu.Unlock()
 	if s.delegationBearers == nil {
 		s.delegationBearers = map[string]delegationBearer{}
 	}
+	s.delegationBearerSeq++
 	for t, b := range s.delegationBearers {
 		if !s.delegationBearerLive(now, b) {
 			delete(s.delegationBearers, t)
 		}
+	}
+	for s.countDelegationBearersLocked(record.ID) >= maxDelegationBearersPerRecord {
+		s.dropOldestDelegationBearerLocked(&record.ID)
+	}
+	for len(s.delegationBearers) >= maxDelegationBearers {
+		s.dropOldestDelegationBearerLocked(nil)
 	}
 	s.delegationBearers[token] = delegationBearer{
 		recordID:   record.ID,
@@ -144,9 +156,36 @@ func (s *Server) mintDelegationBearer(record *delegation.Record, owner string, n
 		issuedAt:   record.IssuedAt,
 		expiresAt:  record.ExpiresAt,
 		ownerSince: s.ownerSinceAtBoot(),
+		minted:     s.delegationBearerSeq,
 	}
-	s.delegationBearerMu.Unlock()
 	return token
+}
+
+func (s *Server) countDelegationBearersLocked(id common.Hash) int {
+	n := 0
+	for _, b := range s.delegationBearers {
+		if b.recordID == id {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *Server) dropOldestDelegationBearerLocked(under *common.Hash) {
+	var oldest string
+	var oldestAt uint64
+	found := false
+	for t, b := range s.delegationBearers {
+		if under != nil && b.recordID != *under {
+			continue
+		}
+		if !found || b.minted < oldestAt {
+			oldest, oldestAt, found = t, b.minted, true
+		}
+	}
+	if found {
+		delete(s.delegationBearers, oldest)
+	}
 }
 
 func (s *Server) delegationBearerHeld(token string) bool {

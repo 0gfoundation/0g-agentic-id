@@ -173,12 +173,16 @@ func readSignedBody(w http.ResponseWriter, r *http.Request, s *Server, tag, seal
 	// A signed request is taken once: replayed within its freshness window
 	// (a login started again, a decision sent again) it is refused. Keyed on
 	// the signed message, as compaction's guard is (compact.go says why).
-	used := sha256.Sum256([]byte(r.Header.Get("X-Auth-Message")))
-	if !s.credUsed.take(hex.EncodeToString(used[:])) {
+	if !s.signedRequestTaken(r) {
 		http.Error(w, "this signed request was already used; sign a fresh one", http.StatusConflict)
 		return nil, common.Address{}, false
 	}
 	return body, signer, true
+}
+
+func (s *Server) signedRequestTaken(r *http.Request) bool {
+	used := sha256.Sum256([]byte(r.Header.Get("X-Auth-Message")))
+	return s.credUsed.take(hex.EncodeToString(used[:]))
 }
 
 // usedMessages remembers accepted signed messages for as long as their

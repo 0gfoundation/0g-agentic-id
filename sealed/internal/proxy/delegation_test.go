@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,8 +120,18 @@ func delegationServer(t *testing.T, owner string) (*Server, string) {
 }
 
 func (k *delegationKeys) delegationRequest(tag, sealID string, sign func(msg string) string) *http.Request {
+	return k.requestStampedAt(tag, sealID, time.Now().Unix(), sign)
+}
+
+var authStamps atomic.Int64
+
+func (k *delegationKeys) authRequest(sealID string, sign func(msg string) string) *http.Request {
+	return k.requestStampedAt("0GSealAuth", sealID, time.Now().Unix()+authStamps.Add(1), sign)
+}
+
+func (k *delegationKeys) requestStampedAt(tag, sealID string, at int64, sign func(msg string) string) *http.Request {
 	r := httptest.NewRequest(http.MethodGet, "/log/agent", nil)
-	msg := fmt.Sprintf("%s:0x%s:%d:", tag, sealID, time.Now().Unix())
+	msg := fmt.Sprintf("%s:0x%s:%d:", tag, sealID, at)
 	r.Header.Set("X-Auth-Message", msg)
 	r.Header.Set("X-Auth-Signature", sign(msg))
 	r.Header.Set("X-Delegation-Record", base64.StdEncoding.EncodeToString(k.recordJSON()))
@@ -234,7 +245,7 @@ func (authBridgeAdapter) TranslateBearer(token string) (string, bool) {
 
 func delegationAuthRequest(t *testing.T, k *delegationKeys, s *Server, sealID string) (string, []byte) {
 	t.Helper()
-	r := k.delegationRequest("0GSealAuth", sealID, holderSigner(k.holderKey))
+	r := k.authRequest(sealID, holderSigner(k.holderKey))
 	r.Header.Set("X-Delegation-Signature", k.ownerSignature(s.delegationDomain()))
 	w := httptest.NewRecorder()
 	s.handleAuth(w, r)
