@@ -155,7 +155,10 @@ impl CryptoModule for RealCrypto {
 /// `r‖s‖v` signature, accepting v in {27,28} and {0,1}. No EIP-191 prefix.
 pub fn recover_prehash_signer(digest: &[u8; 32], signature: &[u8]) -> anyhow::Result<Address> {
     if signature.len() != 65 {
-        anyhow::bail!("signature must be 65 bytes (r||s||v), got {}", signature.len());
+        anyhow::bail!(
+            "signature must be 65 bytes (r||s||v), got {}",
+            signature.len()
+        );
     }
     let r_s = &signature[..64];
     let v = signature[64];

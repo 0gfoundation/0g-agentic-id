@@ -33,14 +33,15 @@ impl MockKmsClient {
     /// Historical dev default (kept for tests & backwards compatibility).
     /// New code should use `from_hex` against an env-supplied value.
     pub const DEV_MASTER_KEY: [u8; 32] = [
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-        0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
-        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
-        0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
+        0x1f, 0x20,
     ];
 
     pub fn dev() -> Self {
-        Self { key: Self::DEV_MASTER_KEY }
+        Self {
+            key: Self::DEV_MASTER_KEY,
+        }
     }
 
     pub fn from_bytes(key: [u8; 32]) -> Self {
@@ -49,8 +50,8 @@ impl MockKmsClient {
 
     pub fn from_hex(hex_str: &str) -> anyhow::Result<Self> {
         let trimmed = hex_str.trim_start_matches("0x");
-        let bytes = hex::decode(trimmed)
-            .map_err(|e| anyhow::anyhow!("MOCK_APP_SECRET hex decode: {e}"))?;
+        let bytes =
+            hex::decode(trimmed).map_err(|e| anyhow::anyhow!("MOCK_APP_SECRET hex decode: {e}"))?;
         if bytes.len() != 32 {
             anyhow::bail!("MOCK_APP_SECRET must be 32 bytes, got {}", bytes.len());
         }
@@ -101,10 +102,15 @@ use crate::tapp_grpc;
 use crate::Config;
 use tonic::transport::Channel;
 
-fn secret_from_response(resp: tapp_grpc::proto::GetSecretResourceResponse) -> anyhow::Result<[u8; 32]> {
+fn secret_from_response(
+    resp: tapp_grpc::proto::GetSecretResourceResponse,
+) -> anyhow::Result<[u8; 32]> {
     anyhow::ensure!(resp.success, "GetSecretResource failed: {}", resp.message);
-    anyhow::ensure!(resp.secret.len() == 32,
-        "GetSecretResource bad secret length: {}", resp.secret.len());
+    anyhow::ensure!(
+        resp.secret.len() == 32,
+        "GetSecretResource bad secret length: {}",
+        resp.secret.len()
+    );
     crate::tee::validate_measured_commitment(
         &resp.commitment_scheme,
         &resp.commitment,
@@ -225,7 +231,10 @@ mod tests {
 
     #[test]
     fn generic_secret_remains_opaque_even_outside_curve_scalar_ranges() {
-        assert_eq!(secret_from_response(measured_response()).unwrap(), [255; 32]);
+        assert_eq!(
+            secret_from_response(measured_response()).unwrap(),
+            [255; 32]
+        );
     }
 
     #[test]

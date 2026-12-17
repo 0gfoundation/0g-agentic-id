@@ -147,8 +147,7 @@ impl TeeKeyProvider for TappTeeKeyProvider {
                         anyhow::bail!("GetAppSigner bad private_key length: {}", resp.secret.len());
                     }
                     anyhow::ensure!(
-                        resp.key_source == "kms"
-                            && resp.derivation == "raw-scalar-v1",
+                        resp.key_source == "kms" && resp.derivation == "raw-scalar-v1",
                         "GetAppSigner did not return a stable KMS identity"
                     );
                     validate_measured_commitment(

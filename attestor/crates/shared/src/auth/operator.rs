@@ -4,6 +4,11 @@
 //! The operator controls and funds its own sandbox; NFT ownership and
 //! container key proofs are unchanged.
 
+use super::delegation::{
+    check_delegation_rules, from_operator_directive, verify_delegation_signature,
+    DelegationRefusal, PresentedDelegation, KIND_SESSION,
+};
+use super::delegation_store::DelegationRepo;
 use super::Canonical;
 use crate::{
     sandbox::verify_envelope, ChainClient, Config, CryptoModule, Deployment, DeploymentRepo,
@@ -629,43 +634,120 @@ pub async fn active_grant(
     .map_err(RuntimeAuthorizationError::classify)
 }
 
+#[derive(Clone, Debug)]
+pub struct DelegatedSigner {
+    pub holder: Address,
+    pub via_record: bool,
+}
+
+fn delegation_denied(refusal: DelegationRefusal, scope: &str) -> RuntimeAuthorizationError {
+    RuntimeAuthorizationError::Denied(anyhow::anyhow!("{scope}: {refusal}"))
+}
+
 pub async fn authorize_delegate(
     chain: &dyn ChainClient,
     crypto: &dyn CryptoModule,
     repo: &dyn DeploymentRepo,
+    delegations: &dyn DelegationRepo,
     chain_id: u64,
     contract: Address,
     d: &Deployment,
     owner: Address,
     signer: Address,
     permission: Permission,
-) -> Result<ActiveGrant, RuntimeAuthorizationError> {
-    let active = active_grant(chain, crypto, repo, chain_id, contract, d, owner).await?;
-    if active.operator != signer {
-        return Err(RuntimeAuthorizationError::Denied(anyhow::anyhow!(
-            "signer is neither the current owner nor the authorized operator"
-        )));
+    presented: Option<&PresentedDelegation>,
+) -> Result<DelegatedSigner, RuntimeAuthorizationError> {
+    async {
+        let now = chrono::Utc::now().timestamp();
+        if let Some(presented) = presented {
+            verify_delegation_signature(
+                &presented.record,
+                &presented.signature,
+                chain_id,
+                contract,
+            )
+            .map_err(|r| delegation_denied(r, "delegation"))?;
+            let record = &presented.record;
+            let revoked = delegations
+                .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
+                .await
+                .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
+            check_delegation_rules(
+                record,
+                signer,
+                d.seal_id,
+                d.agent_seal_addr,
+                owner,
+                permission.as_str(),
+                now,
+                |id| id == record.id && revoked,
+            )
+            .map_err(|r| delegation_denied(r, "delegation"))?;
+            delegations
+                .record_seen(record, &presented.signature, chrono::Utc::now())
+                .await
+                .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
+            return Ok(DelegatedSigner {
+                holder: record.holder,
+                via_record: true,
+            });
+        }
+        let active = active_grant(chain, crypto, repo, chain_id, contract, d, owner).await?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&active.grant.signed_message_b64)
+            .map_err(|e| {
+                RuntimeAuthorizationError::Denied(anyhow::anyhow!("operator grant: {e}"))
+            })?;
+        let record = from_operator_directive(&active.directive, &bytes)
+            .map_err(RuntimeAuthorizationError::Denied)?;
+        let revoked = delegations
+            .is_revoked(owner, &record.kind, record.issued_at, record.id)
+            .await
+            .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
+        check_delegation_rules(
+            &record,
+            signer,
+            d.seal_id,
+            d.agent_seal_addr,
+            owner,
+            permission.as_str(),
+            now,
+            |id| id == record.id && revoked,
+        )
+        .map_err(|r| delegation_denied(r, "operator"))?;
+        Ok(DelegatedSigner {
+            holder: record.holder,
+            via_record: false,
+        })
     }
-    if !active.permits(permission) {
-        return Err(RuntimeAuthorizationError::Denied(anyhow::anyhow!(
-            "operator is not authorized for {permission}"
-        )));
-    }
-    Ok(active)
+    .await
+    .map_err(RuntimeAuthorizationError::classify)
 }
 
 pub async fn authorize_runtime(
     chain: &dyn ChainClient,
     crypto: &dyn CryptoModule,
     repo: &dyn DeploymentRepo,
+    delegations: &dyn DelegationRepo,
     chain_id: u64,
     contract: Address,
     d: &Deployment,
     envelope: &SandboxEnvelope,
     permission: LifecyclePermission,
+    presented: Option<&PresentedDelegation>,
 ) -> Result<RuntimePrincipal, RuntimeAuthorizationError> {
     authorize_runtime_inner(
-        chain, crypto, repo, chain_id, contract, d, envelope, permission, false,
+        chain,
+        crypto,
+        repo,
+        delegations,
+        chain_id,
+        contract,
+        d,
+        envelope,
+        permission,
+        false,
+        presented,
     )
     .await
     .map_err(RuntimeAuthorizationError::classify)
@@ -675,6 +757,7 @@ pub async fn authorize_retry(
     chain: &dyn ChainClient,
     crypto: &dyn CryptoModule,
     repo: &dyn DeploymentRepo,
+    delegations: &dyn DelegationRepo,
     chain_id: u64,
     contract: Address,
     d: &Deployment,
@@ -684,12 +767,14 @@ pub async fn authorize_retry(
         chain,
         crypto,
         repo,
+        delegations,
         chain_id,
         contract,
         d,
         envelope,
         create_permission(d),
         true,
+        None,
     )
     .await
     .map_err(RuntimeAuthorizationError::classify)
@@ -699,12 +784,14 @@ async fn authorize_runtime_inner(
     chain: &dyn ChainClient,
     crypto: &dyn CryptoModule,
     repo: &dyn DeploymentRepo,
+    delegations: &dyn DelegationRepo,
     chain_id: u64,
     contract: Address,
     d: &Deployment,
     envelope: &SandboxEnvelope,
     permission: LifecyclePermission,
     retry: bool,
+    presented: Option<&PresentedDelegation>,
 ) -> anyhow::Result<RuntimePrincipal> {
     let message = verify_envelope(envelope, crypto)?;
     let owner = live_owner(chain, d)
@@ -725,75 +812,118 @@ async fn authorize_runtime_inner(
         actor,
         operator_version: None,
     };
+    let mut session_record = false;
 
     if actor != owner {
-        let active = active_grant(chain, crypto, repo, chain_id, contract, d, owner).await?;
-        anyhow::ensure!(
-            active.operator == actor,
-            "signer is not the authorized operator"
-        );
-        if retry {
+        if let Some(presented) = presented {
+            let record = &presented.record;
             anyhow::ensure!(
-                active.permits(route::RETRY),
-                "operator is not authorized to retry"
+                record.kind == KIND_SESSION,
+                "only a session delegation record may authorize a runtime envelope"
             );
-        }
-        if !retry || retry_creates_sandbox(d) {
             anyhow::ensure!(
-                permission.permitted(&active.permissions),
-                "{}",
+                matches!(
+                    permission,
+                    LifecyclePermission::Resume | LifecyclePermission::Stop
+                ),
+                "a delegation record cannot create, replace or retry a sandbox: money and provisioning stay with the owner's own signature"
+            );
+            verify_delegation_signature(record, &presented.signature, chain_id, contract)
+                .map_err(|r| anyhow::anyhow!("delegation: {r}"))?;
+            let revoked = delegations
+                .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
+                .await
+                .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
+            check_delegation_rules(
+                record,
+                actor,
+                d.seal_id,
+                d.agent_seal_addr,
+                owner,
                 match permission {
-                    LifecyclePermission::Resume =>
-                        "operator is not authorized to start the sandbox",
-                    LifecyclePermission::Stop => "operator is not authorized to stop the sandbox",
-                    LifecyclePermission::Provision =>
-                        "operator is not authorized to create the sandbox",
-                    LifecyclePermission::Recreate =>
-                        "operator is not authorized to recreate the sandbox",
-                }
-            );
-        }
-        if permission == LifecyclePermission::Provision {
+                    LifecyclePermission::Stop => route::STOP.as_str(),
+                    _ => route::START.as_str(),
+                },
+                chrono::Utc::now().timestamp(),
+                |id| id == record.id && revoked,
+            )
+            .map_err(|r| anyhow::anyhow!("delegation: {r}"))?;
+            delegations
+                .record_seen(record, &presented.signature, chrono::Utc::now())
+                .await
+                .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
+            session_record = true;
+        } else {
+            let active = active_grant(chain, crypto, repo, chain_id, contract, d, owner).await?;
             anyhow::ensure!(
-                create_permission(d) == LifecyclePermission::Provision,
-                "existing sandbox requires recreate permission"
+                active.operator == actor,
+                "signer is not the authorized operator"
             );
+            if retry {
+                anyhow::ensure!(
+                    active.permits(route::RETRY),
+                    "operator is not authorized to retry"
+                );
+            }
+            if !retry || retry_creates_sandbox(d) {
+                anyhow::ensure!(
+                    permission.permitted(&active.permissions),
+                    "{}",
+                    match permission {
+                        LifecyclePermission::Resume =>
+                            "operator is not authorized to start the sandbox",
+                        LifecyclePermission::Stop =>
+                            "operator is not authorized to stop the sandbox",
+                        LifecyclePermission::Provision =>
+                            "operator is not authorized to create the sandbox",
+                        LifecyclePermission::Recreate =>
+                            "operator is not authorized to recreate the sandbox",
+                    }
+                );
+            }
+            if permission == LifecyclePermission::Provision {
+                anyhow::ensure!(
+                    create_permission(d) == LifecyclePermission::Provision,
+                    "existing sandbox requires recreate permission"
+                );
+            }
+            let grant = active.grant;
+            let binding = message.agentic_id.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("operator envelope must bind the agent and grant version")
+            })?;
+            anyhow::ensure!(
+                binding.chain_id == chain_id
+                    && binding.contract == contract
+                    && binding.seal_id == d.seal_id
+                    && binding.operator_version == grant.version,
+                "operator envelope agent or authorization version mismatch"
+            );
+            let now = chrono::Utc::now().timestamp();
+            anyhow::ensure!(
+                message.expires_at > now && message.expires_at <= now + 300,
+                "operator envelope expired or validity exceeds five minutes"
+            );
+            let provider = message.provider.as_deref().unwrap_or("");
+            anyhow::ensure!(
+                provider
+                    .parse::<Address>()
+                    .is_ok_and(|a| a != Address::ZERO),
+                "operator envelope must bind a provider"
+            );
+            anyhow::ensure!(
+                !message.nonce.is_empty(),
+                "operator envelope nonce is required"
+            );
+            principal.operator_version = Some(grant.version);
         }
-        let grant = active.grant;
-        let binding = message.agentic_id.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("operator envelope must bind the agent and grant version")
-        })?;
-        anyhow::ensure!(
-            binding.chain_id == chain_id
-                && binding.contract == contract
-                && binding.seal_id == d.seal_id
-                && binding.operator_version == grant.version,
-            "operator envelope agent or authorization version mismatch"
-        );
-        let now = chrono::Utc::now().timestamp();
-        anyhow::ensure!(
-            message.expires_at > now && message.expires_at <= now + 300,
-            "operator envelope expired or validity exceeds five minutes"
-        );
-        let provider = message.provider.as_deref().unwrap_or("");
-        anyhow::ensure!(
-            provider
-                .parse::<Address>()
-                .is_ok_and(|a| a != Address::ZERO),
-            "operator envelope must bind a provider"
-        );
-        anyhow::ensure!(
-            !message.nonce.is_empty(),
-            "operator envelope nonce is required"
-        );
-        principal.operator_version = Some(grant.version);
     }
 
+    let authority = if session_record { owner } else { actor };
     match permission {
         LifecyclePermission::Resume | LifecyclePermission::Stop => {
             // Existing owner envelopes with an empty resource remain compatible
             // at the API edge; the provider remains the authoritative verifier.
-            if actor != owner || !message.resource_id.is_empty() {
+            if authority != owner || !message.resource_id.is_empty() {
                 anyhow::ensure!(
                     d.sandbox_id.as_deref() == Some(message.resource_id.as_str())
                         && !message.resource_id.is_empty(),
@@ -809,9 +939,9 @@ async fn authorize_runtime_inner(
                     boot.owner == Some(owner),
                     "sandbox belongs to a previous agent owner"
                 );
-                anyhow::ensure!(boot.operator.unwrap_or(owner) == actor,
+                anyhow::ensure!(boot.operator.unwrap_or(owner) == authority,
                     "sandbox is controlled and funded by another wallet; recreate with the intended operator");
-            } else if actor != owner {
+            } else if authority != owner {
                 anyhow::bail!("legacy sandbox must be recreated by its operator before delegated lifecycle calls");
             }
         }
@@ -844,6 +974,7 @@ pub async fn operated_deployments(
     chain: &dyn ChainClient,
     crypto: &dyn CryptoModule,
     repo: &dyn DeploymentRepo,
+    delegations: &dyn DelegationRepo,
     chain_id: u64,
     contract: Address,
     operator: Address,
@@ -876,7 +1007,17 @@ pub async fn operated_deployments(
                 .await
                 .map_err(RuntimeAuthorizationError::ChainUnavailable)?;
             match authorize_delegate(
-                chain, crypto, repo, chain_id, contract, &d, owner, operator, permission,
+                chain,
+                crypto,
+                repo,
+                delegations,
+                chain_id,
+                contract,
+                &d,
+                owner,
+                operator,
+                permission,
+                None,
             )
             .await
             {
@@ -1233,7 +1374,8 @@ mod tests {
             "permissions": ["start"], "expires_at": 0, "issued_at": 1,
             "checkpoint": {"number": 5, "hash": format!("{:#x}", B256::repeat_byte(9))},
         });
-        let parse = |v: &serde_json::Value| parse_operator_directive(&serde_json::to_vec(v).unwrap());
+        let parse =
+            |v: &serde_json::Value| parse_operator_directive(&serde_json::to_vec(v).unwrap());
         let d = parse(&good).unwrap();
         assert_eq!(d.operator, Some(Address::repeat_byte(3)));
         let mut missing_operator = good.clone();
@@ -1245,11 +1387,17 @@ mod tests {
             ("owner", json!(Address::repeat_byte(2).to_vec())),
             ("operator", json!(without_prefix(Address::repeat_byte(3)))),
             ("operator", json!("0x0303")),
-            ("seal_id", json!(format!("{:#x}", B256::repeat_byte(1)).trim_start_matches("0x"))),
+            (
+                "seal_id",
+                json!(format!("{:#x}", B256::repeat_byte(1)).trim_start_matches("0x")),
+            ),
             ("seal_id", json!(B256::repeat_byte(1).to_vec())),
             ("permissions", json!([1])),
             ("permissions", json!("start")),
-            ("checkpoint", json!({"number": 5, "hash": format!("{:#x}", B256::repeat_byte(9)).trim_start_matches("0x")})),
+            (
+                "checkpoint",
+                json!({"number": 5, "hash": format!("{:#x}", B256::repeat_byte(9)).trim_start_matches("0x")}),
+            ),
             ("domain", json!("AgenticID.Operator.v3")),
             ("Operator", json!(format!("{:#x}", Address::repeat_byte(3)))),
         ] {

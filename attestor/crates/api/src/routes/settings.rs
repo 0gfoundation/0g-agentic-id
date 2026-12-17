@@ -106,7 +106,7 @@ pub async fn handle(
     }
 
     let d = load(&state, req.seal_id).await?;
-    authorize_owner(&state, &d, &msg, &sig).await?;
+    authorize_owner(&state, &d, &msg, &sig, &headers).await?;
 
     // Compare-and-swap, decided inside the UPDATE so two writers racing here
     // cannot both win. A stale base means the writer is working from a
@@ -199,7 +199,7 @@ pub async fn handle_get(
     }
 
     let d = load(&state, seal_id).await?;
-    authorize_owner(&state, &d, &msg, &sig).await?;
+    authorize_owner(&state, &d, &msg, &sig, &headers).await?;
 
     // The document goes back verbatim; `settings` is `serde_json::Value`
     // here only because that is how Postgres hands JSONB over. Nothing in
@@ -332,7 +332,13 @@ fn owner_auth_parts(headers: &HeaderMap) -> ApiResult<(String, Vec<u8>, OwnerMes
 
 /// The signature must recover to the agent's authority right now: the live
 /// owner, or the operator whose current grant lists `settings`.
-async fn authorize_owner(state: &AppState, d: &Deployment, msg: &str, sig: &[u8]) -> ApiResult<()> {
+async fn authorize_owner(
+    state: &AppState,
+    d: &Deployment,
+    msg: &str,
+    sig: &[u8],
+    headers: &HeaderMap,
+) -> ApiResult<()> {
     let digest = eip191_digest(msg.as_bytes());
     let signer = state
         .crypto
@@ -340,7 +346,15 @@ async fn authorize_owner(state: &AppState, d: &Deployment, msg: &str, sig: &[u8]
         .map_err(|e| ApiError::unauthorized(format!("signature recover failed: {e}")))?;
     let owner = live_owner(state, d).await?;
     if signer != owner {
-        super::lifecycle_auth::authorize_operator(state, d, owner, signer, route::SETTINGS).await?;
+        super::lifecycle_auth::authorize_operator(
+            state,
+            d,
+            owner,
+            signer,
+            route::SETTINGS,
+            headers,
+        )
+        .await?;
         tracing::info!(seal_id = ?d.seal_id, operator = %signer, "settings access by the operator");
     }
     Ok(())
@@ -449,6 +463,7 @@ mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             sandbox_snapshot: "0g-test-sealed".into(),
             sandbox_public_ports: vec![],
             secret_env_enabled: false,
@@ -473,18 +488,19 @@ mod tests {
         }
     }
 
-    const SEAL: [u8; 32] = [0xaa; 32];
-    const DOC: &str = r#"{"provider":"0g-compute","model":"gpt-oss-120b","thinking":"high"}"#;
+    pub(crate) const SEAL: [u8; 32] = [0xaa; 32];
+    pub(crate) const DOC: &str =
+        r#"{"provider":"0g-compute","model":"gpt-oss-120b","thinking":"high"}"#;
 
-    struct Setup {
-        state: AppState,
-        owner: PrivateKeySigner,
-        agent_seal: PrivateKeySigner,
-        seal_id: SealId,
-        repo: Arc<InMemoryDeploymentRepo>,
+    pub(crate) struct Setup {
+        pub(crate) state: AppState,
+        pub(crate) owner: PrivateKeySigner,
+        pub(crate) agent_seal: PrivateKeySigner,
+        pub(crate) seal_id: SealId,
+        pub(crate) repo: Arc<InMemoryDeploymentRepo>,
     }
 
-    fn make_setup() -> Setup {
+    pub(crate) fn make_setup() -> Setup {
         let owner = PrivateKeySigner::random();
         let agent_seal = PrivateKeySigner::random();
         let repo = Arc::new(InMemoryDeploymentRepo::new());
@@ -539,6 +555,7 @@ mod tests {
             idempotency: Arc::new(InMemoryIdempotencyStore::new()),
             jobs: Arc::new(InMemoryJobQueue::new()),
             events: Arc::new(InMemoryEventBus::new()),
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
         };
         Setup {
             state,
@@ -550,7 +567,7 @@ mod tests {
     }
 
     /// Owner-signed headers over `msg`.
-    fn auth_headers(signer: &PrivateKeySigner, msg: &str) -> HeaderMap {
+    pub(crate) fn auth_headers(signer: &PrivateKeySigner, msg: &str) -> HeaderMap {
         let sig: Vec<u8> = signer
             .sign_hash_sync(&B256::from(eip191_digest(msg.as_bytes())))
             .unwrap()
@@ -573,7 +590,7 @@ mod tests {
     }
 
     /// The message an owner signs to write `doc` on top of `base`.
-    fn write_msg(seal_id: SealId, base: i64, doc: &str) -> String {
+    pub(crate) fn write_msg(seal_id: SealId, base: i64, doc: &str) -> String {
         owner_message(
             seal_id,
             Utc::now().timestamp(),
@@ -583,7 +600,7 @@ mod tests {
     }
 
     /// The message an owner signs to read.
-    fn read_msg(seal_id: SealId) -> String {
+    pub(crate) fn read_msg(seal_id: SealId) -> String {
         owner_read_message(seal_id, Utc::now().timestamp(), 0)
     }
 
@@ -1449,5 +1466,229 @@ mod tests {
             .unwrap()
             .settings
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod delegation_tests {
+    use super::tests::*;
+    use super::*;
+    use alloy::primitives::B256;
+    use alloy::signers::local::PrivateKeySigner;
+    use alloy::signers::SignerSync;
+    use attestor_shared::auth::delegation::{DelegationWire, SESSION_PRESET};
+    use attestor_shared::auth::settings::owner_message;
+    use attestor_shared::DeploymentRepo;
+    use axum::http::HeaderMap;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use chrono::Utc;
+    use serde_json::value::RawValue;
+
+    fn holder() -> PrivateKeySigner {
+        PrivateKeySigner::random()
+    }
+
+    fn record(
+        owner: &PrivateKeySigner,
+        holder: &PrivateKeySigner,
+        kind: &str,
+        agents: Vec<String>,
+        permissions: Vec<String>,
+    ) -> DelegationWire {
+        let now = Utc::now().timestamp();
+        DelegationWire {
+            owner: owner.address(),
+            holder: holder.address(),
+            kind: kind.into(),
+            agents,
+            permissions,
+            expires_at: now + 86_400,
+            issued_at: now,
+            id: B256::repeat_byte(0xd3),
+        }
+    }
+
+    fn auth_and_record(
+        signer: &PrivateKeySigner,
+        msg: &str,
+        record: &DelegationWire,
+        owner: &PrivateKeySigner,
+    ) -> HeaderMap {
+        let mut h = auth_headers(signer, msg);
+        let digest = record.signing_hash(1, Address::ZERO).unwrap();
+        let sig: Vec<u8> = owner.sign_hash_sync(&digest).unwrap().into();
+        let raw = serde_json::to_vec(record).unwrap();
+        h.insert("X-Delegation-Record", B64.encode(&raw).parse().unwrap());
+        h.insert(
+            "X-Delegation-Signature",
+            format!("0x{}", hex::encode(sig)).parse().unwrap(),
+        );
+        h
+    }
+
+    fn preset() -> Vec<String> {
+        SESSION_PRESET
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_session_record_holder_reads_the_document() {
+        let s = make_setup();
+        s.repo
+            .set_settings(s.seal_id, serde_json::json!({"model": "gpt-oss-120b"}), 0)
+            .await
+            .unwrap();
+        let holder = holder();
+        let record = record(&s.owner, &holder, "session", vec![], preset());
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let (status, resp) = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .expect("the session holder acts as the owner");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resp.0["settings"]["model"], "gpt-oss-120b");
+        let seen = s
+            .state
+            .delegations
+            .get(record.id)
+            .await
+            .unwrap()
+            .expect("the record is remembered");
+        assert_eq!(seen.holder, holder.address());
+    }
+
+    #[tokio::test]
+    async fn an_operator_record_holder_with_settings_reads_the_document() {
+        let s = make_setup();
+        let holder = holder();
+        let record = record(
+            &s.owner,
+            &holder,
+            "operator",
+            vec![format!("0x{}", hex::encode(SEAL))],
+            vec!["settings".into()],
+        );
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let (status, _) = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .expect("an operator record with settings may read");
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_record_without_settings_is_refused() {
+        let s = make_setup();
+        let holder = holder();
+        let record = record(
+            &s.owner,
+            &holder,
+            "operator",
+            vec![format!("0x{}", hex::encode(SEAL))],
+            vec!["status".into()],
+        );
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let err = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("the record's permissions decide");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_session_record_outside_the_preset_is_refused() {
+        let s = make_setup();
+        let holder = holder();
+        let record = record(
+            &s.owner,
+            &holder,
+            "session",
+            vec![],
+            vec!["settings".into(), "recreate".into()],
+        );
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let err = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("a session record carries the fixed preset only");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_holder_with_a_stale_record_is_refused_like_a_stranger() {
+        let s = make_setup();
+        let holder = holder();
+        let mut record = record(&s.owner, &holder, "session", vec![], preset());
+        record.expires_at = Utc::now().timestamp() - 1;
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let err = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("an expired record authorizes nothing");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_session_record_holder_writes_the_document() {
+        let s = make_setup();
+        let holder = holder();
+        let record = record(&s.owner, &holder, "session", vec![], preset());
+        let doc = r#"{"model":"holder-pushes"}"#;
+        let msg = owner_message(
+            s.seal_id,
+            Utc::now().timestamp(),
+            0,
+            &settings_digest_hex(doc.as_bytes()),
+        );
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let (status, resp) = handle(
+            State(s.state.clone()),
+            headers,
+            Json(SettingsWriteRequest {
+                seal_id: B256::from_slice(&SEAL),
+                settings: RawValue::from_string(doc.to_string()).unwrap(),
+                base_version: None,
+            }),
+        )
+        .await
+        .expect("the session holder writes as the owner");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resp.0["version"], 1);
     }
 }

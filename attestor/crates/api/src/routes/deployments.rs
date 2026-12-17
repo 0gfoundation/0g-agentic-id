@@ -186,12 +186,30 @@ pub async fn handle(
                     "owner must be 0x-prefixed 20-byte hex"
                 })
             })?;
+            if !operator {
+                if let Some(presented) = super::lifecycle_auth::presented_delegation(&headers)? {
+                    let rows = delegation_scoped_rows(&state, &presented, account).await?;
+                    let slim = matches!(p.slim.as_deref(), Some("1" | "true"));
+                    let dtos: Vec<OwnerDeployment> = rows
+                        .into_iter()
+                        .map(OwnerDeployment::from)
+                        .map(|mut d| {
+                            d.agent_card = slim_card(d.agent_card, slim);
+                            d
+                        })
+                        .collect();
+                    return Ok(Json(serde_json::to_value(dtos).map_err(|e| {
+                        anyhow::anyhow!("serialize owner deployments: {e}")
+                    })?));
+                }
+            }
             verify_owner_auth(&state, &headers, account)?;
             let rows = if operator {
                 attestor_shared::auth::operator::operated_deployments(
                     state.chain.as_ref(),
                     state.crypto.as_ref(),
                     state.deployments.as_ref(),
+                    state.delegations.as_ref(),
                     state.cfg.chain_id,
                     state.cfg.agentic_id_addr,
                     account,
@@ -217,12 +235,14 @@ pub async fn handle(
                         ..OwnerDeployment::from(d)
                     }
                 })
-                .map(|mut d| { d.agent_card = slim_card(d.agent_card, slim); d })
+                .map(|mut d| {
+                    d.agent_card = slim_card(d.agent_card, slim);
+                    d
+                })
                 .collect();
-            Ok(Json(
-                serde_json::to_value(dtos)
-                    .map_err(|e| anyhow::anyhow!("serialize owner deployments: {e}"))?,
-            ))
+            Ok(Json(serde_json::to_value(dtos).map_err(|e| {
+                anyhow::anyhow!("serialize owner deployments: {e}")
+            })?))
         }
         None => {
             let rows = state.deployments.list_all().await?;
@@ -230,12 +250,14 @@ pub async fn handle(
             let dtos: Vec<PublicDeployment> = rows
                 .into_iter()
                 .map(PublicDeployment::from)
-                .map(|mut d| { d.agent_card = slim_card(d.agent_card, slim); d })
+                .map(|mut d| {
+                    d.agent_card = slim_card(d.agent_card, slim);
+                    d
+                })
                 .collect();
-            Ok(Json(
-                serde_json::to_value(dtos)
-                    .map_err(|e| anyhow::anyhow!("serialize public deployments: {e}"))?,
-            ))
+            Ok(Json(serde_json::to_value(dtos).map_err(|e| {
+                anyhow::anyhow!("serialize public deployments: {e}")
+            })?))
         }
     }
 }
@@ -245,6 +267,52 @@ pub async fn handle(
 /// carried in the X-Auth-* headers. Read-only, self-scoped, so the message
 /// is domain-tagged + timestamped but not audience-bound (a replay only
 /// re-lists the same account's own rows).
+async fn delegation_scoped_rows(
+    state: &AppState,
+    presented: &attestor_shared::auth::delegation::PresentedDelegation,
+    account: Address,
+) -> ApiResult<Vec<Deployment>> {
+    let record = &presented.record;
+    attestor_shared::auth::delegation::verify_delegation_signature(
+        record,
+        &presented.signature,
+        state.cfg.chain_id,
+        state.cfg.agentic_id_addr,
+    )
+    .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+    let revoked = state
+        .delegations
+        .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
+        .await?;
+    attestor_shared::auth::delegation::check_delegation_listing(
+        record,
+        record.holder,
+        account,
+        attestor_shared::auth::operator::route::DEPLOYMENTS.as_str(),
+        chrono::Utc::now().timestamp(),
+        |id| id == record.id && revoked,
+    )
+    .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+    let all = state.deployments.list_by_owner(account).await?;
+    let in_scope = if record.agents.is_empty() {
+        all
+    } else {
+        all.into_iter()
+            .filter(|d| {
+                record
+                    .agents
+                    .iter()
+                    .any(|a| a.parse().map(|s: SealId| s == d.seal_id).unwrap_or(false))
+            })
+            .collect()
+    };
+    state
+        .delegations
+        .record_seen(record, &presented.signature, chrono::Utc::now())
+        .await?;
+    Ok(in_scope)
+}
+
 fn verify_owner_auth(state: &AppState, headers: &HeaderMap, owner: Address) -> ApiResult<()> {
     let msg = headers
         .get("X-Auth-Message")
@@ -265,7 +333,9 @@ fn verify_owner_auth(state: &AppState, headers: &HeaderMap, owner: Address) -> A
         .parse()
         .map_err(|_| ApiError::bad_request("bad owner in X-Auth-Message"))?;
     if msg_owner != owner {
-        return Err(ApiError::unauthorized("address in message != query address"));
+        return Err(ApiError::unauthorized(
+            "address in message != query address",
+        ));
     }
     let ts: i64 = parts[2]
         .parse()
@@ -337,7 +407,10 @@ mod tests {
         assert!(minted.get("owner").is_some(), "minted rows expose owner");
         assert_eq!(minted["framework"], "0g-harness");
         let unminted = serde_json::to_value(PublicDeployment::from(row(false))).unwrap();
-        assert!(unminted.get("owner").is_none(), "unminted rows withhold owner");
+        assert!(
+            unminted.get("owner").is_none(),
+            "unminted rows withhold owner"
+        );
     }
 
     #[test]

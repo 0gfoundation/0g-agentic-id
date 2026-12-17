@@ -31,9 +31,11 @@ pub async fn handle(
     // nothing and reads only the framework the agent runs on for its
     // deployment row (whether the content boots is sealed's contract — see
     // i_data_validate). Everything else in i_data is opaque owner content.
-    let framework =
-        attestor_shared::i_data_validate::deploy_framework(&req.i_data, &state.cfg.framework_names())
-            .map_err(ApiError::bad_request)?;
+    let framework = attestor_shared::i_data_validate::deploy_framework(
+        &req.i_data,
+        &state.cfg.framework_names(),
+    )
+    .map_err(ApiError::bad_request)?;
 
     // Owner authorization: verify EIP-191 signature over the canonical
     // deploy payload AND that every outer field matches what was signed.

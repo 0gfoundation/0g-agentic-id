@@ -1357,7 +1357,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(watcher.credentials.epoch(seal).await.unwrap(), 101);
-        assert!(watcher.credentials.get(seal, buyer).await.unwrap().is_none());
+        assert!(watcher
+            .credentials
+            .get(seal, buyer)
+            .await
+            .unwrap()
+            .is_none());
         assert!(watcher
             .credentials
             .pending_counts(&[seal])

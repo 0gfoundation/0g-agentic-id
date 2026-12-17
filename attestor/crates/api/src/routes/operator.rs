@@ -302,6 +302,7 @@ mod tests {
         IDataInput, ImageHash, IntelligentData, JobPayload, LifecycleRequest, MintParams,
         ReceiptSummary, SandboxEnvelope, StageStatus,
     };
+    use axum::http::HeaderMap;
     use axum::http::StatusCode;
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
     use serde_json::{json, Value};
@@ -487,6 +488,7 @@ mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             secret_env_enabled: false,
 
             cli_latest: String::new(),
@@ -585,6 +587,7 @@ mod tests {
             idempotency: Arc::new(InMemoryIdempotencyStore::new()),
             jobs: jobs.clone(),
             events: Arc::new(InMemoryEventBus::new()),
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
         };
         Setup {
             state,
@@ -832,10 +835,13 @@ mod tests {
         assert!(summary.grant.is_none() && summary.permissions.is_empty());
         assert_eq!(summary.checkpoint, None);
         assert_eq!(summary.version, 1);
-        let error =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap_err();
+        let error = super::super::start::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -850,15 +856,17 @@ mod tests {
         appoint(&s, 0, false).await;
         let mut retired = lifecycle(&s, "create", 1);
         retired.framework = Some("openclaw".into());
-        let error = super::super::start::handle(State(s.state.clone()), Json(retired))
-            .await
-            .unwrap_err();
+        let error =
+            super::super::start::handle(State(s.state.clone()), HeaderMap::new(), Json(retired))
+                .await
+                .unwrap_err();
         assert_eq!(error.status, StatusCode::FORBIDDEN);
         let mut request = lifecycle(&s, "create", 1);
         request.framework = Some("0g-harness".into());
-        let (status, _) = super::super::start::handle(State(s.state.clone()), Json(request))
-            .await
-            .unwrap();
+        let (status, _) =
+            super::super::start::handle(State(s.state.clone()), HeaderMap::new(), Json(request))
+                .await
+                .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         let row = s.deployments.get(s.seal_id).await.unwrap().unwrap();
         assert_eq!(row.framework.as_deref(), Some("0g-harness"));
@@ -881,10 +889,13 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(summary.operator, Some(s.operator));
-        let (status, _) =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap();
+        let (status, _) = super::super::start::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         let error = handle_get(
             State(s.state.clone()),
@@ -1134,10 +1145,13 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
-        let error =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap_err();
+        let error = super::super::start::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -1183,6 +1197,7 @@ mod tests {
             assert_eq!(summary.version, 1);
             let error = super::super::start::handle(
                 State(s.state.clone()),
+                HeaderMap::new(),
                 Json(lifecycle(&s, "create", 1)),
             )
             .await
@@ -1293,11 +1308,13 @@ mod tests {
             s.chain.as_ref(),
             s.state.crypto.as_ref(),
             s.deployments.as_ref(),
+            s.state.delegations.as_ref(),
             s.state.cfg.chain_id,
             s.state.cfg.agentic_id_addr,
             &deployment,
             &request.sandbox_envelope,
             LifecyclePermission::Provision,
+            None,
         )
         .await
         .unwrap();
@@ -1367,10 +1384,13 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
-        let error =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap_err();
+        let error = super::super::start::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -1391,10 +1411,13 @@ mod tests {
             LifecyclePermission::Recreate
         );
         s.deployments.insert(&deployment).await.unwrap();
-        let error =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap_err();
+        let error = super::super::start::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -1463,7 +1486,13 @@ mod tests {
     #[tokio::test]
     async fn the_agents_own_seal_address_cannot_be_its_operator() {
         let s = setup();
-        let seal_addr = s.deployments.get(s.seal_id).await.unwrap().unwrap().agent_seal_addr;
+        let seal_addr = s
+            .deployments
+            .get(s.seal_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .agent_seal_addr;
         let value = super::test_support::v2_directive(
             &s.state,
             s.seal_id,
@@ -1477,7 +1506,12 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_REQUEST, "{}", error.message);
-        assert!(s.deployments.operator_grant(s.seal_id).await.unwrap().is_none());
+        assert!(s
+            .deployments
+            .operator_grant(s.seal_id)
+            .await
+            .unwrap()
+            .is_none());
 
         let (signed_message_b64, signature) = signed_value(&OWNER_KEY, &value);
         let mut grant = OperatorGrant {
@@ -1494,7 +1528,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let summary = summary(&s).await;
-        assert_eq!(summary.operator, None, "a stored grant naming the seal is never honoured");
+        assert_eq!(
+            summary.operator, None,
+            "a stored grant naming the seal is never honoured"
+        );
         assert!(attestor_shared::auth::operator::active_grant(
             s.state.chain.as_ref(),
             s.state.crypto.as_ref(),
@@ -1524,7 +1561,12 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_REQUEST, "{}", error.message);
-        assert!(s.deployments.operator_grant(s.seal_id).await.unwrap().is_none());
+        assert!(s
+            .deployments
+            .operator_grant(s.seal_id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -1553,8 +1595,18 @@ mod tests {
             let error = super::test_support::put_signed(&s.state, s.seal_id, &owner_signer(), &bad)
                 .await
                 .unwrap_err();
-            assert_eq!(error.status, StatusCode::BAD_REQUEST, "{field}: {}", error.message);
-            assert!(s.deployments.operator_grant(s.seal_id).await.unwrap().is_none());
+            assert_eq!(
+                error.status,
+                StatusCode::BAD_REQUEST,
+                "{field}: {}",
+                error.message
+            );
+            assert!(s
+                .deployments
+                .operator_grant(s.seal_id)
+                .await
+                .unwrap()
+                .is_none());
         }
         super::test_support::put_signed(&s.state, s.seal_id, &owner_signer(), &base)
             .await
@@ -1624,9 +1676,10 @@ mod tests {
         let s = setup();
         appoint(&s, 0, false).await;
         let request = lifecycle(&s, "create", 1);
-        let (status, _) = super::super::start::handle(State(s.state.clone()), Json(request))
-            .await
-            .unwrap();
+        let (status, _) =
+            super::super::start::handle(State(s.state.clone()), HeaderMap::new(), Json(request))
+                .await
+                .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(
             s.deployments.get(s.seal_id).await.unwrap().unwrap().owner,
@@ -1646,17 +1699,21 @@ mod tests {
         let s = setup();
         appoint(&s, 0, false).await;
         let request = lifecycle(&s, "create", 1);
-        let error = super::super::reset::handle(State(s.state.clone()), Json(request))
-            .await
-            .unwrap_err();
+        let error =
+            super::super::reset::handle(State(s.state.clone()), HeaderMap::new(), Json(request))
+                .await
+                .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
 
         appoint(&s, 1, true).await;
-        let (status, _) =
-            super::super::reset::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 2)))
-                .await
-                .unwrap();
+        let (status, _) = super::super::reset::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "create", 2)),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
@@ -1666,9 +1723,10 @@ mod tests {
         appoint(&s, 0, true).await;
         let mut request = lifecycle(&s, "create", 1);
         request.framework = Some("hermes".into());
-        let error = super::super::start::handle(State(s.state.clone()), Json(request))
-            .await
-            .unwrap_err();
+        let error =
+            super::super::start::handle(State(s.state.clone()), HeaderMap::new(), Json(request))
+                .await
+                .unwrap_err();
         assert_eq!(error.status, StatusCode::FORBIDDEN);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -1683,6 +1741,7 @@ mod tests {
             s.deployments.insert(&deployment).await.unwrap();
             let error = super::super::start::handle(
                 State(s.state.clone()),
+                HeaderMap::new(),
                 Json(lifecycle(&s, "create", 1)),
             )
             .await
@@ -1712,9 +1771,13 @@ mod tests {
             let (signed_message_b64, wallet_signature) = signed_value(&OPERATOR_KEY, &message);
             request.sandbox_envelope.signed_message_b64 = signed_message_b64;
             request.sandbox_envelope.wallet_signature = wallet_signature;
-            let error = super::super::start::handle(State(s.state.clone()), Json(request))
-                .await
-                .unwrap_err();
+            let error = super::super::start::handle(
+                State(s.state.clone()),
+                HeaderMap::new(),
+                Json(request),
+            )
+            .await
+            .unwrap_err();
             assert!(
                 error.status.is_client_error(),
                 "runtime override {field} accepted"
@@ -1729,10 +1792,13 @@ mod tests {
         appoint(&s, 0, false).await;
         let operator = s.operator;
         let chain = enable_payer_checks(&mut s, operator);
-        let (status, _) =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap();
+        let (status, _) = super::super::start::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(*chain.balance_queries.lock().unwrap(), vec![s.operator]);
         assert!(chain
@@ -1746,10 +1812,13 @@ mod tests {
         appoint(&s, 0, false).await;
         let owner = s.owner;
         let chain = enable_payer_checks(&mut s, owner);
-        let error =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap_err();
+        let error = super::super::start::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::PAYMENT_REQUIRED);
         assert_eq!(error.code, "insufficient_sandbox_balance");
         assert_eq!(*chain.balance_queries.lock().unwrap(), vec![s.operator]);
@@ -2041,10 +2110,13 @@ mod tests {
     async fn operator_lifecycle_needs_each_listed_permission() {
         let s = setup();
         appoint_with(&s, 0, &["stop", "settings"]).await;
-        let error =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap_err();
+        let error = super::super::start::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert!(
             error.message.contains("not authorized to create"),
@@ -2053,23 +2125,32 @@ mod tests {
         );
 
         appoint_with(&s, 1, &["recreate"]).await;
-        let (status, _) =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 2)))
-                .await
-                .unwrap();
+        let (status, _) = super::super::start::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "create", 2)),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
 
         appoint_with(&s, 2, &["start", "stop"]).await;
-        let error =
-            super::super::reset::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 3)))
-                .await
-                .unwrap_err();
+        let error = super::super::reset::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "create", 3)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         appoint_with(&s, 3, &["recreate"]).await;
-        let (status, _) =
-            super::super::reset::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 4)))
-                .await
-                .unwrap();
+        let (status, _) = super::super::reset::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "create", 4)),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
 
         appoint_with(&s, 4, &["start"]).await;
@@ -2089,10 +2170,13 @@ mod tests {
             )
             .await
             .unwrap());
-        let error =
-            super::super::stop::handle(State(s.state.clone()), Json(lifecycle(&s, "stop", 5)))
-                .await
-                .unwrap_err();
+        let error = super::super::stop::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "stop", 5)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert!(
             error.message.contains("not authorized to stop"),
@@ -2121,10 +2205,13 @@ mod tests {
             )
             .await
             .unwrap());
-        let (status, _) =
-            super::super::stop::handle(State(s.state.clone()), Json(lifecycle(&s, "stop", 1)))
-                .await
-                .unwrap();
+        let (status, _) = super::super::stop::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(lifecycle(&s, "stop", 1)),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
@@ -2140,9 +2227,13 @@ mod tests {
     async fn operator_retry_needs_retry_and_the_create_permission_when_it_creates() {
         let s = setup();
         appoint_with(&s, 0, &["start", "stop"]).await;
-        let error = super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 1)))
-            .await
-            .unwrap_err();
+        let error = super::super::retry::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(retry_request(&s, 1)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert!(
             error.message.contains("not authorized to retry"),
@@ -2151,21 +2242,32 @@ mod tests {
         );
 
         appoint_with(&s, 1, &["retry"]).await;
-        let error = super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 2)))
-            .await
-            .unwrap_err();
+        let error = super::super::retry::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(retry_request(&s, 2)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
 
         appoint_with(&s, 2, &["retry", "start"]).await;
-        let error = super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 2)))
-            .await
-            .unwrap_err();
+        let error = super::super::retry::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(retry_request(&s, 2)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
-        let (status, _) =
-            super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 3)))
-                .await
-                .unwrap();
+        let (status, _) = super::super::retry::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(retry_request(&s, 3)),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         match &s.jobs.submitted.lock().unwrap()[0] {
             JobPayload::ResumeDeploy {
@@ -2190,10 +2292,13 @@ mod tests {
         };
         appoint_with(&s, 3, &["retry"]).await;
         set_container("sb-serving", StageStatus::Confirmed { at: Utc::now() });
-        let (status, _) =
-            super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 4)))
-                .await
-                .unwrap();
+        let (status, _) = super::super::retry::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(retry_request(&s, 4)),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         let failed = || StageStatus::Failed {
             at: Utc::now(),
@@ -2201,9 +2306,13 @@ mod tests {
         };
         appoint_with(&s, 4, &["retry", "start"]).await;
         set_container("sb-failed", failed());
-        let error = super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 5)))
-            .await
-            .unwrap_err();
+        let error = super::super::retry::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(retry_request(&s, 5)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert!(
             error.message.contains("not authorized to recreate"),
@@ -2212,10 +2321,13 @@ mod tests {
         );
         appoint_with(&s, 5, &["retry", "recreate"]).await;
         set_container("sb-failed", failed());
-        let (status, _) =
-            super::super::retry::handle(State(s.state.clone()), Json(retry_request(&s, 6)))
-                .await
-                .unwrap();
+        let (status, _) = super::super::retry::handle(
+            State(s.state.clone()),
+            HeaderMap::new(),
+            Json(retry_request(&s, 6)),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
@@ -2242,13 +2354,24 @@ mod tests {
         appoint_with(&s, 0, &["retry", "start"]).await;
         let queued = retry_request(&s, 1).sandbox_envelope.unwrap();
         let principal = recheck(queued.clone()).await.unwrap();
-        assert_eq!((principal.actor, principal.operator_version), (s.operator, Some(1)));
+        assert_eq!(
+            (principal.actor, principal.operator_version),
+            (s.operator, Some(1))
+        );
 
         appoint_with(&s, 1, &["retry", "start"]).await;
-        assert!(recheck(queued.clone()).await.is_err(), "bound to a replaced grant");
+        assert!(
+            recheck(queued.clone()).await.is_err(),
+            "bound to a replaced grant"
+        );
         let queued = retry_request(&s, 2).sandbox_envelope.unwrap();
         appoint_with(&s, 2, &["start"]).await;
-        assert!(recheck(retry_request(&s, 3).sandbox_envelope.unwrap()).await.is_err(), "retry withdrawn");
+        assert!(
+            recheck(retry_request(&s, 3).sandbox_envelope.unwrap())
+                .await
+                .is_err(),
+            "retry withdrawn"
+        );
         assert!(recheck(queued).await.is_err());
         appoint_with(&s, 3, &["retry", "start"]).await;
         let queued = retry_request(&s, 4).sandbox_envelope.unwrap();

@@ -427,3 +427,32 @@ CREATE TABLE IF NOT EXISTS runtime_create_results (
 );
 
 ALTER TABLE runtime_create_results ADD COLUMN IF NOT EXISTS last_attempt TIMESTAMPTZ;
+
+CREATE TABLE IF NOT EXISTS delegation_records (
+    id bytea PRIMARY KEY,
+    owner text NOT NULL,
+    holder text NOT NULL,
+    kind text NOT NULL,
+    agents text[] NOT NULL DEFAULT '{}',
+    permissions text[] NOT NULL DEFAULT '{}',
+    issued_at bigint NOT NULL,
+    expires_at bigint NOT NULL,
+    signature bytea NOT NULL DEFAULT '\x',
+    first_seen timestamptz NOT NULL,
+    last_seen timestamptz NOT NULL,
+    revoked boolean NOT NULL DEFAULT false,
+    revoked_at timestamptz
+);
+
+CREATE INDEX IF NOT EXISTS delegation_records_owner ON delegation_records (owner);
+CREATE INDEX IF NOT EXISTS delegation_records_holder ON delegation_records (holder);
+
+CREATE TABLE IF NOT EXISTS delegation_session_cutoffs (
+    owner text PRIMARY KEY,
+    cutoff bigint NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delegation_revoke_sessions_watermarks (
+    owner text PRIMARY KEY,
+    request_ts bigint NOT NULL
+);

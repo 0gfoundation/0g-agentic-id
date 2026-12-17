@@ -9,23 +9,52 @@ use serde::{Deserialize, Serialize};
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum WsEvent {
     // ── accept ────────────────────────────────────────
-    DeployAccepted { seal_id: SealId },
+    DeployAccepted {
+        seal_id: SealId,
+    },
 
     // ── storage track ────────────────────────────────
-    StorageSubmitted { seal_id: SealId, tx_hash: TxHash },
-    StorageConfirmed { seal_id: SealId },
-    StorageFailed { seal_id: SealId, reason: String },
+    StorageSubmitted {
+        seal_id: SealId,
+        tx_hash: TxHash,
+    },
+    StorageConfirmed {
+        seal_id: SealId,
+    },
+    StorageFailed {
+        seal_id: SealId,
+        reason: String,
+    },
 
     // ── mint track ───────────────────────────────────
-    MintSubmitted { seal_id: SealId, tx_hash: TxHash },
-    MintConfirmed { seal_id: SealId, agent_id: AgentId },
-    MintFailed { seal_id: SealId, reason: String },
+    MintSubmitted {
+        seal_id: SealId,
+        tx_hash: TxHash,
+    },
+    MintConfirmed {
+        seal_id: SealId,
+        agent_id: AgentId,
+    },
+    MintFailed {
+        seal_id: SealId,
+        reason: String,
+    },
 
     // ── container track ──────────────────────────────
-    ContainerStarting { seal_id: SealId },
-    ContainerRunning { seal_id: SealId },
-    ContainerStopped { seal_id: SealId, reason: String },
-    ContainerFailed { seal_id: SealId, reason: String },
+    ContainerStarting {
+        seal_id: SealId,
+    },
+    ContainerRunning {
+        seal_id: SealId,
+    },
+    ContainerStopped {
+        seal_id: SealId,
+        reason: String,
+    },
+    ContainerFailed {
+        seal_id: SealId,
+        reason: String,
+    },
     /// Owner-recoverable condition (e.g. insufficient funds for the
     /// drift-publish tx). Agent stays operational; frontend renders the
     /// `reason` string as a UI hint (e.g. avatar bubble prompting the
@@ -33,14 +62,26 @@ pub enum WsEvent {
     /// — sealed re-emits this event on every heartbeat while the
     /// condition holds, so a stale page-load is bounded by the
     /// heartbeat interval (5min).
-    ContainerWarning { seal_id: SealId, reason: String },
+    ContainerWarning {
+        seal_id: SealId,
+        reason: String,
+    },
 
     // ── derived phase ────────────────────────────────
-    PhaseChanged { seal_id: SealId, phase: DeploymentPhase },
+    PhaseChanged {
+        seal_id: SealId,
+        phase: DeploymentPhase,
+    },
 
     // ── indexer-observed chain state ─────────────────
-    SealedKeysUpdated { seal_id: SealId, agent_id: AgentId },
-    EntryUpdated { seal_id: SealId, index: u64 },
+    SealedKeysUpdated {
+        seal_id: SealId,
+        agent_id: AgentId,
+    },
+    EntryUpdated {
+        seal_id: SealId,
+        index: u64,
+    },
     /// `URIUpdated(agentId, newURI, updatedBy)` observed on chain.
     /// Emitted by both the attestor's own `setAgentURI` second-phase write
     /// and by any owner-initiated URI rewrite; subscribers can use the

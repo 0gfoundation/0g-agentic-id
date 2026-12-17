@@ -15,22 +15,53 @@
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::Address;
+use attestor_shared::auth::delegation::{DelegationWire, PresentedDelegation};
 use attestor_shared::auth::operator::{
-    ActiveGrant, LifecyclePermission, Permission, RuntimeAuthorizationError, RuntimePrincipal,
+    DelegatedSigner, LifecyclePermission, Permission, RuntimeAuthorizationError, RuntimePrincipal,
 };
 use attestor_shared::sandbox::verify_envelope;
 use attestor_shared::{Deployment, SandboxEnvelope};
+use axum::http::HeaderMap;
+use base64::Engine;
 
 /// `/retry`'s gate. The current owner's signed envelope passes as before;
 /// another signer must be the operator holding `retry` (and the create's
 /// permission when the retry creates a sandbox), with an operator create
 /// envelope. `401` for a bad signature or any other signer, `500` when the
 /// on-chain owner can't be read (fail closed).
+pub(crate) fn presented_delegation(headers: &HeaderMap) -> ApiResult<Option<PresentedDelegation>> {
+    let Some(record_b64) = headers
+        .get("X-Delegation-Record")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+    else {
+        return Ok(None);
+    };
+    let record_raw = base64::engine::general_purpose::STANDARD
+        .decode(record_b64.as_bytes())
+        .map_err(|e| ApiError::bad_request(format!("X-Delegation-Record base64: {e}")))?;
+    let record = DelegationWire::parse_strict(&record_raw)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let sig = headers
+        .get("X-Delegation-Signature")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::unauthorized("missing X-Delegation-Signature"))?;
+    let signature = hex::decode(sig.trim_start_matches("0x"))
+        .map_err(|_| ApiError::bad_request("X-Delegation-Signature must be hex"))?;
+    Ok(Some(PresentedDelegation { record, signature }))
+}
+
 pub(super) async fn authorize_retry_lifecycle(
     state: &AppState,
     d: &Deployment,
     envelope: &SandboxEnvelope,
+    headers: &HeaderMap,
 ) -> ApiResult<RuntimePrincipal> {
+    if headers.contains_key("X-Delegation-Record") {
+        return Err(ApiError::unauthorized(
+            "a delegation record cannot authorize a retry; the owner's own signature is required",
+        ));
+    }
     // 1. The envelope must be a valid EIP-191 signature by its declared
     //    wallet_address (defeats a forged "wallet = owner" claim).
     verify_envelope(envelope, state.crypto.as_ref())
@@ -63,6 +94,7 @@ pub(super) async fn authorize_retry_lifecycle(
         state.chain.as_ref(),
         state.crypto.as_ref(),
         state.deployments.as_ref(),
+        state.delegations.as_ref(),
         state.cfg.chain_id,
         state.cfg.agentic_id_addr,
         d,
@@ -78,17 +110,21 @@ pub(crate) async fn authorize_operator(
     owner: Address,
     signer: Address,
     permission: Permission,
-) -> ApiResult<ActiveGrant> {
+    headers: &HeaderMap,
+) -> ApiResult<DelegatedSigner> {
+    let presented = presented_delegation(headers)?;
     attestor_shared::auth::operator::authorize_delegate(
         state.chain.as_ref(),
         state.crypto.as_ref(),
         state.deployments.as_ref(),
+        state.delegations.as_ref(),
         state.cfg.chain_id,
         state.cfg.agentic_id_addr,
         d,
         owner,
         signer,
         permission,
+        presented.as_ref(),
     )
     .await
     .map_err(|error| match error {
@@ -104,16 +140,20 @@ pub(super) async fn authorize_runtime_lifecycle(
     d: &Deployment,
     envelope: &SandboxEnvelope,
     permission: LifecyclePermission,
+    headers: &HeaderMap,
 ) -> ApiResult<RuntimePrincipal> {
+    let presented = presented_delegation(headers)?;
     attestor_shared::auth::operator::authorize_runtime(
         state.chain.as_ref(),
         state.crypto.as_ref(),
         state.deployments.as_ref(),
+        state.delegations.as_ref(),
         state.cfg.chain_id,
         state.cfg.agentic_id_addr,
         d,
         envelope,
         permission,
+        presented.as_ref(),
     )
     .await
     .map_err(runtime_authorization_error)

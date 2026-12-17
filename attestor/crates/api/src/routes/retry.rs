@@ -32,6 +32,7 @@ use serde_json::json;
 
 pub async fn handle(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<RetryRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     tracing::info!(seal_id = ?req.seal_id, owner = %req.owner, "retry request");
@@ -50,7 +51,7 @@ pub async fn handle(
             "retry needs a create envelope signed by the agent's owner or its operator",
         ));
     };
-    let principal = authorize_retry_lifecycle(&state, &d, env).await?;
+    let principal = authorize_retry_lifecycle(&state, &d, env, &headers).await?;
     // The worker may create a container from it: only the inference key may
     // ride the owner's env, refused here rather than at the sandbox create.
     let msg_bytes = base64::engine::general_purpose::STANDARD
@@ -105,6 +106,7 @@ mod tests {
         derive_phase, Config, Deployment, DeploymentRepo, IDataArtifact, JobPayload, SealId,
         StageStatus, StorageRoot,
     };
+    use axum::http::HeaderMap;
     use chrono::Utc;
     use std::sync::Arc;
 
@@ -157,6 +159,7 @@ mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             secret_env_enabled: false,
 
             cli_latest: String::new(),
@@ -263,6 +266,7 @@ mod tests {
             idempotency,
             jobs: jobs.clone(),
             events,
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
         };
         Setup {
             state,
@@ -289,9 +293,13 @@ mod tests {
     async fn happy_path_enqueues_resume_deploy() {
         let s = make_setup();
         let req = owner_retry(&s);
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("must accept");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("must accept");
         assert_eq!(status, StatusCode::ACCEPTED);
         let submitted = s.jobs.submitted.lock().unwrap();
         assert_eq!(submitted.len(), 1);
@@ -311,9 +319,13 @@ mod tests {
             g.get_mut(&s.seal_id).unwrap().i_data = vec![test_artifact()];
         }
         let req = owner_retry(&s);
-        handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("must accept");
+        handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("must accept");
         let submitted = s.jobs.submitted.lock().unwrap();
         match &submitted[0] {
             JobPayload::ResumeDeploy { artifacts, .. } => {
@@ -338,9 +350,13 @@ mod tests {
             d.agent_id = Some(U256::from(9u64)); // minted, but storage still Failed
         }
         let req = owner_retry(&s);
-        handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("must accept");
+        handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("must accept");
         let submitted = s.jobs.submitted.lock().unwrap();
         match &submitted[0] {
             JobPayload::ResumeDeploy { artifacts, .. } => {
@@ -368,9 +384,13 @@ mod tests {
             d.storage_stage = StageStatus::Confirmed { at: Utc::now() };
         }
         let req = owner_retry(&s);
-        handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("must accept");
+        handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("must accept");
         let submitted = s.jobs.submitted.lock().unwrap();
         match &submitted[0] {
             JobPayload::ResumeDeploy { artifacts, .. } => {
@@ -397,10 +417,14 @@ mod tests {
             owner: attacker_env.wallet_address,
             sandbox_envelope: Some(attacker_env),
         };
-        let err = handle(axum::extract::State(s.state.clone()), Json(bad))
-            .await
-            .err()
-            .expect("attacker envelope must be rejected");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(bad),
+        )
+        .await
+        .err()
+        .expect("attacker envelope must be rejected");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
 
@@ -410,9 +434,13 @@ mod tests {
             owner: owner_env.wallet_address,
             sandbox_envelope: Some(owner_env),
         };
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(good))
-            .await
-            .expect("owner envelope must be accepted");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(good),
+        )
+        .await
+        .expect("owner envelope must be accepted");
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
     }
@@ -431,10 +459,14 @@ mod tests {
             owner: env.wallet_address,
             sandbox_envelope: Some(env),
         };
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("refused before any job");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("refused before any job");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("GODEBUG"), "{}", err.message);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
@@ -448,10 +480,14 @@ mod tests {
             owner: s.owner,
             sandbox_envelope: None,
         };
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::NOT_FOUND);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -468,10 +504,14 @@ mod tests {
                 owner,
                 sandbox_envelope: None,
             };
-            let err = handle(axum::extract::State(s.state.clone()), Json(req))
-                .await
-                .err()
-                .expect("unsigned retry must be refused");
+            let err = handle(
+                axum::extract::State(s.state.clone()),
+                HeaderMap::new(),
+                Json(req),
+            )
+            .await
+            .err()
+            .expect("unsigned retry must be refused");
             assert_eq!(err.status, StatusCode::UNAUTHORIZED);
             assert!(
                 err.message.contains("signed by the agent's owner"),
@@ -493,9 +533,13 @@ mod tests {
         let s = make_setup();
         let before = s.deployments.get(s.seal_id).await.unwrap().unwrap();
         let req = owner_retry(&s);
-        let _ = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("must accept");
+        let _ = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("must accept");
         let after = s.deployments.get(s.seal_id).await.unwrap().unwrap();
         assert!(matches!(after.storage_stage, StageStatus::Failed { .. }));
         assert!(

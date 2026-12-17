@@ -65,6 +65,7 @@ export {
   SESSION_MAX_SECONDS,
   SESSION_PRESET,
   ISSUED_AT_MAX_FUTURE_SECONDS,
+  RECORD_TIMESTAMP_MAX,
   delegationTypedData,
   delegationTypes,
   delegationDigest,

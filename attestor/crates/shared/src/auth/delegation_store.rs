@@ -1,0 +1,716 @@
+use crate::auth::delegation::{DelegationWire, KIND_SESSION};
+use alloy::primitives::{Address, B256};
+use async_trait::async_trait;
+use sqlx::PgPool;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SeenDelegation {
+    pub owner: Address,
+    pub holder: Address,
+    pub kind: String,
+    pub agents: Vec<String>,
+    pub permissions: Vec<String>,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub id: B256,
+    pub signature: Vec<u8>,
+    pub first_seen: chrono::DateTime<chrono::Utc>,
+    pub last_seen: chrono::DateTime<chrono::Utc>,
+    pub revoked: bool,
+    pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl SeenDelegation {
+    pub fn from_wire(
+        record: &DelegationWire,
+        signature: &[u8],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        Self {
+            owner: record.owner,
+            holder: record.holder,
+            kind: record.kind.clone(),
+            agents: record.agents.clone(),
+            permissions: record.permissions.clone(),
+            issued_at: record.issued_at,
+            expires_at: record.expires_at,
+            id: record.id,
+            signature: signature.to_vec(),
+            first_seen: at,
+            last_seen: at,
+            revoked: false,
+            revoked_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct DelegationState {
+    pub id: B256,
+    pub kind: String,
+    pub owner: Address,
+    pub holder: Address,
+    pub agents: Vec<String>,
+    pub permissions: Vec<String>,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub first_seen: chrono::DateTime<chrono::Utc>,
+    pub last_seen: chrono::DateTime<chrono::Utc>,
+    pub revoked: bool,
+    pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub state: String,
+}
+
+#[async_trait]
+pub trait DelegationRepo: Send + Sync {
+    async fn record_seen(
+        &self,
+        record: &DelegationWire,
+        signature: &[u8],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()>;
+    async fn get(&self, id: B256) -> anyhow::Result<Option<SeenDelegation>>;
+    async fn list_by_owner(&self, owner: Address) -> anyhow::Result<Vec<SeenDelegation>>;
+    async fn by_holder_for_agent(
+        &self,
+        holder: Address,
+        seal_id: B256,
+    ) -> anyhow::Result<Vec<SeenDelegation>>;
+    async fn revoke(&self, id: B256, at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()>;
+    async fn session_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>>;
+    async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()>;
+    async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>>;
+    async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()>;
+    async fn is_revoked(
+        &self,
+        owner: Address,
+        kind: &str,
+        issued_at: i64,
+        id: B256,
+    ) -> anyhow::Result<bool>;
+    async fn revocations(
+        &self,
+        owner: Address,
+        since: i64,
+    ) -> anyhow::Result<(Vec<B256>, Option<i64>)>;
+}
+
+fn state_of(row: &SeenDelegation, now: i64) -> String {
+    if row.revoked {
+        return "revoked".into();
+    }
+    if row.expires_at != 0 && row.expires_at <= now {
+        return "expired".into();
+    }
+    "active".into()
+}
+
+pub fn delegation_states(rows: Vec<SeenDelegation>, now: i64) -> Vec<DelegationState> {
+    rows.into_iter()
+        .map(|row| {
+            let state = state_of(&row, now);
+            DelegationState {
+                id: row.id,
+                kind: row.kind,
+                owner: row.owner,
+                holder: row.holder,
+                agents: row.agents,
+                permissions: row.permissions,
+                issued_at: row.issued_at,
+                expires_at: row.expires_at,
+                first_seen: row.first_seen,
+                last_seen: row.last_seen,
+                revoked: row.revoked,
+                revoked_at: row.revoked_at,
+                state,
+            }
+        })
+        .collect()
+}
+
+pub struct PostgresDelegationRepo {
+    pool: PgPool,
+}
+
+impl PostgresDelegationRepo {
+    pub fn new(pool: PgPool) -> Arc<Self> {
+        Arc::new(Self { pool })
+    }
+}
+
+#[async_trait]
+impl DelegationRepo for PostgresDelegationRepo {
+    async fn record_seen(
+        &self,
+        record: &DelegationWire,
+        signature: &[u8],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO delegation_records
+               (id, owner, holder, kind, agents, permissions, issued_at, expires_at,
+                signature, first_seen, last_seen, revoked, revoked_at)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,false,NULL)
+             ON CONFLICT (id) DO UPDATE
+               SET signature = EXCLUDED.signature,
+                   last_seen = EXCLUDED.last_seen",
+        )
+        .bind(record.id.0.as_slice())
+        .bind(format!("{:#x}", record.owner))
+        .bind(format!("{:#x}", record.holder))
+        .bind(&record.kind)
+        .bind(&record.agents)
+        .bind(&record.permissions)
+        .bind(record.issued_at)
+        .bind(record.expires_at)
+        .bind(signature)
+        .bind(at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn get(&self, id: B256) -> anyhow::Result<Option<SeenDelegation>> {
+        let row = sqlx::query(
+            "SELECT id, owner, holder, kind, agents, permissions, issued_at, expires_at,
+                    signature, first_seen, last_seen, revoked, revoked_at
+             FROM delegation_records WHERE id = $1",
+        )
+        .bind(id.0.as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| seen_from_row(&row)).transpose()
+    }
+
+    async fn list_by_owner(&self, owner: Address) -> anyhow::Result<Vec<SeenDelegation>> {
+        let rows = sqlx::query(
+            "SELECT id, owner, holder, kind, agents, permissions, issued_at, expires_at,
+                    signature, first_seen, last_seen, revoked, revoked_at
+             FROM delegation_records
+             WHERE owner = $1 ORDER BY first_seen, id",
+        )
+        .bind(format!("{:#x}", owner))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(seen_from_row).collect()
+    }
+
+    async fn by_holder_for_agent(
+        &self,
+        holder: Address,
+        seal_id: B256,
+    ) -> anyhow::Result<Vec<SeenDelegation>> {
+        let rows = sqlx::query(
+            "SELECT id, owner, holder, kind, agents, permissions, issued_at, expires_at,
+                    signature, first_seen, last_seen, revoked, revoked_at
+             FROM delegation_records
+             WHERE holder = $1
+               AND ((agents IS NOT NULL AND $2::text = ANY (agents))
+                    OR (kind = 'session' AND agents = '{}'))
+             ORDER BY last_seen DESC",
+        )
+        .bind(format!("{:#x}", holder))
+        .bind(format!("{:#x}", seal_id))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(seen_from_row).collect()
+    }
+
+    async fn revoke(&self, id: B256, at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO delegation_records
+               (id, owner, holder, kind, agents, permissions, issued_at, expires_at,
+                signature, first_seen, last_seen, revoked, revoked_at)
+             VALUES ($1,'0','0','unknown','{}','{}',0,0,'', $2, $2, true, $2)
+             ON CONFLICT (id) DO UPDATE
+               SET revoked = true, revoked_at = $2",
+        )
+        .bind(id.0.as_slice())
+        .bind(at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn session_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>> {
+        Ok(sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT cutoff FROM delegation_session_cutoffs WHERE owner = $1",
+        )
+        .bind(format!("{:#x}", owner))
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten())
+    }
+
+    async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO delegation_session_cutoffs (owner, cutoff) VALUES ($1, $2)
+             ON CONFLICT (owner) DO UPDATE SET cutoff = EXCLUDED.cutoff",
+        )
+        .bind(format!("{:#x}", owner))
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>> {
+        Ok(sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT request_ts FROM delegation_revoke_sessions_watermarks WHERE owner = $1",
+        )
+        .bind(format!("{:#x}", owner))
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten())
+    }
+
+    async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO delegation_revoke_sessions_watermarks (owner, request_ts)
+             VALUES ($1, $2)
+             ON CONFLICT (owner) DO UPDATE SET request_ts = EXCLUDED.request_ts",
+        )
+        .bind(format!("{:#x}", owner))
+        .bind(ts)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn is_revoked(
+        &self,
+        owner: Address,
+        kind: &str,
+        issued_at: i64,
+        id: B256,
+    ) -> anyhow::Result<bool> {
+        let revoked_row = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+            "SELECT revoked_at FROM delegation_records WHERE id = $1",
+        )
+        .bind(id.0.as_slice())
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        if revoked_row.is_some() {
+            return Ok(true);
+        }
+        if kind == KIND_SESSION {
+            if let Some(cutoff) = self.session_cutoff(owner).await? {
+                return Ok(issued_at < cutoff);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn revocations(
+        &self,
+        owner: Address,
+        since: i64,
+    ) -> anyhow::Result<(Vec<B256>, Option<i64>)> {
+        let ids = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT id FROM delegation_records
+             WHERE owner = $1 AND revoked_at IS NOT NULL AND revoked_at >= $2",
+        )
+        .bind(format!("{:#x}", owner))
+        .bind(chrono::DateTime::<chrono::Utc>::from_timestamp(since, 0).unwrap_or_default())
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(ids.len());
+        for raw in ids {
+            let mut bytes = [0u8; 32];
+            if raw.len() == 32 {
+                bytes.copy_from_slice(&raw);
+                out.push(B256::from(bytes));
+            }
+        }
+        Ok((out, self.session_cutoff(owner).await?))
+    }
+}
+
+fn seen_from_row(row: &sqlx::postgres::PgRow) -> anyhow::Result<SeenDelegation> {
+    use sqlx::Row;
+    let raw: Vec<u8> = row
+        .try_get("id")
+        .map_err(|_| anyhow::anyhow!("stored delegation id is not readable"))?;
+    let mut id = [0u8; 32];
+    anyhow::ensure!(raw.len() == 32, "stored delegation id is not 32 bytes");
+    id.copy_from_slice(&raw);
+    let owner: String = row.try_get("owner")?;
+    let holder: String = row.try_get("holder")?;
+    Ok(SeenDelegation {
+        owner: owner
+            .parse()
+            .map_err(|_| anyhow::anyhow!("stored delegation owner is not an address"))?,
+        holder: holder
+            .parse()
+            .map_err(|_| anyhow::anyhow!("stored delegation holder is not an address"))?,
+        kind: row.try_get("kind")?,
+        agents: row
+            .try_get::<Option<Vec<String>>, _>("agents")?
+            .unwrap_or_default(),
+        permissions: row
+            .try_get::<Option<Vec<String>>, _>("permissions")?
+            .unwrap_or_default(),
+        issued_at: row.try_get("issued_at")?,
+        expires_at: row.try_get("expires_at")?,
+        id: B256::from(id),
+        signature: row
+            .try_get::<Option<Vec<u8>>, _>("signature")?
+            .unwrap_or_default(),
+        first_seen: row.try_get("first_seen")?,
+        last_seen: row.try_get("last_seen")?,
+        revoked: row.try_get("revoked")?,
+        revoked_at: row.try_get("revoked_at")?,
+    })
+}
+
+pub fn in_memory() -> Arc<dyn DelegationRepo> {
+    Arc::new(InMemoryDelegationRepo {
+        rows: Mutex::new(HashMap::new()),
+        cutoffs: Mutex::new(HashMap::new()),
+        revoke_sessions_watermarks: Mutex::new(HashMap::new()),
+    })
+}
+
+struct InMemoryDelegationRepo {
+    rows: Mutex<HashMap<B256, SeenDelegation>>,
+    cutoffs: Mutex<HashMap<Address, i64>>,
+    revoke_sessions_watermarks: Mutex<HashMap<Address, i64>>,
+}
+
+#[async_trait]
+impl DelegationRepo for InMemoryDelegationRepo {
+    async fn record_seen(
+        &self,
+        record: &DelegationWire,
+        signature: &[u8],
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()> {
+        let mut rows = self.rows.lock().unwrap();
+        match rows.get_mut(&record.id) {
+            Some(row) => {
+                row.signature = signature.to_vec();
+                row.last_seen = at;
+            }
+            None => {
+                rows.insert(record.id, SeenDelegation::from_wire(record, signature, at));
+            }
+        }
+        Ok(())
+    }
+
+    async fn get(&self, id: B256) -> anyhow::Result<Option<SeenDelegation>> {
+        Ok(self.rows.lock().unwrap().get(&id).cloned())
+    }
+
+    async fn list_by_owner(&self, owner: Address) -> anyhow::Result<Vec<SeenDelegation>> {
+        let mut rows: Vec<SeenDelegation> = self
+            .rows
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|row| row.owner == owner)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| (a.first_seen, a.id).cmp(&(b.first_seen, b.id)));
+        Ok(rows)
+    }
+
+    async fn by_holder_for_agent(
+        &self,
+        holder: Address,
+        seal_id: B256,
+    ) -> anyhow::Result<Vec<SeenDelegation>> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|row| {
+                row.holder == holder
+                    && (row.agents.iter().any(|a| a.parse() == Ok(seal_id))
+                        || (row.kind == KIND_SESSION && row.agents.is_empty()))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn revoke(&self, id: B256, at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()> {
+        let mut rows = self.rows.lock().unwrap();
+        match rows.get_mut(&id) {
+            Some(row) => {
+                row.revoked = true;
+                row.revoked_at = Some(at);
+            }
+            None => {
+                rows.insert(
+                    id,
+                    SeenDelegation {
+                        owner: alloy::primitives::Address::ZERO,
+                        holder: alloy::primitives::Address::ZERO,
+                        kind: "unknown".into(),
+                        agents: vec![],
+                        permissions: vec![],
+                        issued_at: 0,
+                        expires_at: 0,
+                        id,
+                        signature: vec![],
+                        first_seen: at,
+                        last_seen: at,
+                        revoked: true,
+                        revoked_at: Some(at),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn session_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>> {
+        Ok(self.cutoffs.lock().unwrap().get(&owner).copied())
+    }
+
+    async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()> {
+        self.cutoffs.lock().unwrap().insert(owner, cutoff);
+        Ok(())
+    }
+
+    async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>> {
+        Ok(self
+            .revoke_sessions_watermarks
+            .lock()
+            .unwrap()
+            .get(&owner)
+            .copied())
+    }
+
+    async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()> {
+        self.revoke_sessions_watermarks
+            .lock()
+            .unwrap()
+            .insert(owner, ts);
+        Ok(())
+    }
+
+    async fn is_revoked(
+        &self,
+        owner: Address,
+        kind: &str,
+        issued_at: i64,
+        id: B256,
+    ) -> anyhow::Result<bool> {
+        if self.rows.lock().unwrap().get(&id).map(|row| row.revoked) == Some(true) {
+            return Ok(true);
+        }
+        if kind == KIND_SESSION {
+            if let Some(cutoff) = self.cutoffs.lock().unwrap().get(&owner) {
+                return Ok(issued_at < *cutoff);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn revocations(
+        &self,
+        owner: Address,
+        since: i64,
+    ) -> anyhow::Result<(Vec<B256>, Option<i64>)> {
+        let since = chrono::DateTime::from_timestamp(since, 0).unwrap_or_default();
+        let ids = self
+            .rows
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|row| row.owner == owner && row.revoked_at.is_some_and(|at| at >= since))
+            .map(|row| row.id)
+            .collect();
+        Ok((ids, self.cutoffs.lock().unwrap().get(&owner).copied()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::delegation::KIND_OPERATOR;
+    use alloy::primitives::{Address, B256};
+    use chrono::Utc;
+
+    const CHAIN_ID: u64 = 1;
+
+    fn record(id: [u8; 32], kind: &str, agents: Vec<String>) -> DelegationWire {
+        DelegationWire {
+            owner: Address::repeat_byte(1),
+            holder: Address::repeat_byte(2),
+            kind: kind.into(),
+            agents,
+            permissions: vec!["status".into()],
+            expires_at: 4_000_000_000,
+            issued_at: 1_000_000_000,
+            id: B256::from(id),
+        }
+    }
+
+    async fn fresh() -> Arc<dyn DelegationRepo> {
+        let repo = in_memory();
+        let session = record([1u8; 32], KIND_SESSION, vec![]);
+        repo.record_seen(&session, &[9u8; 65], Utc::now())
+            .await
+            .unwrap();
+        repo.record_seen(
+            &record(
+                [2u8; 32],
+                KIND_OPERATOR,
+                vec![format!("{:#x}", B256::repeat_byte(3))],
+            ),
+            &[8u8; 65],
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        repo
+    }
+
+    #[tokio::test]
+    async fn seen_records_keep_first_and_last_seen() {
+        let repo = fresh().await;
+        let later = Utc::now() + chrono::Duration::seconds(50);
+        let session = record([1u8; 32], KIND_SESSION, vec![]);
+        repo.record_seen(&session, &[7u8; 65], later).await.unwrap();
+        let row = repo.get(B256::from([1u8; 32])).await.unwrap().unwrap();
+        assert!(row.last_seen > row.first_seen);
+        assert_eq!(row.signature, vec![7u8; 65]);
+        assert_eq!(
+            repo.list_by_owner(Address::repeat_byte(1))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_by_id_and_holder_scoped_lookup() {
+        let repo = fresh().await;
+        let seal = B256::repeat_byte(3);
+        let session_id = B256::from([1u8; 32]);
+        repo.revoke(session_id, Utc::now()).await.unwrap();
+        assert!(
+            repo.get(session_id).await.unwrap().unwrap().revoked,
+            "revoking a seen record marks it"
+        );
+        let holder_rows = repo
+            .by_holder_for_agent(Address::repeat_byte(2), seal)
+            .await
+            .unwrap();
+        assert_eq!(
+            holder_rows.len(),
+            2,
+            "the agent-listed operator record and the all-agents session record both match"
+        );
+        repo.revoke(B256::from([9u8; 32]), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.list_by_owner(Address::repeat_byte(1))
+                .await
+                .unwrap()
+                .len(),
+            2,
+            "revoking an unseen id stores a tombstone without listing it"
+        );
+        assert!(
+            repo.get(B256::from([9u8; 32]))
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked,
+            "the unseen id is revoked when it is seen later"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_session_cutoff_refuses_seen_and_unseen_records() {
+        let repo = in_memory();
+        let owner = Address::repeat_byte(1);
+        let old = record([4u8; 32], KIND_SESSION, vec![]);
+        repo.record_seen(&old, &[1u8; 65], Utc::now())
+            .await
+            .unwrap();
+        let cutoff = 2_000_000_000i64;
+        repo.set_session_cutoff(owner, cutoff).await.unwrap();
+        assert!(
+            repo.is_revoked(owner, KIND_SESSION, old.issued_at, old.id)
+                .await
+                .unwrap(),
+            "the seen, older session record is refused"
+        );
+        assert!(
+            repo.is_revoked(owner, KIND_SESSION, cutoff - 1, B256::from([5u8; 32]))
+                .await
+                .unwrap(),
+            "an unseen session record issued before the cutoff would be refused"
+        );
+        let after = DelegationWire {
+            issued_at: cutoff + 1,
+            ..record([6u8; 32], KIND_SESSION, vec![])
+        };
+        repo.record_seen(&after, &[1u8; 65], Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            !repo
+                .is_revoked(owner, KIND_SESSION, after.issued_at, after.id)
+                .await
+                .unwrap(),
+            "a session record issued after the cutoff is accepted"
+        );
+        assert!(!repo
+            .is_revoked(owner, KIND_OPERATOR, 1, B256::from([7u8; 32]))
+            .await
+            .unwrap());
+        let (ids, stored_cutoff) = repo.revocations(owner, 0).await.unwrap();
+        assert!(
+            ids.is_empty(),
+            "the cutoff refuses without marking ids revoked"
+        );
+        assert_eq!(stored_cutoff, Some(cutoff));
+    }
+
+    #[tokio::test]
+    async fn revocations_are_reported_since_a_time() {
+        let repo = fresh().await;
+        let owner = Address::repeat_byte(1);
+        repo.revoke(B256::from([1u8; 32]), Utc::now())
+            .await
+            .unwrap();
+        let (ids, cutoff) = repo.revocations(owner, 0).await.unwrap();
+        assert_eq!(ids, vec![B256::from([1u8; 32])]);
+        assert_eq!(cutoff, None);
+        let (later, _) = repo
+            .revocations(owner, chrono::Utc::now().timestamp() + 100)
+            .await
+            .unwrap();
+        assert!(later.is_empty(), "nothing revoked after a future time");
+    }
+
+    #[tokio::test]
+    async fn states_are_active_expired_and_revoked() {
+        let now = 1_500_000_000i64;
+        let base =
+            SeenDelegation::from_wire(&record([3u8; 32], KIND_SESSION, vec![]), &[], Utc::now());
+        let expired = SeenDelegation {
+            expires_at: now - 1,
+            ..base.clone()
+        };
+        let revoked = SeenDelegation {
+            revoked: true,
+            revoked_at: Some(Utc::now()),
+            ..base.clone()
+        };
+        let states = delegation_states(vec![base, expired, revoked], now);
+        let names: Vec<String> = states.into_iter().map(|s| s.state).collect();
+        assert_eq!(names, ["active", "expired", "revoked"]);
+    }
+}

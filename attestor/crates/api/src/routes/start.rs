@@ -34,6 +34,7 @@ use serde_json::json;
 
 pub async fn handle(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<LifecycleRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     tracing::info!(seal_id = ?req.seal_id, owner = %req.owner, "start request");
@@ -81,7 +82,8 @@ pub async fn handle(
         attestor_shared::auth::operator::create_permission(&d)
     };
     let principal =
-        authorize_runtime_lifecycle(&state, &d, &req.sandbox_envelope, permission).await?;
+        authorize_runtime_lifecycle(&state, &d, &req.sandbox_envelope, permission, &headers)
+            .await?;
     if action == "create" {
         validate_operator_create(
             &state,
@@ -161,6 +163,7 @@ mod tests {
         derive_phase, Config, Deployment, DeploymentRepo, JobPayload, SandboxEnvelope, SealId,
         StageStatus,
     };
+    use axum::http::HeaderMap;
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
     use chrono::Utc;
     use std::sync::Arc;
@@ -199,6 +202,7 @@ mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             secret_env_enabled: false,
 
             cli_latest: String::new(),
@@ -322,6 +326,7 @@ mod tests {
             idempotency,
             jobs: jobs.clone(),
             events,
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
         };
         Setup {
             state,
@@ -369,9 +374,13 @@ mod tests {
         let s = make_setup();
         seed_boot_authorization(&s, Some(Utc::now().timestamp()));
         let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("handler should accept");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("handler should accept");
         assert_eq!(status, StatusCode::ACCEPTED);
         let submitted = s.jobs.submitted.lock().unwrap();
         assert_eq!(submitted.len(), 1, "exactly one job enqueued");
@@ -404,18 +413,26 @@ mod tests {
         let s = make_setup();
         seed_boot_authorization(&s, None);
         let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect_err("a pre-v3 sandbox cannot provision");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect_err("a pre-v3 sandbox cannot provision");
         assert_eq!(err.status, StatusCode::CONFLICT);
         assert!(err.message.contains("reset the agent"), "{}", err.message);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
 
         // A new container is the way back: create is still accepted.
         let req = signed_req(s.seal_id, &OWNER_PRIV, "create");
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("create replaces the old sandbox");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("create replaces the old sandbox");
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
@@ -434,9 +451,13 @@ mod tests {
             sandbox_envelope: env,
             framework: None,
         };
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect_err("refused before any job");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect_err("refused before any job");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("SSL_CERT_FILE"), "{}", err.message);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
@@ -447,9 +468,13 @@ mod tests {
         // Created before AgenticID 1.3: no boot ticket was ever issued for it.
         let s = make_setup();
         let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect_err("a sandbox with no boot ticket cannot provision");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect_err("a sandbox with no boot ticket cannot provision");
         assert_eq!(err.status, StatusCode::CONFLICT);
         assert!(err.message.contains("reset the agent"), "{}", err.message);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
@@ -471,9 +496,13 @@ mod tests {
                 .unwrap()
                 .sandbox_id = authorized.map(str::to_owned);
             let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
-            let err = handle(axum::extract::State(s.state.clone()), Json(req))
-                .await
-                .expect_err("the row's sandbox holds a superseded ticket");
+            let err = handle(
+                axum::extract::State(s.state.clone()),
+                HeaderMap::new(),
+                Json(req),
+            )
+            .await
+            .expect_err("the row's sandbox holds a superseded ticket");
             assert_eq!(err.status, StatusCode::CONFLICT, "{authorized:?}");
             assert!(err.message.contains("reset the agent"), "{}", err.message);
             assert!(s.jobs.submitted.lock().unwrap().is_empty());
@@ -489,9 +518,13 @@ mod tests {
             let s = make_setup();
             seed_boot_authorization(&s, Some(Utc::now().timestamp()));
             let req = signed_req_for(s.seal_id, &OWNER_PRIV, "start", signed_for);
-            let err = handle(axum::extract::State(s.state.clone()), Json(req))
-                .await
-                .expect_err("the envelope names another sandbox");
+            let err = handle(
+                axum::extract::State(s.state.clone()),
+                HeaderMap::new(),
+                Json(req),
+            )
+            .await
+            .expect_err("the envelope names another sandbox");
             assert_eq!(err.status, StatusCode::CONFLICT, "{signed_for:?}");
             assert!(
                 err.message.contains("not this agent's current sandbox"),
@@ -507,9 +540,13 @@ mod tests {
         let s = make_setup();
         seed_boot_authorization(&s, Some(Utc::now().timestamp()));
         let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("a v3 sandbox resumes");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("a v3 sandbox resumes");
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
@@ -517,9 +554,13 @@ mod tests {
     async fn action_create_enqueues_sandbox_recreate() {
         let s = make_setup();
         let req = signed_req(s.seal_id, &OWNER_PRIV, "create");
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("handler should accept");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("handler should accept");
         assert_eq!(status, StatusCode::ACCEPTED);
         let submitted = s.jobs.submitted.lock().unwrap();
         match &submitted[0] {
@@ -536,10 +577,14 @@ mod tests {
         // worse, fall through to a default branch.
         let s = make_setup();
         let req = lifecycle_req(s.seal_id, s.owner, "stop");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(
             s.jobs.submitted.lock().unwrap().is_empty(),
@@ -551,10 +596,14 @@ mod tests {
     async fn action_garbage_is_rejected_with_400() {
         let s = make_setup();
         let req = lifecycle_req(s.seal_id, s.owner, "supercreate");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("supercreate"), "msg: {}", err.message);
     }
@@ -564,10 +613,14 @@ mod tests {
         let s = make_setup();
         let mut req = lifecycle_req(s.seal_id, s.owner, "start");
         req.sandbox_envelope.signed_message_b64 = "!!!not!!!base64!!!".into();
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("base64"), "msg: {}", err.message);
     }
@@ -579,10 +632,14 @@ mod tests {
         // base64 of valid bytes that aren't a JSON object the canonical
         // schema can parse.
         req.sandbox_envelope.signed_message_b64 = B64.encode(b"this is not json");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("JSON"), "msg: {}", err.message);
     }
@@ -591,10 +648,14 @@ mod tests {
     async fn unknown_seal_id_is_404() {
         let s = make_setup();
         let req = lifecycle_req(B256::repeat_byte(0xff), s.owner, "start");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::NOT_FOUND);
     }
 
@@ -606,10 +667,14 @@ mod tests {
         // envelope, but is not the deployment owner — the gate rejects it.
         let s = make_setup();
         let req = signed_req(s.seal_id, &ATTACKER_PRIV, "create");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
         // sanity: deployment row untouched
