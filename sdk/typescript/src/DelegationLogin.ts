@@ -1,12 +1,12 @@
 
-import { getAddress, isAddress } from 'viem';
+import { getAddress } from 'viem';
 import type { Address, Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import {
   SESSION_MAX_SECONDS, SESSION_PRESET, delegationTypedData, parseDelegationRecord, verifyDelegationSignature,
 } from './Delegations';
 import type { DelegationDomain, DelegationRecord } from './Delegations';
-import { randHex, registerDelegation, walletSignRecord, type EIP1193Provider, type TypedDataSigner } from './DelegationRecords';
+import { randHex, recordOwner, registerDelegation, walletSignRecord, type EIP1193Provider, type TypedDataSigner } from './DelegationRecords';
 
 export type { EIP1193Provider, TypedDataSigner } from './DelegationRecords';
 
@@ -63,16 +63,9 @@ export async function createSessionLogin(opts: CreateSessionLoginOptions): Promi
   const holderKey = randHex(32);
   const holderAccount = privateKeyToAccount(holderKey);
   const holder = holderAccount.address;
-  let owner: Address;
-  if (opts.owner) {
-    owner = getAddress(opts.owner);
-  } else if (opts.provider) {
-    const accounts = (await opts.provider.request({ method: 'eth_requestAccounts' })) as string[];
-    if (!Array.isArray(accounts) || !isAddress(accounts[0])) throw new SessionLoginRefusedError('no_account', 'the provider named no account');
-    owner = getAddress(accounts[0]);
-  } else {
-    throw new SessionLoginRefusedError('no_account', 'a provider or walletClient is required to sign the session record');
-  }
+  const owner = await recordOwner(opts, opts.owner, (why) => {
+    throw new SessionLoginRefusedError('no_account', why);
+  });
   const record: DelegationRecord = {
     owner,
     holder,

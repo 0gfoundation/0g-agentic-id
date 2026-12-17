@@ -1,4 +1,4 @@
-import { getAddress, getTypesForEIP712Domain, isAddress, type Address, type Hex } from 'viem';
+import { getAddress, getTypesForEIP712Domain, isAddress, type Address, type Hex, type WalletClient } from 'viem';
 import {
   OPERATOR_ALLOWED,
   delegationTypedData,
@@ -15,9 +15,7 @@ export interface EIP1193Provider {
   request(args: { method: string; params?: unknown[] | object }): Promise<unknown>;
 }
 
-export interface TypedDataSigner {
-  signTypedData(args: { account?: Address; domain: unknown; types: unknown; primaryType: string; message: unknown }): Promise<Hex>;
-}
+export type TypedDataSigner = Pick<WalletClient, 'signTypedData'> & { readonly account?: WalletClient['account'] };
 
 export interface RecordSigner {
   provider?: EIP1193Provider;
@@ -29,6 +27,21 @@ export function randHex(bytes: number): Hex {
   return `0x${Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('')}` as Hex;
 }
 
+export async function recordOwner(
+  signer: RecordSigner,
+  owner: Address | undefined,
+  refuse: (why: string) => never,
+): Promise<Address> {
+  if (owner) return getAddress(owner);
+  if (signer.walletClient?.account) return getAddress(signer.walletClient.account.address);
+  if (signer.provider) {
+    const accounts = (await signer.provider.request({ method: 'eth_requestAccounts' })) as string[];
+    if (!Array.isArray(accounts) || typeof accounts[0] !== 'string' || !isAddress(accounts[0])) refuse('the provider named no account');
+    return getAddress(accounts[0]);
+  }
+  return refuse('a provider or walletClient is required to sign the record');
+}
+
 export async function walletSignRecord(
   signer: RecordSigner,
   owner: Address,
@@ -36,7 +49,9 @@ export async function walletSignRecord(
   what: string,
 ): Promise<Hex> {
   if (signer.walletClient) {
-    return signer.walletClient.signTypedData({ account: owner, ...typedData });
+    const own = signer.walletClient.account;
+    const account = own && getAddress(own.address) === getAddress(owner) ? own : owner;
+    return signer.walletClient.signTypedData({ account, ...typedData });
   }
   if (signer.provider) {
     const wire = JSON.stringify(
@@ -114,16 +129,7 @@ export async function createOperatorRecord(opts: CreateOperatorRecordOptions): P
     if (typeof agentSeal !== 'string' || !isAddress(agentSeal)) refuse(`agent ${agent}: its deployment row carries no agentSeal address, so the holder cannot be told apart from the agent`);
     if (getAddress(agentSeal) === holder) refuse(`holder ${holder} is agent ${agent}'s agentSeal address; the holder signs requests and is never an agentSeal`);
   }
-  let owner: Address;
-  if (opts.owner) {
-    owner = getAddress(opts.owner);
-  } else if (opts.provider) {
-    const accounts = (await opts.provider.request({ method: 'eth_requestAccounts' })) as string[];
-    if (!Array.isArray(accounts) || typeof accounts[0] !== 'string' || !isAddress(accounts[0])) refuse('the provider named no account');
-    owner = getAddress(accounts[0]);
-  } else {
-    refuse('a provider or walletClient is required to sign the record');
-  }
+  const owner = await recordOwner(opts, opts.owner, refuse);
   const record: DelegationRecord = {
     owner,
     holder,
