@@ -61,6 +61,15 @@ pub async fn handle(
             "envelope action must be 'start' or 'create', got {action:?}"
         )));
     }
+    if super::lifecycle_auth::presented_delegation(&headers)?.is_some()
+        && canonical.nonce.len()
+            > attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
+    {
+        return Err(ApiError::bad_request(format!(
+            "envelope nonce is longer than {} characters",
+            attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
+        )));
+    }
     // A first provision creates a container: only the inference key may
     // ride the owner's env, refused here rather than at the sandbox create.
     if action == "create" {

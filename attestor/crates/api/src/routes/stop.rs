@@ -43,6 +43,15 @@ pub async fn handle(
             canonical.action
         )));
     }
+    if super::lifecycle_auth::presented_delegation(&headers)?.is_some()
+        && canonical.nonce.len()
+            > attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
+    {
+        return Err(ApiError::bad_request(format!(
+            "envelope nonce is longer than {} characters",
+            attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
+        )));
+    }
 
     // The provider stops the sandbox the owner signed for (`resource_id`),
     // while the worker records the deployment's sandbox as stopped and

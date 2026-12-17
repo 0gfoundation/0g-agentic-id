@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 pub const MAX_STORED_RECORDS: usize = 500;
 pub const RECORD_RETENTION_SECS: i64 = 7 * 86_400;
+pub const NONCE_RETENTION_SECS: i64 = 600;
+pub const MAX_ENVELOPE_NONCE_CHARS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordInsert {
@@ -417,6 +419,12 @@ impl DelegationRepo for PostgresDelegationRepo {
     }
 
     async fn remember_envelope_nonce(&self, nonce: &str) -> anyhow::Result<bool> {
+        sqlx::query(
+            "DELETE FROM delegation_envelope_nonces WHERE seen_at < now() - $1::interval",
+        )
+        .bind(format!("{} seconds", NONCE_RETENTION_SECS))
+        .execute(&self.pool)
+        .await?;
         let row = sqlx::query(
             "INSERT INTO delegation_envelope_nonces (nonce) VALUES ($1)
              ON CONFLICT (nonce) DO NOTHING",
@@ -531,7 +539,8 @@ pub fn in_memory() -> Arc<dyn DelegationRepo> {
         rows: Mutex::new(HashMap::new()),
         cutoffs: Mutex::new(HashMap::new()),
         revoke_sessions_watermarks: Mutex::new(HashMap::new()),
-        envelope_nonces: Mutex::new(std::collections::HashSet::new()),
+        envelope_nonces:
+            Mutex::new(std::collections::HashMap::<String, chrono::DateTime<chrono::Utc>>::new()),
     })
 }
 
@@ -539,7 +548,8 @@ struct InMemoryDelegationRepo {
     rows: Mutex<HashMap<(Address, B256), SeenDelegation>>,
     cutoffs: Mutex<HashMap<Address, i64>>,
     revoke_sessions_watermarks: Mutex<HashMap<Address, i64>>,
-    envelope_nonces: Mutex<std::collections::HashSet<String>>,
+    envelope_nonces:
+        Mutex<std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>>,
 }
 
 #[async_trait]
@@ -703,11 +713,12 @@ impl DelegationRepo for InMemoryDelegationRepo {
     }
 
     async fn remember_envelope_nonce(&self, nonce: &str) -> anyhow::Result<bool> {
-        Ok(self
-            .envelope_nonces
-            .lock()
-            .unwrap()
-            .insert(nonce.to_string()))
+        let mut seen = self.envelope_nonces.lock().unwrap();
+        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(NONCE_RETENTION_SECS);
+        seen.retain(|_, at| *at > cutoff);
+        Ok(seen
+            .insert(nonce.to_string(), chrono::Utc::now())
+            .is_none())
     }
 
     async fn is_revoked(
