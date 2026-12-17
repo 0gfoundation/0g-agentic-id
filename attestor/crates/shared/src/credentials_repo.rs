@@ -106,8 +106,17 @@ pub trait CredentialRepo: Send + Sync {
     /// reminders sent for it: the agent changed hands.
     async fn clear(&self, seal_id: SealId) -> anyhow::Result<()>;
     async fn epoch(&self, seal_id: SealId) -> anyhow::Result<i64>;
-    async fn set_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<()>;
-    async fn set_epoch_time(&self, seal_id: SealId, epoch_time: i64) -> anyhow::Result<()>;
+    async fn set_epoch(
+        &self,
+        seal_id: SealId,
+        epoch: i64,
+    ) -> anyhow::Result<()>;
+    async fn set_epoch_time(
+        &self,
+        seal_id: SealId,
+        epoch: i64,
+        epoch_time: i64,
+    ) -> anyhow::Result<()>;
     /// Atomically advance the ownership epoch and discard the previous
     /// owner's set, writebacks, pending count and reminders. Replayed or older
     /// events do nothing, preserving data stored under the current epoch.
@@ -136,7 +145,7 @@ pub async fn epoch_time_backfilled(
         return Ok(0);
     }
     let ts = chain.block_timestamp(epoch as u64).await?;
-    repo.set_epoch_time(seal_id, ts).await?;
+    repo.set_epoch_time(seal_id, epoch, ts).await?;
     Ok(ts)
 }
 
@@ -452,12 +461,16 @@ impl CredentialRepo for PostgresCredentialRepo {
         Ok(())
     }
 
-    async fn set_epoch_time(&self, seal_id: SealId, epoch_time: i64) -> anyhow::Result<()> {
-        sqlx::query("UPDATE credential_epochs SET epoch_time = $2 WHERE seal_id = $1")
-            .bind(seal_id.as_slice())
-            .bind(epoch_time)
-            .execute(&self.pool)
-            .await?;
+    async fn set_epoch_time(&self, seal_id: SealId, epoch: i64, epoch_time: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE credential_epochs SET epoch_time = $3
+             WHERE seal_id = $1 AND epoch = $2 AND epoch_time = 0",
+        )
+        .bind(seal_id.as_slice())
+        .bind(epoch)
+        .bind(epoch_time)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -740,8 +753,14 @@ impl CredentialRepo for InMemoryCredentialRepo {
         Ok(())
     }
 
-    async fn set_epoch_time(&self, seal_id: SealId, epoch_time: i64) -> anyhow::Result<()> {
-        self.inner.lock().unwrap().epoch_times.insert(seal_id, epoch_time);
+    async fn set_epoch_time(&self, seal_id: SealId, epoch: i64, epoch_time: i64) -> anyhow::Result<()> {
+        let mut state = self.inner.lock().unwrap();
+        if state.epochs.get(&seal_id).copied() != Some(epoch)
+            || state.epoch_times.get(&seal_id).copied().unwrap_or(0) != 0
+        {
+            return Ok(());
+        }
+        state.epoch_times.insert(seal_id, epoch_time);
         Ok(())
     }
 
@@ -871,20 +890,18 @@ mod tests {
         let repo = in_memory();
         let seal = B256::from(rand::random::<[u8; 32]>());
         repo.set_epoch(seal, 5).await.unwrap();
-        repo.advance_ownership_epoch(seal, 6, 1_800)
-            .await
-            .unwrap();
-        repo.set_epoch_time(seal, 1_700).await.unwrap();
+        repo.set_epoch_time(seal, 5, 1_700).await.unwrap();
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_700);
+        repo.set_epoch_time(seal, 5, 1_600).await.unwrap();
         assert_eq!(
             repo.epoch_time(seal).await.unwrap(),
-            1_800,
-            "the time the indexer already recorded for the newer transfer stands"
+            1_700,
+            "a backfill never rewrites a time that is already recorded"
         );
-        assert_eq!(
-            repo.epoch(seal).await.unwrap(),
-            6,
-            "the stale backfill writes no epoch"
-        );
+        repo.advance_ownership_epoch(seal, 6, 1_800).await.unwrap();
+        repo.set_epoch_time(seal, 5, 1_700).await.unwrap();
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_800);
+        assert_eq!(repo.epoch(seal).await.unwrap(), 6);
     }
 
     #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
@@ -895,20 +912,18 @@ mod tests {
         let repo = PostgresCredentialRepo::new(pool);
         let seal = B256::from(rand::random::<[u8; 32]>());
         repo.set_epoch(seal, 5).await.unwrap();
-        repo.advance_ownership_epoch(seal, 6, 1_800)
-            .await
-            .unwrap();
-        repo.set_epoch_time(seal, 1_700).await.unwrap();
+        repo.set_epoch_time(seal, 5, 1_700).await.unwrap();
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_700);
+        repo.set_epoch_time(seal, 5, 1_600).await.unwrap();
         assert_eq!(
             repo.epoch_time(seal).await.unwrap(),
-            1_800,
-            "the time the indexer already recorded for the newer transfer stands"
+            1_700,
+            "a backfill never rewrites a time that is already recorded"
         );
-        assert_eq!(
-            repo.epoch(seal).await.unwrap(),
-            6,
-            "the stale backfill writes no epoch"
-        );
+        repo.advance_ownership_epoch(seal, 6, 1_800).await.unwrap();
+        repo.set_epoch_time(seal, 5, 1_700).await.unwrap();
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_800);
+        assert_eq!(repo.epoch(seal).await.unwrap(), 6);
     }
 
     #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]

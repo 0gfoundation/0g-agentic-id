@@ -1153,9 +1153,10 @@ mod start_grant_tests {
         async fn set_epoch_time(
             &self,
             seal_id: attestor_shared::SealId,
+            epoch: i64,
             epoch_time: i64,
         ) -> anyhow::Result<()> {
-            self.inner.set_epoch_time(seal_id, epoch_time).await
+            self.inner.set_epoch_time(seal_id, epoch, epoch_time).await
         }
         async fn current_boot_id(
             &self,
