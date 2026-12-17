@@ -448,10 +448,12 @@ pub async fn handle_pending(
             }
             out
         };
-        state
-            .delegations
-            .record_seen(record, &presented.signature, chrono::Utc::now())
-            .await?;
+        if !rows.is_empty() {
+            state
+                .delegations
+                .record_seen(record, &presented.signature, chrono::Utc::now())
+                .await?;
+        }
         let seals: Vec<SealId> = rows.iter().map(|d| d.seal_id).collect();
         let mut out = Vec::new();
         for p in state.credentials.pending_counts(&seals).await? {

@@ -78,6 +78,32 @@ pub(crate) async fn register(
     let now = now_unix();
     attestor_shared::auth::delegation::check_registration_rules(&record, now)
         .map_err(|r| ApiError::bad_request(format!("record: {r}")))?;
+    if let Some(existing) = state.delegations.get(record.owner, record.id).await? {
+        let row = delegation_states(vec![existing], now).pop().expect("one row");
+        return Ok(Json(serde_json::to_value(row).map_err(|e| {
+            ApiError::internal(format!("serialize delegation row: {e}"))
+        })?));
+    }
+    if state
+        .delegations
+        .stored_count(record.owner)
+        .await?
+        >= MAX_DELEGATION_RECORDS
+    {
+        return Err(ApiError::too_many(
+            "too_many_records",
+            format!("the owner already holds {} records", MAX_DELEGATION_RECORDS),
+        ));
+    }
+    let mut seals: Vec<attestor_shared::SealId> = Vec::new();
+    for agent in &record.agents {
+        let seal_id: attestor_shared::SealId = agent
+            .parse()
+            .map_err(|_| ApiError::bad_request("agents must be 0x-prefixed 32-byte hex"))?;
+        if !seals.contains(&seal_id) {
+            seals.push(seal_id);
+        }
+    }
     if record.agents.is_empty() {
         if state
             .deployments
@@ -90,13 +116,10 @@ pub(crate) async fn register(
             ));
         }
     } else {
-        for agent in &record.agents {
-            let seal_id: attestor_shared::SealId = agent
-                .parse()
-                .map_err(|_| ApiError::bad_request("agents must be 0x-prefixed 32-byte hex"))?;
+        for seal_id in &seals {
             let d = state
                 .deployments
-                .get(seal_id)
+                .get(*seal_id)
                 .await?
                 .ok_or_else(|| ApiError::forbidden("a listed agent is unknown to the attestor"))?;
             match d.agent_id {
@@ -120,26 +143,6 @@ pub(crate) async fn register(
                 None => {}
             }
         }
-    }
-    if let Some(existing) = state.delegations.get(record.owner, record.id).await? {
-        let row = delegation_states(vec![existing], now).pop().expect("one row");
-        return Ok(Json(serde_json::to_value(row).map_err(|e| {
-            ApiError::internal(format!("serialize delegation row: {e}"))
-        })?));
-    }
-    if state
-        .delegations
-        .count_active(record.owner, now)
-        .await?
-        >= MAX_DELEGATION_RECORDS
-    {
-        return Err(ApiError::too_many(
-            "too_many_records",
-            format!(
-                "the owner already holds {} records that are neither expired nor revoked",
-                MAX_DELEGATION_RECORDS
-            ),
-        ));
     }
     let at = chrono::DateTime::<chrono::Utc>::from_timestamp(now, 0)
         .ok_or_else(|| ApiError::internal("now is not a valid timestamp"))?;
@@ -850,6 +853,118 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn an_expired_record_is_refused_at_registration() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let now = Utc::now().timestamp();
+        let expired = DelegationWire {
+            expires_at: now - 1,
+            agents: vec![format!("{:#x}", SealId::repeat_byte(1))],
+            ..record(&owner, &holder, "operator", vec!["status".into()], now - 100, [0x33u8; 32])
+        };
+        let err = register_one(&state, &expired, &delegation_signature(&expired, &owner))
+            .await
+            .err()
+            .expect("an expired record registers nothing");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert!(
+            delegations
+                .list_by_owner(owner.address())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_operators_agent_list_beyond_64_or_with_duplicates_is_refused_at_registration() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let now = Utc::now().timestamp();
+        let mut long = record(&owner, &holder, "operator", vec!["status".into()], now, [0x34u8; 32]);
+        long.agents = (0..65)
+            .map(|n| format!("{:#x}", B256::from([n; 32])))
+            .collect();
+        let err = register_one(&state, &long, &delegation_signature(&long, &owner))
+            .await
+            .err()
+            .expect("65 agents register nothing");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        let mut duplicated = record(
+            &owner,
+            &holder,
+            "operator",
+            vec!["status".into()],
+            now,
+            [0x35u8; 32],
+        );
+        duplicated.agents = vec![
+            format!("{:#x}", SealId::repeat_byte(1)),
+            format!("{:#x}", SealId::repeat_byte(1)),
+        ];
+        let err = register_one(&state, &duplicated, &delegation_signature(&duplicated, &owner))
+            .await
+            .err()
+            .expect("a duplicated agent registers nothing");
+        assert_eq!(
+            err.status,
+            axum::http::StatusCode::BAD_REQUEST,
+            "the duplicate is refused before the agent list is resolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_500_cap_counts_every_stored_row_expired_and_revoked_included() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let now = Utc::now().timestamp();
+        for n in 0..MAX_DELEGATION_RECORDS {
+            let row = record(
+                &owner,
+                &holder,
+                "session",
+                vec!["status".into()],
+                now,
+                [(n % 256) as u8; 32],
+            );
+            let mut id = row.id;
+            id[0] = (n >> 8) as u8;
+            id[1] = (n & 0xff) as u8;
+            let row = DelegationWire { id, ..row };
+            delegations
+                .record_seen(&row, &delegation_signature(&row, &owner), Utc::now())
+                .await
+                .unwrap();
+            if n % 2 == 0 {
+                delegations
+                    .revoke(row.id, owner.address(), Utc::now())
+                    .await
+                    .unwrap();
+            }
+        }
+        let one_too_many = DelegationWire {
+            id: B256::repeat_byte(0x98),
+            ..record(&owner, &holder, "session", vec!["status".into()], now, [0x98u8; 32])
+        };
+        let err = register_one(
+            &state,
+            &one_too_many,
+            &delegation_signature(&one_too_many, &owner),
+        )
+        .await
+        .err()
+        .expect("250 revoked rows still count toward the cap");
+        assert_eq!(err.status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code, "too_many_records");
     }
 
     #[tokio::test]

@@ -86,7 +86,7 @@ pub trait DelegationRepo: Send + Sync {
     async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()>;
     async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>>;
     async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()>;
-    async fn count_active(&self, owner: Address, now: i64) -> anyhow::Result<usize>;
+    async fn stored_count(&self, owner: Address) -> anyhow::Result<usize>;
     async fn is_revoked(
         &self,
         owner: Address,
@@ -306,14 +306,11 @@ impl DelegationRepo for PostgresDelegationRepo {
         Ok(())
     }
 
-    async fn count_active(&self, owner: Address, now: i64) -> anyhow::Result<usize> {
+    async fn stored_count(&self, owner: Address) -> anyhow::Result<usize> {
         let count = sqlx::query_scalar::<_, i64>(
-            "SELECT COUNT(*) FROM delegation_records
-             WHERE owner = $1 AND NOT revoked
-               AND (expires_at = 0 OR expires_at > $2)",
+            "SELECT COUNT(*) FROM delegation_records WHERE owner = $1",
         )
         .bind(format!("{:#x}", owner))
-        .bind(now)
         .fetch_one(&self.pool)
         .await?;
         Ok(usize::try_from(count).unwrap_or(0))
@@ -554,15 +551,13 @@ impl DelegationRepo for InMemoryDelegationRepo {
         Ok(())
     }
 
-    async fn count_active(&self, owner: Address, now: i64) -> anyhow::Result<usize> {
+    async fn stored_count(&self, owner: Address) -> anyhow::Result<usize> {
         Ok(self
             .rows
             .lock()
             .unwrap()
             .values()
-            .filter(|row| {
-                row.owner == owner && !row.revoked && (row.expires_at == 0 || row.expires_at > now)
-            })
+            .filter(|row| row.owner == owner)
             .count())
     }
 

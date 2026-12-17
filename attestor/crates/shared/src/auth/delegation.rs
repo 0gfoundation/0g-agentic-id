@@ -574,6 +574,9 @@ pub fn check_delegation_rules(
 }
 
 pub fn check_registration_rules(record: &DelegationWire, now: i64) -> Result<(), DelegationRefusal> {
+    if record.agents.len() > 64 || record.agents.iter().collect::<std::collections::BTreeSet<_>>().len() != record.agents.len() {
+        return Err(DelegationRefusal::MalformedRecord);
+    }
     if record.kind != KIND_SESSION && record.kind != KIND_OPERATOR {
         return Err(DelegationRefusal::UnknownKind);
     }
@@ -616,6 +619,9 @@ pub fn check_registration_rules(record: &DelegationWire, now: i64) -> Result<(),
     }
     if record.issued_at > now.saturating_add(ISSUED_AT_MAX_FUTURE_SECONDS) {
         return Err(DelegationRefusal::IssuedInFuture);
+    }
+    if record.expires_at != 0 && record.expires_at <= now {
+        return Err(DelegationRefusal::Expired);
     }
     Ok(())
 }

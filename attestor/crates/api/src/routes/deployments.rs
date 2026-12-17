@@ -283,10 +283,12 @@ async fn delegation_scoped_rows(
             })
             .collect()
     };
-    state
-        .delegations
-        .record_seen(record, &presented.signature, chrono::Utc::now())
-        .await?;
+    if !in_scope.is_empty() {
+        state
+            .delegations
+            .record_seen(record, &presented.signature, chrono::Utc::now())
+            .await?;
+    }
     Ok(in_scope)
 }
 
@@ -677,6 +679,31 @@ mod tests {
             .err()
             .expect("a logged signature cannot be replayed forever");
             assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        }
+
+        #[tokio::test]
+        async fn a_self_signed_record_of_an_owner_without_deployments_is_never_stored() {
+            let (state, _) = state();
+            let recordless_owner = PrivateKeySigner::random();
+            let holder = PrivateKeySigner::random();
+            let rec = record(&recordless_owner, &holder, "session");
+            let out = list_with(
+                &state,
+                &recordless_owner,
+                auth_headers(&holder, &recordless_owner, Utc::now().timestamp(), &rec),
+            )
+            .await
+            .expect("the listing answers with the owner's (empty) rows");
+            assert_eq!(out.as_array().unwrap().len(), 0);
+            assert!(
+                state
+                    .delegations
+                    .get(recordless_owner.address(), rec.id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "presenting a record on a route of an owner without deployments stores nothing"
+            );
         }
 
         #[tokio::test]
