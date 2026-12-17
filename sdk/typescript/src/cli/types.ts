@@ -20,6 +20,9 @@ export interface CommandContext {
     mine: boolean;
     /** `list --phase <p>` — client-side phase filter. */
     phase?: string;
+    agents?: string;
+    permissions?: string;
+    expires?: string;
   };
 }
 

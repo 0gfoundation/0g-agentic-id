@@ -1745,6 +1745,7 @@ export class AdminApi {
 /** The AgentDNA SDK entry point, exported as `AgentDNA` (`AgenticID` is the
  *  legacy alias). */
 export interface DelegationsApi {
+  domain(): { chainId: number; contract: Address };
   register(record: DelegationRecord, signature: Hex): Promise<ListedDelegation>;
   list(owner?: Address): Promise<ListedDelegation[]>;
   revoked(since?: number): Promise<Hash[]>;
@@ -1780,6 +1781,7 @@ export class AgenticID {
     this.infra = new SandboxClient(ctx);
     this.admin = new AdminApi(this.attestor);
     this.delegations = {
+      domain: () => ({ chainId: this.ctx.chain.id, contract: this.ctx.addresses.agenticID }),
       register: (record, signature) => this.attestor.registerDelegation(record, signature),
       list: (owner) => this.attestor.listDelegationRecords(owner),
       revoked: (since) => this.attestor.revokedDelegationRecords(undefined, since),
