@@ -211,7 +211,8 @@ the methods `GET`, `POST`, `PUT` and `DELETE`, and the headers the SDK sends
 `X-Delegation-Signature`, `X-Agentic-Client`, `Content-Type`), and preflights
 for the routes above are answered. Credentials
 are never allowed and nothing is read from cookies. `GET /config` publishes
-the list as `console_origins` so sealed can adopt the same allow-list (PR 3).
+the list as `console_origins`. It is the attestor's own allow-list: sealed
+does not adopt it.
 
 ## Browser login and the wire (SDK side, PR 4 of the design)
 

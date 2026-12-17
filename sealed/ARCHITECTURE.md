@@ -858,15 +858,13 @@ record-signed request and a record bearer answer 503
 that may be out of date; the next successful pull lifts it, and the owner's
 own signature and bearer are never affected.
 
-Browser origins the attestor's `GET /config` lists as `console_origins` get a
-CORS answer on `/_seal/*`, `/hello` and the framework-declared routes —
-`Access-Control-Allow-Origin` with that origin, a direct preflight answering
-`GET, POST, PUT, PATCH, DELETE, OPTIONS` and every header the console and SDK
-send (`Authorization`, `Content-Type`, `X-Auth-Message`, `X-Auth-Signature`,
-`X-Delegation-Record`, `X-Delegation-Signature`, `X-Client-Instance`,
-`X-Client-Address`, `x-agentic-client`); never `Allow-Credentials`, nothing in
-cookies, and an empty list, like an unlisted origin, answers without CORS
-headers.
+The sandbox's preview proxy answers CORS: it sits in front of sealed's `:8080`
+and answers every origin and every preflight. sealed adds only
+`Access-Control-Expose-Headers: X-Agent-Proof`, which the proxy does not
+expose; it sets no `Access-Control-Allow-*` header, answers no preflight
+itself and never relays an upstream's `Access-Control-Allow-Origin`, so the
+proxy's answer is the only one. `console_origins` in the attestor's
+`GET /config` is the attestor's own allow-list; sealed does not read the list.
 
 Exactly three surfaces are proof-signed: `/hello`, `/_seal/auth` and the
 agent-registered `/api/*` services — and only when `VERIFIED_FEEDBACK_ADDR`

@@ -717,14 +717,11 @@ sealed 的状态目录里，重启不丢。应答里的 `as_of` 是 attestor 读
 `{"code":"revocations_stale"}`，而不是对照可能过期的撤销数据去校验；下一次成功
 抓取后恢复。owner 自己的签名和 bearer 不受影响。
 
-attestor `GET /config` 里 `console_origins` 列出的
-浏览器源在 `/_seal/*`、`/hello` 与框架声明的路由上得到 CORS 应答——
-`Access-Control-Allow-Origin` 回该源、预检直接作答，方法覆盖
-`GET, POST, PUT, PATCH, DELETE, OPTIONS`，头覆盖控制台与 SDK 会发的全部
-（`Authorization`、`Content-Type`、`X-Auth-Message`、`X-Auth-Signature`、
-`X-Delegation-Record`、`X-Delegation-Signature`、`X-Client-Instance`、
-`X-Client-Address`、`x-agentic-client`）；永不
-`Allow-Credentials`、不经 cookie，空列表与未列出的源一样不带 CORS 头。
+CORS 由沙箱的预览代理应答：它在 sealed 的 `:8080` 前面，对每个来源、每个预检
+都作答。sealed 只添加 `Access-Control-Expose-Headers: X-Agent-Proof`（代理不暴露
+这个头），不设置任何 `Access-Control-Allow-*` 头，不自行应答预检，也不转发上游的
+`Access-Control-Allow-Origin`，所以只有代理的那一份应答。attestor `GET /config`
+里的 `console_origins` 是 attestor 自己的允许清单，sealed 不读取该列表。
 
 带 proof 签名的只有三处:`/hello`、`/_seal/auth` 和 agent 注册的 `/api/*`
 服务——而且只在 `VERIFIED_FEEDBACK_ADDR` 可用且锚定(它的 `getIdentityRegistry()`

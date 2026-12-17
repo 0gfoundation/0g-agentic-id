@@ -181,8 +181,8 @@ attestor 状态一样存在自己的表里。`GET /delegations?owner=0x…`
 发送的头（`X-Auth-Message`、`X-Auth-Signature`、`X-Delegation-Record`、
 `X-Delegation-Signature`、`X-Agentic-Client`、`Content-Type`），并对上述路由的
 预检作出应答。永不允许 Credentials，
-不从 Cookie 读取任何东西。`GET /config` 以 `console_origins` 公布该列表，
-供 sealed 采用同一允许清单（PR 3）。
+不从 Cookie 读取任何东西。`GET /config` 以 `console_origins` 公布该列表。
+它是 attestor 自己的允许清单，sealed 不采用。
 
 ## 浏览器登录与传输（SDK 侧，设计的第 4 个 PR）
 
