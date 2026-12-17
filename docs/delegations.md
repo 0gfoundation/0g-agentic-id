@@ -176,10 +176,11 @@ The messages are EIP-191 with a 300-second window: `0GDelegations:<owner>:<ts>`
 
 `ATTESTOR_CONSOLE_ORIGINS` lists the console origins the attestor answers
 cross-origin (comma-separated, default empty = no CORS headers, as before).
-An allowed origin gets `Access-Control-Allow-Origin` with exactly that origin
-and the headers the signed requests need (`X-Auth-Message`,
-`X-Auth-Signature`, `X-Delegation-Record`, `X-Delegation-Signature`,
-`Content-Type`), and preflights for the routes above are answered. Credentials
+An allowed origin gets `Access-Control-Allow-Origin` with exactly that origin,
+the methods `GET`, `POST`, `PUT` and `DELETE`, and the headers the SDK sends
+(`X-Auth-Message`, `X-Auth-Signature`, `X-Delegation-Record`,
+`X-Delegation-Signature`, `X-Agentic-Client`, `Content-Type`), and preflights
+for the routes above are answered. Credentials
 are never allowed and nothing is read from cookies. `GET /config` publishes
 the list as `console_origins` so sealed can adopt the same allow-list (PR 3).
 

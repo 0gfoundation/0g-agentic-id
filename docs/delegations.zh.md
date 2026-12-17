@@ -152,9 +152,10 @@ attestor 状态一样存在自己的表里。`GET /delegations?owner=0x…`
 
 `ATTESTOR_CONSOLE_ORIGINS` 列出 attestor 允许跨域应答的 console 来源
 （逗号分隔，默认空 = 与从前一样没有 CORS 头）。被允许的来源获得仅含该来源的
-`Access-Control-Allow-Origin`，以及签名请求所需的头（`X-Auth-Message`、
-`X-Auth-Signature`、`X-Delegation-Record`、`X-Delegation-Signature`、
-`Content-Type`），并对上述路由的预检作出应答。永不允许 Credentials，
+`Access-Control-Allow-Origin`，方法 `GET`、`POST`、`PUT`、`DELETE`，以及 SDK
+发送的头（`X-Auth-Message`、`X-Auth-Signature`、`X-Delegation-Record`、
+`X-Delegation-Signature`、`X-Agentic-Client`、`Content-Type`），并对上述路由的
+预检作出应答。永不允许 Credentials，
 不从 Cookie 读取任何东西。`GET /config` 以 `console_origins` 公布该列表，
 供 sealed 采用同一允许清单（PR 3）。
 
