@@ -866,6 +866,51 @@ mod tests {
             .unwrap());
     }
 
+    #[tokio::test]
+    async fn a_stale_epoch_time_backfill_never_overwrites_a_newer_transfer() {
+        let repo = in_memory();
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        repo.set_epoch(seal, 5).await.unwrap();
+        repo.advance_ownership_epoch(seal, 6, 1_800)
+            .await
+            .unwrap();
+        repo.set_epoch_time(seal, 1_700).await.unwrap();
+        assert_eq!(
+            repo.epoch_time(seal).await.unwrap(),
+            1_800,
+            "the time the indexer already recorded for the newer transfer stands"
+        );
+        assert_eq!(
+            repo.epoch(seal).await.unwrap(),
+            6,
+            "the stale backfill writes no epoch"
+        );
+    }
+
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
+    async fn a_stale_epoch_time_backfill_never_overwrites_a_newer_transfer_on_postgres() {
+        let url = test_database_url();
+        let pool = connect(&url).await.unwrap();
+        let repo = PostgresCredentialRepo::new(pool);
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        repo.set_epoch(seal, 5).await.unwrap();
+        repo.advance_ownership_epoch(seal, 6, 1_800)
+            .await
+            .unwrap();
+        repo.set_epoch_time(seal, 1_700).await.unwrap();
+        assert_eq!(
+            repo.epoch_time(seal).await.unwrap(),
+            1_800,
+            "the time the indexer already recorded for the newer transfer stands"
+        );
+        assert_eq!(
+            repo.epoch(seal).await.unwrap(),
+            6,
+            "the stale backfill writes no epoch"
+        );
+    }
+
     #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
     #[tokio::test]
     async fn schema_runs_idempotently_on_both_starting_shapes() {
