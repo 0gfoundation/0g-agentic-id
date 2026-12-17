@@ -697,6 +697,27 @@ owner、且授权未过期（`expires_at`）时有效；转移后容器对 opera
 关闭。v1 授权（start、stop、recreate）在这里打不开任何路由；没有权限覆盖的 tag
 只属于 owner。sealed 的公开日志会记下 operator 的请求，每个 tag 每 5 分钟最多一条。
 
+**委托记录（delegation record）。** owner 路由也接受持有者签名的请求：
+`X-Delegation-Record`（记录 JSON 线格式的 base64）与 `X-Delegation-Signature`
+（owner 对该记录的 EIP-712 签名），持有者照 owner 的格式签同一个
+`X-Auth-Message`。每个请求（而非启动时一次性）用 `delegation.Check` 对照链上
+实时 owner、记录自身的规则（session 预设、有效期、覆盖的 agent）与撤销状态校验，
+且只对共享表 `sealed_tags` 列出的 tag 生效；表外的 tag 永不接受记录，资金与所有权
+只能由 owner 亲自签名。在记录之下通过 `/_seal/auth` 取得的 bearer 是为该持有者新铸
+的，绑定记录 id、随记录过期，并在每个框架路由上对照链上实时 owner 复查：转移后立即
+失效，撤销最迟在一次心跳（5 分钟）加一次抓取内生效，新铸 bearer 时会把表中过期与
+已撤销的条目清掉。状态心跳同时抓取 attestor 的
+`GET /delegations/revoked?owner=<owner>&since=<上次抓取>`（撤销的记录 id 与该 owner
+的 session 截止时间；`issued_at` 早于截止时间的 session 记录被拒），并保存在
+sealed 的状态目录里，重启不丢。attestor `GET /config` 里 `console_origins` 列出的
+浏览器源在 `/_seal/*`、`/hello` 与框架声明的路由上得到 CORS 应答——
+`Access-Control-Allow-Origin` 回该源、预检直接作答，方法覆盖
+`GET, POST, PUT, PATCH, DELETE, OPTIONS`，头覆盖控制台与 SDK 会发的全部
+（`Authorization`、`Content-Type`、`X-Auth-Message`、`X-Auth-Signature`、
+`X-Delegation-Record`、`X-Delegation-Signature`、`X-Client-Instance`、
+`X-Client-Address`、`x-agentic-client`）；永不
+`Allow-Credentials`、不经 cookie，空列表与未列出的源一样保持今天无 CORS 的行为。
+
 带 proof 签名的只有三处:`/hello`、`/_seal/auth` 和 agent 注册的 `/api/*`
 服务——而且只在 `VERIFIED_FEEDBACK_ADDR` 可用且锚定(它的 `getIdentityRegistry()`
 就是 `AGENTIC_ID_ADDR`,链连上后检查一次)、且 agent 有链上身份时。framework

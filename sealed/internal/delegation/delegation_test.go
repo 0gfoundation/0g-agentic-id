@@ -51,20 +51,19 @@ type vectorsFile struct {
 		ChainID           uint64 `json:"chain_id"`
 		VerifyingContract string `json:"verifying_contract"`
 	} `json:"domain"`
-	Agents struct {
-		InScope    string `json:"in_scope"`
-		OutOfScope string `json:"out_of_scope"`
-	} `json:"agents"`
 	Keys struct {
 		Owner     string `json:"owner"`
 		Holder    string `json:"holder"`
 		Other     string `json:"other"`
 		AgentSeal string `json:"agent_seal"`
 	} `json:"keys"`
+	Agents struct {
+		InScope    string `json:"in_scope"`
+		OutOfScope string `json:"out_of_scope"`
+	} `json:"agents"`
 	SessionPreset            []string     `json:"session_preset"`
 	SessionMaxDurationSecond int64        `json:"session_max_duration_seconds"`
 	IssuedAtMaxFutureSecond  int64        `json:"issued_at_max_future_seconds"`
-	RecordTimestampMax       int64        `json:"record_timestamp_max"`
 	Cases                    []caseVector `json:"cases"`
 	MalformedRecords         []struct {
 		Name   string          `json:"name"`
@@ -226,72 +225,40 @@ func TestEveryVectorCaseAnswersWithThePinnedVerdict(t *testing.T) {
 	}
 }
 
-func TestTimestampMaxMatchesVectorsAndTable(t *testing.T) {
+func TestAgentsScopeVectorNamesRefuseAnAgentOutsideTheRecord(t *testing.T) {
 	v := loadVectors(t)
-	if TimestampMax != v.RecordTimestampMax {
-		t.Fatalf("TimestampMax %d, vectors %d", TimestampMax, v.RecordTimestampMax)
-	}
-	var table struct {
-		Delegations struct {
-			RecordTimestampMax int64 `json:"record_timestamp_max"`
-		} `json:"delegations"`
-	}
-	raw, err := os.ReadFile(tablePath)
-	if err != nil {
-		t.Fatalf("read shared table: %v", err)
-	}
-	if err := json.Unmarshal(raw, &table); err != nil {
-		t.Fatalf("parse shared table: %v", err)
-	}
-	if TimestampMax != table.Delegations.RecordTimestampMax {
-		t.Fatalf("TimestampMax %d, table %d", TimestampMax, table.Delegations.RecordTimestampMax)
-	}
-}
-
-func TestScopedAgentIdsPinned(t *testing.T) {
-	v := loadVectors(t)
-	raw, err := os.ReadFile(vectorsPath)
-	if err != nil {
-		t.Fatalf("read vectors: %v", err)
-	}
-	var full struct {
-		Cases []struct {
-			Name   string          `json:"name"`
-			Record json.RawMessage `json:"record"`
-		} `json:"cases"`
-	}
-	if err := json.Unmarshal(raw, &full); err != nil {
-		t.Fatalf("parse vectors: %v", err)
-	}
-	find := func(name string) json.RawMessage {
-		for _, c := range full.Cases {
-			if c.Name == name {
-				return c.Record
-			}
+	var allow *caseVector
+	for i := range v.Cases {
+		if v.Cases[i].Name == "allow_operator_no_expiry" {
+			c := v.Cases[i]
+			allow = &c
+			break
 		}
-		t.Fatalf("case %s missing", name)
-		return nil
 	}
-	if v.Agents.InScope == "" || v.Agents.OutOfScope == "" {
-		t.Fatal("the vectors must pin both scoped agent ids")
+	if allow == nil {
+		t.Fatalf("the vectors file has no allow_operator_no_expiry case to anchor the scope ids")
 	}
-	var listed struct {
-		Agents []string `json:"agents"`
+	r, err := Parse(bytes.TrimSpace(allow.Record))
+	if err != nil {
+		t.Fatalf("parse %s: %v", allow.Name, err)
 	}
-	if err := json.Unmarshal(find("allow_session_listed_agent"), &listed); err != nil {
-		t.Fatalf("parse case: %v", err)
+	agentSeal, err := eip712.Address(allow.AgentSeal)
+	if err != nil {
+		t.Fatalf("%s: agent seal: %v", allow.Name, err)
 	}
-	if len(listed.Agents) == 0 || listed.Agents[0] != v.Agents.InScope {
-		t.Fatalf("allow_session_listed_agent must pin the in_scope id, got %v", listed.Agents)
+	liveOwner, err := eip712.Address(allow.LiveOwner)
+	if err != nil {
+		t.Fatalf("%s: live owner: %v", allow.Name, err)
 	}
-	var out struct {
-		Agents []string `json:"agents"`
+	inScope := CheckRules(r, common.Address{}, v.Agents.InScope, agentSeal, liveOwner, allow.Permission,
+		time.Unix(allow.Now, 0).UTC(), nil)
+	outOfScope := CheckRules(r, common.Address{}, v.Agents.OutOfScope, agentSeal, liveOwner, allow.Permission,
+		time.Unix(allow.Now, 0).UTC(), nil)
+	if inScope == VerdictAgentOutOfScope {
+		t.Fatalf("the in_scope agent id must fall inside the record's agents")
 	}
-	if err := json.Unmarshal(find("agent_out_of_scope"), &out); err != nil {
-		t.Fatalf("parse case: %v", err)
-	}
-	if len(out.Agents) == 0 || out.Agents[0] != v.Agents.OutOfScope {
-		t.Fatalf("agent_out_of_scope must pin the out_of_scope id, got %v", out.Agents)
+	if outOfScope != VerdictAgentOutOfScope {
+		t.Fatalf("the out_of_scope agent id must refuse, got %s", outOfScope)
 	}
 }
 

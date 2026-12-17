@@ -14,7 +14,7 @@ owner 把第三方凭据（API key、token、refresh token、签名密钥、MCP 
 | sealed | 值，在内存中 |
 | 框架 / agent | 名字、域名、位置、占位符；只有交出后才看到值 |
 
-**持有人。** 给 agent 提供密钥的每一方都是一个*持有人*，各有一份自己的凭据集：owner，以及 operator 授权列出 `credentials` 时 owner 的运行 operator（`attestor/OPERATORS.zh.md`）。持有人只签自己的凭据集，只能操作自己的条目：下文说 owner 对条目做的事（登录、断开、对申请的决定），operator 对自己的条目也同样能做，并且只有条目的持有人能做。agent 同样使用 owner 和 operator 的条目；两份凭据集里有同名条目时，以 owner 的为准，operator 的那条跳过。网页登录只属于 owner：agent 只有一个浏览器，在它的待命页上登录等于把整个浏览器交出去，所以 operator 凭据集里的网页登录会被跳过。operator 的换 token 请求得到的派生条目只用默认名字（`derived:<条目>.<字段>`，模板另起名字的条目会被跳过）；派生名字与 owner 的相同时，以 owner 的为准。条目只能引用同一持有人的条目（换 token 请求里的 `{cred:<名字>}` 和 `basic_auth`、登录条目的 `client_secret_entry`、签名器的 `session_token_entry`）：其他持有人的条目在这些地方视为不存在。
+**持有人。** 给 agent 提供密钥的每一方都是一个*持有人*，各有一份自己的凭据集：owner，operator 授权列出 `credentials` 时 owner 的运行 operator（`attestor/OPERATORS.zh.md`），以及 `session` 委托记录的持有者——它以该记录签名请求，读取的是 owner 的那份凭据集（`session` 记录即以 owner 身份行事；见 [ARCHITECTURE.zh.md](ARCHITECTURE.zh.md) §7 与 `docs/delegations.zh.md`）。持有人只签自己的凭据集，只能操作自己的条目：下文说 owner 对条目做的事（登录、断开、对申请的决定），operator 对自己的条目也同样能做，并且只有条目的持有人能做。agent 同样使用 owner 和 operator 的条目；两份凭据集里有同名条目时，以 owner 的为准，operator 的那条跳过。网页登录只属于 owner：agent 只有一个浏览器，在它的待命页上登录等于把整个浏览器交出去，所以 operator 凭据集里的网页登录会被跳过。operator 的换 token 请求得到的派生条目只用默认名字（`derived:<条目>.<字段>`，模板另起名字的条目会被跳过）；派生名字与 owner 的相同时，以 owner 的为准。条目只能引用同一持有人的条目（换 token 请求里的 `{cred:<名字>}` 和 `basic_auth`、登录条目的 `client_secret_entry`、签名器的 `session_token_entry`）：其他持有人的条目在这些地方视为不存在。
 
 ## 条目与签名凭据集
 
