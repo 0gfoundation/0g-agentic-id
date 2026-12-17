@@ -61,9 +61,6 @@ pub async fn handle(
         &headers,
     )
     .await?;
-    if super::lifecycle_auth::presented_delegation(&headers)?.is_some() {
-        super::lifecycle_auth::check_sandbox_grant(&state, &principal, "stop").await?;
-    }
 
     state
         .jobs
@@ -439,7 +436,7 @@ mod stop_delegation_tests {
         let base = make_setup();
         let owner = key(&OWNER_PRIV);
         let holder = key(&HOLDER_PRIV);
-        let (s, _double) = with_grant(base, owner.address());
+        let s = base;
         let rec = record(
             owner.address(),
             holder.address(),
@@ -468,7 +465,7 @@ mod stop_delegation_tests {
     }
 
     #[tokio::test]
-    async fn an_operator_record_is_refused_on_a_lifecycle_route() {
+    async fn an_operator_record_holder_stops_the_owner_s_agent() {
         let s = make_setup();
         let owner = key(&OWNER_PRIV);
         let holder = key(&OTHER_HOLDER_PRIV);
@@ -482,12 +479,11 @@ mod stop_delegation_tests {
         let headers = delegation_headers(&rec, &owner);
         let mut req = signed_req(s.seal_id, &OTHER_HOLDER_PRIV, "stop");
         req.owner = owner.address();
-        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+        let (status, _) = handle(axum::extract::State(s.state.clone()), headers, Json(req))
             .await
-            .err()
-            .expect("operator-kind records are not accepted on lifecycle routes");
-        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+            .expect("an operator record with stop stops the agent");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -583,50 +579,15 @@ mod stop_grant_tests {
     const OPERATOR_KEY: [u8; 32] = [0x22; 32];
 
     #[tokio::test]
-    async fn a_session_record_stop_without_the_grant_is_409_and_queues_nothing() {
+    async fn a_record_stop_needs_no_sandbox_grant() {
         let base = make_setup();
         let mut state = base.state.clone();
-        state.sandbox = Arc::new(ConfigurableSandbox::new());
-        state.sandbox_grantee = Some(admin_hex());
-        let s = Setup {
-            state,
-            jobs: base.jobs.clone(),
-            seal_id: base.seal_id,
-        };
-        let owner = key(&OWNER_PRIV);
-        let holder = key(&HOLDER_PRIV);
-        let rec = record(owner.address(), holder.address(), "session", vec![], preset());
-        let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
-        req.owner = owner.address();
-        let err = handle(
-            axum::extract::State(s.state.clone()),
-            headers,
-            Json(req),
-        )
-        .await
-        .err()
-        .expect("no grant, no stop");
-        assert_eq!(err.status, StatusCode::CONFLICT);
-        assert!(
-            err.message.starts_with("sandbox_grant_missing: "),
-            "{}",
-            err.message
-        );
-        assert!(err.message.contains("stop"), "{}", err.message);
-        assert!(s.jobs.submitted.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_grant_check_outage_on_stop_is_503() {
-        let base = make_setup();
         let double = Arc::new(ConfigurableSandbox::new());
         double
             .grant_lookup_fails
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut state = base.state.clone();
-        state.sandbox = double;
-        state.sandbox_grantee = Some(admin_hex());
+        state.sandbox = double.clone();
+        state.sandbox_grantee = None;
         let s = Setup {
             state,
             jobs: base.jobs.clone(),
@@ -638,22 +599,20 @@ mod stop_grant_tests {
         let headers = delegation_headers(&rec, &owner);
         let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
         req.owner = owner.address();
-        let err = handle(
+        let (status, _) = handle(
             axum::extract::State(s.state.clone()),
             headers,
             Json(req),
         )
         .await
-        .err()
-        .expect("the check must fail closed");
-        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        .expect("the app identity stops without a grant; no grant lookup happens");
+        assert_eq!(status, StatusCode::ACCEPTED);
         assert!(
-            err.message.contains("sandbox grant check unavailable"),
-            "{}",
-            err.message
+            double.calls.lock().unwrap().is_empty(),
+            "no provider call is made at the route; the worker calls the app identity"
         );
-        assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
+
 
     #[tokio::test]
     async fn an_operator_stop_does_no_grant_lookup() {

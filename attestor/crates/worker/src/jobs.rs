@@ -1047,18 +1047,6 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 None => ctx.sandbox.stop(seal_id, &sandbox_envelope).await,
             };
             if let Err(e) = stopped {
-                if presented.is_some()
-                    && e.downcast_ref::<SandboxError>()
-                        .is_some_and(|se| matches!(se.status, Some(401 | 403)))
-                {
-                    ctx.events
-                        .publish(WsEvent::ContainerWarning {
-                            seal_id,
-                            reason: "sandbox_grant_missing".into(),
-                        })
-                        .await?;
-                    return Ok(());
-                }
                 let msg = e.to_string();
                 let already_stopped = msg.contains("not started")
                     || msg.contains("already stopped")
@@ -9103,6 +9091,19 @@ mod tests {
         }
     }
 
+    fn operator_record(owner: Address, holder: Address, permissions: Vec<&str>) -> DelegationWire {
+        DelegationWire {
+            owner,
+            holder,
+            kind: "operator".into(),
+            agents: vec![format!("{:#x}", dummy_seal())],
+            permissions: permissions.into_iter().map(str::to_string).collect(),
+            expires_at: 0,
+            issued_at: Utc::now().timestamp() - 1,
+            id: B256::repeat_byte(0xef),
+        }
+    }
+
     fn owner_signature(record: &DelegationWire, chain_id: u64, contract: Address) -> Vec<u8> {
         use alloy::signers::{local::PrivateKeySigner, SignerSync};
         let owner = PrivateKeySigner::from_bytes(&B256::from(SESSION_OWNER_KEY)).unwrap();
@@ -9156,6 +9157,35 @@ mod tests {
         drop(calls);
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(matches!(d.container_stage, StageStatus::Stopped { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_operator_record_holder_stops_as_the_app_identity() {
+        let (t, owner, holder) = session_fixture().await;
+        let seal = dummy_seal();
+        let record = operator_record(owner, holder, vec!["stop"]);
+        t.ctx
+            .delegations
+            .record_seen(
+                &record,
+                &owner_signature(&record, t.ctx.cfg.chain_id, t.ctx.cfg.agentic_id_addr),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        set_provider_state(&t, Some("running"), Some("running"));
+        run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: holder_stop_envelope(&t, "sb-worker-1"),
+            },
+        )
+        .await
+        .expect("an operator record with stop stops the agent as the app identity");
+        assert!(t.sandbox.app_stop_calls.load(Ordering::SeqCst) >= 1);
+        let calls = t.sandbox.calls.lock().unwrap();
+        assert!(calls.iter().any(|c| c.method == "stop_as_app" && c.app_identity));
     }
 
     #[tokio::test]
@@ -9255,6 +9285,26 @@ mod sandbox_grant_tests {
             .iter()
             .filter(|e| matches!(e, WsEvent::ContainerWarning { reason, .. } if reason == "sandbox_grant_missing"))
             .count()
+    }
+
+    #[tokio::test]
+    async fn an_operator_record_holder_starts_as_the_app_identity() {
+        let (t, owner, holder) = session_fixture().await;
+        let seal = dummy_seal();
+        seed_session_start_state(&t, seal, owner).await;
+        let record = operator_record(owner, holder, vec!["start"]);
+        record_seen(&t, &record).await;
+        set_provider_state(&t, Some("stopped"), Some("stopped"));
+        run(
+            &t.ctx,
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: holder_start_envelope(&t, "sb-worker-1"),
+            },
+        )
+        .await
+        .expect("an operator record with start resumes the agent as the app identity");
+        assert_eq!(t.sandbox.app_start_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -9392,7 +9442,7 @@ mod sandbox_grant_tests {
     }
 
     #[tokio::test]
-    async fn an_app_stop_refused_with_403_leaves_the_stage_and_warns_once() {
+    async fn an_app_stop_refused_with_403_fails_the_stop_without_a_grant_warning() {
         let (t, owner, holder) = session_fixture().await;
         let seal = dummy_seal();
         let record = session_record(owner, holder);
@@ -9405,7 +9455,7 @@ mod sandbox_grant_tests {
         t.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
         *t.sandbox.fail_status.lock().unwrap() = Some(403);
         *t.sandbox.fail_msg.lock().unwrap() = Some("forbidden".into());
-        run(
+        let err = run(
             &t.ctx,
             JobPayload::SandboxStop {
                 seal_id: seal,
@@ -9413,14 +9463,10 @@ mod sandbox_grant_tests {
             },
         )
         .await
-        .expect("a revoked grant does not flip the stage");
-        let d = t.deployments.get(seal).await.unwrap().unwrap();
-        assert!(
-            matches!(d.container_stage, StageStatus::Confirmed { .. }),
-            "{:?}",
-            d.container_stage
-        );
-        assert_eq!(grant_warnings(&t), 1);
+        .err()
+        .expect("the app identity is admin for /stop; a 403 is a real failure");
+        assert!(err.to_string().contains("forbidden"));
+        assert_eq!(grant_warnings(&t), 0);
     }
 }
 }

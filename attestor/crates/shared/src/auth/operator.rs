@@ -6,7 +6,7 @@
 
 use super::delegation::{
     check_delegation_rules, from_operator_directive, verify_delegation_signature,
-    DelegationRefusal, PresentedDelegation, KIND_SESSION,
+    DelegationRefusal, PresentedDelegation,
 };
 use super::delegation_store::DelegationRepo;
 use super::Canonical;
@@ -825,10 +825,6 @@ async fn authorize_runtime_inner(
         if let Some(presented) = presented {
             let record = &presented.record;
             anyhow::ensure!(
-                record.kind == KIND_SESSION,
-                "only a session delegation record may authorize a runtime envelope"
-            );
-            anyhow::ensure!(
                 matches!(
                     permission,
                     LifecyclePermission::Resume | LifecyclePermission::Stop
@@ -861,6 +857,7 @@ async fn authorize_runtime_inner(
                 .await
                 .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
             session_record = true;
+
         } else {
             let active = active_grant(chain, crypto, repo, chain_id, contract, d, owner).await?;
             anyhow::ensure!(
