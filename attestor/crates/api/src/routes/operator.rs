@@ -1289,6 +1289,7 @@ mod tests {
             LifecyclePermission::Provision,
             0,
             None,
+            true,
         )
         .await
         .unwrap();

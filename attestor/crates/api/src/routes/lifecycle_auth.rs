@@ -162,6 +162,7 @@ pub(super) async fn authorize_runtime_lifecycle(
         permission,
         owner_since(state, &[d.seal_id]).await?,
         presented.as_ref(),
+        true,
     )
     .await
     .map_err(runtime_authorization_error)

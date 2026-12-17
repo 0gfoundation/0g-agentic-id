@@ -100,6 +100,7 @@ async fn authorize_lifecycle_job(
         permission,
         ctx.credentials.epoch_time(d.seal_id).await?,
         None,
+        false,
     )
     .await;
     let (principal, presented) = match grant_attempt {
@@ -123,6 +124,7 @@ async fn authorize_lifecycle_job(
                         permission,
                         ctx.credentials.epoch_time(d.seal_id).await?,
                         Some(&presented),
+                        false,
                     )
                     .await
                     {
@@ -9039,7 +9041,7 @@ mod tests {
             SESSION_HOLDER_KEY,
             serde_json::json!({
                 "action": "stop",
-                "expires_at": 9_999_999_999_i64,
+                "expires_at": chrono::Utc::now().timestamp() + 120,
                 "nonce": "worker-session-test",
                 "payload": serde_json::json!({}),
                 "resource_id": resource,
@@ -9155,7 +9157,7 @@ mod sandbox_grant_tests {
             SESSION_HOLDER_KEY,
             serde_json::json!({
                 "action": "start",
-                "expires_at": 9_999_999_999_i64,
+                "expires_at": chrono::Utc::now().timestamp() + 120,
                 "nonce": "worker-session-start-test",
                 "payload": serde_json::json!({}),
                 "resource_id": resource,

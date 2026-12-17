@@ -87,6 +87,7 @@ pub trait DelegationRepo: Send + Sync {
     async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>>;
     async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()>;
     async fn stored_count(&self, owner: Address) -> anyhow::Result<usize>;
+    async fn remember_envelope_nonce(&self, nonce: &str) -> anyhow::Result<bool>;
     async fn is_revoked(
         &self,
         owner: Address,
@@ -316,6 +317,17 @@ impl DelegationRepo for PostgresDelegationRepo {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
+    async fn remember_envelope_nonce(&self, nonce: &str) -> anyhow::Result<bool> {
+        let row = sqlx::query(
+            "INSERT INTO delegation_envelope_nonces (nonce) VALUES ($1)
+             ON CONFLICT (nonce) DO NOTHING",
+        )
+        .bind(nonce)
+        .execute(&self.pool)
+        .await?;
+        Ok(row.rows_affected() > 0)
+    }
+
     async fn is_revoked(
         &self,
         owner: Address,
@@ -409,6 +421,7 @@ pub fn in_memory() -> Arc<dyn DelegationRepo> {
         rows: Mutex::new(HashMap::new()),
         cutoffs: Mutex::new(HashMap::new()),
         revoke_sessions_watermarks: Mutex::new(HashMap::new()),
+        envelope_nonces: Mutex::new(std::collections::HashSet::new()),
     })
 }
 
@@ -416,6 +429,7 @@ struct InMemoryDelegationRepo {
     rows: Mutex<HashMap<(Address, B256), SeenDelegation>>,
     cutoffs: Mutex<HashMap<Address, i64>>,
     revoke_sessions_watermarks: Mutex<HashMap<Address, i64>>,
+    envelope_nonces: Mutex<std::collections::HashSet<String>>,
 }
 
 #[async_trait]
@@ -559,6 +573,14 @@ impl DelegationRepo for InMemoryDelegationRepo {
             .values()
             .filter(|row| row.owner == owner)
             .count())
+    }
+
+    async fn remember_envelope_nonce(&self, nonce: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .envelope_nonces
+            .lock()
+            .unwrap()
+            .insert(nonce.to_string()))
     }
 
     async fn is_revoked(

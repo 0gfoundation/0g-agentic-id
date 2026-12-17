@@ -446,6 +446,11 @@ ALTER TABLE delegation_records ADD PRIMARY KEY (owner, id);
 CREATE INDEX IF NOT EXISTS delegation_records_owner ON delegation_records (owner);
 CREATE INDEX IF NOT EXISTS delegation_records_holder ON delegation_records (holder);
 
+CREATE TABLE IF NOT EXISTS delegation_envelope_nonces (
+    nonce text PRIMARY KEY,
+    seen_at timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS delegation_session_cutoffs (
     owner text PRIMARY KEY,
     cutoff bigint NOT NULL

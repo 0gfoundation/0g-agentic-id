@@ -779,7 +779,12 @@ mod start_grant_tests {
         let holder = key(&HOLDER_PRIV);
         let rec = record(owner.address(), holder.address());
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "start");
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "grant-test-nonce",
+        );
         req.owner = owner.address();
         let err = handle(
             axum::extract::State(s.state.clone()),
@@ -800,6 +805,115 @@ mod start_grant_tests {
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 
+    fn timed_record_req(
+        seal_id: attestor_shared::SealId,
+        action: &str,
+        expires_at: i64,
+        nonce: &str,
+    ) -> attestor_shared::LifecycleRequest {
+        let env = attestor_shared::mocks::signed_envelope_full(
+            &HOLDER_PRIV,
+            action,
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            expires_at,
+            nonce,
+        );
+        attestor_shared::LifecycleRequest {
+            seal_id,
+            owner: env.wallet_address,
+            sandbox_envelope: env,
+            framework: None,
+        }
+    }
+
+    async fn granted_record_setup() -> Setup {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let double = Arc::new(ConfigurableSandbox::new());
+        let grantee = AdminSigner::from_priv([0x77; 32]).unwrap().address();
+        double
+            .grants
+            .lock()
+            .unwrap()
+            .insert((s_owner(&base), grantee), grant_for(s_owner(&base), grantee));
+        swap_sandbox(base, double, Some(admin_hex()))
+    }
+
+    #[tokio::test]
+    async fn a_record_signed_start_outside_the_five_minute_window_is_refused() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 301,
+            "nonce-1",
+        );
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a record-signed envelope is refused beyond five minutes");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_record_signed_start_without_a_nonce_is_refused() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(s.seal_id, "start", Utc::now().timestamp() + 100, "");
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a record-signed envelope carries a nonce like the v1 operator path");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_record_signed_start_envelope_is_refused() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 100,
+            "nonce-replay",
+        );
+        req.owner = owner.address();
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers.clone(),
+            Json(req.clone()),
+        )
+        .await
+        .expect("the first submission is accepted");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .err()
+            .expect("the same envelope cannot be replayed");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
     #[tokio::test]
     async fn a_session_record_start_with_the_grant_is_202() {
         let base = make_setup();
@@ -816,7 +930,12 @@ mod start_grant_tests {
         let holder = key(&HOLDER_PRIV);
         let rec = record(owner.address(), holder.address());
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "start");
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "grant-test-nonce",
+        );
         req.owner = owner.address();
         let (status, _) = handle(
             axum::extract::State(s.state.clone()),
@@ -840,7 +959,12 @@ mod start_grant_tests {
         let holder = key(&HOLDER_PRIV);
         let rec = record(owner.address(), holder.address());
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "start");
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "grant-test-nonce",
+        );
         req.owner = owner.address();
         let err = handle(
             axum::extract::State(s.state.clone()),

@@ -338,10 +338,11 @@ pub async fn authorize_runtime(
     permission: LifecyclePermission,
     owner_since: i64,
     presented: Option<&PresentedDelegation>,
+    fresh_envelope: bool,
 ) -> Result<RuntimePrincipal, RuntimeAuthorizationError> {
     authorize_runtime_inner(
         chain, crypto, repo, delegations, chain_id, contract, d, envelope, permission,
-        owner_since, presented,
+        owner_since, presented, fresh_envelope,
     )
     .await
     .map_err(RuntimeAuthorizationError::classify)
@@ -359,6 +360,7 @@ async fn authorize_runtime_inner(
     permission: LifecyclePermission,
     owner_since: i64,
     presented: Option<&PresentedDelegation>,
+    fresh_envelope: bool,
 ) -> anyhow::Result<RuntimePrincipal> {
     let message = verify_envelope(envelope, crypto)?;
     let owner = live_owner(chain, d)
@@ -417,6 +419,19 @@ async fn authorize_runtime_inner(
                 |id| id == record.id && revoked,
             )
             .map_err(|r| anyhow::anyhow!("delegation: {r}"))?;
+            let now = chrono::Utc::now().timestamp();
+            anyhow::ensure!(
+                message.expires_at > now && message.expires_at <= now + 300,
+                "record envelope expired or validity exceeds five minutes"
+            );
+            anyhow::ensure!(!message.nonce.is_empty(), "record envelope nonce is required");
+            if fresh_envelope {
+                let first_use = delegations
+                    .remember_envelope_nonce(&message.nonce)
+                    .await
+                    .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
+                anyhow::ensure!(first_use, "record envelope nonce was already used");
+            }
             delegations
                 .record_seen(record, &presented.signature, chrono::Utc::now())
                 .await

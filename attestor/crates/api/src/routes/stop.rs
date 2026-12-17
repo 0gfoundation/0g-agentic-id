@@ -159,6 +159,27 @@ mod tests {
         signed_req_for(seal_id, priv_bytes, action, "sb-old")
     }
 
+    pub(crate) fn timed_req(
+        seal_id: SealId,
+        priv_bytes: &[u8; 32],
+        action: &str,
+    ) -> attestor_shared::LifecycleRequest {
+        let env = attestor_shared::mocks::signed_envelope_full(
+            priv_bytes,
+            action,
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            Utc::now().timestamp() + 120,
+            "stop-holder-nonce",
+        );
+        attestor_shared::LifecycleRequest {
+            seal_id,
+            owner: env.wallet_address,
+            sandbox_envelope: env,
+            framework: None,
+        }
+    }
+
     pub(crate) fn signed_req_for(
         seal_id: SealId,
         priv_bytes: &[u8; 32],
@@ -416,7 +437,7 @@ mod stop_delegation_tests {
             preset(),
         );
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
         req.owner = owner.address();
         let (status, _) = handle(axum::extract::State(s.state.clone()), headers, Json(req))
             .await
@@ -448,7 +469,7 @@ mod stop_delegation_tests {
             vec!["stop".into()],
         );
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &OTHER_HOLDER_PRIV, "stop");
+        let mut req = timed_req(s.seal_id, &OTHER_HOLDER_PRIV, "stop");
         req.owner = owner.address();
         let (status, _) = handle(axum::extract::State(s.state.clone()), headers, Json(req))
             .await
@@ -475,7 +496,7 @@ mod stop_delegation_tests {
             .revoke(rec.id, rec.owner, Utc::now())
             .await
             .unwrap();
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
         req.owner = owner.address();
         let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
             .await
@@ -499,7 +520,7 @@ mod stop_delegation_tests {
             preset(),
         );
         let headers = delegation_headers(&rec, &other_owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
         req.owner = signer.address();
         let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
             .await
@@ -523,7 +544,7 @@ mod stop_delegation_tests {
         );
         rec.expires_at = Utc::now().timestamp() - 1;
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
         req.owner = owner.address();
         let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
             .await
@@ -568,7 +589,7 @@ mod stop_grant_tests {
         let holder = key(&HOLDER_PRIV);
         let rec = record(owner.address(), holder.address(), "session", vec![], preset());
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
         req.owner = owner.address();
         let (status, _) = handle(
             axum::extract::State(s.state.clone()),

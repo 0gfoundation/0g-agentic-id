@@ -48,14 +48,32 @@ pub fn signed_envelope_with_payload(
     resource_id: &str,
     payload: serde_json::Value,
 ) -> SandboxEnvelope {
+    signed_envelope_full(
+        priv_bytes,
+        action,
+        resource_id,
+        payload,
+        9_999_999_999,
+        "00000000000000000000000000000000",
+    )
+}
+
+pub fn signed_envelope_full(
+    priv_bytes: &[u8; 32],
+    action: &str,
+    resource_id: &str,
+    payload: serde_json::Value,
+    expires_at: i64,
+    nonce: &str,
+) -> SandboxEnvelope {
     let sk = SigningKey::from_bytes(priv_bytes.into()).expect("valid signing key");
     let encoded = sk.verifying_key().to_encoded_point(false);
     let addr = Address::from_slice(&keccak256(&encoded.as_bytes()[1..])[12..]);
 
     let canonical = CanonicalSignedMessage {
         action: action.into(),
-        expires_at: 9_999_999_999,
-        nonce: "00000000000000000000000000000000".into(),
+        expires_at,
+        nonce: nonce.into(),
         payload,
         provider: None,
         resource_id: resource_id.into(),
