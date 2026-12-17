@@ -91,6 +91,7 @@ export {
   parseDelegationRecordB64,
   delegationRecordWireB64,
   delegationHeaders,
+  listedDelegationOf,
   checkDelegation,
   checkDelegationRules,
   verifyDelegationSignature,
@@ -99,6 +100,8 @@ export type {
   DelegationRecord, DelegationDomain, DelegationKind, DelegationRefusal, DelegationVerdict, ListedDelegation,
 } from './Delegations';
 export * from './DelegationLogin';
+export { createOperatorRecord, registerDelegation } from './DelegationRecords';
+export type { CreateOperatorRecordOptions, IssuedDelegation, RecordSigner } from './DelegationRecords';
 // Sealed secret env (issue #166): the inference key sealed to the agent's
 // agentSeal key instead of riding the signed envelope in clear.
 export { SECRET_ENV_SCHEME, SECRET_ENV_VAR, SecretEnvRefusedError, sealSecretEnv } from './secretEnv';

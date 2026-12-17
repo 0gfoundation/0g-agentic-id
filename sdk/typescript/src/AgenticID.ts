@@ -25,7 +25,7 @@ import { modelsForProvider, type InferenceProvider } from './Providers';
  */
 
 import { plainText } from './AgentClient';
-import type { Address, Hash, TransactionReceipt, WriteContractReturnType } from 'viem';
+import type { Address, Hash, Hex, TransactionReceipt, WriteContractReturnType } from 'viem';
 import { encodeFunctionData } from 'viem';
 import { RECEIPT_WAIT, ZERO_G_TESTNET, ZERO_G_MAINNET } from './constants';
 import { AgenticIDClient, type IntelligentDataResult } from './AgenticIDClient';
@@ -1758,6 +1758,7 @@ export class AdminApi {
 /** The AgentDNA SDK entry point, exported as `AgentDNA` (`AgenticID` is the
  *  legacy alias). */
 export interface DelegationsApi {
+  register(record: DelegationRecord, signature: Hex): Promise<ListedDelegation>;
   list(owner?: Address): Promise<ListedDelegation[]>;
   revoked(since?: number): Promise<Hash[]>;
   revoke(target?: Hash | StoredLogin): Promise<void>;
@@ -1792,6 +1793,7 @@ export class AgenticID {
     this.infra = new SandboxClient(ctx);
     this.admin = new AdminApi(this.attestor);
     this.delegations = {
+      register: (record, signature) => this.attestor.registerDelegation(record, signature),
       list: (owner) => this.attestor.listDelegationRecords(owner),
       revoked: (since) => this.attestor.revokedDelegationRecords(undefined, since),
       revoke: (target) => this.attestor.revokeDelegation(target),

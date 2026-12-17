@@ -6,11 +6,9 @@ import {
   SESSION_MAX_SECONDS, SESSION_PRESET, delegationTypedData, parseDelegationRecord, verifyDelegationSignature,
 } from './Delegations';
 import type { DelegationDomain, DelegationRecord } from './Delegations';
-import { webcrypto } from './webcrypto';
+import { randHex, registerDelegation, walletSignRecord, type EIP1193Provider, type TypedDataSigner } from './DelegationRecords';
 
-export interface EIP1193Provider {
-  request(args: { method: string; params?: unknown[] | object }): Promise<unknown>;
-}
+export type { EIP1193Provider, TypedDataSigner } from './DelegationRecords';
 
 export interface SessionLogin {
   record: DelegationRecord;
@@ -25,10 +23,6 @@ export type SessionLoginRefusalCode =
   | 'issued_in_future'
   | 'no_account'
   | 'not_owner_signed';
-
-export interface TypedDataSigner {
-  signTypedData(args: { account?: Address; domain: unknown; types: unknown; primaryType: string; message: unknown }): Promise<Hex>;
-}
 
 export class SessionLoginRefusedError extends Error {
   constructor(readonly code: SessionLoginRefusalCode, message: string) {
@@ -45,29 +39,7 @@ export interface CreateSessionLoginOptions {
   durationSec?: number;
   permissions?: readonly string[];
   now?: number;
-}
-
-function randHex(bytes: number): Hex {
-  const buf = webcrypto('AgentDNA SDK').getRandomValues(new Uint8Array(bytes));
-  return `0x${Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('')}` as Hex;
-}
-
-async function walletSignRecord(
-  opts: CreateSessionLoginOptions,
-  owner: Address,
-  typedData: ReturnType<typeof delegationTypedData>,
-): Promise<Hex> {
-  if (opts.walletClient) {
-    return opts.walletClient.signTypedData({ account: owner, ...typedData });
-  }
-  if (opts.provider) {
-    const wire = JSON.stringify(typedData, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
-    return (await opts.provider.request({
-      method: 'eth_signTypedData_v4',
-      params: [owner, wire],
-    })) as Hex;
-  }
-  throw new SessionLoginRefusedError('no_account', 'a provider or walletClient is required to sign the session record');
+  attestorUrl?: string;
 }
 
 export async function createSessionLogin(opts: CreateSessionLoginOptions): Promise<SessionLogin> {
@@ -111,12 +83,13 @@ export async function createSessionLogin(opts: CreateSessionLoginOptions): Promi
     issued_at: issuedAt,
     id: randHex(32),
   };
-  const signature = await walletSignRecord(opts, owner, delegationTypedData(record, opts.domain));
+  const signature = await walletSignRecord(opts, owner, delegationTypedData(record, opts.domain), 'createSessionLogin');
   if (typeof signature !== 'string' || !/^0x[0-9a-f]{130}$/i.test(signature)) {
     throw new SessionLoginRefusedError('not_owner_signed', 'the wallet answered a malformed signature');
   }
   const verified = await verifyDelegationSignature(record, signature as Hex, opts.domain);
   if (!verified.allow) throw new SessionLoginRefusedError('not_owner_signed', `the wallet's signature does not recover to the owner (${verified.refusal})`);
+  if (opts.attestorUrl) await registerDelegation(opts.attestorUrl, record, signature as Hex);
   return { record: parseDelegationRecord(record), signature: signature as Hex, holder, holderKey };
 }
 

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { getAddress, recoverTypedDataAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
@@ -33,6 +34,57 @@ function mockProvider() {
     },
   };
 }
+
+function mockAttestor(register) {
+  const seen = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      seen.push({ method: req.method, url: req.url, body, headers: req.headers });
+      const row = register === 'refused' ? null : JSON.parse(body).record;
+      if (register === 'refused') {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'the owner of this record has no deployment' }));
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ...row, revoked: false, revoked_at: null, first_seen: 't', last_seen: 't', state: 'active' }));
+    });
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port, seen })));
+}
+
+test('createSessionLogin registers the login right after the wallet signs it', async () => {
+  const { createSessionLogin } = await L();
+  const s = await mockAttestor('ok');
+  try {
+    const { provider, calls } = mockProvider();
+    const login = await createSessionLogin({ provider, domain: DOMAIN, now, attestorUrl: `http://127.0.0.1:${s.port}` });
+    assert.deepEqual(s.seen.map((r) => `${r.method} ${r.url}`), ['POST /delegations']);
+    assert.equal(s.seen[0].body, JSON.stringify({ record: login.record, signature: login.signature }));
+    for (const h of ['x-auth-message', 'x-auth-signature', 'x-delegation-record', 'x-delegation-signature']) {
+      assert.equal(s.seen[0].headers[h], undefined, h);
+    }
+    assert.deepEqual(calls, ['eth_requestAccounts', 'eth_signTypedData_v4']);
+  } finally {
+    s.server.close();
+  }
+});
+
+test('createSessionLogin refuses when the attestor does not take the registration', async () => {
+  const { createSessionLogin } = await L();
+  const s = await mockAttestor('refused');
+  try {
+    const { provider } = mockProvider();
+    await assert.rejects(
+      createSessionLogin({ provider, domain: DOMAIN, now, attestorUrl: `http://127.0.0.1:${s.port}` }),
+      /HTTP 403.*no deployment/,
+    );
+  } finally {
+    s.server.close();
+  }
+});
 
 test('a login record passes the PR 1 check and carries a wallet signature', async () => {
   const { createSessionLogin } = await L();

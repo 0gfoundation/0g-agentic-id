@@ -9,13 +9,14 @@
  */
 
 import type { Address } from 'viem';
-import { getAddress, hexToBytes, isAddress, keccak256, type Hash } from 'viem';
+import { getAddress, hexToBytes, isAddress, keccak256, type Hash, type Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import {
   DELEGATION_LIST_TAG, DELEGATION_REVOKE_TAG, DELEGATION_REVOKE_SESSIONS_TAG,
-  delegationHeaders, parseDelegationRecord, parseDelegationRecordB64,
+  delegationHeaders, listedDelegationOf, parseDelegationRecord, parseDelegationRecordB64,
   type DelegationRecord, type ListedDelegation,
 } from './Delegations';
+import { registerDelegation } from './DelegationRecords';
 import type { StoredLogin } from './DelegationLogin';
 import { requireWallet, requireRequestSigner, type Ctx, type AttestorPublicConfig } from './context';
 import {
@@ -535,26 +536,11 @@ export class AttestorClient {
     const body = (await res.json()) as { delegations?: unknown };
     const rows = Array.isArray(body.delegations) ? body.delegations : null;
     if (!rows) throw new Error('/delegations answered no record list');
-    return (rows as Array<Record<string, unknown>>).map((row) => {
-      const record = parseDelegationRecord({
-        owner: row.owner,
-        holder: row.holder,
-        kind: row.kind,
-        agents: row.agents,
-        permissions: row.permissions,
-        expires_at: row.expires_at,
-        issued_at: row.issued_at,
-        id: row.id,
-      });
-      const state = typeof row.state === 'string' ? row.state : '';
-      if (!state) throw new Error('/delegations answered a record with no state');
-      const revokedAt = row.revoked_at;
-      return {
-        record,
-        state,
-        ...(Number.isSafeInteger(revokedAt) && (revokedAt as number) > 0 ? { revokedAt: revokedAt as number } : {}),
-      } satisfies ListedDelegation;
-    });
+    return rows.map((row) => listedDelegationOf(row));
+  }
+
+  async registerDelegation(record: DelegationRecord, signature: Hex): Promise<ListedDelegation> {
+    return registerDelegation(this.baseUrl(), record, signature);
   }
 
   async revokedDelegationRecords(owner?: Address, since = 0): Promise<Hash[]> {

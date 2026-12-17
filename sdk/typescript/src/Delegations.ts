@@ -40,6 +40,28 @@ export interface ListedDelegation {
   revokedAt?: number;
 }
 
+export function listedDelegationOf(row: unknown): ListedDelegation {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('a delegation row must be an object');
+  const r = row as Record<string, unknown>;
+  const record = parseDelegationRecord({
+    owner: r.owner,
+    holder: r.holder,
+    kind: r.kind,
+    agents: r.agents,
+    permissions: r.permissions,
+    expires_at: r.expires_at,
+    issued_at: r.issued_at,
+    id: r.id,
+  });
+  if (typeof r.state !== 'string' || r.state.length === 0) throw new Error('a delegation row carries no state');
+  const revokedAt = r.revoked_at;
+  return {
+    record,
+    state: r.state,
+    ...(Number.isSafeInteger(revokedAt) && (revokedAt as number) > 0 ? { revokedAt: revokedAt as number } : {}),
+  };
+}
+
 const b64of = (bytes: Uint8Array): string => {
   const g = globalThis as { btoa?: (d: string) => string };
   if (typeof g.btoa === 'function') {
