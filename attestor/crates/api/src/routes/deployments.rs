@@ -243,7 +243,7 @@ async fn delegation_scoped_rows(
     signer: Address,
 ) -> ApiResult<Vec<Deployment>> {
     let record = &presented.record;
-    super::lifecycle_auth::authorize_listing_record(
+    let rows = super::lifecycle_auth::authorize_listing_record(
         &state,
         presented,
         signer,
@@ -251,27 +251,15 @@ async fn delegation_scoped_rows(
         attestor_shared::auth::delegation::route::DEPLOYMENTS.as_str(),
         None,
     )
-    .await?;
-    let all = state.deployments.list_by_owner(account).await?;
-    let in_scope = if record.agents.is_empty() {
-        all
-    } else {
-        all.into_iter()
-            .filter(|d| {
-                record
-                    .agents
-                    .iter()
-                    .any(|a| a.parse().map(|s: SealId| s == d.seal_id).unwrap_or(false))
-            })
-            .collect()
-    };
-    if !in_scope.is_empty() {
+    .await?
+    .unwrap_or_default();
+    if !rows.is_empty() {
         state
             .delegations
             .record_seen(record, &presented.signature, chrono::Utc::now())
             .await?;
     }
-    Ok(in_scope)
+    Ok(rows)
 }
 
 fn verify_deployments_auth(state: &AppState, headers: &HeaderMap, owner: Address) -> ApiResult<Address> {
@@ -696,6 +684,185 @@ mod tests {
                 "the refusal names the parser: {}",
                 err.message
             );
+        }
+
+        #[tokio::test]
+        async fn an_expired_record_is_refused_before_the_store_is_read() {
+            let (state, owner) = state();
+            let holder = key(&HOLDER_PRIV);
+            let mut expired = record(&owner, &holder, "session");
+            expired.expires_at = Utc::now().timestamp() - 1;
+            let state = AppState {
+                delegations: Arc::new(FailingRevocations::wrap(state.delegations.clone())),
+                ..state
+            };
+            let err = list_with(
+                &state,
+                &owner,
+                auth_headers(&holder, &owner, Utc::now().timestamp(), &expired),
+            )
+            .await
+            .err()
+            .expect("the expired record is refused");
+            assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+            assert!(
+                err.message.contains("expired"),
+                "the record's rules refuse before any read: {}",
+                err.message
+            );
+        }
+
+        #[tokio::test]
+        async fn the_row_of_an_agent_whose_own_seal_is_the_holder_is_left_out() {
+            let (base, owner) = state();
+            let holder = key(&HOLDER_PRIV);
+            let now = Utc::now();
+            let repo = Arc::new(InMemoryDeploymentRepo::new());
+            for (seal_byte, seal_addr) in [
+                (9u8, holder.address()),
+                (10u8, Address::repeat_byte(4)),
+            ] {
+                repo.seed(Deployment {
+                    seal_id: SealId::repeat_byte(seal_byte),
+                    agent_seal_addr: seal_addr,
+                    owner: owner.address(),
+                    agent_id: None,
+                    agent_uri: String::new(),
+                    agent_card: serde_json::Value::Object(Default::default()),
+                    i_data: Vec::new(),
+                    framework: None,
+                    clone_params: None,
+                    phase: DeploymentPhase::Running,
+                    storage_stage: StageStatus::Confirmed { at: now },
+                    mint_stage: StageStatus::Confirmed { at: now },
+                    container_stage: StageStatus::Confirmed { at: now },
+                    sandbox_id: Some("sbx".into()),
+                    provisioned_at: Some(now),
+                    container_record: None,
+                    provision_deadline: None,
+                    last_provision_error: None,
+                    last_provision_error_at: None,
+                    container_status: None,
+                    settings: None,
+                    settings_last_good: None,
+                    settings_version: 1,
+                    settings_confirmed_version: 1,
+                    settings_attempts: 0,
+                    created_at: now,
+                    updated_at: now,
+                });
+            }
+            let state = AppState {
+                deployments: repo,
+                ..base
+            };
+            let rec = record(&owner, &holder, "session");
+            let out = list_with(
+                &state,
+                &owner,
+                auth_headers(&holder, &owner, Utc::now().timestamp(), &rec),
+            )
+            .await
+            .expect("the holder lists, without the agentSeal's own row");
+            let rows = out.as_array().unwrap();
+            assert_eq!(rows.len(), 1, "only the other agent's row is in the answer");
+            assert_eq!(
+                rows[0]["seal_id"],
+                serde_json::json!(SealId::repeat_byte(10)),
+                "the row whose agent_seal_addr is the holder is left out"
+            );
+        }
+
+        struct FailingRevocations {
+            inner: Arc<dyn attestor_shared::auth::delegation_store::DelegationRepo>,
+        }
+
+        impl FailingRevocations {
+            fn wrap(
+                inner: Arc<dyn attestor_shared::auth::delegation_store::DelegationRepo>,
+            ) -> Self {
+                Self { inner }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl attestor_shared::auth::delegation_store::DelegationRepo for FailingRevocations {
+            async fn record_seen(
+                &self,
+                record: &DelegationWire,
+                signature: &[u8],
+                at: chrono::DateTime<Utc>,
+            ) -> anyhow::Result<attestor_shared::auth::delegation_store::RecordInsert> {
+                self.inner.record_seen(record, signature, at).await
+            }
+            async fn get(
+                &self,
+                owner: Address,
+                id: alloy::primitives::B256,
+            ) -> anyhow::Result<Option<attestor_shared::auth::delegation_store::SeenDelegation>>
+            {
+                self.inner.get(owner, id).await
+            }
+            async fn list_by_owner(
+                &self,
+                owner: Address,
+            ) -> anyhow::Result<Vec<attestor_shared::auth::delegation_store::SeenDelegation>>
+            {
+                self.inner.list_by_owner(owner).await
+            }
+            async fn by_holder_for_agent(
+                &self,
+                holder: Address,
+                seal_id: alloy::primitives::B256,
+            ) -> anyhow::Result<Vec<attestor_shared::auth::delegation_store::SeenDelegation>>
+            {
+                self.inner.by_holder_for_agent(holder, seal_id).await
+            }
+            async fn revoke(
+                &self,
+                id: alloy::primitives::B256,
+                owner: Address,
+                at: chrono::DateTime<Utc>,
+            ) -> anyhow::Result<attestor_shared::auth::delegation_store::RecordInsert> {
+                self.inner.revoke(id, owner, at).await
+            }
+            async fn revoke_sessions_of(&self, owner: Address, at: chrono::DateTime<Utc>) -> anyhow::Result<()> {
+                self.inner.revoke_sessions_of(owner, at).await
+            }
+            async fn session_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>> {
+                self.inner.session_cutoff(owner).await
+            }
+            async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()> {
+                self.inner.set_session_cutoff(owner, cutoff).await
+            }
+            async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>> {
+                self.inner.last_revoke_sessions_request(owner).await
+            }
+            async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()> {
+                self.inner.record_revoke_sessions_request(owner, ts).await
+            }
+            async fn stored_count(&self, owner: Address) -> anyhow::Result<usize> {
+                self.inner.stored_count(owner).await
+            }
+            async fn remember_envelope_nonce(&self, nonce: &str) -> anyhow::Result<bool> {
+                self.inner.remember_envelope_nonce(nonce).await
+            }
+            async fn is_revoked(
+                &self,
+                owner: Address,
+                kind: &str,
+                issued_at: i64,
+                id: alloy::primitives::B256,
+            ) -> anyhow::Result<bool> {
+                anyhow::bail!("the store must not be read before the record's rules")
+            }
+            async fn revocations(
+                &self,
+                owner: Address,
+                since: i64,
+            ) -> anyhow::Result<(Vec<alloy::primitives::B256>, Option<i64>)> {
+                self.inner.revocations(owner, since).await
+            }
         }
 
         #[tokio::test]

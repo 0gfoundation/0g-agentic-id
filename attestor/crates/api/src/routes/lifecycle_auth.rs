@@ -185,7 +185,7 @@ pub(crate) async fn authorize_listing_record(
     owner: Address,
     permission: &str,
     session_only: Option<&'static str>,
-) -> ApiResult<()> {
+) -> ApiResult<Option<Vec<Deployment>>> {
     let record = &presented.record;
     attestor_shared::auth::delegation::verify_delegation_signature(
         record,
@@ -211,20 +211,57 @@ pub(crate) async fn authorize_listing_record(
             "the record's owner is not the queried owner",
         ));
     }
+    let all = state.deployments.list_by_owner(owner).await?;
+    if all.is_empty() {
+        return Ok(None);
+    }
+    let scoped: Vec<Deployment> = if record.agents.is_empty() {
+        all
+    } else {
+        all.into_iter()
+            .filter(|d| {
+                record
+                    .agents
+                    .iter()
+                    .any(|a| a.parse().map(|s: SealId| s == d.seal_id).unwrap_or(false))
+            })
+            .collect()
+    };
+    let mut visible = Vec::new();
+    for d in scoped {
+        if record.holder == d.agent_seal_addr {
+            continue;
+        }
+        let live = super::credentials::live_owner(state, &d)
+            .await?;
+        if live != record.owner {
+            continue;
+        }
+        let since = attestor_shared::credentials_repo::epoch_time_backfilled(
+            state.chain.as_ref(),
+            state.credentials.as_ref(),
+            d.seal_id,
+        )
+        .await
+        .map_err(|e| ApiError::internal(format!("ownership epoch time: {e}")))?;
+        if since > 0 && record.issued_at < since {
+            continue;
+        }
+        visible.push(d);
+    }
+    if visible.is_empty() {
+        return Ok(None);
+    }
     let revoked = state
         .delegations
         .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
         .await?;
-    attestor_shared::auth::delegation::check_delegation_after_owner_since(
-        record,
-        signer,
-        owner_since_of_record(state, record).await?,
-        permission,
-        delegation_now(),
-        |id| id == record.id && revoked,
-    )
-    .map_err(listing_refusal)?;
-    Ok(())
+    if revoked {
+        return Err(listing_refusal(
+            attestor_shared::auth::delegation::DelegationRefusal::Revoked,
+        ));
+    }
+    Ok(Some(visible))
 }
 
 pub(crate) async fn authorize_operator(

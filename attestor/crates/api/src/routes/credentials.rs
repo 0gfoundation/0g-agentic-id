@@ -407,7 +407,7 @@ pub async fn handle_pending(
     }
     if let Some(presented) = presented {
         let record = &presented.record;
-        super::lifecycle_auth::authorize_listing_record(
+        let rows = super::lifecycle_auth::authorize_listing_record(
             &state,
             &presented,
             signer,
@@ -415,36 +415,12 @@ pub async fn handle_pending(
             route::CREDENTIALS.as_str(),
             Some("a session record reads the pending counts, not an operator record"),
         )
-        .await?;
-        let rows: Vec<Deployment> = if record.agents.is_empty() {
-            state.deployments.list_by_owner(record.owner).await?
-        } else {
-            state
-                .deployments
-                .list_by_owner(record.owner)
-                .await?
-                .into_iter()
-                .filter(|d| {
-                    record
-                        .agents
-                        .iter()
-                        .any(|a| a.parse().map(|s: SealId| s == d.seal_id).unwrap_or(false))
-                })
-                .collect()
-        };
+        .await?
+        .unwrap_or_default();
         let seals: Vec<SealId> = rows.iter().map(|d| d.seal_id).collect();
         let mut pending_rows = state.credentials.pending_counts(&seals).await?;
         pending_rows.retain(|p| p.pending > 0);
-        let mut scoped: Vec<Deployment> = Vec::new();
-        for p in &pending_rows {
-            let Some(d) = rows.iter().find(|d| d.seal_id == p.seal_id) else {
-                continue;
-            };
-            if live_owner(&state, d).await.ok() == Some(record.owner) {
-                scoped.push(d.clone());
-            }
-        }
-        if !scoped.is_empty() {
+        if !pending_rows.is_empty() {
             state
                 .delegations
                 .record_seen(record, &presented.signature, chrono::Utc::now())
@@ -452,9 +428,11 @@ pub async fn handle_pending(
         }
         let out: Vec<serde_json::Value> = pending_rows
             .iter()
-            .filter(|p| scoped.iter().any(|d| d.seal_id == p.seal_id))
             .map(|p| {
-                let d = scoped.iter().find(|d| d.seal_id == p.seal_id).expect("scoped row");
+                let d = rows
+                    .iter()
+                    .find(|d| d.seal_id == p.seal_id)
+                    .expect("a pending row's agent is in the scoped rows");
                 json!({
                     "seal_id": p.seal_id, "agent_id": d.agent_id.map(|a| a.to_string()),
                     "pending": p.pending, "updated_at": p.updated_at,
