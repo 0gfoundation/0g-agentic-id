@@ -447,6 +447,24 @@ impl std::fmt::Display for DelegationRefusal {
     }
 }
 
+pub fn parse_delegation_signature(text: &str) -> Result<Vec<u8>, MalformedDelegation> {
+    let Some(hex_digits) = text.strip_prefix("0x") else {
+        return Err(MalformedDelegation(
+            "a delegation signature is \"0x\" followed by 130 hex digits".into(),
+        ));
+    };
+    if hex_digits.len() != 130
+        || hex_digits
+            .bytes()
+            .any(|b| !b.is_ascii_hexdigit())
+    {
+        return Err(MalformedDelegation(
+            "a delegation signature is \"0x\" followed by 130 hex digits".into(),
+        ));
+    }
+    hex::decode(hex_digits).map_err(|_| MalformedDelegation("signature must be hex".into()))
+}
+
 pub fn verify_delegation_signature(
     record: &DelegationWire,
     signature: &[u8],

@@ -78,11 +78,11 @@ pub(crate) fn presented_delegation(headers: &HeaderMap) -> ApiResult<Option<Pres
                 "missing X-Delegation-Signature",
             )
         })?;
-    let signature = hex::decode(sig.trim_start_matches("0x")).map_err(|_| {
+    let signature = attestor_shared::auth::delegation::parse_delegation_signature(sig).map_err(|e| {
         ApiError::with_code(
             axum::http::StatusCode::BAD_REQUEST,
             "malformed_record",
-            "X-Delegation-Signature must be hex",
+            e.to_string(),
         )
     })?;
     Ok(Some(PresentedDelegation { record, signature }))
@@ -533,5 +533,60 @@ mod tests {
             anyhow::anyhow!("operator authorization expired"),
         ));
         assert_eq!(denied.status, StatusCode::UNAUTHORIZED);
+    }
+
+    fn presented_headers(record_json: &str, signature_header: &str) -> HeaderMap {
+        use base64::Engine as _;
+        let mut h = HeaderMap::new();
+        h.insert(
+            "X-Delegation-Record",
+            base64::engine::general_purpose::STANDARD
+                .encode(record_json)
+                .parse()
+                .unwrap(),
+        );
+        h.insert(
+            "X-Delegation-Signature",
+            signature_header.parse().unwrap(),
+        );
+        h
+    }
+
+    fn session_record_json() -> String {
+        serde_json::json!({
+            "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+            "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+            "kind": "session",
+            "agents": [],
+            "permissions": ["status", "session", "logs", "settings", "credentials", "merge", "start", "stop"],
+            "expires_at": 1_766_369_800,
+            "issued_at": 1_765_851_400,
+            "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_signature_header_of_hex_but_not_65_bytes_is_malformed() {
+        let err = presented_delegation(&presented_headers(
+            &session_record_json(),
+            &format!("0x{}", "ab".repeat(64)),
+        ))
+        .err()
+        .expect("a 64-byte signature is not a signature");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
+
+    #[test]
+    fn a_signature_header_without_0x_is_malformed() {
+        let err = presented_delegation(&presented_headers(
+            &session_record_json(),
+            &"ab".repeat(130),
+        ))
+        .err()
+        .expect("a header without the 0x prefix is not accepted");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
     }
 }

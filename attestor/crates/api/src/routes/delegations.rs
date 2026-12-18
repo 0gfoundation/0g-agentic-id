@@ -163,14 +163,16 @@ pub(crate) async fn register(
                         .await
                         .map_err(|e| ApiError::unavailable(format!("owner_of: {e}")))?;
                     if live != record.owner {
-                        return Err(ApiError::forbidden(
-                            "the owner of this record is not the live owner of every listed agent",
+                        return Err(super::lifecycle_auth::delegation_refused(
+                            axum::http::StatusCode::FORBIDDEN,
+                            attestor_shared::auth::delegation::DelegationRefusal::OwnerNotLiveOwner,
                         ));
                     }
                 }
                 None if d.owner != record.owner => {
-                    return Err(ApiError::forbidden(
-                        "the owner of this record is not the live owner of every listed agent",
+                    return Err(super::lifecycle_auth::delegation_refused(
+                        axum::http::StatusCode::FORBIDDEN,
+                        attestor_shared::auth::delegation::DelegationRefusal::OwnerNotLiveOwner,
                     ));
                 }
                 None => {}
@@ -391,7 +393,13 @@ pub(crate) async fn revoke(
         .map_err(|e| {
             super::lifecycle_auth::delegation_refused(axum::http::StatusCode::UNAUTHORIZED, e)
         })?;
-        if record.id != id || record.holder != signer || record.owner != owner {
+        if record.holder != signer {
+            return Err(super::lifecycle_auth::delegation_refused(
+                axum::http::StatusCode::UNAUTHORIZED,
+                attestor_shared::auth::delegation::DelegationRefusal::SignerNotHolder,
+            ));
+        }
+        if record.id != id || record.owner != owner {
             return Err(ApiError::unauthorized(
                 "revoking another record needs the owner's signature",
             ));
@@ -563,7 +571,7 @@ pub struct RevokedParams {
 mod tests {
     use super::*;
     use crate::state::AppState;
-    use alloy::primitives::B256;
+    use alloy::primitives::{B256, U256};
     use alloy::signers::local::PrivateKeySigner;
     use alloy::signers::SignerSync;
     use attestor_shared::auth::delegation::{DelegationWire, SESSION_PRESET};
@@ -832,6 +840,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn registration_where_the_owner_is_not_the_live_owner_is_named() {
+        let delegations = in_memory();
+        let mut state = state_with_owner(delegations.clone(), owner_fixture());
+        let repo = Arc::new(InMemoryDeploymentRepo::new());
+        let now = Utc::now();
+        repo.seed(Deployment {
+            seal_id: SealId::repeat_byte(2),
+            agent_seal_addr: Address::repeat_byte(3),
+            owner: *owner_fixture(),
+            agent_id: Some(U256::from(1u64)),
+            agent_uri: String::new(),
+            agent_card: serde_json::Value::Object(Default::default()),
+            i_data: Vec::new(),
+            framework: None,
+            clone_params: None,
+            phase: attestor_shared::DeploymentPhase::Deploying,
+            storage_stage: StageStatus::NotStarted,
+            mint_stage: StageStatus::NotStarted,
+            container_stage: StageStatus::NotStarted,
+            sandbox_id: None,
+            provisioned_at: None,
+            container_record: None,
+            provision_deadline: None,
+            last_provision_error: None,
+            last_provision_error_at: None,
+            container_status: None,
+            settings: None,
+            settings_last_good: None,
+            settings_version: 0,
+            settings_confirmed_version: 0,
+            settings_attempts: 0,
+            created_at: now,
+            updated_at: now,
+        });
+        state.deployments = repo;
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let rec = DelegationWire {
+            agents: vec![format!("{:#x}", SealId::repeat_byte(2))],
+            ..record(
+                &owner,
+                &holder,
+                "session",
+                vec!["status".into()],
+                Utc::now().timestamp(),
+                [0x25u8; 32],
+            )
+        };
+        let err = register_one(&state, &rec, &delegation_signature(&rec, &owner))
+            .await
+            .err()
+            .expect("a record whose owner is not the live owner registers nothing");
+        assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "owner_not_live_owner", "{}", err.message);
+    }
+
+    #[tokio::test]
     async fn the_owner_registers_a_record_and_the_same_id_answers_the_same_row() {
         let delegations = in_memory();
         let state = state_with_owner(delegations.clone(), owner_fixture());
@@ -945,6 +1010,44 @@ mod tests {
         .unwrap();
         assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
         assert_eq!(err.code, "not_owner_signed", "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_holder_revoke_signed_by_another_key_is_named_signer_not_holder() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let intruder = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x35u8; 32],
+        );
+        let msg = format!(
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
+            owner.address(),
+            rec.id,
+            Utc::now().timestamp()
+        );
+        let err = revoke(
+            State(state),
+            signed_headers(&intruder, &msg, Some((&rec, &owner))),
+            Json(RevokeRequest {
+                owner: format!("{:#x}", owner.address()),
+                id: format!("{:#x}", rec.id),
+            }),
+        )
+        .await
+        .err()
+        .expect("another key revokes nothing");
+        assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "signer_not_holder", "{}", err.message);
     }
 
     #[tokio::test]
