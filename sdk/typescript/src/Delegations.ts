@@ -112,6 +112,30 @@ export function delegationRecordWireB64(record: DelegationRecord): string {
   return b64of(new TextEncoder().encode(JSON.stringify(record)));
 }
 
+const jsonEscapes: Record<string, string> = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
+
+const unescapeJsonString = (raw: string): string => {
+  let out = '';
+  for (let i = 0; i < raw.length;) {
+    if (raw[i] !== '\\') { out += raw[i]; i++; continue; }
+    const c = raw[i + 1];
+    if (c === undefined) throw new Error('malformed_record: string ends inside an escape');
+    if (c === 'u') {
+      if (i + 6 > raw.length || !/^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6))) {
+        throw new Error('malformed_record: string carries a bad unicode escape');
+      }
+      out += String.fromCharCode(parseInt(raw.slice(i + 2, i + 6), 16));
+      i += 6;
+      continue;
+    }
+    const plain = jsonEscapes[c];
+    if (plain === undefined) throw new Error('malformed_record: string carries an unknown escape');
+    out += plain;
+    i += 2;
+  }
+  return out;
+};
+
 function repeatedRecordKey(text: string): string | undefined {
   const stack: (Set<string> | null)[] = [];
   let keyPosition = false;
@@ -123,7 +147,7 @@ function repeatedRecordKey(text: string): string | undefined {
       i += text[i] === '\\' ? 2 : 1;
     }
     i++;
-    return s;
+    return unescapeJsonString(s);
   };
   while (i < text.length) {
     const c = text[i];
