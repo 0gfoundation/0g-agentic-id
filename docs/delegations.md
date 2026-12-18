@@ -96,10 +96,16 @@ signed record goes through both halves.
 
 [`delegation-vectors.json`](./delegation-vectors.json) holds the records with
 fixed signatures, requests and expected verdicts for every rule above (allowed
-cases for both kinds included), plus a `malformed_records` list (agent id
+cases for both kinds included), plus a `malformed_records` list with thirteen entries (agent id
 without `0x`, owner without `0x`, unknown field, negative `expires_at`,
-timestamps beyond the safe-integer bound, more than 64 agents, one agent
-listed twice) that every language's parser must refuse. The parser refuses a
+timestamps beyond the safe-integer bound, sixty-five agents, one agent
+listed twice, a missing `agents` key, a repeated `agents` key,
+`expires_at` spelled `1766369800.0`, `1.7663698e9` or `-0`, and
+`issued_at` spelled `-0`) that every language's parser must refuse: a
+record's numbers are plain decimal integers, so any other spelling is
+`malformed_record`. A wrong EIP-55 checksum is not among them: a
+mixed-case address whose checksum does not match is accepted, because only
+its 20 bytes are checked. The parser refuses a
 record that lists more than 64 agents or lists one agent twice on every
 route, as `malformed_record`. The attestor's, sealed's and the SDK's
 tests all load it, so the three encodings and the three checks cannot drift.
@@ -141,8 +147,11 @@ revoked-between-check-and-call start ends stopped
 with one `sandbox_grant_missing` warning — the grant must carry the `start`
 action for a start and the `stop` action for a stop, so the owner grants the
 app identity both actions to let a record start and stop the agent. The provider accepts the attestor's app identity as an
-admin of `/stop`, and a
-refused stop is a real failure. Owner-signed requests and the v1 operator
+admin of `/stop`. A stop the provider refuses never marks the agent Failed:
+the worker reads the sandbox's state from the provider and records what it
+reports — a still-running sandbox keeps its stage with `lastProvisionError`
+"stop refused: <reason>" and a warning, a stopped or archived sandbox is
+marked Stopped, and an unreadable one keeps its stage with a warning. Owner-signed requests and the v1 operator
 (`AgenticID.Operator.v1`) relay the owner's or the operator's envelope as
 before and never consult the grant. Every envelope the attestor signs with
 its own app identity — the record-authorized start and stop, the admin
@@ -270,8 +279,9 @@ another. `0GDeployments:<owner>:<ts>` is v0.6.2's and does not change.
 
 `POST /provision` answers a second owner fact beside the boot: `owner_since`,
 the unix time the live owner acquired the agent, 0 when it was never
-transferred, and null when the transfer block cannot be read now — a null
-never itself refuses a record. Sealed refreshes it from every revocation
+transferred, and null while the transfer block cannot be read. Sealed
+refuses every record for that agent while it is null rather than risk one
+issued under a previous owner. Sealed refreshes it from every revocation
 pull instead: `GET /delegations/revoked` takes an optional
 `seal=<sealId>`, and with it the answer carries that agent's
 `owner_since` (0 when the agent never changed hands, null when it cannot be
