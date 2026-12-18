@@ -118,9 +118,11 @@ a route change without a section change fails the attestor's tests.
 
 A record-authorized start or stop reaches the sandbox provider under the
 attestor's own app identity, billed to the owner, so the holder never needs
-the owner's wallet. A start needs the owner's sandbox grant: the address
+the owner's wallet. A start or stop under a record needs the owner's sandbox
+grant: the address
 `GET /config` publishes as `sandbox_grantee` (the attestor's admin signer;
-`null` when the attestor has none) with the owner's grant of `start`. The
+`null` when the attestor has none) with the owner's grant of the matching
+action (`start` for a start, `stop` for a stop). The
 console does this for the owner through `POST /sandbox-grant`, relaying the
 owner-signed grant envelope; `GET /sandbox-grant?owner=` shows the current
 grant, and `DELETE /sandbox-grant` revokes it the same way. The relays take
@@ -133,10 +135,13 @@ string, and the body is forwarded to the provider byte for byte;
 byte — and whose `body_sha256` is the hash of zero bytes; both name the
 provider and are refused with 400 `request_binding_required` when they carry
 a legacy verb action. `GET /sandbox-grant?owner=` is unchanged. Without the
-grant a record's `POST /start` answers 409 `sandbox_grant_missing` before
-anything is queued, and a revoked-between-check-and-call start ends stopped
-with one `sandbox_grant_missing` warning. A stop needs no grant: the
-provider accepts the attestor's app identity as an admin of `/stop`, and a
+grant a record's `POST /start` or `POST /stop` answers 409
+`sandbox_grant_missing` before anything is queued, and a
+revoked-between-check-and-call start ends stopped
+with one `sandbox_grant_missing` warning — the grant must carry the `start`
+action for a start and the `stop` action for a stop, so the owner grants the
+app identity both actions to let a record start and stop the agent. The provider accepts the attestor's app identity as an
+admin of `/stop`, and a
 refused stop is a real failure. Owner-signed requests and the v1 operator
 (`AgenticID.Operator.v1`) relay the owner's or the operator's envelope as
 before and never consult the grant. Every envelope the attestor signs with

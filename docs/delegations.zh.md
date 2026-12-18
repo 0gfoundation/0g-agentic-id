@@ -101,7 +101,7 @@ agent 或重复列出同一 agent 的记录，答复 `malformed_record`。attest
 
 记录授权的启动与停止请求以 attestor 自身的 app 身份送达 sandbox
 provider，费用记在属主名下，持有者因此不需要属主的钱包。启动需要属主的
-沙箱授权：把 `start` 授予 `GET /config` 以 `sandbox_grantee` 公布的地址
+沙箱授权：把 `start` 与 `stop` 授予 `GET /config` 以 `sandbox_grantee` 公布的地址
 （attestor 的 admin 签名者；未配置时为 `null`）。console 通过
 `POST /sandbox-grant` 替属主完成这件事，转发属主签名的授权 envelope；
 `GET /sandbox-grant?owner=` 查看当前授权，`DELETE /sandbox-grant` 以同样的
@@ -112,10 +112,11 @@ envelope 的 `action` 为 `POST:/api/grants`，`body_sha256` 是该请求体字�
 其 `action` 为 `DELETE:/api/grants/<resource_id>`（envelope 里的原字符串，
 逐字节一致），`body_sha256` 为零字节的哈希；两者都要指明 provider，携带
 旧式动词 action 时以 400 `request_binding_required` 拒绝。
-`GET /sandbox-grant?owner=` 不变。没有授权时，记录的 `POST /start` 在排队之前就以
-409 `sandbox_grant_missing` 拒绝；属主在 API 检查之后、worker 调用之前撤销
-授权时，启动会以停止告终，发出一条 `sandbox_grant_missing` 警告。
-停止不需要授权：provider 接受 attestor 的 app 身份作为 `/stop` 的管理员，
+`GET /sandbox-grant?owner=` 不变。没有授权时，记录的 `POST /start` 与
+`POST /stop` 在排队之前就以 409 `sandbox_grant_missing` 拒绝——启动需要
+`start` 动作，停止需要 `stop` 动作，因此属主要想通过记录启停（若属主在 API 检查之后、worker 调用之前撤销
+授权，启动会以停止告终，发出一条 `sandbox_grant_missing` 警告）。
+provider 接受 attestor 的 app 身份作为 `/stop` 的管理员，
 被拒绝的停止是一次真实失败。属主签名与 v1 操作者
 （`AgenticID.Operator.v1`）的请求不受影响：与从前一样转发各自的
 envelope，从不查询这项授权。attestor 以自身 app 身份签名的每个调用——

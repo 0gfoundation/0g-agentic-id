@@ -60,6 +60,11 @@ pub async fn handle(
         &headers,
     )
     .await?;
+    if principal.actor != principal.owner
+        && super::lifecycle_auth::presented_delegation(&headers)?.is_some()
+    {
+        super::lifecycle_auth::check_sandbox_grant(&state, &principal, "stop").await?;
+    }
     state
         .jobs
         .submit(JobPayload::SandboxStop {
@@ -370,6 +375,7 @@ mod stop_delegation_tests {
     use base64::Engine as _;
     use chrono::Utc;
     use std::str::FromStr;
+    use std::sync::Arc;
 
     const HOLDER_PRIV: [u8; 32] = [0x55; 32];
     const OTHER_HOLDER_PRIV: [u8; 32] = [0x66; 32];
@@ -477,12 +483,42 @@ mod stop_delegation_tests {
         }
     }
 
+    pub(super) fn granted_stop_setup() -> Setup {
+        let base = make_setup();
+        let double = Arc::new(attestor_shared::mocks::ConfigurableSandbox::new());
+        let grantee = attestor_shared::sandbox::AdminSigner::from_priv([0x77; 32])
+            .unwrap()
+            .address();
+        let owner = key(&OWNER_PRIV).address();
+        double
+            .grants
+            .lock()
+            .unwrap()
+            .insert(
+                (owner, grantee),
+                attestor_shared::sandbox::SandboxGrant {
+                    owner: format!("{owner:#x}"),
+                    grantee: format!("{grantee:#x}"),
+                    actions: vec!["start".into(), "stop".into()],
+                    valid_until: 0,
+                    created_at: 1,
+                },
+            );
+        let mut state = base.state.clone();
+        state.sandbox = double;
+        state.sandbox_grantee = Some(admin_hex());
+        Setup {
+            state,
+            jobs: base.jobs.clone(),
+            seal_id: base.seal_id,
+        }
+    }
+
     #[tokio::test]
     async fn a_session_record_holder_stops_the_owner_s_agent() {
-        let base = make_setup();
+        let s = granted_stop_setup();
         let owner = key(&OWNER_PRIV);
         let holder = key(&HOLDER_PRIV);
-        let s = base;
         let rec = record(
             owner.address(),
             holder.address(),
@@ -512,7 +548,7 @@ mod stop_delegation_tests {
 
     #[tokio::test]
     async fn an_operator_record_holder_stops_the_owner_s_agent() {
-        let s = make_setup();
+        let s = granted_stop_setup();
         let owner = key(&OWNER_PRIV);
         let holder = key(&OTHER_HOLDER_PRIV);
         let rec = record(
@@ -625,20 +661,49 @@ mod stop_grant_tests {
     const OPERATOR_KEY: [u8; 32] = [0x22; 32];
 
     #[tokio::test]
-    async fn a_record_stop_needs_no_sandbox_grant() {
+    async fn a_record_stop_without_the_grant_is_409_and_queues_nothing() {
         let base = make_setup();
-        let mut state = base.state.clone();
         let double = Arc::new(ConfigurableSandbox::new());
-        double
-            .grant_lookup_fails
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut state = base.state.clone();
         state.sandbox = double.clone();
-        state.sandbox_grantee = None;
+        state.sandbox_grantee = Some(admin_hex());
         let s = Setup {
             state,
             jobs: base.jobs.clone(),
             seal_id: base.seal_id,
         };
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address(), "session", vec![], preset());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("no grant, no stop");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert!(
+            err.message.starts_with("sandbox_grant_missing: "),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("stop"), "{}", err.message);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+        let calls = double.calls.lock().unwrap();
+        assert!(
+            calls.iter().any(|c| c.method == "grant_lookup"),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_record_stop_with_the_grant_queues_the_job() {
+        let s = super::stop_delegation_tests::granted_stop_setup();
         let owner = key(&OWNER_PRIV);
         let holder = key(&HOLDER_PRIV);
         let rec = record(owner.address(), holder.address(), "session", vec![], preset());
@@ -651,11 +716,39 @@ mod stop_grant_tests {
             Json(req),
         )
         .await
-        .expect("the app identity stops without a grant; no grant lookup happens");
+        .expect("the grant carries the stop action");
         assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_owner_stop_without_a_grant_queues_the_job_without_a_lookup() {
+        let base = make_setup();
+        let double = Arc::new(ConfigurableSandbox::new());
+        double
+            .grant_lookup_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut state = base.state.clone();
+        state.sandbox = double.clone();
+        state.sandbox_grantee = None;
+        let s = Setup {
+            state,
+            jobs: base.jobs.clone(),
+            seal_id: base.seal_id,
+        };
+        let req = signed_req(s.seal_id, &OWNER_PRIV, "stop");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("the owner stops with no grant in place");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
         assert!(
             double.calls.lock().unwrap().is_empty(),
-            "no provider call is made at the route; the worker calls the app identity"
+            "the owner path makes no provider call"
         );
     }
 
