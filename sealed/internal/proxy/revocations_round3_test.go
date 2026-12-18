@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -172,5 +174,123 @@ func TestOperatorCutoffRefusesOperatorRecordsIssuedBeforeIt(t *testing.T) {
 	w2 := httptest.NewRecorder()
 	if _, ok := s.verifyOwnerSigAs(w2, r2, "0GSealLog", sealID, k2.owner, ""); !ok {
 		t.Fatalf("an operator record issued after the operator cutoff must stay served, got HTTP %d: %s", w2.Code, w2.Body.String())
+	}
+}
+
+func TestARevokeIsRefusedWithinOnePullInterval(t *testing.T) {
+	k := newDelegationKeys(t)
+	k.permissions = delegation.SessionPreset
+	s, sealID := delegationServer(t, k.owner)
+	s.adapter = authBridgeAdapter{}
+	s.revocations = newRevocationState("")
+	s.revocations.pulled(time.Now())
+	ts, _ := attestorAnswering(t, func() map[string]any {
+		return revokedAnswer(k.owner, map[string]any{"revoked": []string{k.recordID}, "owner_since": 0})
+	})
+	record := func() (*httptest.ResponseRecorder, bool) {
+		r := k.delegationRequest("0GSealLog", sealID, holderSigner(k.holderKey))
+		r.Header.Set(DelegationSignatureHeader, k.ownerSignature(s.delegationDomain()))
+		w := httptest.NewRecorder()
+		_, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, k.owner, "")
+		return w, ok
+	}
+
+	interval := 50 * time.Millisecond
+	stop := make(chan struct{})
+	var done sync.WaitGroup
+	done.Add(1)
+	go func() {
+		defer done.Done()
+		tick := time.NewTicker(interval)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				s.RefreshDelegationState(context.Background(), ts.URL)
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		done.Wait()
+	}()
+	pulls := ts.URL
+	_ = pulls
+	bound := time.Now().Add(10 * interval)
+	for {
+		w, ok := record()
+		if !ok && strings.Contains(w.Body.String(), "revoked") {
+			return
+		}
+		if time.Now().After(bound) {
+			t.Fatalf("a revoke must be refused within one pull interval, still ok=%v HTTP %d: %s", ok, w.Code, w.Body.String())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+func TestBothCutoffsRefuseTheirOwnKinds(t *testing.T) {
+	k := newDelegationKeys(t)
+	k.permissions = delegation.OperatorAllowed
+	k.issuedAt = time.Now().Unix() - 3600
+	cutoff := time.Now().Unix() - 1800
+	s, sealID := delegationServer(t, k.owner)
+
+	sessionOlder := newDelegationKeys(t)
+	sessionOlder.owner, sessionOlder.holder = k.owner, k.holder
+	sessionOlder.ownerKey, sessionOlder.holderKey = k.ownerKey, k.holderKey
+	sessionOlder.permissions = delegation.SessionPreset
+	sessionOlder.issuedAt = cutoff - 60
+	sessionOlder.recordID = "0x" + strings.Repeat("e1", 32)
+	sessionNewer := newDelegationKeys(t)
+	sessionNewer.owner, sessionNewer.holder = k.owner, k.holder
+	sessionNewer.ownerKey, sessionNewer.holderKey = k.ownerKey, k.holderKey
+	sessionNewer.permissions = delegation.SessionPreset
+	sessionNewer.issuedAt = cutoff + 60
+	sessionNewer.recordID = "0x" + strings.Repeat("e2", 32)
+
+	ts, _ := attestorAnswering(t, func() map[string]any {
+		return revokedAnswer(k.owner, map[string]any{"session_cutoff": cutoff, "operator_cutoff": cutoff, "owner_since": 0})
+	})
+	s.RefreshDelegationState(context.Background(), ts.URL)
+
+	score := func(w *httptest.ResponseRecorder, ok bool) string {
+		switch {
+		case ok:
+			return "served"
+		case strings.Contains(w.Body.String(), "revoked"):
+			return "revoked"
+		default:
+			return fmt.Sprintf("other %d: %s", w.Code, w.Body.String())
+		}
+	}
+
+	operatorAsk := func() (*httptest.ResponseRecorder, bool) {
+		_, raw := k.operatorRecordListing([]string{"0x" + sealID})
+		sig := k.ownerSignatureOver(s.delegationDomain(), mustParseRecord(t, raw))
+		r := requestOver("0GSealLog", sealID, raw, holderSigner(k.holderKey))
+		r.Header.Set(DelegationSignatureHeader, sig)
+		w := httptest.NewRecorder()
+		_, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, k.owner, "")
+		return w, ok
+	}
+	sessionAsk := func(which *delegationKeys) (*httptest.ResponseRecorder, bool) {
+		r := which.delegationRequest("0GSealLog", sealID, holderSigner(which.holderKey))
+		r.Header.Set(DelegationSignatureHeader, which.ownerSignature(s.delegationDomain()))
+		w := httptest.NewRecorder()
+		_, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, which.owner, "")
+		return w, ok
+	}
+
+	if w, ok := sessionAsk(sessionOlder); score(w, ok) != "revoked" {
+		t.Fatalf("a session record issued before the session cutoff: %s", score(w, ok))
+	}
+	if w, ok := sessionAsk(sessionNewer); score(w, ok) != "served" {
+		t.Fatalf("a session record issued after the session cutoff: %s", score(w, ok))
+	}
+	if w, ok := operatorAsk(); score(w, ok) != "revoked" {
+		t.Fatalf("an operator record issued before the operator cutoff: %s", score(w, ok))
 	}
 }
