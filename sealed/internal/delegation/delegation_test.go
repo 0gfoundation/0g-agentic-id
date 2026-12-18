@@ -348,6 +348,47 @@ func TestParseRefusesARecordThatListsTooManyAgentsOrOneAgentTwice(t *testing.T) 
 	}
 }
 
+func recordWithRepeat(first string, firstRaw string, secondRaw string) []byte {
+	return []byte(fmt.Sprintf(
+		`{"owner":"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A","holder":"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7","kind":"session","%s":%s,"%s":%s,%s`,
+		first, firstRaw, first, secondRaw,
+		`"permissions":["status"],"expires_at":1766369800,"issued_at":1765851400,"id":"0x1111111111111111111111111111111111111111111111111111111111111101"}`,
+	))
+}
+
+func TestParseRefusesRepeatedKeysAfterEveryValueType(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		first     string
+		firstRaw  string
+		secondRaw string
+	}{
+		{"array value", "agents", `[]`, `[]`},
+		{"object value", "kind", `{"nested":true}`, `"session"`},
+		{"number value", "expires_at", `1766369800`, `1766369800`},
+		{"boolean value", "kind", `true`, `"session"`},
+		{"null value", "agents", `null`, `[]`},
+		{"string value", "kind", `"session"`, `"operator"`},
+	} {
+		if _, err := Parse(recordWithRepeat(c.first, c.firstRaw, c.secondRaw)); err == nil || !strings.Contains(err.Error(), "repeated") {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+	v := loadVectors(t)
+	repeated := false
+	for _, m := range v.MalformedRecords {
+		if m.Name == "agents_key_repeated" {
+			repeated = true
+			if _, err := Parse([]byte(m.Raw)); err == nil || !strings.Contains(err.Error(), "repeated") {
+				t.Errorf("agents_key_repeated: %v", err)
+			}
+		}
+	}
+	if !repeated {
+		t.Fatal("the vectors file has no agents_key_repeated entry")
+	}
+}
+
 func TestTheCheckIsSplitIntoSignatureAndRules(t *testing.T) {
 	v := loadVectors(t)
 	contract, err := eip712.Address(v.Domain.VerifyingContract)
