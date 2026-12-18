@@ -263,7 +263,17 @@ pub(crate) async fn authorize_listing_record(
         if d.owner != record.owner {
             continue;
         }
-        let since = since_by_seal.remove(&d.seal_id).unwrap_or(0);
+        let since = match since_by_seal.get(&d.seal_id) {
+            None => 0,
+            Some(None) => {
+                tracing::warn!(
+                    seal_id = ?d.seal_id,
+                    "a seal whose latest transfer time is unread is left out of the record listing"
+                );
+                continue;
+            }
+            Some(Some(since)) => *since,
+        };
         if since > 0 && record.issued_at < since {
             continue;
         }

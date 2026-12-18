@@ -115,14 +115,18 @@ pub trait CredentialRepo: Send + Sync {
         epoch: i64,
         epoch_time: i64,
     ) -> anyhow::Result<bool>;
-    async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<i64>;
+    async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<Option<i64>>;
     async fn epoch_times(
         &self,
         seals: &[SealId],
-    ) -> anyhow::Result<std::collections::HashMap<SealId, i64>> {
+    ) -> anyhow::Result<std::collections::HashMap<SealId, Option<i64>>> {
         let mut out = std::collections::HashMap::new();
         for seal in seals {
-            out.insert(*seal, self.epoch_time(*seal).await?);
+            if self.epoch(*seal).await? <= 0 {
+                out.insert(*seal, Some(0));
+            } else {
+                out.insert(*seal, self.epoch_time(*seal).await?);
+            }
         }
         Ok(out)
     }
@@ -135,8 +139,7 @@ pub async fn epoch_time_backfilled(
     repo: &dyn CredentialRepo,
     seal_id: SealId,
 ) -> anyhow::Result<i64> {
-    let stored = repo.epoch_time(seal_id).await?;
-    if stored != 0 {
+    if let Some(stored) = repo.epoch_time(seal_id).await? {
         return Ok(stored);
     }
     let epoch = repo.epoch(seal_id).await?;
@@ -437,13 +440,13 @@ impl CredentialRepo for PostgresCredentialRepo {
         Ok(v.unwrap_or(0))
     }
 
-    async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<i64> {
-        let v: Option<i64> =
+    async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<Option<i64>> {
+        let v: Option<Option<i64>> =
             sqlx::query_scalar("SELECT epoch_time FROM credential_epochs WHERE seal_id = $1")
                 .bind(seal_id.as_slice())
                 .fetch_optional(&self.pool)
                 .await?;
-        Ok(v.unwrap_or(0))
+        Ok(v.flatten())
     }
 
     async fn set_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<()> {
@@ -461,7 +464,7 @@ impl CredentialRepo for PostgresCredentialRepo {
     async fn set_epoch_time(&self, seal_id: SealId, epoch: i64, epoch_time: i64) -> anyhow::Result<()> {
         sqlx::query(
             "UPDATE credential_epochs SET epoch_time = $3
-             WHERE seal_id = $1 AND epoch = $2 AND epoch_time = 0",
+             WHERE seal_id = $1 AND epoch = $2 AND epoch_time IS NULL",
         )
         .bind(seal_id.as_slice())
         .bind(epoch)
@@ -474,7 +477,7 @@ impl CredentialRepo for PostgresCredentialRepo {
     async fn epoch_times(
         &self,
         seals: &[SealId],
-    ) -> anyhow::Result<std::collections::HashMap<SealId, i64>> {
+    ) -> anyhow::Result<std::collections::HashMap<SealId, Option<i64>>> {
         let keys: Vec<Vec<u8>> = seals.iter().map(|s| s.to_vec()).collect();
         let rows = sqlx::query(
             "SELECT seal_id, epoch_time FROM credential_epochs WHERE seal_id = ANY($1)",
@@ -484,11 +487,25 @@ impl CredentialRepo for PostgresCredentialRepo {
         .await?;
         let mut out = std::collections::HashMap::new();
         for row in rows {
-            let seal: &[u8] = row.try_get("seal_id")?;
+            let (seal, epoch_time): (Option<&[u8]>, Option<i64>) = match (
+                row.try_get::<Option<&[u8]>, _>("seal_id"),
+                row.try_get::<Option<i64>, _>("epoch_time"),
+            ) {
+                (Ok(seal), Ok(epoch_time)) => (seal, epoch_time),
+                _ => {
+                    tracing::warn!("a malformed credential epoch row is dropped from the answer");
+                    continue;
+                }
+            };
+            let Some(seal) = seal else {
+                continue;
+            };
+            if seal.len() != 32 {
+                continue;
+            }
             let mut id = [0u8; 32];
-            anyhow::ensure!(seal.len() == 32, "stored seal id is not 32 bytes");
             id.copy_from_slice(seal);
-            out.insert(SealId::from(id), row.try_get("epoch_time")?);
+            out.insert(SealId::from(id), epoch_time);
         }
         Ok(out)
     }
@@ -500,6 +517,7 @@ impl CredentialRepo for PostgresCredentialRepo {
         epoch_time: i64,
     ) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
+        let epoch_time: Option<i64> = (epoch_time != 0).then_some(epoch_time);
         // The conditional upsert serializes simultaneous transfer events for
         // this seal. An absent epoch is equivalent to zero, as in epoch().
         let advanced: Option<i64> = sqlx::query_scalar(
@@ -560,7 +578,7 @@ struct InMemoryState {
     pending: HashMap<SealId, PendingState>,
     notify: HashMap<Address, String>,
     epochs: HashMap<SealId, i64>,
-    epoch_times: HashMap<SealId, i64>,
+    epoch_times: HashMap<SealId, Option<i64>>,
     boots: HashMap<SealId, B256>,
 }
 
@@ -756,7 +774,7 @@ impl CredentialRepo for InMemoryCredentialRepo {
             .copied()
             .unwrap_or(0))
     }
-    async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<i64> {
+    async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<Option<i64>> {
         self.epoch_time_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self
@@ -766,19 +784,25 @@ impl CredentialRepo for InMemoryCredentialRepo {
             .epoch_times
             .get(&seal_id)
             .copied()
-            .unwrap_or(0))
+            .flatten())
     }
 
     async fn epoch_times(
         &self,
         seals: &[SealId],
-    ) -> anyhow::Result<std::collections::HashMap<SealId, i64>> {
+    ) -> anyhow::Result<std::collections::HashMap<SealId, Option<i64>>> {
         self.epoch_times_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let s = self.inner.lock().unwrap();
         Ok(seals
             .iter()
-            .map(|seal| (*seal, s.epoch_times.get(seal).copied().unwrap_or(0)))
+            .map(|seal| {
+                if !s.epochs.contains_key(seal) {
+                    (*seal, Some(0))
+                } else {
+                    (*seal, s.epoch_times.get(seal).copied().flatten())
+                }
+            })
             .collect())
     }
 
@@ -786,17 +810,18 @@ impl CredentialRepo for InMemoryCredentialRepo {
         let mut s = self.inner.lock().unwrap();
         let e = s.epochs.entry(seal_id).or_insert(0);
         *e = (*e).max(epoch);
+        s.epoch_times.entry(seal_id).or_insert(None);
         Ok(())
     }
 
     async fn set_epoch_time(&self, seal_id: SealId, epoch: i64, epoch_time: i64) -> anyhow::Result<()> {
         let mut state = self.inner.lock().unwrap();
         if state.epochs.get(&seal_id).copied() != Some(epoch)
-            || state.epoch_times.get(&seal_id).copied().unwrap_or(0) != 0
+            || state.epoch_times.get(&seal_id).copied().flatten().is_some()
         {
             return Ok(());
         }
-        state.epoch_times.insert(seal_id, epoch_time);
+        state.epoch_times.insert(seal_id, Some(epoch_time));
         Ok(())
     }
 
@@ -811,7 +836,9 @@ impl CredentialRepo for InMemoryCredentialRepo {
             return Ok(false);
         }
         state.epochs.insert(seal_id, epoch);
-        state.epoch_times.insert(seal_id, epoch_time);
+        state
+            .epoch_times
+            .insert(seal_id, (epoch_time != 0).then_some(epoch_time));
         state.sets.remove(&seal_id);
         state.pending.remove(&seal_id);
         state.reminders.retain(|reminder| reminder.0 != seal_id);
@@ -856,7 +883,7 @@ mod tests {
         let owner = Address::from(rand::random::<[u8; 20]>());
         let expires_at = 1_900_000_000;
         assert_eq!(repo.epoch(seal).await.unwrap(), 0);
-        assert_eq!(repo.epoch_time(seal).await.unwrap(), 0);
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), None);
         assert!(!repo.advance_ownership_epoch(seal, 0, 0).await.unwrap());
         repo.put(
             seal,
@@ -877,7 +904,7 @@ mod tests {
 
         assert!(repo.advance_ownership_epoch(seal, 100, 1_700).await.unwrap());
         assert_eq!(repo.epoch(seal).await.unwrap(), 100);
-        assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_700);
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_700));
         assert!(repo.get(seal).await.unwrap().is_none());
         assert!(repo.pending_counts(&[seal]).await.unwrap().is_empty());
         assert!(repo
@@ -900,7 +927,7 @@ mod tests {
         for epoch in [100, 50] {
             assert!(!repo.advance_ownership_epoch(seal, epoch, 1_700).await.unwrap());
             assert_eq!(repo.epoch(seal).await.unwrap(), 100);
-            assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_700);
+            assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_700));
             assert_eq!(repo.get(seal).await.unwrap(), current);
             assert_eq!(repo.pending_counts(&[seal]).await.unwrap(), pending);
             assert_eq!(repo.claim_notification(seal, 3600).await.unwrap(), None);
@@ -912,7 +939,7 @@ mod tests {
 
         assert!(repo.advance_ownership_epoch(seal, 101, 1_800).await.unwrap());
         assert_eq!(repo.epoch(seal).await.unwrap(), 101);
-        assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_800);
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_800));
         assert!(repo.get(seal).await.unwrap().is_none());
         assert!(repo.pending_counts(&[seal]).await.unwrap().is_empty());
         assert!(repo
@@ -927,16 +954,16 @@ mod tests {
         let seal = B256::from(rand::random::<[u8; 32]>());
         repo.set_epoch(seal, 5).await.unwrap();
         repo.set_epoch_time(seal, 5, 1_700).await.unwrap();
-        assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_700);
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_700));
         repo.set_epoch_time(seal, 5, 1_600).await.unwrap();
         assert_eq!(
             repo.epoch_time(seal).await.unwrap(),
-            1_700,
+            Some(1_700),
             "a backfill never rewrites a time that is already recorded"
         );
         repo.advance_ownership_epoch(seal, 6, 1_800).await.unwrap();
         repo.set_epoch_time(seal, 5, 1_700).await.unwrap();
-        assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_800);
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_800));
         assert_eq!(repo.epoch(seal).await.unwrap(), 6);
     }
 
@@ -949,17 +976,47 @@ mod tests {
         let seal = B256::from(rand::random::<[u8; 32]>());
         repo.set_epoch(seal, 5).await.unwrap();
         repo.set_epoch_time(seal, 5, 1_700).await.unwrap();
-        assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_700);
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_700));
         repo.set_epoch_time(seal, 5, 1_600).await.unwrap();
         assert_eq!(
             repo.epoch_time(seal).await.unwrap(),
-            1_700,
+            Some(1_700),
             "a backfill never rewrites a time that is already recorded"
         );
         repo.advance_ownership_epoch(seal, 6, 1_800).await.unwrap();
         repo.set_epoch_time(seal, 5, 1_700).await.unwrap();
-        assert_eq!(repo.epoch_time(seal).await.unwrap(), 1_800);
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_800));
         assert_eq!(repo.epoch(seal).await.unwrap(), 6);
+    }
+
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
+    async fn a_listing_with_one_unreadable_epoch_row_answers_the_other_rows() {
+        let url = test_database_url();
+        let pool = connect(&url).await.unwrap();
+        let repo = PostgresCredentialRepo::new(pool.clone());
+        let a = B256::from(rand::random::<[u8; 32]>());
+        let b = B256::from(rand::random::<[u8; 32]>());
+        repo.advance_ownership_epoch(a, 100, 1_700).await.unwrap();
+        repo.advance_ownership_epoch(b, 100, 1_700).await.unwrap();
+        let both = repo.epoch_times(&[a, b]).await.unwrap();
+        assert_eq!(both.get(&a), Some(&Some(1_700)));
+        assert_eq!(both.get(&b), Some(&Some(1_700)));
+        sqlx::query("ALTER TABLE credential_epochs ALTER COLUMN epoch_time DROP NOT NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE credential_epochs SET epoch_time = NULL WHERE seal_id = $1")
+            .bind(a.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let answered = repo
+            .epoch_times(&[a, b])
+            .await
+            .expect("one unreadable epoch row drops that row, not the listing");
+        assert_eq!(answered.get(&a), Some(&None));
+        assert_eq!(answered.get(&b), Some(&Some(1_700)));
     }
 
     #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]

@@ -824,6 +824,74 @@ mod tests {
 
 
         #[tokio::test]
+        async fn a_bought_back_seal_whose_transfer_time_is_unread_is_left_out_of_a_record_listing_until_the_backfill() {
+            let (mut state, owner) = state();
+            let chain = Arc::new(MockChain::new());
+            state.chain = chain.clone();
+            let seal = SealId::repeat_byte(9);
+            state
+                .credentials
+                .advance_ownership_epoch(seal, 100, 0)
+                .await
+                .unwrap();
+            let holder = key(&HOLDER_PRIV);
+            let rec = record(&owner, &holder, "session");
+            let under_record = list_with(
+                &state,
+                &owner,
+                auth_headers(&holder, &owner, Utc::now().timestamp(), &rec),
+            )
+            .await
+            .expect("the record still lists the owner's deployments");
+            assert!(
+                under_record
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r["seal_id"] != serde_json::json!(seal)),
+                "a seal whose latest transfer time is unread is left out of a record listing"
+            );
+            let owner_signed = list_with(
+                &state,
+                &owner,
+                auth_headers(&owner, &owner, Utc::now().timestamp(), &rec),
+            )
+            .await
+            .expect("the owner's own signature still lists everything");
+            assert!(
+                owner_signed
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["seal_id"] == serde_json::json!(seal)),
+                "the owner-signed listing is unchanged by an unknown transfer time"
+            );
+            chain.set_block_timestamp(100, 1_000);
+            attestor_shared::credentials_repo::epoch_time_backfilled(
+                state.chain.as_ref(),
+                state.credentials.as_ref(),
+                seal,
+            )
+            .await
+            .unwrap();
+            let backfilled = list_with(
+                &state,
+                &owner,
+                auth_headers(&holder, &owner, Utc::now().timestamp(), &rec),
+            )
+            .await
+            .expect("a seal with a known transfer time lists again");
+            assert!(
+                backfilled
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["seal_id"] == serde_json::json!(seal)),
+                "the backfill restores the seal to the record listing"
+            );
+        }
+
+        #[tokio::test]
         async fn a_40_agent_listing_under_a_record_reads_no_chain_and_no_row_of_another_owner_fails_it() {
             let (mut state, owner) = state();
             let chain = Arc::new(MockChain::new());

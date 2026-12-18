@@ -1878,7 +1878,7 @@ mod delegation_tests {
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert_eq!(
             s.state.credentials.epoch_time(s.seal_id).await.unwrap(),
-            record.issued_at + 1,
+            Some(record.issued_at + 1),
             "the missing timestamp is read once and stored"
         );
         let mut later = record.clone();

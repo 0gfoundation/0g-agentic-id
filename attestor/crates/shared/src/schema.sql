@@ -363,9 +363,12 @@ END $$;
 CREATE TABLE IF NOT EXISTS credential_epochs (
     seal_id    BYTEA  PRIMARY KEY,
     epoch      BIGINT NOT NULL,
-    epoch_time BIGINT NOT NULL DEFAULT 0
+    epoch_time BIGINT
 );
-ALTER TABLE credential_epochs ADD COLUMN IF NOT EXISTS epoch_time BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE credential_epochs ADD COLUMN IF NOT EXISTS epoch_time BIGINT;
+ALTER TABLE credential_epochs ALTER COLUMN epoch_time DROP NOT NULL;
+ALTER TABLE credential_epochs ALTER COLUMN epoch_time SET DEFAULT NULL;
+UPDATE credential_epochs SET epoch_time = NULL WHERE epoch_time = 0;
 -- The container's last reported count of requests waiting for the owner
 -- (signed status reports), and the count last notified, so the owner is
 -- told when it rises, not on every report.

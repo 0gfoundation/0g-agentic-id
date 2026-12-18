@@ -1079,7 +1079,7 @@ mod tests {
         );
         assert_eq!(
             creds.epoch_time(seal_id).await.unwrap(),
-            1_700_000_000,
+            Some(1_700_000_000),
             "the epoch carries the transfer block's time"
         );
         rpc.await.unwrap();
@@ -1148,7 +1148,7 @@ mod tests {
         );
         assert_eq!(
             creds.epoch_time(seal_id).await.unwrap(),
-            0,
+            None,
             "the epoch time stays empty and the backfill fills it later"
         );
         rpc.await.unwrap();
@@ -1463,7 +1463,7 @@ mod tests {
         assert_eq!(watcher.credentials.epoch(seal).await.unwrap(), 100);
         assert_eq!(
             watcher.credentials.epoch_time(seal).await.unwrap(),
-            1_700_000_000,
+            Some(1_700_000_000),
             "the epoch carries the transfer block's time"
         );
         watcher

@@ -1437,7 +1437,10 @@ mod start_grant_tests {
                 .advance_ownership_epoch(seal_id, epoch, epoch_time)
                 .await
         }
-        async fn epoch_time(&self, _seal_id: attestor_shared::SealId) -> anyhow::Result<i64> {
+        async fn epoch_time(
+            &self,
+            _seal_id: attestor_shared::SealId,
+        ) -> anyhow::Result<Option<i64>> {
             anyhow::bail!("epoch_time must not be read without a presented record")
         }
         async fn set_epoch_time(
