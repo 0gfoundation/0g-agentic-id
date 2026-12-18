@@ -9,8 +9,15 @@
  */
 
 import type { Address } from 'viem';
-import { getAddress, hexToBytes, isAddress, keccak256 } from 'viem';
-import { requireWallet, type Ctx, type AttestorPublicConfig } from './context';
+import { getAddress, hexToBytes, isAddress, keccak256, type Hash } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
+import {
+  DELEGATION_LIST_TAG, DELEGATION_REVOKE_TAG, DELEGATION_REVOKE_SESSIONS_TAG,
+  delegationHeaders, parseDelegationRecord, parseDelegationRecordB64,
+  type DelegationRecord, type ListedDelegation,
+} from './Delegations';
+import type { StoredLogin } from './DelegationLogin';
+import { requireWallet, requireRequestSigner, type Ctx, type AttestorPublicConfig } from './context';
 import { listInferenceProviders, ProviderRegistryClient, routeHash, registrySigningMessage, acceptedRegistryDigest, validateProvider, type InferenceProvider, type ProviderRegistrySnapshot } from './Providers';
 import { SDK_VERSION } from './constants';
 import {
@@ -390,6 +397,7 @@ export class AttestorClient {
         'X-Wallet-Address': env.wallet_address,
         'X-Signed-Message': env.signed_message_b64,
         'X-Wallet-Signature': env.wallet_signature,
+        ...delegationHeaders(this.ctx.delegation),
       },
       signal: AbortSignal.timeout(10_000),
     });
@@ -445,7 +453,7 @@ export class AttestorClient {
     ttlSec: number,
     agenticBinding?: RuntimeBinding,
   ) {
-    const { walletClient, account } = requireWallet(this.ctx);
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     // Provider binding (0g-sandbox#93, anti cross-provider replay): inserted
     // between payload and resource_id (alphabetical), omitted when unknown —
     // the omitted form keeps the legacy byte layout.
@@ -468,6 +476,113 @@ export class AttestorClient {
   }
 
   /** Public routing metadata; runtime requests are independently authorized by the attestor. */
+  async listDelegationRecords(owner?: Address): Promise<ListedDelegation[]> {
+    const { walletClient, account } = requireRequestSigner(this.ctx);
+    const who = owner ?? this.ctx.delegation?.record.owner ?? account.address;
+    if (!isAddress(who)) throw new Error('listDelegations: owner must be an address');
+    const message = `${DELEGATION_LIST_TAG}:${getAddress(who)}:${Math.floor(Date.now() / 1000)}`;
+    const signature = await walletClient.signMessage({ account, message });
+    const res = await fetch(`${this.baseUrl()}/delegations?owner=${getAddress(who)}`, {
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw httpRefusal('/delegations', res.status, await res.text().catch(() => ''));
+    const body = (await res.json()) as { delegations?: unknown };
+    const rows = Array.isArray(body.delegations) ? body.delegations : null;
+    if (!rows) throw new Error('/delegations answered no record list');
+    return (rows as Array<Record<string, unknown>>).map((row) => {
+      const record = parseDelegationRecord({
+        owner: row.owner,
+        holder: row.holder,
+        kind: row.kind,
+        agents: row.agents,
+        permissions: row.permissions,
+        expires_at: row.expires_at,
+        issued_at: row.issued_at,
+        id: row.id,
+      });
+      const state = typeof row.state === 'string' ? row.state : '';
+      if (!state) throw new Error('/delegations answered a record with no state');
+      const revokedAt = row.revoked_at;
+      return {
+        record,
+        state,
+        ...(Number.isSafeInteger(revokedAt) && (revokedAt as number) > 0 ? { revokedAt: revokedAt as number } : {}),
+      } satisfies ListedDelegation;
+    });
+  }
+
+  async revokedDelegationRecords(owner?: Address, since = 0): Promise<Hash[]> {
+    const who = owner ?? this.ctx.delegation?.record.owner ?? this.ctx.account?.address;
+    if (!who) throw new Error('revokedDelegations: pass the owner, or construct the client with a wallet or a login');
+    if (!isAddress(who)) throw new Error('revokedDelegations: owner must be an address');
+    if (!Number.isSafeInteger(since) || since < 0) throw new Error('revokedDelegations: since must be unix seconds');
+    const res = await fetch(`${this.baseUrl()}/delegations/revoked?owner=${getAddress(who)}&since=${since}`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw httpRefusal('/delegations/revoked', res.status, await res.text().catch(() => ''));
+    const body = (await res.json()) as { revoked?: unknown };
+    const rows = Array.isArray(body.revoked) ? body.revoked : null;
+    if (!rows) throw new Error('/delegations/revoked answered no id list');
+    const ids = rows.map((r) => (typeof r === 'string' ? r : (r as { id?: unknown }).id));
+    if (!ids.every((id) => typeof id === 'string' && /^0x[0-9a-fA-F]{64}$/.test(id as string))) {
+      throw new Error('/delegations/revoked answered a malformed id');
+    }
+    return ids as Hash[];
+  }
+
+  async revokeDelegation(target?: Hash | StoredLogin): Promise<void> {
+    let owner: Address;
+    let id: Hash;
+    let headers: Record<string, string>;
+    let signerMessage: string;
+    let signerSignature: string;
+    const ts = Math.floor(Date.now() / 1000);
+    if (target && typeof target === 'object') {
+      owner = getAddress(target.record.owner);
+      id = target.record.id;
+      const holder = privateKeyToAccount(target.holderKey);
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${owner}:${id}:${ts}`;
+      signerSignature = await holder.signMessage({ message: signerMessage });
+      headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature, ...delegationHeaders(target) };
+    } else if (target) {
+      const { walletClient, account } = requireWallet(this.ctx);
+      owner = getAddress(account.address);
+      id = target;
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${owner}:${id}:${ts}`;
+      signerSignature = await walletClient.signMessage({ account, message: signerMessage });
+      headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature };
+    } else {
+      if (!this.ctx.delegation) throw new Error('revokeDelegation: pass the login to revoke, or connect the owner wallet to revoke by id');
+      const { walletClient, account } = requireRequestSigner(this.ctx);
+      owner = getAddress(this.ctx.delegation.record.owner);
+      id = this.ctx.delegation.record.id;
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${owner}:${id}:${ts}`;
+      signerSignature = await walletClient.signMessage({ account, message: signerMessage });
+      headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature, ...delegationHeaders(this.ctx.delegation) };
+    }
+    const res = await fetch(`${this.baseUrl()}/delegations/revoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ owner, id }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw httpRefusal('/delegations/revoke', res.status, await res.text().catch(() => ''));
+  }
+
+  async revokeDelegationSessions(): Promise<void> {
+    const { walletClient, account } = requireWallet(this.ctx);
+    const message = `${DELEGATION_REVOKE_SESSIONS_TAG}:${account.address}:${Math.floor(Date.now() / 1000)}`;
+    const signature = await walletClient.signMessage({ account, message });
+    const res = await fetch(`${this.baseUrl()}/delegations/revoke-sessions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'X-Auth-Message': message, 'X-Auth-Signature': signature },
+      body: JSON.stringify({ owner: account.address }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!res.ok) throw httpRefusal('/delegations/revoke-sessions', res.status, await res.text().catch(() => ''));
+  }
+
   async getOperator(sealId: `0x${string}`): Promise<OperatorState> {
     return this.fetchOperator(sealId);
   }
@@ -627,6 +742,7 @@ export class AttestorClient {
   }
 
   private async runtimeAuthority(sealId: `0x${string}`): Promise<RuntimeAuthority> {
+    if (this.ctx.delegation && !this.ctx.walletClient) return { owner: this.ctx.delegation.record.owner };
     const { account } = requireWallet(this.ctx);
     let state: OperatorState;
     try {
@@ -1322,7 +1438,7 @@ export class AttestorClient {
     const path = op === 'reset' ? '/reset' : `/${op}`;
     const res = await fetch(`${this.baseUrl()}${path}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', ...delegationHeaders(this.ctx.delegation) },
       // A create names the framework the new container runs, which the
       // attestor records on the agent's row: an agent recorded on a retired
       // framework is converted at this boot (from an attestor before 0.6.0
@@ -1361,12 +1477,12 @@ export class AttestorClient {
    * Requires a wallet.
    */
   async getSettings(sealId: `0x${string}`): Promise<{ settings: SettingsDoc | null; version: number }> {
-    const { walletClient, account } = requireWallet(this.ctx);
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     const seal = sealId.toLowerCase() as `0x${string}`;
     const message = settingsAuthMessage(seal, Math.floor(Date.now() / 1000), 0);
     const signature = await walletClient.signMessage({ account, message });
     const res = await fetch(`${this.baseUrl()}/settings?seal_id=${seal}`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
@@ -1420,7 +1536,7 @@ export class AttestorClient {
     baseVersion: number;
     onWarn?: (warning: string) => void;
   }): Promise<{ version: number }> {
-    const { walletClient, account } = requireWallet(this.ctx);
+    const { walletClient, account } = requireRequestSigner(this.ctx);
     // The container refuses any other level (Go settings.Levels, compared
     // case-insensitively); storing one would only fail the live push and
     // then reach the next boot.
@@ -1460,6 +1576,7 @@ export class AttestorClient {
         'content-type': 'application/json',
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
+        ...delegationHeaders(this.ctx.delegation),
       },
       // Hand-assembled so the `settings` member is byte-for-byte the string
       // that was hashed. `JSON.stringify({seal_id, settings})` would re-encode

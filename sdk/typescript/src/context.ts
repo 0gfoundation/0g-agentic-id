@@ -4,6 +4,7 @@
  * internal per-contract clients. Constructed once; passed to each sub-client.
  */
 
+import { getAddress } from 'viem';
 import {
   createPublicClient,
   createWalletClient,
@@ -15,6 +16,7 @@ import {
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { ZERO_G_TESTNET, RPC_URL, type ContractAddresses } from './constants';
+import { parseDelegationRecord, type DelegationRecord } from './Delegations';
 
 /** A stored credential set's place in order, and its EIP-712 digest. */
 export interface CredentialMarkRecord {
@@ -80,6 +82,11 @@ export interface AgenticIDConfig {
     record(key: string, mark: CredentialMarkRecord): void | Promise<void>;
     where?: string;
   };
+  delegation?: {
+    record: DelegationRecord;
+    signature: `0x${string}`;
+    holderKey: `0x${string}`;
+  };
 }
 
 /** The slice of the attestor's GET /config the SDK auto-configures from. */
@@ -95,6 +102,7 @@ export interface AttestorPublicConfig {
   /** Selectable frameworks + the sealed image each needs (`image` omitted →
    *  `sandbox_snapshot`). The SDK resolves a deploy's image from here. */
   frameworks?: Array<{ name: string; image?: string }>;
+  console_origins?: string[];
   /** Present when this attestor's sealed images open a sealed secret env
    *  (`'agent-seal-ecies-v1'`, issue #166): start/reset/retry then seal the
    *  inference key to the agent instead of signing it in clear. */
@@ -106,8 +114,15 @@ export interface AttestorPublicConfig {
 }
 
 /** Resolved context shared by the internal clients. */
+export interface DelegationCtx {
+  record: DelegationRecord;
+  signature: `0x${string}`;
+  account: Account;
+}
+
 export interface Ctx {
   publicClient: PublicClient;
+  delegation?: DelegationCtx;
   walletClient?: WalletClient;
   account?: Account;
   chain: Chain;
@@ -165,12 +180,23 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
     return cfgPromise;
   };
 
+  let delegation: DelegationCtx | undefined;
+  if (config.delegation) {
+    const record = parseDelegationRecord(config.delegation.record);
+    const holder = privateKeyToAccount(config.delegation.holderKey);
+    if (getAddress(holder.address) !== getAddress(record.holder)) {
+      throw new Error("delegation: the holder key does not match the record's holder address");
+    }
+    delegation = { record, signature: config.delegation.signature, account: holder };
+  }
+
   return {
     chain,
     addresses: config.addresses,
     attestorUrl: config.attestorUrl,
     walletClient,
     account,
+    delegation,
     componentAppIds: config.componentAppIds ?? DEFAULT_COMPONENT_APP_IDS,
     componentAppIdsExplicit: config.componentAppIds !== undefined,
     attestorConfig,
@@ -182,8 +208,29 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
 
 /** Guard used by write methods. */
 export function requireWallet(ctx: Ctx): { walletClient: WalletClient; account: Account } {
-  if (!ctx.walletClient || !ctx.account) {
-    throw new Error('a walletClient + account are required for write operations');
+  if (ctx.walletClient && ctx.account) {
+    return { walletClient: ctx.walletClient, account: ctx.account };
   }
-  return { walletClient: ctx.walletClient, account: ctx.account };
+  if (ctx.delegation) {
+    throw new Error(
+      'money and ownership never delegate: this call needs the owner\'s wallet — connect it (account/walletClient), or sign out of the login',
+    );
+  }
+  throw new Error('a walletClient + account are required for write operations');
+}
+
+export function requireRequestSigner(ctx: Ctx): { walletClient: WalletClient; account: Account } {
+  if (ctx.walletClient && ctx.account) {
+    return { walletClient: ctx.walletClient, account: ctx.account };
+  }
+  if (ctx.delegation) {
+    const account = ctx.delegation.account;
+    const walletClient = {
+      signMessage: ({ message }: { message: string }) => account.signMessage!({ message }),
+      signTypedData: (args: { domain: unknown; types: unknown; primaryType: string; message: unknown }) =>
+        account.signTypedData!(args as Parameters<NonNullable<Account['signTypedData']>>[0]),
+    } as unknown as WalletClient;
+    return { walletClient, account };
+  }
+  throw new Error('a walletClient + account (or a delegation login) are required for this request');
 }

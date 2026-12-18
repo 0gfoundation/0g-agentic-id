@@ -39,6 +39,7 @@
  * 16-byte nonce; wire format `ephemeralPub(65) ‖ nonce(16) ‖ tag(16) ‖ ct`.
  */
 
+import { webcrypto } from './webcrypto';
 import { secp256k1 } from '@noble/curves/secp256k1';
 import { hkdf } from '@noble/hashes/hkdf';
 import { sha256 } from '@noble/hashes/sha2';
@@ -117,21 +118,10 @@ export class SecretEnvRefusedError extends Error {
   }
 }
 
-type WebCrypto = { getRandomValues<T extends Uint8Array>(x: T): T };
-
 /** Cryptographic random bytes: WebCrypto in browsers and Node >= 19, the
  *  node:crypto fallback on Node 18 (the engines floor). */
 export function randomBytes(n: number): Uint8Array {
-  const a = new Uint8Array(n);
-  let cryptoObj = (globalThis as { crypto?: WebCrypto }).crypto;
-  if (!cryptoObj?.getRandomValues && typeof require === 'function') {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    cryptoObj = (require('crypto') as { webcrypto?: WebCrypto }).webcrypto;
-  }
-  if (!cryptoObj?.getRandomValues) {
-    throw new Error('AgentDNA SDK: no WebCrypto available (need a browser or Node >= 18 with crypto.webcrypto)');
-  }
-  cryptoObj.getRandomValues(a);
+  const a = webcrypto('AgentDNA SDK').getRandomValues(new Uint8Array(n));
   return a;
 }
 

@@ -1,0 +1,144 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { getAddress, recoverTypedDataAddress } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
+
+process.env.XDG_CONFIG_HOME ??= '/tmp/session-login-xdg';
+
+const { SESSION_MAX_SECONDS, SESSION_PRESET, checkDelegation, verifyDelegationSignature, delegationTypedData, parseDelegationRecord } =
+  await import('../dist/index.js');
+const L = () => import('../dist/browser.js');
+
+const OWNER_KEY = '0x' + 'ab'.repeat(32);
+const OWNER = privateKeyToAccount(OWNER_KEY);
+const DOMAIN = { chainId: 16602, contract: '0x' + 'aa'.repeat(20) };
+const AGENT_SEAL_ID = '0x' + '02'.repeat(32);
+const AGENT_SEAL = '0x' + '03'.repeat(20);
+const now = Math.floor(Date.now() / 1000);
+
+function mockProvider() {
+  const calls = [];
+  return {
+    calls,
+    provider: {
+      async request(args) {
+        calls.push(args.method);
+        if (args.method === 'eth_requestAccounts') return [OWNER.address];
+        if (args.method === 'eth_signTypedData_v4') {
+          const typed = JSON.parse(args.params[1]);
+          return OWNER.signTypedData({ domain: typed.domain, types: typed.types, primaryType: typed.primaryType, message: typed.message });
+        }
+        throw new Error('unexpected method ' + args.method);
+      },
+    },
+  };
+}
+
+test('a login record passes the PR 1 check and carries a wallet signature', async () => {
+  const { createSessionLogin } = await L();
+  const { provider } = mockProvider();
+  const login = await createSessionLogin({ provider, domain: DOMAIN, now });
+  const record = parseDelegationRecord(login.record);
+  assert.equal(getAddress(record.holder), getAddress(login.holder));
+  assert.equal(getAddress(record.owner), getAddress(OWNER.address));
+  assert.equal(record.kind, 'session');
+  assert.deepEqual(record.agents, []);
+  assert.deepEqual(record.permissions, [...SESSION_PRESET]);
+  assert.match(record.id, /^0x[0-9a-fA-F]{64}$/);
+  assert.ok(record.expires_at > record.issued_at && record.expires_at <= record.issued_at + SESSION_MAX_SECONDS);
+  assert.equal(await recoverTypedDataAddress({ ...delegationTypedData(record, DOMAIN), signature: login.signature }), OWNER.address);
+  const verdict = await checkDelegation(
+    record, login.signature, DOMAIN, login.holder, AGENT_SEAL_ID, AGENT_SEAL, OWNER.address, 'settings',
+    now, () => false,
+  );
+  assert.deepEqual(verdict, { allow: true });
+  assert.equal((await verifyDelegationSignature(record, login.signature, DOMAIN)).allow, true);
+  assert.equal(privateKeyToAccount(login.holderKey).address, login.holder);
+});
+
+test('asking for more than 7 days refuses before the wallet is asked', async () => {
+  const { createSessionLogin, SessionLoginRefusedError } = await L();
+  const { provider, calls } = mockProvider();
+  await assert.rejects(
+    createSessionLogin({ provider, domain: DOMAIN, now, durationSec: SESSION_MAX_SECONDS + 1 }),
+    (e) => e instanceof SessionLoginRefusedError && e.code === 'session_expires_beyond_seven_days',
+  );
+  assert.deepEqual(calls, []);
+});
+
+test('a permission outside the session preset refuses before the wallet is asked', async () => {
+  const { createSessionLogin, SessionLoginRefusedError } = await L();
+  const { provider, calls } = mockProvider();
+  await assert.rejects(
+    createSessionLogin({ provider, domain: DOMAIN, now, permissions: ['status', 'recreate'] }),
+    (e) => e instanceof SessionLoginRefusedError && e.code === 'outside_session_preset',
+  );
+  assert.deepEqual(calls, []);
+});
+
+test('a zero and a negative duration refuse before the wallet is asked', async () => {
+  const { createSessionLogin, SessionLoginRefusedError } = await L();
+  const { provider, calls } = mockProvider();
+  await assert.rejects(createSessionLogin({ provider, domain: DOMAIN, now, durationSec: 0 }), (e) => e instanceof SessionLoginRefusedError);
+  await assert.rejects(createSessionLogin({ provider, domain: DOMAIN, now, durationSec: -60 }), (e) => e instanceof SessionLoginRefusedError);
+  assert.deepEqual(calls, []);
+});
+
+test('a viem-shaped wallet client can sign the record instead of an EIP-1193 provider', async () => {
+  const { createSessionLogin } = await L();
+  const login = await createSessionLogin({
+    walletClient: { signTypedData: async (args) => OWNER.signTypedData(args) },
+    owner: OWNER.address,
+    domain: DOMAIN,
+    now,
+  });
+  const record = parseDelegationRecord(login.record);
+  assert.equal(await recoverTypedDataAddress({ ...delegationTypedData(record, DOMAIN), signature: login.signature }), OWNER.address);
+});
+
+test('the in-memory store round-trips a login and clears it', async () => {
+  const { createSessionLogin, memoryLoginStore } = await L();
+  const { provider } = mockProvider();
+  const login = await createSessionLogin({ provider, domain: DOMAIN, now });
+  const store = memoryLoginStore();
+  await store.save(login);
+  const back = await store.load();
+  assert.deepEqual(back.record, login.record);
+  assert.equal(back.signature, login.signature);
+  assert.equal(back.holderKey, login.holderKey);
+  await store.clear();
+  assert.equal(await store.load(), null);
+});
+
+test('the localStorage store keeps a login under the given key', async () => {
+  const { createSessionLogin, localStorageLoginStore } = await L();
+  const { provider } = mockProvider();
+  const login = await createSessionLogin({ provider, domain: DOMAIN, now });
+  const data = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (data.has(k) ? data.get(k) : null),
+    setItem: (k, v) => data.set(k, String(v)),
+    removeItem: (k) => data.delete(k),
+  };
+  try {
+    const store = localStorageLoginStore('console-login');
+    await store.save(login);
+    const back = await store.load();
+    assert.equal(back.holderKey, login.holderKey);
+    assert.equal(data.get('console-login').includes(login.holderKey), true);
+    await store.clear();
+    assert.equal(await store.load(), null);
+    assert.equal(data.has('console-login'), false);
+  } finally {
+    delete globalThis.localStorage;
+  }
+});
+
+test('a stored login whose key does not match its holder is refused', async () => {
+  const { createSessionLogin, memoryLoginStore } = await L();
+  const { provider } = mockProvider();
+  const login = await createSessionLogin({ provider, domain: DOMAIN, now });
+  const store = memoryLoginStore();
+  await store.save({ ...login, holderKey: '0x' + 'cd'.repeat(32) });
+  await assert.rejects(store.load(), /holder/);
+});
