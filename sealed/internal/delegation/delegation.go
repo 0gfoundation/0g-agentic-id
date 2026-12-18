@@ -27,6 +27,8 @@ const MaxSessionSeconds int64 = 604800
 
 const MaxIssuedFutureSeconds int64 = 300
 
+const MaxAgents = 64
+
 const TimestampMax int64 = 9007199254740991
 
 var Permissions = []string{"start", "stop", "recreate", "retry", "status", "session", "logs", "settings", "credentials", "merge"}
@@ -112,6 +114,9 @@ func Parse(raw []byte) (*Record, error) {
 }
 
 func fromWire(w wire) (*Record, error) {
+	if len(w.Agents) > MaxAgents {
+		return nil, fmt.Errorf("delegation record agents: more than %d listed", MaxAgents)
+	}
 	if w.ExpiresAt == nil || w.IssuedAt == nil {
 		return nil, errors.New("delegation record: expires_at and issued_at are required")
 	}
@@ -128,11 +133,16 @@ func fromWire(w wire) (*Record, error) {
 		return nil, errors.New("delegation record id is not 32-byte hex")
 	}
 	agents := make([]common.Hash, 0, len(w.Agents))
+	seen := make(map[common.Hash]struct{}, len(w.Agents))
 	for _, a := range w.Agents {
 		h, err := exactHash(a)
 		if err != nil {
 			return nil, errors.New("delegation record agents: not 32-byte hex")
 		}
+		if _, listed := seen[h]; listed {
+			return nil, errors.New("delegation record agents: one agent listed twice")
+		}
+		seen[h] = struct{}{}
 		agents = append(agents, h)
 	}
 	if *w.ExpiresAt < 0 || *w.IssuedAt <= 0 || *w.ExpiresAt > TimestampMax || *w.IssuedAt > TimestampMax {

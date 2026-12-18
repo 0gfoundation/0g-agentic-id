@@ -339,3 +339,84 @@ func TestDelegationRefusedOnRouteOutsideThePermissionTable(t *testing.T) {
 		t.Fatalf("want 403, got %d: %s", w.Code, w.Body.String())
 	}
 }
+
+func (k *delegationKeys) operatorRecordListing(agents []string) (*delegation.Record, []byte) {
+	hashes := make([]common.Hash, 0, len(agents))
+	for _, a := range agents {
+		hashes = append(hashes, common.HexToHash(a))
+	}
+	record := &delegation.Record{
+		Owner:       common.HexToAddress(k.owner),
+		Holder:      common.HexToAddress(k.holder),
+		Kind:        delegation.KindOperator,
+		Agents:      hashes,
+		Permissions: k.permissions,
+		ExpiresAt:   k.expiresAt,
+		IssuedAt:    k.issuedAt,
+		ID:          common.HexToHash(k.recordID),
+	}
+	raw, err := json.Marshal(map[string]any{
+		"owner":       k.owner,
+		"holder":      k.holder,
+		"kind":        record.Kind,
+		"agents":      agents,
+		"permissions": record.Permissions,
+		"expires_at":  record.ExpiresAt,
+		"issued_at":   record.IssuedAt,
+		"id":          k.recordID,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return record, raw
+}
+
+func (k *delegationKeys) ownerSignatureOver(d delegation.Domain, record *delegation.Record) string {
+	digest, err := record.Digest(d)
+	if err != nil {
+		panic(err)
+	}
+	sig, err := crypto.Sign(digest[:], k.ownerKey)
+	if err != nil {
+		panic(err)
+	}
+	return "0x" + hex.EncodeToString(sig)
+}
+
+func TestDelegationRecordListingTooManyAgentsOrOneAgentTwiceIsRefusedByTheParser(t *testing.T) {
+	k := newDelegationKeys(t)
+	s, sealID := delegationServer(t, k.owner)
+	inScope := "0x" + sealID
+	distinct := []string{inScope}
+	for i := 0; i < 64; i++ {
+		distinct = append(distinct, fmt.Sprintf("0x%s%02x", strings.Repeat("cd", 31), i+1))
+	}
+	for _, c := range []struct {
+		name   string
+		agents []string
+	}{
+		{"65 distinct agents", distinct},
+		{"one agent listed twice", []string{inScope, inScope}},
+	} {
+		record, raw := k.operatorRecordListing(c.agents)
+		header := base64.StdEncoding.EncodeToString(raw)
+		if len(header) > maxDelegationRecord {
+			t.Fatalf("%s: the header is %d long, past the %d a route reads, so the size limit would refuse it first", c.name, len(header), maxDelegationRecord)
+		}
+		r := k.delegationRequest("0GSealLog", sealID, holderSigner(k.holderKey))
+		r.Header.Set("X-Delegation-Record", header)
+		r.Header.Set("X-Delegation-Signature", k.ownerSignatureOver(s.delegationDomain(), record))
+
+		w := httptest.NewRecorder()
+		if _, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, k.owner, ""); ok {
+			t.Fatalf("%s: the route served an owner-signed record listing %d agent entries", c.name, len(c.agents))
+		}
+		_, parseErr := delegation.Parse(raw)
+		if parseErr == nil {
+			t.Fatalf("%s: the parser accepted the record", c.name)
+		}
+		if w.Code != http.StatusBadRequest || strings.TrimSpace(w.Body.String()) != parseErr.Error() {
+			t.Fatalf("%s: want the parser's refusal (HTTP 400, %q), got %d: %s", c.name, parseErr.Error(), w.Code, w.Body.String())
+		}
+	}
+}

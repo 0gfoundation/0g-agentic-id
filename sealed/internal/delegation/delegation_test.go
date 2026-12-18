@@ -3,6 +3,7 @@ package delegation
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"reflect"
@@ -293,6 +294,51 @@ func TestParseRefusesMalformedRecords(t *testing.T) {
 	} {
 		if _, err := Parse(raw); err == nil {
 			t.Fatalf("parse accepted %s", raw)
+		}
+	}
+}
+
+func agentsListed(n int) []string {
+	agents := make([]string, n)
+	for i := range agents {
+		agents[i] = fmt.Sprintf("0x%s%02x", strings.Repeat("ab", 31), i+1)
+	}
+	return agents
+}
+
+func recordListingAgents(agents []string) []byte {
+	raw, err := json.Marshal(map[string]any{
+		"owner":       "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+		"holder":      "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+		"kind":        KindOperator,
+		"agents":      agents,
+		"permissions": []string{"status"},
+		"expires_at":  0,
+		"issued_at":   1765851400,
+		"id":          "0x1111111111111111111111111111111111111111111111111111111111111101",
+	})
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
+func TestParseRefusesARecordThatListsTooManyAgentsOrOneAgentTwice(t *testing.T) {
+	if r, err := Parse(recordListingAgents(agentsListed(64))); err != nil || len(r.Agents) != 64 {
+		t.Fatalf("a record listing 64 distinct agents parses: %v", err)
+	}
+	lower := "0x" + strings.Repeat("aa", 32)
+	upper := "0x" + strings.ToUpper(strings.Repeat("aa", 32))
+	for _, c := range []struct {
+		name   string
+		agents []string
+	}{
+		{"65 distinct agents", agentsListed(65)},
+		{"one agent listed twice", []string{lower, lower}},
+		{"one agent listed twice in two spellings", []string{lower, upper}},
+	} {
+		if _, err := Parse(recordListingAgents(c.agents)); err == nil {
+			t.Errorf("%s: the parser accepted the record", c.name)
 		}
 	}
 }
