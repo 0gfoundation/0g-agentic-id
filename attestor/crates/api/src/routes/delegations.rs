@@ -269,7 +269,9 @@ async fn authorize_listing(state: &AppState, headers: &HeaderMap, owner: Address
     )
     .await?;
     Ok(())
-}pub(crate) async fn list(
+}
+
+pub(crate) async fn list(
     State(state): State<AppState>,
     Query(p): Query<OwnerParams>,
     headers: HeaderMap,
