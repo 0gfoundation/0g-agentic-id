@@ -221,6 +221,8 @@ pub(crate) async fn authorize_listing_record(
             attestor_shared::auth::delegation::DelegationRefusal::Revoked,
         ));
     }
+    attestor_shared::auth::delegation::check_route_permission(record, permission)
+        .map_err(listing_refusal)?;
     let all = state.deployments.list_by_owner(owner).await?;
     if owner_level {
         if all.iter().any(|d| d.agent_seal_addr == record.holder) {

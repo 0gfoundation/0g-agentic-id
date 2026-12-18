@@ -1386,6 +1386,42 @@ mod tests {
 
 
     #[tokio::test]
+    async fn a_record_revoked_and_without_the_route_permission_is_named_revoked() {
+        let delegations = in_memory();
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["logs".into()],
+            Utc::now().timestamp(),
+            [7u8; 32],
+        );
+        delegations
+            .revoke(rec.id, owner.address(), Utc::now())
+            .await
+            .unwrap();
+        let state = state_with(delegations);
+        let msg = format!(
+            "0GDelegations:{:#x}:{}",
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let err = list(
+            State(state),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&holder, &msg, Some((&rec, &owner))),
+        )
+        .await
+        .err()
+        .expect("the record is refused");
+        assert_eq!(err.code, "revoked", "{}", err.message);
+    }
+
+    #[tokio::test]
     async fn an_unparseable_registration_record_is_refused_as_malformed_record() {
         let delegations = in_memory();
         let state = state_with_owner(delegations.clone(), owner_fixture());

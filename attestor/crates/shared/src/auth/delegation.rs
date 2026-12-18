@@ -589,6 +589,13 @@ pub fn check_delegation_record_rules(
     if record.expires_at != 0 && record.expires_at <= now {
         return Err(DelegationRefusal::Expired);
     }
+    Ok(())
+}
+
+pub fn check_route_permission(
+    record: &DelegationWire,
+    permission: &str,
+) -> Result<(), DelegationRefusal> {
     if !record.permissions.iter().any(|p| p == permission) {
         return Err(DelegationRefusal::MissingPermission);
     }
