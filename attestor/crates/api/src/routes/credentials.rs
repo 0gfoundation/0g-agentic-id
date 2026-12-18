@@ -1,18 +1,3 @@
-//!
-//! - `GET  /credentials?seal_id=`  holder-signed read: the signer's own set,
-//!   its writebacks, and the ownership epoch the next set must be signed
-//!   for; the owner also sees the operator's set (`others`).
-//! - `POST /credentials`           holder-signed write of the signer's own
-//!   set, which the signer signed too; compare-and-swap on that set's
-//!   version (settings grammar under `AgenticID.Credentials.v1`).
-//! - `POST /credentials/writeback` the container: a value sealed obtained
-//!   (rotated refresh token, login), signed by agentSeal, from the current
-//!   boot, for an entry in its holder's set with writebacks allowed.
-//! - `GET|POST /credentials/notify` owner-signed: read or set the address the
-//!   owner is told at when an agent's pending count rises. Never delegated.
-//!
-//! attestor never sees a value: definitions are checked against the signed
-//! hashes, values only by the hash of their ciphertext.
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;

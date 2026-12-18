@@ -1,11 +1,5 @@
 //! GET /releases — the published release notices (`releases.rs` in shared),
-//! newest first; and the hourly sweep that emails owners whose agents a
-//!
-//! Public: release notes and the images they replace are not secret (the
-//! image hashes are on the trust registry). Which of an owner's agents run
-//! one of those images is told only to the owner, on the owner tier of
-//! `GET /deployments` (`migrate`) and by email, and to an agent's operator
-//! whose grant lists `recreate`, by email.
+//! newest first.
 
 use crate::error::ApiResult;
 use crate::routes::credentials::live_owner;
@@ -38,8 +32,7 @@ pub async fn handle(State(state): State<AppState>) -> ApiResult<Json<ReleasesRes
 const SEND_GAP: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// Email each owner with a registered address about their agents that a
-/// published release asks to move, and each operator with one about the
-/// agents it runs with `recreate` (claimed apart, as `operator:<kind>`): once when the release is out
+/// published release asks to move: once when the release is out
 /// (`published`, listing the agents with more than a week left) and once in
 /// the last [`releases::REMINDER_DAYS`] days of each transition period
 /// (`reminder:<until>`, listing the agents due then). Only agents the owner

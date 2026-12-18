@@ -385,7 +385,7 @@ attestor 与已配置 sealed 镜像统一发布。`/config.inference_capabilitie
 
 | env | 含义 |
 |---|---|
-| `ATTESTOR_NOTIFY_RESEND_API_KEY` / `ATTESTOR_NOTIFY_FROM` | 通过 Resend 的 HTTP API 发邮件。两者都设置时：登记了地址（`POST /credentials/notify`）的 owner，在 agent 的凭据待办数量上升时、凭据 `expires_at` 前一周，以及有版本要求其 agent 迁移时（版本发布时一封，过渡期最后 7 天一封）收到邮件（每小时检查）。登记了地址的 operator 也会收到：授权列有 `credentials` 时的待办数量，它自己的凭据到期前一周，以及授权列有 `recreate` 时的版本迁移。凭据邮件只写明是哪个 agent、有几条，不包含 agent 写的内容。任一为空则不发邮件 |
+| `ATTESTOR_NOTIFY_RESEND_API_KEY` / `ATTESTOR_NOTIFY_FROM` | 通过 Resend 的 HTTP API 发邮件。两者都设置时：登记了地址（`POST /credentials/notify`）的 owner，在 agent 的凭据待办数量上升时、凭据 `expires_at` 前一周，以及有版本要求其 agent 迁移时（版本发布时一封，过渡期最后 7 天一封）收到邮件（每小时检查）。凭据邮件只写明是哪个 agent、有几条，不包含 agent 写的内容。任一为空则不发邮件 |
 | `ATTESTOR_NOTIFY_COOLDOWN_SECONDS` | 同一个 agent 两封邮件之间的最短间隔（秒）。默认 600 |
 
 ### 版本发布

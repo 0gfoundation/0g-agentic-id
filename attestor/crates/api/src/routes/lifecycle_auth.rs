@@ -41,11 +41,6 @@ pub(crate) fn delegation_now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// `/retry`'s gate. The current owner's signed envelope passes as before;
-/// another signer must be the operator holding `retry` (and the create's
-/// permission when the retry creates a sandbox), with an operator create
-/// envelope. `401` for a bad signature or any other signer, `500` when the
-/// on-chain owner can't be read (fail closed).
 pub(crate) fn presented_delegation(headers: &HeaderMap) -> ApiResult<Option<PresentedDelegation>> {
     let Some(record_b64) = headers.get("X-Delegation-Record") else {
         return Ok(None);
@@ -166,28 +161,6 @@ pub(crate) async fn owner_since(state: &AppState, seals: &[SealId]) -> ApiResult
         latest = latest.max(at);
     }
     Ok(latest)
-}
-
-pub(crate) async fn owner_since_of_record(
-    state: &AppState,
-    record: &attestor_shared::auth::delegation::DelegationWire,
-) -> ApiResult<i64> {
-    let seals = if record.agents.is_empty() {
-        state
-            .deployments
-            .list_by_owner(record.owner)
-            .await?
-            .iter()
-            .map(|d| d.seal_id)
-            .collect::<Vec<_>>()
-    } else {
-        record
-            .agents
-            .iter()
-            .filter_map(|a| a.parse().ok())
-            .collect::<Vec<_>>()
-    };
-    owner_since(state, &seals).await
 }
 
 pub(crate) fn listing_refusal(

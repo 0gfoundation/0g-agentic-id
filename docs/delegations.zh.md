@@ -226,8 +226,8 @@ id，`<contract>` 是 attestor 所服务的 AgenticID 地址（小写）；点�
 发送的头（`X-Auth-Message`、`X-Auth-Signature`、`X-Delegation-Record`、
 `X-Delegation-Signature`、`X-Agentic-Client`、`Content-Type`），并对上述路由的
 预检作出应答。永不允许 Credentials，
-不从 Cookie 读取任何东西。`GET /config` 以 `console_origins` 公布该列表，
-供 sealed 采用同一允许清单（PR 3）。
+不从 Cookie 读取任何东西。`console_origins` 是 attestor 自己的白名单——
+每个部署只为自己的来源应答，其他组件不沿用。
 
 ## 浏览器登录与传输（SDK 侧，设计的第 4 个 PR）
 
@@ -272,12 +272,10 @@ SDK 调用的 attestor 路由（attestor 侧是 PR 2）：
 - `POST /delegations/revoke-all`——属主签名
   （`0GDelegationRevokeAll:<chainId>:<contract>:<owner>:<kind>:<unix>`）；
   此刻之前发行的该类别每条记录都被拒绝。
-- `GET /delegations/revoked?owner=<address>&since=<unix>` 与
-  `GET /config` 里的 `console_origins` 属于 attestor 侧。
+- `GET /delegations/revoked?owner=<address>&since=<unix>` 完成 attestor 侧。
 
 SDK 也会读取 `GET /delegations/revoked?owner=&since=`
-（`ag.delegations.revoked(since)`）；`GET /config` 中的 `console_origins`
-已暴露在 SDK 的配置类型里。
+（`ag.delegations.revoked(since)`）。
 
 本设备退出 = 登录以 holder 签名撤销自己的记录，然后忘掉密钥；全部退出 =
 钱包签名的 `revoke-all`（本设备密钥随之一并忘掉）。`ag.delegations`

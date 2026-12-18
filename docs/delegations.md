@@ -273,8 +273,9 @@ the methods `GET`, `POST`, `PUT` and `DELETE`, and the headers the SDK sends
 (`X-Auth-Message`, `X-Auth-Signature`, `X-Delegation-Record`,
 `X-Delegation-Signature`, `X-Agentic-Client`, `Content-Type`), and preflights
 for the routes above are answered. Credentials
-are never allowed and nothing is read from cookies. `GET /config` publishes
-the list as `console_origins` so sealed can adopt the same allow-list.
+are never allowed and nothing is read from cookies. `console_origins` is the
+attestor's own allow-list — each deployment answers for its own origins, and
+no other component is expected to adopt it.
 
 ## Browser login and the wire (SDK side)
 
@@ -324,12 +325,11 @@ The attestor routes the SDK calls:
 - `POST /delegations/revoke-all` — owner-signed
   (`0GDelegationRevokeAll:<chainId>:<contract>:<owner>:<kind>:<unix>`); every
   record of that `kind` issued before now is refused.
-- `GET /delegations/revoked?owner=<address>&since=<unix>` and
-  `console_origins` in `GET /config` complete the attestor side.
+- `GET /delegations/revoked?owner=<address>&since=<unix>` completes the
+  attestor side.
 
 The SDK also reads `GET /delegations/revoked?owner=&since=`
-(`ag.delegations.revoked(since)`), with `console_origins` from `GET /config`
-exposed in the SDK's config type.
+(`ag.delegations.revoked(since)`).
 
 Sign-out this device is a holder-signed revoke of the login's own record and
 then forgetting the key; sign-out everywhere is the wallet-signed

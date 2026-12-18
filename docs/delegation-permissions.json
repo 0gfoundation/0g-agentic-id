@@ -1,8 +1,7 @@
 {
   "about": "Delegation permissions: the one table the attestor (Rust), sealed (Go) and the SDK (TypeScript) each implement. Their tests load this file, so the three cannot drift. See docs/delegations.md.",
   "directive_domains": {
-    "v1": "AgenticID.Operator.v1",
-    "v2": "AgenticID.Operator.v2"
+    "v1": "AgenticID.Operator.v1"
   },
   "permissions": [
     "start",

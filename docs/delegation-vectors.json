@@ -1161,50 +1161,6 @@
       }
     }
   ],
-  "operator_v2_grant": {
-    "about": "A stored 0.6.3 AgenticID.Operator.v2 directive reads as a kind:operator delegation record for its one agent; id is keccak256 of the exact directive bytes. No signature needed to convert, but the EIP-191 owner signature over those bytes is pinned here. The grant path into the check is: verify the grant with the 0.6.3 grant code, convert, then apply the check rules (check_delegation verifies with the delegation signature only).",
-    "signed_message_b64": "eyJkb21haW4iOiJBZ2VudGljSUQuT3BlcmF0b3IudjIiLCJjaGFpbl9pZCI6MTY2MDIsImNvbnRyYWN0IjoiMHg1QkI1MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxIiwic2VhbF9pZCI6IjB4YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhMSIsIm93bmVyIjoiMHhCZDg5NzEwMmE4QzJBRTBEODgzRjUxNjQ4ZUVhNUYxN0JiZWY4MTlBIiwiYmFzZV92ZXJzaW9uIjozLCJvcGVyYXRvciI6IjB4MEVGYTQ4MzlhZEZBZTM5RTM0ZjkzNjczMDI4ZWZCMzNBRjBCMENmNyIsInBlcm1pc3Npb25zIjpbInN0YXJ0Iiwic3RvcCIsInNlc3Npb24iXSwiZXhwaXJlc19hdCI6MCwiaXNzdWVkX2F0IjoxNzY1ODUxNDAwLCJjaGVja3BvaW50Ijp7Im51bWJlciI6MTIzLCJoYXNoIjoiMHhjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkIn19",
-    "signature": "0x4ac6a3066aa44434c37772a81f2d2b8e6ca86f54f49df7dec1b2b63ddf883dda56e5a226218194a4d68f56774055e2f711b68b9588b2d36b5d4c9a76b363519a1b",
-    "chain_id": 16602,
-    "contract": "0x5BB5000000000000000000000000000000000001",
-    "seal_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
-    "expected_record": {
-      "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
-      "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
-      "kind": "operator",
-      "agents": [
-        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
-      ],
-      "permissions": [
-        "start",
-        "stop",
-        "session"
-      ],
-      "expires_at": 0,
-      "issued_at": 1765851400,
-      "id": "0xf889980d00237b358e07a2147bedc2b4298da29f3425273aabfa276ec01e23e1"
-    },
-    "check": {
-      "signer": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
-      "live_owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
-      "permission": "start",
-      "agent_seal_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
-      "agent_seal": "0xd1E4f5C537E18957AB4B49e440F57c79c60aF18A",
-      "now": 1765855000,
-      "revoked": [],
-      "expect": "allow"
-    },
-    "check_missing": {
-      "signer": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
-      "live_owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
-      "permission": "merge",
-      "agent_seal_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
-      "agent_seal": "0xd1E4f5C537E18957AB4B49e440F57c79c60aF18A",
-      "now": 1765855000,
-      "revoked": [],
-      "expect": "missing_permission"
-    }
-  },
   "record_timestamp_max": 9007199254740991,
   "wire": {
     "about": "The attestor's delegation endpoints, pinned end to end. Each route carries its exact X-Auth-Message format, a request body, and one fixed signed request made with the vector keys, so sealed and the SDK cannot drift from the attestor's wire format. Signatures are EIP-191 personal signs over the exact message text.",

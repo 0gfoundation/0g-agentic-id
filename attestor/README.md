@@ -507,7 +507,7 @@ Attestor and configured sealed images are released together. `/config.inference_
 
 | env | Meaning |
 |---|---|
-| `ATTESTOR_NOTIFY_RESEND_API_KEY` / `ATTESTOR_NOTIFY_FROM` | Email through Resend's HTTP API. Both set: an owner who registered an address (`POST /credentials/notify`) is emailed when an agent's count of credential requests rises, a week before a credential's `expires_at`, and about agents a release asks to move: once when the release is out and once in the last 7 days of each transition period (hourly sweep). An agent's operator with a registered address is emailed too: about the pending count while its grant lists `credentials`, a week before one of its own credentials expires, and about a release while its grant lists `recreate`. A credential email names the agent and the count, never what the agent wrote. Either blank: no email |
+| `ATTESTOR_NOTIFY_RESEND_API_KEY` / `ATTESTOR_NOTIFY_FROM` | Email through Resend's HTTP API. Both set: an owner who registered an address (`POST /credentials/notify`) is emailed when an agent's count of credential requests rises, a week before a credential's `expires_at`, and about agents a release asks to move: once when the release is out and once in the last 7 days of each transition period (hourly sweep). A credential email names the agent and the count, never what the agent wrote. Either blank: no email |
 | `ATTESTOR_NOTIFY_COOLDOWN_SECONDS` | Minimum seconds between two messages about the same agent. Default 600 |
 
 ### Releases
