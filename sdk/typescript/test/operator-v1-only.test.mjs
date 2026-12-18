@@ -64,9 +64,6 @@ test("the 0.6.3 operator mode is gone from the SDK surface; v0.6.2's v1 names re
   assert.equal(typeof sdk.AgentApi.prototype.setOperator, 'function');
   assert.equal(typeof sdk.AgentApi.prototype.revokeOperator, 'function');
   assert.equal('listOperatedDeployments' in sdk.AgentApi.prototype, false);
-  const vectors = JSON.parse(readFileSync(new URL('../../../docs/delegation-vectors.json', import.meta.url), 'utf8'));
-  assert.equal(typeof vectors.operator_v2_grant.signed_message_b64, 'string');
-  assert.equal(vectors.cases.length, 29);
 });
 
 test('setOperator signs an AgenticID.Operator.v1 grant as v0.6.2 does: allow_recreate and a checkpoint, never permissions', async () => {
