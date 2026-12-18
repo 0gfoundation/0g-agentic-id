@@ -61,15 +61,6 @@ pub async fn handle(
             "envelope action must be 'start' or 'create', got {action:?}"
         )));
     }
-    if super::lifecycle_auth::presented_delegation(&headers)?.is_some()
-        && canonical.nonce.len()
-            > attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
-    {
-        return Err(ApiError::bad_request(format!(
-            "envelope nonce is longer than {} characters",
-            attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
-        )));
-    }
     // A first provision creates a container: only the inference key may
     // ride the owner's env, refused here rather than at the sandbox create.
     if action == "create" {
@@ -97,6 +88,14 @@ pub async fn handle(
             .await?;
     let delegated = principal.actor != principal.owner
         && super::lifecycle_auth::presented_delegation(&headers)?.is_some();
+    if delegated && canonical.nonce.len()
+        > attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
+    {
+        return Err(ApiError::bad_request(format!(
+            "envelope nonce is longer than {} characters",
+            attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
+        )));
+    }
     if action == "start" && delegated {
         check_sandbox_grant(&state, &principal, "start").await?;
     }
@@ -1065,6 +1064,67 @@ mod start_grant_tests {
         )
         .await
         .expect("a record already stored honors its authority at the cap");
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    fn owner_start_req(s: &Setup, nonce: &str) -> attestor_shared::LifecycleRequest {
+        let env = attestor_shared::mocks::signed_envelope_full(
+            &OWNER_PRIV,
+            "start",
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            Utc::now().timestamp() + 120,
+            nonce,
+        );
+        attestor_shared::LifecycleRequest {
+            seal_id: s.seal_id,
+            owner: env.wallet_address,
+            sandbox_envelope: env,
+            framework: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_owner_start_ignores_every_record_header_rule() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let s = swap_sandbox(
+            base,
+            Arc::new(ConfigurableSandbox::new()),
+            Some(admin_hex()),
+        );
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let mut malformed = delegation_headers(&rec, &owner);
+        let mut unsigned = malformed.clone();
+        unsigned.remove("X-Delegation-Signature");
+        malformed.insert(
+            "X-Delegation-Record",
+            "not-base64!!!".parse().unwrap(),
+        );
+        for (headers, nonce) in [
+            (malformed, "grant-test-nonce"),
+            (unsigned, "grant-test-nonce"),
+        ] {
+            let (status, _) = handle(
+                axum::extract::State(s.state.clone()),
+                headers,
+                Json(owner_start_req(&s, nonce)),
+            )
+            .await
+            .expect("the owner's own envelope ignores the record headers");
+            assert_eq!(status, StatusCode::ACCEPTED);
+        }
+        let headers = delegation_headers(&rec, &owner);
+        let long_nonce = "n".repeat(200);
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(owner_start_req(&s, &long_nonce)),
+        )
+        .await
+        .expect("the owner's own envelope ignores the record envelope nonce rule");
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 

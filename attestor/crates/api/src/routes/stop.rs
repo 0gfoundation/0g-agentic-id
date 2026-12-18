@@ -43,16 +43,6 @@ pub async fn handle(
             canonical.action
         )));
     }
-    if super::lifecycle_auth::presented_delegation(&headers)?.is_some()
-        && canonical.nonce.len()
-            > attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
-    {
-        return Err(ApiError::bad_request(format!(
-            "envelope nonce is longer than {} characters",
-            attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
-        )));
-    }
-
     // The provider stops the sandbox the owner signed for (`resource_id`),
     // while the worker records the deployment's sandbox as stopped and
     // disables its status binding. A stop signed for another sandbox would
@@ -70,6 +60,16 @@ pub async fn handle(
         &headers,
     )
     .await?;
+    let delegated = principal.actor != principal.owner
+        && super::lifecycle_auth::presented_delegation(&headers)?.is_some();
+    if delegated && canonical.nonce.len()
+        > attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
+    {
+        return Err(ApiError::bad_request(format!(
+            "envelope nonce is longer than {} characters",
+            attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
+        )));
+    }
 
     state
         .jobs
@@ -436,6 +436,56 @@ mod stop_delegation_tests {
                 .unwrap()
                 .address()
         )
+    }
+
+    #[tokio::test]
+    async fn an_owner_stop_ignores_every_record_header_rule() {
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(
+            owner.address(),
+            holder.address(),
+            "session",
+            vec![],
+            preset(),
+        );
+        let mut malformed = delegation_headers(&rec, &owner);
+        malformed.insert(
+            "X-Delegation-Record",
+            "not-base64!!!".parse().unwrap(),
+        );
+        let mut unsigned = delegation_headers(&rec, &owner);
+        unsigned.remove("X-Delegation-Signature");
+        let long_nonce = "n".repeat(200);
+        for (headers, nonce) in [
+            (malformed, "stop-owner-nonce"),
+            (unsigned, "stop-owner-nonce"),
+            (delegation_headers(&rec, &owner), &long_nonce),
+        ] {
+            let s = make_setup();
+            let req = attestor_shared::LifecycleRequest {
+                seal_id: s.seal_id,
+                owner: owner.address(),
+                sandbox_envelope: attestor_shared::mocks::signed_envelope_full(
+                    &OWNER_PRIV,
+                    "stop",
+                    "sb-old",
+                    serde_json::Value::Object(Default::default()),
+                    Utc::now().timestamp() + 120,
+                    &nonce,
+                ),
+                framework: None,
+            };
+            let (status, _) = handle(
+                axum::extract::State(s.state.clone()),
+                headers,
+                Json(req),
+            )
+            .await
+            .expect("the owner's own envelope ignores the record headers");
+            assert_eq!(status, StatusCode::ACCEPTED, "{nonce}");
+            assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
+        }
     }
 
     #[tokio::test]
