@@ -46,7 +46,11 @@ func TestDelegationBearerRefusedWhenOwnerChanges(t *testing.T) {
 	}
 
 	_, other := mustKey(t)
+	s.SetBootOwner(k.owner)
 	s.SetLiveOwner(func(context.Context) (string, error) { return other, nil })
+	if _, changed := s.ObserveOwner(other); !changed {
+		t.Fatal("the owner change must close the container")
+	}
 	if s.translateBearer(bearerRequest(token)) {
 		t.Fatalf("a bearer minted under a former owner must be refused after the transfer")
 	}

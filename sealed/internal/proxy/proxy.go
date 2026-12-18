@@ -142,6 +142,9 @@ type Server struct {
 	delegationBearers   map[string]delegationBearer
 	delegationBearerSeq uint64
 
+	delegationOwnerMu    sync.Mutex
+	delegationOwnerCache map[string]delegationOwnerEntry
+
 	delegationHoldMu   sync.Mutex
 	delegationHolds    map[uint64]delegationHold
 	delegationHoldNext uint64

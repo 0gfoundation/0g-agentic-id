@@ -220,11 +220,38 @@ func (s *Server) delegationBearerRecord(ctx context.Context, token string) *dele
 	if !s.delegationBearerLive(now, b) {
 		return nil
 	}
-	owner, ok := s.resolveOwner(ctx, b.owner)
+	owner, ok := s.bearerOwner(ctx, b.owner)
 	if !ok || !strings.EqualFold(owner, b.owner) {
 		return nil
 	}
 	return &delegation.Record{ID: b.recordID, Kind: b.kind, IssuedAt: b.issuedAt, ExpiresAt: b.expiresAt}
+}
+
+const delegationOwnerCacheTTL = 30 * time.Second
+
+func (s *Server) bearerOwner(ctx context.Context, cached string) (string, bool) {
+	s.delegationOwnerMu.Lock()
+	if entry, fresh := s.delegationOwnerCache[cached]; fresh && time.Since(entry.at) < delegationOwnerCacheTTL {
+		s.delegationOwnerMu.Unlock()
+		return entry.owner, true
+	}
+	s.delegationOwnerMu.Unlock()
+	owner, ok := s.resolveOwner(ctx, cached)
+	if !ok {
+		return "", false
+	}
+	s.delegationOwnerMu.Lock()
+	if s.delegationOwnerCache == nil {
+		s.delegationOwnerCache = map[string]delegationOwnerEntry{}
+	}
+	s.delegationOwnerCache[cached] = delegationOwnerEntry{at: time.Now(), owner: owner}
+	s.delegationOwnerMu.Unlock()
+	return owner, true
+}
+
+type delegationOwnerEntry struct {
+	at    time.Time
+	owner string
 }
 
 var errDelegationEnded = errors.New("the delegation record ended")
