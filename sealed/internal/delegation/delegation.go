@@ -30,7 +30,7 @@ const MaxAgents = 64
 
 const TimestampMax int64 = 9007199254740991
 
-var Permissions = []string{"start", "stop", "recreate", "retry", "status", "session", "logs", "settings", "credentials", "merge"}
+var Permissions = []string{"start", "stop", "status", "session", "logs", "settings", "credentials", "merge"}
 
 var SessionPreset = []string{"status", "session", "logs", "settings", "credentials", "merge", "start", "stop"}
 

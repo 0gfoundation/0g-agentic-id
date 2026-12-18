@@ -195,8 +195,8 @@ func TestEveryVectorCaseAnswersWithThePinnedVerdict(t *testing.T) {
 		t.Fatalf("contract: %v", err)
 	}
 	d := Domain{ChainID: v.Domain.ChainID, Contract: contract}
-	if len(v.Cases) != 29 {
-		t.Fatalf("the vectors file holds %d cases, the shared check is pinned by 29", len(v.Cases))
+	if len(v.Cases) != 30 {
+		t.Fatalf("the vectors file holds %d cases, the shared check is pinned by 30", len(v.Cases))
 	}
 	for _, c := range v.Cases {
 		c := c
@@ -475,8 +475,8 @@ func TestOperatorSetRuleReadsTheTableAndKeepsItsPlace(t *testing.T) {
 			t.Errorf("operator record listing %s: verdict %s, want %s", p, got, want)
 		}
 	}
-	if got := check(rulesRecord(KindSession, "recreate"), "recreate"); got != VerdictOutsideSessionPreset {
-		t.Errorf("session record listing recreate: verdict %s, want outside_session_preset", got)
+	if got := check(rulesRecord(KindSession, "recreate"), "recreate"); got != VerdictUnknownPermission {
+		t.Errorf("session record listing recreate: verdict %s, want unknown_permission", got)
 	}
 	if got := check(rulesRecord(KindOperator, "start"), "credentials"); got != VerdictMissingPermission {
 		t.Errorf("operator record without credentials asked for credentials: verdict %s, want missing_permission", got)
