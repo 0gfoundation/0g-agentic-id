@@ -250,6 +250,7 @@ async fn delegation_scoped_rows(
         account,
         attestor_shared::auth::delegation::route::DEPLOYMENTS.as_str(),
         None,
+        false,
     )
     .await?
     .unwrap_or_default();
@@ -679,6 +680,29 @@ mod tests {
                     .is_some(),
                 "a record first seen on the listing is stored"
             );
+        }
+
+        #[tokio::test]
+        async fn a_revoked_record_is_refused_on_the_deployments_listing_before_any_answer() {
+            let (state, _) = state();
+            let ownerless = PrivateKeySigner::random();
+            let holder = key(&HOLDER_PRIV);
+            let rec = record(&ownerless, &holder, "session");
+            state
+                .delegations
+                .revoke(rec.id, ownerless.address(), Utc::now())
+                .await
+                .unwrap();
+            let err = list_with(
+                &state,
+                &ownerless,
+                auth_headers(&holder, &ownerless, Utc::now().timestamp(), &rec),
+            )
+            .await
+            .err()
+            .expect("a revoked record cannot read the deployments listing");
+            assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+            assert_eq!(err.code, "revoked");
         }
 
         #[tokio::test]

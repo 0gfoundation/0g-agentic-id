@@ -266,6 +266,7 @@ async fn authorize_listing(state: &AppState, headers: &HeaderMap, owner: Address
         owner,
         "status",
         Some("a session record lists the delegations, not an operator record"),
+        true,
     )
     .await?;
     Ok(())
@@ -1204,7 +1205,185 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(resp["delegations"].as_array().unwrap().len(), 1);
+        delegations
+            .revoke(rec.id, owner.address(), Utc::now())
+            .await
+            .unwrap();
+        let err = list(
+            State(state),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&holder, &msg, Some((&rec, &owner))),
+        )
+        .await
+        .err()
+        .expect("the same record, once revoked, is refused");
+        assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "revoked");
     }
+
+    fn state_whose_only_agent_is_held_by(
+        delegations: std::sync::Arc<
+            dyn attestor_shared::auth::delegation_store::DelegationRepo,
+        >,
+        owner: &PrivateKeySigner,
+        holder: &PrivateKeySigner,
+    ) -> AppState {
+        let base = state_with(delegations);
+        let repo = Arc::new(InMemoryDeploymentRepo::new());
+        let now = Utc::now();
+        repo.seed(Deployment {
+            seal_id: SealId::repeat_byte(1),
+            agent_seal_addr: holder.address(),
+            owner: owner.address(),
+            agent_id: None,
+            agent_uri: String::new(),
+            agent_card: serde_json::Value::Object(Default::default()),
+            i_data: Vec::new(),
+            framework: None,
+            clone_params: None,
+            phase: attestor_shared::DeploymentPhase::Deploying,
+            storage_stage: StageStatus::NotStarted,
+            mint_stage: StageStatus::NotStarted,
+            container_stage: StageStatus::NotStarted,
+            sandbox_id: None,
+            provisioned_at: None,
+            container_record: None,
+            provision_deadline: None,
+            last_provision_error: None,
+            last_provision_error_at: None,
+            container_status: None,
+            settings: None,
+            settings_last_good: None,
+            settings_version: 0,
+            settings_confirmed_version: 0,
+            settings_attempts: 0,
+            created_at: now,
+            updated_at: now,
+        });
+        AppState {
+            deployments: repo,
+            ..base
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_revoked_by_id_does_not_read_the_delegation_list() {
+        let delegations = in_memory();
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [4u8; 32],
+        );
+        let state = state_whose_only_agent_is_held_by(delegations.clone(), &owner, &holder);
+        delegations
+            .revoke(rec.id, owner.address(), Utc::now())
+            .await
+            .unwrap();
+        let msg = format!(
+            "0GDelegations:{:#x}:{}",
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let err = list(
+            State(state),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&holder, &msg, Some((&rec, &owner))),
+        )
+        .await
+        .err()
+        .expect("a revoked record does not read the delegation list");
+        assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "revoked");
+    }
+
+    #[tokio::test]
+    async fn a_session_cutoff_stops_a_revoked_key_from_reading_the_delegation_list() {
+        let delegations = in_memory();
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [5u8; 32],
+        );
+        let state = state_whose_only_agent_is_held_by(delegations.clone(), &owner, &holder);
+        delegations
+            .set_session_cutoff(owner.address(), Utc::now().timestamp() + 1)
+            .await
+            .unwrap();
+        let msg = format!(
+            "0GDelegations:{:#x}:{}",
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let err = list(
+            State(state),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&holder, &msg, Some((&rec, &owner))),
+        )
+        .await
+        .err()
+        .expect("a record issued before the session cutoff does not read the delegation list");
+        assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "revoked");
+    }
+
+    #[tokio::test]
+    async fn a_record_held_by_the_owner_s_agent_seal_cannot_read_the_delegation_list() {
+        let delegations = in_memory();
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [6u8; 32],
+        );
+        let state = state_whose_only_agent_is_held_by(delegations.clone(), &owner, &holder);
+        let msg = format!(
+            "0GDelegations:{:#x}:{}",
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let err = list(
+            State(state),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&holder, &msg, Some((&rec, &owner))),
+        )
+        .await
+        .err()
+        .expect("the agentSeal of the owner's agent does not read the delegation list by record");
+        assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "holder_is_agent_seal");
+        assert!(
+            delegations.get(rec.owner, rec.id).await.unwrap().is_none(),
+            "the refused record is not stored"
+        );
+    }
+
+
+
+
+
+
 
     #[tokio::test]
     async fn an_unparseable_registration_record_is_refused_as_malformed_record() {

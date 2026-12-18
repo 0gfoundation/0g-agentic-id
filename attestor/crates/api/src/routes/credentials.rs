@@ -414,6 +414,7 @@ pub async fn handle_pending(
             record.owner,
             route::CREDENTIALS.as_str(),
             Some("a session record reads the pending counts, not an operator record"),
+            false,
         )
         .await?
         .unwrap_or_default();
@@ -483,6 +484,7 @@ pub async fn handle_notify_get(
             owner,
             attestor_shared::auth::delegation::route::DEPLOYMENTS.as_str(),
             Some("a session record reads the notification address, not an operator record"),
+            true,
         )
         .await?;
     }
@@ -1909,4 +1911,120 @@ mod record_tests {
             err.message
         );
     }
+
+    #[tokio::test]
+    async fn a_record_revoked_by_id_does_not_read_the_notify_address() {
+        let s = setup();
+        s.chain.set_owner_of(PrivateKeySigner::random().address());
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        s.state
+            .delegations
+            .revoke(rec.id, s.owner.address(), Utc::now())
+            .await
+            .unwrap();
+        let msg = notify_message(s.owner.address(), Utc::now().timestamp(), None);
+        let err = handle_notify_get(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &rec, &s.owner),
+        )
+        .await
+        .err()
+        .expect("a revoked record does not read the notify address");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "revoked");
+    }
+
+    #[tokio::test]
+    async fn a_session_cutoff_stops_a_revoked_key_from_reading_the_notify_address() {
+        let s = setup();
+        s.chain.set_owner_of(PrivateKeySigner::random().address());
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        s.state
+            .delegations
+            .set_session_cutoff(s.owner.address(), Utc::now().timestamp() + 1)
+            .await
+            .unwrap();
+        let msg = notify_message(s.owner.address(), Utc::now().timestamp(), None);
+        let err = handle_notify_get(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &rec, &s.owner),
+        )
+        .await
+        .err()
+        .expect("a record issued before the cutoff does not read the notify address");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "revoked");
+    }
+
+    #[tokio::test]
+    async fn a_record_held_by_the_owner_s_agent_seal_cannot_read_the_notify_address() {
+        let s = setup();
+        let rec = record(
+            &s.owner,
+            &s.agent_seal,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        let msg = notify_message(s.owner.address(), Utc::now().timestamp(), None);
+        let err = handle_notify_get(
+            State(s.state.clone()),
+            with_record(&s.agent_seal, &msg, &rec, &s.owner),
+        )
+        .await
+        .err()
+        .expect("the agentSeal of the owner's agent does not read the notify address by record");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "holder_is_agent_seal");
+        assert!(
+            s.state
+                .delegations
+                .get(rec.owner, rec.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the refused record is not stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_record_revoked_by_id_does_not_read_the_pending_counts() {
+        let s = setup();
+        s.creds.set_pending(s.seal_id, 2).await.unwrap();
+        s.chain.set_owner_of(PrivateKeySigner::random().address());
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        s.state
+            .delegations
+            .revoke(rec.id, s.owner.address(), Utc::now())
+            .await
+            .unwrap();
+        let msg = pending_message(s.owner.address(), Utc::now().timestamp());
+        let err = handle_pending(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &rec, &s.owner),
+        )
+        .await
+        .err()
+        .expect("a revoked record does not read the pending counts");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "revoked");
+    }
+
 }

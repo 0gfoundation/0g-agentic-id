@@ -185,6 +185,7 @@ pub(crate) async fn authorize_listing_record(
     owner: Address,
     permission: &str,
     session_only: Option<&'static str>,
+    owner_level: bool,
 ) -> ApiResult<Option<Vec<Deployment>>> {
     let record = &presented.record;
     attestor_shared::auth::delegation::verify_delegation_signature(
@@ -211,7 +212,27 @@ pub(crate) async fn authorize_listing_record(
             "the record's owner is not the queried owner",
         ));
     }
+    let revoked = state
+        .delegations
+        .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
+        .await?;
+    if revoked {
+        return Err(listing_refusal(
+            attestor_shared::auth::delegation::DelegationRefusal::Revoked,
+        ));
+    }
     let all = state.deployments.list_by_owner(owner).await?;
+    if owner_level {
+        if all.iter().any(|d| d.agent_seal_addr == record.holder) {
+            return Err(listing_refusal(
+                attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal,
+            ));
+        }
+        if !all.is_empty() {
+            store_seen_record(state, presented).await?;
+        }
+        return Ok(None);
+    }
     if all.is_empty() {
         return Ok(None);
     }
@@ -232,8 +253,7 @@ pub(crate) async fn authorize_listing_record(
         if record.holder == d.agent_seal_addr {
             continue;
         }
-        let live = super::credentials::live_owner(state, &d)
-            .await?;
+        let live = super::credentials::live_owner(state, &d).await?;
         if live != record.owner {
             continue;
         }
@@ -249,35 +269,25 @@ pub(crate) async fn authorize_listing_record(
         }
         visible.push(d);
     }
-    if visible.is_empty() {
-        return Ok(None);
-    }
-    let revoked = state
-        .delegations
-        .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
-        .await?;
-    if revoked {
-        return Err(listing_refusal(
-            attestor_shared::auth::delegation::DelegationRefusal::Revoked,
-        ));
-    }
+    store_seen_record(state, presented).await?;
+    Ok(Some(visible))
+}
+
+async fn store_seen_record(state: &AppState, presented: &PresentedDelegation) -> ApiResult<()> {
     match state
         .delegations
-        .record_seen(record, &presented.signature, chrono::Utc::now())
+        .record_seen(&presented.record, &presented.signature, chrono::Utc::now())
         .await?
     {
-        attestor_shared::auth::delegation_store::RecordInsert::Capped => {
-            return Err(ApiError::too_many(
-                "too_many_records",
-                format!(
-                    "the owner already holds {} records",
-                    attestor_shared::auth::delegation_store::MAX_STORED_RECORDS
-                ),
-            ));
-        }
-        _ => {}
+        attestor_shared::auth::delegation_store::RecordInsert::Capped => Err(ApiError::too_many(
+            "too_many_records",
+            format!(
+                "the owner already holds {} records",
+                attestor_shared::auth::delegation_store::MAX_STORED_RECORDS
+            ),
+        )),
+        _ => Ok(()),
     }
-    Ok(Some(visible))
 }
 
 pub(crate) async fn authorize_operator(
