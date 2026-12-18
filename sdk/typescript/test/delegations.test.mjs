@@ -9,8 +9,8 @@ process.env.XDG_CONFIG_HOME ??= '/tmp/delegations-xdg';
 const {
   DELEGATION_DOMAIN_NAME, DELEGATION_DOMAIN_VERSION, DELEGATION_REFUSALS,
   SESSION_MAX_SECONDS, SESSION_PRESET, OPERATOR_ALLOWED, DELEGATION_PERMISSIONS, isDelegationPermission, ISSUED_AT_MAX_FUTURE_SECONDS, RECORD_TIMESTAMP_MAX,
-  delegationTypedData, delegationDigest,
-  parseDelegationRecord, checkDelegation, checkDelegationRules, verifyDelegationSignature,
+  delegationTypedData, delegationDigest, delegationRecordWireB64,
+  parseDelegationRecord, parseDelegationRecordB64, checkDelegation, checkDelegationRules, verifyDelegationSignature,
 } = await import('../dist/index.js');
 
 const VECTORS = JSON.parse(readFileSync(new URL('../../../docs/delegation-vectors.json', import.meta.url), 'utf8'));
@@ -115,6 +115,37 @@ test('malformed records are refused, not thrown from checkDelegation', async () 
 test('the shared malformed_records list is refused by the parser', () => {
   for (const m of VECTORS.malformed_records) {
     assert.throws(() => parseDelegationRecord(structuredClone(m.record)), m.name);
+  }
+});
+
+const sealIds = (n) => Array.from({ length: n }, (_, i) => '0x' + 'cd'.repeat(31) + i.toString(16).padStart(2, '0'));
+
+test('a record listing more than 64 agents or one agent twice is refused by the parser as malformed, before the signature is read', async () => {
+  const good = VECTORS.cases[0];
+  const base = structuredClone(good.record);
+  const malformed = { name: 'Error', message: 'delegation record is not well formed' };
+  assert.equal(parseDelegationRecord({ ...base, agents: sealIds(64) }).agents.length, 64);
+  for (const m of [
+    { name: '65 distinct agents', record: { ...base, agents: sealIds(65) } },
+    { name: 'one agent listed twice', record: { ...base, agents: ['0x' + 'ab'.repeat(32), '0x' + 'ab'.repeat(32)] } },
+    { name: 'one agent listed twice in two spellings', record: { ...base, agents: ['0x' + 'ab'.repeat(32), '0x' + 'AB'.repeat(32)] } },
+  ]) {
+    assert.throws(() => parseDelegationRecord(structuredClone(m.record)), malformed, m.name);
+    assert.throws(() => parseDelegationRecordB64(delegationRecordWireB64(m.record)), malformed, `${m.name}, on the wire`);
+    const verdict = await checkDelegation(
+      structuredClone(m.record),
+      good.signature,
+      { chainId: VECTORS.domain.chain_id, contract: VECTORS.domain.verifying_contract },
+      getAddress(good.signer),
+      good.agent_seal_id,
+      getAddress(good.agent_seal),
+      getAddress(good.live_owner),
+      good.owner_since,
+      good.permission,
+      good.now,
+      () => false,
+    );
+    assert.deepEqual(verdict, { allow: false, refusal: 'malformed_record' }, m.name);
   }
 });
 

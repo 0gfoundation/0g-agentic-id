@@ -191,7 +191,8 @@ const RECORD_FIELDS = ['owner', 'holder', 'kind', 'agents', 'permissions', 'expi
 function wellFormed(record: DelegationRecord): boolean {
   if (!isAddress(record.owner) || !isAddress(record.holder)) return false;
   if (typeof record.kind !== 'string' || record.kind.length === 0) return false;
-  if (!Array.isArray(record.agents) || !record.agents.every(isHash32)) return false;
+  if (!Array.isArray(record.agents) || record.agents.length > OPERATOR_MAX_AGENTS || !record.agents.every(isHash32)) return false;
+  if (new Set(record.agents.map((agent) => agent.toLowerCase())).size !== record.agents.length) return false;
   if (!Array.isArray(record.permissions) || !record.permissions.every((p) => typeof p === 'string')) return false;
   if (!Number.isSafeInteger(record.expires_at) || record.expires_at < 0) return false;
   if (!Number.isSafeInteger(record.issued_at) || record.issued_at <= 0) return false;

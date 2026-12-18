@@ -202,6 +202,24 @@ test('list under the login is holder-signed and asks for the record owner', asyn
   }
 });
 
+test('list refuses a row that lists more than 64 agents or one agent twice as it refuses any other malformed row', async () => {
+  const sealIds = Array.from({ length: 65 }, (_, i) => '0x' + 'cd'.repeat(31) + i.toString(16).padStart(2, '0'));
+  const twice = '0x' + 'ab'.repeat(32);
+  for (const [name, row] of [
+    ['65 distinct agents', { ...DELEGATION_ROW, kind: 'operator', state: 'active', agents: sealIds }],
+    ['one agent listed twice', { ...DELEGATION_ROW, kind: 'operator', state: 'active', agents: [twice, twice] }],
+    ['one agent listed twice in two spellings', { ...DELEGATION_ROW, kind: 'operator', state: 'active', agents: [twice, '0x' + 'AB'.repeat(32)] }],
+    ['an agent id that is not 32-byte hex, for comparison', { ...DELEGATION_ROW, state: 'active', agents: ['0x1234'] }],
+  ]) {
+    const s = await mockAttestor([row]);
+    try {
+      await assert.rejects(agAt(s.port, await login()).delegations.list(), { name: 'Error', message: 'delegation record is not well formed' }, name);
+    } finally {
+      s.server.close();
+    }
+  }
+});
+
 test("the shared vectors' in-scope and out-of-scope seal ids decide agent scope", async () => {
   const { checkDelegationRules } = await import('../dist/index.js');
   const { readFile } = await import('node:fs/promises');
