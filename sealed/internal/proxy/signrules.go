@@ -62,11 +62,14 @@ func reservedPersonalMessage(req evmsign.PersonalSignRequest) bool {
 			return true
 		}
 	}
+	if strings.HasPrefix(strings.TrimLeft(string(msg), " \t\r\n"), "{") {
+		return true
+	}
 	return false
 }
 
 func reservedTypedData(td apitypes.TypedData) bool {
-	return strings.HasPrefix(td.Domain.Name, "AgenticID.")
+	return strings.HasPrefix(td.Domain.Name, "AgenticID.") || td.Domain.Name == "AgentDNA Credentials"
 }
 
 // SetAgenticID names the AgenticID contract (the chain-configured address)
