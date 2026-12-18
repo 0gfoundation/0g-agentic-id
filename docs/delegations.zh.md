@@ -119,7 +119,7 @@ envelope 的 `action` 为 `POST:/api/grants`，`body_sha256` 是该请求体字�
 被拒绝的停止是一次真实失败。属主签名与 v1 操作者
 （`AgenticID.Operator.v1`）的请求不受影响：与从前一样转发各自的
 envelope，从不查询这项授权。attestor 以自身 app 身份签名的每个调用——
-记录授权的启动与停止、管理删除、archive 及其他一切 `HttpSandbox`
+记录授权的启动与停止、管理删除及其他一切 `HttpSandbox`
 调用——同样按请求绑定：`action` 是实际发送的 `METHOD:path[?query]`，
 `body_sha256` 是实际请求体字节的哈希（无请求体时为零字节的哈希）。记录
 签名的启停 envelope 最多 300 秒内有效，且带一个非空 nonce：只用一次，

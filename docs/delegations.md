@@ -138,7 +138,7 @@ refused stop is a real failure. Owner-signed requests and the v1 operator
 (`AgenticID.Operator.v1`) relay the owner's or the operator's envelope as
 before and never consult the grant. Every envelope the attestor signs with
 its own app identity — the record-authorized start and stop, the admin
-deletes, the archive and every other `HttpSandbox` call — is request-bound
+deletes and every other `HttpSandbox` call — is request-bound
 the same way: `action` is the exact `METHOD:path[?query]` sent and
 `body_sha256` the hash of the exact body bytes (of zero bytes when there is
 no body). A record-signed start or stop envelope is fresh for at most 300

@@ -1248,7 +1248,7 @@ impl SandboxClient for ConfigurableSandbox {
             canonical
                 .body_sha256
                 .as_deref()
-                .is_some_and(|signed| signed.eq_ignore_ascii_case(&crate::sandbox::sha256_hex(body_bytes))),
+                .is_some_and(|signed| crate::sandbox::sha256_hex_matches(signed, body_bytes)),
             "the signed body hash must be the request body's"
         );
         self.record(

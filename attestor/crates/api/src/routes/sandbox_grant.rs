@@ -114,7 +114,7 @@ fn body_hash_matches(
     if !canonical
         .body_sha256
         .as_deref()
-        .is_some_and(|signed| signed.eq_ignore_ascii_case(&attestor_shared::sandbox::sha256_hex(body.as_bytes())))
+        .is_some_and(|signed| attestor_shared::sandbox::sha256_hex_matches(signed, body.as_bytes()))
     {
         return Err(ApiError::bad_request(
             "the signed body hash must be the relayed body's",
@@ -649,6 +649,47 @@ mod tests {
             double.relayed_grants.lock().unwrap()[0].0.signed_message_b64,
             env.signed_message_b64
         );
+    }
+
+    #[tokio::test]
+    async fn the_signed_body_hash_is_accepted_with_or_without_the_0x_prefix() {
+        for hash in [
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&grant_body())),
+            format!(
+                "0X{}",
+                hex::encode_upper(<sha2::Sha256 as sha2::Digest>::digest(&grant_body()))
+            ),
+        ] {
+            let grantee = admin_address();
+            let double = Arc::new(ConfigurableSandbox::new());
+            *double.relay_grant_response.lock().unwrap() = (201, "{\"granted\":true}".to_string());
+            let state = make_state(double.clone(), Some(format!("{grantee:#x}")));
+            let message = bound_message(
+                "POST:/api/grants",
+                &format!("{grantee:#x}"),
+                &hash,
+                &format!("{PROVIDER:#x}"),
+            );
+            let env = raw_envelope(&OWNER_PRIV, &message);
+            let status =
+                relay(state, "POST", Some(request_json(env, Some(&grant_body())))).await;
+            assert_eq!(status, StatusCode::CREATED, "{hash}");
+            assert_eq!(double.relayed_grants.lock().unwrap().len(), 1, "{hash}");
+        }
+        let grantee = admin_address();
+        let double = Arc::new(ConfigurableSandbox::new());
+        let state = make_state(double.clone(), Some(format!("{grantee:#x}")));
+        let short = "0x1234";
+        let message = bound_message(
+            "POST:/api/grants",
+            &format!("{grantee:#x}"),
+            short,
+            &format!("{PROVIDER:#x}"),
+        );
+        let env = raw_envelope(&OWNER_PRIV, &message);
+        let status = relay(state, "POST", Some(request_json(env, Some(&grant_body())))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(double.relayed_grants.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

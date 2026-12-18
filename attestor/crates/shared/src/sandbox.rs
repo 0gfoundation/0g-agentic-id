@@ -139,6 +139,20 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("0x{}", hex::encode(sha2::Sha256::digest(bytes)))
 }
 
+pub fn sha256_hex_matches(signed: &str, bytes: &[u8]) -> bool {
+    let computed = sha256_hex(bytes);
+    let digits = computed.trim_start_matches("0x");
+    let signed_digits = if signed.len() == 66 {
+        signed
+            .strip_prefix("0x")
+            .or_else(|| signed.strip_prefix("0X"))
+            .unwrap_or_default()
+    } else {
+        signed
+    };
+    signed_digits.len() == digits.len() && signed_digits.eq_ignore_ascii_case(digits)
+}
+
 pub fn eip191_digest(msg: &[u8]) -> [u8; 32] {
     let prefix = format!("\x19Ethereum Signed Message:\n{}", msg.len());
     let mut buf = Vec::with_capacity(prefix.len() + msg.len());
