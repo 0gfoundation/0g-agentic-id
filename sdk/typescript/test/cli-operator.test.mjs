@@ -73,14 +73,20 @@ function mockAttestor() {
       }
       if (req.method === 'GET' && url.pathname === '/delegations') {
         const message = req.headers['x-auth-message'];
-        assert.match(message, new RegExp(`^0GDelegations:${OWNER.address}:\\d+$`));
+        assert.match(message, new RegExp(`^0GDelegations:\\d+:0x[0-9a-f]{40}:${OWNER.address}:\\d+$`));
         assert.equal(getAddress(await recoverMessageAddress({ message, signature: req.headers['x-auth-signature'] })), OWNER.address);
         return json(200, { owner: OWNER.address.toLowerCase(), delegations: [...rows, ...registered.map((r) => ({ ...r.record, revoked: false, revoked_at: null, state: 'active' }))] });
       }
       if (req.method === 'POST' && url.pathname === '/delegations/revoke') {
         const { owner, id } = JSON.parse(text);
         const message = req.headers['x-auth-message'];
-        assert.equal(message, `0GDelegationRevoke:${owner}:${id}:${message.split(':').pop()}`);
+        const parts = message.split(':');
+        assert.equal(parts[0], '0GDelegationRevoke');
+        assert.match(parts[1], /^\d+$/);
+        assert.match(parts[2], /^0x[0-9a-f]{40}$/);
+        assert.equal(parts[3], owner);
+        assert.equal(parts[4], id);
+        assert.match(parts[5], /^\d+$/);
         assert.equal(getAddress(await recoverMessageAddress({ message, signature: req.headers['x-auth-signature'] })), OWNER.address);
         return json(200, { ok: true, id, revoked: true });
       }

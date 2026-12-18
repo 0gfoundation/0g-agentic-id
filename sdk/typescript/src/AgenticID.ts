@@ -1741,13 +1741,20 @@ export class AdminApi {
 
 /** The AgentDNA SDK entry point, exported as `AgentDNA` (`AgenticID` is the
  *  legacy alias). */
+export interface RevokedDelegations {
+  ids: Hash[];
+  sessionCutoff?: number;
+  operatorCutoff?: number;
+  ownerSince?: number | null;
+}
+
 export interface DelegationsApi {
   domain(): { chainId: number; contract: Address };
   register(record: DelegationRecord, signature: Hex): Promise<ListedDelegation>;
   list(owner?: Address): Promise<ListedDelegation[]>;
-  revoked(since?: number): Promise<Hash[]>;
+  revoked(since?: number, sealId?: Hash): Promise<RevokedDelegations>;
   revoke(target?: Hash | StoredLogin): Promise<void>;
-  revokeSessions(): Promise<void>;
+  revokeAll(opts: { kind: 'session' | 'operator' }): Promise<void>;
 }
 
 export class AgenticID {
@@ -1781,9 +1788,9 @@ export class AgenticID {
       domain: () => ({ chainId: this.ctx.chain.id, contract: this.ctx.addresses.agenticID }),
       register: (record, signature) => this.attestor.registerDelegation(record, signature),
       list: (owner) => this.attestor.listDelegationRecords(owner),
-      revoked: (since) => this.attestor.revokedDelegationRecords(undefined, since),
+      revoked: (since, sealId) => this.attestor.revokedDelegationRecords(undefined, since, sealId),
       revoke: (target) => this.attestor.revokeDelegation(target),
-      revokeSessions: () => this.attestor.revokeDelegationSessions(),
+      revokeAll: (opts) => this.attestor.revokeDelegationKind(opts.kind),
     };
     this.sandboxGrant = {
       status: (owner) => {

@@ -558,7 +558,7 @@ test('money and ownership still need the wallet under an operator record', async
     const before = s.seen.length;
     await assert.rejects(ag.agent.setOperator(SEAL, HOLDER.address), wallet);
     await assert.rejects(ag.agent.revokeOperator(SEAL), wallet);
-    await assert.rejects(ag.delegations.revokeSessions(), wallet);
+    await assert.rejects(ag.delegations.revokeAll({ kind: 'session' }), wallet);
     assert.equal(s.seen.length, before);
   } finally {
     s.server.close();

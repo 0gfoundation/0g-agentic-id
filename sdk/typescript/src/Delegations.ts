@@ -54,7 +54,7 @@ export const DELEGATION_RECORD_HEADER = 'X-Delegation-Record';
 export const DELEGATION_SIGNATURE_HEADER = 'X-Delegation-Signature';
 
 export const DELEGATION_REVOKE_TAG = '0GDelegationRevoke';
-export const DELEGATION_REVOKE_SESSIONS_TAG = '0GDelegationRevokeSessions';
+export const DELEGATION_REVOKE_ALL_TAG = '0GDelegationRevokeAll';
 export const DELEGATION_LIST_TAG = '0GDelegations';
 
 export interface ListedDelegation {
@@ -183,6 +183,11 @@ export type DelegationRefusal = (typeof DELEGATION_REFUSALS)[number];
 
 export type DelegationVerdict = { allow: true } | { allow: false; refusal: DelegationRefusal };
 
+export interface DelegationCutoffs {
+  session?: number;
+  operator?: number;
+}
+
 const isHash32 = (value: unknown): value is Hash =>
   typeof value === 'string' && /^0x[0-9a-fA-F]{64}$/.test(value);
 
@@ -254,6 +259,7 @@ export function checkDelegationRules(
   permission: string,
   now: number,
   revoked: (id: Hash) => boolean,
+  cutoffs?: DelegationCutoffs,
 ): DelegationVerdict {
   if (!Number.isSafeInteger(ownerSince) || ownerSince < 0) {
     throw new RangeError('ownerSince must be unix seconds, 0 when the agent was never transferred');
@@ -284,6 +290,8 @@ export function checkDelegationRules(
   if (getAddress(signer) !== getAddress(record.holder)) return { allow: false, refusal: 'signer_not_holder' };
   if (record.expires_at !== 0 && record.expires_at <= now) return { allow: false, refusal: 'expired' };
   if (revoked(record.id)) return { allow: false, refusal: 'revoked' };
+  const kindCutoff = record.kind === 'operator' ? cutoffs?.operator : cutoffs?.session;
+  if (kindCutoff !== undefined && record.issued_at < kindCutoff) return { allow: false, refusal: 'revoked' };
   if (!record.permissions.includes(permission)) return { allow: false, refusal: 'missing_permission' };
   return { allow: true };
 }
@@ -300,12 +308,13 @@ export async function checkDelegation(
   permission: string,
   now: number,
   revoked: (id: Hash) => boolean,
+  cutoffs?: DelegationCutoffs,
 ): Promise<DelegationVerdict> {
   if (!Number.isSafeInteger(ownerSince) || ownerSince < 0) {
     throw new RangeError('ownerSince must be unix seconds, 0 when the agent was never transferred');
   }
   const verified = await verifyDelegationSignature(record, signature, domain);
   if (!verified.allow) return verified;
-  return checkDelegationRules(record, signer, agentSealId, agentSeal, liveOwner, ownerSince, permission, now, revoked);
+  return checkDelegationRules(record, signer, agentSealId, agentSeal, liveOwner, ownerSince, permission, now, revoked, cutoffs);
 }
 

@@ -12,11 +12,12 @@ import type { Address } from 'viem';
 import { getAddress, hexToBytes, isAddress, keccak256, type Hash, type Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import {
-  DELEGATION_LIST_TAG, DELEGATION_REVOKE_TAG, DELEGATION_REVOKE_SESSIONS_TAG,
+  DELEGATION_LIST_TAG, DELEGATION_REVOKE_TAG, DELEGATION_REVOKE_ALL_TAG,
   delegationHeaders, listedDelegationOf, parseDelegationRecord, parseDelegationRecordB64,
-  type DelegationRecord, type ListedDelegation,
+  type DelegationKind, type DelegationRecord, type ListedDelegation,
 } from './Delegations';
 import { registerDelegation } from './DelegationRecords';
+import type { RevokedDelegations } from './AgenticID';
 import type { StoredLogin } from './DelegationLogin';
 import {
   MissingPermissionError, OwnerWalletRequiredError, holderLacks, holderSigns, recordHeaders, requestOwner, requireDelegatedAgent,
@@ -502,7 +503,7 @@ export class AttestorClient {
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const who = owner ?? requestOwner(this.ctx);
     if (!who || !isAddress(who)) throw new Error('listDelegations: owner must be an address');
-    const message = `${DELEGATION_LIST_TAG}:${getAddress(who)}:${Math.floor(Date.now() / 1000)}`;
+    const message = `${DELEGATION_LIST_TAG}:${this.delegationWire().chainId}:${this.delegationWire().contract}:${getAddress(who)}:${Math.floor(Date.now() / 1000)}`;
     const signature = await walletClient.signMessage({ account, message });
     const res = await fetch(`${this.baseUrl()}/delegations?owner=${getAddress(who)}`, {
       headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
@@ -519,23 +520,40 @@ export class AttestorClient {
     return registerDelegation(this.baseUrl(), record, signature);
   }
 
-  async revokedDelegationRecords(owner?: Address, since = 0): Promise<Hash[]> {
+  async revokedDelegationRecords(owner?: Address, since = 0, sealId?: Hash): Promise<RevokedDelegations> {
     const who = owner ?? requestOwner(this.ctx);
     if (!who) throw new Error('revokedDelegations: pass the owner, or construct the client with a wallet or a login');
     if (!isAddress(who)) throw new Error('revokedDelegations: owner must be an address');
     if (!Number.isSafeInteger(since) || since < 0) throw new Error('revokedDelegations: since must be unix seconds');
-    const res = await fetch(`${this.baseUrl()}/delegations/revoked?owner=${getAddress(who)}&since=${since}`, {
+    if (sealId !== undefined && !/^0x[0-9a-fA-F]{64}$/.test(sealId)) {
+      throw new Error('revokedDelegations: sealId must be a 32-byte 0x id');
+    }
+    const query = `owner=${getAddress(who)}${sealId === undefined ? '' : `&seal=${sealId}`}&since=${since}`;
+    const res = await fetch(`${this.baseUrl()}/delegations/revoked?${query}`, {
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) throw httpRefusal('/delegations/revoked', res.status, await res.text().catch(() => ''));
-    const body = (await res.json()) as { revoked?: unknown };
+    const body = (await res.json()) as { revoked?: unknown; session_cutoff?: unknown; operator_cutoff?: unknown; owner_since?: unknown };
     const rows = Array.isArray(body.revoked) ? body.revoked : null;
     if (!rows) throw new Error('/delegations/revoked answered no id list');
     const ids = rows.map((r) => (typeof r === 'string' ? r : (r as { id?: unknown }).id));
     if (!ids.every((id) => typeof id === 'string' && /^0x[0-9a-fA-F]{64}$/.test(id as string))) {
       throw new Error('/delegations/revoked answered a malformed id');
     }
-    return ids as Hash[];
+    const cutoff = (value: unknown, name: string): number | undefined => {
+      if (value == null) return undefined;
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || n < 0) throw new Error(`/delegations/revoked answered a malformed ${name}`);
+      return n;
+    };
+    return {
+      ids: ids as Hash[],
+      sessionCutoff: cutoff(body.session_cutoff, 'session_cutoff'),
+      operatorCutoff: cutoff(body.operator_cutoff, 'operator_cutoff'),
+      ...(Object.prototype.hasOwnProperty.call(body, 'owner_since')
+        ? { ownerSince: body.owner_since == null ? null : (cutoff(body.owner_since, 'owner_since') as number) }
+        : {}),
+    };
   }
 
   async revokeDelegation(target?: Hash | StoredLogin): Promise<void> {
@@ -549,14 +567,14 @@ export class AttestorClient {
       owner = getAddress(target.record.owner);
       id = target.record.id;
       const holder = privateKeyToAccount(target.holderKey);
-      signerMessage = `${DELEGATION_REVOKE_TAG}:${owner}:${id}:${ts}`;
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${this.delegationWire().chainId}:${this.delegationWire().contract}:${owner}:${id}:${ts}`;
       signerSignature = await holder.signMessage({ message: signerMessage });
       headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature, ...delegationHeaders(target) };
     } else if (target) {
       const { walletClient, account } = requireWallet(this.ctx);
       owner = getAddress(account.address);
       id = target;
-      signerMessage = `${DELEGATION_REVOKE_TAG}:${owner}:${id}:${ts}`;
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${this.delegationWire().chainId}:${this.delegationWire().contract}:${owner}:${id}:${ts}`;
       signerSignature = await walletClient.signMessage({ account, message: signerMessage });
       headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature };
     } else {
@@ -564,7 +582,7 @@ export class AttestorClient {
       const { walletClient, account } = requireRequestSigner(this.ctx);
       owner = getAddress(this.ctx.delegation.record.owner);
       id = this.ctx.delegation.record.id;
-      signerMessage = `${DELEGATION_REVOKE_TAG}:${owner}:${id}:${ts}`;
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${this.delegationWire().chainId}:${this.delegationWire().contract}:${owner}:${id}:${ts}`;
       signerSignature = await walletClient.signMessage({ account, message: signerMessage });
       headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature, ...recordHeaders(this.ctx) };
     }
@@ -577,17 +595,29 @@ export class AttestorClient {
     if (!res.ok) throw httpRefusal('/delegations/revoke', res.status, await res.text().catch(() => ''));
   }
 
-  async revokeDelegationSessions(): Promise<void> {
+  async revokeDelegationKind(kind: DelegationKind): Promise<void> {
+    if (kind !== 'session' && kind !== 'operator') {
+      throw new Error(`revokeAll kind must be session or operator, got ${JSON.stringify(kind)}`);
+    }
     const { walletClient, account } = requireWallet(this.ctx);
-    const message = `${DELEGATION_REVOKE_SESSIONS_TAG}:${account.address}:${Math.floor(Date.now() / 1000)}`;
+    const message = `${DELEGATION_REVOKE_ALL_TAG}:${this.delegationWire().chainId}:${this.delegationWire().contract}:${account.address}:${kind}:${Math.floor(Date.now() / 1000)}`;
     const signature = await walletClient.signMessage({ account, message });
-    const res = await fetch(`${this.baseUrl()}/delegations/revoke-sessions`, {
+    const res = await fetch(`${this.baseUrl()}/delegations/revoke-all`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Auth-Message': message, 'X-Auth-Signature': signature },
-      body: JSON.stringify({ owner: account.address }),
+      body: JSON.stringify({ owner: account.address, kind }),
       signal: AbortSignal.timeout(10_000),
     });
-    if (!res.ok) throw httpRefusal('/delegations/revoke-sessions', res.status, await res.text().catch(() => ''));
+    if (!res.ok) throw httpRefusal('/delegations/revoke-all', res.status, await res.text().catch(() => ''));
+  }
+
+  private delegationWire(): { chainId: number; contract: Address } {
+    const contract = this.ctx.addresses?.agenticID;
+    const chainId = this.ctx.chain?.id;
+    if (!contract || !isAddress(contract) || !Number.isSafeInteger(chainId) || chainId <= 0) {
+      throw new Error('delegation requests require an AgenticID contract and chain');
+    }
+    return { chainId, contract: (contract.toLowerCase()) as Address };
   }
 
   async getOperator(sealId: `0x${string}`): Promise<OperatorState> {

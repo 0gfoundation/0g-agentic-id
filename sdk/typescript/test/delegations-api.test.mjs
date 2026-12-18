@@ -62,7 +62,7 @@ function mockAttestor(revokedRows = []) {
       if (req.method === 'GET' && url.pathname === '/delegations/revoked') {
         return json(200, { owner: OWNER.address, revoked: ['0x' + 'ee'.repeat(32)], session_cutoff: now });
       }
-      if (req.method === 'POST' && url.pathname === '/delegations/revoke-sessions') return json(200, { revoked: 2 });
+      if (req.method === 'POST' && url.pathname === '/delegations/revoke-all') return json(200, { revoked: 2 });
       res.writeHead(404).end('{}');
     });
   });
@@ -110,15 +110,15 @@ test('sign out this device: holder-signed revoke of its own record, then the key
   }
 });
 
-test('revoke-sessions is wallet-signed by the owner', async () => {
+test('revokeAll(sessions) is wallet-signed by the owner', async () => {
   const s = await mockAttestor();
   try {
     const ag = agAt(s.port, null);
     const store = memoryLoginStore();
     const session = await login();
     await store.save(session);
-    await signOutEverywhere(store, () => ag.delegations.revokeSessions());
-    const revokeAll = s.seen.find((r) => r.url === '/delegations/revoke-sessions');
+    await signOutEverywhere(store, () => ag.delegations.revokeAll({ kind: 'session' }));
+    const revokeAll = s.seen.find((r) => r.url === '/delegations/revoke-all');
     assert.ok(revokeAll);
     assert.equal(revokeAll.signer, getAddress(OWNER.address));
     assert.equal(revokeAll.record, undefined);
@@ -128,13 +128,13 @@ test('revoke-sessions is wallet-signed by the owner', async () => {
   }
 });
 
-test('revoke-sessions refuses under the login alone: it is the owner wallet that signs', async () => {
+test('revokeAll refuses under the login alone: it is the owner wallet that signs', async () => {
   const s = await mockAttestor();
   try {
     const session = await login();
     const ag = agAt(s.port, session);
-    await assert.rejects(ag.delegations.revokeSessions(), /never delegate/);
-    assert.equal(s.seen.some((r) => r.url === '/delegations/revoke-sessions'), false);
+    await assert.rejects(ag.delegations.revokeAll({ kind: 'session' }), /never delegate/);
+    assert.equal(s.seen.some((r) => r.url === '/delegations/revoke-all'), false);
   } finally {
     s.server.close();
   }
@@ -255,7 +255,7 @@ test("the revoked-id list reads /delegations/revoked from the attestor", async (
     assert.ok(row);
     assert.equal(row.url, `/delegations/revoked?owner=${OWNER.address}&since=${since}`);
     assert.equal(row.signer, null, 'the revoked pull is public and unsigned');
-    assert.deepEqual(revoked, ['0x' + 'ee'.repeat(32)]);
+    assert.deepEqual(revoked.ids, ['0x' + 'ee'.repeat(32)]);
   } finally {
     s.server.close();
   }

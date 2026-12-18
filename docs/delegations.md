@@ -105,7 +105,7 @@ so the signatures can be regenerated deterministically.
 
 The `wire` section of the same file pins the attestor's delegation endpoints:
 for `GET /delegations`, owner-signed and holder-signed `POST /delegations/revoke`,
-`POST /delegations/revoke-sessions` and `GET /delegations/revoked`, the exact
+`POST /delegations/revoke-all` and `GET /delegations/revoked`, the exact
 `X-Auth-Message` format, the request body, the response and one fixed signed
 request per route made with the vector keys. The attestor's route tests send
 those exact requests, so sealed and the SDK implement against the examples and
@@ -167,7 +167,7 @@ record headers answers exactly as it did in 0.6.3 (the stored grant decides).
 | `POST /start` (`action=start`, resume) | `start` | yes | yes | no | yes |
 | `POST /stop` | `stop` | yes | yes | no | yes |
 | `POST /start` (`action=create`), `POST /reset`, `POST /retry` | `recreate`/`retry` | yes | no | no | yes |
-| `GET /delegations` (listing), `POST /delegations/revoke-sessions` | `status` | yes | yes | no | no |
+| `GET /delegations` (listing), `POST /delegations/revoke-all` | `status` | yes | yes | no | no |
 | `POST /delegations/revoke` | — | yes | its own record | its own record | — |
 | `GET /delegations/revoked` | none (public ids and cutoff) | yes | yes | yes | — |
 
@@ -186,10 +186,10 @@ signature) and revocations in its own tables, like the rest of its state.
 `expired`, `revoked`), owner-signed or signed by a holder whose record lists
 `status`. `POST /delegations/revoke` revokes one id, owner-signed, or signed
 by that record's own holder (a holder may revoke itself; revoking another
-record needs the owner). `POST /delegations/revoke-sessions` is
+record needs the owner). `POST /delegations/revoke-all` is
 owner-signed and refuses every `session` record of that owner issued before
 the call, seen or not; its timestamp must be strictly later than the last
-`revoke-sessions` request accepted for that owner (also kept across a
+`revoke-all` request accepted for that owner (also kept across a
 restart), so a captured request cannot be replayed to sign the owner out
 again. `GET /delegations/revoked?owner=&since=` returns the
 revoked ids, the session cutoff and `as_of` (the attestor's clock when it read
@@ -197,9 +197,12 @@ them) for the heartbeat pull; the next pull asks from `as_of` minus 60 seconds,
 so a revocation written while the answer travels is not missed. Revocations
 and the cutoff survive a restart.
 
-The messages are EIP-191 with a 300-second window: `0GDelegations:<owner>:<ts>`
-(listing), `0GDelegationRevoke:<owner>:<id>:<ts>` (revoke),
-`0GDelegationRevokeSessions:<owner>:<ts>` (sign out everywhere).
+The messages are EIP-191 with a 300-second window, each naming the chain and
+the AgenticID contract after the tag: `0GDelegations:<chainId>:<contract>:<owner>:<ts>`
+(listing), `0GDelegationRevoke:<chainId>:<contract>:<owner>:<id>:<ts>` (revoke),
+`0GDelegationRevokeAll:<chainId>:<contract>:<owner>:<kind>:<ts>` (revoke a kind,
+sent to `POST /delegations/revoke-all` with `{"owner","kind"}`, `kind` `session`
+or `operator`). `<chainId>` is decimal, `<contract>` lower-case `0x`.
 
 ## Browser origins (CORS)
 
@@ -242,7 +245,7 @@ A browser login is a key in the console origin's storage. Any script running
 on that origin — the console's own bundle, an injected dependency, anything
 that got script execution there — can read it from localStorage and use the
 login until it expires or is revoked. The 7-day expiry cap and sign-out
-(`revoke` this device, `revoke-sessions` everywhere) are what bound the
+(`revoke` this device, `revoke-all` everywhere) are what bound the
 damage. That is why the console itself must serve a strict
 `Content-Security-Policy` and why the login is refused for money and
 ownership, which always ask the wallet.
@@ -253,22 +256,24 @@ The attestor routes the SDK calls (the attestor side is PR 2):
   row is the record's own fields (owner, holder, kind, agents, permissions,
   `issued_at`, `expires_at`, `id`) plus `state` (`active`, `expired`,
   `revoked`), `revoked_at`, `first_seen` and `last_seen`; signed like every
-  owner request (`0GDelegations:<owner>:<unix>`), the holder under a login.
+  owner request (`0GDelegations:<chainId>:<contract>:<owner>:<unix>`), the holder under a login.
 - `POST /delegations/revoke` — `{"owner": …, "id": …}`; the message is
-  `0GDelegationRevoke:<owner>:<id>:<unix>`, signed by the owner, or by that
+  `0GDelegationRevoke:<chainId>:<contract>:<owner>:<id>:<unix>`, signed by the owner, or by that
   record's own holder with the record's headers — and `<owner>` is the
   record's owner even then, never the signer's address.
-- `POST /delegations/revoke-sessions` — owner-signed
-  (`0GDelegationRevokeSessions:<owner>:<unix>`); every `session`
-  record issued before now is refused.
+- `POST /delegations/revoke-all` — `{"owner": …, "kind": …}` (session or
+  operator), owner-signed
+  (`0GDelegationRevokeAll:<chainId>:<contract>:<owner>:<kind>:<unix>`); every
+  record of that kind issued before now is refused.
 - `GET /delegations/revoked?owner=<address>&since=<unix>` and
   `console_origins` in `GET /config` complete the attestor side.
 
-The SDK also reads `GET /delegations/revoked?owner=&since=`
-(`ag.delegations.revoked(since)`), with `console_origins` from `GET /config`
-exposed in the SDK's config type.
+The SDK also reads `GET /delegations/revoked?owner=&since=` — the answer also
+carries `operator_cutoff` beside `session_cutoff`, and, with `seal=`, the
+`owner_since` of that seal — `ag.delegations.revoked(since, sealId)`, with
+`console_origins` from `GET /config` exposed in the SDK's config type.
 
 Sign-out this device is a holder-signed revoke of the login's own record and
 then forgetting the key; sign-out everywhere is the wallet-signed
-`revoke-sessions` (and forgetting this device's key with it). `ag.delegations`
-exposes `list`, `revoke` and `revokeSessions`.
+`revoke-all` (and forgetting this device's key with it). `ag.delegations`
+exposes `list`, `revoke` and `revokeAll({ kind })`.

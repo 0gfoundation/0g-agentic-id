@@ -75,7 +75,6 @@ export {
   DELEGATION_RECORD_HEADER,
   DELEGATION_SIGNATURE_HEADER,
   DELEGATION_REVOKE_TAG,
-  DELEGATION_REVOKE_SESSIONS_TAG,
   DELEGATION_LIST_TAG,
   SESSION_MAX_SECONDS,
   SESSION_PRESET,
@@ -94,11 +93,11 @@ export {
   delegationHeaders,
   listedDelegationOf,
   checkDelegation,
-  checkDelegationRules,
+  checkDelegationRules, DELEGATION_REVOKE_ALL_TAG,
   verifyDelegationSignature,
 } from './Delegations';
 export type {
-  DelegationRecord, DelegationDomain, DelegationKind, DelegationRefusal, DelegationVerdict, ListedDelegation,
+  DelegationCutoffs, DelegationRecord, DelegationDomain, DelegationKind, DelegationRefusal, DelegationVerdict, ListedDelegation,
 } from './Delegations';
 export * from './DelegationLogin';
 export { createOperatorRecord, registerDelegation } from './DelegationRecords';
