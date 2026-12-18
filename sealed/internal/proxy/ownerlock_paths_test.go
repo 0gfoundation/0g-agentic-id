@@ -104,7 +104,7 @@ func TestOpenUpgradeEndsWhenClosed(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/hello", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) })
 	mux.HandleFunc("/", s.handleProxy)
-	front := httptest.NewServer(corsMiddleware(s.ownerGate(mux)))
+	front := httptest.NewServer(s.corsMiddleware(s.ownerGate(mux)))
 	defer front.Close()
 
 	c, err := net.Dial("tcp", strings.TrimPrefix(front.URL, "http://"))

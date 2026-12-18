@@ -58,6 +58,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"seal-verify/internal/delegation"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/opgrant"
@@ -140,6 +141,13 @@ type Server struct {
 	// agenticID is the contract whose iData writes the sign socket does not
 	// sign (signrules.go); zero turns the rule off.
 	agenticID common.Address
+
+	delegationBearerMu sync.Mutex
+	delegationBearers  map[string]delegationBearer
+
+	revocations *revocationState
+
+	consoleOrigins []string
 }
 
 // OwnerResolver returns the agent's owner as of right now, by reading the
@@ -279,6 +287,13 @@ func (s *Server) translateBearer(r *http.Request) bool {
 	if !found {
 		return false
 	}
+	if s.delegationBearerRecord(r.Context(), strings.TrimSpace(token)) != nil {
+		own := s.adapterOwnerToken(r.Context())
+		if own == "" {
+			return false
+		}
+		token = own
+	}
 	own, ok := bt.TranslateBearer(strings.TrimSpace(token))
 	if !ok {
 		return false
@@ -366,21 +381,48 @@ func (s *Server) Listen() {
 
 	go func() {
 		fmt.Println("Listening on :8080  GET /healthz | /log | /log/agent (owner-only) | /hello (signed) | /_seal/auth (owner-only) | /* (agent proxy)")
-		_ = http.ListenAndServe(":8080", corsMiddleware(s.ownerGate(mux)))
+		_ = http.ListenAndServe(":8080", s.corsMiddleware(s.ownerGate(mux)))
 	}()
 }
 
 // ── Middleware ──────────────────────────────────────────────────────────────
 
-// corsMiddleware adds the one CORS header the upstream proxy can't set: an
-// explicit Access-Control-Expose-Headers entry for X-Agent-Proof so browsers
-// surface it to JS. Specifically does NOT set Allow-Origin; the outer Daytona
-// proxy already echoes Origin.
-func corsMiddleware(next http.Handler) http.Handler {
+func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Expose-Headers", "X-Agent-Proof")
+		s.mu.RLock()
+		origins := s.consoleOrigins
+		s.mu.RUnlock()
+		if len(origins) > 0 {
+			origin := r.Header.Get("Origin")
+			allowed := false
+			for _, o := range origins {
+				if o != "" && strings.EqualFold(o, origin) {
+					allowed = true
+					break
+				}
+			}
+			if allowed && s.consoleRoute(r.URL.Path) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Add("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+				if r.Method == http.MethodOptions {
+					w.Header().Set("Access-Control-Allow-Headers", consoleAllowHeaders)
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+			}
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) consoleRoute(path string) bool {
+	if strings.HasPrefix(path, "/_seal/") || path == "/hello" {
+		return true
+	}
+	_, ok := s.matchFrameworkRoute(path)
+	return ok
 }
 
 // ── Bootstrap-owned endpoints ───────────────────────────────────────────────
@@ -534,10 +576,11 @@ func (s *Server) verifyOwnerSig(w http.ResponseWriter, r *http.Request, tag, sea
 }
 
 type signedBy struct {
-	now      int64
-	owner    string
-	signer   string
-	operator bool
+	now        int64
+	owner      string
+	signer     string
+	operator   bool
+	delegation *delegation.Record
 }
 
 // verifyOwnerSigAs is verifyOwnerSig, also returning the owner the
@@ -646,6 +689,9 @@ func (s *Server) verifyOwnerSigAs(w http.ResponseWriter, r *http.Request, tag, s
 	if strings.EqualFold(recovered.Hex(), owner) {
 		return signedBy{now: now, owner: owner, signer: owner}, true
 	}
+	if r.Header.Get(DelegationRecordHeader) != "" {
+		return s.verifyDelegation(w, r, tag, sealID, owner, recovered, now)
+	}
 	grant := s.operatorGrant()
 	permission, delegable := opgrant.TagPermission(tag)
 	if !delegable || grant == nil || recovered != grant.Operator {
@@ -718,7 +764,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "agent not ready", http.StatusServiceUnavailable)
 		return
 	}
-	now, ok := s.verifyOwnerSig(w, r, "0GSealAuth", sealID, owner, "")
+	by, ok := s.verifyOwnerSigAs(w, r, "0GSealAuth", sealID, owner, "")
 	if !ok {
 		return
 	}
@@ -728,21 +774,31 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "framework adapter not resolved yet", http.StatusServiceUnavailable)
 		return
 	}
-	payload, err := adapter.AuthResponse(r.Context())
-	if err != nil {
-		http.Error(w, "auth response: "+err.Error(), http.StatusServiceUnavailable)
-		return
-	}
 
-	envelope := map[string]any{}
-	if m, ok := payload.(map[string]any); ok {
-		for k, v := range m {
-			envelope[k] = v
+	var envelope map[string]any
+	if by.delegation != nil {
+		token := s.mintDelegationBearer(by.delegation, by.owner, by.now)
+		if token == "" {
+			http.Error(w, "mint delegation bearer: no entropy", http.StatusInternalServerError)
+			return
 		}
+		envelope = map[string]any{"token": token, "ts": by.now}
 	} else {
-		envelope["payload"] = payload
+		payload, err := adapter.AuthResponse(r.Context())
+		if err != nil {
+			http.Error(w, "auth response: "+err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		envelope = map[string]any{}
+		if m, ok := payload.(map[string]any); ok {
+			for k, v := range m {
+				envelope[k] = v
+			}
+		} else {
+			envelope["payload"] = payload
+		}
+		envelope["ts"] = by.now
 	}
-	envelope["ts"] = now
 
 	body, err := json.Marshal(envelope)
 	if err != nil {

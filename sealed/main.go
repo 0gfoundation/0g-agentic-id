@@ -176,6 +176,7 @@ func main() {
 	//   before provision completes; handlers return 503 until agent_seal_priv
 	//   is loaded into state.Agent.
 	sealedProxy := proxy.New(agent, cfg.PublicURL)
+	sealedProxy.SetDelegationState(privsep.StateDir + "/delegation-revocations.json")
 	// For an adapter that declares framework.SigningRules (0g-harness), what
 	// the sign socket signs is recorded for the owner and it does not sign
 	// AgenticID's iData writes (the watcher's); both are set up before it
@@ -1483,7 +1484,11 @@ func startAgent(
 	if lr != nil {
 		onBeat = lr.recheck
 	}
-	go runHeartbeat(watchCtx, cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding, onBeat)
+	delegBeat := func(ctx context.Context) {
+		sealedProxy.RefreshDelegationState(ctx, cfg.AttestorURL)
+	}
+	go delegBeat(watchCtx)
+	go runHeartbeat(watchCtx, cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding, onBeat, delegBeat)
 
 	return nil
 }
@@ -1499,7 +1504,7 @@ func startAgent(
 // warning, or error) and never clobbers a real failure.
 const heartbeatInterval = 5 * time.Minute
 
-func runHeartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding, onBeat func()) {
+func runHeartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding, onBeat func(), delegBeat func(context.Context)) {
 	t := time.NewTicker(heartbeatInterval)
 	defer t.Stop()
 	for {
@@ -1509,6 +1514,9 @@ func runHeartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte,
 		case <-t.C:
 			level, msg := currentStatus.Get()
 			report.Status(attestorURL, agentSealPriv, sealID, level, msg, binding)
+			if delegBeat != nil {
+				delegBeat(ctx)
+			}
 			if onBeat != nil {
 				go onBeat()
 			}
