@@ -57,8 +57,13 @@ pub(crate) fn presented_delegation(headers: &HeaderMap) -> ApiResult<Option<Pres
     let record_raw = base64::engine::general_purpose::STANDARD
         .decode(record_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("X-Delegation-Record base64: {e}")))?;
-    let record = DelegationWire::parse_strict(&record_raw)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let record = DelegationWire::parse_strict(&record_raw).map_err(|e| {
+        ApiError::with_code(
+            axum::http::StatusCode::BAD_REQUEST,
+            "malformed_record",
+            e.to_string(),
+        )
+    })?;
     let sig = headers
         .get("X-Delegation-Signature")
         .and_then(|v| v.to_str().ok())
@@ -161,6 +166,65 @@ pub(crate) async fn owner_since_of_record(
             .collect::<Vec<_>>()
     };
     owner_since(state, &seals).await
+}
+
+pub(crate) fn listing_refusal(
+    refusal: attestor_shared::auth::delegation::DelegationRefusal,
+) -> ApiError {
+    ApiError::with_code(
+        axum::http::StatusCode::UNAUTHORIZED,
+        refusal.as_str(),
+        format!("delegation: {refusal}"),
+    )
+}
+
+pub(crate) async fn authorize_listing_record(
+    state: &AppState,
+    presented: &PresentedDelegation,
+    signer: Address,
+    owner: Address,
+    permission: &str,
+    session_only: Option<&'static str>,
+) -> ApiResult<()> {
+    let record = &presented.record;
+    attestor_shared::auth::delegation::verify_delegation_signature(
+        record,
+        &presented.signature,
+        state.cfg.chain_id,
+        state.cfg.agentic_id_addr,
+    )
+    .map_err(listing_refusal)?;
+    attestor_shared::auth::delegation::check_delegation_record_rules(
+        record,
+        signer,
+        permission,
+        delegation_now(),
+    )
+    .map_err(listing_refusal)?;
+    if let Some(message) = session_only {
+        if record.kind != attestor_shared::auth::delegation::KIND_SESSION {
+            return Err(ApiError::unauthorized(message));
+        }
+    }
+    if record.owner != owner {
+        return Err(ApiError::unauthorized(
+            "the record's owner is not the queried owner",
+        ));
+    }
+    let revoked = state
+        .delegations
+        .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
+        .await?;
+    attestor_shared::auth::delegation::check_delegation_after_owner_since(
+        record,
+        signer,
+        owner_since_of_record(state, record).await?,
+        permission,
+        delegation_now(),
+        |id| id == record.id && revoked,
+    )
+    .map_err(listing_refusal)?;
+    Ok(())
 }
 
 pub(crate) async fn authorize_operator(

@@ -407,32 +407,15 @@ pub async fn handle_pending(
     }
     if let Some(presented) = presented {
         let record = &presented.record;
-        if record.kind != attestor_shared::auth::delegation::KIND_SESSION {
-            return Err(ApiError::unauthorized(
-                "a session record reads the pending counts, not an operator record",
-            ));
-        }
-        attestor_shared::auth::delegation::verify_delegation_signature(
-            record,
-            &presented.signature,
-            state.cfg.chain_id,
-            state.cfg.agentic_id_addr,
-        )
-        .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
-            let revoked = state
-            .delegations
-            .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
-            .await?;
-        attestor_shared::auth::delegation::check_delegation_listing(
-            record,
+        super::lifecycle_auth::authorize_listing_record(
+            &state,
+            &presented,
             signer,
             record.owner,
-            super::lifecycle_auth::owner_since_of_record(&state, record).await?,
             route::CREDENTIALS.as_str(),
-            chrono::Utc::now().timestamp(),
-            |id| id == record.id && revoked,
+            Some("a session record reads the pending counts, not an operator record"),
         )
-        .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+        .await?;
         let rows: Vec<Deployment> = if record.agents.is_empty() {
             state.deployments.list_by_owner(record.owner).await?
         } else {
@@ -514,44 +497,22 @@ pub async fn handle_notify_get(
         ));
     }
     fresh(ts)?;
-    if signer_of(&state, &msg, &sig).await? != owner {
+    let signer = signer_of(&state, &msg, &sig).await?;
+    if signer != owner {
         let Some(presented) = super::lifecycle_auth::presented_delegation(&headers)? else {
             return Err(ApiError::unauthorized(
                 "signer does not match the owner in X-Auth-Message",
             ));
         };
-        let record = &presented.record;
-        if record.kind != attestor_shared::auth::delegation::KIND_SESSION {
-            return Err(ApiError::unauthorized(
-                "a session record reads the notification address, not an operator record",
-            ));
-        }
-        attestor_shared::auth::delegation::verify_delegation_signature(
-            record,
-            &presented.signature,
-            state.cfg.chain_id,
-            state.cfg.agentic_id_addr,
-        )
-        .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
-        if record.owner != owner {
-            return Err(ApiError::unauthorized(
-                "the record's owner is not the queried owner",
-            ));
-        }
-            let revoked = state
-            .delegations
-            .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
-            .await?;
-        attestor_shared::auth::delegation::check_delegation_listing(
-            record,
-            signer_of(&state, &msg, &sig).await?,
+        super::lifecycle_auth::authorize_listing_record(
+            &state,
+            &presented,
+            signer,
             owner,
-            super::lifecycle_auth::owner_since_of_record(&state, record).await?,
             attestor_shared::auth::delegation::route::DEPLOYMENTS.as_str(),
-            chrono::Utc::now().timestamp(),
-            |id| id == record.id && revoked,
+            Some("a session record reads the notification address, not an operator record"),
         )
-        .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+        .await?;
     }
     Ok(Json(json!({
         "email": state.credentials.notify_address(owner).await?,
@@ -1695,4 +1656,70 @@ mod record_tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_forged_operator_record_is_named_not_owner_signed_before_its_kind() {
+        for route_forged in ["pending", "notify"] {
+            let s = setup();
+            s.creds.set_pending(s.seal_id, 2).await.unwrap();
+            let holder = PrivateKeySigner::random();
+            let rec = record(&s.owner, &holder, "operator", vec!["status"]);
+            let msg = if route_forged == "pending" {
+                pending_message(s.owner.address(), Utc::now().timestamp())
+            } else {
+                notify_message(s.owner.address(), Utc::now().timestamp(), None)
+            };
+            let result = if route_forged == "pending" {
+                handle_pending(
+                    State(s.state.clone()),
+                    with_record(&holder, &msg, &rec, &PrivateKeySigner::random()),
+                )
+                .await
+            } else {
+                handle_notify_get(
+                    State(s.state.clone()),
+                    with_record(&holder, &msg, &rec, &PrivateKeySigner::random()),
+                )
+                .await
+            };
+            let err = result.err().expect("a forged record is refused");
+            assert_eq!(err.status, StatusCode::UNAUTHORIZED, "{route_forged}");
+            assert!(
+                err.message.contains("not_owner_signed"),
+                "{route_forged}: the signature is verified before the kind: {}",
+                err.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_notify_owner_comparison_runs_after_the_record_rules() {
+        let s = setup();
+        let holder = PrivateKeySigner::random();
+        let other_owner = PrivateKeySigner::random();
+        let now = Utc::now().timestamp();
+        let expired = DelegationWire {
+            expires_at: now - 1,
+            issued_at: now - 100,
+            ..record(
+                &other_owner,
+                &holder,
+                "session",
+                SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+            )
+        };
+        let msg = notify_message(s.owner.address(), Utc::now().timestamp(), None);
+        let err = handle_notify_get(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &expired, &other_owner),
+        )
+        .await
+        .err()
+        .expect("the expired record is refused");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert!(
+            err.message.contains("expired"),
+            "the rules run before the owner comparison: {}",
+            err.message
+        );
+    }
 }

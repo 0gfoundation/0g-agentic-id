@@ -64,8 +64,13 @@ pub(crate) async fn register(
     }
     let raw = serde_json::to_vec(&req.record)
         .map_err(|e| ApiError::bad_request(format!("record: {e}")))?;
-    let record = attestor_shared::auth::delegation::DelegationWire::parse_strict(&raw)
-        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let record = attestor_shared::auth::delegation::DelegationWire::parse_strict(&raw).map_err(|e| {
+        ApiError::with_code(
+            axum::http::StatusCode::BAD_REQUEST,
+            "malformed_record",
+            e.to_string(),
+        )
+    })?;
     let signature = hex::decode(req.signature.trim_start_matches("0x"))
         .map_err(|_| ApiError::bad_request("signature must be hex"))?;
     attestor_shared::auth::delegation::verify_delegation_signature(
@@ -254,38 +259,15 @@ async fn authorize_listing(state: &AppState, headers: &HeaderMap, owner: Address
     let Some(presented) = super::lifecycle_auth::presented_delegation(headers)? else {
         return Err(ApiError::unauthorized("signer is not the owner"));
     };
-    let record = &presented.record;
-    if record.kind != attestor_shared::auth::delegation::KIND_SESSION {
-        return Err(ApiError::unauthorized(
-            "a session record lists the delegations, not an operator record",
-        ));
-    }
-    attestor_shared::auth::delegation::verify_delegation_signature(
-        record,
-        &presented.signature,
-        state.cfg.chain_id,
-        state.cfg.agentic_id_addr,
-    )
-    .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
-        let revoked = state
-        .delegations
-        .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
-        .await?;
-    attestor_shared::auth::delegation::check_delegation_listing(
-        record,
+    super::lifecycle_auth::authorize_listing_record(
+        &state,
+        &presented,
         signer,
         owner,
-        super::lifecycle_auth::owner_since_of_record(&state, record).await?,
         "status",
-        now_unix(),
-        |id| id == record.id && revoked,
+        Some("a session record lists the delegations, not an operator record"),
     )
-    .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
-    if record.owner != owner {
-        return Err(ApiError::unauthorized(
-            "the record's owner is not the queried owner",
-        ));
-    }
+    .await?;
     Ok(())
 }
 
@@ -1222,6 +1204,78 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(resp["delegations"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_registration_record_is_refused_as_malformed_record() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let now = Utc::now().timestamp();
+        let mut duplicated = record(
+            &owner,
+            &holder,
+            "operator",
+            vec!["status".into()],
+            now,
+            [0x51u8; 32],
+        );
+        duplicated.agents = vec![
+            format!("{:#x}", SealId::repeat_byte(1)),
+            format!("{:#x}", SealId::repeat_byte(1)),
+        ];
+        let err = register_one(
+            &state,
+            &duplicated,
+            &delegation_signature(&duplicated, &owner),
+        )
+        .await
+        .err()
+        .expect("a record the parser refuses registers nothing");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            err.code, "malformed_record",
+            "the refusal names the parser: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forged_operator_record_is_named_not_owner_signed_before_its_kind() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "operator",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x52u8; 32],
+        );
+        let msg = format!(
+            "0GDelegations:{:#x}:{}",
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let err = list(
+            State(state.clone()),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&holder, &msg, Some((&rec, &PrivateKeySigner::random()))),
+        )
+        .await
+        .err()
+        .expect("a forged record is refused");
+        assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        assert!(
+            err.message.contains("not_owner_signed"),
+            "the signature is verified before the kind: {}",
+            err.message
+        );
     }
 
     #[tokio::test]

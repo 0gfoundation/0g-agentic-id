@@ -243,27 +243,15 @@ async fn delegation_scoped_rows(
     signer: Address,
 ) -> ApiResult<Vec<Deployment>> {
     let record = &presented.record;
-    attestor_shared::auth::delegation::verify_delegation_signature(
-        record,
-        &presented.signature,
-        state.cfg.chain_id,
-        state.cfg.agentic_id_addr,
-    )
-    .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
-        let revoked = state
-        .delegations
-        .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
-        .await?;
-    attestor_shared::auth::delegation::check_delegation_listing(
-        record,
+    super::lifecycle_auth::authorize_listing_record(
+        &state,
+        presented,
         signer,
         account,
-        super::lifecycle_auth::owner_since_of_record(state, record).await?,
         attestor_shared::auth::delegation::route::DEPLOYMENTS.as_str(),
-        chrono::Utc::now().timestamp(),
-        |id| id == record.id && revoked,
+        None,
     )
-    .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+    .await?;
     let all = state.deployments.list_by_owner(account).await?;
     let in_scope = if record.agents.is_empty() {
         all
@@ -683,6 +671,30 @@ mod tests {
                     .unwrap()
                     .is_none(),
                 "the capped record is not stored"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_unparseable_presented_record_is_refused_as_malformed_record() {
+            let (state, owner) = state();
+            let holder = key(&HOLDER_PRIV);
+            let mut long = record(&owner, &holder, "session");
+            long.agents = (0..65)
+                .map(|n| format!("{:#x}", alloy::primitives::B256::from([n; 32])))
+                .collect();
+            let err = list_with(
+                &state,
+                &owner,
+                auth_headers(&holder, &owner, Utc::now().timestamp(), &long),
+            )
+            .await
+            .err()
+            .expect("a malformed presented record is refused, not authorized");
+            assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(
+                err.code, "malformed_record",
+                "the refusal names the parser: {}",
+                err.message
             );
         }
 
