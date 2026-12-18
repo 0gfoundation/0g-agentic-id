@@ -211,18 +211,41 @@ test('operator list shows the owner\'s operator records with their state, leavin
   }
 });
 
-test('operator revoke refuses an id the owner has no record of, and stores no revocation', async () => {
+test('operator revoke ends an id the attestor has not seen too, saying so', async () => {
   const s = await mockAttestor();
   try {
     const id = `0x${'99'.repeat(32)}`;
     const r = await run(['operator', 'revoke', id, '--json'], envOf(s.server.address().port));
-    assert.equal(r.code, 2, r.stderr);
+    assert.equal(r.code, 0, r.stderr);
     const out = JSON.parse(r.stdout);
-    assert.equal(out.ok, false);
-    assert.equal(out.error.code, 'BAD_FLAG');
-    assert.equal(out.error.message, `no operator record ${id}; operator list shows yours`);
-    assert.ok(s.seen.some((c) => c.method === 'GET' && c.url.startsWith('/delegations?owner=')), 'the records were listed first');
-    assert.equal(s.seen.some((c) => c.url === '/delegations/revoke'), false, 'no revocation was stored');
+    assert.deepEqual(out, { ok: true, data: { id, revoked: true } });
+    const post = s.seen.find((c) => c.url === '/delegations/revoke');
+    assert.ok(post, 'the revocation was stored so it can never act');
+    assert.deepEqual(JSON.parse(post.text), { owner: OWNER.address, id });
+    const text = await run(['operator', 'revoke', id], envOf(s.server.address().port));
+    assert.equal(text.code, 0, text.stderr);
+    assert.include(text.stdout, 'not registered with the attestor; revoked, so it can never act');
+  } finally {
+    s.server.closeAllConnections?.();
+    s.server.close();
+  }
+});
+
+test('operator revoke all ends every operator record the owner issued', async () => {
+  const s = await mockAttestor();
+  try {
+    const r = await run(['operator', 'revoke', 'all', '--json'], envOf(s.server.address().port));
+    assert.equal(r.code, 0, r.stderr);
+    const out = JSON.parse(r.stdout);
+    assert.deepEqual(out, { ok: true, data: { kind: 'operator', revoked: true } });
+    const post = s.seen.find((c) => c.url === '/delegations/revoke-all');
+    assert.ok(post, 'no revoke-all reached the attestor');
+    assert.deepEqual(JSON.parse(post.text), { owner: OWNER.address, kind: 'operator' });
+    const message = post.headers['x-auth-message'];
+    assert.match(message, /^0GDelegationRevokeAll:\d+:0x[0-9a-f]{40}:[^:]+:operator:\d+$/);
+    assert.equal(getAddress(await recoverMessageAddress({ message, signature: post.headers['x-auth-signature'] })), OWNER.address);
+    const text = await run(['operator', 'revoke', 'all'], envOf(s.server.address().port));
+    assert.equal(text.code, 0, text.stderr);
   } finally {
     s.server.closeAllConnections?.();
     s.server.close();
