@@ -3,6 +3,7 @@ use crate::state::AppState;
 use alloy::primitives::{Address, B256};
 use attestor_shared::auth::delegation_store::delegation_states;
 use attestor_shared::sandbox::eip191_digest;
+use attestor_shared::SealId;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
@@ -494,19 +495,40 @@ pub(crate) async fn revoked(
         .parse()
         .map_err(|_| ApiError::bad_request("since must be a unix timestamp"))?;
     let (ids, session_cutoff, operator_cutoff) = state.delegations.revocations(owner, since).await?;
-    Ok(Json(json!({
+    let mut out = json!({
         "owner": format!("{owner:#x}"),
         "revoked": ids.iter().map(|id| format!("{id:#x}")).collect::<Vec<_>>(),
         "session_cutoff": session_cutoff,
         "operator_cutoff": operator_cutoff,
-        "as_of": now_unix(),
-    })))
+    });
+    if let Some(seal) = p.seal {
+        let seal_id: SealId = seal
+            .parse()
+            .map_err(|_| ApiError::bad_request("seal must be 0x-prefixed 32-byte hex"))?;
+        let owner_since = attestor_shared::credentials_repo::epoch_time_backfilled(
+            state.chain.as_ref(),
+            state.credentials.as_ref(),
+            seal_id,
+        )
+        .await;
+        out["owner_since"] = match owner_since {
+            Ok(at) => json!(at),
+            Err(e) => {
+                tracing::warn!(seal_id = ?seal_id, error = %e, "the transfer block time is unreadable");
+                serde_json::Value::Null
+            }
+        };
+    }
+    out["as_of"] = json!(now_unix());
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
 pub struct RevokedParams {
     pub owner: String,
     pub since: String,
+    #[serde(default)]
+    pub seal: Option<String>,
 }
 
 #[cfg(test)]
@@ -2573,6 +2595,7 @@ mod tests {
             Query(RevokedParams {
                 owner: format!("{:#x}", owner.address()),
                 since: "0".into(),
+                seal: None,
             }),
         )
         .await
@@ -2602,6 +2625,7 @@ mod tests {
             Query(RevokedParams {
                 owner: format!("{:#x}", owner.address()),
                 since: "0".into(),
+                seal: None,
             }),
         )
         .await
@@ -2628,6 +2652,7 @@ mod tests {
             Query(RevokedParams {
                 owner: format!("{:#x}", owner.address()),
                 since: "0".into(),
+                seal: None,
             }),
         )
         .await
@@ -2678,6 +2703,68 @@ mod tests {
         assert_eq!(err.code, "revoked");
     }
 
+
+    #[tokio::test]
+    async fn revoked_carries_the_agent_s_owner_since_and_a_failing_block_read_answers_null() {
+        let delegations = in_memory();
+        let mut state = state_with(delegations.clone());
+        let chain = std::sync::Arc::new(attestor_shared::mocks::MockChain::new());
+        state.chain = chain.clone();
+        let owner = PrivateKeySigner::random();
+        let seal = SealId::repeat_byte(4);
+        state.credentials.set_epoch(seal, 5).await.unwrap();
+        let first = revoked(
+            State(state.clone()),
+            Query(RevokedParams {
+                owner: format!("{:#x}", owner.address()),
+                since: "0".into(),
+                seal: Some(format!("{:#x}", seal)),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(
+            first.get("owner_since"),
+            Some(&serde_json::json!(null)),
+            "an unreadable transfer block answers null, never a fresh refusal time"
+        );
+        chain.set_block_timestamp(5, 987_654_321);
+        let later = revoked(
+            State(state),
+            Query(RevokedParams {
+                owner: format!("{:#x}", owner.address()),
+                since: "0".into(),
+                seal: Some(format!("{:#x}", seal)),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(later["owner_since"], serde_json::json!(987_654_321));
+    }
+
+    #[tokio::test]
+    async fn revoked_without_a_seal_answers_no_owner_since() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let resp = revoked(
+            State(state),
+            Query(RevokedParams {
+                owner: format!("{:#x}", owner.address()),
+                since: "0".into(),
+                seal: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(
+            resp.get("owner_since").is_none(),
+            "the owner_since half is carried only when seal= asks for it"
+        );
+    }
     #[tokio::test]
     async fn revoked_lists_only_ids_revoked_since_the_request() {
         let delegations = in_memory();
@@ -2715,6 +2802,7 @@ mod tests {
             Query(RevokedParams {
                 owner: format!("{:#x}", owner.address()),
                 since: (Utc::now().timestamp() + 100).to_string(),
+                seal: None,
             }),
         )
         .await

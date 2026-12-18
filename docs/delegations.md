@@ -250,10 +250,14 @@ lower-case, as the attestor serves them; a message naming any other chain or
 contract is refused, so a signature made for one network cannot be replayed on
 another. `0GDeployments:<owner>:<ts>` is v0.6.2's and does not change.
 
-`GET /provision` answers a second owner fact beside the boot: `owner_since`,
+`POST /provision` answers a second owner fact beside the boot: `owner_since`,
 the unix time the live owner acquired the agent, 0 when it was never
-transferred. Sealed reads it from every provision and uses it for its own
-record checks.
+transferred, and null when the transfer block cannot be read now — a null
+never itself refuses a record. Sealed refreshes it from every revocation
+pull instead: `GET /delegations/revoked` takes an optional
+`seal=<sealId>`, and with it the answer carries that agent's
+`owner_since` (0 when the agent never changed hands, null when it cannot be
+read now).
 
 ## Browser origins (CORS)
 

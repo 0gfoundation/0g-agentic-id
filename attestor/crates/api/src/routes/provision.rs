@@ -479,13 +479,14 @@ async fn provision(
             req.seal_id,
         )
         .await
+        .map(Some)
         .unwrap_or_else(|e| {
             tracing::warn!(
                 seal_id = ?req.seal_id,
                 error = %e,
-                "the transfer block time is unreadable; every record issued before now is refused until a later provision reads it"
+                "the transfer block time is unreadable; owner_since is null and sealed keeps whatever it held"
             );
-            Utc::now().timestamp()
+            None
         }),
     })
 }
@@ -1124,11 +1125,12 @@ pub(crate) mod tests {
     async fn a_provision_survives_a_transfer_block_read_failure() {
         let (state, repo, seal) = setup(None).await;
         state.credentials.set_epoch(seal, 5).await.unwrap();
-        let before = Utc::now().timestamp();
         let resp = call(&state, first(&repo, seal).await).await.unwrap();
-        assert!(
-            resp.owner_since >= before,
-            "owner_since is the current time when the block read fails"
+        let body = serde_json::to_value(&resp).unwrap();
+        assert_eq!(
+            body["owner_since"],
+            serde_json::json!(null),
+            "owner_since is null when the block read fails, so no record is refused for it"
         );
     }
 

@@ -210,9 +210,11 @@ id，`<contract>` 是 attestor 所服务的 AgenticID 地址（小写）；点�
 其他合约的消息被拒绝，为一个网络签出的签名因此无法在另一个网络重放。
 `0GDeployments:<owner>:<ts>` 沿用 v0.6.2，不变。
 
-`GET /provision` 在启动答复中附带第二个属主事实：`owner_since`，
-即当前属主获得该 agent 的 unix 时间，从未易主时为 0。sealed 在每次
-provision 中读取它，用于自身的记录校验。
+`POST /provision` 在启动答复中附带第二个属主事实：`owner_since`，
+即当前属主获得该 agent 的 unix 时间，从未易主时为 0，当前读不到转账区块时
+为 null——null 本身不拒绝任何记录。sealed 不再只靠 provision 读取，而是在每次
+撤销拉取时刷新：`GET /delegations/revoked` 接受可选的 `seal=<sealId>`，带上它
+时答复携带该 agent 的 `owner_since`（从未易主为 0，当前读不到为 null）。
 
 ## 浏览器来源（CORS）
 

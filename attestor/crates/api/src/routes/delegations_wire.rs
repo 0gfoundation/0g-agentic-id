@@ -552,6 +552,7 @@ async fn revoked_is_public_with_the_pinned_wire_request() {
         Query(RevokedParams {
             owner: query_of(r, "owner"),
             since: query_of(r, "since"),
+            seal: None,
         }),
     )
     .await
