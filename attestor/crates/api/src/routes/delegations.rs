@@ -1422,6 +1422,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_non_base64_record_header_on_the_listing_is_refused_as_malformed_record() {
+        let delegations = in_memory();
+        let state = state_with(delegations);
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let msg = format!(
+            "0GDelegations:{:#x}:{}",
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let mut headers = signed_headers(&holder, &msg, None);
+        headers.insert("X-Delegation-Record", HeaderValue::from_static("!!!not-base64!!!"));
+        let err = list(
+            State(state),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("a non-base64 record header is refused");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
+
+
+    #[tokio::test]
+    async fn a_record_header_outside_visible_ascii_is_refused_as_malformed_record() {
+        let delegations = in_memory();
+        let state = state_with(delegations);
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let msg = format!(
+            "0GDelegations:{:#x}:{}",
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let mut headers = signed_headers(&holder, &msg, None);
+        headers.insert(
+            "X-Delegation-Record",
+            HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
+        let err = list(
+            State(state),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("a record header outside visible ASCII is refused");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
+
+    #[tokio::test]
     async fn an_unparseable_registration_record_is_refused_as_malformed_record() {
         let delegations = in_memory();
         let state = state_with_owner(delegations.clone(), owner_fixture());

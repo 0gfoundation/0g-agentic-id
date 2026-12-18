@@ -47,16 +47,25 @@ pub(crate) fn delegation_now() -> i64 {
 /// envelope. `401` for a bad signature or any other signer, `500` when the
 /// on-chain owner can't be read (fail closed).
 pub(crate) fn presented_delegation(headers: &HeaderMap) -> ApiResult<Option<PresentedDelegation>> {
-    let Some(record_b64) = headers
-        .get("X-Delegation-Record")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned)
-    else {
+    let Some(record_b64) = headers.get("X-Delegation-Record") else {
         return Ok(None);
     };
+    let record_b64 = record_b64.to_str().map_err(|e| {
+        ApiError::with_code(
+            axum::http::StatusCode::BAD_REQUEST,
+            "malformed_record",
+            format!("X-Delegation-Record is not visible ASCII: {e}"),
+        )
+    })?;
     let record_raw = base64::engine::general_purpose::STANDARD
         .decode(record_b64.as_bytes())
-        .map_err(|e| ApiError::bad_request(format!("X-Delegation-Record base64: {e}")))?;
+        .map_err(|e| {
+            ApiError::with_code(
+                axum::http::StatusCode::BAD_REQUEST,
+                "malformed_record",
+                format!("X-Delegation-Record base64: {e}"),
+            )
+        })?;
     let record = DelegationWire::parse_strict(&record_raw).map_err(|e| {
         ApiError::with_code(
             axum::http::StatusCode::BAD_REQUEST,
