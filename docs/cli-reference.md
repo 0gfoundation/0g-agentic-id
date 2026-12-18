@@ -125,7 +125,7 @@ In an agent's session (`0g-agentdna <agent>`), a request the agent waits on come
 
 Writes are a compare-and-swap like `settings` (exit 3, `CREDENTIALS_CONFLICT`). A write is stored at the attestor and pushed to the running agent; when the agent is not running it applies at the next boot.
 
-### `operator issue <holder> --agents <id,…> --permissions <name,…> [--expires <days>]`, `operator list`, `operator revoke <id>`
+### `operator issue <holder> --agents <id,…> --permissions <name,…> [--expires <days>]`, `operator list`, `operator revoke <id>`, `operator revoke all`
 
 Delegation records a platform acts under on the owner's agents ([delegations.md](./delegations.md)). All three are owner-signed (`AGENTIC_PRIVATE_KEY`) and reach the attestor's `/delegations` routes.
 
@@ -133,7 +133,8 @@ Delegation records a platform acts under on the owner's agents ([delegations.md]
 |---|---|
 | `operator issue <holder> --agents <id,…> --permissions <name,…> [--expires <days>]` | issue an `operator` record for the platform's wallet `<holder>`: one EIP-712 signature by the owner, then the record is registered at the attestor. Refused before the wallet signs (exit 2, `BAD_FLAG`) when a permission is outside `start` `stop` `status` `session` `logs` `settings` `merge` (never `credentials`) or an agent reference is malformed; refused with the reason when a listed agent's agentSeal address is the holder, a listed agent is unknown to the attestor, or the owner is not the live owner of every listed agent. Stdout then carries one JSON object `{record, signature}` (with `--json`, that object under `data`) to hand to the platform, which uses it as `new AgentDNA({ …, delegation: { record, signature, holderKey } })` with the key of `<holder>` |
 | `operator list` | the owner's `operator` records and their state: `active`, `expired` or `revoked` (`--json`: `id`, `holder`, `agents`, `permissions`, `issued_at`, `expires_at`, `state`, `revoked_at`) |
-| `operator revoke <id>` | revoke one record by its id (`operator list` shows it), with the owner's signature; the platform's requests under it are refused from then on |
+| `operator revoke <id>` | revoke one record by its id with the owner's signature, listed or not (`operator list` shows the ones registered); an id the attestor has not seen answers \"not registered with the attestor; revoked, so it can never act\" |
+| `operator revoke all` | end every `operator` record you issued: `POST /delegations/revoke-all` with `{"owner","kind":"operator"}`, owner-signed `0GDelegationRevokeAll:<chainId>:<contract>:<owner>:operator:<unix>` |
 
 ### `providers`
 

@@ -77,6 +77,11 @@ function mockAttestor() {
         assert.equal(getAddress(await recoverMessageAddress({ message, signature: req.headers['x-auth-signature'] })), OWNER.address);
         return json(200, { owner: OWNER.address.toLowerCase(), delegations: [...rows, ...registered.map((r) => ({ ...r.record, revoked: false, revoked_at: null, state: 'active' }))] });
       }
+      if (req.method === 'POST' && url.pathname === '/delegations/revoke-all') {
+        const { owner, kind } = JSON.parse(text);
+        const message = req.headers['x-auth-message'];
+        return json(200, { ok: true, owner, kind, cutoff: 1 });
+      }
       if (req.method === 'POST' && url.pathname === '/delegations/revoke') {
         const { owner, id } = JSON.parse(text);
         const message = req.headers['x-auth-message'];
@@ -224,7 +229,7 @@ test('operator revoke ends an id the attestor has not seen too, saying so', asyn
     assert.deepEqual(JSON.parse(post.text), { owner: OWNER.address, id });
     const text = await run(['operator', 'revoke', id], envOf(s.server.address().port));
     assert.equal(text.code, 0, text.stderr);
-    assert.include(text.stdout, 'not registered with the attestor; revoked, so it can never act');
+    assert.match(text.stdout, /not registered with the attestor; revoked, so it can never act/);
   } finally {
     s.server.closeAllConnections?.();
     s.server.close();

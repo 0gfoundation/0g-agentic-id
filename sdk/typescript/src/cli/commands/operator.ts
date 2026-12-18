@@ -11,7 +11,7 @@ import { cleanCell } from './cells';
 import { resolveSealId } from './settings';
 import type { CommandContext } from '../types';
 
-const USAGE = '0g-agentdna operator issue <holder> --agents <id,…> --permissions <name,…> [--expires <days>] · operator list · operator revoke <id>';
+const USAGE = '0g-agentdna operator issue <holder> --agents <id,…> --permissions <name,…> [--expires <days>] · operator list · operator revoke <id> · operator revoke all';
 const ID = /^0x[0-9a-fA-F]{64}$/;
 const DAY = 86400;
 
@@ -104,12 +104,23 @@ async function listed(ctx: CommandContext): Promise<void> {
 }
 
 async function revoke(ctx: CommandContext, id: string | undefined, extra: string[]): Promise<void> {
-  if (extra.length > 0) throw usage('operator revoke takes one argument, the record\'s id');
-  if (!id || !ID.test(id)) throw usage('operator revoke needs the record\'s id: operator revoke <id> (0x…, 32 bytes; operator list shows it)');
+  if (extra.length > 0) throw usage('operator revoke takes one argument: the record\'s id, or all');
+  if (id === 'all') {
+    const ag = await buildClient(ctx.env, { withWallet: true });
+    await ag.delegations.revokeAll({ kind: 'operator' });
+    if (ctx.json) emitOk({ kind: 'operator', revoked: true });
+    else print('revoked every operator record you issued');
+    return;
+  }
+  if (!id || !ID.test(id)) throw usage('operator revoke needs the record\'s id: operator revoke <id> (0x…, 32 bytes; operator list shows it) — or all, for every operator record you issued');
   const ag = await buildClient(ctx.env, { withWallet: true });
   const mine = await ag.delegations.list();
-  if (!mine.some((r) => r.record.id.toLowerCase() === id.toLowerCase())) throw usage(`no operator record ${id}; operator list shows yours`);
+  const known = mine.some((r) => r.record.id.toLowerCase() === id.toLowerCase());
   await ag.delegations.revoke(id as `0x${string}`);
-  if (ctx.json) emitOk({ id, revoked: true });
-  else print(`revoked operator record ${id}`);
+  if (ctx.json) {
+    emitOk({ id, revoked: true });
+    return;
+  }
+  if (known) print(`revoked operator record ${id}`);
+  else print('not registered with the attestor; revoked, so it can never act');
 }

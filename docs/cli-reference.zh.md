@@ -125,7 +125,7 @@ owner 给 agent 的 sealed 凭据代理用的凭据（`sealed/CREDENTIALS.zh.md`
 
 写入和 `settings` 一样是比较并交换（退出码 3，`CREDENTIALS_CONFLICT`）。写入存到 attestor，并推给运行中的 agent；agent 没在运行时，在下次启动时生效。
 
-### `operator issue <holder> --agents <id,…> --permissions <name,…> [--expires <days>]`、`operator list`、`operator revoke <id>`
+### `operator issue <holder> --agents <id,…> --permissions <name,…> [--expires <days>]`、`operator list`、`operator revoke <id>`、`operator revoke all`
 
 平台代表 owner 在其 agent 上行事所用的委托记录（[delegations.zh.md](./delegations.zh.md)）。三条命令都由 owner 签名（`AGENTIC_PRIVATE_KEY`），都访问 attestor 的 `/delegations` 路由。
 
@@ -133,7 +133,8 @@ owner 给 agent 的 sealed 凭据代理用的凭据（`sealed/CREDENTIALS.zh.md`
 |---|---|
 | `operator issue <holder> --agents <id,…> --permissions <name,…> [--expires <days>]` | 为平台的钱包 `<holder>` 签发一条 `operator` 记录：owner 做一次 EIP-712 签名，随后记录在 attestor 登记。权限不在 `start` `stop` `status` `session` `logs` `settings` `merge` 之内（绝不包含 `credentials`）或 agent 引用格式不对时，在钱包签名之前就拒绝（退出码 2，`BAD_FLAG`）；列出的 agent 的 agentSeal 地址就是 holder、某个 agent attestor 不认识、或 owner 不是每个列出 agent 的链上 owner 时，拒绝并说明原因。随后 stdout 输出一个 JSON 对象 `{record, signature}`（加 `--json` 时在 `data` 下），交给平台；平台以 `<holder>` 的私钥按 `new AgentDNA({ …, delegation: { record, signature, holderKey } })` 使用 |
 | `operator list` | owner 的 `operator` 记录及其状态：`active`、`expired` 或 `revoked`（`--json`：`id`、`holder`、`agents`、`permissions`、`issued_at`、`expires_at`、`state`、`revoked_at`） |
-| `operator revoke <id>` | 按记录 id 撤销一条（`operator list` 可见 id），由 owner 签名；此后平台在该记录下的请求都会被拒绝 |
+| `operator revoke <id>` | 按记录 id 撤销一条，由 owner 签名，无论 attestor 是否见过它（`operator list` 只显示已注册的）；attestor 未见过的 id 输出“not registered with the attestor; revoked, so it can never act” |
+| `operator revoke all` | 撤销你签发的每条 `operator` 记录：`POST /delegations/revoke-all`，体为 `{"owner","kind":"operator"}`，owner 签名 `0GDelegationRevokeAll:<chainId>:<contract>:<owner>:operator:<unix>` |
 
 ### `providers`
 
