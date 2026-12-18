@@ -220,6 +220,10 @@ fn parse_refuses_malformed_records() {
             "agent_listed_twice" => err.0.contains("listed more than once"),
             "agents_key_missing" => err.0.contains("missing field `agents`"),
             "agents_key_repeated" => err.0.contains("appears more than once"),
+            "expires_at_decimal" => err.0.contains("expected i64"),
+            "expires_at_exponent" => err.0.contains("expected i64"),
+            "expires_at_negative_zero" => err.0.contains("expected i64"),
+            "issued_at_negative_zero" => err.0.contains("expected i64"),
             other => panic!("{other}: the test does not name this vector's reason"),
         };
         assert!(
