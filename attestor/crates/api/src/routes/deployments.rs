@@ -909,7 +909,7 @@ mod tests {
                 &self,
                 owner: Address,
                 since: i64,
-            ) -> anyhow::Result<(Vec<alloy::primitives::B256>, Option<i64>)> {
+            ) -> anyhow::Result<(Vec<alloy::primitives::B256>, Option<i64>, Option<i64>)> {
                 self.inner.revocations(owner, since).await
             }
         }

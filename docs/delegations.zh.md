@@ -197,7 +197,8 @@ session 预设、`operator_allowed`、session 七天上限、`issued_at` 最多
 见过；其时间戳必须严格晚于该属主上一次被接受的 `revoke-all`
 请求的时间戳（同样跨重启保存），截获的请求因此无法重放来再次登出属主。
 `GET /delegations/revoked?owner=&since=`
-返回撤销的 id、各截断点和 `as_of`（attestor 读取它们时的时钟），供心跳拉取；
+返回撤销的 id、`session_cutoff` 与 `operator_cutoff`（该类别的 `revoke-all`
+未被接受前各自为 null）和 `as_of`（attestor 读取它们时的时钟），供心跳拉取；
 下一次拉取从 `as_of` 减 60 秒开始，答复在路上时写入的撤销不会漏掉。撤销与截断点在
 重启后仍然生效。
 

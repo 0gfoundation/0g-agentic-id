@@ -233,9 +233,10 @@ that kind issued before the call, seen or not; its timestamp must be strictly
 later than the last `revoke-all` request accepted for that owner (also kept
 across a restart), so a captured request cannot be replayed to sign the owner
 out again.
-`GET /delegations/revoked?owner=&since=` returns the revoked ids, the cutoffs
-and `as_of` (the attestor's clock when it read them) for the
-heartbeat pull; the next pull asks from `as_of` minus 60 seconds, so a
+`GET /delegations/revoked?owner=&since=` returns the revoked ids,
+`session_cutoff` and `operator_cutoff` (each null until that kind's
+`revoke-all` is accepted) and `as_of` (the attestor's clock when it read them)
+for the heartbeat pull; the next pull asks from `as_of` minus 60 seconds, so a
 revocation written while the answer travels is not missed. Revocations and
 the cutoffs survive a restart.
 

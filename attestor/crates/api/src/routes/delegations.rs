@@ -493,11 +493,12 @@ pub(crate) async fn revoked(
         .since
         .parse()
         .map_err(|_| ApiError::bad_request("since must be a unix timestamp"))?;
-    let (ids, session_cutoff) = state.delegations.revocations(owner, since).await?;
+    let (ids, session_cutoff, operator_cutoff) = state.delegations.revocations(owner, since).await?;
     Ok(Json(json!({
         "owner": format!("{owner:#x}"),
         "revoked": ids.iter().map(|id| format!("{id:#x}")).collect::<Vec<_>>(),
         "session_cutoff": session_cutoff,
+        "operator_cutoff": operator_cutoff,
         "as_of": now_unix(),
     })))
 }
@@ -2162,7 +2163,7 @@ mod tests {
                 .unwrap(),
             "a session record issued after the cutoff is accepted"
         );
-        let (ids, stored_cutoff) = delegations.revocations(owner.address(), 0).await.unwrap();
+        let (ids, stored_cutoff, _) = delegations.revocations(owner.address(), 0).await.unwrap();
         assert_eq!(stored_cutoff, Some(cutoff));
         assert_eq!(
             ids,
@@ -2224,9 +2225,9 @@ mod tests {
                 .unwrap(),
             "the other owner's row with the same id is untouched"
         );
-        let (b_ids, _) = delegations.revocations(b.address(), 0).await.unwrap();
+        let (b_ids, _, _) = delegations.revocations(b.address(), 0).await.unwrap();
         assert_eq!(b_ids, vec![real.id]);
-        let (m_ids, _) = delegations.revocations(m.address(), 0).await.unwrap();
+        let (m_ids, _, _) = delegations.revocations(m.address(), 0).await.unwrap();
         assert!(m_ids.is_empty(), "the squatter's feed stays empty");
     }
 
@@ -2466,7 +2467,7 @@ mod tests {
         .err()
         .expect("the same signed request must not sign the owner out again");
         assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
-        let (_, stored) = delegations.revocations(owner.address(), 0).await.unwrap();
+        let (_, stored, _) = delegations.revocations(owner.address(), 0).await.unwrap();
         assert_eq!(stored, Some(cutoff));
         let restarted = state_with(delegations.clone());
         let err = revoke_all(
@@ -2478,7 +2479,7 @@ mod tests {
         .err()
         .expect("a restarted attestor still refuses the request the first one accepted");
         assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
-        let (_, stored) = delegations.revocations(owner.address(), 0).await.unwrap();
+        let (_, stored, _) = delegations.revocations(owner.address(), 0).await.unwrap();
         assert_eq!(stored, Some(cutoff), "the cutoff does not move");
     }
 
@@ -2589,6 +2590,92 @@ mod tests {
                 .unwrap(),
             "a restarted attestor reading the same store still refuses the record"
         );
+    }
+
+    #[tokio::test]
+    async fn revoked_answers_the_operator_cutoff_beside_the_session_cutoff() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let resp = revoked(
+            State(state),
+            Query(RevokedParams {
+                owner: format!("{:#x}", owner.address()),
+                since: "0".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(resp["session_cutoff"], serde_json::json!(null));
+        assert_eq!(
+            resp["operator_cutoff"],
+            serde_json::json!(null),
+            "no operator revoke-all has been accepted for this owner"
+        );
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        delegations
+            .set_session_cutoff(owner.address(), 1_000)
+            .await
+            .unwrap();
+        delegations
+            .set_operator_cutoff(owner.address(), 2_000)
+            .await
+            .unwrap();
+        let resp = revoked(
+            State(state),
+            Query(RevokedParams {
+                owner: format!("{:#x}", owner.address()),
+                since: "0".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(resp["session_cutoff"], serde_json::json!(1_000));
+        assert_eq!(resp["operator_cutoff"], serde_json::json!(2_000));
+    }
+
+    #[tokio::test]
+    async fn the_operator_cutoff_refuses_a_record_of_that_kind_on_every_check() {
+        let delegations = in_memory();
+        let owner = PrivateKeySigner::random();
+        let state = state_with_owner(delegations.clone(), &owner.address());
+        let holder = PrivateKeySigner::random();
+        let before = Utc::now().timestamp() - 500;
+        let rec = DelegationWire {
+            agents: vec![format!("{:#x}", SealId::repeat_byte(1))],
+            ..record(
+                &owner,
+                &holder,
+                "operator",
+                vec!["status".into()],
+                before,
+                [0x91u8; 32],
+            )
+        };
+        let presented = attestor_shared::auth::delegation::PresentedDelegation {
+            record: rec.clone(),
+            signature: delegation_signature(&rec, &owner),
+        };
+        delegations
+            .set_operator_cutoff(owner.address(), before + 1)
+            .await
+            .unwrap();
+        let err = crate::routes::lifecycle_auth::authorize_listing_record(
+            &state,
+            &presented,
+            holder.address(),
+            owner.address(),
+            "status",
+            None,
+            false,
+        )
+        .await
+        .err()
+        .expect("an operator record issued before the operator cutoff is refused");
+        assert_eq!(err.code, "revoked");
     }
 
     #[tokio::test]

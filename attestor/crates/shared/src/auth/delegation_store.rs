@@ -125,7 +125,7 @@ pub trait DelegationRepo: Send + Sync {
         &self,
         owner: Address,
         since: i64,
-    ) -> anyhow::Result<(Vec<B256>, Option<i64>)>;
+    ) -> anyhow::Result<(Vec<B256>, Option<i64>, Option<i64>)>;
 }
 
 fn state_of(row: &SeenDelegation, now: i64) -> String {
@@ -498,19 +498,19 @@ impl DelegationRepo for PostgresDelegationRepo {
         if revoked_row.is_some() {
             return Ok(true);
         }
-        if kind == KIND_SESSION {
-            if let Some(cutoff) = self.session_cutoff(owner).await? {
-                return Ok(issued_at < cutoff);
-            }
-        }
-        Ok(false)
+        let cutoff = match kind {
+            crate::auth::delegation::KIND_SESSION => self.session_cutoff(owner).await?,
+            crate::auth::delegation::KIND_OPERATOR => self.operator_cutoff(owner).await?,
+            _ => None,
+        };
+        Ok(cutoff.is_some_and(|cutoff| issued_at < cutoff))
     }
 
     async fn revocations(
         &self,
         owner: Address,
         since: i64,
-    ) -> anyhow::Result<(Vec<B256>, Option<i64>)> {
+    ) -> anyhow::Result<(Vec<B256>, Option<i64>, Option<i64>)> {
         let ids = sqlx::query_scalar::<_, Vec<u8>>(
             "SELECT id FROM delegation_records
              WHERE owner = $1 AND revoked_at IS NOT NULL AND revoked_at >= $2",
@@ -527,7 +527,11 @@ impl DelegationRepo for PostgresDelegationRepo {
                 out.push(B256::from(bytes));
             }
         }
-        Ok((out, self.session_cutoff(owner).await?))
+        Ok((
+            out,
+            self.session_cutoff(owner).await?,
+            self.operator_cutoff(owner).await?,
+        ))
     }
 }
 
@@ -797,19 +801,21 @@ impl DelegationRepo for InMemoryDelegationRepo {
         {
             return Ok(true);
         }
-        if kind == KIND_SESSION {
-            if let Some(cutoff) = self.cutoffs.lock().unwrap().get(&owner) {
-                return Ok(issued_at < *cutoff);
+        let cutoff = match kind {
+            KIND_SESSION => self.cutoffs.lock().unwrap().get(&owner).copied(),
+            crate::auth::delegation::KIND_OPERATOR => {
+                self.operator_cutoffs.lock().unwrap().get(&owner).copied()
             }
-        }
-        Ok(false)
+            _ => None,
+        };
+        Ok(cutoff.is_some_and(|cutoff| issued_at < cutoff))
     }
 
     async fn revocations(
         &self,
         owner: Address,
         since: i64,
-    ) -> anyhow::Result<(Vec<B256>, Option<i64>)> {
+    ) -> anyhow::Result<(Vec<B256>, Option<i64>, Option<i64>)> {
         let since = chrono::DateTime::from_timestamp(since, 0).unwrap_or_default();
         let ids = self
             .rows
@@ -819,7 +825,9 @@ impl DelegationRepo for InMemoryDelegationRepo {
             .filter(|row| row.owner == owner && row.revoked_at.is_some_and(|at| at >= since))
             .map(|row| row.id)
             .collect();
-        Ok((ids, self.cutoffs.lock().unwrap().get(&owner).copied()))
+        let session = self.cutoffs.lock().unwrap().get(&owner).copied();
+        let operator = self.operator_cutoffs.lock().unwrap().get(&owner).copied();
+        Ok((ids, session, operator))
     }
 }
 
@@ -963,12 +971,65 @@ mod tests {
             .is_revoked(owner, KIND_OPERATOR, 1, B256::from([7u8; 32]))
             .await
             .unwrap());
-        let (ids, stored_cutoff) = repo.revocations(owner, 0).await.unwrap();
+        let (ids, stored_cutoff, _) = repo.revocations(owner, 0).await.unwrap();
         assert!(
             ids.is_empty(),
             "the cutoff refuses without marking ids revoked"
         );
         assert_eq!(stored_cutoff, Some(cutoff));
+    }
+
+    #[tokio::test]
+    async fn the_operator_cutoff_refuses_seen_and_unseen_operator_records() {
+        let repo = in_memory();
+        let owner = Address::repeat_byte(1);
+        let old = record(
+            [8u8; 32],
+            KIND_OPERATOR,
+            vec![format!("{:#x}", B256::repeat_byte(3))],
+        );
+        repo.record_seen(&old, &[1u8; 65], Utc::now())
+            .await
+            .unwrap();
+        let cutoff = 2_000_000_000i64;
+        repo.set_operator_cutoff(owner, cutoff).await.unwrap();
+        assert!(
+            repo.is_revoked(owner, KIND_OPERATOR, old.issued_at, old.id)
+                .await
+                .unwrap(),
+            "the seen, older operator record is refused"
+        );
+        assert!(
+            repo
+                .is_revoked(owner, KIND_OPERATOR, cutoff - 1, B256::from([9u8; 32]))
+                .await
+                .unwrap(),
+            "an unseen operator record issued before the cutoff would be refused"
+        );
+        let after = DelegationWire {
+            issued_at: cutoff + 1,
+            ..record(
+                [10u8; 32],
+                KIND_OPERATOR,
+                vec![format!("{:#x}", B256::repeat_byte(3))],
+            )
+        };
+        repo.record_seen(&after, &[1u8; 65], Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            !repo
+                .is_revoked(owner, KIND_OPERATOR, after.issued_at, after.id)
+                .await
+                .unwrap(),
+            "an operator record issued after the cutoff is accepted"
+        );
+        assert!(
+            !repo.is_revoked(owner, KIND_SESSION, 1, B256::from([11u8; 32]))
+                .await
+                .unwrap(),
+            "the operator cutoff does not touch session records"
+        );
     }
 
     #[tokio::test]
@@ -978,10 +1039,10 @@ mod tests {
         repo.revoke(B256::from([1u8; 32]), Address::repeat_byte(1), Utc::now())
             .await
             .unwrap();
-        let (ids, cutoff) = repo.revocations(owner, 0).await.unwrap();
+        let (ids, cutoff, _) = repo.revocations(owner, 0).await.unwrap();
         assert_eq!(ids, vec![B256::from([1u8; 32])]);
         assert_eq!(cutoff, None);
-        let (later, _) = repo
+        let (later, _, _) = repo
             .revocations(owner, chrono::Utc::now().timestamp() + 100)
             .await
             .unwrap();
@@ -1026,9 +1087,9 @@ mod tests {
             .is_revoked(owner_m, KIND_SESSION, squatted.issued_at, squatted.id)
             .await
             .unwrap());
-        let (b_ids, _) = repo.revocations(owner_b, 0).await.unwrap();
+        let (b_ids, _, _) = repo.revocations(owner_b, 0).await.unwrap();
         assert_eq!(b_ids, vec![real.id]);
-        let (m_ids, _) = repo.revocations(owner_m, 0).await.unwrap();
+        let (m_ids, _, _) = repo.revocations(owner_m, 0).await.unwrap();
         assert!(m_ids.is_empty());
     }
 
@@ -1230,9 +1291,9 @@ mod tests {
             .is_revoked(owner_m, KIND_SESSION, squatted.issued_at, squatted.id)
             .await
             .unwrap());
-        let (b_ids, _) = repo.revocations(owner_b, 0).await.unwrap();
+        let (b_ids, _, _) = repo.revocations(owner_b, 0).await.unwrap();
         assert_eq!(b_ids, vec![real.id]);
-        let (m_ids, _) = repo.revocations(owner_m, 0).await.unwrap();
+        let (m_ids, _, _) = repo.revocations(owner_m, 0).await.unwrap();
         assert!(m_ids.is_empty());
         repo.revoke(B256::repeat_byte(0x77), owner_b, Utc::now())
             .await
@@ -1247,7 +1308,7 @@ mod tests {
             listed.iter().all(|row| row.id != B256::repeat_byte(0x77)),
             "only the seen record is listed"
         );
-        let (b_revoked, _) = repo.revocations(owner_b, 0).await.unwrap();
+        let (b_revoked, _, _) = repo.revocations(owner_b, 0).await.unwrap();
         assert!(
             b_revoked.contains(&B256::repeat_byte(0x77)),
             "the tombstone row is in the revoked feed"
@@ -1272,7 +1333,7 @@ mod tests {
             listed.iter().all(|row| row.id != unseen),
             "a tombstone of an unseen id is not in the listing, only seen records are"
         );
-        let (ids, _) = repo.revocations(owner, 0).await.unwrap();
+        let (ids, _, _) = repo.revocations(owner, 0).await.unwrap();
         assert_eq!(ids, vec![unseen]);
     }
 
