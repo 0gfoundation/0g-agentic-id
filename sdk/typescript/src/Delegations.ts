@@ -160,6 +160,11 @@ function scanRecordRaw(text: string): string | undefined {
       }
       continue;
     }
+    if (c === '{') { stack.push(new Set()); keyPosition = true; }
+    else if (c === '[') { stack.push(null); keyPosition = false; }
+    else if (c === '}' || c === ']') { stack.pop(); keyPosition = false; }
+    else if (c === ':') { keyPosition = false; }
+    else if (c === ',') { keyPosition = stack.length > 0 && stack[stack.length - 1] !== null; }
     else if (c === '-' || (c >= '0' && c <= '9')) {
       let j = i;
       while (j < text.length && /[0-9+.\-eE]/.test(text[j])) j++;
@@ -170,11 +175,6 @@ function scanRecordRaw(text: string): string | undefined {
       i = j;
       continue;
     }
-    if (c === '{') { stack.push(new Set()); keyPosition = true; }
-    else if (c === '[') { stack.push(null); keyPosition = false; }
-    else if (c === '}' || c === ']') { stack.pop(); keyPosition = false; }
-    else if (c === ':') { keyPosition = false; }
-    else if (c === ',') { keyPosition = stack.length > 0 && stack[stack.length - 1] !== null; }
     i++;
   }
   return undefined;
@@ -316,6 +316,7 @@ export async function verifyDelegationSignature(
   domain: DelegationDomain,
 ): Promise<DelegationVerdict> {
   if (!wellFormed(record)) return { allow: false, refusal: 'malformed_record' };
+  if (!/^0x[0-9a-fA-F]{130}$/.test(signature)) return { allow: false, refusal: 'malformed_record' };
   const typedData = delegationTypedData(record, domain);
   let recovered: Address;
   try {
