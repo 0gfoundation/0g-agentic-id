@@ -188,6 +188,23 @@ test('two keys that decode to the same string are a repeat, however each is esca
   assert.throws(() => parseDelegationRecordB64(Buffer.from(quoted, 'utf8').toString('base64')), /malformed_record/);
 });
 
+test('numbers that are not plain decimal integers are malformed before JSON.parse', () => {
+  const good = VECTORS.cases[0].record;
+  const withNumbers = (expiresAt, issuedAt) =>
+    JSON.stringify(good)
+      .replace(/"expires_at":\d+/, `"expires_at":${expiresAt}`)
+      .replace(/"issued_at":\d+/, `"issued_at":${issuedAt}`);
+  for (const [name, expiresAt, issuedAt] of [
+    ['expires_at with a fraction', '1766369800.0', '1765851400'],
+    ['expires_at with an exponent', '1.7663698e9', '1765851400'],
+    ['expires_at negative zero', '-0', '1765851400'],
+    ['issued_at negative zero', '1766369800', '-0'],
+  ]) {
+    const raw = withNumbers(expiresAt, issuedAt);
+    assert.throws(() => parseDelegationRecordB64(Buffer.from(raw, 'utf8').toString('base64')), /malformed_record/, name);
+  }
+});
+
 test('addresses in a record are accepted in any case, checksummed or not', () => {
   const c = VECTORS.cases.find((x) => x.name === 'allow_wrong_eip55_checksum_owner');
   const record = parseDelegationRecord(c.record);
