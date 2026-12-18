@@ -7442,6 +7442,29 @@ mod tests {
         assert!(!emitted_container_failed(&t));
     }
 
+    #[tokio::test]
+    async fn a_refused_stop_while_the_provider_reports_broken_records_stopped() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_confirmed_deployment(&t, seal, 118, "sb-broken").await;
+        t.sandbox.stop_fails.store(true, Ordering::SeqCst);
+        *t.sandbox.fail_status.lock().unwrap() = Some(403);
+        *t.sandbox.fail_msg.lock().unwrap() = Some("forbidden".into());
+        set_provider_state(&t, Some("error"), None);
+
+        run_stop(&t, seal)
+            .await
+            .expect("a sandbox the provider reports errored is not running");
+
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::Stopped { .. }),
+            "got {:?}",
+            d.container_stage
+        );
+        assert!(!emitted_container_failed(&t));
+    }
+
     #[test]
     fn provider_view_reads_state_and_desired_state() {
         let cases = [
