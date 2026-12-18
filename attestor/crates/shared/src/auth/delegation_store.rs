@@ -1,4 +1,4 @@
-use crate::auth::delegation::{DelegationWire, KIND_SESSION};
+use crate::auth::delegation::{DelegationWire, KIND_OPERATOR, KIND_SESSION};
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
 use sqlx::PgPool;
@@ -131,10 +131,33 @@ pub trait DelegationRepo: Send + Sync {
         owner: Address,
         since: i64,
     ) -> anyhow::Result<(Vec<B256>, Option<i64>, Option<i64>)>;
+    async fn kind_cutoffs(&self, owner: Address) -> anyhow::Result<KindCutoffs>;
 }
 
-fn state_of(row: &SeenDelegation, now: i64) -> String {
+#[derive(Clone, Copy, Default)]
+pub struct KindCutoffs {
+    pub session: Option<i64>,
+    pub operator: Option<i64>,
+}
+
+impl KindCutoffs {
+    pub fn of_kind(&self, kind: &str) -> Option<i64> {
+        match kind {
+            KIND_SESSION => self.session,
+            KIND_OPERATOR => self.operator,
+            _ => None,
+        }
+    }
+}
+
+fn state_of(row: &SeenDelegation, now: i64, cutoffs: &KindCutoffs) -> String {
     if row.revoked {
+        return "revoked".into();
+    }
+    if cutoffs
+        .of_kind(&row.kind)
+        .is_some_and(|cutoff| row.issued_at < cutoff)
+    {
         return "revoked".into();
     }
     if row.expires_at != 0 && row.expires_at <= now {
@@ -143,23 +166,40 @@ fn state_of(row: &SeenDelegation, now: i64) -> String {
     "active".into()
 }
 
-pub fn delegation_states(rows: Vec<SeenDelegation>, now: i64) -> Vec<DelegationState> {
+pub fn delegation_states(
+    rows: Vec<SeenDelegation>,
+    now: i64,
+    cutoffs: &KindCutoffs,
+) -> Vec<DelegationState> {
     rows.into_iter()
         .map(|row| {
-            let state = state_of(&row, now);
+            let kind = row.kind.clone();
+            let issued_at = row.issued_at;
+            let cut_off = !row.revoked
+                && cutoffs
+                    .of_kind(kind.as_str())
+                    .is_some_and(|cutoff| issued_at < cutoff);
+            let state = state_of(&row, now, cutoffs);
             DelegationState {
+                revoked: row.revoked || cut_off,
+                revoked_at: row.revoked_at.or_else(|| {
+                    cut_off.then(|| {
+                        chrono::DateTime::<chrono::Utc>::from_timestamp(
+                            cutoffs.of_kind(kind.as_str()).unwrap_or_default(),
+                            0,
+                        )
+                    })?
+                }),
                 id: row.id,
-                kind: row.kind,
+                kind,
                 owner: row.owner,
                 holder: row.holder,
                 agents: row.agents,
                 permissions: row.permissions,
-                issued_at: row.issued_at,
+                issued_at,
                 expires_at: row.expires_at,
                 first_seen: row.first_seen,
                 last_seen: row.last_seen,
-                revoked: row.revoked,
-                revoked_at: row.revoked_at,
                 state,
             }
         })
@@ -460,6 +500,18 @@ impl DelegationRepo for PostgresDelegationRepo {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn kind_cutoffs(&self, owner: Address) -> anyhow::Result<KindCutoffs> {
+        let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT (SELECT cutoff FROM delegation_session_cutoffs WHERE owner = $1), \
+             (SELECT cutoff FROM delegation_operator_cutoffs WHERE owner = $1)",
+        )
+        .bind(format!("{owner:#x}"))
+        .fetch_optional(&self.pool)
+        .await?;
+        let (session, operator) = row.unwrap_or((None, None));
+        Ok(KindCutoffs { session, operator })
     }
 
     async fn stored_count(&self, owner: Address) -> anyhow::Result<usize> {
@@ -802,6 +854,13 @@ impl DelegationRepo for InMemoryDelegationRepo {
             .unwrap()
             .insert((owner, kind.to_string()), ts);
         Ok(())
+    }
+
+    async fn kind_cutoffs(&self, owner: Address) -> anyhow::Result<KindCutoffs> {
+        Ok(KindCutoffs {
+            session: self.cutoffs.lock().unwrap().get(&owner).copied(),
+            operator: self.operator_cutoffs.lock().unwrap().get(&owner).copied(),
+        })
     }
 
     async fn stored_count(&self, owner: Address) -> anyhow::Result<usize> {
@@ -1754,8 +1813,24 @@ mod tests {
             revoked_at: Some(Utc::now()),
             ..base.clone()
         };
-        let states = delegation_states(vec![base, expired, revoked], now);
-        let names: Vec<String> = states.into_iter().map(|s| s.state).collect();
-        assert_eq!(names, ["active", "expired", "revoked"]);
+        let none = KindCutoffs::default();
+        let states = delegation_states(vec![base.clone()], now, &none);
+        assert_eq!(states[0].state, "active");
+        let states = delegation_states(vec![expired], now, &none);
+        assert_eq!(states[0].state, "expired");
+        let states = delegation_states(vec![revoked], now, &none);
+        assert_eq!(states[0].state, "revoked");
+        let at = base.issued_at + 1;
+        let cut = KindCutoffs {
+            session: Some(at),
+            operator: None,
+        };
+        let states = delegation_states(vec![base], now, &cut);
+        assert_eq!(states[0].state, "revoked");
+        assert!(states[0].revoked);
+        assert_eq!(
+            states[0].revoked_at,
+            chrono::DateTime::<Utc>::from_timestamp(at, 0)
+        );
     }
 }

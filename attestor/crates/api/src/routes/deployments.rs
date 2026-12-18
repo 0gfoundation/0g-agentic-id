@@ -1097,6 +1097,12 @@ mod tests {
 
         #[async_trait::async_trait]
         impl attestor_shared::auth::delegation_store::DelegationRepo for FailingRevocations {
+            async fn kind_cutoffs(
+                &self,
+                owner: Address,
+            ) -> anyhow::Result<attestor_shared::auth::delegation_store::KindCutoffs> {
+                self.inner.kind_cutoffs(owner).await
+            }
             async fn record_seen(
                 &self,
                 record: &DelegationWire,

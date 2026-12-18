@@ -1,7 +1,7 @@
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::{Address, B256};
-use attestor_shared::auth::delegation_store::delegation_states;
+use attestor_shared::auth::delegation_store::{delegation_states, KindCutoffs};
 use attestor_shared::sandbox::eip191_digest;
 use attestor_shared::SealId;
 use axum::extract::{Query, State};
@@ -100,8 +100,18 @@ pub(crate) async fn register(
         .map_err(|r| {
             super::lifecycle_auth::delegation_refused(axum::http::StatusCode::BAD_REQUEST, r)
         })?;
+    let cutoffs = state.delegations.kind_cutoffs(record.owner).await?;
+    if cutoffs
+        .of_kind(&record.kind)
+        .is_some_and(|cutoff| record.issued_at < cutoff)
+    {
+        return Err(super::lifecycle_auth::delegation_refused(
+            axum::http::StatusCode::BAD_REQUEST,
+            attestor_shared::auth::delegation::DelegationRefusal::Revoked,
+        ));
+    }
     if let Some(existing) = state.delegations.get(record.owner, record.id).await? {
-        let row = delegation_states(vec![existing], now).pop().expect("one row");
+        let row = delegation_states(vec![existing], now, &cutoffs).pop().expect("one row");
         return Ok(Json(serde_json::to_value(row).map_err(|e| {
             ApiError::internal(format!("serialize delegation row: {e}"))
         })?));
@@ -188,7 +198,7 @@ pub(crate) async fn register(
         .get(record.owner, record.id)
         .await?
         .ok_or_else(|| ApiError::internal("the registered record is not stored"))?;
-    let row = delegation_states(vec![stored], now).pop().expect("one row");
+    let row = delegation_states(vec![stored], now, &cutoffs).pop().expect("one row");
     Ok(Json(
         serde_json::to_value(row)
             .map_err(|e| ApiError::internal(format!("serialize delegation row: {e}")))?,
@@ -316,7 +326,8 @@ pub(crate) async fn list(
         .map_err(|_| ApiError::bad_request("owner must be 0x-prefixed 20-byte hex"))?;
     authorize_listing(&state, &headers, owner).await?;
     let rows = state.delegations.list_by_owner(owner).await?;
-    let states = delegation_states(rows, now_unix());
+    let cutoffs = state.delegations.kind_cutoffs(owner).await?;
+    let states = delegation_states(rows, now_unix(), &cutoffs);
     Ok(Json(json!({
         "owner": format!("{owner:#x}"),
         "delegations": states,
@@ -2874,6 +2885,92 @@ mod tests {
         );
         assert!(operator_replay.message.contains("operator"));
         freeze_now(0);
+    }
+
+    #[tokio::test]
+    async fn a_record_issued_before_its_kind_cutoff_is_revoked_in_the_listing() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let issued = Utc::now().timestamp();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            issued,
+            [0x41u8; 32],
+        );
+        delegations
+            .record_seen(&rec, &delegation_signature(&rec, &owner), Utc::now())
+            .await
+            .unwrap();
+        delegations
+            .record_seen(&rec, &delegation_signature(&rec, &owner), Utc::now())
+            .await
+            .unwrap();
+        let cutoff = issued + 1;
+        delegations
+            .set_session_cutoff(owner.address(), cutoff)
+            .await
+            .unwrap();
+        let msg = format!(
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let out = list(
+            State(state),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&owner, &msg, None),
+        )
+        .await
+        .unwrap()
+        .0;
+        let row = &out["delegations"][0];
+        assert_eq!(row["state"], "revoked", "{}", serde_json::to_string(&row).unwrap());
+        assert_eq!(row["revoked"], true);
+        assert_eq!(
+            row["revoked_at"],
+            serde_json::json!(chrono::DateTime::<Utc>::from_timestamp(cutoff, 0).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn registration_refuses_a_record_issued_before_its_kind_cutoff_as_revoked() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let issued = Utc::now().timestamp();
+        let cutoff = issued + 1;
+        delegations
+            .set_session_cutoff(owner.address(), cutoff)
+            .await
+            .unwrap();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            issued,
+            [0x42u8; 32],
+        );
+        let err = register_one(&state, &rec, &delegation_signature(&rec, &owner))
+            .await
+            .err()
+            .expect("a cut-off record is refused at registration");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "revoked", "{}", err.message);
+        assert!(
+            delegations.get(rec.owner, rec.id).await.unwrap().is_none(),
+            "the cut-off record is not stored"
+        );
     }
 
     #[tokio::test]
