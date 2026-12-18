@@ -411,7 +411,7 @@ pub async fn handle_pending(
             &state,
             &presented,
             signer,
-            record.owner,
+            account,
             route::CREDENTIALS.as_str(),
             Some("a session record reads the pending counts, not an operator record"),
             false,
@@ -2027,4 +2027,31 @@ mod record_tests {
         assert_eq!(err.code, "revoked");
     }
 
+    #[tokio::test]
+    async fn a_pending_read_whose_record_names_another_owner_is_refused() {
+        let s = setup();
+        s.creds.set_pending(s.seal_id, 2).await.unwrap();
+        let holder = PrivateKeySigner::random();
+        let other = PrivateKeySigner::random();
+        let rec = record(
+            &other,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        let msg = pending_message(s.owner.address(), Utc::now().timestamp());
+        let err = handle_pending(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &rec, &other),
+        )
+        .await
+        .err()
+        .expect("a record of another owner does not read this owner's pending counts");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert!(
+            err.message.contains("the record's owner is not the queried owner"),
+            "{}",
+            err.message
+        );
+    }
 }
