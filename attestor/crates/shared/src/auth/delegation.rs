@@ -391,10 +391,11 @@ pub enum DelegationRefusal {
     Expired,
     Revoked,
     MissingPermission,
+    SessionRecordRequired,
 }
 
 impl DelegationRefusal {
-    pub const ALL: [DelegationRefusal; 17] = [
+    pub const ALL: [DelegationRefusal; 18] = [
         DelegationRefusal::MalformedRecord,
         DelegationRefusal::NotOwnerSigned,
         DelegationRefusal::HolderIsAgentSeal,
@@ -412,6 +413,7 @@ impl DelegationRefusal {
         DelegationRefusal::Expired,
         DelegationRefusal::Revoked,
         DelegationRefusal::MissingPermission,
+        DelegationRefusal::SessionRecordRequired,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -433,6 +435,7 @@ impl DelegationRefusal {
             DelegationRefusal::Expired => "expired",
             DelegationRefusal::Revoked => "revoked",
             DelegationRefusal::MissingPermission => "missing_permission",
+            DelegationRefusal::SessionRecordRequired => "session_record_required",
         }
     }
 }

@@ -398,7 +398,7 @@ pub async fn handle_pending(
             signer,
             account,
             route::CREDENTIALS.as_str(),
-            Some("a session record reads the pending counts, not an operator record"),
+            true,
             false,
         )
         .await?
@@ -468,7 +468,7 @@ pub async fn handle_notify_get(
             signer,
             owner,
             attestor_shared::auth::delegation::route::DEPLOYMENTS.as_str(),
-            Some("a session record reads the notification address, not an operator record"),
+            true,
             true,
         )
         .await?;
@@ -1565,7 +1565,8 @@ mod record_tests {
         let s = setup();
         s.creds.set_pending(s.seal_id, 2).await.unwrap();
         let holder = PrivateKeySigner::random();
-        let rec = record(&s.owner, &holder, "operator", vec!["status"]);
+        let mut rec = record(&s.owner, &holder, "operator", vec!["status"]);
+        rec.agents = vec![format!("{:#x}", s.seal_id)];
         let msg = pending_message(s.owner.address(), Utc::now().timestamp());
         let err = handle_pending(
             State(s.state.clone()),
@@ -1575,6 +1576,7 @@ mod record_tests {
         .err()
         .expect("the pending count belongs to the owner and its browser session");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "session_record_required", "{}", err.message);
     }
 
     #[tokio::test]
@@ -1601,7 +1603,8 @@ mod record_tests {
     async fn an_operator_record_cannot_read_the_notify_address() {
         let s = setup();
         let holder = PrivateKeySigner::random();
-        let rec = record(&s.owner, &holder, "operator", vec!["status"]);
+        let mut rec = record(&s.owner, &holder, "operator", vec!["status"]);
+        rec.agents = vec![format!("{:#x}", s.seal_id)];
         let msg = notify_message(s.owner.address(), Utc::now().timestamp(), None);
         let err = handle_notify_get(
             State(s.state.clone()),
@@ -1611,6 +1614,30 @@ mod record_tests {
         .err()
         .expect("the notification address stays between the owner and the browser session");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "session_record_required", "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_non_hex_delegation_signature_header_is_refused_as_malformed_record() {
+        let s = setup();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        let msg = pending_message(s.owner.address(), Utc::now().timestamp());
+        let mut headers = with_record(&holder, &msg, &rec, &s.owner);
+        headers.insert(
+            "X-Delegation-Signature",
+            "not-hex".parse().unwrap(),
+        );
+        let err = handle_pending(State(s.state.clone()), headers)
+            .await
+            .err()
+            .expect("a signature header that is not hex refuses the carried record");
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
     }
 
     #[tokio::test]

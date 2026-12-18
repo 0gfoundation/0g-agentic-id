@@ -80,7 +80,9 @@ pub(crate) async fn register(
         state.cfg.chain_id,
         state.cfg.agentic_id_addr,
     )
-    .map_err(|_| ApiError::forbidden("the record must be signed by its own owner"))?;
+    .map_err(|r| {
+        super::lifecycle_auth::delegation_refused(axum::http::StatusCode::FORBIDDEN, r)
+    })?;
     if state
         .deployments
         .list_by_owner(record.owner)
@@ -88,18 +90,16 @@ pub(crate) async fn register(
         .iter()
         .any(|d| d.agent_seal_addr == record.holder)
     {
-        return Err(ApiError::with_code(
+        return Err(super::lifecycle_auth::delegation_refused(
             axum::http::StatusCode::BAD_REQUEST,
-            attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal.as_str(),
-            format!(
-                "record: {}",
-                attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal
-            ),
+            attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal,
         ));
     }
     let now = now_unix();
     attestor_shared::auth::delegation::check_registration_rules(&record, now)
-        .map_err(|r| ApiError::bad_request(format!("record: {r}")))?;
+        .map_err(|r| {
+            super::lifecycle_auth::delegation_refused(axum::http::StatusCode::BAD_REQUEST, r)
+        })?;
     if let Some(existing) = state.delegations.get(record.owner, record.id).await? {
         let row = delegation_states(vec![existing], now).pop().expect("one row");
         return Ok(Json(serde_json::to_value(row).map_err(|e| {
@@ -298,7 +298,7 @@ async fn authorize_listing(state: &AppState, headers: &HeaderMap, owner: Address
         signer,
         owner,
         "status",
-        Some("a session record lists the delegations, not an operator record"),
+        true,
         true,
     )
     .await?;
@@ -378,7 +378,9 @@ pub(crate) async fn revoke(
             state.cfg.chain_id,
             state.cfg.agentic_id_addr,
         )
-        .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+        .map_err(|e| {
+            super::lifecycle_auth::delegation_refused(axum::http::StatusCode::UNAUTHORIZED, e)
+        })?;
         if record.id != id || record.holder != signer || record.owner != owner {
             return Err(ApiError::unauthorized(
                 "revoking another record needs the owner's signature",
@@ -830,6 +832,76 @@ mod tests {
         let forgery = delegation_signature(&rec, &other);
         let err = register_one(&state, &rec, &forgery).await.err().unwrap();
         assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "not_owner_signed", "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn the_registration_rules_answer_their_name_in_the_error_code() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let beyond = DelegationWire {
+            expires_at: Utc::now().timestamp()
+                + attestor_shared::auth::delegation::SESSION_MAX_SECONDS
+                + 100,
+            ..record(
+                &owner,
+                &holder,
+                "session",
+                vec!["status".into()],
+                Utc::now().timestamp(),
+                [0x33u8; 32],
+            )
+        };
+        let err = register_one(&state, &beyond, &delegation_signature(&beyond, &owner))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            err.code, "session_expires_beyond_seven_days",
+            "{}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn a_holder_revoking_with_a_forged_record_is_named_not_owner_signed() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let forger = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x34u8; 32],
+        );
+        let msg = format!(
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
+            owner.address(),
+            rec.id,
+            Utc::now().timestamp()
+        );
+        let err = revoke(
+            State(state.clone()),
+            signed_headers(&holder, &msg, Some((&rec, &forger))),
+            Json(RevokeRequest {
+                owner: format!("{:#x}", owner.address()),
+                id: format!("{:#x}", rec.id),
+            }),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "not_owner_signed", "{}", err.message);
     }
 
     #[tokio::test]
@@ -1950,7 +2022,7 @@ mod tests {
         let state = state_with(delegations.clone());
         let owner = PrivateKeySigner::random();
         let holder = PrivateKeySigner::random();
-        let rec = record(
+        let mut rec = record(
             &owner,
             &holder,
             "operator",
@@ -1958,6 +2030,7 @@ mod tests {
             Utc::now().timestamp(),
             [13u8; 32],
         );
+        rec.agents = vec![format!("{:#x}", B256::from([13u8; 32]))];
         let msg = format!(
             "0GDelegations:{}:{:#x}:{:#x}:{}",
             state.cfg.chain_id,
@@ -1976,6 +2049,7 @@ mod tests {
         .err()
         .expect("only a session record lists the delegations");
         assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "session_record_required", "{}", err.message);
     }
 
     #[tokio::test]
@@ -2526,7 +2600,7 @@ mod tests {
             holder.address(),
             owner.address(),
             "status",
-            None,
+            false,
             true,
         )
         .await
@@ -2943,7 +3017,7 @@ mod tests {
             holder.address(),
             owner.address(),
             "status",
-            None,
+            false,
             false,
         )
         .await

@@ -60,7 +60,8 @@
       "signer_not_holder",
       "expired",
       "revoked",
-      "missing_permission"
+      "missing_permission",
+      "session_record_required"
     ],
     "check": "one entry point runs the signature half then the rules half in this order; the rules take owner_since (unix seconds the live owner acquired the agent, 0 = never transferred) and refuse a record issued before it; an operator record lists only operator_allowed permissions",
     "record_timestamp_max": 9007199254740991,

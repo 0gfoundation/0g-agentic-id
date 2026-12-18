@@ -71,9 +71,20 @@ pub(crate) fn presented_delegation(headers: &HeaderMap) -> ApiResult<Option<Pres
     let sig = headers
         .get("X-Delegation-Signature")
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| ApiError::unauthorized("missing X-Delegation-Signature"))?;
-    let signature = hex::decode(sig.trim_start_matches("0x"))
-        .map_err(|_| ApiError::bad_request("X-Delegation-Signature must be hex"))?;
+        .ok_or_else(|| {
+            ApiError::with_code(
+                axum::http::StatusCode::BAD_REQUEST,
+                "malformed_record",
+                "missing X-Delegation-Signature",
+            )
+        })?;
+    let signature = hex::decode(sig.trim_start_matches("0x")).map_err(|_| {
+        ApiError::with_code(
+            axum::http::StatusCode::BAD_REQUEST,
+            "malformed_record",
+            "X-Delegation-Signature must be hex",
+        )
+    })?;
     Ok(Some(PresentedDelegation { record, signature }))
 }
 
@@ -114,7 +125,7 @@ pub(crate) async fn presented_authorized(
         state.cfg.chain_id,
         state.cfg.agentic_id_addr,
     )
-    .map_err(|e| delegated_refusal(e.as_str(), format!("delegation: {e}")))?;
+    .map_err(|e| delegation_refused(axum::http::StatusCode::UNAUTHORIZED, e))?;
     let held = state
         .deployments
         .list_by_owner(presented.record.owner)
@@ -123,12 +134,9 @@ pub(crate) async fn presented_authorized(
         .iter()
         .any(|d| d.agent_seal_addr == presented.record.holder)
     {
-        return Err(delegated_refusal(
-            attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal.as_str(),
-            format!(
-                "delegation: {}",
-                attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal
-            ),
+        return Err(delegation_refused(
+            axum::http::StatusCode::UNAUTHORIZED,
+            attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal,
         ));
     }
     attestor_shared::auth::delegation::check_delegation_pre_store(
@@ -140,7 +148,7 @@ pub(crate) async fn presented_authorized(
         permission.as_str(),
         delegation_now(),
     )
-    .map_err(|e| delegated_refusal(e.as_str(), format!("delegation: {e}")))?;
+    .map_err(|e| delegation_refused(axum::http::StatusCode::UNAUTHORIZED, e))?;
     Ok(())
 }
 
@@ -166,14 +174,17 @@ pub(crate) async fn owner_since(state: &AppState, seals: &[SealId]) -> ApiResult
     Ok(latest)
 }
 
+pub(crate) fn delegation_refused(
+    status: axum::http::StatusCode,
+    refusal: attestor_shared::auth::delegation::DelegationRefusal,
+) -> ApiError {
+    ApiError::with_code(status, refusal.as_str(), format!("delegation: {refusal}"))
+}
+
 pub(crate) fn listing_refusal(
     refusal: attestor_shared::auth::delegation::DelegationRefusal,
 ) -> ApiError {
-    ApiError::with_code(
-        axum::http::StatusCode::UNAUTHORIZED,
-        refusal.as_str(),
-        format!("delegation: {refusal}"),
-    )
+    delegation_refused(axum::http::StatusCode::UNAUTHORIZED, refusal)
 }
 
 pub(crate) async fn authorize_listing_record(
@@ -182,7 +193,7 @@ pub(crate) async fn authorize_listing_record(
     signer: Address,
     owner: Address,
     permission: &str,
-    session_only: Option<&'static str>,
+    session_only: bool,
     owner_level: bool,
 ) -> ApiResult<Option<Vec<Deployment>>> {
     let record = &presented.record;
@@ -206,10 +217,10 @@ pub(crate) async fn authorize_listing_record(
         delegation_now(),
     )
     .map_err(listing_refusal)?;
-    if let Some(message) = session_only {
-        if record.kind != attestor_shared::auth::delegation::KIND_SESSION {
-            return Err(ApiError::unauthorized(message));
-        }
+    if session_only && record.kind != attestor_shared::auth::delegation::KIND_SESSION {
+        return Err(listing_refusal(
+            attestor_shared::auth::delegation::DelegationRefusal::SessionRecordRequired,
+        ));
     }
     if record.owner != owner {
         return Err(ApiError::unauthorized(
@@ -463,10 +474,6 @@ fn delegated_refusal_code(message: &str) -> &'static str {
         }
     }
     "unauthorized"
-}
-
-fn delegated_refusal(code: &'static str, message: String) -> ApiError {
-    ApiError::with_code(axum::http::StatusCode::UNAUTHORIZED, code, message)
 }
 
 pub(super) fn boot_authorization_error(error: RuntimeAuthorizationError) -> ApiError {

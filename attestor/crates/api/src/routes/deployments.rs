@@ -260,7 +260,7 @@ async fn delegation_scoped_rows(
         signer,
         account,
         attestor_shared::auth::delegation::route::DEPLOYMENTS.as_str(),
-        None,
+        false,
         false,
     )
     .await?
