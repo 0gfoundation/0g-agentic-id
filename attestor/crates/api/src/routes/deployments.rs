@@ -891,8 +891,12 @@ mod tests {
                 created_at: now,
                 updated_at: now,
             });
+            let creds = Arc::new(
+                attestor_shared::credentials_repo::InMemoryCredentialRepo::default(),
+            );
             let state = AppState {
                 deployments: repo,
+                credentials: creds.clone(),
                 ..state
             };
             let holder = key(&HOLDER_PRIV);

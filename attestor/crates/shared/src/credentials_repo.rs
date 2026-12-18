@@ -548,6 +548,8 @@ impl CredentialRepo for PostgresCredentialRepo {
 #[derive(Default)]
 pub struct InMemoryCredentialRepo {
     inner: Mutex<InMemoryState>,
+    pub epoch_time_calls: std::sync::atomic::AtomicUsize,
+    pub epoch_times_calls: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -755,6 +757,8 @@ impl CredentialRepo for InMemoryCredentialRepo {
             .unwrap_or(0))
     }
     async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<i64> {
+        self.epoch_time_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self
             .inner
             .lock()
@@ -763,6 +767,19 @@ impl CredentialRepo for InMemoryCredentialRepo {
             .get(&seal_id)
             .copied()
             .unwrap_or(0))
+    }
+
+    async fn epoch_times(
+        &self,
+        seals: &[SealId],
+    ) -> anyhow::Result<std::collections::HashMap<SealId, i64>> {
+        self.epoch_times_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let s = self.inner.lock().unwrap();
+        Ok(seals
+            .iter()
+            .map(|seal| (*seal, s.epoch_times.get(seal).copied().unwrap_or(0)))
+            .collect())
     }
 
     async fn set_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<()> {

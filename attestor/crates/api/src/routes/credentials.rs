@@ -1394,6 +1394,73 @@ mod record_tests {
         assert_eq!(out.0[0]["pending"], 2);
     }
 
+
+    #[tokio::test]
+    async fn under_a_record_the_pending_answer_lists_only_seals_with_pending_rows() {
+        let s = setup();
+        let repo = std::sync::Arc::new(attestor_shared::mocks::InMemoryDeploymentRepo::new());
+        let now = Utc::now();
+        let pending_seal = B256::from_slice(&[0xaa; 32]);
+        for (seal, agent_seal_addr) in [
+            (pending_seal, alloy::primitives::Address::repeat_byte(1)),
+            (B256::repeat_byte(0x99), alloy::primitives::Address::repeat_byte(2)),
+        ] {
+            repo.seed(Deployment {
+                seal_id: seal,
+                agent_seal_addr,
+                owner: s.owner.address(),
+                agent_id: None,
+                agent_uri: String::new(),
+                agent_card: serde_json::Value::Object(Default::default()),
+                i_data: Vec::new(),
+                framework: None,
+                clone_params: None,
+                phase: attestor_shared::DeploymentPhase::Running,
+                storage_stage: attestor_shared::StageStatus::Confirmed { at: now },
+                mint_stage: attestor_shared::StageStatus::Confirmed { at: now },
+                container_stage: attestor_shared::StageStatus::Confirmed { at: now },
+                sandbox_id: Some("sbx".into()),
+                provisioned_at: Some(now),
+                container_record: None,
+                provision_deadline: None,
+                last_provision_error: None,
+                last_provision_error_at: None,
+                container_status: None,
+                settings: None,
+                settings_last_good: None,
+                settings_version: 0,
+                settings_confirmed_version: 0,
+                settings_attempts: 0,
+                created_at: now,
+                updated_at: now,
+            });
+        }
+        s.creds.set_pending(pending_seal, 3).await.unwrap();
+        let state = AppState {
+            deployments: repo,
+            credentials: s.creds.clone(),
+            ..s.state.clone()
+        };
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        let msg = pending_message(s.owner.address(), Utc::now().timestamp());
+        let out = handle_pending(
+            State(state),
+            with_record(&holder, &msg, &rec, &s.owner),
+        )
+        .await
+        .expect("the record reads the pending counts");
+        let rows = out.0.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "only the seal with pending rows answers");
+        assert_eq!(rows[0]["seal_id"], serde_json::json!(pending_seal));
+        assert_eq!(rows[0]["pending"], 3);
+    }
+
     #[tokio::test]
     async fn a_self_signed_record_listing_a_foreign_seal_reads_no_pending_counts() {
         let s = setup();
