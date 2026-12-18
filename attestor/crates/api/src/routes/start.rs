@@ -786,6 +786,41 @@ mod start_grant_tests {
     }
 
     #[tokio::test]
+    async fn a_previous_owner_s_expired_record_is_named_owner_not_live_owner() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let s = swap_sandbox(base, Arc::new(ConfigurableSandbox::new()), None);
+        let previous = key(&[0x31; 32]);
+        let holder = key(&HOLDER_PRIV);
+        let expired = DelegationWire {
+            expires_at: Utc::now().timestamp() - 10,
+            ..record(previous.address(), holder.address())
+        };
+        let headers = delegation_headers(&expired, &previous);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "order-nonce",
+        );
+        req.owner = previous.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a previous owner's expired record is refused");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert!(
+            err.message.contains("owner_not_live_owner"),
+            "the first failing rule in the documented order names the refusal: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
     async fn an_owner_start_with_stray_record_headers_answers_as_v0_6_2() {
         let base = make_setup();
         seed_boot_authorization(&base, Some(Utc::now().timestamp()));

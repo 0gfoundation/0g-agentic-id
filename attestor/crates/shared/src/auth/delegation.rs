@@ -135,6 +135,7 @@ pub async fn authorize_record(
     signer: Address,
     permission: Permission,
     presented: Option<&PresentedDelegation>,
+    now: i64,
 ) -> Result<DelegatedSigner, RuntimeAuthorizationError> {
     async {
         let presented = presented.ok_or_else(|| {
@@ -145,19 +146,26 @@ pub async fn authorize_record(
         let record = &presented.record;
         verify_delegation_signature(record, &presented.signature, chain_id, contract)
             .map_err(|r| delegation_denied(r, "delegation"))?;
-        let revoked = delegations
-            .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
-            .await
-            .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
-        check_delegation_rules(
+        check_delegation_pre_store(
             record,
             signer,
             d.seal_id,
             d.agent_seal_addr,
             owner,
+            permission.as_str(),
+            now,
+        )
+        .map_err(|r| delegation_denied(r, "delegation"))?;
+        let revoked = delegations
+            .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
+            .await
+            .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
+        check_delegation_after_owner_since(
+            record,
+            signer,
             owner_since,
             permission.as_str(),
-            chrono::Utc::now().timestamp(),
+            now,
             |id| id == record.id && revoked,
         )
         .map_err(|r| delegation_denied(r, "delegation"))?;
@@ -505,81 +513,14 @@ pub fn verify_delegation_signature(
     Ok(())
 }
 
-pub fn check_delegation_cheap(
-    record: &DelegationWire,
-    signer: Address,
-    owner: Address,
-    permission: &str,
-    now: i64,
-) -> Result<(), DelegationRefusal> {
-    if record.kind != KIND_SESSION && record.kind != KIND_OPERATOR {
-        return Err(DelegationRefusal::UnknownKind);
-    }
-    if record.kind == KIND_OPERATOR && record.agents.is_empty() {
-        return Err(DelegationRefusal::EmptyAgentsOperator);
-    }
-    if !record
-        .permissions
-        .iter()
-        .all(|p| Permission::from_name(p).is_some())
-        || Permission::from_name(permission).is_none()
-    {
-        return Err(DelegationRefusal::UnknownPermission);
-    }
-    if record.kind == KIND_SESSION {
-        let preset: std::collections::BTreeSet<String> = SESSION_PRESET
-            .iter()
-            .map(|p| p.as_str().to_string())
-            .collect();
-        if !record.permissions.iter().all(|p| preset.contains(p)) {
-            return Err(DelegationRefusal::OutsideSessionPreset);
-        }
-        if record.expires_at == 0
-            || record
-                .issued_at
-                .checked_add(SESSION_MAX_SECONDS)
-                .is_none_or(|limit| record.expires_at > limit)
-        {
-            return Err(DelegationRefusal::SessionExpiresBeyondSevenDays);
-        }
-    }
-    if record.kind == KIND_OPERATOR {
-        let allowed: std::collections::BTreeSet<String> = OPERATOR_ALLOWED
-            .iter()
-            .map(|p| p.as_str().to_string())
-            .collect();
-        if !record.permissions.iter().all(|p| allowed.contains(p)) {
-            return Err(DelegationRefusal::OutsideOperatorSet);
-        }
-    }
-    if record.issued_at > now.saturating_add(ISSUED_AT_MAX_FUTURE_SECONDS) {
-        return Err(DelegationRefusal::IssuedInFuture);
-    }
-    if record.owner != owner {
-        return Err(DelegationRefusal::OwnerNotLiveOwner);
-    }
-    if signer != record.holder {
-        return Err(DelegationRefusal::SignerNotHolder);
-    }
-    if record.expires_at != 0 && record.expires_at <= now {
-        return Err(DelegationRefusal::Expired);
-    }
-    if !record.permissions.iter().any(|p| p == permission) {
-        return Err(DelegationRefusal::MissingPermission);
-    }
-    Ok(())
-}
-
-pub fn check_delegation_rules(
+pub fn check_delegation_pre_store(
     record: &DelegationWire,
     signer: Address,
     agent_seal_id: SealId,
     agent_seal_addr: Address,
     live_owner: Address,
-    owner_since: i64,
     permission: &str,
     now: i64,
-    is_revoked: impl Fn(B256) -> bool,
 ) -> Result<(), DelegationRefusal> {
     if record.holder == agent_seal_addr {
         return Err(DelegationRefusal::HolderIsAgentSeal);
@@ -641,6 +582,17 @@ pub fn check_delegation_rules(
     if record.owner != live_owner {
         return Err(DelegationRefusal::OwnerNotLiveOwner);
     }
+    Ok(())
+}
+
+pub fn check_delegation_after_owner_since(
+    record: &DelegationWire,
+    signer: Address,
+    owner_since: i64,
+    permission: &str,
+    now: i64,
+    is_revoked: impl Fn(B256) -> bool,
+) -> Result<(), DelegationRefusal> {
     if owner_since > 0 && record.issued_at < owner_since {
         return Err(DelegationRefusal::IssuedBeforeOwner);
     }
@@ -657,6 +609,29 @@ pub fn check_delegation_rules(
         return Err(DelegationRefusal::MissingPermission);
     }
     Ok(())
+}
+
+pub fn check_delegation_rules(
+    record: &DelegationWire,
+    signer: Address,
+    agent_seal_id: SealId,
+    agent_seal_addr: Address,
+    live_owner: Address,
+    owner_since: i64,
+    permission: &str,
+    now: i64,
+    is_revoked: impl Fn(B256) -> bool,
+) -> Result<(), DelegationRefusal> {
+    check_delegation_pre_store(
+        record,
+        signer,
+        agent_seal_id,
+        agent_seal_addr,
+        live_owner,
+        permission,
+        now,
+    )?;
+    check_delegation_after_owner_since(record, signer, owner_since, permission, now, is_revoked)
 }
 
 pub fn check_registration_rules(record: &DelegationWire, now: i64) -> Result<(), DelegationRefusal> {

@@ -250,15 +250,7 @@ async fn delegation_scoped_rows(
         state.cfg.agentic_id_addr,
     )
     .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
-    attestor_shared::auth::delegation::check_delegation_cheap(
-        record,
-        signer,
-        account,
-        attestor_shared::auth::delegation::route::DEPLOYMENTS.as_str(),
-        chrono::Utc::now().timestamp(),
-    )
-    .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
-    let revoked = state
+        let revoked = state
         .delegations
         .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
         .await?;

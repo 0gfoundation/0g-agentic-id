@@ -402,14 +402,17 @@ async fn authorize_runtime_inner(
                 contract,
             )
             .map_err(|r| anyhow::anyhow!("delegation: {r}"))?;
-            super::delegation::check_delegation_cheap(
+            let route_permission = match permission {
+                LifecyclePermission::Stop => super::delegation::route::STOP.as_str(),
+                _ => super::delegation::route::START.as_str(),
+            };
+            super::delegation::check_delegation_pre_store(
                 record,
                 actor,
+                d.seal_id,
+                d.agent_seal_addr,
                 owner,
-                match permission {
-                    LifecyclePermission::Stop => super::delegation::route::STOP.as_str(),
-                    _ => super::delegation::route::START.as_str(),
-                },
+                route_permission,
                 chrono::Utc::now().timestamp(),
             )
             .map_err(|r| anyhow::anyhow!("delegation: {r}"))?;
@@ -417,17 +420,11 @@ async fn authorize_runtime_inner(
                 .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
                 .await
                 .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
-            super::delegation::check_delegation_rules(
+            super::delegation::check_delegation_after_owner_since(
                 record,
                 actor,
-                d.seal_id,
-                d.agent_seal_addr,
-                owner,
                 owner_since,
-                match permission {
-                    LifecyclePermission::Stop => super::delegation::route::STOP.as_str(),
-                    _ => super::delegation::route::START.as_str(),
-                },
+                route_permission,
                 chrono::Utc::now().timestamp(),
                 |id| id == record.id && revoked,
             )

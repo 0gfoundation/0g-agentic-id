@@ -317,7 +317,7 @@ fn owner_auth_parts(headers: &HeaderMap) -> ApiResult<(String, Vec<u8>, OwnerMes
     let msg = header_str(headers, "X-Auth-Message")?;
     let sig = header_sig(headers, "X-Auth-Signature")?;
     let parsed = parse_owner_message(&msg).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let skew = (Utc::now().timestamp() - parsed.timestamp).abs();
+    let skew = (super::lifecycle_auth::delegation_now() - parsed.timestamp).abs();
     if skew > AUTH_WINDOW_SECS {
         return Err(ApiError::unauthorized(
             "stale or future X-Auth-Message timestamp",
@@ -1573,6 +1573,161 @@ mod delegation_tests {
         .expect("a record that cannot be stored must not authorize a read");
         assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(err.code, "too_many_records");
+    }
+
+    #[tokio::test]
+    async fn the_read_route_names_every_pinned_vector_refusal() {
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../docs/delegation-vectors.json"
+        ))
+        .expect("shared vectors"))
+        .expect("shared vectors are JSON");
+        super::super::lifecycle_auth::freeze_delegation_now(v["now"].as_i64().unwrap());
+        for case in v["cases"].as_array().unwrap() {
+            let mut s = make_setup();
+            s.state.cfg.chain_id = v["domain"]["chain_id"].as_u64().unwrap();
+            s.state.cfg.agentic_id_addr = v["domain"]["verifying_contract"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let seal: SealId = case["agent_seal_id"].as_str().unwrap().parse().unwrap();
+            let agent_seal: Address = case["agent_seal"].as_str().unwrap().parse().unwrap();
+            let record = attestor_shared::auth::delegation::DelegationWire::parse_strict(
+                &serde_json::to_vec(&case["record"]).unwrap(),
+            )
+            .unwrap();
+            s.repo.seed(Deployment {
+                seal_id: seal,
+                agent_seal_addr: agent_seal,
+                owner: case["live_owner"].as_str().unwrap().parse::<Address>().unwrap(),
+                agent_id: None,
+                agent_uri: String::new(),
+                agent_card: serde_json::Value::Object(Default::default()),
+                i_data: Vec::new(),
+                framework: None,
+                clone_params: None,
+                phase: attestor_shared::DeploymentPhase::Deploying,
+                storage_stage: attestor_shared::StageStatus::NotStarted,
+                mint_stage: attestor_shared::StageStatus::NotStarted,
+                container_stage: attestor_shared::StageStatus::NotStarted,
+                sandbox_id: Some("sb-1".into()),
+                provisioned_at: None,
+                container_record: None,
+                provision_deadline: None,
+                last_provision_error: None,
+                last_provision_error_at: None,
+                container_status: None,
+                settings: Some(serde_json::json!({"model": "gpt-oss-120b"})),
+                settings_last_good: None,
+                settings_version: 0,
+                settings_confirmed_version: 0,
+                settings_attempts: 0,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            });
+            let holder = {
+                let role_key = |role: &str| {
+                    PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(
+                        alloy::primitives::keccak256(
+                            format!("AgentDNA delegation {role} test key").as_bytes(),
+                        ),
+                    ))
+                    .unwrap()
+                };
+                let pinned = v["keys"]["holder"].as_str().unwrap().to_lowercase();
+                let other = v["keys"]["other"].as_str().unwrap().to_lowercase();
+                let signer = case["signer"].as_str().unwrap().to_lowercase();
+                if signer == other {
+                    role_key("other")
+                } else {
+                    assert_eq!(signer, pinned, "{}: unexpected signer role", case["name"]);
+                    role_key("holder")
+                }
+            };
+            if case["owner_since"].as_i64().unwrap_or(0) > 0 {
+                s.state
+                    .credentials
+                    .advance_ownership_epoch(seal, 100, case["owner_since"].as_i64().unwrap())
+                    .await
+                    .unwrap();
+            }
+            if let Some(pinned) = case["revoked"].as_array() {
+                for id in pinned {
+                    let id: B256 = id.as_str().unwrap().parse().unwrap();
+                    attestor_shared::auth::delegation_store::DelegationRepo::revoke(
+                        s.state.delegations.as_ref(),
+                        id,
+                        record.owner,
+                        Utc::now(),
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            let msg = attestor_shared::auth::settings::owner_read_message(
+                seal,
+                v["now"].as_i64().unwrap(),
+                0,
+            );
+            let mut headers = auth_headers(&holder, &msg);
+            use base64::Engine as _;
+            headers.insert(
+                "X-Delegation-Record",
+                B64.encode(&serde_json::to_vec(&record).unwrap()).parse().unwrap(),
+            );
+            headers.insert(
+                "X-Delegation-Signature",
+                case["signature"].as_str().unwrap().parse().unwrap(),
+            );
+            let result = handle_get(
+                State(s.state.clone()),
+                Query(ReadParams {
+                    seal_id: format!("{seal:#x}"),
+                }),
+                headers,
+            )
+            .await;
+            let pinned = case["expect"].as_str().unwrap();
+            let route_permission = case["permission"].as_str().unwrap();
+            let route_has_settings = record.permissions.iter().any(|p| p == "settings");
+            let expect = if pinned == "allow" {
+                if route_has_settings {
+                    "allow"
+                } else {
+                    "missing_permission"
+                }
+            } else if pinned == "unknown_permission"
+                && attestor_shared::auth::delegation::Permission::from_name(route_permission)
+                    .is_none()
+                && route_has_settings
+            {
+                "allow"
+            } else {
+                pinned
+            };
+            match (result, expect) {
+                (Ok((status, _)), "allow") => {
+                    assert_eq!(status, StatusCode::OK, "{}", case["name"]);
+                }
+                (Err(err), refusal) => {
+                    assert!(
+                        err.message.contains(&format!("delegation: {refusal}")),
+                        "{}: {}",
+                        case["name"],
+                        err.message
+                    );
+                }
+                (Ok((status, _)), refusal) => {
+                    panic!("{} expected {refusal}, got {status}", case["name"]);
+                }
+                (Err(err), "allow") => {
+                    panic!("{} expected allow, got {err:?}", case["name"]);
+                }
+            }
+        }
+        super::super::lifecycle_auth::freeze_delegation_now(0);
     }
 
     #[tokio::test]

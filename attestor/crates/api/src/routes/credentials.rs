@@ -419,15 +419,7 @@ pub async fn handle_pending(
             state.cfg.agentic_id_addr,
         )
         .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
-        attestor_shared::auth::delegation::check_delegation_cheap(
-            record,
-            signer,
-            record.owner,
-            route::CREDENTIALS.as_str(),
-            chrono::Utc::now().timestamp(),
-        )
-        .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
-        let revoked = state
+            let revoked = state
             .delegations
             .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
             .await?;
@@ -444,15 +436,18 @@ pub async fn handle_pending(
         let rows: Vec<Deployment> = if record.agents.is_empty() {
             state.deployments.list_by_owner(record.owner).await?
         } else {
-            let mut out = Vec::new();
-            for agent in &record.agents {
-                if let Ok(seal) = agent.parse() {
-                    if let Some(d) = state.deployments.get(seal).await? {
-                        out.push(d);
-                    }
-                }
-            }
-            out
+            state
+                .deployments
+                .list_by_owner(record.owner)
+                .await?
+                .into_iter()
+                .filter(|d| {
+                    record
+                        .agents
+                        .iter()
+                        .any(|a| a.parse().map(|s: SealId| s == d.seal_id).unwrap_or(false))
+                })
+                .collect()
         };
         let seals: Vec<SealId> = rows.iter().map(|d| d.seal_id).collect();
         let mut pending_rows = state.credentials.pending_counts(&seals).await?;
@@ -545,15 +540,7 @@ pub async fn handle_notify_get(
                 "the record's owner is not the queried owner",
             ));
         }
-        attestor_shared::auth::delegation::check_delegation_cheap(
-            record,
-            signer_of(&state, &msg, &sig).await?,
-            owner,
-            attestor_shared::auth::delegation::route::DEPLOYMENTS.as_str(),
-            chrono::Utc::now().timestamp(),
-        )
-        .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
-        let revoked = state
+            let revoked = state
             .delegations
             .is_revoked(record.owner, &record.kind, record.issued_at, record.id)
             .await?;

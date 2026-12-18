@@ -21,6 +21,26 @@ use attestor_shared::{Deployment, SandboxEnvelope, SealId};
 use axum::http::HeaderMap;
 use base64::Engine;
 
+thread_local! {
+    static MOCK_DELEGATION_NOW: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn freeze_delegation_now(ts: i64) {
+    MOCK_DELEGATION_NOW.with(|now| now.set(ts));
+}
+
+pub(crate) fn delegation_now() -> i64 {
+    #[cfg(test)]
+    {
+        let mocked = MOCK_DELEGATION_NOW.with(std::cell::Cell::get);
+        if mocked != 0 {
+            return mocked;
+        }
+    }
+    chrono::Utc::now().timestamp()
+}
+
 /// `/retry`'s gate. The current owner's signed envelope passes as before;
 /// another signer must be the operator holding `retry` (and the create's
 /// permission when the retry creates a sandbox), with an operator create
@@ -76,9 +96,10 @@ pub(super) async fn authorize_lifecycle(
 
 pub(crate) async fn presented_authorized(
     state: &AppState,
+    d: &Deployment,
+    owner: Address,
     presented: &PresentedDelegation,
     signer: Address,
-    owner: Option<Address>,
     permission: Permission,
 ) -> ApiResult<()> {
     attestor_shared::auth::delegation::verify_delegation_signature(
@@ -88,12 +109,14 @@ pub(crate) async fn presented_authorized(
         state.cfg.agentic_id_addr,
     )
     .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
-    attestor_shared::auth::delegation::check_delegation_cheap(
+    attestor_shared::auth::delegation::check_delegation_pre_store(
         &presented.record,
         signer,
-        owner.unwrap_or(presented.record.owner),
+        d.seal_id,
+        d.agent_seal_addr,
+        owner,
         permission.as_str(),
-        chrono::Utc::now().timestamp(),
+        delegation_now(),
     )
     .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
     Ok(())
@@ -154,7 +177,7 @@ pub(crate) async fn authorize_operator(
     let presented = presented_delegation(headers)?;
     let record_owner_since = match &presented {
         Some(p) => {
-            presented_authorized(state, p, signer, Some(owner), permission).await?;
+            presented_authorized(state, d, owner, p, signer, permission).await?;
             owner_since(state, &[d.seal_id]).await?
         }
         None => 0,
@@ -169,6 +192,7 @@ pub(crate) async fn authorize_operator(
         signer,
         permission,
         presented.as_ref(),
+        delegation_now(),
     )
     .await
     .map_err(|error| match error {
@@ -203,8 +227,15 @@ pub(super) async fn authorize_runtime_lifecycle(
     };
     let record_owner_since = match &presented {
         Some(p) => {
-            presented_authorized(state, p, envelope.wallet_address, None, start_stop(permission))
-                .await?;
+            presented_authorized(
+                state,
+                d,
+                live,
+                p,
+                envelope.wallet_address,
+                start_stop(permission),
+            )
+            .await?;
             owner_since(state, &[d.seal_id]).await?
         }
         None => 0,
