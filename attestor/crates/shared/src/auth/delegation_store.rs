@@ -111,8 +111,12 @@ pub trait DelegationRepo: Send + Sync {
     async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()>;
     async fn operator_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>>;
     async fn set_operator_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()>;
-    async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>>;
-    async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()>;
+    async fn last_revoke_all_request(
+        &self,
+        owner: Address,
+        kind: &str,
+    ) -> anyhow::Result<Option<i64>>;
+    async fn record_revoke_all_request(&self, owner: Address, kind: &str, ts: i64) -> anyhow::Result<()>;
     async fn stored_count(&self, owner: Address) -> anyhow::Result<usize>;
     async fn remember_envelope_nonce(&self, nonce: &str) -> anyhow::Result<bool>;
     async fn is_revoked(
@@ -429,23 +433,29 @@ impl DelegationRepo for PostgresDelegationRepo {
         Ok(())
     }
 
-    async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>> {
+    async fn last_revoke_all_request(
+        &self,
+        owner: Address,
+        kind: &str,
+    ) -> anyhow::Result<Option<i64>> {
         Ok(sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT request_ts FROM delegation_revoke_sessions_watermarks WHERE owner = $1",
+            "SELECT request_ts FROM delegation_revoke_sessions_watermarks WHERE owner = $1 AND kind = $2",
         )
         .bind(format!("{:#x}", owner))
+        .bind(kind)
         .fetch_optional(&self.pool)
         .await?
         .flatten())
     }
 
-    async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()> {
+    async fn record_revoke_all_request(&self, owner: Address, kind: &str, ts: i64) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO delegation_revoke_sessions_watermarks (owner, request_ts)
-             VALUES ($1, $2)
-             ON CONFLICT (owner) DO UPDATE SET request_ts = EXCLUDED.request_ts",
+            "INSERT INTO delegation_revoke_sessions_watermarks (owner, kind, request_ts)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (owner, kind) DO UPDATE SET request_ts = EXCLUDED.request_ts",
         )
         .bind(format!("{:#x}", owner))
+        .bind(kind)
         .bind(ts)
         .execute(&self.pool)
         .await?;
@@ -602,7 +612,7 @@ pub fn in_memory() -> Arc<dyn DelegationRepo> {
         rows: Mutex::new(HashMap::new()),
         cutoffs: Mutex::new(HashMap::new()),
         operator_cutoffs: Mutex::new(HashMap::new()),
-        revoke_sessions_watermarks: Mutex::new(HashMap::new()),
+        revoke_all_watermarks: Mutex::new(HashMap::new()),
         envelope_nonces:
             Mutex::new(std::collections::HashMap::<String, chrono::DateTime<chrono::Utc>>::new()),
     })
@@ -612,7 +622,7 @@ struct InMemoryDelegationRepo {
     rows: Mutex<HashMap<(Address, B256), SeenDelegation>>,
     cutoffs: Mutex<HashMap<Address, i64>>,
     operator_cutoffs: Mutex<HashMap<Address, i64>>,
-    revoke_sessions_watermarks: Mutex<HashMap<Address, i64>>,
+    revoke_all_watermarks: Mutex<HashMap<(Address, String), i64>>,
     envelope_nonces:
         Mutex<std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>>,
 }
@@ -768,20 +778,29 @@ impl DelegationRepo for InMemoryDelegationRepo {
         Ok(())
     }
 
-    async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>> {
+    async fn last_revoke_all_request(
+        &self,
+        owner: Address,
+        kind: &str,
+    ) -> anyhow::Result<Option<i64>> {
         Ok(self
-            .revoke_sessions_watermarks
+            .revoke_all_watermarks
             .lock()
             .unwrap()
-            .get(&owner)
+            .get(&(owner, kind.to_string()))
             .copied())
     }
 
-    async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()> {
-        self.revoke_sessions_watermarks
+    async fn record_revoke_all_request(
+        &self,
+        owner: Address,
+        kind: &str,
+        ts: i64,
+    ) -> anyhow::Result<()> {
+        self.revoke_all_watermarks
             .lock()
             .unwrap()
-            .insert(owner, ts);
+            .insert((owner, kind.to_string()), ts);
         Ok(())
     }
 

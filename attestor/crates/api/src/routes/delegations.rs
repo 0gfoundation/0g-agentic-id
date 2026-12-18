@@ -467,17 +467,17 @@ pub(crate) async fn revoke_all(
     }
     if state
         .delegations
-        .last_revoke_sessions_request(owner)
+        .last_revoke_all_request(owner, kind)
         .await?
         .is_some_and(|last| ts <= last)
     {
-        return Err(ApiError::unauthorized(
-            "this revocation request was already accepted; sign a fresh one",
-        ));
+        return Err(ApiError::unauthorized(format!(
+            "this {kind} revocation request was already accepted; sign a fresh one"
+        )));
     }
     state
         .delegations
-        .record_revoke_sessions_request(owner, ts)
+        .record_revoke_all_request(owner, kind, ts)
         .await?;
     let cutoff = now_unix();
     match kind {
@@ -2724,6 +2724,82 @@ mod tests {
         .0;
         freeze_now(0);
         assert_eq!(resp["cutoff"].as_i64().unwrap(), second_ts);
+    }
+
+    #[tokio::test]
+    async fn an_operator_revoke_all_at_the_same_timestamp_as_a_session_revoke_all_is_accepted_and_each_replay_is_refused_by_kind() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let ts = Utc::now().timestamp();
+        freeze_now(ts);
+        let session_msg = format!(
+            "0GDelegationRevokeAll:{}:{:#x}:{:#x}:session:{ts}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
+            owner.address()
+        );
+        let operator_msg = format!(
+            "0GDelegationRevokeAll:{}:{:#x}:{:#x}:operator:{ts}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
+            owner.address()
+        );
+        revoke_all(
+            State(state.clone()),
+            signed_headers(&owner, &session_msg, None),
+            Json(RevokeAllRequest {
+                owner: format!("{:#x}", owner.address()),
+                kind: "session".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let operator_resp = revoke_all(
+            State(state.clone()),
+            signed_headers(&owner, &operator_msg, None),
+            Json(RevokeAllRequest {
+                owner: format!("{:#x}", owner.address()),
+                kind: "operator".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(operator_resp["cutoff"].as_i64().unwrap(), ts);
+        let (_, session_cutoff, operator_cutoff) = delegations.revocations(owner.address(), 0).await.unwrap();
+        assert_eq!(session_cutoff, Some(ts));
+        assert_eq!(operator_cutoff, Some(ts));
+        let session_replay = revoke_all(
+            State(state.clone()),
+            signed_headers(&owner, &session_msg, None),
+            Json(RevokeAllRequest {
+                owner: format!("{:#x}", owner.address()),
+                kind: "session".into(),
+            }),
+        )
+        .await
+        .err()
+        .expect("a replayed session revoke-all is refused");
+        assert_eq!(session_replay.status, axum::http::StatusCode::UNAUTHORIZED);
+        assert!(session_replay.message.contains("session"));
+        let operator_replay = revoke_all(
+            State(state.clone()),
+            signed_headers(&owner, &operator_msg, None),
+            Json(RevokeAllRequest {
+                owner: format!("{:#x}", owner.address()),
+                kind: "operator".into(),
+            }),
+        )
+        .await
+        .err()
+        .expect("a replayed operator revoke-all is refused");
+        assert_eq!(
+            operator_replay.status,
+            axum::http::StatusCode::UNAUTHORIZED
+        );
+        assert!(operator_replay.message.contains("operator"));
+        freeze_now(0);
     }
 
     #[tokio::test]

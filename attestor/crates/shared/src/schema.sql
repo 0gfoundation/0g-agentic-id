@@ -485,6 +485,20 @@ CREATE TABLE IF NOT EXISTS delegation_operator_cutoffs (
 );
 
 CREATE TABLE IF NOT EXISTS delegation_revoke_sessions_watermarks (
-    owner text PRIMARY KEY,
-    request_ts bigint NOT NULL
+    owner text NOT NULL,
+    kind text NOT NULL DEFAULT 'session',
+    request_ts bigint NOT NULL,
+    PRIMARY KEY (owner, kind)
 );
+ALTER TABLE delegation_revoke_sessions_watermarks
+    ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'session';
+ALTER TABLE delegation_revoke_sessions_watermarks
+    DROP CONSTRAINT IF EXISTS delegation_revoke_sessions_watermarks_pkey;
+DO $$
+BEGIN
+    ALTER TABLE delegation_revoke_sessions_watermarks
+        ADD PRIMARY KEY (owner, kind);
+EXCEPTION
+    WHEN duplicate_table THEN NULL;
+END
+$$;

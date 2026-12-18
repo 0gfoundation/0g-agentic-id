@@ -1083,11 +1083,20 @@ mod tests {
             async fn set_operator_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()> {
                 self.inner.set_operator_cutoff(owner, cutoff).await
             }
-            async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>> {
-                self.inner.last_revoke_sessions_request(owner).await
+            async fn last_revoke_all_request(
+                &self,
+                owner: Address,
+                kind: &str,
+            ) -> anyhow::Result<Option<i64>> {
+                self.inner.last_revoke_all_request(owner, kind).await
             }
-            async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()> {
-                self.inner.record_revoke_sessions_request(owner, ts).await
+            async fn record_revoke_all_request(
+                &self,
+                owner: Address,
+                kind: &str,
+                ts: i64,
+            ) -> anyhow::Result<()> {
+                self.inner.record_revoke_all_request(owner, kind, ts).await
             }
             async fn stored_count(&self, owner: Address) -> anyhow::Result<usize> {
                 self.inner.stored_count(owner).await
