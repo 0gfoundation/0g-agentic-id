@@ -415,7 +415,8 @@ async fn the_pinned_no_deployment_refusal_matches_the_register_entry() {
         id: B256::repeat_byte(0x56),
     };
     let err = register(State(state), HeaderMap::new(), Json(RegisterRequest {
-        record: serde_json::to_value(&record).unwrap(),
+        record: serde_json::value::RawValue::from_string(serde_json::to_string(&record).unwrap())
+            .unwrap(),
         signature: format!("0x{}", hex::encode(delegation_sig(&record, &owner, &v))),
     }))
     .await

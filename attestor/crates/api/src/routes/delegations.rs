@@ -45,7 +45,7 @@ pub(crate) fn routes() -> Router<AppState> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegisterRequest {
-    pub record: serde_json::Value,
+    pub record: Box<serde_json::value::RawValue>,
     pub signature: String,
 }
 
@@ -63,8 +63,7 @@ pub(crate) async fn register(
             )));
         }
     }
-    let raw = serde_json::to_vec(&req.record)
-        .map_err(|e| ApiError::bad_request(format!("record: {e}")))?;
+    let raw = req.record.get().as_bytes().to_vec();
     let record = attestor_shared::auth::delegation::DelegationWire::parse_strict(&raw).map_err(|e| {
         ApiError::with_code(
             axum::http::StatusCode::BAD_REQUEST,
@@ -781,7 +780,8 @@ mod tests {
         signature: &[u8],
     ) -> RegisterRequest {
         RegisterRequest {
-            record: serde_json::to_value(record).unwrap(),
+            record: serde_json::value::RawValue::from_string(serde_json::to_string(record).unwrap())
+                .unwrap(),
             signature: format!("0x{}", hex::encode(signature)),
         }
     }
@@ -797,6 +797,38 @@ mod tests {
             Json(register_body(record, signature)),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_record_with_a_repeated_key_is_refused_at_registration() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x24u8; 32],
+        );
+        let sig = delegation_signature(&rec, &owner);
+        let base = serde_json::to_string(&rec).unwrap();
+        let sig_hex = format!("0x{}", hex::encode(sig));
+        let raw = format!(
+            "{{\"record\":{},\"agents\":[]}},\"signature\":\"{}\"}}",
+            base.strip_suffix('}').unwrap(),
+            sig_hex
+        );
+        let req: RegisterRequest = serde_json::from_str(&raw)
+            .expect("the register body deserializes before the strict parse");
+        let err = register(State(state), HeaderMap::new(), Json(req))
+            .await
+            .err()
+            .expect("a repeated key never reaches the store");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
     }
 
     #[tokio::test]
