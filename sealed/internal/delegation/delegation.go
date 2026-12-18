@@ -169,6 +169,11 @@ func refuseDuplicateKeys(raw []byte) error {
 					return errors.New("delegation record: unbalanced JSON")
 				}
 				stack = stack[:len(stack)-1]
+				if len(stack) > 0 {
+					if top := &stack[len(stack)-1]; top.object && !top.expectKey {
+						top.expectKey = true
+					}
+				}
 			}
 		case string:
 			if len(stack) > 0 && stack[len(stack)-1].object {
@@ -180,6 +185,10 @@ func refuseDuplicateKeys(raw []byte) error {
 					top.seen[token] = true
 				}
 				top.expectKey = !top.expectKey
+			}
+		default:
+			if len(stack) > 0 && stack[len(stack)-1].object && !stack[len(stack)-1].expectKey {
+				stack[len(stack)-1].expectKey = true
 			}
 		}
 	}
