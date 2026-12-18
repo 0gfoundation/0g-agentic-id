@@ -283,6 +283,20 @@ func txRecord(out map[string]any) SignRecord {
 // refusedTxRecord describes a transaction a rule refused to sign. It is not
 // signed, and an unsigned legacy transaction carries no chain id, so the
 // chain id is the request's.
+func refusedPersonalRecord(req evmsign.PersonalSignRequest, reason string) SignRecord {
+	rec := personalRecord(req, nil)
+	rec.Result = "refused"
+	rec.Reason = reason
+	return rec
+}
+
+func refusedTypedRecord(td apitypes.TypedData, reason string) SignRecord {
+	rec := typedRecord(td, nil)
+	rec.Result = "refused"
+	rec.Reason = reason
+	return rec
+}
+
 func refusedTxRecord(tx *types.Transaction, chainID, reason string) SignRecord {
 	rec := SignRecord{Kind: "transaction", Result: "refused", Reason: reason}
 	fillTx(&rec, tx)

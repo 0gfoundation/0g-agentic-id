@@ -11,10 +11,6 @@ import (
 	"github.com/ethereum/go-ethereum/signer/core/apitypes"
 )
 
-// The request-authentication message forms (0GSeal…, 0GDelegation…,
-// AgenticID.…) are what the routes that trust agentSeal verify; agentSeal
-// must never produce one itself.
-
 const reservedMessageRefusal = "this message form is reserved for request authentication"
 
 func signRefusal(t *testing.T, code int, body string) {
@@ -43,7 +39,7 @@ func TestSignSocketRefusesRequestAuthenticationMessages(t *testing.T) {
 			}
 		}
 	}
-	for _, msg := range []string{"hello", "sign my note", "ProvisionBooting now"} {
+	for _, msg := range []string{"hello", "sign my note", "the ProvisionBoot era"} {
 		rec := postSock(t, s, "/sign/personal_sign", map[string]string{"message": msg})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%q: status %d: %s", msg, rec.Code, rec.Body)
