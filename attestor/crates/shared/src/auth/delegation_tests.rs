@@ -200,11 +200,26 @@ fn parse_refuses_malformed_records() {
         assert!(DelegationWire::parse_strict(&bad).is_err(), "{bad:?}");
     }
     for case in v["malformed_records"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
         let raw = serde_json::to_vec(&case["record"]).unwrap();
+        let err = DelegationWire::parse_strict(&raw)
+            .err()
+            .unwrap_or_else(|| panic!("{name}: accepted {raw:?}"));
+        let names_the_reason = match name {
+            "agent_id_without_0x" => err.0.contains("bytes of hex"),
+            "owner_without_0x" => err.0.contains("bytes of hex"),
+            "unknown_field" => err.0.contains("unknown field"),
+            "negative_expires_at" => err.0.contains("invalid timestamps"),
+            "timestamps_beyond_the_safe_integer_bound" => {
+                err.0.contains("invalid timestamps") || err.0.contains("expected i64")
+            }
+            "sixty_five_agents" => err.0.contains("at most 64"),
+            "agent_listed_twice" => err.0.contains("listed more than once"),
+            other => panic!("{other}: the test does not name this vector's reason"),
+        };
         assert!(
-            DelegationWire::parse_strict(&raw).is_err(),
-            "{}: accepted {raw:?}",
-            case["name"]
+            names_the_reason,
+            "{name}: the refusal must name its own reason, got {err}"
         );
     }
 }
