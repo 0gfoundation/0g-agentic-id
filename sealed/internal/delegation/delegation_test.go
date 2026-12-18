@@ -389,6 +389,36 @@ func TestParseRefusesRepeatedKeysAfterEveryValueType(t *testing.T) {
 	}
 }
 
+func TestParseRefusesNumbersThatAreNotPlainDecimalIntegers(t *testing.T) {
+	if _, err := Parse(recordsWithNumbers("1766369800", "1765851400")); err != nil {
+		t.Fatalf("plain integers parse: %v", err)
+	}
+	for _, c := range []struct {
+		name     string
+		expires  string
+		issued   string
+	}{
+		{"expires_at with a fraction", "1766369800.0", "1765851400"},
+		{"expires_at with an exponent", "1.7663698e9", "1765851400"},
+		{"expires_at negative zero", "-0", "1765851400"},
+		{"issued_at negative zero", "1766369800", "-0"},
+		{"expires_at plus zero", "+1766369800", "1765851400"},
+		{"expires_at hex", "0x10", "1765851400"},
+	} {
+		raw := recordsWithNumbers(c.expires, c.issued)
+		if _, err := Parse(raw); err == nil {
+			t.Errorf("%s: the parser accepted %s", c.name, raw)
+		}
+	}
+}
+
+func recordsWithNumbers(expiresAt string, issuedAt string) []byte {
+	return []byte(fmt.Sprintf(
+		`{"owner":"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A","holder":"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7","kind":"session","agents":[],"permissions":["status"],"expires_at":%s,"issued_at":%s,"id":"0x1111111111111111111111111111111111111111111111111111111111111101"}`,
+		expiresAt, issuedAt,
+	))
+}
+
 func TestTheCheckIsSplitIntoSignatureAndRules(t *testing.T) {
 	v := loadVectors(t)
 	contract, err := eip712.Address(v.Domain.VerifyingContract)
