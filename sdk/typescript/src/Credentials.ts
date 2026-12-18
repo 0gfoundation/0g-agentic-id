@@ -32,6 +32,14 @@ import type { AttestorClient } from './AttestorClient';
 import { requestSecretEnv } from './legacy/modelKey';
 
 /** EIP-712 domain name and version shared with sealed and the attestor. */
+function refusalCodeOf(text: string): string | undefined {
+  try {
+    const code = (JSON.parse(text) as { error?: { code?: unknown } }).error?.code;
+    return typeof code === 'string' && code.length > 0 ? code : undefined;
+  } catch {
+    return undefined;
+  }
+}
 export const CREDENTIALS_DOMAIN_NAME = 'AgentDNA Credentials';
 export const CREDENTIALS_DOMAIN_VERSION = '1';
 
@@ -580,7 +588,14 @@ export class CredentialsApi {
     const seal = sealId.toLowerCase() as Hash;
     const message = `AgenticID.Credentials.v1:${seal}:${Math.floor(Date.now() / 1000)}:0`;
     const r = await fetch(`${this.attestorUrl()}/credentials?seal_id=${seal}`, { headers: await this.requestHeaders(message), signal: AbortSignal.timeout(10_000) });
-    if (!r.ok) throw new Error(`credentials.get: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`);
+    if (!r.ok) {
+      const refusalText = plainText(await r.text().catch(() => ''));
+      const error: Error & { httpStatus: number; code?: string } = Object.assign(
+        new Error(`credentials.get: HTTP ${r.status} ${refusalText}`),
+        { httpStatus: r.status, ...(refusalCodeOf(refusalText) ? { code: refusalCodeOf(refusalText) } : {}) },
+      );
+      throw error;
+    }
     const body = (await r.json()) as { version: number; owner_epoch: number; document: CredentialDocument | null };
     // A number this client cannot hold exactly could not be kept as the
     // newest seen either.
@@ -1108,7 +1123,14 @@ export class CredentialsApi {
     this.admit('pendingCounts');
     const message = `AgenticID.CredentialsPending.v1:${this.setOwner().toLowerCase()}:${Math.floor(Date.now() / 1000)}`;
     const r = await fetch(`${this.attestorUrl()}/credentials/pending`, { headers: await this.requestHeaders(message), signal: AbortSignal.timeout(10_000) });
-    if (!r.ok) throw new Error(`credentials.pendingCounts: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`);
+    if (!r.ok) {
+      const refusalText = plainText(await r.text().catch(() => ''));
+      const error: Error & { httpStatus: number; code?: string } = Object.assign(
+        new Error(`credentials.pendingCounts: HTTP ${r.status} ${refusalText}`),
+        { httpStatus: r.status, ...(refusalCodeOf(refusalText) ? { code: refusalCodeOf(refusalText) } : {}) },
+      );
+      throw error;
+    }
     return (await r.json()) as Array<{ seal_id: string; agent_id: string | null; pending: number; updated_at: number }>;
   }
 
@@ -1117,7 +1139,14 @@ export class CredentialsApi {
     this.admit('notifyAddress', undefined, 'status');
     const message = `AgenticID.CredentialsNotify.v1:${this.setOwner().toLowerCase()}:${Math.floor(Date.now() / 1000)}`;
     const r = await fetch(`${this.attestorUrl()}/credentials/notify`, { headers: await this.requestHeaders(message), signal: AbortSignal.timeout(10_000) });
-    if (!r.ok) throw new Error(`credentials.notifyAddress: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`);
+    if (!r.ok) {
+      const refusalText = plainText(await r.text().catch(() => ''));
+      const error: Error & { httpStatus: number; code?: string } = Object.assign(
+        new Error(`credentials.notifyAddress: HTTP ${r.status} ${refusalText}`),
+        { httpStatus: r.status, ...(refusalCodeOf(refusalText) ? { code: refusalCodeOf(refusalText) } : {}) },
+      );
+      throw error;
+    }
     return (await r.json()) as { email: string | null; enabled: boolean };
   }
 

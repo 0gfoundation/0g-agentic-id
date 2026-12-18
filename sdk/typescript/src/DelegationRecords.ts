@@ -81,7 +81,7 @@ export async function registerDelegation(attestorUrl: string, record: Delegation
   const text = await res.text().catch(() => '');
   if (!res.ok) {
     const refusal = refusalCodeOf(text);
-    throw Object.assign(new Error(`/delegations failed: HTTP ${res.status} ${text}`), { httpStatus: res.status, httpWhat: '/delegations', httpBody: text, ...(refusal ? { httpErrorCode: refusal } : {}) });
+    throw Object.assign(new Error(`/delegations failed: HTTP ${res.status} ${text}`), { httpStatus: res.status, httpWhat: '/delegations', httpBody: text, ...(refusal ? { code: refusal, httpErrorCode: refusal } : {}) });
   }
   return listedDelegationOf(JSON.parse(text));
 }
