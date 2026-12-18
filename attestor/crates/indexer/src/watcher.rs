@@ -101,6 +101,13 @@ impl MetadataDeadletters for PostgresMetadataDeadletters {
     }
 }
 
+struct EpochTimeRetry {
+    seal_id: SealId,
+    epoch: i64,
+    block: u64,
+    wait_ticks: u32,
+}
+
 pub struct Watcher {
     provider: HttpProvider,
     contract_addr: Address,
@@ -121,6 +128,7 @@ pub struct Watcher {
     metadata_deadletters: Arc<dyn MetadataDeadletters>,
     http: reqwest::Client,
     start_block: Option<u64>,
+    epoch_retries: std::sync::Mutex<Vec<EpochTimeRetry>>,
 }
 
 impl Watcher {
@@ -153,6 +161,7 @@ impl Watcher {
             pool,
             http: reqwest::Client::new(),
             start_block: cfg.indexer_start_block,
+            epoch_retries: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -169,6 +178,7 @@ impl Watcher {
     }
 
     async fn tick(&self) -> anyhow::Result<usize> {
+        self.retry_epoch_time_reads().await;
         let latest = self.provider.get_block_number().await?;
         let horizon = latest.saturating_sub(CONFIRMATIONS);
 
@@ -458,10 +468,43 @@ impl Watcher {
         if let Some((seal_id, epoch)) = advanced {
             match self.block_timestamp(block).await {
                 Ok(ts) => self.credentials.set_epoch_time(seal_id, epoch, ts).await?,
-                Err(_) => {}
+                Err(e) => {
+                    tracing::warn!(seal_id = ?seal_id, epoch, block, error = %e, "transfer block time unreadable; queued for retry");
+                    self.epoch_retries
+                        .lock()
+                        .unwrap()
+                        .push(EpochTimeRetry { seal_id, epoch, block, wait_ticks: 0 });
+                }
             }
         }
         Ok(())
+    }
+
+    async fn retry_epoch_time_reads(&self) {
+        let retries = std::mem::take(&mut *self.epoch_retries.lock().unwrap());
+        let mut kept = Vec::with_capacity(retries.len());
+        for mut r in retries {
+            if r.wait_ticks > 0 {
+                r.wait_ticks -= 1;
+                kept.push(r);
+                continue;
+            }
+            match self.block_timestamp(r.block).await {
+                Ok(ts) => {
+                    if let Err(e) = self.credentials.set_epoch_time(r.seal_id, r.epoch, ts).await {
+                        tracing::warn!(seal_id = ?r.seal_id, epoch = r.epoch, block = r.block, error = %e, "epoch time write failed; retrying with backoff");
+                        r.wait_ticks = 2;
+                        kept.push(r);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(seal_id = ?r.seal_id, epoch = r.epoch, block = r.block, error = %e, "epoch time read failed; retrying with backoff");
+                    r.wait_ticks = r.wait_ticks.max(2).saturating_mul(2);
+                    kept.push(r);
+                }
+            }
+        }
+        *self.epoch_retries.lock().unwrap() = kept;
     }
 
     async fn block_timestamp(&self, block: u64) -> anyhow::Result<i64> {
@@ -957,6 +1000,7 @@ mod tests {
             pool,
             http: reqwest::Client::new(),
             start_block: None,
+            epoch_retries: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -1150,6 +1194,101 @@ mod tests {
             creds.epoch_time(seal_id).await.unwrap(),
             None,
             "the epoch time stays empty and the backfill fills it later"
+        );
+        rpc.await.unwrap();
+    }
+
+    async fn serve_owner_block_read_fails_once(
+        owner: Address,
+    ) -> (HttpProvider, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = match tokio::time::timeout(
+                    Duration::from_secs(1),
+                    listener.accept(),
+                )
+                .await
+                {
+                    Ok(accepted) => accepted.unwrap(),
+                    Err(_) => break,
+                };
+                let mut raw = Vec::new();
+                let response = loop {
+                    let mut b = [0u8; 2048];
+                    let n = stream.read(&mut b).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&b[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if let Ok(request) =
+                            serde_json::from_slice::<serde_json::Value>(&raw[pos + 4..])
+                        {
+                            break match request["method"].as_str().unwrap_or_default() {
+                                "eth_call" => serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":format!("0x{}{}","00".repeat(12),hex::encode(owner))}),
+                                "eth_getBlockByNumber" => {
+                                    if !failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                                        serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":"block archive unavailable"}})
+                                    } else {
+                                        let mut block = alloy::rpc::types::Block::<
+                                            alloy::rpc::types::Transaction,
+                                        >::default();
+                                        block.header.number = 100;
+                                        block.header.timestamp = 1_700_000_000;
+                                        serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":block})
+                                    }
+                                }
+                                method => panic!("unexpected method {method}"),
+                            };
+                        }
+                    }
+                };
+                let body = response.to_string();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+            }
+        });
+        (
+            ProviderBuilder::new().on_http(format!("http://{}", address).parse().unwrap()),
+            task,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_failed_block_time_read_is_retried_on_the_next_tick() {
+        let deployments = Arc::new(InMemoryDeploymentRepo::new());
+        let events = Arc::new(InMemoryEventBus::new());
+        let seal_id = B256::repeat_byte(0xec);
+        let agent_id = U256::from(7u64);
+        let seller = Address::from([0x11; 20]);
+        let buyer = Address::from([0x99; 20]);
+        seed_bound(&deployments, seal_id, agent_id, seller);
+        let jobs = Arc::new(InMemoryJobQueue::new());
+        let (provider, rpc) = serve_owner_block_read_fails_once(buyer).await;
+        let mut w = test_watcher(deployments.clone(), events.clone(), jobs.clone());
+        w.provider = provider;
+        w.on_transfer(
+            AgenticID::Transfer {
+                from: seller,
+                to: buyer,
+                tokenId: agent_id,
+            },
+            100,
+        )
+        .await
+        .expect("an unreadable transfer block time delays nothing");
+        let creds = w.credentials.clone();
+        assert_eq!(
+            creds.epoch_time(seal_id).await.unwrap(),
+            None,
+            "the failed read left the epoch time empty"
+        );
+        w.retry_epoch_time_reads().await;
+        assert_eq!(
+            creds.epoch_time(seal_id).await.unwrap(),
+            Some(1_700_000_000),
+            "the next tick retried the block read and stored the time"
         );
         rpc.await.unwrap();
     }
