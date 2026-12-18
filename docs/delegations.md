@@ -80,7 +80,8 @@ The first failing rule names the refusal: `malformed_record`,
 `session_expires_beyond_seven_days`, `issued_in_future`,
 `owner_not_live_owner`, `issued_before_owner`, `signer_not_holder`, `expired`,
 `revoked`, `missing_permission`. The check is identical in code across the
-three languages, in this order.
+three languages, in this order. The attestor answers a refused record with the
+refusal's name in `error.code`, on every route.
 
 The check has two halves in each implementation. One verifies the signature
 (`malformed_record`, `not_owner_signed`: `verify_delegation_signature` in the

@@ -114,7 +114,7 @@ pub(crate) async fn presented_authorized(
         state.cfg.chain_id,
         state.cfg.agentic_id_addr,
     )
-    .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+    .map_err(|e| delegated_refusal(e.as_str(), format!("delegation: {e}")))?;
     let held = state
         .deployments
         .list_by_owner(presented.record.owner)
@@ -123,10 +123,13 @@ pub(crate) async fn presented_authorized(
         .iter()
         .any(|d| d.agent_seal_addr == presented.record.holder)
     {
-        return Err(ApiError::unauthorized(format!(
-            "delegation: {}",
-            attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal
-        )));
+        return Err(delegated_refusal(
+            attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal.as_str(),
+            format!(
+                "delegation: {}",
+                attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal
+            ),
+        ));
     }
     attestor_shared::auth::delegation::check_delegation_pre_store(
         &presented.record,
@@ -137,7 +140,7 @@ pub(crate) async fn presented_authorized(
         permission.as_str(),
         delegation_now(),
     )
-    .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+    .map_err(|e| delegated_refusal(e.as_str(), format!("delegation: {e}")))?;
     Ok(())
 }
 
@@ -317,9 +320,16 @@ pub(crate) async fn authorize_operator(
     )
     .await
     .map_err(|error| match error {
-        RuntimeAuthorizationError::Denied(error) => ApiError::unauthorized(format!(
-            "signer is not the current owner of this agent, nor its operator holding {permission}: {error}"
-        )),
+        RuntimeAuthorizationError::Denied(error) => {
+            let message = format!(
+                "signer is not the current owner of this agent, nor its operator holding {permission}: {error}"
+            );
+            ApiError::with_code(
+                axum::http::StatusCode::UNAUTHORIZED,
+                delegated_refusal_code(&message),
+                message,
+            )
+        }
         error => runtime_authorization_error(error),
     })
 }
@@ -413,7 +423,12 @@ pub(super) async fn check_sandbox_grant(
 pub(super) fn runtime_authorization_error(error: RuntimeAuthorizationError) -> ApiError {
     match error {
         RuntimeAuthorizationError::Denied(error) => {
-            ApiError::unauthorized(format!("runtime authorization: {error}"))
+            let message = format!("runtime authorization: {error}");
+            ApiError::with_code(
+                axum::http::StatusCode::UNAUTHORIZED,
+                delegated_refusal_code(&message),
+                message,
+            )
         }
         RuntimeAuthorizationError::ChainUnavailable(error) => {
             ApiError::unavailable(format!("runtime owner verification unavailable: {error}"))
@@ -429,6 +444,19 @@ pub(super) fn runtime_authorization_error(error: RuntimeAuthorizationError) -> A
             ApiError::bad_request(error.to_string())
         }
     }
+}
+
+fn delegated_refusal_code(message: &str) -> &'static str {
+    for refusal in attestor_shared::auth::delegation::DelegationRefusal::ALL {
+        if message.contains(&format!("delegation: {refusal}")) {
+            return refusal.as_str();
+        }
+    }
+    "unauthorized"
+}
+
+fn delegated_refusal(code: &'static str, message: String) -> ApiError {
+    ApiError::with_code(axum::http::StatusCode::UNAUTHORIZED, code, message)
 }
 
 pub(super) fn boot_authorization_error(error: RuntimeAuthorizationError) -> ApiError {

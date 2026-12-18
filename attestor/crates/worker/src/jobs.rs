@@ -112,6 +112,7 @@ async fn authorize_lifecycle_job(
         Ok(principal) => (principal, None),
         Err(grant_error) => {
             let mut by_record = None;
+            let mut record_error = None;
             if matches!(
                 permission,
                 LifecyclePermission::Resume | LifecyclePermission::Stop
@@ -119,7 +120,7 @@ async fn authorize_lifecycle_job(
                 if let Some(presented) =
                     session_record_candidates(ctx, &d, envelope, delegation).await?
                 {
-                    if let Ok(principal) = authorize_runtime(
+                    match authorize_runtime(
                         ctx.chain.as_ref(),
                         ctx.crypto.as_ref(),
                         ctx.deployments.as_ref(),
@@ -141,13 +142,14 @@ async fn authorize_lifecycle_job(
                     )
                     .await
                     {
-                        by_record = Some((principal, presented));
+                        Ok(principal) => by_record = Some((principal, presented)),
+                        Err(error) => record_error = Some(error),
                     }
                 }
             }
             match by_record {
                 Some((principal, presented)) => (principal, Some(presented)),
-                None => return Err(grant_error.into()),
+                None => return Err(record_error.unwrap_or(grant_error).into()),
             }
         }
     };
@@ -9203,6 +9205,10 @@ mod tests {
         .await
         .err()
         .expect("agent B's agentSeal cannot stop agent A through the worker");
+        assert!(
+            err.to_string().contains("holder_is_agent_seal"),
+            "the worker names the record's refusal: {err}"
+        );
         assert!(t.sandbox.app_stop_calls.load(Ordering::SeqCst) == 0);
     }
 

@@ -1712,6 +1712,11 @@ mod delegation_tests {
                     assert_eq!(status, StatusCode::OK, "{}", case["name"]);
                 }
                 (Err(err), refusal) => {
+                    assert_eq!(
+                        err.code, refusal,
+                        "{}: the refusal name is the error code: {}",
+                        case["name"], err.message
+                    );
                     assert!(
                         err.message.contains(&format!("delegation: {refusal}")),
                         "{}: {}",
