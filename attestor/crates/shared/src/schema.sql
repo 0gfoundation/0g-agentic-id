@@ -465,6 +465,7 @@ END $$;
 UPDATE delegation_records
    SET holder = '0x0000000000000000000000000000000000000000'
  WHERE holder = '0';
+DELETE FROM delegation_records WHERE owner = '0';
 CREATE INDEX IF NOT EXISTS delegation_records_owner ON delegation_records (owner);
 CREATE INDEX IF NOT EXISTS delegation_records_holder ON delegation_records (holder);
 

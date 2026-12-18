@@ -1477,6 +1477,70 @@ mod tests {
         pool.close().await;
     }
 
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
+    async fn a_database_with_an_owner_zero_tombstone_boots_without_it() {
+        let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
+        let admin = sqlx::PgPool::connect(&url).await.unwrap();
+        let name = format!(
+            "agentdna_deleg_zero_{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        );
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let db_url = format!(
+            "{}/{name}",
+            url.trim_end_matches('/')
+                .rsplit_once('/')
+                .expect("a database in the URL")
+                .0
+        );
+        let pool = sqlx::PgPool::connect(&db_url).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE delegation_records (
+            id bytea NOT NULL,
+            owner text NOT NULL,
+            holder text NOT NULL,
+            kind text NOT NULL,
+            agents text[] NOT NULL DEFAULT '{}',
+            permissions text[] NOT NULL DEFAULT '{}',
+            issued_at bigint NOT NULL,
+            expires_at bigint NOT NULL,
+            signature bytea NOT NULL DEFAULT '\\x',
+            first_seen timestamptz NOT NULL,
+            last_seen timestamptz NOT NULL,
+            revoked boolean NOT NULL DEFAULT false,
+            revoked_at timestamptz
+        );")
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO delegation_records
+                (id, owner, holder, kind, issued_at, expires_at, first_seen, last_seen, revoked, revoked_at)
+             VALUES ($1,'0','0x0000000000000000000000000000000000000000','unknown',0,0,now(),now(),true,now())",
+        )
+        .bind(B256::repeat_byte(0x57).as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+        let booted = crate::repo::connect(&db_url).await.unwrap();
+        let left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM delegation_records WHERE owner = '0'",
+        )
+        .fetch_one(&booted)
+        .await
+        .unwrap();
+        assert_eq!(left, 0, "a tombstone written with owner '0' is gone at boot");
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+    }
+
     #[tokio::test]
     async fn tombstones_at_the_row_cap_are_not_stored() {
         let repo = in_memory();
