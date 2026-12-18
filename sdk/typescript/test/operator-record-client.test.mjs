@@ -289,7 +289,10 @@ test('reset and retry are never allowed under a record: refused before any reque
       ag.agent.reset(SEAL),
       (e) => e.name === 'OwnerWalletRequiredError' && e.code === 'owner_wallet_required' && e.message === "a first start or a recreate is signed by the owner's wallet",
     );
-    await assert.rejects(ag.agent.retry(SEAL), missing('retry', 'retry'));
+    await assert.rejects(
+      ag.agent.retry(SEAL),
+      (e) => e.name === 'OwnerWalletRequiredError' && e.code === 'owner_wallet_required',
+    );
     assert.equal(s.seen.length, before);
   } finally {
     s.server.close();
@@ -519,7 +522,7 @@ test('credentials: no operator record reaches them; every call is refused before
     const ag = agAt(s.port, await issued('operator', TABLE.delegations.operator_allowed));
     const calls = [
       () => ag.credentials.get(SEAL), () => ag.credentials.loaded(SEAL), () => ag.credentials.modelKeys(SEAL), () => ag.credentials.hasModelKey(SEAL, '0g-compute'),
-      () => ag.credentials.pending(SEAL), () => ag.credentials.pendingCounts(), () => ag.credentials.audit(SEAL), () => ag.credentials.notifyAddress(),
+      () => ag.credentials.pending(SEAL), () => ag.credentials.pendingCounts(), () => ag.credentials.audit(SEAL),
       () => ag.credentials.put(SEAL, [], { baseVersion: 0 }), () => ag.credentials.remove(SEAL, 'x'), () => ag.credentials.setAllowReveal(SEAL, 'x', true),
       () => ag.credentials.setModelKey(SEAL, '0g-compute', 'sk-x'), () => ag.credentials.removeModelKey(SEAL, '0g-compute'), () => ag.credentials.setNotifyAddress(null),
       () => ag.credentials.approveOnce(SEAL, `0x${'01'.repeat(32)}`), () => ag.credentials.deny(SEAL, `0x${'01'.repeat(32)}`),

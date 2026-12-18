@@ -458,9 +458,9 @@ export class CredentialsApi {
     return `${this.ctx.chain.id}:${this.ctx.addresses.agenticID.toLowerCase()}:${seal}`;
   }
 
-  private admit(what: string, sealId?: Hash): void {
+  private admit(what: string, sealId?: Hash, permission: Parameters<typeof requireDelegatedPermission>[1] = 'credentials'): void {
     if (sealId !== undefined) requireDelegatedAgent(this.ctx, sealId, `credentials.${what}`);
-    requireDelegatedPermission(this.ctx, 'credentials', `credentials.${what}`);
+    requireDelegatedPermission(this.ctx, permission, `credentials.${what}`);
   }
 
   private requireSetSigner(): { walletClient: WalletClient; account: Account } {
@@ -1114,7 +1114,7 @@ export class CredentialsApi {
 
   /** Where the attestor emails this wallet about pending requests, and whether it sends any. */
   async notifyAddress(): Promise<{ email: string | null; enabled: boolean }> {
-    this.admit('notifyAddress');
+    this.admit('notifyAddress', undefined, 'status');
     const message = `AgenticID.CredentialsNotify.v1:${this.setOwner().toLowerCase()}:${Math.floor(Date.now() / 1000)}`;
     const r = await fetch(`${this.attestorUrl()}/credentials/notify`, { headers: await this.requestHeaders(message), signal: AbortSignal.timeout(10_000) });
     if (!r.ok) throw new Error(`credentials.notifyAddress: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`);

@@ -343,8 +343,13 @@ const SEALED_NEEDS_AGENT =
  * apart (`httpStatus`, `httpWhat`, `httpBody`), so a caller that shows it to
  * a person (the CLI) can say what the server said instead of its raw body.
  */
-function httpRefusal(what: string, status: number, body: string, failed = true): Error & { httpStatus: number; httpWhat: string; httpBody: string } {
-  return Object.assign(new Error(`${what}${failed ? ' failed' : ''}: HTTP ${status} ${body}`), { httpStatus: status, httpWhat: what, httpBody: body });
+function httpRefusal(what: string, status: number, body: string, failed = true): Error & { httpStatus: number; httpWhat: string; httpBody: string; code?: string } {
+  const error = Object.assign(new Error(`${what}${failed ? ' failed' : ''}: HTTP ${status} ${body}`), { httpStatus: status, httpWhat: what, httpBody: body }) as Error & { httpStatus: number; httpWhat: string; httpBody: string; code?: string };
+  try {
+    const parsed = JSON.parse(body) as { error?: { code?: unknown } };
+    if (parsed?.error && typeof parsed.error.code === 'string' && parsed.error.code.length > 0) error.code = parsed.error.code;
+  } catch { /* the attestor's non-JSON refusals keep the plain error */ }
+  return error;
 }
 
 function errMsg(e: unknown): string {
@@ -395,6 +400,9 @@ export class AttestorClient {
   async getEffectiveBalance(): Promise<{
     balanceWei: bigint; reservedWei: bigint; outstandingDebtWei: bigint; pendingSettlementWei: bigint; availableWei: bigint;
   }> {
+    if (holderSigns(this.ctx)) {
+      throw new OwnerWalletRequiredError("the effective balance is the owner wallet's: money never delegates");
+    }
     const cfg = (await this.attestorConfig()) as { sandbox_endpoint?: string };
     if (!cfg.sandbox_endpoint) {
       throw new Error('getEffectiveBalance: this attestor does not advertise sandbox_endpoint');
@@ -1624,9 +1632,8 @@ export class AttestorClient {
     beforeWrite?: () => Promise<void>;
     envelopeTtlSec?: number;
   }): Promise<void> {
-    if (this.ctx.delegation) {
-      requireDelegatedAgent(this.ctx, params.sealId, 'retry');
-      requireDelegatedPermission(this.ctx, 'retry', 'retry');
+    if (this.ctx.delegation && !this.ctx.walletClient) {
+      throw new OwnerWalletRequiredError('retry is owner-only: it re-runs the owner-signed deployment stages');
     }
     const requestKey = carriesRequestKey(params);
     if (params.provider && params.provider !== '0g-compute' && !requestKey && !params.keyInCredentials) {
