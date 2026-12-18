@@ -121,6 +121,8 @@ pub enum RuntimeAuthorizationError {
     ChainUnavailable(#[source] anyhow::Error),
     #[error("runtime authorization storage: {0}")]
     StoreUnavailable(#[source] anyhow::Error),
+    #[error("too_many_records: the owner's delegation rows are at the cap")]
+    TooManyRecords,
 }
 
 impl RuntimeAuthorizationError {
@@ -443,10 +445,18 @@ async fn authorize_runtime_inner(
                     .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
                 anyhow::ensure!(first_use, "record envelope nonce was already used");
             }
-            delegations
+            match delegations
                 .record_seen(record, &presented.signature, chrono::Utc::now())
                 .await
-                .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
+                .map_err(RuntimeAuthorizationError::StoreUnavailable)?
+            {
+                super::delegation_store::RecordInsert::Capped => {
+                    return Err(
+                        RuntimeAuthorizationError::TooManyRecords.into(),
+                    );
+                }
+                _ => {}
+            }
             record_authorized = true;
         } else {
             anyhow::ensure!(

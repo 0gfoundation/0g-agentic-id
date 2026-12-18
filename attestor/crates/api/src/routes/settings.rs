@@ -1533,6 +1533,49 @@ mod delegation_tests {
     }
 
     #[tokio::test]
+    async fn at_the_row_cap_an_unstored_record_settings_read_is_429() {
+        let s = make_setup();
+        let now = Utc::now().timestamp();
+        for n in 0..500u32 {
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            attestor_shared::auth::delegation_store::DelegationRepo::record_seen(
+                s.state.delegations.as_ref(),
+                &DelegationWire {
+                    owner: s.owner.address(),
+                    holder: Address::repeat_byte(2),
+                    kind: "session".into(),
+                    agents: vec![],
+                    permissions: preset(),
+                    expires_at: now + 86_400,
+                    issued_at: now,
+                    id: B256::from(id),
+                },
+                &[1u8; 65],
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        }
+        let holder = holder();
+        let record = record(&s.owner, &holder, "session", vec![], preset());
+        let msg = read_msg(s.seal_id);
+        let headers = auth_and_record(&holder, &msg, &record, &s.owner);
+        let err = handle_get(
+            State(s.state.clone()),
+            Query(ReadParams {
+                seal_id: format!("0x{}", hex::encode(SEAL)),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("a record that cannot be stored must not authorize a read");
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code, "too_many_records");
+    }
+
+    #[tokio::test]
     async fn a_session_record_holder_reads_the_document() {
         let s = make_setup();
         s.repo

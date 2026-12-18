@@ -161,10 +161,16 @@ pub async fn authorize_record(
             |id| id == record.id && revoked,
         )
         .map_err(|r| delegation_denied(r, "delegation"))?;
-        delegations
+        match delegations
             .record_seen(record, &presented.signature, chrono::Utc::now())
             .await
-            .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
+            .map_err(RuntimeAuthorizationError::StoreUnavailable)?
+        {
+            super::delegation_store::RecordInsert::Capped => {
+                return Err(RuntimeAuthorizationError::TooManyRecords.into());
+            }
+            _ => {}
+        }
         Ok(DelegatedSigner {
             holder: record.holder,
             via_record: true,

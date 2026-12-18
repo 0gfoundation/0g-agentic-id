@@ -207,8 +207,11 @@ more than 64 agents or lists one agent twice, and with 403
 owner holds no deployment. The owner's cap counts every stored row — a
 registration, a record first seen on another route, a tombstone — and is
 checked and inserted atomically; at 500 the registration and a tombstone
-answer 429 `too_many_records`, while the other routes still authorize and
-store nothing. Rows whose record expired more than 7 days ago are pruned, so
+answer 429 `too_many_records`, and every other route refuses such a record
+with 429 `too_many_records` as well: a record the attestor has not stored
+cannot act, and every record that ever acted stays stored and revocable.
+Rows whose record expired more than 7 days ago are pruned before every count
+of the cap, so
 the cap counts recent rows; a revoked record that never expires stays.
 
 `POST /delegations/revoke` revokes one id, owner-signed, or signed by that

@@ -982,6 +982,92 @@ mod start_grant_tests {
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 
+    async fn fill_row_cap(state: &crate::state::AppState, owner: alloy::primitives::Address, rows: u32) {
+        let now = Utc::now().timestamp();
+        for n in 0..rows {
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            attestor_shared::auth::delegation_store::DelegationRepo::record_seen(
+                state.delegations.as_ref(),
+                &DelegationWire {
+                    owner,
+                    holder: alloy::primitives::Address::repeat_byte(2),
+                    kind: "session".into(),
+                    agents: vec![],
+                    permissions: SESSION_PRESET.iter().map(|p| p.to_string()).collect(),
+                    expires_at: now + 86_400,
+                    issued_at: now,
+                    id: alloy::primitives::B256::from(id),
+                },
+                &[1u8; 65],
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn at_the_row_cap_an_unstored_record_start_is_429_and_queues_nothing() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        fill_row_cap(&s.state, owner.address(), 500).await;
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "cap-unstored-nonce",
+        );
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a record that cannot be stored must not authorize a start");
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code, "too_many_records");
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn at_the_row_cap_a_stored_record_start_is_202() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        fill_row_cap(&s.state, owner.address(), 499).await;
+        let rec = record(owner.address(), holder.address());
+        attestor_shared::auth::delegation_store::DelegationRepo::record_seen(
+            s.state.delegations.as_ref(),
+            &rec,
+            &[1u8; 65],
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "cap-stored-nonce",
+        );
+        req.owner = owner.address();
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .expect("a record already stored honors its authority at the cap");
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
     #[tokio::test]
     async fn a_session_record_start_with_the_grant_is_202() {
         let base = make_setup();

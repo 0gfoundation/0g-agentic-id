@@ -1019,6 +1019,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stored_record_at_the_row_cap_is_revocable() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let now = Utc::now().timestamp();
+        for n in 0..MAX_DELEGATION_RECORDS - 1 {
+            let row = record(
+                &owner,
+                &holder,
+                "session",
+                vec!["status".into()],
+                now,
+                [(n % 256) as u8; 32],
+            );
+            let mut id = row.id;
+            id[0] = (n >> 8) as u8;
+            id[1] = (n & 0xff) as u8;
+            let row = DelegationWire { id, ..row };
+            delegations
+                .record_seen(&row, &delegation_signature(&row, &owner), Utc::now())
+                .await
+                .unwrap();
+        }
+        let rec = DelegationWire {
+            agents: vec![format!("{:#x}", SealId::repeat_byte(1))],
+            ..record(
+                &owner,
+                &holder,
+                "operator",
+                vec!["status".into()],
+                now,
+                [0x61u8; 32],
+            )
+        };
+        delegations
+            .record_seen(&rec, &delegation_signature(&rec, &owner), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            delegations
+                .list_by_owner(rec.owner)
+                .await
+                .unwrap()
+                .len(),
+            MAX_DELEGATION_RECORDS
+        );
+        let msg = format!(
+            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            owner.address(),
+            rec.id,
+            Utc::now().timestamp()
+        );
+        revoke(
+            State(state),
+            signed_headers(&owner, &msg, None),
+            Json(RevokeRequest {
+                owner: format!("{:#x}", owner.address()),
+                id: format!("{:#x}", rec.id),
+            }),
+        )
+        .await
+        .expect("revoking a stored record at the cap stores no new row");
+        assert!(
+            delegations
+                .get(rec.owner, rec.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked
+        );
+    }
+
+    #[tokio::test]
     async fn the_501st_active_record_is_refused_with_429_too_many_records() {
         let delegations = in_memory();
         let state = state_with_owner(delegations.clone(), owner_fixture());

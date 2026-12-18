@@ -268,6 +268,10 @@ pub(super) fn runtime_authorization_error(error: RuntimeAuthorizationError) -> A
         RuntimeAuthorizationError::StoreUnavailable(error) => {
             ApiError::internal(format!("runtime authorization storage: {error}"))
         }
+        RuntimeAuthorizationError::TooManyRecords => ApiError::too_many(
+            "too_many_records",
+            "the owner's delegation rows are at the cap; this record was never stored and cannot act",
+        ),
     }
 }
 
