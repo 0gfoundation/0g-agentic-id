@@ -70,7 +70,7 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 `agent_out_of_scope`、`unknown_permission`、`outside_session_preset`、
 `outside_operator_set`、`session_expires_beyond_seven_days`、`issued_in_future`、
 `owner_not_live_owner`、`issued_before_owner`、`signer_not_holder`、`expired`、
-`revoked`、`missing_permission`。三种语言的校验按
+`revoked`、`missing_permission`、`session_record_required`。三种语言的校验按
 同一顺序实现。
 
 校验分两半实现。一半验签名（`malformed_record`、`not_owner_signed`：attestor 与
@@ -157,13 +157,15 @@ envelope，从不查询这项授权。attestor 以自身 app 身份签名的每�
 资金与所有权从不接受记录：`POST /deploy`、`POST /clone`、`PUT /operator`、
 `POST /credentials/notify`、`POST /retry` 以及所有 AgenticID 合约调用都忽略
 委托头。记录的持有者只能签 `POST /start`（恢复）与 `POST /stop`；创建、重建
-与重试算力仍由属主亲签（或按 v0.6.2 由 v1 操作者的 envelope）。
+与重试算力仍由属主亲签；`POST /retry` 仅接受属主自己的信封。
 
 attestor 记住它接受的每个记录（owner、holder、kind、agents、permissions、
 `issued_at`、`expires_at`、`id`、首见与末见时间、其签名），撤销状态与其余
 attestor 状态一样存在自己的表里。`last_seen` 每条记录至多每五分钟移动一次。
 列表路由按 indexer 保持为最新的属主与易主时间判定各行——不逐行读链；而动作路由
-（start、stop、settings、凭证写入）仍从链上读取当前属主。`GET /delegations?owner=0x…`
+（start、stop、settings、凭证写入）仍从链上读取当前属主。属主路径上的
+`GET /credentials/pending` 同样读取 indexer 的属主，因此在 indexer 观察到出售
+之前的几秒里，卖家仍会看到已售 agent 的待处理数量。`GET /delegations?owner=0x…`
 列出它们及状态（`active`、`expired`、`revoked`），属主签名或由含 `status` 的
 `session` 记录持有者签名。
 
@@ -175,7 +177,7 @@ session 预设、`operator_allowed`、session 七天上限、`issued_at` 最多
 `now + 300`），且该属主是每个所列 agent 的在链属主——对不带 `agents` 的
 `session` 记录则是至少拥有一个部署，即被接受。答复是存储后的行，与
 `GET /delegations` 的一行完全一致；再次注册同一 `id` 答复同一行。持有
-500 条既未过期也未撤销记录的属主得到 429 `too_many_records`。
+存储行数到达 500 的属主得到 429 `too_many_records`。
 
 注册拒绝：已过期的记录一律 400；
 不带 `agents` 的 `session` 记录且其属主没有部署时为 403
@@ -196,13 +198,15 @@ session 预设、`operator_allowed`、session 七天上限、`issued_at` 最多
 `POST /delegations/revoke-all` 仅属主签名（`{"owner", "kind"}`，`kind` 为
 `session` 或 `operator`），按 id 撤销 attestor 见过的该属主该类别的每一条
 记录，并以截断点拒绝该属主在调用时刻之前签发的一切该类别记录，无论是否
-见过；其时间戳必须严格晚于该属主上一次被接受的 `revoke-all`
-请求的时间戳（同样跨重启保存），截获的请求因此无法重放来再次登出属主。
+见过；其时间戳必须严格晚于该属主同类别的上一次被接受的 `revoke-all`
+请求的时间戳（截断点按属主与类别各自保存，同样跨重启保存），截获的请求因此无法
+重放来再次登出属主，重放的答复指名其类别。
 `GET /delegations/revoked?owner=&since=`
 返回撤销的 id、`session_cutoff` 与 `operator_cutoff`（该类别的 `revoke-all`
-未被接受前各自为 null）和 `as_of`（attestor 读取它们时的时钟），供心跳拉取；
-下一次拉取从 `as_of` 减 60 秒开始，答复在路上时写入的撤销不会漏掉。撤销与截断点在
-重启后仍然生效。
+未被接受前各自为 null）和 `as_of`（attestor 读取它们时的时钟），供 sealed 的
+拉取，每 60 秒一次；下一次拉取从 `as_of` 减 60 秒开始，答复在路上时写入的撤销
+不会漏掉。sealed 上一次成功拉取超过 5 分钟时一律答复 503
+`revocations_stale`，拒绝一切记录。撤销与截断点在重启后仍然生效。
 
 消息为 EIP-191，300 秒窗口：`0GDelegations:<chainId>:<contract>:<owner>:<ts>`
 （列表）、`0GDelegationRevoke:<chainId>:<contract>:<owner>:<id>:<ts>`（撤销
@@ -214,9 +218,14 @@ id，`<contract>` 是 attestor 所服务的 AgenticID 地址（小写）；点�
 
 `POST /provision` 在启动答复中附带第二个属主事实：`owner_since`，
 即当前属主获得该 agent 的 unix 时间，从未易主时为 0，当前读不到转账区块时
-为 null——null 本身不拒绝任何记录。sealed 不再只靠 provision 读取，而是在每次
-撤销拉取时刷新：`GET /delegations/revoked` 接受可选的 `seal=<sealId>`，带上它
-时答复携带该 agent 的 `owner_since`（从未易主为 0，当前读不到为 null）。
+为 null。sealed 不再只靠 provision 读取，而是在每次撤销拉取时刷新：
+`GET /delegations/revoked` 接受可选的 `seal=<sealId>`，带上它时答复携带该
+agent 的 `owner_since`（从未易主为 0，当前读不到为 null）。`owner_since`
+为 null 期间，sealed 拒绝该 agent 的一切记录，以绝不用上一任属主签发的记录。
+
+已知限制（有意保留）：签发时间被签名人填到未来的记录在那一刻到来之前被拒绝
+（`issued_in_future`），更早的 `revoke-all` 不会终结它——截断点只对调用者声明的
+时刻负责，而它可以早于一条填到未来的记录。按 id 撤销那条记录即可终结它。
 
 ## 浏览器来源（CORS）
 

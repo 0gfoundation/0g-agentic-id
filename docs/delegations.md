@@ -79,7 +79,8 @@ The first failing rule names the refusal: `malformed_record`,
 `outside_session_preset`, `outside_operator_set`,
 `session_expires_beyond_seven_days`, `issued_in_future`,
 `owner_not_live_owner`, `issued_before_owner`, `signer_not_holder`, `expired`,
-`revoked`, `missing_permission`. The check is identical in code across the
+`revoked`, `missing_permission`, `session_record_required`. The check is
+identical in code across the
 three languages, in this order. The attestor answers a refused record with the
 refusal's name in `error.code`, on every route.
 
@@ -184,8 +185,8 @@ Money and ownership never accept a record: `POST /deploy`, `POST /clone`,
 `PUT /operator`, `POST /credentials/notify`, `POST /retry` and every
 AgenticID contract call ignore the delegation headers. A record's holder
 signs only `POST /start` (resume) and `POST /stop`; create, recreate and
-retry provisioning stay with the owner's own signature (or the v1
-operator's envelope, as in v0.6.2).
+retry provisioning stay with the owner's own signature; `POST /retry` is
+owner-only and accepts no other signer's envelope.
 
 The attestor remembers every record it accepts (owner, holder, kind, agents,
 permissions, `issued_at`, `expires_at`, `id`, first and last seen, its
@@ -194,6 +195,9 @@ signature) and revocations in its own tables, like the rest of its state.
 routes judge rows by the owner and ownership time the indexer keeps current —
 no per-row chain read — while the action routes (start, stop, settings,
 credentials writes) still read the live owner from the chain.
+`GET /credentials/pending` on the owner path reads that indexed owner the
+same way, so for the seconds until the indexer observes a sale a seller still
+sees a sold agent's pending counts.
 `GET /delegations?owner=0x…` lists them with their state (`active`,
 `expired`, `revoked`), owner-signed or signed by the holder of a `session`
 record listing `status`.
@@ -236,15 +240,18 @@ records the attestor has seen.
 `session` or `operator`) and revokes by id every stored record of that kind of
 that owner the attestor has seen, beside the cutoff that refuses every record of
 that kind issued before the call, seen or not; its timestamp must be strictly
-later than the last `revoke-all` request accepted for that owner (also kept
-across a restart), so a captured request cannot be replayed to sign the owner
-out again.
+later than the last `revoke-all` request accepted for that owner and kind
+(the watermark is kept per owner and per kind, across a restart), so a
+captured request cannot be replayed to sign the owner out again, and a replay
+names its kind.
 `GET /delegations/revoked?owner=&since=` returns the revoked ids,
 `session_cutoff` and `operator_cutoff` (each null until that kind's
 `revoke-all` is accepted) and `as_of` (the attestor's clock when it read them)
-for the heartbeat pull; the next pull asks from `as_of` minus 60 seconds, so a
-revocation written while the answer travels is not missed. Revocations and
-the cutoffs survive a restart.
+for sealed's pull, which it repeats every 60 seconds; the next pull asks from
+`as_of` minus 60 seconds, so a revocation written while the answer travels is
+not missed. Sealed answers 503 `revocations_stale` — and refuses every record —
+when its last successful pull is older than 5 minutes. Revocations and the
+cutoffs survive a restart.
 
 The messages are EIP-191 with a 300-second window: 
 `0GDelegations:<chainId>:<contract>:<owner>:<ts>` (listing),
@@ -263,7 +270,14 @@ never itself refuses a record. Sealed refreshes it from every revocation
 pull instead: `GET /delegations/revoked` takes an optional
 `seal=<sealId>`, and with it the answer carries that agent's
 `owner_since` (0 when the agent never changed hands, null when it cannot be
-read now).
+read now). While `owner_since` is null, sealed refuses every record for that
+agent rather than risk one issued under a previous owner.
+
+Known limit, deliberate: a record its signer dated in the future is refused
+(`issued_in_future`) until that date arrives, and a `revoke-all` signed
+earlier does not end it — the cutoff keeps what the caller claims about the
+`revoke-all` moment, which can predate a future-dated record. Revoking it by
+id does end it.
 
 ## Browser origins (CORS)
 

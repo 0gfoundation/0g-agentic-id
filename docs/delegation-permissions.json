@@ -101,6 +101,7 @@
     "POST /start": "start",
     "POST /stop": "stop",
     "GET /settings": "settings",
+    "GET /delegations": "status",
     "POST /settings": "settings",
     "GET /credentials": "credentials",
     "POST /credentials": "credentials",
