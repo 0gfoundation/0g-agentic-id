@@ -1475,27 +1475,38 @@ func startAgent(
 	if lr != nil {
 		onBeat = lr.recheck
 	}
-	delegBeat := func(ctx context.Context) {
-		sealedProxy.RefreshDelegationState(ctx, cfg.AttestorURL)
-	}
-	go delegBeat(watchCtx)
-	go runHeartbeat(watchCtx, cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding, onBeat, delegBeat)
+	go runRevocationPuller(watchCtx, revocationPullInterval, cfg.AttestorURL, sealedProxy)
+	go runHeartbeat(watchCtx, cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding, onBeat)
 
 	return nil
+}
+
+const revocationPullInterval = 60 * time.Second
+
+func runRevocationPuller(ctx context.Context, interval time.Duration, attestorURL string, sealedProxy *proxy.Server) {
+	pull := func() {
+		sealedProxy.RefreshDelegationState(ctx, attestorURL)
+	}
+	pull()
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pull()
+		}
+	}
 }
 
 // runHeartbeat re-reports the current runtime status every
 // heartbeatInterval. Stops when ctx is cancelled. Failures inside
 // report.Status are already logged by that package, so we don't
 // decorate them here.
-//
-// Previously this hard-coded "running", which silently overwrote any
-// "error" state handleDrift had reported. It now reads currentStatus
-// so a heartbeat keeps confirming the *actual* level (running,
-// warning, or error) and never clobbers a real failure.
 const heartbeatInterval = 5 * time.Minute
 
-func runHeartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding, onBeat func(), delegBeat func(context.Context)) {
+func runHeartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding, onBeat func()) {
 	t := time.NewTicker(heartbeatInterval)
 	defer t.Stop()
 	for {
@@ -1503,21 +1514,19 @@ func runHeartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte,
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			heartbeat(ctx, attestorURL, agentSealPriv, sealID, binding, onBeat, delegBeat)
+			heartbeat(ctx, attestorURL, agentSealPriv, sealID, binding, onBeat)
 		}
 	}
 }
 
-func heartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding, onBeat func(), delegBeat func(context.Context)) {
+func heartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding, onBeat func()) {
 	level, msg := currentStatus.Get()
 	report.Status(attestorURL, agentSealPriv, sealID, level, msg, binding)
-	if delegBeat != nil {
-		delegBeat(ctx)
-	}
 	if onBeat != nil {
 		go onBeat()
 	}
 }
+
 
 // handleDrift is the watcher's per-tick callback. Fires only on ticks
 // where at least one role's disk hash differs from chainSnapshot.

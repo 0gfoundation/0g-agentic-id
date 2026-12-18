@@ -99,7 +99,7 @@ func TestRevokedBearerDroppedOnMint(t *testing.T) {
 	s.revocations.pulled(time.Now())
 	first := mintedBearer(t, k, s, sealID)
 
-	if err := s.revocations.merge([]string{k.recordID}, 0, time.Now().Unix()); err != nil {
+	if err := s.revocations.merge([]string{k.recordID}, 0, 0, time.Now().Unix()); err != nil {
 		t.Fatalf("merge: %v", err)
 	}
 	k.recordID = "0x" + strings.Repeat("dd", 32)

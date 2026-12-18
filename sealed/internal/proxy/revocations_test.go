@@ -27,7 +27,7 @@ func TestRevocationStatePersistedAcrossRestart(t *testing.T) {
 	if rs.blocked("0x"+"c0", "session", 1) {
 		t.Fatalf("nothing fetched yet blocks nothing")
 	}
-	if err := rs.merge([]string{"0x" + strings.Repeat("c0", 32)}, 1700000000, 1700000100); err != nil {
+	if err := rs.merge([]string{"0x" + strings.Repeat("c0", 32)}, 1700000000, 0, 1700000100); err != nil {
 		t.Fatalf("merge: %v", err)
 	}
 
@@ -59,7 +59,7 @@ func TestDelegationRevokedIdRefusedAfterFetch(t *testing.T) {
 		t.Fatalf("the record is not revoked yet: HTTP %d: %s", w.Code, w.Body.String())
 	}
 
-	if err := s.revocations.merge([]string{k.recordID}, 0, time.Now().Unix()); err != nil {
+	if err := s.revocations.merge([]string{k.recordID}, 0, 0, time.Now().Unix()); err != nil {
 		t.Fatalf("merge: %v", err)
 	}
 	w = httptest.NewRecorder()
@@ -78,7 +78,7 @@ func TestDelegationSessionCutoffRefusesOlderRecords(t *testing.T) {
 	s.revocations = newRevocationState("")
 	s.revocations.pulled(time.Now())
 	cutoff := time.Now().Unix() - 1800
-	if err := s.revocations.merge(nil, cutoff, time.Now().Unix()); err != nil {
+	if err := s.revocations.merge(nil, cutoff, 0, time.Now().Unix()); err != nil {
 		t.Fatalf("merge: %v", err)
 	}
 	r := k.delegationRequest("0GSealLog", sealID, holderSigner(k.holderKey))
@@ -112,7 +112,7 @@ func TestDelegationBearerStopsAfterRevocation(t *testing.T) {
 	if !s.translateBearer(r) {
 		t.Fatalf("the bearer must work before the revocation")
 	}
-	if err := s.revocations.merge([]string{k.recordID}, 0, time.Now().Unix()); err != nil {
+	if err := s.revocations.merge([]string{k.recordID}, 0, 0, time.Now().Unix()); err != nil {
 		t.Fatalf("merge: %v", err)
 	}
 	r2 := httptest.NewRequest(http.MethodGet, "/v1/x", nil)

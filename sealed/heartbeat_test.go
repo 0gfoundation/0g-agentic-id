@@ -57,8 +57,7 @@ func TestHeartbeatRunsWhileARevocationPullHangs(t *testing.T) {
 	beating := make(chan struct{})
 	go func() {
 		defer close(beating)
-		heartbeat(context.Background(), hanging.URL, nil, sealID, nil, func() { close(beat) },
-			func(ctx context.Context) { s.RefreshDelegationState(ctx, hanging.URL) })
+		heartbeat(context.Background(), hanging.URL, nil, sealID, nil, func() { close(beat) })
 	}()
 	select {
 	case <-beat:
@@ -69,6 +68,6 @@ func TestHeartbeatRunsWhileARevocationPullHangs(t *testing.T) {
 	<-pulling
 	<-beating
 	if got := pulls.Load(); got != 1 {
-		t.Fatalf("%d pulls reached the attestor, want the one in flight: the beat skips its pull while one runs", got)
+		t.Fatalf("%d pulls reached the attestor, want the one in flight: a beat never pulls", got)
 	}
 }

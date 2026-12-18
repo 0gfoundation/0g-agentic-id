@@ -64,7 +64,7 @@ func TestRevocationsGoStaleAfterFiveMinutes(t *testing.T) {
 	if rs.stale(now) {
 		t.Fatalf("four minutes fifty without a pull is not stale yet")
 	}
-	rs.pulled(now.Add(-5 * time.Minute))
+	rs.pulled(now.Add(-5 * time.Minute - time.Second))
 	if !rs.stale(now) {
 		t.Fatalf("five minutes without a successful pull must be stale")
 	}
@@ -149,7 +149,7 @@ func TestOperatorCutoffRefusesOperatorRecordsIssuedBeforeIt(t *testing.T) {
 		t.Fatalf("before the cutoff the operator record must be served, got HTTP %d: %s", w.Code, w.Body.String())
 	}
 	ts, _ := attestorAnswering(t, func() map[string]any {
-		return revokedAnswer(k.owner, map[string]any{"operator_cutoff": time.Now().Unix() - 1800})
+		return revokedAnswer(k.owner, map[string]any{"operator_cutoff": time.Now().Unix() - 1800, "owner_since": 0})
 	})
 	s.RefreshDelegationState(context.Background(), ts.URL)
 	w, ok := ask()

@@ -38,7 +38,7 @@ func newPullTestServer(t *testing.T) (*proxy.Server, *pullTestServer) {
 	s := proxy.New(ag, "")
 	s.SetDelegationState(filepath.Join(t.TempDir(), "delegation-revocations.json"))
 	p := &pullTestServer{}
-	p.answer = func(http.ResponseWriter) {}
+	p.answer = func(w http.ResponseWriter) { _, _ = w.Write([]byte(`{}`)) }
 	p.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/delegations/revoked" {
 			http.NotFound(w, r)
@@ -91,9 +91,9 @@ func TestRunRevocationPullerKeepsOnePullInFlight(t *testing.T) {
 		t.Fatal("the puller never reached the attestor")
 	}
 	time.Sleep(150 * time.Millisecond)
-	close(hold)
-	time.Sleep(100 * time.Millisecond)
 	if got := p.pulls.Load(); got != 1 {
+		close(hold)
 		t.Fatalf("%d pulls reached the attestor while one hung, want the one in flight", got)
 	}
+	close(hold)
 }

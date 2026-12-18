@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,7 +21,7 @@ import (
 
 const delegationRevocationAnswer = 1 << 20
 
-const revocationsMaxAge = 10 * time.Minute
+const revocationsMaxAge = 5 * time.Minute
 
 const revocationOverlap = 60
 
@@ -32,6 +33,7 @@ type revocationState struct {
 	mu     sync.Mutex
 	ids    map[string]bool
 	cutoff int64
+	op     int64
 	since  int64
 	file   string
 	lastOK time.Time
@@ -50,9 +52,10 @@ func newRevocationState(file string) *revocationState {
 		return rs
 	}
 	var doc struct {
-		RevokedIDs    []string `json:"revoked_ids"`
-		SessionCutoff int64    `json:"session_cutoff"`
-		FetchedAt     int64    `json:"fetched_at"`
+		RevokedIDs     []string `json:"revoked_ids"`
+		SessionCutoff  int64    `json:"session_cutoff"`
+		OperatorCutoff int64    `json:"operator_cutoff"`
+		FetchedAt      int64    `json:"fetched_at"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		logger.Logf("revocations: stored state does not parse (%v); starting empty", err)
@@ -62,6 +65,7 @@ func newRevocationState(file string) *revocationState {
 		rs.ids[normalizeRevokedID(id)] = true
 	}
 	rs.cutoff = doc.SessionCutoff
+	rs.op = doc.OperatorCutoff
 	rs.since = doc.FetchedAt
 	return rs
 }
@@ -74,7 +78,7 @@ func normalizeRevokedID(id string) string {
 	return id
 }
 
-func (rs *revocationState) merge(ids []string, cutoff, nextSince int64) error {
+func (rs *revocationState) merge(ids []string, sessionCutoff, operatorCutoff, nextSince int64) error {
 	if rs == nil {
 		return nil
 	}
@@ -82,8 +86,11 @@ func (rs *revocationState) merge(ids []string, cutoff, nextSince int64) error {
 	for _, id := range ids {
 		rs.ids[normalizeRevokedID(id)] = true
 	}
-	if cutoff > rs.cutoff {
-		rs.cutoff = cutoff
+	if sessionCutoff > rs.cutoff {
+		rs.cutoff = sessionCutoff
+	}
+	if operatorCutoff > rs.op {
+		rs.op = operatorCutoff
 	}
 	rs.since = nextSince
 	out := rs.snapshotLocked()
@@ -101,13 +108,14 @@ func (rs *revocationState) stale(now time.Time) bool {
 }
 
 type revocationDoc struct {
-	RevokedIDs    []string `json:"revoked_ids"`
-	SessionCutoff int64    `json:"session_cutoff"`
-	FetchedAt     int64    `json:"fetched_at"`
+	RevokedIDs     []string `json:"revoked_ids"`
+	SessionCutoff  int64    `json:"session_cutoff"`
+	OperatorCutoff int64    `json:"operator_cutoff"`
+	FetchedAt      int64    `json:"fetched_at"`
 }
 
 func (rs *revocationState) snapshotLocked() revocationDoc {
-	doc := revocationDoc{RevokedIDs: make([]string, 0, len(rs.ids)), SessionCutoff: rs.cutoff, FetchedAt: rs.since}
+	doc := revocationDoc{RevokedIDs: make([]string, 0, len(rs.ids)), SessionCutoff: rs.cutoff, OperatorCutoff: rs.op, FetchedAt: rs.since}
 	for id := range rs.ids {
 		doc.RevokedIDs = append(doc.RevokedIDs, id)
 	}
@@ -142,7 +150,10 @@ func (rs *revocationState) blocked(id, kind string, issuedAt int64) bool {
 	if rs.ids[normalizeRevokedID(id)] {
 		return true
 	}
-	return kind == delegation.KindSession && rs.cutoff != 0 && issuedAt < rs.cutoff
+	if kind == delegation.KindSession && rs.cutoff != 0 && issuedAt < rs.cutoff {
+		return true
+	}
+	return kind == delegation.KindOperator && rs.op != 0 && issuedAt < rs.op
 }
 
 func (rs *revocationState) lastFetch() int64 {
@@ -189,14 +200,14 @@ func (s *Server) RefreshDelegationState(ctx context.Context, attestorURL string)
 	if rs == nil {
 		return
 	}
-	_, _, _, cached, _ := s.agent.Snapshot()
+	_, _, sealID, cached, _ := s.agent.Snapshot()
 	owner, known := s.resolveOwner(ctx, cached)
 	if !known {
 		return
 	}
 	since := rs.lastFetch()
 	started := time.Now()
-	url := fmt.Sprintf("%s/delegations/revoked?owner=%s&since=%d", strings.TrimRight(attestorURL, "/"), owner, since)
+	url := fmt.Sprintf("%s/delegations/revoked?owner=%s&seal=0x%s&since=%d", strings.TrimRight(attestorURL, "/"), owner, sealID, since)
 	ctx, cancel := context.WithTimeout(ctx, delegationPullTimeout)
 	defer cancel()
 	raw, err := attestorGet(ctx, attestorURL, url, delegationRevocationAnswer)
@@ -205,9 +216,11 @@ func (s *Server) RefreshDelegationState(ctx context.Context, attestorURL string)
 		return
 	}
 	var answer struct {
-		RevokedIDs    []string `json:"revoked"`
-		SessionCutoff int64    `json:"session_cutoff"`
-		AsOf          *int64   `json:"as_of"`
+		RevokedIDs     []string `json:"revoked"`
+		SessionCutoff  int64    `json:"session_cutoff"`
+		OperatorCutoff int64    `json:"operator_cutoff"`
+		OwnerSince     *int64   `json:"owner_since"`
+		AsOf           *int64   `json:"as_of"`
 	}
 	if err := json.Unmarshal(raw, &answer); err != nil {
 		logger.Logf("revocations: answer does not parse: %v", err)
@@ -218,12 +231,25 @@ func (s *Server) RefreshDelegationState(ctx context.Context, attestorURL string)
 		asOf = *answer.AsOf
 	}
 	next := max(asOf-revocationOverlap, 0)
-	if err := rs.merge(answer.RevokedIDs, answer.SessionCutoff, next); err != nil {
+	if err := rs.merge(answer.RevokedIDs, answer.SessionCutoff, answer.OperatorCutoff, next); err != nil {
 		logger.Logf("revocations: persist failed: %v", err)
+	}
+	if answer.OwnerSince != nil {
+		s.SetOwnerSince(*answer.OwnerSince, true)
+	} else {
+		s.SetOwnerSince(0, false)
 	}
 	rs.pulled(time.Now())
 	s.endDelegationHolds()
-	logger.Logf("revocations: %d revoked id(s), session cutoff %d, next pull since %d", len(answer.RevokedIDs), answer.SessionCutoff, next)
+	logger.Logf("revocations: %d revoked id(s), session cutoff %d, operator cutoff %d, owner since %s, next pull since %d",
+		len(answer.RevokedIDs), answer.SessionCutoff, answer.OperatorCutoff, ownerSinceShape(answer.OwnerSince), next)
+}
+
+func ownerSinceShape(since *int64) string {
+	if since == nil {
+		return "unknown"
+	}
+	return strconv.FormatInt(*since, 10)
 }
 
 func (s *Server) delegationsStale() bool {

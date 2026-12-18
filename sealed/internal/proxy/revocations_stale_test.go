@@ -43,7 +43,7 @@ func countingAttestor(t *testing.T) (*httptest.Server, func() int32) {
 			return
 		}
 		pulls.Add(1)
-		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": []string{}, "session_cutoff": 0, "as_of": time.Now().Unix()})
+		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": []string{}, "session_cutoff": 0, "operator_cutoff": nil, "owner_since": 0, "as_of": time.Now().Unix()})
 	}))
 	t.Cleanup(ts.Close)
 	t.Setenv("ATTESTOR_ALLOW_UNPINNED_DEV", "true")
@@ -78,12 +78,12 @@ func TestDelegationRefusedWhileRevocationsAreStale(t *testing.T) {
 	s.SetDelegationState(filepath.Join(t.TempDir(), "delegation-revocations.json"))
 	w, ok := record()
 	stale(w, ok, "no pull since boot")
-	revocationsAt(s, time.Now().Add(-11*time.Minute))
+	revocationsAt(s, time.Now().Add(-6*time.Minute))
 	w, ok = record()
-	stale(w, ok, "last pull 11 minutes ago")
-	revocationsAt(s, time.Now().Add(-9*time.Minute))
+	stale(w, ok, "last pull 6 minutes ago")
+	revocationsAt(s, time.Now().Add(-4*time.Minute))
 	if w, ok = record(); !ok {
-		t.Fatalf("a pull 9 minutes old is fresh enough, got HTTP %d: %s", w.Code, w.Body.String())
+		t.Fatalf("a pull 4 minutes old is fresh enough, got HTTP %d: %s", w.Code, w.Body.String())
 	}
 
 	ownerSign := holderSigner(k.ownerKey)
@@ -98,7 +98,7 @@ func TestDelegationRefusedWhileRevocationsAreStale(t *testing.T) {
 	}
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": []string{}, "session_cutoff": 0, "as_of": time.Now().Unix()})
+		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": []string{}, "session_cutoff": 0, "operator_cutoff": nil, "owner_since": 0, "as_of": time.Now().Unix()})
 	}))
 	t.Cleanup(ts.Close)
 	t.Setenv("ATTESTOR_ALLOW_UNPINNED_DEV", "true")
@@ -363,7 +363,7 @@ func TestRevocationPullTakesTheOwnerFromTheLiveResolver(t *testing.T) {
 			return
 		}
 		asked = r.URL.Query().Get("owner")
-		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": []string{}, "session_cutoff": 0, "as_of": time.Now().Unix()})
+		_ = json.NewEncoder(w).Encode(map[string]any{"revoked": []string{}, "session_cutoff": 0, "operator_cutoff": nil, "owner_since": k.issuedAt, "as_of": time.Now().Unix()})
 	}))
 	t.Cleanup(ts.Close)
 	t.Setenv("ATTESTOR_ALLOW_UNPINNED_DEV", "true")
