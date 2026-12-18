@@ -44,6 +44,7 @@ var reservedMessagePrefixes = []string{
 	"0GDelegation",
 	"AgenticID.",
 	"ProvisionBoot",
+	"AgentDNA.",
 }
 
 const reservedMessageReason = "this message form is reserved for request authentication"
