@@ -1,6 +1,3 @@
-//! GET /releases — the published release notices (`releases.rs` in shared),
-//! newest first.
-
 use crate::error::ApiResult;
 use crate::routes::credentials::live_owner;
 use crate::state::AppState;
@@ -31,14 +28,6 @@ pub async fn handle(State(state): State<AppState>) -> ApiResult<Json<ReleasesRes
 /// owner in one sweep, and the provider limits the send rate.
 const SEND_GAP: std::time::Duration = std::time::Duration::from_millis(600);
 
-/// Email each owner with a registered address about their agents that a
-/// published release asks to move: once when the release is out
-/// (`published`, listing the agents with more than a week left) and once in
-/// the last [`releases::REMINDER_DAYS`] days of each transition period
-/// (`reminder:<until>`, listing the agents due then). Only agents the owner
-/// still holds on chain; nothing after the period ends. A send that fails
-/// gives its claim back, so the next sweep tries again. Returns how many were
-/// sent.
 pub async fn remind_releases(state: &AppState) -> anyhow::Result<usize> {
     let Some(notify) = state.notify.clone() else {
         return Ok(0);

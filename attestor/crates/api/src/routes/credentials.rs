@@ -1115,7 +1115,6 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(out.0[0]["pending"], 2);
-        // Sold: the seller no longer sees it once the indexer moves the row.
         let buyer = PrivateKeySigner::random().address();
         s.chain.set_owner_of(buyer);
         s.state
