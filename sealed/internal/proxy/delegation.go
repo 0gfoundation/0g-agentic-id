@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -53,6 +54,14 @@ func (s *Server) agentSealAddress() common.Address {
 	return crypto.PubkeyToAddress(key.PublicKey)
 }
 
+func writeMalformedRecord(w http.ResponseWriter, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusBadRequest)
+	_ = json.NewEncoder(w).Encode(map[string]map[string]string{
+		"error": {"code": "malformed_record", "message": message},
+	})
+}
+
 func (s *Server) delegationRevoked(r *delegation.Record) bool {
 	rs := s.revocationsForDelegation()
 	return rs.blocked(r.ID.Hex(), r.Kind, r.IssuedAt)
@@ -71,17 +80,17 @@ func (s *Server) verifyDelegation(w http.ResponseWriter, r *http.Request, tag, s
 	}
 	raw, err := base64.StdEncoding.DecodeString(rawRec)
 	if err != nil || len(raw) == 0 {
-		http.Error(w, "X-Delegation-Record must be base64 of the record's JSON", http.StatusBadRequest)
+		writeMalformedRecord(w, "X-Delegation-Record must be base64 of the record's JSON")
 		return signedBy{}, false
 	}
 	record, err := delegation.Parse(raw)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeMalformedRecord(w, err.Error())
 		return signedBy{}, false
 	}
 	sig, err := eip712.DecodeSignature(sigHex)
 	if err != nil {
-		http.Error(w, "X-Delegation-Signature must be 0x + 65-byte hex with recovery id 27/28 or 0/1", http.StatusBadRequest)
+		writeMalformedRecord(w, "X-Delegation-Signature must be 0x + 65-byte hex with recovery id 27/28 or 0/1")
 		return signedBy{}, false
 	}
 	domain := s.delegationDomain()

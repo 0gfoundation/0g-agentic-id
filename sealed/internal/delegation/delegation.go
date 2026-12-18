@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -100,17 +99,94 @@ type wire struct {
 	ID          string   `json:"id"`
 }
 
+var recordFields = []string{"owner", "holder", "kind", "agents", "permissions", "expires_at", "issued_at", "id"}
+
 func Parse(raw []byte) (*Record, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
+	fields, err := strictFields(raw)
+	if err != nil {
+		return nil, err
+	}
 	var w wire
-	if err := dec.Decode(&w); err != nil {
+	if err := json.Unmarshal(fields, &w); err != nil {
+		return nil, fmt.Errorf("delegation record: %w", err)
+	}
+	return fromWire(w)
+}
+
+func strictFields(raw []byte) (json.RawMessage, error) {
+	if err := refuseDuplicateKeys(raw); err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&fields); err != nil {
 		return nil, fmt.Errorf("delegation record: %w", err)
 	}
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errors.New("delegation record: trailing data after the JSON object")
 	}
-	return fromWire(w)
+	if len(fields) != len(recordFields) {
+		return nil, errors.New("delegation record: every field must be present, no more, no less")
+	}
+	for _, name := range recordFields {
+		value, ok := fields[name]
+		if !ok || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			return nil, fmt.Errorf("delegation record: %s must be present", name)
+		}
+	}
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func refuseDuplicateKeys(raw []byte) error {
+	type frame struct {
+		object    bool
+		expectKey bool
+		seen      map[string]bool
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var stack []frame
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("delegation record: %w", err)
+		}
+		switch token := tok.(type) {
+		case json.Delim:
+			switch token {
+			case '{':
+				stack = append(stack, frame{object: true, expectKey: true, seen: map[string]bool{}})
+			case '[':
+				stack = append(stack, frame{})
+			case '}', ']':
+				if len(stack) == 0 {
+					return errors.New("delegation record: unbalanced JSON")
+				}
+				stack = stack[:len(stack)-1]
+			}
+		case string:
+			if len(stack) > 0 && stack[len(stack)-1].object {
+				top := &stack[len(stack)-1]
+				if top.expectKey {
+					if top.seen[token] {
+						return fmt.Errorf("delegation record: key %q repeated", token)
+					}
+					top.seen[token] = true
+				}
+				top.expectKey = !top.expectKey
+			}
+		}
+	}
+	if len(stack) != 0 {
+		return errors.New("delegation record: unbalanced JSON")
+	}
+	return nil
 }
 
 func fromWire(w wire) (*Record, error) {
@@ -120,11 +196,11 @@ func fromWire(w wire) (*Record, error) {
 	if w.ExpiresAt == nil || w.IssuedAt == nil {
 		return nil, errors.New("delegation record: expires_at and issued_at are required")
 	}
-	owner, err := eip712.Address(w.Owner)
+	owner, err := exactAddress(w.Owner)
 	if err != nil {
 		return nil, errors.New("delegation record owner is not an address")
 	}
-	holder, err := eip712.Address(w.Holder)
+	holder, err := exactAddress(w.Holder)
 	if err != nil {
 		return nil, errors.New("delegation record holder is not an address")
 	}
@@ -160,8 +236,16 @@ func fromWire(w wire) (*Record, error) {
 	}, nil
 }
 
+func exactAddress(value string) (common.Address, error) {
+	raw, err := eip712.ExactHex(value, "0x", 20)
+	if err != nil {
+		return common.Address{}, err
+	}
+	return common.BytesToAddress(raw), nil
+}
+
 func exactHash(value string) (common.Hash, error) {
-	raw, err := eip712.ExactHex(strings.ToLower(value), "0x", 32)
+	raw, err := eip712.ExactHex(value, "0x", 32)
 	if err != nil {
 		return common.Hash{}, err
 	}

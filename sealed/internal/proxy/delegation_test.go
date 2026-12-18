@@ -60,6 +60,7 @@ func newDelegationKeys(t *testing.T) *delegationKeys {
 		issuedAt:    now,
 		permissions: []string{"status", "logs"},
 		kind:        delegation.KindSession,
+		agents:      []string{},
 	}
 }
 
@@ -415,8 +416,8 @@ func TestDelegationRecordListingTooManyAgentsOrOneAgentTwiceIsRefusedByTheParser
 		if parseErr == nil {
 			t.Fatalf("%s: the parser accepted the record", c.name)
 		}
-		if w.Code != http.StatusBadRequest || strings.TrimSpace(w.Body.String()) != parseErr.Error() {
-			t.Fatalf("%s: want the parser's refusal (HTTP 400, %q), got %d: %s", c.name, parseErr.Error(), w.Code, w.Body.String())
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), parseErr.Error()) || !strings.Contains(w.Body.String(), `"code":"malformed_record"`) {
+			t.Fatalf("%s: want the parser's refusal as malformed_record JSON (HTTP 400, %q), got %d: %s", c.name, parseErr.Error(), w.Code, w.Body.String())
 		}
 	}
 }
