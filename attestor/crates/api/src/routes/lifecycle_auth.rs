@@ -68,9 +68,6 @@ pub(crate) fn presented_delegation(headers: &HeaderMap) -> ApiResult<Option<Pres
     Ok(Some(PresentedDelegation { record, signature }))
 }
 
-/// Verify `envelope` is signed by the current owner of `d`'s agent; the
-/// owner-only recovery paths (`/retry`, `/clone`…) never accept an operator
-/// or a delegation record.
 pub(super) async fn authorize_lifecycle(
     state: &AppState,
     d: &Deployment,

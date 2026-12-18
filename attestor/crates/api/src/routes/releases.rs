@@ -1,6 +1,5 @@
 //! GET /releases — the published release notices (`releases.rs` in shared),
 //! newest first; and the hourly sweep that emails owners whose agents a
-//! release asks to move.
 //!
 //! Public: release notes and the images they replace are not secret (the
 //! image hashes are on the trust registry). Which of an owner's agents run

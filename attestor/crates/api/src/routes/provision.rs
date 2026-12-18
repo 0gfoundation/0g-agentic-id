@@ -418,9 +418,6 @@ async fn provision(
         None => None,
     };
 
-    // The owner's credential set, sealed to the same key, with the values
-    // the container wrote back merged in. Only a set signed for the current
-    // ownership is served. Like settings, a failure here never stops a boot.
     let encrypted_credentials = credentials_for_boot(state, req.seal_id)
         .await
         .and_then(
@@ -493,8 +490,6 @@ async fn provision(
     })
 }
 
-/// The credential set to hand this boot: `{"document": …, "owner_epoch": n}`,
-/// or None when there is none for the current ownership.
 async fn credentials_for_boot(state: &AppState, seal_id: SealId) -> Option<Vec<u8>> {
     let epoch = match state.credentials.epoch(seal_id).await {
         Ok(e) => e,

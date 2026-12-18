@@ -121,10 +121,6 @@ fn delegation_denied(refusal: DelegationRefusal, scope: &str) -> RuntimeAuthoriz
     RuntimeAuthorizationError::Denied(anyhow::anyhow!("{scope}: {refusal}"))
 }
 
-/// A presented record's authority for a route permission: the signature,
-/// the record's own rules and the owner_since fence, then the record is
-/// remembered. A holder that presents no record is not authorized at all;
-/// the v1 operator never reaches the non-lifecycle routes.
 pub async fn authorize_record(
     delegations: &dyn super::delegation_store::DelegationRepo,
     chain_id: u64,

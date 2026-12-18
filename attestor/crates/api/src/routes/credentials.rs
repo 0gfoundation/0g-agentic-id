@@ -484,8 +484,6 @@ pub async fn handle_pending(
     let seals: Vec<SealId> = rows.iter().map(|d| d.seal_id).collect();
     let mut out = Vec::new();
     for p in state.credentials.pending_counts(&seals).await? {
-        // Only agents the signer still owns: a sold agent's count is not
-        // the seller's to see, even before the index catches up.
         let Some(d) = rows.iter().find(|d| d.seal_id == p.seal_id) else {
             continue;
         };
@@ -1008,7 +1006,6 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    /// A writeback of gcp, bound to the value `document` gives it.
     pub(crate) fn writeback(s: &Setup, key: &PrivateKeySigner, boot: &str) -> WritebackRequest {
         let binding = format!("value:{}", keccak256(b"ciphertext sealed to the agent"));
         let ct = b"rotated refresh token, sealed".to_vec();

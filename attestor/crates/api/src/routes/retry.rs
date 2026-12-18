@@ -11,11 +11,6 @@
 //! prior tx actually landed and we just record it.
 //!
 //! Authorisation: the request must carry a create envelope signed by the
-//! current on-chain owner (`authorize_lifecycle`); operators are refused.
-//! The worker may escalate ResumeDeploy → SandboxRecreate (a fresh
-//! container) with that envelope, and every retry spends attestor gas or
-//! work, so a request without one is a `401`. The body's `owner` field is
-//! not used for authorisation.
 
 use super::lifecycle_auth::authorize_lifecycle;
 use crate::error::{ApiError, ApiResult};
@@ -47,8 +42,6 @@ pub async fn handle(
     }
     // The worker may escalate ResumeDeploy → SandboxRecreate (a fresh
     // container) with this envelope, so it must be signed by the current
-    // on-chain owner — see {lifecycle_auth}. The unsigned `owner` field is
-    // never trusted.
     let Some(env) = &req.sandbox_envelope else {
         return Err(ApiError::unauthorized(
             "retry needs a create envelope signed by the agent's owner",

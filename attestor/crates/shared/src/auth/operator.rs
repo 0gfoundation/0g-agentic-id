@@ -1,5 +1,3 @@
-//! Owner-signed, agent-scoped runtime delegation. The operator controls and
-//! funds its own sandbox; NFT ownership and container key proofs are unchanged.
 
 use super::delegation::PresentedDelegation;
 use super::delegation_store::DelegationRepo;
@@ -134,9 +132,6 @@ impl RuntimeAuthorizationError {
     }
 }
 
-/// Compute delegation does not confer image, process or owner-configuration
-/// control. The attestor injects all runtime wiring after validating this
-/// small request surface; SDK inference credentials are the only allowed env.
 pub fn validate_operator_payload(payload: &serde_json::Value) -> anyhow::Result<()> {
     let object = payload
         .as_object()

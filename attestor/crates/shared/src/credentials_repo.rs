@@ -1,7 +1,4 @@
-//! Storage for owner credential sets (`auth::credentials`).
 //!
-//! One row per seal: the signed document as the owner posted it and the
-//! writebacks the container sent since. Beside it, per seal, the ownership
 //! epoch (the block of the agent's last transfer: it exists before any set
 //! does, because the owner signs the first set against one) and the
 //! container's last reported pending-request count (an agent with no set can
@@ -37,9 +34,6 @@ pub struct PendingCount {
 #[async_trait]
 pub trait CredentialRepo: Send + Sync {
     async fn get(&self, seal_id: SealId) -> anyhow::Result<Option<StoredCredentials>>;
-    /// Store `document` as version `base_version + 1` if the stored version
-    /// is still `base_version` (0 when none), with `writebacks` (those of
-    /// the replaced version whose definitions it keeps). Returns the new
     /// version, or None when stale.
     async fn put(
         &self,
@@ -50,7 +44,6 @@ pub trait CredentialRepo: Send + Sync {
         document: serde_json::Value,
         writebacks: serde_json::Value,
     ) -> anyhow::Result<Option<i64>>;
-    /// Record one writeback if the stored set is still `set_version`.
     async fn put_writeback(
         &self,
         seal_id: SealId,
@@ -102,8 +95,6 @@ pub trait CredentialRepo: Send + Sync {
         version: &str,
         kind: &str,
     ) -> anyhow::Result<()>;
-    /// Drop the set (with its writebacks), its pending count and the
-    /// reminders sent for it: the agent changed hands.
     async fn clear(&self, seal_id: SealId) -> anyhow::Result<()>;
     async fn epoch(&self, seal_id: SealId) -> anyhow::Result<i64>;
     async fn set_epoch(
@@ -117,8 +108,6 @@ pub trait CredentialRepo: Send + Sync {
         epoch: i64,
         epoch_time: i64,
     ) -> anyhow::Result<()>;
-    /// Atomically advance the ownership epoch and discard the previous
-    /// owner's set, writebacks, pending count and reminders. Replayed or older
     /// events do nothing, preserving data stored under the current epoch.
     async fn advance_ownership_epoch(
         &self,
@@ -189,8 +178,6 @@ impl CredentialRepo for PostgresCredentialRepo {
         document: serde_json::Value,
         writebacks: serde_json::Value,
     ) -> anyhow::Result<Option<i64>> {
-        // INSERT when no set exists and base is 0; otherwise a compare-and-
-        // swap on version. Either statement is the whole race window.
         let row = if base_version == 0 {
             sqlx::query(
                 "INSERT INTO credential_sets (seal_id, owner, owner_epoch, version, document, writebacks)

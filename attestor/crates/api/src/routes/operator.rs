@@ -86,9 +86,6 @@ pub async fn handle_get(
         return Ok(Json(summary));
     }
     if let Some(grant) = grant {
-        // A seller's old grant and a corrupted/foreign record grant no
-        // authority. Preserve the stored version so the current owner can
-        // replace it with a fresh compare-and-swap write.
         if grant.owner != owner {
             return Ok(Json(summary));
         }

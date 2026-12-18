@@ -1425,7 +1425,6 @@ pub struct ProvisionResponse {
     /// ECIES-encrypted `{"token":"<64 lowercase hex>"}`: the opaque per-boot
     /// status token. The attestor stores only its SHA-256.
     pub encrypted_status_binding: Bytes,
-    /// Unix seconds the live owner acquired the agent (0 = never transferred).
     pub owner_since: i64,
 }
 

@@ -1,24 +1,13 @@
-//! Owner credential sets for sealed's credential proxy.
 //!
-//! The owner signs one EIP-712 `CredentialSet` per agent: the agent's seal,
 //! the ownership epoch (block of the agent's last transfer, 0 if never
 //! transferred), a version, and each entry's name with the keccak of its
 //! definition bytes. Each definition names the keccak of its value's
 //! ciphertext, sealed to the agent's agentSeal key (attestor cannot open it).
 //! One signature therefore covers every entry and value.
 //!
-//! attestor keeps the document and hands it to the container at boot; it
-//! checks what it can without the plaintext: the signer is the live owner,
-//! the set is for this seal and this ownership, the version advances by one,
-//! and every definition and value matches the hash the owner signed. The
-//! container checks all of it again (sealed/internal/credentials).
 //!
 //! sealed writes back values it obtained itself (a rotated refresh token, a
 //! login), signed by agentSeal over
-//! `"CredentialWriteback.v2:<seal>:<name>:<binding>:<boot id>:<keccak(ct)>"`
-//! with raw keccak256 and no EIP-191 prefix, like `/status`. The binding
-//! names what the value stands for; sealed checks it against the definition
-//! at boot.
 //!
 //! The request formats mirror the settings channel (`auth::settings`): the
 //! owner signs `"<tag>:0x<sealId>:<unix seconds>:<base version>[:<sha256 hex>]"`
@@ -169,7 +158,6 @@ impl SetWire {
     }
 }
 
-/// What a write must satisfy besides the owner's request signature.
 pub struct Expect {
     pub seal_id: SealId,
     pub chain_id: u64,
@@ -179,7 +167,6 @@ pub struct Expect {
     pub base_version: u64,
 }
 
-/// Check a document the owner posts. Returns the parsed definitions by name.
 pub fn validate_document(
     doc: &Document,
     e: &Expect,
@@ -258,7 +245,6 @@ pub fn validate_document(
     Ok(defs)
 }
 
-/// The exact message agentSeal signs for a writeback.
 pub fn writeback_message(
     seal_id: SealId,
     name: &str,
@@ -283,7 +269,6 @@ fn valid_binding(b: &str) -> bool {
     matches!(hex, Some(h) if h.len() == 64 && h.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
 }
 
-/// Verify a writeback was signed by `agent_seal` for this seal, entry and boot.
 pub fn verify_writeback(
     seal_id: SealId,
     name: &str,
@@ -604,7 +589,6 @@ mod tests {
         let ct = b"rotated".to_vec();
         let binding = "value:0xab00000000000000000000000000000000000000000000000000000000000001";
         let msg = writeback_message(seal_id, "gcp", binding, "0xboot", &ct);
-        // The same string sealed's WritebackMessage produces.
         assert_eq!(
             msg,
             "CredentialWriteback.v2:0x0fb3604de692a0a2ceae1d9e655d0dc28a8a81340534df4ba5c9a66a375f7c8f:gcp:value:0xab00000000000000000000000000000000000000000000000000000000000001:0xboot:0xeacb26800d47aea80d40d70980c9726defc50d7b4f14e3ad1d74ae435ef5948e"

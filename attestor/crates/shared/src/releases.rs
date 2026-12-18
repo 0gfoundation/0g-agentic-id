@@ -256,8 +256,6 @@ fn day(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%d %H:%M UTC").to_string()
 }
 
-/// The email to one owner about the agents a release asks to move.
-/// `agents` is `(agent, notice)`; `reminder` is the one sent in the last
 /// [`REMINDER_DAYS`] days.
 pub fn owner_email(
     release: &Release,
