@@ -227,7 +227,6 @@ pub struct DelegationWire {
     #[serde(deserialize_with = "strict_address")]
     pub holder: Address,
     pub kind: String,
-    #[serde(default)]
     pub agents: Vec<String>,
     pub permissions: Vec<String>,
     pub expires_at: i64,
@@ -271,8 +270,54 @@ fn strict_seal_id(value: &str) -> Option<B256> {
 
 pub const MAX_RECORD_AGENTS: usize = 64;
 
+fn repeated_key(bytes: &[u8]) -> Option<String> {
+    let mut depth: i64 = 0;
+    let mut i = 0;
+    let mut keys: Vec<String> = Vec::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
+            b'"' if depth == 1 => {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == b'"' {
+                        break;
+                    }
+                    j += 1;
+                }
+                let mut k = j + 1;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b':' {
+                    let key = String::from_utf8_lossy(&bytes[start..j]).into_owned();
+                    if keys.contains(&key) {
+                        return Some(key);
+                    }
+                    keys.push(key);
+                }
+                i = j;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 impl DelegationWire {
     pub fn parse_strict(bytes: &[u8]) -> Result<Self, MalformedDelegation> {
+        if let Some(key) = repeated_key(bytes) {
+            return Err(MalformedDelegation(format!(
+                "the key {key:?} appears more than once"
+            )));
+        }
         let wire: DelegationWire =
             serde_json::from_slice(bytes).map_err(|e| MalformedDelegation(e.to_string()))?;
         if wire.agents.len() > MAX_RECORD_AGENTS {

@@ -201,7 +201,10 @@ fn parse_refuses_malformed_records() {
     }
     for case in v["malformed_records"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
-        let raw = serde_json::to_vec(&case["record"]).unwrap();
+        let raw = match case["raw"].as_str() {
+            Some(raw) => raw.as_bytes().to_vec(),
+            None => serde_json::to_vec(&case["record"]).unwrap(),
+        };
         let err = DelegationWire::parse_strict(&raw)
             .err()
             .unwrap_or_else(|| panic!("{name}: accepted {raw:?}"));
@@ -215,6 +218,8 @@ fn parse_refuses_malformed_records() {
             }
             "sixty_five_agents" => err.0.contains("at most 64"),
             "agent_listed_twice" => err.0.contains("listed more than once"),
+            "agents_key_missing" => err.0.contains("missing field `agents`"),
+            "agents_key_repeated" => err.0.contains("appears more than once"),
             other => panic!("{other}: the test does not name this vector's reason"),
         };
         assert!(

@@ -930,6 +930,39 @@
       "revoked": [],
       "expect": "owner_not_live_owner",
       "owner_since": 1765851401
+    },
+    {
+      "name": "allow_wrong_eip55_checksum_owner",
+      "record": {
+        "owner": "0xbD897102a8c2ae0D883F51648EeA5f17BbeF819A",
+        "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+        "kind": "session",
+        "agents": [],
+        "permissions": [
+          "status",
+          "session",
+          "logs",
+          "settings",
+          "credentials",
+          "merge",
+          "start",
+          "stop"
+        ],
+        "expires_at": 1766369800,
+        "issued_at": 1765851400,
+        "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
+      },
+      "signature": "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ad19cd7d6cc2ddca7c555bd4a712b4a9176c6af43b2490eedb1f02e3330e08e88c1b",
+      "digest": "0x64b172fac0a24c3aead46bbd29165e621fb2787fc65efac71203431e9632230a",
+      "signer": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+      "agent_seal_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+      "agent_seal": "0xd1E4f5C537E18957AB4B49e440F57c79c60aF18A",
+      "live_owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+      "permission": "session",
+      "now": 1765855000,
+      "revoked": [],
+      "expect": "allow",
+      "owner_since": 0
     }
   ],
   "malformed_records": [
@@ -1159,6 +1192,50 @@
         "issued_at": 1765851400,
         "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
       }
+    },
+    {
+      "name": "agents_key_missing",
+      "record": {
+        "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+        "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+        "kind": "session",
+        "permissions": [
+          "status",
+          "session",
+          "logs",
+          "settings",
+          "credentials",
+          "merge",
+          "start",
+          "stop"
+        ],
+        "expires_at": 1766369800,
+        "issued_at": 1765851400,
+        "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
+      }
+    },
+    {
+      "name": "agents_key_repeated",
+      "record": {
+        "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+        "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+        "kind": "session",
+        "agents": [],
+        "permissions": [
+          "status",
+          "session",
+          "logs",
+          "settings",
+          "credentials",
+          "merge",
+          "start",
+          "stop"
+        ],
+        "expires_at": 1766369800,
+        "issued_at": 1765851400,
+        "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
+      },
+      "raw": "{\"owner\":\"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A\",\"holder\":\"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7\",\"kind\":\"session\",\"agents\":[],\"permissions\":[\"status\",\"session\",\"logs\",\"settings\",\"credentials\",\"merge\",\"start\",\"stop\"],\"expires_at\":1766369800,\"issued_at\":1765851400,\"id\":\"0x1111111111111111111111111111111111111111111111111111111111111101\",\"agents\":[]}"
     }
   ],
   "record_timestamp_max": 9007199254740991,
