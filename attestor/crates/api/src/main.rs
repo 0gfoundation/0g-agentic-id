@@ -132,6 +132,9 @@ async fn main() -> anyhow::Result<()> {
         credentials: attestor_shared::credentials_repo::PostgresCredentialRepo::new(pool.clone()),
         notify: attestor_shared::notify::OwnerNotify::from_env(),
         idempotency,
+        delegations: attestor_shared::auth::delegation_store::PostgresDelegationRepo::new(
+            pool.clone(),
+        ),
         jobs,
         events,
     };

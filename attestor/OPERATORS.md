@@ -249,3 +249,42 @@ already-issued agent key from a running container: actual old-instance cleanup
 is still required. An operation already sent to the provider, or accepted for
 writeback, may finish. This feature adds neither idle scheduling nor wake-on-call
 routing, and retains the existing stop/state-persistence semantics.
+
+## Delegation records
+
+One authorization extends the operator mechanism: the owner signs a
+delegation record (see [docs/delegations.md](../docs/delegations.md)), and
+the holder named in it signs requests. The holder presents the record and the
+owner's EIP-712 signature in the `X-Delegation-Record` /
+`X-Delegation-Signature` headers beside the ordinary owner-auth signature it
+signs itself; a request without record headers answers exactly as in 0.6.3
+(the stored grant decides).
+
+- `kind: session` — the owner's own browser key. It acts as the owner on
+  `GET`/`POST /settings`, `GET`/`POST /credentials`,
+  `GET /credentials/pending`, `GET /deployments?owner=`, and the resume and
+  stop lifecycle envelopes, and flows through the owner's boot fence.
+- `kind: operator` — another party's wallet, like a 0.6.3 operator, on the
+  header-auth routes for the permissions the record lists. Its lifecycle
+  envelope routes still work only through a 0.6.3 grant in this release: the
+  runtime boot fence is keyed to the grant revision.
+- A stored 0.6.3 grant is read through the converter as a `kind: operator`
+  record and the same `check_delegation_rules` decides it, so nothing about
+  grants changes.
+
+Money and ownership never delegate: `POST /deploy`, `POST /clone`,
+`PUT /operator`, `GET`/`POST /credentials/notify` and every contract call
+ignore the record headers.
+
+The attestor remembers each record it accepts and exposes the family of
+`/delegations` endpoints: `GET /delegations?owner=` (list with states),
+`POST /delegations/revoke` (one id; the owner, or the record's own holder),
+`POST /delegations/revoke-sessions` (owner-signed: every `session` record
+issued before the call is refused, seen or not) and
+`GET /delegations/revoked` (the revoked ids and the session cutoff, for the
+agents' heartbeat pull). Revocations survive a restart like the rest of the
+attestor state.
+
+`ATTESTOR_CONSOLE_ORIGINS` sets the CORS allow-list for console origins
+(empty by default = no CORS headers, as before; never credentials, nothing in
+cookies) and `GET /config` publishes it as `console_origins`.

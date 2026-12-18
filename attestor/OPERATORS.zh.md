@@ -206,3 +206,35 @@ A → B → A 往返后的撤权依赖 indexer 追上进度，实时 owner 检�
 停机时间。撤销不能抹除已经交给运行容器的 agent 密钥，仍需实际清理旧实例。
 已经发给 provider 或已受理的写回可能完成。本功能不包含空闲调度、请求唤醒，
 也不改变现有停止与状态持久化语义。
+
+## 委托记录
+
+一套授权同时扩展操作者机制：属主签署一条委托记录（见
+[docs/delegations.md](../docs/delegations.md)），记录中指定的持有者签署请求。
+持有者把记录与属主的 EIP-712 签名放进 `X-Delegation-Record` /
+`X-Delegation-Signature` 头，与自己签署的常规 owner-auth 签名一并呈交；
+不带记录头的请求行为与 0.6.3 完全一致（由已存储的授权裁决）。
+
+- `kind: session`——属主自己的浏览器密钥。它在 `GET`/`POST /settings`、
+  `GET`/`POST /credentials`、`GET /credentials/pending`、
+  `GET /deployments?owner=` 与恢复、停止两个生命周期信封上等同属主，
+  走属主的启动围栏。
+- `kind: operator`——另一方的钱包，行为如同 0.6.3 操作者，作用于头签名
+  路由，按记录列出的权限。本版本中其生命周期信封路由仍只能通过
+  0.6.3 授权：运行时启动围栏绑定授权版本。
+- 已存储的 0.6.3 授权经转换器读取为 `kind: operator` 记录，并由同一个
+  `check_delegation_rules` 裁决，授权行为没有任何改变。
+
+资金与所有权从不让渡：`POST /deploy`、`POST /clone`、`PUT /operator`、
+`GET`/`POST /credentials/notify` 以及所有合约调用忽略记录头。
+
+attestor 记住它接受的每个记录，并提供一组 `/delegations` 端点：
+`GET /delegations?owner=`（按状态列表）、`POST /delegations/revoke`
+（单个 id；属主或记录自身的持有者）、`POST /delegations/revoke-sessions`
+（属主签名：调用时刻之前签发的一切 `session` 记录都被拒绝，无论是否见过）、
+`GET /delegations/revoked`（撤销的 id 与 session 截断点，供 agent 心跳拉取）。
+撤销与截断点与其余 attestor 状态一样在重启后仍然生效。
+
+`ATTESTOR_CONSOLE_ORIGINS` 设置 console 来源的 CORS 允许清单
+（默认空 = 与从前一样没有 CORS 头；永不允许凭据，不从 Cookie 读取），
+`GET /config` 以 `console_origins` 公布它。

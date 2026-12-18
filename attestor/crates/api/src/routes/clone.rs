@@ -370,6 +370,7 @@ pub(crate) mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             secret_env_enabled: false,
 
             cli_latest: String::new(),
@@ -481,6 +482,7 @@ pub(crate) mod tests {
             idempotency: Arc::new(InMemoryIdempotencyStore::new()),
             jobs: jobs.clone(),
             events: Arc::new(InMemoryEventBus::new()),
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
         };
         Setup {
             state,

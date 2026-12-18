@@ -19,6 +19,7 @@ use serde_json::json;
 
 pub async fn handle(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<LifecycleRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     tracing::info!(seal_id = ?req.seal_id, owner = %req.owner, "stop request");
@@ -52,8 +53,14 @@ pub async fn handle(
         return Err(ApiError::conflict(NOT_CURRENT_SANDBOX));
     }
 
-    authorize_runtime_lifecycle(&state, &d, &req.sandbox_envelope, LifecyclePermission::Stop)
-        .await?;
+    authorize_runtime_lifecycle(
+        &state,
+        &d,
+        &req.sandbox_envelope,
+        LifecyclePermission::Stop,
+        &headers,
+    )
+    .await?;
 
     state
         .jobs
@@ -75,9 +82,8 @@ mod tests {
         InMemoryDeploymentRepo, InMemoryEventBus, InMemoryIdempotencyStore, InMemoryJobQueue,
         MockChain,
     };
-    use attestor_shared::{
-        derive_phase, Config, Deployment, JobPayload, SealId, StageStatus,
-    };
+    use attestor_shared::{derive_phase, Config, Deployment, JobPayload, SealId, StageStatus};
+    use axum::http::HeaderMap;
     use chrono::Utc;
     use std::sync::Arc;
 
@@ -115,6 +121,7 @@ mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             secret_env_enabled: false,
 
             cli_latest: String::new(),
@@ -139,12 +146,12 @@ mod tests {
         }
     }
 
-    const OWNER_PRIV: [u8; 32] = [0x11; 32];
-    const ATTACKER_PRIV: [u8; 32] = [0x99; 32];
+    pub(crate) const OWNER_PRIV: [u8; 32] = [0x11; 32];
+    pub(crate) const ATTACKER_PRIV: [u8; 32] = [0x99; 32];
 
     /// A lifecycle request whose envelope is validly signed by `priv_bytes`
     /// and names the deployment's sandbox.
-    fn signed_req(
+    pub(crate) fn signed_req(
         seal_id: SealId,
         priv_bytes: &[u8; 32],
         action: &str,
@@ -152,7 +159,7 @@ mod tests {
         signed_req_for(seal_id, priv_bytes, action, "sb-old")
     }
 
-    fn signed_req_for(
+    pub(crate) fn signed_req_for(
         seal_id: SealId,
         priv_bytes: &[u8; 32],
         action: &str,
@@ -167,13 +174,13 @@ mod tests {
         }
     }
 
-    struct Setup {
-        state: AppState,
-        jobs: Arc<InMemoryJobQueue>,
-        seal_id: SealId,
+    pub(crate) struct Setup {
+        pub(crate) state: AppState,
+        pub(crate) jobs: Arc<InMemoryJobQueue>,
+        pub(crate) seal_id: SealId,
     }
 
-    fn make_setup() -> Setup {
+    pub(crate) fn make_setup() -> Setup {
         let crypto = Arc::new(RealCrypto::new_for_test([0u8; 32]));
         let chain = Arc::new(MockChain::new());
         let deployments = Arc::new(InMemoryDeploymentRepo::new());
@@ -235,6 +242,7 @@ mod tests {
             idempotency,
             jobs: jobs.clone(),
             events,
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
         };
         Setup {
             state,
@@ -247,9 +255,13 @@ mod tests {
     async fn owner_signed_stop_enqueues_sandbox_stop() {
         let s = make_setup();
         let req = signed_req(s.seal_id, &OWNER_PRIV, "stop");
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("handler should accept");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("handler should accept");
         assert_eq!(status, StatusCode::ACCEPTED);
         let submitted = s.jobs.submitted.lock().unwrap();
         assert_eq!(submitted.len(), 1, "exactly one job enqueued");
@@ -266,10 +278,14 @@ mod tests {
         // field — anyone knowing a seal_id could stop someone else's agent.
         let s = make_setup();
         let req = signed_req(s.seal_id, &ATTACKER_PRIV, "stop");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -281,9 +297,13 @@ mod tests {
         for signed_for in ["sb-stale", ""] {
             let s = make_setup();
             let req = signed_req_for(s.seal_id, &OWNER_PRIV, "stop", signed_for);
-            let err = handle(axum::extract::State(s.state.clone()), Json(req))
-                .await
-                .expect_err("the envelope names another sandbox");
+            let err = handle(
+                axum::extract::State(s.state.clone()),
+                HeaderMap::new(),
+                Json(req),
+            )
+            .await
+            .expect_err("the envelope names another sandbox");
             assert_eq!(err.status, StatusCode::CONFLICT, "{signed_for:?}");
             assert!(
                 err.message.contains("not this agent's current sandbox"),
@@ -298,11 +318,207 @@ mod tests {
     async fn wrong_action_is_rejected_with_400() {
         let s = make_setup();
         let req = signed_req(s.seal_id, &OWNER_PRIV, "create");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod stop_delegation_tests {
+    use super::tests::*;
+    use super::*;
+    use alloy::primitives::{Address, B256};
+    use alloy::signers::local::PrivateKeySigner;
+    use alloy::signers::SignerSync;
+    use attestor_shared::auth::delegation::{DelegationWire, SESSION_PRESET};
+    use axum::http::HeaderMap;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use chrono::Utc;
+    use std::str::FromStr;
+
+    const HOLDER_PRIV: [u8; 32] = [0x55; 32];
+    const OTHER_HOLDER_PRIV: [u8; 32] = [0x66; 32];
+
+    fn key(priv_bytes: &[u8; 32]) -> PrivateKeySigner {
+        PrivateKeySigner::from_bytes(&B256::from(*priv_bytes)).unwrap()
+    }
+
+    fn record(
+        owner: Address,
+        holder: Address,
+        kind: &str,
+        agents: Vec<String>,
+        permissions: Vec<String>,
+    ) -> DelegationWire {
+        let now = Utc::now().timestamp();
+        DelegationWire {
+            owner,
+            holder,
+            kind: kind.into(),
+            agents,
+            permissions,
+            expires_at: now + 86_400,
+            issued_at: now,
+            id: B256::repeat_byte(0xd1),
+        }
+    }
+
+    fn delegation_headers(record: &DelegationWire, owner: &PrivateKeySigner) -> HeaderMap {
+        let digest = record.signing_hash(1, Address::ZERO).unwrap();
+        let sig: Vec<u8> = owner.sign_hash_sync(&digest).unwrap().into();
+        let raw = serde_json::to_vec(record).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("X-Delegation-Record", B64.encode(&raw).parse().unwrap());
+        h.insert(
+            "X-Delegation-Signature",
+            format!("0x{}", hex::encode(sig)).parse().unwrap(),
+        );
+        h
+    }
+
+    fn preset() -> Vec<String> {
+        SESSION_PRESET
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_session_record_holder_stops_the_owner_s_agent() {
+        let s = make_setup();
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(
+            owner.address(),
+            holder.address(),
+            "session",
+            vec![],
+            preset(),
+        );
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        req.owner = owner.address();
+        let (status, _) = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .expect("the holder stops under the owner's record");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
+        let seen = s
+            .state
+            .delegations
+            .get(B256::repeat_byte(0xd1))
+            .await
+            .unwrap()
+            .expect("the accepted record is remembered");
+        assert_eq!(seen.holder, holder.address());
+        assert_eq!(seen.kind, "session");
+        assert_eq!(seen.first_seen, seen.last_seen);
+    }
+
+    #[tokio::test]
+    async fn an_operator_record_is_refused_on_a_lifecycle_route() {
+        let s = make_setup();
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&OTHER_HOLDER_PRIV);
+        let rec = record(
+            owner.address(),
+            holder.address(),
+            "operator",
+            vec![format!("{:#x}", s.seal_id)],
+            vec!["stop".into()],
+        );
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = signed_req(s.seal_id, &OTHER_HOLDER_PRIV, "stop");
+        req.owner = owner.address();
+        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .err()
+            .expect("operator-kind records are not accepted on lifecycle routes");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_revoked_session_record_is_refused() {
+        let s = make_setup();
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(
+            owner.address(),
+            holder.address(),
+            "session",
+            vec![],
+            preset(),
+        );
+        let headers = delegation_headers(&rec, &owner);
+        s.state
+            .delegations
+            .revoke(rec.id, Utc::now())
+            .await
+            .unwrap();
+        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        req.owner = owner.address();
+        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .err()
+            .expect("a revoked record authorizes nothing");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_session_record_of_another_owner_is_refused() {
+        let s = make_setup();
+        let signer = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let other_owner = PrivateKeySigner::random();
+        let rec = record(
+            other_owner.address(),
+            holder.address(),
+            "session",
+            vec![],
+            preset(),
+        );
+        let headers = delegation_headers(&rec, &other_owner);
+        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        req.owner = signer.address();
+        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .err()
+            .expect("the record's owner must be the agent's owner");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_signed_but_stale_expiry_record_is_refused() {
+        let s = make_setup();
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let mut rec = record(
+            owner.address(),
+            holder.address(),
+            "session",
+            vec![],
+            preset(),
+        );
+        rec.expires_at = Utc::now().timestamp() - 1;
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        req.owner = owner.address();
+        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .err()
+            .expect("an expired record authorizes nothing");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 }

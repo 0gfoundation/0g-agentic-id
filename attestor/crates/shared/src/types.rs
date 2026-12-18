@@ -708,8 +708,14 @@ mod tests {
             StageStatus::NotStarted,
             StageStatus::Submitted { tx_hash: None, at },
             StageStatus::Confirmed { at },
-            StageStatus::Stopped { at, reason: "r".into() },
-            StageStatus::Failed { at, reason: "r".into() },
+            StageStatus::Stopped {
+                at,
+                reason: "r".into(),
+            },
+            StageStatus::Failed {
+                at,
+                reason: "r".into(),
+            },
         ] {
             assert_eq!(
                 serde_json::to_value(&stage).unwrap()["state"],
@@ -726,12 +732,18 @@ mod tests {
             extra: Default::default(),
         };
         let out = format!("{idata:?}");
-        assert!(out.contains("persona") && !out.contains("sk-plaintext-secret"), "{out}");
+        assert!(
+            out.contains("persona") && !out.contains("sk-plaintext-secret"),
+            "{out}"
+        );
 
         let env = envelope("c2lnbmVkLW1lc3NhZ2Utc2VjcmV0");
         let out = format!("{env:?}");
         assert!(!out.contains("c2lnbmVkLW1lc3NhZ2Utc2VjcmV0"), "{out}");
-        assert!(out.contains(&format!("{:?}", Address::repeat_byte(0x11))), "{out}");
+        assert!(
+            out.contains(&format!("{:?}", Address::repeat_byte(0x11))),
+            "{out}"
+        );
 
         let job = JobPayload::Deploy {
             seal_id: B256::repeat_byte(1),
@@ -764,11 +776,27 @@ mod tests {
                 sandbox_envelope: None,
                 await_credentials: false,
             },
-            JobPayload::SandboxStart { seal_id: seal, sandbox_envelope: envelope("x") },
-            JobPayload::SandboxStop { seal_id: seal, sandbox_envelope: envelope("x") },
-            JobPayload::SandboxRecreate { seal_id: seal, sandbox_envelope: envelope("x") },
-            JobPayload::ResumeDeploy { seal_id: seal, artifacts: vec![], sandbox_envelope: None },
-            JobPayload::SandboxTeardown { seal_id: seal, expected_sandbox_id: None },
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: envelope("x"),
+            },
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: envelope("x"),
+            },
+            JobPayload::SandboxRecreate {
+                seal_id: seal,
+                sandbox_envelope: envelope("x"),
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: vec![],
+                sandbox_envelope: None,
+            },
+            JobPayload::SandboxTeardown {
+                seal_id: seal,
+                expected_sandbox_id: None,
+            },
             JobPayload::Clone {
                 new_seal_id: seal,
                 source_seal_id: B256::repeat_byte(8),
@@ -781,7 +809,10 @@ mod tests {
             },
         ];
         for job in jobs {
-            let tag = serde_json::to_value(&job).unwrap()["kind"].as_str().unwrap().to_string();
+            let tag = serde_json::to_value(&job).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_string();
             assert_eq!(job.kind(), tag);
             assert_eq!(job.seal_id(), seal);
         }
@@ -1029,7 +1060,11 @@ mod tests {
         d.i_data = vec![IDataArtifact {
             role: "framework".into(),
             description: String::new(),
-            storage_root: StorageRoot { root_hash: B256::ZERO, indexer: String::new(), size: 0 },
+            storage_root: StorageRoot {
+                root_hash: B256::ZERO,
+                indexer: String::new(),
+                size: 0,
+            },
             sealed_key: Bytes::from_static(b"sealed"),
             data_hash: B256::ZERO,
             ciphertext: Bytes::from_static(b"ct"),

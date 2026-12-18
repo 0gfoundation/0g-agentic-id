@@ -532,7 +532,11 @@ impl SandboxDiscovery {
             provider: snapshot.provider,
             chain_id: self.cfg.chain_id,
             registry_address: self.cfg.tapp_registry_addr,
-            app_id: self.cfg.sandbox_app_id.clone().expect("validated sandbox app id"),
+            app_id: self
+                .cfg
+                .sandbox_app_id
+                .clone()
+                .expect("validated sandbox app id"),
             registered_at: snapshot.registered_at,
             expires_at: snapshot.expires_at,
         })

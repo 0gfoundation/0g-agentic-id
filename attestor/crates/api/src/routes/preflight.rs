@@ -26,7 +26,10 @@ const MIN_SANDBOX_BALANCE_WEI: U256 = U256::from_limbs([100_000_000_000_000_000u
 /// pass or are unconfigured; `Err(402 …)` with code `trust_roots_not_acked`
 /// or `insufficient_sandbox_balance` otherwise.
 pub async fn check_owner_ready(state: &AppState, owner: Address) -> Result<(), ApiError> {
-    let provider = state.sandbox.service_identity().await
+    let provider = state
+        .sandbox
+        .service_identity()
+        .await
         .map_err(|_| ApiError::internal("sandbox identity lookup unavailable"))?
         .map(|(provider, _)| provider)
         .or(state.cfg.sandbox_provider_addr);
@@ -139,7 +142,15 @@ mod tests {
     #[tokio::test]
     async fn passes_when_acked_and_funded() {
         let chain = ConfigurableChain::new(); // permissive defaults
-        let r = check_inner(&chain, addr(9), addr(1), SLOTS, Some(addr(2)), Some(addr(3))).await;
+        let r = check_inner(
+            &chain,
+            addr(9),
+            addr(1),
+            SLOTS,
+            Some(addr(2)),
+            Some(addr(3)),
+        )
+        .await;
         assert!(r.is_ok());
     }
 
@@ -147,20 +158,38 @@ mod tests {
     async fn rejects_unacked_with_stable_code() {
         let chain = ConfigurableChain::new();
         chain.set_acked(false);
-        let e = check_inner(&chain, addr(9), addr(1), SLOTS, Some(addr(2)), Some(addr(3)))
-            .await
-            .unwrap_err();
+        let e = check_inner(
+            &chain,
+            addr(9),
+            addr(1),
+            SLOTS,
+            Some(addr(2)),
+            Some(addr(3)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(e.code, "trust_roots_not_acked");
-        assert!(e.message.contains("0g-kms-dev"), "names every missing slot: {}", e.message);
+        assert!(
+            e.message.contains("0g-kms-dev"),
+            "names every missing slot: {}",
+            e.message
+        );
     }
 
     #[tokio::test]
     async fn rejects_low_balance_with_stable_code() {
         let chain = ConfigurableChain::new();
         chain.set_sandbox_balance(U256::from(1u64)); // 1 wei < 0.1 OG
-        let e = check_inner(&chain, addr(9), addr(1), SLOTS, Some(addr(2)), Some(addr(3)))
-            .await
-            .unwrap_err();
+        let e = check_inner(
+            &chain,
+            addr(9),
+            addr(1),
+            SLOTS,
+            Some(addr(2)),
+            Some(addr(3)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(e.code, "insufficient_sandbox_balance");
     }
 
@@ -168,7 +197,15 @@ mod tests {
     async fn boundary_exactly_min_balance_passes() {
         let chain = ConfigurableChain::new();
         chain.set_sandbox_balance(MIN_SANDBOX_BALANCE_WEI);
-        let r = check_inner(&chain, addr(9), addr(1), SLOTS, Some(addr(2)), Some(addr(3))).await;
+        let r = check_inner(
+            &chain,
+            addr(9),
+            addr(1),
+            SLOTS,
+            Some(addr(2)),
+            Some(addr(3)),
+        )
+        .await;
         assert!(r.is_ok());
     }
 

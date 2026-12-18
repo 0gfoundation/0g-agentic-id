@@ -661,7 +661,10 @@ impl CredentialRepo for InMemoryCredentialRepo {
 
     async fn all_sets(&self) -> anyhow::Result<Vec<(SealId, StoredCredentials)>> {
         let s = self.inner.lock().unwrap();
-        Ok(s.sets.iter().map(|((seal, _), v)| (*seal, v.clone())).collect())
+        Ok(s.sets
+            .iter()
+            .map(|((seal, _), v)| (*seal, v.clone()))
+            .collect())
     }
 
     async fn claim_reminder(
@@ -810,10 +813,18 @@ mod tests {
             .await
             .unwrap());
 
-        repo.put(seal, owner, owner, 100, 0, json!({"current":true}), json!({}))
-            .await
-            .unwrap()
-            .unwrap();
+        repo.put(
+            seal,
+            owner,
+            owner,
+            100,
+            0,
+            json!({"current":true}),
+            json!({}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(repo
             .put_writeback(seal, owner, "rt", 1, json!({"c":"current"}))
             .await
@@ -860,15 +871,31 @@ mod tests {
             Some(1)
         );
         assert_eq!(
-            repo.put(seal, operator, owner, 0, 0, json!({"by": "operator"}), json!({}))
-                .await
-                .unwrap(),
+            repo.put(
+                seal,
+                operator,
+                owner,
+                0,
+                0,
+                json!({"by": "operator"}),
+                json!({})
+            )
+            .await
+            .unwrap(),
             Some(1)
         );
         assert_eq!(
-            repo.put(seal, operator, owner, 0, 1, json!({"by": "operator", "v": 2}), json!({}))
-                .await
-                .unwrap(),
+            repo.put(
+                seal,
+                operator,
+                owner,
+                0,
+                1,
+                json!({"by": "operator", "v": 2}),
+                json!({})
+            )
+            .await
+            .unwrap(),
             Some(2)
         );
         assert_eq!(repo.get(seal, owner).await.unwrap().unwrap().version, 1);
@@ -890,26 +917,53 @@ mod tests {
             .writebacks
             .get("rt")
             .is_none());
-        let holders: Vec<Address> = repo.sets(seal).await.unwrap().iter().map(|c| c.holder).collect();
+        let holders: Vec<Address> = repo
+            .sets(seal)
+            .await
+            .unwrap()
+            .iter()
+            .map(|c| c.holder)
+            .collect();
         assert_eq!(holders.len(), 2);
         assert!(holders.contains(&owner) && holders.contains(&operator));
         assert_eq!(
-            repo.all_sets().await.unwrap().iter().filter(|(s, _)| *s == seal).count(),
+            repo.all_sets()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|(s, _)| *s == seal)
+                .count(),
             2
         );
 
         repo.set_epoch(seal, 9).await.unwrap();
         assert_eq!(
-            repo.put(seal, operator, owner, 9, 2, json!({"stale": true}), json!({}))
-                .await
-                .unwrap(),
+            repo.put(
+                seal,
+                operator,
+                owner,
+                9,
+                2,
+                json!({"stale": true}),
+                json!({})
+            )
+            .await
+            .unwrap(),
             None,
             "a set of an earlier ownership is no base"
         );
         assert_eq!(
-            repo.put(seal, operator, owner, 9, 0, json!({"fresh": true}), json!({}))
-                .await
-                .unwrap(),
+            repo.put(
+                seal,
+                operator,
+                owner,
+                9,
+                0,
+                json!({"fresh": true}),
+                json!({})
+            )
+            .await
+            .unwrap(),
             Some(1),
             "a first set of this ownership replaces it"
         );

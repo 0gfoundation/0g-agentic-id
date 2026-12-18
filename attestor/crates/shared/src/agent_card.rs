@@ -220,7 +220,11 @@ mod tests {
             agent_serve_port: 8080,
             agent_serve_path: "/hello",
         });
-        assert_eq!(card["url"].as_str(), Some(""), "url must be empty with no sandbox");
+        assert_eq!(
+            card["url"].as_str(),
+            Some(""),
+            "url must be empty with no sandbox"
+        );
         // Identity fields intact.
         assert_eq!(card["name"].as_str(), Some("Sage"));
         assert_eq!(card["registrations"][0]["agentId"].as_str(), Some("9"));
@@ -261,10 +265,7 @@ mod tests {
         assert_eq!(card["attributes"][0]["value"], "agent");
 
         // ERC-8004 fields
-        assert_eq!(
-            card["url"],
-            "http://8080-sb-123.sandbox.example:4000/hello"
-        );
+        assert_eq!(card["url"], "http://8080-sb-123.sandbox.example:4000/hello");
         assert_eq!(card["version"], AGENT_CARD_SCHEMA_VERSION);
         assert_eq!(card["capabilities"]["streaming"], true);
         assert_eq!(card["registrations"][0]["agentId"], "7");

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"time"
 
@@ -27,6 +28,8 @@ const (
 const MaxSessionSeconds int64 = 604800
 
 const MaxIssuedFutureSeconds int64 = 300
+
+const TimestampMax int64 = 9007199254740991
 
 var SessionPreset = []string{"status", "session", "logs", "settings", "credentials", "merge", "start", "stop"}
 
@@ -101,7 +104,7 @@ func fromWire(w wire) (*Record, error) {
 		}
 		agents = append(agents, h)
 	}
-	if *w.ExpiresAt < 0 || *w.IssuedAt <= 0 {
+	if *w.ExpiresAt < 0 || *w.IssuedAt <= 0 || *w.ExpiresAt > TimestampMax || *w.IssuedAt > TimestampMax {
 		return nil, errors.New("delegation record: invalid timestamps")
 	}
 	return &Record{
@@ -304,7 +307,7 @@ func CheckRules(
 			}
 		}
 	}
-	if r.Kind == KindSession && (r.ExpiresAt == 0 || r.ExpiresAt > r.IssuedAt+MaxSessionSeconds) {
+	if r.Kind == KindSession && (r.ExpiresAt == 0 || r.IssuedAt > math.MaxInt64-MaxSessionSeconds || r.ExpiresAt > r.IssuedAt+MaxSessionSeconds) {
 		return VerdictSessionExpiresBeyondSevenDays
 	}
 	if r.IssuedAt > now.Unix()+MaxIssuedFutureSeconds {

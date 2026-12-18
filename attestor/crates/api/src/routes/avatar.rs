@@ -8,10 +8,10 @@
 
 use alloy::primitives::keccak256;
 use attestor_shared::avatar::seed_to_svg;
+use axum::body::Body;
 use axum::extract::Path;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::body::Body;
 
 const DEFAULT_AVATAR_SEED_TAG: &[u8] = b"0g-agenticid-default-avatar";
 

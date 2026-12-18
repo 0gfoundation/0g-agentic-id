@@ -1,4 +1,4 @@
-use super::operator::{Permission, OperatorDirective, OPERATOR_DOMAIN_V2};
+use super::operator::{OperatorDirective, Permission, OPERATOR_DOMAIN_V2};
 use crate::crypto::recover_prehash_signer;
 use crate::SealId;
 use alloy::primitives::{keccak256, Address, B256, U256};
@@ -12,6 +12,7 @@ pub const KIND_SESSION: &str = "session";
 pub const KIND_OPERATOR: &str = "operator";
 pub const SESSION_MAX_SECONDS: i64 = 604_800;
 pub const ISSUED_AT_MAX_FUTURE_SECONDS: i64 = 300;
+pub const DELEGATION_TIMESTAMP_MAX: i64 = 9_007_199_254_740_991;
 pub const SESSION_PRESET: [Permission; 8] = [
     Permission::Status,
     Permission::Session,
@@ -47,6 +48,83 @@ pub fn delegation_domain(chain_id: u64, contract: Address) -> Eip712Domain {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PresentedDelegation {
+    pub record: DelegationWire,
+    #[serde(with = "hex_bytes")]
+    pub signature: Vec<u8>,
+}
+
+mod hex_bytes {
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(value: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("0x{}", hex::encode(value)))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(d)?;
+        hex::decode(text.trim_start_matches("0x"))
+            .map_err(|_| serde::de::Error::custom("expected hex"))
+    }
+}
+
+pub fn check_delegation_listing(
+    record: &DelegationWire,
+    signer: Address,
+    owner: Address,
+    permission: &str,
+    now: i64,
+    is_revoked: impl Fn(B256) -> bool,
+) -> Result<(), DelegationRefusal> {
+    if record.kind != KIND_SESSION && record.kind != KIND_OPERATOR {
+        return Err(DelegationRefusal::UnknownKind);
+    }
+    if !record
+        .permissions
+        .iter()
+        .all(|p| Permission::from_name(p).is_some())
+        || Permission::from_name(permission).is_none()
+    {
+        return Err(DelegationRefusal::UnknownPermission);
+    }
+    if record.kind == KIND_SESSION {
+        let preset: std::collections::BTreeSet<String> = SESSION_PRESET
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
+        if !record.permissions.iter().all(|p| preset.contains(p)) {
+            return Err(DelegationRefusal::OutsideSessionPreset);
+        }
+        if record.expires_at == 0
+            || record
+                .issued_at
+                .checked_add(SESSION_MAX_SECONDS)
+                .is_none_or(|limit| record.expires_at > limit)
+        {
+            return Err(DelegationRefusal::SessionExpiresBeyondSevenDays);
+        }
+    }
+    if record.issued_at > now.saturating_add(ISSUED_AT_MAX_FUTURE_SECONDS) {
+        return Err(DelegationRefusal::IssuedInFuture);
+    }
+    if record.owner != owner {
+        return Err(DelegationRefusal::OwnerNotLiveOwner);
+    }
+    if signer != record.holder {
+        return Err(DelegationRefusal::SignerNotHolder);
+    }
+    if record.expires_at != 0 && record.expires_at <= now {
+        return Err(DelegationRefusal::Expired);
+    }
+    if is_revoked(record.id) {
+        return Err(DelegationRefusal::Revoked);
+    }
+    if !record.permissions.iter().any(|p| p == permission) {
+        return Err(DelegationRefusal::MissingPermission);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DelegationWire {
     #[serde(deserialize_with = "strict_address")]
@@ -63,9 +141,7 @@ pub struct DelegationWire {
     pub id: B256,
 }
 
-fn strict_hex<'de, D: serde::Deserializer<'de>, const N: usize>(
-    d: D,
-) -> Result<[u8; N], D::Error> {
+fn strict_hex<'de, D: serde::Deserializer<'de>, const N: usize>(d: D) -> Result<[u8; N], D::Error> {
     use serde::de::Error;
     let text = String::deserialize(d)?;
     let digits = text
@@ -100,8 +176,8 @@ fn strict_seal_id(value: &str) -> Option<B256> {
 
 impl DelegationWire {
     pub fn parse_strict(bytes: &[u8]) -> Result<Self, MalformedDelegation> {
-        let wire: DelegationWire = serde_json::from_slice(bytes)
-            .map_err(|e| MalformedDelegation(e.to_string()))?;
+        let wire: DelegationWire =
+            serde_json::from_slice(bytes).map_err(|e| MalformedDelegation(e.to_string()))?;
         for agent in &wire.agents {
             if strict_seal_id(agent).is_none() {
                 return Err(MalformedDelegation(format!(
@@ -109,7 +185,11 @@ impl DelegationWire {
                 )));
             }
         }
-        if wire.expires_at < 0 || wire.issued_at <= 0 {
+        if wire.expires_at < 0
+            || wire.issued_at <= 0
+            || wire.expires_at > DELEGATION_TIMESTAMP_MAX
+            || wire.issued_at > DELEGATION_TIMESTAMP_MAX
+        {
             return Err(MalformedDelegation("invalid timestamps".into()));
         }
         Ok(wire)
@@ -213,7 +293,11 @@ pub fn verify_delegation_signature(
             return Err(DelegationRefusal::MalformedRecord);
         }
     }
-    if record.expires_at < 0 || record.issued_at <= 0 {
+    if record.expires_at < 0
+        || record.issued_at <= 0
+        || record.expires_at > DELEGATION_TIMESTAMP_MAX
+        || record.issued_at > DELEGATION_TIMESTAMP_MAX
+    {
         return Err(DelegationRefusal::MalformedRecord);
     }
     let digest = record
@@ -266,23 +350,24 @@ pub fn check_delegation_rules(
         return Err(DelegationRefusal::UnknownPermission);
     }
     if record.kind == KIND_SESSION {
-        let preset: std::collections::BTreeSet<String> =
-            SESSION_PRESET.iter().map(|p| p.as_str().to_string()).collect();
-        if !record
-            .permissions
+        let preset: std::collections::BTreeSet<String> = SESSION_PRESET
             .iter()
-            .all(|p| preset.contains(p))
-        {
+            .map(|p| p.as_str().to_string())
+            .collect();
+        if !record.permissions.iter().all(|p| preset.contains(p)) {
             return Err(DelegationRefusal::OutsideSessionPreset);
         }
     }
     if record.kind == KIND_SESSION
         && (record.expires_at == 0
-            || record.expires_at > record.issued_at + SESSION_MAX_SECONDS)
+            || record
+                .issued_at
+                .checked_add(SESSION_MAX_SECONDS)
+                .is_none_or(|limit| record.expires_at > limit))
     {
         return Err(DelegationRefusal::SessionExpiresBeyondSevenDays);
     }
-    if record.issued_at > now + ISSUED_AT_MAX_FUTURE_SECONDS {
+    if record.issued_at > now.saturating_add(ISSUED_AT_MAX_FUTURE_SECONDS) {
         return Err(DelegationRefusal::IssuedInFuture);
     }
     if record.owner != live_owner {

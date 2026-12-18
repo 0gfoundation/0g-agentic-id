@@ -7,7 +7,7 @@ process.env.XDG_CONFIG_HOME ??= '/tmp/delegations-xdg';
 
 const {
   DELEGATION_DOMAIN_NAME, DELEGATION_DOMAIN_VERSION, DELEGATION_REFUSALS,
-  SESSION_MAX_SECONDS, SESSION_PRESET, ISSUED_AT_MAX_FUTURE_SECONDS,
+  SESSION_MAX_SECONDS, SESSION_PRESET, ISSUED_AT_MAX_FUTURE_SECONDS, RECORD_TIMESTAMP_MAX,
   delegationTypedData, delegationDigest, delegationFromOperatorGrant,
   parseDelegationRecord, checkDelegation, checkDelegationRules, verifyDelegationSignature,
 } = await import('../dist/index.js');
@@ -26,6 +26,8 @@ test('the vectors file and the shared table agree with the module constants', ()
   assert.equal(TABLE.delegations.domain, DELEGATION_DOMAIN_NAME);
   assert.equal(TABLE.delegations.session_max_duration_seconds, SESSION_MAX_SECONDS);
   assert.equal(TABLE.delegations.issued_at_max_future_seconds, ISSUED_AT_MAX_FUTURE_SECONDS);
+  assert.equal(TABLE.delegations.record_timestamp_max, RECORD_TIMESTAMP_MAX);
+  assert.ok(VECTORS.record_timestamp_max === RECORD_TIMESTAMP_MAX);
   assert.deepEqual(VECTORS.cases.map((c) => c.expect).filter((e) => e !== 'allow').every((e) => DELEGATION_REFUSALS.includes(e)), true);
   assert.deepEqual(TABLE.delegations.refusals, DELEGATION_REFUSALS);
 });
