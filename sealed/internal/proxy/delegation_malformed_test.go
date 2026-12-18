@@ -63,3 +63,20 @@ func TestAnUnparsableSignatureHeaderAnswersTheAttestorsMalformedRecordJSON(t *te
 	wantMalformedRecord(t, malformedDelegationRequest(t, k, s, k.recordJSON(), "0xzz"))
 	wantMalformedRecord(t, malformedDelegationRequest(t, k, s, k.recordJSON(), "0xAB"))
 }
+
+func TestTheSignatureHeaderIsExactly0xAnd130HexDigits(t *testing.T) {
+	k := newDelegationKeys(t)
+	s, _ := delegationServer(t, k.owner)
+	sigs := map[string]string{
+		"without 0x":     strings.Repeat("ab", 65),
+		"64 bytes":       "0x" + strings.Repeat("ab", 64),
+		"66 bytes":       "0x" + strings.Repeat("ab", 66),
+		"upper-case 0X":  "0X" + strings.Repeat("ab", 65),
+		"not hex":        "0x" + strings.Repeat("zz", 65),
+		"empty":          "",
+		"recovery id 37": "0x" + strings.Repeat("ab", 64) + "25",
+	}
+	for _, sig := range sigs {
+		wantMalformedRecord(t, malformedDelegationRequest(t, k, s, k.recordJSON(), sig))
+	}
+}
