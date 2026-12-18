@@ -441,13 +441,6 @@ async fn authorize_runtime_inner(
                 )
                 .into());
             }
-            if fresh_envelope {
-                let first_use = delegations
-                    .remember_envelope_nonce(&message.nonce)
-                    .await
-                    .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
-                anyhow::ensure!(first_use, "record envelope nonce was already used");
-            }
             match delegations
                 .record_seen(record, &presented.signature, chrono::Utc::now())
                 .await
@@ -459,6 +452,13 @@ async fn authorize_runtime_inner(
                     );
                 }
                 _ => {}
+            }
+            if fresh_envelope {
+                let first_use = delegations
+                    .remember_envelope_nonce(&message.nonce)
+                    .await
+                    .map_err(RuntimeAuthorizationError::StoreUnavailable)?;
+                anyhow::ensure!(first_use, "record envelope nonce was already used");
             }
             record_authorized = true;
         } else {

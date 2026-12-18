@@ -1104,6 +1104,14 @@ mod start_grant_tests {
         assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(err.code, "too_many_records");
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
+        assert!(
+            s.state
+                .delegations
+                .remember_envelope_nonce("cap-unstored-nonce")
+                .await
+                .unwrap(),
+            "a 429 start leaves no nonce row"
+        );
     }
 
     #[tokio::test]
