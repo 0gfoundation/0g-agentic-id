@@ -303,6 +303,7 @@ const (
 	VerdictExpired
 	VerdictRevoked
 	VerdictMissingPermission
+	VerdictSessionRecordRequired
 )
 
 func (v Verdict) String() string {
@@ -343,6 +344,8 @@ func (v Verdict) String() string {
 		return "revoked"
 	case VerdictMissingPermission:
 		return "missing_permission"
+	case VerdictSessionRecordRequired:
+		return "session_record_required"
 	}
 	return "unknown"
 }

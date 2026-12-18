@@ -60,6 +60,7 @@ type vectorsFile struct {
 	MalformedRecords         []struct {
 		Name   string          `json:"name"`
 		Record json.RawMessage `json:"record"`
+		Raw    string          `json:"raw"`
 	} `json:"malformed_records"`
 }
 
@@ -176,7 +177,7 @@ func TestConstantsMatchTheVectorsAndTheSharedTable(t *testing.T) {
 		VerdictEmptyAgentsOperator, VerdictAgentOutOfScope, VerdictUnknownPermission,
 		VerdictOutsideSessionPreset, VerdictOutsideOperatorSet, VerdictSessionExpiresBeyondSevenDays,
 		VerdictIssuedInFuture, VerdictOwnerNotLiveOwner, VerdictIssuedBeforeOwner, VerdictSignerNotHolder,
-		VerdictExpired, VerdictRevoked, VerdictMissingPermission,
+		VerdictExpired, VerdictRevoked, VerdictMissingPermission, VerdictSessionRecordRequired,
 	}
 	if len(all) != len(table.Delegations.Refusals) {
 		t.Fatalf("table refusals %v", table.Delegations.Refusals)
@@ -285,8 +286,12 @@ func TestParseRefusesMalformedRecords(t *testing.T) {
 		t.Fatalf("parse good record: %v", err)
 	}
 	for _, m := range v.MalformedRecords {
-		if _, err := Parse(m.Record); err == nil {
-			t.Fatalf("%s: parse accepted %s", m.Name, m.Record)
+		payload := m.Record
+		if m.Raw != "" {
+			payload = []byte(m.Raw)
+		}
+		if _, err := Parse(payload); err == nil {
+			t.Fatalf("%s: parse accepted %s", m.Name, payload)
 		}
 	}
 	for _, raw := range [][]byte{
