@@ -333,6 +333,7 @@ pub async fn authorize_runtime(
     chain_id: u64,
     contract: Address,
     d: &Deployment,
+    live: Address,
     envelope: &SandboxEnvelope,
     permission: LifecyclePermission,
     owner_since: i64,
@@ -340,7 +341,7 @@ pub async fn authorize_runtime(
     fresh_envelope: bool,
 ) -> Result<RuntimePrincipal, RuntimeAuthorizationError> {
     authorize_runtime_inner(
-        chain, crypto, repo, delegations, chain_id, contract, d, envelope, permission,
+        chain, crypto, repo, delegations, chain_id, contract, d, live, envelope, permission,
         owner_since, presented, fresh_envelope,
     )
     .await
@@ -355,6 +356,7 @@ async fn authorize_runtime_inner(
     chain_id: u64,
     contract: Address,
     d: &Deployment,
+    live: Address,
     envelope: &SandboxEnvelope,
     permission: LifecyclePermission,
     owner_since: i64,
@@ -362,9 +364,7 @@ async fn authorize_runtime_inner(
     fresh_envelope: bool,
 ) -> anyhow::Result<RuntimePrincipal> {
     let message = verify_envelope(envelope, crypto)?;
-    let owner = live_owner(chain, d)
-        .await
-        .map_err(RuntimeAuthorizationError::ChainUnavailable)?;
+    let owner = live;
     let actor = envelope.wallet_address;
     let expected_action = match permission {
         LifecyclePermission::Resume => "start",

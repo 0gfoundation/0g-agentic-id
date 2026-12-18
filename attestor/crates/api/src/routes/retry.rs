@@ -25,7 +25,7 @@ use serde_json::json;
 
 pub async fn handle(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    _headers: axum::http::HeaderMap,
     Json(req): Json<RetryRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     tracing::info!(seal_id = ?req.seal_id, owner = %req.owner, "retry request");
@@ -35,11 +35,6 @@ pub async fn handle(
         .get(req.seal_id)
         .await?
         .ok_or_else(|| ApiError::not_found("unknown seal_id"))?;
-    if headers.contains_key("X-Delegation-Record") {
-        return Err(ApiError::unauthorized(
-            "a delegation record cannot authorize a retry; the owner's own signature is required",
-        ));
-    }
     // The worker may escalate ResumeDeploy → SandboxRecreate (a fresh
     // container) with this envelope, so it must be signed by the current
     let Some(env) = &req.sandbox_envelope else {
@@ -518,6 +513,32 @@ mod tests {
         assert!(
             s.jobs.submitted.lock().unwrap().is_empty(),
             "an unsigned retry must not enqueue a job"
+        );
+    }
+
+
+    #[tokio::test]
+    async fn an_owner_retry_with_stray_record_headers_is_ignored_like_every_other_route() {
+        let s = make_setup();
+        let req = RetryRequest {
+            seal_id: s.seal_id,
+            owner: s.owner,
+            sandbox_envelope: None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Delegation-Record", "e30=".parse().unwrap());
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("the request still refuses for its own reasons");
+        assert!(
+            err.message.contains("signed by the agent's owner"),
+            "the record header is ignored, as on every other route: {}",
+            err.message
         );
     }
 

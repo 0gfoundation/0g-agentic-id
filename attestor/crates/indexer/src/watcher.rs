@@ -406,13 +406,14 @@ impl Watcher {
         // Advancing the ownership epoch and dropping its old credentials are
         // one operation. Retrying this range must not clear a fresh set that
         // the owner stored for an epoch already processed successfully.
+        let mut advanced: Option<(SealId, i64)> = None;
         if let Some(d) = self.deployments.get_by_agent_id(ev.tokenId).await? {
             let epoch = i64::try_from(block)
                 .map_err(|_| anyhow::anyhow!("ownership block exceeds epoch range"))?;
-            let block_time = self.block_timestamp(block).await?;
             self.credentials
-                .advance_ownership_epoch(d.seal_id, epoch, block_time)
+                .advance_ownership_epoch(d.seal_id, epoch, 0)
                 .await?;
+            advanced = Some((d.seal_id, epoch));
         }
         // Drop the container pubkey binding so the prior owner's resumed
         // container (reused SANDBOX_SEAL_KEY, stale attestation) can no longer
@@ -452,6 +453,12 @@ impl Watcher {
                         "transfer: enqueue SandboxTeardown failed (non-fatal)"
                     );
                 }
+            }
+        }
+        if let Some((seal_id, epoch)) = advanced {
+            match self.block_timestamp(block).await {
+                Ok(ts) => self.credentials.set_epoch_time(seal_id, epoch, ts).await?,
+                Err(_) => {}
             }
         }
         Ok(())
@@ -1092,6 +1099,61 @@ mod tests {
         }
     }
 
+
+    #[tokio::test]
+    async fn transfer_advances_and_tears_down_when_the_block_time_is_unreadable() {
+        let deployments = Arc::new(InMemoryDeploymentRepo::new());
+        let events = Arc::new(InMemoryEventBus::new());
+        let seal_id = B256::repeat_byte(0xeb);
+        let agent_id = U256::from(7u64);
+        let seller = Address::from([0x11; 20]);
+        let buyer = Address::from([0x99; 20]);
+        seed_bound(&deployments, seal_id, agent_id, seller);
+        let jobs = Arc::new(InMemoryJobQueue::new());
+        let (provider, rpc) = serve_owner_unreadable_block(buyer).await;
+        let mut w = test_watcher(deployments.clone(), events.clone(), jobs.clone());
+        w.provider = provider;
+        w.credentials
+            .set_epoch(seal_id, 10)
+            .await
+            .unwrap();
+        w.on_transfer(
+            AgenticID::Transfer {
+                from: seller,
+                to: buyer,
+                tokenId: agent_id,
+            },
+            100,
+        )
+        .await
+        .expect("an unreadable transfer block time delays nothing");
+        let creds = w.credentials.clone();
+        assert_eq!(
+            creds.epoch(seal_id).await.unwrap(),
+            100,
+            "the ownership epoch advances without the block time"
+        );
+        let after = deployments.get(seal_id).await.unwrap().expect("seeded");
+        assert_eq!(after.owner, buyer, "the owner row still moves");
+        assert!(
+            after.container_record.is_none(),
+            "the seller's container binding is still cleared"
+        );
+        let submitted = jobs.submitted.lock().unwrap();
+        assert!(
+            submitted
+                .iter()
+                .any(|j| matches!(j, JobPayload::SandboxTeardown { seal_id: s, .. } if *s == seal_id)),
+            "the teardown is still enqueued"
+        );
+        assert_eq!(
+            creds.epoch_time(seal_id).await.unwrap(),
+            0,
+            "the epoch time stays empty and the backfill fills it later"
+        );
+        rpc.await.unwrap();
+    }
+
     #[tokio::test]
     async fn mint_transfer_preserves_binding() {
         // Transfer from the zero address is a mint, not an ownership change —
@@ -1165,6 +1227,51 @@ mod tests {
                         serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":block})
                     }
                     method => panic!("unexpected method {method}"),
+                };
+                let body = response.to_string();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+            }
+        });
+        (
+            ProviderBuilder::new().on_http(format!("http://{}", address).parse().unwrap()),
+            task,
+        )
+    }
+
+
+    async fn serve_owner_unreadable_block(
+        owner: Address,
+    ) -> (HttpProvider, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = match tokio::time::timeout(
+                    Duration::from_secs(1),
+                    listener.accept(),
+                )
+                .await
+                {
+                    Ok(accepted) => accepted.unwrap(),
+                    Err(_) => break,
+                };
+                let mut raw = Vec::new();
+                let response = loop {
+                    let mut b = [0u8; 2048];
+                    let n = stream.read(&mut b).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&b[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if let Ok(request) =
+                            serde_json::from_slice::<serde_json::Value>(&raw[pos + 4..])
+                        {
+                            break match request["method"].as_str().unwrap_or_default() {
+                                "eth_call" => serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":format!("0x{}{}","00".repeat(12),hex::encode(owner))}),
+                                _ => serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":"block archive unavailable"}}),
+                            };
+                        }
+                    }
                 };
                 let body = response.to_string();
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();

@@ -1283,6 +1283,9 @@ mod tests {
         let s = setup();
         appoint(&s, 0, false).await;
         let deployment = s.deployments.get(s.seal_id).await.unwrap().unwrap();
+        let live = attestor_shared::auth::operator::live_owner(s.chain.as_ref(), &deployment)
+            .await
+            .unwrap();
         let request = lifecycle(&s, "create", 1);
         let principal = authorize_runtime(
             s.chain.as_ref(),
@@ -1292,6 +1295,7 @@ mod tests {
             s.state.cfg.chain_id,
             s.state.cfg.agentic_id_addr,
             &deployment,
+            live,
             &request.sandbox_envelope,
             LifecyclePermission::Provision,
             0,

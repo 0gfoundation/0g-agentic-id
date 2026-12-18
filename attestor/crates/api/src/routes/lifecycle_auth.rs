@@ -396,6 +396,7 @@ pub(super) async fn authorize_runtime_lifecycle(
         state.cfg.chain_id,
         state.cfg.agentic_id_addr,
         d,
+        live,
         envelope,
         permission,
         record_owner_since,

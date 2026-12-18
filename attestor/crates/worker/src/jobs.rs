@@ -100,6 +100,7 @@ async fn authorize_lifecycle_job(
         ctx.cfg.chain_id,
         ctx.cfg.agentic_id_addr,
         &d,
+        owner,
         envelope,
         permission,
         0,
@@ -126,6 +127,7 @@ async fn authorize_lifecycle_job(
                         ctx.cfg.chain_id,
                         ctx.cfg.agentic_id_addr,
                         &d,
+                        owner,
                         envelope,
                         permission,
                         attestor_shared::credentials_repo::epoch_time_backfilled(

@@ -276,6 +276,7 @@ mod tests {
         pub(crate) jobs: Arc<InMemoryJobQueue>,
         pub(crate) owner: Address,
         pub(crate) seal_id: SealId,
+        pub(crate) chain: Arc<MockChain>,
     }
 
     pub(crate) fn make_setup() -> Setup {
@@ -332,7 +333,7 @@ mod tests {
             ),
             cfg: test_config(),
             crypto,
-            chain,
+            chain: chain.clone(),
             sandbox: Arc::new(attestor_shared::mocks::MockSandbox),
             deployments: deployments.clone(),
             credentials: attestor_shared::credentials_repo::in_memory(),
@@ -349,6 +350,7 @@ mod tests {
             jobs,
             owner,
             seal_id,
+            chain: chain.clone(),
         }
     }
 
@@ -522,6 +524,34 @@ mod tests {
             assert!(err.message.contains("reset the agent"), "{}", err.message);
             assert!(s.jobs.submitted.lock().unwrap().is_empty());
         }
+    }
+
+
+    #[tokio::test]
+    async fn an_owner_start_reads_the_live_owner_once() {
+        let s = make_setup();
+        s.chain.set_owner_of(s.owner);
+        let now = Utc::now();
+        s.deployments.seed(Deployment {
+            agent_id: Some(alloy::primitives::U256::from(42u64)),
+            ..s.deployments
+                .get(s.seal_id)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        let _ = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(signed_req(s.seal_id, &OWNER_PRIV, "start")),
+        )
+        .await;
+        assert_eq!(
+            s.chain.owner_of_calls(),
+            1,
+            "the owner-signed start reads the live owner exactly once"
+        );
+        let _ = now;
     }
 
     #[tokio::test]
@@ -751,20 +781,18 @@ mod start_grant_tests {
     }
 
     fn swap_sandbox(
-        s: Setup,
+        mut s: Setup,
         sandbox: Arc<ConfigurableSandbox>,
         grantee: Option<String>,
     ) -> Setup {
-        let mut state = s.state.clone();
-        state.sandbox = sandbox;
-        state.sandbox_grantee = grantee;
-        Setup {
-            state,
-            deployments: s.deployments,
-            jobs: s.jobs,
-            owner: s.owner,
-            seal_id: s.seal_id,
-        }
+        let state = {
+            let mut state = s.state.clone();
+            state.sandbox = sandbox;
+            state.sandbox_grantee = grantee;
+            state
+        };
+        s.state = state;
+        s
     }
 
     fn grant_for(owner: alloy::primitives::Address, grantee: alloy::primitives::Address) -> SandboxGrant {
