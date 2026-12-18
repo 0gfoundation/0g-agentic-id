@@ -178,6 +178,16 @@ test('a repeated key in the record JSON is refused as malformed, on the wire and
   assert.throws(() => parseDelegationRecordB64(Buffer.from(vector.raw, 'utf8').toString('base64')), /malformed_record/);
 });
 
+test('two keys that decode to the same string are a repeat, however each is escaped', () => {
+  const good = VECTORS.cases[0].record;
+  const escaped = JSON.stringify(good).replace('"permissions"', '"\\u0070ermissions","permissions"');
+  assert.ok(escaped.includes('\\u0070ermissions'));
+  assert.throws(() => parseDelegationRecordB64(Buffer.from(escaped, 'utf8').toString('base64')), /malformed_record/);
+  const quoted = JSON.stringify(good).replace('"permissions"', '"permiss\\"ions","permissions"');
+  assert.ok(quoted.includes('permiss\\"ions'));
+  assert.throws(() => parseDelegationRecordB64(Buffer.from(quoted, 'utf8').toString('base64')), /malformed_record/);
+});
+
 test('addresses in a record are accepted in any case, checksummed or not', () => {
   const c = VECTORS.cases.find((x) => x.name === 'allow_wrong_eip55_checksum_owner');
   const record = parseDelegationRecord(c.record);
