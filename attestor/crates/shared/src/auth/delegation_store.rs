@@ -409,12 +409,27 @@ impl DelegationRepo for PostgresDelegationRepo {
     }
 
     async fn stored_count(&self, owner: Address) -> anyhow::Result<usize> {
+        let owner = format!("{owner:#x}");
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(&owner)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "DELETE FROM delegation_records
+             WHERE owner = $1 AND expires_at <> 0 AND expires_at < $2",
+        )
+        .bind(&owner)
+        .bind(chrono::Utc::now().timestamp() - RECORD_RETENTION_SECS)
+        .execute(&mut *tx)
+        .await?;
         let count = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM delegation_records WHERE owner = $1",
         )
-        .bind(format!("{:#x}", owner))
-        .fetch_one(&self.pool)
+        .bind(&owner)
+        .fetch_one(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
@@ -703,10 +718,10 @@ impl DelegationRepo for InMemoryDelegationRepo {
     }
 
     async fn stored_count(&self, owner: Address) -> anyhow::Result<usize> {
-        Ok(self
-            .rows
-            .lock()
-            .unwrap()
+        let mut rows = self.rows.lock().unwrap();
+        let now = chrono::Utc::now();
+        prune_owner_rows(&mut rows, owner, now);
+        Ok(rows
             .values()
             .filter(|row| row.owner == owner)
             .count())
@@ -1400,6 +1415,61 @@ mod tests {
         );
         assert!(repo.get(owner, fresh.id).await.unwrap().is_some());
 
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
+    async fn the_cap_count_prunes_rows_expired_over_seven_days_before_counting() {
+        let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let name = format!("agentdna_deleg_cap_prune_{}", hex::encode(rand::random::<[u8; 8]>()));
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let db_url = format!(
+            "{}/{name}",
+            url.trim_end_matches('/')
+                .rsplit_once('/')
+                .expect("a database in the URL")
+                .0
+        );
+        let boot = crate::repo::connect(&db_url).await.unwrap();
+        let repo = PostgresDelegationRepo::new(boot);
+        let owner = Address::repeat_byte(1);
+        for n in 0..ROW_CAP {
+            repo.record_seen(&capped_row(n), &[1u8; 65], Utc::now())
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "UPDATE delegation_records
+                SET expires_at = extract(epoch from now())::bigint - 8 * 86400
+              WHERE owner = $1",
+        )
+        .bind(format!("{owner:#x}"))
+        .execute(&repo.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            repo.stored_count(owner).await.unwrap(),
+            0,
+            "the cap count prunes rows expired over seven days ago before counting"
+        );
+        assert!(
+            matches!(
+                repo.record_seen(&capped_row(ROW_CAP + 50), &[1u8; 65], Utc::now())
+                    .await
+                    .unwrap(),
+                RecordInsert::Stored
+            ),
+            "a registration at 500 backdated rows succeeds"
+        );
         sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
             .execute(&pool)
             .await
