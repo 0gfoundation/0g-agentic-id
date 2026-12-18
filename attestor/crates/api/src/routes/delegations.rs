@@ -1277,6 +1277,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_holder_s_session_record_lists_and_is_stored_below_the_cap() {
+        let delegations = in_memory();
+        let owner = PrivateKeySigner::random();
+        let state = state_with_owner(delegations.clone(), &owner.address());
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x53u8; 32],
+        );
+        let msg = format!(
+            "0GDelegations:{:#x}:{}",
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let resp = list(
+            State(state.clone()),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&holder, &msg, Some((&rec, &owner))),
+        )
+        .await
+        .unwrap()
+        .0;
+        let rows = resp["delegations"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "the stored record lists itself");
+        assert_eq!(rows[0]["id"], format!("{:#x}", rec.id));
+        assert!(
+            delegations.get(rec.owner, rec.id).await.unwrap().is_some(),
+            "a record first seen on the delegation listing is stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_holder_listing_beyond_the_row_cap_answers_429() {
+        let delegations = in_memory();
+        let owner = PrivateKeySigner::random();
+        let state = state_with_owner(delegations.clone(), &owner.address());
+        let holder = PrivateKeySigner::random();
+        let now = Utc::now().timestamp();
+        for n in 0..MAX_DELEGATION_RECORDS {
+            let row = record(
+                &owner,
+                &holder,
+                "session",
+                vec!["status".into()],
+                now,
+                [(n % 256) as u8; 32],
+            );
+            let mut id = row.id;
+            id[0] = (n >> 8) as u8;
+            id[1] = (n & 0xff) as u8;
+            let row = DelegationWire { id, ..row };
+            delegations
+                .record_seen(&row, &delegation_signature(&row, &owner), Utc::now())
+                .await
+                .unwrap();
+        }
+        let one_too_many = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            now,
+            [0x54u8; 32],
+        );
+        let msg = format!(
+            "0GDelegations:{:#x}:{}",
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let err = list(
+            State(state.clone()),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&holder, &msg, Some((&one_too_many, &owner))),
+        )
+        .await
+        .err()
+        .expect("a record past the cap cannot act");
+        assert_eq!(err.status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code, "too_many_records");
+        assert!(
+            delegations
+                .get(one_too_many.owner, one_too_many.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_record_of_an_owner_without_deployments_lists_without_storing() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x55u8; 32],
+        );
+        let msg = format!(
+            "0GDelegations:{:#x}:{}",
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let resp = list(
+            State(state.clone()),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&holder, &msg, Some((&rec, &owner))),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(resp["delegations"].as_array().unwrap().len(), 0);
+        assert!(
+            delegations.get(rec.owner, rec.id).await.unwrap().is_none(),
+            "no row can be stored for an owner without a deployment"
+        );
+    }
+
+    #[tokio::test]
     async fn an_operator_record_with_status_cannot_list_the_delegations() {
         let delegations = in_memory();
         let state = state_with(delegations.clone());

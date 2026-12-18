@@ -261,6 +261,22 @@ pub(crate) async fn authorize_listing_record(
             attestor_shared::auth::delegation::DelegationRefusal::Revoked,
         ));
     }
+    match state
+        .delegations
+        .record_seen(record, &presented.signature, chrono::Utc::now())
+        .await?
+    {
+        attestor_shared::auth::delegation_store::RecordInsert::Capped => {
+            return Err(ApiError::too_many(
+                "too_many_records",
+                format!(
+                    "the owner already holds {} records",
+                    attestor_shared::auth::delegation_store::MAX_STORED_RECORDS
+                ),
+            ));
+        }
+        _ => {}
+    }
     Ok(Some(visible))
 }
 

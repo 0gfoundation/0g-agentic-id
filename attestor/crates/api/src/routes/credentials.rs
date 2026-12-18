@@ -420,12 +420,6 @@ pub async fn handle_pending(
         let seals: Vec<SealId> = rows.iter().map(|d| d.seal_id).collect();
         let mut pending_rows = state.credentials.pending_counts(&seals).await?;
         pending_rows.retain(|p| p.pending > 0);
-        if !pending_rows.is_empty() {
-            state
-                .delegations
-                .record_seen(record, &presented.signature, chrono::Utc::now())
-                .await?;
-        }
         let out: Vec<serde_json::Value> = pending_rows
             .iter()
             .map(|p| {
@@ -1629,6 +1623,223 @@ mod record_tests {
         assert!(
             s.creds.get(s.seal_id).await.unwrap().is_none(),
             "nothing was stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_record_reading_the_pending_counts_is_stored_below_the_cap() {
+        let s = setup();
+        s.creds.set_pending(s.seal_id, 2).await.unwrap();
+        let holder = PrivateKeySigner::random();
+        let mut rec = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        rec.id = B256::repeat_byte(0x7c);
+        let msg = pending_message(s.owner.address(), Utc::now().timestamp());
+        let out = handle_pending(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &rec, &s.owner),
+        )
+        .await
+        .expect("a session holder reads the pending counts");
+        assert_eq!(out.0[0]["pending"], 2);
+        assert!(
+            s.state
+                .delegations
+                .get(rec.owner, rec.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "a record first seen on the pending route is stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_record_reading_the_pending_counts_beyond_the_cap_answers_429() {
+        let s = setup();
+        s.creds.set_pending(s.seal_id, 2).await.unwrap();
+        let holder = PrivateKeySigner::random();
+        let mut filler = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        let now = Utc::now().timestamp();
+        for n in 0..500 {
+            let mut id = [(n % 256) as u8; 32];
+            id[0] = (n >> 8) as u8;
+            id[1] = (n & 0xff) as u8;
+            filler.id = B256::from(id);
+            let digest = filler.signing_hash(1, Address::ZERO).unwrap();
+            let sig: Vec<u8> = s.owner.sign_hash_sync(&digest).unwrap().into();
+            s.state
+                .delegations
+                .record_seen(&filler, &sig, Utc::now())
+                .await
+                .unwrap();
+        }
+        let mut one_too_many = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        one_too_many.id = B256::repeat_byte(0x7d);
+        let msg = pending_message(s.owner.address(), now);
+        let err = handle_pending(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &one_too_many, &s.owner),
+        )
+        .await
+        .err()
+        .expect("a record past the cap cannot act");
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code, "too_many_records");
+        assert!(
+            s.state
+                .delegations
+                .get(one_too_many.owner, one_too_many.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_record_of_an_owner_without_deployments_reads_no_pending_and_stores_nothing()
+    {
+        let s = setup();
+        let ownerless = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &ownerless,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        let msg = pending_message(ownerless.address(), Utc::now().timestamp());
+        let out = handle_pending(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &rec, &ownerless),
+        )
+        .await
+        .expect("the listing answers");
+        assert!(out.0.as_array().unwrap().is_empty());
+        assert!(
+            s.state
+                .delegations
+                .get(rec.owner, rec.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "no row can be stored for an owner without a deployment"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_record_reading_the_notify_address_is_stored_below_the_cap() {
+        let s = setup();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        let msg = notify_message(s.owner.address(), Utc::now().timestamp(), None);
+        let out = handle_notify_get(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &rec, &s.owner),
+        )
+        .await
+        .expect("a session holder with status reads the notification address");
+        assert_eq!(out.0["email"], serde_json::Value::Null);
+        assert!(
+            s.state
+                .delegations
+                .get(rec.owner, rec.id)
+                .await
+                .unwrap()
+                .is_some(),
+            "a record first seen on the notify route is stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_record_reading_the_notify_address_beyond_the_cap_answers_429() {
+        let s = setup();
+        let holder = PrivateKeySigner::random();
+        let mut filler = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        let now = Utc::now().timestamp();
+        for n in 0..500 {
+            let mut id = [(n % 256) as u8; 32];
+            id[0] = (n >> 8) as u8;
+            id[1] = (n & 0xff) as u8;
+            filler.id = B256::from(id);
+            let digest = filler.signing_hash(1, Address::ZERO).unwrap();
+            let sig: Vec<u8> = s.owner.sign_hash_sync(&digest).unwrap().into();
+            s.state
+                .delegations
+                .record_seen(&filler, &sig, Utc::now())
+                .await
+                .unwrap();
+        }
+        let mut one_too_many = record(
+            &s.owner,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        one_too_many.id = B256::repeat_byte(0x7e);
+        let msg = notify_message(s.owner.address(), now, None);
+        let err = handle_notify_get(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &one_too_many, &s.owner),
+        )
+        .await
+        .err()
+        .expect("a record past the cap cannot act");
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code, "too_many_records");
+    }
+
+    #[tokio::test]
+    async fn a_session_record_of_an_owner_without_deployments_reads_the_notify_address_without_storing()
+    {
+        let s = setup();
+        let ownerless = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &ownerless,
+            &holder,
+            "session",
+            SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
+        );
+        let msg = notify_message(ownerless.address(), Utc::now().timestamp(), None);
+        let out = handle_notify_get(
+            State(s.state.clone()),
+            with_record(&holder, &msg, &rec, &ownerless),
+        )
+        .await
+        .expect("the route answers");
+        assert_eq!(out.0["email"], serde_json::Value::Null);
+        assert!(
+            s.state
+                .delegations
+                .get(rec.owner, rec.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "no row can be stored for an owner without a deployment"
         );
     }
 

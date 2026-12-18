@@ -253,12 +253,6 @@ async fn delegation_scoped_rows(
     )
     .await?
     .unwrap_or_default();
-    if !rows.is_empty() {
-        state
-            .delegations
-            .record_seen(record, &presented.signature, chrono::Utc::now())
-            .await?;
-    }
     Ok(rows)
 }
 
@@ -622,10 +616,9 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_record_first_seen_beyond_the_500_row_cap_still_authorizes_and_is_not_stored() {
+        async fn a_record_first_seen_beyond_the_500_row_cap_is_refused_with_429() {
             let (state, owner) = state();
             let holder = key(&HOLDER_PRIV);
-            let now = Utc::now().timestamp();
             let mut cap_record = record(&owner, &holder, "operator");
             for n in 0..500 {
                 let mut id = [(n % 256) as u8; 32];
@@ -643,14 +636,16 @@ mod tests {
                     .unwrap();
             }
             let one_too_many = record(&owner, &holder, "operator");
-            let out = list_with(
+            let err = list_with(
                 &state,
                 &owner,
                 auth_headers(&holder, &owner, Utc::now().timestamp(), &one_too_many),
             )
             .await
-            .expect("a record past the cap still authorizes");
-            assert_eq!(out.as_array().unwrap().len(), 1);
+            .err()
+            .expect("a record past the cap cannot act");
+            assert_eq!(err.status, axum::http::StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(err.code, "too_many_records");
             assert!(
                 state
                     .delegations
@@ -659,6 +654,30 @@ mod tests {
                     .unwrap()
                     .is_none(),
                 "the capped record is not stored"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_record_first_seen_on_the_listing_is_stored_below_the_cap() {
+            let (state, owner) = state();
+            let holder = key(&HOLDER_PRIV);
+            let rec = record(&owner, &holder, "session");
+            let out = list_with(
+                &state,
+                &owner,
+                auth_headers(&holder, &owner, Utc::now().timestamp(), &rec),
+            )
+            .await
+            .expect("the record authorizes the listing");
+            assert_eq!(out.as_array().unwrap().len(), 1);
+            assert!(
+                state
+                    .delegations
+                    .get(rec.owner, rec.id)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "a record first seen on the listing is stored"
             );
         }
 
