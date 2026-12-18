@@ -60,17 +60,6 @@ pub async fn handle(
         &headers,
     )
     .await?;
-    let delegated = principal.actor != principal.owner
-        && super::lifecycle_auth::presented_delegation(&headers)?.is_some();
-    if delegated && canonical.nonce.len()
-        > attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
-    {
-        return Err(ApiError::bad_request(format!(
-            "envelope nonce is longer than {} characters",
-            attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
-        )));
-    }
-
     state
         .jobs
         .submit(JobPayload::SandboxStop {

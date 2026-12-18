@@ -88,14 +88,6 @@ pub async fn handle(
             .await?;
     let delegated = principal.actor != principal.owner
         && super::lifecycle_auth::presented_delegation(&headers)?.is_some();
-    if delegated && canonical.nonce.len()
-        > attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
-    {
-        return Err(ApiError::bad_request(format!(
-            "envelope nonce is longer than {} characters",
-            attestor_shared::auth::delegation_store::MAX_ENVELOPE_NONCE_CHARS
-        )));
-    }
     if action == "start" && delegated {
         check_sandbox_grant(&state, &principal, "start").await?;
     }
@@ -914,6 +906,51 @@ mod start_grant_tests {
             .unwrap()
             .insert((s_owner(&base), grantee), grant_for(s_owner(&base), grantee));
         swap_sandbox(base, double, Some(admin_hex()))
+    }
+
+    #[tokio::test]
+    async fn an_overlong_record_started_envelope_nonce_refuses_before_any_write() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        for length in [200usize, 4096] {
+            let long_nonce = "n".repeat(length);
+            let mut req = timed_record_req(
+                s.seal_id,
+                "start",
+                Utc::now().timestamp() + 120,
+                &long_nonce,
+            );
+            req.owner = owner.address();
+            let err = handle(
+                axum::extract::State(s.state.clone()),
+                headers.clone(),
+                Json(req),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("a {length}-character nonce is refused"));
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{length}");
+            assert!(
+                s.state
+                    .delegations
+                    .remember_envelope_nonce(&long_nonce)
+                    .await
+                    .unwrap(),
+                "{length}: the refused envelope leaves no nonce row"
+            );
+            assert!(
+                s.state
+                    .delegations
+                    .get(rec.owner, rec.id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{length}: the refused record is not stored"
+            );
+        }
     }
 
     #[tokio::test]

@@ -417,6 +417,9 @@ pub(super) fn runtime_authorization_error(error: RuntimeAuthorizationError) -> A
             "too_many_records",
             "the owner's delegation rows are at the cap; this record was never stored and cannot act",
         ),
+        RuntimeAuthorizationError::BadEnvelopeRequest(error) => {
+            ApiError::bad_request(error.to_string())
+        }
     }
 }
 

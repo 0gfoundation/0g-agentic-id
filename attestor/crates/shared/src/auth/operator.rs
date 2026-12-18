@@ -121,6 +121,8 @@ pub enum RuntimeAuthorizationError {
     StoreUnavailable(#[source] anyhow::Error),
     #[error("too_many_records: the owner's delegation rows are at the cap")]
     TooManyRecords,
+    #[error("{0}")]
+    BadEnvelopeRequest(anyhow::Error),
 }
 
 impl RuntimeAuthorizationError {
@@ -430,6 +432,15 @@ async fn authorize_runtime_inner(
                 "record envelope expired or validity exceeds five minutes"
             );
             anyhow::ensure!(!message.nonce.is_empty(), "record envelope nonce is required");
+            if message.nonce.len() > super::delegation_store::MAX_ENVELOPE_NONCE_CHARS {
+                return Err(RuntimeAuthorizationError::BadEnvelopeRequest(
+                    anyhow::anyhow!(
+                        "envelope nonce is longer than {} characters",
+                        super::delegation_store::MAX_ENVELOPE_NONCE_CHARS
+                    ),
+                )
+                .into());
+            }
             if fresh_envelope {
                 let first_use = delegations
                     .remember_envelope_nonce(&message.nonce)
