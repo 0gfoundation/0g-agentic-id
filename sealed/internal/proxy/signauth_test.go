@@ -83,3 +83,46 @@ func typedDataWithDomain(t *testing.T, name string) apitypes.TypedData {
 		Message:     apitypes.TypedDataMessage{"text": "hi"},
 	}
 }
+
+func TestSignSocketRefusesJSONEnvelopeMessages(t *testing.T) {
+	s, _ := signServer(t)
+	for name, msg := range map[string]string{
+		"sandbox envelope": `{"action":"start","seal":"0x9cC5e35df899cF66Ad46772CCA6895C6D6588b15","ts":1765851400}`,
+		"deploy envelope":  `{"action":"deploy","image":"example","ts":1765851400}`,
+		"operator envelope": `{"action":"operator.v1","permissions":["start"],"ts":1765851400}`,
+		"leading whitespace": "\n\t {\"action\":\"stop\",\"ts\":1765851400}",
+	} {
+		rec := postSock(t, s, "/sign/personal_sign", map[string]string{"message": msg})
+		signRefusal(t, rec.Code, name+": "+rec.Body.String())
+	}
+	for _, msg := range []string{"start the sandbox please", `a {"action":"x"} inside`, "closing brace } only"} {
+		rec := postSock(t, s, "/sign/personal_sign", map[string]string{"message": msg})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%q: status %d: %s", msg, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestSignSocketRefusesCredentialSetTypedData(t *testing.T) {
+	s, _ := signServer(t)
+	rec := postSock(t, s, "/sign/typed_data", typedDataWithDomain(t, "AgentDNA Credentials"))
+	signRefusal(t, rec.Code, rec.Body.String())
+	for _, name := range []string{"AgentDNA Credential", "Credentials", "AgentDNA Registry"} {
+		rec := postSock(t, s, "/sign/typed_data", typedDataWithDomain(t, name))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("domain %q: status %d: %s", name, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestSignSocketRecordsTheEnvelopeRefusal(t *testing.T) {
+	s, _ := rulesServer(t)
+	rec := postSock(t, s, "/sign/personal_sign", map[string]string{"message": `{"action":"start","ts":1765851400}`})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	r := lastRecord(t, s)
+	if r.Kind != "personal_sign" || r.Result != "refused" || !strings.Contains(r.Reason, "reserved for request authentication") {
+		t.Fatalf("refusal record: %+v", r)
+	}
+}
