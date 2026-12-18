@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -148,6 +149,7 @@ func refuseDuplicateKeys(raw []byte) error {
 		seen      map[string]bool
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var stack []frame
 	for {
 		tok, err := dec.Token()
@@ -158,6 +160,13 @@ func refuseDuplicateKeys(raw []byte) error {
 			return fmt.Errorf("delegation record: %w", err)
 		}
 		switch token := tok.(type) {
+		case json.Number:
+			if !plainDecimalInteger(token.String()) {
+				return fmt.Errorf("delegation record: number %s is not a plain decimal integer", token.String())
+			}
+			if len(stack) > 0 && stack[len(stack)-1].object && !stack[len(stack)-1].expectKey {
+				stack[len(stack)-1].expectKey = true
+			}
 		case json.Delim:
 			switch token {
 			case '{':
@@ -196,6 +205,22 @@ func refuseDuplicateKeys(raw []byte) error {
 		return errors.New("delegation record: unbalanced JSON")
 	}
 	return nil
+}
+
+func plainDecimalInteger(literal string) bool {
+	if literal == "0" {
+		return true
+	}
+	digits := strings.TrimPrefix(literal, "-")
+	if digits == "" || digits[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(digits); i++ {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func fromWire(w wire) (*Record, error) {
