@@ -112,8 +112,48 @@ export function delegationRecordWireB64(record: DelegationRecord): string {
   return b64of(new TextEncoder().encode(JSON.stringify(record)));
 }
 
+function repeatedRecordKey(text: string): string | undefined {
+  const stack: (Set<string> | null)[] = [];
+  let keyPosition = false;
+  let i = 0;
+  const readString = (): string => {
+    let s = '';
+    for (i++; i < text.length && text[i] !== '"';) {
+      s += text[i];
+      i += text[i] === '\\' ? 2 : 1;
+    }
+    i++;
+    return s;
+  };
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"') {
+      const s = readString();
+      if (keyPosition) {
+        const top = stack[stack.length - 1];
+        if (top && top.has(s)) return s;
+        top?.add(s);
+      }
+      continue;
+    }
+    if (c === '{') { stack.push(new Set()); keyPosition = true; }
+    else if (c === '[') { stack.push(null); keyPosition = false; }
+    else if (c === '}' || c === ']') { stack.pop(); keyPosition = false; }
+    else if (c === ':') { keyPosition = false; }
+    else if (c === ',') { keyPosition = stack.length > 0 && stack[stack.length - 1] !== null; }
+    i++;
+  }
+  return undefined;
+}
+
+function parseRecordJson(text: string): unknown {
+  const repeated = repeatedRecordKey(text);
+  if (repeated !== undefined) throw new Error(`malformed_record: repeated key ${repeated}`);
+  return JSON.parse(text);
+}
+
 export function parseDelegationRecordB64(wire: string): DelegationRecord {
-  return parseDelegationRecord(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(utf8of(wire))));
+  return parseDelegationRecord(parseRecordJson(new TextDecoder('utf-8', { fatal: true }).decode(utf8of(wire))));
 }
 
 export function delegationHeaders(d?: { record: DelegationRecord; signature: Hex }): Record<string, string> {
@@ -194,7 +234,7 @@ const isHash32 = (value: unknown): value is Hash =>
 const RECORD_FIELDS = ['owner', 'holder', 'kind', 'agents', 'permissions', 'expires_at', 'issued_at', 'id'];
 
 function wellFormed(record: DelegationRecord): boolean {
-  if (!isAddress(record.owner) || !isAddress(record.holder)) return false;
+  if (!isAddress(record.owner, { strict: false }) || !isAddress(record.holder, { strict: false })) return false;
   if (typeof record.kind !== 'string') return false;
   if (!Array.isArray(record.agents) || record.agents.length > OPERATOR_MAX_AGENTS || !record.agents.every(isHash32)) return false;
   if (new Set(record.agents.map((agent) => agent.toLowerCase())).size !== record.agents.length) return false;

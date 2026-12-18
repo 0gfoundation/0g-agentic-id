@@ -163,3 +163,22 @@ test('the check is split: the signature function recovers the owner, the rules f
       getAddress(allow.live_owner), allow.owner_since, allow.permission, allow.now, (id) => revoked.has(id.toLowerCase())),
     { allow: true });
 });
+
+test('a repeated key in the record JSON is refused as malformed, on the wire and in the vector raw', () => {
+  const good = VECTORS.cases[0].record;
+  const raw = JSON.stringify(good).replace('"kind":"session"', '"kind":"session","kind":"session"');
+  assert.ok(raw.length > 0);
+  assert.throws(() => parseDelegationRecordB64(Buffer.from(raw, 'utf8').toString('base64')), /malformed_record/);
+  const vector = VECTORS.malformed_records.find((m) => m.name === 'agents_key_repeated');
+  assert.ok(vector.raw, 'the repeated-key entry is carried as raw');
+  assert.throws(() => parseDelegationRecordB64(Buffer.from(vector.raw, 'utf8').toString('base64')), /malformed_record/);
+});
+
+test('addresses in a record are accepted in any case, checksummed or not', () => {
+  const c = VECTORS.cases.find((x) => x.name === 'allow_wrong_eip55_checksum_owner');
+  const record = parseDelegationRecord(c.record);
+  assert.equal(record.owner.toLowerCase(), c.record.owner.toLowerCase());
+  const checksummed = structuredClone(c.record);
+  checksummed.owner = getAddress(checksummed.owner);
+  assert.equal(parseDelegationRecord(checksummed).owner, getAddress(c.record.owner));
+});
