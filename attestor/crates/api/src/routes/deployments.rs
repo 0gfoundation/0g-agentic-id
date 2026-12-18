@@ -203,9 +203,20 @@ pub async fn handle(
                 if let Some(presented) = super::lifecycle_auth::presented_delegation(&headers)? {
                     let rows = delegation_scoped_rows(&state, &presented, account, signer).await?;
                     let slim = matches!(p.slim.as_deref(), Some("1" | "true"));
+                    let releases = releases::load(&state.cfg.releases_file);
+                    let now = Utc::now();
                     let dtos: Vec<OwnerDeployment> = rows
                         .into_iter()
-                        .map(OwnerDeployment::from)
+                        .map(|d| {
+                            let migrate = d
+                                .container_record
+                                .as_ref()
+                                .and_then(|r| releases::migration_for(&releases, r.image_hash, now));
+                            OwnerDeployment {
+                                migrate,
+                                ..OwnerDeployment::from(d)
+                            }
+                        })
                         .map(|mut d| {
                             d.agent_card = slim_card(d.agent_card, slim);
                             d
@@ -908,6 +919,96 @@ mod tests {
                 0,
                 "the listing reads epoch times in one store query, not from the chain"
             );
+        }
+
+
+        #[tokio::test]
+        async fn a_record_signed_listing_carries_the_migration_notice() {
+            let (mut base, owner) = state();
+            base.cfg.releases_file = std::env::temp_dir()
+                .join(format!("releases-{}.json", Utc::now().timestamp_nanos_opt().unwrap()))
+                .to_str()
+                .unwrap()
+                .to_string();
+            let until = Utc::now() + chrono::Duration::days(30);
+            std::fs::write(
+                &base.cfg.releases_file,
+                serde_json::json!({
+                    "releases": [{
+                        "version": "0.7.0",
+                        "published_at": (Utc::now() - chrono::Duration::days(1)).to_rfc3339(),
+                        "notes": "move",
+                        "migrate": [{
+                            "framework": "0g-harness",
+                            "image_hash": format!("{:#x}", B256::repeat_byte(0x11)),
+                            "until": until.to_rfc3339()
+                        }]
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let repo = Arc::new(InMemoryDeploymentRepo::new());
+            let now = Utc::now();
+            repo.seed(Deployment {
+                seal_id: SealId::repeat_byte(9),
+                agent_seal_addr: Address::repeat_byte(3),
+                owner: owner.address(),
+                agent_id: None,
+                agent_uri: String::new(),
+                agent_card: serde_json::Value::Object(Default::default()),
+                i_data: Vec::new(),
+                framework: None,
+                clone_params: None,
+                phase: DeploymentPhase::Running,
+                storage_stage: StageStatus::Confirmed { at: now },
+                mint_stage: StageStatus::Confirmed { at: now },
+                container_stage: StageStatus::Confirmed { at: now },
+                sandbox_id: Some("sbx".into()),
+                provisioned_at: Some(now),
+                container_record: Some(attestor_shared::ContainerRecord {
+                    pubkey: alloy::primitives::Bytes::from(vec![2u8; 33]),
+                    image_hash: B256::repeat_byte(0x11),
+                    provider: attestor_shared::ProviderInstance {
+                        chain_id: 1,
+                        registry_address: Address::ZERO,
+                        app_id: "sandbox".into(),
+                        registered_at: 100,
+                        signer: Address::ZERO,
+                    },
+                }),
+                provision_deadline: None,
+                last_provision_error: None,
+                last_provision_error_at: None,
+                container_status: None,
+                settings: None,
+                settings_last_good: None,
+                settings_version: 1,
+                settings_confirmed_version: 1,
+                settings_attempts: 0,
+                created_at: now,
+                updated_at: now,
+            });
+            let state = AppState {
+                deployments: repo,
+                ..base
+            };
+            let holder = key(&HOLDER_PRIV);
+            let rec = record(&owner, &holder, "session");
+            let out = list_with(
+                &state,
+                &owner,
+                auth_headers(&holder, &owner, Utc::now().timestamp(), &rec),
+            )
+            .await
+            .expect("the record lists the owner's agents");
+            let rows = out.as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(
+                rows[0]["migrate"].is_object(),
+                "a console signed in with a login sees the same move-by notice"
+            );
+            let _ = std::fs::remove_file(state.cfg.releases_file.clone());
         }
 
         struct FailingRevocations {
