@@ -188,6 +188,10 @@ operator's envelope, as in v0.6.2).
 The attestor remembers every record it accepts (owner, holder, kind, agents,
 permissions, `issued_at`, `expires_at`, `id`, first and last seen, its
 signature) and revocations in its own tables, like the rest of its state.
+`last_seen` moves at most once every five minutes per record. The listing
+routes judge rows by the owner and ownership time the indexer keeps current —
+no per-row chain read — while the action routes (start, stop, settings,
+credentials writes) still read the live owner from the chain.
 `GET /delegations?owner=0x…` lists them with their state (`active`,
 `expired`, `revoked`), owner-signed or signed by the holder of a `session`
 record listing `status`.

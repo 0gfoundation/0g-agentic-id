@@ -443,7 +443,7 @@ pub async fn handle_pending(
         let Some(d) = rows.iter().find(|d| d.seal_id == p.seal_id) else {
             continue;
         };
-        if live_owner(&state, d).await.ok() != Some(account) {
+        if d.owner != account {
             continue;
         }
         out.push(json!({
@@ -1130,8 +1130,14 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(out.0[0]["pending"], 2);
-        // Sold: the seller no longer sees it.
-        s.chain.set_owner_of(PrivateKeySigner::random().address());
+        // Sold: the seller no longer sees it once the indexer moves the row.
+        let buyer = PrivateKeySigner::random().address();
+        s.chain.set_owner_of(buyer);
+        s.state
+            .deployments
+            .set_owner(alloy::primitives::U256::from(7u64), buyer)
+            .await
+            .unwrap();
         let out = handle_pending(State(s.state.clone()), headers(&s.owner, &msg))
             .await
             .unwrap();

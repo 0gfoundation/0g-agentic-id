@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use k256::ecdsa::{signature::hazmat::PrehashSigner, RecoveryId, Signature, SigningKey};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Build a validly EIP-191-signed sandbox lifecycle envelope for tests,
@@ -260,6 +260,9 @@ pub struct MockChain {
     /// Address returned by `owner_of` (for any agent_id). Defaults to ZERO;
     /// set via `set_owner_of` to exercise the lifecycle owner gate in tests.
     owner: Mutex<Address>,
+    owner_of_failure: AtomicBool,
+    owner_of_calls: AtomicUsize,
+    block_timestamp_calls: AtomicUsize,
     /// On-chain iData + sealed keys returned by `intelligent_datas_of` /
     /// `sealed_keys_of` (for any agent_id). Seed via `seed_idata` to exercise
     /// clone reading the authoritative chain state.
@@ -370,6 +373,9 @@ impl MockChain {
             tx_to_receipt: Mutex::new(HashMap::new()),
             tx_counter: AtomicU64::new(1),
             owner: Mutex::new(Address::ZERO),
+            owner_of_failure: AtomicBool::new(false),
+            owner_of_calls: AtomicUsize::new(0),
+            block_timestamp_calls: AtomicUsize::new(0),
             idata: Mutex::new(Vec::new()),
             sealed_keys: Mutex::new(Vec::new()),
             authorizer: Mutex::new(Address::ZERO),
@@ -415,6 +421,18 @@ impl MockChain {
     }
 
     /// Set the address `owner_of` returns (test-only).
+    pub fn set_owner_of_failure(&self, failing: bool) {
+        self.owner_of_failure.store(failing, Ordering::SeqCst);
+    }
+
+    pub fn owner_of_calls(&self) -> usize {
+        self.owner_of_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn block_timestamp_calls(&self) -> usize {
+        self.block_timestamp_calls.load(Ordering::SeqCst)
+    }
+
     pub fn set_owner_of(&self, addr: Address) {
         *self.owner.lock().unwrap() = addr;
     }
@@ -459,6 +477,7 @@ impl Default for MockChain {
 #[async_trait]
 impl ChainClient for MockChain {
     async fn block_timestamp(&self, block: u64) -> anyhow::Result<i64> {
+        self.block_timestamp_calls.fetch_add(1, Ordering::SeqCst);
         self.block_timestamps
             .lock()
             .unwrap()
@@ -521,6 +540,11 @@ impl ChainClient for MockChain {
     }
 
     async fn owner_of(&self, _agent_id: AgentId) -> anyhow::Result<Address> {
+        self.owner_of_calls.fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(
+            !self.owner_of_failure.load(Ordering::SeqCst),
+            "owner_of unavailable"
+        );
         Ok(*self.owner.lock().unwrap())
     }
 

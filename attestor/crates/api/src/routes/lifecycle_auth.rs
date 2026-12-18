@@ -277,19 +277,17 @@ pub(crate) async fn authorize_listing_record(
             })
             .collect()
     };
+    let mut since_by_seal = state
+        .credentials
+        .epoch_times(&scoped.iter().map(|d| d.seal_id).collect::<Vec<_>>())
+        .await
+        .map_err(|e| ApiError::internal(format!("ownership epoch times: {e}")))?;
     let mut visible = Vec::new();
     for d in scoped {
-        let live = super::credentials::live_owner(state, &d).await?;
-        if live != record.owner {
+        if d.owner != record.owner {
             continue;
         }
-        let since = attestor_shared::credentials_repo::epoch_time_backfilled(
-            state.chain.as_ref(),
-            state.credentials.as_ref(),
-            d.seal_id,
-        )
-        .await
-        .map_err(|e| ApiError::internal(format!("ownership epoch time: {e}")))?;
+        let since = since_by_seal.remove(&d.seal_id).unwrap_or(0);
         if since > 0 && record.issued_at < since {
             continue;
         }

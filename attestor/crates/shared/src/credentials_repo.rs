@@ -116,6 +116,16 @@ pub trait CredentialRepo: Send + Sync {
         epoch_time: i64,
     ) -> anyhow::Result<bool>;
     async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<i64>;
+    async fn epoch_times(
+        &self,
+        seals: &[SealId],
+    ) -> anyhow::Result<std::collections::HashMap<SealId, i64>> {
+        let mut out = std::collections::HashMap::new();
+        for seal in seals {
+            out.insert(*seal, self.epoch_time(*seal).await?);
+        }
+        Ok(out)
+    }
     /// The boot id of the container currently bound to this seal.
     async fn current_boot_id(&self, seal_id: SealId) -> anyhow::Result<Option<B256>>;
 }
@@ -459,6 +469,28 @@ impl CredentialRepo for PostgresCredentialRepo {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    async fn epoch_times(
+        &self,
+        seals: &[SealId],
+    ) -> anyhow::Result<std::collections::HashMap<SealId, i64>> {
+        let keys: Vec<Vec<u8>> = seals.iter().map(|s| s.to_vec()).collect();
+        let rows = sqlx::query(
+            "SELECT seal_id, epoch_time FROM credential_epochs WHERE seal_id = ANY($1)",
+        )
+        .bind(&keys)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let seal: &[u8] = row.try_get("seal_id")?;
+            let mut id = [0u8; 32];
+            anyhow::ensure!(seal.len() == 32, "stored seal id is not 32 bytes");
+            id.copy_from_slice(seal);
+            out.insert(SealId::from(id), row.try_get("epoch_time")?);
+        }
+        Ok(out)
     }
 
     async fn advance_ownership_epoch(

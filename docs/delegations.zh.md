@@ -161,7 +161,9 @@ envelope，从不查询这项授权。attestor 以自身 app 身份签名的每�
 
 attestor 记住它接受的每个记录（owner、holder、kind、agents、permissions、
 `issued_at`、`expires_at`、`id`、首见与末见时间、其签名），撤销状态与其余
-attestor 状态一样存在自己的表里。`GET /delegations?owner=0x…`
+attestor 状态一样存在自己的表里。`last_seen` 每条记录至多每五分钟移动一次。
+列表路由按 indexer 保持为最新的属主与易主时间判定各行——不逐行读链；而动作路由
+（start、stop、settings、凭证写入）仍从链上读取当前属主。`GET /delegations?owner=0x…`
 列出它们及状态（`active`、`expired`、`revoked`），属主签名或由含 `status` 的
 `session` 记录持有者签名。
 

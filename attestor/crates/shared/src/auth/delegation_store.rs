@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 pub const MAX_STORED_RECORDS: usize = 500;
 pub const RECORD_RETENTION_SECS: i64 = 7 * 86_400;
 pub const NONCE_RETENTION_SECS: i64 = 600;
+pub const LAST_SEEN_MIN_INTERVAL_SECS: i64 = 300;
 pub const MAX_ENVELOPE_NONCE_CHARS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +181,19 @@ impl DelegationRepo for PostgresDelegationRepo {
         at: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<RecordInsert> {
         let owner = format!("{:#x}", record.owner);
+        let stored_last = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+            "SELECT last_seen FROM delegation_records WHERE owner = $1 AND id = $2",
+        )
+        .bind(&owner)
+        .bind(record.id.0.as_slice())
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        if stored_last.is_some_and(|last| {
+            at.timestamp() - last.timestamp() < LAST_SEEN_MIN_INTERVAL_SECS
+        }) {
+            return Ok(RecordInsert::Updated);
+        }
         let mut tx = self.pool.begin().await?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
             .bind(&owner)
@@ -613,6 +627,11 @@ impl DelegationRepo for InMemoryDelegationRepo {
     ) -> anyhow::Result<RecordInsert> {
         let mut rows = self.rows.lock().unwrap();
         prune_owner_rows(&mut rows, record.owner, at);
+        if let Some(row) = rows.get(&(record.owner, record.id)) {
+            if at.timestamp() - row.last_seen.timestamp() < LAST_SEEN_MIN_INTERVAL_SECS {
+                return Ok(RecordInsert::Updated);
+            }
+        }
         if let Some(row) = rows.get_mut(&(record.owner, record.id)) {
             row.signature = signature.to_vec();
             row.last_seen = at;
@@ -876,7 +895,7 @@ mod tests {
     #[tokio::test]
     async fn seen_records_keep_first_and_last_seen() {
         let repo = fresh().await;
-        let later = Utc::now() + chrono::Duration::seconds(50);
+        let later = Utc::now() + chrono::Duration::seconds(320);
         let session = record([1u8; 32], KIND_SESSION, vec![]);
         repo.record_seen(&session, &[7u8; 65], later).await.unwrap();
         let row = repo.get(Address::repeat_byte(1), B256::from([1u8; 32])).await.unwrap().unwrap();
@@ -1423,6 +1442,35 @@ mod tests {
             .await
             .unwrap();
         admin.close().await;
+    }
+
+
+    #[tokio::test]
+    async fn last_seen_is_not_rewritten_within_five_minutes() {
+        let repo = in_memory();
+        let owner = Address::repeat_byte(1);
+        let rec = record([0x61u8; 32], KIND_SESSION, vec![]);
+        let first = Utc::now() - chrono::Duration::seconds(600);
+        repo.record_seen(&rec, &[1u8; 65], first)
+            .await
+            .unwrap();
+        let within = first + chrono::Duration::seconds(60);
+        repo.record_seen(&rec, &[9u8; 65], within)
+            .await
+            .unwrap();
+        let row = repo.get(owner, rec.id).await.unwrap().unwrap();
+        assert_eq!(
+            row.last_seen, first,
+            "a repeated use within five minutes does not rewrite last_seen"
+        );
+        assert_eq!(row.signature, vec![1u8; 65]);
+        let later = first + chrono::Duration::seconds(301);
+        repo.record_seen(&rec, &[2u8; 65], later)
+            .await
+            .unwrap();
+        let row = repo.get(owner, rec.id).await.unwrap().unwrap();
+        assert_eq!(row.last_seen, later, "a use past five minutes updates it");
+        assert_eq!(row.signature, vec![2u8; 65]);
     }
 
     const ROW_CAP: usize = 500;

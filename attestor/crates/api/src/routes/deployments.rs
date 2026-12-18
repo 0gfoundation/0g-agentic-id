@@ -811,6 +811,105 @@ mod tests {
             assert_eq!(err.code, "holder_is_agent_seal", "{}", err.message);
         }
 
+
+        #[tokio::test]
+        async fn a_40_agent_listing_under_a_record_reads_no_chain_and_no_row_of_another_owner_fails_it() {
+            let (mut state, owner) = state();
+            let chain = Arc::new(MockChain::new());
+            state.chain = chain.clone();
+            let repo = Arc::new(InMemoryDeploymentRepo::new());
+            let now = Utc::now();
+            for n in 1..=40u8 {
+                repo.seed(Deployment {
+                    seal_id: SealId::repeat_byte(n),
+                    agent_seal_addr: Address::repeat_byte(0x40),
+                    owner: owner.address(),
+                    agent_id: Some(alloy::primitives::U256::from(n as u64)),
+                    agent_uri: String::new(),
+                    agent_card: serde_json::Value::Object(Default::default()),
+                    i_data: Vec::new(),
+                    framework: None,
+                    clone_params: None,
+                    phase: DeploymentPhase::Running,
+                    storage_stage: StageStatus::Confirmed { at: now },
+                    mint_stage: StageStatus::Confirmed { at: now },
+                    container_stage: StageStatus::Confirmed { at: now },
+                    sandbox_id: Some(format!("sbx-{n}")),
+                    provisioned_at: Some(now),
+                    container_record: None,
+                    provision_deadline: None,
+                    last_provision_error: None,
+                    last_provision_error_at: None,
+                    container_status: None,
+                    settings: None,
+                    settings_last_good: None,
+                    settings_version: 1,
+                    settings_confirmed_version: 1,
+                    settings_attempts: 0,
+                    created_at: now,
+                    updated_at: now,
+                });
+            }
+            let stray = key(&OTHER_PRIV);
+            repo.seed(Deployment {
+                seal_id: SealId::repeat_byte(0x81),
+                agent_seal_addr: Address::repeat_byte(0x40),
+                owner: stray.address(),
+                agent_id: Some(alloy::primitives::U256::from(999u64)),
+                agent_uri: String::new(),
+                agent_card: serde_json::Value::Object(Default::default()),
+                i_data: Vec::new(),
+                framework: None,
+                clone_params: None,
+                phase: DeploymentPhase::Running,
+                storage_stage: StageStatus::Confirmed { at: now },
+                mint_stage: StageStatus::Confirmed { at: now },
+                container_stage: StageStatus::Confirmed { at: now },
+                sandbox_id: Some("sbx-stray".into()),
+                provisioned_at: Some(now),
+                container_record: None,
+                provision_deadline: None,
+                last_provision_error: None,
+                last_provision_error_at: None,
+                container_status: None,
+                settings: None,
+                settings_last_good: None,
+                settings_version: 1,
+                settings_confirmed_version: 1,
+                settings_attempts: 0,
+                created_at: now,
+                updated_at: now,
+            });
+            let state = AppState {
+                deployments: repo,
+                ..state
+            };
+            let holder = key(&HOLDER_PRIV);
+            let rec = record(&owner, &holder, "session");
+            chain.set_owner_of_failure(true);
+            let out = list_with(
+                &state,
+                &owner,
+                auth_headers(&holder, &owner, Utc::now().timestamp(), &rec),
+            )
+            .await
+            .expect("a failing chain read drops a row, never the listing");
+            let rows = out.as_array().unwrap();
+            assert_eq!(rows.len(), 40, "the 40 owned rows list, the stray row does not");
+            assert!(
+                !rows
+                    .iter()
+                    .any(|r| r["seal_id"] == serde_json::json!(SealId::repeat_byte(0x81))),
+                "the other owner's row is left out"
+            );
+            assert_eq!(chain.owner_of_calls(), 0, "the listing never calls owner_of");
+            assert_eq!(
+                chain.block_timestamp_calls(),
+                0,
+                "the listing reads epoch times in one store query, not from the chain"
+            );
+        }
+
         struct FailingRevocations {
             inner: Arc<dyn attestor_shared::auth::delegation_store::DelegationRepo>,
         }
