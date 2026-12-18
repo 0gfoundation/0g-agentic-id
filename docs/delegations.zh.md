@@ -91,7 +91,7 @@ agent 或重复列出同一 agent 的记录，答复 `malformed_record`。attest
 标签的 keccak256，签名可确定性重生成。
 
 同一文件的 `wire` 一节固定 attestor 的授权端点：对 `GET /delegations`、属主签名
-与持有者签名的 `POST /delegations/revoke`、`POST /delegations/revoke-sessions`、
+与持有者签名的 `POST /delegations/revoke`、`POST /delegations/revoke-all`、
 `GET /delegations/revoked`，逐一给出确切的 `X-Auth-Message` 格式、请求体、
 响应示例，以及用向量密钥签出的一个固定请求。attestor 的路由测试就发送这些
 请求本身，因此 sealed 与 SDK 按示例对接；改了路由而不改这一节，attestor 的
@@ -149,7 +149,7 @@ envelope，从不查询这项授权。attestor 以自身 app 身份签名的每�
 | `POST /start`（`action=start`，恢复）、`POST /stop` | `start` / `stop` | 可 | 可 | 可 | 同 v0.6.2 |
 | `POST /start`（`action=create`）、`POST /reset`、`POST /retry` | —（属主亲签） | 可 | 不可 | 不可 | 同 v0.6.2 |
 | `GET /delegations` | `status` | 可 | 可 | 不可 | 不可 |
-| `POST /delegations/revoke-sessions` | —（属主亲签） | 可 | 不可 | 不可 | 不可 |
+| `POST /delegations/revoke-all` | —（属主亲签） | 可 | 不可 | 不可 | 不可 |
 | `POST /delegations`（注册） | 记录自身的签名 | | | | |
 | `POST /delegations/revoke` | — | 可 | 自己的记录 | 自己的记录 | 不可 |
 | `GET /delegations/revoked` | 无（公开的 id 与截断点） | 可 | 可 | 可 | — |
@@ -191,18 +191,23 @@ session 预设、`operator_allowed`、session 七天上限、`issued_at` 最多
 容量已满时答复 429 `too_many_records`。持有者签署的撤销只在其属主拥有部署
 时才存入呈交的记录。墓碑只出现在 `GET /delegations/revoked`，绝不进入属主
 的列表——列表只显示 attestor 见过的记录。
-`POST /delegations/revoke-sessions` 仅属主签名，按 id 撤销 attestor 见过的该
-属主的每一条 `session` 记录，并以截断点拒绝该属主在调用时刻之前签发的一切
-`session` 记录，无论是否见过；其时间戳必须严格晚于该属主上一次被接受的
-`revoke-sessions` 请求的时间戳（同样跨重启保存），截获的请求因此无法重放来
-再次登出属主。`GET /delegations/revoked?owner=&since=`
-返回撤销的 id、session 截断点和 `as_of`（attestor 读取它们时的时钟），供心跳拉取；
+`POST /delegations/revoke-all` 仅属主签名（`{"owner", "kind"}`，`kind` 为
+`session` 或 `operator`），按 id 撤销 attestor 见过的该属主该类别的每一条
+记录，并以截断点拒绝该属主在调用时刻之前签发的一切该类别记录，无论是否
+见过；其时间戳必须严格晚于该属主上一次被接受的 `revoke-all`
+请求的时间戳（同样跨重启保存），截获的请求因此无法重放来再次登出属主。
+`GET /delegations/revoked?owner=&since=`
+返回撤销的 id、各截断点和 `as_of`（attestor 读取它们时的时钟），供心跳拉取；
 下一次拉取从 `as_of` 减 60 秒开始，答复在路上时写入的撤销不会漏掉。撤销与截断点在
 重启后仍然生效。
 
-消息为 EIP-191，300 秒窗口：`0GDelegations:<owner>:<ts>`（列表）、
-`0GDelegationRevoke:<owner>:<id>:<ts>`（撤销）、
-`0GDelegationRevokeSessions:<owner>:<ts>`（全部登出）。
+消息为 EIP-191，300 秒窗口：`0GDelegations:<chainId>:<contract>:<owner>:<ts>`
+（列表）、`0GDelegationRevoke:<chainId>:<contract>:<owner>:<id>:<ts>`（撤销
+一条）、`0GDelegationRevokeAll:<chainId>:<contract>:<owner>:<kind>:<ts>`
+（撤销一类，`kind` 为 `session` 或 `operator`）。`<chainId>` 是链的十进制
+id，`<contract>` 是 attestor 所服务的 AgenticID 地址（小写）；点名其他链或
+其他合约的消息被拒绝，为一个网络签出的签名因此无法在另一个网络重放。
+`0GDeployments:<owner>:<ts>` 沿用 v0.6.2，不变。
 
 `GET /provision` 在启动答复中附带第二个属主事实：`owner_since`，
 即当前属主获得该 agent 的 unix 时间，从未易主时为 0。sealed 在每次
@@ -243,7 +248,7 @@ deploy/clone、操作者授权写入与 provider 注册表仍请求钱包（仅�
 浏览器登录是放在 console 源的存储里的一把密钥。任何在该源上运行的
 脚本——console 自己的打包代码、被注入的依赖、任何在该源获得脚本执行权的
 东西——都能从 localStorage 读到它，并在登录过期或被撤销之前一直使用。
-7 天的有效期上限与退出登录（本设备 `revoke`、全部 `revoke-sessions`）
+7 天的有效期上限与退出登录（本设备 `revoke`、全部按类别的 `revoke-all`）
 就是损害的上界。因此 console 必须自身提供严格的
 `Content-Security-Policy`，登录也永不用于资金与所有权——这两类调用始终
 请求钱包。
@@ -254,14 +259,14 @@ SDK 调用的 attestor 路由（attestor 侧是 PR 2）：
   自身的字段（owner、holder、kind、agents、permissions、`issued_at`、
   `expires_at`、`id`）加上 `state`（`active`、`expired`、`revoked`）、
   `revoked_at`、`first_seen` 与 `last_seen`；与其他属主请求同样方式签名
-  （`0GDelegations:<owner>:<unix>`），登录时由 holder 签。
+  （`0GDelegations:<chainId>:<contract>:<owner>:<unix>`），登录时由 holder 签。
 - `POST /delegations/revoke`——`{"owner": …, "id": …}`；消息为
-  `0GDelegationRevoke:<owner>:<id>:<unix>`，属主签名，或由该记录自身的
-  持有者签名并附上记录两个头——即便此时 `<owner>` 也是记录的 owner，
-  永不是签名者地址。
-- `POST /delegations/revoke-sessions`——属主签名
-  （`0GDelegationRevokeSessions:<owner>:<unix>`）；此刻之前
-  发行的每条 `session` 记录都被拒绝。
+  `0GDelegationRevoke:<chainId>:<contract>:<owner>:<id>:<unix>`，属主签名，
+  或由该记录自身的持有者签名并附上记录两个头——即便此时 `<owner>` 也是
+  记录的 owner，永不是签名者地址。
+- `POST /delegations/revoke-all`——属主签名
+  （`0GDelegationRevokeAll:<chainId>:<contract>:<owner>:<kind>:<unix>`）；
+  此刻之前发行的该类别每条记录都被拒绝。
 - `GET /delegations/revoked?owner=<address>&since=<unix>` 与
   `GET /config` 里的 `console_origins` 属于 attestor 侧。
 
@@ -270,5 +275,5 @@ SDK 也会读取 `GET /delegations/revoked?owner=&since=`
 已暴露在 SDK 的配置类型里。
 
 本设备退出 = 登录以 holder 签名撤销自己的记录，然后忘掉密钥；全部退出 =
-钱包签名的 `revoke-sessions`（本设备密钥随之一并忘掉）。`ag.delegations`
-提供 `list`、`revoke`、`revokeSessions`。
+钱包签名的 `revoke-all`（本设备密钥随之一并忘掉）。`ag.delegations`
+提供 `list`、`revoke`、`revokeAll`。

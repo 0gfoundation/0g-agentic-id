@@ -479,6 +479,11 @@ CREATE TABLE IF NOT EXISTS delegation_session_cutoffs (
     cutoff bigint NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS delegation_operator_cutoffs (
+    owner text PRIMARY KEY,
+    cutoff bigint NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS delegation_revoke_sessions_watermarks (
     owner text PRIMARY KEY,
     request_ts bigint NOT NULL

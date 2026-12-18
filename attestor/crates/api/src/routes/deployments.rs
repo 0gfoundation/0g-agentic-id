@@ -869,14 +869,20 @@ mod tests {
             ) -> anyhow::Result<attestor_shared::auth::delegation_store::RecordInsert> {
                 self.inner.revoke(id, owner, at).await
             }
-            async fn revoke_sessions_of(&self, owner: Address, at: chrono::DateTime<Utc>) -> anyhow::Result<()> {
-                self.inner.revoke_sessions_of(owner, at).await
+            async fn revoke_of_kind(&self, owner: Address, kind: &str, at: chrono::DateTime<Utc>) -> anyhow::Result<()> {
+                self.inner.revoke_of_kind(owner, kind, at).await
             }
             async fn session_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>> {
                 self.inner.session_cutoff(owner).await
             }
             async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()> {
                 self.inner.set_session_cutoff(owner, cutoff).await
+            }
+            async fn operator_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>> {
+                self.inner.operator_cutoff(owner).await
+            }
+            async fn set_operator_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()> {
+                self.inner.set_operator_cutoff(owner, cutoff).await
             }
             async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>> {
                 self.inner.last_revoke_sessions_request(owner).await

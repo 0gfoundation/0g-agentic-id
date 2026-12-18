@@ -100,10 +100,16 @@ pub trait DelegationRepo: Send + Sync {
         owner: Address,
         at: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<RecordInsert>;
-    async fn revoke_sessions_of(&self, owner: Address, at: chrono::DateTime<chrono::Utc>)
-        -> anyhow::Result<()>;
+    async fn revoke_of_kind(
+        &self,
+        owner: Address,
+        kind: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<()>;
     async fn session_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>>;
     async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()>;
+    async fn operator_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>>;
+    async fn set_operator_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()>;
     async fn last_revoke_sessions_request(&self, owner: Address) -> anyhow::Result<Option<i64>>;
     async fn record_revoke_sessions_request(&self, owner: Address, ts: i64) -> anyhow::Result<()>;
     async fn stored_count(&self, owner: Address) -> anyhow::Result<usize>;
@@ -346,18 +352,20 @@ impl DelegationRepo for PostgresDelegationRepo {
         })
     }
 
-    async fn revoke_sessions_of(
+    async fn revoke_of_kind(
         &self,
         owner: Address,
+        kind: &str,
         at: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<()> {
         sqlx::query(
             "UPDATE delegation_records
              SET revoked = true, revoked_at = $2
-             WHERE owner = $1 AND kind = 'session' AND NOT revoked",
+             WHERE owner = $1 AND kind = $3 AND NOT revoked",
         )
         .bind(format!("{:#x}", owner))
         .bind(at)
+        .bind(kind)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -376,6 +384,28 @@ impl DelegationRepo for PostgresDelegationRepo {
     async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO delegation_session_cutoffs (owner, cutoff) VALUES ($1, $2)
+             ON CONFLICT (owner) DO UPDATE SET cutoff = EXCLUDED.cutoff",
+        )
+        .bind(format!("{:#x}", owner))
+        .bind(cutoff)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn operator_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>> {
+        Ok(sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT cutoff FROM delegation_operator_cutoffs WHERE owner = $1",
+        )
+        .bind(format!("{:#x}", owner))
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten())
+    }
+
+    async fn set_operator_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "INSERT INTO delegation_operator_cutoffs (owner, cutoff) VALUES ($1, $2)
              ON CONFLICT (owner) DO UPDATE SET cutoff = EXCLUDED.cutoff",
         )
         .bind(format!("{:#x}", owner))
@@ -553,6 +583,7 @@ pub fn in_memory() -> Arc<dyn DelegationRepo> {
     Arc::new(InMemoryDelegationRepo {
         rows: Mutex::new(HashMap::new()),
         cutoffs: Mutex::new(HashMap::new()),
+        operator_cutoffs: Mutex::new(HashMap::new()),
         revoke_sessions_watermarks: Mutex::new(HashMap::new()),
         envelope_nonces:
             Mutex::new(std::collections::HashMap::<String, chrono::DateTime<chrono::Utc>>::new()),
@@ -562,6 +593,7 @@ pub fn in_memory() -> Arc<dyn DelegationRepo> {
 struct InMemoryDelegationRepo {
     rows: Mutex<HashMap<(Address, B256), SeenDelegation>>,
     cutoffs: Mutex<HashMap<Address, i64>>,
+    operator_cutoffs: Mutex<HashMap<Address, i64>>,
     revoke_sessions_watermarks: Mutex<HashMap<Address, i64>>,
     envelope_nonces:
         Mutex<std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>>,
@@ -676,14 +708,15 @@ impl DelegationRepo for InMemoryDelegationRepo {
         Ok(RecordInsert::Stored)
     }
 
-    async fn revoke_sessions_of(
+    async fn revoke_of_kind(
         &self,
         owner: Address,
+        kind: &str,
         at: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<()> {
         let mut rows = self.rows.lock().unwrap();
         for row in rows.values_mut() {
-            if row.owner == owner && !row.revoked && row.kind == KIND_SESSION {
+            if row.owner == owner && !row.revoked && row.kind == kind {
                 row.revoked = true;
                 row.revoked_at = Some(at);
             }
@@ -697,6 +730,18 @@ impl DelegationRepo for InMemoryDelegationRepo {
 
     async fn set_session_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()> {
         self.cutoffs.lock().unwrap().insert(owner, cutoff);
+        Ok(())
+    }
+
+    async fn operator_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>> {
+        Ok(self.operator_cutoffs.lock().unwrap().get(&owner).copied())
+    }
+
+    async fn set_operator_cutoff(&self, owner: Address, cutoff: i64) -> anyhow::Result<()> {
+        self.operator_cutoffs
+            .lock()
+            .unwrap()
+            .insert(owner, cutoff);
         Ok(())
     }
 

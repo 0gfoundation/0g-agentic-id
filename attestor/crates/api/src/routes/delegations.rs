@@ -37,7 +37,7 @@ pub(crate) fn routes() -> Router<AppState> {
     Router::new()
         .route("/", get(list).post(register))
         .route("/revoke", post(revoke))
-        .route("/revoke-sessions", post(revoke_sessions))
+        .route("/revoke-all", post(revoke_all))
         .route("/revoked", get(revoked))
 }
 
@@ -192,8 +192,9 @@ pub struct RevokeRequest {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RevokeSessionsRequest {
+pub struct RevokeAllRequest {
     pub owner: String,
+    pub kind: String,
 }
 
 async fn signer_of(state: &AppState, msg: &str, sig: &[u8]) -> ApiResult<Address> {
@@ -227,17 +228,32 @@ fn fresh(timestamp: i64) -> ApiResult<()> {
     Ok(())
 }
 
-fn parse_listing_message(msg: &str) -> ApiResult<(Address, i64)> {
-    let parts: Vec<&str> = msg.splitn(3, ':').collect();
-    if parts.len() != 3 || parts[0] != "0GDelegations" {
+fn network_matches(state: &AppState, chain: &str, contract: &str) -> ApiResult<()> {
+    if chain != state.cfg.chain_id.to_string() {
         return Err(ApiError::bad_request(
-            "X-Auth-Message must be \"0GDelegations:<owner>:<ts>\"",
+            "X-Auth-Message names another chain than this attestor",
         ));
     }
-    let owner: Address = parts[1]
+    if contract != format!("{:#x}", state.cfg.agentic_id_addr) {
+        return Err(ApiError::bad_request(
+            "X-Auth-Message names another AgenticID contract than this attestor",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_listing_message(state: &AppState, msg: &str) -> ApiResult<(Address, i64)> {
+    let parts: Vec<&str> = msg.splitn(5, ':').collect();
+    if parts.len() != 5 || parts[0] != "0GDelegations" {
+        return Err(ApiError::bad_request(
+            "X-Auth-Message must be \"0GDelegations:<chainId>:<contract>:<owner>:<ts>\"",
+        ));
+    }
+    network_matches(state, parts[1], parts[2])?;
+    let owner: Address = parts[3]
         .parse()
         .map_err(|_| ApiError::bad_request("bad owner in X-Auth-Message"))?;
-    let ts: i64 = parts[2]
+    let ts: i64 = parts[4]
         .parse()
         .map_err(|_| ApiError::bad_request("bad timestamp in X-Auth-Message"))?;
     Ok((owner, ts))
@@ -245,7 +261,7 @@ fn parse_listing_message(msg: &str) -> ApiResult<(Address, i64)> {
 
 async fn authorize_listing(state: &AppState, headers: &HeaderMap, owner: Address) -> ApiResult<()> {
     let (msg, sig) = header_parts(&headers)?;
-    let (msg_owner, ts) = parse_listing_message(&msg)?;
+    let (msg_owner, ts) = parse_listing_message(state, &msg)?;
     if msg_owner != owner {
         return Err(ApiError::unauthorized(
             "address in message != query address",
@@ -290,20 +306,21 @@ pub(crate) async fn list(
     })))
 }
 
-fn parse_revoke_message(msg: &str) -> ApiResult<(Address, B256, i64)> {
-    let parts: Vec<&str> = msg.splitn(4, ':').collect();
-    if parts.len() != 4 || parts[0] != "0GDelegationRevoke" {
+fn parse_revoke_message(state: &AppState, msg: &str) -> ApiResult<(Address, B256, i64)> {
+    let parts: Vec<&str> = msg.splitn(6, ':').collect();
+    if parts.len() != 6 || parts[0] != "0GDelegationRevoke" {
         return Err(ApiError::bad_request(
-            "X-Auth-Message must be \"0GDelegationRevoke:<owner>:<id>:<ts>\"",
+            "X-Auth-Message must be \"0GDelegationRevoke:<chainId>:<contract>:<owner>:<id>:<ts>\"",
         ));
     }
-    let owner: Address = parts[1]
+    network_matches(state, parts[1], parts[2])?;
+    let owner: Address = parts[3]
         .parse()
         .map_err(|_| ApiError::bad_request("bad owner in X-Auth-Message"))?;
-    let id: B256 = parts[2]
+    let id: B256 = parts[4]
         .parse()
         .map_err(|_| ApiError::bad_request("bad id in X-Auth-Message"))?;
-    let ts: i64 = parts[3]
+    let ts: i64 = parts[5]
         .parse()
         .map_err(|_| ApiError::bad_request("bad timestamp in X-Auth-Message"))?;
     Ok((owner, id, ts))
@@ -315,7 +332,7 @@ pub(crate) async fn revoke(
     Json(req): Json<RevokeRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let (msg, sig) = header_parts(&headers)?;
-    let (msg_owner, msg_id, ts) = parse_revoke_message(&msg)?;
+    let (msg_owner, msg_id, ts) = parse_revoke_message(&state, &msg)?;
     fresh(ts)?;
     let signer = signer_of(&state, &msg, &sig).await?;
     let owner: Address = req
@@ -390,33 +407,45 @@ pub(crate) async fn revoke(
     ))
 }
 
-pub(crate) async fn revoke_sessions(
+pub(crate) async fn revoke_all(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<RevokeSessionsRequest>,
+    Json(req): Json<RevokeAllRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let (msg, sig) = header_parts(&headers)?;
-    let parts: Vec<&str> = msg.splitn(3, ':').collect();
-    if parts.len() != 3 || parts[0] != "0GDelegationRevokeSessions" {
+    let parts: Vec<&str> = msg.splitn(6, ':').collect();
+    if parts.len() != 6 || parts[0] != "0GDelegationRevokeAll" {
         return Err(ApiError::bad_request(
-            "X-Auth-Message must be \"0GDelegationRevokeSessions:<owner>:<ts>\"",
+            "X-Auth-Message must be \"0GDelegationRevokeAll:<chainId>:<contract>:<owner>:<kind>:<ts>\"",
         ));
     }
+    network_matches(&state, parts[1], parts[2])?;
     let owner: Address = req
         .owner
         .parse()
         .map_err(|_| ApiError::bad_request("owner must be 0x-prefixed 20-byte hex"))?;
-    if parts[1].parse::<Address>().map(|a| a == owner) != Ok(true) {
+    if parts[3].parse::<Address>().map(|a| a == owner) != Ok(true) {
         return Err(ApiError::unauthorized("address in message != body owner"));
     }
-    let ts: i64 = parts[2]
+    let kind = parts[4];
+    if kind != attestor_shared::auth::delegation::KIND_SESSION
+        && kind != attestor_shared::auth::delegation::KIND_OPERATOR
+    {
+        return Err(ApiError::bad_request(
+            "kind in X-Auth-Message must be \"session\" or \"operator\"",
+        ));
+    }
+    if kind != req.kind {
+        return Err(ApiError::unauthorized("kind in X-Auth-Message != body kind"));
+    }
+    let ts: i64 = parts[5]
         .parse()
         .map_err(|_| ApiError::bad_request("bad timestamp in X-Auth-Message"))?;
     fresh(ts)?;
     let signer = signer_of(&state, &msg, &sig).await?;
     if signer != owner {
         return Err(ApiError::unauthorized(
-            "sign out everywhere needs the owner's signature",
+            "revoking a kind of record needs the owner's signature",
         ));
     }
     if state
@@ -426,7 +455,7 @@ pub(crate) async fn revoke_sessions(
         .is_some_and(|last| ts <= last)
     {
         return Err(ApiError::unauthorized(
-            "this sign-out request was already accepted; sign a fresh one",
+            "this revocation request was already accepted; sign a fresh one",
         ));
     }
     state
@@ -434,14 +463,21 @@ pub(crate) async fn revoke_sessions(
         .record_revoke_sessions_request(owner, ts)
         .await?;
     let cutoff = now_unix();
-    state.delegations.set_session_cutoff(owner, cutoff).await?;
+    match kind {
+        attestor_shared::auth::delegation::KIND_OPERATOR => {
+            state.delegations.set_operator_cutoff(owner, cutoff).await?;
+        }
+        _ => {
+            state.delegations.set_session_cutoff(owner, cutoff).await?;
+        }
+    }
     state
         .delegations
-        .revoke_sessions_of(owner, Utc::now())
+        .revoke_of_kind(owner, kind, Utc::now())
         .await?;
-    tracing::info!(%owner, cutoff, "every session record issued before the cutoff is refused");
+    tracing::info!(%owner, kind, cutoff, "every record of this kind issued before the cutoff is refused");
     Ok(Json(
-        json!({"ok": true, "owner": format!("{owner:#x}"), "session_cutoff": cutoff}),
+        json!({"ok": true, "owner": format!("{owner:#x}"), "kind": kind, "cutoff": cutoff}),
     ))
 }
 
@@ -994,6 +1030,164 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_listing_message_that_names_the_attestor_s_network_is_the_only_one_accepted() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x81u8; 32],
+        );
+        delegations
+            .record_seen(&rec, &delegation_signature(&rec, &owner), Utc::now())
+            .await
+            .unwrap();
+        let now = Utc::now().timestamp();
+        let msg = format!(
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
+            owner.address(),
+            now
+        );
+        let resp = list(
+            State(state.clone()),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&owner, &msg, None),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(
+            resp["delegations"].as_array().unwrap().len(),
+            1,
+            "the message that names this chain and contract lists"
+        );
+        let other_chain = format!(
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id + 999,
+            state.cfg.agentic_id_addr,
+            owner.address(),
+            now
+        );
+        let err = list(
+            State(state.clone()),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&owner, &other_chain, None),
+        )
+        .await
+        .err()
+        .expect("a message bound to another chain is refused");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        let other_contract = format!(
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            PrivateKeySigner::random().address(),
+            owner.address(),
+            now
+        );
+        let err = list(
+            State(state),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            signed_headers(&owner, &other_contract, None),
+        )
+        .await
+        .err()
+        .expect("a message bound to another contract is refused");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_revoke_message_that_names_the_attestor_s_network_is_the_only_one_accepted() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x82u8; 32],
+        );
+        delegations
+            .record_seen(&rec, &delegation_signature(&rec, &owner), Utc::now())
+            .await
+            .unwrap();
+        let now = Utc::now().timestamp();
+        let msg = format!(
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
+            owner.address(),
+            rec.id,
+            now
+        );
+        revoke(
+            State(state.clone()),
+            signed_headers(&owner, &msg, None),
+            Json(RevokeRequest {
+                owner: format!("{:#x}", owner.address()),
+                id: format!("{:#x}", rec.id),
+            }),
+        )
+        .await
+        .expect("the message that names this chain and contract revokes");
+        assert!(
+            delegations
+                .get(rec.owner, rec.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .revoked
+        );
+        let second = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x83u8; 32],
+        );
+        delegations
+            .record_seen(&second, &delegation_signature(&second, &owner), Utc::now())
+            .await
+            .unwrap();
+        let other_chain = format!(
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id + 999,
+            state.cfg.agentic_id_addr,
+            owner.address(),
+            second.id,
+            now
+        );
+        let err = revoke(
+            State(state),
+            signed_headers(&owner, &other_chain, None),
+            Json(RevokeRequest {
+                owner: format!("{:#x}", owner.address()),
+                id: format!("{:#x}", second.id),
+            }),
+        )
+        .await
+        .err()
+        .expect("a revoke message bound to another chain is refused");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn a_stored_record_at_the_row_cap_is_revocable() {
         let delegations = in_memory();
         let state = state_with_owner(delegations.clone(), owner_fixture());
@@ -1042,7 +1236,9 @@ mod tests {
             MAX_DELEGATION_RECORDS
         );
         let msg = format!(
-            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             rec.id,
             Utc::now().timestamp()
@@ -1139,7 +1335,9 @@ mod tests {
             .await
             .unwrap();
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1190,7 +1388,9 @@ mod tests {
             .await
             .unwrap();
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1287,7 +1487,9 @@ mod tests {
             .await
             .unwrap();
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1324,7 +1526,9 @@ mod tests {
             .await
             .unwrap();
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1357,7 +1561,9 @@ mod tests {
         );
         let state = state_whose_only_agent_is_held_by(delegations.clone(), &owner, &holder);
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1404,7 +1610,9 @@ mod tests {
             .unwrap();
         let state = state_with(delegations);
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1428,7 +1636,9 @@ mod tests {
         let owner = PrivateKeySigner::random();
         let holder = PrivateKeySigner::random();
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1456,7 +1666,9 @@ mod tests {
         let owner = PrivateKeySigner::random();
         let holder = PrivateKeySigner::random();
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1529,7 +1741,9 @@ mod tests {
             [0x52u8; 32],
         );
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1566,7 +1780,9 @@ mod tests {
             [0x53u8; 32],
         );
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1623,7 +1839,9 @@ mod tests {
             [0x54u8; 32],
         );
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1663,7 +1881,9 @@ mod tests {
             [0x55u8; 32],
         );
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1699,7 +1919,9 @@ mod tests {
             [13u8; 32],
         );
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1731,7 +1953,9 @@ mod tests {
             [4u8; 32],
         );
         let msg = format!(
-            "0GDelegations:{:#x}:{}",
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
@@ -1767,7 +1991,9 @@ mod tests {
             id: format!("{:#x}", rec.id),
         };
         let msg = format!(
-            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             rec.id,
             Utc::now().timestamp()
@@ -1796,7 +2022,9 @@ mod tests {
             .await
             .unwrap();
         let msg = format!(
-            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             second.id,
             Utc::now().timestamp()
@@ -1842,7 +2070,9 @@ mod tests {
             [8u8; 32],
         );
         let msg = format!(
-            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             rec_a.id,
             Utc::now().timestamp()
@@ -1882,21 +2112,24 @@ mod tests {
             .await
             .unwrap();
         let msg = format!(
-            "0GDelegationRevokeSessions:{:#x}:{}",
+            "0GDelegationRevokeAll:{}:{:#x}:{:#x}:session:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
-        let resp = revoke_sessions(
+        let resp = revoke_all(
             State(state.clone()),
             signed_headers(&owner, &msg, None),
-            Json(RevokeSessionsRequest {
+            Json(RevokeAllRequest {
                 owner: format!("{:#x}", owner.address()),
+                kind: "session".into(),
             }),
         )
         .await
         .unwrap()
         .0;
-        let cutoff = resp["session_cutoff"].as_i64().unwrap();
+        let cutoff = resp["cutoff"].as_i64().unwrap();
         assert!(cutoff >= before, "the cutoff is the call's time");
         assert!(
             delegations
@@ -1960,7 +2193,9 @@ mod tests {
             .unwrap();
         let real = record(&b, &holder, "session", vec!["status".into()], now, [0x41u8; 32]);
         let msg = format!(
-            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             b.address(),
             real.id,
             Utc::now().timestamp()
@@ -2010,7 +2245,9 @@ mod tests {
             [0x32u8; 32],
         );
         let msg = format!(
-            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             rec.id,
             Utc::now().timestamp()
@@ -2038,7 +2275,9 @@ mod tests {
         let owner = PrivateKeySigner::random();
         let id = B256::repeat_byte(0x52);
         let msg = format!(
-            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             id,
             Utc::now().timestamp()
@@ -2093,7 +2332,9 @@ mod tests {
         }
         let id = B256::repeat_byte(0x53);
         let msg = format!(
-            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             id,
             Utc::now().timestamp()
@@ -2128,7 +2369,9 @@ mod tests {
         let state = state_with_owner(delegations.clone(), &owner.address());
         let id = B256::repeat_byte(0x41);
         let msg = format!(
-            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             id,
             Utc::now().timestamp()
@@ -2163,15 +2406,18 @@ mod tests {
             [10u8; 32],
         );
         let msg = format!(
-            "0GDelegationRevokeSessions:{:#x}:{}",
+            "0GDelegationRevokeAll:{}:{:#x}:{:#x}:session:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
-        let err = revoke_sessions(
+        let err = revoke_all(
             State(state.clone()),
             signed_headers(&holder, &msg, Some((&rec, &owner))),
-            Json(RevokeSessionsRequest {
+            Json(RevokeAllRequest {
                 owner: format!("{:#x}", owner.address()),
+                kind: "session".into(),
             }),
         )
         .await
@@ -2186,29 +2432,34 @@ mod tests {
         let state = state_with(delegations.clone());
         let owner = PrivateKeySigner::random();
         let msg = format!(
-            "0GDelegationRevokeSessions:{:#x}:{}",
+            "0GDelegationRevokeAll:{}:{:#x}:{:#x}:session:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             Utc::now().timestamp()
         );
-        let body = RevokeSessionsRequest {
+        let body = RevokeAllRequest {
             owner: format!("{:#x}", owner.address()),
+            kind: "session".into(),
         };
-        let resp = revoke_sessions(
+        let resp = revoke_all(
             State(state.clone()),
             signed_headers(&owner, &msg, None),
-            Json(RevokeSessionsRequest {
+            Json(RevokeAllRequest {
                 owner: body.owner.clone(),
+                kind: "session".into(),
             }),
         )
         .await
         .unwrap()
         .0;
-        let cutoff = resp["session_cutoff"].as_i64().unwrap();
-        let err = revoke_sessions(
+        let cutoff = resp["cutoff"].as_i64().unwrap();
+        let err = revoke_all(
             State(state.clone()),
             signed_headers(&owner, &msg, None),
-            Json(RevokeSessionsRequest {
+            Json(RevokeAllRequest {
                 owner: body.owner.clone(),
+                kind: "session".into(),
             }),
         )
         .await
@@ -2218,7 +2469,7 @@ mod tests {
         let (_, stored) = delegations.revocations(owner.address(), 0).await.unwrap();
         assert_eq!(stored, Some(cutoff));
         let restarted = state_with(delegations.clone());
-        let err = revoke_sessions(
+        let err = revoke_all(
             State(restarted),
             signed_headers(&owner, &msg, None),
             Json(body),
@@ -2239,38 +2490,44 @@ mod tests {
         let first_ts = Utc::now().timestamp();
         freeze_now(first_ts);
         let first_msg = format!(
-            "0GDelegationRevokeSessions:{:#x}:{first_ts}",
+            "0GDelegationRevokeAll:{}:{:#x}:{:#x}:session:{first_ts}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address()
         );
-        let first_resp = revoke_sessions(
+        let first_resp = revoke_all(
             State(state.clone()),
             signed_headers(&owner, &first_msg, None),
-            Json(RevokeSessionsRequest {
+            Json(RevokeAllRequest {
                 owner: format!("{:#x}", owner.address()),
+                kind: "session".into(),
             }),
         )
         .await
         .unwrap()
         .0;
-        assert_eq!(first_resp["session_cutoff"].as_i64().unwrap(), first_ts);
+        assert_eq!(first_resp["cutoff"].as_i64().unwrap(), first_ts);
         let second_ts = first_ts + 1;
         freeze_now(second_ts);
         let second_msg = format!(
-            "0GDelegationRevokeSessions:{:#x}:{second_ts}",
+            "0GDelegationRevokeAll:{}:{:#x}:{:#x}:session:{second_ts}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address()
         );
-        let resp = revoke_sessions(
+        let resp = revoke_all(
             State(state.clone()),
             signed_headers(&owner, &second_msg, None),
-            Json(RevokeSessionsRequest {
+            Json(RevokeAllRequest {
                 owner: format!("{:#x}", owner.address()),
+                kind: "session".into(),
             }),
         )
         .await
         .unwrap()
         .0;
         freeze_now(0);
-        assert_eq!(resp["session_cutoff"].as_i64().unwrap(), second_ts);
+        assert_eq!(resp["cutoff"].as_i64().unwrap(), second_ts);
     }
 
     #[tokio::test]
@@ -2292,7 +2549,9 @@ mod tests {
             .await
             .unwrap();
         let msg = format!(
-            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             rec.id,
             Utc::now().timestamp()
@@ -2347,7 +2606,9 @@ mod tests {
             [12u8; 32],
         );
         let msg = format!(
-            "0GDelegationRevoke:{:#x}:{:#x}:{}",
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
             owner.address(),
             rec.id,
             Utc::now().timestamp()

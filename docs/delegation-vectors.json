@@ -1223,11 +1223,11 @@
         "name": "list_owner",
         "method": "GET",
         "path": "/delegations?owner=0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
-        "auth_message_format": "0GDelegations:<owner>:<unix-seconds>",
+        "auth_message_format": "0GDelegations:<chainId>:<contract>:<owner>:<unix-seconds>",
         "body": null,
         "headers": {
-          "X-Auth-Message": "0GDelegations:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:1765855000",
-          "X-Auth-Signature": "0x511fe9ec7932dbb71d3c075a7e5f40ac29b63d5c3a5d7fd6b779244bcdaf389836b5077c1ad7ae70c1d088ed376ed05935b94439eb4c1111d4ac43610b424b811b"
+          "X-Auth-Message": "0GDelegations:16602:0x5bb5000000000000000000000000000000000001:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:1765855000",
+          "X-Auth-Signature": "0xb7bd2f4d236795e41a2bcc1503792497e72a91b937d1804b3f6ec0d8061f26d85f11e7417181a0792f83b5b817d6f1862d4897cfceecf56d6cc8342f191b597f1c"
         },
         "response": {
           "owner": "0xbd897102a8c2ae0d883f51648eea5f17bbef819a",
@@ -1328,14 +1328,14 @@
         "name": "revoke_owner",
         "method": "POST",
         "path": "/delegations/revoke",
-        "auth_message_format": "0GDelegationRevoke:<owner>:<id>:<unix-seconds>",
+        "auth_message_format": "0GDelegationRevoke:<chainId>:<contract>:<owner>:<id>:<unix-seconds>",
         "body": {
           "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
           "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
         },
         "headers": {
-          "X-Auth-Message": "0GDelegationRevoke:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:0x1111111111111111111111111111111111111111111111111111111111111101:1765855000",
-          "X-Auth-Signature": "0x656274a4a2bb7c4e8a2324b197adbab70dc0a239606625c885473cca05c4a5dc7b6b4f4bd1214d752ca6f9189adde35ae280468185de22d18cc34e4267e6cac11b"
+          "X-Auth-Message": "0GDelegationRevoke:16602:0x5bb5000000000000000000000000000000000001:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:0x1111111111111111111111111111111111111111111111111111111111111101:1765855000",
+          "X-Auth-Signature": "0xede7a1e882a8bcb7d8961a916bdcba99ab1f1e64d64a0dacac7386b4551b58fc1f4915a12046b5030352b0fc52702bb3141917ad5c130328ee9e8dd09aad16ed1c"
         },
         "response": {
           "ok": true,
@@ -1347,14 +1347,14 @@
         "name": "revoke_holder",
         "method": "POST",
         "path": "/delegations/revoke",
-        "auth_message_format": "0GDelegationRevoke:<owner>:<id>:<unix-seconds>",
+        "auth_message_format": "0GDelegationRevoke:<chainId>:<contract>:<owner>:<id>:<unix-seconds>",
         "body": {
           "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
           "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
         },
         "headers": {
-          "X-Auth-Message": "0GDelegationRevoke:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:0x1111111111111111111111111111111111111111111111111111111111111101:1765855000",
-          "X-Auth-Signature": "0x0cd3ac1fde58db29ca3e820fdddf985de084920317f6a361b5ce31095a30c84c21f6c2fc112bb643967525dc47ce5b3237e0ffd56611b9ac1b2452436dd8259c1b",
+          "X-Auth-Message": "0GDelegationRevoke:16602:0x5bb5000000000000000000000000000000000001:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:0x1111111111111111111111111111111111111111111111111111111111111101:1765855000",
+          "X-Auth-Signature": "0xc44d1d7ef615af745daaef47f3b55cf816eb3e8a28e889d2f3ac3a749a5019ec2d9d1e875158e9bf2996f5043d0012a1caaf981ba58599e42fbe7828632bf8281c",
           "X-Delegation-Record": "eyJvd25lciI6IjB4YmQ4OTcxMDJhOGMyYWUwZDg4M2Y1MTY0OGVlYTVmMTdiYmVmODE5YSIsImhvbGRlciI6IjB4MGVmYTQ4MzlhZGZhZTM5ZTM0ZjkzNjczMDI4ZWZiMzNhZjBiMGNmNyIsImtpbmQiOiJzZXNzaW9uIiwiYWdlbnRzIjpbXSwicGVybWlzc2lvbnMiOlsic3RhdHVzIiwic2Vzc2lvbiIsImxvZ3MiLCJzZXR0aW5ncyIsImNyZWRlbnRpYWxzIiwibWVyZ2UiLCJzdGFydCIsInN0b3AiXSwiZXhwaXJlc19hdCI6MTc2NjM2OTgwMCwiaXNzdWVkX2F0IjoxNzY1ODUxNDAwLCJpZCI6IjB4MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEwMSJ9",
           "X-Delegation-Signature": "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ad19cd7d6cc2ddca7c555bd4a712b4a9176c6af43b2490eedb1f02e3330e08e88c1b"
         },
@@ -1365,21 +1365,23 @@
         }
       },
       {
-        "name": "revoke_sessions",
+        "name": "revoke_all",
         "method": "POST",
-        "path": "/delegations/revoke-sessions",
-        "auth_message_format": "0GDelegationRevokeSessions:<owner>:<unix-seconds>",
+        "path": "/delegations/revoke-all",
+        "auth_message_format": "0GDelegationRevokeAll:<chainId>:<contract>:<owner>:<kind>:<unix-seconds>",
         "body": {
-          "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A"
+          "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+          "kind": "session"
         },
         "headers": {
-          "X-Auth-Message": "0GDelegationRevokeSessions:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:1765855000",
-          "X-Auth-Signature": "0x25c6760787bc447655dc08d3ebc8b24f18bb2040365989fdd3b09eb2bc78f5086ecd04e8d9138655b37ce6242b2a23970da315c584c98559142835228f43e1b41b"
+          "X-Auth-Message": "0GDelegationRevokeAll:16602:0x5bb5000000000000000000000000000000000001:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:session:1765855000",
+          "X-Auth-Signature": "0xeb13785b179d2c03d7cfb9e06e693f6060bcba1e67f715d79fcf32f844e20e922a8b9b6e0f1d5b401751df92e1ad0da66528b47f857d0c2245bb94b7a44bf5641b"
         },
         "response": {
           "ok": true,
           "owner": "0xbd897102a8c2ae0d883f51648eea5f17bbef819a",
-          "session_cutoff": 1765855000
+          "kind": "session",
+          "cutoff": 1765855000
         }
       },
       {
