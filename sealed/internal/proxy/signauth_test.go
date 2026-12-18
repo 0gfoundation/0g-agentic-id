@@ -25,7 +25,7 @@ func signRefusal(t *testing.T, code int, body string) {
 
 func TestSignSocketRefusesRequestAuthenticationMessages(t *testing.T) {
 	s, _ := signServer(t)
-	for _, prefix := range []string{"0GSeal", "0GDeployments", "0GDelegation", "AgenticID.", "ProvisionBoot"} {
+	for _, prefix := range []string{"0GSeal", "0GDeployments", "0GDelegation", "AgenticID.", "ProvisionBoot", "AgentDNA."} {
 		for name, body := range map[string]map[string]string{
 			"message":     {"message": prefix + "Auth:0xabc:1765851400"},
 			"message_hex": {"message_hex": "0x" + hex.EncodeToString([]byte(prefix+" holder"))},
