@@ -136,7 +136,7 @@ const unescapeJsonString = (raw: string): string => {
   return out;
 };
 
-function repeatedRecordKey(text: string): string | undefined {
+function scanRecordRaw(text: string): string | undefined {
   const stack: (Set<string> | null)[] = [];
   let keyPosition = false;
   let i = 0;
@@ -160,6 +160,16 @@ function repeatedRecordKey(text: string): string | undefined {
       }
       continue;
     }
+    else if (c === '-' || (c >= '0' && c <= '9')) {
+      let j = i;
+      while (j < text.length && /[0-9+.\-eE]/.test(text[j])) j++;
+      const token = text.slice(i, j);
+      if (!/^(0|-?[1-9][0-9]*)$/.test(token)) {
+        throw new Error(`malformed_record: number ${token} is not a plain decimal integer`);
+      }
+      i = j;
+      continue;
+    }
     if (c === '{') { stack.push(new Set()); keyPosition = true; }
     else if (c === '[') { stack.push(null); keyPosition = false; }
     else if (c === '}' || c === ']') { stack.pop(); keyPosition = false; }
@@ -171,7 +181,7 @@ function repeatedRecordKey(text: string): string | undefined {
 }
 
 function parseRecordJson(text: string): unknown {
-  const repeated = repeatedRecordKey(text);
+  const repeated = scanRecordRaw(text);
   if (repeated !== undefined) throw new Error(`malformed_record: repeated key ${repeated}`);
   return JSON.parse(text);
 }
