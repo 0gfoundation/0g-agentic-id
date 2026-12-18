@@ -84,7 +84,9 @@ SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一
 [`delegation-vectors.json`](./delegation-vectors.json) 保存固定签名的记录、请求与
 上述每条规则的预期结果（含两种类型的允许用例），以及一份
 `malformed_records` 列表（无 `0x` 的 agent id、无 `0x` 的 owner、未知字段、负的
-`expires_at`、超出安全整数上界的时间戳），三端的解析器都必须拒绝。attestor、sealed 与 SDK 的测试都
+`expires_at`、超出安全整数上界的时间戳、多于 64 个 agent、重复列出同一
+agent），三端的解析器都必须拒绝。解析器在任何路由上都拒绝列出多于 64 个
+agent 或重复列出同一 agent 的记录，答复 `malformed_record`。attestor、sealed 与 SDK 的测试都
 加载它，三边的编码与校验因此不会漂移。签名的私钥不写入文件：每个密钥都是其角色
 标签的 keccak256，签名可确定性重生成。
 
@@ -173,7 +175,7 @@ session 预设、`operator_allowed`、session 七天上限、`issued_at` 最多
 `GET /delegations` 的一行完全一致；再次注册同一 `id` 答复同一行。持有
 500 条既未过期也未撤销记录的属主得到 429 `too_many_records`。
 
-注册拒绝：已过期的记录、多于 64 个 agent、重复列出同一 agent，一律 400；
+注册拒绝：已过期的记录一律 400；
 不带 `agents` 的 `session` 记录且其属主没有部署时为 403
 `owner_has_no_deployment`。属主的容量按存储的每一行计数——注册、在别的
 路由上首次见到、墓碑行——检查与插入是原子的；到达 500 行时注册与墓碑

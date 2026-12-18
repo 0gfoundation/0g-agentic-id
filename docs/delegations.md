@@ -95,8 +95,10 @@ signed record goes through both halves.
 fixed signatures, requests and expected verdicts for every rule above (allowed
 cases for both kinds included), plus a `malformed_records` list (agent id
 without `0x`, owner without `0x`, unknown field, negative `expires_at`,
-timestamps beyond the safe-integer bound) that every language's parser must
-refuse. The attestor's, sealed's and the SDK's
+timestamps beyond the safe-integer bound, more than 64 agents, one agent
+listed twice) that every language's parser must refuse. The parser refuses a
+record that lists more than 64 agents or lists one agent twice on every
+route, as `malformed_record`. The attestor's, sealed's and the SDK's
 tests all load it, so the three encodings and the three checks cannot drift.
 The signing keys are not in the file: each key is keccak256 of its role label,
 so the signatures can be regenerated deterministically.
@@ -201,8 +203,8 @@ most `now + 300`), and when that owner is the live owner of every listed
 agent — or, for a `session` record with empty `agents`, owns at least one
 deployment. The answer is the stored row exactly as one row of
 `GET /delegations`, and registering the same `id` again answers the same
-row. Registration is refused with 400 for a record that has expired, lists
-more than 64 agents or lists one agent twice, and with 403
+row. Registration is refused with 400 for a record that has expired, and
+with 403
 `owner_has_no_deployment` when a `session` record lists no agents and its
 owner holds no deployment. The owner's cap counts every stored row — a
 registration, a record first seen on another route, a tombstone — and is
