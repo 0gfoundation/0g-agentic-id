@@ -1,14 +1,11 @@
 {
   "about": "Delegation permissions: the one table the attestor (Rust), sealed (Go) and the SDK (TypeScript) each implement. Their tests load this file, so the three cannot drift. See docs/delegations.md.",
   "directive_domains": {
-    "v1": "AgenticID.Operator.v1",
-    "v2": "AgenticID.Operator.v2"
+    "v1": "AgenticID.Operator.v1"
   },
   "permissions": [
     "start",
     "stop",
-    "recreate",
-    "retry",
     "status",
     "session",
     "logs",
@@ -63,7 +60,8 @@
       "signer_not_holder",
       "expired",
       "revoked",
-      "missing_permission"
+      "missing_permission",
+      "session_record_required"
     ],
     "check": "one entry point runs the signature half then the rules half in this order; the rules take owner_since (unix seconds the live owner acquired the agent, 0 = never transferred) and refuse a record issued before it; an operator record lists only operator_allowed permissions",
     "record_timestamp_max": 9007199254740991,
@@ -102,20 +100,22 @@
   "attestor_routes": {
     "POST /start": "start",
     "POST /stop": "stop",
-    "POST /reset": "recreate",
-    "POST /retry": "retry",
-    "GET /deployments?operator=": "status",
     "GET /settings": "settings",
+    "GET /delegations": "status",
     "POST /settings": "settings",
     "GET /credentials": "credentials",
     "POST /credentials": "credentials",
-    "GET /credentials/pending": "credentials"
+    "GET /credentials/pending": "credentials",
+    "GET /deployments?owner=": "status",
+    "GET /credentials/notify": "status"
   },
   "owner_only": [
     "PUT /operator",
     "POST /clone",
-    "GET /credentials/notify",
     "POST /credentials/notify",
+    "POST /reset",
+    "POST /retry",
+    "POST /deploy",
     "every AgenticID contract call (transfer included)"
   ]
 }
