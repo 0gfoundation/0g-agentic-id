@@ -839,7 +839,7 @@ mod tests {
             &holder,
             "session",
             vec!["status".into()],
-            now + 301,
+            now + 400,
             [0x26u8; 32],
         );
         let err = register_one(&state, &future, &delegation_signature(&future, &owner))
