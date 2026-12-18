@@ -21,7 +21,7 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 | Field | Meaning |
 |---|---|
 | `owner` | the signer; for an agent to accept the record, `owner` must be that agent's live on-chain owner at check time |
-| `holder` | the address that signs requests under this record (never an agentSeal address) |
+| `holder` | the address that signs requests under this record (never an agentSeal address, of this agent or of any agent the record's owner holds) |
 | `kind` | `session` or `operator` |
 | `agents` | seal ids the record covers; empty = every agent `owner` owns at check time (`session` only) |
 | `permissions` | names from [`delegation-permissions.json`](./delegation-permissions.json) |
@@ -56,7 +56,7 @@ A request signed by `holder` is allowed when every rule holds:
 
 1. the record is well formed;
 1. the EIP-712 signature recovers to `owner`;
-1. `holder` is not the agent's agentSeal address;
+1. `holder` is not the target agent's agentSeal address and — at the attestor and at registration — not the agentSeal of any agent the record's owner holds;
 1. `kind` is `session` or `operator`;
 1. `agents` is non-empty for `operator`;
 1. the target agent is listed when `agents` is non-empty;

@@ -9159,6 +9159,51 @@ mod tests {
         assert!(calls.iter().any(|c| c.method == "stop_as_app" && c.app_identity));
     }
 
+
+    #[tokio::test]
+    async fn a_record_held_by_the_agent_seal_of_another_agent_of_the_owner_authorizes_nothing() {
+        let (t, owner, holder) = session_fixture().await;
+        let other = SealId::repeat_byte(0x77);
+        seed_deployment(
+            &t.deployments,
+            other,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(43)),
+            Some("sb-worker-2".into()),
+        );
+        {
+            let mut rows = t.deployments.by_seal.lock().unwrap();
+            let d = rows.get_mut(&other).unwrap();
+            d.owner = owner;
+            d.agent_seal_addr = holder;
+        }
+        let record = session_record(owner, holder);
+        t.ctx
+            .delegations
+            .record_seen(
+                &record,
+                &owner_signature(&record, t.ctx.cfg.chain_id, t.ctx.cfg.agentic_id_addr),
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        set_provider_state(&t, Some("running"), Some("running"));
+        let err = run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: dummy_seal(),
+                sandbox_envelope: holder_stop_envelope(&t, "sb-worker-1"),
+                delegation: None,
+            },
+        )
+        .await
+        .err()
+        .expect("agent B's agentSeal cannot stop agent A through the worker");
+        assert!(t.sandbox.app_stop_calls.load(Ordering::SeqCst) == 0);
+    }
+
     #[tokio::test]
     async fn a_job_reads_its_own_record_by_owner_and_id_even_when_another_owner_squats_the_id() {
         use alloy::signers::{local::PrivateKeySigner, SignerSync as _};

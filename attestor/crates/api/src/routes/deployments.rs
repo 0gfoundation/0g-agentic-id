@@ -756,7 +756,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn the_row_of_an_agent_whose_own_seal_is_the_holder_is_left_out() {
+        async fn a_record_held_by_the_agentseal_of_any_agent_of_the_owner_is_refused() {
             let (base, owner) = state();
             let holder = key(&HOLDER_PRIV);
             let now = Utc::now();
@@ -800,20 +800,15 @@ mod tests {
                 ..base
             };
             let rec = record(&owner, &holder, "session");
-            let out = list_with(
+            let err = list_with(
                 &state,
                 &owner,
                 auth_headers(&holder, &owner, Utc::now().timestamp(), &rec),
             )
             .await
-            .expect("the holder lists, without the agentSeal's own row");
-            let rows = out.as_array().unwrap();
-            assert_eq!(rows.len(), 1, "only the other agent's row is in the answer");
-            assert_eq!(
-                rows[0]["seal_id"],
-                serde_json::json!(SealId::repeat_byte(10)),
-                "the row whose agent_seal_addr is the holder is left out"
-            );
+            .err()
+            .expect("a record held by one of the owner's agentSeals lists nothing");
+            assert_eq!(err.code, "holder_is_agent_seal", "{}", err.message);
         }
 
         struct FailingRevocations {

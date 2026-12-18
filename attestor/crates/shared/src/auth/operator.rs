@@ -403,6 +403,17 @@ async fn authorize_runtime_inner(
                 LifecyclePermission::Stop => super::delegation::route::STOP.as_str(),
                 _ => super::delegation::route::START.as_str(),
             };
+            let holder_seal_of_owner = repo
+                .list_by_owner(record.owner)
+                .await
+                .map_err(RuntimeAuthorizationError::StoreUnavailable)?
+                .iter()
+                .any(|d| d.agent_seal_addr == record.holder);
+            anyhow::ensure!(
+                !holder_seal_of_owner,
+                "delegation: {}",
+                super::delegation::DelegationRefusal::HolderIsAgentSeal
+            );
             super::delegation::check_delegation_pre_store(
                 record,
                 actor,

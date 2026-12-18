@@ -81,6 +81,22 @@ pub(crate) async fn register(
         state.cfg.agentic_id_addr,
     )
     .map_err(|_| ApiError::forbidden("the record must be signed by its own owner"))?;
+    if state
+        .deployments
+        .list_by_owner(record.owner)
+        .await?
+        .iter()
+        .any(|d| d.agent_seal_addr == record.holder)
+    {
+        return Err(ApiError::with_code(
+            axum::http::StatusCode::BAD_REQUEST,
+            attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal.as_str(),
+            format!(
+                "record: {}",
+                attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal
+            ),
+        ));
+    }
     let now = now_unix();
     attestor_shared::auth::delegation::check_registration_rules(&record, now)
         .map_err(|r| ApiError::bad_request(format!("record: {r}")))?;
@@ -652,6 +668,7 @@ mod tests {
     fn key_from(priv_bytes: &[u8; 32]) -> PrivateKeySigner {
         PrivateKeySigner::from_bytes(&B256::from(*priv_bytes)).unwrap()
     }
+
 
     fn state_with(
         delegations: Arc<dyn attestor_shared::auth::delegation_store::DelegationRepo>,
@@ -1504,7 +1521,7 @@ mod tests {
             Utc::now().timestamp(),
             [4u8; 32],
         );
-        let state = state_whose_only_agent_is_held_by(delegations.clone(), &owner, &holder);
+        let state = state_with_owner(delegations.clone(), &owner.address());
         delegations
             .revoke(rec.id, owner.address(), Utc::now())
             .await
@@ -1543,7 +1560,7 @@ mod tests {
             Utc::now().timestamp(),
             [5u8; 32],
         );
-        let state = state_whose_only_agent_is_held_by(delegations.clone(), &owner, &holder);
+        let state = state_with_owner(delegations.clone(), &owner.address());
         delegations
             .set_session_cutoff(owner.address(), Utc::now().timestamp() + 1)
             .await
@@ -2447,6 +2464,162 @@ mod tests {
         .err()
         .expect("only the owner signs out everywhere");
         assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+
+    #[tokio::test]
+    async fn registration_refuses_a_record_whose_holder_is_the_agent_seal_of_any_agent_the_owner_holds() {
+        let delegations = in_memory();
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let state = state_whose_only_agent_is_held_by(delegations.clone(), &owner, &holder);
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x92u8; 32],
+        );
+        let err = register_one(
+            &state,
+            &rec,
+            &delegation_signature(&rec, &owner),
+        )
+        .await
+        .err()
+        .expect("a record held by one of the owner's agentSeals registers nothing");
+        assert_eq!(err.code, "holder_is_agent_seal");
+        assert!(
+            delegations.get(rec.owner, rec.id).await.unwrap().is_none(),
+            "the refused record is not stored"
+        );
+    }
+
+
+    #[tokio::test]
+    async fn the_agentseal_holder_rule_is_named_before_revocation_or_permission() {
+        let delegations = in_memory();
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let state = state_whose_only_agent_is_held_by(delegations.clone(), &owner, &holder);
+        let now = Utc::now().timestamp();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["logs".into()],
+            now,
+            [0x93u8; 32],
+        );
+        delegations
+            .revoke(rec.id, owner.address(), Utc::now())
+            .await
+            .unwrap();
+        let presented = attestor_shared::auth::delegation::PresentedDelegation {
+            record: rec.clone(),
+            signature: delegation_signature(&rec, &owner),
+        };
+        let err = crate::routes::lifecycle_auth::authorize_listing_record(
+            &state,
+            &presented,
+            holder.address(),
+            owner.address(),
+            "status",
+            None,
+            true,
+        )
+        .await
+        .err()
+        .expect("the record is refused");
+        assert_eq!(
+            err.code, "holder_is_agent_seal",
+            "rule 3 is named even when the record is also revoked and lacks the permission: {}",
+            err.message
+        );
+    }
+
+
+    #[tokio::test]
+    async fn a_per_agent_route_refuses_a_record_held_by_the_agent_seal_of_another_agent_of_the_owner() {
+        let delegations = in_memory();
+        let owner = PrivateKeySigner::random();
+        let target_agent_seal = PrivateKeySigner::random();
+        let other_agent_seal = PrivateKeySigner::random();
+        let repo = Arc::new(InMemoryDeploymentRepo::new());
+        let now = Utc::now();
+        for (seal, agent_seal_addr) in [
+            (SealId::repeat_byte(1), target_agent_seal.address()),
+            (SealId::repeat_byte(2), other_agent_seal.address()),
+        ] {
+            repo.seed(Deployment {
+                seal_id: seal,
+                agent_seal_addr,
+                owner: owner.address(),
+                agent_id: None,
+                agent_uri: String::new(),
+                agent_card: serde_json::Value::Object(Default::default()),
+                i_data: Vec::new(),
+                framework: None,
+                clone_params: None,
+                phase: attestor_shared::DeploymentPhase::Deploying,
+                storage_stage: StageStatus::NotStarted,
+                mint_stage: StageStatus::NotStarted,
+                container_stage: StageStatus::NotStarted,
+                sandbox_id: None,
+                provisioned_at: None,
+                container_record: None,
+                provision_deadline: None,
+                last_provision_error: None,
+                last_provision_error_at: None,
+                container_status: None,
+                settings: None,
+                settings_last_good: None,
+                settings_version: 0,
+                settings_confirmed_version: 0,
+                settings_attempts: 0,
+                created_at: now,
+                updated_at: now,
+            });
+        }
+        let state = AppState {
+            deployments: repo.clone(),
+            ..state_with(delegations)
+        };
+        let rec = record(
+            &owner,
+            &other_agent_seal,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x94u8; 32],
+        );
+        let presented = attestor_shared::auth::delegation::PresentedDelegation {
+            record: rec.clone(),
+            signature: delegation_signature(&rec, &owner),
+        };
+        let d = state
+            .deployments
+            .get(SealId::repeat_byte(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let err = crate::routes::lifecycle_auth::presented_authorized(
+            &state,
+            &d,
+            owner.address(),
+            &presented,
+            other_agent_seal.address(),
+            attestor_shared::auth::delegation::Permission::Status,
+        )
+        .await
+        .err()
+        .expect("agent B's agentSeal cannot act on agent A");
+        assert!(
+            err.message.contains("holder_is_agent_seal"),
+            "the refusal names the rule: {}",
+            err.message
+        );
     }
 
     #[tokio::test]

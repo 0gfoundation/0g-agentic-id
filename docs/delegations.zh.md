@@ -20,7 +20,7 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 | 字段 | 含义 |
 |---|---|
 | `owner` | 签署者；要接受该记录，`owner` 在校验时必须是目标 agent 的链上现任属主 |
-| `holder` | 在该记录下签署请求的地址（绝不能是某个 agentSeal 地址） |
+| `holder` | 在该记录下签署请求的地址（绝不能是 agentSeal 地址，既不是目标 agent 的，也不是记录属主持有的任何 agent 的） |
 | `kind` | `session` 或 `operator` |
 | `agents` | 记录覆盖的 seal id；为空 = 校验时 `owner` 名下的全部 agent（仅限 `session`） |
 | `permissions` | [`delegation-permissions.json`](./delegation-permissions.json) 中的名字 |
@@ -49,7 +49,7 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 
 1. 记录格式合法；
 1. EIP-712 签名恢复出 `owner`；
-1. `holder` 不是该 agent 的 agentSeal 地址；
+1. `holder` 不是目标 agent 的 agentSeal 地址，at attestor 与注册处也不是记录属主持有的任何 agent 的 agentSeal 地址；
 1. `kind` 是 `session` 或 `operator`；
 1. `operator` 的 `agents` 非空；
 1. `agents` 非空时目标 agent 在其中；

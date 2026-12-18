@@ -120,6 +120,19 @@ pub(crate) async fn presented_authorized(
         state.cfg.agentic_id_addr,
     )
     .map_err(|e| ApiError::unauthorized(format!("delegation: {e}")))?;
+    let held = state
+        .deployments
+        .list_by_owner(presented.record.owner)
+        .await?;
+    if held
+        .iter()
+        .any(|d| d.agent_seal_addr == presented.record.holder)
+    {
+        return Err(ApiError::unauthorized(format!(
+            "delegation: {}",
+            attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal
+        )));
+    }
     attestor_shared::auth::delegation::check_delegation_pre_store(
         &presented.record,
         signer,
@@ -204,6 +217,12 @@ pub(crate) async fn authorize_listing_record(
         state.cfg.agentic_id_addr,
     )
     .map_err(listing_refusal)?;
+    let all = state.deployments.list_by_owner(record.owner).await?;
+    if all.iter().any(|d| d.agent_seal_addr == record.holder) {
+        return Err(listing_refusal(
+            attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal,
+        ));
+    }
     attestor_shared::auth::delegation::check_delegation_record_rules(
         record,
         signer,
@@ -232,14 +251,13 @@ pub(crate) async fn authorize_listing_record(
     }
     attestor_shared::auth::delegation::check_route_permission(record, permission)
         .map_err(listing_refusal)?;
-    let all = state.deployments.list_by_owner(owner).await?;
     if owner_level {
-        if all.iter().any(|d| d.agent_seal_addr == record.holder) {
-            return Err(listing_refusal(
-                attestor_shared::auth::delegation::DelegationRefusal::HolderIsAgentSeal,
-            ));
-        }
-        if !all.is_empty() {
+        if !state
+            .deployments
+            .list_by_owner(owner)
+            .await?
+            .is_empty()
+        {
             store_seen_record(state, presented).await?;
         }
         return Ok(None);
@@ -261,9 +279,6 @@ pub(crate) async fn authorize_listing_record(
     };
     let mut visible = Vec::new();
     for d in scoped {
-        if record.holder == d.agent_seal_addr {
-            continue;
-        }
         let live = super::credentials::live_owner(state, &d).await?;
         if live != record.owner {
             continue;
