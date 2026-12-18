@@ -180,7 +180,7 @@ test('a permission outside the session preset refuses before the wallet is asked
   const { provider, calls } = mockProvider();
   await assert.rejects(
     createSessionLogin({ provider, domain: DOMAIN, now, permissions: ['status', 'recreate'] }),
-    (e) => e instanceof SessionLoginRefusedError && e.code === 'outside_session_preset',
+    (e) => e instanceof SessionLoginRefusedError && e.code === 'unknown_permission',
   );
   assert.deepEqual(calls, []);
 });

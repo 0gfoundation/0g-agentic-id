@@ -8,7 +8,7 @@ export const SESSION_MAX_SECONDS = 604800;
 export const ISSUED_AT_MAX_FUTURE_SECONDS = 300;
 export const RECORD_TIMESTAMP_MAX = 9007199254740991;
 export const SESSION_PRESET = ['status', 'session', 'logs', 'settings', 'credentials', 'merge', 'start', 'stop'] as const;
-export const DELEGATION_PERMISSIONS = ['start', 'stop', 'recreate', 'retry', 'status', 'session', 'logs', 'settings', 'credentials', 'merge'] as const;
+export const DELEGATION_PERMISSIONS = ['start', 'stop', 'status', 'session', 'logs', 'settings', 'credentials', 'merge'] as const;
 export const OPERATOR_ALLOWED = ['start', 'stop', 'status', 'session', 'logs', 'settings', 'merge'] as const;
 export const OPERATOR_MAX_AGENTS = 64;
 

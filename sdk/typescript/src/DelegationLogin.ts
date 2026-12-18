@@ -3,7 +3,7 @@ import { getAddress } from 'viem';
 import type { Address, Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import {
-  SESSION_MAX_SECONDS, SESSION_PRESET, delegationTypedData, parseDelegationRecord, verifyDelegationSignature,
+  DELEGATION_PERMISSIONS, SESSION_MAX_SECONDS, SESSION_PRESET, delegationTypedData, isDelegationPermission, parseDelegationRecord, verifyDelegationSignature,
 } from './Delegations';
 import type { DelegationDomain, DelegationRecord } from './Delegations';
 import { randHex, recordOwner, registerDelegation, walletSignRecord, type EIP1193Provider, type TypedDataSigner } from './DelegationRecords';
@@ -19,6 +19,7 @@ export interface SessionLogin {
 }
 
 export type SessionLoginRefusalCode =
+  | 'unknown_permission'
   | 'session_expires_beyond_seven_days'
   | 'outside_session_preset'
   | 'issued_in_future'
@@ -46,6 +47,12 @@ export interface CreateSessionLoginOptions {
 export async function createSessionLogin(opts: CreateSessionLoginOptions): Promise<SessionLogin> {
   const presets = opts.permissions ?? SESSION_PRESET;
   if (presets.length === 0) throw new SessionLoginRefusedError('outside_session_preset', 'a session record lists no permissions');
+  if (!presets.every(isDelegationPermission)) {
+    throw new SessionLoginRefusedError(
+      'unknown_permission',
+      `a session record lists only permission names (${DELEGATION_PERMISSIONS.join(', ')}), not ${JSON.stringify(presets)}`,
+    );
+  }
   if (!presets.every((p) => (SESSION_PRESET as readonly string[]).includes(p))) {
     throw new SessionLoginRefusedError(
       'outside_session_preset',

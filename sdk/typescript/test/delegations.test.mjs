@@ -56,7 +56,7 @@ const domain = { chainId: VECTORS.domain.chain_id, contract: VECTORS.domain.veri
 const vectorOwner = privateKeyToAccount(keccak256(toBytes('AgentDNA delegation owner test key')));
 
 test('every vector case answers with the pinned refusal or allow, with its owner_since', async () => {
-  assert.equal(VECTORS.cases.length, 29);
+  assert.equal(VECTORS.cases.length, 30);
   assert.ok(VECTORS.cases.every((c) => Number.isSafeInteger(c.owner_since) && c.owner_since >= 0));
   for (const c of VECTORS.cases) {
     const record = parseDelegationRecord(c.record);
