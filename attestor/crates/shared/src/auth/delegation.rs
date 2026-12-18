@@ -346,25 +346,25 @@ impl DelegationWire {
     pub fn parse_strict(bytes: &[u8]) -> Result<Self, MalformedDelegation> {
         let wire: DelegationWire =
             serde_json::from_slice(bytes).map_err(|e| MalformedDelegation(e.to_string()))?;
-        let mut seen: Vec<B256> = Vec::with_capacity(wire.agents.len());
+        if wire.agents.len() > MAX_RECORD_AGENTS {
+            return Err(MalformedDelegation(format!(
+                "agents: a record lists at most {MAX_RECORD_AGENTS}, got {}",
+                wire.agents.len()
+            )));
+        }
+        let mut seen: std::collections::HashSet<B256> =
+            std::collections::HashSet::with_capacity(wire.agents.len());
         for agent in &wire.agents {
             let Some(id) = strict_seal_id(agent) else {
                 return Err(MalformedDelegation(format!(
                     "agents: {agent:?} is not \"0x\" followed by 32 bytes of hex"
                 )));
             };
-            if seen.contains(&id) {
+            if !seen.insert(id) {
                 return Err(MalformedDelegation(format!(
                     "agents: {agent:?} is listed more than once"
                 )));
             }
-            seen.push(id);
-        }
-        if wire.agents.len() > MAX_RECORD_AGENTS {
-            return Err(MalformedDelegation(format!(
-                "agents: a record lists at most {MAX_RECORD_AGENTS}, got {}",
-                wire.agents.len()
-            )));
         }
         if wire.expires_at < 0
             || wire.issued_at <= 0

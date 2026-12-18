@@ -343,3 +343,48 @@ fn permission_names_and_the_route_table_equal_the_shared_table() {
         assert_eq!(Permission::from_name(not_a_permission), None);
     }
 }
+
+#[test]
+fn the_parser_refuses_a_flooded_agent_list_without_reading_it() {
+    let v = vectors();
+    let mut record = v["cases"][0]["record"].clone();
+    record["kind"] = serde_json::json!("operator");
+    record["permissions"] = serde_json::json!(["status"]);
+    record["expires_at"] = serde_json::json!(0);
+    let agent = |i: usize| {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&(i as u32).to_be_bytes());
+        format!("{:#x}", B256::from(bytes))
+    };
+    for poisoned_at in [None, Some(10usize)] {
+        let mut flooded: Vec<String> = (0..30_000).map(agent).collect();
+        if let Some(at) = poisoned_at {
+            flooded[at] = "not-hex".into();
+        }
+        record["agents"] = serde_json::json!(flooded);
+        let raw = serde_json::to_vec(&record).unwrap();
+        let started = std::time::Instant::now();
+        let err = DelegationWire::parse_strict(&raw)
+            .err()
+            .expect("a 30,000-agent record is refused");
+        assert!(
+            err.to_string().contains("at most 64"),
+            "the agent count is refused before any entry is read: {err}"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "refusing 30,000 agents took {elapsed:?}"
+        );
+    }
+    let mut sixty_four: Vec<String> = (0..64).map(agent).collect();
+    sixty_four[63] = sixty_four[0].clone();
+    record["agents"] = serde_json::json!(sixty_four);
+    let err = DelegationWire::parse_strict(&serde_json::to_vec(&record).unwrap())
+        .err()
+        .expect("a repeated agent is refused");
+    assert!(
+        err.to_string().contains("more than once"),
+        "{err}"
+    );
+}
