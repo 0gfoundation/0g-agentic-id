@@ -13,10 +13,10 @@ const VECTORS = JSON.parse(await readFile(new URL('../../../docs/delegation-vect
 const WIRE = VECTORS.wire;
 const REVOKE_HOLDER = WIRE.routes.find((r) => r.name === 'revoke_holder');
 const REVOKE_OWNER = WIRE.routes.find((r) => r.name === 'revoke_owner');
-const REVOKE_SESSIONS = WIRE.routes.find((r) => r.name === 'revoke_sessions');
+const REVOKE_ALL = WIRE.routes.find((r) => r.name === 'revoke_all');
 const LIST_OWNER = WIRE.routes.find((r) => r.name === 'list_owner');
 const REVOKED = WIRE.routes.find((r) => r.name === 'revoked');
-assert.ok(REVOKE_HOLDER && REVOKE_OWNER && REVOKE_SESSIONS && LIST_OWNER && REVOKED, 'the wire section pins every route');
+assert.ok(REVOKE_HOLDER && REVOKE_OWNER && REVOKE_ALL && LIST_OWNER && REVOKED, 'the wire section pins every route');
 
 const vectorKey = (role) => keccak256(new TextEncoder().encode(`AgentDNA delegation ${role} test key`));
 const OWNER = privateKeyToAccount(vectorKey('owner'));
@@ -115,7 +115,7 @@ test('revoke by id reproduces the owner-signed request, chain and contract in th
 
 test('sign out everywhere reproduces the revoke-all request for every session', async (t) => {
   pinNow(t);
-  const s = await mockAttestor([{ match: '/delegations/revoke-all', json: REVOKE_SESSIONS.response }]);
+  const s = await mockAttestor([{ match: '/delegations/revoke-all', json: REVOKE_ALL.response }]);
   try {
     const ag = agAt(s.port, { account: OWNER });
     await ag.delegations.revokeAll({ kind: 'session' });

@@ -184,8 +184,8 @@ export function delegationTypedData(record: DelegationRecord, domain: Delegation
     primaryType: 'Delegation' as const,
     types: delegationTypes,
     message: {
-      owner: record.owner,
-      holder: record.holder,
+      owner: record.owner.toLowerCase() as Address,
+      holder: record.holder.toLowerCase() as Address,
       kind: record.kind,
       agents: [...record.agents],
       permissions: [...record.permissions],
@@ -218,6 +218,7 @@ export const DELEGATION_REFUSALS = [
   'expired',
   'revoked',
   'missing_permission',
+  'session_record_required',
 ] as const;
 export type DelegationRefusal = (typeof DELEGATION_REFUSALS)[number];
 
@@ -230,6 +231,9 @@ export interface DelegationCutoffs {
 
 const isHash32 = (value: unknown): value is Hash =>
   typeof value === 'string' && /^0x[0-9a-fA-F]{64}$/.test(value);
+
+
+const sameAddress = (a: Address, b: Address): boolean => a.toLowerCase() === b.toLowerCase();
 
 const RECORD_FIELDS = ['owner', 'holder', 'kind', 'agents', 'permissions', 'expires_at', 'issued_at', 'id'];
 
@@ -285,7 +289,7 @@ export async function verifyDelegationSignature(
   } catch {
     return { allow: false, refusal: 'not_owner_signed' };
   }
-  if (getAddress(recovered) !== getAddress(record.owner)) return { allow: false, refusal: 'not_owner_signed' };
+  if (!sameAddress(recovered, record.owner)) return { allow: false, refusal: 'not_owner_signed' };
   return { allow: true };
 }
 
@@ -305,7 +309,7 @@ export function checkDelegationRules(
     throw new RangeError('ownerSince must be unix seconds, 0 when the agent was never transferred');
   }
   if (!wellFormed(record)) return { allow: false, refusal: 'malformed_record' };
-  if (getAddress(record.holder) === getAddress(agentSeal)) return { allow: false, refusal: 'holder_is_agent_seal' };
+  if (sameAddress(record.holder, agentSeal)) return { allow: false, refusal: 'holder_is_agent_seal' };
   const kind = record.kind;
   if (kind !== 'session' && kind !== 'operator') return { allow: false, refusal: 'unknown_kind' };
   if (kind === 'operator' && record.agents.length === 0) return { allow: false, refusal: 'empty_agents_operator' };
@@ -325,9 +329,9 @@ export function checkDelegationRules(
     return { allow: false, refusal: 'session_expires_beyond_seven_days' };
   }
   if (record.issued_at > now + ISSUED_AT_MAX_FUTURE_SECONDS) return { allow: false, refusal: 'issued_in_future' };
-  if (getAddress(record.owner) !== getAddress(liveOwner)) return { allow: false, refusal: 'owner_not_live_owner' };
+  if (!sameAddress(record.owner, liveOwner)) return { allow: false, refusal: 'owner_not_live_owner' };
   if (record.issued_at < ownerSince) return { allow: false, refusal: 'issued_before_owner' };
-  if (getAddress(signer) !== getAddress(record.holder)) return { allow: false, refusal: 'signer_not_holder' };
+  if (!sameAddress(signer, record.holder)) return { allow: false, refusal: 'signer_not_holder' };
   if (record.expires_at !== 0 && record.expires_at <= now) return { allow: false, refusal: 'expired' };
   if (revoked(record.id)) return { allow: false, refusal: 'revoked' };
   const kindCutoff = record.kind === 'operator' ? cutoffs?.operator : cutoffs?.session;

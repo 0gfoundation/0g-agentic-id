@@ -114,6 +114,10 @@ test('malformed records are refused, not thrown from checkDelegation', async () 
 
 test('the shared malformed_records list is refused by the parser', () => {
   for (const m of VECTORS.malformed_records) {
+    if (m.raw) {
+      assert.throws(() => parseDelegationRecordB64(Buffer.from(m.raw, 'utf8').toString('base64')), /malformed_record/, m.name);
+      continue;
+    }
     assert.throws(() => parseDelegationRecord(structuredClone(m.record)), m.name);
   }
 });
@@ -177,7 +181,7 @@ test('a repeated key in the record JSON is refused as malformed, on the wire and
 test('addresses in a record are accepted in any case, checksummed or not', () => {
   const c = VECTORS.cases.find((x) => x.name === 'allow_wrong_eip55_checksum_owner');
   const record = parseDelegationRecord(c.record);
-  assert.equal(record.owner.toLowerCase(), c.record.owner.toLowerCase());
+  assert.equal(record.owner, c.record.owner);
   const checksummed = structuredClone(c.record);
   checksummed.owner = getAddress(checksummed.owner);
   assert.equal(parseDelegationRecord(checksummed).owner, getAddress(c.record.owner));

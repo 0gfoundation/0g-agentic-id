@@ -120,7 +120,7 @@ function reviveStoredLogin(value: unknown): StoredLogin {
   if (typeof parsed.signature !== 'string' || !/^0x[0-9a-f]{130}$/i.test(parsed.signature)) throw new Error('stored login has no signature');
   if (typeof parsed.holderKey !== 'string' || !/^0x[0-9a-f]{64}$/i.test(parsed.holderKey)) throw new Error('stored login has no holder key');
   const holder = privateKeyToAccount(parsed.holderKey as Hex).address;
-  if (getAddress(holder) !== getAddress(record.holder)) throw new Error('stored login does not match its holder key');
+  if (holder.toLowerCase() !== record.holder.toLowerCase()) throw new Error('stored login does not match its holder key');
   return { record, signature: parsed.signature as Hex, holderKey: parsed.holderKey as Hex };
 }
 
