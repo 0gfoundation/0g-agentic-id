@@ -1173,7 +1173,6 @@ pub(crate) mod tests {
         assert_eq!(got.0["email"], "owner@example.org");
         assert_eq!(got.0["enabled"], true);
 
-        // Someone else cannot point the owner's notifications elsewhere.
         let err = set_notify(
             &s,
             &PrivateKeySigner::random(),
@@ -1182,7 +1181,6 @@ pub(crate) mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-        // One plain address only.
         for bad in [
             r#"{"email":"a@example.org, b@example.com"}"#,
             r#"{"email":"nope"}"#,
