@@ -205,6 +205,23 @@ test('numbers that are not plain decimal integers are malformed before JSON.pars
   }
 });
 
+test('a signature header that is not exactly 0x plus 130 hex digits is malformed_record', async () => {
+  const good = VECTORS.cases[0];
+  const domain = { chainId: VECTORS.domain.chain_id, contract: VECTORS.domain.verifying_contract };
+  const record = parseDelegationRecord(structuredClone(good.record));
+  for (const [name, signature] of [
+    ['without 0x', 'ab'.repeat(65)],
+    ['64 bytes', '0x' + 'ab'.repeat(64)],
+    ['66 bytes', '0x' + 'ab'.repeat(66)],
+    ['upper-case 0X', '0X' + 'ab'.repeat(65)],
+  ]) {
+    const verdict = await verifyDelegationSignature(record, signature, domain);
+    assert.deepEqual(verdict, { allow: false, refusal: 'malformed_record' }, name);
+  }
+  const verdict = await verifyDelegationSignature(record, good.signature, domain);
+  assert.deepEqual(verdict, { allow: true });
+});
+
 test('addresses in a record are accepted in any case, checksummed or not', () => {
   const c = VECTORS.cases.find((x) => x.name === 'allow_wrong_eip55_checksum_owner');
   const record = parseDelegationRecord(c.record);
