@@ -38,8 +38,6 @@ pub const OPERATOR_ALLOWED: [Permission; 7] = [
 pub enum Permission {
     Start,
     Stop,
-    Recreate,
-    Retry,
     Status,
     Session,
     Logs,
@@ -49,11 +47,9 @@ pub enum Permission {
 }
 
 impl Permission {
-    pub const ALL: [Permission; 10] = [
+    pub const ALL: [Permission; 8] = [
         Permission::Start,
         Permission::Stop,
-        Permission::Recreate,
-        Permission::Retry,
         Permission::Status,
         Permission::Session,
         Permission::Logs,
@@ -66,8 +62,6 @@ impl Permission {
         match self {
             Permission::Start => "start",
             Permission::Stop => "stop",
-            Permission::Recreate => "recreate",
-            Permission::Retry => "retry",
             Permission::Status => "status",
             Permission::Session => "session",
             Permission::Logs => "logs",
@@ -93,16 +87,14 @@ pub mod route {
 
     pub const START: Permission = Permission::Start;
     pub const STOP: Permission = Permission::Stop;
-    pub const RESET: Permission = Permission::Recreate;
     pub const DEPLOYMENTS: Permission = Permission::Status;
     pub const SETTINGS: Permission = Permission::Settings;
     pub const CREDENTIALS: Permission = Permission::Credentials;
     pub const CREDENTIALS_PENDING: Permission = Permission::Credentials;
 
-    pub const TABLE: [(&str, Permission); 8] = [
+    pub const TABLE: [(&str, Permission); 7] = [
         ("POST /start", START),
         ("POST /stop", STOP),
-        ("POST /reset", RESET),
         ("GET /settings", SETTINGS),
         ("POST /settings", SETTINGS),
         ("GET /credentials", CREDENTIALS),

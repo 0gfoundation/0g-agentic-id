@@ -593,7 +593,7 @@
       "permission": "status",
       "now": 1765855000,
       "revoked": [],
-      "expect": "outside_session_preset",
+      "expect": "unknown_permission",
       "owner_since": 0
     },
     {

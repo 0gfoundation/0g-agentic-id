@@ -37,9 +37,10 @@ acting for the owner on the listed agents, with permissions taken only from
 `delegations.operator_allowed` (`start`, `stop`, `status`, `session`, `logs`,
 `settings`, `merge`): an operator record never carries `credentials`.
 
-Money and ownership never delegate: every AgenticID contract call (transfer
-included), `POST /clone`, writing authorizations and the notification address
-stay with the owner's own signature.
+Money, ownership and provisioning never delegate: every AgenticID contract
+call (transfer included), `POST /deploy`, `POST /clone`, `POST /reset`,
+`POST /retry`, writing authorizations and the notification address stay with
+the owner's own signature.
 
 ## The check
 

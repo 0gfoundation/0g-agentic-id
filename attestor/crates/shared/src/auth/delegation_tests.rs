@@ -403,3 +403,33 @@ fn the_parser_refuses_a_flooded_agent_list_without_reading_it() {
         "{err}"
     );
 }
+
+#[test]
+fn recreate_and_retry_are_not_permission_names() {
+    use crate::auth::delegation::Permission;
+    assert!(Permission::from_name("recreate").is_none());
+    assert!(Permission::from_name("retry").is_none());
+    let record = crate::auth::delegation::DelegationWire {
+        owner: alloy::primitives::Address::repeat_byte(1),
+        holder: alloy::primitives::Address::repeat_byte(2),
+        kind: crate::auth::delegation::KIND_OPERATOR.into(),
+        agents: vec![format!("{:#x}", alloy::primitives::B256::repeat_byte(3))],
+        permissions: vec!["recreate".into()],
+        expires_at: 0,
+        issued_at: 1,
+        id: alloy::primitives::B256::repeat_byte(0x71),
+    };
+    let refusal = crate::auth::delegation::check_delegation_record_rules(
+        &record,
+        alloy::primitives::Address::repeat_byte(2),
+        "start",
+        10,
+    )
+    .err()
+    .expect("a record naming recreate carries no permission at all");
+    assert_eq!(
+        refusal.as_str(),
+        "unknown_permission",
+        "provisioning is never delegated: {refusal}"
+    );
+}

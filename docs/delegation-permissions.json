@@ -7,8 +7,6 @@
   "permissions": [
     "start",
     "stop",
-    "recreate",
-    "retry",
     "status",
     "session",
     "logs",
@@ -102,8 +100,6 @@
   "attestor_routes": {
     "POST /start": "start",
     "POST /stop": "stop",
-    "POST /reset": "recreate",
-    "POST /retry": "retry",
     "GET /settings": "settings",
     "POST /settings": "settings",
     "GET /credentials": "credentials",
@@ -116,6 +112,9 @@
     "PUT /operator",
     "POST /clone",
     "POST /credentials/notify",
+    "POST /reset",
+    "POST /retry",
+    "POST /deploy",
     "every AgenticID contract call (transfer included)"
   ]
 }
