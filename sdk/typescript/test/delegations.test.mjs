@@ -184,10 +184,13 @@ test('two keys that decode to the same string are a repeat, however each is esca
   assert.ok(escaped.includes('\\u0070ermissions'));
   assert.throws(() => parseDelegationRecordB64(Buffer.from(escaped, 'utf8').toString('base64')),
     /malformed_record: repeated key permissions/, 'an escape-coded repeat is named before JSON.parse');
+  const differently = JSON.stringify(good).replace('"permissions"', '"\\u0070ermissions":1,"p\\u0065rmissions":2');
+  assert.throws(() => parseDelegationRecordB64(Buffer.from(differently, 'utf8').toString('base64')),
+    /malformed_record: repeated key permissions/, 'two keys escaped in different ways are one repeat');
   const quoted = JSON.stringify(good).replace('"permissions"', '"permiss\\"ions":1,"permissions"');
   assert.ok(quoted.includes('permiss\\"ions'));
   assert.throws(() => parseDelegationRecordB64(Buffer.from(quoted, 'utf8').toString('base64')),
-    /malformed_record: repeated key permissions/, 'a quote-escaped repeat is named');
+    /unknown field permiss"ions/, 'a quote escape decodes to a real quote character');
 });
 
 test('a record with session and escaped strings is accepted', () => {

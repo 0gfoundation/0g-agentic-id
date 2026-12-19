@@ -143,8 +143,14 @@ function scanRecordRaw(text: string): string | undefined {
   const readString = (): string => {
     let s = '';
     for (i++; i < text.length && text[i] !== '"';) {
-      s += text[i];
-      i += text[i] === '\\' ? 2 : 1;
+      if (text[i] === '\\') {
+        s += text[i];
+        if (i + 1 < text.length) s += text[i + 1];
+        i += 2;
+      } else {
+        s += text[i];
+        i++;
+      }
     }
     i++;
     return unescapeJsonString(s);
