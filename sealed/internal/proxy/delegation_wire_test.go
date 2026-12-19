@@ -57,6 +57,21 @@ func paddedRecord(t *testing.T, k *delegationKeys, total int) string {
 	return strings.Replace(trimmed, "{", "{"+pad, 1)
 }
 
+func TestAPresentButEmptyRecordHeaderIsAMalformedRecord(t *testing.T) {
+	k := newDelegationKeys(t)
+	s, _ := delegationServer(t, k.owner)
+	header, _ := wireVector(t, "record_header_empty")["header"].(string)
+	r := httptest.NewRequest(http.MethodGet, "/log/agent", nil)
+	msg := "0GSealLog:0x" + strings.Repeat("ab", 32) + ":" + itoa(time.Now().Unix()) + ":"
+	r.Header.Set("X-Auth-Message", msg)
+	r.Header.Set("X-Auth-Signature", holderSigner(k.holderKey)(msg))
+	r.Header[DelegationRecordHeader] = []string{header}
+	r.Header.Set(DelegationSignatureHeader, "0x"+strings.Repeat("00", 65))
+	w := httptest.NewRecorder()
+	s.verifyOwnerSigAs(w, r, "0GSealLog", strings.Repeat("ab", 32), k.owner, "")
+	wantMalformedRecord(t, w)
+}
+
 func TestTheRecordHeaderIsCanonicalBase64Within8KiB(t *testing.T) {
 	k := newDelegationKeys(t)
 	s, _ := delegationServer(t, k.owner)
