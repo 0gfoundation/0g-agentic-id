@@ -148,13 +148,9 @@ enum Act {
     Fail(String, bool),
     Starting,
     Unknown(String),
-    /// The provider is moving the sandbox toward started while the agent's
-    /// own signals are dead: the stage is kept.
     SlowStart(String),
 }
 
-/// The probe outcome for an agent whose only evidence of death is a stale
-/// heartbeat and an unreachable `/healthz`.
 enum Probe {
     Alive,
     Hold,
@@ -177,9 +173,6 @@ where
     if healthz_ok(sandbox_id.to_string()).await {
         return Probe::Alive;
     }
-    // Ask the provider again after the probe failed: an outage that began
-    // during this sweep fails both the lookup and the probe, and must not
-    // fail healthy agents.
     if !reports.check(now).await {
         return Probe::Hold;
     }

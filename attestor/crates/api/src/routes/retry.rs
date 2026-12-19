@@ -48,8 +48,6 @@ pub async fn handle(
     let canonical: CanonicalSignedMessage = attestor_shared::sandbox::parse_signed_object(&msg_bytes)
         .map_err(|e| ApiError::malformed_record(format!("envelope JSON: {e}")))?;
     authorize_lifecycle(&state, &d, env).await?;
-    // The worker may create a container from it: only the inference key may
-    // ride the owner's env, refused here rather than at the sandbox create.
     check_owner_env(&canonical.payload)
         .map_err(|e| ApiError::bad_request(format!("sandbox envelope: {e}")))?;
 
