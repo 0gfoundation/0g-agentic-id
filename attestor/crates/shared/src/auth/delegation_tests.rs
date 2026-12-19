@@ -224,6 +224,7 @@ fn parse_refuses_malformed_records() {
             "expires_at_exponent" => err.0.contains("expected i64"),
             "expires_at_negative_zero" => err.0.contains("expected i64"),
             "issued_at_negative_zero" => err.0.contains("expected i64"),
+            "record_as_array" => err.0.contains("a record is a JSON object"),
             other => panic!("{other}: the test does not name this vector's reason"),
         };
         assert!(
@@ -231,6 +232,25 @@ fn parse_refuses_malformed_records() {
             "{name}: the refusal must name its own reason, got {err}"
         );
     }
+}
+
+#[test]
+fn only_a_json_object_is_a_record() {
+    let v = vectors();
+    let case = v["malformed_records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "record_as_array")
+        .expect("the record_as_array vector");
+    let raw = case["raw"].as_str().unwrap().as_bytes();
+    let err = DelegationWire::parse_strict(raw).err().unwrap_or_else(|| {
+        panic!("the array record reaches the struct through visit_seq: {raw:?}")
+    });
+    assert!(
+        err.0.contains("a record is a JSON object"),
+        "record_as_array: the refusal must name its own reason, got {err}"
+    );
 }
 
 #[test]

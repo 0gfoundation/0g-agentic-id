@@ -897,6 +897,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_array_record_with_the_owners_signature_is_refused_at_registration() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x26u8; 32],
+        );
+        let sig = delegation_signature(&rec, &owner);
+        let array = serde_json::json!([
+            rec.owner,
+            rec.holder,
+            rec.kind,
+            rec.agents,
+            rec.permissions,
+            rec.expires_at,
+            rec.issued_at,
+            format!("{:#x}", rec.id),
+        ]);
+        let req = RegisterRequest {
+            record: serde_json::value::RawValue::from_string(array.to_string()).unwrap(),
+            signature: format!("0x{}", hex::encode(&sig)),
+        };
+        let err = register(
+            axum::extract::State(state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("only a JSON object is a record, whatever the signature");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
+
+    #[tokio::test]
     async fn the_owner_registers_a_record_and_the_same_id_answers_the_same_row() {
         let delegations = in_memory();
         let state = state_with_owner(delegations.clone(), owner_fixture());

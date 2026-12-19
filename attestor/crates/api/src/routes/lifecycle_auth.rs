@@ -589,4 +589,19 @@ mod tests {
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.code, "malformed_record", "{}", err.message);
     }
+
+    const OWNER_SIGNED_ARRAY_RECORD: &str = "[\"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A\",\"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7\",\"session\",[],[\"status\",\"session\",\"logs\",\"settings\",\"credentials\",\"merge\",\"start\",\"stop\"],1766369800,1765851400,\"0x1111111111111111111111111111111111111111111111111111111111111101\"]";
+    const OWNER_SIGNATURE: &str = "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ad19cd7d6cc2ddca7c555bd4a712b4a9176c6af43b2490eedb1f02e3330e08e88c1b";
+
+    #[test]
+    fn an_array_record_with_the_owners_signature_is_malformed_on_the_header_path() {
+        let err = presented_delegation(&presented_headers(
+            OWNER_SIGNED_ARRAY_RECORD,
+            OWNER_SIGNATURE,
+        ))
+        .err()
+        .expect("only a JSON object is a record, whatever the signature");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
 }

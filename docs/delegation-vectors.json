@@ -1253,6 +1253,7 @@
       "name": "issued_at_negative_zero",
       "raw": "{\"owner\":\"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A\",\"holder\":\"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7\",\"kind\":\"session\",\"agents\":[],\"permissions\":[\"status\",\"session\",\"logs\",\"settings\",\"credentials\",\"merge\",\"start\",\"stop\"],\"expires_at\":1766369800,\"issued_at\":-0,\"id\":\"0x1111111111111111111111111111111111111111111111111111111111111101\"}"
     }
+    ,{"name": "record_as_array", "raw": "[\"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A\",\"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7\",\"session\",[],[\"status\",\"session\",\"logs\",\"settings\",\"credentials\",\"merge\",\"start\",\"stop\"],1766369800,1765851400,\"0x1111111111111111111111111111111111111111111111111111111111111101\"]"}
   ],
   "record_timestamp_max": 9007199254740991,
   "wire": {

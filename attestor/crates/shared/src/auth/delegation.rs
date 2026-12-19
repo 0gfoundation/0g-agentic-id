@@ -314,6 +314,15 @@ fn repeated_key(bytes: &[u8]) -> Option<String> {
 
 impl DelegationWire {
     pub fn parse_strict(bytes: &[u8]) -> Result<Self, MalformedDelegation> {
+        if bytes
+            .iter()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_none_or(|b| *b != b'{')
+        {
+            return Err(MalformedDelegation(
+                "a record is a JSON object, not any other JSON value".into(),
+            ));
+        }
         if let Some(key) = repeated_key(bytes) {
             return Err(MalformedDelegation(format!(
                 "the key {key:?} appears more than once"
