@@ -2,6 +2,7 @@ package delegation
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -58,9 +59,13 @@ type vectorsFile struct {
 	IssuedAtMaxFutureSecond  int64        `json:"issued_at_max_future_seconds"`
 	Cases                    []caseVector `json:"cases"`
 	MalformedRecords         []struct {
-		Name   string          `json:"name"`
-		Record json.RawMessage `json:"record"`
-		Raw    string          `json:"raw"`
+		Name      string          `json:"name"`
+		Record    json.RawMessage `json:"record"`
+		Raw       string          `json:"raw"`
+		RawHex    string          `json:"raw_hex"`
+		Header    string          `json:"header"`
+		PadSpaces int             `json:"pad_spaces"`
+		Expect    string          `json:"expect"`
 	} `json:"malformed_records"`
 	SignatureRefusals []struct {
 		Name      string `json:"name"`
@@ -201,8 +206,8 @@ func TestEveryVectorCaseAnswersWithThePinnedVerdict(t *testing.T) {
 		t.Fatalf("contract: %v", err)
 	}
 	d := Domain{ChainID: v.Domain.ChainID, Contract: contract}
-	if len(v.Cases) != 30 {
-		t.Fatalf("the vectors file holds %d cases, the shared check is pinned by 30", len(v.Cases))
+	if len(v.Cases) != 31 {
+		t.Fatalf("the vectors file holds %d cases, the shared check is pinned by 31", len(v.Cases))
 	}
 	for _, c := range v.Cases {
 		c := c
@@ -291,9 +296,22 @@ func TestParseRefusesMalformedRecords(t *testing.T) {
 		t.Fatalf("parse good record: %v", err)
 	}
 	for _, m := range v.MalformedRecords {
+		if m.Header != "" {
+			continue
+		}
 		payload := m.Record
 		if m.Raw != "" {
 			payload = []byte(m.Raw)
+		}
+		if m.RawHex != "" {
+			b, err := hex.DecodeString(m.RawHex)
+			if err != nil {
+				t.Fatalf("%s: raw_hex: %v", m.Name, err)
+			}
+			payload = b
+		}
+		if m.PadSpaces > 0 {
+			payload = append(append([]byte{}, payload...), []byte(strings.Repeat(" ", m.PadSpaces))...)
 		}
 		if _, err := Parse(payload); err == nil {
 			t.Fatalf("%s: parse accepted %s", m.Name, payload)
@@ -399,9 +417,9 @@ func TestParseRefusesNumbersThatAreNotPlainDecimalIntegers(t *testing.T) {
 		t.Fatalf("plain integers parse: %v", err)
 	}
 	for _, c := range []struct {
-		name     string
-		expires  string
-		issued   string
+		name    string
+		expires string
+		issued  string
 	}{
 		{"expires_at with a fraction", "1766369800.0", "1765851400"},
 		{"expires_at with an exponent", "1.7663698e9", "1765851400"},

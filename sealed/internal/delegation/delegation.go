@@ -103,7 +103,12 @@ type wire struct {
 
 var recordFields = []string{"owner", "holder", "kind", "agents", "permissions", "expires_at", "issued_at", "id"}
 
+const MaxRecordBytes = 8 << 10
+
 func Parse(raw []byte) (*Record, error) {
+	if len(raw) > MaxRecordBytes {
+		return nil, errors.New("delegation record: over 8 KiB")
+	}
 	fields, err := strictFields(raw)
 	if err != nil {
 		return nil, err

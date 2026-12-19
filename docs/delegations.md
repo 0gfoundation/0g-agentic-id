@@ -96,18 +96,42 @@ signed record goes through both halves.
 
 [`delegation-vectors.json`](./delegation-vectors.json) holds the records with
 fixed signatures, requests and expected verdicts for every rule above (allowed
-cases for both kinds included), plus a `malformed_records` list with thirteen entries (agent id
+cases for both kinds included), plus a `malformed_records` list with nineteen entries (agent id
 without `0x`, owner without `0x`, unknown field, negative `expires_at`,
 timestamps beyond the safe-integer bound, sixty-five agents, one agent
 listed twice, a missing `agents` key, a repeated `agents` key,
 `expires_at` spelled `1766369800.0`, `1.7663698e9` or `-0`, and
-`issued_at` spelled `-0`) that every language's parser must refuse: a
+`issued_at` spelled `-0`; `record_as_array` — the whole record as a JSON
+array; `permission_null` — a `null` inside the `permissions` string array;
+`kind_lone_surrogate` — a lone `\ud800` escape; `kind_invalid_utf8` — bytes
+that are not UTF-8, as `raw_hex`; `record_over_8kib` — a record past the
+8 KiB size limit, `pad_spaces` padding a normal record past the bound;
+`record_base64_trailing_bits` — a record header whose base64 carries
+non-zero trailing bits) that every language's parser must refuse: a
 record's numbers are plain decimal integers, so any other spelling is
-`malformed_record`. A wrong EIP-55 checksum is not among them: a
+`malformed_record`, and odd strings answer `malformed_record` in all three
+components — a `null` inside a string array, a lone surrogate escape, and
+bytes that are not UTF-8. A record is a JSON object: any top-level value
+whose first non-space byte is not `{` (an array, a string, a number, a
+BOM) is refused before serde. A record is at most 8 KiB decoded, refused
+before parsing. The `X-Delegation-Record` header is canonical standard
+base64: non-zero trailing bits or missing padding are `malformed_record`.
+A wrong EIP-55 checksum is not among them: a
 mixed-case address whose checksum does not match is accepted, because only
 its 20 bytes are checked. The parser refuses a
 record that lists more than 64 agents or lists one agent twice on every
-route, as `malformed_record`. The attestor's, sealed's and the SDK's
+route, as `malformed_record`. When scanning for a repeated key the parser
+skips string contents, escapes included, so a permission string holding
+brackets or colons never reads as a duplicate key (`permissions_with_brackets_in_strings`
+answers `unknown_permission`). The `signature_refusals` section pins the
+signature parser: the recovery byte is 27, 28, 0 or 1 — anything else is
+`malformed_record` (`signature_recovery_byte_37`), and a signature whose
+`s` is above `n/2` is `not_owner_signed`, k256's verdict
+(`signature_high_s`, the n−s twin with the recovery byte flipped). The
+`signed_objects` section pins the object rule for every signed canonical
+message, not only records (`envelope_as_array`: a lifecycle envelope
+canonical written as a JSON array is refused before serde — a signed
+canonical is always a JSON object). The attestor's, sealed's and the SDK's
 tests all load it, so the three encodings and the three checks cannot drift.
 The signing keys are not in the file: each key is keccak256 of its role label,
 so the signatures can be regenerated deterministically.
@@ -147,13 +171,26 @@ revoked-between-check-and-call start ends stopped
 with one `sandbox_grant_missing` warning — the grant must carry the `start`
 action for a start and the `stop` action for a stop, so the owner grants the
 app identity both actions to let a record start and stop the agent. The provider accepts the attestor's app identity as an
-admin of `/stop`. A stop the provider refuses records what the provider
-reports, through the same map the heartbeat sweep follows: a still-started
-sandbox is what the row follows — a Failed row whose sandbox runs becomes
-Running again, a Running row keeps its stage, both with `lastProvisionError`
-"stop refused: <reason>" and a warning; a stopped or archived sandbox is
-marked Stopped; an errored, build_failed, destroyed, destroying or missing
-one is marked Failed; and an unreadable one keeps its stage with a warning.
+admin of `/stop`. A refused stop and the heartbeat sweep read the provider's
+`state` together with `desired_state` through one provider-view map:
+`error`, `build_failed`, `destroyed`, `destroying`, or any state with
+desired `destroyed` is Broken; a `started` sandbox is Up; a `started` or
+`starting` sandbox whose desired state is `stopped` or `archived` is
+Draining; anything else with desired `started` is Starting (still moving
+toward `started`, including a `restoring`, `starting`, `pending` or
+`archived` sandbox); `starting`, `restoring`, `creating`, `pulling_snapshot`,
+`pending_build`, `building_snapshot` and `pending` without a desired
+`started` are Up; `stopped`, `stopping`, `archived` and `archiving` are
+Down; everything else is Unknown. For a refused stop: Up or Draining keeps
+the row's stage (a Failed row whose sandbox runs becomes Running again),
+with `lastProvisionError` "stop refused: <reason>" and a warning; Down marks
+Stopped; Broken or missing marks Failed; Starting and Unknown keep the stage
+with a warning. The sweep takes every outcome from the same map: Broken or
+missing is Failed and reaped; Down is Stopped; Up and Draining are decided
+by the `/healthz` probe, and a container that cannot report is left alone;
+Starting keeps the row's stage, so a sandbox the provider is still moving
+toward `started` is never stopped by a stale heartbeat; Unknown keeps the
+stage with a warning.
 Owner-signed requests and the v1 operator
 (`AgenticID.Operator.v1`) relay the owner's or the operator's envelope as
 before and never consult the grant. Every envelope the attestor signs with

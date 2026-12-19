@@ -2,12 +2,16 @@ package proxy
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 )
+
+const delegationWireVectorsPath = "../../../docs/delegation-vectors.json"
 
 func rawDelegationRequest(t *testing.T, k *delegationKeys, s *Server, header string) *httptest.ResponseRecorder {
 	t.Helper()
@@ -22,7 +26,26 @@ func rawDelegationRequest(t *testing.T, k *delegationKeys, s *Server, header str
 	return w
 }
 
-const base64TrailingBitsVector = "eyJvd25lciI6IjB4QmQ4OTcxMDJhOEMyQUUwRDg4M0Y1MTY0OGVFYTVGMTdCYmVmODE5QSIsImhvbGRlciI6IjB4MEVGYTQ4MzlhZEZBZTM5RTM0ZjkzNjczMDI4ZWZCMzNBRjBCMENmNyIsImtpbmQiOiJzZXNzaW9uIiwiYWdlbnRzIjpbXSwicGVybWlzc2lvbnMiOlsic3RhdHVzIiwic2Vzc2lvbiIsImxvZ3MiLCJzZXR0aW5ncyIsImNyZWRlbnRpYWxzIiwibWVyZ2UiLCJzdGFydCIsInN0b3AiXSwiZXhwaXJlc19hdCI6MTc2NjM2OTgwMCwiaXNzdWVkX2F0IjoxNzY1ODUxNDAwLCJpZCI6IjB4MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEwMSJ9Ch=="
+func wireVector(t *testing.T, name string) map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(delegationWireVectorsPath)
+	if err != nil {
+		t.Fatalf("read delegation vectors: %v", err)
+	}
+	var file struct {
+		MalformedRecords []map[string]any `json:"malformed_records"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatalf("parse delegation vectors: %v", err)
+	}
+	for _, m := range file.MalformedRecords {
+		if m["name"] == name {
+			return m
+		}
+	}
+	t.Fatalf("the vectors file has no %s entry", name)
+	return nil
+}
 
 func paddedRecord(t *testing.T, k *delegationKeys, total int) string {
 	t.Helper()
@@ -37,13 +60,14 @@ func paddedRecord(t *testing.T, k *delegationKeys, total int) string {
 func TestTheRecordHeaderIsCanonicalBase64Within8KiB(t *testing.T) {
 	k := newDelegationKeys(t)
 	s, _ := delegationServer(t, k.owner)
-	wantMalformedRecord(t, rawDelegationRequest(t, k, s, base64TrailingBitsVector))
-	wantMalformedRecord(t, rawDelegationRequest(t, k, s, base64.StdEncoding.EncodeToString([]byte(paddedRecord(t, k, 8193)))))
-	over := base64.StdEncoding.EncodeToString([]byte(string(k.recordJSON()) + strings.Repeat(" ", 9000)))
-	if len(over) <= maxDelegationRecord {
-		t.Fatalf("the padded record must pass the text limit and fail the decoded one, got %d", len(over))
+	wantMalformedRecord(t, rawDelegationRequest(t, k, s, wireVector(t, "record_base64_trailing_bits")["header"].(string)))
+	over := wireVector(t, "record_over_8kib")
+	pad, _ := over["pad_spaces"].(float64)
+	padded := base64.StdEncoding.EncodeToString([]byte(string(k.recordJSON()) + strings.Repeat(" ", int(pad))))
+	if len(padded) <= maxDelegationRecord {
+		t.Fatalf("the padded record must pass the text limit and fail the decoded one, got %d", len(padded))
 	}
-	wantMalformedRecord(t, rawDelegationRequest(t, k, s, over))
+	wantMalformedRecord(t, rawDelegationRequest(t, k, s, padded))
 }
 
 func TestARecordDecodedWithin8KiBIsNotRefusedForItsSize(t *testing.T) {

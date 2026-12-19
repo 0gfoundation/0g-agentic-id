@@ -6,26 +6,37 @@ import (
 )
 
 func TestParseRefusesOddStrings(t *testing.T) {
+	v := loadVectors(t)
 	if _, err := Parse([]byte(`{"owner":"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A","holder":"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7","kind":"session","agents":[],"permissions":["status","session","logs","settings","credentials","merge","start","stop"],"expires_at":1766369800,"issued_at":1765851400,"id":"0x1111111111111111111111111111111111111111111111111111111111111101"}`)); err != nil {
 		t.Fatalf("the plain record no longer parses: %v", err)
 	}
-	cases := []struct {
-		name string
-		raw  []byte
-	}{
-		{"permission_null", []byte(`{"owner":"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A","holder":"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7","kind":"session","agents":[],"permissions":[null,"status"],"expires_at":1766369800,"issued_at":1765851400,"id":"0x1111111111111111111111111111111111111111111111111111111111111101"}`)},
-		{"kind_lone_surrogate", []byte(`{"owner":"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A","holder":"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7","kind":"\ud800","agents":[],"permissions":["status","\ud800","logs","settings","credentials","merge","start","stop"],"expires_at":1766369800,"issued_at":1765851400,"id":"0x1111111111111111111111111111111111111111111111111111111111111101"}`)},
-		{"kind_invalid_utf8", func() []byte {
-			b, err := hex.DecodeString("7b226f776e6572223a22307842643839373130326138433241453044383833463531363438654561354631374262656638313941222c22686f6c646572223a22307830454661343833396164464165333945333466393336373330323865664233334146304230436637222c226b696e64223a2273657373ff696f6e222c226167656e7473223a5b5d2c227065726d697373696f6e73223a5b22737461747573222c2273657373ff696f6e222c226c6f6773222c2273657474696e6773222c2263726564656e7469616c73222c226d65726765222c227374617274222c2273746f70225d2c22657870697265735f6174223a313736363336393830302c226973737565645f6174223a313736353835313430302c226964223a22307831313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313031227d")
-			if err != nil {
-				t.Fatal(err)
-			}
-			return b
-		}()},
-	}
-	for _, c := range cases {
-		if _, err := Parse(c.raw); err == nil {
-			t.Errorf("%s: the parser accepted the record", c.name)
+	for _, name := range []string{"permission_null", "kind_lone_surrogate", "kind_invalid_utf8"} {
+		payload, err := oddStringVector(v, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Parse(payload); err == nil {
+			t.Errorf("%s: the parser accepted the record", name)
 		}
 	}
 }
+
+func oddStringVector(v *vectorsFile, name string) ([]byte, error) {
+	for _, m := range v.MalformedRecords {
+		if m.Name != name {
+			continue
+		}
+		if m.Raw != "" {
+			return []byte(m.Raw), nil
+		}
+		if m.RawHex != "" {
+			return hex.DecodeString(m.RawHex)
+		}
+		return m.Record, nil
+	}
+	return nil, &missingVector{name}
+}
+
+type missingVector struct{ name string }
+
+func (e *missingVector) Error() string { return "the vectors file has no " + e.name + " entry" }

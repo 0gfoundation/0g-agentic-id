@@ -230,8 +230,8 @@ func tagAskingFor(t *testing.T, permission string) string {
 func TestDelegationVectorEveryCaseThroughTheRoute(t *testing.T) {
 	v := loadDelegationVectors(t)
 	s, _ := vectorDelegationServer(t, v)
-	if len(v.Cases) != 30 {
-		t.Fatalf("the vectors file holds %d cases, the route is pinned by 30", len(v.Cases))
+	if len(v.Cases) != 31 {
+		t.Fatalf("the vectors file holds %d cases, the route is pinned by 31", len(v.Cases))
 	}
 	for _, c := range v.Cases {
 		c := c
