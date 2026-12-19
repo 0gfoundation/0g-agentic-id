@@ -95,9 +95,12 @@ base64 带非零尾位的记录头），三端的解析器都必须拒绝：
 记录中的数字是纯十进制整数，任何其他写法都是 `malformed_record`；怪异的字符串
 （字符串数组里的 `null`、单独的代理项转义、非 UTF-8 字节）在三端一律答复
 `malformed_record`。记录是 JSON 对象：首个非空白字节不是 `{` 的任何顶层值
-（数组、字符串、数字、BOM）在 serde 之前就被拒绝。记录解码后至多 8 KiB，先于
+（数组、字符串、数字、BOM）在 serde 之前就被拒绝，而检查跳过的空白仅限 JSON
+空白（空格、制表符、LF、CR）——对象前的换页符由检查本身拒绝
+（`signed_object_formfeed`），serde 与签名 socket 也同样拒绝。记录解码后至多 8 KiB，先于
 解析拒绝。`X-Delegation-Record` 头是规范的标准 base64：非零尾位或缺填充都是
-`malformed_record`。错误的
+`malformed_record`，出现却为空的头同样一律 `malformed_record`
+（`record_header_empty`），在读它的每条路由上如此。错误的
 EIP-55 大小写校验不在其中：大小写混合但校验不符的地址被接受，只检查
 20 字节。解析器在任何路由上都拒绝列出多于 64 个
 agent 或重复列出同一 agent 的记录，答复 `malformed_record`。查重复键时解析器跳过
@@ -110,7 +113,10 @@ agent 或重复列出同一 agent 的记录，答复 `malformed_record`。查重
 记录（`envelope_as_array`：写成 JSON 数组的生命周期 envelope 规范消息在 serde
 之前就被拒绝——签名的规范消息永远是 JSON 对象）。attestor、sealed 与 SDK 的测试都
 加载它，三边的编码与校验因此不会漂移。签名的私钥不写入文件：每个密钥都是其角色
-标签的 keccak256，签名可确定性重生成。
+标签的 keccak256，签名可确定性重生成。`signed_objects` 的每个条目在 `expect`
+里记 attestor 的判定，并在 `sign_socket` 里记签名 socket 自己的回答：socket
+从不为非对象字节签名，一律 403 `reserved`，请求 socket 的组件也因此知道自己的
+protocol。
 
 同一文件的 `wire` 一节固定 attestor 的授权端点：对 `GET /delegations`、属主签名
 与持有者签名的 `POST /delegations/revoke`、`POST /delegations/revoke-all`、
@@ -143,19 +149,27 @@ provider 拒绝的停止与心跳清扫通过同一张映射表读取 provider �
 `desired_state`：`error`、`build_failed`、`destroyed`、`destroying`，
 以及任何 `desired_state` 为 `destroyed` 的沙箱是 Broken；`started` 是
 Up；`started` 或 `starting` 而 `desired_state` 为 `stopped` 或
-`archived` 的是 Draining；其余任何 `desired_state` 为 `started` 的是
-Starting（仍在向 `started` 移动，包括 `restoring`、`starting`、`pending`
-和带启动请求的 `archived`）；不带 `started` 意图的 `starting`、
+`archived` 的是 Draining；已知且未 Broken 的沙箱（`stopped`、`stopping`、
+`archived`、`archiving`、`starting`、`restoring`、`creating`、
+`pulling_snapshot`、`pending_build`、`building_snapshot`、`pending`）若
+`desired_state` 为 `started` 则是 Starting（仍在向 `started` 移动，包括
+`restoring`、`starting`、`pending` 和带启动请求的 `archived`）；不带
+`started` 意图的 `starting`、
 `restoring`、`creating`、`pulling_snapshot`、`pending_build`、
 `building_snapshot`、`pending` 是 Up；`stopped`、`stopping`、`archived`、
-`archiving` 是 Down；其他状态是 Unknown。对被拒绝的停止：Up 与 Draining
+`archiving` 是 Down；其他状态无论 `desired_state` 是什么都一律是 Unknown。
+对被拒绝的停止：Up 与 Draining
 保持原阶段（Failed 行在沙箱运行时回到 Running），记
 `lastProvisionError` "stop refused: <reason>" 并发一条警告；Down 标记为
 Stopped；Broken 或已消失的标记为 Failed；Starting 与 Unknown 保持原阶段
-并发警告。清扫的每一个结论都取自这张表：Broken 或已消失是 Failed 并回收；
-Down 标记 Stopped；Up 与 Draining 由 `/healthz` 探测决定，不能上报的容器
+并发警告。清扫的每一个结论都取自这张表：Broken 是 Failed，且只有 provider
+报告 `error` 或 `build_failed` 才回收（`admin_delete`）；已消失是 Failed；
+Down 标记 Stopped；Up 与 Draining 探测 `/healthz`：探测失败不会删除
+沙箱——Draining 中的（provider 正在把它移向 `stopped` 或 `archived`）记为
+Stopped，仍向 `started` 移动的保持原阶段，纯粹的 `started` 记为 Failed，
+除 agent 应答之外每种情况各发一条警告；不能上报的容器
 保持不动；Starting 保持原阶段，因此仍在向 `started` 移动的沙箱不会被
-过期心跳停下；Unknown 保持原阶段并发出警告。属主签名与 v1 操作者
+过期心跳停下；Unknown 保持原阶段并发出警告。沙箱绝不会因为太慢而被销毁。属主签名与 v1 操作者
 （`AgenticID.Operator.v1`）的请求不受影响：与从前一样转发各自的
 envelope，从不查询这项授权。attestor 以自身 app 身份签名的每个调用——
 记录授权的启动与停止、管理删除及其他一切 `HttpSandbox`
