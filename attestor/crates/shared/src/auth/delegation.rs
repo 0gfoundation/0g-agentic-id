@@ -277,9 +277,7 @@ fn repeated_key(bytes: &[u8]) -> Option<String> {
     let mut keys: Vec<String> = Vec::new();
     while i < bytes.len() {
         match bytes[i] {
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth -= 1,
-            b'"' if depth == 1 => {
+            b'"' => {
                 let start = i + 1;
                 let mut j = start;
                 while j < bytes.len() {
@@ -296,7 +294,7 @@ fn repeated_key(bytes: &[u8]) -> Option<String> {
                 while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                     k += 1;
                 }
-                if k < bytes.len() && bytes[k] == b':' {
+                if k < bytes.len() && bytes[k] == b':' && depth == 1 {
                     let key = String::from_utf8_lossy(&bytes[start..j]).into_owned();
                     if keys.contains(&key) {
                         return Some(key);
@@ -305,6 +303,8 @@ fn repeated_key(bytes: &[u8]) -> Option<String> {
                 }
                 i = j;
             }
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth -= 1,
             _ => {}
         }
         i += 1;

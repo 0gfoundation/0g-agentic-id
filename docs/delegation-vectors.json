@@ -932,6 +932,21 @@
       "owner_since": 1765851401
     },
     {
+      "name": "permissions_with_brackets_in_strings",
+      "record": {"owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A", "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7", "kind": "session", "agents": [], "permissions": ["]", ":x", ":x"], "expires_at": 1766369800, "issued_at": 1765851400, "id": "0x111111111111111111111111111111111111111111111111111111111111112c"},
+      "signature": "0x9f55872dee6d8695e27f38558125560bbf3658999966569c5760a1f083ab9ecf37b066f989560b1e6e23053998c8c5e32856ecf1b892abaeeeed33bdead9d6b91b",
+      "digest": "0x51416b0f416fa664b41a53ce749e101a89606739256388a2d88ef050721b4a91",
+      "signer": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+      "agent_seal_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+      "agent_seal": "0xd1E4f5C537E18957AB4B49e440F57c79c60aF18A",
+      "live_owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+      "permission": "session",
+      "now": 1765855000,
+      "revoked": [],
+      "expect": "unknown_permission",
+      "owner_since": 0
+    },
+    {
       "name": "allow_wrong_eip55_checksum_owner",
       "record": {
         "owner": "0xbD897102a8c2ae0D883F51648EeA5f17BbeF819A",
