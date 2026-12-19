@@ -113,7 +113,8 @@ fn next_wait_ticks(attempts: u32) -> u32 {
     const MAX: u64 = 120;
     let doubled = 2u64
         .checked_shl(attempts.saturating_sub(1))
-        .unwrap_or(u64::MAX);
+        .filter(|doubled| *doubled > 0)
+        .unwrap_or(MAX);
     doubled.min(MAX) as u32
 }
 
@@ -1423,6 +1424,8 @@ mod tests {
         assert_eq!(next_wait_ticks(1), 2);
         assert_eq!(next_wait_ticks(7), 120);
         assert_eq!(next_wait_ticks(8), 120);
+        assert_eq!(next_wait_ticks(63), 120);
+        assert_eq!(next_wait_ticks(64), 120);
         assert_eq!(next_wait_ticks(1000), 120);
         rpc.await.unwrap();
     }
