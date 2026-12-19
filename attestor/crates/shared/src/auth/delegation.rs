@@ -270,6 +270,7 @@ fn strict_seal_id(value: &str) -> Option<B256> {
 }
 
 pub const MAX_RECORD_AGENTS: usize = 64;
+pub const MAX_RECORD_BYTES: usize = 8 * 1024;
 
 fn repeated_key(bytes: &[u8]) -> Option<String> {
     let mut depth: i64 = 0;
@@ -314,6 +315,12 @@ fn repeated_key(bytes: &[u8]) -> Option<String> {
 
 impl DelegationWire {
     pub fn parse_strict(bytes: &[u8]) -> Result<Self, MalformedDelegation> {
+        if bytes.len() > MAX_RECORD_BYTES {
+            return Err(MalformedDelegation(format!(
+                "a record is at most 8 KiB, got {} bytes",
+                bytes.len()
+            )));
+        }
         if bytes
             .iter()
             .find(|b| !b.is_ascii_whitespace())

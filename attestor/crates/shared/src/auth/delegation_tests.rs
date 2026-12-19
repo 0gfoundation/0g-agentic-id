@@ -201,9 +201,31 @@ fn parse_refuses_malformed_records() {
     }
     for case in v["malformed_records"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
-        let raw = match case["raw"].as_str() {
-            Some(raw) => raw.as_bytes().to_vec(),
-            None => serde_json::to_vec(&case["record"]).unwrap(),
+        let raw = match (
+            case["raw"].as_str(),
+            case["raw_hex"].as_str(),
+            case["pad_spaces"].as_u64(),
+        ) {
+            (Some(raw), _, _) => raw.as_bytes().to_vec(),
+            (None, Some(hex), _) => hex::decode(hex).expect("raw_hex is hex"),
+            (None, None, Some(pad)) => {
+                let record = serde_json::to_vec(&case["record"]).unwrap();
+                let mut raw = b"{".to_vec();
+                raw.extend(std::iter::repeat_n(b' ', pad as usize));
+                raw.extend_from_slice(&record[1..]);
+                raw
+            }
+            _ => {
+                if let Some(header) = case["header"].as_str() {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(header.as_bytes())
+                        .err()
+                        .unwrap_or_else(|| panic!("{name}: the header decoded as canonical base64"));
+                    continue;
+                }
+                serde_json::to_vec(&case["record"]).unwrap()
+            }
         };
         let err = DelegationWire::parse_strict(&raw)
             .err()
@@ -225,6 +247,11 @@ fn parse_refuses_malformed_records() {
             "expires_at_negative_zero" => err.0.contains("expected i64"),
             "issued_at_negative_zero" => err.0.contains("expected i64"),
             "record_as_array" => err.0.contains("a record is a JSON object"),
+            "permission_null" => err.0.contains("invalid type: null"),
+            "kind_lone_surrogate" => err.0.contains("hex escape"),
+            "kind_invalid_utf8" => err.0.contains("invalid unicode"),
+            "record_over_8kib" => err.0.contains("8 KiB"),
+            "record_base64_trailing_bits" => err.0.contains("base64"),
             other => panic!("{other}: the test does not name this vector's reason"),
         };
         assert!(
@@ -251,6 +278,22 @@ fn only_a_json_object_is_a_record() {
         err.0.contains("a record is a JSON object"),
         "record_as_array: the refusal must name its own reason, got {err}"
     );
+}
+
+#[test]
+fn every_signed_object_vector_refuses_a_non_object_canonical() {
+    let v = vectors();
+    for case in v["signed_objects"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let raw = case["raw"].as_str().unwrap().as_bytes();
+        let err = crate::sandbox::parse_signed_object::<serde_json::Value>(raw)
+            .err()
+            .unwrap_or_else(|| panic!("{name}: a signed canonical reached serde as a non-object"));
+        assert!(
+            err.to_string().contains("JSON object"),
+            "{name}: the refusal must name its own reason, got {err}"
+        );
+    }
 }
 
 #[test]
@@ -448,8 +491,8 @@ fn the_parser_refuses_a_flooded_agent_list_without_reading_it() {
             .err()
             .expect("a 30,000-agent record is refused");
         assert!(
-            err.to_string().contains("at most 64"),
-            "the agent count is refused before any entry is read: {err}"
+            err.0.contains("8 KiB") || err.0.contains("at most 64"),
+            "the record is refused before any entry is read: {err}"
         );
         let elapsed = started.elapsed();
         assert!(
