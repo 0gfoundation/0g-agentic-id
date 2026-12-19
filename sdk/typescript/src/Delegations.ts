@@ -112,6 +112,8 @@ export function delegationRecordWireB64(record: DelegationRecord): string {
   return b64of(new TextEncoder().encode(JSON.stringify(record)));
 }
 
+const SECP256K1_HALF_ORDER = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
+
 const jsonEscapes: Record<string, string> = { '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' };
 
 const unescapeJsonString = (raw: string): string => {
@@ -187,6 +189,8 @@ function scanRecordRaw(text: string): string | undefined {
 }
 
 function parseRecordJson(text: string): unknown {
+  const lead = text.match(/^[\t\n\r ]*(.)/);
+  if (!lead || lead[1] !== '{') throw new Error('malformed_record: the record is not a JSON object');
   const repeated = scanRecordRaw(text);
   if (repeated !== undefined) throw new Error(`malformed_record: repeated key ${repeated}`);
   return JSON.parse(text);
@@ -325,6 +329,13 @@ export async function verifyDelegationSignature(
 ): Promise<DelegationVerdict> {
   if (!wellFormed(record)) return { allow: false, refusal: 'malformed_record' };
   if (!/^0x[0-9a-fA-F]{130}$/.test(signature)) return { allow: false, refusal: 'malformed_record' };
+  const recovery = Number.parseInt(signature.slice(130, 132), 16);
+  if (recovery !== 27 && recovery !== 28 && recovery !== 0 && recovery !== 1) {
+    return { allow: false, refusal: 'malformed_record' };
+  }
+  if (BigInt('0x' + signature.slice(66, 130)) > SECP256K1_HALF_ORDER) {
+    return { allow: false, refusal: 'not_owner_signed' };
+  }
   const typedData = delegationTypedData(record, domain);
   let recovered: Address;
   try {
