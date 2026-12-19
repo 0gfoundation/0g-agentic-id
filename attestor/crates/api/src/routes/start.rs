@@ -1443,6 +1443,9 @@ mod start_grant_tests {
         ) -> anyhow::Result<Option<i64>> {
             anyhow::bail!("epoch_time must not be read without a presented record")
         }
+        async fn pending_epoch_times(&self) -> anyhow::Result<Vec<(attestor_shared::SealId, i64)>> {
+            Ok(Vec::new())
+        }
         async fn set_epoch_time(
             &self,
             seal_id: attestor_shared::SealId,

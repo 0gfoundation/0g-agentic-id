@@ -116,6 +116,7 @@ pub trait CredentialRepo: Send + Sync {
         epoch_time: i64,
     ) -> anyhow::Result<bool>;
     async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<Option<i64>>;
+    async fn pending_epoch_times(&self) -> anyhow::Result<Vec<(SealId, i64)>>;
     async fn epoch_times(
         &self,
         seals: &[SealId],
@@ -447,6 +448,36 @@ impl CredentialRepo for PostgresCredentialRepo {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(v.flatten())
+    }
+
+    async fn pending_epoch_times(&self) -> anyhow::Result<Vec<(SealId, i64)>> {
+        let rows = sqlx::query(
+            "SELECT seal_id, epoch FROM credential_epochs
+             WHERE epoch_time IS NULL AND epoch > 0",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (seal, epoch): (Option<&[u8]>, i64) = match (
+                row.try_get::<Option<&[u8]>, _>("seal_id"),
+                row.try_get::<i64, _>("epoch"),
+            ) {
+                (Ok(seal), Ok(epoch)) => (seal, epoch),
+                _ => {
+                    tracing::warn!("a malformed credential epoch row is dropped from the retry queue");
+                    continue;
+                }
+            };
+            let Some(seal) = seal else { continue };
+            if seal.len() != 32 {
+                continue;
+            }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(seal);
+            out.push((SealId::from(id), epoch));
+        }
+        Ok(out)
     }
 
     async fn set_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<()> {
@@ -812,6 +843,17 @@ impl CredentialRepo for InMemoryCredentialRepo {
         *e = (*e).max(epoch);
         s.epoch_times.entry(seal_id).or_insert(None);
         Ok(())
+    }
+
+    async fn pending_epoch_times(&self) -> anyhow::Result<Vec<(SealId, i64)>> {
+        let s = self.inner.lock().unwrap();
+        Ok(s.epochs
+            .iter()
+            .filter(|(seal, epoch)| {
+                **epoch > 0 && s.epoch_times.get(*seal).copied().flatten().is_none()
+            })
+            .map(|(seal, epoch)| (*seal, *epoch))
+            .collect())
     }
 
     async fn set_epoch_time(&self, seal_id: SealId, epoch: i64, epoch_time: i64) -> anyhow::Result<()> {

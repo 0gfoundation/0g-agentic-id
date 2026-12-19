@@ -106,6 +106,15 @@ struct EpochTimeRetry {
     epoch: i64,
     block: u64,
     wait_ticks: u32,
+    attempts: u32,
+}
+
+fn next_wait_ticks(attempts: u32) -> u32 {
+    const MAX: u64 = 120;
+    let doubled = 2u64
+        .checked_shl(attempts.saturating_sub(1))
+        .unwrap_or(u64::MAX);
+    doubled.min(MAX) as u32
 }
 
 pub struct Watcher {
@@ -142,7 +151,7 @@ impl Watcher {
     ) -> anyhow::Result<Self> {
         let url: reqwest::Url = cfg.chain_rpc.parse()?;
         let provider = ProviderBuilder::new().on_http(url);
-        Ok(Self {
+        let watcher = Self {
             provider,
             contract_addr: cfg.agentic_id_addr,
             chain_id: cfg.chain_id,
@@ -162,7 +171,33 @@ impl Watcher {
             http: reqwest::Client::new(),
             start_block: cfg.indexer_start_block,
             epoch_retries: std::sync::Mutex::new(Vec::new()),
-        })
+        };
+        watcher.queue_pending_epoch_time_reads().await;
+        Ok(watcher)
+    }
+
+    pub async fn queue_pending_epoch_time_reads(&self) -> anyhow::Result<()> {
+        match self.credentials.pending_epoch_times().await {
+            Ok(rows) => {
+                for (seal_id, epoch) in rows {
+                    tracing::info!(seal_id = ?seal_id, epoch, "queued a null epoch time for the block-time retry");
+                    self.epoch_retries
+                        .lock()
+                        .unwrap()
+                        .push(EpochTimeRetry {
+                            seal_id,
+                            epoch,
+                            block: epoch as u64,
+                            wait_ticks: 0,
+                            attempts: 0,
+                        });
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the null epoch times at start failed (non-fatal)");
+            }
+        }
+        Ok(())
     }
 
     pub async fn run(&self) -> anyhow::Result<()> {
@@ -473,7 +508,7 @@ impl Watcher {
                     self.epoch_retries
                         .lock()
                         .unwrap()
-                        .push(EpochTimeRetry { seal_id, epoch, block, wait_ticks: 0 });
+                        .push(EpochTimeRetry { seal_id, epoch, block, wait_ticks: 0, attempts: 0 });
                 }
             }
         }
@@ -492,14 +527,16 @@ impl Watcher {
             match self.block_timestamp(r.block).await {
                 Ok(ts) => {
                     if let Err(e) = self.credentials.set_epoch_time(r.seal_id, r.epoch, ts).await {
-                        tracing::warn!(seal_id = ?r.seal_id, epoch = r.epoch, block = r.block, error = %e, "epoch time write failed; retrying with backoff");
-                        r.wait_ticks = 2;
+                        tracing::warn!(seal_id = ?r.seal_id, epoch = r.epoch, block = r.block, error = %e, "epoch time write failed; retrying with doubled backoff");
+                        r.attempts += 1;
+                        r.wait_ticks = next_wait_ticks(r.attempts);
                         kept.push(r);
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(seal_id = ?r.seal_id, epoch = r.epoch, block = r.block, error = %e, "epoch time read failed; retrying with backoff");
-                    r.wait_ticks = r.wait_ticks.max(2).saturating_mul(2);
+                    tracing::warn!(seal_id = ?r.seal_id, epoch = r.epoch, block = r.block, error = %e, "epoch time read failed; retrying with doubled backoff");
+                    r.attempts += 1;
+                    r.wait_ticks = next_wait_ticks(r.attempts);
                     kept.push(r);
                 }
             }
@@ -1289,6 +1326,140 @@ mod tests {
             creds.epoch_time(seal_id).await.unwrap(),
             Some(1_700_000_000),
             "the next tick retried the block read and stored the time"
+        );
+        rpc.await.unwrap();
+    }
+
+    async fn drive_one_try(w: &Watcher) {
+        loop {
+            let pending = w
+                .epoch_retries
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.wait_ticks > 0);
+            w.retry_epoch_time_reads().await;
+            if !pending {
+                return;
+            }
+        }
+    }
+
+    async fn serve_owner_block_read_always_fails(
+    ) -> (HttpProvider, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = match tokio::time::timeout(
+                    Duration::from_secs(1),
+                    listener.accept(),
+                )
+                .await
+                {
+                    Ok(accepted) => accepted.unwrap(),
+                    Err(_) => break,
+                };
+                let mut raw = Vec::new();
+                let response = loop {
+                    let mut b = [0u8; 2048];
+                    let n = stream.read(&mut b).await.unwrap();
+                    assert!(n > 0);
+                    raw.extend_from_slice(&b[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if let Ok(request) =
+                            serde_json::from_slice::<serde_json::Value>(&raw[pos + 4..])
+                        {
+                            break match request["method"].as_str().unwrap_or_default() {
+                                "eth_call" => serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":"chain unreachable"}}),
+                                "eth_getBlockByNumber" => serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32000,"message":"block archive unavailable"}}),
+                                method => panic!("unexpected method {method}"),
+                            };
+                        }
+                    }
+                };
+                let body = response.to_string();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+            }
+        });
+        (ProviderBuilder::new().on_http(format!("http://{}", address).parse().unwrap()), task)
+    }
+
+    #[tokio::test]
+    async fn a_failed_block_time_read_doubles_its_wait_each_failure() {
+        let deployments = Arc::new(InMemoryDeploymentRepo::new());
+        let events = Arc::new(InMemoryEventBus::new());
+        let seal_id = B256::repeat_byte(0xed);
+        let agent_id = U256::from(7u64);
+        let seller = Address::from([0x11; 20]);
+        let buyer = Address::from([0x99; 20]);
+        seed_bound(&deployments, seal_id, agent_id, seller);
+        let jobs = Arc::new(InMemoryJobQueue::new());
+        let (provider, rpc) = serve_owner_block_read_always_fails().await;
+        let mut w = test_watcher(deployments.clone(), events.clone(), jobs.clone());
+        w.provider = provider;
+        w.on_transfer(
+            AgenticID::Transfer {
+                from: seller,
+                to: buyer,
+                tokenId: agent_id,
+            },
+            100,
+        )
+        .await
+        .expect("an unreadable transfer block time delays nothing");
+        for want in [2u32, 4, 8] {
+            drive_one_try(&w).await;
+            let waits: Vec<u32> = w
+                .epoch_retries
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.wait_ticks)
+                .collect();
+            assert_eq!(waits, vec![want], "the wait doubles each failure");
+        }
+        assert_eq!(next_wait_ticks(1), 2);
+        assert_eq!(next_wait_ticks(7), 120);
+        assert_eq!(next_wait_ticks(8), 120);
+        assert_eq!(next_wait_ticks(1000), 120);
+        rpc.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_requeues_rows_whose_epoch_time_is_null() {
+        let deployments = Arc::new(InMemoryDeploymentRepo::new());
+        let events = Arc::new(InMemoryEventBus::new());
+        let seal_id = B256::repeat_byte(0xee);
+        let agent_id = U256::from(9u64);
+        let seller = Address::from([0x11; 20]);
+        let buyer = Address::from([0x99; 20]);
+        seed_bound(&deployments, seal_id, agent_id, seller);
+        let jobs = Arc::new(InMemoryJobQueue::new());
+        let mut w = test_watcher(deployments.clone(), events.clone(), jobs.clone());
+        let creds = w.credentials.clone();
+        creds.set_epoch(seal_id, 100).await.unwrap();
+        assert_eq!(
+            creds.epoch_time(seal_id).await.unwrap(),
+            None,
+            "the row holds no epoch time"
+        );
+        w.queue_pending_epoch_time_reads()
+            .await
+            .expect("queueing reads at start never fails the watcher");
+        assert!(
+            w.epoch_retries.lock().unwrap().iter().any(|r| r.seal_id == seal_id),
+            "a restart re-queues the null row"
+        );
+        let (provider, rpc) = serve_owner_block_read_fails_once(buyer).await;
+        w.provider = provider;
+        drive_one_try(&w).await;
+        drive_one_try(&w).await;
+        assert_eq!(
+            creds.epoch_time(seal_id).await.unwrap(),
+            Some(1_700_000_000),
+            "the re-queued row is read and stored"
         );
         rpc.await.unwrap();
     }
