@@ -118,7 +118,9 @@ whitespace only (space, tab, LF, CR) — a form feed before the object is
 refused by the check itself (`signed_object_formfeed`), as serde and the
 sign socket refuse it too. A record is at most 8 KiB decoded, refused
 before parsing. The `X-Delegation-Record` header is canonical standard
-base64: non-zero trailing bits or missing padding are `malformed_record`.
+base64: non-zero trailing bits or missing padding are `malformed_record`,
+and a header that is present but empty is `malformed_record` too
+(`record_header_empty`), on every route that reads it.
 A wrong EIP-55 checksum is not among them: a
 mixed-case address whose checksum does not match is accepted, because only
 its 20 bytes are checked. The parser refuses a

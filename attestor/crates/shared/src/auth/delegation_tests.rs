@@ -218,11 +218,22 @@ fn parse_refuses_malformed_records() {
             _ => {
                 if let Some(header) = case["header"].as_str() {
                     use base64::Engine as _;
-                    base64::engine::general_purpose::STANDARD
-                        .decode(header.as_bytes())
-                        .err()
-                        .unwrap_or_else(|| panic!("{name}: the header decoded as canonical base64"));
-                    continue;
+                    match base64::engine::general_purpose::STANDARD.decode(header.as_bytes()) {
+                        Err(_) => continue,
+                        Ok(raw) => {
+                            let err = DelegationWire::parse_strict(&raw)
+                                .err()
+                                .unwrap_or_else(|| panic!("{name}: accepted {raw:?}"));
+                            let ok = match name {
+                                "record_header_empty" => {
+                                    err.0.contains("a record is a JSON object")
+                                }
+                                other => panic!("{other}: the test does not name this vector's reason"),
+                            };
+                            assert!(ok, "{name}: the refusal must name its own reason, got {err}");
+                            continue;
+                        }
+                    }
                 }
                 serde_json::to_vec(&case["record"]).unwrap()
             }

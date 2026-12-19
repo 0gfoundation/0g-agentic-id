@@ -2142,6 +2142,35 @@ mod tests {
 
 
     #[tokio::test]
+    async fn an_empty_record_header_on_the_listing_is_refused_as_malformed_record() {
+        let delegations = in_memory();
+        let state = state_with(delegations);
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let msg = format!(
+            "0GDelegations:{}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
+            owner.address(),
+            Utc::now().timestamp()
+        );
+        let mut headers = signed_headers(&holder, &msg, None);
+        headers.insert("X-Delegation-Record", HeaderValue::from_static(""));
+        let err = list(
+            State(state),
+            Query(OwnerParams {
+                owner: format!("{:#x}", owner.address()),
+            }),
+            headers,
+        )
+        .await
+        .err()
+        .expect("a present but empty record header is refused");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
+
+    #[tokio::test]
     async fn a_record_header_outside_visible_ascii_is_refused_as_malformed_record() {
         let delegations = in_memory();
         let state = state_with(delegations);

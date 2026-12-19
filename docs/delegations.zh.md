@@ -99,7 +99,8 @@ base64 带非零尾位的记录头），三端的解析器都必须拒绝：
 空白（空格、制表符、LF、CR）——对象前的换页符由检查本身拒绝
 （`signed_object_formfeed`），serde 与签名 socket 也同样拒绝。记录解码后至多 8 KiB，先于
 解析拒绝。`X-Delegation-Record` 头是规范的标准 base64：非零尾位或缺填充都是
-`malformed_record`。错误的
+`malformed_record`，出现却为空的头同样一律 `malformed_record`
+（`record_header_empty`），在读它的每条路由上如此。错误的
 EIP-55 大小写校验不在其中：大小写混合但校验不符的地址被接受，只检查
 20 字节。解析器在任何路由上都拒绝列出多于 64 个
 agent 或重复列出同一 agent 的记录，答复 `malformed_record`。查重复键时解析器跳过

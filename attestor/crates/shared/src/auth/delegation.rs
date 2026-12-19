@@ -323,7 +323,7 @@ impl DelegationWire {
         }
         if bytes
             .iter()
-            .find(|b| !b.is_ascii_whitespace())
+            .find(|b| !matches!(*b, b' ' | b'\t' | b'\n' | b'\r'))
             .is_none_or(|b| *b != b'{')
         {
             return Err(MalformedDelegation(

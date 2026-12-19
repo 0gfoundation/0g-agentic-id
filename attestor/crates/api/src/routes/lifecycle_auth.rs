@@ -637,6 +637,21 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_record_header_is_malformed() {
+        let mut h = HeaderMap::new();
+        h.insert("X-Delegation-Record", "".parse().unwrap());
+        h.insert(
+            "X-Delegation-Signature",
+            OWNER_SIGNATURE.parse().unwrap(),
+        );
+        let err = presented_delegation(&h)
+            .err()
+            .expect("a present but empty record header is not a record");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
+
+    #[test]
     fn an_array_record_with_the_owners_signature_is_malformed_on_the_header_path() {
         let err = presented_delegation(&presented_headers(
             OWNER_SIGNED_ARRAY_RECORD,
