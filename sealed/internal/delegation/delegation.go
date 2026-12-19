@@ -396,6 +396,9 @@ func VerifySignature(
 	if err != nil {
 		return VerdictMalformedRecord
 	}
+	if eip712.HighS(signature) {
+		return VerdictNotOwnerSigned
+	}
 	signer0, err := eip712.Recover(digest, signature)
 	if err != nil {
 		return VerdictNotOwnerSigned
