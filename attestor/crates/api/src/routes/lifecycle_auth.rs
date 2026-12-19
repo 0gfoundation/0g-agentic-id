@@ -417,9 +417,13 @@ pub(super) async fn check_sandbox_grant(
     action: &str,
 ) -> ApiResult<()> {
     let grantee = state.sandbox_grantee.clone().ok_or_else(|| {
-        ApiError::conflict(format!(
-            "sandbox_grant_missing: this attestor has no app identity to {action} with"
-        ))
+        ApiError::with_code(
+            axum::http::StatusCode::CONFLICT,
+            "sandbox_grant_missing",
+            format!(
+                "sandbox_grant_missing: this attestor has no app identity to {action} with"
+            ),
+        )
     })?;
     let grantee_addr: Address = grantee
         .parse()
@@ -434,9 +438,11 @@ pub(super) async fn check_sandbox_grant(
             .iter()
             .any(|a| a.eq_ignore_ascii_case(action))
     }) {
-        return Err(ApiError::conflict(format!(
-            "sandbox_grant_missing: {grantee} may not {action} this owner's sandboxes"
-        )));
+        return Err(ApiError::with_code(
+            axum::http::StatusCode::CONFLICT,
+            "sandbox_grant_missing",
+            format!("sandbox_grant_missing: {grantee} may not {action} this owner's sandboxes"),
+        ));
     }
     Ok(())
 }

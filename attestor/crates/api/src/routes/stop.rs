@@ -687,6 +687,7 @@ mod stop_grant_tests {
         .err()
         .expect("no grant, no stop");
         assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "sandbox_grant_missing", "{}", err.message);
         assert!(
             err.message.starts_with("sandbox_grant_missing: "),
             "{}",
