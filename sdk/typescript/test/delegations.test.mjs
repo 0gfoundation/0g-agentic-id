@@ -237,6 +237,19 @@ test('the signature refusals answer their pinned refusal', async () => {
   assert.deepEqual(verdict, { allow: true }, 'the pinned good signature still allows');
 });
 
+test('every signed_objects vector pins a canonical the parsers refuse', () => {
+  assert.ok(Array.isArray(VECTORS.signed_objects) && VECTORS.signed_objects.length > 0, 'the vectors file carries signed_objects');
+  const names = [];
+  for (const object of VECTORS.signed_objects) {
+    names.push(object.name);
+    assert.equal(object.expect, 'malformed_record', object.name);
+    assert.ok(typeof object.raw === 'string' && object.raw.length > 0, object.name);
+    const lead = object.raw.match(/^[\t\n\r ]*(.)/);
+    assert.notEqual(lead?.[1], '{', `${object.name}: a pinned canonical is not an object`);
+  }
+  assert.ok(names.includes('envelope_as_array'), 'the array-form envelope vector is pinned');
+});
+
 test('a record that is a JSON array is malformed_record', () => {
   const vector = VECTORS.malformed_records.find((m) => m.name === 'record_as_array');
   assert.ok(vector && vector.raw, 'the vectors file carries record_as_array as raw');
