@@ -689,7 +689,7 @@ func (s *Server) verifyOwnerSigAs(w http.ResponseWriter, r *http.Request, tag, s
 	if strings.EqualFold(recovered.Hex(), owner) {
 		return signedBy{now: now, owner: owner, signer: owner}, true
 	}
-	if r.Header.Get(DelegationRecordHeader) != "" {
+	if len(r.Header.Values(DelegationRecordHeader)) > 0 {
 		return s.verifyDelegation(w, r, tag, sealID, owner, recovered, now)
 	}
 	http.Error(w, "signer is not the agent owner", http.StatusUnauthorized)
