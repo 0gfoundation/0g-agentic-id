@@ -665,6 +665,8 @@ pub(crate) enum ProviderView {
     Missing,
     /// Errored or being destroyed; a start cannot bring it back.
     Broken,
+    Starting,
+    Draining,
     /// No sandbox id, a failed lookup, or a state that fits none of the above.
     Unknown,
 }
@@ -674,15 +676,17 @@ pub(crate) enum StageOutcome {
     FollowsSandbox,
     Stopped,
     Failed,
+    StartPending,
     Undecided,
 }
 
 impl ProviderView {
     pub(crate) fn stage_outcome(&self) -> StageOutcome {
         match self {
-            ProviderView::Up => StageOutcome::FollowsSandbox,
+            ProviderView::Up | ProviderView::Draining => StageOutcome::FollowsSandbox,
             ProviderView::Down => StageOutcome::Stopped,
             ProviderView::Missing | ProviderView::Broken => StageOutcome::Failed,
+            ProviderView::Starting => StageOutcome::StartPending,
             ProviderView::Unknown => StageOutcome::Undecided,
         }
     }
@@ -692,15 +696,15 @@ impl ProviderView {
             ("error" | "build_failed" | "destroyed" | "destroying", _) | (_, Some("destroyed")) => {
                 Self::Broken
             }
-            // A start of an archived sandbox reports "archived", then
-            // "restoring", until it runs; only the desired state shows it.
-            (_, Some("started")) => Self::Up,
-            (_, Some("stopped" | "archived")) => Self::Down,
+            ("started" | "starting", Some("stopped" | "archived")) => Self::Draining,
+            ("started", _) => Self::Up,
+            (_, Some("started")) => Self::Starting,
             (
-                "started" | "starting" | "restoring" | "creating" | "pulling_snapshot"
-                | "pending_build" | "building_snapshot",
+                "starting" | "restoring" | "creating" | "pulling_snapshot" | "pending_build"
+                | "building_snapshot" | "pending",
                 _,
             ) => Self::Up,
+            (_, Some("stopped" | "archived")) => Self::Down,
             ("stopped" | "stopping" | "archived" | "archiving", _) => Self::Down,
             _ => Self::Unknown,
         }
@@ -839,7 +843,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 // running stage alone does not make a resume a no-op.
                 Some(StageStatus::Confirmed { .. }) => {
                     let view = provider_view(ctx, seal_id, sandbox_id.as_deref()).await;
-                    if matches!(view, ProviderView::Up | ProviderView::Unknown) {
+                    if matches!(view, ProviderView::Up | ProviderView::Starting | ProviderView::Unknown) {
                         tracing::info!(
                             ?seal_id,
                             ?view,
@@ -970,7 +974,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 // the start took effect despite the error (e.g. a lost response
                 // or a start already under way).
                 let view = provider_view(ctx, seal_id, sandbox_id.as_deref()).await;
-                if view == ProviderView::Up {
+                if matches!(view, ProviderView::Up | ProviderView::Starting) {
                     tracing::warn!(?seal_id, error = %e, "sandbox.start errored but the provider reports the sandbox running or starting; keeping Submitted");
                     return Ok(());
                 }
@@ -1180,6 +1184,21 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                             .publish(WsEvent::ContainerWarning {
                                 seal_id,
                                 reason: warning,
+                            })
+                            .await?;
+                        return Ok(());
+                    }
+                    StageOutcome::StartPending => {
+                        tracing::warn!(
+                            ?seal_id,
+                            error = %e,
+                            "sandbox.stop refused; the provider is still moving the sandbox toward started, no stage flip"
+                        );
+                        ctx.events
+                            .publish(WsEvent::ContainerWarning {
+                                seal_id,
+                                reason: "the sandbox is changing state — try Stop again in a moment"
+                                    .to_string(),
                             })
                             .await?;
                         return Ok(());
@@ -7609,23 +7628,34 @@ mod tests {
     fn provider_view_reads_state_and_desired_state() {
         let cases = [
             ("started", None, ProviderView::Up),
+            ("started", Some("started"), ProviderView::Up),
             ("starting", None, ProviderView::Up),
             ("restoring", None, ProviderView::Up),
             ("creating", None, ProviderView::Up),
             ("pulling_snapshot", None, ProviderView::Up),
-            ("archived", Some("started"), ProviderView::Up),
-            ("stopped", Some("started"), ProviderView::Up),
+            ("pending", None, ProviderView::Up),
+            ("restoring", Some("started"), ProviderView::Starting),
+            ("starting", Some("started"), ProviderView::Starting),
+            ("pending", Some("started"), ProviderView::Starting),
+            ("archived", Some("started"), ProviderView::Starting),
+            ("stopped", Some("started"), ProviderView::Starting),
             ("stopped", None, ProviderView::Down),
             ("stopping", None, ProviderView::Down),
             ("archived", Some("archived"), ProviderView::Down),
             ("archiving", None, ProviderView::Down),
-            ("started", Some("stopped"), ProviderView::Down),
+            ("archived", None, ProviderView::Down),
+            ("stopping", Some("started"), ProviderView::Starting),
             ("error", Some("started"), ProviderView::Broken),
             ("build_failed", None, ProviderView::Broken),
+            ("build_failed", Some("started"), ProviderView::Broken),
             ("destroying", None, ProviderView::Broken),
+            ("destroyed", Some("started"), ProviderView::Broken),
             ("stopped", Some("destroyed"), ProviderView::Broken),
             ("unknown", None, ProviderView::Unknown),
-            ("resizing", None, ProviderView::Unknown),
+            ("teleported", None, ProviderView::Unknown),
+            ("started", Some("stopped"), ProviderView::Draining),
+            ("starting", Some("archived"), ProviderView::Draining),
+            ("stopped", Some("stopped"), ProviderView::Down),
         ];
         for (state, desired, want) in cases {
             assert_eq!(

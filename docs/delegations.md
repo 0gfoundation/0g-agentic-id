@@ -147,13 +147,26 @@ revoked-between-check-and-call start ends stopped
 with one `sandbox_grant_missing` warning — the grant must carry the `start`
 action for a start and the `stop` action for a stop, so the owner grants the
 app identity both actions to let a record start and stop the agent. The provider accepts the attestor's app identity as an
-admin of `/stop`. A stop the provider refuses records what the provider
-reports, through the same map the heartbeat sweep follows: a still-started
-sandbox is what the row follows — a Failed row whose sandbox runs becomes
-Running again, a Running row keeps its stage, both with `lastProvisionError`
-"stop refused: <reason>" and a warning; a stopped or archived sandbox is
-marked Stopped; an errored, build_failed, destroyed, destroying or missing
-one is marked Failed; and an unreadable one keeps its stage with a warning.
+admin of `/stop`. A refused stop and the heartbeat sweep read the provider's
+`state` together with `desired_state` through one provider-view map:
+`error`, `build_failed`, `destroyed`, `destroying`, or any state with
+desired `destroyed` is Broken; a `started` sandbox is Up; a `started` or
+`starting` sandbox whose desired state is `stopped` or `archived` is
+Draining; anything else with desired `started` is Starting (still moving
+toward `started`, including a `restoring`, `starting`, `pending` or
+`archived` sandbox); `starting`, `restoring`, `creating`, `pulling_snapshot`,
+`pending_build`, `building_snapshot` and `pending` without a desired
+`started` are Up; `stopped`, `stopping`, `archived` and `archiving` are
+Down; everything else is Unknown. For a refused stop: Up or Draining keeps
+the row's stage (a Failed row whose sandbox runs becomes Running again),
+with `lastProvisionError` "stop refused: <reason>" and a warning; Down marks
+Stopped; Broken or missing marks Failed; Starting and Unknown keep the stage
+with a warning. The sweep takes every outcome from the same map: Broken or
+missing is Failed and reaped; Down is Stopped; Up and Draining are decided
+by the `/healthz` probe, and a container that cannot report is left alone;
+Starting keeps the row's stage, so a sandbox the provider is still moving
+toward `started` is never stopped by a stale heartbeat; Unknown keeps the
+stage with a warning.
 Owner-signed requests and the v1 operator
 (`AgenticID.Operator.v1`) relay the owner's or the operator's envelope as
 before and never consult the grant. Every envelope the attestor signs with
