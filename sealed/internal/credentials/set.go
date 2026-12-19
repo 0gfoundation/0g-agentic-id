@@ -1,5 +1,3 @@
-// entry's definition hash; each definition carries the keccak of its value's
-// ciphertext; each ciphertext is sealed to this agent's agentSeal key and
 package credentials
 
 import (
@@ -401,7 +399,6 @@ func openEntry(doc Document, e SetEntry, c Check) (*Definition, []byte, string) 
 		return nil, nil, err.Error()
 	}
 	if isWallet(&def) {
-		// The agent signing as its own owner could approve its own requests
 		if addr, err := WalletAddress(value); err == nil && addr == c.Owner {
 			return nil, nil, "a wallet entry may not hold the owner's own key"
 		}
