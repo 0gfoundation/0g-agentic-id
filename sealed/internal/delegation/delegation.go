@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -115,6 +116,9 @@ func Parse(raw []byte) (*Record, error) {
 }
 
 func strictFields(raw []byte) (json.RawMessage, error) {
+	if err := refuseOddRawStrings(raw); err != nil {
+		return nil, err
+	}
 	if err := refuseDuplicateKeys(raw); err != nil {
 		return nil, err
 	}
@@ -196,6 +200,9 @@ func refuseDuplicateKeys(raw []byte) error {
 				top.expectKey = !top.expectKey
 			}
 		default:
+			if tok == nil && len(stack) > 0 && !stack[len(stack)-1].object {
+				return errors.New("delegation record: a string array holds null")
+			}
 			if len(stack) > 0 && stack[len(stack)-1].object && !stack[len(stack)-1].expectKey {
 				stack[len(stack)-1].expectKey = true
 			}
@@ -205,6 +212,84 @@ func refuseDuplicateKeys(raw []byte) error {
 		return errors.New("delegation record: unbalanced JSON")
 	}
 	return nil
+}
+
+func refuseOddRawStrings(raw []byte) error {
+	if !utf8.Valid(raw) {
+		return errors.New("delegation record: the bytes are not UTF-8")
+	}
+	return refuseLoneSurrogateEscape(raw)
+}
+
+func refuseLoneSurrogateEscape(raw []byte) error {
+	inString := false
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			i++
+			continue
+		}
+		if c == '"' {
+			inString = false
+			i++
+			continue
+		}
+		if c != '\\' {
+			i++
+			continue
+		}
+		if i+1 >= len(raw) {
+			return errors.New("delegation record: an escape runs off the end")
+		}
+		if raw[i+1] != 'u' {
+			i += 2
+			continue
+		}
+		if i+6 > len(raw) {
+			return errors.New("delegation record: an escape runs off the end")
+		}
+		cp, ok := hex4(raw[i+2 : i+6])
+		if !ok {
+			return errors.New("delegation record: an escape runs off the end")
+		}
+		if cp >= 0xd800 && cp <= 0xdbff {
+			if i+12 <= len(raw) && raw[i+6] == '\\' && raw[i+7] == 'u' {
+				if low, ok := hex4(raw[i+8 : i+12]); ok && low >= 0xdc00 && low <= 0xdfff {
+					i += 12
+					continue
+				}
+			}
+			return errors.New("delegation record: a lone surrogate escape")
+		}
+		if cp >= 0xdc00 && cp <= 0xdfff {
+			return errors.New("delegation record: a lone surrogate escape")
+		}
+		i += 6
+	}
+	if inString {
+		return errors.New("delegation record: a string runs off the end")
+	}
+	return nil
+}
+
+func hex4(b []byte) (int, bool) {
+	v := 0
+	for _, c := range b {
+		switch {
+		case c >= '0' && c <= '9':
+			v = v*16 + int(c-'0')
+		case c >= 'a' && c <= 'f':
+			v = v*16 + int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v = v*16 + int(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
 }
 
 func plainDecimalInteger(literal string) bool {
