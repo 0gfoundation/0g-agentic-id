@@ -205,6 +205,13 @@ test('a record with session and escaped strings is accepted', () => {
   assert.equal(record.id, good.id);
 });
 
+test('a leading byte-order mark is malformed_record', () => {
+  const good = VECTORS.cases[0].record;
+  const withBom = Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from(JSON.stringify(good), 'utf8')]);
+  assert.throws(() => parseDelegationRecordB64(withBom.toString('base64')),
+    /malformed_record: a byte-order mark precedes the record/, 'a BOM is a byte before the JSON object');
+});
+
 test('numbers that are not plain decimal integers are malformed before JSON.parse', () => {
   const good = VECTORS.cases[0].record;
   const withNumbers = (expiresAt, issuedAt) =>
