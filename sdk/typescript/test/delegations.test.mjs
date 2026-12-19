@@ -209,20 +209,23 @@ test('the signature refusals answer their pinned refusal', async () => {
   const good = VECTORS.cases[0];
   const domain = { chainId: VECTORS.domain.chain_id, contract: VECTORS.domain.verifying_contract };
   const record = parseDelegationRecord(structuredClone(good.record));
-  for (const [name, signature, expect] of [
-    ['signature_recovery_byte_37', '0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ad19cd7d6cc2ddca7c555bd4a712b4a9176c6af43b2490eedb1f02e3330e08e88c25', 'malformed_record'],
-    ['signature_high_s', '0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ade63282933d223583aaa42b58ed4b56e74e43e8ab8ab7b160a0cf7b59c22d58b51c', 'not_owner_signed'],
-  ]) {
-    const verdict = await verifyDelegationSignature(record, signature, domain);
-    assert.deepEqual(verdict, { allow: false, refusal: expect }, name);
+  assert.ok(Array.isArray(VECTORS.signature_refusals), 'the vectors file carries signature_refusals');
+  const names = [];
+  for (const refusal of VECTORS.signature_refusals) {
+    names.push(refusal.name);
+    const verdict = await verifyDelegationSignature(record, refusal.signature, domain);
+    assert.deepEqual(verdict, { allow: false, refusal: refusal.expect }, refusal.name);
   }
+  assert.ok(names.includes('signature_recovery_byte_37'), 'the recovery byte 37 vector is pinned');
+  assert.ok(names.includes('signature_high_s'), 'the high-s vector is pinned');
   const verdict = await verifyDelegationSignature(record, good.signature, domain);
   assert.deepEqual(verdict, { allow: true }, 'the pinned good signature still allows');
 });
 
 test('a record that is a JSON array is malformed_record', () => {
-  const raw = '["0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A","0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7","session",[],["status","session","logs","settings","credentials","merge","start","stop"],1766369800,1765851400,"0x1111111111111111111111111111111111111111111111111111111111111101"]';
-  assert.throws(() => parseDelegationRecordB64(Buffer.from(raw, 'utf8').toString('base64')),
+  const vector = VECTORS.malformed_records.find((m) => m.name === 'record_as_array');
+  assert.ok(vector && vector.raw, 'the vectors file carries record_as_array as raw');
+  assert.throws(() => parseDelegationRecordB64(Buffer.from(vector.raw, 'utf8').toString('base64')),
     /malformed_record/, 'an array is not a JSON object');
 });
 

@@ -147,11 +147,14 @@ revoked-between-check-and-call start ends stopped
 with one `sandbox_grant_missing` warning — the grant must carry the `start`
 action for a start and the `stop` action for a stop, so the owner grants the
 app identity both actions to let a record start and stop the agent. The provider accepts the attestor's app identity as an
-admin of `/stop`. A stop the provider refuses never marks the agent Failed:
-the worker reads the sandbox's state from the provider and records what it
-reports — a still-running sandbox keeps its stage with `lastProvisionError`
-"stop refused: <reason>" and a warning, a stopped or archived sandbox is
-marked Stopped, and an unreadable one keeps its stage with a warning. Owner-signed requests and the v1 operator
+admin of `/stop`. A stop the provider refuses records what the provider
+reports, through the same map the heartbeat sweep follows: a still-started
+sandbox is what the row follows — a Failed row whose sandbox runs becomes
+Running again, a Running row keeps its stage, both with `lastProvisionError`
+"stop refused: <reason>" and a warning; a stopped or archived sandbox is
+marked Stopped; an errored, build_failed, destroyed, destroying or missing
+one is marked Failed; and an unreadable one keeps its stage with a warning.
+Owner-signed requests and the v1 operator
 (`AgenticID.Operator.v1`) relay the owner's or the operator's envelope as
 before and never consult the grant. Every envelope the attestor signs with
 its own app identity — the record-authorized start and stop, the admin
