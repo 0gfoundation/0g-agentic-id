@@ -193,7 +193,9 @@ function parseRecordJson(text: string): unknown {
 }
 
 export function parseDelegationRecordB64(wire: string): DelegationRecord {
-  return parseDelegationRecord(parseRecordJson(new TextDecoder('utf-8', { fatal: true }).decode(utf8of(wire))));
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(utf8of(wire));
+  if (text.startsWith('\uFEFF')) throw new Error('malformed_record: a byte-order mark precedes the record');
+  return parseDelegationRecord(parseRecordJson(text));
 }
 
 export function delegationHeaders(d?: { record: DelegationRecord; signature: Hex }): Record<string, string> {
