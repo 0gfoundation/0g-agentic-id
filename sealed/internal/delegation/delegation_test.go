@@ -468,6 +468,42 @@ func TestTheCheckIsSplitIntoSignatureAndRules(t *testing.T) {
 	}
 }
 
+func TestSignatureRefusals(t *testing.T) {
+	v := loadVectors(t)
+	contract, err := eip712.Address(v.Domain.VerifyingContract)
+	if err != nil {
+		t.Fatalf("contract: %v", err)
+	}
+	d := Domain{ChainID: v.Domain.ChainID, Contract: contract}
+	allow := caseByName(t, v, "allow_session_all_agents")
+	r, err := Parse(allow.Record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name      string
+		signature string
+		malformed bool
+	}{
+		{"signature_recovery_byte_37", "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ad19cd7d6cc2ddca7c555bd4a712b4a9176c6af43b2490eedb1f02e3330e08e88c25", true},
+		{"signature_high_s", "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ade63282933d223583aaa42b58ed4b56e74e43e8ab8ab7b160a0cf7b59c22d58b51c", false},
+	} {
+		sig, err := eip712.DecodeSignature(c.signature)
+		if c.malformed {
+			if err == nil {
+				t.Errorf("%s: the recovery byte must be outside the wallet forms", c.name)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: decode signature: %v", c.name, err)
+		}
+		if got := VerifySignature(r, sig, d); got != VerdictNotOwnerSigned {
+			t.Errorf("%s: got %s, want not_owner_signed", c.name, got)
+		}
+	}
+}
+
 func rulesRecord(kind string, permissions ...string) *Record {
 	return &Record{
 		Owner:       common.HexToAddress("0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A"),
