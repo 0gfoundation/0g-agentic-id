@@ -62,6 +62,11 @@ type vectorsFile struct {
 		Record json.RawMessage `json:"record"`
 		Raw    string          `json:"raw"`
 	} `json:"malformed_records"`
+	SignatureRefusals []struct {
+		Name      string `json:"name"`
+		Signature string `json:"signature"`
+		Expect    string `json:"expect"`
+	} `json:"signature_refusals"`
 }
 
 func loadVectors(t *testing.T) *vectorsFile {
@@ -480,27 +485,40 @@ func TestSignatureRefusals(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []struct {
-		name      string
-		signature string
-		malformed bool
-	}{
-		{"signature_recovery_byte_37", "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ad19cd7d6cc2ddca7c555bd4a712b4a9176c6af43b2490eedb1f02e3330e08e88c25", true},
-		{"signature_high_s", "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ade63282933d223583aaa42b58ed4b56e74e43e8ab8ab7b160a0cf7b59c22d58b51c", false},
-	} {
-		sig, err := eip712.DecodeSignature(c.signature)
-		if c.malformed {
+	seen := map[string]bool{}
+	for _, c := range v.SignatureRefusals {
+		seen[c.Name] = true
+		sig, err := eip712.DecodeSignature(c.Signature)
+		switch c.Expect {
+		case "malformed_record":
 			if err == nil {
-				t.Errorf("%s: the recovery byte must be outside the wallet forms", c.name)
+				t.Errorf("%s: the recovery byte must be outside the wallet forms", c.Name)
 			}
-			continue
+		case "not_owner_signed":
+			if err != nil {
+				t.Fatalf("%s: decode signature: %v", c.Name, err)
+			}
+			if got := VerifySignature(r, sig, d); got != VerdictNotOwnerSigned {
+				t.Errorf("%s: got %s, want not_owner_signed", c.Name, got)
+			}
+		default:
+			t.Fatalf("%s: unknown pinned expect %q", c.Name, c.Expect)
 		}
-		if err != nil {
-			t.Fatalf("%s: decode signature: %v", c.name, err)
+	}
+	if !seen["signature_recovery_byte_37"] || !seen["signature_high_s"] {
+		t.Fatal("the vectors file has no signature_recovery_byte_37 or signature_high_s entry")
+	}
+	foundArray := false
+	for _, m := range v.MalformedRecords {
+		if m.Name == "record_as_array" && m.Raw != "" {
+			foundArray = true
+			if _, err := Parse([]byte(m.Raw)); err == nil {
+				t.Fatalf("record_as_array: parse accepted %s", m.Raw)
+			}
 		}
-		if got := VerifySignature(r, sig, d); got != VerdictNotOwnerSigned {
-			t.Errorf("%s: got %s, want not_owner_signed", c.name, got)
-		}
+	}
+	if !foundArray {
+		t.Fatal("the vectors file has no record_as_array entry")
 	}
 }
 
