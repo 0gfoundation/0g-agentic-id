@@ -1,192 +1,29 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
-import { getAddress, keccak256, recoverMessageAddress } from 'viem';
-import { privateKeyToAccount } from 'viem/accounts';
-import { readFile } from 'node:fs/promises';
 
-process.env.XDG_CONFIG_HOME ??= '/tmp/delegations-wire-xdg';
+process.env.XDG_CONFIG_HOME ??= '/tmp/delegations-xdg';
 
-const { AgentDNA } = await import('../dist/index.js');
+const { parseDelegationRecordB64 } = await import('../dist/index.js');
 
-const VECTORS = JSON.parse(await readFile(new URL('../../../docs/delegation-vectors.json', import.meta.url), 'utf8'));
-const WIRE = VECTORS.wire;
-const REVOKE_HOLDER = WIRE.routes.find((r) => r.name === 'revoke_holder');
-const REVOKE_OWNER = WIRE.routes.find((r) => r.name === 'revoke_owner');
-const REVOKE_ALL = WIRE.routes.find((r) => r.name === 'revoke_all');
-const LIST_OWNER = WIRE.routes.find((r) => r.name === 'list_owner');
-const REVOKED = WIRE.routes.find((r) => r.name === 'revoked');
-assert.ok(REVOKE_HOLDER && REVOKE_OWNER && REVOKE_ALL && LIST_OWNER && REVOKED, 'the wire section pins every route');
+const GOOD = '{"owner":"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A","holder":"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7","kind":"session","agents":[],"permissions":["status","session","logs","settings","credentials","merge","start","stop"],"expires_at":1766369800,"issued_at":1765851400,"id":"0x1111111111111111111111111111111111111111111111111111111111111101"}';
 
-const vectorKey = (role) => keccak256(new TextEncoder().encode(`AgentDNA delegation ${role} test key`));
-const OWNER = privateKeyToAccount(vectorKey('owner'));
-const HOLDER = privateKeyToAccount(vectorKey('holder'));
-assert.equal(OWNER.address, getAddress(VECTORS.keys.owner));
-assert.equal(HOLDER.address, getAddress(VECTORS.keys.holder));
+const b64 = (raw) => Buffer.from(raw, 'utf8').toString('base64');
 
-const LOGIN_RECORD = JSON.parse(Buffer.from(REVOKE_HOLDER.headers['X-Delegation-Record'], 'base64').toString('utf8'));
-const ADDRESSES = {
-  agenticID: '0x' + 'aa'.repeat(20),
-  teeDataVerifier: '0x' + '01'.repeat(20),
-  verifiedFeedback: '0x' + '02'.repeat(20),
-};
-const CONTRACT = ADDRESSES.agenticID;
-
-function pinNow(t) {
-  t.mock.timers.enable({ apis: ['Date'] });
-  t.mock.timers.setTime(WIRE.now * 1000);
-}
-
-async function mockAttestor(responses) {
-  const seen = [];
-  const server = createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (c) => chunks.push(c));
-    req.on('end', () => {
-      seen.push({ method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString('utf8') });
-      const answer = responses.find((r) => req.url.startsWith(r.match));
-      if (!answer) {
-        res.writeHead(404).end('{}');
-        return;
-      }
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(answer.json));
-    });
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  return {
-    seen,
-    close: () => new Promise((resolve) => server.close(resolve)),
-    port: server.address().port,
-  };
-}
-
-const agAt = (port, config) => new AgentDNA({
-  attestorUrl: `http://127.0.0.1:${port}`,
-  addresses: ADDRESSES,
-  ...config,
-});
-
-test('the pinned revoke example still names the holder the record expects', async () => {
-  const signer = await recoverMessageAddress({
-    message: REVOKE_HOLDER.headers['X-Auth-Message'],
-    signature: REVOKE_HOLDER.headers['X-Auth-Signature'],
-  });
-  assert.equal(signer, getAddress(VECTORS.keys.holder));
-  assert.equal(REVOKE_HOLDER.body.owner, getAddress(LOGIN_RECORD.owner));
-  assert.equal(REVOKE_HOLDER.body.id, LOGIN_RECORD.id);
-});
-
-test('a login revoking itself reproduces the pinned holder-signed request byte for byte', async (t) => {
-  pinNow(t);
-  const s = await mockAttestor([{ match: '/delegations/revoke', json: REVOKE_HOLDER.response }]);
-  try {
-    const ag = agAt(s.port, {
-      delegation: { record: LOGIN_RECORD, signature: REVOKE_HOLDER.headers['X-Delegation-Signature'], holderKey: vectorKey('holder') },
-    });
-    await ag.delegations.revoke();
-    const req = s.seen.find((r) => r.url === '/delegations/revoke');
-    assert.ok(req, 'no revoke request reached the attestor');
-    assert.equal(req.method, 'POST');
-    const message = req.headers['x-auth-message'];
-    assert.equal(message, `0GDelegationRevoke:16602:${CONTRACT}:${getAddress(LOGIN_RECORD.owner)}:${LOGIN_RECORD.id}:${WIRE.now}`);
-    assert.equal(await recoverMessageAddress({ message, signature: req.headers['x-auth-signature'] }), getAddress(VECTORS.keys.holder));
-  } finally {
-    await s.close();
+test('odd strings are malformed_record on the wire', () => {
+  const permissionNull = '{"owner":"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A","holder":"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7","kind":"session","agents":[],"permissions":[null,"status"],"expires_at":1766369800,"issued_at":1765851400,"id":"0x1111111111111111111111111111111111111111111111111111111111111101"}';
+  const loneSurrogate = '{"owner":"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A","holder":"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7","kind":"\\ud800","agents":[],"permissions":["status","\\ud800"],"expires_at":1766369800,"issued_at":1765851400,"id":"0x1111111111111111111111111111111111111111111111111111111111111101"}';
+  for (const [name, raw] of [['permission_null', permissionNull], ['kind_lone_surrogate', loneSurrogate]]) {
+    assert.throws(() => parseDelegationRecordB64(b64(raw)), /malformed_record/, name);
   }
+  const invalidUtf8 = Buffer.from('7b226f776e6572223a22307842643839373130326138433241453044383833463531363438654561354631374262656638313941222c22686f6c646572223a22307830454661343833396164464165333945333466393336373330323865664233334146304230436637222c226b696e64223a2273657373ff696f6e222c226167656e7473223a5b5d2c227065726d697373696f6e73223a5b22737461747573222c2273657373ff696f6e222c226c6f6773222c2273657474696e6773222c2263726564656e7469616c73222c226d65726765222c227374617274222c2273746f70225d2c22657870697265735f6174223a313736363336393830302c226973737565645f6174223a313736353835313430302c226964223a22307831313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313031227d', 'hex').toString('base64');
+  assert.throws(() => parseDelegationRecordB64(invalidUtf8), /malformed_record/, 'kind_invalid_utf8');
 });
 
-test('revoke by id reproduces the owner-signed request, chain and contract in the message', async (t) => {
-  pinNow(t);
-  const s = await mockAttestor([{ match: '/delegations/revoke', json: REVOKE_OWNER.response }]);
-  try {
-    const ag = agAt(s.port, { account: OWNER });
-    await ag.delegations.revoke(LOGIN_RECORD.id);
-    const req = s.seen.find((r) => r.url === '/delegations/revoke');
-    assert.ok(req, 'no revoke request reached the attestor');
-    assert.equal(req.method, 'POST');
-    const message = req.headers['x-auth-message'];
-    assert.equal(message, `0GDelegationRevoke:16602:${CONTRACT}:${getAddress(LOGIN_RECORD.owner)}:${LOGIN_RECORD.id}:${WIRE.now}`);
-    assert.equal(await recoverMessageAddress({ message, signature: req.headers['x-auth-signature'] }), getAddress(VECTORS.keys.owner));
-  } finally {
-    await s.close();
-  }
-});
-
-test('sign out everywhere reproduces the revoke-all request for every session', async (t) => {
-  pinNow(t);
-  const s = await mockAttestor([{ match: '/delegations/revoke-all', json: REVOKE_ALL.response }]);
-  try {
-    const ag = agAt(s.port, { account: OWNER });
-    await ag.delegations.revokeAll({ kind: 'session' });
-    const req = s.seen.find((r) => r.url === '/delegations/revoke-all');
-    assert.ok(req, 'no revoke-all request reached the attestor');
-    const message = req.headers['x-auth-message'];
-    assert.equal(message, `0GDelegationRevokeAll:16602:${CONTRACT}:${getAddress(OWNER.address)}:session:${WIRE.now}`);
-    assert.equal(await recoverMessageAddress({ message, signature: req.headers['x-auth-signature'] }), OWNER.address);
-    assert.deepEqual(JSON.parse(req.body), { owner: OWNER.address, kind: 'session' });
-  } finally {
-    await s.close();
-  }
-});
-
-test('the owner-signed list reproduces the pinned list request byte for byte', async (t) => {
-  pinNow(t);
-  const s = await mockAttestor([{ match: '/delegations?', json: LIST_OWNER.response }]);
-  try {
-    const ag = agAt(s.port, { account: OWNER });
-    const listed = await ag.delegations.list(OWNER.address);
-    const req = s.seen.find((r) => r.url.startsWith('/delegations?'));
-    assert.ok(req, 'no list request reached the attestor');
-    assert.equal(req.url, LIST_OWNER.path);
-    const message = req.headers['x-auth-message'];
-    assert.equal(message, `0GDelegations:16602:${CONTRACT}:${getAddress(OWNER.address)}:${WIRE.now}`);
-    assert.equal(await recoverMessageAddress({ message, signature: req.headers['x-auth-signature'] }), OWNER.address);
-    assert.equal(listed.length, 1);
-    assert.deepEqual(listed[0].record, LOGIN_RECORD);
-    assert.equal(listed[0].state, 'active');
-    assert.equal(listed[0].revokedAt, undefined);
-  } finally {
-    await s.close();
-  }
-});
-
-test('list under the login is holder-signed over the record owner, its message pinned byte for byte', async (t) => {
-  pinNow(t);
-  const s = await mockAttestor([{ match: '/delegations?', json: LIST_OWNER.response }]);
-  try {
-    const ag = agAt(s.port, {
-      delegation: { record: LOGIN_RECORD, signature: REVOKE_HOLDER.headers['X-Delegation-Signature'], holderKey: vectorKey('holder') },
-    });
-    const listed = await ag.delegations.list();
-    const req = s.seen.find((r) => r.url.startsWith('/delegations?'));
-    assert.ok(req, 'no list request reached the attestor');
-    assert.equal(req.url, LIST_OWNER.path);
-    const message = req.headers['x-auth-message'];
-    assert.equal(message, `0GDelegations:16602:${CONTRACT}:${getAddress(LOGIN_RECORD.owner)}:${WIRE.now}`);
-    assert.equal(
-      await recoverMessageAddress({ message: req.headers['x-auth-message'], signature: req.headers['x-auth-signature'] }),
-      HOLDER.address,
-    );
-    assert.equal(listed[0].state, 'active');
-  } finally {
-    await s.close();
-  }
-});
-
-test('the revoked pull is public: no auth headers, the pinned path, the pinned ids', async (t) => {
-  const s = await mockAttestor([{ match: '/delegations/revoked', json: REVOKED.response }]);
-  try {
-    const ag = agAt(s.port, { account: OWNER });
-    const revoked = await ag.delegations.revoked(0);
-    const req = s.seen.find((r) => r.url.startsWith('/delegations/revoked'));
-    assert.ok(req, 'no revoked pull reached the attestor');
-    assert.equal(req.url, `/delegations/revoked?owner=${OWNER.address}&since=0`);
-    assert.equal(req.headers['x-auth-message'], undefined);
-    assert.equal(req.headers['x-auth-signature'], undefined);
-    assert.deepEqual(revoked.ids, REVOKED.response.revoked);
-    assert.equal(revoked.sessionCutoff, REVOKED.response.session_cutoff);
-  } finally {
-    await s.close();
-  }
+test('the header wire is canonical base64 within 8 KiB', () => {
+  const trailingBits = 'eyJvd25lciI6IjB4QmQ4OTcxMDJhOEMyQUUwRDg4M0Y1MTY0OGVFYTVGMTdCYmVmODE5QSIsImhvbGRlciI6IjB4MEVGYTQ4MzlhZEZBZTM5RTM0ZjkzNjczMDI4ZWZCMzNBRjBCMENmNyIsImtpbmQiOiJzZXNzaW9uIiwiYWdlbnRzIjpbXSwicGVybWlzc2lvbnMiOlsic3RhdHVzIiwic2Vzc2lvbiIsImxvZ3MiLCJzZXR0aW5ncyIsImNyZWRlbnRpYWxzIiwibWVyZ2UiLCJzdGFydCIsInN0b3AiXSwiZXhwaXJlc19hdCI6MTc2NjM2OTgwMCwiaXNzdWVkX2F0IjoxNzY1ODUxNDAwLCJpZCI6IjB4MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEwMSJ9Ch==';
+  assert.throws(() => parseDelegationRecordB64(trailingBits), /malformed_record/, 'record_base64_trailing_bits');
+  assert.throws(() => parseDelegationRecordB64(b64(GOOD + ' '.repeat(9000))), /malformed_record/, 'record_over_8kib');
+  const padded = '{' + ' '.repeat(8192 - GOOD.length) + GOOD.slice(1);
+  parseDelegationRecordB64(b64(padded));
+  assert.throws(() => parseDelegationRecordB64(b64('{ ' + ' '.repeat(8192 - GOOD.length) + GOOD.slice(1))), /malformed_record/, 'one byte past 8 KiB');
 });

@@ -12,6 +12,8 @@ export const DELEGATION_PERMISSIONS = ['start', 'stop', 'status', 'session', 'lo
 export const OPERATOR_ALLOWED = ['start', 'stop', 'status', 'session', 'logs', 'settings', 'merge'] as const;
 export const OPERATOR_MAX_AGENTS = 64;
 
+export const MAX_WIRE_RECORD_BYTES = 8192;
+
 export function isDelegationPermission(name: unknown): name is (typeof DELEGATION_PERMISSIONS)[number] {
   return typeof name === 'string' && (DELEGATION_PERMISSIONS as readonly string[]).includes(name);
 }
@@ -126,7 +128,19 @@ const unescapeJsonString = (raw: string): string => {
       if (i + 6 > raw.length || !/^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6))) {
         throw new Error('malformed_record: string carries a bad unicode escape');
       }
-      out += String.fromCharCode(parseInt(raw.slice(i + 2, i + 6), 16));
+      const cp = parseInt(raw.slice(i + 2, i + 6), 16);
+      if (cp >= 0xdc00 && cp <= 0xdfff) throw new Error('malformed_record: a lone surrogate escape');
+      if (cp >= 0xd800 && cp <= 0xdbff) {
+        if (i + 12 > raw.length || raw[i + 6] !== '\\' || raw[i + 7] !== 'u' || !/^[0-9a-fA-F]{4}$/.test(raw.slice(i + 8, i + 12))) {
+          throw new Error('malformed_record: a lone surrogate escape');
+        }
+        const low = parseInt(raw.slice(i + 8, i + 12), 16);
+        if (low < 0xdc00 || low > 0xdfff) throw new Error('malformed_record: a lone surrogate escape');
+        out += String.fromCharCode(cp, low);
+        i += 12;
+        continue;
+      }
+      out += String.fromCharCode(cp);
       i += 6;
       continue;
     }
@@ -172,7 +186,18 @@ function scanRecordRaw(text: string): string | undefined {
     else if (c === '[') { stack.push(null); keyPosition = false; }
     else if (c === '}' || c === ']') { stack.pop(); keyPosition = false; }
     else if (c === ':') { keyPosition = false; }
-    else if (c === ',') { keyPosition = stack.length > 0 && stack[stack.length - 1] !== null; }
+    else if (c === ',' ) { keyPosition = stack.length > 0 && stack[stack.length - 1] !== null; }
+    else if (c === 'n') {
+      if (text.startsWith('null', i)) {
+        if (stack.length > 0 && stack[stack.length - 1] === null) {
+          throw new Error('malformed_record: a string array holds null');
+        }
+        i += 4;
+        continue;
+      }
+      i++;
+      continue;
+    }
     else if (c === '-' || (c >= '0' && c <= '9')) {
       let j = i;
       while (j < text.length && /[0-9+.\-eE]/.test(text[j])) j++;
@@ -197,7 +222,20 @@ function parseRecordJson(text: string): unknown {
 }
 
 export function parseDelegationRecordB64(wire: string): DelegationRecord {
-  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(utf8of(wire));
+  let bytes: Uint8Array;
+  try {
+    bytes = utf8of(wire);
+  } catch {
+    throw new Error('malformed_record: X-Delegation-Record is not base64');
+  }
+  if (bytes.length > MAX_WIRE_RECORD_BYTES) throw new Error('malformed_record: the record is over 8 KiB');
+  if (b64of(bytes) !== wire) throw new Error('malformed_record: X-Delegation-Record is not canonical base64');
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error('malformed_record: the record is not UTF-8');
+  }
   if (text.startsWith('\uFEFF')) throw new Error('malformed_record: a byte-order mark precedes the record');
   return parseDelegationRecord(parseRecordJson(text));
 }
