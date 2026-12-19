@@ -232,8 +232,6 @@ func TestDigestVectors(t *testing.T) {
 	}
 }
 
-// The writeback message, character for character as the attestor's
-// writeback_message builds it.
 func TestWritebackMessageMatchesAttestor(t *testing.T) {
 	got := string(WritebackMessage(testSeal, "gcp", "value:0xab00000000000000000000000000000000000000000000000000000000000001", "0xboot", []byte("rotated")))
 	want := "CredentialWriteback.v2:0x0fb3604de692a0a2ceae1d9e655d0dc28a8a81340534df4ba5c9a66a375f7c8f:gcp:value:0xab00000000000000000000000000000000000000000000000000000000000001:0xboot:0xeacb26800d47aea80d40d70980c9726defc50d7b4f14e3ad1d74ae435ef5948e"

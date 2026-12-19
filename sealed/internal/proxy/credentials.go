@@ -36,8 +36,6 @@ type CredentialService interface {
 	StartLogin(ctx context.Context, name, redirectURI string) (string, error)
 	FinishLogin(ctx context.Context, state, code, oauthError, iss string) (string, error)
 	Disconnect(ctx context.Context, name string) (revoked bool, note string, err error)
-	// PutBrowserLogin keeps the owner's own login to a web login's sites,
-	// sealed to this agent (credentials.Store.PutBrowserLogin).
 	PutBrowserLogin(ctx context.Context, name string, sealed []byte) (*credentials.EntryInfo, error)
 	// BeginOwnerLookup and ObserveOwnerLookup record the owner a request
 	// was signed by, the live on-chain owner, in the order the lookups
@@ -143,8 +141,6 @@ func (s *Server) verifyCredOwner(w http.ResponseWriter, r *http.Request, c Crede
 	if !ok {
 		return signedBy{}, false
 	}
-	// An answer a later lookup overtook, naming someone else, confirms
-	// nothing: the request is not served on it.
 	if !c.ObserveOwnerLookup(l, common.HexToAddress(by.owner)) {
 		http.Error(w, "owner lookup unavailable, retry", http.StatusServiceUnavailable)
 		return signedBy{}, false

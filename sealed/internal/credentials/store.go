@@ -31,9 +31,6 @@ const (
 	CodeDenied  = "access_denied"
 )
 
-// Persist keeps the newest credential set this agent has loaded, so a
-// stop/start cannot roll the set back. main wires it to the state directory
-// through privsep.
 type Persist interface {
 	LoadHighest() (Mark, error)
 	SaveHighest(Mark) error
@@ -130,7 +127,7 @@ type Pending struct {
 type EntryInfo struct {
 	Name        string               `json:"name"`
 	Description string               `json:"description,omitempty"`
-	Source      string               `json:"source"` // owner | derived
+	Source      string               `json:"source"`
 	From        string               `json:"from,omitempty"`
 	Use         string               `json:"use"`
 	Hosts       []string             `json:"hosts"`
@@ -477,7 +474,6 @@ func NewStore(env Env, reg *credproxy.Registry) *Store {
 	}
 }
 
-// Version is the loaded set's version (0 = none).
 func (s *Store) Version() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -589,12 +585,9 @@ func (s *Store) ensureOwner(ctx context.Context) *credproxy.Error {
 	return nil
 }
 
-// Load verifies doc against the live owner and swaps it in. ownerEpoch,
-// when non-zero, is the epoch the attestor vouches for.
 func (s *Store) Load(ctx context.Context, doc Document, ownerEpoch uint64) (*Opened, error) {
 	s.loadMu.Lock()
 	defer s.loadMu.Unlock()
-	// A new owner's set never meets the previous owner's state.
 	owner, _, err := s.lookupOwner(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrOwnerLookup, err)
@@ -621,8 +614,6 @@ func (s *Store) Load(ctx context.Context, doc Document, ownerEpoch uint64) (*Ope
 			return nil, err
 		}
 	}
-	// Refreshes are scheduled once the lock below is released (this defer
-	// runs after the Unlock deferred under it).
 	var refresh []func()
 	defer func() {
 		for _, f := range refresh {
@@ -639,24 +630,17 @@ func (s *Store) Load(ctx context.Context, doc Document, ownerEpoch uint64) (*Ope
 	for _, e := range o.Set.Entries {
 		hashes[e.Name] = strings.ToLower(e.DefHash)
 	}
-	// Model keys are sealed's own, for the framework: not the proxy's, the
-	// harness's, or the owner's to reveal.
 	defs, values, models := modelKeysOf(o.Defs, o.Values)
-	// A value sealed obtained (a rotation, a login) outlives a new set that
-	// binds the entry to the same value or login: the owner edited
-	// something else.
 	for name, d := range defs {
 		if b := before[name]; d.Writeback && b != nil && b.Writeback && b.Binding() == d.Binding() && beforeValues[name] != nil {
 			values[name] = beforeValues[name]
 		}
 	}
-	// The first set this boot loads is recorded as loaded, not as a change.
 	first := s.mark == (Mark{})
 	s.version, s.mark, s.defs, s.defHashes, s.values = o.Set.Version, o.Mark, defs, hashes, values
 	if s.swapModelsLocked(models, first) && s.onModels != nil {
 		refresh = append(refresh, func() { go s.onModels() })
 	}
-	// Login entries refresh their access token themselves.
 	for name, t := range s.refreshTimers {
 		t.Stop()
 		delete(s.refreshTimers, name)
@@ -667,16 +651,12 @@ func (s *Store) Load(ctx context.Context, doc Document, ownerEpoch uint64) (*Ope
 			refresh = append(refresh, func() { s.scheduleRefresh(name, st) })
 		}
 	}
-	// A derived token was obtained under its source's definition (template,
-	// hosts): it goes with it.
 	for name, d := range s.derived {
 		if s.defHashes[d.from] == "" || s.defHashes[d.from] != d.srcHash {
 			delete(s.derived, name)
 		}
 	}
 	s.syncRegistryLocked()
-	// An entry is there for the harness once it has a value: a login entry
-	// only after its login.
 	for name := range s.defs {
 		if s.values[name] != nil && beforeValues[name] == nil {
 			s.events.add(Event{Type: "entry_added", Name: name})
@@ -687,19 +667,14 @@ func (s *Store) Load(ctx context.Context, doc Document, ownerEpoch uint64) (*Ope
 			s.events.add(Event{Type: "entry_removed", Name: name})
 		}
 	}
-	// An add request is answered by the owner adding the entry (a login
-	// request, by the login: FinishLogin).
 	for id, p := range s.pending {
 		if p.Op == "add" && p.Status == "pending" {
-			// A web login is there once defined: the agent saves its login.
 			if s.values[p.Name] != nil || s.defs[p.Name] != nil && s.defs[p.Name].Browser != nil {
 				p.Status = "approved"
 				s.events.add(Event{Type: "pending_decided", Name: p.Name, AuthReqID: id, Status: p.Status})
 			}
 		}
 	}
-	// The public log counts them (the caller); which ones and why is the
-	// owner's to read.
 	for name, why := range o.Skipped {
 		s.audit("load", name, "", "skipped: "+why)
 	}
@@ -1154,12 +1129,8 @@ func (s *Store) Decide(ctx context.Context, requestSigner common.Address, authRe
 	gen := s.gen
 	s.mu.Unlock()
 	if !open {
-		// Decided already (a used approval must not be accepted again) or
-		// gone.
 		return ErrUnknownRequest
 	}
-	// still: the request is as it was when the decision began. Checked
-	// again under the lock that records the decision.
 	still := func() bool { return s.gen == gen && s.pending[authReqID] == p && p.Status == "pending" }
 	switch decision {
 	case "deny":
@@ -1196,7 +1167,6 @@ func (s *Store) Decide(ctx context.Context, requestSigner common.Address, authRe
 	if signer != requestSigner {
 		return ErrWrongSigner
 	}
-	// A new owner never decides on what the previous owner's state holds.
 	owner, _, err := s.lookupOwner(ctx)
 	if err != nil {
 		return err
