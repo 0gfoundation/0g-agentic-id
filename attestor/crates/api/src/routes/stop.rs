@@ -35,8 +35,9 @@ pub async fn handle(
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(req.sandbox_envelope.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
-    let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
-        .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
+    let canonical: CanonicalSignedMessage =
+        attestor_shared::sandbox::parse_signed_object(&msg_bytes)
+            .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
     if canonical.action != "stop" {
         return Err(ApiError::bad_request(format!(
             "envelope action must be 'stop' for /stop, got {:?}",
@@ -641,6 +642,38 @@ mod stop_delegation_tests {
             .err()
             .expect("an expired record authorizes nothing");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_record_stop_whose_envelope_is_an_array_is_refused() {
+        let s = granted_stop_setup();
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(
+            owner.address(),
+            holder.address(),
+            "session",
+            vec![],
+            preset(),
+        );
+        let headers = delegation_headers(&rec, &owner);
+        let raw = format!(
+            r#"["stop",null,null,{},"array-stop-nonce",null,null,"sb-old"]"#,
+            Utc::now().timestamp() + 200
+        );
+        let env = attestor_shared::mocks::signed_envelope_raw_bytes(&HOLDER_PRIV, raw.as_bytes());
+        let req = attestor_shared::LifecycleRequest {
+            seal_id: s.seal_id,
+            owner: owner.address(),
+            sandbox_envelope: env,
+            framework: None,
+        };
+        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .err()
+            .expect("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 }
 

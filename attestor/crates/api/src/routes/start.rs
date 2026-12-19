@@ -53,8 +53,9 @@ pub async fn handle(
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(req.sandbox_envelope.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
-    let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
-        .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
+    let canonical: CanonicalSignedMessage =
+        attestor_shared::sandbox::parse_signed_object(&msg_bytes)
+            .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
     let action = canonical.action.as_str();
     if action != "start" && action != "create" {
         return Err(ApiError::bad_request(format!(

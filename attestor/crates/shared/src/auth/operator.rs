@@ -707,4 +707,41 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn an_array_form_operator_directive_is_refused() {
+        use crate::crypto::RealCrypto;
+        use crate::sandbox::eip191_digest;
+        use alloy::signers::local::PrivateKeySigner;
+        use alloy::signers::SignerSync;
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+
+        let signer = PrivateKeySigner::random();
+        let bytes = serde_json::to_vec(&json!([
+            OPERATOR_DOMAIN_V1,
+            1u64,
+            Address::ZERO,
+            B256::repeat_byte(0xaa),
+            signer.address(),
+            0i64,
+            serde_json::Value::Null,
+            false,
+            0i64,
+            1i64,
+        ]))
+        .unwrap();
+        let digest = eip191_digest(&bytes);
+        let sig: Vec<u8> = signer.sign_hash_sync(&B256::from(digest)).unwrap().into();
+        let err = verify_operator_directive(
+            &B64.encode(&bytes),
+            &sig,
+            signer.address(),
+            1,
+            Address::ZERO,
+            B256::repeat_byte(0xaa),
+            &RealCrypto::new_for_test([0x42u8; 32]),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("JSON object"), "got: {err}");
+    }
 }

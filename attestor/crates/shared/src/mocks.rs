@@ -58,6 +58,25 @@ pub fn signed_envelope_with_payload(
     )
 }
 
+pub fn signed_envelope_raw_bytes(
+    priv_bytes: &[u8; 32],
+    msg_bytes: &[u8],
+) -> SandboxEnvelope {
+    let sk = SigningKey::from_bytes(priv_bytes.into()).expect("valid signing key");
+    let encoded = sk.verifying_key().to_encoded_point(false);
+    let addr = Address::from_slice(&keccak256(&encoded.as_bytes()[1..])[12..]);
+    let digest = crate::sandbox::eip191_digest(msg_bytes);
+    let (sig, rec_id): (Signature, RecoveryId) = sk.sign_prehash(&digest).expect("sign prehash");
+    let mut sig_65 = [0u8; 65];
+    sig_65[..64].copy_from_slice(&sig.to_bytes());
+    sig_65[64] = Into::<u8>::into(rec_id) + 27;
+    SandboxEnvelope {
+        wallet_address: addr,
+        signed_message_b64: base64::engine::general_purpose::STANDARD.encode(msg_bytes),
+        wallet_signature: Bytes::from(sig_65.to_vec()),
+    }
+}
+
 pub fn signed_envelope_full(
     priv_bytes: &[u8; 32],
     action: &str,

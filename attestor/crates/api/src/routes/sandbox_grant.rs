@@ -65,7 +65,8 @@ fn canonical_of(envelope: &SandboxEnvelope) -> ApiResult<attestor_shared::sandbo
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(envelope.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
-    serde_json::from_slice(&msg_bytes).map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))
+    attestor_shared::sandbox::parse_signed_object(&msg_bytes)
+        .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))
 }
 
 fn provider_matches(

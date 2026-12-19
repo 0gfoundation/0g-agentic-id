@@ -127,7 +127,7 @@ pub fn envelope_names_sandbox(envelope: &SandboxEnvelope, sandbox_id: Option<&st
     base64::engine::general_purpose::STANDARD
         .decode(envelope.signed_message_b64.as_bytes())
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<CanonicalSignedMessage>(&bytes).ok())
+        .and_then(|bytes| parse_signed_object::<CanonicalSignedMessage>(&bytes).ok())
         .is_some_and(|canonical| canonical.resource_id == sandbox_id)
 }
 
@@ -161,6 +161,17 @@ pub fn eip191_digest(msg: &[u8]) -> [u8; 32] {
     keccak256(&buf).0
 }
 
+pub fn parse_signed_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
+    if bytes
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .is_none_or(|b| *b != b'{')
+    {
+        anyhow::bail!("a signed message is a JSON object, not any other JSON value");
+    }
+    serde_json::from_slice(bytes).map_err(|e| anyhow::anyhow!("signed JSON parse failed: {e}"))
+}
+
 /// Verify envelope integrity at the attestor edge.
 ///
 /// Checks:
@@ -191,7 +202,7 @@ pub fn verify_envelope(
         );
     }
 
-    let parsed: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
+    let parsed: CanonicalSignedMessage = parse_signed_object(&msg_bytes)
         .map_err(|e| anyhow::anyhow!("envelope: canonical JSON parse failed: {e}"))?;
 
     Ok(parsed)
@@ -707,7 +718,7 @@ impl SandboxClient for HttpSandbox {
         let msg_bytes = base64::engine::general_purpose::STANDARD
             .decode(envelope.signed_message_b64.as_bytes())
             .map_err(|e| anyhow::anyhow!("sandbox create: base64 decode: {e}"))?;
-        let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
+        let canonical: CanonicalSignedMessage = parse_signed_object(&msg_bytes)
             .map_err(|e| anyhow::anyhow!("sandbox create: parse canonical JSON: {e}"))?;
 
         let seal_hex = hex::encode(seal_id.as_slice());
@@ -1024,7 +1035,7 @@ impl SandboxClient for HttpSandbox {
         let msg_bytes = base64::engine::general_purpose::STANDARD
             .decode(envelope.signed_message_b64.as_bytes())
             .map_err(|e| anyhow::anyhow!("sandbox relay_grant: base64 decode: {e}"))?;
-        let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
+        let canonical: CanonicalSignedMessage = parse_signed_object(&msg_bytes)
             .map_err(|e| anyhow::anyhow!("sandbox relay_grant: parse canonical: {e}"))?;
         let connection = self.connection().await?;
         let sig_hex = format!("0x{}", hex::encode(envelope.wallet_signature.as_ref()));
@@ -1109,7 +1120,7 @@ impl HttpSandbox {
         let msg_bytes = base64::engine::general_purpose::STANDARD
             .decode(envelope.signed_message_b64.as_bytes())
             .map_err(|e| refused(format!("base64 decode: {e}")))?;
-        let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
+        let canonical: CanonicalSignedMessage = parse_signed_object(&msg_bytes)
             .map_err(|e| refused(format!("parse canonical JSON: {e}")))?;
         let connection = self.connection().await?;
         self.check_provider(&canonical, &connection)

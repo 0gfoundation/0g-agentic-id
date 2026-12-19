@@ -349,7 +349,7 @@ fn grant_checkpoint_number(grant: &crate::auth::operator::OperatorGrant) -> Opti
         .decode(&grant.signed_message_b64)
         .ok()?;
     let directive: crate::auth::operator::OperatorDirective =
-        serde_json::from_slice(&bytes).ok()?;
+        crate::sandbox::parse_signed_object(&bytes).ok()?;
     directive
         .operator
         .and(directive.checkpoint)

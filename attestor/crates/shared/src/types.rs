@@ -169,7 +169,10 @@ impl SandboxEnvelope {
         }
         let bytes =
             base64::engine::general_purpose::STANDARD.decode(self.signed_message_b64.as_bytes())?;
-        Ok(serde_json::from_slice::<Signed>(&bytes)?.expires_at)
+        Ok(
+            crate::sandbox::parse_signed_object::<Signed>(&bytes)?
+                .expires_at,
+        )
     }
 }
 
