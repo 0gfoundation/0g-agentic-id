@@ -56,7 +56,7 @@ const domain = { chainId: VECTORS.domain.chain_id, contract: VECTORS.domain.veri
 const vectorOwner = privateKeyToAccount(keccak256(toBytes('AgentDNA delegation owner test key')));
 
 test('every vector case answers with the pinned refusal or allow, with its owner_since', async () => {
-  assert.equal(VECTORS.cases.length, 30);
+  assert.equal(VECTORS.cases.length, 31);
   assert.ok(VECTORS.cases.every((c) => Number.isSafeInteger(c.owner_since) && c.owner_since >= 0));
   for (const c of VECTORS.cases) {
     const record = parseDelegationRecord(c.record);
@@ -114,11 +114,26 @@ test('malformed records are refused, not thrown from checkDelegation', async () 
 
 test('the shared malformed_records list is refused by the parser', () => {
   for (const m of VECTORS.malformed_records) {
+    if (m.header) {
+      assert.throws(() => parseDelegationRecordB64(m.header), /malformed_record/, m.name);
+      continue;
+    }
     if (m.raw) {
       assert.throws(() => parseDelegationRecordB64(Buffer.from(m.raw, 'utf8').toString('base64')), /malformed_record/, m.name);
       continue;
     }
-    assert.throws(() => parseDelegationRecord(structuredClone(m.record)), m.name);
+    if (m.raw_hex) {
+      assert.throws(() => parseDelegationRecordB64(Buffer.from(m.raw_hex, 'hex').toString('base64')), /malformed_record/, m.name);
+      continue;
+    }
+    const json = JSON.stringify(m.record) + ' '.repeat(m.pad_spaces ?? 0);
+    const wire = Buffer.from(json, 'utf8').toString('base64');
+    if (m.record && !m.pad_spaces) {
+      assert.throws(() => parseDelegationRecordB64(wire), Error, m.name);
+      assert.throws(() => parseDelegationRecord(structuredClone(m.record)), Error, m.name);
+    } else {
+      assert.throws(() => parseDelegationRecordB64(wire), /malformed_record/, m.name);
+    }
   }
 });
 
