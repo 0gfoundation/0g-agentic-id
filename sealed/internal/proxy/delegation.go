@@ -74,13 +74,9 @@ func (s *Server) verifyDelegation(w http.ResponseWriter, r *http.Request, tag, s
 	}
 	rawRec := r.Header.Get(DelegationRecordHeader)
 	sigHex := r.Header.Get(DelegationSignatureHeader)
-	if len(rawRec) > maxDelegationRecord {
-		http.Error(w, "delegation record too large", http.StatusBadRequest)
-		return signedBy{}, false
-	}
-	raw, err := base64.StdEncoding.DecodeString(rawRec)
-	if err != nil || len(raw) == 0 {
-		writeMalformedRecord(w, "X-Delegation-Record must be base64 of the record's JSON")
+	raw, err := base64.StdEncoding.Strict().DecodeString(rawRec)
+	if err != nil || len(raw) == 0 || len(raw) > maxDelegationRecord {
+		writeMalformedRecord(w, "X-Delegation-Record must be canonical base64 of the record's JSON, decoded at most 8 KiB")
 		return signedBy{}, false
 	}
 	record, err := delegation.Parse(raw)
