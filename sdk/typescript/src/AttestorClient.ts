@@ -9,31 +9,30 @@
  */
 
 import type { Address } from 'viem';
-import { getAddress, hexToBytes, isAddress, keccak256, type Hash } from 'viem';
+import { getAddress, hexToBytes, isAddress, keccak256, type Hash, type Hex } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import {
-  DELEGATION_LIST_TAG, DELEGATION_REVOKE_TAG, DELEGATION_REVOKE_SESSIONS_TAG,
-  delegationHeaders, parseDelegationRecord, parseDelegationRecordB64,
-  type DelegationRecord, type ListedDelegation,
+  DELEGATION_LIST_TAG, DELEGATION_REVOKE_TAG, DELEGATION_REVOKE_ALL_TAG,
+  delegationHeaders, listedDelegationOf, parseDelegationRecord, parseDelegationRecordB64,
+  type DelegationKind, type DelegationRecord, type ListedDelegation,
 } from './Delegations';
+import { registerDelegation } from './DelegationRecords';
+import type { RevokedDelegations } from './AgenticID';
 import type { StoredLogin } from './DelegationLogin';
-import { requireWallet, requireRequestSigner, type Ctx, type AttestorPublicConfig } from './context';
+import {
+  MissingPermissionError, OwnerWalletRequiredError, holderLacks, holderSigns, recordHeaders, requestOwner, requireDelegatedAgent,
+  requireDelegatedPermission, requireWallet, requireRequestSigner, type Ctx, type AttestorPublicConfig,
+} from './context';
 import {
   sandboxCanonical,
   sandboxGrantMissingRefusal,
-  SandboxGrantUnavailableError,
+  sandboxGrantRequest,
   SandboxGrantMissingError,
   type SandboxGrantStatus,
 } from './SandboxGrant';
 import { listInferenceProviders, ProviderRegistryClient, routeHash, registrySigningMessage, acceptedRegistryDigest, validateProvider, type InferenceProvider, type ProviderRegistrySnapshot } from './Providers';
 import { SDK_VERSION } from './constants';
-import {
-  OPERATOR_DOMAIN, OPERATOR_DOMAIN_V1, OperatorConflictError, OperatorCheckpointSupersededError, assertOperatorKeyOptions, grantPermissions,
-  isOperatorPermission, permits, requireOperatorPermission, v1AllowRecreate, v1OperatorPermissions,
-  verifyOperatorGrant,
-  type OperatorGrantProof, type OperatorOptions, type OperatorPermission, type OperatorState, type RuntimeAuthority, type RuntimeBinding,
-  type VerifiedOperatorGrant,
-} from './Operators';
+import { OPERATOR_DOMAIN, OperatorConflictError, OperatorCheckpointSupersededError, assertOperatorComputeOptions, type OperatorOptions, type OperatorState, type RuntimeBinding } from './Operators';
 import { agenticIDAbi, cloneGateAbi, tappRegistryAbi } from './abi';
 import {
   canonicalSettings, modelAdvisory, settingsAuthMessage, SettingsConflictError, sha256Hex,
@@ -105,6 +104,8 @@ export interface IDataInput {
 
 /** The persona inference pin a fresh deploy starts from (the 0G router's own model). */
 export const DEFAULT_PERSONA_INFERENCE = { provider: '0g-compute', model: '0gm-1.0-35b-a3b' } as const;
+
+const SANDBOX_CREATE_WALLET_MESSAGE = "a first start or a recreate is signed by the owner's wallet";
 
 /** What an agent's public deployment row says about its history, for
  *  {@link needsDefaultSettings}. */
@@ -342,8 +343,13 @@ const SEALED_NEEDS_AGENT =
  * apart (`httpStatus`, `httpWhat`, `httpBody`), so a caller that shows it to
  * a person (the CLI) can say what the server said instead of its raw body.
  */
-function httpRefusal(what: string, status: number, body: string, failed = true): Error & { httpStatus: number; httpWhat: string; httpBody: string } {
-  return Object.assign(new Error(`${what}${failed ? ' failed' : ''}: HTTP ${status} ${body}`), { httpStatus: status, httpWhat: what, httpBody: body });
+function httpRefusal(what: string, status: number, body: string, failed = true): Error & { httpStatus: number; httpWhat: string; httpBody: string; code?: string } {
+  const error = Object.assign(new Error(`${what}${failed ? ' failed' : ''}: HTTP ${status} ${body}`), { httpStatus: status, httpWhat: what, httpBody: body }) as Error & { httpStatus: number; httpWhat: string; httpBody: string; code?: string };
+  try {
+    const parsed = JSON.parse(body) as { error?: { code?: unknown } };
+    if (parsed?.error && typeof parsed.error.code === 'string' && parsed.error.code.length > 0) error.code = parsed.error.code;
+  } catch { /* the attestor's non-JSON refusals keep the plain error */ }
+  return error;
 }
 
 function errMsg(e: unknown): string {
@@ -394,6 +400,9 @@ export class AttestorClient {
   async getEffectiveBalance(): Promise<{
     balanceWei: bigint; reservedWei: bigint; outstandingDebtWei: bigint; pendingSettlementWei: bigint; availableWei: bigint;
   }> {
+    if (holderSigns(this.ctx)) {
+      throw new OwnerWalletRequiredError("the effective balance is the owner wallet's: money never delegates");
+    }
     const cfg = (await this.attestorConfig()) as { sandbox_endpoint?: string };
     if (!cfg.sandbox_endpoint) {
       throw new Error('getEffectiveBalance: this attestor does not advertise sandbox_endpoint');
@@ -404,7 +413,7 @@ export class AttestorClient {
         'X-Wallet-Address': env.wallet_address,
         'X-Signed-Message': env.signed_message_b64,
         'X-Wallet-Signature': env.wallet_signature,
-        ...delegationHeaders(this.ctx.delegation),
+        ...recordHeaders(this.ctx),
       },
       signal: AbortSignal.timeout(10_000),
     });
@@ -483,97 +492,76 @@ export class AttestorClient {
     return await res.json() as SandboxGrantStatus;
   }
 
-  private async requireSandboxGrantee(): Promise<string> {
-    const grantee = (await this.attestorConfig({ fresh: true })).sandbox_grantee;
-    if (!grantee || !isAddress(grantee)) throw new SandboxGrantUnavailableError();
-    return grantee;
-  }
-
   async allowSandboxGrant(opts: { actions?: ('start' | 'stop')[]; validUntil?: number } = {}): Promise<void> {
-    if (this.ctx.delegation) throw new Error("a sandbox grant is signed by the owner's wallet");
-    const grantee = await this.requireSandboxGrantee();
-    const envelope = await this.signEnvelope(
+    if (holderSigns(this.ctx)) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
+    await sandboxGrantRequest(
+      { attestorUrl: this.baseUrl(), walletClient: this.ctx.walletClient, owner: this.ctx.account?.address },
       'grant',
-      grantee,
-      { actions: opts.actions ?? ['start', 'stop'], valid_until: opts.validUntil ?? 0 },
-      180,
+      opts.actions ?? ['start', 'stop'],
+      opts.validUntil ?? 0,
     );
-    const res = await fetch(`${this.baseUrl()}/sandbox-grant`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ sandbox_envelope: envelope }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) throw httpRefusal('/sandbox-grant', res.status, await res.text().catch(() => ''));
   }
 
   async revokeSandboxGrant(): Promise<void> {
-    if (this.ctx.delegation) throw new Error("a sandbox grant is signed by the owner's wallet");
-    const grantee = await this.requireSandboxGrantee();
-    const envelope = await this.signEnvelope('revoke-grant', grantee, {}, 180);
-    const res = await fetch(`${this.baseUrl()}/sandbox-grant`, {
-      method: 'DELETE',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ sandbox_envelope: envelope }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) throw httpRefusal('/sandbox-grant', res.status, await res.text().catch(() => ''));
+    if (holderSigns(this.ctx)) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
+    await sandboxGrantRequest({ attestorUrl: this.baseUrl(), walletClient: this.ctx.walletClient, owner: this.ctx.account?.address }, 'revoke');
   }
 
-  /** Public routing metadata; runtime requests are independently authorized by the attestor. */
   async listDelegationRecords(owner?: Address): Promise<ListedDelegation[]> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
-    const who = owner ?? this.ctx.delegation?.record.owner ?? account.address;
-    if (!isAddress(who)) throw new Error('listDelegations: owner must be an address');
-    const message = `${DELEGATION_LIST_TAG}:${getAddress(who)}:${Math.floor(Date.now() / 1000)}`;
+    const who = owner ?? requestOwner(this.ctx);
+    if (!who || !isAddress(who)) throw new Error('listDelegations: owner must be an address');
+    const message = `${DELEGATION_LIST_TAG}:${this.delegationWire().chainId}:${this.delegationWire().contract}:${getAddress(who)}:${Math.floor(Date.now() / 1000)}`;
     const signature = await walletClient.signMessage({ account, message });
     const res = await fetch(`${this.baseUrl()}/delegations?owner=${getAddress(who)}`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) throw httpRefusal('/delegations', res.status, await res.text().catch(() => ''));
     const body = (await res.json()) as { delegations?: unknown };
     const rows = Array.isArray(body.delegations) ? body.delegations : null;
     if (!rows) throw new Error('/delegations answered no record list');
-    return (rows as Array<Record<string, unknown>>).map((row) => {
-      const record = parseDelegationRecord({
-        owner: row.owner,
-        holder: row.holder,
-        kind: row.kind,
-        agents: row.agents,
-        permissions: row.permissions,
-        expires_at: row.expires_at,
-        issued_at: row.issued_at,
-        id: row.id,
-      });
-      const state = typeof row.state === 'string' ? row.state : '';
-      if (!state) throw new Error('/delegations answered a record with no state');
-      const revokedAt = row.revoked_at;
-      return {
-        record,
-        state,
-        ...(Number.isSafeInteger(revokedAt) && (revokedAt as number) > 0 ? { revokedAt: revokedAt as number } : {}),
-      } satisfies ListedDelegation;
-    });
+    return rows.map((row) => listedDelegationOf(row));
   }
 
-  async revokedDelegationRecords(owner?: Address, since = 0): Promise<Hash[]> {
-    const who = owner ?? this.ctx.delegation?.record.owner ?? this.ctx.account?.address;
+  async registerDelegation(record: DelegationRecord, signature: Hex): Promise<ListedDelegation> {
+    return registerDelegation(this.baseUrl(), record, signature);
+  }
+
+  async revokedDelegationRecords(owner?: Address, since = 0, sealId?: Hash): Promise<RevokedDelegations> {
+    const who = owner ?? requestOwner(this.ctx);
     if (!who) throw new Error('revokedDelegations: pass the owner, or construct the client with a wallet or a login');
     if (!isAddress(who)) throw new Error('revokedDelegations: owner must be an address');
     if (!Number.isSafeInteger(since) || since < 0) throw new Error('revokedDelegations: since must be unix seconds');
-    const res = await fetch(`${this.baseUrl()}/delegations/revoked?owner=${getAddress(who)}&since=${since}`, {
+    if (sealId !== undefined && !/^0x[0-9a-fA-F]{64}$/.test(sealId)) {
+      throw new Error('revokedDelegations: sealId must be a 32-byte 0x id');
+    }
+    const query = `owner=${getAddress(who)}${sealId === undefined ? '' : `&seal=${sealId}`}&since=${since}`;
+    const res = await fetch(`${this.baseUrl()}/delegations/revoked?${query}`, {
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) throw httpRefusal('/delegations/revoked', res.status, await res.text().catch(() => ''));
-    const body = (await res.json()) as { revoked?: unknown };
+    const body = (await res.json()) as { revoked?: unknown; session_cutoff?: unknown; operator_cutoff?: unknown; owner_since?: unknown };
     const rows = Array.isArray(body.revoked) ? body.revoked : null;
     if (!rows) throw new Error('/delegations/revoked answered no id list');
     const ids = rows.map((r) => (typeof r === 'string' ? r : (r as { id?: unknown }).id));
     if (!ids.every((id) => typeof id === 'string' && /^0x[0-9a-fA-F]{64}$/.test(id as string))) {
       throw new Error('/delegations/revoked answered a malformed id');
     }
-    return ids as Hash[];
+    const cutoff = (value: unknown, name: string): number | undefined => {
+      if (value == null) return undefined;
+      const n = Number(value);
+      if (!Number.isSafeInteger(n) || n < 0) throw new Error(`/delegations/revoked answered a malformed ${name}`);
+      return n;
+    };
+    return {
+      ids: ids as Hash[],
+      sessionCutoff: cutoff(body.session_cutoff, 'session_cutoff'),
+      operatorCutoff: cutoff(body.operator_cutoff, 'operator_cutoff'),
+      ...(Object.prototype.hasOwnProperty.call(body, 'owner_since')
+        ? { ownerSince: body.owner_since == null ? null : (cutoff(body.owner_since, 'owner_since') as number) }
+        : {}),
+    };
   }
 
   async revokeDelegation(target?: Hash | StoredLogin): Promise<void> {
@@ -587,14 +575,14 @@ export class AttestorClient {
       owner = getAddress(target.record.owner);
       id = target.record.id;
       const holder = privateKeyToAccount(target.holderKey);
-      signerMessage = `${DELEGATION_REVOKE_TAG}:${owner}:${id}:${ts}`;
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${this.delegationWire().chainId}:${this.delegationWire().contract}:${owner}:${id}:${ts}`;
       signerSignature = await holder.signMessage({ message: signerMessage });
       headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature, ...delegationHeaders(target) };
     } else if (target) {
       const { walletClient, account } = requireWallet(this.ctx);
       owner = getAddress(account.address);
       id = target;
-      signerMessage = `${DELEGATION_REVOKE_TAG}:${owner}:${id}:${ts}`;
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${this.delegationWire().chainId}:${this.delegationWire().contract}:${owner}:${id}:${ts}`;
       signerSignature = await walletClient.signMessage({ account, message: signerMessage });
       headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature };
     } else {
@@ -602,9 +590,9 @@ export class AttestorClient {
       const { walletClient, account } = requireRequestSigner(this.ctx);
       owner = getAddress(this.ctx.delegation.record.owner);
       id = this.ctx.delegation.record.id;
-      signerMessage = `${DELEGATION_REVOKE_TAG}:${owner}:${id}:${ts}`;
+      signerMessage = `${DELEGATION_REVOKE_TAG}:${this.delegationWire().chainId}:${this.delegationWire().contract}:${owner}:${id}:${ts}`;
       signerSignature = await walletClient.signMessage({ account, message: signerMessage });
-      headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature, ...delegationHeaders(this.ctx.delegation) };
+      headers = { 'X-Auth-Message': signerMessage, 'X-Auth-Signature': signerSignature, ...recordHeaders(this.ctx) };
     }
     const res = await fetch(`${this.baseUrl()}/delegations/revoke`, {
       method: 'POST',
@@ -615,17 +603,29 @@ export class AttestorClient {
     if (!res.ok) throw httpRefusal('/delegations/revoke', res.status, await res.text().catch(() => ''));
   }
 
-  async revokeDelegationSessions(): Promise<void> {
+  async revokeDelegationKind(kind: DelegationKind): Promise<void> {
+    if (kind !== 'session' && kind !== 'operator') {
+      throw new Error(`revokeAll kind must be session or operator, got ${JSON.stringify(kind)}`);
+    }
     const { walletClient, account } = requireWallet(this.ctx);
-    const message = `${DELEGATION_REVOKE_SESSIONS_TAG}:${account.address}:${Math.floor(Date.now() / 1000)}`;
+    const message = `${DELEGATION_REVOKE_ALL_TAG}:${this.delegationWire().chainId}:${this.delegationWire().contract}:${account.address}:${kind}:${Math.floor(Date.now() / 1000)}`;
     const signature = await walletClient.signMessage({ account, message });
-    const res = await fetch(`${this.baseUrl()}/delegations/revoke-sessions`, {
+    const res = await fetch(`${this.baseUrl()}/delegations/revoke-all`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'X-Auth-Message': message, 'X-Auth-Signature': signature },
-      body: JSON.stringify({ owner: account.address }),
+      body: JSON.stringify({ owner: account.address, kind }),
       signal: AbortSignal.timeout(10_000),
     });
-    if (!res.ok) throw httpRefusal('/delegations/revoke-sessions', res.status, await res.text().catch(() => ''));
+    if (!res.ok) throw httpRefusal('/delegations/revoke-all', res.status, await res.text().catch(() => ''));
+  }
+
+  private delegationWire(): { chainId: number; contract: Address } {
+    const contract = this.ctx.addresses?.agenticID;
+    const chainId = this.ctx.chain?.id;
+    if (!contract || !isAddress(contract) || !Number.isSafeInteger(chainId) || chainId <= 0) {
+      throw new Error('delegation requests require an AgenticID contract and chain');
+    }
+    return { chainId, contract: (contract.toLowerCase()) as Address };
   }
 
   async getOperator(sealId: `0x${string}`): Promise<OperatorState> {
@@ -633,10 +633,6 @@ export class AttestorClient {
   }
 
   private async fetchOperator(sealId: `0x${string}`, checkpoint = false): Promise<OperatorState> {
-    return (await this.readOperator(sealId, checkpoint)).state;
-  }
-
-  private async readOperator(sealId: `0x${string}`, checkpoint: boolean): Promise<{ state: OperatorState; permissionLists: boolean }> {
     const res = await fetch(`${this.baseUrl()}/operator?seal_id=${encodeURIComponent(sealId)}${checkpoint ? '&checkpoint=true' : ''}`, {
       signal: AbortSignal.timeout(10_000),
     });
@@ -648,93 +644,38 @@ export class AttestorClient {
     const body = await res.json() as {
       owner: Address; operator: Address | null; version: number; allow_recreate: boolean;
       expires_at: number;
-      permissions?: unknown;
       checkpoint?: { number?: unknown; hash?: unknown } | null;
-      grant?: { version?: unknown; signed_message_b64?: unknown; signature?: unknown } | null;
     };
     const anchor = body.checkpoint;
     if (!isAddress(body.owner) || (body.operator !== null && !isAddress(body.operator)) ||
         !Number.isSafeInteger(body.version) || body.version < 0 ||
         !Number.isSafeInteger(body.expires_at) || body.expires_at < 0 ||
         typeof body.allow_recreate !== 'boolean' ||
-        (body.permissions !== undefined && (!Array.isArray(body.permissions) || body.permissions.some((p) => typeof p !== 'string'))) ||
         (anchor != null && (!Number.isSafeInteger(anchor.number) || Number(anchor.number) < 0 ||
           typeof anchor.hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(anchor.hash)))) {
       throw new Error('/operator returned an invalid authorization summary');
     }
-    const permissions: OperatorPermission[] = body.operator === null ? []
-      : Array.isArray(body.permissions) ? (body.permissions as unknown[]).filter(isOperatorPermission)
-        : v1OperatorPermissions(body.allow_recreate);
-    const g = body.grant;
-    const grant: OperatorGrantProof | null = g && Number.isSafeInteger(g.version) && (g.version as number) >= 0 &&
-      typeof g.signed_message_b64 === 'string' && typeof g.signature === 'string' && /^0x[0-9a-fA-F]+$/.test(g.signature)
-      ? { version: g.version as number, signedMessageB64: g.signed_message_b64, signature: g.signature as `0x${string}` }
-      : null;
-    const state: OperatorState = {
+    return {
       sealId, owner: getAddress(body.owner), operator: body.operator === null ? null : getAddress(body.operator),
-      version: body.version, permissions, allowRecreate: body.allow_recreate, expiresAt: body.expires_at,
+      version: body.version, allowRecreate: body.allow_recreate, expiresAt: body.expires_at,
       checkpoint: anchor == null ? null : {
         number: anchor.number as number, hash: anchor.hash as `0x${string}`,
       },
-      grant,
     };
-    return { state, permissionLists: Array.isArray(body.permissions) };
   }
 
-  async verifiedOperator(sealId: `0x${string}`): Promise<{ owner: Address | null; grant: VerifiedOperatorGrant | null }> {
-    const owner = await this.chainOwner(sealId);
-    if (!owner) return { owner: null, grant: null };
-    const state = await this.getOperator(sealId).catch(() => null);
-    if (!state?.grant) return { owner, grant: null };
-    try {
-      const grant = await verifyOperatorGrant(state.grant, {
-        owner, chainId: this.ctx.chain.id, contract: this.ctx.addresses.agenticID, sealId,
-      });
-      return { owner, grant };
-    } catch {
-      return { owner, grant: null };
-    }
-  }
-
-  async chainOwner(sealId: `0x${string}`): Promise<Address | null> {
-    const onChain = await this.onChainAgent(sealId);
-    if (!onChain) return null;
-    try {
-      const owner = (await this.ctx.publicClient.readContract({
-        address: this.ctx.addresses.agenticID,
-        abi: agenticIDAbi,
-        functionName: 'ownerOf',
-        args: [onChain.agentId],
-      })) as Address;
-      return getAddress(owner);
-    } catch (e) {
-      throw new SecretEnvRefusedError('chain_read_failed', `ownerOf failed: ${errMsg(e)}`, { cause: e });
-    }
-  }
-
-  /**
-   * Owner-only. A successful grant update retires the current runtime; provision
-   * again with its controller wallet. Signs an `AgenticID.Operator.v2` grant
-   * whose `permissions` is the explicit list from `opts` (see {@link OperatorOptions}).
-   */
   async setOperator(sealId: `0x${string}`, operator: Address, opts: OperatorOptions = {}): Promise<OperatorState> {
     if (!isAddress(operator) || /^0x0{40}$/i.test(operator)) throw new Error('setOperator: operator must be a nonzero wallet address');
     return this.writeOperator(sealId, getAddress(operator), opts);
   }
 
-  /** Owner-only. Revokes future operations and retires the current runtime (signs `operator: null`, `permissions: []`). */
   async revokeOperator(sealId: `0x${string}`, opts: { baseVersion?: number } = {}): Promise<OperatorState> {
-    return this.writeOperator(sealId, null, { baseVersion: opts.baseVersion });
+    return this.writeOperator(sealId, null, opts);
   }
 
   private async writeOperator(sealId: `0x${string}`, operator: Address | null, opts: OperatorOptions): Promise<OperatorState> {
     const { account, walletClient } = requireWallet(this.ctx);
-    const permissions = operator === null ? [] : grantPermissions(opts);
-    const { state: current, permissionLists } = await this.readOperator(sealId, operator !== null);
-    const allowRecreate = operator === null ? false : v1AllowRecreate(permissions);
-    if (!permissionLists && allowRecreate === null) {
-      throw new Error(`this attestor predates operator permission lists: it takes only start and stop (and recreate), not [${permissions.join(', ')}]; appoint with those, or wait for the attestor upgrade`);
-    }
+    const current = await this.fetchOperator(sealId, operator !== null);
     if (getAddress(account.address) !== current.owner) throw new Error('operator authorization requires the current NFT owner');
     if (operator !== null && !current.checkpoint) {
       throw new Error('operator authorization requires a minted agent and an ownership checkpoint from the attestor');
@@ -745,24 +686,21 @@ export class AttestorClient {
     if (!Number.isSafeInteger(expiry) || expiry < 0 || (expiry !== 0 && expiry <= Math.floor(Date.now() / 1000))) {
       throw new Error('operator expiresAt must be 0 or a future Unix timestamp');
     }
+    if (opts.allowRecreate !== undefined && typeof opts.allowRecreate !== 'boolean') {
+      throw new Error('operator allowRecreate must be a boolean');
+    }
     const contract = this.ctx.addresses?.agenticID;
     const chainId = this.ctx.chain?.id;
     if (!contract || !isAddress(contract) || !Number.isSafeInteger(chainId) || chainId <= 0) {
       throw new Error('operator authorization requires an AgenticID contract and chain');
     }
-    const issuedAt = Math.floor(Date.now() / 1000);
-    const checkpoint = operator === null ? null : current.checkpoint;
-    const canonical = permissionLists
-      ? JSON.stringify({
-        domain: OPERATOR_DOMAIN, chain_id: chainId, contract, seal_id: sealId,
-        owner: account.address, base_version: base, operator, permissions,
-        expires_at: expiry, issued_at: issuedAt, checkpoint,
-      })
-      : JSON.stringify({
-        domain: OPERATOR_DOMAIN_V1, chain_id: chainId, contract, seal_id: sealId,
-        owner: account.address, base_version: base, operator, allow_recreate: allowRecreate,
-        expires_at: expiry, issued_at: issuedAt, checkpoint,
-      });
+    const canonical = JSON.stringify({
+      domain: OPERATOR_DOMAIN, chain_id: chainId, contract, seal_id: sealId,
+      owner: account.address, base_version: base, operator,
+      allow_recreate: operator === null ? false : opts.allowRecreate ?? false,
+      expires_at: expiry, issued_at: Math.floor(Date.now() / 1000),
+      checkpoint: operator === null ? null : current.checkpoint,
+    });
     const signature = await walletClient.signMessage({ account, message: canonical });
     const res = await fetch(`${this.baseUrl()}/operator`, {
       method: 'PUT', headers: { 'content-type': 'application/json' },
@@ -786,8 +724,9 @@ export class AttestorClient {
     return this.getOperator(sealId);
   }
 
-  private async runtimeAuthority(sealId: `0x${string}`): Promise<RuntimeAuthority> {
-    if (this.ctx.delegation && !this.ctx.walletClient) return { owner: this.ctx.delegation.record.owner };
+  private async runtimeAuthority(sealId: `0x${string}`): Promise<{ owner: Address; binding?: RuntimeBinding }> {
+    const holder = this.ctx.delegation;
+    if (holder && holderSigns(this.ctx)) return { owner: holder.record.owner };
     const { account } = requireWallet(this.ctx);
     let state: OperatorState;
     try {
@@ -807,7 +746,7 @@ export class AttestorClient {
     if (!contract || !isAddress(contract) || !Number.isSafeInteger(chainId) || chainId <= 0) {
       throw new Error('operator lifecycle requires an AgenticID contract and chain');
     }
-    return { owner: state.owner, permissions: state.permissions, binding: {
+    return { owner: state.owner, binding: {
       chain_id: chainId, contract, seal_id: sealId, operator_version: state.version,
     } };
   }
@@ -1089,10 +1028,9 @@ export class AttestorClient {
    * wallet prompt shows only ciphertext.
    *
    * Needs no wallet: a read-only client (`attestorUrl`, `addresses`, RPC) is
-   * enough. `owner` is the agent's owner (also when its operator signs the
-   * envelope); the agent's container applies the secret only while that
-   * address is its on-chain owner, so once the agent is minted this checks
-   * `ownerOf` first. It also
+   * enough. `owner` is the address that will sign the envelope; the agent's
+   * container applies the secret only while that address is its on-chain
+   * owner, so once the agent is minted this checks `ownerOf` first. It also
    * requires the attestor to advertise `secret_env_scheme` (a fresh read of
    * `GET /config`) and verifies the agentSeal key as {@link agentSealPubkey}
    * does. Throws {@link SecretEnvRefusedError}; returns the base64 value for
@@ -1242,11 +1180,10 @@ export class AttestorClient {
     provider?: string;
     sealedSecretEnv?: string;
     mode?: SecretEnvMode;
-    owner?: Address;
   }): Promise<Record<string, string>> {
     const env: Record<string, string> = {};
     if (p.apiKey || p.sealedSecretEnv !== undefined) {
-      Object.assign(env, await this.keyEnv(p.apiKey, p.sealedSecretEnv, p.mode ?? 'auto', p.sealId, p.provider, p.image, p.owner));
+      Object.assign(env, await this.keyEnv(p.apiKey, p.sealedSecretEnv, p.mode ?? 'auto', p.sealId, p.provider, p.image));
     }
     return env;
   }
@@ -1269,9 +1206,7 @@ export class AttestorClient {
    *    unless `mode` is `'sealed'`, which throws instead.
    * Once sealing is chosen, every error throws: nothing falls back to clear
    * text after the fact. Every throw is a {@link SecretEnvRefusedError}
-   * raised before anything is signed. A sealed key is bound to `owner`, the
-   * NFT owner (the container applies it only while that address owns the
-   * agent), also when an operator signs the request.
+   * raised before anything is signed.
    */
   private async keyEnv(
     apiKey: string | undefined,
@@ -1280,7 +1215,6 @@ export class AttestorClient {
     sealId?: `0x${string}`,
     provider = '0g-compute',
     image?: string,
-    owner?: Address,
   ): Promise<Record<string, string>> {
     assertSecretEnvMode(mode);
     const boundRoute = await this.credentialRoute(provider, image, sealId);
@@ -1318,7 +1252,7 @@ export class AttestorClient {
     }
     const { account } = requireWallet(this.ctx);
     const pubkey = await this.agentSealPubkey(sealId);
-    return { [SECRET_ENV_VAR]: sealSecretEnv(pubkey, owner ?? account.address, { API_KEY: apiKey }, boundRoute || provider !== '0g-compute' ? provider : undefined, boundRoute?.hash, boundRoute?.registry) };
+    return { [SECRET_ENV_VAR]: sealSecretEnv(pubkey, account.address, { API_KEY: apiKey }, boundRoute || provider !== '0g-compute' ? provider : undefined, boundRoute?.hash, boundRoute?.registry) };
   }
 
   /** Sandbox "create" envelope for deploy (relayed to the provider). */
@@ -1343,16 +1277,14 @@ export class AttestorClient {
    * unconditional recreate (action="create", empty resource_id) that
    * preserves the on-chain identity and replaces only the container —
    * the way to force a fresh boot (e.g. after a new sealed image, or
-   * stuck-state recovery). Each is signed by the owner, or by the appointed
-   * operator holding `stop`, `start` (resume and first provision) or
-   * `recreate` (reset); the attestor + sandbox both re-verify.
+   * stuck-state recovery). All are owner-signed; the attestor + sandbox
+   * both re-verify.
    *
    * `start` and `reset` first read the agent's public deployment row. When
    * the agent has no settings document and is a clone or has provisioned
    * before ({@link needsDefaultSettings}), the boot would come up with no
    * model, so {@link DEFAULT_PERSONA_INFERENCE} is stored as its first
-   * document (one more signature) before the envelope is signed; an operator
-   * does so only with the `settings` permission. That
+   * document (one more owner signature) before the envelope is signed. That
    * write comes after every check that can refuse the call, so a refused
    * call writes nothing; a document that already exists is never replaced.
    * Such an agent cannot be started on another `provider` until its settings
@@ -1381,10 +1313,8 @@ export class AttestorClient {
       /** Run once every check that can refuse has passed, before the first
        *  write or signature (the model key going into the credential set). */
       beforeWrite?: () => Promise<void>;
-      /** Model-key planning, run once the signer's authority is resolved (owner, or operator with its permissions). */
-      prepareModelKey?: (authority: RuntimeAuthority) => Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }>;
-      /** Original facade options: an operator's model key going into the set needs `credentials`, checked before anything is signed. */
-      operatorOptions?: Parameters<typeof assertOperatorKeyOptions>[0];
+      prepareModelKey?: () => Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }>;
+      operatorOptions?: Parameters<typeof assertOperatorComputeOptions>[0];
       /** LEGACY(model-key): the key already sealed to this agent (the value
        *  {@link sealApiKey} returned, e.g. on an integrator's server), in place
        *  of `apiKey`: signed verbatim as `SEAL_SECRET_ENV`, so the key never
@@ -1396,6 +1326,11 @@ export class AttestorClient {
       envelopeTtlSec?: number;
     },
   ): Promise<void> {
+    if (holderSigns(this.ctx)) {
+      requireDelegatedAgent(this.ctx, params.sealId, op);
+      if (op === 'reset') throw new OwnerWalletRequiredError(SANDBOX_CREATE_WALLET_MESSAGE);
+      requireDelegatedPermission(this.ctx, op === 'stop' ? 'stop' : 'start', op);
+    }
     // Resolve identity and deployment once for this call. Never reuse a grant
     // across calls; API and worker still revalidate at their own boundaries.
     const deploymentPurpose = op === 'stop' ? 'resolve the sandbox' : "check the agent's settings";
@@ -1405,24 +1340,23 @@ export class AttestorClient {
         ? this.deploymentRow(params.sealId, deploymentPurpose)
         : Promise.resolve(undefined),
     ]);
+    const operator = !!authority.binding;
+    if (operator) {
+      assertOperatorComputeOptions(params);
+      assertOperatorComputeOptions(params.operatorOptions ?? {});
+    }
+    const keyPlan = operator ? undefined : await params.prepareModelKey?.();
+    const keyInCredentials = keyPlan?.keyInCredentials ?? params.keyInCredentials;
     const sandboxId = params.sandboxId ?? (params.resolveSandbox ? row?.sandbox_id as string | undefined : undefined);
     const ttl = params.envelopeTtlSec ?? 180;
     // `reset`, OR a first-time `start` of a never-provisioned (mint-only)
     // agent: both spin a FRESH container via the `create` envelope. A `start`
     // WITH a sandboxId resumes an existing (stopped) container instead.
     const create = op === 'reset' || (op === 'start' && !sandboxId);
+    if (create && holderSigns(this.ctx)) throw new OwnerWalletRequiredError(SANDBOX_CREATE_WALLET_MESSAGE);
     if (!create && !sandboxId) throw new Error(`${op}: sandboxId is required`);
-    if (authority.binding) {
-      const firstCreate = op === 'start' && create;
-      if (!(firstCreate && permits(authority, 'recreate'))) {
-        requireOperatorPermission(authority, op === 'stop' ? 'stop' : op === 'reset' ? 'recreate' : 'start', op);
-      }
-      assertOperatorKeyOptions(params.operatorOptions ?? {}, authority.permissions ?? []);
-    }
-    const keyPlan = await params.prepareModelKey?.(authority);
-    const keyInCredentials = keyPlan?.keyInCredentials ?? params.keyInCredentials;
     const requestKey = carriesRequestKey(params);
-    if (create && params.provider && params.provider !== '0g-compute' && !requestKey && !keyInCredentials) {
+    if (create && !operator && params.provider && params.provider !== '0g-compute' && !requestKey && !keyInCredentials) {
       throw new SecretEnvRefusedError('invalid_input', `reset/start for ${params.provider} requires its API key`);
     }
     // Every boot a start or reset brings about is served the agent's settings
@@ -1431,7 +1365,10 @@ export class AttestorClient {
     // check below that can refuse runs, before anything is written or signed.
     let seed: { provider: string; model: string } | null = null;
     if (op !== 'stop') {
-      seed = permits(authority, 'settings') ? this.defaultSettingsFor(row!) : null;
+      seed = operator ? null : this.defaultSettingsFor(row!);
+      if (seed && holderLacks(this.ctx, 'settings')) {
+        throw new MissingPermissionError('settings', op, `${op}: agent ${params.sealId} has no settings document; the owner writes its settings first`);
+      }
       if (seed && params.provider && params.provider !== seed.provider) {
         throw new Error(
           `${op}: agent ${params.sealId} has no settings document and could boot with no model; ` +
@@ -1463,14 +1400,15 @@ export class AttestorClient {
                 apiKey: params.apiKey,
                 sealedSecretEnv: params.sealedSecretEnv,
                 mode: params.secretEnv,
-                owner: authority.owner,
               }),
             }
           : {}),
       };
     }
-    await params.beforeWrite?.();
-    await keyPlan?.beforeWrite?.();
+    if (!operator) {
+      await params.beforeWrite?.();
+      await keyPlan?.beforeWrite?.();
+    }
     if (seed) {
       await storeDefaultSettings(
         { setSettings: (sealId, settings, opts) => this.setSettings({ sealId, settings, baseVersion: opts.baseVersion }) },
@@ -1483,7 +1421,7 @@ export class AttestorClient {
     const path = op === 'reset' ? '/reset' : `/${op}`;
     const res = await fetch(`${this.baseUrl()}${path}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...delegationHeaders(this.ctx.delegation) },
+      headers: { 'content-type': 'application/json', ...recordHeaders(this.ctx) },
       // A create names the framework the new container runs, which the
       // attestor records on the agent's row: an agent recorded on a retired
       // framework is converted at this boot (from an attestor before 0.6.0
@@ -1514,31 +1452,32 @@ export class AttestorClient {
    * never been configured — not an error — and `version: 0` is exactly the
    * `baseVersion` such a first write takes.
    *
-   * OWNER-SIGNED, like the write, and against the same LIVE on-chain owner
-   * (or the appointed operator holding the `settings` permission, with the
-   * same message): the document is the owner's, it can name a private
-   * endpoint or a paid model, and it is no more public than the wallet that
-   * authored it. It is therefore NOT on the deployment row and NOT in any
-   * listing — `GET /settings?seal_id=…` with such a signature is the only way
-   * to read it. The message is the write's minus the digest (there is no body), so it
+   * OWNER-SIGNED, like the write, and against the same LIVE on-chain owner:
+   * the document is the owner's, it can name a private endpoint or a paid
+   * model, and it is no more public than the wallet that authored it. It is
+   * therefore NOT on the deployment row and NOT in any listing —
+   * `GET /settings?seal_id=…` with an owner signature is the only way to read
+   * it. The message is the write's minus the digest (there is no body), so it
    * ends at the base version, which a reader sends as 0.
    *
    * Requires a wallet.
    */
   async getSettings(sealId: `0x${string}`): Promise<{ settings: SettingsDoc | null; version: number }> {
+    requireDelegatedAgent(this.ctx, sealId, 'getSettings');
+    requireDelegatedPermission(this.ctx, 'settings', 'getSettings');
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const seal = sealId.toLowerCase() as `0x${string}`;
     const message = settingsAuthMessage(seal, Math.floor(Date.now() / 1000), 0);
     const signature = await walletClient.signMessage({ account, message });
     const res = await fetch(`${this.baseUrl()}/settings?seal_id=${seal}`, {
-      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...delegationHeaders(this.ctx.delegation) },
+      headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
       signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
       if (res.status === 401) {
         throw new Error(
-          `getSettings: rejected (HTTP 401) — ${account.address} is neither agent ${seal}'s current on-chain owner nor its operator holding the settings permission. ${text}`,
+          `getSettings: rejected (HTTP 401) — ${account.address} is not agent ${seal}'s current on-chain owner. ${text}`,
         );
       }
       throw new Error(`getSettings: /settings HTTP ${res.status} ${text}`);
@@ -1547,8 +1486,7 @@ export class AttestorClient {
   }
 
   /**
-   * Write a new settings document (owner-signed, compare-and-swap; the
-   * appointed operator holding `settings` signs the same message).
+   * Write a new settings document (owner-signed, compare-and-swap).
    *
    * The wire contract, exactly:
    *   - body   `{"seal_id": "0x…", "base_version": <n>, "settings": <the document>}`
@@ -1585,6 +1523,8 @@ export class AttestorClient {
     baseVersion: number;
     onWarn?: (warning: string) => void;
   }): Promise<{ version: number }> {
+    requireDelegatedAgent(this.ctx, params.sealId, 'setSettings');
+    requireDelegatedPermission(this.ctx, 'settings', 'setSettings');
     const { walletClient, account } = requireRequestSigner(this.ctx);
     // The container refuses any other level (Go settings.Levels, compared
     // case-insensitively); storing one would only fail the live push and
@@ -1625,7 +1565,7 @@ export class AttestorClient {
         'content-type': 'application/json',
         'X-Auth-Message': message,
         'X-Auth-Signature': signature,
-        ...delegationHeaders(this.ctx.delegation),
+        ...recordHeaders(this.ctx),
       },
       // Hand-assembled so the `settings` member is byte-for-byte the string
       // that was hashed. `JSON.stringify({seal_id, settings})` would re-encode
@@ -1636,7 +1576,7 @@ export class AttestorClient {
       const text = await res.text().catch(() => '');
       if (res.status === 401) {
         throw new Error(
-          `setSettings: rejected (HTTP 401) — ${account.address} is neither agent ${sealId}'s current on-chain owner nor its operator holding the settings permission. ${text}`,
+          `setSettings: rejected (HTTP 401) — ${account.address} is not agent ${sealId}'s current on-chain owner. ${text}`,
         );
       }
       if (res.status === 409) {
@@ -1661,18 +1601,15 @@ export class AttestorClient {
   }
 
   /**
-   * Soft-retry a stuck deployment instead of redeploying — which would orphan
-   * an already-minted identity. The attestor re-runs every failed idempotent
-   * stage (storage upload from persisted ciphertext, mint receipt re-fetch,
-   * setAgentURI, …) against the SAME seal_id.
+   * Soft-retry a stuck deployment (owner-signed) instead of redeploying —
+   * which would orphan an already-minted identity. The attestor re-runs every
+   * failed idempotent stage (storage upload from persisted ciphertext, mint
+   * receipt re-fetch, setAgentURI, …) against the SAME seal_id.
    *
-   * Every retry carries the same signed "create" envelope reset uses
+   * Every retry carries the same owner-signed "create" envelope reset uses
    * (optionally with `sealedImage`); the attestor refuses a retry without
-   * it. The owner signs it, or the appointed operator holding `retry` (with
-   * the binding its reset envelope carries; a retry that recreates an
-   * existing sandbox also needs `recreate`, which the attestor checks). When
-   * the container failed or was stopped, the worker continues past the
-   * idempotent stages into container creation with that envelope; the
+   * it. When the container failed or was stopped, the worker continues past
+   * the idempotent stages into container creation with that envelope; the
    * container takes the model key from the credential set at its boot.
    * LEGACY(model-key): `apiKey` / `sealedSecretEnv` also ride the request.
    */
@@ -1693,22 +1630,17 @@ export class AttestorClient {
     keyInCredentials?: boolean;
     /** As for {@link lifecycle}: run before the first write or signature. */
     beforeWrite?: () => Promise<void>;
-    prepareModelKey?: (authority: RuntimeAuthority) => Promise<{ keyInCredentials: boolean; beforeWrite?: () => Promise<void> }>;
-    operatorOptions?: Parameters<typeof assertOperatorKeyOptions>[0];
     envelopeTtlSec?: number;
   }): Promise<void> {
-    const authority = await this.runtimeAuthority(params.sealId);
-    if (authority.binding) {
-      requireOperatorPermission(authority, 'retry', 'retry');
-      assertOperatorKeyOptions(params.operatorOptions ?? {}, authority.permissions ?? []);
+    if (this.ctx.delegation && !this.ctx.walletClient) {
+      throw new OwnerWalletRequiredError('retry is owner-only: it re-runs the owner-signed deployment stages');
     }
-    const keyPlan = await params.prepareModelKey?.(authority);
-    const keyInCredentials = keyPlan?.keyInCredentials ?? params.keyInCredentials;
     const requestKey = carriesRequestKey(params);
-    if (params.provider && params.provider !== '0g-compute' && !requestKey && !keyInCredentials) {
+    if (params.provider && params.provider !== '0g-compute' && !requestKey && !params.keyInCredentials) {
       throw new SecretEnvRefusedError('invalid_input', `retry for ${params.provider} requires its API key`);
     }
-    const body: Record<string, unknown> = { seal_id: params.sealId, owner: authority.owner };
+    const { account } = requireWallet(this.ctx);
+    const body: Record<string, unknown> = { seal_id: params.sealId, owner: account.address };
     const { image: snapshot } = await this.createTarget(params.sealId, params.sealedImage);
     // LEGACY(model-key): the request copy; a key in the set reaches the
     // container through /provision.
@@ -1720,12 +1652,10 @@ export class AttestorClient {
           apiKey: params.apiKey,
           sealedSecretEnv: params.sealedSecretEnv,
           mode: params.secretEnv,
-          owner: authority.owner,
         })
       : undefined;
     await params.beforeWrite?.();
-    await keyPlan?.beforeWrite?.();
-    body.sandbox_envelope = await this.signEnvelope('create', '', { snapshot, sealed: true, ...(env ? { env } : {}) }, params.envelopeTtlSec ?? 180, authority.binding);
+    body.sandbox_envelope = await this.signEnvelope('create', '', { snapshot, sealed: true, ...(env ? { env } : {}) }, params.envelopeTtlSec ?? 180);
     const res = await fetch(`${this.baseUrl()}/retry`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

@@ -4,7 +4,7 @@
  * internal per-contract clients. Constructed once; passed to each sub-client.
  */
 
-import { getAddress } from 'viem';
+import { getAddress, type Address, type Hash } from 'viem';
 import {
   createPublicClient,
   createWalletClient,
@@ -16,7 +16,7 @@ import {
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { ZERO_G_TESTNET, RPC_URL, type ContractAddresses } from './constants';
-import { parseDelegationRecord, type DelegationRecord } from './Delegations';
+import { delegationHeaders, parseDelegationRecord, type DelegationRecord } from './Delegations';
 
 /** A stored credential set's place in order, and its EIP-712 digest. */
 export interface CredentialMarkRecord {
@@ -207,31 +207,100 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
   };
 }
 
+export const OWNER_WALLET_REQUIRED_MESSAGE =
+  'money and ownership never delegate: this call needs the owner\'s wallet — connect it (account/walletClient), or sign out of the login';
+
+export class MissingPermissionError extends Error {
+  readonly code = 'missing_permission';
+
+  constructor(readonly permission: string, what: string, message: string = `${what}: the delegation record does not list the ${permission} permission`) {
+    super(message);
+    this.name = 'MissingPermissionError';
+  }
+}
+
+export class AgentOutOfScopeError extends Error {
+  readonly code = 'agent_out_of_scope';
+
+  constructor(readonly agent: Hash, what: string) {
+    super(`${what}: agent ${agent} is not among the delegation record's agents`);
+    this.name = 'AgentOutOfScopeError';
+  }
+}
+
+export class OwnerWalletRequiredError extends Error {
+  readonly code = 'owner_wallet_required';
+
+  constructor(message: string = OWNER_WALLET_REQUIRED_MESSAGE) {
+    super(message);
+    this.name = 'OwnerWalletRequiredError';
+  }
+}
+
+export type RequestSigner = 'wallet' | 'holder' | 'none';
+
+export function requestSigner(ctx: Ctx): RequestSigner {
+  if (ctx.walletClient && ctx.account) return 'wallet';
+  return ctx.delegation ? 'holder' : 'none';
+}
+
+export function holderSigns(ctx: Ctx): boolean {
+  return requestSigner(ctx) === 'holder';
+}
+
+export function recordHeaders(ctx: Ctx): Record<string, string> {
+  const { delegation } = ctx;
+  return delegation && holderSigns(ctx) ? delegationHeaders(delegation) : {};
+}
+
+export function holderLacks(ctx: Ctx, permission: string): boolean {
+  const { delegation } = ctx;
+  return !!delegation && holderSigns(ctx) && !delegation.record.permissions.includes(permission);
+}
+
+export function requireDelegatedPermission(ctx: Ctx, permission: string, what: string): void {
+  if (!holderLacks(ctx, permission)) return;
+  throw new MissingPermissionError(permission, what);
+}
+
+export function requireDelegatedAgent(ctx: Ctx, sealId: Hash, what: string): void {
+  const { delegation } = ctx;
+  const agents = delegation && holderSigns(ctx) ? delegation.record.agents : [];
+  if (agents.length === 0 || agents.some((a) => a.toLowerCase() === sealId.toLowerCase())) return;
+  throw new AgentOutOfScopeError(sealId, what);
+}
+
+export function requestOwner(ctx: Ctx): Address | undefined {
+  const { delegation } = ctx;
+  return delegation && holderSigns(ctx) ? delegation.record.owner : ctx.account?.address;
+}
+
+export function requestSignerAddress(ctx: Ctx): Address | undefined {
+  const { delegation } = ctx;
+  return delegation && holderSigns(ctx) ? delegation.account.address : ctx.account?.address;
+}
+
 /** Guard used by write methods. */
 export function requireWallet(ctx: Ctx): { walletClient: WalletClient; account: Account } {
-  if (ctx.walletClient && ctx.account) {
-    return { walletClient: ctx.walletClient, account: ctx.account };
-  }
+  const { walletClient, account } = ctx;
+  if (walletClient && account) return { walletClient, account };
   if (ctx.delegation) {
-    throw new Error(
-      'money and ownership never delegate: this call needs the owner\'s wallet — connect it (account/walletClient), or sign out of the login',
-    );
+    throw new OwnerWalletRequiredError();
   }
   throw new Error('a walletClient + account are required for write operations');
 }
 
 export function requireRequestSigner(ctx: Ctx): { walletClient: WalletClient; account: Account } {
-  if (ctx.walletClient && ctx.account) {
-    return { walletClient: ctx.walletClient, account: ctx.account };
-  }
+  const { walletClient, account } = ctx;
+  if (walletClient && account) return { walletClient, account };
   if (ctx.delegation) {
-    const account = ctx.delegation.account;
-    const walletClient = {
-      signMessage: ({ message }: { message: string }) => account.signMessage!({ message }),
+    const holder = ctx.delegation.account;
+    const holderWallet = {
+      signMessage: ({ message }: { message: string }) => holder.signMessage!({ message }),
       signTypedData: (args: { domain: unknown; types: unknown; primaryType: string; message: unknown }) =>
-        account.signTypedData!(args as Parameters<NonNullable<Account['signTypedData']>>[0]),
+        holder.signTypedData!(args as Parameters<NonNullable<Account['signTypedData']>>[0]),
     } as unknown as WalletClient;
-    return { walletClient, account };
+    return { walletClient: holderWallet, account: holder };
   }
   throw new Error('a walletClient + account (or a delegation login) are required for this request');
 }

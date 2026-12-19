@@ -32,7 +32,7 @@ async function login() {
   });
 }
 
-function mockAttestor() {
+function mockAttestor(revokedRows = []) {
   const seen = [];
   const server = createServer((req, res) => {
     const chunks = [];
@@ -54,6 +54,7 @@ function mockAttestor() {
           delegations: [
             { ...DELEGATION_ROW, kind: 'session', state: 'active' },
             { ...DELEGATION_ROW, kind: 'operator', id: '0x' + 'ee'.repeat(32), state: 'revoked', revoked_at: 1765000000 },
+            ...revokedRows,
           ],
         });
       }
@@ -61,7 +62,7 @@ function mockAttestor() {
       if (req.method === 'GET' && url.pathname === '/delegations/revoked') {
         return json(200, { owner: OWNER.address, revoked: ['0x' + 'ee'.repeat(32)], session_cutoff: now });
       }
-      if (req.method === 'POST' && url.pathname === '/delegations/revoke-sessions') return json(200, { revoked: 2 });
+      if (req.method === 'POST' && url.pathname === '/delegations/revoke-all') return json(200, { revoked: 2 });
       res.writeHead(404).end('{}');
     });
   });
@@ -109,15 +110,15 @@ test('sign out this device: holder-signed revoke of its own record, then the key
   }
 });
 
-test('revoke-sessions is wallet-signed by the owner', async () => {
+test('revokeAll(sessions) is wallet-signed by the owner', async () => {
   const s = await mockAttestor();
   try {
     const ag = agAt(s.port, null);
     const store = memoryLoginStore();
     const session = await login();
     await store.save(session);
-    await signOutEverywhere(store, () => ag.delegations.revokeSessions());
-    const revokeAll = s.seen.find((r) => r.url === '/delegations/revoke-sessions');
+    await signOutEverywhere(store, () => ag.delegations.revokeAll({ kind: 'session' }));
+    const revokeAll = s.seen.find((r) => r.url === '/delegations/revoke-all');
     assert.ok(revokeAll);
     assert.equal(revokeAll.signer, getAddress(OWNER.address));
     assert.equal(revokeAll.record, undefined);
@@ -127,13 +128,13 @@ test('revoke-sessions is wallet-signed by the owner', async () => {
   }
 });
 
-test('revoke-sessions refuses under the login alone: it is the owner wallet that signs', async () => {
+test('revokeAll refuses under the login alone: it is the owner wallet that signs', async () => {
   const s = await mockAttestor();
   try {
     const session = await login();
     const ag = agAt(s.port, session);
-    await assert.rejects(ag.delegations.revokeSessions(), /never delegate/);
-    assert.equal(s.seen.some((r) => r.url === '/delegations/revoke-sessions'), false);
+    await assert.rejects(ag.delegations.revokeAll({ kind: 'session' }), /never delegate/);
+    assert.equal(s.seen.some((r) => r.url === '/delegations/revoke-all'), false);
   } finally {
     s.server.close();
   }
@@ -157,6 +158,36 @@ test('list parses the logins and operators the attestor has seen, with state', a
   }
 });
 
+test('list reads when a record was revoked from RFC3339 text as from a unix integer, and sets nothing for any other value', async () => {
+  const revoked = (id, revoked_at) => ({ ...DELEGATION_ROW, kind: 'operator', id, state: 'revoked', revoked_at });
+  const s = await mockAttestor([
+    revoked('0x' + 'bb'.repeat(32), '2025-12-06T05:46:40Z'),
+    revoked('0x' + 'cc'.repeat(32), '2025-12-06T05:46:40.500Z'),
+    revoked('0x' + 'ce'.repeat(32), '2025-12-06T13:46:40+08:00'),
+    revoked('0x' + 'cf'.repeat(32), 'yesterday'),
+    revoked('0x' + 'cd'.repeat(32), 0),
+    revoked('0x' + 'cb'.repeat(32), -1),
+  ]);
+  try {
+    const listed = await agAt(s.port, await login()).delegations.list();
+    assert.deepEqual(
+      listed.map((d) => [d.record.id, d.revokedAt]),
+      [
+        ['0x' + 'dd'.repeat(32), undefined],
+        ['0x' + 'ee'.repeat(32), 1765000000],
+        ['0x' + 'bb'.repeat(32), 1765000000],
+        ['0x' + 'cc'.repeat(32), 1765000000],
+        ['0x' + 'ce'.repeat(32), 1765000000],
+        ['0x' + 'cf'.repeat(32), undefined],
+        ['0x' + 'cd'.repeat(32), undefined],
+        ['0x' + 'cb'.repeat(32), undefined],
+      ],
+    );
+  } finally {
+    s.server.close();
+  }
+});
+
 test('list under the login is holder-signed and asks for the record owner', async () => {
   const s = await mockAttestor();
   try {
@@ -168,6 +199,24 @@ test('list under the login is holder-signed and asks for the record owner', asyn
     assert.equal(row.url.includes(OWNER.address), true);
   } finally {
     s.server.close();
+  }
+});
+
+test('list refuses a row that lists more than 64 agents or one agent twice as it refuses any other malformed row', async () => {
+  const sealIds = Array.from({ length: 65 }, (_, i) => '0x' + 'cd'.repeat(31) + i.toString(16).padStart(2, '0'));
+  const twice = '0x' + 'ab'.repeat(32);
+  for (const [name, row] of [
+    ['65 distinct agents', { ...DELEGATION_ROW, kind: 'operator', state: 'active', agents: sealIds }],
+    ['one agent listed twice', { ...DELEGATION_ROW, kind: 'operator', state: 'active', agents: [twice, twice] }],
+    ['one agent listed twice in two spellings', { ...DELEGATION_ROW, kind: 'operator', state: 'active', agents: [twice, '0x' + 'AB'.repeat(32)] }],
+    ['an agent id that is not 32-byte hex, for comparison', { ...DELEGATION_ROW, state: 'active', agents: ['0x1234'] }],
+  ]) {
+    const s = await mockAttestor([row]);
+    try {
+      await assert.rejects(agAt(s.port, await login()).delegations.list(), { name: 'Error', message: 'delegation record is not well formed' }, name);
+    } finally {
+      s.server.close();
+    }
   }
 });
 
@@ -188,8 +237,8 @@ test("the shared vectors' in-scope and out-of-scope seal ids decide agent scope"
     id: '0x' + '44'.repeat(32),
   };
   const verdicts = {
-    inScope: checkDelegationRules(base, holder, inScope, agentSeal, owner, 'status', VECTORS.now, () => false),
-    outOfScope: checkDelegationRules(base, holder, outOfScope, agentSeal, owner, 'status', VECTORS.now, () => false),
+    inScope: checkDelegationRules(base, holder, inScope, agentSeal, owner, 0, 'status', VECTORS.now, () => false),
+    outOfScope: checkDelegationRules(base, holder, outOfScope, agentSeal, owner, 0, 'status', VECTORS.now, () => false),
   };
   assert.deepEqual(verdicts.inScope, { allow: true });
   assert.deepEqual(verdicts.outOfScope, { allow: false, refusal: 'agent_out_of_scope' });
@@ -206,7 +255,7 @@ test("the revoked-id list reads /delegations/revoked from the attestor", async (
     assert.ok(row);
     assert.equal(row.url, `/delegations/revoked?owner=${OWNER.address}&since=${since}`);
     assert.equal(row.signer, null, 'the revoked pull is public and unsigned');
-    assert.deepEqual(revoked, ['0x' + 'ee'.repeat(32)]);
+    assert.deepEqual(revoked.ids, ['0x' + 'ee'.repeat(32)]);
   } finally {
     s.server.close();
   }
