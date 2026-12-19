@@ -63,7 +63,8 @@ func reservedPersonalMessage(req evmsign.PersonalSignRequest) bool {
 			return true
 		}
 	}
-	if strings.HasPrefix(strings.TrimLeft(string(msg), " \t\r\n"), "{") {
+	trimmed := strings.TrimLeft(string(msg), " \t\r\n")
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 		return true
 	}
 	return false
