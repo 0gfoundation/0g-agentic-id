@@ -180,12 +180,26 @@ test('a repeated key in the record JSON is refused as malformed, on the wire and
 
 test('two keys that decode to the same string are a repeat, however each is escaped', () => {
   const good = VECTORS.cases[0].record;
-  const escaped = JSON.stringify(good).replace('"permissions"', '"\\u0070ermissions","permissions"');
+  const escaped = JSON.stringify(good).replace('"permissions"', '"\\u0070ermissions":1,"permissions"');
   assert.ok(escaped.includes('\\u0070ermissions'));
-  assert.throws(() => parseDelegationRecordB64(Buffer.from(escaped, 'utf8').toString('base64')), /malformed_record/);
-  const quoted = JSON.stringify(good).replace('"permissions"', '"permiss\\"ions","permissions"');
+  assert.throws(() => parseDelegationRecordB64(Buffer.from(escaped, 'utf8').toString('base64')),
+    /malformed_record: repeated key permissions/, 'an escape-coded repeat is named before JSON.parse');
+  const quoted = JSON.stringify(good).replace('"permissions"', '"permiss\\"ions":1,"permissions"');
   assert.ok(quoted.includes('permiss\\"ions'));
-  assert.throws(() => parseDelegationRecordB64(Buffer.from(quoted, 'utf8').toString('base64')), /malformed_record/);
+  assert.throws(() => parseDelegationRecordB64(Buffer.from(quoted, 'utf8').toString('base64')),
+    /malformed_record: repeated key permissions/, 'a quote-escaped repeat is named');
+});
+
+test('a record with session and escaped strings is accepted', () => {
+  const good = VECTORS.cases[0].record;
+  const raw = JSON.stringify(good)
+    .replace('"kind":"session"', '"kind":"sessio\\u006e"')
+    .replace('"permissions"', '"\\u0070ermissions"')
+    .replace('"status"', '"st\\u0061tus"');
+  const record = parseDelegationRecordB64(Buffer.from(raw, 'utf8').toString('base64'));
+  assert.equal(record.kind, 'session');
+  assert.deepEqual(record.permissions, good.permissions);
+  assert.equal(record.id, good.id);
 });
 
 test('numbers that are not plain decimal integers are malformed before JSON.parse', () => {
