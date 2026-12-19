@@ -254,6 +254,42 @@ fn only_a_json_object_is_a_record() {
 }
 
 #[test]
+fn every_signature_vector_refuses_with_the_pinned_verdict() {
+    let v = vectors();
+    let chain_id = v["domain"]["chain_id"].as_u64().unwrap();
+    let contract = address(v["domain"]["verifying_contract"].as_str().unwrap());
+    let raw = serde_json::to_vec(&v["cases"][0]["record"]).unwrap();
+    let record = DelegationWire::parse_strict(&raw).expect("the pinned record parses");
+    for case in v["signature_refusals"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let text = case["signature"].as_str().unwrap();
+        let expect = case["expect"].as_str().unwrap();
+        match parse_delegation_signature(text) {
+            Err(e) => {
+                assert_eq!(
+                    expect, "malformed_record",
+                    "{name}: the parser refused, the vector pins {expect}: {e}"
+                );
+                assert!(
+                    e.0.contains("the recovery byte"),
+                    "{name}: the refusal must name its own reason, got {e}"
+                );
+            }
+            Ok(signature) => {
+                assert_eq!(
+                    expect, "not_owner_signed",
+                    "{name}: the parser accepted, the vector pins {expect}"
+                );
+                let err = verify_delegation_signature(&record, &signature, chain_id, contract)
+                    .err()
+                    .unwrap_or_else(|| panic!("{name}: the twin signature verified"));
+                assert_eq!(err, DelegationRefusal::NotOwnerSigned, "{name}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
 fn timestamps_beyond_the_safe_integer_bound_are_refused_everywhere() {
     let v = vectors();
     assert_eq!(

@@ -71,8 +71,14 @@ pub(crate) async fn register(
             e.to_string(),
         )
     })?;
-    let signature = hex::decode(req.signature.trim_start_matches("0x"))
-        .map_err(|_| ApiError::bad_request("signature must be hex"))?;
+    let signature =
+        attestor_shared::auth::delegation::parse_delegation_signature(&req.signature).map_err(|e| {
+            ApiError::with_code(
+                axum::http::StatusCode::BAD_REQUEST,
+                "malformed_record",
+                e.to_string(),
+            )
+        })?;
     attestor_shared::auth::delegation::verify_delegation_signature(
         &record,
         &signature,
@@ -229,7 +235,13 @@ async fn signer_of(state: &AppState, msg: &str, sig: &[u8]) -> ApiResult<Address
     state
         .crypto
         .recover_signer(&eip191_digest(msg.as_bytes()), sig)
-        .map_err(|e| ApiError::unauthorized(format!("signature recover failed: {e}")))
+        .map_err(|e| {
+            ApiError::with_code(
+                axum::http::StatusCode::UNAUTHORIZED,
+                "not_owner_signed",
+                format!("signature recover failed: {e}"),
+            )
+        })
 }
 
 fn header_parts(headers: &HeaderMap) -> ApiResult<(String, Vec<u8>)> {
@@ -242,8 +254,14 @@ fn header_parts(headers: &HeaderMap) -> ApiResult<(String, Vec<u8>)> {
         .get("X-Auth-Signature")
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| ApiError::unauthorized("missing X-Auth-Signature"))?;
-    let sig = hex::decode(sig_hex.trim_start_matches("0x"))
-        .map_err(|_| ApiError::bad_request("X-Auth-Signature must be hex"))?;
+    let sig =
+        attestor_shared::auth::delegation::parse_delegation_signature(sig_hex).map_err(|e| {
+            ApiError::with_code(
+                axum::http::StatusCode::BAD_REQUEST,
+                "malformed_record",
+                e.to_string(),
+            )
+        })?;
     Ok((msg, sig))
 }
 
@@ -938,6 +956,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_recovery_byte_outside_27_28_0_1_is_malformed_at_registration() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x27u8; 32],
+        );
+        let sig = delegation_signature(&rec, &owner);
+        let mut v37 = sig.clone();
+        v37[64] = 37;
+        let err = register_one(&state, &rec, &v37)
+            .await
+            .err()
+            .expect("a recovery byte of 37 is no signature");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_high_s_signature_is_not_owner_signed_at_registration() {
+        let delegations = in_memory();
+        let state = state_with_owner(delegations.clone(), owner_fixture());
+        let owner = key_from(&owner_fixture_priv());
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x28u8; 32],
+        );
+        let sig = delegation_signature(&rec, &owner);
+        let n = alloy::primitives::U256::from_str_radix(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+            16,
+        )
+        .unwrap();
+        let mut high = sig.clone();
+        let s = alloy::primitives::U256::from_be_slice(&sig[32..64]);
+        let flipped = n - s;
+        high[32..64].copy_from_slice(&flipped.to_be_bytes::<32>());
+        high[64] = match sig[64] {
+            27 => 28,
+            _ => 27,
+        };
+        let err = register_one(&state, &rec, &high)
+            .await
+            .err()
+            .expect("the n-minus-s twin is not accepted");
+        assert_eq!(err.code, "not_owner_signed", "{}", err.message);
+    }
+
+    #[tokio::test]
     async fn the_owner_registers_a_record_and_the_same_id_answers_the_same_row() {
         let delegations = in_memory();
         let state = state_with_owner(delegations.clone(), owner_fixture());
@@ -1013,6 +1091,111 @@ mod tests {
             "{}",
             err.message
         );
+    }
+
+    #[tokio::test]
+    async fn a_recovery_byte_outside_27_28_0_1_is_malformed_on_the_revoke_path() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x36u8; 32],
+        );
+        let msg = format!(
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
+            owner.address(),
+            rec.id,
+            Utc::now().timestamp()
+        );
+        let mut sig: Vec<u8> = owner
+            .sign_hash_sync(&B256::from(eip191_digest(msg.as_bytes())))
+            .unwrap()
+            .into();
+        sig[64] = 37;
+        let mut headers = signed_headers(&owner, &msg, None);
+        headers.insert(
+            "X-Auth-Signature",
+            format!("0x{}", hex::encode(&sig)).parse().unwrap(),
+        );
+        let err = revoke(
+            State(state.clone()),
+            headers,
+            Json(RevokeRequest {
+                owner: format!("{:#x}", owner.address()),
+                id: format!("{:#x}", rec.id),
+            }),
+        )
+        .await
+        .err()
+        .expect("a recovery byte of 37 is no signature");
+        assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_high_s_signature_is_not_owner_signed_on_the_revoke_path() {
+        let delegations = in_memory();
+        let state = state_with(delegations.clone());
+        let owner = PrivateKeySigner::random();
+        let holder = PrivateKeySigner::random();
+        let rec = record(
+            &owner,
+            &holder,
+            "session",
+            vec!["status".into()],
+            Utc::now().timestamp(),
+            [0x37u8; 32],
+        );
+        let msg = format!(
+            "0GDelegationRevoke:{}:{:#x}:{:#x}:{:#x}:{}",
+            state.cfg.chain_id,
+            state.cfg.agentic_id_addr,
+            owner.address(),
+            rec.id,
+            Utc::now().timestamp()
+        );
+        let sig: Vec<u8> = owner
+            .sign_hash_sync(&B256::from(eip191_digest(msg.as_bytes())))
+            .unwrap()
+            .into();
+        let n = alloy::primitives::U256::from_str_radix(
+            "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+            16,
+        )
+        .unwrap();
+        let s = alloy::primitives::U256::from_be_slice(&sig[32..64]);
+        let mut high = sig.clone();
+        high[32..64].copy_from_slice(&(n - s).to_be_bytes::<32>());
+        high[64] = match sig[64] {
+            27 => 28,
+            _ => 27,
+        };
+        let mut headers = signed_headers(&owner, &msg, None);
+        headers.insert(
+            "X-Auth-Signature",
+            format!("0x{}", hex::encode(&high)).parse().unwrap(),
+        );
+        let err = revoke(
+            State(state.clone()),
+            headers,
+            Json(RevokeRequest {
+                owner: format!("{:#x}", owner.address()),
+                id: format!("{:#x}", rec.id),
+            }),
+        )
+        .await
+        .err()
+        .expect("the n-minus-s twin is not the owner's signature");
+        assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(err.code, "not_owner_signed", "{}", err.message);
     }
 
     #[tokio::test]

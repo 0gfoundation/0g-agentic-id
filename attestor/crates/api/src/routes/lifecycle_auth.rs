@@ -593,6 +593,43 @@ mod tests {
     const OWNER_SIGNED_ARRAY_RECORD: &str = "[\"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A\",\"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7\",\"session\",[],[\"status\",\"session\",\"logs\",\"settings\",\"credentials\",\"merge\",\"start\",\"stop\"],1766369800,1765851400,\"0x1111111111111111111111111111111111111111111111111111111111111101\"]";
     const OWNER_SIGNATURE: &str = "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ad19cd7d6cc2ddca7c555bd4a712b4a9176c6af43b2490eedb1f02e3330e08e88c1b";
 
+    const RECOVERY_BYTE_37_SIGNATURE: &str = "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ad19cd7d6cc2ddca7c555bd4a712b4a9176c6af43b2490eedb1f02e3330e08e88c25";
+    const HIGH_S_SIGNATURE: &str = "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ade63282933d223583aaa42b58ed4b56e74e43e8ab8ab7b160a0cf7b59c22d58b51c";
+
+    #[test]
+    fn a_recovery_byte_outside_27_28_0_1_is_malformed_on_the_header_path() {
+        let err = presented_delegation(&presented_headers(
+            &session_record_json(),
+            RECOVERY_BYTE_37_SIGNATURE,
+        ))
+        .err()
+        .expect("a recovery byte of 37 is no signature");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
+
+    #[test]
+    fn a_high_s_signature_is_parsed_but_not_owner_signed_on_the_header_path() {
+        let presented = presented_delegation(&presented_headers(
+            &session_record_json(),
+            HIGH_S_SIGNATURE,
+        ))
+        .expect("a high-S signature parses; the recovery refuses it")
+        .expect("the record itself parses");
+        assert_eq!(presented.signature.len(), 65);
+        let contract: alloy::primitives::Address =
+            "0x5BB5000000000000000000000000000000000001".parse().unwrap();
+        let err = attestor_shared::auth::delegation::verify_delegation_signature(
+            &presented.record,
+            &presented.signature,
+            16602,
+            contract,
+        )
+        .err()
+        .expect("the low-S rule refuses the n-minus-s twin");
+        assert_eq!(err.as_str(), "not_owner_signed");
+    }
+
     #[test]
     fn an_array_record_with_the_owners_signature_is_malformed_on_the_header_path() {
         let err = presented_delegation(&presented_headers(

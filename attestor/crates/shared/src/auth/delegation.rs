@@ -471,7 +471,13 @@ pub fn parse_delegation_signature(text: &str) -> Result<Vec<u8>, MalformedDelega
             "a delegation signature is \"0x\" followed by 130 hex digits".into(),
         ));
     }
-    hex::decode(hex_digits).map_err(|_| MalformedDelegation("signature must be hex".into()))
+    let bytes = hex::decode(hex_digits).map_err(|_| MalformedDelegation("signature must be hex".into()))?;
+    match bytes[64] {
+        0 | 1 | 27 | 28 => Ok(bytes),
+        v => Err(MalformedDelegation(format!(
+            "the recovery byte is 27, 28, 0 or 1, got {v}"
+        ))),
+    }
 }
 
 pub fn verify_delegation_signature(
