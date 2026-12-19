@@ -13,6 +13,7 @@ async-trait.workspace = true
 futures.workspace = true
 
 serde.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
 
@@ -22,7 +23,7 @@ k256.workspace = true
 elliptic-curve.workspace = true
 generic-array.workspace = true
 typenum.workspace = true
-sha2.workspace = true
+
 hkdf.workspace = true
 sha3.workspace = true
 sha1.workspace = true

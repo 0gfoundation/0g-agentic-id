@@ -595,6 +595,17 @@ where
         Ok(c.ownerOf(agent_id).call().await?._0)
     }
 
+    async fn block_timestamp(&self, block: u64) -> anyhow::Result<i64> {
+        let header = self
+            .provider
+            .get_block_by_number(BlockNumberOrTag::Number(block), false)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("block {block} is not readable"))?
+            .header;
+        i64::try_from(header.timestamp)
+            .map_err(|_| anyhow::anyhow!("block {block} timestamp exceeds range"))
+    }
+
     async fn operator_checkpoint(&self) -> anyhow::Result<OperatorCheckpoint> {
         let block = self
             .provider

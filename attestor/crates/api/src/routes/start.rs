@@ -53,8 +53,9 @@ pub async fn handle(
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(req.sandbox_envelope.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
-    let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
-        .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
+    let canonical: CanonicalSignedMessage =
+        attestor_shared::sandbox::parse_signed_object(&msg_bytes)
+            .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
     let action = canonical.action.as_str();
     if action != "start" && action != "create" {
         return Err(ApiError::bad_request(format!(
@@ -86,9 +87,9 @@ pub async fn handle(
     let principal =
         authorize_runtime_lifecycle(&state, &d, &req.sandbox_envelope, permission, &headers)
             .await?;
-    if action == "start"
-        && super::lifecycle_auth::presented_delegation(&headers)?.is_some()
-    {
+    let delegated = principal.actor != principal.owner
+        && super::lifecycle_auth::presented_delegation(&headers)?.is_some();
+    if action == "start" && delegated {
         check_sandbox_grant(&state, &principal, "start").await?;
     }
     if action == "create" {
@@ -141,10 +142,17 @@ pub async fn handle(
             attestor_shared::auth::status::NOT_RESUMABLE,
         ));
     }
+    let delegation = if delegated {
+        super::lifecycle_auth::presented_delegation(&headers)?
+            .map(|p| (p.record.owner, p.record.id))
+    } else {
+        None
+    };
     let payload = if action == "start" {
         JobPayload::SandboxStart {
             seal_id: req.seal_id,
             sandbox_envelope: req.sandbox_envelope,
+            delegation,
         }
     } else {
         JobPayload::SandboxRecreate {
@@ -269,6 +277,7 @@ mod tests {
         pub(crate) jobs: Arc<InMemoryJobQueue>,
         pub(crate) owner: Address,
         pub(crate) seal_id: SealId,
+        pub(crate) chain: Arc<MockChain>,
     }
 
     pub(crate) fn make_setup() -> Setup {
@@ -325,7 +334,7 @@ mod tests {
             ),
             cfg: test_config(),
             crypto,
-            chain,
+            chain: chain.clone(),
             sandbox: Arc::new(attestor_shared::mocks::MockSandbox),
             deployments: deployments.clone(),
             credentials: attestor_shared::credentials_repo::in_memory(),
@@ -342,6 +351,7 @@ mod tests {
             jobs,
             owner,
             seal_id,
+            chain: chain.clone(),
         }
     }
 
@@ -515,6 +525,34 @@ mod tests {
             assert!(err.message.contains("reset the agent"), "{}", err.message);
             assert!(s.jobs.submitted.lock().unwrap().is_empty());
         }
+    }
+
+
+    #[tokio::test]
+    async fn an_owner_start_reads_the_live_owner_once() {
+        let s = make_setup();
+        s.chain.set_owner_of(s.owner);
+        let now = Utc::now();
+        s.deployments.seed(Deployment {
+            agent_id: Some(alloy::primitives::U256::from(42u64)),
+            ..s.deployments
+                .get(s.seal_id)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        let _ = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(signed_req(s.seal_id, &OWNER_PRIV, "start")),
+        )
+        .await;
+        assert_eq!(
+            s.chain.owner_of_calls(),
+            1,
+            "the owner-signed start reads the live owner exactly once"
+        );
+        let _ = now;
     }
 
     #[tokio::test]
@@ -744,20 +782,18 @@ mod start_grant_tests {
     }
 
     fn swap_sandbox(
-        s: Setup,
+        mut s: Setup,
         sandbox: Arc<ConfigurableSandbox>,
         grantee: Option<String>,
     ) -> Setup {
-        let mut state = s.state.clone();
-        state.sandbox = sandbox;
-        state.sandbox_grantee = grantee;
-        Setup {
-            state,
-            deployments: s.deployments,
-            jobs: s.jobs,
-            owner: s.owner,
-            seal_id: s.seal_id,
-        }
+        let state = {
+            let mut state = s.state.clone();
+            state.sandbox = sandbox;
+            state.sandbox_grantee = grantee;
+            state
+        };
+        s.state = state;
+        s
     }
 
     fn grant_for(owner: alloy::primitives::Address, grantee: alloy::primitives::Address) -> SandboxGrant {
@@ -771,6 +807,67 @@ mod start_grant_tests {
     }
 
     #[tokio::test]
+    async fn a_previous_owner_s_expired_record_is_named_owner_not_live_owner() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let s = swap_sandbox(base, Arc::new(ConfigurableSandbox::new()), None);
+        let previous = key(&[0x31; 32]);
+        let holder = key(&HOLDER_PRIV);
+        let expired = DelegationWire {
+            expires_at: Utc::now().timestamp() - 10,
+            ..record(previous.address(), holder.address())
+        };
+        let headers = delegation_headers(&expired, &previous);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "order-nonce",
+        );
+        req.owner = previous.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a previous owner's expired record is refused");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert!(
+            err.message.contains("owner_not_live_owner"),
+            "the first failing rule in the documented order names the refusal: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owner_start_with_stray_record_headers_answers_as_v0_6_2() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let double = Arc::new(ConfigurableSandbox::new());
+        let s = swap_sandbox(base, double.clone(), Some(admin_hex()));
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .expect("the owner's own envelope ignores the record headers");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let calls = double.calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|c| c.method != "grant_lookup"),
+            "an owner start checks no grant even with record headers present"
+        );
+    }
+
+    #[tokio::test]
     async fn a_session_record_start_without_the_grant_is_409_and_queues_nothing() {
         let base = make_setup();
         seed_boot_authorization(&base, Some(Utc::now().timestamp()));
@@ -779,7 +876,12 @@ mod start_grant_tests {
         let holder = key(&HOLDER_PRIV);
         let rec = record(owner.address(), holder.address());
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "start");
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "grant-test-nonce",
+        );
         req.owner = owner.address();
         let err = handle(
             axum::extract::State(s.state.clone()),
@@ -790,6 +892,7 @@ mod start_grant_tests {
         .err()
         .expect("no grant, no start");
         assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "sandbox_grant_missing", "{}", err.message);
         assert!(
             err.message.starts_with("sandbox_grant_missing: "),
             "{}",
@@ -798,6 +901,341 @@ mod start_grant_tests {
         assert!(err.message.contains(&admin_hex()), "{}", err.message);
         assert!(err.message.contains("start"), "{}", err.message);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    fn timed_record_req(
+        seal_id: attestor_shared::SealId,
+        action: &str,
+        expires_at: i64,
+        nonce: &str,
+    ) -> attestor_shared::LifecycleRequest {
+        let env = attestor_shared::mocks::signed_envelope_full(
+            &HOLDER_PRIV,
+            action,
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            expires_at,
+            nonce,
+        );
+        attestor_shared::LifecycleRequest {
+            seal_id,
+            owner: env.wallet_address,
+            sandbox_envelope: env,
+            framework: None,
+        }
+    }
+
+    async fn granted_record_setup() -> Setup {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let double = Arc::new(ConfigurableSandbox::new());
+        let grantee = AdminSigner::from_priv([0x77; 32]).unwrap().address();
+        double
+            .grants
+            .lock()
+            .unwrap()
+            .insert((s_owner(&base), grantee), grant_for(s_owner(&base), grantee));
+        swap_sandbox(base, double, Some(admin_hex()))
+    }
+
+    #[tokio::test]
+    async fn an_overlong_record_started_envelope_nonce_refuses_before_any_write() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        for length in [200usize, 4096] {
+            let long_nonce = "n".repeat(length);
+            let mut req = timed_record_req(
+                s.seal_id,
+                "start",
+                Utc::now().timestamp() + 120,
+                &long_nonce,
+            );
+            req.owner = owner.address();
+            let err = handle(
+                axum::extract::State(s.state.clone()),
+                headers.clone(),
+                Json(req),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("a {length}-character nonce is refused"));
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{length}");
+            assert!(
+                s.state
+                    .delegations
+                    .remember_envelope_nonce(&long_nonce)
+                    .await
+                    .unwrap(),
+                "{length}: the refused envelope leaves no nonce row"
+            );
+            assert!(
+                s.state
+                    .delegations
+                    .get(rec.owner, rec.id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{length}: the refused record is not stored"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_signed_start_with_a_129_character_nonce_is_refused() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let long_nonce = "n".repeat(129);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            &long_nonce,
+        );
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("an envelope nonce longer than 128 characters is refused");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_record_signed_start_outside_the_five_minute_window_is_refused() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 600,
+            "nonce-1",
+        );
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a record-signed envelope is refused beyond five minutes");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_record_signed_start_without_a_nonce_is_refused() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(s.seal_id, "start", Utc::now().timestamp() + 100, "");
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a record-signed envelope carries a nonce like the v1 operator path");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_record_signed_start_envelope_is_refused() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 100,
+            "nonce-replay",
+        );
+        req.owner = owner.address();
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers.clone(),
+            Json(req.clone()),
+        )
+        .await
+        .expect("the first submission is accepted");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .err()
+            .expect("the same envelope cannot be replayed");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    async fn fill_row_cap(state: &crate::state::AppState, owner: alloy::primitives::Address, rows: u32) {
+        let now = Utc::now().timestamp();
+        for n in 0..rows {
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            attestor_shared::auth::delegation_store::DelegationRepo::record_seen(
+                state.delegations.as_ref(),
+                &DelegationWire {
+                    owner,
+                    holder: alloy::primitives::Address::repeat_byte(2),
+                    kind: "session".into(),
+                    agents: vec![],
+                    permissions: SESSION_PRESET.iter().map(|p| p.to_string()).collect(),
+                    expires_at: now + 86_400,
+                    issued_at: now,
+                    id: alloy::primitives::B256::from(id),
+                },
+                &[1u8; 65],
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn at_the_row_cap_an_unstored_record_start_is_429_and_queues_nothing() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        fill_row_cap(&s.state, owner.address(), 500).await;
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "cap-unstored-nonce",
+        );
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a record that cannot be stored must not authorize a start");
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code, "too_many_records");
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+        assert!(
+            s.state
+                .delegations
+                .remember_envelope_nonce("cap-unstored-nonce")
+                .await
+                .unwrap(),
+            "a 429 start leaves no nonce row"
+        );
+    }
+
+    #[tokio::test]
+    async fn at_the_row_cap_a_stored_record_start_is_202() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        fill_row_cap(&s.state, owner.address(), 499).await;
+        let rec = record(owner.address(), holder.address());
+        attestor_shared::auth::delegation_store::DelegationRepo::record_seen(
+            s.state.delegations.as_ref(),
+            &rec,
+            &[1u8; 65],
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "cap-stored-nonce",
+        );
+        req.owner = owner.address();
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .expect("a record already stored honors its authority at the cap");
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    fn owner_start_req(s: &Setup, nonce: &str) -> attestor_shared::LifecycleRequest {
+        let env = attestor_shared::mocks::signed_envelope_full(
+            &OWNER_PRIV,
+            "start",
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            Utc::now().timestamp() + 120,
+            nonce,
+        );
+        attestor_shared::LifecycleRequest {
+            seal_id: s.seal_id,
+            owner: env.wallet_address,
+            sandbox_envelope: env,
+            framework: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_owner_start_ignores_every_record_header_rule() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let s = swap_sandbox(
+            base,
+            Arc::new(ConfigurableSandbox::new()),
+            Some(admin_hex()),
+        );
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let mut malformed = delegation_headers(&rec, &owner);
+        let mut unsigned = malformed.clone();
+        unsigned.remove("X-Delegation-Signature");
+        malformed.insert(
+            "X-Delegation-Record",
+            "not-base64!!!".parse().unwrap(),
+        );
+        for (headers, nonce) in [
+            (malformed, "grant-test-nonce"),
+            (unsigned, "grant-test-nonce"),
+        ] {
+            let (status, _) = handle(
+                axum::extract::State(s.state.clone()),
+                headers,
+                Json(owner_start_req(&s, nonce)),
+            )
+            .await
+            .expect("the owner's own envelope ignores the record headers");
+            assert_eq!(status, StatusCode::ACCEPTED);
+        }
+        let headers = delegation_headers(&rec, &owner);
+        let long_nonce = "n".repeat(200);
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(owner_start_req(&s, &long_nonce)),
+        )
+        .await
+        .expect("the owner's own envelope ignores the record envelope nonce rule");
+        assert_eq!(status, StatusCode::ACCEPTED);
     }
 
     #[tokio::test]
@@ -816,7 +1254,12 @@ mod start_grant_tests {
         let holder = key(&HOLDER_PRIV);
         let rec = record(owner.address(), holder.address());
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "start");
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "grant-test-nonce",
+        );
         req.owner = owner.address();
         let (status, _) = handle(
             axum::extract::State(s.state.clone()),
@@ -826,7 +1269,16 @@ mod start_grant_tests {
         .await
         .expect("the grant covers the start");
         assert_eq!(status, StatusCode::ACCEPTED);
-        assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
+        let submitted = s.jobs.submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 1);
+        match &submitted[0] {
+            JobPayload::SandboxStart { delegation, .. } => assert_eq!(
+                *delegation,
+                Some((rec.owner, rec.id)),
+                "the queued start job re-checks the record that authorized it by owner and id"
+            ),
+            other => panic!("expected SandboxStart, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -840,7 +1292,12 @@ mod start_grant_tests {
         let holder = key(&HOLDER_PRIV);
         let rec = record(owner.address(), holder.address());
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "start");
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "grant-test-nonce",
+        );
         req.owner = owner.address();
         let err = handle(
             axum::extract::State(s.state.clone()),
@@ -853,6 +1310,177 @@ mod start_grant_tests {
         assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(err.message.contains("sandbox grant check unavailable"), "{}", err.message);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    struct EpochlessCreds {
+        inner: std::sync::Arc<dyn attestor_shared::credentials_repo::CredentialRepo>,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::credentials_repo::CredentialRepo for EpochlessCreds {
+        async fn get(
+            &self,
+            seal_id: attestor_shared::SealId,
+        ) -> anyhow::Result<Option<attestor_shared::credentials_repo::StoredCredentials>> {
+            self.inner.get(seal_id).await
+        }
+        async fn put(
+            &self,
+            seal_id: attestor_shared::SealId,
+            owner: alloy::primitives::Address,
+            owner_epoch: i64,
+            base_version: i64,
+            document: serde_json::Value,
+            writebacks: serde_json::Value,
+        ) -> anyhow::Result<Option<i64>> {
+            self.inner
+                .put(seal_id, owner, owner_epoch, base_version, document, writebacks)
+                .await
+        }
+        async fn put_writeback(
+            &self,
+            seal_id: attestor_shared::SealId,
+            name: &str,
+            set_version: i64,
+            writeback: serde_json::Value,
+        ) -> anyhow::Result<bool> {
+            self.inner
+                .put_writeback(seal_id, name, set_version, writeback)
+                .await
+        }
+        async fn pending_counts(
+            &self,
+            seals: &[attestor_shared::SealId],
+        ) -> anyhow::Result<Vec<attestor_shared::credentials_repo::PendingCount>> {
+            self.inner.pending_counts(seals).await
+        }
+        async fn set_pending(
+            &self,
+            seal_id: attestor_shared::SealId,
+            pending: i32,
+        ) -> anyhow::Result<()> {
+            self.inner.set_pending(seal_id, pending).await
+        }
+        async fn claim_notification(
+            &self,
+            seal_id: attestor_shared::SealId,
+            cooldown_secs: i64,
+        ) -> anyhow::Result<Option<i32>> {
+            self.inner.claim_notification(seal_id, cooldown_secs).await
+        }
+        async fn notify_address(
+            &self,
+            owner: alloy::primitives::Address,
+        ) -> anyhow::Result<Option<String>> {
+            self.inner.notify_address(owner).await
+        }
+        async fn set_notify_address(
+            &self,
+            owner: alloy::primitives::Address,
+            email: Option<&str>,
+        ) -> anyhow::Result<()> {
+            self.inner.set_notify_address(owner, email).await
+        }
+        async fn all_sets(
+            &self,
+        ) -> anyhow::Result<Vec<(
+            attestor_shared::SealId,
+            attestor_shared::credentials_repo::StoredCredentials,
+        )>> {
+            self.inner.all_sets().await
+        }
+        async fn claim_reminder(
+            &self,
+            seal_id: attestor_shared::SealId,
+            name: &str,
+            version: i64,
+            expires_at: i64,
+        ) -> anyhow::Result<bool> {
+            self.inner
+                .claim_reminder(seal_id, name, version, expires_at)
+                .await
+        }
+        async fn claim_release_notice(
+            &self,
+            owner: alloy::primitives::Address,
+            version: &str,
+            kind: &str,
+        ) -> anyhow::Result<bool> {
+            self.inner.claim_release_notice(owner, version, kind).await
+        }
+        async fn unclaim_release_notice(
+            &self,
+            owner: alloy::primitives::Address,
+            version: &str,
+            kind: &str,
+        ) -> anyhow::Result<()> {
+            self.inner.unclaim_release_notice(owner, version, kind).await
+        }
+        async fn clear(&self, seal_id: attestor_shared::SealId) -> anyhow::Result<()> {
+            self.inner.clear(seal_id).await
+        }
+        async fn epoch(&self, seal_id: attestor_shared::SealId) -> anyhow::Result<i64> {
+            self.inner.epoch(seal_id).await
+        }
+        async fn set_epoch(
+            &self,
+            seal_id: attestor_shared::SealId,
+            epoch: i64,
+        ) -> anyhow::Result<()> {
+            self.inner.set_epoch(seal_id, epoch).await
+        }
+        async fn advance_ownership_epoch(
+            &self,
+            seal_id: attestor_shared::SealId,
+            epoch: i64,
+            epoch_time: i64,
+        ) -> anyhow::Result<bool> {
+            self.inner
+                .advance_ownership_epoch(seal_id, epoch, epoch_time)
+                .await
+        }
+        async fn epoch_time(
+            &self,
+            _seal_id: attestor_shared::SealId,
+        ) -> anyhow::Result<Option<i64>> {
+            anyhow::bail!("epoch_time must not be read without a presented record")
+        }
+        async fn pending_epoch_times(&self) -> anyhow::Result<Vec<(attestor_shared::SealId, i64)>> {
+            Ok(Vec::new())
+        }
+        async fn set_epoch_time(
+            &self,
+            seal_id: attestor_shared::SealId,
+            epoch: i64,
+            epoch_time: i64,
+        ) -> anyhow::Result<()> {
+            self.inner.set_epoch_time(seal_id, epoch, epoch_time).await
+        }
+        async fn current_boot_id(
+            &self,
+            seal_id: attestor_shared::SealId,
+        ) -> anyhow::Result<Option<alloy::primitives::B256>> {
+            self.inner.current_boot_id(seal_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_v1_owner_start_reads_no_owner_since() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let s = swap_sandbox(base, Arc::new(ConfigurableSandbox::new()), Some(admin_hex()));
+        let mut state = s.state.clone();
+        state.credentials = std::sync::Arc::new(EpochlessCreds {
+            inner: s.state.credentials.clone(),
+        });
+        let (status, _) = handle(
+            axum::extract::State(state.clone()),
+            HeaderMap::new(),
+            Json(signed_req(s.seal_id, &OWNER_PRIV, "start")),
+        )
+        .await
+        .expect("a v1 owner start gains no new database read");
+        assert_eq!(status, StatusCode::ACCEPTED);
     }
 
     #[tokio::test]

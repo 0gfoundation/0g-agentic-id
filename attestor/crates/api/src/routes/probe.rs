@@ -336,6 +336,7 @@ mod tests {
         async fn relay_grant(
             &self,
             _envelope: &SandboxEnvelope,
+            _body: Option<&str>,
             _revoke: bool,
         ) -> anyhow::Result<(u16, String)> {
             unreachable!("probe never relays grants")

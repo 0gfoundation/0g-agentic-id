@@ -76,6 +76,9 @@ pub trait ChainClient: Send + Sync {
         anyhow::bail!("historical operator ownership is not implemented")
     }
 
+    async fn block_timestamp(&self, _block: u64) -> anyhow::Result<i64> {
+        anyhow::bail!("block timestamps are not implemented")
+    }
     async fn is_valid_framework_hash(&self, hash: ImageHash) -> anyhow::Result<bool>;
     async fn is_trusted_attestor(&self, addr: Address) -> anyhow::Result<bool>;
 
@@ -345,6 +348,7 @@ pub trait SandboxClient: Send + Sync {
     async fn relay_grant(
         &self,
         envelope: &SandboxEnvelope,
+        body: Option<&str>,
         revoke: bool,
     ) -> anyhow::Result<(u16, String)>;
 
@@ -362,12 +366,6 @@ pub trait DeploymentRepo: Send + Sync {
         _seal_id: SealId,
     ) -> anyhow::Result<Option<crate::auth::operator::OperatorGrant>> {
         Ok(None)
-    }
-
-    async fn list_operator_grants(
-        &self,
-    ) -> anyhow::Result<Vec<(SealId, crate::auth::operator::OperatorGrant)>> {
-        Ok(Vec::new())
     }
 
     async fn observe_operator_transfer(&self, _agent: AgentId, _block: u64) -> anyhow::Result<()> {

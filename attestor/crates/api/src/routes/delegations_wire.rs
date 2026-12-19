@@ -1,6 +1,6 @@
 use crate::routes::delegations::{
-    freeze_now, list, revoke, revoke_sessions, revoked, OwnerParams, RevokeRequest,
-    RevokeSessionsRequest, RevokedParams,
+    freeze_now, list, register, revoke, revoke_all, revoked, OwnerParams, RegisterRequest,
+    RevokeAllRequest, RevokeRequest, RevokedParams,
 };
 use crate::state::AppState;
 use alloy::primitives::{Address, B256};
@@ -12,6 +12,7 @@ use attestor_shared::mocks::{
     MockChain, MockSandbox,
 };
 use attestor_shared::{Config, Deployment, SealId, StageStatus};
+use alloy::signers::local::PrivateKeySigner;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::Json;
@@ -85,6 +86,18 @@ fn state_with_vectors_domain(
     delegations: Arc<dyn attestor_shared::auth::delegation_store::DelegationRepo>,
     vectors: &serde_json::Value,
 ) -> AppState {
+    state_with(
+        delegations,
+        vectors,
+        Arc::new(InMemoryDeploymentRepo::new()),
+    )
+}
+
+fn state_with(
+    delegations: Arc<dyn attestor_shared::auth::delegation_store::DelegationRepo>,
+    vectors: &serde_json::Value,
+    repo: Arc<InMemoryDeploymentRepo>,
+) -> AppState {
     let now = Utc::now();
     let mut cfg = config_stub();
     cfg.chain_id = vectors["domain"]["chain_id"]
@@ -95,11 +108,44 @@ fn state_with_vectors_domain(
         .expect("vector contract")
         .parse()
         .expect("vector contract address");
-    let repo = Arc::new(InMemoryDeploymentRepo::new());
+    let vector_owner: Address = vectors["keys"]["owner"]
+        .as_str()
+        .expect("vector owner address")
+        .parse()
+        .expect("vector owner address parses");
     repo.seed(Deployment {
         seal_id: SealId::repeat_byte(1),
         agent_seal_addr: Address::repeat_byte(3),
         owner: Address::repeat_byte(9),
+        agent_id: None,
+        agent_uri: String::new(),
+        agent_card: serde_json::Value::Object(Default::default()),
+        i_data: Vec::new(),
+        framework: None,
+        clone_params: None,
+        phase: attestor_shared::DeploymentPhase::Deploying,
+        storage_stage: StageStatus::NotStarted,
+        mint_stage: StageStatus::NotStarted,
+        container_stage: StageStatus::NotStarted,
+        sandbox_id: None,
+        provisioned_at: None,
+        container_record: None,
+        provision_deadline: None,
+        last_provision_error: None,
+        last_provision_error_at: None,
+        container_status: None,
+        settings: None,
+        settings_last_good: None,
+        settings_version: 0,
+        settings_confirmed_version: 0,
+        settings_attempts: 0,
+        created_at: now,
+        updated_at: now,
+    });
+    repo.seed(Deployment {
+        seal_id: SealId::repeat_byte(4),
+        agent_seal_addr: Address::repeat_byte(3),
+        owner: vector_owner,
         agent_id: None,
         agent_uri: String::new(),
         agent_card: serde_json::Value::Object(Default::default()),
@@ -277,6 +323,122 @@ async fn the_owner_lists_with_the_pinned_wire_request() {
 }
 
 #[tokio::test]
+async fn the_owner_registers_with_the_pinned_wire_request() {
+    let v = vectors();
+    let _frozen = FrozenNow::at(&v);
+    let delegations = in_memory();
+    let repo = Arc::new(InMemoryDeploymentRepo::new());
+    let vector_owner: Address = v["keys"]["owner"]
+        .as_str()
+        .expect("vector owner address")
+        .parse()
+        .expect("vector owner address parses");
+    let repo = Arc::new(InMemoryDeploymentRepo::new());
+    let now = Utc::now();
+    repo.seed(Deployment {
+        seal_id: SealId::repeat_byte(7),
+        agent_seal_addr: Address::repeat_byte(3),
+        owner: vector_owner,
+        agent_id: None,
+        agent_uri: String::new(),
+        agent_card: serde_json::Value::Object(Default::default()),
+        i_data: Vec::new(),
+        framework: None,
+        clone_params: None,
+        phase: attestor_shared::DeploymentPhase::Deploying,
+        storage_stage: StageStatus::NotStarted,
+        mint_stage: StageStatus::NotStarted,
+        container_stage: StageStatus::NotStarted,
+        sandbox_id: None,
+        provisioned_at: None,
+        container_record: None,
+        provision_deadline: None,
+        last_provision_error: None,
+        last_provision_error_at: None,
+        container_status: None,
+        settings: None,
+        settings_last_good: None,
+        settings_version: 0,
+        settings_confirmed_version: 0,
+        settings_attempts: 0,
+        created_at: now,
+        updated_at: now,
+    });
+    let state = state_with(delegations.clone(), &v, repo);
+    let r = route(&v, "register");
+    let body: RegisterRequest =
+        serde_json::from_value(r["body"].clone()).expect("pinned register body");
+    let actual = register(State(state), HeaderMap::new(), Json(body))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(
+        actual, r["response"],
+        "POST /delegations drifted from the pinned response"
+    );
+    let again = serde_json::from_value::<RegisterRequest>(r["body"].clone()).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("x-auth-message"),
+        HeaderValue::from_static("0GDelegations:16602:0x5bb5000000000000000000000000000000000001:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:1765855000"),
+    );
+    let err = register(
+        State(state_with_vectors_domain(delegations.clone(), &v)),
+        headers,
+        Json(again),
+    )
+    .await
+    .err()
+    .expect("registration never carries auth headers");
+    assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn the_pinned_no_deployment_refusal_matches_the_register_entry() {
+    let v = vectors();
+    let delegations = in_memory();
+    let state = state_with_vectors_domain(delegations, &v);
+    let r = route(&v, "register");
+    let pinned = &r["refusals"]
+        .as_array()
+        .expect("the register entry pins its refusals")[0];
+    let owner = PrivateKeySigner::random();
+    let holder = PrivateKeySigner::random();
+    let record = DelegationWire {
+        owner: owner.address(),
+        holder: holder.address(),
+        kind: "session".into(),
+        agents: vec![],
+        permissions: vec!["status".into()],
+        expires_at: Utc::now().timestamp() + 86_400,
+        issued_at: Utc::now().timestamp(),
+        id: B256::repeat_byte(0x56),
+    };
+    let err = register(State(state), HeaderMap::new(), Json(RegisterRequest {
+        record: serde_json::value::RawValue::from_string(serde_json::to_string(&record).unwrap())
+            .unwrap(),
+        signature: format!("0x{}", hex::encode(delegation_sig(&record, &owner, &v))),
+    }))
+    .await
+    .err()
+    .expect("an owner with no deployment registers nothing");
+    assert_eq!(err.status, axum::http::StatusCode::from_u16(pinned["status"].as_u64().unwrap() as u16).unwrap());
+    assert_eq!(err.code, pinned["body"]["error"]["code"].as_str().unwrap());
+    assert_eq!(err.message, pinned["body"]["error"]["message"].as_str().unwrap());
+}
+
+fn delegation_sig(record: &DelegationWire, owner: &PrivateKeySigner, v: &serde_json::Value) -> Vec<u8> {
+    use alloy::signers::SignerSync;
+    let digest = record
+        .signing_hash(
+            v["domain"]["chain_id"].as_u64().unwrap(),
+            v["domain"]["verifying_contract"].as_str().unwrap().parse().unwrap(),
+        )
+        .unwrap();
+    owner.sign_hash_sync(&digest).unwrap().into()
+}
+
+#[tokio::test]
 async fn the_owner_revokes_with_the_pinned_wire_request() {
     let v = vectors();
     let _frozen = FrozenNow::at(&v);
@@ -310,9 +472,14 @@ async fn the_holder_revokes_its_own_record_with_the_pinned_wire_request() {
         .0;
     assert_eq!(actual, r["response"]);
     let id: B256 = serde_json::from_value(r["body"]["id"].clone()).unwrap();
+    let record_owner: Address = r["body"]["owner"]
+        .as_str()
+        .expect("pinned revoke body owner")
+        .parse()
+        .expect("pinned revoke body owner parses");
     assert!(
         delegations
-            .get(id)
+            .get(record_owner, id)
             .await
             .unwrap()
             .expect("revoked row")
@@ -322,34 +489,34 @@ async fn the_holder_revokes_its_own_record_with_the_pinned_wire_request() {
 }
 
 #[tokio::test]
-async fn sign_out_everywhere_once_with_the_pinned_wire_request_then_refuses_the_replay() {
+async fn revoke_all_once_with_the_pinned_wire_request_then_refuses_the_replay() {
     let v = vectors();
     let _frozen = FrozenNow::at(&v);
     let delegations = in_memory();
     let state = state_with_vectors_domain(delegations.clone(), &v);
-    let r = route(&v, "revoke_sessions");
-    let body: RevokeSessionsRequest =
-        serde_json::from_value(r["body"].clone()).expect("pinned revoke-sessions body");
-    let actual = revoke_sessions(
+    let r = route(&v, "revoke_all");
+    let body: RevokeAllRequest =
+        serde_json::from_value(r["body"].clone()).expect("pinned revoke-all body");
+    let actual = revoke_all(
         State(state.clone()),
         headers_of(r),
-        Json(serde_json::from_value::<RevokeSessionsRequest>(r["body"].clone()).unwrap()),
+        Json(serde_json::from_value::<RevokeAllRequest>(r["body"].clone()).unwrap()),
     )
     .await
     .unwrap()
     .0;
     assert_eq!(actual, r["response"]);
-    let err = revoke_sessions(
+    let err = revoke_all(
         State(state.clone()),
         headers_of(r),
-        Json(serde_json::from_value::<RevokeSessionsRequest>(r["body"].clone()).unwrap()),
+        Json(serde_json::from_value::<RevokeAllRequest>(r["body"].clone()).unwrap()),
     )
     .await
     .err()
     .expect("the pinned request replays to a refusal");
     assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
     let restarted = state_with_vectors_domain(delegations.clone(), &v);
-    let err = revoke_sessions(State(restarted), headers_of(r), Json(body))
+    let err = revoke_all(State(restarted), headers_of(r), Json(body))
         .await
         .err()
         .expect("the watermark survives a restart");
@@ -372,11 +539,11 @@ async fn revoked_is_public_with_the_pinned_wire_request() {
     )
     .await
     .unwrap();
-    let sessions_r = route(&v, "revoke_sessions");
-    revoke_sessions(
+    let sessions_r = route(&v, "revoke_all");
+    revoke_all(
         State(state.clone()),
         headers_of(sessions_r),
-        Json(serde_json::from_value::<RevokeSessionsRequest>(sessions_r["body"].clone()).unwrap()),
+        Json(serde_json::from_value::<RevokeAllRequest>(sessions_r["body"].clone()).unwrap()),
     )
     .await
     .unwrap();
@@ -386,10 +553,50 @@ async fn revoked_is_public_with_the_pinned_wire_request() {
         Query(RevokedParams {
             owner: query_of(r, "owner"),
             since: query_of(r, "since"),
+            seal: None,
         }),
     )
     .await
     .unwrap()
     .0;
     assert_eq!(actual, r["response"]);
+}
+
+#[test]
+fn the_pinned_wire_signatures_are_made_with_the_vector_keys() {
+    use alloy::primitives::keccak256;
+    use alloy::signers::local::PrivateKeySigner;
+    use alloy::signers::SignerSync;
+    use attestor_shared::sandbox::eip191_digest;
+    fn role_key(label: &str, role: &str, v: &serde_json::Value) -> PrivateKeySigner {
+        let key = PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(
+            keccak256(label.as_bytes()).0,
+        ))
+        .unwrap();
+        assert_eq!(
+            format!("{:#x}", key.address()),
+            v["keys"][role].as_str().unwrap().to_ascii_lowercase(),
+            "the vector {role} key is keccak256 of its role label"
+        );
+        key
+    }
+    let v = vectors();
+    let owner = role_key("AgentDNA delegation owner test key", "owner", &v);
+    let holder = role_key("AgentDNA delegation holder test key", "holder", &v);
+    for r in v["wire"]["routes"].as_array().unwrap() {
+        let Some(msg) = r["headers"]["X-Auth-Message"].as_str() else {
+            continue;
+        };
+        let key = if r["name"] == "revoke_holder" { &holder } else { &owner };
+        let sig: Vec<u8> = key
+            .sign_hash_sync(&alloy::primitives::B256::from(eip191_digest(msg.as_bytes())))
+            .unwrap()
+            .into();
+        assert_eq!(
+            r["headers"]["X-Auth-Signature"].as_str().unwrap(),
+            format!("0x{}", hex::encode(&sig)),
+            "the pinned signature of {} is made with the vector keys",
+            r["name"]
+        );
+    }
 }

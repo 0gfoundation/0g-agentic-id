@@ -169,7 +169,10 @@ impl SandboxEnvelope {
         }
         let bytes =
             base64::engine::general_purpose::STANDARD.decode(self.signed_message_b64.as_bytes())?;
-        Ok(serde_json::from_slice::<Signed>(&bytes)?.expires_at)
+        Ok(
+            crate::sandbox::parse_signed_object::<Signed>(&bytes)?
+                .expires_at,
+        )
     }
 }
 
@@ -779,10 +782,12 @@ mod tests {
             JobPayload::SandboxStart {
                 seal_id: seal,
                 sandbox_envelope: envelope("x"),
+            delegation: None,
             },
             JobPayload::SandboxStop {
                 seal_id: seal,
                 sandbox_envelope: envelope("x"),
+            delegation: None,
             },
             JobPayload::SandboxRecreate {
                 seal_id: seal,
@@ -972,6 +977,7 @@ mod tests {
                 JobPayload::SandboxStart {
                     seal_id: seal,
                     sandbox_envelope: env.clone(),
+                delegation: None,
                 },
                 Some(1_800_000_000),
             ),
@@ -979,6 +985,7 @@ mod tests {
                 JobPayload::SandboxStop {
                     seal_id: seal,
                     sandbox_envelope: env.clone(),
+                delegation: None,
                 },
                 Some(1_800_000_000),
             ),
@@ -1026,6 +1033,7 @@ mod tests {
         assert!(JobPayload::SandboxStop {
             seal_id: seal,
             sandbox_envelope: unreadable,
+        delegation: None,
         }
         .expires_at()
         .is_err());
@@ -1420,8 +1428,7 @@ pub struct ProvisionResponse {
     /// ECIES-encrypted `{"token":"<64 lowercase hex>"}`: the opaque per-boot
     /// status token. The attestor stores only its SHA-256.
     pub encrypted_status_binding: Bytes,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operator_grant: Option<crate::auth::operator::SignedOperatorGrant>,
+    pub owner_since: Option<i64>,
 }
 
 // ── /status ─────────────────────────────────────────────────────────────
@@ -1697,6 +1704,8 @@ pub enum JobPayload {
     SandboxStart {
         seal_id: SealId,
         sandbox_envelope: SandboxEnvelope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegation: Option<(Address, B256)>,
     },
     /// Stop a running sandbox. Worker calls
     /// `SandboxClient::stop(seal_id, envelope)` which relays to
@@ -1704,6 +1713,8 @@ pub enum JobPayload {
     SandboxStop {
         seal_id: SealId,
         sandbox_envelope: SandboxEnvelope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegation: Option<(Address, B256)>,
     },
     /// Recreate the sandbox from scratch — used to recover an
     /// `inactive` agent whose previous sandbox never completed

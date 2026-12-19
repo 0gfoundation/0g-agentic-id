@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use k256::ecdsa::{signature::hazmat::PrehashSigner, RecoveryId, Signature, SigningKey};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// Build a validly EIP-191-signed sandbox lifecycle envelope for tests,
@@ -48,14 +48,52 @@ pub fn signed_envelope_with_payload(
     resource_id: &str,
     payload: serde_json::Value,
 ) -> SandboxEnvelope {
+    signed_envelope_full(
+        priv_bytes,
+        action,
+        resource_id,
+        payload,
+        9_999_999_999,
+        "00000000000000000000000000000000",
+    )
+}
+
+pub fn signed_envelope_raw_bytes(
+    priv_bytes: &[u8; 32],
+    msg_bytes: &[u8],
+) -> SandboxEnvelope {
+    let sk = SigningKey::from_bytes(priv_bytes.into()).expect("valid signing key");
+    let encoded = sk.verifying_key().to_encoded_point(false);
+    let addr = Address::from_slice(&keccak256(&encoded.as_bytes()[1..])[12..]);
+    let digest = crate::sandbox::eip191_digest(msg_bytes);
+    let (sig, rec_id): (Signature, RecoveryId) = sk.sign_prehash(&digest).expect("sign prehash");
+    let mut sig_65 = [0u8; 65];
+    sig_65[..64].copy_from_slice(&sig.to_bytes());
+    sig_65[64] = Into::<u8>::into(rec_id) + 27;
+    SandboxEnvelope {
+        wallet_address: addr,
+        signed_message_b64: base64::engine::general_purpose::STANDARD.encode(msg_bytes),
+        wallet_signature: Bytes::from(sig_65.to_vec()),
+    }
+}
+
+pub fn signed_envelope_full(
+    priv_bytes: &[u8; 32],
+    action: &str,
+    resource_id: &str,
+    payload: serde_json::Value,
+    expires_at: i64,
+    nonce: &str,
+) -> SandboxEnvelope {
     let sk = SigningKey::from_bytes(priv_bytes.into()).expect("valid signing key");
     let encoded = sk.verifying_key().to_encoded_point(false);
     let addr = Address::from_slice(&keccak256(&encoded.as_bytes()[1..])[12..]);
 
     let canonical = CanonicalSignedMessage {
         action: action.into(),
-        expires_at: 9_999_999_999,
-        nonce: "00000000000000000000000000000000".into(),
+        body_sha256: None,
+        expires_at,
+        nonce: nonce.into(),
         payload,
         provider: None,
         resource_id: resource_id.into(),
@@ -224,6 +262,7 @@ pub struct MockChain {
     operator_continuity_rejection: Mutex<Option<crate::traits::OperatorContinuityRejection>>,
     operator_transfers: Mutex<HashMap<AgentId, Vec<u64>>>,
     operator_checkpoint: Mutex<crate::auth::operator::OperatorCheckpoint>,
+    block_timestamps: Mutex<HashMap<u64, i64>>,
     checkpoint_hashes: Mutex<HashMap<u64, B256>>,
     checkpoint_owner: Mutex<Option<Option<Address>>>,
     operator_checkpoint_failure: AtomicBool,
@@ -240,6 +279,9 @@ pub struct MockChain {
     /// Address returned by `owner_of` (for any agent_id). Defaults to ZERO;
     /// set via `set_owner_of` to exercise the lifecycle owner gate in tests.
     owner: Mutex<Address>,
+    owner_of_failure: AtomicBool,
+    owner_of_calls: AtomicUsize,
+    block_timestamp_calls: AtomicUsize,
     /// On-chain iData + sealed keys returned by `intelligent_datas_of` /
     /// `sealed_keys_of` (for any agent_id). Seed via `seed_idata` to exercise
     /// clone reading the authoritative chain state.
@@ -335,6 +377,7 @@ impl MockChain {
                 number: 1,
                 hash: B256::repeat_byte(1),
             }),
+            block_timestamps: Mutex::new(HashMap::new()),
             checkpoint_hashes: Mutex::new(HashMap::from([(1, B256::repeat_byte(1))])),
             checkpoint_owner: Mutex::new(None),
             operator_checkpoint_failure: AtomicBool::new(false),
@@ -349,6 +392,9 @@ impl MockChain {
             tx_to_receipt: Mutex::new(HashMap::new()),
             tx_counter: AtomicU64::new(1),
             owner: Mutex::new(Address::ZERO),
+            owner_of_failure: AtomicBool::new(false),
+            owner_of_calls: AtomicUsize::new(0),
+            block_timestamp_calls: AtomicUsize::new(0),
             idata: Mutex::new(Vec::new()),
             sealed_keys: Mutex::new(Vec::new()),
             authorizer: Mutex::new(Address::ZERO),
@@ -394,8 +440,24 @@ impl MockChain {
     }
 
     /// Set the address `owner_of` returns (test-only).
+    pub fn set_owner_of_failure(&self, failing: bool) {
+        self.owner_of_failure.store(failing, Ordering::SeqCst);
+    }
+
+    pub fn owner_of_calls(&self) -> usize {
+        self.owner_of_calls.load(Ordering::SeqCst)
+    }
+
+    pub fn block_timestamp_calls(&self) -> usize {
+        self.block_timestamp_calls.load(Ordering::SeqCst)
+    }
+
     pub fn set_owner_of(&self, addr: Address) {
         *self.owner.lock().unwrap() = addr;
+    }
+
+    pub fn set_block_timestamp(&self, block: u64, ts: i64) {
+        self.block_timestamps.lock().unwrap().insert(block, ts);
     }
 
     /// Seed the authorizer `clone_authorizer_of` returns (test-only; 0 =
@@ -433,6 +495,15 @@ impl Default for MockChain {
 
 #[async_trait]
 impl ChainClient for MockChain {
+    async fn block_timestamp(&self, block: u64) -> anyhow::Result<i64> {
+        self.block_timestamp_calls.fetch_add(1, Ordering::SeqCst);
+        self.block_timestamps
+            .lock()
+            .unwrap()
+            .get(&block)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("block {block} timestamp is not stubbed"))
+    }
     async fn tapp_app_owner(&self, _registry: Address, _app_id: &str) -> anyhow::Result<Address> {
         anyhow::ensure!(
             !self.tapp_owner_failure.load(Ordering::SeqCst),
@@ -488,6 +559,11 @@ impl ChainClient for MockChain {
     }
 
     async fn owner_of(&self, _agent_id: AgentId) -> anyhow::Result<Address> {
+        self.owner_of_calls.fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(
+            !self.owner_of_failure.load(Ordering::SeqCst),
+            "owner_of unavailable"
+        );
         Ok(*self.owner.lock().unwrap())
     }
 
@@ -807,6 +883,7 @@ pub fn signed_envelope_with_provider(
 
     let canonical = CanonicalSignedMessage {
         action: action.into(),
+        body_sha256: None,
         expires_at: 9_999_999_999,
         nonce: "00000000000000000000000000000000".into(),
         payload: serde_json::Value::Object(Default::default()),
@@ -826,6 +903,16 @@ pub fn signed_envelope_with_provider(
         signed_message_b64: base64::engine::general_purpose::STANDARD.encode(&msg_bytes),
         wallet_signature: Bytes::from(sig_65.to_vec()),
     }
+}
+
+pub fn sandbox_action_matches(action: &str, method: &str, path_and_query: &str) -> bool {
+    let Some((signed_method, target)) = action.split_once(':') else {
+        return false;
+    };
+    if signed_method != method {
+        return false;
+    }
+    target == path_and_query
 }
 
 // ── SandboxClient mock ──────────────────────────────────────────────────
@@ -898,6 +985,7 @@ impl SandboxClient for MockSandbox {
     async fn relay_grant(
         &self,
         _envelope: &SandboxEnvelope,
+        _body: Option<&str>,
         _revoke: bool,
     ) -> anyhow::Result<(u16, String)> {
         Ok((200, "{}".to_string()))
@@ -924,7 +1012,7 @@ pub struct ConfigurableSandbox {
     pub calls: Mutex<Vec<SandboxCall>>,
     pub grants: Mutex<HashMap<(Address, Address), crate::sandbox::SandboxGrant>>,
     pub grant_lookup_fails: AtomicBool,
-    pub relayed_grants: Mutex<Vec<(SandboxEnvelope, bool)>>,
+    pub relayed_grants: Mutex<Vec<(SandboxEnvelope, Option<String>, bool)>>,
     pub relay_grant_response: Mutex<(u16, String)>,
     pub app_start_calls: AtomicU64,
     pub app_stop_calls: AtomicU64,
@@ -1180,15 +1268,43 @@ impl SandboxClient for ConfigurableSandbox {
     async fn relay_grant(
         &self,
         envelope: &SandboxEnvelope,
+        body: Option<&str>,
         revoke: bool,
     ) -> anyhow::Result<(u16, String)> {
+        let msg_bytes = base64::engine::general_purpose::STANDARD
+            .decode(envelope.signed_message_b64.as_bytes())
+            .expect("relay canonical base64");
+        let canonical: crate::sandbox::CanonicalSignedMessage =
+            serde_json::from_slice(&msg_bytes).expect("relay canonical json");
+        let path = if revoke {
+            format!("/api/grants/{}", canonical.resource_id)
+        } else {
+            "/api/grants".to_string()
+        };
+        let method = if revoke { "DELETE" } else { "POST" };
+        anyhow::ensure!(
+            sandbox_action_matches(&canonical.action, method, &path),
+            "the signed action must be {method}:{path}"
+        );
+        let body_bytes = body.unwrap_or_default().as_bytes();
+        anyhow::ensure!(
+            canonical
+                .body_sha256
+                .as_deref()
+                .is_some_and(|signed| crate::sandbox::sha256_hex_matches(signed, body_bytes)),
+            "the signed body hash must be the request body's"
+        );
         self.record(
             if revoke { "relay_revoke" } else { "relay_grant" },
             Some(envelope.clone()),
             false,
             None,
         );
-        self.relayed_grants.lock().unwrap().push((envelope.clone(), revoke));
+        self.relayed_grants.lock().unwrap().push((
+            envelope.clone(),
+            body.map(str::to_string),
+            revoke,
+        ));
         Ok(self.relay_grant_response.lock().unwrap().clone())
     }
 
@@ -2015,18 +2131,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         seal: SealId,
     ) -> anyhow::Result<Option<crate::auth::operator::OperatorGrant>> {
         Ok(self.operator_grants.lock().unwrap().get(&seal).cloned())
-    }
-
-    async fn list_operator_grants(
-        &self,
-    ) -> anyhow::Result<Vec<(SealId, crate::auth::operator::OperatorGrant)>> {
-        Ok(self
-            .operator_grants
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(seal, grant)| (*seal, grant.clone()))
-            .collect())
     }
 
     async fn observe_operator_transfer(&self, agent: AgentId, block: u64) -> anyhow::Result<()> {

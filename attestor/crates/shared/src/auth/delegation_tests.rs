@@ -42,6 +42,14 @@ fn constants_match_the_vectors_and_the_shared_table() {
         table["delegations"]["session_preset"],
         serde_json::json!(preset)
     );
+    let operator_allowed: Vec<String> = OPERATOR_ALLOWED
+        .iter()
+        .map(|p| p.as_str().into())
+        .collect();
+    assert_eq!(
+        table["delegations"]["operator_allowed"],
+        serde_json::json!(operator_allowed)
+    );
     assert_eq!(
         table["delegations"]["session_max_duration_seconds"],
         SESSION_MAX_SECONDS
@@ -134,6 +142,7 @@ fn every_vector_case_answers_with_the_pinned_verdict() {
         let agent_seal_id = SealId::from_str(case["agent_seal_id"].as_str().unwrap()).unwrap();
         let agent_seal = address(case["agent_seal"].as_str().unwrap());
         let live_owner = address(case["live_owner"].as_str().unwrap());
+        let owner_since = case["owner_since"].as_i64().unwrap_or(0);
         let now = case["now"].as_i64().unwrap();
         let permission = case["permission"].as_str().unwrap();
         let revoked: Vec<String> = case["revoked"]
@@ -151,6 +160,7 @@ fn every_vector_case_answers_with_the_pinned_verdict() {
             agent_seal_id,
             agent_seal,
             live_owner,
+            owner_since,
             permission,
             now,
             |id| revoked.contains(&format!("{id:#x}")),
@@ -190,12 +200,135 @@ fn parse_refuses_malformed_records() {
         assert!(DelegationWire::parse_strict(&bad).is_err(), "{bad:?}");
     }
     for case in v["malformed_records"].as_array().unwrap() {
-        let raw = serde_json::to_vec(&case["record"]).unwrap();
+        let name = case["name"].as_str().unwrap();
+        let raw = match (
+            case["raw"].as_str(),
+            case["raw_hex"].as_str(),
+            case["pad_spaces"].as_u64(),
+        ) {
+            (Some(raw), _, _) => raw.as_bytes().to_vec(),
+            (None, Some(hex), _) => hex::decode(hex).expect("raw_hex is hex"),
+            (None, None, Some(pad)) => {
+                let record = serde_json::to_vec(&case["record"]).unwrap();
+                let mut raw = b"{".to_vec();
+                raw.extend(std::iter::repeat_n(b' ', pad as usize));
+                raw.extend_from_slice(&record[1..]);
+                raw
+            }
+            _ => {
+                if let Some(header) = case["header"].as_str() {
+                    use base64::Engine as _;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(header.as_bytes())
+                        .err()
+                        .unwrap_or_else(|| panic!("{name}: the header decoded as canonical base64"));
+                    continue;
+                }
+                serde_json::to_vec(&case["record"]).unwrap()
+            }
+        };
+        let err = DelegationWire::parse_strict(&raw)
+            .err()
+            .unwrap_or_else(|| panic!("{name}: accepted {raw:?}"));
+        let names_the_reason = match name {
+            "agent_id_without_0x" => err.0.contains("bytes of hex"),
+            "owner_without_0x" => err.0.contains("bytes of hex"),
+            "unknown_field" => err.0.contains("unknown field"),
+            "negative_expires_at" => err.0.contains("invalid timestamps"),
+            "timestamps_beyond_the_safe_integer_bound" => {
+                err.0.contains("invalid timestamps") || err.0.contains("expected i64")
+            }
+            "sixty_five_agents" => err.0.contains("at most 64"),
+            "agent_listed_twice" => err.0.contains("listed more than once"),
+            "agents_key_missing" => err.0.contains("missing field `agents`"),
+            "agents_key_repeated" => err.0.contains("appears more than once"),
+            "expires_at_decimal" => err.0.contains("expected i64"),
+            "expires_at_exponent" => err.0.contains("expected i64"),
+            "expires_at_negative_zero" => err.0.contains("expected i64"),
+            "issued_at_negative_zero" => err.0.contains("expected i64"),
+            "record_as_array" => err.0.contains("a record is a JSON object"),
+            "permission_null" => err.0.contains("invalid type: null"),
+            "kind_lone_surrogate" => err.0.contains("hex escape"),
+            "kind_invalid_utf8" => err.0.contains("invalid unicode"),
+            "record_over_8kib" => err.0.contains("8 KiB"),
+            "record_base64_trailing_bits" => err.0.contains("base64"),
+            other => panic!("{other}: the test does not name this vector's reason"),
+        };
         assert!(
-            DelegationWire::parse_strict(&raw).is_err(),
-            "{}: accepted {raw:?}",
-            case["name"]
+            names_the_reason,
+            "{name}: the refusal must name its own reason, got {err}"
         );
+    }
+}
+
+#[test]
+fn only_a_json_object_is_a_record() {
+    let v = vectors();
+    let case = v["malformed_records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "record_as_array")
+        .expect("the record_as_array vector");
+    let raw = case["raw"].as_str().unwrap().as_bytes();
+    let err = DelegationWire::parse_strict(raw).err().unwrap_or_else(|| {
+        panic!("the array record reaches the struct through visit_seq: {raw:?}")
+    });
+    assert!(
+        err.0.contains("a record is a JSON object"),
+        "record_as_array: the refusal must name its own reason, got {err}"
+    );
+}
+
+#[test]
+fn every_signed_object_vector_refuses_a_non_object_canonical() {
+    let v = vectors();
+    for case in v["signed_objects"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let raw = case["raw"].as_str().unwrap().as_bytes();
+        let err = crate::sandbox::parse_signed_object::<serde_json::Value>(raw)
+            .err()
+            .unwrap_or_else(|| panic!("{name}: a signed canonical reached serde as a non-object"));
+        assert!(
+            err.to_string().contains("JSON object"),
+            "{name}: the refusal must name its own reason, got {err}"
+        );
+    }
+}
+
+#[test]
+fn every_signature_vector_refuses_with_the_pinned_verdict() {
+    let v = vectors();
+    let chain_id = v["domain"]["chain_id"].as_u64().unwrap();
+    let contract = address(v["domain"]["verifying_contract"].as_str().unwrap());
+    let raw = serde_json::to_vec(&v["cases"][0]["record"]).unwrap();
+    let record = DelegationWire::parse_strict(&raw).expect("the pinned record parses");
+    for case in v["signature_refusals"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let text = case["signature"].as_str().unwrap();
+        let expect = case["expect"].as_str().unwrap();
+        match parse_delegation_signature(text) {
+            Err(e) => {
+                assert_eq!(
+                    expect, "malformed_record",
+                    "{name}: the parser refused, the vector pins {expect}: {e}"
+                );
+                assert!(
+                    e.0.contains("the recovery byte"),
+                    "{name}: the refusal must name its own reason, got {e}"
+                );
+            }
+            Ok(signature) => {
+                assert_eq!(
+                    expect, "not_owner_signed",
+                    "{name}: the parser accepted, the vector pins {expect}"
+                );
+                let err = verify_delegation_signature(&record, &signature, chain_id, contract)
+                    .err()
+                    .unwrap_or_else(|| panic!("{name}: the twin signature verified"));
+                assert_eq!(err, DelegationRefusal::NotOwnerSigned, "{name}: {err}");
+            }
+        }
     }
 }
 
@@ -217,6 +350,7 @@ fn timestamps_beyond_the_safe_integer_bound_are_refused_everywhere() {
         SealId::repeat_byte(1),
         Address::ZERO,
         record.owner,
+        0,
         "status",
         1_000,
         |_| false,
@@ -273,6 +407,7 @@ fn the_check_is_split_into_signature_and_rules() {
             SealId::from_str(allow["agent_seal_id"].as_str().unwrap()).unwrap(),
             address(allow["agent_seal"].as_str().unwrap()),
             address(allow["live_owner"].as_str().unwrap()),
+            0,
             allow["permission"].as_str().unwrap(),
             allow["now"].as_i64().unwrap(),
             |_| false,
@@ -282,99 +417,127 @@ fn the_check_is_split_into_signature_and_rules() {
 }
 
 #[test]
-fn a_converted_grant_is_verified_by_the_grant_code_and_goes_through_the_rules() {
-    let v = vectors();
-    let g = &v["operator_v2_grant"];
-    let b64 = g["signed_message_b64"].as_str().unwrap();
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .expect("base64");
-    let signature = hex::decode(g["signature"].as_str().unwrap().trim_start_matches("0x"))
-        .expect("signature hex");
-    let chain_id = g["chain_id"].as_u64().unwrap();
-    let contract = address(g["contract"].as_str().unwrap());
-    let seal_id = SealId::from_str(g["seal_id"].as_str().unwrap()).unwrap();
-    let expected = &g["expected_record"];
-    let owner = address(expected["owner"].as_str().unwrap());
-    let crypto = crate::crypto::RealCrypto::new_for_test([7u8; 32]);
-    let directive = super::super::operator::verify_operator_directive(
-        b64, &signature, owner, chain_id, contract, seal_id, &crypto,
-    )
-    .expect("the 0.6.3 grant code accepts the pinned grant");
-    let record = from_operator_directive(&directive, &bytes).expect("conversion");
-    for name in ["check", "check_missing"] {
-        let case = &g[name];
-        let verdict = check_delegation_rules(
-            &record,
-            address(case["signer"].as_str().unwrap()),
-            seal_id,
-            address(case["agent_seal"].as_str().unwrap()),
-            address(case["live_owner"].as_str().unwrap()),
-            case["permission"].as_str().unwrap(),
-            case["now"].as_i64().unwrap(),
-            |id| {
-                case["revoked"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|r| r.as_str().map(|s| s.to_lowercase()) == Some(format!("{id:#x}")))
-            },
+fn permission_names_and_the_route_table_equal_the_shared_table() {
+    let table: Value = serde_json::from_str(&std::fs::read_to_string(TABLE_PATH).expect("shared table"))
+        .expect("shared table is JSON");
+    let rust: Vec<String> = Permission::ALL.iter().map(|p| p.as_str().into()).collect();
+    let names = |value: &Value| -> Vec<String> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(rust, names(&table["permissions"]), "names and order");
+    for p in Permission::ALL {
+        assert_eq!(Permission::from_name(p.as_str()), Some(p));
+    }
+    let pinned: std::collections::BTreeMap<String, String> = table["attestor_routes"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+        .collect();
+    let rust_routes: std::collections::BTreeMap<String, String> = route::TABLE
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.as_str().to_string()))
+        .collect();
+    for (name, permission) in &rust_routes {
+        assert_eq!(
+            pinned.get(name),
+            Some(permission),
+            "the attestor serves {name} with the table's permission"
         );
-        let expect = case["expect"].as_str().unwrap();
-        match verdict {
-            Ok(()) => assert_eq!(expect, "allow", "{name}"),
-            Err(r) => assert_eq!(r.as_str(), expect, "{name}"),
-        }
+    }
+    for (_, name) in table["sealed_tags"].as_object().unwrap().iter() {
+        assert!(Permission::from_name(name.as_str().unwrap()).is_some(), "{name}");
+    }
+    let signatures = table["sealed_signatures"].as_object().unwrap();
+    assert_eq!(signatures["CredentialSet"].as_str().unwrap(), "owner");
+    assert_eq!(signatures["Approval"].as_str().unwrap(), "credentials");
+    for owner_only in names(&table["owner_only"]) {
+        assert!(
+            !rust_routes.contains_key(owner_only.as_str()),
+            "{owner_only} must stay owner-only"
+        );
+    }
+    for not_a_permission in ["transfer", "clone", "operator", "notify", "all", "*", "Start"] {
+        assert_eq!(Permission::from_name(not_a_permission), None);
     }
 }
 
 #[test]
-fn a_stored_operator_grant_v2_reads_as_an_operator_record() {
+fn the_parser_refuses_a_flooded_agent_list_without_reading_it() {
     let v = vectors();
-    let g = &v["operator_v2_grant"];
-    let b64 = g["signed_message_b64"].as_str().unwrap();
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .expect("base64");
-    let directive = super::super::operator::parse_operator_directive(&bytes).expect("directive");
-    let record = from_operator_directive(&directive, &bytes).expect("conversion");
-    let expected = &g["expected_record"];
-    assert_eq!(record.owner, address(expected["owner"].as_str().unwrap()));
-    assert_eq!(record.holder, address(expected["holder"].as_str().unwrap()));
-    assert_eq!(record.kind, expected["kind"].as_str().unwrap());
-    assert_eq!(record.agents, vec![expected["agents"][0].as_str().unwrap()]);
-    assert_eq!(
-        record.permissions,
-        expected["permissions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|p| p.as_str().unwrap().to_string())
-            .collect::<Vec<_>>()
+    let mut record = v["cases"][0]["record"].clone();
+    record["kind"] = serde_json::json!("operator");
+    record["permissions"] = serde_json::json!(["status"]);
+    record["expires_at"] = serde_json::json!(0);
+    let agent = |i: usize| {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&(i as u32).to_be_bytes());
+        format!("{:#x}", B256::from(bytes))
+    };
+    for poisoned_at in [None, Some(10usize)] {
+        let mut flooded: Vec<String> = (0..30_000).map(agent).collect();
+        if let Some(at) = poisoned_at {
+            flooded[at] = "not-hex".into();
+        }
+        record["agents"] = serde_json::json!(flooded);
+        let raw = serde_json::to_vec(&record).unwrap();
+        let started = std::time::Instant::now();
+        let err = DelegationWire::parse_strict(&raw)
+            .err()
+            .expect("a 30,000-agent record is refused");
+        assert!(
+            err.0.contains("8 KiB") || err.0.contains("at most 64"),
+            "the record is refused before any entry is read: {err}"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "refusing 30,000 agents took {elapsed:?}"
+        );
+    }
+    let mut sixty_four: Vec<String> = (0..64).map(agent).collect();
+    sixty_four[63] = sixty_four[0].clone();
+    record["agents"] = serde_json::json!(sixty_four);
+    let err = DelegationWire::parse_strict(&serde_json::to_vec(&record).unwrap())
+        .err()
+        .expect("a repeated agent is refused");
+    assert!(
+        err.to_string().contains("more than once"),
+        "{err}"
     );
-    assert_eq!(record.expires_at, expected["expires_at"].as_i64().unwrap());
-    assert_eq!(record.issued_at, expected["issued_at"].as_i64().unwrap());
+}
+
+#[test]
+fn recreate_and_retry_are_not_permission_names() {
+    use crate::auth::delegation::Permission;
+    assert!(Permission::from_name("recreate").is_none());
+    assert!(Permission::from_name("retry").is_none());
+    let record = crate::auth::delegation::DelegationWire {
+        owner: alloy::primitives::Address::repeat_byte(1),
+        holder: alloy::primitives::Address::repeat_byte(2),
+        kind: crate::auth::delegation::KIND_OPERATOR.into(),
+        agents: vec![format!("{:#x}", alloy::primitives::B256::repeat_byte(3))],
+        permissions: vec!["recreate".into()],
+        expires_at: 0,
+        issued_at: 1,
+        id: alloy::primitives::B256::repeat_byte(0x71),
+    };
+    let refusal = crate::auth::delegation::check_delegation_record_rules(
+        &record,
+        alloy::primitives::Address::repeat_byte(2),
+        "start",
+        10,
+    )
+    .err()
+    .expect("a record naming recreate carries no permission at all");
     assert_eq!(
-        format!("{:#x}", record.id),
-        expected["id"].as_str().unwrap().to_lowercase()
+        refusal.as_str(),
+        "unknown_permission",
+        "provisioning is never delegated: {refusal}"
     );
-    assert_eq!(record.id, keccak256(bytes));
-    let chain_id = g["chain_id"].as_u64().unwrap();
-    let contract = address(g["contract"].as_str().unwrap());
-    record
-        .signing_hash(chain_id, contract)
-        .expect("the converted record is signable");
-    let v1 = serde_json::json!({
-        "domain": super::super::operator::OPERATOR_DOMAIN_V1,
-        "chain_id": 1, "contract": format!("{:#x}", Address::ZERO),
-        "seal_id": format!("{:#x}", SealId::repeat_byte(1)),
-        "owner": format!("{:#x}", Address::repeat_byte(2)),
-        "base_version": 0, "operator": format!("{:#x}", Address::repeat_byte(3)),
-        "allow_recreate": true, "expires_at": 0, "issued_at": 1,
-    });
-    let v1_bytes = serde_json::to_vec(&v1).unwrap();
-    let directive = super::super::operator::parse_operator_directive(&v1_bytes).unwrap();
-    assert!(from_operator_directive(&directive, &v1_bytes).is_err());
 }

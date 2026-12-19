@@ -439,7 +439,8 @@ mod router_tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let one_step = app
+        let gone = app
+            .clone()
             .oneshot(
                 Request::post("/delegations/revoke-sessions")
                     .header("content-type", "application/json")
@@ -450,6 +451,23 @@ mod router_tests {
             )
             .await
             .unwrap();
-        assert_eq!(one_step.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            gone.status(),
+            StatusCode::NOT_FOUND,
+            "the 0.7.0 route that replaces revoke-sessions is revoke-all"
+        );
+        let one_kind = app
+            .clone()
+            .oneshot(
+                Request::post("/delegations/revoke-all")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"owner":"0x0000000000000000000000000000000000000001","kind":"operator"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(one_kind.status(), StatusCode::UNAUTHORIZED);
     }
 }

@@ -35,15 +35,15 @@ pub async fn handle(
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(req.sandbox_envelope.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
-    let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
-        .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
+    let canonical: CanonicalSignedMessage =
+        attestor_shared::sandbox::parse_signed_object(&msg_bytes)
+            .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
     if canonical.action != "stop" {
         return Err(ApiError::bad_request(format!(
             "envelope action must be 'stop' for /stop, got {:?}",
             canonical.action
         )));
     }
-
     // The provider stops the sandbox the owner signed for (`resource_id`),
     // while the worker records the deployment's sandbox as stopped and
     // disables its status binding. A stop signed for another sandbox would
@@ -61,15 +61,22 @@ pub async fn handle(
         &headers,
     )
     .await?;
-    if super::lifecycle_auth::presented_delegation(&headers)?.is_some() {
+    if principal.actor != principal.owner
+        && super::lifecycle_auth::presented_delegation(&headers)?.is_some()
+    {
         super::lifecycle_auth::check_sandbox_grant(&state, &principal, "stop").await?;
     }
-
     state
         .jobs
         .submit(JobPayload::SandboxStop {
             seal_id: req.seal_id,
             sandbox_envelope: req.sandbox_envelope,
+            delegation: if principal.actor != principal.owner {
+                super::lifecycle_auth::presented_delegation(&headers)?
+                    .map(|p| (p.record.owner, p.record.id))
+            } else {
+                None
+            },
         })
         .await?;
 
@@ -160,6 +167,27 @@ mod tests {
         action: &str,
     ) -> attestor_shared::LifecycleRequest {
         signed_req_for(seal_id, priv_bytes, action, "sb-old")
+    }
+
+    pub(crate) fn timed_req(
+        seal_id: SealId,
+        priv_bytes: &[u8; 32],
+        action: &str,
+    ) -> attestor_shared::LifecycleRequest {
+        let env = attestor_shared::mocks::signed_envelope_full(
+            priv_bytes,
+            action,
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            Utc::now().timestamp() + 120,
+            "stop-holder-nonce",
+        );
+        attestor_shared::LifecycleRequest {
+            seal_id,
+            owner: env.wallet_address,
+            sandbox_envelope: env,
+            framework: None,
+        }
     }
 
     pub(crate) fn signed_req_for(
@@ -339,7 +367,6 @@ mod tests {
 mod stop_delegation_tests {
     use super::tests::*;
     use super::*;
-    use std::sync::Arc;
     use alloy::primitives::{Address, B256};
     use alloy::signers::local::PrivateKeySigner;
     use alloy::signers::SignerSync;
@@ -349,6 +376,7 @@ mod stop_delegation_tests {
     use base64::Engine as _;
     use chrono::Utc;
     use std::str::FromStr;
+    use std::sync::Arc;
 
     const HOLDER_PRIV: [u8; 32] = [0x55; 32];
     const OTHER_HOLDER_PRIV: [u8; 32] = [0x66; 32];
@@ -406,40 +434,92 @@ mod stop_delegation_tests {
         )
     }
 
-    pub(super) fn with_grant(s: Setup, owner: Address) -> (Setup, Arc<attestor_shared::mocks::ConfigurableSandbox>) {
+    #[tokio::test]
+    async fn an_owner_stop_ignores_every_record_header_rule() {
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(
+            owner.address(),
+            holder.address(),
+            "session",
+            vec![],
+            preset(),
+        );
+        let mut malformed = delegation_headers(&rec, &owner);
+        malformed.insert(
+            "X-Delegation-Record",
+            "not-base64!!!".parse().unwrap(),
+        );
+        let mut unsigned = delegation_headers(&rec, &owner);
+        unsigned.remove("X-Delegation-Signature");
+        let long_nonce = "n".repeat(200);
+        for (headers, nonce) in [
+            (malformed, "stop-owner-nonce"),
+            (unsigned, "stop-owner-nonce"),
+            (delegation_headers(&rec, &owner), &long_nonce),
+        ] {
+            let s = make_setup();
+            let req = attestor_shared::LifecycleRequest {
+                seal_id: s.seal_id,
+                owner: owner.address(),
+                sandbox_envelope: attestor_shared::mocks::signed_envelope_full(
+                    &OWNER_PRIV,
+                    "stop",
+                    "sb-old",
+                    serde_json::Value::Object(Default::default()),
+                    Utc::now().timestamp() + 120,
+                    &nonce,
+                ),
+                framework: None,
+            };
+            let (status, _) = handle(
+                axum::extract::State(s.state.clone()),
+                headers,
+                Json(req),
+            )
+            .await
+            .expect("the owner's own envelope ignores the record headers");
+            assert_eq!(status, StatusCode::ACCEPTED, "{nonce}");
+            assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
+        }
+    }
+
+    pub(super) fn granted_stop_setup() -> Setup {
+        let base = make_setup();
         let double = Arc::new(attestor_shared::mocks::ConfigurableSandbox::new());
         let grantee = attestor_shared::sandbox::AdminSigner::from_priv([0x77; 32])
             .unwrap()
             .address();
-        double.grants.lock().unwrap().insert(
-            (owner, grantee),
-            attestor_shared::sandbox::SandboxGrant {
-                owner: format!("{owner:#x}"),
-                grantee: format!("{grantee:#x}"),
-                actions: vec!["start".into(), "stop".into()],
-                valid_until: 0,
-                created_at: 1,
-            },
-        );
-        let mut state = s.state.clone();
-        state.sandbox = double.clone();
+        let owner = key(&OWNER_PRIV).address();
+        double
+            .grants
+            .lock()
+            .unwrap()
+            .insert(
+                (owner, grantee),
+                attestor_shared::sandbox::SandboxGrant {
+                    owner: format!("{owner:#x}"),
+                    grantee: format!("{grantee:#x}"),
+                    actions: vec!["start".into(), "stop".into()],
+                    valid_until: 0,
+                    created_at: 1,
+                },
+            );
+        let mut state = base.state.clone();
+        state.sandbox = double;
         state.sandbox_grantee = Some(admin_hex());
-        (
-            Setup {
-                state,
-                jobs: s.jobs.clone(),
-                seal_id: s.seal_id,
-            },
-            double,
-        )
+        Setup {
+            state,
+            jobs: base.jobs.clone(),
+            seal_id: base.seal_id,
+        }
     }
 
     #[tokio::test]
     async fn a_session_record_holder_stops_the_owner_s_agent() {
-        let base = make_setup();
+        let s = granted_stop_setup();
         let owner = key(&OWNER_PRIV);
         let holder = key(&HOLDER_PRIV);
-        let (s, _double) = with_grant(base, owner.address());
         let rec = record(
             owner.address(),
             holder.address(),
@@ -448,7 +528,7 @@ mod stop_delegation_tests {
             preset(),
         );
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
         req.owner = owner.address();
         let (status, _) = handle(axum::extract::State(s.state.clone()), headers, Json(req))
             .await
@@ -458,7 +538,7 @@ mod stop_delegation_tests {
         let seen = s
             .state
             .delegations
-            .get(B256::repeat_byte(0xd1))
+            .get(rec.owner, B256::repeat_byte(0xd1))
             .await
             .unwrap()
             .expect("the accepted record is remembered");
@@ -468,8 +548,8 @@ mod stop_delegation_tests {
     }
 
     #[tokio::test]
-    async fn an_operator_record_is_refused_on_a_lifecycle_route() {
-        let s = make_setup();
+    async fn an_operator_record_holder_stops_the_owner_s_agent() {
+        let s = granted_stop_setup();
         let owner = key(&OWNER_PRIV);
         let holder = key(&OTHER_HOLDER_PRIV);
         let rec = record(
@@ -480,14 +560,13 @@ mod stop_delegation_tests {
             vec!["stop".into()],
         );
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &OTHER_HOLDER_PRIV, "stop");
+        let mut req = timed_req(s.seal_id, &OTHER_HOLDER_PRIV, "stop");
         req.owner = owner.address();
-        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+        let (status, _) = handle(axum::extract::State(s.state.clone()), headers, Json(req))
             .await
-            .err()
-            .expect("operator-kind records are not accepted on lifecycle routes");
-        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+            .expect("an operator record with stop stops the agent");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -505,10 +584,10 @@ mod stop_delegation_tests {
         let headers = delegation_headers(&rec, &owner);
         s.state
             .delegations
-            .revoke(rec.id, Utc::now())
+            .revoke(rec.id, rec.owner, Utc::now())
             .await
             .unwrap();
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
         req.owner = owner.address();
         let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
             .await
@@ -532,7 +611,7 @@ mod stop_delegation_tests {
             preset(),
         );
         let headers = delegation_headers(&rec, &other_owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
         req.owner = signer.address();
         let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
             .await
@@ -556,13 +635,45 @@ mod stop_delegation_tests {
         );
         rec.expires_at = Utc::now().timestamp() - 1;
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
         req.owner = owner.address();
         let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
             .await
             .err()
             .expect("an expired record authorizes nothing");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_record_stop_whose_envelope_is_an_array_is_refused() {
+        let s = granted_stop_setup();
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(
+            owner.address(),
+            holder.address(),
+            "session",
+            vec![],
+            preset(),
+        );
+        let headers = delegation_headers(&rec, &owner);
+        let raw = format!(
+            r#"["stop",null,null,{},"array-stop-nonce",null,null,"sb-old"]"#,
+            Utc::now().timestamp() + 200
+        );
+        let env = attestor_shared::mocks::signed_envelope_raw_bytes(&HOLDER_PRIV, raw.as_bytes());
+        let req = attestor_shared::LifecycleRequest {
+            seal_id: s.seal_id,
+            owner: owner.address(),
+            sandbox_envelope: env,
+            framework: None,
+        };
+        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .err()
+            .expect("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 }
 
@@ -583,10 +694,11 @@ mod stop_grant_tests {
     const OPERATOR_KEY: [u8; 32] = [0x22; 32];
 
     #[tokio::test]
-    async fn a_session_record_stop_without_the_grant_is_409_and_queues_nothing() {
+    async fn a_record_stop_without_the_grant_is_409_and_queues_nothing() {
         let base = make_setup();
+        let double = Arc::new(ConfigurableSandbox::new());
         let mut state = base.state.clone();
-        state.sandbox = Arc::new(ConfigurableSandbox::new());
+        state.sandbox = double.clone();
         state.sandbox_grantee = Some(admin_hex());
         let s = Setup {
             state,
@@ -597,7 +709,7 @@ mod stop_grant_tests {
         let holder = key(&HOLDER_PRIV);
         let rec = record(owner.address(), holder.address(), "session", vec![], preset());
         let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
         req.owner = owner.address();
         let err = handle(
             axum::extract::State(s.state.clone()),
@@ -608,6 +720,7 @@ mod stop_grant_tests {
         .err()
         .expect("no grant, no stop");
         assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "sandbox_grant_missing", "{}", err.message);
         assert!(
             err.message.starts_with("sandbox_grant_missing: "),
             "{}",
@@ -615,44 +728,62 @@ mod stop_grant_tests {
         );
         assert!(err.message.contains("stop"), "{}", err.message);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
+        let calls = double.calls.lock().unwrap();
+        assert!(
+            calls.iter().any(|c| c.method == "grant_lookup"),
+            "{calls:?}"
+        );
     }
 
     #[tokio::test]
-    async fn a_grant_check_outage_on_stop_is_503() {
+    async fn a_record_stop_with_the_grant_queues_the_job() {
+        let s = super::stop_delegation_tests::granted_stop_setup();
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address(), "session", vec![], preset());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
+        req.owner = owner.address();
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .expect("the grant carries the stop action");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_owner_stop_without_a_grant_queues_the_job_without_a_lookup() {
         let base = make_setup();
         let double = Arc::new(ConfigurableSandbox::new());
         double
             .grant_lookup_fails
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut state = base.state.clone();
-        state.sandbox = double;
-        state.sandbox_grantee = Some(admin_hex());
+        state.sandbox = double.clone();
+        state.sandbox_grantee = None;
         let s = Setup {
             state,
             jobs: base.jobs.clone(),
             seal_id: base.seal_id,
         };
-        let owner = key(&OWNER_PRIV);
-        let holder = key(&HOLDER_PRIV);
-        let rec = record(owner.address(), holder.address(), "session", vec![], preset());
-        let headers = delegation_headers(&rec, &owner);
-        let mut req = signed_req(s.seal_id, &HOLDER_PRIV, "stop");
-        req.owner = owner.address();
-        let err = handle(
+        let req = signed_req(s.seal_id, &OWNER_PRIV, "stop");
+        let (status, _) = handle(
             axum::extract::State(s.state.clone()),
-            headers,
+            HeaderMap::new(),
             Json(req),
         )
         .await
-        .err()
-        .expect("the check must fail closed");
-        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        .expect("the owner stops with no grant in place");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
         assert!(
-            err.message.contains("sandbox grant check unavailable"),
-            "{}",
-            err.message
+            double.calls.lock().unwrap().is_empty(),
+            "the owner path makes no provider call"
         );
-        assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -710,15 +841,7 @@ mod stop_grant_tests {
         state.sandbox_grantee = Some(admin_hex());
         state.cfg.sandbox_provider_addr = Some(Address::repeat_byte(0x33));
 
-        super::super::operator::test_support::appoint_v2(
-            &state,
-            seal_id,
-            &key(&OWNER_PRIV),
-            0,
-            operator,
-            &["stop"],
-        )
-        .await;
+        super::super::operator::test_support::appoint_v1(&state, seal_id, &key(&OWNER_PRIV), 0, operator, false).await;
         deployments
             .by_seal
             .lock()

@@ -4,9 +4,9 @@
 
 One authorization covers both browser sessions and runtime operators. The owner
 signs a delegation record; the holder named in it signs requests; one check
-answers allow or a named refusal. Deployed later as PRs of the 0.6.3+
-"one authorization" design: this file describes the record format and the check
-library shared by the attestor (Rust), sealed (Go) and the SDK (TypeScript).
+answers allow or a named refusal. This file describes the record format, the
+check library shared by the attestor (Rust), sealed (Go) and the SDK
+(TypeScript), and the attestor routes that accept a record.
 
 ## The record
 
@@ -21,7 +21,7 @@ Delegation(address owner, address holder, string kind, bytes32[] agents,
 | Field | Meaning |
 |---|---|
 | `owner` | the signer; for an agent to accept the record, `owner` must be that agent's live on-chain owner at check time |
-| `holder` | the address that signs requests under this record (never an agentSeal address) |
+| `holder` | the address that signs requests under this record (never an agentSeal address, of this agent or of any agent the record's owner holds) |
 | `kind` | `session` or `operator` |
 | `agents` | seal ids the record covers; empty = every agent `owner` owns at check time (`session` only) |
 | `permissions` | names from [`delegation-permissions.json`](./delegation-permissions.json) |
@@ -37,9 +37,10 @@ acting for the owner on the listed agents, with permissions taken only from
 `delegations.operator_allowed` (`start`, `stop`, `status`, `session`, `logs`,
 `settings`, `merge`): an operator record never carries `credentials`.
 
-Money and ownership never delegate: every AgenticID contract call (transfer
-included), `POST /clone`, writing authorizations and the notification address
-stay with the owner's own signature.
+Money, ownership and provisioning never delegate: every AgenticID contract
+call (transfer included), `POST /deploy`, `POST /clone`, `POST /reset`,
+`POST /retry`, writing authorizations and the notification address stay with
+the owner's own signature.
 
 ## The check
 
@@ -56,7 +57,7 @@ A request signed by `holder` is allowed when every rule holds:
 
 1. the record is well formed;
 1. the EIP-712 signature recovers to `owner`;
-1. `holder` is not the agent's agentSeal address;
+1. `holder` is not the target agent's agentSeal address and — at the attestor and at registration — not the agentSeal of any agent the record's owner holds;
 1. `kind` is `session` or `operator`;
 1. `agents` is non-empty for `operator`;
 1. the target agent is listed when `agents` is non-empty;
@@ -78,8 +79,10 @@ The first failing rule names the refusal: `malformed_record`,
 `outside_session_preset`, `outside_operator_set`,
 `session_expires_beyond_seven_days`, `issued_in_future`,
 `owner_not_live_owner`, `issued_before_owner`, `signer_not_holder`, `expired`,
-`revoked`, `missing_permission`. The check is identical in code across the
-three languages, in this order.
+`revoked`, `missing_permission`, `session_record_required`. The check is
+identical in code across the
+three languages, in this order. The attestor answers a refused record with the
+refusal's name in `error.code`, on every route.
 
 The check has two halves in each implementation. One verifies the signature
 (`malformed_record`, `not_owner_signed`: `verify_delegation_signature` in the
@@ -87,67 +90,125 @@ attestor and the SDK, `VerifySignature` in sealed); the other applies every
 later rule, in the same order, to a record whose signature is already verified
 (`check_delegation_rules` / `CheckRules`). The one-call entry points
 (`check_delegation`, `Check`, `checkDelegation`) run both halves in order. A
-signed record goes through both; a converted 0.6.3 grant goes through the
-grant's own 0.6.3 verification and then straight into the rules half, so an
-old grant never needs a new delegation signature.
+signed record goes through both halves.
 
 ## Test vectors
 
 [`delegation-vectors.json`](./delegation-vectors.json) holds the records with
 fixed signatures, requests and expected verdicts for every rule above (allowed
-cases for both kinds included), plus a `malformed_records` list (agent id
+cases for both kinds included), plus a `malformed_records` list with nineteen entries (agent id
 without `0x`, owner without `0x`, unknown field, negative `expires_at`,
-timestamps beyond the safe-integer bound) that every language's parser must
-refuse. The attestor's, sealed's and the SDK's
+timestamps beyond the safe-integer bound, sixty-five agents, one agent
+listed twice, a missing `agents` key, a repeated `agents` key,
+`expires_at` spelled `1766369800.0`, `1.7663698e9` or `-0`, and
+`issued_at` spelled `-0`; `record_as_array` — the whole record as a JSON
+array; `permission_null` — a `null` inside the `permissions` string array;
+`kind_lone_surrogate` — a lone `\ud800` escape; `kind_invalid_utf8` — bytes
+that are not UTF-8, as `raw_hex`; `record_over_8kib` — a record past the
+8 KiB size limit, `pad_spaces` padding a normal record past the bound;
+`record_base64_trailing_bits` — a record header whose base64 carries
+non-zero trailing bits) that every language's parser must refuse: a
+record's numbers are plain decimal integers, so any other spelling is
+`malformed_record`, and odd strings answer `malformed_record` in all three
+components — a `null` inside a string array, a lone surrogate escape, and
+bytes that are not UTF-8. A record is a JSON object: any top-level value
+whose first non-space byte is not `{` (an array, a string, a number, a
+BOM) is refused before serde. A record is at most 8 KiB decoded, refused
+before parsing. The `X-Delegation-Record` header is canonical standard
+base64: non-zero trailing bits or missing padding are `malformed_record`.
+A wrong EIP-55 checksum is not among them: a
+mixed-case address whose checksum does not match is accepted, because only
+its 20 bytes are checked. The parser refuses a
+record that lists more than 64 agents or lists one agent twice on every
+route, as `malformed_record`. When scanning for a repeated key the parser
+skips string contents, escapes included, so a permission string holding
+brackets or colons never reads as a duplicate key (`permissions_with_brackets_in_strings`
+answers `unknown_permission`). The `signature_refusals` section pins the
+signature parser: the recovery byte is 27, 28, 0 or 1 — anything else is
+`malformed_record` (`signature_recovery_byte_37`), and a signature whose
+`s` is above `n/2` is `not_owner_signed`, k256's verdict
+(`signature_high_s`, the n−s twin with the recovery byte flipped). The
+`signed_objects` section pins the object rule for every signed canonical
+message, not only records (`envelope_as_array`: a lifecycle envelope
+canonical written as a JSON array is refused before serde — a signed
+canonical is always a JSON object). The attestor's, sealed's and the SDK's
 tests all load it, so the three encodings and the three checks cannot drift.
 The signing keys are not in the file: each key is keccak256 of its role label,
 so the signatures can be regenerated deterministically.
 
 The `wire` section of the same file pins the attestor's delegation endpoints:
 for `GET /delegations`, owner-signed and holder-signed `POST /delegations/revoke`,
-`POST /delegations/revoke-sessions` and `GET /delegations/revoked`, the exact
+`POST /delegations/revoke-all` and `GET /delegations/revoked`, the exact
 `X-Auth-Message` format, the request body, the response and one fixed signed
 request per route made with the vector keys. The attestor's route tests send
 those exact requests, so sealed and the SDK implement against the examples and
 a route change without a section change fails the attestor's tests.
 
-## Start and stop from a session
+## Start and stop from a record
 
-A session start or stop reaches the sandbox provider under the attestor's
-own app identity, so the holder never needs the owner's wallet. The owner
-enables this once at the provider: a grant of `start` and `stop` to the
-address `GET /config` publishes as `sandbox_grantee` (the attestor's admin
-signer; `null` when the attestor has none). The console does this for the
-owner through `POST /sandbox-grant`, relaying the owner-signed grant
-envelope; `GET /sandbox-grant?owner=` shows the current grant, and
-`DELETE /sandbox-grant` revokes it the same way.
+A record-authorized start or stop reaches the sandbox provider under the
+attestor's own app identity, billed to the owner, so the holder never needs
+the owner's wallet. A start or stop under a record needs the owner's sandbox
+grant: the address
+`GET /config` publishes as `sandbox_grantee` (the attestor's admin signer;
+`null` when the attestor has none) with the owner's grant of the matching
+action (`start` for a start, `stop` for a stop). The
+console does this for the owner through `POST /sandbox-grant`, relaying the
+owner-signed grant envelope; `GET /sandbox-grant?owner=` shows the current
+grant, and `DELETE /sandbox-grant` revokes it the same way. The relays take
+request-bound envelopes: `POST /sandbox-grant` carries the grant body beside
+the envelope (`{"sandbox_envelope": …, "body": "…"}`), the envelope's
+`action` is `POST:/api/grants`, its `body_sha256` the hash of that exact body
+string, and the body is forwarded to the provider byte for byte;
+`DELETE /sandbox-grant` takes only the envelope, whose `action` is
+`DELETE:/api/grants/<resource_id>` — the envelope's own string, byte for
+byte — and whose `body_sha256` is the hash of zero bytes; both name the
+provider and are refused with 400 `request_binding_required` when they carry
+a legacy verb action. `GET /sandbox-grant?owner=` is unchanged. Without the
+grant a record's `POST /start` or `POST /stop` answers 409
+`sandbox_grant_missing` before anything is queued, and a
+revoked-between-check-and-call start ends stopped
+with one `sandbox_grant_missing` warning — the grant must carry the `start`
+action for a start and the `stop` action for a stop, so the owner grants the
+app identity both actions to let a record start and stop the agent. The provider accepts the attestor's app identity as an
+admin of `/stop`. A refused stop and the heartbeat sweep read the provider's
+`state` together with `desired_state` through one provider-view map:
+`error`, `build_failed`, `destroyed`, `destroying`, or any state with
+desired `destroyed` is Broken; a `started` sandbox is Up; a `started` or
+`starting` sandbox whose desired state is `stopped` or `archived` is
+Draining; anything else with desired `started` is Starting (still moving
+toward `started`, including a `restoring`, `starting`, `pending` or
+`archived` sandbox); `starting`, `restoring`, `creating`, `pulling_snapshot`,
+`pending_build`, `building_snapshot` and `pending` without a desired
+`started` are Up; `stopped`, `stopping`, `archived` and `archiving` are
+Down; everything else is Unknown. For a refused stop: Up or Draining keeps
+the row's stage (a Failed row whose sandbox runs becomes Running again),
+with `lastProvisionError` "stop refused: <reason>" and a warning; Down marks
+Stopped; Broken or missing marks Failed; Starting and Unknown keep the stage
+with a warning. The sweep takes every outcome from the same map: Broken or
+missing is Failed and reaped; Down is Stopped; Up and Draining are decided
+by the `/healthz` probe, and a container that cannot report is left alone;
+Starting keeps the row's stage, so a sandbox the provider is still moving
+toward `started` is never stopped by a stale heartbeat; Unknown keeps the
+stage with a warning.
+Owner-signed requests and the v1 operator
+(`AgenticID.Operator.v1`) relay the owner's or the operator's envelope as
+before and never consult the grant. Every envelope the attestor signs with
+its own app identity — the record-authorized start and stop, the admin
+deletes and every other `HttpSandbox` call — is request-bound
+the same way: `action` is the exact `METHOD:path[?query]` sent and
+`body_sha256` the hash of the exact body bytes (of zero bytes when there is
+no body). A record-signed start or stop envelope is fresh for at most 300
+seconds and carries a non-empty nonce, used once and at most 128 characters
+long.
 
-With the grant, a session record's `POST /start` and `POST /stop` are
-accepted and run as the attestor, billed to the owner. Without it they
-answer 409 `sandbox_grant_missing` before anything is queued, and if the
-owner revokes between the API check and the worker's call, the start ends
-stopped and the stop leaves the agent running, with one
-`sandbox_grant_missing` warning in each case. Owner-signed and
-operator-grant requests are unchanged: they relay the owner's or the
-operator's envelope as before and never consult the grant.
-
-## Reading a 0.6.3 operator grant
-
-A stored `AgenticID.Operator.v2` grant directive reads as a `kind: operator`
-record for its one agent — same owner, holder = the operator, the directive's
-seal id in `agents`, its permission names, `expires_at` and `issued_at`, and
-`id` = keccak256 of the exact directive bytes. No owner re-signs anything, and
-how 0.6.3 grants are written and served is unchanged. The grant's own 0.6.3
-signature verification accepts it; the rules half of the check then decides
-the request (the vector file pins one `allow` and one `missing_permission`
-outcome through that path).
-
-Handling on the wire follows.
+The boot fence has one authority for records: the owner. A record's start or
+stop speaks for the owner and never names an operator's sandbox; a sandbox
+whose boot names an operator is recreated by that operator, not by a record.
 A timestamp beyond 9007199254740991 (2^53-1, the JSON safe-integer bound) is
-part of `malformed_records`: `issued_at` near i64::MAX overflowed
-`issued_at + 7 days` inside the rules, so no parser accepts one and the
-arithmetic is checked everywhere (`record_timestamp_max` in the shared table
-and the vectors file).
+part of `malformed_records`: no parser accepts one and the arithmetic is
+checked everywhere (`record_timestamp_max` in the shared table and the
+vectors file).
 
 ## On the wire (the attestor)
 
@@ -155,51 +216,123 @@ The holder signs the request itself exactly as the owner does — the same
 `X-Auth-Message` / `X-Auth-Signature` headers or sandbox envelope — and
 presents the record beside it: `X-Delegation-Record` (base64 of the record's
 JSON) and `X-Delegation-Signature` (0x-hex, the owner's EIP-712 signature over
-the record). Owner-signed requests are unchanged, and a route that carries no
-record headers answers exactly as it did in 0.6.3 (the stored grant decides).
+the record). Owner-signed requests are unchanged; a route that carries no
+record headers accepts only the owner (the v1 operator's envelope on the
+lifecycle routes, as in v0.6.2).
 
-| Attestor route | Permission | owner | session | operator (record) | operator (0.6.3 grant) |
+| Attestor route | Permission | owner | `session` record | `operator` record | v1 operator |
 |---|---|---|---|---|---|
-| `GET` / `POST /settings` | `settings` | yes | yes | yes | yes |
-| `GET` / `POST /credentials` | `credentials` | yes | yes | yes | yes |
-| `GET /credentials/pending` | `credentials` | yes | yes | yes | yes |
-| `GET /deployments?owner=` | `status` | yes | yes | yes | — |
-| `POST /start` (`action=start`, resume) | `start` | yes | yes | no | yes |
-| `POST /stop` | `stop` | yes | yes | no | yes |
-| `POST /start` (`action=create`), `POST /reset`, `POST /retry` | `recreate`/`retry` | yes | no | no | yes |
-| `GET /delegations` (listing), `POST /delegations/revoke-sessions` | `status` | yes | yes | no | no |
-| `POST /delegations/revoke` | — | yes | its own record | its own record | — |
+| `GET` / `POST /settings` | `settings` | yes | yes | yes | no |
+| `GET` / `POST /credentials`, `GET /credentials/pending` | `credentials` | yes | yes | no | no |
+| `GET /credentials/notify` | `status` | yes | yes | no | no |
+| `POST /credentials/notify` | — (owner's own signature) | yes | no | no | no |
+| `GET /deployments?owner=` | `status` | yes | yes | yes | no |
+| `POST /start` (`action=start`, resume), `POST /stop` | `start` / `stop` | yes | yes | yes | v0.6.2 |
+| `POST /start` (`action=create`), `POST /reset`, `POST /retry` | — (owner's own signature) | yes | no | no | v0.6.2 |
+| `GET /delegations` | `status` | yes | yes | no | no |
+| `POST /delegations/revoke-all` | — (owner's own signature) | yes | no | no | no |
+| `POST /delegations` (registration) | the record's own signature | | | | |
+| `POST /delegations/revoke` | — | yes | its own record | its own record | no |
 | `GET /delegations/revoked` | none (public ids and cutoff) | yes | yes | yes | — |
 
 Money and ownership never accept a record: `POST /deploy`, `POST /clone`,
-`PUT /operator`, `GET`/`POST /credentials/notify` and every AgenticID contract
-call ignore the delegation headers. A `session` record's holder acts as the
-owner and flows through the owner's boot fence; an `operator`-kind record is
-not accepted on the lifecycle envelope routes in this release (the runtime
-boot fence is keyed to the 0.6.3 grant revision), so provisioning stays with
-the owner's own signature or a 0.6.3 grant.
+`PUT /operator`, `POST /credentials/notify`, `POST /retry` and every
+AgenticID contract call ignore the delegation headers. A record's holder
+signs only `POST /start` (resume) and `POST /stop`; create, recreate and
+retry provisioning stay with the owner's own signature; `POST /retry` is
+owner-only and accepts no other signer's envelope.
 
 The attestor remembers every record it accepts (owner, holder, kind, agents,
 permissions, `issued_at`, `expires_at`, `id`, first and last seen, its
 signature) and revocations in its own tables, like the rest of its state.
+`last_seen` moves at most once every five minutes per record. The listing
+routes judge rows by the owner and ownership time the indexer keeps current —
+no per-row chain read — while the action routes (start, stop, settings,
+credentials writes) still read the live owner from the chain.
+`GET /credentials/pending` on the owner path reads that indexed owner the
+same way, so for the seconds until the indexer observes a sale a seller still
+sees a sold agent's pending counts.
 `GET /delegations?owner=0x…` lists them with their state (`active`,
-`expired`, `revoked`), owner-signed or signed by a holder whose record lists
-`status`. `POST /delegations/revoke` revokes one id, owner-signed, or signed
-by that record's own holder (a holder may revoke itself; revoking another
-record needs the owner). `POST /delegations/revoke-sessions` is
-owner-signed and refuses every `session` record of that owner issued before
-the call, seen or not; its timestamp must be strictly later than the last
-`revoke-sessions` request accepted for that owner (also kept across a
-restart), so a captured request cannot be replayed to sign the owner out
-again. `GET /delegations/revoked?owner=&since=` returns the
-revoked ids, the session cutoff and `as_of` (the attestor's clock when it read
-them) for the heartbeat pull; the next pull asks from `as_of` minus 60 seconds,
-so a revocation written while the answer travels is not missed. Revocations
-and the cutoff survive a restart.
+`expired`, `revoked`), owner-signed or signed by the holder of a `session`
+record listing `status`.
 
-The messages are EIP-191 with a 300-second window: `0GDelegations:<owner>:<ts>`
-(listing), `0GDelegationRevoke:<owner>:<id>:<ts>` (revoke),
-`0GDelegationRevokeSessions:<owner>:<ts>` (sign out everywhere).
+`POST /delegations` registers a record the attestor has not seen yet, so a
+holder can use before its first request: the body is
+`{"record": <the record's wire JSON>, "signature": "0x…"}` — the owner's
+EIP-712 signature over the record — with no auth headers. It is accepted
+when the signature recovers to the record's owner and the rules that need no
+request hold (well formed, kind, non-empty `agents` for `operator`, the
+session preset, `operator_allowed`, the session 7-day cap, `issued_at` at
+most `now + 300`), and when that owner is the live owner of every listed
+agent — or, for a `session` record with empty `agents`, owns at least one
+deployment. The answer is the stored row exactly as one row of
+`GET /delegations`, and registering the same `id` again answers the same
+row. Registration is refused with 400 for a record that has expired, and
+with 403
+`owner_has_no_deployment` when a `session` record lists no agents and its
+owner holds no deployment. The owner's cap counts every stored row — a
+registration, a record first seen on another route, a tombstone — and is
+checked and inserted atomically; at 500 the registration and a tombstone
+answer 429 `too_many_records`, and every other route refuses such a record
+with 429 `too_many_records` as well: a record the attestor has not stored
+cannot act, and every record that ever acted stays stored and revocable.
+Rows whose record expired more than 7 days ago are pruned before every count
+of the cap, so
+the cap counts recent rows; a revoked record that never expires stays.
+
+`POST /delegations/revoke` revokes one id, owner-signed, or signed by that
+record's own holder with the record's headers (a holder may revoke itself;
+revoking a record stored under another owner answers 401). A revoke of an
+unseen id stores a tombstone row for it under the signing owner, so the id
+is refused if it is ever presented; a tombstone needs its owner to hold a
+deployment and answers 403 `owner_has_no_deployment` otherwise, and 429
+`too_many_records` at the cap. A holder's revoke stores the presented record
+only when its owner holds a deployment. Tombstones appear in
+`GET /delegations/revoked`, never in the owner's listing, which shows only
+records the attestor has seen.
+`POST /delegations/revoke-all` is owner-signed (`{"owner", "kind"}`, `kind`
+`session` or `operator`) and revokes by id every stored record of that kind of
+that owner the attestor has seen, beside the cutoff that refuses every record of
+that kind issued before the call, seen or not; its timestamp must be strictly
+later than the last `revoke-all` request accepted for that owner and kind
+(the watermark is kept per owner and per kind, across a restart), so a
+captured request cannot be replayed to sign the owner out again, and a replay
+names its kind.
+`GET /delegations/revoked?owner=&since=` returns the revoked ids,
+`session_cutoff` and `operator_cutoff` (each null until that kind's
+`revoke-all` is accepted) and `as_of` (the attestor's clock when it read them)
+for sealed's pull, which it repeats every 60 seconds; the next pull asks from
+`as_of` minus 60 seconds, so a revocation written while the answer travels is
+not missed. Sealed answers 503 `revocations_stale` — and refuses every record —
+when its last successful pull is older than 5 minutes. Revocations and the
+cutoffs survive a restart.
+
+The messages are EIP-191 with a 300-second window: 
+`0GDelegations:<chainId>:<contract>:<owner>:<ts>` (listing),
+`0GDelegationRevoke:<chainId>:<contract>:<owner>:<id>:<ts>` (revoke one),
+`0GDelegationRevokeAll:<chainId>:<contract>:<owner>:<kind>:<ts>` (revoke a
+kind, `kind` `session` or `operator`).
+`<chainId>` is the chain's decimal id and `<contract>` the AgenticID address,
+lower-case, as the attestor serves them; a message naming any other chain or
+contract is refused, so a signature made for one network cannot be replayed on
+another. `0GDeployments:<owner>:<ts>` is v0.6.2's and does not change.
+
+`POST /provision` answers a second owner fact beside the boot: `owner_since`,
+the unix time the live owner acquired the agent, 0 when it was never
+transferred, and null while the transfer block cannot be read. Sealed
+refuses every record for that agent while it is null rather than risk one
+issued under a previous owner. Sealed refreshes it from every revocation
+pull instead: `GET /delegations/revoked` takes an optional
+`seal=<sealId>`, and with it the answer carries that agent's
+`owner_since` (0 when the agent never changed hands, null when it cannot be
+read now). While `owner_since` is null, sealed refuses every record for that
+agent rather than risk one issued under a previous owner.
+
+Known limit, deliberate: a record its signer dated in the future is refused
+(`issued_in_future`) until that date arrives, and a `revoke-all` signed
+earlier does not end it — the cutoff keeps what the caller claims about the
+`revoke-all` moment, which can predate a future-dated record. Revoking it by
+id does end it.
 
 ## Browser origins (CORS)
 
@@ -210,10 +343,11 @@ the methods `GET`, `POST`, `PUT` and `DELETE`, and the headers the SDK sends
 (`X-Auth-Message`, `X-Auth-Signature`, `X-Delegation-Record`,
 `X-Delegation-Signature`, `X-Agentic-Client`, `Content-Type`), and preflights
 for the routes above are answered. Credentials
-are never allowed and nothing is read from cookies. `GET /config` publishes
-the list as `console_origins` so sealed can adopt the same allow-list (PR 3).
+are never allowed and nothing is read from cookies. `console_origins` is the
+attestor's own allow-list — each deployment answers for its own origins, and
+no other component is expected to adopt it.
 
-## Browser login and the wire (SDK side, PR 4 of the design)
+## Browser login and the wire (SDK side)
 
 The SDK ships the browser half. A login is made with
 `createSessionLogin` (`@0gfoundation/0g-agentdna/browser`): it generates a
@@ -242,33 +376,32 @@ A browser login is a key in the console origin's storage. Any script running
 on that origin — the console's own bundle, an injected dependency, anything
 that got script execution there — can read it from localStorage and use the
 login until it expires or is revoked. The 7-day expiry cap and sign-out
-(`revoke` this device, `revoke-sessions` everywhere) are what bound the
+(`revoke` this device, `revoke-all` with `kind` everywhere) are what bound the
 damage. That is why the console itself must serve a strict
 `Content-Security-Policy` and why the login is refused for money and
 ownership, which always ask the wallet.
 
-The attestor routes the SDK calls (the attestor side is PR 2):
+The attestor routes the SDK calls:
 
 - `GET /delegations?owner=<address>` — records the attestor has seen: each
   row is the record's own fields (owner, holder, kind, agents, permissions,
   `issued_at`, `expires_at`, `id`) plus `state` (`active`, `expired`,
   `revoked`), `revoked_at`, `first_seen` and `last_seen`; signed like every
-  owner request (`0GDelegations:<owner>:<unix>`), the holder under a login.
+  owner request (`0GDelegations:<chainId>:<contract>:<owner>:<unix>`), the holder under a login.
 - `POST /delegations/revoke` — `{"owner": …, "id": …}`; the message is
-  `0GDelegationRevoke:<owner>:<id>:<unix>`, signed by the owner, or by that
-  record's own holder with the record's headers — and `<owner>` is the
-  record's owner even then, never the signer's address.
-- `POST /delegations/revoke-sessions` — owner-signed
-  (`0GDelegationRevokeSessions:<owner>:<unix>`); every `session`
-  record issued before now is refused.
-- `GET /delegations/revoked?owner=<address>&since=<unix>` and
-  `console_origins` in `GET /config` complete the attestor side.
+  `0GDelegationRevoke:<chainId>:<contract>:<owner>:<id>:<unix>`, signed by the
+  owner, or by that record's own holder with the record's headers — and
+  `<owner>` is the record's owner even then, never the signer's address.
+- `POST /delegations/revoke-all` — owner-signed
+  (`0GDelegationRevokeAll:<chainId>:<contract>:<owner>:<kind>:<unix>`); every
+  record of that `kind` issued before now is refused.
+- `GET /delegations/revoked?owner=<address>&since=<unix>` completes the
+  attestor side.
 
 The SDK also reads `GET /delegations/revoked?owner=&since=`
-(`ag.delegations.revoked(since)`), with `console_origins` from `GET /config`
-exposed in the SDK's config type.
+(`ag.delegations.revoked(since)`).
 
 Sign-out this device is a holder-signed revoke of the login's own record and
 then forgetting the key; sign-out everywhere is the wallet-signed
-`revoke-sessions` (and forgetting this device's key with it). `ag.delegations`
-exposes `list`, `revoke` and `revokeSessions`.
+`revoke-all` (and forgetting this device's key with it). `ag.delegations`
+exposes `list`, `revoke` and `revokeAll`.

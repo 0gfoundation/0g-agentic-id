@@ -146,6 +146,8 @@ enum Act {
     Stop(String),
     /// Failed; the bool says whether to reap (admin_delete).
     Fail(String, bool),
+    Starting,
+    Unknown(String),
 }
 
 /// The verdict for an agent whose only evidence of death is a stale
@@ -218,32 +220,33 @@ pub async fn reconcile_stale_runners<H, F>(
         let act = match sandbox.get_sandbox(&sb).await {
             // Gone already: flip Failed, nothing to reap.
             Ok(None) => Act::Fail("container missing (sandbox deleted)".to_string(), false),
-            Ok(Some(ref i)) => match i.state.as_str() {
-                // Running, and the container cannot report: nothing says
-                // the agent is down.
-                "started" | "starting" if !can_report => Act::Unreported,
-                // Sandbox up but heartbeat stale: confirm with a /healthz
-                // probe before declaring the agent dead, so a
-                // healthy-but-isolated agent is not reaped.
-                "started" | "starting" => {
-                    unless_reachable(
-                        reports,
-                        &healthz_ok,
-                        &sb,
-                        now,
-                        "agent unreachable (heartbeat stale + /healthz down)",
-                    )
-                    .await
+            Ok(Some(ref i)) => {
+                let view = crate::jobs::ProviderView::of(&i.state, i.desired_state.as_deref());
+                match view.stage_outcome() {
+                    crate::jobs::StageOutcome::Failed => {
+                        Act::Fail(format!("sandbox {}", i.state), true)
+                    }
+                    crate::jobs::StageOutcome::Stopped => {
+                        Act::Stop(format!("sandbox {}", i.state))
+                    }
+                    crate::jobs::StageOutcome::StartPending => Act::Starting,
+                    crate::jobs::StageOutcome::Undecided => Act::Unknown(i.state.clone()),
+                    crate::jobs::StageOutcome::FollowsSandbox => {
+                        if !can_report {
+                            Act::Unreported
+                        } else {
+                            unless_reachable(
+                                reports,
+                                &healthz_ok,
+                                &sb,
+                                now,
+                                "agent unreachable (heartbeat stale + /healthz down)",
+                            )
+                            .await
+                        }
+                    }
                 }
-                // The sandbox runtime explicitly reports it broken: reap.
-                "error" => Act::Fail("sandbox error".to_string(), true),
-                // Anything else (stopped / stopping / archived / archiving /
-                // any future transitional state) is "not running but
-                // preserved", so resumable: flip Stopped, NEVER reap. An
-                // unrecognized state must not delete a still-live sandbox
-                // ("archiving" was once mis-Failed by enumerating).
-                other => Act::Stop(format!("sandbox {other}")),
-            },
+            }
             // The lookup failed: the provider may 500 on a destroyed or
             // broken sandbox it cannot report (0g-sandbox#50), so a dead
             // agent must not stay "running" forever; the /healthz probe
@@ -285,6 +288,14 @@ pub async fn reconcile_stale_runners<H, F>(
             }
             Act::Unreported => {
                 tracing::debug!(?seal_id, sandbox_id = %sb, "sweep: heartbeat stale but the container cannot report (created before 0.4) — leaving alone");
+                continue;
+            }
+            Act::Starting => {
+                tracing::debug!(?seal_id, sandbox_id = %sb, "sweep: the provider is still moving the sandbox toward started — leaving alone");
+                continue;
+            }
+            Act::Unknown(state) => {
+                tracing::warn!(?seal_id, sandbox_id = %sb, state, "sweep: unknown provider state — leaving the row alone");
                 continue;
             }
             Act::Stop(reason) => (
@@ -709,5 +720,75 @@ mod tests {
             );
             assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{state:?}");
         }
+    }
+
+    fn set_state(w: &World, state: &str, desired: Option<&str>) {
+        *w.sandbox.sandbox_state.lock().unwrap() = Some(state.to_string());
+        *w.sandbox.sandbox_desired_state.lock().unwrap() = desired.map(str::to_string);
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_the_provider_is_still_starting_keeps_its_stage() {
+        for (state, desired) in [
+            ("restoring", Some("started")),
+            ("starting", Some("started")),
+            ("pending", Some("started")),
+            ("archived", Some("started")),
+            ("stopped", Some("started")),
+        ] {
+            let now = Utc::now();
+            let mut w = World::new(now);
+            w.reports.check(now - Duration::minutes(20)).await;
+            set_state(&w, state, desired);
+            w.sweep(now, false, quiet).await;
+            assert!(w.untouched(), "{state}/{desired:?}: {:?}", w.stage());
+            assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{state}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_sandbox_fails_even_with_a_start_requested() {
+        for state in ["build_failed", "destroyed", "destroying"] {
+            let now = Utc::now();
+            let mut w = World::new(now);
+            w.reports.check(now - Duration::minutes(20)).await;
+            set_state(&w, state, Some("started"));
+            w.sweep(now, false, quiet).await;
+            assert!(
+                matches!(w.stage(), StageStatus::Failed { .. }),
+                "{state}: {:?}",
+                w.stage()
+            );
+            assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 1, "{state}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_sandbox_with_a_stop_requested_is_decided_by_the_probe() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "started", Some("stopped"));
+        w.sweep(now, true, quiet).await;
+        assert!(w.untouched(), "{:?}", w.stage());
+        assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 1);
+
+        let mut w = World::legacy(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "started", Some("stopped"));
+        w.sweep(now, false, quiet).await;
+        assert!(w.untouched(), "{:?}", w.stage());
+        assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_provider_state_keeps_the_stage() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "teleported", None);
+        w.sweep(now, false, quiet).await;
+        assert!(w.untouched(), "{:?}", w.stage());
+        assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "the probe is not the decider for a state the attestor does not know");
     }
 }
