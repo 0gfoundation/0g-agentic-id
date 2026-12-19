@@ -17,6 +17,7 @@ package proxy
 import (
 	"encoding/hex"
 	"strings"
+	"unicode"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -63,7 +64,7 @@ func reservedPersonalMessage(req evmsign.PersonalSignRequest) bool {
 			return true
 		}
 	}
-	trimmed := strings.TrimLeft(string(msg), " \t\r\n")
+	trimmed := strings.TrimLeftFunc(string(msg), unicode.IsSpace)
 	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
 		return true
 	}
