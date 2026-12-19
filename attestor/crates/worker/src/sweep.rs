@@ -218,32 +218,29 @@ pub async fn reconcile_stale_runners<H, F>(
         let act = match sandbox.get_sandbox(&sb).await {
             // Gone already: flip Failed, nothing to reap.
             Ok(None) => Act::Fail("container missing (sandbox deleted)".to_string(), false),
-            Ok(Some(ref i)) => match i.state.as_str() {
-                // Running, and the container cannot report: nothing says
-                // the agent is down.
-                "started" | "starting" if !can_report => Act::Unreported,
-                // Sandbox up but heartbeat stale: confirm with a /healthz
-                // probe before declaring the agent dead, so a
-                // healthy-but-isolated agent is not reaped.
-                "started" | "starting" => {
-                    unless_reachable(
-                        reports,
-                        &healthz_ok,
-                        &sb,
-                        now,
-                        "agent unreachable (heartbeat stale + /healthz down)",
-                    )
-                    .await
+            Ok(Some(ref i)) => {
+                let view = crate::jobs::ProviderView::of(&i.state, i.desired_state.as_deref());
+                match (view.stage_outcome(), i.state.as_str()) {
+                    (crate::jobs::StageOutcome::Failed, state) => {
+                        Act::Fail(format!("sandbox {state}"), true)
+                    }
+                    (crate::jobs::StageOutcome::Stopped, state) => {
+                        Act::Stop(format!("sandbox {state}"))
+                    }
+                    (_, "started" | "starting") if !can_report => Act::Unreported,
+                    (_, "started" | "starting") => {
+                        unless_reachable(
+                            reports,
+                            &healthz_ok,
+                            &sb,
+                            now,
+                            "agent unreachable (heartbeat stale + /healthz down)",
+                        )
+                        .await
+                    }
+                    (_, other) => Act::Stop(format!("sandbox {other}")),
                 }
-                // The sandbox runtime explicitly reports it broken: reap.
-                "error" => Act::Fail("sandbox error".to_string(), true),
-                // Anything else (stopped / stopping / archived / archiving /
-                // any future transitional state) is "not running but
-                // preserved", so resumable: flip Stopped, NEVER reap. An
-                // unrecognized state must not delete a still-live sandbox
-                // ("archiving" was once mis-Failed by enumerating).
-                other => Act::Stop(format!("sandbox {other}")),
-            },
+            }
             // The lookup failed: the provider may 500 on a destroyed or
             // broken sandbox it cannot report (0g-sandbox#50), so a dead
             // agent must not stay "running" forever; the /healthz probe

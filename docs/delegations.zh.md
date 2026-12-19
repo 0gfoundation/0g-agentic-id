@@ -121,10 +121,12 @@ envelope 的 `action` 为 `POST:/api/grants`，`body_sha256` 是该请求体字�
 `start` 动作，停止需要 `stop` 动作，因此属主要想通过记录启停，就需要给 app 身份同时授予这两个动作（若属主在 API 检查之后、worker 调用之前撤销
 授权，启动会以停止告终，发出一条 `sandbox_grant_missing` 警告）。
 provider 接受 attestor 的 app 身份作为 `/stop` 的管理员。
-provider 拒绝的停止不会把 agent 标为 Failed：worker 读取 provider 报告的
-沙箱状态并照实记录——仍在运行的沙箱保持原阶段，`lastProvisionError` 记
+provider 拒绝的停止照实记录 provider 报告的沙箱状态，映射与心跳清扫共用
+同一张表：仍在运行的沙箱以它为准——Failed 行在沙箱运行时回到 Running，
+Running 行保持不变，两者都记 `lastProvisionError`
 "stop refused: <reason>" 并发一条警告；已停止或已归档的沙箱标记为
-Stopped；状态读不出来时保持原阶段并发出警告。属主签名与 v1 操作者
+Stopped；报错（error、build_failed、destroyed、destroying）或已消失的沙箱
+标记为 Failed；状态读不出来时保持原阶段并发出警告。属主签名与 v1 操作者
 （`AgenticID.Operator.v1`）的请求不受影响：与从前一样转发各自的
 envelope，从不查询这项授权。attestor 以自身 app 身份签名的每个调用——
 记录授权的启动与停止、管理删除及其他一切 `HttpSandbox`
