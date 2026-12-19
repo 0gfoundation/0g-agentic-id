@@ -20,7 +20,7 @@ import { basename, join } from 'node:path';
 import { containerUrl } from '../containerUrl';
 import { SDK_VERSION } from '../../constants';
 import { parseEther, keccak256, isAddress, type Address } from 'viem';
-import type { AgenticID } from '../../AgenticID';
+import type { AgenticID, AgentApi, ModelKeyLifecycleOpts } from '../../AgenticID';
 import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, AgentSession, AgentSessionMessage, AgentSessionMessages, AgentSchedule, AgentActivityInfo, AgentActivityStop, HarnessTask, HarnessTaskPlan, HarnessTaskRecord, HarnessTaskSummary, SkillProposal, SkillProposalSummary, ChatImage, ChatMessage, ChatNotice, SteerState } from '../../AgentClient';
 import type { ServeProof, SignatureRecord, TaskReveal } from '../../types';
 import { taskHashOf, requestUriCandidates } from '../../taskHash';
@@ -3330,6 +3330,12 @@ export async function pollRunning(
   }
 }
 
+export async function retryMintRecovery(agent: AgentApi, sealId: `0x${string}`, opts?: ModelKeyLifecycleOpts): Promise<bigint> {
+  const before = await agent.deploymentStages(sealId);
+  await agent.retry(sealId, opts);
+  return await agent.waitForMint(sealId, { before });
+}
+
 /** pollRunning wired to the Esc/Ctrl-C interrupt: cancelling abandons the
  *  WAIT only — the lifecycle operation keeps going server-side. */
 async function waitRunningInterruptible(irq: Interrupt, attestorUrl: string, sealId: `0x${string}`, agentId: string, baseline?: LifecycleBaseline): Promise<{ url: string } | null> {
@@ -5139,9 +5145,8 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         const label = row.agentId != null ? String(row.agentId) : sealPrefixOf(row.sealId);
         if (row.phase !== 'failed') { say(`agent ${label} is ${row.phase} — retry only applies to a deploy that failed\n`); continue; }
         say(`retrying agent ${label}: running its failed steps again (Esc does not stop this; it can take a minute)…\n`);
-        await ag.agent.retry(row.sealId);
         try {
-          const agentId = await ag.agent.waitForMint(row.sealId);
+          const agentId = await retryMintRecovery(ag.agent, row.sealId);
           say(`recovered: agent ${agentId} minted under the same identity\n`);
           say(`it lands offline — bring it up with: reset ${agentId}\n`);
         } catch (e) {

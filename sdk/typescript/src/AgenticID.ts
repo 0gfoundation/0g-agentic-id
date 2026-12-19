@@ -128,6 +128,7 @@ export interface DeployAccepted {
    *  attestor from before sets were taken before the mint; it goes in once
    *  minted (a wait level, or the caller with `credentials.setModelKey`). */
   modelKeyStored?: boolean;
+  stagesBefore?: DeploymentStages;
 }
 /** deploy/clone result once the background mint is awaited (`wait: 'minted'`). */
 type MintedResponse = DeployAccepted & { agentId: bigint };
@@ -410,7 +411,8 @@ export class AgentApi {
     const key = params.sandbox?.apiKey;
     const provider = deployProvider(params);
     if (key) checkModelKeyInput(provider, key);
-    const created = acceptedOf(await this.attestor.deploy(key ? { ...params, awaitCredentials: true } : params));
+    const stagesBefore: DeploymentStages = {};
+    const created = { ...acceptedOf(await this.attestor.deploy(key ? { ...params, awaitCredentials: true } : params)), stagesBefore };
     let sealedTo: Address | undefined;
     const store = (sealId: Hash) =>
       this.storeModelKey(sealId, provider, key as string, { newAgent: true, sealedTo: (address) => { sealedTo = address; } });
@@ -424,11 +426,11 @@ export class AgentApi {
     const left = () => ({ ...opts, timeoutMs: Math.max(0, deadline - Date.now()) });
     let agentId: bigint | undefined;
     if (opts.wait === 'minted' || (key && !accepted.modelKeyStored)) {
-      agentId = await this.waitForMint(accepted.sealId, left());
+      agentId = await this.waitForMint(accepted.sealId, { ...left(), before: stagesBefore });
       if (key) await storeAfterMint(accepted, () => store(accepted.sealId));
     }
     if (opts.wait === 'running') {
-      const running = await this.waitForRunning(accepted.sealId, left());
+      const running = await this.waitForRunning(accepted.sealId, { ...left(), before: stagesBefore });
       await this.checkSealedTo(running.agentId, sealedTo);
       if (key) await this.credentials.resyncModelKey(accepted.sealId, { agentUrl: running.url }).catch(() => undefined);
       return { ...accepted, ...running };
@@ -455,10 +457,11 @@ export class AgentApi {
   async clone(params: CloneParams, opts?: { wait?: WaitLevel } & WaitMintOpts): Promise<DeployAccepted | MintedResponse | RunningResponse> {
     if (opts?.preflight !== false) await this.preflightOwnerReady();
     assertSealBound(await this.id.getAgentSeal(params.sourceAgentId), 'clone');
-    const accepted = acceptedOf(await this.attestor.clone(params));
+    const stagesBefore: DeploymentStages = {};
+    const accepted = { ...acceptedOf(await this.attestor.clone(params)), stagesBefore };
     if (!opts?.wait) return accepted;
-    if (opts.wait === 'running') return { ...accepted, ...(await this.waitForRunning(accepted.sealId, opts)) };
-    const agentId = await this.waitForMint(accepted.sealId, opts);
+    if (opts.wait === 'running') return { ...accepted, ...(await this.waitForRunning(accepted.sealId, { ...opts, before: stagesBefore })) };
+    const agentId = await this.waitForMint(accepted.sealId, { ...opts, before: stagesBefore });
     return { ...accepted, agentId };
   }
   // ── Policy-mode cloning (issue #133) ──────────────────────────────────────
@@ -1565,7 +1568,7 @@ export class AgentApi {
     return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key });
   }
 
-  private async deploymentStages(sealId: Hash): Promise<DeploymentStages> {
+  async deploymentStages(sealId: Hash): Promise<DeploymentStages> {
     try {
       const res = await fetch(`${this.attestorBase()}/deployment/${sealId}`);
       if (!res.ok) return {};
@@ -1603,12 +1606,12 @@ export class AgentApi {
    */
   async waitForMint(
     sealId: Hash,
-    opts: { timeoutMs?: number; pollIntervalMs?: number } = {},
+    opts: { timeoutMs?: number; pollIntervalMs?: number; before?: DeploymentStages } = {},
   ): Promise<bigint> {
     const timeoutMs = opts.timeoutMs ?? 180_000;
     const pollIntervalMs = opts.pollIntervalMs ?? 3_000;
     const deadline = Date.now() + timeoutMs;
-    const before = await this.deploymentStages(sealId);
+    const before = opts.before ?? await this.deploymentStages(sealId);
     for (;;) {
       let agentId = 0n;
       try {
@@ -1642,12 +1645,12 @@ export class AgentApi {
    */
   async waitForRunning(
     sealId: Hash,
-    opts: { timeoutMs?: number; pollIntervalMs?: number } = {},
+    opts: { timeoutMs?: number; pollIntervalMs?: number; before?: DeploymentStages } = {},
   ): Promise<{ agentId: bigint; url: string }> {
     const timeoutMs = opts.timeoutMs ?? 300_000;
     const pollIntervalMs = opts.pollIntervalMs ?? 5_000;
     const deadline = Date.now() + timeoutMs;
-    const before = await this.deploymentStages(sealId);
+    const before = opts.before ?? await this.deploymentStages(sealId);
     for (;;) {
       let row: Awaited<ReturnType<AgentApi['listDeployments']>>[number] | undefined;
       try {

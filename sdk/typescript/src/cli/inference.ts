@@ -25,7 +25,7 @@ export async function deployWithInference(ag: AgenticID, params: {
     inference: { provider: params.provider, model: params.model },
     ...(params.provision && !mintFirst ? { sandbox: { apiKey: params.apiKey } } : {}),
   });
-  const mint = await ag.agent.waitForMint(deployment.sealId, { timeoutMs: 180000 });
+  const mint = await ag.agent.waitForMint(deployment.sealId, { timeoutMs: 180000, before: deployment.stagesBefore });
   // deploy stored the key in the set as it created the agent (a mint-first
   // start stores it itself); an older attestor takes it now.
   const apiKey = params.apiKey;
