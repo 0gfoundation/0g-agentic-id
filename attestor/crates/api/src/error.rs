@@ -98,6 +98,10 @@ impl ApiError {
         }
     }
 
+    pub fn malformed_record(msg: impl Into<String>) -> Self {
+        Self::with_code(StatusCode::BAD_REQUEST, "malformed_record", msg)
+    }
+
     pub fn too_many(code: &'static str, msg: impl Into<String>) -> Self {
         Self::with_code(StatusCode::TOO_MANY_REQUESTS, code, msg)
     }

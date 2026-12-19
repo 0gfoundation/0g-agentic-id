@@ -55,7 +55,7 @@ pub async fn handle(
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
     let canonical: CanonicalSignedMessage =
         attestor_shared::sandbox::parse_signed_object(&msg_bytes)
-            .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
+            .map_err(|e| ApiError::malformed_record(format!("envelope JSON: {e}")))?;
     let action = canonical.action.as_str();
     if action != "start" && action != "create" {
         return Err(ApiError::bad_request(format!(
@@ -452,6 +452,30 @@ mod tests {
         .await
         .expect("create replaces the old sandbox");
         assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn an_array_envelope_is_refused_as_malformed_record() {
+        let s = make_setup();
+        let raw = r#"["start",null,null,2000000000,"n1",null,null,"sb-old"]"#;
+        let env = attestor_shared::mocks::signed_envelope_raw_bytes(&OWNER_PRIV, raw.as_bytes());
+        let req = attestor_shared::LifecycleRequest {
+            seal_id: s.seal_id,
+            owner: env.wallet_address,
+            sandbox_envelope: env,
+            framework: None,
+        };
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

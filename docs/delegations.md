@@ -131,7 +131,11 @@ signature parser: the recovery byte is 27, 28, 0 or 1 — anything else is
 `signed_objects` section pins the object rule for every signed canonical
 message, not only records (`envelope_as_array`: a lifecycle envelope
 canonical written as a JSON array is refused before serde — a signed
-canonical is always a JSON object). The attestor's, sealed's and the SDK's
+canonical is always a JSON object; each entry also records the attestor's
+verdict under `expect` and the sign socket's own answer under
+`sign_socket`: the socket never signs non-object bytes and answers 403
+`reserved`, so the component that asks the socket knows its wire too). The
+attestor's, sealed's and the SDK's
 tests all load it, so the three encodings and the three checks cannot drift.
 The signing keys are not in the file: each key is keccak256 of its role label,
 so the signatures can be regenerated deterministically.

@@ -293,6 +293,11 @@ fn every_signed_object_vector_refuses_a_non_object_canonical() {
             err.to_string().contains("JSON object"),
             "{name}: the refusal must name its own reason, got {err}"
         );
+        assert_eq!(
+            case["sign_socket"].as_str(),
+            Some("reserved"),
+            "{name}: the sign socket never signs non-object bytes, and the vector records its 403 under its own key"
+        );
     }
 }
 

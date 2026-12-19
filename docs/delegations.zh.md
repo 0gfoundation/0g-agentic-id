@@ -110,7 +110,10 @@ agent 或重复列出同一 agent 的记录，答复 `malformed_record`。查重
 记录（`envelope_as_array`：写成 JSON 数组的生命周期 envelope 规范消息在 serde
 之前就被拒绝——签名的规范消息永远是 JSON 对象）。attestor、sealed 与 SDK 的测试都
 加载它，三边的编码与校验因此不会漂移。签名的私钥不写入文件：每个密钥都是其角色
-标签的 keccak256，签名可确定性重生成。
+标签的 keccak256，签名可确定性重生成。`signed_objects` 的每个条目在 `expect`
+里记 attestor 的判定，并在 `sign_socket` 里记签名 socket 自己的回答：socket
+从不为非对象字节签名，一律 403 `reserved`，请求 socket 的组件也因此知道自己的
+protocol。
 
 同一文件的 `wire` 一节固定 attestor 的授权端点：对 `GET /delegations`、属主签名
 与持有者签名的 `POST /delegations/revoke`、`POST /delegations/revoke-all`、

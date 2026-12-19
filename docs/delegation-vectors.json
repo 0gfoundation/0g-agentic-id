@@ -1478,6 +1478,6 @@
     ]
   },
   "signed_objects": [
-    {"name": "envelope_as_array", "raw": "[\"stop\",null,null,2000000000,\"n1\",null,null,\"sb-old\"]", "expect": "malformed_record"}
+    {"name": "envelope_as_array", "raw": "[\"stop\",null,null,2000000000,\"n1\",null,null,\"sb-old\"]", "expect": "malformed_record", "sign_socket": "reserved"}
   ]
 }

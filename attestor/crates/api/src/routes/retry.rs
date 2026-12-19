@@ -42,14 +42,14 @@ pub async fn handle(
             "retry needs a create envelope signed by the agent's owner",
         ));
     };
-    authorize_lifecycle(&state, &d, env).await?;
-    // The worker may create a container from it: only the inference key may
-    // ride the owner's env, refused here rather than at the sandbox create.
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(env.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
     let canonical: CanonicalSignedMessage = attestor_shared::sandbox::parse_signed_object(&msg_bytes)
-        .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
+        .map_err(|e| ApiError::malformed_record(format!("envelope JSON: {e}")))?;
+    authorize_lifecycle(&state, &d, env).await?;
+    // The worker may create a container from it: only the inference key may
+    // ride the owner's env, refused here rather than at the sandbox create.
     check_owner_env(&canonical.payload)
         .map_err(|e| ApiError::bad_request(format!("sandbox envelope: {e}")))?;
 
@@ -278,6 +278,29 @@ mod tests {
                 "create",
             )),
         }
+    }
+
+    #[tokio::test]
+    async fn an_array_envelope_is_refused_as_malformed_record() {
+        let s = make_setup();
+        let raw = r#"["create",null,null,2000000000,"n1",null,null,"sb-old"]"#;
+        let env = attestor_shared::mocks::signed_envelope_raw_bytes(&OWNER_PRIV, raw.as_bytes());
+        let req = RetryRequest {
+            seal_id: s.seal_id,
+            owner: s.owner,
+            sandbox_envelope: Some(env),
+        };
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

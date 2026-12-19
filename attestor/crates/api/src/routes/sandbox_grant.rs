@@ -66,7 +66,7 @@ fn canonical_of(envelope: &SandboxEnvelope) -> ApiResult<attestor_shared::sandbo
         .decode(envelope.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
     attestor_shared::sandbox::parse_signed_object(&msg_bytes)
-        .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))
+        .map_err(|e| ApiError::malformed_record(format!("envelope JSON: {e}")))
 }
 
 fn provider_matches(
@@ -398,6 +398,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_array_envelope_is_refused_as_malformed_record() {
+        for method in ["POST", "DELETE"] {
+            let grantee = admin_address();
+            let state =
+                make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+            let env = raw_envelope(
+                &OWNER_PRIV,
+                r#"["POST:/api/grants",null,null,2000000000,"n1",null,null,0]"#,
+            );
+            let out =
+                relay_json(state, method, Some(request_json(env, None))).await;
+            assert_eq!(out["error"]["code"], "malformed_record", "{method}: {out}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_grant_for_another_resource_is_400() {
         let grantee = admin_address();
         let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
@@ -617,6 +633,28 @@ mod tests {
             .await
             .unwrap();
         response.status()
+    }
+
+    async fn relay_json(
+        state: AppState,
+        method: &str,
+        body: Option<Vec<u8>>,
+    ) -> serde_json::Value {
+        use tower::util::ServiceExt as _;
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri("/sandbox-grant")
+            .header("Content-Type", "application/json")
+            .body(axum::body::Body::from(body.unwrap_or_default()))
+            .unwrap();
+        let response = crate::routes::router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
     fn request_json(sandbox_envelope: SandboxEnvelope, body: Option<&[u8]>) -> Vec<u8> {
