@@ -123,19 +123,19 @@ const unescapeJsonString = (raw: string): string => {
   for (let i = 0; i < raw.length;) {
     if (raw[i] !== '\\') { out += raw[i]; i++; continue; }
     const c = raw[i + 1];
-    if (c === undefined) throw new Error('malformed_record: string ends inside an escape');
+    if (c === undefined) throw malformedRecordError('malformed_record: string ends inside an escape');
     if (c === 'u') {
       if (i + 6 > raw.length || !/^[0-9a-fA-F]{4}$/.test(raw.slice(i + 2, i + 6))) {
-        throw new Error('malformed_record: string carries a bad unicode escape');
+        throw malformedRecordError('malformed_record: string carries a bad unicode escape');
       }
       const cp = parseInt(raw.slice(i + 2, i + 6), 16);
-      if (cp >= 0xdc00 && cp <= 0xdfff) throw new Error('malformed_record: a lone surrogate escape');
+      if (cp >= 0xdc00 && cp <= 0xdfff) throw malformedRecordError('malformed_record: a lone surrogate escape');
       if (cp >= 0xd800 && cp <= 0xdbff) {
         if (i + 12 > raw.length || raw[i + 6] !== '\\' || raw[i + 7] !== 'u' || !/^[0-9a-fA-F]{4}$/.test(raw.slice(i + 8, i + 12))) {
-          throw new Error('malformed_record: a lone surrogate escape');
+          throw malformedRecordError('malformed_record: a lone surrogate escape');
         }
         const low = parseInt(raw.slice(i + 8, i + 12), 16);
-        if (low < 0xdc00 || low > 0xdfff) throw new Error('malformed_record: a lone surrogate escape');
+        if (low < 0xdc00 || low > 0xdfff) throw malformedRecordError('malformed_record: a lone surrogate escape');
         out += String.fromCharCode(cp, low);
         i += 12;
         continue;
@@ -145,7 +145,7 @@ const unescapeJsonString = (raw: string): string => {
       continue;
     }
     const plain = jsonEscapes[c];
-    if (plain === undefined) throw new Error('malformed_record: string carries an unknown escape');
+    if (plain === undefined) throw malformedRecordError('malformed_record: string carries an unknown escape');
     out += plain;
     i += 2;
   }
@@ -190,7 +190,7 @@ function scanRecordRaw(text: string): string | undefined {
     else if (c === 'n') {
       if (text.startsWith('null', i)) {
         if (stack.length > 0 && stack[stack.length - 1] === null) {
-          throw new Error('malformed_record: a string array holds null');
+          throw malformedRecordError('malformed_record: a string array holds null');
         }
         i += 4;
         continue;
@@ -203,7 +203,7 @@ function scanRecordRaw(text: string): string | undefined {
       while (j < text.length && /[0-9+.\-eE]/.test(text[j])) j++;
       const token = text.slice(i, j);
       if (!/^(0|-?[1-9][0-9]*)$/.test(token)) {
-        throw new Error(`malformed_record: number ${token} is not a plain decimal integer`);
+        throw malformedRecordError(`malformed_record: number ${token} is not a plain decimal integer`);
       }
       i = j;
       continue;
@@ -213,12 +213,20 @@ function scanRecordRaw(text: string): string | undefined {
   return undefined;
 }
 
+function malformedRecordError(message: string): Error {
+  return Object.assign(new Error(message), { code: 'malformed_record' as const });
+}
+
 function parseRecordJson(text: string): unknown {
   const lead = text.match(/^[\t\n\r ]*(.)/);
-  if (!lead || lead[1] !== '{') throw new Error('malformed_record: the record is not a JSON object');
+  if (!lead || lead[1] !== '{') throw malformedRecordError('malformed_record: the record is not a JSON object');
   const repeated = scanRecordRaw(text);
-  if (repeated !== undefined) throw new Error(`malformed_record: repeated key ${repeated}`);
-  return JSON.parse(text);
+  if (repeated !== undefined) throw malformedRecordError(`malformed_record: repeated key ${repeated}`);
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    throw malformedRecordError(`malformed_record: the record is not valid JSON (${e instanceof Error ? e.message.split('\n')[0] : String(e)})`);
+  }
 }
 
 export function parseDelegationRecordB64(wire: string): DelegationRecord {
@@ -226,17 +234,17 @@ export function parseDelegationRecordB64(wire: string): DelegationRecord {
   try {
     bytes = utf8of(wire);
   } catch {
-    throw new Error('malformed_record: X-Delegation-Record is not base64');
+    throw malformedRecordError('malformed_record: X-Delegation-Record is not base64');
   }
-  if (bytes.length > MAX_WIRE_RECORD_BYTES) throw new Error('malformed_record: the record is over 8 KiB');
-  if (b64of(bytes) !== wire) throw new Error('malformed_record: X-Delegation-Record is not canonical base64');
+  if (bytes.length > MAX_WIRE_RECORD_BYTES) throw malformedRecordError('malformed_record: the record is over 8 KiB');
+  if (b64of(bytes) !== wire) throw malformedRecordError('malformed_record: X-Delegation-Record is not canonical base64');
   let text: string;
   try {
     text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
-    throw new Error('malformed_record: the record is not UTF-8');
+    throw malformedRecordError('malformed_record: the record is not UTF-8');
   }
-  if (text.startsWith('\uFEFF')) throw new Error('malformed_record: a byte-order mark precedes the record');
+  if (text.startsWith('\uFEFF')) throw malformedRecordError('malformed_record: a byte-order mark precedes the record');
   return parseDelegationRecord(parseRecordJson(text));
 }
 
@@ -336,10 +344,10 @@ function wellFormed(record: DelegationRecord): boolean {
 }
 
 export function parseDelegationRecord(value: unknown): DelegationRecord {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('delegation record must be an object');
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw malformedRecordError('malformed_record: the delegation record must be an object');
   const r = value as Record<string, unknown>;
   for (const field of ['owner', 'holder', 'kind', 'agents', 'permissions', 'expires_at', 'issued_at', 'id']) {
-    if (!(field in r)) throw new Error(`delegation record is missing ${field}`);
+    if (!(field in r)) throw malformedRecordError(`malformed_record: the delegation record is missing ${field}`);
   }
   const record: DelegationRecord = {
     owner: r.owner as Address,
@@ -353,10 +361,10 @@ export function parseDelegationRecord(value: unknown): DelegationRecord {
   };
   for (const field of Object.keys(r)) {
     if (!RECORD_FIELDS.includes(field)) {
-      throw new Error(`delegation record has unknown field ${field}`);
+      throw malformedRecordError(`malformed_record: the delegation record has unknown field ${field}`);
     }
   }
-  if (!wellFormed(record)) throw new Error('delegation record is not well formed');
+  if (!wellFormed(record)) throw malformedRecordError('malformed_record: the delegation record is not well formed');
   return record;
 }
 

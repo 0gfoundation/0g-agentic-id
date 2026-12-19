@@ -213,7 +213,7 @@ test('list refuses a row that lists more than 64 agents or one agent twice as it
   ]) {
     const s = await mockAttestor([row]);
     try {
-      await assert.rejects(agAt(s.port, await login()).delegations.list(), { name: 'Error', message: 'delegation record is not well formed' }, name);
+      await assert.rejects(agAt(s.port, await login()).delegations.list(), { name: 'Error', message: 'malformed_record: the delegation record is not well formed' }, name);
     } finally {
       s.server.close();
     }

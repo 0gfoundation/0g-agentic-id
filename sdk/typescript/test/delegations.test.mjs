@@ -142,7 +142,7 @@ const sealIds = (n) => Array.from({ length: n }, (_, i) => '0x' + 'cd'.repeat(31
 test('a record listing more than 64 agents or one agent twice is refused by the parser as malformed, before the signature is read', async () => {
   const good = VECTORS.cases[0];
   const base = structuredClone(good.record);
-  const malformed = { name: 'Error', message: 'delegation record is not well formed' };
+  const malformed = { name: 'Error', message: 'malformed_record: the delegation record is not well formed' };
   assert.equal(parseDelegationRecord({ ...base, agents: sealIds(64) }).agents.length, 64);
   for (const m of [
     { name: '65 distinct agents', record: { ...base, agents: sealIds(65) } },
