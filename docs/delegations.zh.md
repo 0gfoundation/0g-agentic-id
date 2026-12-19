@@ -95,7 +95,9 @@ base64 带非零尾位的记录头），三端的解析器都必须拒绝：
 记录中的数字是纯十进制整数，任何其他写法都是 `malformed_record`；怪异的字符串
 （字符串数组里的 `null`、单独的代理项转义、非 UTF-8 字节）在三端一律答复
 `malformed_record`。记录是 JSON 对象：首个非空白字节不是 `{` 的任何顶层值
-（数组、字符串、数字、BOM）在 serde 之前就被拒绝。记录解码后至多 8 KiB，先于
+（数组、字符串、数字、BOM）在 serde 之前就被拒绝，而检查跳过的空白仅限 JSON
+空白（空格、制表符、LF、CR）——对象前的换页符由检查本身拒绝
+（`signed_object_formfeed`），serde 与签名 socket 也同样拒绝。记录解码后至多 8 KiB，先于
 解析拒绝。`X-Delegation-Record` 头是规范的标准 base64：非零尾位或缺填充都是
 `malformed_record`。错误的
 EIP-55 大小写校验不在其中：大小写混合但校验不符的地址被接受，只检查

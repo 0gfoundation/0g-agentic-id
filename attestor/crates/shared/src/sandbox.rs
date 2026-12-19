@@ -162,11 +162,8 @@ pub fn eip191_digest(msg: &[u8]) -> [u8; 32] {
 }
 
 pub fn parse_signed_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
-    if bytes
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .is_none_or(|b| *b != b'{')
-    {
+    let is_json_ws = |b: &u8| matches!(*b, b' ' | b'\t' | b'\n' | b'\r');
+    if bytes.iter().find(|b| !is_json_ws(b)).is_none_or(|b| *b != b'{') {
         anyhow::bail!("a signed message is a JSON object, not any other JSON value");
     }
     serde_json::from_slice(bytes).map_err(|e| anyhow::anyhow!("signed JSON parse failed: {e}"))
@@ -1783,6 +1780,18 @@ mod tests {
         assert!(
             err.to_string().contains("env must be a JSON object"),
             "got: {err}"
+        );
+    }
+
+    #[test]
+    fn a_formfeed_is_not_the_start_of_a_signed_object() {
+        let bytes = b"\x0c{\"action\":\"stop\",\"ts\":1}";
+        let err = parse_signed_object::<serde_json::Value>(bytes)
+            .err()
+            .expect("the first-byte check refuses the form feed itself");
+        assert!(
+            err.to_string().contains("a signed message is a JSON object"),
+            "the refusal must come from the first-byte check, got {err}"
         );
     }
 

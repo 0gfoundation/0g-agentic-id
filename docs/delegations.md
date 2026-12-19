@@ -113,7 +113,10 @@ record's numbers are plain decimal integers, so any other spelling is
 components — a `null` inside a string array, a lone surrogate escape, and
 bytes that are not UTF-8. A record is a JSON object: any top-level value
 whose first non-space byte is not `{` (an array, a string, a number, a
-BOM) is refused before serde. A record is at most 8 KiB decoded, refused
+BOM) is refused before serde, and the whitespace the check skips is JSON
+whitespace only (space, tab, LF, CR) — a form feed before the object is
+refused by the check itself (`signed_object_formfeed`), as serde and the
+sign socket refuse it too. A record is at most 8 KiB decoded, refused
 before parsing. The `X-Delegation-Record` header is canonical standard
 base64: non-zero trailing bits or missing padding are `malformed_record`.
 A wrong EIP-55 checksum is not among them: a
