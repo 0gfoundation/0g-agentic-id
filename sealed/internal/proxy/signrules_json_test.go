@@ -1,9 +1,13 @@
 package proxy
 
 import (
+	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 )
+
+const signedObjectsVectorsPath = "../../../docs/delegation-vectors.json"
 
 func TestSignRules_RefusesJSONTopLevelContainers(t *testing.T) {
 	cases := map[string]string{
@@ -31,5 +35,36 @@ func TestSignRules_RefusesJSONTopLevelContainers(t *testing.T) {
 	}
 	if rec := postSock(t, s, "/sign/personal_sign", map[string]string{"message_hex": `5b2273746f70225d`}); rec.Code != 403 {
 		t.Fatalf("hex array: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestSignRules_RefusesEverySignedObjectVector(t *testing.T) {
+	raw, err := os.ReadFile(signedObjectsVectorsPath)
+	if err != nil {
+		t.Fatalf("read delegation vectors: %v", err)
+	}
+	var file struct {
+		SignedObjects []struct {
+			Name   string `json:"name"`
+			Raw    string `json:"raw"`
+			Expect string `json:"expect"`
+		} `json:"signed_objects"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatalf("parse delegation vectors: %v", err)
+	}
+	if len(file.SignedObjects) == 0 {
+		t.Fatal("the vectors file carries no signed_objects")
+	}
+	for _, o := range file.SignedObjects {
+		s, _ := rulesServer(t)
+		if rec := postSock(t, s, "/sign/personal_sign", map[string]string{"message": o.Raw}); rec.Code != 403 {
+			t.Errorf("%s: %d %s", o.Name, rec.Code, rec.Body)
+		} else if r := lastRecord(t, s); r.Result != "refused" || r.Reason != reservedMessageReason {
+			t.Errorf("%s: refusal record: %+v", o.Name, r)
+		}
+		if !strings.Contains(o.Expect, "malformed") {
+			t.Errorf("%s: the vector pins %s", o.Name, o.Expect)
+		}
 	}
 }
