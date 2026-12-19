@@ -143,19 +143,27 @@ provider 拒绝的停止与心跳清扫通过同一张映射表读取 provider �
 `desired_state`：`error`、`build_failed`、`destroyed`、`destroying`，
 以及任何 `desired_state` 为 `destroyed` 的沙箱是 Broken；`started` 是
 Up；`started` 或 `starting` 而 `desired_state` 为 `stopped` 或
-`archived` 的是 Draining；其余任何 `desired_state` 为 `started` 的是
-Starting（仍在向 `started` 移动，包括 `restoring`、`starting`、`pending`
-和带启动请求的 `archived`）；不带 `started` 意图的 `starting`、
+`archived` 的是 Draining；已知且未 Broken 的沙箱（`stopped`、`stopping`、
+`archived`、`archiving`、`starting`、`restoring`、`creating`、
+`pulling_snapshot`、`pending_build`、`building_snapshot`、`pending`）若
+`desired_state` 为 `started` 则是 Starting（仍在向 `started` 移动，包括
+`restoring`、`starting`、`pending` 和带启动请求的 `archived`）；不带
+`started` 意图的 `starting`、
 `restoring`、`creating`、`pulling_snapshot`、`pending_build`、
 `building_snapshot`、`pending` 是 Up；`stopped`、`stopping`、`archived`、
-`archiving` 是 Down；其他状态是 Unknown。对被拒绝的停止：Up 与 Draining
+`archiving` 是 Down；其他状态无论 `desired_state` 是什么都一律是 Unknown。
+对被拒绝的停止：Up 与 Draining
 保持原阶段（Failed 行在沙箱运行时回到 Running），记
 `lastProvisionError` "stop refused: <reason>" 并发一条警告；Down 标记为
 Stopped；Broken 或已消失的标记为 Failed；Starting 与 Unknown 保持原阶段
-并发警告。清扫的每一个结论都取自这张表：Broken 或已消失是 Failed 并回收；
-Down 标记 Stopped；Up 与 Draining 由 `/healthz` 探测决定，不能上报的容器
+并发警告。清扫的每一个结论都取自这张表：Broken 是 Failed，且只有 provider
+报告 `error` 或 `build_failed` 才回收（`admin_delete`）；已消失是 Failed；
+Down 标记 Stopped；Up 与 Draining 探测 `/healthz`：探测失败不会删除
+沙箱——Draining 中的（provider 正在把它移向 `stopped` 或 `archived`）记为
+Stopped，仍向 `started` 移动的保持原阶段，纯粹的 `started` 记为 Failed，
+除 agent 应答之外每种情况各发一条警告；不能上报的容器
 保持不动；Starting 保持原阶段，因此仍在向 `started` 移动的沙箱不会被
-过期心跳停下；Unknown 保持原阶段并发出警告。属主签名与 v1 操作者
+过期心跳停下；Unknown 保持原阶段并发出警告。沙箱绝不会因为太慢而被销毁。属主签名与 v1 操作者
 （`AgenticID.Operator.v1`）的请求不受影响：与从前一样转发各自的
 envelope，从不查询这项授权。attestor 以自身 app 身份签名的每个调用——
 记录授权的启动与停止、管理删除及其他一切 `HttpSandbox`

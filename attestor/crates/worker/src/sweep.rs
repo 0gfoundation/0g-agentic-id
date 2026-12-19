@@ -893,6 +893,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unknown_provider_state_keeps_the_stage_whatever_the_provider_wants() {
+        for desired in [Some("stopped"), Some("archived"), Some("started")] {
+            let now = Utc::now();
+            let mut w = World::new(now);
+            w.reports.check(now - Duration::minutes(20)).await;
+            set_state(&w, "teleported", desired);
+            w.sweep(now, false, quiet).await;
+            assert!(w.untouched(), "teleported/{desired:?}: {:?}", w.stage());
+            assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{desired:?}");
+        }
+    }
+    #[tokio::test]
     async fn an_unknown_provider_state_keeps_the_stage() {
         let now = Utc::now();
         let mut w = World::new(now);

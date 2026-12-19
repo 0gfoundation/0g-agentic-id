@@ -698,13 +698,17 @@ impl ProviderView {
             }
             ("started" | "starting", Some("stopped" | "archived")) => Self::Draining,
             ("started", _) => Self::Up,
-            (_, Some("started")) => Self::Starting,
+            (
+                "starting" | "restoring" | "creating" | "pulling_snapshot" | "pending_build"
+                | "building_snapshot" | "pending" | "stopped" | "stopping" | "archived"
+                | "archiving",
+                Some("started"),
+            ) => Self::Starting,
             (
                 "starting" | "restoring" | "creating" | "pulling_snapshot" | "pending_build"
                 | "building_snapshot" | "pending",
                 _,
             ) => Self::Up,
-            (_, Some("stopped" | "archived")) => Self::Down,
             ("stopped" | "stopping" | "archived" | "archiving", _) => Self::Down,
             _ => Self::Unknown,
         }
@@ -7653,6 +7657,10 @@ mod tests {
             ("stopped", Some("destroyed"), ProviderView::Broken),
             ("unknown", None, ProviderView::Unknown),
             ("teleported", None, ProviderView::Unknown),
+            ("teleported", Some("stopped"), ProviderView::Unknown),
+            ("teleported", Some("archived"), ProviderView::Unknown),
+            ("teleported", Some("started"), ProviderView::Unknown),
+            ("weird", Some("stopped"), ProviderView::Unknown),
             ("started", Some("stopped"), ProviderView::Draining),
             ("starting", Some("archived"), ProviderView::Draining),
             ("stopped", Some("stopped"), ProviderView::Down),

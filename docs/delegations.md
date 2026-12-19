@@ -176,21 +176,31 @@ admin of `/stop`. A refused stop and the heartbeat sweep read the provider's
 `error`, `build_failed`, `destroyed`, `destroying`, or any state with
 desired `destroyed` is Broken; a `started` sandbox is Up; a `started` or
 `starting` sandbox whose desired state is `stopped` or `archived` is
-Draining; anything else with desired `started` is Starting (still moving
-toward `started`, including a `restoring`, `starting`, `pending` or
-`archived` sandbox); `starting`, `restoring`, `creating`, `pulling_snapshot`,
+Draining; a known non-broken sandbox (a `stopped`, `stopping`, `archived`,
+`archiving`, `starting`, `restoring`, `creating`, `pulling_snapshot`,
+`pending_build`, `building_snapshot` or `pending` one) with desired
+`started` is Starting (still moving toward `started`, including a
+`restoring`, `starting`, `pending` or `archived` sandbox);
+`starting`, `restoring`, `creating`, `pulling_snapshot`,
 `pending_build`, `building_snapshot` and `pending` without a desired
 `started` are Up; `stopped`, `stopping`, `archived` and `archiving` are
-Down; everything else is Unknown. For a refused stop: Up or Draining keeps
+Down; everything else is Unknown, whatever its desired state is. For a
+refused stop: Up or Draining keeps
 the row's stage (a Failed row whose sandbox runs becomes Running again),
 with `lastProvisionError` "stop refused: <reason>" and a warning; Down marks
 Stopped; Broken or missing marks Failed; Starting and Unknown keep the stage
-with a warning. The sweep takes every outcome from the same map: Broken or
-missing is Failed and reaped; Down is Stopped; Up and Draining are decided
-by the `/healthz` probe, and a container that cannot report is left alone;
-Starting keeps the row's stage, so a sandbox the provider is still moving
+with a warning. The sweep takes every outcome from the same map: Broken is
+Failed, and reaped (`admin_delete`) only when the provider reports `error`
+or `build_failed`; missing is Failed; Down is Stopped; Up and Draining
+probe `/healthz`: a probe that fails never deletes the sandbox — a Draining
+one (the provider is moving it to `stopped` or `archived`) is recorded
+Stopped, a sandbox the provider is still moving toward `started` keeps its
+row's stage, and a plain `started` one is marked Failed, each with one
+warning unless the agent answers; a container that cannot report
+is left alone; Starting keeps the
+row's stage, so a sandbox the provider is still moving
 toward `started` is never stopped by a stale heartbeat; Unknown keeps the
-stage with a warning.
+stage with a warning. A sandbox is never destroyed for being slow.
 Owner-signed requests and the v1 operator
 (`AgenticID.Operator.v1`) relay the owner's or the operator's envelope as
 before and never consult the grant. Every envelope the attestor signs with
