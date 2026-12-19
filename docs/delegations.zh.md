@@ -83,14 +83,32 @@ SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一
 
 [`delegation-vectors.json`](./delegation-vectors.json) 保存固定签名的记录、请求与
 上述每条规则的预期结果（含两种类型的允许用例），以及一份
-`malformed_records` 列表共十三条（无 `0x` 的 agent id、无 `0x` 的 owner、未知字段、负的
+`malformed_records` 列表共十九条（无 `0x` 的 agent id、无 `0x` 的 owner、未知字段、负的
 `expires_at`、超出安全整数上界的时间戳、65 个 agent、重复列出同一
 agent、缺少 `agents` 键、`agents` 键重复、`expires_at` 写成 `1766369800.0`、
-`1.7663698e9` 或 `-0`、`issued_at` 写成 `-0`），三端的解析器都必须拒绝：
-记录中的数字是纯十进制整数，任何其他写法都是 `malformed_record`。错误的
+`1.7663698e9` 或 `-0`、`issued_at` 写成 `-0`；`record_as_array`——整条记录写成
+JSON 数组；`permission_null`——`permissions` 字符串数组里的 `null`；
+`kind_lone_surrogate`——单独的 `\ud800` 转义；`kind_invalid_utf8`——不是
+UTF-8 的字节，以 `raw_hex` 给出；`record_over_8kib`——解析前先过 8 KiB
+尺寸上限的记录，`pad_spaces` 把普通记录撑过上限；`record_base64_trailing_bits`——
+base64 带非零尾位的记录头），三端的解析器都必须拒绝：
+记录中的数字是纯十进制整数，任何其他写法都是 `malformed_record`；怪异的字符串
+（字符串数组里的 `null`、单独的代理项转义、非 UTF-8 字节）在三端一律答复
+`malformed_record`。记录是 JSON 对象：首个非空白字节不是 `{` 的任何顶层值
+（数组、字符串、数字、BOM）在 serde 之前就被拒绝。记录解码后至多 8 KiB，先于
+解析拒绝。`X-Delegation-Record` 头是规范的标准 base64：非零尾位或缺填充都是
+`malformed_record`。错误的
 EIP-55 大小写校验不在其中：大小写混合但校验不符的地址被接受，只检查
 20 字节。解析器在任何路由上都拒绝列出多于 64 个
-agent 或重复列出同一 agent 的记录，答复 `malformed_record`。attestor、sealed 与 SDK 的测试都
+agent 或重复列出同一 agent 的记录，答复 `malformed_record`。查重复键时解析器跳过
+字符串内容（含转义），因此含括号或冒号的权限字符串不会读成重复键
+（`permissions_with_brackets_in_strings` 答复 `unknown_permission`）。
+`signature_refusals` 一节固定签名解析器：恢复字节是 27、28、0 或 1，其他一律
+`malformed_record`（`signature_recovery_byte_37`）；`s` 超过 `n/2` 的签名是
+`not_owner_signed`，k256 的判定（`signature_high_s`，即 n−s 孪生签名并把恢复
+字节翻转）。`signed_objects` 一节把对象规则固定到每一条签名的规范消息，不止
+记录（`envelope_as_array`：写成 JSON 数组的生命周期 envelope 规范消息在 serde
+之前就被拒绝——签名的规范消息永远是 JSON 对象）。attestor、sealed 与 SDK 的测试都
 加载它，三边的编码与校验因此不会漂移。签名的私钥不写入文件：每个密钥都是其角色
 标签的 keccak256，签名可确定性重生成。
 
