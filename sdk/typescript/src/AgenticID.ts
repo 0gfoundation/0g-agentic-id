@@ -165,6 +165,18 @@ function containerStatusOf(raw: unknown): ContainerStatus | null {
   };
 }
 
+export type DeploymentStageRead = { state: string; at?: string; reason?: string };
+export type DeploymentStages = Partial<Record<'storage' | 'mint' | 'container', DeploymentStageRead>>;
+
+function freshFailedStage(stages: DeploymentStages, before: DeploymentStages): string | null {
+  for (const name of ['storage', 'mint', 'container'] as const) {
+    const s = stages[name];
+    if (!s || s.state !== 'failed') continue;
+    if (s.at !== before[name]?.at) return s.reason ?? null;
+  }
+  return null;
+}
+
 export class AgentApi {
   private readonly id: AgenticIDClient;
   private readonly attestor: AttestorClient;
@@ -1553,14 +1565,37 @@ export class AgentApi {
     return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key });
   }
 
+  private async deploymentStages(sealId: Hash): Promise<DeploymentStages> {
+    try {
+      const res = await fetch(`${this.attestorBase()}/deployment/${sealId}`);
+      if (!res.ok) return {};
+      const d = (await res.json()) as {
+        storage_stage?: DeploymentStageRead;
+        mint_stage?: DeploymentStageRead;
+        container_stage?: DeploymentStageRead;
+      };
+      return {
+        storage: d.storage_stage,
+        mint: d.mint_stage,
+        container: d.container_stage,
+      };
+    } catch {
+      return {};
+    }
+  }
+
   /**
    * Wait for a deploy OR clone to mint on-chain, returning the new agent's
    * tokenId (agentId). Both are async and return only a `seal_id` up front — the
    * tokenId doesn't exist until the background mint. This polls
-   * `getAgentIdBySealId(sealId)` (0 until minted), no WebSocket. Throws on
-   * `phase: "failed"` — surfacing the owner-scoped failure reason so a pre-mint
-   * failure (e.g. the storage stage) reports why instead of a blank timeout —
-   * or on timeout.
+   * `getAgentIdBySealId(sealId)` (0 until minted), no WebSocket. A stage the
+   * wait already saw before its first poll (written before the request that
+   * started this work, e.g. by an earlier failed attempt that `retry` now
+   * re-runs) cannot fail the wait: only a stage whose `at` moved after the
+   * wait began counts, and `submitted` / `not_started` are not final, so a
+   * retry that turns an old failure into a fresh run keeps polling until the
+   * mint lands or the new stage fails. Throws on such a fresh pre-mint
+   * failure, surfacing its owner-scoped reason — or on timeout.
    *
    * @example
    * const cl = await ag.agent.clone({ sourceAgentId, targetOwner });
@@ -1573,6 +1608,7 @@ export class AgentApi {
     const timeoutMs = opts.timeoutMs ?? 180_000;
     const pollIntervalMs = opts.pollIntervalMs ?? 3_000;
     const deadline = Date.now() + timeoutMs;
+    const before = await this.deploymentStages(sealId);
     for (;;) {
       let agentId = 0n;
       try {
@@ -1581,37 +1617,10 @@ export class AgentApi {
         // transient RPC hiccup — treat as "not ready yet" and keep polling
       }
       if (agentId !== 0n) return agentId;
-      // A pre-mint failure (e.g. the storage stage) never advances agentId, so
-      // without this the loop just times out with no reason. Mirror
-      // waitForRunning: detect phase="failed" and surface the owner-scoped
-      // reason (the public listing withholds it since #64, so fall back to the
-      // signed listMyDeployments once, only on failure).
-      let row: Awaited<ReturnType<AgentApi['listDeployments']>>[number] | undefined;
-      try {
-        row = (await this.listDeployments()).find((r) => r.sealId === sealId);
-      } catch {
-        // transient attestor hiccup — treat as "not ready yet" and keep polling
-      }
-      if (row?.phase === 'failed') {
-        let reason = row.lastProvisionError ?? null;
-        if (reason == null) {
-          // Pre-mint failures live in the per-stage reasons of the PUBLIC
-          // detail endpoint (e.g. mint_stage.reason = the revert data), not
-          // in lastProvisionError — read them before giving up on a cause.
-          try {
-            const d = (await (await fetch(
-              `${this.ctx.attestorUrl?.replace(/\/$/, '')}/deployment/${sealId}`,
-            )).json()) as { mint_stage?: { reason?: string }; storage_stage?: { reason?: string }; container_stage?: { reason?: string } };
-            reason = d.mint_stage?.reason ?? d.storage_stage?.reason ?? d.container_stage?.reason ?? null;
-          } catch { /* detail unreachable — try the owner-scoped fallback */ }
-        }
-        if (reason == null) {
-          try {
-            const mine = (await this.listMyDeployments()).find((r) => r.sealId === sealId);
-            reason = mine?.lastProvisionError ?? null;
-          } catch { /* no wallet / auth failed — keep null */ }
-        }
-        throw new Error(`waitForMint: seal ${sealId} failed — ${reason ?? 'unknown'}`);
+      const stages = await this.deploymentStages(sealId);
+      const fresh = freshFailedStage(stages, before);
+      if (fresh !== null) {
+        throw new Error(`waitForMint: seal ${sealId} failed — ${fresh ?? 'unknown'}`);
       }
       if (Date.now() >= deadline) {
         throw new Error(`waitForMint: seal ${sealId} not minted within ${timeoutMs}ms`);
@@ -1626,8 +1635,10 @@ export class AgentApi {
    * `wait: 'minted'` only block on the on-chain mint — the agentId exists but
    * the container (and its url) is still 1–2 min out; `wait: 'running'`
    * routes here to also block on provision. Polls {@link listDeployments};
-   * throws on `phase: "failed"` or timeout (default 300s, longer than mint
-   * because provision includes container start).
+   * a container stage the wait already saw before its first poll cannot fail
+   * it (see {@link waitForMint}), `submitted` / `not_started` are not final,
+   * and a freshly failed stage throws with its reason. Throws on timeout
+   * (default 300s, longer than mint because provision includes container start).
    */
   async waitForRunning(
     sealId: Hash,
@@ -1636,6 +1647,7 @@ export class AgentApi {
     const timeoutMs = opts.timeoutMs ?? 300_000;
     const pollIntervalMs = opts.pollIntervalMs ?? 5_000;
     const deadline = Date.now() + timeoutMs;
+    const before = await this.deploymentStages(sealId);
     for (;;) {
       let row: Awaited<ReturnType<AgentApi['listDeployments']>>[number] | undefined;
       try {
@@ -1646,21 +1658,10 @@ export class AgentApi {
       if (row?.phase === 'running' && row.url && row.agentId != null) {
         return { agentId: row.agentId, url: row.url };
       }
-      if (row?.phase === 'failed') {
-        // The public listing withholds the failure reason (owner-only since
-        // #64), so `row.lastProvisionError` is null here — which would report
-        // an unhelpful "failed — unknown" to the very owner who deployed. If a
-        // wallet is available, fetch the owner-scoped reason once (only on
-        // failure, not every poll). Best-effort: read-only clients or an auth
-        // failure fall back to 'unknown'.
-        let reason = row.lastProvisionError ?? null;
-        if (reason == null) {
-          try {
-            const mine = (await this.listMyDeployments()).find((r) => r.sealId === sealId);
-            reason = mine?.lastProvisionError ?? null;
-          } catch { /* no wallet / auth failed — keep null */ }
-        }
-        throw new Error(`waitForRunning: seal ${sealId} failed — ${reason ?? 'unknown'}`);
+      const stages = await this.deploymentStages(sealId);
+      const fresh = freshFailedStage(stages, before);
+      if (fresh !== null) {
+        throw new Error(`waitForRunning: seal ${sealId} failed — ${fresh ?? 'unknown'}`);
       }
       if (Date.now() >= deadline) {
         throw new Error(`waitForRunning: seal ${sealId} not running within ${timeoutMs}ms (phase=${row?.phase ?? '?'})`);
