@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -106,30 +105,13 @@ func TestLoadProvisionedRetriesOnlyOwnerLookups(t *testing.T) {
 	down := credentials.NewStore(credentials.Env{LiveOwner: func(context.Context) (common.Address, error) {
 		return common.Address{}, errors.New("rpc down")
 	}}, reg)
-	if left := loadProvisioned(down, []credentials.Document{{}}, 0, false); len(left) != 1 {
+	if loadProvisioned(down, credentialsBoot{}, false) {
 		t.Fatal("a failed owner lookup was taken as final")
 	}
 	up := credentials.NewStore(credentials.Env{LiveOwner: func(context.Context) (common.Address, error) {
 		return common.HexToAddress("0x00000000000000000000000000000000000000a1"), nil
 	}}, reg)
-	if left := loadProvisioned(up, []credentials.Document{{}}, 0, false); len(left) != 0 {
+	if !loadProvisioned(up, credentialsBoot{}, false) {
 		t.Fatal("a set that does not check out was tried again")
-	}
-}
-
-func TestCredentialsBootDocuments(t *testing.T) {
-	var b credentialsBoot
-	if err := json.Unmarshal([]byte(`{"owner_epoch":3,"others":[{"signature":"0xop"}]}`), &b); err != nil {
-		t.Fatal(err)
-	}
-	if docs := b.documents(); len(docs) != 1 || docs[0].Signature != "0xop" || b.OwnerEpoch != 3 {
-		t.Fatalf("operator only: %+v", docs)
-	}
-	var ob credentialsBoot
-	if err := json.Unmarshal([]byte(`{"document":{"signature":"0xowner"},"owner_epoch":3}`), &ob); err != nil {
-		t.Fatal(err)
-	}
-	if docs := ob.documents(); len(docs) != 1 || docs[0].Signature != "0xowner" {
-		t.Fatalf("owner only: %+v", docs)
 	}
 }

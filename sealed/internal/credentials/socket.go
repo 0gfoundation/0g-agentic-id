@@ -56,10 +56,7 @@ func (s *Store) HarnessHandler() http.Handler {
 	// git's credential helper: the username and the placeholder for host,
 	// in git's own key=value form.
 	mux.HandleFunc("GET /credentials/git", func(w http.ResponseWriter, r *http.Request) {
-		s.mu.Lock()
-		ownerGroup := holderKey(s.owner)
-		s.mu.Unlock()
-		user, name, ok := s.reg.BasicFor(r.URL.Query().Get("host"), ownerGroup)
+		user, name, ok := s.reg.BasicFor(r.URL.Query().Get("host"))
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
 			return

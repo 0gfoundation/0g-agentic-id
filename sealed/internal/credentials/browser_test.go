@@ -223,7 +223,7 @@ func TestWebLoginSaveRevealAndReload(t *testing.T) {
 		t.Fatalf("reveal: %s %v", v, cerr)
 	}
 	// No template or client secret stands for it.
-	if _, terr := s.refValue("supabase", crypto.PubkeyToAddress(f.owner.PublicKey)); terr == nil {
+	if _, terr := s.refValue("supabase"); terr == nil {
 		t.Fatal("a token template could use a web login")
 	}
 	wb, ok := wbs.last("supabase")

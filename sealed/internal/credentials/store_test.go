@@ -18,36 +18,10 @@ import (
 	"seal-verify/internal/credproxy"
 )
 
-type memPersist struct {
-	v      Mark
-	others map[string]Mark
-}
+type memPersist struct{ v Mark }
 
-func (m *memPersist) LoadHighest(holder string) (Mark, error) {
-	if holder == "" {
-		return m.v, nil
-	}
-	return m.others[holder], nil
-}
-
-func (m *memPersist) SaveHighest(holder string, v Mark) error {
-	if holder == "" {
-		m.v = v
-		return nil
-	}
-	if m.others == nil {
-		m.others = map[string]Mark{}
-	}
-	m.others[holder] = v
-	return nil
-}
-
-func holderHook(wb func(context.Context, string, Writeback) error) func(context.Context, common.Address, string, Writeback) error {
-	if wb == nil {
-		return nil
-	}
-	return func(ctx context.Context, _ common.Address, name string, w Writeback) error { return wb(ctx, name, w) }
-}
+func (m *memPersist) LoadHighest() (Mark, error) { return m.v, nil }
+func (m *memPersist) SaveHighest(v Mark) error   { m.v = v; return nil }
 
 func (f *fixture) store(t *testing.T, wb func(context.Context, string, Writeback) error, client *http.Client) (*Store, *credproxy.Registry, *memPersist) {
 	t.Helper()
@@ -57,7 +31,7 @@ func (f *fixture) store(t *testing.T, wb func(context.Context, string, Writeback
 	s := NewStore(Env{
 		Domain: f.domain, SealID: testSeal, AgentSeal: crypto.PubkeyToAddress(f.seal.PublicKey), AgentSealPriv: crypto.FromECDSA(f.seal),
 		BootID: "boot-1", LiveOwner: func(context.Context) (common.Address, error) { return owner, nil },
-		Persist: p, Writeback: holderHook(wb), HTTPClient: client,
+		Persist: p, Writeback: wb, HTTPClient: client,
 	}, reg)
 	return s, reg, p
 }
@@ -203,10 +177,10 @@ func TestRevealNeedsApproval(t *testing.T) {
 	a := &Approval{SealID: testSeal, BootID: p.BootID, AuthReqID: id, RequestDigest: p.RequestDigest, ExpiresAt: uint64(time.Now().Add(time.Hour).Unix())}
 	digest, _ := a.Digest(f.domain)
 	other, _ := crypto.GenerateKey()
-	if err := s.Decide(context.Background(), id, "once", a, f.sign(t, digest, other)); err != ErrWrongSigner {
+	if err := s.Decide(context.Background(), signerOf(f.owner), id, "once", a, f.sign(t, digest, other)); err != ErrWrongSigner {
 		t.Fatalf("approval by a stranger: %v", err)
 	}
-	if err := s.Decide(context.Background(), id, "once", a, f.sign(t, digest, f.owner)); err != nil {
+	if err := s.Decide(context.Background(), signerOf(f.owner), id, "once", a, f.sign(t, digest, f.owner)); err != nil {
 		t.Fatal(err)
 	}
 	if ev := s.Events(context.Background(), 0, 0); len(ev) == 0 || ev[len(ev)-1].Type != "pending_decided" {
@@ -218,7 +192,7 @@ func TestRevealNeedsApproval(t *testing.T) {
 	}
 	// The same signed approval sent again, right after its use, is refused:
 	// its request is decided.
-	if err := s.Decide(context.Background(), id, "once", a, f.sign(t, digest, f.owner)); err != ErrUnknownRequest {
+	if err := s.Decide(context.Background(), signerOf(f.owner), id, "once", a, f.sign(t, digest, f.owner)); err != ErrUnknownRequest {
 		t.Fatalf("a used approval was accepted again: %v", err)
 	}
 	// The approval is single-use.
@@ -255,7 +229,7 @@ func TestRevealDenied(t *testing.T) {
 	s, _, _ := f.store(t, nil, nil)
 	_, _ = s.Load(context.Background(), f.doc(t, 1, map[string]string{"github": "ghp_x"}), 0)
 	_, cerr := s.Reveal(context.Background(), "github", "")
-	if err := s.Decide(context.Background(), cerr.Message, "deny", nil, ""); err != nil {
+	if err := s.Decide(context.Background(), signerOf(f.owner), cerr.Message, "deny", nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, cerr := s.Reveal(context.Background(), "github", ""); cerr == nil || cerr.Code != CodeDenied {

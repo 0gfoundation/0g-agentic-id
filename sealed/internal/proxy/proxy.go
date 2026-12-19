@@ -45,6 +45,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httputil"
@@ -61,7 +62,6 @@ import (
 	"seal-verify/internal/delegation"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/logger"
-	"seal-verify/internal/opgrant"
 	"seal-verify/internal/privsep"
 	"seal-verify/internal/report"
 	"seal-verify/internal/servicehost"
@@ -120,10 +120,6 @@ type Server struct {
 	// the cached owner is not good enough.
 	liveOwner OwnerResolver
 
-	grant          *opgrant.Grant
-	operatorLogMu  sync.Mutex
-	operatorLogged map[string]time.Time
-
 	// chainID is the chain the bootstrap client dialled (decimal), late-bound
 	// via SetChainID; it picks the explorer the HTML log pages link to.
 	chainID string
@@ -142,12 +138,41 @@ type Server struct {
 	// sign (signrules.go); zero turns the rule off.
 	agenticID common.Address
 
-	delegationBearerMu sync.Mutex
-	delegationBearers  map[string]delegationBearer
+	delegationBearerMu  sync.Mutex
+	delegationBearers   map[string]delegationBearer
+	delegationBearerSeq uint64
 
-	revocations *revocationState
+	delegationOwnerMu    sync.Mutex
+	delegationOwnerCache map[string]delegationOwnerEntry
 
-	consoleOrigins []string
+	delegationHoldMu   sync.Mutex
+	delegationHolds    map[uint64]delegationHold
+	delegationHoldNext uint64
+
+	ownerSince      int64
+	ownerSinceKnown bool
+
+	revocations        *revocationState
+	delegationPullMu   sync.Mutex
+	delegationAttestor string
+	nextStalePull      time.Time
+}
+
+const ownerSinceUnknown = math.MaxInt64
+
+func (s *Server) SetOwnerSince(t int64, known bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ownerSince, s.ownerSinceKnown = t, known
+}
+
+func (s *Server) ownerSinceAtBoot() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.ownerSinceKnown {
+		return ownerSinceUnknown
+	}
+	return s.ownerSince
 }
 
 // OwnerResolver returns the agent's owner as of right now, by reading the
@@ -191,18 +216,6 @@ func (s *Server) serveWithProof(w http.ResponseWriter, r *http.Request, priv, re
 		return nil
 	}
 	return writeServeProofLayered(w, r, priv, reqBody, body, dataHashes, statusCode, agentID, frameworkHash, chainID, identityAddr, validator, layers)
-}
-
-func (s *Server) SetOperatorGrant(g *opgrant.Grant) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.grant = g
-}
-
-func (s *Server) operatorGrant() *opgrant.Grant {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.grant
 }
 
 // SetLiveOwner installs the resolver. Safe to call before or after Listen.
@@ -279,27 +292,46 @@ func (s *Server) matchFrameworkRoute(path string) (framework.Route, bool) {
 // (framework.BearerTranslator). It reports false when r does not carry the
 // owner's token; other adapters' requests pass unchanged.
 func (s *Server) translateBearer(r *http.Request) bool {
-	bt, ok := s.getAdapter().(framework.BearerTranslator)
-	if !ok {
-		return true
+	ok, _ := s.translateBearerAs(r)
+	return ok
+}
+
+func (s *Server) translateBearerAs(r *http.Request) (ok, stale bool) {
+	bt, isTranslator := s.getAdapter().(framework.BearerTranslator)
+	if !isTranslator {
+		return true, false
 	}
 	token, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !found {
-		return false
+		return false, false
 	}
-	if s.delegationBearerRecord(r.Context(), strings.TrimSpace(token)) != nil {
-		own := s.adapterOwnerToken(r.Context())
-		if own == "" {
-			return false
-		}
-		token = own
+	own, isOwner := bt.TranslateBearer(strings.TrimSpace(token))
+	if isOwner {
+		r.Header.Set("Authorization", "Bearer "+own)
+		return true, false
 	}
-	own, ok := bt.TranslateBearer(strings.TrimSpace(token))
+	if !s.delegationBearerHeld(strings.TrimSpace(token)) {
+		return false, false
+	}
+	if s.delegationsStale() {
+		s.pullDelegationsForStaleRequest()
+		return false, true
+	}
+	record := s.delegationBearerRecord(r.Context(), strings.TrimSpace(token))
+	if record == nil {
+		return false, false
+	}
+	s.holdDelegationRequest(r, record)
+	own = s.adapterOwnerToken(r.Context())
+	if own == "" {
+		return false, false
+	}
+	own, ok = bt.TranslateBearer(strings.TrimSpace(own))
 	if !ok {
-		return false
+		return false, false
 	}
 	r.Header.Set("Authorization", "Bearer "+own)
-	return true
+	return true, false
 }
 
 // frameworkRoutesForHello maps the declared routes to the public /hello wire
@@ -390,39 +422,8 @@ func (s *Server) Listen() {
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Expose-Headers", "X-Agent-Proof")
-		s.mu.RLock()
-		origins := s.consoleOrigins
-		s.mu.RUnlock()
-		if len(origins) > 0 {
-			origin := r.Header.Get("Origin")
-			allowed := false
-			for _, o := range origins {
-				if o != "" && strings.EqualFold(o, origin) {
-					allowed = true
-					break
-				}
-			}
-			if allowed && s.consoleRoute(r.URL.Path) {
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Add("Vary", "Origin")
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-				if r.Method == http.MethodOptions {
-					w.Header().Set("Access-Control-Allow-Headers", consoleAllowHeaders)
-					w.WriteHeader(http.StatusNoContent)
-					return
-				}
-			}
-		}
 		next.ServeHTTP(w, r)
 	})
-}
-
-func (s *Server) consoleRoute(path string) bool {
-	if strings.HasPrefix(path, "/_seal/") || path == "/hello" {
-		return true
-	}
-	_, ok := s.matchFrameworkRoute(path)
-	return ok
 }
 
 // ── Bootstrap-owned endpoints ───────────────────────────────────────────────
@@ -579,7 +580,6 @@ type signedBy struct {
 	now        int64
 	owner      string
 	signer     string
-	operator   bool
 	delegation *delegation.Record
 }
 
@@ -692,36 +692,8 @@ func (s *Server) verifyOwnerSigAs(w http.ResponseWriter, r *http.Request, tag, s
 	if r.Header.Get(DelegationRecordHeader) != "" {
 		return s.verifyDelegation(w, r, tag, sealID, owner, recovered, now)
 	}
-	grant := s.operatorGrant()
-	permission, delegable := opgrant.TagPermission(tag)
-	if !delegable || grant == nil || recovered != grant.Operator {
-		http.Error(w, "signer is not the agent owner", http.StatusUnauthorized)
-		return signedBy{}, false
-	}
-	if err := grant.Permits(recovered, common.HexToAddress(owner), permission, time.Unix(now, 0)); err != nil {
-		http.Error(w, "signer is the agent's operator, refused: "+err.Error(), http.StatusUnauthorized)
-		return signedBy{}, false
-	}
-	s.logOperator(tag, recovered, permission)
-	return signedBy{now: now, owner: owner, signer: recovered.Hex(), operator: true}, true
-}
-
-const operatorLogEvery = 5 * time.Minute
-
-func (s *Server) logOperator(tag string, operator common.Address, permission string) {
-	s.operatorLogMu.Lock()
-	last, seen := s.operatorLogged[tag]
-	now := time.Now()
-	if seen && now.Sub(last) < operatorLogEvery {
-		s.operatorLogMu.Unlock()
-		return
-	}
-	if s.operatorLogged == nil {
-		s.operatorLogged = map[string]time.Time{}
-	}
-	s.operatorLogged[tag] = now
-	s.operatorLogMu.Unlock()
-	logger.Logf("proxy: %s signed by the operator %s (permission %s)", tag, operator.Hex(), permission)
+	http.Error(w, "signer is not the agent owner", http.StatusUnauthorized)
+	return signedBy{}, false
 }
 
 // resolveOwner returns the owner to check a signature against. With a
@@ -777,6 +749,10 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 
 	var envelope map[string]any
 	if by.delegation != nil {
+		if !s.signedRequestTaken(r) {
+			http.Error(w, "this signed request was already used; sign a fresh one", http.StatusConflict)
+			return
+		}
 		token := s.mintDelegationBearer(by.delegation, by.owner, by.now)
 		if token == "" {
 			http.Error(w, "mint delegation bearer: no entropy", http.StatusInternalServerError)
@@ -912,9 +888,16 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if rt.Auth == "bearer" && r.Method != http.MethodOptions && !s.translateBearer(r) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
+		if rt.Auth == "bearer" && r.Method != http.MethodOptions {
+			ok, stale := s.translateBearerAs(r)
+			if stale {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "revocations_stale"})
+				return
+			}
+			if !ok {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
 		}
 		// A route may pin its own loopback backend (a framework whose
 		// surfaces are separate processes/ports); empty keeps the single

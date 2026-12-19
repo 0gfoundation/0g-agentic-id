@@ -274,7 +274,7 @@ func (r *Registry) sigV4(req *http.Request, e *Entry, body []byte, streamed bool
 		date = amzDate[:8]
 		req.Header.Set("X-Amz-Date", amzDate)
 		if s.SessionTokenEntry != "" {
-			tok, err := r.sessionToken(s.SessionTokenEntry, e.Group, now)
+			tok, err := r.sessionToken(s.SessionTokenEntry, now)
 			if err != nil {
 				return err
 			}
@@ -355,10 +355,10 @@ func freshSignedHeaders(h http.Header) []string {
 // sessionToken is the value of the entry a sigv4 signer names for its
 // session token: a loaded entry that is not a signing key and has not
 // expired. Its value goes into the request as X-Amz-Security-Token.
-func (r *Registry) sessionToken(name, group string, now time.Time) ([]byte, *Error) {
+func (r *Registry) sessionToken(name string, now time.Time) ([]byte, *Error) {
 	e := r.Get(name)
 	switch {
-	case e == nil || e.Group != group:
+	case e == nil:
 		return nil, refuse(http.StatusForbidden, "unknown_entry", "no credential named %q", name)
 	case e.Use == UseSign:
 		return nil, refuse(http.StatusForbidden, "not_allowed", "credential %q is a signing key and is never written into a request", name)

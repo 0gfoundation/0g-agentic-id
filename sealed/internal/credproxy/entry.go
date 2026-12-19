@@ -59,7 +59,6 @@ type Position struct {
 // Entry is one credential the proxy can fill.
 type Entry struct {
 	Name      string
-	Group     string
 	Hosts     []string // normalized: lower case, no trailing dot, ":port" only when not 443
 	Positions []Position
 	Use       Use
@@ -349,21 +348,16 @@ func (r *Registry) inspectsBody(host string) bool {
 	return false
 }
 
-// BasicFor names the first entry (by name, those of preferGroup first) that
-// may go to host as a Basic auth password, with the fixed username it goes
-// with.
-func (r *Registry) BasicFor(host, preferGroup string) (username, name string, ok bool) {
+func (r *Registry) BasicFor(host string) (username, name string, ok bool) {
 	host = NormalizeHost(host)
-	for _, preferred := range []bool{true, false} {
-		for _, n := range r.Names() {
-			e := r.Get(n)
-			if e == nil || e.Use != UseInject || !hostAllowed(e, host) || (e.Group == preferGroup) != preferred {
-				continue
-			}
-			for _, p := range e.Positions {
-				if p.Kind == PosBasic {
-					return p.Username, n, true
-				}
+	for _, n := range r.Names() {
+		e := r.Get(n)
+		if e == nil || e.Use != UseInject || !hostAllowed(e, host) {
+			continue
+		}
+		for _, p := range e.Positions {
+			if p.Kind == PosBasic {
+				return p.Username, n, true
 			}
 		}
 	}
