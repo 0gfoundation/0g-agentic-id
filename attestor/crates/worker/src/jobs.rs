@@ -671,7 +671,12 @@ async fn publish_row_state(ctx: &Ctx, seal_id: SealId) -> anyhow::Result<()> {
             seal_id,
             reason: reason.clone(),
         },
-        _ => return Ok(()),
+        StageStatus::Confirmed { .. } => WsEvent::ContainerRunning { seal_id },
+        StageStatus::Submitted { .. } => WsEvent::ContainerStarting { seal_id },
+        StageStatus::NotStarted => WsEvent::PhaseChanged {
+            seal_id,
+            phase: d.phase,
+        },
     };
     ctx.events.publish(event).await?;
     Ok(())
@@ -6449,7 +6454,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publish_row_state_publishes_only_what_the_row_holds() {
+    async fn publish_row_state_publishes_the_rows_actual_state_for_every_stage() {
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_deployment(
@@ -6461,29 +6466,56 @@ mod tests {
             Some(U256::from(19u64)),
             None,
         );
-        publish_row_state(&t.ctx, seal).await.unwrap();
-        assert!(
-            t.events.events.lock().unwrap().is_empty(),
-            "a row that is neither Stopped nor Failed publishes nothing: {:?}",
-            t.events.events.lock().unwrap()
-        );
-        t.deployments
-            .set_container_stage(
-                seal,
-                StageStatus::Stopped {
-                    at: Utc::now(),
-                    reason: "user_stop".into(),
-                },
-            )
-            .await
-            .unwrap();
-        publish_row_state(&t.ctx, seal).await.unwrap();
-        let events = t.events.events.lock().unwrap();
-        assert!(events.iter().any(|e| matches!(
-            e,
-            WsEvent::ContainerStopped { reason, .. }
-                if reason == "user_stop"
-        )));
+        let now = Utc::now();
+        let stages = [
+            StageStatus::Submitted {
+                tx_hash: None,
+                at: now,
+            },
+            StageStatus::Confirmed { at: now },
+            StageStatus::Stopped {
+                at: now,
+                reason: "user_stop".into(),
+            },
+            StageStatus::Failed {
+                at: now,
+                reason: "boom".into(),
+            },
+            StageStatus::NotStarted,
+        ];
+        for stage in stages {
+            t.deployments
+                .set_container_stage(seal, stage.clone())
+                .await
+                .unwrap();
+            publish_row_state(&t.ctx, seal).await.unwrap();
+            let events = t.events.events.lock().unwrap();
+            let published = events
+                .iter()
+                .filter(|e| e.seal_id() == seal)
+                .filter(|e| !matches!(e, WsEvent::StorageSubmitted { .. }))
+                .last()
+                .cloned();
+            match (&stage, published) {
+                (
+                    StageStatus::Submitted { .. },
+                    Some(WsEvent::ContainerStarting { .. }),
+                ) => {}
+                (StageStatus::Confirmed { .. }, Some(WsEvent::ContainerRunning { .. })) => {}
+                (
+                    StageStatus::Stopped { reason, .. },
+                    Some(WsEvent::ContainerStopped { reason: got, .. }),
+                ) if &got == reason => {}
+                (
+                    StageStatus::Failed { reason, .. },
+                    Some(WsEvent::ContainerFailed { reason: got, .. }),
+                ) if &got == reason => {}
+                (StageStatus::NotStarted, Some(WsEvent::PhaseChanged { .. })) => {}
+                (stage, event) => panic!("{stage:?} published {event:?}"),
+            }
+            drop(events);
+            t.events.events.lock().unwrap().clear();
+        }
     }
 
     #[tokio::test]
@@ -7615,10 +7647,11 @@ mod tests {
             "{:?}",
             d.container_stage
         );
+        let events = t.events.events.lock().unwrap();
         assert!(
-            warning_reasons(&t).is_empty(),
-            "a row that is neither Stopped nor Failed publishes nothing: {:?}",
-            warning_reasons(&t)
+            events.iter().any(|e| matches!(e, WsEvent::ContainerRunning { .. })),
+            "the job publishes the row's current state, never Ok with nothing: {:?}",
+            events.iter().map(|e| e.seal_id()).collect::<Vec<_>>()
         );
     }
 
