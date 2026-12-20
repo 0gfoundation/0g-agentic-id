@@ -142,21 +142,15 @@ impl ReportPath {
     }
 }
 
-/// What to do with a stale runner after inspecting its sandbox.
+/// What to do with a stale runner after inspecting its sandbox, one verdict
+/// per row of the heartbeat column in `attestor/docs/sandbox-lifecycle.md`.
 enum Act {
-    /// Alive (`/healthz` answered): leave it.
     Skip,
-    /// Reports could not have arrived: the stale heartbeat proves nothing.
     Hold,
-    /// The container cannot report at all (created before 0.4, or revoked
-    /// by an ownership change): only the provider's own answers count, and
-    /// it gave none that ends the agent.
+    Keep,
     Unreported,
     Stop(String, bool),
     Fail(String, bool, bool),
-    Starting,
-    Unknown(String),
-    SlowStart(String),
 }
 
 enum Probe {
@@ -228,125 +222,95 @@ pub async fn reconcile_stale_runners<H, F>(
         };
 
         let act = match sandbox.get_sandbox(&sb).await {
-            // Gone already: flip Failed, nothing to reap.
-            Ok(None) => Act::Fail("container missing (sandbox deleted)".to_string(), false, false),
+            Ok(None) => Act::Fail("the sandbox is gone".to_string(), false, false),
             Ok(Some(ref i)) => {
                 let view = crate::jobs::ProviderView::of(&i.state, i.desired_state.as_deref());
-                match view.stage_outcome() {
-                    crate::jobs::StageOutcome::Failed => Act::Fail(
+                match view {
+                    crate::jobs::ProviderView::Missing => unreachable!("Missing comes from the lookup"),
+                    crate::jobs::ProviderView::Broken => Act::Fail(
                         format!("sandbox {}", i.state),
                         matches!(i.state.as_str(), "error" | "build_failed"),
                         false,
                     ),
-                    crate::jobs::StageOutcome::Stopped => {
-                        Act::Stop(format!("sandbox {}", i.state), false)
+                    crate::jobs::ProviderView::Draining
+                    | crate::jobs::ProviderView::Down => {
+                        Act::Stop("stopped by the provider".to_string(), false)
                     }
-                    crate::jobs::StageOutcome::StartPending => Act::Starting,
-                    crate::jobs::StageOutcome::Undecided => Act::Unknown(i.state.clone()),
-                    crate::jobs::StageOutcome::FollowsSandbox => {
+                    crate::jobs::ProviderView::StartPending => {
+                        tracing::warn!(
+                            ?seal_id,
+                            sandbox_id = %sb,
+                            state = %i.state,
+                            desired_state = ?i.desired_state,
+                            "sweep: the provider is restarting it — leaving the row alone"
+                        );
+                        Act::Keep
+                    }
+                    crate::jobs::ProviderView::StartStuck => {
+                        let first_seen = match start_seen_at {
+                            Some(first_seen) => first_seen,
+                            None => {
+                                let _ = deployments
+                                    .set_start_seen_at(seal_id, &sb, Some(now))
+                                    .await;
+                                now
+                            }
+                        };
+                        if now - first_seen >= Duration::seconds(SLOW_START_GIVEUP_SECS) {
+                            Act::Stop(
+                                "the provider never finished starting it".to_string(),
+                                true,
+                            )
+                        } else {
+                            tracing::warn!(
+                                ?seal_id,
+                                sandbox_id = %sb,
+                                state = %i.state,
+                                "sweep: the provider has not finished starting the sandbox — leaving the row alone"
+                            );
+                            Act::Keep
+                        }
+                    }
+                    crate::jobs::ProviderView::Unknown => {
+                        tracing::warn!(
+                            ?seal_id,
+                            sandbox_id = %sb,
+                            state = %i.state,
+                            desired_state = ?i.desired_state,
+                            "sweep: unknown provider state — leaving the row alone"
+                        );
+                        Act::Keep
+                    }
+                    crate::jobs::ProviderView::Running => {
                         if !can_report {
                             Act::Unreported
                         } else {
                             match probe(reports, &healthz_ok, &sb, now).await {
-                                Probe::Alive => Act::Skip,
-                                Probe::Hold => Act::Hold,
-                                Probe::Unreachable => {
-                                    match (i.state.as_str(), i.desired_state.as_deref()) {
-                                        (_, Some("stopped" | "archived")) => {
-                                            tracing::warn!(
-                                                ?seal_id,
-                                                sandbox_id = %sb,
-                                                state = %i.state,
-                                                desired_state = ?i.desired_state,
-                                                "sweep: sandbox is on its way down and its agent is unreachable — recorded Stopped, sandbox kept"
-                                            );
-                                            Act::Stop(
-                                                "agent unreachable while stopping (heartbeat stale + /healthz down)"
-                                                    .to_string(),
-                                                false,
-                                            )
-                                        }
-                                        (
-                                            "starting" | "restoring" | "creating"
-                                            | "pulling_snapshot" | "pending_build"
-                                            | "building_snapshot" | "pending",
-                                            _,
-                                        ) => {
-                                            let first_seen = match start_seen_at {
-                                                Some(first_seen) => first_seen,
-                                                None => {
-                                                    let _ = deployments
-                                                        .set_start_seen_at(seal_id, &sb, Some(now))
-                                                        .await;
-                                                    now
-                                                }
-                                            };
-                                            if now - first_seen
-                                                >= Duration::seconds(SLOW_START_GIVEUP_SECS)
-                                            {
-                                                tracing::warn!(
-                                                    ?seal_id,
-                                                    sandbox_id = %sb,
-                                                    state = %i.state,
-                                                    "sweep: the provider never finished starting the sandbox — recorded Stopped and stopped, sandbox kept"
-                                                );
-                                                Act::Stop(
-                                                    "the provider never finished starting it"
-                                                        .to_string(),
-                                                    true,
-                                                )
-                                            } else {
-                                                tracing::warn!(
-                                                    ?seal_id,
-                                                    sandbox_id = %sb,
-                                                    state = %i.state,
-                                                    "sweep: sandbox is still moving toward started and its agent is unreachable — stage kept"
-                                                );
-                                                Act::SlowStart(i.state.clone())
-                                            }
-                                        }
-                                        _ => Act::Fail(
-                                            "agent unreachable (heartbeat stale + /healthz down)"
-                                                .to_string(),
-                                            false,
-                                            true,
-                                        ),
-                                    }
+                                Probe::Alive => {
+                                    tracing::warn!(
+                                        ?seal_id,
+                                        sandbox_id = %sb,
+                                        "sweep: heartbeat stale but /healthz answers — keeping the sandbox"
+                                    );
+                                    Act::Skip
                                 }
+                                Probe::Hold => Act::Hold,
+                                Probe::Unreachable => Act::Stop(
+                                    "the agent stopped answering".to_string(),
+                                    true,
+                                ),
                             }
                         }
                     }
                 }
             }
-            // The lookup failed: the provider may 500 on a destroyed or
-            // broken sandbox it cannot report (0g-sandbox#50), so a dead
-            // agent must not stay "running" forever; the /healthz probe
-            // decides. Never on this alone during a provider outage, which
-            // fails the lookup and the probe together: see ReportPath. Nor
-            // for a container that cannot report.
-            Err(e) if !can_report => {
-                tracing::debug!(?seal_id, sandbox_id = %sb, error = %e, "sweep: get_sandbox failed");
-                Act::Unreported
-            }
             Err(e) => {
-                tracing::debug!(?seal_id, sandbox_id = %sb, error = %e, "sweep: get_sandbox failed");
-                match probe(reports, &healthz_ok, &sb, now).await {
-                    Probe::Alive => Act::Skip,
-                    Probe::Hold => Act::Hold,
-                    Probe::Unreachable => Act::Fail(
-                        "agent unreachable (get_sandbox unavailable + heartbeat stale + /healthz down)"
-                            .to_string(),
-                        false,
-                        true,
-                    ),
-                }
+                tracing::warn!(?seal_id, sandbox_id = %sb, error = %e, "sweep: get_sandbox failed");
+                Act::Keep
             }
         };
 
-        let clears_mark = !matches!(
-            &act,
-            Act::Starting | Act::SlowStart(_) | Act::Hold | Act::Stop(_, true)
-        );
+        let clears_mark = !matches!(act, Act::Keep | Act::Hold | Act::Stop(_, true));
         if clears_mark && start_seen_at.is_some() {
             let _ = deployments.set_start_seen_at(seal_id, &sb, None).await;
         }
@@ -360,7 +324,7 @@ pub async fn reconcile_stale_runners<H, F>(
         let slow_start_stop = matches!(act, Act::Stop(_, true));
         let (stage, event, reap, stop) = match act {
             Act::Skip => {
-                tracing::debug!(?seal_id, sandbox_id = %sb, "sweep: heartbeat stale but /healthz ok — leaving alone");
+                tracing::warn!(?seal_id, sandbox_id = %sb, "sweep: heartbeat stale but /healthz answers — leaving alone");
                 continue;
             }
             Act::Hold => {
@@ -369,21 +333,10 @@ pub async fn reconcile_stale_runners<H, F>(
                 continue;
             }
             Act::Unreported => {
-                tracing::debug!(?seal_id, sandbox_id = %sb, "sweep: heartbeat stale but the container cannot report (created before 0.4) — leaving alone");
+                tracing::debug!(?seal_id, sandbox_id = %sb, "sweep: heartbeat stale but the container cannot report — leaving alone");
                 continue;
             }
-            Act::Starting => {
-                tracing::debug!(?seal_id, sandbox_id = %sb, "sweep: the provider is still moving the sandbox toward started — leaving alone");
-                continue;
-            }
-            Act::SlowStart(state) => {
-                tracing::warn!(?seal_id, sandbox_id = %sb, state, "sweep: the provider is still moving the sandbox toward started but its agent is unreachable — leaving alone");
-                continue;
-            }
-            Act::Unknown(state) => {
-                tracing::warn!(?seal_id, sandbox_id = %sb, state, "sweep: unknown provider state — leaving the row alone");
-                continue;
-            }
+            Act::Keep => continue,
             Act::Stop(reason, stop) => (
                 StageStatus::Stopped {
                     at: now,
@@ -404,7 +357,20 @@ pub async fn reconcile_stale_runners<H, F>(
             ),
         };
         let target = stage.state_tag();
-        if stop {            if let Err(e) = sandbox.stop_as_app(seal_id, &sb).await {
+        if stop {
+            let unchanged = match deployments
+                .stale_running_candidates(now, HEARTBEAT_STALENESS_SECS)
+                .await
+            {
+                Ok(still) => still.iter().any(|c| c.seal_id == seal_id
+                    && c.sandbox_id.as_deref() == Some(sb.as_str())),
+                Err(_) => false,
+            };
+            if !unchanged {
+                tracing::info!(?seal_id, sandbox_id = %sb, "sweep: deployment changed while its sandbox was inspected — no stop");
+                continue;
+            }
+            if let Err(e) = sandbox.stop_as_app(seal_id, &sb).await {
                 tracing::warn!(?seal_id, sandbox_id = %sb, error = %e, "sweep: stop failed (a later pass retries)");
                 continue;
             }
@@ -662,11 +628,12 @@ mod tests {
         w.sweep(now + Duration::minutes(15), false, quiet).await;
         assert!(w.untouched(), "{:?}", w.stage());
         w.sweep(now + Duration::minutes(16), false, quiet).await;
-        assert!(
-            matches!(w.stage(), StageStatus::Failed { .. }),
-            "{:?}",
-            w.stage()
-        );
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "the agent stopped answering");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
         assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -678,38 +645,55 @@ mod tests {
         w.sandbox.get_sandbox_fails.store(true, Ordering::SeqCst);
         w.sweep(now, false, |w| w.provider_down(true)).await;
         assert!(w.untouched(), "{:?}", w.stage());
-        assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            w.healthz_calls.load(Ordering::SeqCst),
+            0,
+            "a failed lookup is the Unknown view, which keeps the row without probing"
+        );
     }
 
     #[tokio::test]
-    async fn a_dead_agent_is_failed_but_its_sandbox_is_kept() {
-        // Started sandbox, and a lookup the provider cannot answer for this
-        // one sandbox (0g-sandbox#50).
-        for lookup_fails in [false, true] {
-            let now = Utc::now();
-            let mut w = World::new(now);
-            w.reports.check(now - Duration::minutes(20)).await;
-            w.sandbox
-                .get_sandbox_fails
-                .store(lookup_fails, Ordering::SeqCst);
-            w.sweep(now, false, quiet).await;
-            assert!(
-                matches!(w.stage(), StageStatus::Failed { .. }),
-                "{lookup_fails}: {:?}",
-                w.stage()
-            );
-            assert_eq!(
-                w.sandbox.admin_delete_calls.load(Ordering::SeqCst),
-                0,
-                "{lookup_fails}"
-            );
-            assert_eq!(
-                w.sandbox.app_stop_calls.load(Ordering::SeqCst),
-                1,
-                "{lookup_fails}"
-            );
-            assert_eq!(w.events.events.lock().unwrap().len(), 1);
+    async fn a_dead_agent_is_stopped_but_its_sandbox_is_kept() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "started", None);
+        w.sweep(now, false, quiet).await;
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "the agent stopped answering");
+            }
+            other => panic!("expected Stopped \"the agent stopped answering\", got {other:?}"),
         }
+        assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(w.events.events.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_row_that_changed_while_the_probe_ran_is_not_stopped() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "started", None);
+        w.sweep(now, false, |w| {
+            w.repo
+                .heartbeats
+                .lock()
+                .unwrap()
+                .insert(B256::from(SEAL), now);
+        })
+        .await;
+        assert_eq!(
+            w.sandbox.app_stop_calls.load(Ordering::SeqCst),
+            0,
+            "the row changed while it was being inspected, so the sandbox is not stopped"
+        );
+        assert!(
+            matches!(w.stage(), StageStatus::Confirmed { .. }),
+            "{:?}",
+            w.stage()
+        );
     }
 
     #[tokio::test]
@@ -762,13 +746,14 @@ mod tests {
         let now = Utc::now();
         let mut w = World::new(now);
         w.reports = ReportPath::unpinned();
-        w.sandbox.get_sandbox_fails.store(true, Ordering::SeqCst);
+        set_state(&w, "started", None);
         w.sweep(now, false, quiet).await;
-        assert!(
-            matches!(w.stage(), StageStatus::Failed { .. }),
-            "{:?}",
-            w.stage()
-        );
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "the agent stopped answering");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
         assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -780,11 +765,12 @@ mod tests {
         w.sweep(now + Duration::minutes(14), false, quiet).await;
         assert!(w.untouched(), "{:?}", w.stage());
         w.sweep(now + Duration::minutes(15), false, quiet).await;
-        assert!(
-            matches!(w.stage(), StageStatus::Failed { .. }),
-            "{:?}",
-            w.stage()
-        );
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "the agent stopped answering");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -930,17 +916,22 @@ mod tests {
             w.reports.check(now - Duration::minutes(20)).await;
             set_state(&w, state, desired);
             w.sweep(now, false, quiet).await;
-            assert!(
-                matches!(w.stage(), StageStatus::Stopped { .. }),
-                "{state}/{desired:?}: {:?}",
-                w.stage()
-            );
+            match w.stage() {
+                StageStatus::Stopped { reason, .. } => {
+                    assert_eq!(reason, "stopped by the provider", "{state}/{desired:?}");
+                }
+                other => panic!("{state}/{desired:?}: expected Stopped, got {other:?}"),
+            }
             assert_eq!(
                 w.sandbox.admin_delete_calls.load(Ordering::SeqCst),
                 0,
                 "{state}"
             );
-            assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 1, "{state}");
+            assert_eq!(
+                w.healthz_calls.load(Ordering::SeqCst),
+                0,
+                "Draining is decided by the provider's own answer, without a probe ({state})"
+            );
         }
     }
 
@@ -1050,27 +1041,66 @@ mod tests {
         assert_eq!(w.events.events.lock().unwrap().len(), 0);
         w.sandbox.app_stop_fails.store(false, Ordering::SeqCst);
         w.sweep(now + Duration::minutes(1), false, quiet).await;
-        assert!(
-            matches!(w.stage(), StageStatus::Failed { .. }),
-            "{:?}",
-            w.stage()
-        );
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "the agent stopped answering");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
         assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 2);
         assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
-    async fn a_started_sandbox_unreachable_past_the_window_is_failed_and_stopped() {
+    async fn a_down_sandbox_is_stopped_by_the_provider_with_no_call() {
+        for state in ["stopped", "stopping", "archived", "archiving"] {
+            let now = Utc::now();
+            let mut w = World::new(now);
+            w.reports.check(now - Duration::minutes(20)).await;
+            set_state(&w, state, None);
+            w.sweep(now, false, quiet).await;
+            match w.stage() {
+                StageStatus::Stopped { reason, .. } => {
+                    assert_eq!(reason, "stopped by the provider", "{state}");
+                }
+                other => panic!("{state}: expected Stopped, got {other:?}"),
+            }
+            assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0, "{state}");
+            assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0, "{state}");
+            assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{state}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_sandbox_is_failed_and_never_reaped() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        *w.sandbox.sandbox_state.lock().unwrap() = None;
+        w.sweep(now, false, quiet).await;
+        match w.stage() {
+            StageStatus::Failed { reason, .. } => {
+                assert_eq!(reason, "the sandbox is gone");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_started_sandbox_unreachable_past_the_window_is_stopped_not_failed() {
         let now = Utc::now();
         let mut w = World::new(now);
         w.reports.check(now - Duration::minutes(20)).await;
         set_state(&w, "started", None);
         w.sweep(now, false, quiet).await;
-        assert!(
-            matches!(w.stage(), StageStatus::Failed { .. }),
-            "{:?}",
-            w.stage()
-        );
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "the agent stopped answering");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
         assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 1);
         assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
     }
@@ -1097,25 +1127,38 @@ mod tests {
                 0,
                 "{state}"
             );
-            assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 1, "{state}");
+            assert_eq!(
+                w.healthz_calls.load(Ordering::SeqCst),
+                0,
+                "StartStuck is not probed: the 30-minute limit alone decides ({state})"
+            );
         }
     }
 
     #[tokio::test]
-    async fn a_running_sandbox_with_a_stop_requested_is_decided_by_the_probe() {
+    async fn a_draining_sandbox_is_stopped_by_the_provider_even_its_agent_answers() {
         let now = Utc::now();
         let mut w = World::new(now);
         w.reports.check(now - Duration::minutes(20)).await;
         set_state(&w, "started", Some("stopped"));
         w.sweep(now, true, quiet).await;
-        assert!(w.untouched(), "{:?}", w.stage());
-        assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 1);
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "stopped by the provider");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
 
         let mut w = World::legacy(now);
         w.reports.check(now - Duration::minutes(20)).await;
         set_state(&w, "started", Some("stopped"));
         w.sweep(now, false, quiet).await;
-        assert!(w.untouched(), "{:?}", w.stage());
+        assert!(
+            matches!(w.stage(), StageStatus::Stopped { .. }),
+            "{:?}",
+            w.stage()
+        );
         assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0);
     }
 
