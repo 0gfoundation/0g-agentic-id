@@ -1,18 +1,3 @@
-/**
- * T37: parallel calls must not sign the same handshake twice.
- *
- * sealed refuses a delegation-signed request whose signature it has already
- * seen (409 "this signed request was already used"), and viem signing is
- * deterministic, so two mints in the same second produce the same signature.
- * The fake agent below reproduces that refusal; the SDK above it is the real
- * AgentApi + makeAgentClient over the real fetch — only the agent is faked.
- *
- * - ten parallel calls on a fresh client make exactly one /_seal/auth POST
- *   and all ten succeed;
- * - two clients for the same agent from one AgentApi instance mint once;
- * - parallel 401s (the agent rotated its token) re-mint once, together.
- */
-
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -22,15 +7,13 @@ import { AgentApi } from '../dist/AgenticID.js';
 const AGENTIC_ID = '0x00000000000000000000000000000000000000A9';
 const OWNER = '0x00000000000000000000000000000000000000E1';
 
-/** Fake agent: bearer /v1/ route, /hello + /card.json for discovery, and a
- *  /_seal/auth that refuses a repeated signature with 409. `rotate()` drops
- *  the current token and starts a fresh replay epoch, like a reset would. */
 async function fakeAgent() {
   const authCalls = [];
   let epoch = 0;
   let current = null;
   const seen = new Map();
-  const server = http.createServer((req, res) => {    if (req.url === '/hello') {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/hello') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
         agent: OWNER, owner: OWNER, services: [],
