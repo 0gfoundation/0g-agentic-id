@@ -1091,17 +1091,20 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             .await?;
             let deployment = ctx.deployments.get(seal_id).await?;
             if let Some(d) = &deployment {
+                let view = provider_view(ctx, seal_id, d.sandbox_id.as_deref()).await;
                 if matches!(d.container_stage, StageStatus::Stopped { .. })
-                    && !matches!(
-                        provider_view(ctx, seal_id, d.sandbox_id.as_deref())
-                            .await
-                            .stage_outcome(),
-                        StageOutcome::FollowsSandbox
+                    && matches!(
+                        view,
+                        ProviderView::Draining
+                            | ProviderView::Down
+                            | ProviderView::Missing
+                            | ProviderView::Broken
                     )
                 {
                     tracing::info!(
                         ?seal_id,
                         stage = ?d.container_stage,
+                        ?view,
                         "sandbox stop: container already stopped, noop"
                     );
                     return Ok(());
@@ -1122,6 +1125,98 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             // its actual row revision so the completion cannot affect a newer
             // boot, while still recording the provider's successful stop.
             let generation = ctx.deployments.runtime_generation(seal_id).await?;
+            let expected_tag = deployment.as_ref().map_or("confirmed", |d| {
+                d.container_stage.state_tag()
+            });
+            if let Some(sb) = sandbox_id.as_deref().filter(|s| !s.is_empty()) {
+                match ctx.sandbox.get_sandbox(sb).await {
+                    Ok(None) => {
+                        if !ctx
+                            .deployments
+                            .set_container_stage_if(
+                                seal_id,
+                                sb,
+                                expected_tag,
+                                None,
+                                StageStatus::Failed {
+                                    at: Utc::now(),
+                                    reason: "the sandbox is gone".to_string(),
+                                },
+                            )
+                            .await?
+                        {
+                            return Ok(());
+                        }
+                        ctx.events
+                            .publish(WsEvent::ContainerFailed {
+                                seal_id,
+                                reason: "the sandbox is gone".to_string(),
+                            })
+                            .await?;
+                        return Ok(());
+                    }
+                    Ok(Some(info)) => {
+                        let view = ProviderView::of(&info.state, info.desired_state.as_deref());
+                        match view {
+                            ProviderView::Broken => {
+                                let reason = format!("sandbox {}", info.state);
+                                if !ctx
+                                    .deployments
+                                    .set_container_stage_if(
+                                        seal_id,
+                                        sb,
+                                        expected_tag,
+                                        None,
+                                        StageStatus::Failed {
+                                            at: Utc::now(),
+                                            reason: reason.clone(),
+                                        },
+                                    )
+                                    .await?
+                                {
+                                    return Ok(());
+                                }
+                                ctx.events
+                                    .publish(WsEvent::ContainerFailed {
+                                        seal_id,
+                                        reason,
+                                    })
+                                    .await?;
+                                return Ok(());
+                            }
+                            ProviderView::Down | ProviderView::Draining => {
+                                let reason = if principal.operator_version.is_some() {
+                                    "operator_stop"
+                                } else {
+                                    "user_stop"
+                                }
+                                .to_string();
+                                if !ctx
+                                    .deployments
+                                    .complete_runtime_stop(
+                                        seal_id,
+                                        sandbox_id.as_deref(),
+                                        generation,
+                                        StageStatus::Stopped {
+                                            at: Utc::now(),
+                                            reason: reason.clone(),
+                                        },
+                                    )
+                                    .await?
+                                {
+                                    return Ok(());
+                                }
+                                ctx.events
+                                    .publish(WsEvent::ContainerStopped { seal_id, reason })
+                                    .await?;
+                                return Ok(());
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
             let stopped = match &presented {
                 Some(_) => {
                     ctx.sandbox
@@ -1133,7 +1228,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             if let Err(e) = stopped {
                 let reason = e.to_string();
                 let sandbox_id = deployment.as_ref().and_then(|d| d.sandbox_id.clone());
-                let (expected_tag, row_was_failed) = deployment.as_ref().map_or_else(
+                let (expected_tag, _row_was_failed) = deployment.as_ref().map_or_else(
                     || ("confirmed", false),
                     |d| {
                         (
@@ -1194,67 +1289,25 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                         }
                         return Ok(());
                     }
-                    StageOutcome::FollowsSandbox => {
+                    StageOutcome::FollowsSandbox
+                    | StageOutcome::StartPending
+                    | StageOutcome::Undecided => {
                         tracing::warn!(
                             ?seal_id,
                             error = %e,
-                            "sandbox.stop refused; the provider reports the sandbox running, so the row follows it"
+                            "sandbox.stop refused and the provider does not report the sandbox down; the job fails with its reason"
                         );
                         let warning = format!("stop refused: {reason}");
                         ctx.deployments
                             .record_provision_error(seal_id, warning.clone(), false, None)
                             .await?;
-                        if let (true, Some(sb)) = (
-                            row_was_failed,
-                            sandbox_id.as_deref().filter(|s| !s.is_empty()),
-                        ) {
-                            ctx.deployments
-                                .set_container_stage_if(
-                                    seal_id,
-                                    sb,
-                                    "failed",
-                                    None,
-                                    StageStatus::Confirmed { at: Utc::now() },
-                                )
-                                .await?;
-                        }
                         ctx.events
                             .publish(WsEvent::ContainerWarning {
                                 seal_id,
-                                reason: warning,
+                                reason: warning.clone(),
                             })
                             .await?;
-                        return Ok(());
-                    }
-                    StageOutcome::StartPending => {
-                        tracing::warn!(
-                            ?seal_id,
-                            error = %e,
-                            "sandbox.stop refused; the provider is still moving the sandbox toward started, no stage flip"
-                        );
-                        ctx.events
-                            .publish(WsEvent::ContainerWarning {
-                                seal_id,
-                                reason: "the sandbox is changing state — try Stop again in a moment"
-                                    .to_string(),
-                            })
-                            .await?;
-                        return Ok(());
-                    }
-                    StageOutcome::Undecided => {
-                        tracing::warn!(
-                            ?seal_id,
-                            error = %e,
-                            "sandbox.stop refused; the provider's state is unreadable, no stage flip"
-                        );
-                        ctx.events
-                            .publish(WsEvent::ContainerWarning {
-                                seal_id,
-                                reason: "the sandbox state is unreadable — try Stop again in a moment"
-                                    .to_string(),
-                            })
-                            .await?;
-                        return Ok(());
+                        anyhow::bail!(warning);
                     }
                 }
             }
@@ -7598,7 +7651,7 @@ mod tests {
 
         run_stop(&t, seal)
             .await
-            .expect("a transient refusal does not fail the job");
+            .expect_err("StartPending is not a no-op view: a failed call fails the job");
 
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(
@@ -7625,7 +7678,7 @@ mod tests {
 
         run_stop(&t, seal)
             .await
-            .expect("an open outcome does not fail the job");
+            .expect_err("a transport error never ends silently: the job fails");
 
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(
@@ -7638,7 +7691,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_stop_while_the_provider_keeps_running_records_the_refusal_not_failure() {
+    async fn a_refused_stop_while_the_provider_keeps_running_fails_the_job() {
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_confirmed_deployment(&t, seal, 115, "sb-running").await;
@@ -7649,7 +7702,7 @@ mod tests {
 
         run_stop(&t, seal)
             .await
-            .expect("a refused stop never fails the job while the provider keeps running");
+            .expect_err("a refused stop never ends silently: the job fails with its reason");
 
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(
@@ -7679,7 +7732,7 @@ mod tests {
 
         run_stop(&t, seal)
             .await
-            .expect("the provider's own state, not the refusal text, decides");
+            .expect_err("the provider's own state, not the refusal text, decides the row; the job still fails");
 
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(
@@ -7698,7 +7751,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_stop_with_an_unreadable_provider_keeps_the_stage_and_warns() {
+    async fn a_refused_stop_with_an_unreadable_provider_keeps_the_stage_and_fails_the_job() {
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_confirmed_deployment(&t, seal, 117, "sb-unreadable").await;
@@ -7709,7 +7762,7 @@ mod tests {
 
         run_stop(&t, seal)
             .await
-            .expect("an unreadable provider state never fails the job");
+            .expect_err("Unknown still calls stop, and a failed call fails the job");
 
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(
@@ -7722,53 +7775,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_stop_while_the_provider_reports_broken_records_failed() {
+    async fn a_stop_of_a_sandbox_the_provider_reports_broken_records_failed_without_a_call() {
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_confirmed_deployment(&t, seal, 118, "sb-broken").await;
-        t.sandbox.stop_fails.store(true, Ordering::SeqCst);
-        *t.sandbox.fail_status.lock().unwrap() = Some(403);
-        *t.sandbox.fail_msg.lock().unwrap() = Some("forbidden".into());
         set_provider_state(&t, Some("error"), None);
 
         run_stop(&t, seal)
             .await
-            .expect("a stop the provider refused, with the sandbox it reports broken, records the row and ends");
+            .expect("a sandbox the provider reports broken is recorded Failed, without a call");
 
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(
-            matches!(d.container_stage, StageStatus::Failed { ref reason, .. } if reason.starts_with("stop refused: ")),
+            matches!(d.container_stage, StageStatus::Failed { ref reason, .. } if reason == "sandbox error"),
             "got {:?}",
             d.container_stage
         );
         assert!(emitted_container_failed(&t));
+        assert_eq!(
+            t.sandbox.stop_calls.load(Ordering::SeqCst),
+            0,
+            "Broken makes no provider call"
+        );
     }
 
     #[tokio::test]
-    async fn a_refused_stop_while_the_provider_reports_missing_records_failed() {
+    async fn a_stop_of_a_missing_sandbox_records_failed_without_a_call() {
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_confirmed_deployment(&t, seal, 119, "sb-gone").await;
-        t.sandbox.stop_fails.store(true, Ordering::SeqCst);
-        *t.sandbox.fail_status.lock().unwrap() = Some(403);
-        *t.sandbox.fail_msg.lock().unwrap() = Some("forbidden".into());
         set_provider_state(&t, None, None);
 
         run_stop(&t, seal)
             .await
-            .expect("a stop the provider refused while the sandbox is gone records the row");
+            .expect("a missing sandbox is recorded Failed, without a call");
 
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(
-            matches!(d.container_stage, StageStatus::Failed { ref reason, .. } if reason.starts_with("stop refused: ")),
+            matches!(d.container_stage, StageStatus::Failed { ref reason, .. } if reason == "the sandbox is gone"),
             "got {:?}",
             d.container_stage
         );
         assert!(emitted_container_failed(&t));
+        assert_eq!(
+            t.sandbox.stop_calls.load(Ordering::SeqCst),
+            0,
+            "Missing makes no provider call"
+        );
     }
 
     #[tokio::test]
-    async fn a_refused_stop_while_the_sandbox_runs_flips_a_failed_row_back_to_running() {
+    async fn a_refused_stop_while_the_sandbox_runs_keeps_the_failed_row() {
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_confirmed_deployment(&t, seal, 120, "sb-running").await;
@@ -7789,11 +7846,11 @@ mod tests {
 
         run_stop(&t, seal)
             .await
-            .expect("the refusal is recorded; the row follows the sandbox the provider reports");
+            .expect_err("a refused stop fails the job, whatever row it found");
 
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(
-            matches!(d.container_stage, StageStatus::Confirmed { .. }),
+            matches!(d.container_stage, StageStatus::Failed { .. }),
             "got {:?}",
             d.container_stage
         );
@@ -8094,7 +8151,7 @@ mod tests {
             set_provider_state(&t, Some("started"), Some("started"));
             run_stop(&t, seal)
                 .await
-                .expect("a refused stop never fails the job while the provider keeps running");
+                .expect_err("a refused stop fails the job for any boot");
             let deployment = t.deployments.get(seal).await.unwrap().unwrap();
             assert!(
                 deployment
@@ -8112,8 +8169,8 @@ mod tests {
                 );
             } else {
                 assert!(
-                    matches!(deployment.container_stage, StageStatus::Confirmed { .. }),
-                    "legacy={legacy}: the failed row follows the sandbox the provider reports running: {:?}",
+                    matches!(deployment.container_stage, StageStatus::Failed { .. }),
+                    "legacy={legacy}: a refused stop keeps the row: {:?}",
                     deployment.container_stage
                 );
             }
@@ -8149,7 +8206,12 @@ mod tests {
                 *t.sandbox.fail_msg.lock().unwrap() = Some("permanent provider refusal".into());
                 set_provider_state(&t, Some("started"), Some("started"));
             }
-            run_stop(&t, seal).await.expect("with or without a boot, the stop resolves");
+            let outcome = run_stop(&t, seal).await;
+            if refused {
+                outcome.expect_err("a refused stop fails the job, boot or no boot");
+            } else {
+                outcome.expect("without a refusal the stop resolves");
+            }
             let deployment = t.deployments.get(seal).await.unwrap().unwrap();
             if refused {
                 assert!(
@@ -8176,9 +8238,70 @@ mod tests {
         }
     }
 
+    enum StopCell {
+        Stopped,
+    }
+
     #[tokio::test]
-    async fn sandbox_stop_proceeds_when_confirmed() {
-        // Confirmed (running) → legitimate stop request.
+    async fn the_owners_stop_table_cells() {
+        for (state, desired, calls, want) in [
+            ("restoring", Some("started"), 1, StopCell::Stopped),
+            ("archived", Some("started"), 1, StopCell::Stopped),
+            ("creating", None, 1, StopCell::Stopped),
+            ("teleported", None, 1, StopCell::Stopped),
+            ("started", Some("stopped"), 0, StopCell::Stopped),
+            ("archived", None, 0, StopCell::Stopped),
+        ] {
+            let t = make_test_ctx();
+            let seal = dummy_seal();
+            seed_deployment(
+                &t.deployments,
+                seal,
+                Vec::new(),
+                StageStatus::Confirmed { at: Utc::now() },
+                StageStatus::Confirmed { at: Utc::now() },
+                Some(U256::from(105u64)),
+                Some("sb-cell".into()),
+            );
+            t.deployments
+                .set_container_stage(seal, StageStatus::Confirmed { at: Utc::now() })
+                .await
+                .unwrap();
+            set_provider_state(&t, Some(state), desired);
+
+            run(
+                &t.ctx,
+                JobPayload::SandboxStop {
+                    seal_id: seal,
+                    sandbox_envelope: dummy_envelope_for("stop", "sb-cell"),
+                    delegation: None,
+                },
+            )
+            .await
+            .expect("the table's owner-stop column resolves every view");
+
+            assert_eq!(
+                t.sandbox.stop_calls.load(Ordering::SeqCst),
+                calls,
+                "{state}/{desired:?}"
+            );
+            let d = t.deployments.get(seal).await.unwrap().unwrap();
+            match want {
+                StopCell::Stopped => {
+                    assert!(
+                        matches!(
+                            d.container_stage,
+                            StageStatus::Stopped { ref reason, .. } if reason == "user_stop"
+                        ),
+                        "{state}/{desired:?}: got {:?}",
+                        d.container_stage
+                    );
+                }
+            }
+        }
+    }
+
+    async fn sandbox_stop_proceeds_when_confirmed() {        // Confirmed (running) → legitimate stop request.
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_deployment(
@@ -10127,7 +10250,7 @@ mod sandbox_grant_tests {
             },
         )
         .await
-        .expect("a refused app stop keeps the agent running for a retry");
+        .expect_err("a refused app stop fails the job for a retry");
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(
             matches!(d.container_stage, StageStatus::Confirmed { .. }),
