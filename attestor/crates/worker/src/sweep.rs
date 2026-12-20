@@ -188,8 +188,7 @@ where
 }
 
 /// One pass over the stale running deployments. `healthz_ok` probes the
-/// agent's `/healthz` in the given sandbox. `slow_start` carries, per
-/// sandbox, the first time a pass saw it in a start state.
+/// agent's `/healthz` in the given sandbox.
 pub async fn reconcile_stale_runners<H, F>(
     deployments: &dyn DeploymentRepo,
     sandbox: &dyn SandboxClient,
