@@ -101,7 +101,6 @@ impl ReportPath {
 }
 
 pub(crate) const UNKNOWN_WARNING: &str = "the sandbox state is unknown";
-pub(crate) const NO_SANDBOX_WARNING: &str = "no sandbox id is recorded for the deployment";
 pub(crate) const START_PENDING_WARNING: &str = "the provider is restarting it";
 pub(crate) const ALIVE_WARNING: &str = "the agent answers /healthz but posts no heartbeats";
 
@@ -209,7 +208,7 @@ pub async fn reconcile_stale_runners<H, F>(
                 deployments,
                 events,
                 seal_id,
-                NO_SANDBOX_WARNING.to_string(),
+                UNKNOWN_WARNING.to_string(),
                 now,
             )
             .await;
@@ -935,8 +934,12 @@ mod tests {
             .sandbox_id = None;
         w.sweep(now, false, quiet).await;
         assert!(w.stage_untouched(), "{:?}", w.stage());
-        assert_eq!(w.warnings(), vec![NO_SANDBOX_WARNING.to_string()]);
-        assert_eq!(w.row_warning(), Some(NO_SANDBOX_WARNING.to_string()));
+        assert_eq!(
+            w.warnings(),
+            vec![UNKNOWN_WARNING.to_string()],
+            "the sweep's no-sandbox-id row and the deadline's unknown use the same sentence"
+        );
+        assert_eq!(w.row_warning(), Some(UNKNOWN_WARNING.to_string()));
     }
 
     #[tokio::test]
@@ -1230,6 +1233,41 @@ mod tests {
         }
         assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 2);
         assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stop_verdict_clears_the_row_warning() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        w.repo
+            .set_container_warning(B256::from(SEAL), "the sandbox state is unknown".into(), now)
+            .await
+            .unwrap();
+        set_state(&w, "stopped", None);
+        w.sweep(now, false, quiet).await;
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "stopped by the provider");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
+        assert_eq!(w.row_warning(), None, "a Stopped write clears the warning");
+    }
+
+    #[tokio::test]
+    async fn a_fail_verdict_clears_the_row_warning() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        w.repo
+            .set_container_warning(B256::from(SEAL), "the sandbox state is unknown".into(), now)
+            .await
+            .unwrap();
+        *w.sandbox.sandbox_state.lock().unwrap() = None;
+        w.sweep(now, false, quiet).await;
+        assert!(matches!(w.stage(), StageStatus::Failed { .. }));
+        assert_eq!(w.row_warning(), None, "a Failed write clears the warning");
     }
 
     #[tokio::test]

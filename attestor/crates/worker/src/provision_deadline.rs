@@ -444,6 +444,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_final_write_clears_the_row_warning() {
+        let now = Utc::now();
+        for (state, desired) in [("started", None), ("started", Some("stopped"))] {
+            let w = World::new(Some("resume_not_started"), None);
+            w.repo
+                .set_container_warning(
+                    B256::from(SEAL),
+                    crate::sweep::UNKNOWN_WARNING.to_string(),
+                    now,
+                )
+                .await
+                .unwrap();
+            w.set_state(Some(state), desired);
+            w.run(now).await;
+            match w.stage() {
+                StageStatus::Stopped { .. } => {}
+                other => panic!("{state}: expected Stopped, got {other:?}"),
+            }
+            assert!(
+                w.row()
+                    .container_status
+                    .and_then(|cs| cs.reason.clone())
+                    .is_none(),
+                "a Stopped/Failed write clears the warning"
+            );
+            assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn a_start_pending_answer_clears_the_start_mark() {
         let now = Utc::now();
         let w = World::new(None, Some(now - Duration::minutes(10)));

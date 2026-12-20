@@ -1909,6 +1909,7 @@ impl InMemoryDeploymentRepo {
         );
         if stopped {
             self.revoke_status_boot(seal);
+            d.container_status = None;
         }
         d.container_stage = stage;
         d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
@@ -2476,6 +2477,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                 StageStatus::Stopped { .. } | StageStatus::Failed { .. }
             ) {
                 self.revoke_status_boot(seal_id);
+                d.container_status = None;
                 d.provision_deadline = None;
                 d.provision_timeout_reason = None;
             d.last_provision_refusal = None;
@@ -2914,6 +2916,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             d.last_provision_refusal = None;
         d.start_seen_at = None;
         d.container_stage = stage;
+        d.container_status = None;
         d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
         Ok(true)
     }

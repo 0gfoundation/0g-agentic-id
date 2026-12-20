@@ -199,9 +199,9 @@ impl PostgresDeploymentRepo {
         let storage: StageStatus = serde_json::from_value(row.try_get("storage_stage")?)?;
         let mint: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
         let phase = derive_phase(&storage, &mint, &stage);
-        sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,provision_deadline=$4,provision_timeout_reason=$5,start_seen_at=NULL,last_provision_refusal=NULL,updated_at=now() WHERE seal_id=$1")
+        sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,provision_deadline=$4,provision_timeout_reason=$5,start_seen_at=NULL,last_provision_refusal=NULL,container_status=CASE WHEN $6 THEN NULL ELSE container_status END,updated_at=now() WHERE seal_id=$1")
             .bind(seal.as_slice()).bind(serde_json::to_value(stage)?).bind(phase.serde_tag())
-            .bind(deadline).bind(deadline_reason).execute(&mut *tx).await?;
+            .bind(deadline).bind(deadline_reason).bind(stopped).execute(&mut *tx).await?;
         if stopped {
             sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,generation=generation+1 WHERE seal_id=$1")
                 .bind(seal.as_slice()).execute(&mut *tx).await?;
@@ -875,7 +875,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
             let storage: StageStatus = serde_json::from_value(row.try_get("storage_stage")?)?;
             let mint: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
             let phase = derive_phase(&storage, &mint, &stage);
-            sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,provision_deadline=NULL,provision_timeout_reason=NULL,start_seen_at=NULL,last_provision_refusal=NULL,updated_at=now() WHERE seal_id=$1").bind(seal_id.as_slice()).bind(serde_json::to_value(stage)?).bind(phase.serde_tag()).execute(&mut *tx).await?;
+            sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,provision_deadline=NULL,provision_timeout_reason=NULL,start_seen_at=NULL,last_provision_refusal=NULL,container_status=NULL,updated_at=now() WHERE seal_id=$1").bind(seal_id.as_slice()).bind(serde_json::to_value(stage)?).bind(phase.serde_tag()).execute(&mut *tx).await?;
             sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,generation=generation+1 WHERE seal_id=$1").bind(seal_id.as_slice()).execute(&mut *tx).await?;
             tx.commit().await?;
             Ok(())
@@ -917,7 +917,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
             stage,
             StageStatus::Stopped { .. } | StageStatus::Failed { .. }
         );
-        sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,provision_deadline=CASE WHEN $4 THEN NULL ELSE provision_deadline END,provision_timeout_reason=CASE WHEN $4 THEN NULL ELSE provision_timeout_reason END,start_seen_at=CASE WHEN $4 THEN NULL ELSE start_seen_at END,last_provision_refusal=CASE WHEN $4 THEN NULL ELSE last_provision_refusal END,updated_at=now() WHERE seal_id=$1")
+        sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,container_status=CASE WHEN $4 THEN NULL ELSE container_status END,provision_deadline=CASE WHEN $4 THEN NULL ELSE provision_deadline END,provision_timeout_reason=CASE WHEN $4 THEN NULL ELSE provision_timeout_reason END,start_seen_at=CASE WHEN $4 THEN NULL ELSE start_seen_at END,last_provision_refusal=CASE WHEN $4 THEN NULL ELSE last_provision_refusal END,updated_at=now() WHERE seal_id=$1")
             .bind(seal_id.as_slice())
             .bind(serde_json::to_value(stage)?)
             .bind(phase.serde_tag())
@@ -1445,7 +1445,8 @@ impl DeploymentRepo for PostgresDeploymentRepo {
             "UPDATE deployments
              SET container_stage = $1, phase = $2,
                  provision_deadline = NULL, provision_timeout_reason = NULL,
-                 start_seen_at = NULL, last_provision_refusal = NULL, updated_at = now()
+                 start_seen_at = NULL, last_provision_refusal = NULL,
+                 container_status = NULL, updated_at = now()
              WHERE seal_id = $3
                AND sandbox_id = $4
                AND container_stage->>'state' = 'submitted'
@@ -1997,7 +1998,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
              WHERE seal_id = $1
                AND (container_status IS NULL
                     OR container_status->>'level' <> 'warning'
-                    OR container_status->>'reason' <> $3)",
+                    OR container_status->>'reason' IS DISTINCT FROM $3)",
         )
         .bind(seal_id.as_slice())
         .bind(status)

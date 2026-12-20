@@ -671,10 +671,7 @@ async fn publish_row_state(ctx: &Ctx, seal_id: SealId) -> anyhow::Result<()> {
             seal_id,
             reason: reason.clone(),
         },
-        other => WsEvent::ContainerWarning {
-            seal_id,
-            reason: format!("stop overtaken: the row is {}", other.state_tag()),
-        },
+        _ => return Ok(()),
     };
     ctx.events.publish(event).await?;
     Ok(())
@@ -6444,6 +6441,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publish_row_state_publishes_only_what_the_row_holds() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(19u64)),
+            None,
+        );
+        publish_row_state(&t.ctx, seal).await.unwrap();
+        assert!(
+            t.events.events.lock().unwrap().is_empty(),
+            "a row that is neither Stopped nor Failed publishes nothing: {:?}",
+            t.events.events.lock().unwrap()
+        );
+        t.deployments
+            .set_container_stage(
+                seal,
+                StageStatus::Stopped {
+                    at: Utc::now(),
+                    reason: "user_stop".into(),
+                },
+            )
+            .await
+            .unwrap();
+        publish_row_state(&t.ctx, seal).await.unwrap();
+        let events = t.events.events.lock().unwrap();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WsEvent::ContainerStopped { reason, .. }
+                if reason == "user_stop"
+        )));
+    }
+
+    #[tokio::test]
     async fn sandbox_recreate_stops_the_old_sandbox_before_creating() {
         let t = make_test_ctx();
         let seal = dummy_seal();
@@ -7415,10 +7450,8 @@ mod tests {
             d.container_stage
         );
         assert!(
-            warning_reasons(&t)
-                .iter()
-                .any(|r| r == "stop overtaken: the row is confirmed"),
-            "{:?}",
+            warning_reasons(&t).is_empty(),
+            "a row that is neither Stopped nor Failed publishes nothing: {:?}",
             warning_reasons(&t)
         );
     }

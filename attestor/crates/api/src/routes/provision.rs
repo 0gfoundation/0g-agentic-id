@@ -120,22 +120,27 @@ pub async fn handle(
             .await
         {
             Ok(true) => {
-                if let Err(error) = state
+                match state
                     .deployments
                     .set_container_warning(seal_id, e.message.clone(), Utc::now())
                     .await
                 {
-                    tracing::warn!(?seal_id, %error, "recording the provision rejection warning failed");
-                }
-                if let Err(error) = state
-                    .events
-                    .publish(WsEvent::ContainerWarning {
-                        seal_id,
-                        reason: e.message.clone(),
-                    })
-                    .await
-                {
-                    tracing::warn!(?seal_id, %error, "publishing the provision rejection failed");
+                    Ok(true) => {
+                        if let Err(error) = state
+                            .events
+                            .publish(WsEvent::ContainerWarning {
+                                seal_id,
+                                reason: e.message.clone(),
+                            })
+                            .await
+                        {
+                            tracing::warn!(?seal_id, %error, "publishing the provision rejection failed");
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(?seal_id, %error, "recording the provision rejection warning failed");
+                    }
                 }
             }
             Ok(false) => {}
@@ -1717,6 +1722,34 @@ pub(crate) mod tests {
             !matches!(d.container_stage, StageStatus::Failed { .. }),
             "{:?}",
             d.container_stage
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeated_refusal_publishes_one_warning_for_one_changed_sentence() {
+        let (mut state, repo, seal) = setup(None).await;
+        let chain = Arc::new(MockChain::new());
+        chain.set_valid_framework(false);
+        state.chain = chain;
+        let events = Arc::new(InMemoryEventBus::new());
+        state.events = events.clone();
+        let first_error = call(&state, first(&repo, seal).await).await.unwrap_err();
+        let second_error = call(&state, first(&repo, seal).await).await.unwrap_err();
+        assert_eq!(first_error.message, second_error.message);
+        let warns: Vec<String> = events
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                WsEvent::ContainerWarning { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            warns,
+            vec![first_error.message.clone()],
+            "a repeated refusal publishes no second event while the stored sentence is unchanged"
         );
     }
 
