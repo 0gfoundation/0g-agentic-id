@@ -656,7 +656,29 @@ fn warn_uncertified_create(seal_id: SealId, resp: &attestor_shared::SandboxCreat
     }
 }
 
-pub(crate) use attestor_shared::sandbox::{ProviderView, StageOutcome};
+pub(crate) use attestor_shared::sandbox::ProviderView;
+
+async fn publish_row_state(ctx: &Ctx, seal_id: SealId) -> anyhow::Result<()> {
+    let Some(d) = ctx.deployments.get(seal_id).await? else {
+        return Ok(());
+    };
+    let event = match &d.container_stage {
+        StageStatus::Stopped { reason, .. } => WsEvent::ContainerStopped {
+            seal_id,
+            reason: reason.clone(),
+        },
+        StageStatus::Failed { reason, .. } => WsEvent::ContainerFailed {
+            seal_id,
+            reason: reason.clone(),
+        },
+        other => WsEvent::ContainerWarning {
+            seal_id,
+            reason: format!("stop overtaken: the row is {}", other.state_tag()),
+        },
+    };
+    ctx.events.publish(event).await?;
+    Ok(())
+}
 
 async fn provider_view(ctx: &Ctx, seal_id: SealId, sandbox_id: Option<&str>) -> ProviderView {
     let Some(sb) = sandbox_id.filter(|s| !s.is_empty()) else {
@@ -1024,13 +1046,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             if let Some(d) = &deployment {
                 let view = provider_view(ctx, seal_id, d.sandbox_id.as_deref()).await;
                 if matches!(d.container_stage, StageStatus::Stopped { .. })
-                    && matches!(
-                        view,
-                        ProviderView::Draining
-                            | ProviderView::Down
-                            | ProviderView::Missing
-                            | ProviderView::Broken
-                    )
+                    && matches!(view, ProviderView::Draining | ProviderView::Down)
                 {
                     tracing::info!(
                         ?seal_id,
@@ -1076,6 +1092,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                             )
                             .await?
                         {
+                            publish_row_state(ctx, seal_id).await?;
                             return Ok(());
                         }
                         ctx.events
@@ -1105,6 +1122,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                     )
                                     .await?
                                 {
+                                    publish_row_state(ctx, seal_id).await?;
                                     return Ok(());
                                 }
                                 ctx.events
@@ -1135,6 +1153,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                     )
                                     .await?
                                 {
+                                    publish_row_state(ctx, seal_id).await?;
                                     return Ok(());
                                 }
                                 ctx.events
@@ -1168,40 +1187,113 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                         )
                     },
                 );
-                match provider_view(ctx, seal_id, sandbox_id.as_deref())
-                    .await
-                    .stage_outcome()
-                {
-                    StageOutcome::Stopped => {
-                        tracing::info!(
-                            ?seal_id,
-                            error = %e,
-                            "sandbox.stop errored but the provider reports the sandbox stopped or archived — treating as success"
-                        );
+                let reread = match sandbox_id.as_deref().filter(|s| !s.is_empty()) {
+                    None => None,
+                    Some(sb) => match ctx.sandbox.get_sandbox(sb).await {
+                        Ok(info) => info,
+                        Err(_) => None,
                     }
-                    StageOutcome::Failed => {
-                        tracing::warn!(
-                            ?seal_id,
-                            error = %e,
-                            "sandbox.stop refused and the provider reports the sandbox broken or gone; recording Failed"
-                        );
-                        let stage_reason = format!("stop refused: {reason}");
-                        if let Some(sb) = sandbox_id.as_deref().filter(|s| !s.is_empty()) {
+                    .map(|info| {
+                        let view = ProviderView::of(&info.state, info.desired_state.as_deref());
+                        (info, view)
+                    }),
+                };
+                if let Some((info, view)) = &reread {
+                    let stop_reason = if principal.operator_version.is_some() {
+                        "operator_stop"
+                    } else {
+                        "user_stop"
+                    }
+                    .to_string();
+                    match view {
+                        ProviderView::Down | ProviderView::Draining => {
+                            tracing::info!(
+                                ?seal_id,
+                                error = %e,
+                                "sandbox.stop errored but the provider reports the sandbox stopped or draining — treating as success"
+                            );
                             if !ctx
                                 .deployments
-                                .set_container_stage_if(
+                                .complete_runtime_stop(
                                     seal_id,
-                                    sb,
-                                    expected_tag,
-                                    None,
-                                    StageStatus::Failed {
+                                    sandbox_id.as_deref(),
+                                    generation,
+                                    StageStatus::Stopped {
                                         at: Utc::now(),
-                                        reason: stage_reason.clone(),
+                                        reason: stop_reason.clone(),
                                     },
                                 )
                                 .await?
                             {
+                                publish_row_state(ctx, seal_id).await?;
                                 return Ok(());
+                            }
+                            ctx.events
+                                .publish(WsEvent::ContainerStopped {
+                                    seal_id,
+                                    reason: stop_reason,
+                                })
+                                .await?;
+                            return Ok(());
+                        }
+                        ProviderView::Missing => {
+                            tracing::warn!(
+                                ?seal_id,
+                                error = %e,
+                                "sandbox.stop errored and the sandbox is gone; recording Failed"
+                            );
+                            if let Some(sb) = sandbox_id.as_deref().filter(|s| !s.is_empty()) {
+                                if !ctx
+                                    .deployments
+                                    .set_container_stage_if(
+                                        seal_id,
+                                        sb,
+                                        expected_tag,
+                                        None,
+                                        StageStatus::Failed {
+                                            at: Utc::now(),
+                                            reason: "the sandbox is gone".to_string(),
+                                        },
+                                    )
+                                    .await?
+                                {
+                                    publish_row_state(ctx, seal_id).await?;
+                                    return Ok(());
+                                }
+                            }
+                            ctx.events
+                                .publish(WsEvent::ContainerFailed {
+                                    seal_id,
+                                    reason: "the sandbox is gone".to_string(),
+                                })
+                                .await?;
+                            return Ok(());
+                        }
+                        ProviderView::Broken => {
+                            tracing::warn!(
+                                ?seal_id,
+                                error = %e,
+                                "sandbox.stop errored and the sandbox is broken; recording Failed"
+                            );
+                            let stage_reason = format!("sandbox {}", info.state);
+                            if let Some(sb) = sandbox_id.as_deref().filter(|s| !s.is_empty()) {
+                                if !ctx
+                                    .deployments
+                                    .set_container_stage_if(
+                                        seal_id,
+                                        sb,
+                                        expected_tag,
+                                        None,
+                                        StageStatus::Failed {
+                                            at: Utc::now(),
+                                            reason: stage_reason.clone(),
+                                        },
+                                    )
+                                    .await?
+                                {
+                                    publish_row_state(ctx, seal_id).await?;
+                                    return Ok(());
+                                }
                             }
                             ctx.events
                                 .publish(WsEvent::ContainerFailed {
@@ -1209,38 +1301,27 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                     reason: stage_reason,
                                 })
                                 .await?;
-                        } else {
-                            ctx.events
-                                .publish(WsEvent::ContainerWarning {
-                                    seal_id,
-                                    reason: "the sandbox state is unreadable — try Stop again in a moment"
-                                        .to_string(),
-                                })
-                                .await?;
+                            return Ok(());
                         }
-                        return Ok(());
-                    }
-                    StageOutcome::FollowsSandbox
-                    | StageOutcome::StartPending
-                    | StageOutcome::Undecided => {
-                        tracing::warn!(
-                            ?seal_id,
-                            error = %e,
-                            "sandbox.stop refused and the provider does not report the sandbox down; the job fails with its reason"
-                        );
-                        let warning = format!("stop refused: {reason}");
-                        ctx.deployments
-                            .record_provision_error(seal_id, warning.clone(), false, None)
-                            .await?;
-                        ctx.events
-                            .publish(WsEvent::ContainerWarning {
-                                seal_id,
-                                reason: warning.clone(),
-                            })
-                            .await?;
-                        anyhow::bail!(warning);
+                        _ => {}
                     }
                 }
+                tracing::warn!(
+                    ?seal_id,
+                    error = %e,
+                    "sandbox.stop refused and the provider does not report the sandbox down; the job fails with its reason"
+                );
+                let warning = format!("stop refused: {reason}");
+                ctx.deployments
+                    .record_provision_error(seal_id, warning.clone(), false, None)
+                    .await?;
+                ctx.events
+                    .publish(WsEvent::ContainerWarning {
+                        seal_id,
+                        reason: warning.clone(),
+                    })
+                    .await?;
+                anyhow::bail!(warning);
             }
             let now = Utc::now();
             let reason = if principal.operator_version.is_some() {
@@ -1262,6 +1343,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 )
                 .await?
             {
+                publish_row_state(ctx, seal_id).await?;
                 return Ok(());
             }
             ctx.events
@@ -3396,6 +3478,7 @@ mod tests {
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
     use chrono::Utc;
     use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
 
     // ── Test fixtures ─────────────────────────────────────────────────
 
@@ -6985,6 +7068,269 @@ mod tests {
             assert_eq!(d.start_seen_at, None);
             assert_eq!(t.sandbox.start_calls.load(Ordering::SeqCst), 0);
         }
+    }
+
+    struct RereadSandbox {
+        inner: Arc<ConfigurableSandbox>,
+        answers: Mutex<Vec<Option<attestor_shared::SandboxInfo>>>,
+    }
+
+    impl RereadSandbox {
+        fn info(state: &str, desired: Option<&str>) -> Option<attestor_shared::SandboxInfo> {
+            Some(attestor_shared::SandboxInfo {
+                id: "sb-rr".into(),
+                state: state.into(),
+                desired_state: desired.map(Into::into),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::SandboxClient for RereadSandbox {
+        async fn create(
+            &self,
+            _seal_id: SealId,
+            _envelope: &SandboxEnvelope,
+            _boot_ticket: Option<&str>,
+        ) -> anyhow::Result<attestor_shared::SandboxCreateResponse> {
+            unreachable!("the stop job never creates")
+        }
+        async fn start(&self, seal_id: SealId, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+            self.inner.start(seal_id, envelope).await
+        }
+        async fn stop(&self, seal_id: SealId, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+            self.inner.stop(seal_id, envelope).await
+        }
+        async fn admin_delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
+            self.inner.admin_delete(sandbox_id).await
+        }
+        async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<attestor_shared::SandboxInfo>> {
+            let next = self.answers.lock().unwrap().pop();
+            match next {
+                Some(answer) => Ok(answer.filter(|_| !sandbox_id.is_empty())),
+                None => self.inner.get_sandbox(sandbox_id).await,
+            }
+        }
+        async fn grant_lookup(
+            &self,
+            owner: Address,
+            grantee: Address,
+        ) -> anyhow::Result<Option<attestor_shared::sandbox::SandboxGrant>> {
+            self.inner.grant_lookup(owner, grantee).await
+        }
+        async fn relay_grant(
+            &self,
+            envelope: &SandboxEnvelope,
+            body: Option<&str>,
+            revoke: bool,
+        ) -> anyhow::Result<(u16, String)> {
+            self.inner.relay_grant(envelope, body, revoke).await
+        }
+        async fn start_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+            self.inner.start_as_app(seal_id, sandbox_id).await
+        }
+        async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+            self.inner.stop_as_app(seal_id, sandbox_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_on_a_stopped_row_missing_or_broken_writes_failed() {
+        for (state, want) in [
+            (None, "the sandbox is gone"),
+            (Some("error"), "sandbox error"),
+        ] {
+            let t = make_test_ctx();
+            let seal = dummy_seal();
+            seed_confirmed_deployment(&t, seal, 30, "sb-stopped-row").await;
+            t.deployments
+                .set_container_stage(
+                    seal,
+                    StageStatus::Stopped {
+                        at: Utc::now(),
+                        reason: "user_stop".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            set_provider_state(&t, state, None);
+            run_stop(&t, seal)
+                .await
+                .unwrap_or_else(|_| panic!("the job succeeds, {state:?}"));
+            let d = t.deployments.get(seal).await.unwrap().unwrap();
+            match &d.container_stage {
+                StageStatus::Failed { reason, .. } => assert_eq!(reason, want, "{state:?}"),
+                other => panic!("{state:?}: expected Failed, got {other:?}"),
+            }
+            assert_eq!(t.sandbox.stop_calls.load(Ordering::SeqCst), 0, "{state:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_stop_call_records_the_providers_own_answer() {
+        for (second, stopped, reason) in [
+            (RereadSandbox::info("started", Some("stopped")), true, "user_stop"),
+            (RereadSandbox::info("stopped", None), true, "user_stop"),
+            (None, false, "the sandbox is gone"),
+            (RereadSandbox::info("error", None), false, "sandbox error"),
+        ] {
+            let base = make_test_ctx();
+            let TestCtx {
+                ctx,
+                chain,
+                storage,
+                sandbox,
+                deployments,
+                events,
+            } = base;
+            sandbox.stop_fails.store(true, Ordering::SeqCst);
+            let wrapper = Arc::new(RereadSandbox {
+                inner: sandbox.clone(),
+                answers: Mutex::new(vec![
+                    second.clone(),
+                    RereadSandbox::info("started", None),
+                ]),
+            });
+            let t = TestCtx {
+                ctx: Ctx {
+                    sandbox: wrapper.clone(),
+                    ..ctx
+                },
+                chain,
+                storage,
+                sandbox,
+                deployments,
+                events,
+            };
+            let seal = dummy_seal();
+            seed_confirmed_deployment(&t, seal, 31, "sb-rr").await;
+            run_stop(&t, seal).await.expect("the job succeeds");
+            let d = t.deployments.get(seal).await.unwrap().unwrap();
+            if stopped {
+                match &d.container_stage {
+                    StageStatus::Stopped { reason: got, .. } => assert_eq!(got, reason),
+                    other => panic!("{second:?}: expected Stopped, got {other:?}"),
+                }
+            } else {
+                match &d.container_stage {
+                    StageStatus::Failed { reason: got, .. } => assert_eq!(got, reason, "{second:?}"),
+                    other => panic!("{second:?}: expected Failed, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missed_conditional_write_publishes_the_rows_current_state() {
+        struct RowRacing {
+            inner: Arc<ConfigurableSandbox>,
+            repo: Arc<InMemoryDeploymentRepo>,
+        }
+        #[async_trait::async_trait]
+        impl attestor_shared::SandboxClient for RowRacing {
+            async fn create(
+                &self,
+                _seal_id: SealId,
+                _envelope: &SandboxEnvelope,
+                _boot_ticket: Option<&str>,
+            ) -> anyhow::Result<attestor_shared::SandboxCreateResponse> {
+                unreachable!("the stop job never creates")
+            }
+            async fn start(&self, seal_id: SealId, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+                self.inner.start(seal_id, envelope).await
+            }
+            async fn stop(&self, seal_id: SealId, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+                self.inner.stop(seal_id, envelope).await
+            }
+            async fn admin_delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
+                self.inner.admin_delete(sandbox_id).await
+            }
+            async fn get_sandbox(
+                &self,
+                _sandbox_id: &str,
+            ) -> anyhow::Result<Option<attestor_shared::SandboxInfo>> {
+                self.repo
+                    .by_seal
+                    .lock()
+                    .unwrap()
+                    .values_mut()
+                    .for_each(|d| {
+                        d.container_stage = StageStatus::Confirmed { at: Utc::now() }
+                    });
+                Ok(None)
+            }
+            async fn grant_lookup(
+                &self,
+                owner: Address,
+                grantee: Address,
+            ) -> anyhow::Result<Option<attestor_shared::sandbox::SandboxGrant>> {
+                self.inner.grant_lookup(owner, grantee).await
+            }
+            async fn relay_grant(
+                &self,
+                envelope: &SandboxEnvelope,
+                body: Option<&str>,
+                revoke: bool,
+            ) -> anyhow::Result<(u16, String)> {
+                self.inner.relay_grant(envelope, body, revoke).await
+            }
+            async fn start_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+                self.inner.start_as_app(seal_id, sandbox_id).await
+            }
+            async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+                self.inner.stop_as_app(seal_id, sandbox_id).await
+            }
+        }
+        let base = make_test_ctx();
+        let TestCtx {
+            ctx,
+            chain,
+            storage,
+            sandbox,
+            deployments,
+            events,
+        } = base;
+        let wrapper = Arc::new(RowRacing {
+            inner: sandbox.clone(),
+            repo: deployments.clone(),
+        });
+        let t = TestCtx {
+            ctx: Ctx {
+                sandbox: wrapper,
+                ..ctx
+            },
+            chain,
+            storage,
+            sandbox,
+            deployments,
+            events,
+        };
+        let seal = dummy_seal();
+        seed_confirmed_deployment(&t, seal, 32, "sb-race").await;
+        t.deployments
+            .set_container_stage(
+                seal,
+                StageStatus::Stopped {
+                    at: Utc::now(),
+                    reason: "user_stop".into(),
+                },
+            )
+            .await
+            .unwrap();
+        run_stop(&t, seal).await.expect("the job succeeds");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::Confirmed { .. }),
+            "{:?}",
+            d.container_stage
+        );
+        assert!(
+            warning_reasons(&t)
+                .iter()
+                .any(|r| r == "stop overtaken: the row is confirmed"),
+            "{:?}",
+            warning_reasons(&t)
+        );
     }
 
     #[tokio::test]
