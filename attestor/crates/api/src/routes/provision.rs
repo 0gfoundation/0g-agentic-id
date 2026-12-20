@@ -106,10 +106,6 @@ pub async fn handle(
         return result.map(Json);
     };
     tracing::warn!(?seal_id, generation, status = %e.status, error = %e.message, "provision rejected");
-    // The authorized boot's own container was refused for a reason a retry
-    // cannot change (certificate, key, image, provider instance). Record it
-    // on the row, and take the agent offline now rather than at the
-    // provision timeout, while that generation is still the current one.
     if matches!(
         e.status,
         axum::http::StatusCode::UNAUTHORIZED | axum::http::StatusCode::FORBIDDEN
@@ -347,11 +343,6 @@ async fn provision(
             .await
             .map_err(|e| ApiError::unavailable(format!("sealed list lookup failed: {e}")))?;
         if !listed {
-            // Not a verdict on the agent: sealed takes the 403, switches to
-            // the newest listed version, and claims again under this
-            // generation. The reason goes on the row; the agent is not taken
-            // offline for it (handle() does that for refused boots it still
-            // sees as authorized).
             let reason = format!(
                 "sealed 0x{} is not on the trust registry's sealed list; the container moves to the newest listed version",
                 hex::encode(sealed)

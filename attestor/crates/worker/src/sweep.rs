@@ -135,7 +135,6 @@ enum Act {
     Skip,
     Hold,
     Keep,
-    Unreported,
     Stop(String, bool),
     Fail(String, bool, bool),
 }
@@ -203,6 +202,9 @@ pub async fn reconcile_stale_runners<H, F>(
         start_seen_at,
     } in candidates
     {
+        if !can_report {
+            continue;
+        }
         let Some(sb) = sandbox_id.filter(|s| !s.is_empty()) else {
             publish_warning(
                 deployments,
@@ -283,27 +285,23 @@ pub async fn reconcile_stale_runners<H, F>(
                         Act::Keep
                     }
                     crate::jobs::ProviderView::Running => {
-                        if !can_report {
-                            Act::Unreported
-                        } else {
-                            match probe(reports, &healthz_ok, &sb, now).await {
-                                Probe::Alive => {
-                                    publish_warning(
-                                        deployments,
-                                        events,
-                                        seal_id,
-                                        ALIVE_WARNING.to_string(),
-                                        now,
-                                    )
-                                    .await;
-                                    Act::Skip
-                                }
-                                Probe::Hold => Act::Hold,
-                                Probe::Unreachable => Act::Stop(
-                                    "the agent stopped answering".to_string(),
-                                    true,
-                                ),
+                        match probe(reports, &healthz_ok, &sb, now).await {
+                            Probe::Alive => {
+                                publish_warning(
+                                    deployments,
+                                    events,
+                                    seal_id,
+                                    ALIVE_WARNING.to_string(),
+                                    now,
+                                )
+                                .await;
+                                Act::Skip
                             }
+                            Probe::Hold => Act::Hold,
+                            Probe::Unreachable => Act::Stop(
+                                "the agent stopped answering".to_string(),
+                                true,
+                            ),
                         }
                     }
                 }
@@ -350,10 +348,6 @@ pub async fn reconcile_stale_runners<H, F>(
             Act::Hold => {
                 tracing::debug!(?seal_id, sandbox_id = %sb, "sweep: heartbeat stale while containers could not report — leaving alone");
                 held += 1;
-                continue;
-            }
-            Act::Unreported => {
-                tracing::debug!(?seal_id, sandbox_id = %sb, "sweep: heartbeat stale but the container cannot report — leaving alone");
                 continue;
             }
             Act::Keep => continue,
@@ -856,45 +850,37 @@ mod tests {
                 w.sweep(now + Duration::minutes(minute), false, quiet).await;
             }
             assert!(w.stage_untouched(), "{state:?} {lookup_fails}: {:?}", w.stage());
-            assert_eq!(
-                w.warnings(),
-                if lookup_fails { vec![UNKNOWN_WARNING.to_string()] } else { Vec::new() },
-                "{state:?} {lookup_fails}"
-            );
+
+            assert!(w.warnings().is_empty(), "{state:?} {lookup_fails}");
             assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{state:?}");
         }
     }
 
     #[tokio::test]
-    async fn a_container_that_cannot_report_still_follows_the_providers_own_answers() {
-        let cases: [(Option<&str>, bool, bool); 3] = [
-            (None, true, false),
-            (Some("error"), true, true),
-            (Some("archived"), false, false),
-        ];
-        for (state, failed, reaped) in cases {
+    async fn a_container_that_cannot_report_is_not_judged_by_the_sweep() {
+        for (state, lookup_fails) in [
+            (None, false),
+            (Some("error"), false),
+            (Some("archived"), false),
+            (Some("started"), true),
+            (Some("started"), false),
+        ] {
             let now = Utc::now();
             let mut w = World::legacy(now);
+            w.reports.check(now - Duration::minutes(20)).await;
             *w.sandbox.sandbox_state.lock().unwrap() = state.map(str::to_string);
+            w.sandbox
+                .get_sandbox_fails
+                .store(lookup_fails, Ordering::SeqCst);
             w.sweep(now, false, quiet).await;
-            let stage = w.stage();
-            if failed {
-                assert!(
-                    matches!(stage, StageStatus::Failed { .. }),
-                    "{state:?}: {stage:?}"
-                );
-            } else {
-                assert!(
-                    matches!(stage, StageStatus::Stopped { .. }),
-                    "{state:?}: {stage:?}"
-                );
-            }
-            assert_eq!(
-                w.sandbox.admin_delete_calls.load(Ordering::SeqCst),
-                reaped as u64,
-                "{state:?}"
+            assert!(
+                matches!(w.stage(), StageStatus::Confirmed { .. }),
+                "{state:?}: {:?}",
+                w.stage()
             );
-            assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{state:?}");
+            assert!(w.warnings().is_empty(), "{state:?}");
+            assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0, "{state:?}");
+            assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0, "{state:?}");
         }
     }
 
@@ -1397,8 +1383,8 @@ mod tests {
         set_state(&w, "started", Some("stopped"));
         w.sweep(now, false, quiet).await;
         assert!(
-            matches!(w.stage(), StageStatus::Stopped { .. }),
-            "{:?}",
+            matches!(w.stage(), StageStatus::Confirmed { .. }),
+            "a container that cannot report is not judged: {:?}",
             w.stage()
         );
         assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0);

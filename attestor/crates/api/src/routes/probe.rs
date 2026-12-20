@@ -8,21 +8,6 @@
 //! agent fails, the UI fires `/probe { seal_id }` and the attestor
 //! synchronously checks the sandbox.
 //!
-//! Behavior:
-//!   - deployment neither Running nor Stopped   → no-op
-//!   - sandbox 404 (deleted)                    → flip Failed, emit ContainerFailed
-//!   - sandbox state started/starting/restoring/creating, or a desired state
-//!     of `started` (a start under way) → no-op (sandbox up or
-//!     booting; agent liveness isn't decided from get_sandbox alone — a
-//!     live-sandbox/dead-agent is caught by the heartbeat sweep)
-//!   - sandbox state error                        → flip Failed, emit ContainerFailed
-//!   - any other state (stopped/stopping/archived/archiving/…) → flip Stopped,
-//!     emit ContainerStopped (sandbox preserved → resumable); no-op when the
-//!     agent is already Stopped. Safe default:
-//!     an unrecognized state never wrongly Fails/reaps a still-live sandbox.
-//!   - sandbox API errored                      → no state mutation (could be a
-//!     flapping RPC; the sweep will catch persistent failures)
-//!
 //! A flip is written only while the deployment still names the probed
 //! sandbox in the container state the probe read, so a resume or reset that
 //! lands while the provider is being asked is never overwritten.
