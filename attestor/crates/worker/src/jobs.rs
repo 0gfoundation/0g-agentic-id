@@ -6545,10 +6545,6 @@ mod tests {
 
     #[tokio::test]
     async fn sandbox_recreate_admin_delete_failure_is_non_fatal() {
-        // admin_delete is best-effort. A failure (sandbox API hiccup,
-        // ADMIN_KEY rejected, etc.) must NOT propagate up — the
-        // recreate flow itself succeeded and the deployment now
-        // points at the new sandbox.
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_deployment(
@@ -6577,9 +6573,6 @@ mod tests {
 
     #[tokio::test]
     async fn sandbox_recreate_create_failure_does_not_admin_delete() {
-        // If sandbox.create fails, the OLD sandbox is still the one
-        // currently bound to the deployment — killing it would strand
-        // the user. admin_delete must NOT fire.
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_deployment(
@@ -6612,9 +6605,6 @@ mod tests {
 
     #[tokio::test]
     async fn sandbox_recreate_no_admin_delete_when_no_old_sandbox() {
-        // Deployment that never had a sandbox (sandbox_id=None).
-        // recreate spawns the first one; nothing to clean up. The
-        // bug we'd catch: admin_delete with empty id sneaking in.
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_deployment(
