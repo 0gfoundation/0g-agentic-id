@@ -173,6 +173,7 @@ async fn reconcile_one(
             return;
         }
         if let Err(err) = sandbox.stop_as_app(e.seal_id, &sb).await {
+            let _ = deployments.set_start_seen_at(e.seal_id, &sb, None).await;
             tracing::warn!(?e.seal_id, sandbox_id = %sb, error = %err, "provision deadline: stop failed (a later pass retries)");
             crate::sweep::publish_warning(
                 deployments,
@@ -471,6 +472,17 @@ mod tests {
             );
             assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn a_running_sandbox_whose_stop_fails_still_clears_the_start_mark() {
+        let now = Utc::now();
+        let w = World::new(None, Some(now - Duration::minutes(10)));
+        w.set_state(Some("started"), None);
+        w.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        w.run(now).await;
+        assert!(matches!(w.stage(), StageStatus::Submitted { .. }), "{:?}", w.stage());
+        assert_eq!(w.row().start_seen_at, None, "Running clears the mark");
     }
 
     #[tokio::test]

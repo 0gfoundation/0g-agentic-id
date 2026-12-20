@@ -878,6 +878,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                     ?seal_id,
                     "sandbox start: the sandbox does not hold the current boot ticket; not starting it"
                 );
+                let _ = ctx.deployments.clear_start_seen_at(seal_id).await;
                 ctx.events
                     .publish(WsEvent::ContainerWarning {
                         seal_id,
@@ -1051,6 +1052,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                         ?view,
                         "sandbox stop: container already stopped, noop"
                     );
+                    let _ = ctx.deployments.clear_start_seen_at(seal_id).await;
                     return Ok(());
                 }
             }
@@ -1321,6 +1323,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                     error = %e,
                     "sandbox.stop refused and the provider does not report the sandbox down; the job fails with its reason"
                 );
+                let _ = ctx.deployments.clear_start_seen_at(seal_id).await;
                 let warning = format!("stop refused: {reason}");
                 ctx.deployments
                     .record_provision_error(seal_id, warning.clone(), false, None)
@@ -6921,6 +6924,73 @@ mod tests {
             },
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn the_owners_stop_noop_clears_the_start_mark() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_stopped_deployment(&t, seal, 22, "sb-drain").await;
+        let now = Utc::now();
+        t.deployments
+            .set_start_seen_at(seal, "sb-drain", Some(now))
+            .await
+            .unwrap();
+        set_provider_state(&t, Some("started"), Some("stopped"));
+        run_stop(&t, seal).await.expect("the stop is a no-op");
+        assert_eq!(
+            t.deployments.get(seal).await.unwrap().unwrap().start_seen_at,
+            None,
+            "the owner's stop no-op clears the start mark"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_owners_failed_stop_clears_the_start_mark() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_stopped_deployment(&t, seal, 23, "sb-run").await;
+        let now = Utc::now();
+        t.deployments
+            .set_start_seen_at(seal, "sb-run", Some(now))
+            .await
+            .unwrap();
+        t.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        t.sandbox.stop_fails.store(true, Ordering::SeqCst);
+        set_provider_state(&t, Some("started"), None);
+        let err = run_stop(&t, seal).await.expect_err("the stop call fails");
+        assert!(err.to_string().contains("stop refused"), "{err}");
+        assert_eq!(
+            t.deployments.get(seal).await.unwrap().unwrap().start_seen_at,
+            None,
+            "the owner's failed stop clears the start mark"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_refused_not_resumable_clears_the_start_mark() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_stopped_deployment(&t, seal, 24, "sb-nr").await;
+        let now = Utc::now();
+        t.deployments
+            .set_start_seen_at(seal, "sb-nr", Some(now))
+            .await
+            .unwrap();
+        t.deployments
+            .boot_authorizations
+            .lock()
+            .unwrap()
+            .get_mut(&seal)
+            .unwrap()
+            .sandbox_id = Some("sb-other".into());
+        let err = run_start(&t, seal).await.expect_err("not resumable");
+        assert!(err.to_string().contains(NOT_RESUMABLE), "{err}");
+        assert_eq!(
+            t.deployments.get(seal).await.unwrap().unwrap().start_seen_at,
+            None,
+            "a start refused with NOT_RESUMABLE clears the start mark"
+        );
     }
 
     #[tokio::test]
