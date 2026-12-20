@@ -1613,9 +1613,16 @@ export class AgentApi {
    * mint lands or the new stage fails. Throws on such a fresh pre-mint
    * failure, surfacing its owner-scoped reason — or on timeout.
    *
+   * Without a `before` the wait reads the stages when it starts and counts
+   * only later moves; that form is only for a request that has not been sent
+   * yet — a request already sent (retry, reset, start) must carry the
+   * reading {@link readStages} took before it, or an earlier failure reads
+   * as this request's.
+   *
    * @example
+   * const before = await ag.agent.readStages(cl.seal_id);
    * const cl = await ag.agent.clone({ sourceAgentId, targetOwner });
-   * const tokenId = await ag.agent.waitForMint(cl.seal_id);   // → 34n once minted
+   * const tokenId = await ag.agent.waitForMint(cl.seal_id, { before });   // → 34n once minted
    */
   async waitForMint(
     sealId: Hash,
@@ -1655,6 +1662,17 @@ export class AgentApi {
    * it (see {@link waitForMint}), `submitted` / `not_started` are not final,
    * and a freshly failed stage throws with its reason. Throws on timeout
    * (default 300s, longer than mint because provision includes container start).
+   *
+   * Without a `before` the wait reads the stages when it starts and counts
+   * only later moves; that form is only for a request that has not been sent
+   * yet — a request already sent (retry, reset, start) must carry the
+   * reading {@link readStages} took before it, or an earlier failure reads
+   * as this request's.
+   *
+   * @example
+   * const before = await ag.agent.readStages(cl.seal_id);
+   * const cl = await ag.agent.clone({ sourceAgentId, targetOwner });
+   * const r = await ag.agent.waitForRunning(cl.seal_id, { before });   // → { agentId, url }
    */
   async waitForRunning(
     sealId: Hash,

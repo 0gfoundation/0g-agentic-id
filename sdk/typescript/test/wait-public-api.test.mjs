@@ -5,9 +5,12 @@ import { readFileSync } from 'node:fs';
 const SOURCE = readFileSync(new URL('../src/AgenticID.ts', import.meta.url), 'utf8');
 
 function docOf(method) {
-  const match = SOURCE.match(new RegExp(`(\\/\\*\\*[\\s\\S]*?\\*\\/)\\s*async ${method}\\(`));
-  assert.ok(match, `${method} carries a doc block`);
-  return match[1];
+  const at = SOURCE.indexOf(`  async ${method}(`);
+  assert.ok(at > 0, `${method} is defined`);
+  const start = SOURCE.lastIndexOf('/**', at);
+  const end = SOURCE.indexOf('*/', start);
+  assert.ok(start > 0 && end > 0 && end < at, `${method} carries a doc block`);
+  return SOURCE.slice(start, end + 2);
 }
 
 test('the public wait API shows read, send, wait in its examples', () => {
@@ -23,7 +26,7 @@ test('the waits say a run without a before reading is only for a request that ha
   for (const method of ['waitForMint', 'waitForRunning']) {
     assert.match(
       docOf(method),
-      /before[\s\S]*not been sent yet/,
+      /before[\s\S]*not[\s\S]*been[\s\S]*sent[\s\S]*yet/,
       `${method} documents the no-before case`,
     );
   }
