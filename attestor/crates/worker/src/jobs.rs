@@ -1775,10 +1775,6 @@ async fn handle_sandbox_recreate(
         }
     }
 
-    // The reset stops the old sandbox before spawning the new one: a
-    // sandbox the provider keeps billing cannot be left behind just
-    // because the row moved on. A stop that fails fails the reset, and
-    // the row keeps its stage for the owner to see.
     if let Some(old) = old_sandbox_id.as_deref().filter(|s| !s.is_empty()) {
         if let Err(e) = ctx.sandbox.stop_as_app(seal_id, old).await {
             anyhow::bail!("sandbox recreate could not stop the old sandbox: {e}");
