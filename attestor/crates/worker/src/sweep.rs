@@ -133,8 +133,6 @@ impl ReportPath {
     }
 }
 
-/// What to do with a stale runner after inspecting its sandbox, one verdict
-/// per row of the heartbeat column in `attestor/docs/sandbox-lifecycle.md`.
 enum Act {
     Skip,
     Hold,
