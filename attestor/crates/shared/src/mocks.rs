@@ -2910,6 +2910,32 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         Ok(())
     }
 
+    async fn set_container_warning(
+        &self,
+        seal_id: SealId,
+        reason: String,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        let mut g = self.by_seal.lock().unwrap();
+        let Some(d) = g.get_mut(&seal_id) else {
+            return Ok(false);
+        };
+        let unchanged = matches!(
+            &d.container_status,
+            Some(cs) if cs.level == crate::types::ContainerReportStatus::Warning
+                && cs.reason.as_deref() == Some(reason.as_str())
+        );
+        if unchanged {
+            return Ok(false);
+        }
+        d.container_status = Some(crate::types::ContainerStatus {
+            level: crate::types::ContainerReportStatus::Warning,
+            reason: Some(reason),
+            at,
+        });
+        Ok(true)
+    }
+
     async fn resolve_abandoned_stages(
         &self,
         seal_id: SealId,

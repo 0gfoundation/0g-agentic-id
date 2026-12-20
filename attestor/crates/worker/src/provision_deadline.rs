@@ -92,6 +92,16 @@ async fn reconcile_one(
     };
     match view {
         ProviderView::StartPending | ProviderView::Unknown => {
+            if matches!(view, ProviderView::Unknown) {
+                crate::sweep::publish_warning(
+                    deployments,
+                    events,
+                    e.seal_id,
+                    crate::sweep::UNKNOWN_WARNING.to_string(),
+                    now,
+                )
+                .await;
+            }
             if matches!(view, ProviderView::StartPending) && e.start_seen_at.is_some() {
                 if let Some(sb) = e.sandbox_id.as_deref() {
                     let _ = deployments.set_start_seen_at(e.seal_id, sb, None).await;
@@ -159,6 +169,14 @@ async fn reconcile_one(
         }
         if let Err(err) = sandbox.stop_as_app(e.seal_id, &sb).await {
             tracing::warn!(?e.seal_id, sandbox_id = %sb, error = %err, "provision deadline: stop failed (a later pass retries)");
+            crate::sweep::publish_warning(
+                deployments,
+                events,
+                e.seal_id,
+                format!("stop failed: {err}"),
+                now,
+            )
+            .await;
             return;
         }
     }
@@ -306,7 +324,19 @@ mod tests {
         w.run(now).await;
         assert!(matches!(w.stage(), StageStatus::Submitted { .. }), "{:?}", w.stage());
         assert!(w.row().provision_deadline.is_some());
-        assert_eq!(w.events.events.lock().unwrap().len(), 0);
+        let warns: Vec<String> = w
+            .events
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                WsEvent::ContainerWarning { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].starts_with("stop failed: "), "{warns:?}");
     }
 
     #[tokio::test]
@@ -564,6 +594,37 @@ mod tests {
         async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
             self.inner.stop_as_app(seal_id, sandbox_id).await
         }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_answer_keeps_submitted_with_one_warning() {
+        let now = Utc::now();
+        let w = World::new(None, None);
+        w.set_state(Some("teleported"), None);
+        w.run(now).await;
+        w.run(now + Duration::seconds(1)).await;
+        let warns: Vec<String> = w
+            .events
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                WsEvent::ContainerWarning { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            warns,
+            vec![crate::sweep::UNKNOWN_WARNING.to_string()],
+            "the second pass keeps the row and adds no second event"
+        );
+        assert_eq!(
+            w.row()
+                .container_status
+                .and_then(|cs| cs.reason.clone()),
+            Some(crate::sweep::UNKNOWN_WARNING.to_string())
+        );
     }
 
     #[tokio::test]

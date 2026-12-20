@@ -1931,6 +1931,34 @@ impl DeploymentRepo for PostgresDeploymentRepo {
             .await?;
         Ok(())
     }
+
+    async fn set_container_warning(
+        &self,
+        seal_id: SealId,
+        reason: String,
+        at: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let status = serde_json::json!({
+            "level": "warning",
+            "reason": reason,
+            "at": at,
+        });
+        let written = sqlx::query(
+            "UPDATE deployments
+             SET container_status = $2, updated_at = now()
+             WHERE seal_id = $1
+               AND (container_status IS NULL
+                    OR container_status->>'level' <> 'warning'
+                    OR container_status->>'reason' <> $3)",
+        )
+        .bind(seal_id.as_slice())
+        .bind(status)
+        .bind(&reason)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(written == 1)
+    }
 }
 
 impl PostgresDeploymentRepo {

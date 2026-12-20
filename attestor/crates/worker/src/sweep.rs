@@ -33,7 +33,7 @@
 
 use alloy::primitives::Address;
 use attestor_shared::attestor_tls::{self, StatementSource};
-use attestor_shared::{DeploymentRepo, EventBus, SandboxClient, StageStatus, StaleRunner, WsEvent};
+use attestor_shared::{DeploymentRepo, EventBus, SandboxClient, SealId, StageStatus, StaleRunner, WsEvent};
 use chrono::{DateTime, Duration, Utc};
 use std::future::Future;
 use std::sync::Arc;
@@ -133,6 +133,38 @@ impl ReportPath {
     }
 }
 
+pub(crate) const UNKNOWN_WARNING: &str = "the sandbox state is unknown";
+pub(crate) const NO_SANDBOX_WARNING: &str = "no sandbox id is recorded for the deployment";
+pub(crate) const START_PENDING_WARNING: &str = "the provider is restarting it";
+pub(crate) const ALIVE_WARNING: &str = "the agent answers /healthz but posts no heartbeats";
+
+pub(crate) async fn publish_warning(
+    deployments: &dyn DeploymentRepo,
+    events: &dyn EventBus,
+    seal_id: SealId,
+    reason: String,
+    now: DateTime<Utc>,
+) {
+    match deployments
+        .set_container_warning(seal_id, reason.clone(), now)
+        .await
+    {
+        Ok(true) => {
+            if let Err(e) = events
+                .publish(WsEvent::ContainerWarning {
+                    seal_id,
+                    reason,
+                })
+                .await
+            {
+                tracing::warn!(?seal_id, error = %e, "sweep: warning publish failed");
+            }
+        }
+        Ok(false) => {}
+        Err(e) => tracing::warn!(?seal_id, error = %e, "sweep: warning write failed"),
+    }
+}
+
 enum Act {
     Skip,
     Hold,
@@ -206,7 +238,14 @@ pub async fn reconcile_stale_runners<H, F>(
     } in candidates
     {
         let Some(sb) = sandbox_id.filter(|s| !s.is_empty()) else {
-            // No sandbox to reconcile against; leave for an operator.
+            publish_warning(
+                deployments,
+                events,
+                seal_id,
+                NO_SANDBOX_WARNING.to_string(),
+                now,
+            )
+            .await;
             continue;
         };
 
@@ -231,13 +270,14 @@ pub async fn reconcile_stale_runners<H, F>(
                         Act::Stop("stopped by the provider".to_string(), false)
                     }
                     crate::jobs::ProviderView::StartPending => {
-                        tracing::warn!(
-                            ?seal_id,
-                            sandbox_id = %sb,
-                            state = %i.state,
-                            desired_state = ?i.desired_state,
-                            "sweep: the provider is restarting it — leaving the row alone"
-                        );
+                        publish_warning(
+                            deployments,
+                            events,
+                            seal_id,
+                            START_PENDING_WARNING.to_string(),
+                            now,
+                        )
+                        .await;
                         Act::Keep
                     }
                     crate::jobs::ProviderView::StartStuck => {
@@ -266,13 +306,14 @@ pub async fn reconcile_stale_runners<H, F>(
                         }
                     }
                     crate::jobs::ProviderView::Unknown => {
-                        tracing::warn!(
-                            ?seal_id,
-                            sandbox_id = %sb,
-                            state = %i.state,
-                            desired_state = ?i.desired_state,
-                            "sweep: unknown provider state — leaving the row alone"
-                        );
+                        publish_warning(
+                            deployments,
+                            events,
+                            seal_id,
+                            UNKNOWN_WARNING.to_string(),
+                            now,
+                        )
+                        .await;
                         Act::Keep
                     }
                     crate::jobs::ProviderView::Running => {
@@ -281,11 +322,14 @@ pub async fn reconcile_stale_runners<H, F>(
                         } else {
                             match probe(reports, &healthz_ok, &sb, now).await {
                                 Probe::Alive => {
-                                    tracing::warn!(
-                                        ?seal_id,
-                                        sandbox_id = %sb,
-                                        "sweep: heartbeat stale but /healthz answers — keeping the sandbox"
-                                    );
+                                    publish_warning(
+                                        deployments,
+                                        events,
+                                        seal_id,
+                                        ALIVE_WARNING.to_string(),
+                                        now,
+                                    )
+                                    .await;
                                     Act::Skip
                                 }
                                 Probe::Hold => Act::Hold,
@@ -300,6 +344,14 @@ pub async fn reconcile_stale_runners<H, F>(
             }
             Err(e) => {
                 tracing::warn!(?seal_id, sandbox_id = %sb, error = %e, "sweep: get_sandbox failed");
+                publish_warning(
+                    deployments,
+                    events,
+                    seal_id,
+                    UNKNOWN_WARNING.to_string(),
+                    now,
+                )
+                .await;
                 Act::Keep
             }
         };
@@ -374,6 +426,14 @@ pub async fn reconcile_stale_runners<H, F>(
             }
             if let Err(e) = sandbox.stop_as_app(seal_id, &sb).await {
                 tracing::warn!(?seal_id, sandbox_id = %sb, error = %e, "sweep: stop failed (a later pass retries)");
+                publish_warning(
+                    deployments,
+                    events,
+                    seal_id,
+                    format!("stop failed: {e}"),
+                    now,
+                )
+                .await;
                 continue;
             }
         }
@@ -590,6 +650,37 @@ mod tests {
                 .start_seen_at
         }
 
+        fn row_warning(&self) -> Option<String> {
+            self.repo
+                .by_seal
+                .lock()
+                .unwrap()
+                .get(&B256::from(SEAL))
+                .unwrap()
+                .container_status
+                .as_ref()
+                .and_then(|cs| cs.reason.clone())
+        }
+
+        fn stage_untouched(&self) -> bool {
+            matches!(self.stage(), StageStatus::Confirmed { .. })
+                && self.repo.set_container_stage_calls.load(Ordering::SeqCst) == 0
+                && self.sandbox.admin_delete_calls.load(Ordering::SeqCst) == 0
+        }
+
+        fn warnings(&self) -> Vec<String> {
+            self.events
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match e {
+                    WsEvent::ContainerWarning { reason, .. } => Some(reason.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
         fn untouched(&self) -> bool {
             matches!(self.stage(), StageStatus::Confirmed { .. })
                 && self.repo.set_container_stage_calls.load(Ordering::SeqCst) == 0
@@ -613,7 +704,8 @@ mod tests {
         for minute in 0..30 {
             w.sweep(now + Duration::minutes(minute), false, quiet).await;
         }
-        assert!(w.untouched(), "{:?}", w.stage());
+        assert!(w.stage_untouched(), "{:?}", w.stage());
+        assert_eq!(w.warnings(), vec![UNKNOWN_WARNING.to_string()]);
         assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -646,7 +738,8 @@ mod tests {
         w.reports.check(now - Duration::minutes(20)).await;
         w.sandbox.get_sandbox_fails.store(true, Ordering::SeqCst);
         w.sweep(now, false, |w| w.provider_down(true)).await;
-        assert!(w.untouched(), "{:?}", w.stage());
+        assert!(w.stage_untouched(), "{:?}", w.stage());
+        assert_eq!(w.warnings(), vec![UNKNOWN_WARNING.to_string()]);
         assert_eq!(
             w.healthz_calls.load(Ordering::SeqCst),
             0,
@@ -704,7 +797,8 @@ mod tests {
         let mut w = World::new(now);
         w.reports.check(now - Duration::minutes(20)).await;
         w.sweep(now, true, quiet).await;
-        assert!(w.untouched());
+        assert!(w.stage_untouched());
+        assert_eq!(w.warnings(), vec![ALIVE_WARNING.to_string()]);
         assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -795,7 +889,12 @@ mod tests {
             for minute in 0..30 {
                 w.sweep(now + Duration::minutes(minute), false, quiet).await;
             }
-            assert!(w.untouched(), "{state:?} {lookup_fails}: {:?}", w.stage());
+            assert!(w.stage_untouched(), "{state:?} {lookup_fails}: {:?}", w.stage());
+            assert_eq!(
+                w.warnings(),
+                if lookup_fails { vec![UNKNOWN_WARNING.to_string()] } else { Vec::new() },
+                "{state:?} {lookup_fails}"
+            );
             assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{state:?}");
         }
     }
@@ -853,6 +952,51 @@ mod tests {
         w.sweep(now + Duration::minutes(32), false, quiet).await;
         assert!(matches!(w.stage(), StageStatus::Stopped { .. }), "{:?}", w.stage());
         assert_eq!(w.mark(), None, "the recorded stop clears the mark");
+    }
+
+    #[tokio::test]
+    async fn a_row_without_a_sandbox_id_gets_the_unknown_warning() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        w.repo
+            .by_seal
+            .lock()
+            .unwrap()
+            .get_mut(&B256::from(SEAL))
+            .unwrap()
+            .sandbox_id = None;
+        w.sweep(now, false, quiet).await;
+        assert!(w.stage_untouched(), "{:?}", w.stage());
+        assert_eq!(w.warnings(), vec![NO_SANDBOX_WARNING.to_string()]);
+        assert_eq!(w.row_warning(), Some(NO_SANDBOX_WARNING.to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_kept_warning_publishes_once_while_the_sentence_stays() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "teleported", None);
+        for minute in 0..3 {
+            w.sweep(now + Duration::minutes(minute), false, quiet).await;
+        }
+        assert_eq!(
+            w.warnings(),
+            vec![UNKNOWN_WARNING.to_string()],
+            "a warning event goes out only when the sentence changes"
+        );
+        w.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        set_state(&w, "started", None);
+        w.sweep(now + Duration::minutes(5), false, quiet).await;
+        assert_eq!(
+            w.warnings().len(),
+            2,
+            "a failed stop is a new sentence: {:?}",
+            w.warnings()
+        );
+        w.sweep(now + Duration::minutes(6), false, quiet).await;
+        assert_eq!(w.warnings().len(), 2, "the same stop failure is not re-published");
     }
 
     fn set_mark(w: &World, at: chrono::DateTime<Utc>) {
@@ -926,7 +1070,12 @@ mod tests {
             w.reports.check(now - Duration::minutes(20)).await;
             set_state(&w, state, desired);
             w.sweep(now, false, quiet).await;
-            assert!(w.untouched(), "{state}/{desired:?}: {:?}", w.stage());
+            assert!(w.stage_untouched(), "{state}/{desired:?}: {:?}", w.stage());
+            assert_eq!(
+                w.warnings(),
+                vec![START_PENDING_WARNING.to_string()],
+                "{state}/{desired:?}"
+            );
             assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{state}");
         }
     }
@@ -1030,13 +1179,19 @@ mod tests {
         assert!(w.untouched(), "{:?}", w.stage());
         set_state(&w, "started", None);
         w.sweep(now + Duration::minutes(5), true, quiet).await;
-        assert!(w.untouched(), "{:?}", w.stage());
+        assert!(w.stage_untouched(), "{:?}", w.stage());
+        assert_eq!(w.warnings(), vec![ALIVE_WARNING.to_string()]);
         set_state(&w, "starting", None);
         w.sweep(now + Duration::minutes(40), false, quiet).await;
         assert!(
-            w.untouched(),
+            w.stage_untouched(),
             "the limit restarted when the sandbox left the start states: {:?}",
             w.stage()
+        );
+        assert_eq!(
+            w.warnings(),
+            vec![ALIVE_WARNING.to_string()],
+            "the StartStuck keep itself stays silent"
         );
         w.sweep(now + Duration::minutes(71), false, quiet).await;
         assert!(
@@ -1092,7 +1247,12 @@ mod tests {
         );
         assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 1);
         assert_eq!(w.repo.set_container_stage_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(w.events.events.lock().unwrap().len(), 0);
+        assert_eq!(w.warnings().len(), 1);
+        assert!(
+            w.warnings()[0].starts_with("stop failed: "),
+            "{:?}",
+            w.warnings()
+        );
         w.sandbox.app_stop_fails.store(false, Ordering::SeqCst);
         w.sweep(now + Duration::minutes(1), false, quiet).await;
         match w.stage() {
@@ -1247,7 +1407,8 @@ mod tests {
             w.reports.check(now - Duration::minutes(20)).await;
             set_state(&w, "teleported", desired);
             w.sweep(now, false, quiet).await;
-            assert!(w.untouched(), "teleported/{desired:?}: {:?}", w.stage());
+            assert!(w.stage_untouched(), "teleported/{desired:?}: {:?}", w.stage());
+            assert_eq!(w.warnings(), vec![UNKNOWN_WARNING.to_string()], "{desired:?}");
             assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{desired:?}");
         }
     }
@@ -1258,7 +1419,8 @@ mod tests {
         w.reports.check(now - Duration::minutes(20)).await;
         set_state(&w, "teleported", None);
         w.sweep(now, false, quiet).await;
-        assert!(w.untouched(), "{:?}", w.stage());
+        assert!(w.stage_untouched(), "{:?}", w.stage());
+        assert_eq!(w.warnings(), vec![UNKNOWN_WARNING.to_string()]);
         assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "the probe is not the decider for a state the attestor does not know");
     }
 

@@ -903,6 +903,15 @@ pub trait DeploymentRepo: Send + Sync {
     async fn clear_start_seen_at(&self, _seal_id: SealId) -> anyhow::Result<()> {
         anyhow::bail!("start limit marks are not implemented")
     }
+
+    async fn set_container_warning(
+        &self,
+        _seal_id: SealId,
+        _reason: String,
+        _at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("container warnings are not implemented")
+    }
 }
 
 /// A running deployment whose last heartbeat is older than the staleness
