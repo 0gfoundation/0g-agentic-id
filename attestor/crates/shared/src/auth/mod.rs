@@ -67,8 +67,7 @@ pub fn verify_eip191_envelope<T: Canonical>(
         );
     }
 
-    let canon: T = crate::sandbox::parse_signed_object(&bytes)
-        .map_err(|e| anyhow::anyhow!("envelope: JSON parse failed: {e}"))?;
+    let canon: T = crate::sandbox::parse_signed_object(&bytes)?;
     if canon.domain() != T::DOMAIN {
         anyhow::bail!(
             "envelope: domain {} does not match expected {}",

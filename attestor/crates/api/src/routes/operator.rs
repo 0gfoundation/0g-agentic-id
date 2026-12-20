@@ -1,5 +1,5 @@
 
-use crate::error::{ApiError, ApiResult};
+use crate::error::{signed_canonical_or, ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::{Address, Bytes};
 use attestor_shared::auth::operator::{
@@ -151,7 +151,7 @@ pub async fn handle_set(
         request.seal_id,
         state.crypto.as_ref(),
     )
-    .map_err(|e| ApiError::unauthorized(format!("operator authorization: {e}")))?;
+    .map_err(|e| signed_canonical_or(e, "operator authorization", ApiError::unauthorized))?;
     let now = Utc::now().timestamp();
     if now.abs_diff(directive.issued_at) > 300 {
         return Err(ApiError::unauthorized(
@@ -1709,6 +1709,19 @@ mod tests {
             *chain.acknowledgement_queries.lock().unwrap(),
             vec![s.owner; 3]
         );
+    }
+
+    #[tokio::test]
+    async fn an_array_directive_canonical_is_refused_as_malformed_record() {
+        let s = setup();
+        let err = handle_set(
+            State(s.state.clone()),
+            Json(request(&s, &OWNER_KEY, &json!([1, 2, 3]))),
+        )
+        .await
+        .expect_err("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
     }
 }
 

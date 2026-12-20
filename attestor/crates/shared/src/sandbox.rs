@@ -161,12 +161,29 @@ pub fn eip191_digest(msg: &[u8]) -> [u8; 32] {
     keccak256(&buf).0
 }
 
+#[derive(Debug)]
+pub struct SignedObjectParseError(pub String);
+
+impl std::fmt::Display for SignedObjectParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SignedObjectParseError {}
+
 pub fn parse_signed_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
     let is_json_ws = |b: &u8| matches!(*b, b' ' | b'\t' | b'\n' | b'\r');
     if bytes.iter().find(|b| !is_json_ws(b)).is_none_or(|b| *b != b'{') {
-        anyhow::bail!("a signed message is a JSON object, not any other JSON value");
+        return Err(anyhow::Error::new(SignedObjectParseError(
+            "a signed message is a JSON object, not any other JSON value".to_owned(),
+        )));
     }
-    serde_json::from_slice(bytes).map_err(|e| anyhow::anyhow!("signed JSON parse failed: {e}"))
+    serde_json::from_slice(bytes).map_err(|e| {
+        anyhow::Error::new(SignedObjectParseError(format!(
+            "signed JSON parse failed: {e}"
+        )))
+    })
 }
 
 /// Verify envelope integrity at the attestor edge.
@@ -199,8 +216,7 @@ pub fn verify_envelope(
         );
     }
 
-    let parsed: CanonicalSignedMessage = parse_signed_object(&msg_bytes)
-        .map_err(|e| anyhow::anyhow!("envelope: canonical JSON parse failed: {e}"))?;
+    let parsed: CanonicalSignedMessage = parse_signed_object(&msg_bytes)?;
 
     Ok(parsed)
 }

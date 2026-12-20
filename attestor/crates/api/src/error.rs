@@ -149,4 +149,20 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+pub(crate) fn signed_canonical_or(
+    e: anyhow::Error,
+    prefix: &str,
+    fallback: fn(String) -> ApiError,
+) -> ApiError {
+    let msg = format!("{prefix}: {e}");
+    let is_record = e
+        .chain()
+        .any(|c| c.is::<attestor_shared::sandbox::SignedObjectParseError>());
+    if is_record {
+        ApiError::malformed_record(msg)
+    } else {
+        fallback(msg)
+    }
+}
+
 pub type ApiResult<T> = Result<T, ApiError>;
