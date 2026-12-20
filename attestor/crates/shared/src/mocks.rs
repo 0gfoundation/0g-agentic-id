@@ -2879,6 +2879,15 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         Ok(true)
     }
 
+    async fn clear_start_seen_at(&self, seal_id: SealId) -> anyhow::Result<()> {
+        self.by_seal
+            .lock()
+            .unwrap()
+            .get_mut(&seal_id)
+            .map(|d| d.start_seen_at = None);
+        Ok(())
+    }
+
     async fn resolve_abandoned_stages(
         &self,
         seal_id: SealId,

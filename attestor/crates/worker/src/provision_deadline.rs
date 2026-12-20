@@ -85,6 +85,11 @@ async fn reconcile_one(
     };
     match view {
         ProviderView::StartPending | ProviderView::Unknown => {
+            if matches!(view, ProviderView::StartPending) && e.start_seen_at.is_some() {
+                if let Some(sb) = e.sandbox_id.as_deref() {
+                    let _ = deployments.set_start_seen_at(e.seal_id, sb, None).await;
+                }
+            }
             tracing::warn!(
                 ?e.seal_id,
                 ?view,
@@ -324,6 +329,15 @@ mod tests {
             .provision_deadline
             .is_some_and(|d| d > now + Duration::seconds(4 * 60)));
         assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_start_pending_answer_clears_the_start_mark() {
+        let now = Utc::now();
+        let w = World::new(None, Some(now - Duration::minutes(10)));
+        w.set_state(Some("restoring"), Some("started"));
+        w.run(now).await;
+        assert_eq!(w.row().start_seen_at, None);
     }
 
     #[tokio::test]

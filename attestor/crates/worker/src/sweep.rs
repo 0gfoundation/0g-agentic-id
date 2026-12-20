@@ -210,11 +210,16 @@ pub async fn reconcile_stale_runners<H, F>(
             continue;
         };
 
-        let act = match sandbox.get_sandbox(&sb).await {
+        let lookup = sandbox.get_sandbox(&sb).await;
+        let seen = match &lookup {
+            Ok(None) => crate::jobs::ProviderView::Missing,
+            Ok(Some(i)) => crate::jobs::ProviderView::of(&i.state, i.desired_state.as_deref()),
+            Err(_) => crate::jobs::ProviderView::Unknown,
+        };
+        let act = match lookup {
             Ok(None) => Act::Fail("the sandbox is gone".to_string(), false, false),
             Ok(Some(ref i)) => {
-                let view = crate::jobs::ProviderView::of(&i.state, i.desired_state.as_deref());
-                match view {
+                match seen {
                     crate::jobs::ProviderView::Missing => unreachable!("Missing comes from the lookup"),
                     crate::jobs::ProviderView::Broken => Act::Fail(
                         format!("sandbox {}", i.state),
@@ -299,7 +304,15 @@ pub async fn reconcile_stale_runners<H, F>(
             }
         };
 
-        let clears_mark = !matches!(act, Act::Keep | Act::Hold | Act::Stop(_, true));
+        let clears_mark = matches!(
+            seen,
+            crate::jobs::ProviderView::Running
+                | crate::jobs::ProviderView::StartPending
+                | crate::jobs::ProviderView::Draining
+                | crate::jobs::ProviderView::Down
+                | crate::jobs::ProviderView::Missing
+                | crate::jobs::ProviderView::Broken
+        );
         if clears_mark && start_seen_at.is_some() {
             let _ = deployments.set_start_seen_at(seal_id, &sb, None).await;
         }
@@ -840,6 +853,58 @@ mod tests {
         w.sweep(now + Duration::minutes(32), false, quiet).await;
         assert!(matches!(w.stage(), StageStatus::Stopped { .. }), "{:?}", w.stage());
         assert_eq!(w.mark(), None, "the recorded stop clears the mark");
+    }
+
+    fn set_mark(w: &World, at: chrono::DateTime<Utc>) {
+        w.repo
+            .by_seal
+            .lock()
+            .unwrap()
+            .get_mut(&B256::from(SEAL))
+            .unwrap()
+            .start_seen_at = Some(at);
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_sees_start_pending_clears_the_start_mark() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "restoring", Some("started"));
+        set_mark(&w, now - Duration::minutes(10));
+        w.sweep(now, false, quiet).await;
+        assert_eq!(w.mark(), None, "a StartPending answer restarts the limit");
+    }
+
+    #[tokio::test]
+    async fn a_held_probe_still_clears_the_start_mark() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "started", None);
+        set_mark(&w, now - Duration::minutes(10));
+        w.provider_down(true);
+        w.sweep(now, false, quiet).await;
+        assert_eq!(
+            w.mark(),
+            None,
+            "the pass saw Running; the report path cannot restart the start clock"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_answer_keeps_the_start_mark() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "teleported", None);
+        set_mark(&w, now - Duration::minutes(10));
+        w.sweep(now, false, quiet).await;
+        assert_eq!(
+            w.mark(),
+            Some(now - Duration::minutes(10)),
+            "an unreachable provider must not restart the start clock"
+        );
     }
 
     fn set_state(w: &World, state: &str, desired: Option<&str>) {

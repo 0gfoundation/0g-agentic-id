@@ -889,6 +889,10 @@ pub trait DeploymentRepo: Send + Sync {
     ) -> anyhow::Result<bool> {
         anyhow::bail!("start limit marks are not implemented")
     }
+
+    async fn clear_start_seen_at(&self, _seal_id: SealId) -> anyhow::Result<()> {
+        anyhow::bail!("start limit marks are not implemented")
+    }
 }
 
 /// A running deployment whose last heartbeat is older than the staleness

@@ -1897,6 +1897,14 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         .rows_affected();
         Ok(written == 1)
     }
+
+    async fn clear_start_seen_at(&self, seal_id: SealId) -> anyhow::Result<()> {
+        sqlx::query("UPDATE deployments SET start_seen_at = NULL, updated_at = now() WHERE seal_id = $1")
+            .bind(seal_id.as_slice())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 impl PostgresDeploymentRepo {

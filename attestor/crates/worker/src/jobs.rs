@@ -783,6 +783,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                         ?seal_id,
                         "sandbox start: a start is already in flight, noop"
                     );
+                    let _ = ctx.deployments.clear_start_seen_at(seal_id).await;
                     return Ok(());
                 }
                 // The provider can stop or archive a sandbox on its own and the
@@ -802,6 +803,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                             ?view,
                             "sandbox start: container already in target state, noop"
                         );
+                        let _ = ctx.deployments.clear_start_seen_at(seal_id).await;
                         return Ok(());
                     }
                     tracing::warn!(
@@ -6940,6 +6942,49 @@ mod tests {
                 StageStatus::Confirmed { .. }
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_start_that_changes_nothing_clears_the_start_mark() {
+        for stage in [
+            "confirmed",
+            "submitted",
+        ] {
+            let stage = match stage {
+                "confirmed" => StageStatus::Confirmed { at: Utc::now() },
+                _ => StageStatus::Submitted {
+                    tx_hash: None,
+                    at: Utc::now(),
+                },
+            };
+            let t = make_test_ctx();
+            let seal = dummy_seal();
+            seed_deployment(
+                &t.deployments,
+                seal,
+                Vec::new(),
+                StageStatus::Confirmed { at: Utc::now() },
+                StageStatus::Confirmed { at: Utc::now() },
+                Some(U256::from(105u64)),
+                Some("sb-running".into()),
+            );
+            t.deployments.set_container_stage(seal, stage).await.unwrap();
+            t.deployments
+                .by_seal
+                .lock()
+                .unwrap()
+                .get_mut(&seal)
+                .unwrap()
+                .start_seen_at = Some(Utc::now());
+            *t.sandbox.sandbox_state.lock().unwrap() = Some("started".into());
+            *t.sandbox.sandbox_desired_state.lock().unwrap() = None;
+
+            run_start(&t, seal).await.expect("the noop start succeeds");
+
+            let d = t.deployments.get(seal).await.unwrap().unwrap();
+            assert_eq!(d.start_seen_at, None);
+            assert_eq!(t.sandbox.start_calls.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]
