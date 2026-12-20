@@ -66,6 +66,7 @@ UPDATE deployments SET container_pubkey = NULL
 -- container never got far enough to call /provision at all.
 -- NULL means "no deadline tracked" (legacy rows or no sandbox yet).
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS provision_deadline TIMESTAMPTZ;
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS provision_timeout_reason TEXT;
 -- A deadline is only live while the container stage is Submitted. Releases
 -- before 0.4 failed a timed-out or refused boot without clearing it; such a
 -- leftover would fail the next boot of that agent while its sandbox is still

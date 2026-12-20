@@ -983,6 +983,9 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                     ProviderView::Up | ProviderView::Starting | ProviderView::Unknown
                 ) {
                     tracing::warn!(?seal_id, error = %e, "sandbox.start errored but the provider reports no state the attestor can act on; keeping Submitted");
+                    ctx.deployments
+                        .set_provision_timeout_reason(seal_id, Some("resume_not_started".into()))
+                        .await?;
                     return Ok(());
                 }
                 let failure = classify_resume_failure(&e, &view);
@@ -3692,6 +3695,7 @@ mod tests {
             provisioned_at: None,
             container_record: None,
             provision_deadline: None,
+            provision_timeout_reason: None,
             last_provision_error: None,
             last_provision_error_at: None,
             container_status: None,
@@ -3752,6 +3756,7 @@ mod tests {
             provisioned_at: None,
             container_record: None,
             provision_deadline: None,
+            provision_timeout_reason: None,
             last_provision_error: None,
             last_provision_error_at: None,
             container_status: None,
@@ -4874,6 +4879,7 @@ mod tests {
             provisioned_at: None,
             container_record: None,
             provision_deadline: None,
+            provision_timeout_reason: None,
             last_provision_error: None,
             last_provision_error_at: None,
             container_status: None,
@@ -6172,6 +6178,7 @@ mod tests {
             provisioned_at: None,
             container_record: None,
             provision_deadline: None,
+            provision_timeout_reason: None,
             last_provision_error: None,
             last_provision_error_at: None,
             container_status: None,
@@ -6786,6 +6793,44 @@ mod tests {
             assert_eq!(t.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
             assert!(warning_reasons(&t).is_empty(), "{state:?}");
             assert!(emitted_container_failed(&t), "{state:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resume_that_never_comes_up_ends_stopped_resume_not_started() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_stopped_deployment(&t, seal, 108, "sb-never-up").await;
+        t.sandbox.start_fails.store(true, Ordering::SeqCst);
+        *t.sandbox.fail_status.lock().unwrap() = Some(400);
+        *t.sandbox.fail_msg.lock().unwrap() = Some("Sandbox is not in valid state".into());
+        set_provider_state(&t, Some("teleported"), Some("started"));
+        run_start(&t, seal)
+            .await
+            .expect("an unrecognized state keeps the row Submitted");
+        assert!(
+            matches!(
+                t.deployments.get(seal).await.unwrap().unwrap().container_stage,
+                StageStatus::Submitted { .. }
+            )
+        );
+
+        t.deployments
+            .set_provision_deadline(seal, Some(Utc::now() - chrono::Duration::minutes(1)))
+            .await
+            .unwrap();
+        let flipped = t
+            .deployments
+            .flip_provision_timeouts(Utc::now(), "provision timeout".to_string())
+            .await
+            .unwrap();
+        assert_eq!(flipped, vec![seal]);
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        match d.container_stage {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "resume_not_started");
+            }
+            other => panic!("expected Stopped resume_not_started, got {other:?}"),
         }
     }
 

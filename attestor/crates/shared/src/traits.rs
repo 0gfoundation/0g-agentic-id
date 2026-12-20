@@ -645,6 +645,16 @@ pub trait DeploymentRepo: Send + Sync {
         deadline: Option<chrono::DateTime<chrono::Utc>>,
     ) -> anyhow::Result<()>;
 
+    /// What the deadline sweep records on this row instead of Failed when
+    /// the spent deadline was armed by a resume (the row stays Stopped
+    /// `resume_not_started`, so a plain start can try again). Cleared with
+    /// the deadline.
+    async fn set_provision_timeout_reason(
+        &self,
+        seal_id: SealId,
+        reason: Option<String>,
+    ) -> anyhow::Result<()>;
+
     /// Record a `/provision` validation failure for visibility. When
     /// `mark_failed` is true, ALSO flip `container_stage` to Failed and
     /// clear the provision deadline (use for permanent errors like wrong
@@ -666,9 +676,10 @@ pub trait DeploymentRepo: Send + Sync {
 
     /// Atomically flip every deployment whose `provision_deadline` has
     /// passed AND whose `container_stage` is still `Submitted` to
-    /// `Failed { reason }`, clearing the spent deadline. Returns the
-    /// affected `seal_id`s so the caller can publish
-    /// `WsEvent::ContainerFailed`.
+    /// `Failed { reason }`, or, when the row carries a
+    /// `provision_timeout_reason`, to `Stopped { that reason }`, clearing
+    /// the spent deadline. Returns the affected `seal_id`s so the caller
+    /// can publish the matching event.
     ///
     /// Used by the worker sweep loop to convert "container never
     /// reached /provision" silent stuck-state into an observable

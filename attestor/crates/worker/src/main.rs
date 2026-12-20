@@ -334,18 +334,43 @@ async fn main() -> anyhow::Result<()> {
                     }
                 };
                 for seal_id in timeouts {
-                    tracing::info!(
-                        ?seal_id,
-                        "provision timeout: container_stage flipped Failed"
-                    );
-                    if let Err(e) = events
-                        .publish(attestor_shared::WsEvent::ContainerFailed {
-                            seal_id,
-                            reason: "provision timeout".to_string(),
-                        })
+                    let stage = deployments
+                        .get(seal_id)
                         .await
-                    {
-                        tracing::warn!(?seal_id, error = %e, "publish ContainerFailed failed");
+                        .ok()
+                        .flatten()
+                        .map(|d| d.container_stage);
+                    match &stage {
+                        Some(attestor_shared::StageStatus::Stopped { reason, .. }) => {
+                            tracing::info!(
+                                ?seal_id,
+                                "provision timeout: container_stage flipped Stopped"
+                            );
+                            if let Err(e) = events
+                                .publish(attestor_shared::WsEvent::ContainerStopped {
+                                    seal_id,
+                                    reason: reason.clone(),
+                                })
+                                .await
+                            {
+                                tracing::warn!(?seal_id, error = %e, "publish ContainerStopped failed");
+                            }
+                        }
+                        _ => {
+                            tracing::info!(
+                                ?seal_id,
+                                "provision timeout: container_stage flipped Failed"
+                            );
+                            if let Err(e) = events
+                                .publish(attestor_shared::WsEvent::ContainerFailed {
+                                    seal_id,
+                                    reason: "provision timeout".to_string(),
+                                })
+                                .await
+                            {
+                                tracing::warn!(?seal_id, error = %e, "publish ContainerFailed failed");
+                            }
+                        }
                     }
                 }
 

@@ -529,6 +529,14 @@ pub struct Deployment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provision_deadline: Option<DateTime<Utc>>,
 
+    /// What the deadline sweep records instead of Failed when this
+    /// Submitted boot was armed by a resume that the provider never
+    /// answered (`resume_not_started`, so a plain start can try again).
+    /// Set only while the resume keeps the row Submitted; cleared with the
+    /// deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provision_timeout_reason: Option<String>,
+
     /// Last `/provision` validation error (image_hash rejected, signer
     /// mismatch, stale attestation, etc.) — surfaces in the UI so
     /// "still booting" is distinguishable from "broken". Cleared by the
@@ -1107,6 +1115,7 @@ mod tests {
             provisioned_at: None,
             container_record: None,
             provision_deadline: None,
+            provision_timeout_reason: None,
             last_provision_error: None,
             last_provision_error_at: None,
             container_status: None,
