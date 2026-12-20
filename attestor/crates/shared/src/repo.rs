@@ -3108,6 +3108,47 @@ mod settings_retry_tests {
     }
     #[tokio::test]
     #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_a_resume_fallback_spends_the_deadline_as_stopped() {
+        let pool = connect(&test_database_url()).await.unwrap();
+        let repo = PostgresDeploymentRepo::new(pool.clone());
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        let confirmed = serde_json::to_value(StageStatus::Confirmed {
+            at: Utc::now(),
+        })
+        .unwrap();
+        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,storage_stage,mint_stage,container_stage,phase,sandbox_id) VALUES($1,$2,$2,$3,$3,$4,'deploying','sb-1')")
+            .bind(seal.as_slice())
+            .bind(Address::ZERO.as_slice())
+            .bind(&confirmed)
+            .bind(serde_json::to_value(StageStatus::Submitted { tx_hash: None, at: Utc::now() }).unwrap())
+            .execute(&pool).await.unwrap();
+        repo.set_provision_deadline(seal, Some(Utc::now() - chrono::Duration::minutes(1)))
+            .await
+            .unwrap();
+        repo.set_provision_timeout_reason(seal, Some("resume_not_started".into()))
+            .await
+            .unwrap();
+        let flipped = repo
+            .flip_provision_timeouts(Utc::now(), "provision timeout".into())
+            .await
+            .unwrap();
+        assert_eq!(flipped, vec![seal]);
+        let d = repo.get(seal).await.unwrap().unwrap();
+        match d.container_stage {
+            StageStatus::Stopped { reason, .. } => assert_eq!(reason, "resume_not_started"),
+            other => panic!("expected Stopped resume_not_started, got {other:?}"),
+        }
+        assert!(d.provision_deadline.is_none());
+        assert!(d.provision_timeout_reason.is_none());
+        sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
     async fn postgres_online_bootstrap_cannot_deadlock_runtime_lock_upgrades() {
         let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").unwrap();
         let pool = connect(&url).await.unwrap();
