@@ -5259,6 +5259,36 @@ mod r19_postgres_tests {
             None,
             "a deadline write from a new boot attempt clears the refusal"
         );
+        let refused_again = "provision refused: still bad";
+        assert!(repo
+            .record_provision_refusal(seal, refused_again.into(), None)
+            .await
+            .unwrap());
+        assert!(repo
+            .set_provision_deadline_if(seal, later, Some("resume_not_started".into()), later + chrono::Duration::minutes(5))
+            .await
+            .unwrap());
+        assert!(repo
+            .set_provision_stage_if(
+                seal,
+                "sb-x",
+                later + chrono::Duration::minutes(6),
+                StageStatus::Failed {
+                    at: Utc::now(),
+                    reason: refused_again.into()
+                }
+            )
+            .await
+            .unwrap());
+        match &repo.get(seal).await.unwrap().unwrap().container_stage {
+            StageStatus::Failed { reason, .. } => assert_eq!(reason, refused_again),
+            other => panic!("the deadline's final write recorded the refusal: {other:?}"),
+        }
+        assert_eq!(
+            repo.get(seal).await.unwrap().unwrap().last_provision_refusal,
+            None,
+            "the deadline's final write clears the refusal"
+        );
         sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
             .bind(seal.as_slice())
             .execute(&pool)
