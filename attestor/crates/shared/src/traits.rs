@@ -645,10 +645,6 @@ pub trait DeploymentRepo: Send + Sync {
         deadline: Option<chrono::DateTime<chrono::Utc>>,
     ) -> anyhow::Result<()>;
 
-    /// What the deadline sweep records on this row instead of Failed when
-    /// the spent deadline was armed by a resume (the row stays Stopped
-    /// `resume_not_started`, so a plain start can try again). Cleared with
-    /// the deadline.
     async fn set_provision_timeout_reason(
         &self,
         seal_id: SealId,
@@ -679,11 +675,11 @@ pub trait DeploymentRepo: Send + Sync {
     /// `Failed { reason }`, or, when the row carries a
     /// `provision_timeout_reason`, to `Stopped { that reason }`, clearing
     /// the spent deadline. Returns the affected `seal_id`s so the caller
-    /// can publish the matching event.
+    /// can publish the event the row's stage names.
     ///
     /// Used by the worker sweep loop to convert "container never
     /// reached /provision" silent stuck-state into an observable
-    /// Failed for the UI's recovery flow.
+    /// ending for the UI's recovery flow.
     async fn flip_provision_timeouts(
         &self,
         now: chrono::DateTime<chrono::Utc>,

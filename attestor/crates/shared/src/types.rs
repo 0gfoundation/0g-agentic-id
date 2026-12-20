@@ -529,11 +529,6 @@ pub struct Deployment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provision_deadline: Option<DateTime<Utc>>,
 
-    /// What the deadline sweep records instead of Failed when this
-    /// Submitted boot was armed by a resume that the provider never
-    /// answered (`resume_not_started`, so a plain start can try again).
-    /// Set only while the resume keeps the row Submitted; cleared with the
-    /// deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provision_timeout_reason: Option<String>,
 
