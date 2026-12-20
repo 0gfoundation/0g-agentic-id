@@ -147,13 +147,14 @@ SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一
 | `permission_null` | `permissions` 字符串数组里的 `null` |
 | `kind_lone_surrogate` | 单独的 \ud800 转义 |
 | `kind_invalid_utf8` | 不是 UTF-8 的字节，以 `raw_hex` 给出 |
-| `record_over_8kib` | 解析前先过 8 KiB 尺寸上限的记录 |
-| `pad_spaces` | 八个空格把普通记录撑过尺寸上限 |
+| `record_over_8kib` | 解析前先过 8 KiB 尺寸上限的记录；它的向量是一条普通记录加上 `pad_spaces: 9000` 字段：测试向记录添加的使其超过 8 KiB 的空格数；尺寸上限在解析之前检查 |
 | `record_base64_trailing_bits` | base64 带非零尾位的记录头 |
 | `record_header_empty` | 出现却为空的 `header` 字段 |
 
 记录是 JSON 对象：首个非空白字节不是 `{` 的任何顶层值（数组、字符串、数字、
-BOM）在 serde 之前就被拒绝。记录解码后至多 8 KiB，先于解析拒绝。
+BOM）在 serde 之前就被拒绝。记录解码后至多 8 KiB，先于解析拒绝。空格加在
+哪里由调用方决定——SDK 与 sealed 加在 JSON 之后，认证器插在 `{` 之后——因此
+`pad_spaces` 只给出数量，不给出位置。
 `X-Delegation-Record` 头是规范的标准 base64：非零尾位或缺填充都是
 `malformed_record`，出现却为空的头同样一律 `malformed_record`，在读它的每条
 路由上如此。`signature_refusals` 一节固定签名解析器：恢复字节是 27、28、0 或 1，
@@ -170,10 +171,19 @@ BOM）在 serde 之前就被拒绝。记录解码后至多 8 KiB，先于解析�
 attestor、sealed 与 SDK 的测试都加载它，三边的编码与校验因此不会漂移。签名的
 私钥不写入文件：每个密钥都是其角色标签的 keccak256，签名可确定性重生成。
 
-同一文件的 `wire` 一节固定 attestor 的授权端点：对 `GET /delegations`、属主签名
-与持有者签名的 `POST /delegations/revoke`、`POST /delegations/revoke-all`、
-`GET /delegations/revoked`，逐一给出确切的 `X-Auth-Message` 格式、请求体、
-响应示例，以及用向量密钥签出的一个固定请求。attestor 的路由测试就发送这些
+同一文件的 `wire` 一节固定 attestor 的授权端点。每个路由给出它的名字、确切的
+`X-Auth-Message` 格式、请求体、响应示例，以及用向量密钥签出的一个固定请求：
+
+| 路由 | 端点 | 请求由谁签名 |
+| --- | --- | --- |
+| `list_owner` | `GET /delegations?owner=<owner>` | 属主的授权窗口 |
+| `register` | `POST /delegations` | 记录本身的签名 |
+| `revoke_owner` | `POST /delegations/revoke` | 属主的授权窗口 |
+| `revoke_holder` | `POST /delegations/revoke` | 持有者的授权窗口 |
+| `revoke_all` | `POST /delegations/revoke-all` | 属主的授权窗口 |
+| `revoked` | `GET /delegations/revoked?owner=<owner>&since=<unix>` | 属主的授权窗口 |
+
+attestor 的路由测试就发送这些
 请求本身，因此 sealed 与 SDK 按示例对接；改了路由而不改这一节，attestor 的
 测试会失败。
 
@@ -197,31 +207,7 @@ envelope 的 `action` 为 `POST:/api/grants`，`body_sha256` 是该请求体字�
 `start` 动作，停止需要 `stop` 动作，因此属主要想通过记录启停，就需要给 app 身份同时授予这两个动作（若属主在 API 检查之后、worker 调用之前撤销
 授权，启动会以停止告终，发出一条 `sandbox_grant_missing` 警告）。
 provider 接受 attestor 的 app 身份作为 `/stop` 的管理员。
-provider 拒绝的停止与心跳清扫通过同一张映射表读取 provider 的 `state` 与
-`desired_state`：`error`、`build_failed`、`destroyed`、`destroying`，
-以及任何 `desired_state` 为 `destroyed` 的沙箱是 Broken；`started` 是
-Up；`started` 或 `starting` 而 `desired_state` 为 `stopped` 或
-`archived` 的是 Draining；已知且未 Broken 的沙箱（`stopped`、`stopping`、
-`archived`、`archiving`、`starting`、`restoring`、`creating`、
-`pulling_snapshot`、`pending_build`、`building_snapshot`、`pending`）若
-`desired_state` 为 `started` 则是 Starting（仍在向 `started` 移动，包括
-`restoring`、`starting`、`pending` 和带启动请求的 `archived`）；不带
-`started` 意图的 `starting`、
-`restoring`、`creating`、`pulling_snapshot`、`pending_build`、
-`building_snapshot`、`pending` 是 Up；`stopped`、`stopping`、`archived`、
-`archiving` 是 Down；其他状态无论 `desired_state` 是什么都一律是 Unknown。
-对被拒绝的停止：Up 与 Draining
-保持原阶段（Failed 行在沙箱运行时回到 Running），记
-`lastProvisionError` "stop refused: <reason>" 并发一条警告；Down 标记为
-Stopped；Broken 或已消失的标记为 Failed；Starting 与 Unknown 保持原阶段
-并发警告。清扫的每一个结论都取自这张表：Broken 是 Failed，且只有 provider
-报告 `error` 或 `build_failed` 才回收（`admin_delete`）；已消失是 Failed；
-Down 标记 Stopped；Up 与 Draining 探测 `/healthz`：探测失败不会删除
-沙箱——Draining 中的（provider 正在把它移向 `stopped` 或 `archived`）记为
-Stopped，仍向 `started` 移动的保持原阶段，纯粹的 `started` 记为 Failed，
-除 agent 应答之外每种情况各发一条警告；不能上报的容器
-保持不动；Starting 保持原阶段，因此仍在向 `started` 移动的沙箱不会被
-过期心跳停下；Unknown 保持原阶段并发出警告。沙箱绝不会因为太慢而被销毁。属主签名与 v1 操作者
+被拒绝的停止、心跳清扫与供应截止期用同一个 provider 视图分类器读取 provider，并遵循同一张表来决定何时停止沙箱、由数据库行记录什么：attestor 中的 `attestor/docs/sandbox-lifecycle.md`。属主签名与 v1 操作者
 （`AgenticID.Operator.v1`）的请求不受影响：与从前一样转发各自的
 envelope，从不查询这项授权。attestor 以自身 app 身份签名的每个调用——
 记录授权的启动与停止、管理删除及其他一切 `HttpSandbox`
