@@ -3076,22 +3076,23 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         threshold_secs: i64,
     ) -> anyhow::Result<Vec<crate::traits::StaleRunner>> {
         let cutoff = now - chrono::Duration::seconds(threshold_secs);
-        let stale: Vec<SealId> = {
+        let stale: Vec<(SealId, chrono::DateTime<chrono::Utc>)> = {
             let hb = self.heartbeats.lock().unwrap();
             hb.iter()
                 .filter(|(_, t)| **t < cutoff)
-                .map(|(id, _)| *id)
+                .map(|(id, t)| (*id, *t))
                 .collect()
         };
         let g = self.by_seal.lock().unwrap();
         let mut out = Vec::new();
-        for seal_id in stale {
+        for (seal_id, heartbeat) in stale {
             if let Some(d) = g.get(&seal_id) {
                 if d.phase == crate::types::DeploymentPhase::Running {
                     out.push(crate::traits::StaleRunner {
                         seal_id,
                         sandbox_id: d.sandbox_id.clone(),
                         can_report: d.container_record.is_some(),
+                        last_heartbeat: heartbeat,
                     });
                 }
             }
