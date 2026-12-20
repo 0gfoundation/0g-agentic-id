@@ -656,73 +656,7 @@ fn warn_uncertified_create(seal_id: SealId, resp: &attestor_shared::SandboxCreat
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ProviderView {
-    Running,
-    StartPending,
-    StartStuck,
-    Draining,
-    Down,
-    Missing,
-    /// Errored or being destroyed; a start cannot bring it back.
-    Broken,
-    /// No sandbox id, a failed lookup, or a state that fits none of the above.
-    Unknown,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum StageOutcome {
-    FollowsSandbox,
-    Stopped,
-    Failed,
-    StartPending,
-    Undecided,
-}
-
-impl ProviderView {
-    pub(crate) fn stage_outcome(&self) -> StageOutcome {
-        match self {
-            ProviderView::Running | ProviderView::Draining | ProviderView::StartStuck => {
-                StageOutcome::FollowsSandbox
-            }
-            ProviderView::Down => StageOutcome::Stopped,
-            ProviderView::Missing | ProviderView::Broken => StageOutcome::Failed,
-            ProviderView::StartPending => StageOutcome::StartPending,
-            ProviderView::Unknown => StageOutcome::Undecided,
-        }
-    }
-
-    pub(crate) fn of(state: &str, desired_state: Option<&str>) -> Self {
-        const START_STATES: [&str; 7] = [
-            "starting",
-            "restoring",
-            "creating",
-            "pulling_snapshot",
-            "pending_build",
-            "building_snapshot",
-            "pending",
-        ];
-        const END_STATES: [&str; 4] = ["stopped", "stopping", "archived", "archiving"];
-        match (state, desired_state) {
-            ("error" | "build_failed" | "destroyed" | "destroying", _) | (_, Some("destroyed")) => {
-                Self::Broken
-            }
-            ("started" | "starting", Some("stopped" | "archived")) => Self::Draining,
-            ("started", _) => Self::Running,
-            (start_state, _) if START_STATES.contains(&start_state)
-                && desired_state != Some("started") =>
-            {
-                Self::StartStuck
-            }
-            (_, Some("started")) if START_STATES.contains(&state) => Self::StartPending,
-            (end_state, _) if END_STATES.contains(&end_state) && desired_state == Some("started") => {
-                Self::StartPending
-            }
-            (end_state, _) if END_STATES.contains(&end_state) => Self::Down,
-            _ => Self::Unknown,
-        }
-    }
-}
+pub(crate) use attestor_shared::sandbox::{ProviderView, StageOutcome};
 
 async fn provider_view(ctx: &Ctx, seal_id: SealId, sandbox_id: Option<&str>) -> ProviderView {
     let Some(sb) = sandbox_id.filter(|s| !s.is_empty()) else {
