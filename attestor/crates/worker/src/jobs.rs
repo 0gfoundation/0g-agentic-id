@@ -1060,14 +1060,20 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             )
             .await?;
             let deployment = ctx.deployments.get(seal_id).await?;
-            // Double-click guard: if a previous stop already landed,
-            // skip the sandbox call entirely. The string-match fallback
-            // below still catches state-drift cases (attestor thinks
-            // running but sandbox already stopped), but checking local
-            // state first avoids a round-trip and is robust against the
-            // sandbox changing its error wording.
+            // Double-click guard: a stop that already landed on the row and
+            // the sandbox is a noop. The row alone is not trusted: a stop can
+            // leave the row Stopped while the sandbox still runs, so the
+            // provider is asked first and a running sandbox is stopped
+            // whatever the row says.
             if let Some(d) = &deployment {
-                if matches!(d.container_stage, StageStatus::Stopped { .. }) {
+                if matches!(d.container_stage, StageStatus::Stopped { .. })
+                    && !matches!(
+                        provider_view(ctx, seal_id, d.sandbox_id.as_deref())
+                            .await
+                            .stage_outcome(),
+                        StageOutcome::FollowsSandbox
+                    )
+                {
                     tracing::info!(
                         ?seal_id,
                         stage = ?d.container_stage,
@@ -7809,6 +7815,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_owner_stop_reaches_a_sandbox_the_provider_still_runs_whatever_the_row_says() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(104u64)),
+            Some("sb-x".into()),
+        );
+        t.deployments
+            .set_container_stage(
+                seal,
+                StageStatus::Stopped {
+                    at: Utc::now(),
+                    reason: "prior_stop".into(),
+                },
+            )
+            .await
+            .unwrap();
+        set_provider_state(&t, Some("started"), None);
+
+        run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: dummy_envelope_for("stop", "sb-x"),
+            delegation: None,
+            },
+        )
+        .await
+        .expect("a stopped row whose sandbox still runs is stopped again");
+
+        assert_eq!(
+            t.sandbox.stop_calls.load(Ordering::SeqCst),
+            1,
+            "the provider's own report decides, not the row"
+        );
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(matches!(d.container_stage, StageStatus::Stopped { .. }));
+    }
+
+    #[tokio::test]
     async fn sandbox_stop_noop_when_already_stopped() {
         // Double-click on Stop. The string-match fallback in the handler
         // would also catch this on sandbox's error response, but the
@@ -7835,6 +7886,7 @@ mod tests {
             )
             .await
             .unwrap();
+        set_provider_state(&t, Some("stopped"), None);
 
         run(
             &t.ctx,

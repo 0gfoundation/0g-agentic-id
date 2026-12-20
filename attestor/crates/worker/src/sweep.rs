@@ -376,6 +376,12 @@ pub async fn reconcile_stale_runners<H, F>(
             ),
         };
         let target = stage.state_tag();
+        if stop {
+            if let Err(e) = sandbox.stop_as_app(seal_id, &sb).await {
+                tracing::warn!(?seal_id, sandbox_id = %sb, error = %e, "sweep: stop failed (a later pass retries)");
+                continue;
+            }
+        }
         match deployments
             .set_container_stage_if(seal_id, &sb, "confirmed", Some(cutoff), stage)
             .await
@@ -393,11 +399,6 @@ pub async fn reconcile_stale_runners<H, F>(
         if reap {
             if let Err(e) = sandbox.admin_delete(&sb).await {
                 tracing::warn!(?seal_id, sandbox_id = %sb, error = %e, "sweep: admin_delete failed (non-fatal)");
-            }
-        }
-        if stop {
-            if let Err(e) = sandbox.stop_as_app(seal_id, &sb).await {
-                tracing::warn!(?seal_id, sandbox_id = %sb, error = %e, "sweep: stop failed (a later pass retries)");
             }
         }
         let _ = events.publish(event).await;
@@ -907,6 +908,33 @@ mod tests {
         w.sweep(now, false, quiet).await;
         assert!(w.untouched(), "{:?}", w.stage());
         assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_fails_once_records_the_row_on_a_later_pass() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "started", None);
+        w.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        w.sweep(now, false, quiet).await;
+        assert!(
+            matches!(w.stage(), StageStatus::Confirmed { .. }),
+            "{:?}",
+            w.stage()
+        );
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(w.repo.set_container_stage_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(w.events.events.lock().unwrap().len(), 0);
+        w.sandbox.app_stop_fails.store(false, Ordering::SeqCst);
+        w.sweep(now + Duration::minutes(1), false, quiet).await;
+        assert!(
+            matches!(w.stage(), StageStatus::Failed { .. }),
+            "{:?}",
+            w.stage()
+        );
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
