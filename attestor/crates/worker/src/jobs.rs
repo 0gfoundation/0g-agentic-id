@@ -1775,6 +1775,16 @@ async fn handle_sandbox_recreate(
         }
     }
 
+    // The reset stops the old sandbox before spawning the new one: a
+    // sandbox the provider keeps billing cannot be left behind just
+    // because the row moved on. A stop that fails fails the reset, and
+    // the row keeps its stage for the owner to see.
+    if let Some(old) = old_sandbox_id.as_deref().filter(|s| !s.is_empty()) {
+        if let Err(e) = ctx.sandbox.stop_as_app(seal_id, old).await {
+            anyhow::bail!("sandbox recreate could not stop the old sandbox: {e}");
+        }
+    }
+
     // Spawn the new sandbox. On failure we keep the old sandbox_id in
     // place — its container is presumably still wherever it was, and
     // we don't want to leave the deployment pointing at a sandbox that
@@ -6431,6 +6441,72 @@ mod tests {
             Some("sb-old"),
             "admin_delete must target the OLD sandbox id, not the new one"
         );
+    }
+
+    #[tokio::test]
+    async fn sandbox_recreate_stops_the_old_sandbox_before_creating() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(17u64)),
+            Some("sb-old".into()),
+        );
+        handle_sandbox_recreate(&t.ctx, seal, dummy_envelope("create"))
+            .await
+            .expect("recreate succeeds");
+        assert_eq!(
+            t.sandbox.app_stop_calls.load(Ordering::SeqCst),
+            1,
+            "the reset stops the old sandbox before creating the new one"
+        );
+        let stop_targets: Vec<String> = t
+            .sandbox
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.method == "stop_as_app")
+            .filter_map(|c| c.sandbox_id.clone())
+            .collect();
+        assert_eq!(stop_targets, vec!["sb-old".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn sandbox_recreate_whose_stop_of_the_old_sandbox_fails_changes_nothing() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(18u64)),
+            Some("sb-old".into()),
+        );
+        t.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        let err = handle_sandbox_recreate(&t.ctx, seal, dummy_envelope("create"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("sb-old")
+                || err.to_string().to_lowercase().contains("stop"),
+            "{err}"
+        );
+        assert_eq!(
+            t.sandbox.create_calls.load(Ordering::SeqCst),
+            0,
+            "no new sandbox may be created while the old one still runs"
+        );
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert_eq!(d.sandbox_id.as_deref(), Some("sb-old"));
+        assert!(matches!(d.container_stage, StageStatus::NotStarted));
+        assert!(d.provision_deadline.is_none());
     }
 
     #[tokio::test]
