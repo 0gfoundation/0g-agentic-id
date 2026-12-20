@@ -12,13 +12,6 @@
 //! sandbox in the container state the probe read, so a resume or reset that
 //! lands while the provider is being asked is never overwritten.
 //!
-//! Stopped vs Failed: a sandbox that still exists but isn't running can be
-//! resumed in place (sandbox.start), so it maps to StageStatus::Stopped and
-//! the UI offers Resume. A sandbox that has disappeared (404) can only be
-//! Recreated, so it maps to Failed and the UI hides Resume. The probe
-//! classifies a single sandbox with the same ProviderView the sweep uses
-//! and changes nothing else.
-//!
 //! No auth: anyone can ask attestor to probe a specific seal_id. The
 //! sandbox-side call uses attestor's admin signer, so the auth surface
 //! is the same as the worker's own probes. A malicious caller can only

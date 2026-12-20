@@ -2361,7 +2361,6 @@ async fn handle_deploy(
     // agent is still minted, and `run_phase2` finalizes its card/URI with
     // an empty `url` (the runtime fills it in later via Bring online). The
     // agent lands Offline (minted, no running container), recoverable.
-    //    is not an identity failure.
     let identity_failed = storage_res.is_err() || mint_res.is_err();
     if identity_failed {
         // Identity failed → there's no agent to finalize. Any sandbox that
@@ -2390,9 +2389,7 @@ async fn handle_deploy(
             // fire 5min later and overwrite the real failure reason
             // (mint/storage) with a misleading "provision timeout". Only
             // when c was still active — a genuine container_failed keeps
-            // its own reason. A cleanup that failed leaves the row
-            // Submitted with the reason as its warning, so the provision
-            // deadline decides by the table.
+            // its own reason.
             if matches!(
                 d.container_stage,
                 StageStatus::Submitted { .. } | StageStatus::NotStarted
