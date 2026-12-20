@@ -1776,8 +1776,17 @@ async fn handle_sandbox_recreate(
     }
 
     if let Some(old) = old_sandbox_id.as_deref().filter(|s| !s.is_empty()) {
-        if let Err(e) = ctx.sandbox.stop_as_app(seal_id, old).await {
-            anyhow::bail!("sandbox recreate could not stop the old sandbox: {e}");
+        let view = provider_view(ctx, seal_id, Some(old)).await;
+        if matches!(
+            view,
+            ProviderView::Running
+                | ProviderView::StartPending
+                | ProviderView::StartStuck
+                | ProviderView::Unknown
+        ) {
+            if let Err(e) = ctx.sandbox.stop_as_app(seal_id, old).await {
+                anyhow::bail!("sandbox recreate could not stop the old sandbox: {e}");
+            }
         }
     }
 
@@ -6511,6 +6520,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sandbox_recreate_skips_the_stop_when_the_old_sandbox_cannot_run() {
+        let views = [
+            (None, None, "missing"),
+            (Some("stopped"), None, "down"),
+            (Some("started"), Some("stopped"), "draining"),
+            (Some("error"), None, "broken"),
+        ];
+        for (state, desired, label) in views {
+            let t = make_test_ctx();
+            *t.sandbox.sandbox_state.lock().unwrap() = state.map(str::to_string);
+            *t.sandbox.sandbox_desired_state.lock().unwrap() = desired.map(str::to_string);
+            t.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+            let seal = dummy_seal();
+            seed_deployment(
+                &t.deployments,
+                seal,
+                Vec::new(),
+                StageStatus::Confirmed { at: Utc::now() },
+                StageStatus::Confirmed { at: Utc::now() },
+                Some(U256::from(21u64)),
+                Some("sb-old".into()),
+            );
+            handle_sandbox_recreate(&t.ctx, seal, dummy_envelope("create"))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: recreate must proceed: {e}"));
+            assert_eq!(
+                t.sandbox.app_stop_calls.load(Ordering::SeqCst),
+                0,
+                "{label}: no stop call for a sandbox that cannot run"
+            );
+            assert_eq!(
+                t.sandbox.create_calls.load(Ordering::SeqCst),
+                1,
+                "{label}: the new sandbox is created anyway"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sandbox_recreate_still_stops_an_old_sandbox_that_may_run() {
+        let stuck = (Some("creating"), None, "start_stuck");
+        let pending = (Some("restoring"), Some("started"), "start_pending");
+        for (state, desired, label) in [stuck, pending] {
+            let t = make_test_ctx();
+            *t.sandbox.sandbox_state.lock().unwrap() = state.map(str::to_string);
+            *t.sandbox.sandbox_desired_state.lock().unwrap() = desired.map(str::to_string);
+            let seal = dummy_seal();
+            seed_deployment(
+                &t.deployments,
+                seal,
+                Vec::new(),
+                StageStatus::Confirmed { at: Utc::now() },
+                StageStatus::Confirmed { at: Utc::now() },
+                Some(U256::from(22u64)),
+                Some("sb-old".into()),
+            );
+            handle_sandbox_recreate(&t.ctx, seal, dummy_envelope("create"))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: recreate must proceed: {e}"));
+            assert_eq!(
+                t.sandbox.app_stop_calls.load(Ordering::SeqCst),
+                1,
+                "{label}: the old sandbox that may still run is stopped"
+            );
+            assert_eq!(t.sandbox.create_calls.load(Ordering::SeqCst), 1);
+        }
+
+        let t = make_test_ctx();
+        t.sandbox.get_sandbox_fails.store(true, Ordering::SeqCst);
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(23u64)),
+            Some("sb-old".into()),
+        );
+        handle_sandbox_recreate(&t.ctx, seal, dummy_envelope("create"))
+            .await
+            .unwrap_or_else(|e| panic!("unknown: recreate must proceed: {e}"));
+        assert_eq!(
+            t.sandbox.app_stop_calls.load(Ordering::SeqCst),
+            1,
+            "an unreadable provider still gets its stop call"
+        );
+    }
+
+    #[tokio::test]
     async fn sandbox_recreate_whose_stop_of_the_old_sandbox_fails_changes_nothing() {
         let t = make_test_ctx();
         let seal = dummy_seal();
@@ -6531,6 +6630,17 @@ mod tests {
             err.to_string().contains("sb-old")
                 || err.to_string().to_lowercase().contains("stop"),
             "{err}"
+        );
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert_eq!(
+            d.sandbox_id.as_deref(),
+            Some("sb-old"),
+            "the failed reset keeps the row's sandbox id"
+        );
+        assert!(
+            matches!(d.container_stage, StageStatus::NotStarted),
+            "the failed reset keeps the row's stage: {:?}",
+            d.container_stage
         );
         assert_eq!(
             t.sandbox.create_calls.load(Ordering::SeqCst),
