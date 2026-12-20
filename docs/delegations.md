@@ -162,8 +162,7 @@ odd strings answer `malformed_record` in all three components.
 | `permission_null` | a `null` inside the `permissions` string array |
 | `kind_lone_surrogate` | a lone `\ud800` escape |
 | `kind_invalid_utf8` | bytes that are not UTF-8, as `raw_hex` |
-| `record_over_8kib` | a record past the 8 KiB size limit, refused before parsing |
-| `pad_spaces` | eight spaces padding a normal record past the size limit |
+| `record_over_8kib` | a record past the 8 KiB size limit, refused before parsing; its vector is a normal record plus the field `pad_spaces: 9000`, which the generator appends as that many spaces |
 | `record_base64_trailing_bits` | a record header whose base64 carries non-zero trailing bits |
 | `record_header_empty` | a `header` field that is present but empty |
 
@@ -193,11 +192,20 @@ encodings and the three checks cannot drift. The signing keys are not in the
 file: each key is keccak256 of its role label, so the signatures can be
 regenerated deterministically.
 
-The `wire` section of the same file pins the attestor's delegation endpoints:
-for `GET /delegations`, owner-signed and holder-signed `POST /delegations/revoke`,
-`POST /delegations/revoke-all` and `GET /delegations/revoked`, the exact
-`X-Auth-Message` format, the request body, the response and one fixed signed
-request per route made with the vector keys. The attestor's route tests send
+The `wire` section of the same file pins the attestor's delegation endpoints.
+Each route carries its name, the exact `X-Auth-Message` format, the request
+body, the response and one fixed signed request made with the vector keys:
+
+| Route | Endpoint | Request signed with |
+| --- | --- | --- |
+| `list_owner` | `GET /delegations?owner=<owner>` | the owner's auth window |
+| `register` | `POST /delegations` | the record's own signature |
+| `revoke_owner` | `POST /delegations/revoke` | the owner's auth window |
+| `revoke_holder` | `POST /delegations/revoke` | the holder's auth window |
+| `revoke_all` | `POST /delegations/revoke-all` | the owner's auth window |
+| `revoked` | `GET /delegations/revoked?owner=<owner>&since=<unix>` | the owner's auth window |
+
+The attestor's route tests send
 those exact requests, so sealed and the SDK implement against the examples and
 a route change without a section change fails the attestor's tests.
 
@@ -246,18 +254,27 @@ refused stop: Up or Draining keeps
 the row's stage (a Failed row whose sandbox runs becomes Running again),
 with `lastProvisionError` "stop refused: <reason>" and a warning; Down marks
 Stopped; Broken or missing marks Failed; Starting and Unknown keep the stage
-with a warning. The sweep takes every outcome from the same map: Broken is
-Failed, and reaped (`admin_delete`) only when the provider reports `error`
+with a warning. The sweep takes every outcome from the same map and stops
+the sandbox before it records the row: Broken is
+Failed, and deleted (`admin_delete`) only when the provider reports `error`
 or `build_failed`; missing is Failed; Down is Stopped; Up and Draining
 probe `/healthz`: a probe that fails never deletes the sandbox — a Draining
 one (the provider is moving it to `stopped` or `archived`) is recorded
-Stopped, a sandbox the provider is still moving toward `started` keeps its
-row's stage, and a plain `started` one is marked Failed, each with one
+Stopped, and a plain `started` one is marked Failed, each with one
 warning unless the agent answers; a container that cannot report
 is left alone; Starting keeps the
 row's stage, so a sandbox the provider is still moving
-toward `started` is never stopped by a stale heartbeat; Unknown keeps the
-stage with a warning. A sandbox is never destroyed for being slow.
+toward `started` is not stopped by a stale heartbeat but by the half-hour
+start limit, which counts from the first pass that saw the sandbox in a
+start state and restarts when the sandbox leaves the start states. If the
+stop call itself fails, the row keeps its phase with a warning and the next
+pass tries again, so no sandbox is recorded dead while it still bills.
+An owner's stop asks the provider first, so a Stopped or Failed row whose
+sandbox the provider still reports running is stopped and the row records
+the result. A resume that never comes up ends Stopped with
+`resume_not_started`, so a plain start can try again; a container that does
+come up while the row is Submitted still reports.
+A sandbox is never destroyed for being slow.
 Owner-signed requests and the v1 operator
 (`AgenticID.Operator.v1`) relay the owner's or the operator's envelope as
 before and never consult the grant. Every envelope the attestor signs with

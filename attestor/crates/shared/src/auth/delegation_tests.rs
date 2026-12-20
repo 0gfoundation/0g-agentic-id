@@ -577,9 +577,26 @@ fn every_vector_name_appears_in_both_docs() {
             names.push(entry["name"].as_str().expect("named vector"));
         }
     }
+    for route in v["wire"]["routes"].as_array().expect("wire routes") {
+        names.push(route["name"].as_str().expect("named wire route"));
+    }
     assert!(!names.is_empty());
     for name in names {
-        assert!(en.contains(name), "delegations.md is missing {name}");
-        assert!(zh.contains(name), "delegations.zh.md is missing {name}");
+        assert!(
+            whole_name_in_doc(&en, name),
+            "delegations.md is missing {name}"
+        );
+        assert!(
+            whole_name_in_doc(&zh, name),
+            "delegations.zh.md is missing {name}"
+        );
     }
+}
+
+fn whole_name_in_doc(doc: &str, name: &str) -> bool {
+    doc.contains(&format!("`{name}`"))
+        || doc.lines().any(|l| {
+            l.trim_start().starts_with('|')
+                && l.split('|').any(|cell| cell.trim() == name)
+        })
 }

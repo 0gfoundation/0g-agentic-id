@@ -4,9 +4,19 @@
 //! A running row becomes a candidate once its last `/status` is older than
 //! [`HEARTBEAT_STALENESS_SECS`]. Its sandbox is looked up, and:
 //!   - gone (404): Failed, nothing to reap;
-//!   - `error`: Failed and reaped (admin_delete);
+//!   - `error` and `build_failed`: Failed and the only states ever deleted
+//!     (admin_delete);
 //!   - any other state that is not running (stopped, archived, ...): Stopped,
 //!     never reaped, so the owner can resume it;
+//!   - a start state (see [`SLOW_START_GIVEUP_SECS`]): Stopped only once it
+//!     has been in a start state for half an hour, counted from the first
+//!     pass that saw it there.
+//!
+//! A sandbox the sweep stops is stopped before its row is written: when the
+//! stop fails, the row keeps its phase with a warning and the next pass
+//! tries again. An owner's stop goes through the same provider view: a
+//! Stopped or Failed row whose sandbox the provider still reports running
+//! is stopped and the row records the result.
 //!
 //! The last case rests on the stale heartbeat, which means something only
 //! while the container could report:
