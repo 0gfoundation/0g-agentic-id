@@ -2361,6 +2361,7 @@ async fn handle_deploy(
     // agent is still minted, and `run_phase2` finalizes its card/URI with
     // an empty `url` (the runtime fills it in later via Bring online). The
     // agent lands Offline (minted, no running container), recoverable.
+    //    is not an identity failure.
     let identity_failed = storage_res.is_err() || mint_res.is_err();
     if identity_failed {
         // Identity failed → there's no agent to finalize. Any sandbox that
@@ -2368,43 +2369,69 @@ async fn handle_deploy(
         // identity points at it); kill it before bailing so it doesn't
         // burn sandbox quota.
         if let Ok(Some(d)) = ctx.deployments.get(seal_id).await {
-            if let Some(sb) = d.sandbox_id.filter(|s| !s.is_empty()) {
-                if let Err(e) = ctx.sandbox.admin_delete(&sb).await {
-                    tracing::warn!(
-                        ?seal_id,
-                        sandbox_id = %sb,
-                        error = %e,
-                        "admin_delete after identity failure failed (non-fatal)"
-                    );
-                } else {
-                    tracing::info!(
-                        ?seal_id,
-                        sandbox_id = %sb,
-                        "admin_delete: cleaned orphan sandbox after identity failure"
-                    );
-                }
-            }
+            let cleanup_failed = match d.sandbox_id.as_deref().filter(|s| !s.is_empty()) {
+                None => None,
+                Some(sb) => match ctx.sandbox.admin_delete(sb).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            ?seal_id,
+                            sandbox_id = %sb,
+                            "admin_delete: cleaned orphan sandbox after identity failure"
+                        );
+                        None
+                    }
+                    Err(delete_err) => match ctx.sandbox.stop_as_app(seal_id, sb).await {
+                        Ok(()) => None,
+                        Err(stop_err) => Some(format!("{delete_err}; {stop_err}")),
+                    },
+                },
+            };
             // Flip c=Failed + clear provision_deadline so the sweep doesn't
             // fire 5min later and overwrite the real failure reason
             // (mint/storage) with a misleading "provision timeout". Only
             // when c was still active — a genuine container_failed keeps
-            // its own reason.
+            // its own reason. A cleanup that failed leaves the row
+            // Submitted with the reason as its warning, so the provision
+            // deadline decides by the table.
             if matches!(
                 d.container_stage,
                 StageStatus::Submitted { .. } | StageStatus::NotStarted
             ) {
                 let now = Utc::now();
-                let _ = ctx
-                    .deployments
-                    .set_container_stage(
-                        seal_id,
-                        StageStatus::Failed {
-                            at: now,
-                            reason: "skipped — identity (storage/mint) failed".to_string(),
-                        },
-                    )
-                    .await;
-                let _ = ctx.deployments.set_provision_deadline(seal_id, None, None).await;
+                match cleanup_failed {
+                    None => {
+                        let _ = ctx
+                            .deployments
+                            .set_container_stage(
+                                seal_id,
+                                StageStatus::Failed {
+                                    at: now,
+                                    reason: "skipped — identity (storage/mint) failed".to_string(),
+                                },
+                            )
+                            .await;
+                        let _ = ctx.deployments.set_provision_deadline(seal_id, None, None).await;
+                    }
+                    Some(cleanup) => {
+                        let reason = format!(
+                            "identity failed and the sandbox could not be deleted or stopped: {cleanup}"
+                        );
+                        if ctx
+                            .deployments
+                            .set_container_warning(seal_id, reason.clone(), now)
+                            .await
+                            .unwrap_or(false)
+                        {
+                            let _ = ctx
+                                .events
+                                .publish(WsEvent::ContainerWarning {
+                                    seal_id,
+                                    reason,
+                                })
+                                .await;
+                        }
+                    }
+                }
             }
         }
         // Propagate the identity error; both tracks already recorded their
@@ -4692,6 +4719,64 @@ mod tests {
         );
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert_eq!(d.phase, DeploymentPhase::Failed, "mint failure = Failed");
+    }
+
+    #[tokio::test]
+    async fn deploy_identity_failure_whose_sandbox_cleanup_fails_keeps_the_row_submitted() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_fresh_row(
+            &t.deployments,
+            seal,
+            Address::from([0x55; 20]),
+            Address::ZERO,
+        );
+        t.chain.register_fails.store(true, Ordering::SeqCst);
+        t.sandbox.admin_delete_fails.store(true, Ordering::SeqCst);
+        t.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+
+        let res = handle_deploy(
+            &t.ctx,
+            seal,
+            Address::ZERO,
+            default_test_i_data(),
+            "Sage".to_string(),
+            "DeFi helper".to_string(),
+            None,
+            Some(dummy_envelope("create")),
+            false,
+        )
+        .await;
+
+        assert!(res.is_err(), "identity failure fails the deploy");
+        assert_eq!(
+            t.sandbox.admin_delete_calls.load(Ordering::SeqCst),
+            1,
+            "the orphan delete is tried first"
+        );
+        assert_eq!(
+            t.sandbox.app_stop_calls.load(Ordering::SeqCst),
+            1,
+            "the stop is tried when the delete fails"
+        );
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::Submitted { .. }),
+            "{:?}",
+            d.container_stage
+        );
+        assert!(
+            d.provision_deadline.is_some(),
+            "the deadline decides the row: {:?}",
+            d.provision_deadline
+        );
+        assert!(
+            d.container_status
+                .as_ref()
+                .and_then(|cs| cs.reason.clone())
+                .is_some(),
+            "the failed cleanup is the row's warning"
+        );
     }
 
     /// Store a credential set for `seal` at its current epoch, as
