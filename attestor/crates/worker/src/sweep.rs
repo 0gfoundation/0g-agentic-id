@@ -45,9 +45,6 @@ use std::sync::Arc;
 /// one window.
 pub const HEARTBEAT_STALENESS_SECS: i64 = 15 * 60;
 
-/// How long a heartbeat stays stale in a start state the provider has not
-/// finished before the sweep gives up on the startup and stops the
-/// sandbox.
 pub const SLOW_START_GIVEUP_SECS: i64 = 30 * 60;
 
 fn window() -> Duration {
@@ -148,12 +145,7 @@ enum Act {
     /// by an ownership change): only the provider's own answers count, and
     /// it gave none that ends the agent.
     Unreported,
-    /// The sandbox is preserved: Stopped (resumable). The bool says
-    /// whether the attestor must also ask the provider to stop it.
     Stop(String, bool),
-    /// Failed; the first bool says whether to reap (admin_delete), the
-    /// second whether the attestor must also stop the sandbox so its
-    /// billing ends — a Failed row is never looked at again.
     Fail(String, bool, bool),
     Starting,
     Unknown(String),
