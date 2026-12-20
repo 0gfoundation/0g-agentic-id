@@ -173,7 +173,6 @@ async fn reconcile_one(
             return;
         }
         if let Err(err) = sandbox.stop_as_app(e.seal_id, &sb).await {
-            let _ = deployments.set_start_seen_at(e.seal_id, &sb, None).await;
             tracing::warn!(?e.seal_id, sandbox_id = %sb, error = %err, "provision deadline: stop failed (a later pass retries)");
             crate::sweep::publish_warning(
                 deployments,
@@ -475,14 +474,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_running_sandbox_whose_stop_fails_still_clears_the_start_mark() {
+    async fn a_running_sandbox_whose_stop_fails_keeps_the_start_mark() {
         let now = Utc::now();
         let w = World::new(None, Some(now - Duration::minutes(10)));
         w.set_state(Some("started"), None);
         w.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
         w.run(now).await;
         assert!(matches!(w.stage(), StageStatus::Submitted { .. }), "{:?}", w.stage());
-        assert_eq!(w.row().start_seen_at, None, "Running clears the mark");
+        assert!(
+            w.row().start_seen_at.is_some(),
+            "a failed stop keeps the mark"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_stuck_sandbox_past_the_limit_whose_stop_fails_tries_again_at_once() {
+        let now = Utc::now();
+        let w = World::new(Some("resume_not_started"), Some(now - Duration::minutes(31)));
+        w.set_state(Some("creating"), None);
+        w.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        w.run(now).await;
+        assert!(matches!(w.stage(), StageStatus::Submitted { .. }), "{:?}", w.stage());
+        assert!(
+            w.row().start_seen_at.is_some(),
+            "a failed stop keeps the StartStuck mark"
+        );
+        w.sandbox.app_stop_fails.store(false, Ordering::SeqCst);
+        w.run(now + Duration::seconds(1)).await;
+        assert_eq!(
+            w.sandbox.app_stop_calls.load(Ordering::SeqCst),
+            2,
+            "the next pass tries the stop again at once"
+        );
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "resume_not_started");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
     }
 
     #[tokio::test]
