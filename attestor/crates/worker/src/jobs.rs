@@ -8301,7 +8301,8 @@ mod tests {
         }
     }
 
-    async fn sandbox_stop_proceeds_when_confirmed() {        // Confirmed (running) → legitimate stop request.
+    // Confirmed (running) → legitimate stop request.
+    async fn sandbox_stop_proceeds_when_confirmed() {
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_deployment(

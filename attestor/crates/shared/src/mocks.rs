@@ -1983,7 +1983,6 @@ impl InMemoryDeploymentRepo {
             d.provisioned_at = None;
             d.provision_deadline = None;
             d.provision_timeout_reason = None;
-            d.provision_timeout_reason = None;
             d.start_seen_at = None;
             d.container_stage = StageStatus::NotStarted;
             d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
@@ -2257,7 +2256,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         d.provisioned_at = None;
         d.provision_deadline = None;
         d.provision_timeout_reason = None;
-        d.provision_timeout_reason = None;
         d.start_seen_at = None;
         d.container_stage = StageStatus::NotStarted;
         d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
@@ -2476,12 +2474,10 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                 self.revoke_status_boot(seal_id);
                 d.provision_deadline = None;
                 d.provision_timeout_reason = None;
-                d.provision_timeout_reason = None;
                 d.start_seen_at = None;
             }
             if matches!(stage, StageStatus::Submitted { .. }) {
                 d.provision_deadline = None;
-                d.provision_timeout_reason = None;
                 d.provision_timeout_reason = None;
                 d.start_seen_at = None;
             }
@@ -2545,7 +2541,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         d.sandbox_id = None;
         d.provisioned_at = None;
         d.provision_deadline = None;
-        d.provision_timeout_reason = None;
         d.provision_timeout_reason = None;
         d.start_seen_at = None;
         d.container_record = None;
@@ -2633,7 +2628,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             d.sandbox_id = None;
             d.provisioned_at = None;
             d.provision_deadline = None;
-            d.provision_timeout_reason = None;
             d.provision_timeout_reason = None;
             d.start_seen_at = None;
             d.container_stage = StageStatus::NotStarted;
@@ -2806,7 +2800,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             if mark_failed {
                 d.provision_deadline = None;
                 d.provision_timeout_reason = None;
-                d.provision_timeout_reason = None;
                 d.start_seen_at = None;
                 d.container_stage = StageStatus::Failed {
                     at: now,
@@ -2920,7 +2913,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         {
             d.provision_deadline = Some(container_deadline);
             d.provision_timeout_reason = None;
-            d.provision_timeout_reason = None;
             d.start_seen_at = None;
             out.container_deadline_set = true;
         }
@@ -3010,7 +3002,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         d.container_record = Some(record.clone());
         d.provisioned_at.get_or_insert(chrono::Utc::now());
         d.provision_deadline = None;
-        d.provision_timeout_reason = None;
         d.provision_timeout_reason = None;
         d.start_seen_at = None;
         d.last_provision_error = None;
