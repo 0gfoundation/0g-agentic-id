@@ -1622,7 +1622,7 @@ export class AgentApi {
    * @example
    * const before = await ag.agent.readStages(cl.seal_id);
    * const cl = await ag.agent.clone({ sourceAgentId, targetOwner });
-   * const tokenId = await ag.agent.waitForMint(cl.seal_id, { before });   // → 34n once minted
+   * const tokenId = await ag.agent.waitForMint(cl.seal_id, { before });
    */
   async waitForMint(
     sealId: Hash,
@@ -1672,7 +1672,7 @@ export class AgentApi {
    * @example
    * const before = await ag.agent.readStages(cl.seal_id);
    * const cl = await ag.agent.clone({ sourceAgentId, targetOwner });
-   * const r = await ag.agent.waitForRunning(cl.seal_id, { before });   // → { agentId, url }
+   * const r = await ag.agent.waitForRunning(cl.seal_id, { before });
    */
   async waitForRunning(
     sealId: Hash,
