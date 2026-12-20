@@ -1985,7 +1985,6 @@ impl InMemoryDeploymentRepo {
             d.provisioned_at = None;
             d.provision_deadline = None;
             d.provision_timeout_reason = None;
-            d.last_provision_refusal = None;
             d.start_seen_at = None;
             d.container_stage = StageStatus::NotStarted;
             d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
@@ -2260,7 +2259,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         d.provisioned_at = None;
         d.provision_deadline = None;
         d.provision_timeout_reason = None;
-            d.last_provision_refusal = None;
         d.start_seen_at = None;
         d.container_stage = StageStatus::NotStarted;
         d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
@@ -2638,7 +2636,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             d.provisioned_at = None;
             d.provision_deadline = None;
             d.provision_timeout_reason = None;
-            d.last_provision_refusal = None;
             d.start_seen_at = None;
             d.container_stage = StageStatus::NotStarted;
             d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
@@ -2888,7 +2885,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             return Ok(false);
         }
         d.provision_deadline = Some(new_deadline);
-        d.last_provision_refusal = None;
         Ok(true)
     }
 
@@ -3025,7 +3021,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         {
             d.provision_deadline = Some(container_deadline);
             d.provision_timeout_reason = None;
-            d.last_provision_refusal = None;
             d.start_seen_at = None;
             out.container_deadline_set = true;
         }

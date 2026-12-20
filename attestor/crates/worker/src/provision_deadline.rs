@@ -515,6 +515,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_survives_an_unknown_extension_and_decides_the_deadline() {
+        let now = Utc::now();
+        let w = World::new(Some("resume_not_started"), None);
+        {
+            let mut rows = w.repo.by_seal.lock().unwrap();
+            rows.get_mut(&B256::from(SEAL))
+                .unwrap()
+                .last_provision_refusal = Some("provision refused: bad image".into());
+        }
+        w.set_state(Some("teleported"), None);
+        w.run(now).await;
+        let extended = w
+            .row()
+            .provision_deadline
+            .expect("the extension moved the deadline");
+        assert_eq!(
+            w.row().last_provision_refusal.as_deref(),
+            Some("provision refused: bad image"),
+            "a single pass with an unreadable provider keeps the refusal"
+        );
+        w.set_state(Some("started"), None);
+        w.run(extended + Duration::seconds(1)).await;
+        match w.stage() {
+            StageStatus::Failed { reason, .. } => {
+                assert_eq!(reason, "provision refused: bad image");
+            }
+            other => panic!("expected Failed with the refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn a_start_pending_answer_clears_the_start_mark() {
         let now = Utc::now();
         let w = World::new(None, Some(now - Duration::minutes(10)));

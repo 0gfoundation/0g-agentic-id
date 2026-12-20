@@ -1275,7 +1275,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
     ) -> anyhow::Result<bool> {
         let written = sqlx::query(
             "UPDATE deployments
-             SET provision_deadline = $2, last_provision_refusal = NULL
+             SET provision_deadline = $2
              WHERE seal_id = $1
                AND container_stage->>'state' = 'submitted'
                AND provision_deadline = $3
@@ -3632,6 +3632,10 @@ mod operator_storage_tests {
             .await
             .unwrap());
         repo.mark_heartbeat(seal, Utc::now()).await.unwrap();
+        assert!(repo
+            .record_provision_refusal(seal, "provision refused: bad image".into(), None)
+            .await
+            .unwrap());
         let (left, right) = tokio::join!(
             repo.compare_and_swap_operator(seal, 0, grant(owner, 1)),
             repo.compare_and_swap_operator(seal, 0, grant(owner, 1))
@@ -3646,6 +3650,11 @@ mod operator_storage_tests {
         );
         assert!(d.provisioned_at.is_none() && d.provision_deadline.is_none());
         assert!(matches!(d.container_stage, StageStatus::NotStarted));
+        assert_eq!(
+            d.last_provision_refusal.as_deref(),
+            Some("provision refused: bad image"),
+            "a transfer retirement keeps the recorded refusal"
+        );
         let retired_boot = repo.boot_authorization(seal).await.unwrap().unwrap();
         assert!(!retired_boot.enabled);
         assert!(retired_boot.sandbox_id.is_none() && retired_boot.container_pubkey.is_none());
@@ -3693,6 +3702,11 @@ mod operator_storage_tests {
             )
             .await
             .unwrap());
+        assert_eq!(
+            repo.get(seal).await.unwrap().unwrap().last_provision_refusal,
+            None,
+            "a new boot attempt clears the recorded refusal"
+        );
         assert!(repo
             .bind_runtime_sandbox(seal, "alpha".into(), generation, Some(pin()))
             .await
@@ -4728,6 +4742,54 @@ mod operator_storage_tests {
     }
 
     #[tokio::test]
+    async fn mock_passive_writes_keep_a_recorded_refusal() {
+        let repo = InMemoryDeploymentRepo::new();
+        let seal = B256::repeat_byte(0x73);
+        let agent = U256::from(73);
+        repo.seed(deployment(seal, agent, Address::repeat_byte(0xa2)));
+        {
+            let mut rows = repo.by_seal.lock().unwrap();
+            let d = rows.get_mut(&seal).unwrap();
+            d.storage_stage = StageStatus::Submitted {
+                tx_hash: None,
+                at: Utc::now(),
+            };
+            d.container_stage = StageStatus::Submitted {
+                tx_hash: None,
+                at: Utc::now(),
+            };
+            d.provision_deadline = Some(Utc::now() - chrono::Duration::minutes(1));
+            d.provision_timeout_reason = Some("resume_not_started".into());
+            d.last_provision_refusal = Some("provision refused: bad image".into());
+        }
+        let later = Utc::now() + chrono::Duration::minutes(5);
+        assert!(repo
+            .set_provision_deadline_if(
+                seal,
+                repo.get(seal).await.unwrap().unwrap().provision_deadline.unwrap(),
+                Some("resume_not_started".into()),
+                later
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            repo.get(seal).await.unwrap().unwrap().last_provision_refusal.as_deref(),
+            Some("provision refused: bad image"),
+            "the five-minute extension keeps the refusal"
+        );
+        let out = repo
+            .resolve_abandoned_stages(seal, true, "abandoned".into(), Utc::now(), later)
+            .await
+            .unwrap();
+        assert!(out.storage_failed, "the settle actually wrote");
+        assert_eq!(
+            repo.get(seal).await.unwrap().unwrap().last_provision_refusal.as_deref(),
+            Some("provision refused: bad image"),
+            "settling an abandoned stage keeps the refusal"
+        );
+    }
+
+    #[tokio::test]
     #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
     async fn postgres_stale_resume_cannot_mutate_replacement_boot() {
         let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
@@ -4964,9 +5026,9 @@ mod r18_postgres_tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
-    async fn postgres_provision_refusal_is_written_once_and_cleared_by_every_deadline_write() {
+#[tokio::test]
+#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+async fn postgres_provision_refusal_is_written_once_and_cleared_by_every_deadline_write() {
         let pool = connect(&test_database_url()).await.unwrap();
         let repo = PostgresDeploymentRepo::new(pool.clone());
         let now = Utc::now();
@@ -5033,6 +5095,86 @@ mod r18_postgres_tests {
             .unwrap());
         let d = repo.get(seal).await.unwrap().unwrap();
         assert_eq!(d.last_provision_refusal, None);
+        sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}
+
+
+#[cfg(test)]
+mod r19_postgres_tests {
+    use super::*;
+
+    fn test_database_url() -> String {
+        let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
+        format!(
+            "{}{}application_name=agentdna_{}",
+            url,
+            if url.contains('?') { '&' } else { '?' },
+            hex::encode(rand::random::<[u8; 8]>())
+        )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_passive_writes_keep_a_recorded_refusal() {
+        let pool = connect(&test_database_url()).await.unwrap();
+        let repo = PostgresDeploymentRepo::new(pool.clone());
+        let now = Utc::now();
+        let submitted = serde_json::to_value(StageStatus::Submitted {
+            tx_hash: None,
+            at: now,
+        })
+        .unwrap();
+        let confirmed = serde_json::to_value(StageStatus::Confirmed { at: now }).unwrap();
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        let expired = now - chrono::Duration::minutes(1);
+        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,storage_stage,mint_stage,container_stage,sandbox_id,provision_deadline,provision_timeout_reason) VALUES($1,$2,$2,$3,$4,$5,'sb-x',$6,$7)")
+            .bind(seal.as_slice())
+            .bind(Address::ZERO.as_slice())
+            .bind(&submitted)
+            .bind(&confirmed)
+            .bind(&submitted)
+            .bind(expired)
+            .bind("resume_not_started")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(repo
+            .record_provision_refusal(seal, "provision refused: bad image".into(), None)
+            .await
+            .unwrap());
+        let later = now + chrono::Duration::minutes(5);
+        assert!(repo
+            .set_provision_deadline_if(seal, expired, Some("resume_not_started".into()), later)
+            .await
+            .unwrap());
+        assert_eq!(
+            repo.get(seal).await.unwrap().unwrap().last_provision_refusal.as_deref(),
+            Some("provision refused: bad image"),
+            "the five-minute extension keeps the refusal"
+        );
+        let out = repo
+            .resolve_abandoned_stages(seal, true, "abandoned".into(), now, later)
+            .await
+            .unwrap();
+        assert!(out.storage_failed, "the settle actually wrote");
+        assert_eq!(
+            repo.get(seal).await.unwrap().unwrap().last_provision_refusal.as_deref(),
+            Some("provision refused: bad image"),
+            "settling an abandoned stage keeps the refusal"
+        );
+        repo.set_provision_deadline(seal, Some(later), Some("resume_not_started".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.get(seal).await.unwrap().unwrap().last_provision_refusal,
+            None,
+            "a deadline write from a new boot attempt clears the refusal"
+        );
         sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
             .bind(seal.as_slice())
             .execute(&pool)
