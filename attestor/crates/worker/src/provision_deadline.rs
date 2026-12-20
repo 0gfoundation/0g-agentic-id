@@ -1,0 +1,531 @@
+//! The provision deadline: the pass over Submitted rows whose container
+//! never reached `/provision`. One column of the table in
+//! `attestor/docs/sandbox-lifecycle.md`: the provider is read for every
+//! expired row, a sandbox the provider reports running or starting is
+//! stopped before its row is written, and every write carries the
+//! condition the pass read the row under.
+
+use attestor_shared::traits::ExpiredProvision;
+use attestor_shared::{DeploymentRepo, EventBus, SandboxClient, StageStatus, WsEvent};
+use chrono::{DateTime, Duration, Utc};
+
+use crate::jobs::ProviderView;
+use crate::sweep::SLOW_START_GIVEUP_SECS;
+
+pub const EXTEND_BY_SECS: i64 = 5 * 60;
+
+pub async fn reconcile_provision_timeouts(
+    deployments: &dyn DeploymentRepo,
+    sandbox: &dyn SandboxClient,
+    events: &dyn EventBus,
+    now: DateTime<Utc>,
+) {
+    let expired = match deployments.expired_provision_candidates(now).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "provision deadline query failed");
+            return;
+        }
+    };
+    for e in expired {
+        reconcile_one(deployments, sandbox, events, e, now).await;
+    }
+}
+
+fn spent_stage(e: &ExpiredProvision, now: DateTime<Utc>) -> StageStatus {
+    match &e.timeout_reason {
+        Some(reason) => StageStatus::Stopped {
+            at: now,
+            reason: reason.clone(),
+        },
+        None => StageStatus::Failed {
+            at: now,
+            reason: "provision timeout".to_string(),
+        },
+    }
+}
+
+async fn extend(deployments: &dyn DeploymentRepo, e: &ExpiredProvision, now: DateTime<Utc>) {
+    if let Err(err) = deployments
+        .set_provision_deadline(
+            e.seal_id,
+            Some(now + Duration::seconds(EXTEND_BY_SECS)),
+            e.timeout_reason.clone(),
+        )
+        .await
+    {
+        tracing::warn!(?e.seal_id, error = %err, "provision deadline extension failed");
+    }
+}
+
+async fn reconcile_one(
+    deployments: &dyn DeploymentRepo,
+    sandbox: &dyn SandboxClient,
+    events: &dyn EventBus,
+    e: ExpiredProvision,
+    now: DateTime<Utc>,
+) {
+    let mut provider_state: Option<String> = None;
+    let view = match e.sandbox_id.as_deref().filter(|s| !s.is_empty()) {
+        None => ProviderView::Unknown,
+        Some(sb) => match sandbox.get_sandbox(sb).await {
+            Ok(None) => ProviderView::Missing,
+            Ok(Some(info)) => {
+                let view = ProviderView::of(&info.state, info.desired_state.as_deref());
+                if matches!(view, ProviderView::Broken) {
+                    provider_state = Some(info.state.clone());
+                }
+                view
+            }
+            Err(err) => {
+                tracing::warn!(?e.seal_id, sandbox_id = sb, error = %err, "provision deadline: get_sandbox failed");
+                ProviderView::Unknown
+            }
+        },
+    };
+    match view {
+        ProviderView::StartPending | ProviderView::Unknown => {
+            tracing::warn!(
+                ?e.seal_id,
+                ?view,
+                "provision deadline: keeping Submitted, deadline moved 5 minutes ahead"
+            );
+            extend(deployments, &e, now).await;
+            return;
+        }
+        ProviderView::StartStuck => {
+            let first_seen = match e.start_seen_at {
+                Some(first_seen) => first_seen,
+                None => {
+                    if let Some(sb) = e.sandbox_id.as_deref() {
+                        let _ = deployments
+                            .set_start_seen_at(e.seal_id, sb, Some(now))
+                            .await;
+                    }
+                    now
+                }
+            };
+            if now - first_seen < Duration::seconds(SLOW_START_GIVEUP_SECS) {
+                tracing::warn!(
+                    ?e.seal_id,
+                    "provision deadline: the provider has not finished starting the sandbox, deadline moved 5 minutes ahead"
+                );
+                extend(deployments, &e, now).await;
+                return;
+            }
+        }
+        _ => {}
+    }
+    let Some(sb) = e.sandbox_id.clone().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let broken_state = provider_state.clone();
+    let stage = match view {
+        ProviderView::Missing => StageStatus::Failed {
+            at: now,
+            reason: "the sandbox is gone".to_string(),
+        },
+        ProviderView::Broken => StageStatus::Failed {
+            at: now,
+            reason: broken_state
+                .as_deref()
+                .map(|state| format!("sandbox {state}"))
+                .unwrap_or_else(|| "the sandbox is broken".to_string()),
+        },
+        _ => spent_stage(&e, now),
+    };
+    if matches!(view, ProviderView::Running | ProviderView::StartStuck) {
+        let unchanged = match deployments.expired_provision_candidates(now).await {
+            Ok(still) => still
+                .iter()
+                .any(|c| c.seal_id == e.seal_id && c.sandbox_id == e.sandbox_id),
+            Err(_) => false,
+        };
+        if !unchanged {
+            tracing::info!(?e.seal_id, sandbox_id = %sb, "provision deadline: deployment changed while its sandbox was inspected — no stop");
+            return;
+        }
+        if let Err(err) = sandbox.stop_as_app(e.seal_id, &sb).await {
+            tracing::warn!(?e.seal_id, sandbox_id = %sb, error = %err, "provision deadline: stop failed (a later pass retries)");
+            return;
+        }
+    }
+    match deployments
+        .set_provision_stage_if(e.seal_id, &sb, now, stage.clone())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::info!(?e.seal_id, sandbox_id = %sb, "provision deadline: deployment changed during reconcile — leaving alone");
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(?e.seal_id, error = %err, "provision deadline: stage write failed");
+            return;
+        }
+    }
+    if matches!(view, ProviderView::Broken)
+        && broken_state
+            .as_deref()
+            .is_some_and(|state| matches!(state, "error" | "build_failed"))
+    {
+        if let Err(err) = sandbox.admin_delete(&sb).await {
+            tracing::warn!(?e.seal_id, sandbox_id = %sb, error = %err, "provision deadline: admin_delete failed (non-fatal)");
+        }
+    }
+    let event = match stage {
+        StageStatus::Stopped { reason, .. } => WsEvent::ContainerStopped {
+            seal_id: e.seal_id,
+            reason,
+        },
+        StageStatus::Failed { reason, .. } => WsEvent::ContainerFailed {
+            seal_id: e.seal_id,
+            reason,
+        },
+        _ => return,
+    };
+    let _ = events.publish(event).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::B256;
+    use attestor_shared::mocks::{ConfigurableSandbox, InMemoryDeploymentRepo, InMemoryEventBus};
+    use attestor_shared::{SandboxEnvelope, SandboxInfo as Info};
+    use attestor_shared::SealId;
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    const SEAL: [u8; 32] = [0x9c; 32];
+
+    struct World {
+        repo: InMemoryDeploymentRepo,
+        sandbox: ConfigurableSandbox,
+        events: InMemoryEventBus,
+    }
+
+    impl World {
+        fn new(reason: Option<&str>, start_seen: Option<DateTime<Utc>>) -> Self {
+            let repo = InMemoryDeploymentRepo::new();
+            let mut d = attestor_shared::mocks::deployment_fixture(B256::from(SEAL));
+            d.phase = attestor_shared::DeploymentPhase::Running;
+            d.storage_stage = StageStatus::Confirmed { at: Utc::now() };
+            d.mint_stage = StageStatus::Confirmed { at: Utc::now() };
+            d.container_stage = StageStatus::Submitted {
+                tx_hash: None,
+                at: Utc::now(),
+            };
+            d.sandbox_id = Some("sb-1".into());
+            d.provision_deadline = Some(Utc::now() - Duration::minutes(1));
+            d.provision_timeout_reason = reason.map(str::to_string);
+            d.start_seen_at = start_seen;
+            repo.seed(d);
+            Self {
+                repo,
+                sandbox: ConfigurableSandbox::new(),
+                events: InMemoryEventBus::new(),
+            }
+        }
+
+        fn set_state(&self, state: Option<&str>, desired: Option<&str>) {
+            *self.sandbox.sandbox_state.lock().unwrap() = state.map(str::to_string);
+            *self.sandbox.sandbox_desired_state.lock().unwrap() = desired.map(str::to_string);
+        }
+
+        async fn run(&self, now: DateTime<Utc>) {
+            reconcile_provision_timeouts(&self.repo, &self.sandbox, &self.events, now).await;
+        }
+
+        fn stage(&self) -> StageStatus {
+            self.repo
+                .by_seal
+                .lock()
+                .unwrap()
+                .get(&B256::from(SEAL))
+                .unwrap()
+                .container_stage
+                .clone()
+        }
+
+        fn row(&self) -> attestor_shared::Deployment {
+            self.repo
+                .by_seal
+                .lock()
+                .unwrap()
+                .get(&B256::from(SEAL))
+                .unwrap()
+                .clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_sandbox_is_stopped_then_recorded_by_its_reason() {
+        let now = Utc::now();
+        let w = World::new(Some("resume_not_started"), None);
+        w.set_state(Some("started"), None);
+        w.run(now).await;
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "resume_not_started");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 1);
+
+        let w = World::new(None, None);
+        w.set_state(Some("started"), None);
+        w.run(now).await;
+        match w.stage() {
+            StageStatus::Failed { reason, .. } => {
+                assert_eq!(reason, "provision timeout");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_running_sandbox_whose_stop_fails_keeps_its_deadline() {
+        let now = Utc::now();
+        let w = World::new(Some("resume_not_started"), None);
+        w.set_state(Some("started"), None);
+        w.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        w.run(now).await;
+        assert!(matches!(w.stage(), StageStatus::Submitted { .. }), "{:?}", w.stage());
+        assert!(w.row().provision_deadline.is_some());
+        assert_eq!(w.events.events.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_start_pending_sandbox_keeps_submitted_with_the_deadline_moved_ahead() {
+        let now = Utc::now();
+        let w = World::new(None, None);
+        w.set_state(Some("restoring"), Some("started"));
+        w.run(now).await;
+        let row = w.row();
+        assert!(matches!(row.container_stage, StageStatus::Submitted { .. }));
+        assert!(row
+            .provision_deadline
+            .is_some_and(|d| d > now + Duration::seconds(4 * 60)));
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_start_stuck_sandbox_under_30_minutes_keeps_submitted_and_marks_the_row() {
+        let now = Utc::now();
+        let w = World::new(None, None);
+        w.set_state(Some("creating"), None);
+        w.run(now).await;
+        let row = w.row();
+        assert!(matches!(row.container_stage, StageStatus::Submitted { .. }));
+        assert_eq!(row.start_seen_at.map(|t| t.timestamp_micros()), Some(now.timestamp_micros()));
+        assert!(row
+            .provision_deadline
+            .is_some_and(|d| d > now + Duration::seconds(4 * 60)));
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_start_stuck_sandbox_at_30_minutes_is_stopped_as_running() {
+        let now = Utc::now();
+        let w = World::new(Some("resume_not_started"), Some(now - Duration::minutes(31)));
+        w.set_state(Some("creating"), None);
+        w.run(now).await;
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "resume_not_started");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 1);
+        assert!(w.row().start_seen_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn draining_and_down_sandboxes_record_their_reason_without_a_stop() {
+        let now = Utc::now();
+        for (state, desired) in [("started", Some("stopped")), ("stopped", None)] {
+            let w = World::new(Some("resume_not_started"), None);
+            w.set_state(Some(state), desired);
+            w.run(now).await;
+            match w.stage() {
+                StageStatus::Stopped { reason, .. } => {
+                    assert_eq!(reason, "resume_not_started", "{state}");
+                }
+                other => panic!("{state}: expected Stopped, got {other:?}"),
+            }
+            assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0, "{state}");
+
+            let w = World::new(None, None);
+            w.set_state(Some(state), desired);
+            w.run(now).await;
+            match w.stage() {
+                StageStatus::Failed { reason, .. } => {
+                    assert_eq!(reason, "provision timeout", "{state}");
+                }
+                other => panic!("{state}: expected Failed, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_sandbox_is_failed_and_never_reaped() {
+        let now = Utc::now();
+        let w = World::new(None, None);
+        *w.sandbox.sandbox_state.lock().unwrap() = None;
+        w.run(now).await;
+        match w.stage() {
+            StageStatus::Failed { reason, .. } => {
+                assert_eq!(reason, "the sandbox is gone");
+            }
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_broken_sandbox_is_failed_and_only_error_and_build_failed_are_deleted() {
+        let now = Utc::now();
+        for (state, reaped) in [("error", 1), ("build_failed", 1), ("destroyed", 0)] {
+            let w = World::new(None, None);
+            w.set_state(Some(state), None);
+            w.run(now).await;
+            assert!(
+                matches!(w.stage(), StageStatus::Failed { .. }),
+                "{state}: {:?}",
+                w.stage()
+            );
+            assert_eq!(
+                w.sandbox.admin_delete_calls.load(Ordering::SeqCst),
+                reaped,
+                "{state}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_sandbox_keeps_submitted_with_the_deadline_moved_ahead() {
+        let now = Utc::now();
+        for unknown in [("teleported", None)] {
+            let w = World::new(None, None);
+            w.set_state(Some(unknown.0), unknown.1);
+            w.run(now).await;
+            let row = w.row();
+            assert!(
+                matches!(row.container_stage, StageStatus::Submitted { .. }),
+                "{:?}",
+                unknown
+            );
+            assert!(row.provision_deadline.is_some());
+            assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+        }
+
+        let w = World::new(None, None);
+        w.sandbox.get_sandbox_fails.store(true, Ordering::SeqCst);
+        w.run(now).await;
+        let row = w.row();
+        assert!(matches!(row.container_stage, StageStatus::Submitted { .. }));
+        assert!(row.provision_deadline.is_some());
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    struct RowChanging {
+        inner: ConfigurableSandbox,
+        repo: Arc<InMemoryDeploymentRepo>,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::SandboxClient for RowChanging {
+        async fn create(
+            &self,
+            _seal_id: SealId,
+            _envelope: &SandboxEnvelope,
+            _boot_ticket: Option<&str>,
+        ) -> anyhow::Result<attestor_shared::SandboxCreateResponse> {
+            unreachable!("the deadline pass never creates")
+        }
+        async fn stop(&self, _seal_id: SealId, _envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+            unreachable!("the deadline pass never stops by envelope")
+        }
+        async fn admin_delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
+            self.inner.admin_delete(sandbox_id).await
+        }
+        async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<Info>> {
+            let seal = B256::from(SEAL);
+            {
+                let mut rows = self.repo.by_seal.lock().unwrap();
+                if let Some(d) = rows.get_mut(&seal) {
+                    d.sandbox_id = Some("sb-2".into());
+                }
+            }
+            self.inner.get_sandbox(sandbox_id).await
+        }
+        async fn start(&self, _seal_id: SealId, _envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+            unreachable!("the deadline pass never starts")
+        }
+        async fn start_as_app(&self, _seal_id: SealId, _sandbox_id: &str) -> anyhow::Result<()> {
+            unreachable!("the deadline pass never starts an app sandbox")
+        }
+        async fn grant_lookup(
+            &self,
+            owner: alloy::primitives::Address,
+            grantee: alloy::primitives::Address,
+        ) -> anyhow::Result<Option<attestor_shared::sandbox::SandboxGrant>> {
+            self.inner.grant_lookup(owner, grantee).await
+        }
+        async fn relay_grant(
+            &self,
+            envelope: &SandboxEnvelope,
+            body: Option<&str>,
+            revoke: bool,
+        ) -> anyhow::Result<(u16, String)> {
+            self.inner.relay_grant(envelope, body, revoke).await
+        }
+        async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+            self.inner.stop_as_app(seal_id, sandbox_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_that_changed_while_it_was_inspected_is_not_stopped() {
+        let now = Utc::now();
+        let repo = Arc::new(InMemoryDeploymentRepo::new());
+        let mut d = attestor_shared::mocks::deployment_fixture(B256::from(SEAL));
+        d.phase = attestor_shared::DeploymentPhase::Running;
+        d.storage_stage = StageStatus::Confirmed { at: now };
+        d.mint_stage = StageStatus::Confirmed { at: now };
+        d.container_stage = StageStatus::Submitted {
+            tx_hash: None,
+            at: now,
+        };
+        d.sandbox_id = Some("sb-1".into());
+        d.provision_deadline = Some(now - Duration::minutes(1));
+        d.provision_timeout_reason = Some("resume_not_started".into());
+        repo.seed(d);
+        let inner = ConfigurableSandbox::new();
+        *inner.sandbox_state.lock().unwrap() = Some("started".into());
+        let sandbox = RowChanging {
+            inner,
+            repo: repo.clone(),
+        };
+        let events = InMemoryEventBus::new();
+        reconcile_provision_timeouts(repo.as_ref(), &sandbox, &events, now).await;
+        assert_eq!(
+            sandbox.inner.app_stop_calls.load(Ordering::SeqCst),
+            0,
+            "the row changed while it was inspected, so the sandbox is not stopped"
+        );
+        let row = repo
+            .by_seal
+            .lock()
+            .unwrap()
+            .get(&B256::from(SEAL))
+            .unwrap()
+            .clone();
+        assert!(matches!(row.container_stage, StageStatus::Submitted { .. }));
+        assert!(row.provision_deadline.is_some());
+    }
+}
+

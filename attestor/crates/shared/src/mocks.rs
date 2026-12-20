@@ -1861,6 +1861,7 @@ impl InMemoryDeploymentRepo {
         expected_generation: Option<i64>,
         stage: StageStatus,
         deadline: Option<chrono::DateTime<chrono::Utc>>,
+        deadline_reason: Option<String>,
         stop_completion: bool,
     ) -> anyhow::Result<bool> {
         if stop_completion
@@ -1916,8 +1917,11 @@ impl InMemoryDeploymentRepo {
         } else {
             deadline
         };
-        d.provision_timeout_reason = None;
-        d.provision_timeout_reason = None;
+        d.provision_timeout_reason = if stopped || provisioned {
+            None
+        } else {
+            deadline_reason
+        };
         d.start_seen_at = None;
         d.updated_at = chrono::Utc::now();
         self.set_container_stage_calls
@@ -2391,8 +2395,9 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         generation: Option<i64>,
         stage: StageStatus,
         deadline: Option<chrono::DateTime<chrono::Utc>>,
+        deadline_reason: Option<String>,
     ) -> anyhow::Result<bool> {
-        self.transition_runtime_inner(seal, sandbox, generation, stage, deadline, false)
+        self.transition_runtime_inner(seal, sandbox, generation, stage, deadline, deadline_reason, false)
     }
 
     async fn complete_runtime_stop(
@@ -2402,7 +2407,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         generation: Option<i64>,
         stage: StageStatus,
     ) -> anyhow::Result<bool> {
-        self.transition_runtime_inner(seal, sandbox, generation, stage, None, true)
+        self.transition_runtime_inner(seal, sandbox, generation, stage, None, None, true)
     }
 
     async fn insert(&self, d: &Deployment) -> anyhow::Result<()> {
@@ -2752,12 +2757,14 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         &self,
         seal_id: SealId,
         deadline: Option<chrono::DateTime<chrono::Utc>>,
+        reason: Option<String>,
     ) -> anyhow::Result<()> {
         self.set_provision_deadline_calls
             .fetch_add(1, Ordering::SeqCst);
         self.mut_with(seal_id, |d| {
             if deadline.is_none() || !self.status_bindings.lock().unwrap().contains_key(&seal_id) {
                 d.provision_deadline = deadline;
+                d.provision_timeout_reason = reason;
             }
         })
     }
@@ -2812,40 +2819,50 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         Ok(true)
     }
 
-    async fn flip_provision_timeouts(
+    async fn expired_provision_candidates(
         &self,
         now: chrono::DateTime<chrono::Utc>,
-        reason: String,
-    ) -> anyhow::Result<Vec<SealId>> {
-        self.flip_provision_timeouts_calls
-            .fetch_add(1, Ordering::SeqCst);
-        let mut affected = Vec::new();
+    ) -> anyhow::Result<Vec<crate::traits::ExpiredProvision>> {
+        let g = self.by_seal.lock().unwrap();
+        Ok(g.values()
+            .filter(|d| {
+                d.provision_deadline.is_some_and(|dl| dl < now)
+                    && matches!(d.container_stage, StageStatus::Submitted { .. })
+            })
+            .map(|d| crate::traits::ExpiredProvision {
+                seal_id: d.seal_id,
+                sandbox_id: d.sandbox_id.clone(),
+                timeout_reason: d.provision_timeout_reason.clone(),
+                start_seen_at: d.start_seen_at,
+            })
+            .collect())
+    }
+
+    async fn set_provision_stage_if(
+        &self,
+        seal_id: SealId,
+        sandbox_id: &str,
+        expired_before: chrono::DateTime<chrono::Utc>,
+        stage: StageStatus,
+    ) -> anyhow::Result<bool> {
         let mut g = self.by_seal.lock().unwrap();
-        for d in g.values_mut() {
-            let Some(deadline) = d.provision_deadline else {
-                continue;
-            };
-            if deadline >= now {
-                continue;
-            }
-            if !matches!(d.container_stage, StageStatus::Submitted { .. }) {
-                continue;
-            }
-            let fallback = d.provision_timeout_reason.take();
-            d.container_stage = match fallback {
-                Some(reason) => StageStatus::Stopped { at: now, reason },
-                None => StageStatus::Failed {
-                    at: now,
-                    reason: reason.clone(),
-                },
-            };
-            d.provision_deadline = None;
-            d.phase =
-                crate::types::derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
-            d.updated_at = now;
-            affected.push(d.seal_id);
+        let Some(d) = g.get_mut(&seal_id) else {
+            return Ok(false);
+        };
+        if d.sandbox_id.as_deref() != Some(sandbox_id)
+            || !matches!(d.container_stage, StageStatus::Submitted { .. })
+            || !d
+                .provision_deadline
+                .is_some_and(|deadline| deadline < expired_before)
+        {
+            return Ok(false);
         }
-        Ok(affected)
+        d.provision_deadline = None;
+        d.provision_timeout_reason = None;
+        d.start_seen_at = None;
+        d.container_stage = stage;
+        d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
+        Ok(true)
     }
 
     async fn set_start_seen_at(

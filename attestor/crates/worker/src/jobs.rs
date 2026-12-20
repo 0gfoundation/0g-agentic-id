@@ -529,6 +529,7 @@ pub async fn recover_created_runtimes(ctx: &Ctx) -> anyhow::Result<usize> {
                             reason: format!("deferred create denied: {error}"),
                         },
                         None,
+                        None,
                     )
                     .await;
                 // A changed authority/generation is a real denial; an outage
@@ -948,6 +949,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                             at: Utc::now(),
                         },
                         Some(Utc::now() + PROVISION_TIMEOUT),
+                        Some("resume_not_started".into()),
                     )
                     .await?,
                 "runtime authorization changed before start"
@@ -978,6 +980,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                 at: Utc::now(),
                                 reason: "sandbox_grant_missing".into(),
                             },
+                            None,
                             None,
                         )
                         .await?
@@ -1027,6 +1030,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                 reason: failure.hint.to_string(),
                             },
                             None,
+                            None,
                         )
                         .await?
                     {
@@ -1051,6 +1055,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                             at: Utc::now(),
                             reason: "resume_not_started".into(),
                         },
+                        None,
                         None,
                     )
                     .await?
@@ -1714,7 +1719,8 @@ async fn handle_sandbox_recreate(
                     tx_hash: None,
                     at: Utc::now()
                 },
-                Some(Utc::now() + PROVISION_TIMEOUT)
+                Some(Utc::now() + PROVISION_TIMEOUT),
+                None,
             )
             .await?,
         "runtime authorization changed before create"
@@ -1764,6 +1770,7 @@ async fn handle_sandbox_recreate(
                         at: now,
                         reason: reason.clone(),
                     },
+                    None,
                     None,
                 )
                 .await?
@@ -1821,6 +1828,7 @@ async fn handle_sandbox_recreate(
                     at: Utc::now(),
                     reason: "failed to persist new sandbox ID".into(),
                 },
+                None,
                 None,
             )
             .await;
@@ -2297,7 +2305,7 @@ async fn handle_deploy(
                         },
                     )
                     .await;
-                let _ = ctx.deployments.set_provision_deadline(seal_id, None).await;
+                let _ = ctx.deployments.set_provision_deadline(seal_id, None, None).await;
             }
         }
         // Propagate the identity error; both tracks already recorded their
@@ -3137,7 +3145,8 @@ async fn run_container_track(
                     tx_hash: None,
                     at: Utc::now()
                 },
-                Some(Utc::now() + PROVISION_TIMEOUT)
+                Some(Utc::now() + PROVISION_TIMEOUT),
+                None,
             )
             .await?,
         "runtime authorization changed before create"
@@ -3180,6 +3189,7 @@ async fn run_container_track(
                         at: now,
                         reason: reason.clone(),
                     },
+                    None,
                     None,
                 )
                 .await?
@@ -3229,6 +3239,7 @@ async fn run_container_track(
                     at: Utc::now(),
                     reason: "failed to persist sandbox ID".into(),
                 },
+                None,
                 None,
             )
             .await;
@@ -6837,15 +6848,34 @@ mod tests {
         );
 
         t.deployments
-            .set_provision_deadline(seal, Some(Utc::now() - chrono::Duration::minutes(1)))
+            .set_provision_deadline(
+                seal,
+                Some(Utc::now() - chrono::Duration::minutes(1)),
+                Some("resume_not_started".into()),
+            )
             .await
             .unwrap();
-        let flipped = t
+        let expired = t
             .deployments
-            .flip_provision_timeouts(Utc::now(), "provision timeout".to_string())
+            .expired_provision_candidates(Utc::now())
             .await
             .unwrap();
-        assert_eq!(flipped, vec![seal]);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].seal_id, seal);
+        assert_eq!(expired[0].timeout_reason.as_deref(), Some("resume_not_started"));
+        assert!(t
+            .deployments
+            .set_provision_stage_if(
+                seal,
+                expired[0].sandbox_id.as_deref().unwrap_or_default(),
+                Utc::now(),
+                StageStatus::Stopped {
+                    at: Utc::now(),
+                    reason: "resume_not_started".into(),
+                },
+            )
+            .await
+            .unwrap());
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         match d.container_stage {
             StageStatus::Stopped { reason, .. } => {
@@ -9016,7 +9046,7 @@ mod tests {
         assert!(!finished.load(Ordering::SeqCst));
     }
 
-    // ── flip_provision_timeouts (mock impl) ───────────────────────────
+    // ── expired_provision_candidates / set_provision_stage_if ──────────
 
     #[tokio::test]
     async fn flip_provision_timeouts_only_targets_submitted_with_expired_deadline() {
@@ -9072,17 +9102,30 @@ mod tests {
         );
         make(0x04, StageStatus::Confirmed { at: now }, Some(past));
 
-        let flipped = t
+        let expired = t
             .deployments
-            .flip_provision_timeouts(now, "test timeout".into())
+            .expired_provision_candidates(now)
             .await
             .unwrap();
         assert_eq!(
-            flipped.len(),
+            expired.len(),
             1,
-            "only the past-deadline Submitted must flip"
+            "only the past-deadline Submitted is a deadline candidate"
         );
-        assert_eq!(flipped[0], B256::repeat_byte(0x01));
+        assert_eq!(expired[0].seal_id, B256::repeat_byte(0x01));
+        assert!(t
+            .deployments
+            .set_provision_stage_if(
+                B256::repeat_byte(0x01),
+                "sb-01",
+                now,
+                StageStatus::Failed {
+                    at: now,
+                    reason: "test timeout".into(),
+                },
+            )
+            .await
+            .unwrap());
 
         let d = t
             .deployments
@@ -9107,13 +9150,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(t
+        assert!(!t
             .deployments
-            .flip_provision_timeouts(now + chrono::Duration::minutes(1), "test timeout".into())
+            .expired_provision_candidates(now + chrono::Duration::minutes(1))
             .await
             .unwrap()
             .iter()
-            .all(|s| *s != B256::repeat_byte(0x01)));
+            .any(|c| c.seal_id == B256::repeat_byte(0x01)));
         // Sanity: the others are untouched.
         let d2 = t
             .deployments
@@ -9143,13 +9186,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(t
+        assert!(!t
             .deployments
-            .flip_provision_timeouts(now + chrono::Duration::minutes(1), "test timeout".into())
+            .expired_provision_candidates(now + chrono::Duration::minutes(1))
             .await
             .unwrap()
             .iter()
-            .all(|s| *s != B256::repeat_byte(0x04)));
+            .any(|c| c.seal_id == B256::repeat_byte(0x04)));
     }
 
     #[tokio::test]

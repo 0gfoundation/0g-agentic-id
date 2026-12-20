@@ -120,6 +120,7 @@ impl PostgresDeploymentRepo {
         expected_generation: Option<i64>,
         stage: StageStatus,
         deadline: Option<DateTime<Utc>>,
+        deadline_reason: Option<String>,
         stop_completion: bool,
     ) -> anyhow::Result<bool> {
         if stop_completion
@@ -190,12 +191,17 @@ impl PostgresDeploymentRepo {
         } else {
             deadline
         };
+        let deadline_reason = if stopped || provisioned {
+            None
+        } else {
+            deadline_reason
+        };
         let storage: StageStatus = serde_json::from_value(row.try_get("storage_stage")?)?;
         let mint: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
         let phase = derive_phase(&storage, &mint, &stage);
-        sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,provision_deadline=$4,provision_timeout_reason=NULL,start_seen_at=NULL,updated_at=now() WHERE seal_id=$1")
+        sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,provision_deadline=$4,provision_timeout_reason=$5,start_seen_at=NULL,updated_at=now() WHERE seal_id=$1")
             .bind(seal.as_slice()).bind(serde_json::to_value(stage)?).bind(phase.serde_tag())
-            .bind(deadline).execute(&mut *tx).await?;
+            .bind(deadline).bind(deadline_reason).execute(&mut *tx).await?;
         if stopped {
             sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,generation=generation+1 WHERE seal_id=$1")
                 .bind(seal.as_slice()).execute(&mut *tx).await?;
@@ -742,19 +748,28 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         generation: Option<i64>,
         stage: StageStatus,
         deadline: Option<DateTime<Utc>>,
+        deadline_reason: Option<String>,
     ) -> anyhow::Result<bool> {
-        self.transition_runtime_inner(seal, sandbox, generation, stage, deadline, false)
-            .await
+        self.transition_runtime_inner(
+            seal,
+            sandbox,
+            generation,
+            stage,
+            deadline,
+            deadline_reason,
+            false,
+        )
+        .await
     }
 
     async fn complete_runtime_stop(
         &self,
-        seal: SealId,
+        seal_id: SealId,
         sandbox: Option<&str>,
         generation: Option<i64>,
         stage: StageStatus,
     ) -> anyhow::Result<bool> {
-        self.transition_runtime_inner(seal, sandbox, generation, stage, None, true)
+        self.transition_runtime_inner(seal_id, sandbox, generation, stage, None, None, true)
             .await
     }
 
@@ -1234,14 +1249,16 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         &self,
         seal_id: SealId,
         deadline: Option<DateTime<Utc>>,
+        reason: Option<String>,
     ) -> anyhow::Result<()> {
         sqlx::query(
             "UPDATE deployments
-             SET provision_deadline = $1, updated_at = now()
+             SET provision_deadline = $1, provision_timeout_reason = $3, updated_at = now()
              WHERE seal_id = $2 AND ($1 IS NULL OR NOT EXISTS(SELECT 1 FROM container_status_bindings WHERE seal_id=$2 AND enabled=TRUE AND binding_hash IS NOT NULL))",
         )
         .bind(deadline)
         .bind(seal_id.as_slice())
+        .bind(reason)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -1327,63 +1344,64 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         Ok(written == 1)
     }
 
-    async fn flip_provision_timeouts(
+    async fn expired_provision_candidates(
         &self,
         now: DateTime<Utc>,
-        reason: String,
-    ) -> anyhow::Result<Vec<SealId>> {
-        let mut tx = deployment_tx(&self.pool).await?;
+    ) -> anyhow::Result<Vec<crate::traits::ExpiredProvision>> {
         let rows = sqlx::query(
-            "SELECT seal_id, provision_timeout_reason
+            "SELECT seal_id, sandbox_id, provision_timeout_reason, start_seen_at
              FROM deployments
              WHERE provision_deadline IS NOT NULL
                AND provision_deadline < $1
-               AND container_stage->>'state' = 'submitted'
-             FOR UPDATE",
+               AND container_stage->>'state' = 'submitted'",
         )
         .bind(now)
-        .fetch_all(&mut *tx)
+        .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let bytes: &[u8] = row.try_get("seal_id")?;
-            let seal_id = B256::from_slice(bytes);
-            let fallback: Option<String> = row.try_get("provision_timeout_reason")?;
-            let (stage, phase) = match fallback {
-                Some(reason) => (
-                    StageStatus::Stopped {
-                        at: now,
-                        reason: reason.clone(),
-                    },
-                    "stopped",
-                ),
-                None => (
-                    StageStatus::Failed {
-                        at: now,
-                        reason: reason.clone(),
-                    },
-                    "offline",
-                ),
-            };
-            sqlx::query(
-                "UPDATE deployments
-                 SET container_stage    = $1,
-                     phase              = $2,
-                     provision_deadline = NULL,
-                     provision_timeout_reason = NULL, start_seen_at = NULL,
-                     updated_at         = $3
-                 WHERE seal_id = $4",
-            )
-            .bind(serde_json::to_value(&stage)?)
-            .bind(phase)
-            .bind(now)
-            .bind(seal_id.as_slice())
-            .execute(&mut *tx)
-            .await?;
-            out.push(seal_id);
+            out.push(crate::traits::ExpiredProvision {
+                seal_id: B256::from_slice(bytes),
+                sandbox_id: row.try_get("sandbox_id")?,
+                timeout_reason: row.try_get("provision_timeout_reason")?,
+                start_seen_at: row.try_get("start_seen_at")?,
+            });
         }
-        tx.commit().await?;
         Ok(out)
+    }
+
+    async fn set_provision_stage_if(
+        &self,
+        seal_id: SealId,
+        sandbox_id: &str,
+        expired_before: DateTime<Utc>,
+        stage: StageStatus,
+    ) -> anyhow::Result<bool> {
+        let phase = match stage {
+            StageStatus::Stopped { .. } => "stopped",
+            _ => "offline",
+        };
+        let written = sqlx::query(
+            "UPDATE deployments
+             SET container_stage = $1, phase = $2,
+                 provision_deadline = NULL, provision_timeout_reason = NULL,
+                 start_seen_at = NULL, updated_at = now()
+             WHERE seal_id = $3
+               AND sandbox_id = $4
+               AND container_stage->>'state' = 'submitted'
+               AND provision_deadline IS NOT NULL
+               AND provision_deadline < $5",
+        )
+        .bind(serde_json::to_value(stage)?)
+        .bind(phase)
+        .bind(seal_id.as_slice())
+        .bind(sandbox_id)
+        .bind(expired_before)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(written == 1)
     }
 
     async fn resolve_abandoned_stages(
@@ -2615,7 +2633,7 @@ mod settings_retry_tests {
                 .unwrap(),
             "duplicate boot must not rotate the receipt"
         );
-        repo.set_provision_deadline(seal, Some(Utc::now()))
+        repo.set_provision_deadline(seal, Some(Utc::now()), None)
             .await
             .unwrap();
         assert!(
@@ -3058,7 +3076,7 @@ mod settings_retry_tests {
             at: Utc::now(),
         };
         repo.set_container_stage(seal, submitted()).await.unwrap();
-        repo.set_provision_deadline(seal, Some(Utc::now() + chrono::Duration::minutes(5)))
+        repo.set_provision_deadline(seal, Some(Utc::now() + chrono::Duration::minutes(5)), None)
             .await
             .unwrap();
         repo.record_provision_error(seal, "late".into(), true, Some(generation - 1))
@@ -3078,14 +3096,27 @@ mod settings_retry_tests {
         // The timeout sweep clears the deadline it spends, so a later move
         // back to Submitted is not flipped again.
         repo.set_container_stage(seal, submitted()).await.unwrap();
-        repo.set_provision_deadline(seal, Some(Utc::now() - chrono::Duration::minutes(1)))
+        repo.set_provision_deadline(seal, Some(Utc::now() - chrono::Duration::minutes(1)), None)
             .await
             .unwrap();
-        let flipped = repo
-            .flip_provision_timeouts(Utc::now(), "provision timeout".into())
+        assert!(repo
+            .expired_provision_candidates(Utc::now())
             .await
-            .unwrap();
-        assert!(flipped.contains(&seal));
+            .unwrap()
+            .iter()
+            .any(|c| c.seal_id == seal));
+        assert!(repo
+            .set_provision_stage_if(
+                seal,
+                "sb",
+                Utc::now(),
+                StageStatus::Failed {
+                    at: Utc::now(),
+                    reason: "provision timeout".into(),
+                },
+            )
+            .await
+            .unwrap());
         assert!(repo
             .get(seal)
             .await
@@ -3095,10 +3126,11 @@ mod settings_retry_tests {
             .is_none());
         repo.set_container_stage(seal, submitted()).await.unwrap();
         assert!(!repo
-            .flip_provision_timeouts(Utc::now(), "provision timeout".into())
+            .expired_provision_candidates(Utc::now())
             .await
             .unwrap()
-            .contains(&seal));
+            .iter()
+            .any(|c| c.seal_id == seal));
 
         // An expired deadline an earlier release left beside a Failed stage
         // is cleared at startup, and a new start or create clears any
@@ -3144,11 +3176,12 @@ mod settings_retry_tests {
             .provision_deadline
             .is_none());
         assert!(!repo
-            .flip_provision_timeouts(Utc::now(), "provision timeout".into())
+            .expired_provision_candidates(Utc::now())
             .await
             .unwrap()
-            .contains(&seal));
-        repo.set_provision_deadline(seal, Some(expired))
+            .iter()
+            .any(|c| c.seal_id == seal));
+        repo.set_provision_deadline(seal, Some(expired), None)
             .await
             .unwrap();
         repo.reset_container_track(seal, None).await.unwrap();
@@ -3167,6 +3200,96 @@ mod settings_retry_tests {
     }
     #[tokio::test]
     #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_deadline_conditional_writes() {
+        let pool = connect(&test_database_url()).await.unwrap();
+        let repo = PostgresDeploymentRepo::new(pool.clone());
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        let submitted = serde_json::to_value(StageStatus::Submitted {
+            tx_hash: None,
+            at: Utc::now(),
+        })
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO deployments(seal_id,agent_seal_addr,owner,sandbox_id,provision_deadline,container_stage,container_pubkey) VALUES($1,$2,$2,'sb-1',$3,$4,NULL)",
+        )
+        .bind(seal.as_slice())
+        .bind(Address::ZERO.as_slice())
+        .bind(Utc::now() - chrono::Duration::minutes(1))
+        .bind(&submitted)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let fail = StageStatus::Failed {
+            at: Utc::now(),
+            reason: "provision timeout".into(),
+        };
+        assert!(
+            !repo
+                .set_provision_stage_if(seal, "sb-9", Utc::now(), fail.clone())
+                .await
+                .unwrap(),
+            "another sandbox's id never spends this row's deadline"
+        );
+        sqlx::query("UPDATE deployments SET provision_deadline=NULL WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            !repo
+                .set_provision_stage_if(seal, "sb-1", Utc::now(), fail.clone())
+                .await
+                .unwrap(),
+            "no deadline means no conditional write"
+        );
+        assert!(
+            repo.expired_provision_candidates(Utc::now())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        sqlx::query("UPDATE deployments SET provision_deadline=$2 WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .bind(Utc::now() - chrono::Duration::minutes(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        let expired = repo.expired_provision_candidates(Utc::now()).await.unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].seal_id, seal);
+        assert_eq!(expired[0].sandbox_id.as_deref(), Some("sb-1"));
+        assert!(
+            repo.set_provision_stage_if(
+                seal,
+                "sb-1",
+                Utc::now() - chrono::Duration::minutes(1),
+                StageStatus::Stopped {
+                    at: Utc::now(),
+                    reason: "resume_not_started".into(),
+                },
+            )
+            .await
+            .unwrap()
+        );
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert!(matches!(d.container_stage, StageStatus::Stopped { .. }));
+        assert!(d.provision_deadline.is_none());
+        assert!(
+            repo.expired_provision_candidates(Utc::now())
+                .await
+                .unwrap()
+                .is_empty(),
+            "the spent deadline is not a candidate again"
+        );
+        sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
     async fn postgres_a_resume_fallback_spends_the_deadline_as_stopped() {
         let pool = connect(&test_database_url()).await.unwrap();
         let repo = PostgresDeploymentRepo::new(pool.clone());
@@ -3181,17 +3304,30 @@ mod settings_retry_tests {
             .bind(&confirmed)
             .bind(serde_json::to_value(StageStatus::Submitted { tx_hash: None, at: Utc::now() }).unwrap())
             .execute(&pool).await.unwrap();
-        repo.set_provision_deadline(seal, Some(Utc::now() - chrono::Duration::minutes(1)))
+        repo.set_provision_deadline(
+            seal,
+            Some(Utc::now() - chrono::Duration::minutes(1)),
+            Some("resume_not_started".into()),
+        )
+        .await
+        .unwrap();
+        let expired = repo.expired_provision_candidates(Utc::now()).await.unwrap();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].seal_id, seal);
+        assert_eq!(expired[0].sandbox_id.as_deref(), Some("sb-1"));
+        assert_eq!(expired[0].timeout_reason.as_deref(), Some("resume_not_started"));
+        assert!(repo
+            .set_provision_stage_if(
+                seal,
+                "sb-1",
+                Utc::now(),
+                StageStatus::Stopped {
+                    at: Utc::now(),
+                    reason: "resume_not_started".into(),
+                },
+            )
             .await
-            .unwrap();
-        repo.set_provision_timeout_reason(seal, Some("resume_not_started".into()))
-            .await
-            .unwrap();
-        let flipped = repo
-            .flip_provision_timeouts(Utc::now(), "provision timeout".into())
-            .await
-            .unwrap();
-        assert_eq!(flipped, vec![seal]);
+            .unwrap());
         let d = repo.get(seal).await.unwrap().unwrap();
         match d.container_stage {
             StageStatus::Stopped { reason, .. } => assert_eq!(reason, "resume_not_started"),
@@ -3441,7 +3577,8 @@ mod operator_storage_tests {
                 None,
                 Some(generation),
                 submitted.clone(),
-                Some(deadline)
+                Some(deadline),
+                None,
             )
             .await
             .unwrap());
@@ -3481,7 +3618,8 @@ mod operator_storage_tests {
                 Some("alpha"),
                 Some(generation),
                 submitted.clone(),
-                Some(deadline)
+                Some(deadline),
+                None,
             )
             .await
             .unwrap());
@@ -3524,7 +3662,8 @@ mod operator_storage_tests {
                 Some("alpha"),
                 Some(generation),
                 submitted.clone(),
-                Some(deadline)
+                Some(deadline),
+                None,
             )
             .await
             .unwrap());
@@ -3920,7 +4059,8 @@ mod operator_storage_tests {
                     at: Utc::now(),
                     reason: "operator_stop".into()
                 },
-                None
+                None,
+                None,
             )
             .await
             .unwrap());
@@ -4390,7 +4530,8 @@ mod operator_storage_tests {
                     tx_hash: None,
                     at: Utc::now()
                 },
-                None
+                None,
+                None,
             )
             .await
             .unwrap());
@@ -4403,7 +4544,8 @@ mod operator_storage_tests {
                     at: Utc::now(),
                     reason: "failure".into()
                 },
-                None
+                None,
+                None,
             )
             .await
             .unwrap());
@@ -4417,7 +4559,8 @@ mod operator_storage_tests {
                 Some("different"),
                 Some(revision),
                 stopped.clone(),
-                None
+                None,
+                None,
             )
             .await
             .unwrap());
@@ -4427,7 +4570,8 @@ mod operator_storage_tests {
                 Some("stopped-runtime"),
                 Some(boot.generation),
                 stopped.clone(),
-                None
+                None,
+                None,
             )
             .await
             .unwrap());
@@ -4437,7 +4581,8 @@ mod operator_storage_tests {
                 Some("stopped-runtime"),
                 Some(revision),
                 stopped.clone(),
-                None
+                None,
+                None,
             )
             .await
             .unwrap());

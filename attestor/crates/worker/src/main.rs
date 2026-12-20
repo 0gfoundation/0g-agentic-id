@@ -3,6 +3,7 @@
 
 mod jobs;
 mod lineage;
+mod provision_deadline;
 mod sweep;
 
 use attestor_shared::{
@@ -322,56 +323,13 @@ async fn main() -> anyhow::Result<()> {
 
                 // (c) Provision deadline.
                 let now = chrono::Utc::now();
-                let timeouts = match deployments
-                    .flip_provision_timeouts(now, "provision timeout".to_string())
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "provision timeout sweep failed");
-                        continue;
-                    }
-                };
-                for seal_id in timeouts {
-                    let stage = deployments
-                        .get(seal_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|d| d.container_stage);
-                    match &stage {
-                        Some(attestor_shared::StageStatus::Stopped { reason, .. }) => {
-                            tracing::info!(
-                                ?seal_id,
-                                "provision timeout: container_stage flipped Stopped"
-                            );
-                            if let Err(e) = events
-                                .publish(attestor_shared::WsEvent::ContainerStopped {
-                                    seal_id,
-                                    reason: reason.clone(),
-                                })
-                                .await
-                            {
-                                tracing::warn!(?seal_id, error = %e, "publish ContainerStopped failed");
-                            }
-                        }
-                        _ => {
-                            tracing::info!(
-                                ?seal_id,
-                                "provision timeout: container_stage flipped Failed"
-                            );
-                            if let Err(e) = events
-                                .publish(attestor_shared::WsEvent::ContainerFailed {
-                                    seal_id,
-                                    reason: "provision timeout".to_string(),
-                                })
-                                .await
-                            {
-                                tracing::warn!(?seal_id, error = %e, "publish ContainerFailed failed");
-                            }
-                        }
-                    }
-                }
+                provision_deadline::reconcile_provision_timeouts(
+                    deployments.as_ref(),
+                    sandbox.as_ref(),
+                    events.as_ref(),
+                    now,
+                )
+                .await;
 
                 // (d) Heartbeat staleness. The /healthz probe confirms a
                 // started sandbox is really serving, and is the fallback

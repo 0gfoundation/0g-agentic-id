@@ -1651,7 +1651,11 @@ pub(crate) mod tests {
         state.sandbox = sandbox.clone();
         let events = Arc::new(InMemoryEventBus::new());
         state.events = events.clone();
-        repo.set_provision_deadline(seal, Some(Utc::now() + chrono::Duration::minutes(5)))
+        repo.set_provision_deadline(
+            seal,
+            Some(Utc::now() + chrono::Duration::minutes(5)),
+            None,
+        )
             .await
             .unwrap();
         let mut req = first(&repo, seal).await;

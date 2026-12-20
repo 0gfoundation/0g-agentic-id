@@ -491,6 +491,7 @@ pub trait DeploymentRepo: Send + Sync {
         _expected_generation: Option<i64>,
         _stage: StageStatus,
         _deadline: Option<chrono::DateTime<chrono::Utc>>,
+        _deadline_reason: Option<String>,
     ) -> anyhow::Result<bool> {
         anyhow::bail!("runtime transition generation fencing is not implemented")
     }
@@ -636,13 +637,15 @@ pub trait DeploymentRepo: Send + Sync {
     ) -> anyhow::Result<()>;
 
     /// Stamp the wall-clock deadline by which the container must
-    /// complete `/provision`. Written by `handle_deploy` /
-    /// `handle_sandbox_recreate` once `sandbox.create` succeeds. NULL
-    /// out by passing `None` (e.g. on successful `/provision`).
+    /// complete `/provision`, together with the reason the provision
+    /// deadline records when it fires (`resume_not_started` for a start
+    /// of an existing sandbox, `None` for a new deploy). Every deadline
+    /// write sets both values.
     async fn set_provision_deadline(
         &self,
         seal_id: SealId,
         deadline: Option<chrono::DateTime<chrono::Utc>>,
+        reason: Option<String>,
     ) -> anyhow::Result<()>;
 
     async fn set_provision_timeout_reason(
@@ -670,21 +673,25 @@ pub trait DeploymentRepo: Send + Sync {
         generation: Option<i64>,
     ) -> anyhow::Result<bool>;
 
-    /// Atomically flip every deployment whose `provision_deadline` has
-    /// passed AND whose `container_stage` is still `Submitted` to
-    /// `Failed { reason }`, or, when the row carries a
-    /// `provision_timeout_reason`, to `Stopped { that reason }`, clearing
-    /// the spent deadline. Returns the affected `seal_id`s so the caller
-    /// can publish the event the row's stage names.
-    ///
-    /// Used by the worker sweep loop to convert "container never
-    /// reached /provision" silent stuck-state into an observable
-    /// ending for the UI's recovery flow.
-    async fn flip_provision_timeouts(
+    /// A submitted row whose provision deadline has passed, for the
+    /// worker's provision-deadline pass, which reads the provider for
+    /// each and acts per the table in `attestor/docs/sandbox-lifecycle.md`.
+    async fn expired_provision_candidates(
         &self,
         now: chrono::DateTime<chrono::Utc>,
-        reason: String,
-    ) -> anyhow::Result<Vec<SealId>>;
+    ) -> anyhow::Result<Vec<ExpiredProvision>>;
+
+    /// Record a deadline verdict while the row is still the one the
+    /// pass read: the same `sandbox_id`, still Submitted past its
+    /// deadline. Clears the spent deadline, its reason and the
+    /// StartStuck mark in the same write. Returns whether it landed.
+    async fn set_provision_stage_if(
+        &self,
+        seal_id: SealId,
+        sandbox_id: &str,
+        expired_before: chrono::DateTime<chrono::Utc>,
+        stage: StageStatus,
+    ) -> anyhow::Result<bool>;
 
     /// Bump `last_heartbeat = now()` for the given deployment. Called
     /// from `POST /status` to track container liveness; the worker
@@ -903,8 +910,7 @@ pub trait DeploymentRepo: Send + Sync {
 /// A running deployment whose last heartbeat is older than the staleness
 /// window.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StaleRunner {
-    pub seal_id: SealId,
+pub struct StaleRunner {    pub seal_id: SealId,
     pub sandbox_id: Option<String>,
     /// Whether the current container completed a 0.4 provision (the row
     /// holds its container record), so it holds a status token and a silent
@@ -915,6 +921,17 @@ pub struct StaleRunner {
     pub can_report: bool,
     /// The row's 30-minute StartStuck clock (`start_seen_at`), if this pass
     /// or an earlier one already saw the sandbox StartStuck.
+    pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// A submitted deployment whose provision deadline has passed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpiredProvision {
+    pub seal_id: SealId,
+    pub sandbox_id: Option<String>,
+    /// What a fired deadline records for a start of an existing sandbox
+    /// (`resume_not_started`); a new deploy arms it empty.
+    pub timeout_reason: Option<String>,
     pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
