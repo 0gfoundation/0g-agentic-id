@@ -116,7 +116,7 @@ pub async fn handle(
     ) {
         match state
             .deployments
-            .record_provision_error(seal_id, e.message.clone(), false, Some(generation))
+            .record_provision_refusal(seal_id, e.message.clone(), Some(generation))
             .await
         {
             Ok(true) => {
@@ -871,7 +871,7 @@ pub(crate) mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None,
+            last_provision_error: None, last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings,

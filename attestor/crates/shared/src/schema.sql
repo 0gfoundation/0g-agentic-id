@@ -87,6 +87,7 @@ UPDATE deployments SET provision_deadline = NULL
 -- having to grep logs. NULL until first failure.
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS last_provision_error    TEXT;
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS last_provision_error_at TIMESTAMPTZ;
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS last_provision_refusal  TEXT;
 
 -- The last status the current container reported on /status
 -- ({"level","reason","at"}). The phase folds a `warning` into running, so

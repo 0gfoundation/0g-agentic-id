@@ -1360,7 +1360,7 @@ pub fn deployment_fixture(seal_id: SealId) -> Deployment {
         provision_deadline: None,
         provision_timeout_reason: None,
         start_seen_at: None,
-        last_provision_error: None,
+        last_provision_error: None, last_provision_refusal: None,
         last_provision_error_at: None,
         container_status: None,
         settings: None,
@@ -1917,6 +1917,7 @@ impl InMemoryDeploymentRepo {
         } else {
             deadline
         };
+        d.last_provision_refusal = None;
         d.provision_timeout_reason = if stopped || provisioned {
             None
         } else {
@@ -1983,6 +1984,7 @@ impl InMemoryDeploymentRepo {
             d.provisioned_at = None;
             d.provision_deadline = None;
             d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
             d.start_seen_at = None;
             d.container_stage = StageStatus::NotStarted;
             d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
@@ -2050,6 +2052,7 @@ impl InMemoryDeploymentRepo {
                 d.container_record = None;
                 d.last_provision_error = None;
                 d.last_provision_error_at = None;
+                d.last_provision_refusal = None;
                 (None, Some(chrono::Utc::now().timestamp()), None)
             }
             None => (
@@ -2256,6 +2259,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         d.provisioned_at = None;
         d.provision_deadline = None;
         d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
         d.start_seen_at = None;
         d.container_stage = StageStatus::NotStarted;
         d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
@@ -2474,11 +2478,13 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                 self.revoke_status_boot(seal_id);
                 d.provision_deadline = None;
                 d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
                 d.start_seen_at = None;
             }
             if matches!(stage, StageStatus::Submitted { .. }) {
                 d.provision_deadline = None;
                 d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
                 d.start_seen_at = None;
             }
             d.container_stage = stage;
@@ -2542,6 +2548,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         d.provisioned_at = None;
         d.provision_deadline = None;
         d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
         d.start_seen_at = None;
         d.container_record = None;
         d.container_status = None;
@@ -2629,6 +2636,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             d.provisioned_at = None;
             d.provision_deadline = None;
             d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
             d.start_seen_at = None;
             d.container_stage = StageStatus::NotStarted;
             d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
@@ -2759,6 +2767,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             if deadline.is_none() || !self.status_bindings.lock().unwrap().contains_key(&seal_id) {
                 d.provision_deadline = deadline;
                 d.provision_timeout_reason = reason;
+                d.last_provision_refusal = None;
             }
         })
     }
@@ -2800,6 +2809,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             if mark_failed {
                 d.provision_deadline = None;
                 d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
                 d.start_seen_at = None;
                 d.container_stage = StageStatus::Failed {
                     at: now,
@@ -2808,6 +2818,32 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                 d.phase =
                     crate::types::derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
             }
+        })?;
+        Ok(true)
+    }
+
+    async fn record_provision_refusal(
+        &self,
+        seal_id: SealId,
+        reason: String,
+        generation: Option<i64>,
+    ) -> anyhow::Result<bool> {
+        if let Some(generation) = generation {
+            let current = self
+                .boot_authorizations
+                .lock()
+                .unwrap()
+                .get(&seal_id)
+                .is_some_and(|a| a.enabled && a.generation == generation);
+            if !current {
+                return Ok(false);
+            }
+        }
+        let now = chrono::Utc::now();
+        self.mut_with(seal_id, |d| {
+            d.last_provision_error = Some(reason.clone());
+            d.last_provision_error_at = Some(now);
+            d.last_provision_refusal = Some(reason);
         })?;
         Ok(true)
     }
@@ -2850,6 +2886,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             return Ok(false);
         }
         d.provision_deadline = Some(new_deadline);
+        d.last_provision_refusal = None;
         Ok(true)
     }
 
@@ -2874,6 +2911,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         }
         d.provision_deadline = None;
         d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
         d.start_seen_at = None;
         d.container_stage = stage;
         d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
@@ -2984,6 +3022,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         {
             d.provision_deadline = Some(container_deadline);
             d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
             d.start_seen_at = None;
             out.container_deadline_set = true;
         }
@@ -3074,6 +3113,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         d.provisioned_at.get_or_insert(chrono::Utc::now());
         d.provision_deadline = None;
         d.provision_timeout_reason = None;
+            d.last_provision_refusal = None;
         d.start_seen_at = None;
         d.last_provision_error = None;
         d.last_provision_error_at = None;

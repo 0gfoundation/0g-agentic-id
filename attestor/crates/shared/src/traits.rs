@@ -678,6 +678,15 @@ pub trait DeploymentRepo: Send + Sync {
         generation: Option<i64>,
     ) -> anyhow::Result<bool>;
 
+    async fn record_provision_refusal(
+        &self,
+        _seal_id: SealId,
+        _reason: String,
+        _generation: Option<i64>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("provision refusals are not implemented")
+    }
+
     async fn expired_provision_candidates(
         &self,
         now: chrono::DateTime<chrono::Utc>,

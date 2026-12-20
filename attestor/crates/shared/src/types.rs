@@ -545,6 +545,8 @@ pub struct Deployment {
     pub last_provision_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_provision_error_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_provision_refusal: Option<String>,
 
     /// The last status the container reported on `POST /status`, for the
     /// boot it describes. `phase` folds `warning` into `running` (the agent
@@ -1115,7 +1117,7 @@ mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None,
+            last_provision_error: None, last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,

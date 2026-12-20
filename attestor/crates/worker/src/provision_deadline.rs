@@ -135,30 +135,30 @@ async fn reconcile_one(
         return;
     };
     let broken_state = provider_state.clone();
-    let stage = match view {
-        ProviderView::Missing => StageStatus::Failed {
+    let refusal = deployments
+        .get(e.seal_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|d| d.last_provision_refusal);
+    let stage = match refusal {
+        Some(refusal) => StageStatus::Failed {
             at: now,
-            reason: "the sandbox is gone".to_string(),
+            reason: refusal,
         },
-        ProviderView::Broken => StageStatus::Failed {
-            at: now,
-            reason: broken_state
-                .as_deref()
-                .map(|state| format!("sandbox {state}"))
-                .unwrap_or_else(|| "the sandbox is broken".to_string()),
-        },
-        _ => match deployments
-            .get(e.seal_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|d| d.last_provision_error)
-        {
-            Some(refusal) => StageStatus::Failed {
+        None => match view {
+            ProviderView::Missing => StageStatus::Failed {
                 at: now,
-                reason: refusal,
+                reason: "the sandbox is gone".to_string(),
             },
-            None => spent_stage(&e, now),
+            ProviderView::Broken => StageStatus::Failed {
+                at: now,
+                reason: broken_state
+                    .as_deref()
+                    .map(|state| format!("sandbox {state}"))
+                    .unwrap_or_else(|| "the sandbox is broken".to_string()),
+            },
+            _ => spent_stage(&e, now),
         },
     };
     if matches!(view, ProviderView::Running | ProviderView::StartStuck) {
@@ -382,7 +382,7 @@ mod tests {
                 let mut rows = w.repo.by_seal.lock().unwrap();
                 rows.get_mut(&B256::from(SEAL))
                     .unwrap()
-                    .last_provision_error = Some("provision refused: bad image".into());
+                    .last_provision_refusal = Some("provision refused: bad image".into());
             }
             w.set_state(Some("started"), None);
             w.run(now).await;
@@ -393,6 +393,53 @@ mod tests {
                 other => panic!("{reason:?}: expected Failed, got {other:?}"),
             }
             assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 1, "{reason:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_once_refused_stop_then_a_dead_resume_ends_resume_not_started() {
+        let now = Utc::now();
+        let w = World::new(Some("resume_not_started"), None);
+        {
+            let mut rows = w.repo.by_seal.lock().unwrap();
+            rows.get_mut(&B256::from(SEAL))
+                .unwrap()
+                .last_provision_error = Some("stop refused: upstream 503".into());
+        }
+        w.set_state(Some("started"), None);
+        w.run(now).await;
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "resume_not_started");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_real_refusal_ends_failed_with_its_text_for_every_ending_view() {
+        let now = Utc::now();
+        let views = [
+            (Some("started"), None::<&str>),
+            (None::<&str>, None::<&str>),
+            (Some("error"), None::<&str>),
+        ];
+        for (state, desired) in views {
+            let w = World::new(Some("resume_not_started"), None);
+            {
+                let mut rows = w.repo.by_seal.lock().unwrap();
+                rows.get_mut(&B256::from(SEAL))
+                    .unwrap()
+                    .last_provision_refusal = Some("provision refused: bad image".into());
+            }
+            w.set_state(state, desired);
+            w.run(now).await;
+            match w.stage() {
+                StageStatus::Failed { reason, .. } => {
+                    assert_eq!(reason, "provision refused: bad image", "{state:?}");
+                }
+                other => panic!("{state:?}: expected Failed, got {other:?}"),
+            }
         }
     }
 
