@@ -1169,6 +1169,7 @@ export function makeAgentClient(params: {
   routes: AgentRoute[];
   token?: string;
   reauth?: () => Promise<string>;
+  dropAuth?: () => void;
   logAuth?: () => Promise<{ message: string; signature: string; headers?: Record<string, string> }>;
   /** Address that will redeem serve-proofs from this handle's responses. Sent
    *  as X-Client-Address so the TEE binds each proof to this redeemer (front-run
@@ -1185,14 +1186,19 @@ export function makeAgentClient(params: {
   stallMs?: number;
 }): AgentClient {
   const base = params.base.replace(/\/$/, '');
-  const { services, routes, reauth, clientAddress, instanceId } = params;
+  const { services, routes, reauth, dropAuth, clientAddress, instanceId } = params;
   const canAuth = !!(reauth || params.token);
 
   let cached: string | undefined = params.token;
+  let minting: Promise<string> | undefined;
   const ensureToken = async (): Promise<string | undefined> => {
     if (cached) return cached;
-    if (reauth) cached = await reauth();
-    return cached;
+    if (!reauth) return undefined;
+    minting ??= reauth().then(
+      (token) => { cached = token; minting = undefined; return token; },
+      (err) => { minting = undefined; throw err; },
+    );
+    return minting;
   };
 
   const doFetch = async (path: string, init?: RequestInit): Promise<Response> => {
@@ -1216,11 +1222,13 @@ export function makeAgentClient(params: {
       return fetch(url, { ...init, headers });
     };
 
-    let res = await send(needsBearer ? await ensureToken() : undefined);
-    // Self-heal: the agent rotated its token (e.g. after a reset) → 401. Drop
-    // the stale cache, re-mint once, and retry. Only when we own the auth.
+    let tok = needsBearer ? await ensureToken() : undefined;
+    let res = await send(tok);
     if (res.status === 401 && needsBearer && reauth) {
-      cached = undefined;
+      if (cached === tok) {
+        cached = undefined;
+        dropAuth?.();
+      }
       res = await send(await ensureToken());
     }
     return res;

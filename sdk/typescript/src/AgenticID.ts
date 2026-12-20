@@ -191,6 +191,7 @@ export class AgentApi {
   private readonly infra: SandboxClient;
   private readonly ctx: Ctx;
   private readonly credentials: CredentialsApi;
+  private readonly agentAuth = new Map<string, { token?: string; mint?: Promise<string> }>();
   constructor(ctx: Ctx, initialConfig?: import('./context').AttestorPublicConfig, credentials?: CredentialsApi) {
     this.ctx = ctx;
     this.id = new AgenticIDClient(ctx);
@@ -684,9 +685,9 @@ export class AgentApi {
       );
     }
     const owner = agentId !== undefined && this.hasAccount();
-    const reauth = owner ? () => this.mintToken(base, agentId!) : undefined;
+    const auth = owner ? this.agentAuthSession(base, agentId!) : undefined;
     const logAuth = owner ? async () => ({ ...(await this.signOwner('0GSealLog', base, agentId!, 'logs')), headers: recordHeaders(this.ctx) }) : undefined;
-    return makeAgentClient({ base, services: disc.services, routes: disc.routes, reauth, logAuth, clientAddress: requestSignerAddress(this.ctx), instanceId: opts?.instanceId });
+    return makeAgentClient({ base, services: disc.services, routes: disc.routes, reauth: auth?.ensure, dropAuth: auth?.drop, logAuth, clientAddress: requestSignerAddress(this.ctx), instanceId: opts?.instanceId });
   }
 
   /**
@@ -713,10 +714,12 @@ export class AgentApi {
     }
     // #62: reject a lying /hello (URL claims someone else's agentId) before signing.
     if (fromUrl) await this.assertAgentIdBoundToUrl(agentId, base);
-    const token = await this.mintToken(base, agentId); // eager → throws if not owner
+    const auth = this.agentAuthSession(base, agentId);
+    const token = await auth.ensure();
     return makeAgentClient({
       base, services: disc.services, routes: disc.routes, token,
-      reauth: () => this.mintToken(base, agentId),
+      reauth: auth.ensure,
+      dropAuth: auth.drop,
       logAuth: async () => ({ ...(await this.signOwner('0GSealLog', base, agentId, 'logs')), headers: recordHeaders(this.ctx) }),
       clientAddress: requestSignerAddress(this.ctx),
     });
@@ -1089,6 +1092,27 @@ export class AgentApi {
     });
     if (!r.ok) throw new Error(`authenticate: HTTP ${r.status}: ${plainText(await r.text())}`);
     return ((await r.json()) as { token: string }).token;
+  }
+
+  private agentAuthSession(base: string, agentId: bigint): { ensure: () => Promise<string>; drop: () => void } {
+    const signer = requestSignerAddress(this.ctx)?.toLowerCase() ?? 'anon';
+    const key = `${new URL(base).origin}|${signer}`;
+    let entry = this.agentAuth.get(key);
+    if (!entry) {
+      entry = {};
+      this.agentAuth.set(key, entry);
+    }
+    const ensure = (): Promise<string> => {
+      if (entry.token) return Promise.resolve(entry.token);
+      if (!entry.mint) {
+        entry.mint = this.mintToken(base, agentId).then(
+          (token) => { entry.token = token; entry.mint = undefined; return token; },
+          (err) => { entry.mint = undefined; throw err; },
+        );
+      }
+      return entry.mint;
+    };
+    return { ensure, drop: () => { entry.token = undefined; } };
   }
 
   /**
