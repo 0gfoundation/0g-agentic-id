@@ -330,6 +330,7 @@ const sameAddress = (a: Address, b: Address): boolean => a.toLowerCase() === b.t
 const RECORD_FIELDS = ['owner', 'holder', 'kind', 'agents', 'permissions', 'expires_at', 'issued_at', 'id'];
 
 function wellFormed(record: DelegationRecord): boolean {
+  if (typeof record.owner !== 'string' || typeof record.holder !== 'string') return false;
   if (!isAddress(record.owner, { strict: false }) || !isAddress(record.holder, { strict: false })) return false;
   if (typeof record.kind !== 'string') return false;
   if (!Array.isArray(record.agents) || record.agents.length > OPERATOR_MAX_AGENTS || !record.agents.every(isHash32)) return false;
