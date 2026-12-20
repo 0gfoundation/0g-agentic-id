@@ -9169,10 +9169,9 @@ mod tests {
         assert!(!finished.load(Ordering::SeqCst));
     }
 
-    // ── expired_provision_candidates / set_provision_stage_if ──────────
 
     #[tokio::test]
-    async fn flip_provision_timeouts_only_targets_submitted_with_expired_deadline() {
+    async fn expired_provision_candidates_only_target_submitted_with_expired_deadline() {
         // Mixed bag in repo:
         //  - submitted + expired deadline → flipped
         //  - submitted + future deadline  → not flipped
