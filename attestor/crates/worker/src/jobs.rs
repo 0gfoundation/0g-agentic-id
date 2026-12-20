@@ -6673,6 +6673,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sandbox_recreate_clears_a_recorded_refusal() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(24u64)),
+            Some("sb-old".into()),
+        );
+        t.deployments
+            .by_seal
+            .lock()
+            .unwrap()
+            .get_mut(&seal)
+            .unwrap()
+            .last_provision_refusal = Some("provision refused: bad image".into());
+        handle_sandbox_recreate(&t.ctx, seal, dummy_envelope("create"))
+            .await
+            .expect("recreate succeeds");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert_eq!(
+            d.last_provision_refusal, None,
+            "the reset's new boot attempt clears the refusal"
+        );
+    }
+
+    #[tokio::test]
     async fn sandbox_recreate_still_stops_an_old_sandbox_that_may_run() {
         let stuck = (Some("creating"), None, "start_stuck");
         let pending = (Some("restoring"), Some("started"), "start_pending");
