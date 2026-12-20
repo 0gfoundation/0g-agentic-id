@@ -15,11 +15,9 @@
 //! Stopped vs Failed: a sandbox that still exists but isn't running can be
 //! resumed in place (sandbox.start), so it maps to StageStatus::Stopped and
 //! the UI offers Resume. A sandbox that has disappeared (404) can only be
-//! Recreated, so it maps to Failed and the UI hides Resume. The heartbeat
-//! sweep makes the same distinction on its own cadence — it queries the
-//! sandbox for each stale candidate and picks Skip / Stopped / Failed
-//! (+reap); the probe simply runs that reconciliation synchronously, on
-//! demand, for a single seal.
+//! Recreated, so it maps to Failed and the UI hides Resume. The probe
+//! classifies a single sandbox with the same ProviderView the sweep uses
+//! and changes nothing else.
 //!
 //! No auth: anyone can ask attestor to probe a specific seal_id. The
 //! sandbox-side call uses attestor's admin signer, so the auth surface

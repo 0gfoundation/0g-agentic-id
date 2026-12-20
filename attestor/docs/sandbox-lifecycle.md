@@ -55,7 +55,9 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 "Stop, then X" means: stop first, and record X only after the stop succeeded. If the stop fails, the row is kept, with a warning, and the path retries on its next pass.
 
 - **"A warning"** means the row's warning field holds the sentence, so the console shows it. A `ContainerWarning` event is published when the sentence changes, not on every pass. A log line alone is not a warning.
-- **"Deadline 5 minutes ahead"** writes only `provision_deadline`, on the condition that the row is still Submitted with the deadline and reason the pass read.
+- **"Deadline 5 minutes ahead"** writes only `provision_deadline`, on the condition that the row is still Submitted with the deadline and reason the pass read. It keeps the recorded refusal and `start_seen_at`.
+- **A new boot attempt** (a start, resume, reset, retry, deploy or transfer arming a new deadline) clears the recorded refusal. Nothing else does: not the 5-minute extension, not settling an abandoned stage.
+- **A failed stop keeps every clock.** For StartStuck the mark stays, so the next pass tries again at once. Only a pass that sees Running, StartPending, Draining, Down, Missing or Broken clears it.
 
 | View | Heartbeat sweep (Confirmed, heartbeat stale) | Provision deadline (Submitted, past the deadline) | Owner's stop (any stage) |
 |---|---|---|---|
@@ -80,11 +82,13 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **A stopped row whose container reports later** is accepted only through an owner start. A Submitted row accepts a container that reports, as today.
 - **A row whose container cannot report** (no `container_pubkey`, a boot from before tickets) is not judged by the heartbeat sweep. The deadline and the owner's stop apply to it as to any row.
 - **The re-read leaves a short window** between the re-read and the stop call. A heartbeat that lands in it still has its sandbox stopped. The write after the stop then misses, and the next pass sees Down and records Stopped "stopped by the provider".
+- **A reset or retry that replaces the sandbox** reads the provider first. It stops the old sandbox only when the view is Running, StartPending, StartStuck or Unknown. If that stop fails, the reset fails with the reason and keeps the row. For Draining, Down, Missing and Broken it goes on without a stop call.
 
 ## The other paths
 - **A container's `error` report.** sealed sends it when the agent cannot run (bootstrap, harness choice, the supervisor out of retries); a failed data commit is a `warning`, never an `error`. The report starts the sweep's stop: stop, then Stopped "the agent reported an error: <detail>", so a plain start can try again with its data. If the stop fails, the row keeps its stage with the detail as its warning, and the next report or sweep pass tries again.
 - **The public `/probe`** uses `ProviderView::of`. It never stops anything. It records only what the provider reports as not running: Draining or Down give Stopped, Missing gives Failed "the sandbox is gone", Broken gives Failed. Every other view changes nothing.
 - **A refused `/provision`** (401 or 403 for the authorized boot) records the refusal on the row as its warning and keeps the row Submitted. The deadline then decides by the table, and its Failed or Stopped outcome becomes Failed "<the refusal>", because a plain start would be refused again.
+- **A deploy whose identity step fails** deletes or stops the new sandbox first. If that fails, the row stays Submitted with the reason as its warning, and the deadline decides by the table.
 
 ## Where this is written
 - This document is the attestor's own description of the rule; the shared contract `docs/delegations.md` (and zh) only points to it, so changes to the sweep do not change the contract files.
@@ -161,7 +165,14 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
   句子变化时发布一次 `ContainerWarning` 事件，而不是每次经过都发。只留
   一条日志不算警告。
 - **"截止时间顺延 5 分钟"** 只写入 `provision_deadline`，条件是该行仍然
-  是本次经过读取时那个带着相同截止期与原因的 Submitted。
+  是本次经过读取时那个带着相同截止期与原因的 Submitted。它保留已记录的
+  拒绝和 `start_seen_at`。
+- **新的启动尝试**（设置新截止期的启动、恢复、重置、重试、部署或转移）
+  清除已记录的拒绝。其他任何情况都不清除：既不是顺延 5 分钟，也不是处
+  理一个被遗弃的阶段。
+- **失败的停止保留所有计时。** 对 StartStuck 标记保留，因此下一次经过立
+  即重试。只有看到 Running、StartPending、Draining、Down、Missing 或
+  Broken 的经过才清除它。
 
 | 视图 | 心跳清扫（Confirmed，心跳过期） | 供应截止期（Submitted，超过截止期） | 所有者的停止（任意阶段） |
 |---|---|---|---|
@@ -194,6 +205,10 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **重新读取留下一个短窗口**，位于重新读取与停止调用之间。落在其中的
   心跳仍会使其沙箱被停止。随后的写入落空，下一次经过看到 Down 并记录
   Stopped "stopped by the provider"。
+- **替换沙箱的重置或重试**先读取 provider。只有视图为 Running、
+  StartPending、StartStuck 或 Unknown 时才停止旧沙箱。该停止失败时，重置
+  以其原因失败并保留该行。对 Draining、Down、Missing 和 Broken，不做停
+  止调用直接继续。
 
 ## 其他路径
 
@@ -209,6 +224,8 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **被拒绝的 `/provision`**（对已授权启动的 401 或 403）把拒绝原因作为该
   行的警告记录下来，并保持 Submitted。截止期随后按表决定，其 Failed 或
   Stopped 的结果变为 Failed "<拒绝原因>"，因为普通启动会再次被拒绝。
+- **身份步骤失败的部署**先删除或停止新沙箱。若失败，该行保持 Submitted，
+  原因作为它的警告，由截止期按表决定。
 
 ## 本文的位置
 
