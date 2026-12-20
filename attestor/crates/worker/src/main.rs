@@ -331,9 +331,6 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .await;
 
-                // (d) Heartbeat staleness. The /healthz probe confirms a
-                // started sandbox is really serving, and is the fallback
-                // liveness signal when get_sandbox itself is unavailable.
                 let healthz_ok = |sb: String| {
                     let url = attestor_shared::agent_card::build_healthz_url(
                         &sandbox_proxy_addr,

@@ -162,7 +162,7 @@ odd strings answer `malformed_record` in all three components.
 | `permission_null` | a `null` inside the `permissions` string array |
 | `kind_lone_surrogate` | a lone `\ud800` escape |
 | `kind_invalid_utf8` | bytes that are not UTF-8, as `raw_hex` |
-| `record_over_8kib` | a record past the 8 KiB size limit, refused before parsing; its vector is a normal record plus the field `pad_spaces: 9000`, the number of spaces a test inserts after the record's opening `{`, taking it past 8 KiB |
+| `record_over_8kib` | a record past the 8 KiB size limit, refused before parsing; its vector is a normal record plus the field `pad_spaces: 9000`, the number of spaces a test adds to the record to take it past 8 KiB; the size limit is checked before parsing |
 | `record_base64_trailing_bits` | a record header whose base64 carries non-zero trailing bits |
 | `record_header_empty` | a `header` field that is present but empty |
 
@@ -236,7 +236,7 @@ revoked-between-check-and-call start ends stopped
 with one `sandbox_grant_missing` warning — the grant must carry the `start`
 action for a start and the `stop` action for a stop, so the owner grants the
 app identity both actions to let a record start and stop the agent. The provider accepts the attestor's app identity as an
-admin of `/stop`. A refused stop, the heartbeat sweep and the provision deadline read the provider through one provider-view classifier and follow one table for what the row records and when a sandbox is stopped: `attestor/docs/sandbox-lifecycle.md` in the attestor. A resume that never comes up ends Stopped with `resume_not_started`, so a plain start can try again; a container that does come up while the row is Submitted still reports.
+admin of `/stop`. A refused stop, the heartbeat sweep and the provision deadline read the provider through one provider-view classifier and follow one table for what the row records and when a sandbox is stopped: `attestor/docs/sandbox-lifecycle.md` in the attestor.
 Owner-signed requests and the v1 operator
 (`AgenticID.Operator.v1`) relay the owner's or the operator's envelope as
 before and never consult the grant. Every envelope the attestor signs with

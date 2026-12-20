@@ -1666,9 +1666,6 @@ pub(crate) mod tests {
         req.container_signature = Default::default();
         let error = call(&state, req).await.unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
-        // The authorized boot's own container was refused: the refusal is the
-        // row's warning, the row stays Submitted, and the provision deadline
-        // turns the refusal into its Failed outcome.
         let after = repo.get(seal).await.unwrap().unwrap();
         assert!(
             matches!(after.container_stage, StageStatus::Submitted { .. }),

@@ -147,7 +147,7 @@ SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一
 | `permission_null` | `permissions` 字符串数组里的 `null` |
 | `kind_lone_surrogate` | 单独的 \ud800 转义 |
 | `kind_invalid_utf8` | 不是 UTF-8 的字节，以 `raw_hex` 给出 |
-| `record_over_8kib` | 解析前先过 8 KiB 尺寸上限的记录；它的向量是一条普通记录加上 `pad_spaces: 9000` 字段：测试在记录开头的 `{` 之后插入的空格数，使其超过 8 KiB |
+| `record_over_8kib` | 解析前先过 8 KiB 尺寸上限的记录；它的向量是一条普通记录加上 `pad_spaces: 9000` 字段：测试向记录添加的使其超过 8 KiB 的空格数；尺寸上限在解析之前检查 |
 | `record_base64_trailing_bits` | base64 带非零尾位的记录头 |
 | `record_header_empty` | 出现却为空的 `header` 字段 |
 
@@ -205,7 +205,7 @@ envelope 的 `action` 为 `POST:/api/grants`，`body_sha256` 是该请求体字�
 `start` 动作，停止需要 `stop` 动作，因此属主要想通过记录启停，就需要给 app 身份同时授予这两个动作（若属主在 API 检查之后、worker 调用之前撤销
 授权，启动会以停止告终，发出一条 `sandbox_grant_missing` 警告）。
 provider 接受 attestor 的 app 身份作为 `/stop` 的管理员。
-被拒绝的停止、心跳清扫与供应截止期用同一个 provider 视图分类器读取 provider，并遵循同一张表来决定何时停止沙箱、由数据库行记录什么：attestor 中的 `attestor/docs/sandbox-lifecycle.md`。始终没有启动起来的恢复以 Stopped `resume_not_started` 收场，因此普通的启动可以再试；行仍为 Submitted 时启动起来的容器照样能上报。属主签名与 v1 操作者
+被拒绝的停止、心跳清扫与供应截止期用同一个 provider 视图分类器读取 provider，并遵循同一张表来决定何时停止沙箱、由数据库行记录什么：attestor 中的 `attestor/docs/sandbox-lifecycle.md`。属主签名与 v1 操作者
 （`AgenticID.Operator.v1`）的请求不受影响：与从前一样转发各自的
 envelope，从不查询这项授权。attestor 以自身 app 身份签名的每个调用——
 记录授权的启动与停止、管理删除及其他一切 `HttpSandbox`
