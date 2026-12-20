@@ -178,12 +178,14 @@ where
 }
 
 /// One pass over the stale running deployments. `healthz_ok` probes the
-/// agent's `/healthz` in the given sandbox.
+/// agent's `/healthz` in the given sandbox. `slow_start` carries, per
+/// sandbox, the first time a pass saw it in a start state.
 pub async fn reconcile_stale_runners<H, F>(
     deployments: &dyn DeploymentRepo,
     sandbox: &dyn SandboxClient,
     events: &dyn EventBus,
     reports: &mut ReportPath,
+    slow_start: &mut std::collections::HashMap<String, DateTime<Utc>>,
     healthz_ok: H,
     now: DateTime<Utc>,
 ) where
@@ -203,13 +205,13 @@ pub async fn reconcile_stale_runners<H, F>(
             return;
         }
     };
+    slow_start.retain(|k, _| candidates.iter().any(|c| c.sandbox_id.as_deref() == Some(k)));
 
     let mut held = 0usize;
     for StaleRunner {
         seal_id,
         sandbox_id,
         can_report,
-        last_heartbeat,
     } in candidates
     {
         let Some(sb) = sandbox_id.filter(|s| !s.is_empty()) else {
@@ -262,7 +264,9 @@ pub async fn reconcile_stale_runners<H, F>(
                                             | "building_snapshot" | "pending",
                                             _,
                                         ) => {
-                                            if now - last_heartbeat
+                                            let first_seen =
+                                                *slow_start.entry(sb.clone()).or_insert(now);
+                                            if now - first_seen
                                                 >= Duration::seconds(SLOW_START_GIVEUP_SECS)
                                             {
                                                 tracing::warn!(
@@ -323,6 +327,13 @@ pub async fn reconcile_stale_runners<H, F>(
                 }
             }
         };
+
+        match &act {
+            Act::Starting | Act::SlowStart(_) | Act::Hold => {}
+            Act::Skip | Act::Stop(..) | Act::Fail(..) | Act::Unknown(_) | Act::Unreported => {
+                slow_start.remove(&sb);
+            }
+        }
 
         // A lifecycle job (a reset onto a new sandbox, a resume) may have
         // moved this row on while the sandbox was being inspected. The
@@ -494,6 +505,7 @@ mod tests {
         events: InMemoryEventBus,
         source: Arc<StaticStatementSource>,
         reports: ReportPath,
+        slow_start: std::collections::HashMap<String, DateTime<Utc>>,
         healthz_calls: AtomicU64,
     }
 
@@ -529,6 +541,7 @@ mod tests {
                 events: InMemoryEventBus::new(),
                 source,
                 reports,
+                slow_start: std::collections::HashMap::new(),
                 healthz_calls: AtomicU64::new(0),
             }
         }
@@ -553,6 +566,7 @@ mod tests {
         /// runs when the probe is sent.
         async fn sweep(&mut self, now: DateTime<Utc>, healthy: bool, during_probe: impl Fn(&Self)) {
             let mut reports = std::mem::replace(&mut self.reports, ReportPath::unpinned());
+            let mut slow_start = std::mem::take(&mut self.slow_start);
             let world = &*self;
             let healthz = |_sb: String| {
                 world.healthz_calls.fetch_add(1, Ordering::SeqCst);
@@ -564,11 +578,13 @@ mod tests {
                 &world.sandbox,
                 &world.events,
                 &mut reports,
+                &mut slow_start,
                 healthz,
                 now,
             )
             .await;
             self.reports = reports;
+            self.slow_start = slow_start;
         }
 
         fn stage(&self) -> StageStatus {
@@ -883,12 +899,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_slow_start_is_measured_from_the_first_pass_that_sees_it() {
+        let now = Utc::now();
+        let mut w = World::with_heartbeat_age(now, Duration::minutes(20), true);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "starting", None);
+        w.sweep(now, false, quiet).await;
+        assert!(w.untouched(), "{:?}", w.stage());
+        w.sweep(now + Duration::minutes(11), false, quiet).await;
+        assert!(
+            w.untouched(),
+            "a heartbeat 31 minutes old does not stop a start state first seen 11 minutes ago: {:?}",
+            w.stage()
+        );
+        w.sweep(now + Duration::minutes(31), false, quiet).await;
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "the provider never finished starting it");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn leaving_the_start_states_restarts_the_limit() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "starting", None);
+        w.sweep(now, false, quiet).await;
+        assert!(w.untouched(), "{:?}", w.stage());
+        set_state(&w, "started", None);
+        w.sweep(now + Duration::minutes(5), true, quiet).await;
+        assert!(w.untouched(), "{:?}", w.stage());
+        set_state(&w, "starting", None);
+        w.sweep(now + Duration::minutes(40), false, quiet).await;
+        assert!(
+            w.untouched(),
+            "the limit restarted when the sandbox left the start states: {:?}",
+            w.stage()
+        );
+        w.sweep(now + Duration::minutes(71), false, quiet).await;
+        assert!(
+            matches!(w.stage(), StageStatus::Stopped { .. }),
+            "{:?}",
+            w.stage()
+        );
+        assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn a_start_state_with_no_desired_state_for_half_an_hour_is_stopped() {
         let now = Utc::now();
         let mut w = World::with_heartbeat_age(now, Duration::minutes(35), true);
         w.reports.check(now - Duration::minutes(35)).await;
         set_state(&w, "starting", None);
         w.sweep(now, false, quiet).await;
+        assert!(w.untouched(), "{:?}", w.stage());
+        w.sweep(now + Duration::minutes(31), false, quiet).await;
         match w.stage() {
             StageStatus::Stopped { reason, .. } => {
                 assert_eq!(reason, "the provider never finished starting it");

@@ -3092,7 +3092,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                         seal_id,
                         sandbox_id: d.sandbox_id.clone(),
                         can_report: d.container_record.is_some(),
-                        last_heartbeat: heartbeat,
                     });
                 }
             }

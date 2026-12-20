@@ -282,6 +282,7 @@ async fn main() -> anyhow::Result<()> {
             ),
             _ => sweep::ReportPath::unpinned(),
         };
+        let mut slow_start = std::collections::HashMap::new();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -364,6 +365,7 @@ async fn main() -> anyhow::Result<()> {
                     sandbox.as_ref(),
                     events.as_ref(),
                     &mut reports,
+                    &mut slow_start,
                     healthz_ok,
                     now,
                 )

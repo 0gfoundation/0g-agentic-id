@@ -893,7 +893,6 @@ pub struct StaleRunner {
     /// ownership change revoked the container: such a heartbeat is stale
     /// whether or not the agent is alive.
     pub can_report: bool,
-    pub last_heartbeat: chrono::DateTime<chrono::Utc>,
 }
 
 // ── Idempotency ─────────────────────────────────────────────────────────

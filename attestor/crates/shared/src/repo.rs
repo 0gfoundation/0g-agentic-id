@@ -1795,7 +1795,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         // provision (the schema clears records from earlier releases).
         let cutoff = now - chrono::Duration::seconds(threshold_secs);
         let rows = sqlx::query(
-            "SELECT seal_id, sandbox_id, last_heartbeat, container_pubkey IS NOT NULL AS can_report
+            "SELECT seal_id, sandbox_id, container_pubkey IS NOT NULL AS can_report
              FROM deployments
              WHERE last_heartbeat IS NOT NULL
                AND last_heartbeat < $1
@@ -1811,7 +1811,6 @@ impl DeploymentRepo for PostgresDeploymentRepo {
                 seal_id: B256::from_slice(bytes),
                 sandbox_id: row.try_get("sandbox_id")?,
                 can_report: row.try_get("can_report")?,
-                last_heartbeat: row.try_get("last_heartbeat")?,
             });
         }
         Ok(out)
