@@ -8230,6 +8230,7 @@ mod tests {
         }
     }
 
+    #[tokio::test]
     async fn sandbox_stop_proceeds_when_confirmed() {
         let t = make_test_ctx();
         let seal = dummy_seal();

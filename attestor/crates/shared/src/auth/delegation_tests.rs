@@ -577,6 +577,16 @@ fn every_vector_name_appears_in_both_docs() {
             names.push(entry["name"].as_str().expect("named vector"));
         }
     }
+    for name in &names {
+        assert!(
+            whole_name_in_doc(&en, name),
+            "delegations.md is missing `{name}`"
+        );
+        assert!(
+            whole_name_in_doc(&zh, name),
+            "delegations.zh.md is missing `{name}`"
+        );
+    }
     for route in v["wire"]["routes"].as_array().expect("wire routes") {
         let name = route["name"].as_str().expect("named wire route");
         assert!(
