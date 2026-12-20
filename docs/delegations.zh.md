@@ -82,41 +82,93 @@ SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一
 ## 测试向量
 
 [`delegation-vectors.json`](./delegation-vectors.json) 保存固定签名的记录、请求与
-上述每条规则的预期结果（含两种类型的允许用例），以及一份
-`malformed_records` 列表共十九条（无 `0x` 的 agent id、无 `0x` 的 owner、未知字段、负的
-`expires_at`、超出安全整数上界的时间戳、65 个 agent、重复列出同一
-agent、缺少 `agents` 键、`agents` 键重复、`expires_at` 写成 `1766369800.0`、
-`1.7663698e9` 或 `-0`、`issued_at` 写成 `-0`；`record_as_array`——整条记录写成
-JSON 数组；`permission_null`——`permissions` 字符串数组里的 `null`；
-`kind_lone_surrogate`——单独的 `\ud800` 转义；`kind_invalid_utf8`——不是
-UTF-8 的字节，以 `raw_hex` 给出；`record_over_8kib`——解析前先过 8 KiB
-尺寸上限的记录，`pad_spaces` 把普通记录撑过上限；`record_base64_trailing_bits`——
-base64 带非零尾位的记录头），三端的解析器都必须拒绝：
-记录中的数字是纯十进制整数，任何其他写法都是 `malformed_record`；怪异的字符串
-（字符串数组里的 `null`、单独的代理项转义、非 UTF-8 字节）在三端一律答复
-`malformed_record`。记录是 JSON 对象：首个非空白字节不是 `{` 的任何顶层值
-（数组、字符串、数字、BOM）在 serde 之前就被拒绝，而检查跳过的空白仅限 JSON
-空白（空格、制表符、LF、CR）——对象前的换页符由检查本身拒绝
-（`signed_object_formfeed`），serde 与签名 socket 也同样拒绝。记录解码后至多 8 KiB，先于
-解析拒绝。`X-Delegation-Record` 头是规范的标准 base64：非零尾位或缺填充都是
-`malformed_record`，出现却为空的头同样一律 `malformed_record`
-（`record_header_empty`），在读它的每条路由上如此。错误的
-EIP-55 大小写校验不在其中：大小写混合但校验不符的地址被接受，只检查
-20 字节。解析器在任何路由上都拒绝列出多于 64 个
-agent 或重复列出同一 agent 的记录，答复 `malformed_record`。查重复键时解析器跳过
-字符串内容（含转义），因此含括号或冒号的权限字符串不会读成重复键
-（`permissions_with_brackets_in_strings` 答复 `unknown_permission`）。
-`signature_refusals` 一节固定签名解析器：恢复字节是 27、28、0 或 1，其他一律
-`malformed_record`（`signature_recovery_byte_37`）；`s` 超过 `n/2` 的签名是
-`not_owner_signed`，k256 的判定（`signature_high_s`，即 n−s 孪生签名并把恢复
-字节翻转）。`signed_objects` 一节把对象规则固定到每一条签名的规范消息，不止
+上述每条规则的预期结果（含两种类型的允许用例）。文件的每一节、每个条目都在下面
+点名并描述。
+
+`cases` 一节固定规则校验：每个条目是一条固定记录、一个固定请求，以及它必须
+给出的答复。
+
+| 名称 | 答复 | 固定什么 |
+|---|---|---|
+| `allow_session_all_agents` | allow | `agents` 列表为空的 session 授权所有 agent |
+| `allow_session_listed_agent` | allow | 只授权它列出的那一个 agent 的 session |
+| `allow_operator_no_expiry` | allow | operator 记录不需要 `expires_at` |
+| `wrong_signer_not_owner_signed` | `not_owner_signed` | 记录不是由其 owner 签署 |
+| `owner_not_live_owner` | `owner_not_live_owner` | 记录的 owner 不是链上的现 owner |
+| `agent_out_of_scope` | `agent_out_of_scope` | 请求的 agent 不在记录的列表里 |
+| `empty_agents_operator` | `empty_agents_operator` | operator 记录必须至少列一个 agent |
+| `missing_permission` | `missing_permission` | 请求的权限不在记录里 |
+| `expired` | `expired` | `expires_at` 已经过去 |
+| `revoked` | `revoked` | 记录出现在撤销列表里 |
+| `session_beyond_seven_days` | `session_expires_beyond_seven_days` | session 不得超过七天 |
+| `session_without_expiry` | `session_expires_beyond_seven_days` | session 记录必须带 `expires_at` |
+| `holder_is_agent_seal` | `holder_is_agent_seal` | 记录的 holder 不得是 agent seal 地址 |
+| `unknown_permission_in_record` | `unknown_permission` | 记录列出了共享表之外的权限 |
+| `unknown_permission_requested` | `unknown_permission` | 请求列出了共享表之外的权限 |
+| `unknown_kind` | `unknown_kind` | `kind` 既不是 `session` 也不是 `operator` |
+| `signer_not_holder` | `signer_not_holder` | 请求的签名者不是记录的 holder |
+| `session_outside_preset` | `unknown_permission` | session 的权限集必须落在预设之内 |
+| `allow_session_subset_preset` | allow | session 可以只取预设的一个子集 |
+| `session_issued_in_future` | `issued_in_future` | session 的签发时间超前于时钟太多 |
+| `operator_issued_in_future` | `issued_in_future` | operator 的同一上界 |
+| `allow_session_issued_at_skew` | allow | 少量时钟偏差仍在未来界之内 |
+| `allow_operator_full_set` | allow | operator 可以持有完整预设 |
+| `operator_lists_credentials` | `outside_operator_set` | `credentials` 不是 operator 权限 |
+| `operator_lists_credentials_before_future_check` | `outside_operator_set` | 权限检查先于未来签发检查 |
+| `session_issued_before_owner` | `issued_before_owner` | session 的签发早于 owner 取得所有权 |
+| `operator_issued_before_owner` | `issued_before_owner` | operator 的同一条规则 |
+| `allow_issued_at_owner_since` | allow | `issued_at` 恰好等于所有权边界时间被允许 |
+| `owner_not_live_owner_before_issued_before_owner` | `owner_not_live_owner` | 现 owner 检查先于签发过早检查 |
+| `permissions_with_brackets_in_strings` | `unknown_permission` | 含括号或冒号的权限字符串不会读成重复键 |
+| `allow_wrong_eip55_checksum_owner` | allow | 只检查 20 字节，不检查 EIP-55 校验 |
+
+错误的 EIP-55 校验被接受：只检查 20 字节。
+
+`malformed_records` 一节固定记录解析器：每个条目都是三端解析器必须答复
+`malformed_record` 的字节。记录中的数字是纯十进制整数，任何其他写法一律
+`malformed_record`。
+
+| 名称 | 固定什么 |
+|---|---|
+| `agent_id_without_0x` | 无 `0x` 前缀的 agent id |
+| `owner_without_0x` | 无 `0x` 前缀的 owner |
+| `unknown_field` | 已知字段集合之外的字段 |
+| `negative_expires_at` | 负的 `expires_at` |
+| `timestamps_beyond_the_safe_integer_bound` | 超出安全整数上界的时间戳 |
+| `sixty_five_agents` | 超过 64 个上限的 agent 数 |
+| `agent_listed_twice` | 重复列出同一 agent |
+| `agents_key_missing` | 缺少 `agents` 键 |
+| `agents_key_repeated` | `agents` 键重复 |
+| `expires_at_decimal` | `expires_at` 写成 `1766369800.0` |
+| `expires_at_exponent` | `expires_at` 写成 `1.7663698e9` |
+| `expires_at_negative_zero` | `expires_at` 写成 `-0` |
+| `issued_at_negative_zero` | `issued_at` 写成 `-0` |
+| `record_as_array` | 整条记录写成 JSON 数组 |
+| `permission_null` | `permissions` 字符串数组里的 `null` |
+| `kind_lone_surrogate` | 单独的 \ud800 转义 |
+| `kind_invalid_utf8` | 不是 UTF-8 的字节，以 `raw_hex` 给出 |
+| `record_over_8kib` | 解析前先过 8 KiB 尺寸上限的记录 |
+| `pad_spaces` | 八个空格把普通记录撑过尺寸上限 |
+| `record_base64_trailing_bits` | base64 带非零尾位的记录头 |
+| `record_header_empty` | 出现却为空的 `header` 字段 |
+
+记录是 JSON 对象：首个非空白字节不是 `{` 的任何顶层值（数组、字符串、数字、
+BOM）在 serde 之前就被拒绝。记录解码后至多 8 KiB，先于解析拒绝。
+`X-Delegation-Record` 头是规范的标准 base64：非零尾位或缺填充都是
+`malformed_record`，出现却为空的头同样一律 `malformed_record`，在读它的每条
+路由上如此。`signature_refusals` 一节固定签名解析器：恢复字节是 27、28、0 或 1，
+其他一律 `malformed_record`（`signature_recovery_byte_37`）；`s` 超过 `n/2` 的
+签名是 `not_owner_signed`，k256 的判定（`signature_high_s`，即 n−s 孪生签名并把
+恢复字节翻转）。`signed_objects` 一节把对象规则固定到每一条签名的规范消息，不止
 记录（`envelope_as_array`：写成 JSON 数组的生命周期 envelope 规范消息在 serde
-之前就被拒绝——签名的规范消息永远是 JSON 对象）。attestor、sealed 与 SDK 的测试都
-加载它，三边的编码与校验因此不会漂移。签名的私钥不写入文件：每个密钥都是其角色
-标签的 keccak256，签名可确定性重生成。`signed_objects` 的每个条目在 `expect`
-里记 attestor 的判定，并在 `sign_socket` 里记签名 socket 自己的回答：socket
-从不为非对象字节签名，一律 403 `reserved`，请求 socket 的组件也因此知道自己的
-protocol。
+之前就被拒绝；`signed_object_formfeed`：首字节检查跳过的空白仅限 JSON 空白
+——空格、制表符、LF、CR——对象前的换页符由检查本身拒绝，serde 与签名 socket
+也同样拒绝）。它的每个条目在 `expect` 里记 attestor 的判定，并在 `sign_socket`
+里记签名 socket 自己的回答：socket 从不为非对象字节签名，一律 403 `reserved`，
+请求 socket 的组件也因此知道自己的 protocol。
+
+attestor、sealed 与 SDK 的测试都加载它，三边的编码与校验因此不会漂移。签名的
+私钥不写入文件：每个密钥都是其角色标签的 keccak256，签名可确定性重生成。
 
 同一文件的 `wire` 一节固定 attestor 的授权端点：对 `GET /delegations`、属主签名
 与持有者签名的 `POST /delegations/revoke`、`POST /delegations/revoke-all`、

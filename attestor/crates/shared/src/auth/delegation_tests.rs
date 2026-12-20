@@ -11,6 +11,14 @@ const TABLE_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../docs/delegation-permissions.json"
 );
+const EN_DOC_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../docs/delegations.md"
+);
+const ZH_DOC_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../docs/delegations.zh.md"
+);
 
 fn vectors() -> Value {
     serde_json::from_str(&std::fs::read_to_string(VECTORS_PATH).expect("shared vectors"))
@@ -556,4 +564,22 @@ fn recreate_and_retry_are_not_permission_names() {
         "unknown_permission",
         "provisioning is never delegated: {refusal}"
     );
+}
+
+#[test]
+fn every_vector_name_appears_in_both_docs() {
+    let v = vectors();
+    let en = std::fs::read_to_string(EN_DOC_PATH).expect("english doc");
+    let zh = std::fs::read_to_string(ZH_DOC_PATH).expect("chinese doc");
+    let mut names: Vec<&str> = Vec::new();
+    for key in ["cases", "malformed_records", "signature_refusals", "signed_objects"] {
+        for entry in v[key].as_array().expect("vector list") {
+            names.push(entry["name"].as_str().expect("named vector"));
+        }
+    }
+    assert!(!names.is_empty());
+    for name in names {
+        assert!(en.contains(name), "delegations.md is missing {name}");
+        assert!(zh.contains(name), "delegations.zh.md is missing {name}");
+    }
 }
