@@ -4831,3 +4831,212 @@ mod operator_storage_tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod r18_postgres_tests {
+    use super::*;
+
+    fn test_database_url() -> String {
+        let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
+        format!(
+            "{}{}application_name=agentdna_{}",
+            url,
+            if url.contains('?') { '&' } else { '?' },
+            hex::encode(rand::random::<[u8; 8]>())
+        )
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_set_provision_deadline_if_extends_only_a_matching_row() {
+        let pool = connect(&test_database_url()).await.unwrap();
+        let repo = PostgresDeploymentRepo::new(pool.clone());
+        let now = Utc::now();
+        let submitted = serde_json::to_value(StageStatus::Submitted {
+            tx_hash: None,
+            at: now,
+        })
+        .unwrap();
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        let deadline = now + chrono::Duration::minutes(10);
+        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,storage_stage,mint_stage,container_stage,provision_deadline,provision_timeout_reason) VALUES($1,$2,$2,$3,$3,$3,$4,$5)")
+            .bind(seal.as_slice())
+            .bind(Address::ZERO.as_slice())
+            .bind(&submitted)
+            .bind(deadline)
+            .bind("resume_not_started")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let later = deadline + chrono::Duration::minutes(5);
+        assert!(repo
+            .set_provision_deadline_if(seal, deadline, Some("resume_not_started".into()), later)
+            .await
+            .unwrap());
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert_eq!(
+            d.provision_deadline.map(|t| t.timestamp_micros()),
+            Some(later.timestamp_micros())
+        );
+        assert_eq!(d.provision_timeout_reason.as_deref(), Some("resume_not_started"));
+        assert!(!repo
+            .set_provision_deadline_if(seal, deadline, Some("resume_not_started".into()), later)
+            .await
+            .unwrap());
+        assert!(!repo
+            .set_provision_deadline_if(seal, later, Some("other".into()), later)
+            .await
+            .unwrap());
+        sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_set_container_warning_writes_only_a_changed_sentence() {
+        let pool = connect(&test_database_url()).await.unwrap();
+        let repo = PostgresDeploymentRepo::new(pool.clone());
+        let now = Utc::now();
+        let confirmed = serde_json::to_value(StageStatus::Confirmed { at: now }).unwrap();
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,storage_stage,mint_stage,container_stage) VALUES($1,$2,$2,$3,$3,$3)")
+            .bind(seal.as_slice())
+            .bind(Address::ZERO.as_slice())
+            .bind(&confirmed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(repo.set_container_warning(seal, "one sentence".into(), now).await.unwrap());
+        assert!(!repo.set_container_warning(seal, "one sentence".into(), now).await.unwrap());
+        assert!(repo.set_container_warning(seal, "another sentence".into(), now).await.unwrap());
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert_eq!(d.container_status.and_then(|cs| cs.reason), Some("another sentence".into()));
+        sqlx::query("UPDATE deployments SET container_status=jsonb_build_object('level','warning','at',to_jsonb($2)) WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(
+            repo.set_container_warning(seal, "written over an absent reason".into(), now)
+                .await
+                .unwrap(),
+            "a NULL reason compares IS DISTINCT FROM a new sentence"
+        );
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert_eq!(
+            d.container_status.and_then(|cs| cs.reason),
+            Some("written over an absent reason".into())
+        );
+        sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_clear_start_seen_at_clears_the_mark() {
+        let pool = connect(&test_database_url()).await.unwrap();
+        let repo = PostgresDeploymentRepo::new(pool.clone());
+        let now = Utc::now();
+        let confirmed = serde_json::to_value(StageStatus::Confirmed { at: now }).unwrap();
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,storage_stage,mint_stage,container_stage,start_seen_at) VALUES($1,$2,$2,$3,$3,$3,$4)")
+            .bind(seal.as_slice())
+            .bind(Address::ZERO.as_slice())
+            .bind(&confirmed)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        repo.clear_start_seen_at(seal).await.unwrap();
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert_eq!(d.start_seen_at, None);
+        sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_provision_refusal_is_written_once_and_cleared_by_every_deadline_write() {
+        let pool = connect(&test_database_url()).await.unwrap();
+        let repo = PostgresDeploymentRepo::new(pool.clone());
+        let now = Utc::now();
+        let confirmed = serde_json::to_value(StageStatus::Confirmed { at: now }).unwrap();
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,storage_stage,mint_stage,container_stage) VALUES($1,$2,$2,$3,$3,$3)")
+            .bind(seal.as_slice())
+            .bind(Address::ZERO.as_slice())
+            .bind(&confirmed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(repo
+            .record_provision_refusal(seal, "provision refused: bad image".into(), None)
+            .await
+            .unwrap());
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert_eq!(
+            d.last_provision_refusal.as_deref(),
+            Some("provision refused: bad image")
+        );
+        assert_eq!(
+            d.last_provision_error.as_deref(),
+            Some("provision refused: bad image")
+        );
+        repo.set_provision_deadline(seal, Some(now + chrono::Duration::minutes(5)), None)
+            .await
+            .unwrap();
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert_eq!(d.last_provision_refusal, None);
+        assert!(repo
+            .record_provision_refusal(seal, "provision refused: again".into(), None)
+            .await
+            .unwrap());
+        let submitted = serde_json::to_value(StageStatus::Submitted {
+            tx_hash: None,
+            at: now,
+        })
+        .unwrap();
+        sqlx::query("UPDATE deployments SET container_stage=$2,provision_deadline=$3 WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .bind(&submitted)
+            .bind(now - chrono::Duration::minutes(1))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE deployments SET container_stage=$2,sandbox_id='sb-x' WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .bind(&submitted)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(repo
+            .set_provision_stage_if(
+                seal,
+                "sb-x",
+                now,
+                StageStatus::Failed {
+                    at: now,
+                    reason: "provision timeout".into()
+                }
+            )
+            .await
+            .unwrap());
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert_eq!(d.last_provision_refusal, None);
+        sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}
