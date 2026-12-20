@@ -5143,6 +5143,55 @@ async fn postgres_provision_refusal_is_written_once_and_cleared_by_every_deadlin
 mod r19_postgres_tests {
     use super::*;
 
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_a_boot_bound_warning_writes_only_the_checked_boot_and_stage() {
+        let pool = connect(&test_database_url()).await.unwrap();
+        let repo = PostgresDeploymentRepo::new(pool.clone());
+        let now = Utc::now();
+        let confirmed = serde_json::to_value(StageStatus::Confirmed { at: now }).unwrap();
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,storage_stage,mint_stage,container_stage) VALUES($1,$2,$2,$3,$3,$3)")
+            .bind(seal.as_slice())
+            .bind(Address::ZERO.as_slice())
+            .bind(&confirmed)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let token = [7u8; 32];
+        sqlx::query("INSERT INTO container_status_bindings(seal_id,binding_hash,generation,enabled) VALUES($1,$2,1,TRUE)")
+            .bind(seal.as_slice())
+            .bind(token.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!repo
+            .set_container_warning_for_boot(seal, [8u8; 32], "confirmed", "a detail".into(), now)
+            .await
+            .unwrap());
+        assert!(!repo
+            .set_container_warning_for_boot(seal, token, "submitted", "a detail".into(), now)
+            .await
+            .unwrap());
+        assert!(repo
+            .set_container_warning_for_boot(seal, token, "confirmed", "a detail".into(), now)
+            .await
+            .unwrap());
+        assert!(!repo
+            .set_container_warning_for_boot(seal, token, "confirmed", "a detail".into(), now)
+            .await
+            .unwrap());
+        assert_eq!(
+            repo.get(seal).await.unwrap().unwrap().container_status.and_then(|cs| cs.reason),
+            Some("a detail".to_string())
+        );
+        sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
     fn test_database_url() -> String {
         let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
         format!(
