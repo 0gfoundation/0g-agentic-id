@@ -1569,9 +1569,13 @@ export class AgentApi {
   }
 
   async deploymentStages(sealId: Hash): Promise<DeploymentStages> {
+    return (await this.readStagesOnce(sealId)) ?? {};
+  }
+
+  private async readStagesOnce(sealId: Hash): Promise<DeploymentStages | null> {
     try {
       const res = await fetch(`${this.attestorBase()}/deployment/${sealId}`);
-      if (!res.ok) return {};
+      if (!res.ok) return null;
       const d = (await res.json()) as {
         storage_stage?: DeploymentStageRead;
         mint_stage?: DeploymentStageRead;
@@ -1583,7 +1587,16 @@ export class AgentApi {
         container: d.container_stage,
       };
     } catch {
-      return {};
+      return null;
+    }
+  }
+
+  async readStages(sealId: Hash): Promise<DeploymentStages> {
+    for (let attempt = 0; ; attempt++) {
+      const stages = await this.readStagesOnce(sealId);
+      if (stages !== null) return stages;
+      if (attempt >= 2) throw new Error("Can't read the agent's state right now — try again.");
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
     }
   }
 

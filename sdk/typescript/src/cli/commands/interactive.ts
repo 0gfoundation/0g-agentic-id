@@ -3207,19 +3207,30 @@ export interface LifecycleBaseline {
 /**
  * Read the row a lifecycle request is about to change. The attestor answers
  * `/reset` and `/start` with 202 before its worker touches the row, so the
- * wait compares against this. undefined when the row cannot be read; the wait
- * then takes the row as it finds it.
+ * wait compares against this. The read is tried three times, one second
+ * apart: when all three fail no request is sent, so an unreadable row cannot
+ * end a wait as an old failure that looks new.
  */
-export async function lifecycleBaseline(attestorUrl: string, sealId: `0x${string}`): Promise<LifecycleBaseline | undefined> {
-  try {
-    const d = (await (await fetch(`${attestorUrl}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) })).json()) as {
-      sandbox_id?: string; container_stage?: { state?: string; at?: string };
-    };
-    const at = Date.parse(d.container_stage?.at ?? '');
-    return { at: Number.isFinite(at) ? at : undefined, state: d.container_stage?.state, sandboxId: d.sandbox_id };
-  } catch {
-    return undefined;
+export async function lifecycleBaseline(attestorUrl: string, sealId: `0x${string}`): Promise<LifecycleBaseline> {
+  for (let attempt = 0; ; attempt++) {
+    const row = await readLifecycleRow(attestorUrl, sealId);
+    if (row) return row;
+    if (attempt >= 2) throw new Error("Can't read the agent's state right now — try again.");
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
   }
+}
+
+function readLifecycleRow(attestorUrl: string, sealId: `0x${string}`): Promise<LifecycleBaseline | null> {
+  return fetch(`${attestorUrl}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) })
+    .then(async (res) => {
+      if (!res.ok) return null;
+      const d = (await res.json()) as {
+        sandbox_id?: string; container_stage?: { state?: string; at?: string };
+      };
+      const at = Date.parse(d.container_stage?.at ?? '');
+      return { at: Number.isFinite(at) ? at : undefined, state: d.container_stage?.state, sandboxId: d.sandbox_id };
+    })
+    .catch(() => null);
 }
 
 /**
@@ -3331,7 +3342,7 @@ export async function pollRunning(
 }
 
 export async function retryMintRecovery(agent: AgentApi, sealId: `0x${string}`, opts?: ModelKeyLifecycleOpts): Promise<bigint> {
-  const before = await agent.deploymentStages(sealId);
+  const before = await agent.readStages(sealId);
   await agent.retry(sealId, opts);
   return await agent.waitForMint(sealId, { before });
 }
