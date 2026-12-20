@@ -67,7 +67,10 @@ when it gives one: a deleted sandbox marks the agent failed, an `error`
 sandbox marks it failed and deletes the sandbox, and any other state that is
 not running marks it stopped, so the owner can resume it. A started sandbox,
 or one the provider cannot report, is decided by the agent's `/healthz`:
-unreachable marks the agent failed and deletes the sandbox. That verdict
+unreachable marks the agent failed and the sweep stops its sandbox — never
+deleted, so its billing ends while its disk is kept. A sandbox the provider
+keeps in a start state with no desired state is stopped the same way after
+half an hour of stale heartbeat, its row Stopped. That verdict
 rests on the stale heartbeat, so it applies only to a container that could
 have reported. A container whose first provision did not run under 0.4
 cannot: the attestor refuses its reports. For such a container only the

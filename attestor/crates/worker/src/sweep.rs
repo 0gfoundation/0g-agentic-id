@@ -7,9 +7,6 @@
 //!   - `error`: Failed and reaped (admin_delete);
 //!   - any other state that is not running (stopped, archived, ...): Stopped,
 //!     never reaped, so the owner can resume it;
-//!   - `started`/`starting`, or the lookup failed: the agent's `/healthz` is
-//!     probed; unreachable means Failed and the sweep stops it; a start state
-//!     stale for half an hour with no desired state is Stopped and stopped.
 //!
 //! The last case rests on the stale heartbeat, which means something only
 //! while the container could report:

@@ -54,7 +54,9 @@ sweep 还会把容器已经 15 min 没有发 `/status` 的 running deployment �
 对账。provider 给出答复时以它为准：sandbox 已删除则把 agent 标为 failed；sandbox 处于
 `error` 则标为 failed 并删除 sandbox；其他非运行状态标为 stopped，owner 可以 resume。
 sandbox 处于 started，或 provider 查不到它的状态时，由 agent 的 `/healthz` 决定：
-不可达就把 agent 标为 failed 并删除 sandbox。这个判断依赖心跳过期，所以只适用于本可以
+不可达就把 agent 标为 failed，并由 sweep 停掉它的 sandbox——绝不删除，计费就此结束、
+磁盘保留。provider 让 sandbox 一直停在起始状态且没有期望状态时，心跳过期满半小时同样
+停掉，行记为 Stopped。这个判断依赖心跳过期，所以只适用于本可以
 上报的容器。首次 provision 不是在 0.4 下完成的容器无法上报：attestor 拒绝它的上报。
 对这样的容器只看 provider 的答复；不会探测它，也不会因为不可达而删除它。0.4 容器只有在
 provider 提供有效的 attestor TLS 声明（sealed 用它 pin 这个 attestor）时才能上报。
