@@ -95,55 +95,103 @@ signed record goes through both halves.
 ## Test vectors
 
 [`delegation-vectors.json`](./delegation-vectors.json) holds the records with
-fixed signatures, requests and expected verdicts for every rule above (allowed
-cases for both kinds included), plus a `malformed_records` list with nineteen entries (agent id
-without `0x`, owner without `0x`, unknown field, negative `expires_at`,
-timestamps beyond the safe-integer bound, sixty-five agents, one agent
-listed twice, a missing `agents` key, a repeated `agents` key,
-`expires_at` spelled `1766369800.0`, `1.7663698e9` or `-0`, and
-`issued_at` spelled `-0`; `record_as_array` — the whole record as a JSON
-array; `permission_null` — a `null` inside the `permissions` string array;
-`kind_lone_surrogate` — a lone `\ud800` escape; `kind_invalid_utf8` — bytes
-that are not UTF-8, as `raw_hex`; `record_over_8kib` — a record past the
-8 KiB size limit, `pad_spaces` padding a normal record past the bound;
-`record_base64_trailing_bits` — a record header whose base64 carries
-non-zero trailing bits) that every language's parser must refuse: a
-record's numbers are plain decimal integers, so any other spelling is
-`malformed_record`, and odd strings answer `malformed_record` in all three
-components — a `null` inside a string array, a lone surrogate escape, and
-bytes that are not UTF-8. A record is a JSON object: any top-level value
-whose first non-space byte is not `{` (an array, a string, a number, a
-BOM) is refused before serde, and the whitespace the check skips is JSON
-whitespace only (space, tab, LF, CR) — a form feed before the object is
-refused by the check itself (`signed_object_formfeed`), as serde and the
-sign socket refuse it too. A record is at most 8 KiB decoded, refused
-before parsing. The `X-Delegation-Record` header is canonical standard
-base64: non-zero trailing bits or missing padding are `malformed_record`,
-and a header that is present but empty is `malformed_record` too
-(`record_header_empty`), on every route that reads it.
-A wrong EIP-55 checksum is not among them: a
-mixed-case address whose checksum does not match is accepted, because only
-its 20 bytes are checked. The parser refuses a
-record that lists more than 64 agents or lists one agent twice on every
-route, as `malformed_record`. When scanning for a repeated key the parser
-skips string contents, escapes included, so a permission string holding
-brackets or colons never reads as a duplicate key (`permissions_with_brackets_in_strings`
-answers `unknown_permission`). The `signature_refusals` section pins the
-signature parser: the recovery byte is 27, 28, 0 or 1 — anything else is
-`malformed_record` (`signature_recovery_byte_37`), and a signature whose
-`s` is above `n/2` is `not_owner_signed`, k256's verdict
-(`signature_high_s`, the n−s twin with the recovery byte flipped). The
-`signed_objects` section pins the object rule for every signed canonical
-message, not only records (`envelope_as_array`: a lifecycle envelope
-canonical written as a JSON array is refused before serde — a signed
-canonical is always a JSON object; each entry also records the attestor's
-verdict under `expect` and the sign socket's own answer under
-`sign_socket`: the socket never signs non-object bytes and answers 403
-`reserved`, so the component that asks the socket knows its wire too). The
-attestor's, sealed's and the SDK's
-tests all load it, so the three encodings and the three checks cannot drift.
-The signing keys are not in the file: each key is keccak256 of its role label,
-so the signatures can be regenerated deterministically.
+fixed signatures, requests and expected verdicts for every rule above, allowed
+cases for both kinds included. Every section and every entry of the file is
+named and described below.
+
+The `cases` section pins the rule check: each entry is one fixed record and
+one fixed request, with the verdict it must answer.
+
+| name | verdict | what it pins |
+|---|---|---|
+| `allow_session_all_agents` | allow | a session whose `agents` list is empty authorizes every agent |
+| `allow_session_listed_agent` | allow | a session authorizing exactly the one agent it lists |
+| `allow_operator_no_expiry` | allow | an operator record needs no `expires_at` |
+| `wrong_signer_not_owner_signed` | `not_owner_signed` | the record is not signed by its owner |
+| `owner_not_live_owner` | `owner_not_live_owner` | the record's owner is not the live on-chain owner |
+| `agent_out_of_scope` | `agent_out_of_scope` | the requested agent is not in the record's list |
+| `empty_agents_operator` | `empty_agents_operator` | an operator record must list at least one agent |
+| `missing_permission` | `missing_permission` | the request's permission is not in the record |
+| `expired` | `expired` | `expires_at` is in the past |
+| `revoked` | `revoked` | the record appears in the revoked list |
+| `session_beyond_seven_days` | `session_expires_beyond_seven_days` | a session may not outlast seven days |
+| `session_without_expiry` | `session_expires_beyond_seven_days` | a session record must carry `expires_at` |
+| `holder_is_agent_seal` | `holder_is_agent_seal` | a record's holder must not be the agent seal address |
+| `unknown_permission_in_record` | `unknown_permission` | the record names a permission outside the shared table |
+| `unknown_permission_requested` | `unknown_permission` | the request names a permission outside the shared table |
+| `unknown_kind` | `unknown_kind` | `kind` is neither `session` nor `operator` |
+| `signer_not_holder` | `signer_not_holder` | the request's signer is not the record's holder |
+| `session_outside_preset` | `unknown_permission` | a session's permission set must stay inside the preset |
+| `allow_session_subset_preset` | allow | a session may hold a subset of the preset |
+| `session_issued_in_future` | `issued_in_future` | a session issued too far ahead of the attestor's clock |
+| `operator_issued_in_future` | `issued_in_future` | the same bound for an operator record |
+| `allow_session_issued_at_skew` | allow | a small clock skew stays inside the future bound |
+| `allow_operator_full_set` | allow | an operator may hold the complete preset |
+| `operator_lists_credentials` | `outside_operator_set` | `credentials` is not an operator permission |
+| `operator_lists_credentials_before_future_check` | `outside_operator_set` | the permission check precedes the future-issued check |
+| `session_issued_before_owner` | `issued_before_owner` | a session issued before its owner took ownership |
+| `operator_issued_before_owner` | `issued_before_owner` | the same for an operator record |
+| `allow_issued_at_owner_since` | allow | `issued_at` exactly at the ownership boundary is allowed |
+| `owner_not_live_owner_before_issued_before_owner` | `owner_not_live_owner` | the live-owner check precedes the issued-before-owner check |
+| `permissions_with_brackets_in_strings` | `unknown_permission` | permission strings with brackets or colons never read as duplicate keys |
+| `allow_wrong_eip55_checksum_owner` | allow | only the 20 bytes are checked, not the EIP-55 checksum |
+
+A wrong EIP-55 checksum is accepted, because only its 20 bytes are checked.
+
+The `malformed_records` section pins the record parser: every entry is bytes
+each language's parser must refuse as `malformed_record`. A record's numbers
+are plain decimal integers, so any other spelling is `malformed_record`, and
+odd strings answer `malformed_record` in all three components.
+
+| name | what it pins |
+|---|---|
+| `agent_id_without_0x` | an agent id without the `0x` prefix |
+| `owner_without_0x` | an owner without the `0x` prefix |
+| `unknown_field` | a field outside the known set |
+| `negative_expires_at` | a negative `expires_at` |
+| `timestamps_beyond_the_safe_integer_bound` | timestamps past the safe-integer bound |
+| `sixty_five_agents` | more agents than the 64 limit |
+| `agent_listed_twice` | one agent listed twice |
+| `agents_key_missing` | the `agents` key missing |
+| `agents_key_repeated` | the `agents` key repeated |
+| `expires_at_decimal` | `expires_at` spelled `1766369800.0` |
+| `expires_at_exponent` | `expires_at` spelled `1.7663698e9` |
+| `expires_at_negative_zero` | `expires_at` spelled `-0` |
+| `issued_at_negative_zero` | `issued_at` spelled `-0` |
+| `record_as_array` | the whole record as a JSON array |
+| `permission_null` | a `null` inside the `permissions` string array |
+| `kind_lone_surrogate` | a lone `\ud800` escape |
+| `kind_invalid_utf8` | bytes that are not UTF-8, as `raw_hex` |
+| `record_over_8kib` | a record past the 8 KiB size limit, refused before parsing |
+| `pad_spaces` | eight spaces padding a normal record past the size limit |
+| `record_base64_trailing_bits` | a record header whose base64 carries non-zero trailing bits |
+| `record_header_empty` | a `header` field that is present but empty |
+
+A record is a JSON object: any top-level value whose first non-space byte is
+not `{` (an array, a string, a number, a BOM) is refused before serde. A
+record is at most 8 KiB decoded, refused before parsing. The
+`X-Delegation-Record` header is canonical standard base64: non-zero trailing
+bits or missing padding are `malformed_record`, and a header that is present
+but empty is `malformed_record` too, on every route that reads it. The
+`signature_refusals` section pins the signature parser: the recovery byte is
+27, 28, 0 or 1 — anything else is `malformed_record`
+(`signature_recovery_byte_37`), and a signature whose `s` is above `n/2` is
+`not_owner_signed`, k256's verdict (`signature_high_s`, the n−s twin with the
+recovery byte flipped). The `signed_objects` section pins the object rule for
+every signed canonical message, not only records (`envelope_as_array`: a
+lifecycle envelope canonical written as a JSON array is refused before serde;
+`signed_object_formfeed`: the whitespace a first-byte check skips is JSON
+whitespace only — space, tab, LF, CR — so a form feed before the object is
+refused by the check itself, as serde and the sign socket refuse it too). Each
+of its entries also records the attestor's verdict under `expect` and the sign
+socket's own answer under `sign_socket`: the socket never signs non-object
+bytes and answers 403 `reserved`, so the component that asks the socket knows
+its wire too.
+
+The attestor's, sealed's and the SDK's tests all load it, so the three
+encodings and the three checks cannot drift. The signing keys are not in the
+file: each key is keccak256 of its role label, so the signatures can be
+regenerated deterministically.
 
 The `wire` section of the same file pins the attestor's delegation endpoints:
 for `GET /delegations`, owner-signed and holder-signed `POST /delegations/revoke`,
