@@ -1187,18 +1187,22 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                         )
                     },
                 );
-                let reread = match sandbox_id.as_deref().filter(|s| !s.is_empty()) {
-                    None => None,
+                let (reread_info, view) = match sandbox_id.as_deref().filter(|s| !s.is_empty()) {
+                    None => (None, ProviderView::Unknown),
                     Some(sb) => match ctx.sandbox.get_sandbox(sb).await {
-                        Ok(info) => info,
-                        Err(_) => None,
-                    }
-                    .map(|info| {
-                        let view = ProviderView::of(&info.state, info.desired_state.as_deref());
-                        (info, view)
-                    }),
+                        Ok(None) => (None, ProviderView::Missing),
+                        Ok(Some(info)) => {
+                            let view = ProviderView::of(&info.state, info.desired_state.as_deref());
+                            (Some(info), view)
+                        }
+                        Err(_) => (None, ProviderView::Unknown),
+                    },
                 };
-                if let Some((info, view)) = &reread {
+                let sb = sandbox_id.clone();
+                if matches!(
+                    view,
+                    ProviderView::Down | ProviderView::Draining | ProviderView::Missing | ProviderView::Broken
+                ) {
                     let stop_reason = if principal.operator_version.is_some() {
                         "operator_stop"
                     } else {
@@ -1275,8 +1279,14 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                 error = %e,
                                 "sandbox.stop errored and the sandbox is broken; recording Failed"
                             );
-                            let stage_reason = format!("sandbox {}", info.state);
-                            if let Some(sb) = sandbox_id.as_deref().filter(|s| !s.is_empty()) {
+                            let stage_reason = format!(
+                                "sandbox {}",
+                                reread_info
+                                    .as_ref()
+                                    .map(|i| i.state.as_str())
+                                    .unwrap_or("error")
+                            );
+                            if let Some(sb) = sb.as_deref().filter(|s| !s.is_empty()) {
                                 if !ctx
                                     .deployments
                                     .set_container_stage_if(
@@ -1303,7 +1313,10 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                 .await?;
                             return Ok(());
                         }
-                        _ => {}
+                        ProviderView::Running
+                        | ProviderView::StartPending
+                        | ProviderView::StartStuck
+                        | ProviderView::Unknown => {}
                     }
                 }
                 tracing::warn!(
@@ -7188,6 +7201,7 @@ mod tests {
                 inner: sandbox.clone(),
                 answers: Mutex::new(vec![
                     second.clone(),
+                    RereadSandbox::info("started", None),
                     RereadSandbox::info("started", None),
                 ]),
             });
