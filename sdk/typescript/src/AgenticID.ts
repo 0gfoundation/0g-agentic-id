@@ -169,6 +169,13 @@ function containerStatusOf(raw: unknown): ContainerStatus | null {
 export type DeploymentStageRead = { state: string; at?: string; reason?: string };
 export type DeploymentStages = Partial<Record<'storage' | 'mint' | 'container', DeploymentStageRead>>;
 
+export class StagesUnreadableError extends Error {
+  readonly code = 'stages_unreadable';
+  constructor() {
+    super("Can't read the agent's state right now — try again.");
+  }
+}
+
 function freshFailedStage(stages: DeploymentStages, before: DeploymentStages): string | null {
   for (const name of ['storage', 'mint', 'container'] as const) {
     const s = stages[name];
@@ -1595,7 +1602,7 @@ export class AgentApi {
     for (let attempt = 0; ; attempt++) {
       const stages = await this.readStagesOnce(sealId);
       if (stages !== null) return stages;
-      if (attempt >= 2) throw new Error("Can't read the agent's state right now — try again.");
+      if (attempt >= 2) throw new StagesUnreadableError();
       await new Promise((resolve) => setTimeout(resolve, 1_000));
     }
   }
@@ -1631,7 +1638,7 @@ export class AgentApi {
     const timeoutMs = opts.timeoutMs ?? 180_000;
     const pollIntervalMs = opts.pollIntervalMs ?? 3_000;
     const deadline = Date.now() + timeoutMs;
-    const before = opts.before ?? await this.deploymentStages(sealId);
+    const before = opts.before ?? await this.readStages(sealId);
     for (;;) {
       let agentId = 0n;
       try {
@@ -1681,7 +1688,7 @@ export class AgentApi {
     const timeoutMs = opts.timeoutMs ?? 300_000;
     const pollIntervalMs = opts.pollIntervalMs ?? 5_000;
     const deadline = Date.now() + timeoutMs;
-    const before = opts.before ?? await this.deploymentStages(sealId);
+    const before = opts.before ?? await this.readStages(sealId);
     for (;;) {
       let row: Awaited<ReturnType<AgentApi['listDeployments']>>[number] | undefined;
       try {
