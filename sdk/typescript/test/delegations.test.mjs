@@ -114,7 +114,7 @@ test('malformed records are refused, not thrown from checkDelegation', async () 
 
 test('the shared malformed_records list is refused by the parser', () => {
   for (const m of VECTORS.malformed_records) {
-    if (m.header) {
+    if ('header' in m) {
       assert.throws(() => parseDelegationRecordB64(m.header), /malformed_record/, m.name);
       continue;
     }
