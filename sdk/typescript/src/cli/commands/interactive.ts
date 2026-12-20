@@ -5161,6 +5161,10 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           say(`recovered: agent ${agentId} minted under the same identity\n`);
           say(`it lands offline — bring it up with: reset ${agentId}\n`);
         } catch (e) {
+          if ((e as { code?: string }).code === 'stages_unreadable') {
+            say(`${(e as Error).message}\n`);
+            continue;
+          }
           const p = explainError(e);
           say(`error: still failing — ${p.message.replace(/^the deploy stopped before the mint: /, '')}\n`);
           say(`  → once the cause is fixed, \`retry ${label}\` again; \`status ${label}\` shows it in full\n`);
