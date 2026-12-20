@@ -532,9 +532,6 @@ pub struct Deployment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provision_timeout_reason: Option<String>,
 
-    /// The worker's clock for the 30-minute limit on StartStuck sandboxes:
-    /// written by the first pass of the heartbeat sweep or the provision
-    /// deadline that sees the view (`attestor/docs/sandbox-lifecycle.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_seen_at: Option<DateTime<Utc>>,
 

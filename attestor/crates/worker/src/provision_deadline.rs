@@ -1,9 +1,9 @@
-//! The provision deadline: the pass over Submitted rows whose container
-//! never reached `/provision`. One column of the table in
-//! `attestor/docs/sandbox-lifecycle.md`: the provider is read for every
-//! expired row, a sandbox the provider reports running or starting is
-//! stopped before its row is written, and every write carries the
-//! condition the pass read the row under.
+#![doc = "The provision deadline: the pass over Submitted rows whose container"]
+#![doc = "never reached `/provision`. One column of the table in"]
+#![doc = "`attestor/docs/sandbox-lifecycle.md`: the provider is read for every"]
+#![doc = "expired row, a sandbox the provider reports running or starting is"]
+#![doc = "stopped before its row is written, and every write carries the"]
+#![doc = "condition the pass read the row under."]
 
 use attestor_shared::traits::ExpiredProvision;
 use attestor_shared::{DeploymentRepo, EventBus, SandboxClient, StageStatus, WsEvent};

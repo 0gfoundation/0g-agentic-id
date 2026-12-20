@@ -636,11 +636,6 @@ pub trait DeploymentRepo: Send + Sync {
         data_hash: DataHash,
     ) -> anyhow::Result<()>;
 
-    /// Stamp the wall-clock deadline by which the container must
-    /// complete `/provision`, together with the reason the provision
-    /// deadline records when it fires (`resume_not_started` for a start
-    /// of an existing sandbox, `None` for a new deploy). Every deadline
-    /// write sets both values.
     async fn set_provision_deadline(
         &self,
         seal_id: SealId,
@@ -673,18 +668,11 @@ pub trait DeploymentRepo: Send + Sync {
         generation: Option<i64>,
     ) -> anyhow::Result<bool>;
 
-    /// A submitted row whose provision deadline has passed, for the
-    /// worker's provision-deadline pass, which reads the provider for
-    /// each and acts per the table in `attestor/docs/sandbox-lifecycle.md`.
     async fn expired_provision_candidates(
         &self,
         now: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<Vec<ExpiredProvision>>;
 
-    /// Record a deadline verdict while the row is still the one the
-    /// pass read: the same `sandbox_id`, still Submitted past its
-    /// deadline. Clears the spent deadline, its reason and the
-    /// StartStuck mark in the same write. Returns whether it landed.
     async fn set_provision_stage_if(
         &self,
         seal_id: SealId,
@@ -893,10 +881,6 @@ pub trait DeploymentRepo: Send + Sync {
         threshold_secs: i64,
     ) -> anyhow::Result<Vec<StaleRunner>>;
 
-    /// Set the row's StartStuck clock (`start_seen_at`) when `at` is given
-    /// and the row still maps to `sandbox_id`, keeping an earlier clock the
-    /// same pass or a failed stop already wrote. `None` clears it. Returns
-    /// whether the row was written.
     async fn set_start_seen_at(
         &self,
         _seal_id: SealId,
@@ -919,18 +903,13 @@ pub struct StaleRunner {    pub seal_id: SealId,
     /// ownership change revoked the container: such a heartbeat is stale
     /// whether or not the agent is alive.
     pub can_report: bool,
-    /// The row's 30-minute StartStuck clock (`start_seen_at`), if this pass
-    /// or an earlier one already saw the sandbox StartStuck.
     pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// A submitted deployment whose provision deadline has passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpiredProvision {
     pub seal_id: SealId,
     pub sandbox_id: Option<String>,
-    /// What a fired deadline records for a start of an existing sandbox
-    /// (`resume_not_started`); a new deploy arms it empty.
     pub timeout_reason: Option<String>,
     pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
 }

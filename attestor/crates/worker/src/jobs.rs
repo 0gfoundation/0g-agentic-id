@@ -656,15 +656,10 @@ fn warn_uncertified_create(seal_id: SealId, resp: &attestor_shared::SandboxCreat
     }
 }
 
-/// The provider's own report of a deployment's sandbox, the one classifier
-/// every path that gives up on a sandbox uses
-/// (`attestor/docs/sandbox-lifecycle.md`).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ProviderView {
     Running,
     StartPending,
-    /// A start state with no desired state: the only view with the
-    /// 30-minute start limit.
     StartStuck,
     Draining,
     Down,
@@ -8301,7 +8296,6 @@ mod tests {
         }
     }
 
-    // Confirmed (running) → legitimate stop request.
     async fn sandbox_stop_proceeds_when_confirmed() {
         let t = make_test_ctx();
         let seal = dummy_seal();
