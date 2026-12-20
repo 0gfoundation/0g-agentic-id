@@ -152,7 +152,9 @@ SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一
 | `record_header_empty` | 出现却为空的 `header` 字段 |
 
 记录是 JSON 对象：首个非空白字节不是 `{` 的任何顶层值（数组、字符串、数字、
-BOM）在 serde 之前就被拒绝。记录解码后至多 8 KiB，先于解析拒绝。
+BOM）在 serde 之前就被拒绝。记录解码后至多 8 KiB，先于解析拒绝。空格加在
+哪里由调用方决定——SDK 与 sealed 加在 JSON 之后，认证器插在 `{` 之后——因此
+`pad_spaces` 只给出数量，不给出位置。
 `X-Delegation-Record` 头是规范的标准 base64：非零尾位或缺填充都是
 `malformed_record`，出现却为空的头同样一律 `malformed_record`，在读它的每条
 路由上如此。`signature_refusals` 一节固定签名解析器：恢复字节是 27、28、0 或 1，

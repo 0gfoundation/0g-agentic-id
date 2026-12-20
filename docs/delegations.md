@@ -168,7 +168,10 @@ odd strings answer `malformed_record` in all three components.
 
 A record is a JSON object: any top-level value whose first non-space byte is
 not `{` (an array, a string, a number, a BOM) is refused before serde. A
-record is at most 8 KiB decoded, refused before parsing. The
+record is at most 8 KiB decoded, refused before parsing. Where the spaces go
+is the caller's business — the SDK and sealed append them after the JSON,
+the attestor inserts them after `{` — so `pad_spaces` names a count, not a
+placement. The
 `X-Delegation-Record` header is canonical standard base64: non-zero trailing
 bits or missing padding are `malformed_record`, and a header that is present
 but empty is `malformed_record` too, on every route that reads it. The
