@@ -1330,14 +1330,6 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         now: DateTime<Utc>,
         reason: String,
     ) -> anyhow::Result<Vec<SealId>> {
-        // Select-and-flip under one lock, so two worker processes cannot
-        // both act on the same row. The `container_stage->>'state'`
-        // probe matches the partial index in schema.sql so this scan
-        // stays cheap. The deadline is spent: clearing it keeps a later
-        // move back to Submitted (a recreate, before its own deadline is
-        // written) from matching this sweep again. A row whose resume
-        // left `provision_timeout_reason` records that instead of Failed,
-        // so a plain start can try again.
         let mut tx = deployment_tx(&self.pool).await?;
         let rows = sqlx::query(
             "SELECT seal_id, provision_timeout_reason

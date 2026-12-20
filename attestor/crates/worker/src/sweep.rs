@@ -916,6 +916,12 @@ mod tests {
         set_state(&w, "starting", None);
         w.sweep(now, false, quiet).await;
         assert!(w.untouched(), "{:?}", w.stage());
+        w.sweep(now + Duration::minutes(1), false, quiet).await;
+        assert!(
+            w.untouched(),
+            "a heartbeat 21 minutes old does not stop a start state first seen 1 minute ago: {:?}",
+            w.stage()
+        );
         w.sweep(now + Duration::minutes(11), false, quiet).await;
         assert!(
             w.untouched(),

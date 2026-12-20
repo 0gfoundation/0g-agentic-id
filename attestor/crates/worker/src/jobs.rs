@@ -1063,11 +1063,6 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             )
             .await?;
             let deployment = ctx.deployments.get(seal_id).await?;
-            // Double-click guard: a stop that already landed on the row and
-            // the sandbox is a noop. The row alone is not trusted: a stop can
-            // leave the row Stopped while the sandbox still runs, so the
-            // provider is asked first and a running sandbox is stopped
-            // whatever the row says.
             if let Some(d) = &deployment {
                 if matches!(d.container_stage, StageStatus::Stopped { .. })
                     && !matches!(
