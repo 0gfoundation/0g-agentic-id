@@ -67,6 +67,11 @@ UPDATE deployments SET container_pubkey = NULL
 -- NULL means "no deadline tracked" (legacy rows or no sandbox yet).
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS provision_deadline TIMESTAMPTZ;
 ALTER TABLE deployments ADD COLUMN IF NOT EXISTS provision_timeout_reason TEXT;
+-- The worker's clock for the 30-minute limit on StartStuck sandboxes: set
+-- by the first pass of the sweep or the deadline that sees the view,
+-- cleared when the view is anything else and on every owner start, stop,
+-- reset, transfer and new deploy.
+ALTER TABLE deployments ADD COLUMN IF NOT EXISTS start_seen_at TIMESTAMPTZ;
 -- A deadline is only live while the container stage is Submitted. Releases
 -- before 0.4 failed a timed-out or refused boot without clearing it; such a
 -- leftover would fail the next boot of that agent while its sandbox is still

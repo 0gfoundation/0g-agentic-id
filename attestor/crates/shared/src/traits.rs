@@ -885,6 +885,19 @@ pub trait DeploymentRepo: Send + Sync {
         now: chrono::DateTime<chrono::Utc>,
         threshold_secs: i64,
     ) -> anyhow::Result<Vec<StaleRunner>>;
+
+    /// Set the row's StartStuck clock (`start_seen_at`) when `at` is given
+    /// and the row still maps to `sandbox_id`, keeping an earlier clock the
+    /// same pass or a failed stop already wrote. `None` clears it. Returns
+    /// whether the row was written.
+    async fn set_start_seen_at(
+        &self,
+        _seal_id: SealId,
+        _sandbox_id: &str,
+        _at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("start limit marks are not implemented")
+    }
 }
 
 /// A running deployment whose last heartbeat is older than the staleness
@@ -900,6 +913,9 @@ pub struct StaleRunner {
     /// ownership change revoked the container: such a heartbeat is stale
     /// whether or not the agent is alive.
     pub can_report: bool,
+    /// The row's 30-minute StartStuck clock (`start_seen_at`), if this pass
+    /// or an earlier one already saw the sandbox StartStuck.
+    pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 // ── Idempotency ─────────────────────────────────────────────────────────

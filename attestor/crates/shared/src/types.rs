@@ -532,6 +532,12 @@ pub struct Deployment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provision_timeout_reason: Option<String>,
 
+    /// The worker's clock for the 30-minute limit on StartStuck sandboxes:
+    /// written by the first pass of the heartbeat sweep or the provision
+    /// deadline that sees the view (`attestor/docs/sandbox-lifecycle.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_seen_at: Option<DateTime<Utc>>,
+
     /// Last `/provision` validation error (image_hash rejected, signer
     /// mismatch, stale attestation, etc.) — surfaces in the UI so
     /// "still booting" is distinguishable from "broken". Cleared by the
@@ -1111,6 +1117,7 @@ mod tests {
             container_record: None,
             provision_deadline: None,
             provision_timeout_reason: None,
+            start_seen_at: None,
             last_provision_error: None,
             last_provision_error_at: None,
             container_status: None,

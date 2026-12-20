@@ -66,6 +66,7 @@ fn deployment(seal: SealId, confirmed: bool) -> Deployment {
         container_record: None,
         provision_deadline: None,
         provision_timeout_reason: None,
+        start_seen_at: None,
         last_provision_error: None,
         last_provision_error_at: None,
         container_status: None,

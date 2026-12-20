@@ -194,7 +194,6 @@ pub async fn reconcile_stale_runners<H, F>(
     sandbox: &dyn SandboxClient,
     events: &dyn EventBus,
     reports: &mut ReportPath,
-    slow_start: &mut std::collections::HashMap<String, DateTime<Utc>>,
     healthz_ok: H,
     now: DateTime<Utc>,
 ) where
@@ -214,13 +213,13 @@ pub async fn reconcile_stale_runners<H, F>(
             return;
         }
     };
-    slow_start.retain(|k, _| candidates.iter().any(|c| c.sandbox_id.as_deref() == Some(k)));
 
     let mut held = 0usize;
     for StaleRunner {
         seal_id,
         sandbox_id,
         can_report,
+        start_seen_at,
     } in candidates
     {
         let Some(sb) = sandbox_id.filter(|s| !s.is_empty()) else {
@@ -273,8 +272,15 @@ pub async fn reconcile_stale_runners<H, F>(
                                             | "building_snapshot" | "pending",
                                             _,
                                         ) => {
-                                            let first_seen =
-                                                *slow_start.entry(sb.clone()).or_insert(now);
+                                            let first_seen = match start_seen_at {
+                                                Some(first_seen) => first_seen,
+                                                None => {
+                                                    let _ = deployments
+                                                        .set_start_seen_at(seal_id, &sb, Some(now))
+                                                        .await;
+                                                    now
+                                                }
+                                            };
                                             if now - first_seen
                                                 >= Duration::seconds(SLOW_START_GIVEUP_SECS)
                                             {
@@ -337,11 +343,12 @@ pub async fn reconcile_stale_runners<H, F>(
             }
         };
 
-        match &act {
-            Act::Starting | Act::SlowStart(_) | Act::Hold => {}
-            Act::Skip | Act::Stop(..) | Act::Fail(..) | Act::Unknown(_) | Act::Unreported => {
-                slow_start.remove(&sb);
-            }
+        let clears_mark = !matches!(
+            &act,
+            Act::Starting | Act::SlowStart(_) | Act::Hold | Act::Stop(_, true)
+        );
+        if clears_mark && start_seen_at.is_some() {
+            let _ = deployments.set_start_seen_at(seal_id, &sb, None).await;
         }
 
         // A lifecycle job (a reset onto a new sandbox, a resume) may have
@@ -350,6 +357,7 @@ pub async fn reconcile_stale_runners<H, F>(
         // running and is still stale, and a sandbox is reaped only after
         // that write landed.
         let cutoff = now - window();
+        let slow_start_stop = matches!(act, Act::Stop(_, true));
         let (stage, event, reap, stop) = match act {
             Act::Skip => {
                 tracing::debug!(?seal_id, sandbox_id = %sb, "sweep: heartbeat stale but /healthz ok — leaving alone");
@@ -396,8 +404,7 @@ pub async fn reconcile_stale_runners<H, F>(
             ),
         };
         let target = stage.state_tag();
-        if stop {
-            if let Err(e) = sandbox.stop_as_app(seal_id, &sb).await {
+        if stop {            if let Err(e) = sandbox.stop_as_app(seal_id, &sb).await {
                 tracing::warn!(?seal_id, sandbox_id = %sb, error = %e, "sweep: stop failed (a later pass retries)");
                 continue;
             }
@@ -415,6 +422,9 @@ pub async fn reconcile_stale_runners<H, F>(
                 tracing::warn!(?seal_id, error = %e, "sweep: stage write failed");
                 continue;
             }
+        }
+        if slow_start_stop {
+            let _ = deployments.set_start_seen_at(seal_id, &sb, None).await;
         }
         if reap {
             if let Err(e) = sandbox.admin_delete(&sb).await {
@@ -514,7 +524,6 @@ mod tests {
         events: InMemoryEventBus,
         source: Arc<StaticStatementSource>,
         reports: ReportPath,
-        slow_start: std::collections::HashMap<String, DateTime<Utc>>,
         healthz_calls: AtomicU64,
     }
 
@@ -550,7 +559,6 @@ mod tests {
                 events: InMemoryEventBus::new(),
                 source,
                 reports,
-                slow_start: std::collections::HashMap::new(),
                 healthz_calls: AtomicU64::new(0),
             }
         }
@@ -575,7 +583,6 @@ mod tests {
         /// runs when the probe is sent.
         async fn sweep(&mut self, now: DateTime<Utc>, healthy: bool, during_probe: impl Fn(&Self)) {
             let mut reports = std::mem::replace(&mut self.reports, ReportPath::unpinned());
-            let mut slow_start = std::mem::take(&mut self.slow_start);
             let world = &*self;
             let healthz = |_sb: String| {
                 world.healthz_calls.fetch_add(1, Ordering::SeqCst);
@@ -587,13 +594,11 @@ mod tests {
                 &world.sandbox,
                 &world.events,
                 &mut reports,
-                &mut slow_start,
                 healthz,
                 now,
             )
             .await;
             self.reports = reports;
-            self.slow_start = slow_start;
         }
 
         fn stage(&self) -> StageStatus {
@@ -605,6 +610,16 @@ mod tests {
                 .unwrap()
                 .container_stage
                 .clone()
+        }
+
+        fn mark(&self) -> Option<DateTime<Utc>> {
+            self.repo
+                .by_seal
+                .lock()
+                .unwrap()
+                .get(&B256::from(SEAL))
+                .unwrap()
+                .start_seen_at
         }
 
         fn untouched(&self) -> bool {
@@ -828,6 +843,28 @@ mod tests {
             );
             assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{state:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_slow_start_mark_lives_in_the_row_not_worker_memory() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "starting", None);
+        w.sweep(now, false, quiet).await;
+        assert_eq!(w.mark(), Some(now), "the first pass that sees StartStuck stamps the row");
+        w.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        w.sweep(now + Duration::minutes(31), false, quiet).await;
+        assert_eq!(
+            w.mark(),
+            Some(now),
+            "a failed stop keeps the mark, so the clock is not restarted"
+        );
+        assert!(matches!(w.stage(), StageStatus::Confirmed { .. }), "{:?}", w.stage());
+        w.sandbox.app_stop_fails.store(false, Ordering::SeqCst);
+        w.sweep(now + Duration::minutes(32), false, quiet).await;
+        assert!(matches!(w.stage(), StageStatus::Stopped { .. }), "{:?}", w.stage());
+        assert_eq!(w.mark(), None, "the recorded stop clears the mark");
     }
 
     fn set_state(w: &World, state: &str, desired: Option<&str>) {
