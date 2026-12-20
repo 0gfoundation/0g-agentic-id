@@ -154,7 +154,19 @@ async fn reconcile_one(
                 .map(|state| format!("sandbox {state}"))
                 .unwrap_or_else(|| "the sandbox is broken".to_string()),
         },
-        _ => spent_stage(&e, now),
+        _ => match deployments
+            .get(e.seal_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|d| d.last_provision_error)
+        {
+            Some(refusal) => StageStatus::Failed {
+                at: now,
+                reason: refusal,
+            },
+            None => spent_stage(&e, now),
+        },
     };
     if matches!(view, ProviderView::Running | ProviderView::StartStuck) {
         let unchanged = match deployments.expired_provision_candidates(now).await {
@@ -366,6 +378,29 @@ mod tests {
             .provision_deadline
             .is_some_and(|d| d > now + Duration::seconds(4 * 60)));
         assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_recorded_refusal_becomes_the_failed_outcome() {
+        let now = Utc::now();
+        for reason in [Some("resume_not_started"), None] {
+            let w = World::new(reason, None);
+            {
+                let mut rows = w.repo.by_seal.lock().unwrap();
+                rows.get_mut(&B256::from(SEAL))
+                    .unwrap()
+                    .last_provision_error = Some("provision refused: bad image".into());
+            }
+            w.set_state(Some("started"), None);
+            w.run(now).await;
+            match w.stage() {
+                StageStatus::Failed { reason, .. } => {
+                    assert_eq!(reason, "provision refused: bad image", "{reason:?}");
+                }
+                other => panic!("{reason:?}: expected Failed, got {other:?}"),
+            }
+            assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 1, "{reason:?}");
+        }
     }
 
     #[tokio::test]

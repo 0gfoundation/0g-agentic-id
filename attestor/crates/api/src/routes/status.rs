@@ -130,7 +130,7 @@ pub async fn handle(
             "unknown".into()
         }
     });
-    let stage = match report.status {
+    let mut stage = match report.status {
         ContainerReportStatus::Starting => StageStatus::Submitted {
             tx_hash: None,
             at: now,
@@ -138,15 +138,43 @@ pub async fn handle(
         ContainerReportStatus::Running | ContainerReportStatus::Warning => {
             StageStatus::Confirmed { at: now }
         }
-        ContainerReportStatus::Error => StageStatus::Failed {
-            at: now,
-            reason: reason.clone(),
-        },
+        ContainerReportStatus::Error => StageStatus::Confirmed { at: now },
         ContainerReportStatus::Stopping => StageStatus::Stopped {
             at: now,
             reason: reason.clone(),
         },
     };
+    if matches!(report.status, ContainerReportStatus::Error) {
+        let stopped = match d.sandbox_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(sb) => state.sandbox.stop_as_app(report.seal_id, sb).await,
+            None => Err(anyhow::anyhow!("no sandbox id on the row")),
+        };
+        match stopped {
+            Ok(()) => {
+                stage = StageStatus::Stopped {
+                    at: now,
+                    reason: format!("the agent reported an error: {reason}"),
+                };
+            }
+            Err(e) => {
+                tracing::warn!(seal_id = ?report.seal_id, error = %e, "error report: stopping the sandbox failed; the row keeps its stage with the detail as its warning");
+                if state
+                    .deployments
+                    .set_container_warning(report.seal_id, reason.clone(), now)
+                    .await?
+                {
+                    state
+                        .events
+                        .publish(WsEvent::ContainerWarning {
+                            seal_id: report.seal_id,
+                            reason: reason.clone(),
+                        })
+                        .await?;
+                }
+                return Ok((StatusCode::OK, Json(json!({"ok": true}))));
+            }
+        }
+    }
     // The row keeps what the container said, not only the stage: a warning
     // runs (the stage is confirmed, the phase running), so its reason is
     // visible nowhere else once the WebSocket event has passed.
@@ -188,9 +216,9 @@ pub async fn handle(
             seal_id: report.seal_id,
             reason,
         },
-        ContainerReportStatus::Error => WsEvent::ContainerFailed {
+        ContainerReportStatus::Error => WsEvent::ContainerStopped {
             seal_id: report.seal_id,
-            reason,
+            reason: format!("the agent reported an error: {reason}"),
         },
         ContainerReportStatus::Stopping => WsEvent::ContainerStopped {
             seal_id: report.seal_id,
@@ -225,9 +253,10 @@ mod tests {
     };
     use attestor_shared::crypto::RealCrypto;
     use attestor_shared::mocks::{
-        InMemoryDeploymentRepo, InMemoryEventBus, InMemoryIdempotencyStore, InMemoryJobQueue,
-        MockChain, MockSandbox,
+        ConfigurableSandbox, InMemoryDeploymentRepo, InMemoryEventBus, InMemoryIdempotencyStore,
+        InMemoryJobQueue, MockChain, MockSandbox,
     };
+    use std::sync::atomic::Ordering;
     use attestor_shared::{derive_phase, Config, Deployment, DeploymentRepo, SealId};
     use std::sync::Arc;
 
@@ -704,6 +733,83 @@ mod tests {
             .unwrap()
             .settings_last_good
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn an_error_report_stops_the_sandbox_then_records_stopped() {
+        let sandbox = Arc::new(ConfigurableSandbox::new());
+        let (s, events) = with_sandbox(
+            make_setup(None, None, 0, 1, StageStatus::Confirmed { at: Utc::now() }),
+            sandbox.clone(),
+        );
+        let report = signed_report(
+            &s,
+            ContainerReportStatus::Error,
+            Some("bootstrap failed".into()),
+        );
+        let _ = handle(State(s.state.clone()), Json(report))
+            .await
+            .expect("error report must be accepted");
+        let d = s.repo.get(s.seal_id).await.unwrap().unwrap();
+        match &d.container_stage {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "the agent reported an error: bootstrap failed");
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
+        assert_eq!(sandbox.app_stop_calls.load(Ordering::SeqCst), 1);
+        let published = events.events.lock().unwrap();
+        assert!(published.iter().any(|e| matches!(
+            e,
+            WsEvent::ContainerStopped { reason, .. }
+                if reason == "the agent reported an error: bootstrap failed"
+        )));
+    }
+
+    #[tokio::test]
+    async fn an_error_report_whose_stop_fails_keeps_the_stage_and_warns() {
+        let sandbox = Arc::new(ConfigurableSandbox::new());
+        sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        let (s, events) = with_sandbox(
+            make_setup(None, None, 0, 1, StageStatus::Confirmed { at: Utc::now() }),
+            sandbox.clone(),
+        );
+        let report = signed_report(
+            &s,
+            ContainerReportStatus::Error,
+            Some("bootstrap failed".into()),
+        );
+        let _ = handle(State(s.state.clone()), Json(report))
+            .await
+            .expect("the report is still accepted");
+        let d = s.repo.get(s.seal_id).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::Confirmed { .. }),
+            "{:?}",
+            d.container_stage
+        );
+        assert_eq!(
+            d.container_status.as_ref().and_then(|cs| cs.reason.clone()),
+            Some("bootstrap failed".into())
+        );
+        let published = events.events.lock().unwrap();
+        assert!(published.iter().any(|e| matches!(
+            e,
+            WsEvent::ContainerWarning { reason, .. } if reason == "bootstrap failed"
+        )));
+        assert!(!published.iter().any(|e| matches!(
+            e,
+            WsEvent::ContainerFailed { .. }
+        )));
+    }
+
+    fn with_sandbox(mut s: Setup, sandbox: Arc<ConfigurableSandbox>) -> (Setup, Arc<InMemoryEventBus>) {
+        let mut state = s.state.clone();
+        let events = Arc::new(InMemoryEventBus::new());
+        state.sandbox = sandbox;
+        state.events = events.clone();
+        s.state = state;
+        (s, events)
     }
 
     #[tokio::test]

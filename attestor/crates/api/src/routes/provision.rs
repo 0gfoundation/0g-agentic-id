@@ -116,15 +116,20 @@ pub async fn handle(
     ) {
         match state
             .deployments
-            .record_provision_error(seal_id, e.message.clone(), true, Some(generation))
+            .record_provision_error(seal_id, e.message.clone(), false, Some(generation))
             .await
         {
-            // The agent just went offline; watchers (the console's detail
-            // page) learn it from this event, as from the provision timeout.
             Ok(true) => {
                 if let Err(error) = state
+                    .deployments
+                    .set_container_warning(seal_id, e.message.clone(), Utc::now())
+                    .await
+                {
+                    tracing::warn!(?seal_id, %error, "recording the provision rejection warning failed");
+                }
+                if let Err(error) = state
                     .events
-                    .publish(WsEvent::ContainerFailed {
+                    .publish(WsEvent::ContainerWarning {
                         seal_id,
                         reason: e.message.clone(),
                     })
@@ -133,7 +138,6 @@ pub async fn handle(
                     tracing::warn!(?seal_id, %error, "publishing the provision rejection failed");
                 }
             }
-            // A reset or stop owns the row now; nothing changed.
             Ok(false) => {}
             Err(error) => {
                 tracing::warn!(?seal_id, %error, "recording the provision rejection failed");
@@ -1662,11 +1666,12 @@ pub(crate) mod tests {
         req.container_signature = Default::default();
         let error = call(&state, req).await.unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
-        // The authorized boot's own container was refused: the reason is on
-        // the row and the agent is offline now, not at the provision timeout.
+        // The authorized boot's own container was refused: the refusal is the
+        // row's warning, the row stays Submitted, and the provision deadline
+        // turns the refusal into its Failed outcome.
         let after = repo.get(seal).await.unwrap().unwrap();
         assert!(
-            matches!(after.container_stage, StageStatus::Failed { ref reason, .. } if *reason == error.message),
+            matches!(after.container_stage, StageStatus::Submitted { .. }),
             "{:?}",
             after.container_stage
         );
@@ -1674,13 +1679,19 @@ pub(crate) mod tests {
             after.last_provision_error.as_deref(),
             Some(error.message.as_str())
         );
-        assert!(after.provision_deadline.is_none());
+        assert_eq!(
+            after
+                .container_status
+                .as_ref()
+                .and_then(|cs| cs.reason.clone()),
+            Some(error.message.clone())
+        );
+        assert!(after.provision_deadline.is_some());
         assert!(after.container_record.is_none());
-        // Watchers learn the agent went offline.
         assert!(
             matches!(
                 events.events.lock().unwrap().as_slice(),
-                [WsEvent::ContainerFailed { seal_id, reason }] if *seal_id == seal && *reason == error.message
+                [WsEvent::ContainerWarning { seal_id, reason }] if *seal_id == seal && *reason == error.message
             ),
             "{:?}",
             events.events.lock().unwrap()
@@ -1705,7 +1716,11 @@ pub(crate) mod tests {
             .last_provision_error
             .as_deref()
             .is_some_and(|e| e.contains("image_hash not in validFrameworkHashes")));
-        assert!(matches!(d.container_stage, StageStatus::Failed { .. }));
+        assert!(
+            !matches!(d.container_stage, StageStatus::Failed { .. }),
+            "{:?}",
+            d.container_stage
+        );
     }
 
     #[tokio::test]

@@ -132,48 +132,28 @@ async fn probe(
         }
     };
 
-    // Classify the sandbox's reported state into one of three outcomes.
-    // The key distinction: a sandbox that still exists but is stopped can
-    // be resumed in place (Stopped → UI offers Resume), whereas one that
-    // has been deleted (404) can only be recreated (Failed → UI hides
-    // Resume). The blind heartbeat sweep can't tell these apart; the probe
-    // can, because it has the sandbox's ground-truth state right here.
     enum Outcome {
         Alive,
         Stopped(String),
         Failed(String),
     }
     let outcome = match info {
-        // 404: the container is gone — only a Recreate brings it back.
-        None => Outcome::Failed("container missing (sandbox deleted)".to_string()),
-        Some(ref i) => match i.state.as_str() {
-            // The sandbox runtime explicitly reports a broken container → a
-            // genuine failure.
-            "error" => Outcome::Failed("sandbox error".to_string()),
-            // "started" = the sandbox (container) is up — but that does NOT
-            // mean the agent inside is serving (openclaw can be dead while
-            // the sandbox runs). We can't tell from get_sandbox alone, so
-            // treat it as alive here; a dead-agent-but-live-sandbox is caught
-            // by the heartbeat sweep (and could be confirmed with a /healthz
-            // probe). "starting" and the restore/create states are transient
-            // boot states — never declare a still-booting container failed.
-            // A start of an archived sandbox keeps reporting "archived" until
-            // it restores; only its desired state shows the start is under way.
-            "started" | "starting" | "restoring" | "creating" | "pulling_snapshot" => {
-                Outcome::Alive
+        None => Outcome::Failed("the sandbox is gone".to_string()),
+        Some(ref i) => {
+            match attestor_shared::sandbox::ProviderView::of(
+                &i.state,
+                i.desired_state.as_deref(),
+            ) {
+                attestor_shared::sandbox::ProviderView::Draining
+                | attestor_shared::sandbox::ProviderView::Down => {
+                    Outcome::Stopped("stopped by the provider".to_string())
+                }
+                attestor_shared::sandbox::ProviderView::Broken => {
+                    Outcome::Failed(format!("sandbox {}", i.state))
+                }
+                _ => Outcome::Alive,
             }
-            _ if i.desired_state.as_deref() == Some("started") => Outcome::Alive,
-            // Anything else — stopped / stopping / archived / archiving / any
-            // future transitional state — means "not running but the sandbox
-            // is preserved", so it's resumable in place. Default to Stopped,
-            // never Failed: enumerating states is fragile (we already missed
-            // "archiving" once), and the safe bias is to keep the sandbox — a
-            // wrongly-Stopped agent merely shows Resume (harmless), while a
-            // wrongly-Failed one loses that option and the sweep would reap a
-            // live sandbox. For a genuinely-dead one, Resume's failed start
-            // keeps it Stopped with a hint to reset.
-            other => Outcome::Stopped(format!("sandbox {other}")),
-        },
+        }
     };
 
     let unchanged = Json(ProbeResponse {
@@ -369,10 +349,7 @@ mod tests {
         let out = probe(repo.as_ref(), &sandbox, &events, request())
             .await
             .unwrap();
-        assert_eq!(
-            out.flipped_to.as_deref(),
-            Some("container missing (sandbox deleted)")
-        );
+        assert_eq!(out.flipped_to.as_deref(), Some("the sandbox is gone"));
         let d = repo.get(B256::from(SEAL)).await.unwrap().unwrap();
         assert!(matches!(d.container_stage, StageStatus::Failed { .. }));
         assert_eq!(events.events.lock().unwrap().len(), 1);
@@ -399,6 +376,52 @@ mod tests {
                 d.container_stage
             );
             assert!(events.events.lock().unwrap().is_empty(), "{answer:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn each_not_running_view_records_only_what_the_provider_reports() {
+        for (state, desired, tag, reason) in [
+            ("started", Some("stopped"), "Stopped", "stopped by the provider"),
+            ("restoring", Some("archived"), "Stopped", "stopped by the provider"),
+            ("stopped", None, "Stopped", "stopped by the provider"),
+            ("archiving", None, "Stopped", "stopped by the provider"),
+            ("error", None, "Failed", "sandbox error"),
+            ("build_failed", None, "Failed", "sandbox build_failed"),
+            ("creating", Some("bogus"), "Alive", ""),
+        ] {
+            let repo = Arc::new(InMemoryDeploymentRepo::new());
+            repo.seed(running_on("sb-1"));
+            let sandbox = ConfigurableSandbox::new();
+            *sandbox.sandbox_state.lock().unwrap() = Some(state.into());
+            *sandbox.sandbox_desired_state.lock().unwrap() = desired.map(Into::into);
+            let events = InMemoryEventBus::new();
+            let out = probe(repo.as_ref(), &sandbox, &events, request())
+                .await
+                .unwrap();
+            let d = repo.get(B256::from(SEAL)).await.unwrap().unwrap();
+            match tag {
+                "Stopped" => assert!(
+                    matches!(&d.container_stage, StageStatus::Stopped { reason: got, .. } if got == reason),
+                    "{state}/{desired:?}: {:?}",
+                    d.container_stage
+                ),
+                "Failed" => assert!(
+                    matches!(&d.container_stage, StageStatus::Failed { reason: got, .. } if got == reason),
+                    "{state}/{desired:?}: {:?}",
+                    d.container_stage
+                ),
+                _ => assert!(
+                    matches!(d.container_stage, StageStatus::Confirmed { .. }),
+                    "{state}/{desired:?} changes nothing: {:?}",
+                    d.container_stage
+                ),
+            }
+            if tag == "Alive" {
+                assert_eq!(out.flipped_to, None, "{state}/{desired:?}");
+            }
+            assert_eq!(sandbox.app_stop_calls.load(Ordering::SeqCst), 0, "{state}");
+            assert_eq!(sandbox.admin_delete_calls.load(Ordering::SeqCst), 0, "{state}");
         }
     }
 
