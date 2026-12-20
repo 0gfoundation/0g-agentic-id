@@ -655,18 +655,21 @@ fn warn_uncertified_create(seal_id: SealId, resp: &attestor_shared::SandboxCreat
     }
 }
 
-/// The provider's own report of a deployment's sandbox.
+/// The provider's own report of a deployment's sandbox, the one classifier
+/// every path that gives up on a sandbox uses
+/// (`attestor/docs/sandbox-lifecycle.md`).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ProviderView {
-    /// Running, or a start is under way.
-    Up,
-    /// Stopped or archived, or on its way there, with no start pending.
+    Running,
+    StartPending,
+    /// A start state with no desired state: the only view with the
+    /// 30-minute start limit.
+    StartStuck,
+    Draining,
     Down,
     Missing,
     /// Errored or being destroyed; a start cannot bring it back.
     Broken,
-    Starting,
-    Draining,
     /// No sandbox id, a failed lookup, or a state that fits none of the above.
     Unknown,
 }
@@ -683,33 +686,43 @@ pub(crate) enum StageOutcome {
 impl ProviderView {
     pub(crate) fn stage_outcome(&self) -> StageOutcome {
         match self {
-            ProviderView::Up | ProviderView::Draining => StageOutcome::FollowsSandbox,
+            ProviderView::Running | ProviderView::Draining | ProviderView::StartStuck => {
+                StageOutcome::FollowsSandbox
+            }
             ProviderView::Down => StageOutcome::Stopped,
             ProviderView::Missing | ProviderView::Broken => StageOutcome::Failed,
-            ProviderView::Starting => StageOutcome::StartPending,
+            ProviderView::StartPending => StageOutcome::StartPending,
             ProviderView::Unknown => StageOutcome::Undecided,
         }
     }
 
     pub(crate) fn of(state: &str, desired_state: Option<&str>) -> Self {
+        const START_STATES: [&str; 7] = [
+            "starting",
+            "restoring",
+            "creating",
+            "pulling_snapshot",
+            "pending_build",
+            "building_snapshot",
+            "pending",
+        ];
+        const END_STATES: [&str; 4] = ["stopped", "stopping", "archived", "archiving"];
         match (state, desired_state) {
             ("error" | "build_failed" | "destroyed" | "destroying", _) | (_, Some("destroyed")) => {
                 Self::Broken
             }
             ("started" | "starting", Some("stopped" | "archived")) => Self::Draining,
-            ("started", _) => Self::Up,
-            (
-                "starting" | "restoring" | "creating" | "pulling_snapshot" | "pending_build"
-                | "building_snapshot" | "pending" | "stopped" | "stopping" | "archived"
-                | "archiving",
-                Some("started"),
-            ) => Self::Starting,
-            (
-                "starting" | "restoring" | "creating" | "pulling_snapshot" | "pending_build"
-                | "building_snapshot" | "pending",
-                _,
-            ) => Self::Up,
-            ("stopped" | "stopping" | "archived" | "archiving", _) => Self::Down,
+            ("started", _) => Self::Running,
+            (start_state, _) if START_STATES.contains(&start_state)
+                && desired_state != Some("started") =>
+            {
+                Self::StartStuck
+            }
+            (_, Some("started")) if START_STATES.contains(&state) => Self::StartPending,
+            (end_state, _) if END_STATES.contains(&end_state) && desired_state == Some("started") => {
+                Self::StartPending
+            }
+            (end_state, _) if END_STATES.contains(&end_state) => Self::Down,
             _ => Self::Unknown,
         }
     }
@@ -847,7 +860,13 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 // running stage alone does not make a resume a no-op.
                 Some(StageStatus::Confirmed { .. }) => {
                     let view = provider_view(ctx, seal_id, sandbox_id.as_deref()).await;
-                    if matches!(view, ProviderView::Up | ProviderView::Starting | ProviderView::Unknown) {
+                    if matches!(
+                        view,
+                        ProviderView::Running
+                            | ProviderView::StartPending
+                            | ProviderView::StartStuck
+                            | ProviderView::Unknown
+                    ) {
                         tracing::info!(
                             ?seal_id,
                             ?view,
@@ -980,7 +999,10 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 let view = provider_view(ctx, seal_id, sandbox_id.as_deref()).await;
                 if matches!(
                     view,
-                    ProviderView::Up | ProviderView::Starting | ProviderView::Unknown
+                    ProviderView::Running
+                        | ProviderView::StartPending
+                        | ProviderView::StartStuck
+                        | ProviderView::Unknown
                 ) {
                     tracing::warn!(?seal_id, error = %e, "sandbox.start errored but the provider reports no state the attestor can act on; keeping Submitted");
                     ctx.deployments
@@ -7757,24 +7779,29 @@ mod tests {
     #[test]
     fn provider_view_reads_state_and_desired_state() {
         let cases = [
-            ("started", None, ProviderView::Up),
-            ("started", Some("started"), ProviderView::Up),
-            ("starting", None, ProviderView::Up),
-            ("restoring", None, ProviderView::Up),
-            ("creating", None, ProviderView::Up),
-            ("pulling_snapshot", None, ProviderView::Up),
-            ("pending", None, ProviderView::Up),
-            ("restoring", Some("started"), ProviderView::Starting),
-            ("starting", Some("started"), ProviderView::Starting),
-            ("pending", Some("started"), ProviderView::Starting),
-            ("archived", Some("started"), ProviderView::Starting),
-            ("stopped", Some("started"), ProviderView::Starting),
+            ("started", None, ProviderView::Running),
+            ("started", Some("started"), ProviderView::Running),
+            ("starting", None, ProviderView::StartStuck),
+            ("restoring", None, ProviderView::StartStuck),
+            ("creating", None, ProviderView::StartStuck),
+            ("pulling_snapshot", None, ProviderView::StartStuck),
+            ("pending_build", None, ProviderView::StartStuck),
+            ("building_snapshot", None, ProviderView::StartStuck),
+            ("pending", None, ProviderView::StartStuck),
+            ("starting", Some("stopped"), ProviderView::Draining),
+            ("restoring", Some("started"), ProviderView::StartPending),
+            ("starting", Some("started"), ProviderView::StartPending),
+            ("pending", Some("started"), ProviderView::StartPending),
+            ("archived", Some("started"), ProviderView::StartPending),
+            ("stopped", Some("started"), ProviderView::StartPending),
+            ("stopping", Some("started"), ProviderView::StartPending),
+            ("archiving", Some("started"), ProviderView::StartPending),
             ("stopped", None, ProviderView::Down),
             ("stopping", None, ProviderView::Down),
             ("archived", Some("archived"), ProviderView::Down),
             ("archiving", None, ProviderView::Down),
             ("archived", None, ProviderView::Down),
-            ("stopping", Some("started"), ProviderView::Starting),
+            ("stopped", Some("stopped"), ProviderView::Down),
             ("error", Some("started"), ProviderView::Broken),
             ("build_failed", None, ProviderView::Broken),
             ("build_failed", Some("started"), ProviderView::Broken),
@@ -7789,7 +7816,6 @@ mod tests {
             ("weird", Some("stopped"), ProviderView::Unknown),
             ("started", Some("stopped"), ProviderView::Draining),
             ("starting", Some("archived"), ProviderView::Draining),
-            ("stopped", Some("stopped"), ProviderView::Down),
         ];
         for (state, desired, want) in cases {
             assert_eq!(
