@@ -2910,6 +2910,20 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         Ok(())
     }
 
+    async fn status_token_is_current(
+        &self,
+        seal_id: SealId,
+        token_hash: [u8; 32],
+    ) -> anyhow::Result<bool> {
+        Ok(self
+            .status_bindings
+            .lock()
+            .unwrap()
+            .get(&seal_id)
+            .map(|h| *h == token_hash)
+            .unwrap_or(false))
+    }
+
     async fn set_container_warning(
         &self,
         seal_id: SealId,

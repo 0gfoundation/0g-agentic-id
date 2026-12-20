@@ -1699,6 +1699,21 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         Ok(true)
     }
 
+    async fn status_token_is_current(
+        &self,
+        seal_id: SealId,
+        token_hash: [u8; 32],
+    ) -> anyhow::Result<bool> {
+        let hash: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT binding_hash FROM container_status_bindings WHERE seal_id=$1 AND enabled=TRUE",
+        )
+        .bind(seal_id.as_slice())
+        .fetch_optional(&self.pool)
+        .await?
+        .flatten();
+        Ok(hash.as_deref() == Some(token_hash.as_slice()))
+    }
+
     async fn apply_status_report(
         &self,
         seal_id: SealId,

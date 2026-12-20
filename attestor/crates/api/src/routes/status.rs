@@ -130,6 +130,7 @@ pub async fn handle(
             "unknown".into()
         }
     });
+    let reason: String = reason.chars().take(STATUS_REASON_MAX_CHARS).collect();
     let mut stage = match report.status {
         ContainerReportStatus::Starting => StageStatus::Submitted {
             tx_hash: None,
@@ -144,7 +145,12 @@ pub async fn handle(
             reason: reason.clone(),
         },
     };
-    if matches!(report.status, ContainerReportStatus::Error) {
+    if matches!(report.status, ContainerReportStatus::Error)
+        && state
+            .deployments
+            .status_token_is_current(report.seal_id, token_hash)
+            .await?
+    {
         let stopped = match d.sandbox_id.as_deref().filter(|s| !s.is_empty()) {
             Some(sb) => state.sandbox.stop_as_app(report.seal_id, sb).await,
             None => Err(anyhow::anyhow!("no sandbox id on the row")),
@@ -801,6 +807,76 @@ mod tests {
             e,
             WsEvent::ContainerFailed { .. }
         )));
+    }
+
+    #[tokio::test]
+    async fn an_error_report_with_a_stale_token_stops_nothing_and_writes_nothing() {
+        let sandbox = Arc::new(ConfigurableSandbox::new());
+        sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        let (s, events) = with_sandbox(
+            make_setup(None, None, 0, 1, StageStatus::Confirmed { at: Utc::now() }),
+            sandbox.clone(),
+        );
+        let mut report = signed_report(
+            &s,
+            ContainerReportStatus::Error,
+            Some("bootstrap failed".into()),
+        );
+        report.status_binding = attestor_shared::auth::status::new_status_token();
+        resign(&s, &mut report);
+        let (_, body) = handle(State(s.state.clone()), Json(report)).await.unwrap();
+        assert_eq!(body.0["ignored"], "stale status token");
+        assert_eq!(
+            sandbox.app_stop_calls.load(Ordering::SeqCst),
+            0,
+            "a stale container's error report must not stop the live sandbox"
+        );
+        let d = s.repo.get(s.seal_id).await.unwrap().unwrap();
+        assert!(matches!(d.container_stage, StageStatus::Confirmed { .. }));
+        assert!(d.container_status.is_none());
+        assert!(events.events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_error_report_caps_its_detail_in_the_stopped_reason_and_the_warning() {
+        let detailed: String = "e".repeat(STATUS_REASON_MAX_CHARS + 40);
+        for stop_fails in [false, true] {
+            let sandbox = Arc::new(ConfigurableSandbox::new());
+            sandbox.app_stop_fails.store(stop_fails, Ordering::SeqCst);
+            let (s, events) = with_sandbox(
+                make_setup(None, None, 0, 1, StageStatus::Confirmed { at: Utc::now() }),
+                sandbox.clone(),
+            );
+            let report = signed_report(&s, ContainerReportStatus::Error, Some(detailed.clone()));
+            let _ = handle(State(s.state.clone()), Json(report)).await.unwrap();
+            let capped: String = detailed.chars().take(STATUS_REASON_MAX_CHARS).collect();
+            let d = s.repo.get(s.seal_id).await.unwrap().unwrap();
+            let written = if stop_fails {
+                assert!(
+                    matches!(d.container_stage, StageStatus::Confirmed { .. }),
+                    "{:?}",
+                    d.container_stage
+                );
+                d.container_status
+                    .as_ref()
+                    .and_then(|cs| cs.reason.clone())
+                    .expect("warning written")
+            } else {
+                match &d.container_stage {
+                    StageStatus::Stopped { reason, .. } => {
+                        assert_eq!(
+                            reason,
+                            &format!("the agent reported an error: {capped}"),
+                            "stop_fails={stop_fails}"
+                        );
+                        capped.clone()
+                    }
+                    other => panic!("expected Stopped, got {other:?}"),
+                }
+            };
+            assert_eq!(written, capped, "stop_fails={stop_fails}");
+            let _ = events;
+        }
     }
 
     fn with_sandbox(mut s: Setup, sandbox: Arc<ConfigurableSandbox>) -> (Setup, Arc<InMemoryEventBus>) {

@@ -800,6 +800,14 @@ pub trait DeploymentRepo: Send + Sync {
         status: &ContainerStatus,
     ) -> anyhow::Result<bool>;
 
+    async fn status_token_is_current(
+        &self,
+        _seal_id: SealId,
+        _token_hash: [u8; 32],
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("status token currency checks are not implemented")
+    }
+
     /// Write a document ONLY onto a row that has never had one — the
     /// container-seeded recovery path (`POST /settings/seed`), which is
     /// agentSeal-signed and so must never be able to overwrite what an owner
