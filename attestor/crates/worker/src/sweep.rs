@@ -8,11 +8,8 @@
 //!   - any other state that is not running (stopped, archived, ...): Stopped,
 //!     never reaped, so the owner can resume it;
 //!   - `started`/`starting`, or the lookup failed: the agent's `/healthz` is
-//!     probed; reachable means alive, unreachable past the window means
-//!     Failed and the sweep stops the sandbox, so billing ends and its disk
-//!     is kept. A heartbeat stale for half an hour in a start state with no
-//!     desired state — the provider never finished starting it — is stopped
-//!     the same way, its row Stopped.
+//!     probed; unreachable means Failed and the sweep stops it; a start state
+//!     stale for half an hour with no desired state is Stopped and stopped.
 //!
 //! The last case rests on the stale heartbeat, which means something only
 //! while the container could report:

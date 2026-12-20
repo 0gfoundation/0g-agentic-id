@@ -893,10 +893,6 @@ pub struct StaleRunner {
     /// ownership change revoked the container: such a heartbeat is stale
     /// whether or not the agent is alive.
     pub can_report: bool,
-    /// When sealed last reported; the row is a candidate because this is
-    /// older than the staleness window. The sweep reads it to tell a
-    /// startup the provider is still moving through from one it has kept
-    /// in a start state long enough to give up on.
     pub last_heartbeat: chrono::DateTime<chrono::Utc>,
 }
 
