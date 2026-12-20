@@ -1264,6 +1264,31 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         Ok(())
     }
 
+    async fn set_provision_deadline_if(
+        &self,
+        seal_id: SealId,
+        expected_deadline: DateTime<Utc>,
+        expected_reason: Option<String>,
+        new_deadline: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let written = sqlx::query(
+            "UPDATE deployments
+             SET provision_deadline = $2
+             WHERE seal_id = $1
+               AND container_stage->>'state' = 'submitted'
+               AND provision_deadline = $3
+               AND provision_timeout_reason IS NOT DISTINCT FROM $4",
+        )
+        .bind(seal_id.as_slice())
+        .bind(new_deadline)
+        .bind(expected_deadline)
+        .bind(expected_reason)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(written == 1)
+    }
+
     async fn set_provision_timeout_reason(
         &self,
         seal_id: SealId,
@@ -1349,7 +1374,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         now: DateTime<Utc>,
     ) -> anyhow::Result<Vec<crate::traits::ExpiredProvision>> {
         let rows = sqlx::query(
-            "SELECT seal_id, sandbox_id, provision_timeout_reason, start_seen_at
+            "SELECT seal_id, sandbox_id, provision_timeout_reason, start_seen_at, provision_deadline
              FROM deployments
              WHERE provision_deadline IS NOT NULL
                AND provision_deadline < $1
@@ -1366,6 +1391,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
                 sandbox_id: row.try_get("sandbox_id")?,
                 timeout_reason: row.try_get("provision_timeout_reason")?,
                 start_seen_at: row.try_get("start_seen_at")?,
+                deadline: row.try_get("provision_deadline")?,
             });
         }
         Ok(out)

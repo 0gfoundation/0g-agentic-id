@@ -2827,8 +2827,30 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                 sandbox_id: d.sandbox_id.clone(),
                 timeout_reason: d.provision_timeout_reason.clone(),
                 start_seen_at: d.start_seen_at,
+                deadline: d.provision_deadline.expect("expired rows carry a deadline"),
             })
             .collect())
+    }
+
+    async fn set_provision_deadline_if(
+        &self,
+        seal_id: SealId,
+        expected_deadline: chrono::DateTime<chrono::Utc>,
+        expected_reason: Option<String>,
+        new_deadline: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        let mut g = self.by_seal.lock().unwrap();
+        let Some(d) = g.get_mut(&seal_id) else {
+            return Ok(false);
+        };
+        if !matches!(d.container_stage, StageStatus::Submitted { .. })
+            || d.provision_deadline != Some(expected_deadline)
+            || d.provision_timeout_reason != expected_reason
+        {
+            return Ok(false);
+        }
+        d.provision_deadline = Some(new_deadline);
+        Ok(true)
     }
 
     async fn set_provision_stage_if(

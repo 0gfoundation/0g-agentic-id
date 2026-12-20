@@ -46,15 +46,22 @@ fn spent_stage(e: &ExpiredProvision, now: DateTime<Utc>) -> StageStatus {
 }
 
 async fn extend(deployments: &dyn DeploymentRepo, e: &ExpiredProvision, now: DateTime<Utc>) {
-    if let Err(err) = deployments
-        .set_provision_deadline(
+    match deployments
+        .set_provision_deadline_if(
             e.seal_id,
-            Some(now + Duration::seconds(EXTEND_BY_SECS)),
+            e.deadline,
             e.timeout_reason.clone(),
+            now + Duration::seconds(EXTEND_BY_SECS),
         )
         .await
     {
-        tracing::warn!(?e.seal_id, error = %err, "provision deadline extension failed");
+        Ok(written) if !written => {
+            tracing::info!(?e.seal_id, "provision deadline: row changed while it was inspected — deadline not extended");
+        }
+        Err(err) => {
+            tracing::warn!(?e.seal_id, error = %err, "provision deadline extension failed");
+        }
+        _ => {}
     }
 }
 
@@ -500,6 +507,107 @@ mod tests {
         async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
             self.inner.stop_as_app(seal_id, sandbox_id).await
         }
+    }
+
+    struct RacingStart {
+        inner: ConfigurableSandbox,
+        repo: Arc<InMemoryDeploymentRepo>,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::SandboxClient for RacingStart {
+        async fn create(
+            &self,
+            _seal_id: SealId,
+            _envelope: &SandboxEnvelope,
+            _boot_ticket: Option<&str>,
+        ) -> anyhow::Result<attestor_shared::SandboxCreateResponse> {
+            unreachable!("the deadline pass never creates")
+        }
+        async fn stop(&self, _seal_id: SealId, _envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+            unreachable!("the deadline pass never stops by envelope")
+        }
+        async fn admin_delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
+            self.inner.admin_delete(sandbox_id).await
+        }
+        async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<Info>> {
+            {
+                let mut rows = self.repo.by_seal.lock().unwrap();
+                if let Some(d) = rows.get_mut(&B256::from(SEAL)) {
+                    d.provision_timeout_reason = Some("resume_not_started".into());
+                    d.provision_deadline = Some(Utc::now() + Duration::minutes(30));
+                }
+            }
+            self.inner.get_sandbox(sandbox_id).await
+        }
+        async fn start(&self, _seal_id: SealId, _envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+            unreachable!("the deadline pass never starts")
+        }
+        async fn start_as_app(&self, _seal_id: SealId, _sandbox_id: &str) -> anyhow::Result<()> {
+            unreachable!("the deadline pass never starts an app sandbox")
+        }
+        async fn grant_lookup(
+            &self,
+            owner: alloy::primitives::Address,
+            grantee: alloy::primitives::Address,
+        ) -> anyhow::Result<Option<attestor_shared::sandbox::SandboxGrant>> {
+            self.inner.grant_lookup(owner, grantee).await
+        }
+        async fn relay_grant(
+            &self,
+            envelope: &SandboxEnvelope,
+            body: Option<&str>,
+            revoke: bool,
+        ) -> anyhow::Result<(u16, String)> {
+            self.inner.relay_grant(envelope, body, revoke).await
+        }
+        async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+            self.inner.stop_as_app(seal_id, sandbox_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn an_extension_does_not_overwrite_a_racing_owner_start() {
+        let now = Utc::now();
+        let repo = Arc::new(InMemoryDeploymentRepo::new());
+        let mut d = attestor_shared::mocks::deployment_fixture(B256::from(SEAL));
+        d.phase = attestor_shared::DeploymentPhase::Running;
+        d.storage_stage = StageStatus::Confirmed { at: now };
+        d.mint_stage = StageStatus::Confirmed { at: now };
+        d.container_stage = StageStatus::Submitted {
+            tx_hash: None,
+            at: now,
+        };
+        d.sandbox_id = Some("sb-1".into());
+        d.provision_deadline = Some(now - Duration::minutes(1));
+        d.provision_timeout_reason = None;
+        repo.seed(d);
+        let inner = ConfigurableSandbox::new();
+        *inner.sandbox_state.lock().unwrap() = Some("restoring".into());
+        *inner.sandbox_desired_state.lock().unwrap() = Some("started".into());
+        let sandbox = RacingStart {
+            inner,
+            repo: repo.clone(),
+        };
+        let events = InMemoryEventBus::new();
+        reconcile_provision_timeouts(repo.as_ref(), &sandbox, &events, now).await;
+        let row = repo
+            .by_seal
+            .lock()
+            .unwrap()
+            .get(&B256::from(SEAL))
+            .unwrap()
+            .clone();
+        assert_eq!(
+            row.provision_timeout_reason.as_deref(),
+            Some("resume_not_started"),
+            "the racing owner start keeps its reason"
+        );
+        assert!(
+            row.provision_deadline.is_some_and(|dl| dl > now + Duration::minutes(25)),
+            "the racing owner start keeps its deadline: {:?}",
+            row.provision_deadline
+        );
     }
 
     #[tokio::test]

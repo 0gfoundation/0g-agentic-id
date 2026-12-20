@@ -643,6 +643,16 @@ pub trait DeploymentRepo: Send + Sync {
         reason: Option<String>,
     ) -> anyhow::Result<()>;
 
+    async fn set_provision_deadline_if(
+        &self,
+        seal_id: SealId,
+        expected_deadline: chrono::DateTime<chrono::Utc>,
+        expected_reason: Option<String>,
+        new_deadline: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("provision deadline changes are not implemented")
+    }
+
     async fn set_provision_timeout_reason(
         &self,
         seal_id: SealId,
@@ -916,6 +926,7 @@ pub struct ExpiredProvision {
     pub sandbox_id: Option<String>,
     pub timeout_reason: Option<String>,
     pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub deadline: chrono::DateTime<chrono::Utc>,
 }
 
 // ── Idempotency ─────────────────────────────────────────────────────────
