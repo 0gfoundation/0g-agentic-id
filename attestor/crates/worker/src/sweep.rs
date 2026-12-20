@@ -1125,6 +1125,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_start_state_with_desired_stopped_or_archived_is_draining() {
+        for (state, desired) in [
+            ("restoring", Some("stopped")),
+            ("creating", Some("archived")),
+            ("pending", Some("stopped")),
+        ] {
+            let now = Utc::now();
+            let mut w = World::new(now);
+            w.reports.check(now - Duration::minutes(20)).await;
+            set_state(&w, state, desired);
+            w.sweep(now, false, quiet).await;
+            match w.stage() {
+                StageStatus::Stopped { reason, .. } => {
+                    assert_eq!(reason, "stopped by the provider", "{state}/{desired:?}");
+                }
+                other => panic!("{state}/{desired:?}: expected Stopped, got {other:?}"),
+            }
+            assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0, "{state}");
+            assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{state}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_draining_sandbox_is_stopped_by_the_provider_even_its_agent_answers() {
         let now = Utc::now();
         let mut w = World::new(now);

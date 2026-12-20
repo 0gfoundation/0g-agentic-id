@@ -280,13 +280,13 @@ impl ProviderView {
         match (state, desired_state) {
             ("error" | "build_failed" | "destroyed" | "destroying", _)
             | (_, Some("destroyed")) => Self::Broken,
-            ("started" | "starting", Some("stopped" | "archived")) => Self::Draining,
-            ("started", _) => Self::Running,
-            (start_state, _) if START_STATES.contains(&start_state)
-                && desired_state != Some("started") =>
+            (s, Some("stopped" | "archived"))
+                if s == "started" || START_STATES.contains(&s) =>
             {
-                Self::StartStuck
+                Self::Draining
             }
+            ("started", _) => Self::Running,
+            (start_state, None) if START_STATES.contains(&start_state) => Self::StartStuck,
             (_, Some("started")) if START_STATES.contains(&state) => Self::StartPending,
             (end_state, _) if END_STATES.contains(&end_state) && desired_state == Some("started") => {
                 Self::StartPending
