@@ -1,0 +1,188 @@
+# Attestor: when the attestor gives up on a sandbox, and what the row records
+
+The owner pays for a sandbox while it runs. The attestor may give up on a
+sandbox in three paths:
+
+- **the heartbeat sweep:** a running row whose agent stopped reporting;
+- **the provision deadline:** a submitted row whose container never reported;
+- **the owner's stop.**
+
+All three follow one rule and one table.
+
+## The rule
+
+- **A row is written Stopped or Failed only in two cases:**
+  - the provider reports the sandbox is not running (Draining, Down, Missing
+    or Broken, below);
+  - a stop call for it has just succeeded.
+- **A path that gives up on a sandbox the provider reports running or
+  starting stops it first.**
+  - If the stop fails, or the provider cannot be read, the row keeps its stage.
+  - One warning is published, and the same path tries again on its next pass.
+    Its clocks are not reset.
+- **Just before any stop the sweep or the deadline makes, the row is read
+  again.** The stop goes ahead only if the row is unchanged since the pass
+  read it:
+  - the same stage and the same sandbox id;
+  - for the sweep, the heartbeat is still stale;
+  - for the deadline, the row is still Submitted past its deadline.
+
+  The write after the stop carries the same condition.
+- **Only `error` and `build_failed` sandboxes are deleted.**
+
+## The provider's view
+
+There is one classifier, `ProviderView::of(state, desired_state)`, used by
+all three paths.
+
+| View | Provider state |
+|---|---|
+| Running | `started`, desired not `stopped`, `archived` or `destroyed` |
+| StartPending | a start state with desired `started`; or `stopped`, `stopping`, `archived` or `archiving` with desired `started` |
+| StartStuck | a start state with no desired state |
+| Draining | `started` or `starting` with desired `stopped` or `archived` |
+| Down | `stopped`, `stopping`, `archived` or `archiving`, desired not `started` |
+| Missing | the provider answers 404 |
+| Broken | `error`, `build_failed`, `destroyed`, `destroying`, or desired `destroyed` |
+| Unknown | the lookup failed, no sandbox id, or a state not listed here |
+
+The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`,
+`pending_build`, `building_snapshot` and `pending`.
+
+## The start limit
+
+- A sandbox seen StartStuck gets 30 minutes.
+- The first pass of either the sweep or the deadline that sees it stores
+  `start_seen_at` in the row, using the worker's clock.
+- `start_seen_at` is cleared:
+  - when the view is anything else;
+  - on every owner start, stop, reset and transfer;
+  - on a new deploy;
+  - after the stop that ends the limit succeeded and the row was recorded.
+- StartPending has no limit: the provider is working on the start, and the
+  owner can stop it.
+
+## The table
+
+"Stop, then X" means: stop first, and record X only after the stop
+succeeded. If the stop fails, the row is kept, with a warning, and the path
+retries on its next pass.
+
+| View | Heartbeat sweep (Confirmed, heartbeat stale) | Provision deadline (Submitted, past the deadline) | Owner's stop (any stage) |
+|---|---|---|---|
+| Running | Probe `/healthz`. If it answers, keep, with a warning. If not: stop, then Stopped "the agent stopped answering". | Stop, then: for a start of an existing sandbox, Stopped `resume_not_started`; for a new deploy, Failed "provision timeout". | Stop, then Stopped. |
+| StartPending | Keep, with a warning "the provider is restarting it". | Keep Submitted; set the deadline 5 minutes ahead. | Stop, then Stopped. |
+| StartStuck | Under 30 minutes: keep. At 30 minutes: stop, then Stopped "the provider never finished starting it". | Under 30 minutes: keep Submitted, deadline 5 minutes ahead. At 30 minutes: as Running. | Stop, then Stopped. |
+| Draining | Stopped "stopped by the provider", no call. | As Down. | Stopped, no call. |
+| Down | Stopped "stopped by the provider", no call. | For a start of an existing sandbox, Stopped `resume_not_started`; for a new deploy, Failed "provision timeout". | Stopped, no call. |
+| Missing | Failed "the sandbox is gone". | Failed "the sandbox is gone". | Failed "the sandbox is gone", no call. |
+| Broken | Failed; delete it if `error` or `build_failed`. | Failed; delete it if `error` or `build_failed`. | Failed, no call. |
+| Unknown | Keep, with a warning. | Keep Submitted; set the deadline 5 minutes ahead, with a warning. | Call stop. If the call succeeds, Stopped. If it fails, the job fails with its reason. |
+
+- **An owner's stop never ends silently.** It is a no-op only when the
+  provider reports Draining, Down, Missing or Broken. Any other failure
+  fails the job, and the console shows "Couldn't stop" with the reason.
+- **A start of an existing sandbox** (resume, or start after a stop) arms
+  `provision_timeout_reason = resume_not_started` with its deadline. A new
+  deploy arms it empty. Every write of a deadline sets both values.
+- **A stopped row whose container reports later** is accepted only through
+  an owner start. A Submitted row accepts a container that reports, as today.
+
+## Where this is written
+
+- This document is the attestor's own description of the rule; the shared
+  contract `docs/delegations.md` only points to it, so changes to the sweep
+  do not change the contract files.
+- The module docs of `sweep.rs` and `provision_deadline.rs` point to this
+  file.
+
+---
+
+# 认证器：何时放弃一个沙箱，以及数据库行记录什么
+
+沙箱运行期间由所有者付费。认证器可能在三条路径上放弃一个沙箱：
+
+- **心跳清扫**：运行中的行，其 agent 停止上报；
+- **供应截止期**：处于 Submitted 的行，其容器从未上报；
+- **所有者的停止。**
+
+三条路径遵循同一条规则和同一张表。
+
+## 规则
+
+- **一行只有两种情况会被写成 Stopped 或 Failed：**
+  - provider 报告该沙箱不在运行（即下文的 Draining、Down、Missing 或
+    Broken）；
+  - 对它的停止调用刚刚成功。
+- **对 provider 报告运行中或正在启动的沙箱，任何放弃它的路径都要先停止它。**
+  - 停止失败，或 provider 无法读取时，行保持其阶段不变。
+  - 发布一条警告，该路径在下一次经过时重试；其计时不会重置。
+- **清扫或截止期在每次停止之前都会重新读取该行。** 只有当该行自本次
+  经过读取以来未变化时才执行停止：
+  - 阶段相同，且沙箱 id 相同；
+  - 对清扫，心跳仍然过期；
+  - 对截止期，该行仍然是超过截止期的 Submitted。
+
+  停止之后的写入携带相同的条件。
+- **只有 `error` 和 `build_failed` 的沙箱会被删除。**
+
+## provider 的视图
+
+只有一个分类器，`ProviderView::of(state, desired_state)`，三条路径共用。
+
+| 视图 | provider 状态 |
+|---|---|
+| Running | `started`，desired 不是 `stopped`、`archived` 或 `destroyed` |
+| StartPending | 启动中状态且 desired 为 `started`；或 `stopped`、`stopping`、`archived`、`archiving` 且 desired 为 `started` |
+| StartStuck | 启动中状态且没有 desired |
+| Draining | `started` 或 `starting`，desired 为 `stopped` 或 `archived` |
+| Down | `stopped`、`stopping`、`archived` 或 `archiving`，desired 不是 `started` |
+| Missing | provider 回答 404 |
+| Broken | `error`、`build_failed`、`destroyed`、`destroying`，或 desired 为 `destroyed` |
+| Unknown | 查询失败、没有沙箱 id，或上表未列出的状态 |
+
+启动中状态包括 `starting`、`restoring`、`creating`、`pulling_snapshot`、
+`pending_build`、`building_snapshot` 和 `pending`。
+
+## 启动时限
+
+- 被看到处于 StartStuck 的沙箱有 30 分钟。
+- 清扫或截止期第一次看到它的那次经过，把 `start_seen_at` 写入该行，
+  使用 worker 的时钟。
+- `start_seen_at` 在以下情况清除：
+  - 视图是其他任何视图时；
+  - 每次所有者的启动、停止、重置和转移；
+  - 新部署时；
+  - 结束时限的停止成功且行被记录之后。
+- StartPending 没有时限：provider 正在处理启动，所有者可以停止它。
+
+## 表
+
+"先停止，再 X" 的意思是：先停止，只有停止成功后才记录 X。停止失败时
+保留该行，发布一条警告，该路径在下一次经过时重试。
+
+| 视图 | 心跳清扫（Confirmed，心跳过期） | 供应截止期（Submitted，超过截止期） | 所有者的停止（任意阶段） |
+|---|---|---|---|
+| Running | 探测 `/healthz`。有应答则保留，并给出警告。无应答：先停止，再记录 Stopped "the agent stopped answering"。 | 先停止，再：对已有沙箱的启动，记录 Stopped `resume_not_started`；对新部署，记录 Failed "provision timeout"。 | 先停止，再记录 Stopped。 |
+| StartPending | 保留，并给出警告 "the provider is restarting it"。 | 保持 Submitted；截止期前移 5 分钟。 | 先停止，再记录 Stopped。 |
+| StartStuck | 30 分钟以内：保留。满 30 分钟：先停止，再记录 Stopped "the provider never finished starting it"。 | 30 分钟以内：保持 Submitted，截止期前移 5 分钟。满 30 分钟：按 Running 处理。 | 先停止，再记录 Stopped。 |
+| Draining | 记录 Stopped "stopped by the provider"，不调用。 | 按 Down 处理。 | 记录 Stopped，不调用。 |
+| Down | 记录 Stopped "stopped by the provider"，不调用。 | 对已有沙箱的启动，记录 Stopped `resume_not_started`；对新部署，记录 Failed "provision timeout"。 | 记录 Stopped，不调用。 |
+| Missing | 记录 Failed "the sandbox is gone"。 | 记录 Failed "the sandbox is gone"。 | 记录 Failed "the sandbox is gone"，不调用。 |
+| Broken | 记录 Failed；若为 `error` 或 `build_failed` 则删除。 | 记录 Failed；若为 `error` 或 `build_failed` 则删除。 | 记录 Failed，不调用。 |
+| Unknown | 保留，并给出警告。 | 保持 Submitted；截止期前移 5 分钟，并给出警告。 | 调用停止。成功则记录 Stopped；失败则该作业以其原因失败。 |
+
+- **所有者的停止从不无声结束。** 只有 provider 报告 Draining、Down、
+  Missing 或 Broken 时才是不做任何调用。任何其他失败都会使作业失败，
+  控制台显示 "Couldn't stop" 及原因。
+- **对已有沙箱的启动**（恢复，或停止后的再启动）连同其截止期设置
+  `provision_timeout_reason = resume_not_started`。新部署设置为空。截止
+  期的每次写入都同时写入这两个值。
+- **之后才上报的容器**只有通过所有者的启动才会被接受。Submitted 的行
+  像现在一样接受上报的容器。
+
+## 本文的位置
+
+- 本文是认证器对这条规则的自我描述；共享契约 `docs/delegations.md`
+  （及中文版）只指向它，因此清扫的变更不再改动契约文件。
+- `sweep.rs` 与 `provision_deadline.rs` 的模块文档指向本文。

@@ -147,7 +147,7 @@ SDK 的 `verify_delegation_signature`、sealed 的 `VerifySignature`）；另一
 | `permission_null` | `permissions` 字符串数组里的 `null` |
 | `kind_lone_surrogate` | 单独的 \ud800 转义 |
 | `kind_invalid_utf8` | 不是 UTF-8 的字节，以 `raw_hex` 给出 |
-| `record_over_8kib` | 解析前先过 8 KiB 尺寸上限的记录；它的向量是一条普通记录加上 `pad_spaces: 9000` 字段，由生成器追加成同样数量的空格 |
+| `record_over_8kib` | 解析前先过 8 KiB 尺寸上限的记录；它的向量是一条普通记录加上 `pad_spaces: 9000` 字段：测试在记录开头的 `{` 之后插入的空格数，使其超过 8 KiB |
 | `record_base64_trailing_bits` | base64 带非零尾位的记录头 |
 | `record_header_empty` | 出现却为空的 `header` 字段 |
 
@@ -205,37 +205,7 @@ envelope 的 `action` 为 `POST:/api/grants`，`body_sha256` 是该请求体字�
 `start` 动作，停止需要 `stop` 动作，因此属主要想通过记录启停，就需要给 app 身份同时授予这两个动作（若属主在 API 检查之后、worker 调用之前撤销
 授权，启动会以停止告终，发出一条 `sandbox_grant_missing` 警告）。
 provider 接受 attestor 的 app 身份作为 `/stop` 的管理员。
-provider 拒绝的停止与心跳清扫通过同一张映射表读取 provider 的 `state` 与
-`desired_state`：`error`、`build_failed`、`destroyed`、`destroying`，
-以及任何 `desired_state` 为 `destroyed` 的沙箱是 Broken；`started` 是
-Up；`started` 或 `starting` 而 `desired_state` 为 `stopped` 或
-`archived` 的是 Draining；已知且未 Broken 的沙箱（`stopped`、`stopping`、
-`archived`、`archiving`、`starting`、`restoring`、`creating`、
-`pulling_snapshot`、`pending_build`、`building_snapshot`、`pending`）若
-`desired_state` 为 `started` 则是 Starting（仍在向 `started` 移动，包括
-`restoring`、`starting`、`pending` 和带启动请求的 `archived`）；不带
-`started` 意图的 `starting`、
-`restoring`、`creating`、`pulling_snapshot`、`pending_build`、
-`building_snapshot`、`pending` 是 Up；`stopped`、`stopping`、`archived`、
-`archiving` 是 Down；其他状态无论 `desired_state` 是什么都一律是 Unknown。
-对被拒绝的停止：Up 与 Draining
-保持原阶段（Failed 行在沙箱运行时回到 Running），记
-`lastProvisionError` "stop refused: <reason>" 并发一条警告；Down 标记为
-Stopped；Broken 或已消失的标记为 Failed；Starting 与 Unknown 保持原阶段
-并发警告。清扫的每一个结论都取自这张表，并且先停沙箱、再写行：Broken 是 Failed，
-且只有 provider 报告 `error` 或 `build_failed` 才删除（`admin_delete`）；已消失是
-Failed；Down 标记 Stopped；Up 与 Draining 探测 `/healthz`：探测失败不会删除
-沙箱——Draining 中的（provider 正在把它移向 `stopped` 或 `archived`）记为
-Stopped，纯粹的 `started` 记为 Failed，
-除 agent 应答之外每种情况各发一条警告；不能上报的容器
-保持不动；Starting 保持原阶段，因此仍在向 `started` 移动的沙箱不被过期心跳
-停掉，而是被半小时启动上限停掉——上限从清扫第一次看到沙箱处于启动状态的那一
-趟算起，沙箱离开启动状态后重新计时。停止调用本身失败时，行保持原阶段并发一
-条警告，下一趟重试，因此没有沙箱在仍在计费时被记成已停。属主的停止先问
-provider：行是 Stopped 或 Failed 而沙箱仍在运行的，照样停下，并把结果写进行。
-始终没有启动起来的恢复以 Stopped `resume_not_started` 收场，因此普通的启动可
-以再试；行仍为 Submitted 时启动起来的容器照样能上报。
-沙箱绝不会因为太慢而被销毁。属主签名与 v1 操作者
+被拒绝的停止、心跳清扫与供应截止期用同一个 provider 视图分类器读取 provider，并遵循同一张表来决定何时停止沙箱、由数据库行记录什么：attestor 中的 `attestor/docs/sandbox-lifecycle.md`。始终没有启动起来的恢复以 Stopped `resume_not_started` 收场，因此普通的启动可以再试；行仍为 Submitted 时启动起来的容器照样能上报。属主签名与 v1 操作者
 （`AgenticID.Operator.v1`）的请求不受影响：与从前一样转发各自的
 envelope，从不查询这项授权。attestor 以自身 app 身份签名的每个调用——
 记录授权的启动与停止、管理删除及其他一切 `HttpSandbox`

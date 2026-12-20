@@ -1,31 +1,22 @@
 //! Heartbeat staleness: the sweep's reconciliation of running deployments
-//! whose sealed runtime has stopped reporting.
+//! whose sealed runtime has stopped reporting. One column of the table in
+//! `attestor/docs/sandbox-lifecycle.md`, which decides every verdict here
+//! for each of the provider's eight views.
 //!
 //! A running row becomes a candidate once its last `/status` is older than
-//! [`HEARTBEAT_STALENESS_SECS`]. Its sandbox is looked up, and:
-//!   - gone (404): Failed, nothing to reap;
-//!   - `error` and `build_failed`: Failed and the only states ever deleted
-//!     (admin_delete);
-//!   - any other state that is not running (stopped, archived, ...): Stopped,
-//!     never reaped, so the owner can resume it;
-//!   - a start state (see [`SLOW_START_GIVEUP_SECS`]): Stopped only once it
-//!     has been in a start state for half an hour, counted from the first
-//!     pass that saw it there.
+//! [`HEARTBEAT_STALENESS_SECS`]; Running is the only view that probes
+//! `/healthz`, and a sandbox the sweep stops is stopped only after the row
+//! is read again unchanged, and before its row is written: when the stop
+//! fails, the row keeps its phase with a warning, its StartStuck mark
+//! stays, and the next pass tries again.
 //!
-//! A sandbox the sweep stops is stopped before its row is written: when the
-//! stop fails, the row keeps its phase with a warning and the next pass
-//! tries again. An owner's stop goes through the same provider view: a
-//! Stopped or Failed row whose sandbox the provider still reports running
-//! is stopped and the row records the result.
-//!
-//! The last case rests on the stale heartbeat, which means something only
-//! while the container could report:
+//! A stale heartbeat means something only while the container could report:
 //!   - The container must hold a status token, which only a 0.4 provision
 //!     issues ([`StaleRunner::can_report`]). The attestor refuses the reports
 //!     of a container created before 0.4, so its heartbeat stays stale while
-//!     it serves; such a row is decided only by the provider's own answers
-//!     above, and is never probed or reaped for being unreachable. Its
-//!     owner's reset replaces the container.
+//!     it serves; such a row is decided only by the provider's own answers,
+//!     and is never probed or reaped for being unreachable. Its owner's
+//!     reset replaces the container.
 //!   - sealed reports over a TLS connection pinned by the provider-signed
 //!     statement the api relays at `GET /attestor-tls`, which is valid for
 //!     at most 300 s. While the provider serves no such statement, no

@@ -578,19 +578,39 @@ fn every_vector_name_appears_in_both_docs() {
         }
     }
     for route in v["wire"]["routes"].as_array().expect("wire routes") {
-        names.push(route["name"].as_str().expect("named wire route"));
-    }
-    assert!(!names.is_empty());
-    for name in names {
+        let name = route["name"].as_str().expect("named wire route");
         assert!(
-            whole_name_in_doc(&en, name),
-            "delegations.md is missing {name}"
+            routes_table_contains(&en, name),
+            "delegations.md routes table is missing {name}"
         );
         assert!(
-            whole_name_in_doc(&zh, name),
-            "delegations.zh.md is missing {name}"
+            routes_table_contains(&zh, name),
+            "delegations.zh.md routes table is missing {name}"
         );
     }
+}
+
+fn routes_table_contains(doc: &str, name: &str) -> bool {
+    let mut table: Vec<&str> = Vec::new();
+    for line in doc.lines().chain(std::iter::once("")) {
+        if line.trim_start().starts_with('|') {
+            table.push(line);
+        } else {
+            let is_routes_table = table
+                .first()
+                .is_some_and(|h| h.contains("signed with") || h.contains("请求由谁签名"));
+            if is_routes_table
+                && table.iter().any(|l| {
+                    l.split('|')
+                        .any(|cell| cell.trim().trim_matches('`') == name)
+                })
+            {
+                return true;
+            }
+            table.clear();
+        }
+    }
+    false
 }
 
 fn whole_name_in_doc(doc: &str, name: &str) -> bool {

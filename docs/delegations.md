@@ -162,7 +162,7 @@ odd strings answer `malformed_record` in all three components.
 | `permission_null` | a `null` inside the `permissions` string array |
 | `kind_lone_surrogate` | a lone `\ud800` escape |
 | `kind_invalid_utf8` | bytes that are not UTF-8, as `raw_hex` |
-| `record_over_8kib` | a record past the 8 KiB size limit, refused before parsing; its vector is a normal record plus the field `pad_spaces: 9000`, which the generator appends as that many spaces |
+| `record_over_8kib` | a record past the 8 KiB size limit, refused before parsing; its vector is a normal record plus the field `pad_spaces: 9000`, the number of spaces a test inserts after the record's opening `{`, taking it past 8 KiB |
 | `record_base64_trailing_bits` | a record header whose base64 carries non-zero trailing bits |
 | `record_header_empty` | a `header` field that is present but empty |
 
@@ -236,45 +236,7 @@ revoked-between-check-and-call start ends stopped
 with one `sandbox_grant_missing` warning — the grant must carry the `start`
 action for a start and the `stop` action for a stop, so the owner grants the
 app identity both actions to let a record start and stop the agent. The provider accepts the attestor's app identity as an
-admin of `/stop`. A refused stop and the heartbeat sweep read the provider's
-`state` together with `desired_state` through one provider-view map:
-`error`, `build_failed`, `destroyed`, `destroying`, or any state with
-desired `destroyed` is Broken; a `started` sandbox is Up; a `started` or
-`starting` sandbox whose desired state is `stopped` or `archived` is
-Draining; a known non-broken sandbox (a `stopped`, `stopping`, `archived`,
-`archiving`, `starting`, `restoring`, `creating`, `pulling_snapshot`,
-`pending_build`, `building_snapshot` or `pending` one) with desired
-`started` is Starting (still moving toward `started`, including a
-`restoring`, `starting`, `pending` or `archived` sandbox);
-`starting`, `restoring`, `creating`, `pulling_snapshot`,
-`pending_build`, `building_snapshot` and `pending` without a desired
-`started` are Up; `stopped`, `stopping`, `archived` and `archiving` are
-Down; everything else is Unknown, whatever its desired state is. For a
-refused stop: Up or Draining keeps
-the row's stage (a Failed row whose sandbox runs becomes Running again),
-with `lastProvisionError` "stop refused: <reason>" and a warning; Down marks
-Stopped; Broken or missing marks Failed; Starting and Unknown keep the stage
-with a warning. The sweep takes every outcome from the same map and stops
-the sandbox before it records the row: Broken is
-Failed, and deleted (`admin_delete`) only when the provider reports `error`
-or `build_failed`; missing is Failed; Down is Stopped; Up and Draining
-probe `/healthz`: a probe that fails never deletes the sandbox — a Draining
-one (the provider is moving it to `stopped` or `archived`) is recorded
-Stopped, and a plain `started` one is marked Failed, each with one
-warning unless the agent answers; a container that cannot report
-is left alone; Starting keeps the
-row's stage, so a sandbox the provider is still moving
-toward `started` is not stopped by a stale heartbeat but by the half-hour
-start limit, which counts from the first pass that saw the sandbox in a
-start state and restarts when the sandbox leaves the start states. If the
-stop call itself fails, the row keeps its phase with a warning and the next
-pass tries again, so no sandbox is recorded dead while it still bills.
-An owner's stop asks the provider first, so a Stopped or Failed row whose
-sandbox the provider still reports running is stopped and the row records
-the result. A resume that never comes up ends Stopped with
-`resume_not_started`, so a plain start can try again; a container that does
-come up while the row is Submitted still reports.
-A sandbox is never destroyed for being slow.
+admin of `/stop`. A refused stop, the heartbeat sweep and the provision deadline read the provider through one provider-view classifier and follow one table for what the row records and when a sandbox is stopped: `attestor/docs/sandbox-lifecycle.md` in the attestor. A resume that never comes up ends Stopped with `resume_not_started`, so a plain start can try again; a container that does come up while the row is Submitted still reports.
 Owner-signed requests and the v1 operator
 (`AgenticID.Operator.v1`) relay the owner's or the operator's envelope as
 before and never consult the grant. Every envelope the attestor signs with
