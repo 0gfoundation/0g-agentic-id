@@ -2008,6 +2008,41 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         .rows_affected();
         Ok(written == 1)
     }
+
+    async fn set_container_warning_for_boot(
+        &self,
+        seal_id: SealId,
+        token_hash: [u8; 32],
+        expected_stage_tag: &'static str,
+        reason: String,
+        at: DateTime<Utc>,
+    ) -> anyhow::Result<bool> {
+        let status = serde_json::json!({
+            "level": "warning",
+            "reason": reason,
+            "at": at,
+        });
+        let written = sqlx::query(
+            "UPDATE deployments
+             SET container_status = $2, updated_at = now()
+             WHERE seal_id = $1
+               AND container_stage->>'state' = $4
+               AND EXISTS(SELECT 1 FROM container_status_bindings b
+                          WHERE b.seal_id = $1 AND b.enabled = TRUE AND b.binding_hash = $3)
+               AND (container_status IS NULL
+                    OR container_status->>'level' <> 'warning'
+                    OR container_status->>'reason' IS DISTINCT FROM $5)",
+        )
+        .bind(seal_id.as_slice())
+        .bind(status)
+        .bind(token_hash.to_vec())
+        .bind(expected_stage_tag)
+        .bind(&reason)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(written == 1)
+    }
 }
 
 impl PostgresDeploymentRepo {

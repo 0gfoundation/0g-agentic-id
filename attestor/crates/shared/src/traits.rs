@@ -929,6 +929,17 @@ pub trait DeploymentRepo: Send + Sync {
     ) -> anyhow::Result<bool> {
         anyhow::bail!("container warnings are not implemented")
     }
+
+    async fn set_container_warning_for_boot(
+        &self,
+        _seal_id: SealId,
+        _token_hash: [u8; 32],
+        _expected_stage_tag: &'static str,
+        _reason: String,
+        _at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("boot-bound container warnings are not implemented")
+    }
 }
 
 /// A running deployment whose last heartbeat is older than the staleness

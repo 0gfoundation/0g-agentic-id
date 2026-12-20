@@ -2987,6 +2987,47 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         Ok(true)
     }
 
+    async fn set_container_warning_for_boot(
+        &self,
+        seal_id: SealId,
+        token_hash: [u8; 32],
+        expected_stage_tag: &'static str,
+        reason: String,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<bool> {
+        let mut g = self.by_seal.lock().unwrap();
+        let Some(d) = g.get_mut(&seal_id) else {
+            return Ok(false);
+        };
+        if self
+            .status_bindings
+            .lock()
+            .unwrap()
+            .get(&seal_id)
+            .map(|h| *h != token_hash)
+            .unwrap_or(true)
+        {
+            return Ok(false);
+        }
+        if d.container_stage.state_tag() != expected_stage_tag {
+            return Ok(false);
+        }
+        let unchanged = matches!(
+            &d.container_status,
+            Some(cs) if cs.level == crate::types::ContainerReportStatus::Warning
+                && cs.reason.as_deref() == Some(reason.as_str())
+        );
+        if unchanged {
+            return Ok(false);
+        }
+        d.container_status = Some(crate::types::ContainerStatus {
+            level: crate::types::ContainerReportStatus::Warning,
+            reason: Some(reason),
+            at,
+        });
+        Ok(true)
+    }
+
     async fn resolve_abandoned_stages(
         &self,
         seal_id: SealId,

@@ -146,6 +146,14 @@ pub async fn handle(
         },
     };
     if matches!(report.status, ContainerReportStatus::Error)
+        && matches!(d.container_stage, StageStatus::Stopped { .. })
+    {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({"ok": true, "ignored": "stopped row"})),
+        ));
+    }
+    if matches!(report.status, ContainerReportStatus::Error)
         && state
             .deployments
             .status_token_is_current(report.seal_id, token_hash)
@@ -166,7 +174,13 @@ pub async fn handle(
                 tracing::warn!(seal_id = ?report.seal_id, error = %e, "error report: stopping the sandbox failed; the row keeps its stage with the detail as its warning");
                 if state
                     .deployments
-                    .set_container_warning(report.seal_id, reason.clone(), now)
+                    .set_container_warning_for_boot(
+                        report.seal_id,
+                        token_hash,
+                        d.container_stage.state_tag(),
+                        reason.clone(),
+                        now,
+                    )
                     .await?
                 {
                     state
@@ -263,7 +277,7 @@ mod tests {
         InMemoryJobQueue, MockChain, MockSandbox,
     };
     use std::sync::atomic::Ordering;
-    use attestor_shared::{derive_phase, Config, Deployment, DeploymentRepo, SealId};
+    use attestor_shared::{derive_phase, Config, Deployment, DeploymentRepo, SandboxEnvelope, SandboxInfo, SealId};
     use std::sync::Arc;
 
     fn test_config() -> Config {
@@ -741,9 +755,162 @@ mod tests {
             .is_none());
     }
 
+    struct ResetDuringStop {
+        inner: Arc<ConfigurableSandbox>,
+        repo: Arc<InMemoryDeploymentRepo>,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::SandboxClient for ResetDuringStop {
+        async fn create(
+            &self,
+            _seal_id: SealId,
+            _envelope: &SandboxEnvelope,
+            _boot_ticket: Option<&str>,
+        ) -> anyhow::Result<attestor_shared::SandboxCreateResponse> {
+            unreachable!("the status route never creates")
+        }
+        async fn stop(&self, _seal_id: SealId, _envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+            unreachable!("the status route never stops by envelope")
+        }
+        async fn admin_delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
+            self.inner.admin_delete(sandbox_id).await
+        }
+        async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
+            self.inner.get_sandbox(sandbox_id).await
+        }
+        async fn start(&self, seal_id: SealId, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+            self.inner.start(seal_id, envelope).await
+        }
+        async fn start_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+            self.inner.start_as_app(seal_id, sandbox_id).await
+        }
+        async fn grant_lookup(
+            &self,
+            owner: alloy::primitives::Address,
+            grantee: alloy::primitives::Address,
+        ) -> anyhow::Result<Option<attestor_shared::sandbox::SandboxGrant>> {
+            self.inner.grant_lookup(owner, grantee).await
+        }
+        async fn relay_grant(
+            &self,
+            envelope: &SandboxEnvelope,
+            body: Option<&str>,
+            revoke: bool,
+        ) -> anyhow::Result<(u16, String)> {
+            self.inner.relay_grant(envelope, body, revoke).await
+        }
+        async fn stop_as_app(&self, _seal_id: SealId, _sandbox_id: &str) -> anyhow::Result<()> {
+            {
+                let mut rows = self.repo.by_seal.lock().unwrap();
+                rows.get_mut(&B256::from_slice(&SEAL))
+                    .unwrap()
+                    .container_stage = StageStatus::Submitted {
+                    tx_hash: None,
+                    at: Utc::now(),
+                };
+            }
+            self.repo.status_bindings.lock().unwrap().insert(
+                B256::from_slice(&SEAL),
+                binding_hash(&new_status_token()),
+            );
+            self.inner.stop_as_app(_seal_id, _sandbox_id).await
+        }
+    }
+
     #[tokio::test]
-    async fn an_error_report_stops_the_sandbox_then_records_stopped() {
+    async fn an_error_report_cannot_warn_a_boot_that_was_reset_during_its_stop() {
         let sandbox = Arc::new(ConfigurableSandbox::new());
+        sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        let mut s = make_setup(None, None, 0, 1, StageStatus::Confirmed { at: Utc::now() });
+        let events = Arc::new(InMemoryEventBus::new());
+        s.state.events = events.clone();
+        s.state.sandbox = Arc::new(ResetDuringStop {
+            inner: sandbox.clone(),
+            repo: s.repo.clone(),
+        });
+        let report = signed_report(
+            &s,
+            ContainerReportStatus::Error,
+            Some("bootstrap failed".into()),
+        );
+        let _ = handle(State(s.state.clone()), Json(report))
+            .await
+            .expect("the report is still accepted");
+        let d = s.repo.get(s.seal_id).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::Submitted { .. }),
+            "{:?}",
+            d.container_stage
+        );
+        assert_eq!(
+            d.container_status.and_then(|cs| cs.reason),
+            None,
+            "the old boot's detail is not the new boot's warning"
+        );
+        assert!(
+            !events.events.lock().unwrap().iter().any(|e| matches!(
+                e,
+                WsEvent::ContainerWarning { .. }
+            )),
+            "{:?}",
+            events.events.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_row_ignores_a_repeated_error_report_from_the_same_boot() {
+        let sandbox = Arc::new(ConfigurableSandbox::new());
+        let (s, events) = with_sandbox(
+            make_setup(None, None, 0, 1, StageStatus::Confirmed { at: Utc::now() }),
+            sandbox.clone(),
+        );
+        let first = signed_report(
+            &s,
+            ContainerReportStatus::Error,
+            Some("bootstrap failed".into()),
+        );
+        let _ = handle(State(s.state.clone()), Json(first))
+            .await
+            .expect("the first error report is accepted");
+        assert_eq!(sandbox.app_stop_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        sandbox.app_stop_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let second = signed_report(
+            &s,
+            ContainerReportStatus::Error,
+            Some("still failing".into()),
+        );
+        let _ = handle(State(s.state.clone()), Json(second))
+            .await
+            .expect("the repeated report is accepted");
+        assert_eq!(
+            sandbox.app_stop_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a Stopped row does not stop its sandbox again"
+        );
+        let d = s.repo.get(s.seal_id).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::Stopped { .. }),
+            "{:?}",
+            d.container_stage
+        );
+        assert_eq!(
+            d.container_status.and_then(|cs| cs.reason),
+            Some("bootstrap failed".to_string()),
+            "a repeated error report writes no new warning on a Stopped row"
+        );
+        assert!(
+            !events.events.lock().unwrap().iter().any(|e| matches!(
+                e,
+                WsEvent::ContainerWarning { reason, .. } if reason == "still failing"
+            )),
+            "{:?}",
+            events.events.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_report_stops_the_sandbox_then_records_stopped() {        let sandbox = Arc::new(ConfigurableSandbox::new());
         let (s, events) = with_sandbox(
             make_setup(None, None, 0, 1, StageStatus::Confirmed { at: Utc::now() }),
             sandbox.clone(),
