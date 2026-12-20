@@ -978,8 +978,11 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 // the start took effect despite the error (e.g. a lost response
                 // or a start already under way).
                 let view = provider_view(ctx, seal_id, sandbox_id.as_deref()).await;
-                if matches!(view, ProviderView::Up | ProviderView::Starting) {
-                    tracing::warn!(?seal_id, error = %e, "sandbox.start errored but the provider reports the sandbox running or starting; keeping Submitted");
+                if matches!(
+                    view,
+                    ProviderView::Up | ProviderView::Starting | ProviderView::Unknown
+                ) {
+                    tracing::warn!(?seal_id, error = %e, "sandbox.start errored but the provider reports no state the attestor can act on; keeping Submitted");
                     return Ok(());
                 }
                 let failure = classify_resume_failure(&e, &view);
@@ -6781,7 +6784,82 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sandbox_start_error_with_lookup_failure_stays_stopped() {
+    async fn sandbox_start_error_with_an_unrecognized_provider_state_keeps_submitted() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_stopped_deployment(&t, seal, 106, "sb-mystery").await;
+        t.sandbox.start_fails.store(true, Ordering::SeqCst);
+        *t.sandbox.fail_status.lock().unwrap() = Some(400);
+        *t.sandbox.fail_msg.lock().unwrap() = Some("Sandbox is not in valid state".into());
+        set_provider_state(&t, Some("teleported"), Some("started"));
+
+        run_start(&t, seal)
+            .await
+            .expect("an unrecognized state is not proof the start failed");
+
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::Submitted { .. }),
+            "got {:?}",
+            d.container_stage
+        );
+        assert!(d.provision_deadline.is_some());
+        assert!(warning_reasons(&t).is_empty());
+        assert!(!emitted_container_failed(&t));
+    }
+
+    #[tokio::test]
+    async fn a_container_that_comes_up_after_a_kept_submitted_resume_can_report() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_stopped_deployment(&t, seal, 107, "sb-mystery-reported").await;
+        t.sandbox.start_fails.store(true, Ordering::SeqCst);
+        *t.sandbox.fail_status.lock().unwrap() = Some(400);
+        *t.sandbox.fail_msg.lock().unwrap() = Some("Sandbox is not in valid state".into());
+        set_provider_state(&t, Some("teleported"), Some("started"));
+        run_start(&t, seal)
+            .await
+            .expect("an unrecognized state is not proof the start failed");
+        assert!(
+            matches!(
+                t.deployments.get(seal).await.unwrap().unwrap().container_stage,
+                StageStatus::Submitted { .. }
+            ),
+            "the resume kept the row Submitted"
+        );
+
+        let token = [7u8; 32];
+        t.deployments
+            .status_bindings
+            .lock()
+            .unwrap()
+            .insert(seal, token);
+        let accepted = t
+            .deployments
+            .apply_status_report(
+                seal,
+                token,
+                StageStatus::Confirmed { at: Utc::now() },
+                None,
+                &attestor_shared::ContainerStatus {
+                    level: attestor_shared::ContainerReportStatus::Running,
+                    reason: None,
+                    at: Utc::now(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(accepted, "a container that reports while its row is Submitted is accepted");
+        assert!(
+            matches!(
+                t.deployments.get(seal).await.unwrap().unwrap().container_stage,
+                StageStatus::Confirmed { .. }
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn sandbox_start_error_with_lookup_failure_keeps_submitted() {
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_stopped_deployment(&t, seal, 12, "sb-unknown").await;
@@ -6790,17 +6868,19 @@ mod tests {
         *t.sandbox.fail_msg.lock().unwrap() = Some("Sandbox is not in valid state".into());
         t.sandbox.get_sandbox_fails.store(true, Ordering::SeqCst);
 
-        let res = run_start(&t, seal).await;
+        run_start(&t, seal)
+            .await
+            .expect("a failed lookup is not proof the start failed");
 
-        assert!(res.is_err());
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(
-            matches!(d.container_stage, StageStatus::Stopped { ref reason, .. } if reason == "resume_not_started"),
+            matches!(d.container_stage, StageStatus::Submitted { .. }),
             "got {:?}",
             d.container_stage
         );
+        assert!(d.provision_deadline.is_some());
         assert_eq!(t.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(warning_reasons(&t).len(), 1);
+        assert!(warning_reasons(&t).is_empty());
         assert!(!emitted_container_failed(&t));
     }
 
