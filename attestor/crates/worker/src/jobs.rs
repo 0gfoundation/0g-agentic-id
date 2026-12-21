@@ -1328,7 +1328,6 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                     error = %e,
                     "sandbox.stop refused and the provider does not report the sandbox down; the job fails with its reason"
                 );
-                let _ = ctx.deployments.clear_start_seen_at(seal_id).await;
                 let warning = format!("stop refused: {reason}");
                 ctx.deployments
                     .record_provision_error(seal_id, warning.clone(), false, None)
@@ -8472,6 +8471,61 @@ mod tests {
             d.last_provision_error
         );
         assert!(!emitted_container_failed(&t));
+    }
+
+    #[tokio::test]
+    async fn a_failed_owner_stop_keeps_the_start_mark_so_the_next_deadline_pass_stops_at_once() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_confirmed_deployment(&t, seal, 121, "sb-creating").await;
+        let now = Utc::now();
+        {
+            let mut rows = t.deployments.by_seal.lock().unwrap();
+            let d = rows.get_mut(&seal).unwrap();
+            d.container_stage = StageStatus::Submitted {
+                tx_hash: None,
+                at: now,
+            };
+            d.provision_deadline = Some(now);
+            d.provision_timeout_reason = Some("resume_not_started".into());
+            d.start_seen_at = Some(now - chrono::Duration::minutes(31));
+        }
+        t.sandbox.stop_fails.store(true, Ordering::SeqCst);
+        *t.sandbox.fail_status.lock().unwrap() = Some(400);
+        *t.sandbox.fail_msg.lock().unwrap() = Some("State change in progress".into());
+        set_provider_state(&t, Some("creating"), None);
+
+        run_stop(&t, seal)
+            .await
+            .expect_err("a failed stop never ends silently and never clears the start mark");
+
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            d.start_seen_at.is_some(),
+            "a failed owner stop keeps the mark"
+        );
+
+        crate::provision_deadline::reconcile_provision_timeouts(
+            t.deployments.as_ref(),
+            t.sandbox.as_ref(),
+            t.events.as_ref(),
+            now + chrono::Duration::seconds(1),
+        )
+        .await;
+        assert_eq!(
+            t.sandbox.app_stop_calls.load(Ordering::SeqCst),
+            1,
+            "the next pass tries the stop at once"
+        );
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            matches!(
+                &d.container_stage,
+                StageStatus::Stopped { reason, .. } if reason == "resume_not_started"
+            ),
+            "got {:?}",
+            d.container_stage
+        );
     }
 
     #[tokio::test]
