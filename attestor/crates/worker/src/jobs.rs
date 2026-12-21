@@ -4784,6 +4784,82 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn deploy_identity_failure_whose_cleanup_fails_queues_the_sandbox_for_the_reaper() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_fresh_row(
+            &t.deployments,
+            seal,
+            Address::from([0x55; 20]),
+            Address::ZERO,
+        );
+        t.chain.register_fails.store(true, Ordering::SeqCst);
+        t.sandbox.admin_delete_fails.store(true, Ordering::SeqCst);
+        t.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        let _ = handle_deploy(
+            &t.ctx,
+            seal,
+            Address::ZERO,
+            default_test_i_data(),
+            "Sage".to_string(),
+            "DeFi helper".to_string(),
+            None,
+            Some(dummy_envelope("create")),
+            false,
+        )
+        .await;
+        let sandbox = t
+            .deployments
+            .get(seal)
+            .await
+            .unwrap()
+            .unwrap()
+            .sandbox_id
+            .expect("the sandbox stays bound to the row");
+        assert!(
+            t.deployments
+                .pending_operator_teardowns()
+                .await
+                .unwrap()
+                .contains(&(seal, sandbox.clone())),
+            "the sandbox nobody could delete or stop is queued for the reaper"
+        );
+        t.sandbox.admin_delete_fails.store(false, Ordering::SeqCst);
+        assert_eq!(reap_operator_teardowns(&t.ctx).await.unwrap(), 1);
+        assert_eq!(
+            t.sandbox.last_admin_delete_id.lock().unwrap().as_deref(),
+            Some(sandbox.as_str())
+        );
+        assert!(t
+            .deployments
+            .pending_operator_teardowns()
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_reaper_still_refuses_a_bound_sandbox_whose_identity_is_fine() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(106u64)),
+            Some("sb-live".into()),
+        );
+        t.deployments
+            .enqueue_operator_teardown(seal, "sb-live")
+            .await
+            .unwrap();
+        assert_eq!(reap_operator_teardowns(&t.ctx).await.unwrap(), 0);
+        assert_eq!(t.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0);
+    }
+
     /// Store a credential set for `seal` at its current epoch, as
     /// `POST /credentials` does.
     async fn store_set(ctx: &Ctx, seal: SealId) {
