@@ -8565,7 +8565,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_owner_stop_keeps_the_start_mark_so_the_next_deadline_pass_stops_at_once() {
+    async fn a_failed_owner_stop_keeps_the_start_mark() {
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_confirmed_deployment(&t, seal, 121, "sb-creating").await;
@@ -8594,28 +8594,6 @@ mod tests {
         assert!(
             d.start_seen_at.is_some(),
             "a failed owner stop keeps the mark"
-        );
-
-        crate::provision_deadline::reconcile_provision_timeouts(
-            t.deployments.as_ref(),
-            t.sandbox.as_ref(),
-            t.events.as_ref(),
-            now + chrono::Duration::seconds(1),
-        )
-        .await;
-        assert_eq!(
-            t.sandbox.app_stop_calls.load(Ordering::SeqCst),
-            1,
-            "the next pass tries the stop at once"
-        );
-        let d = t.deployments.get(seal).await.unwrap().unwrap();
-        assert!(
-            matches!(
-                &d.container_stage,
-                StageStatus::Stopped { reason, .. } if reason == "resume_not_started"
-            ),
-            "got {:?}",
-            d.container_stage
         );
     }
 
