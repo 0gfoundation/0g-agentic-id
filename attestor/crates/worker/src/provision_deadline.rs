@@ -174,6 +174,9 @@ async fn reconcile_one(
         }
         if let Err(err) = sandbox.stop_as_app(e.seal_id, &sb).await {
             tracing::warn!(?e.seal_id, sandbox_id = %sb, error = %err, "provision deadline: stop failed (a later pass retries)");
+            if matches!(view, ProviderView::Running) && e.start_seen_at.is_some() {
+                let _ = deployments.set_start_seen_at(e.seal_id, &sb, None).await;
+            }
             crate::sweep::publish_warning(
                 deployments,
                 events,
@@ -474,7 +477,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_running_sandbox_whose_stop_fails_keeps_the_start_mark() {
+    async fn a_running_sandbox_whose_stop_fails_clears_the_start_mark() {
         let now = Utc::now();
         let w = World::new(None, Some(now - Duration::minutes(10)));
         w.set_state(Some("started"), None);
@@ -482,8 +485,8 @@ mod tests {
         w.run(now).await;
         assert!(matches!(w.stage(), StageStatus::Submitted { .. }), "{:?}", w.stage());
         assert!(
-            w.row().start_seen_at.is_some(),
-            "a failed stop keeps the mark"
+            w.row().start_seen_at.is_none(),
+            "a pass that sees Running clears the mark, a failed stop included"
         );
     }
 
