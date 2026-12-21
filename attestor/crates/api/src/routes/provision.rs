@@ -1176,6 +1176,32 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_container_whose_identity_failed_is_refused_and_the_row_stays_submitted() {
+        for track in ["storage", "mint"] {
+            let (state, repo, seal) = setup(None).await;
+            let failed = StageStatus::Failed {
+                at: chrono::Utc::now(),
+                reason: "mint reverted".into(),
+            };
+            if track == "storage" {
+                repo.set_storage_stage(seal, failed).await.unwrap();
+            } else {
+                repo.set_mint_stage(seal, failed).await.unwrap();
+            }
+            let error = call(&state, first(&repo, seal).await).await.unwrap_err();
+            assert_eq!(error.status, StatusCode::CONFLICT, "{track}");
+            assert_eq!(error.message, "identity_failed", "{track}");
+            let d = repo.get(seal).await.unwrap().unwrap();
+            assert!(
+                matches!(d.container_stage, StageStatus::Submitted { .. }),
+                "{track}: {:?}",
+                d.container_stage
+            );
+            assert!(d.container_record.is_none(), "{track}");
+        }
+    }
+
+    #[tokio::test]
     async fn no_record_and_no_certificate_is_409_certificate_required() {
         let (state, repo, seal) = setup(None).await;
         let error = call(&state, later(&repo, seal).await).await.unwrap_err();
