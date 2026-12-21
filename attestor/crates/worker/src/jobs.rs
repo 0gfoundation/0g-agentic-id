@@ -2385,6 +2385,14 @@ async fn handle_deploy(
                     },
                 },
             };
+            if let Some(cleanup) = &cleanup_failed {
+                tracing::warn!(
+                    ?seal_id,
+                    stage = ?d.container_stage,
+                    %cleanup,
+                    "identity failed and the sandbox could not be deleted or stopped"
+                );
+            }
             // Flip c=Failed + clear provision_deadline so the sweep doesn't
             // fire 5min later and overwrite the real failure reason
             // (mint/storage) with a misleading "provision timeout". Only

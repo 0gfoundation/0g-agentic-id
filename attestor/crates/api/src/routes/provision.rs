@@ -194,6 +194,11 @@ async fn provision(
     {
         return Err(ApiError::forbidden("stale or unauthorized boot"));
     }
+    if matches!(d.storage_stage, attestor_shared::StageStatus::Failed { .. })
+        || matches!(d.mint_stage, attestor_shared::StageStatus::Failed { .. })
+    {
+        return Err(ApiError::conflict("identity_failed"));
+    }
     if d.sandbox_id.as_deref().unwrap_or("").is_empty()
         || matches!(
             d.container_stage,
