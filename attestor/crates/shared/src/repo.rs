@@ -1521,8 +1521,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         let phase = derive_phase(&storage, &mint, &container);
         sqlx::query(
             "UPDATE deployments
-             SET storage_stage = $2, mint_stage = $3, provision_deadline = $4, provision_timeout_reason = NULL, start_seen_at = NULL,
-                 phase = $5, updated_at = now()
+             SET storage_stage = $2, mint_stage = $3, provision_deadline = $4, phase = $5, updated_at = now()
              WHERE seal_id = $1",
         )
         .bind(seal_id.as_slice())
@@ -5216,7 +5215,8 @@ mod r19_postgres_tests {
         let confirmed = serde_json::to_value(StageStatus::Confirmed { at: now }).unwrap();
         let seal = B256::from(rand::random::<[u8; 32]>());
         let expired = now - chrono::Duration::minutes(1);
-        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,storage_stage,mint_stage,container_stage,sandbox_id,provision_deadline,provision_timeout_reason) VALUES($1,$2,$2,$3,$4,$5,'sb-x',$6,$7)")
+        let start_seen = now - chrono::Duration::minutes(31);
+        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,storage_stage,mint_stage,container_stage,sandbox_id,provision_deadline,provision_timeout_reason,start_seen_at) VALUES($1,$2,$2,$3,$4,$5,'sb-x',$6,$7,$8)")
             .bind(seal.as_slice())
             .bind(Address::ZERO.as_slice())
             .bind(&submitted)
@@ -5224,6 +5224,7 @@ mod r19_postgres_tests {
             .bind(&submitted)
             .bind(expired)
             .bind("resume_not_started")
+            .bind(start_seen)
             .execute(&pool)
             .await
             .unwrap();
@@ -5246,10 +5247,21 @@ mod r19_postgres_tests {
             .await
             .unwrap();
         assert!(out.storage_failed, "the settle actually wrote");
+        let settled = repo.get(seal).await.unwrap().unwrap();
         assert_eq!(
-            repo.get(seal).await.unwrap().unwrap().last_provision_refusal.as_deref(),
+            settled.last_provision_refusal.as_deref(),
             Some("provision refused: bad image"),
             "settling an abandoned stage keeps the refusal"
+        );
+        assert_eq!(
+            settled.provision_timeout_reason.as_deref(),
+            Some("resume_not_started"),
+            "settling an abandoned stage keeps the timeout reason"
+        );
+        assert_eq!(
+            settled.start_seen_at.map(|t| t.timestamp()),
+            Some(start_seen.timestamp()),
+            "settling an abandoned stage keeps the start mark"
         );
         repo.set_provision_deadline(seal, Some(later), Some("resume_not_started".into()))
             .await

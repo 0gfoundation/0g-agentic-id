@@ -3061,8 +3061,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             && !provisioned
         {
             d.provision_deadline = Some(container_deadline);
-            d.provision_timeout_reason = None;
-            d.start_seen_at = None;
             out.container_deadline_set = true;
         }
         if out != Default::default() {
