@@ -591,14 +591,13 @@ async fn cleanup_unbound_runtime(ctx: &Ctx, seal: SealId, sandbox: &str) -> anyh
 pub async fn reap_operator_teardowns(ctx: &Ctx) -> anyhow::Result<usize> {
     let mut removed = 0;
     for (seal, sandbox) in ctx.deployments.pending_operator_teardowns().await? {
-        if ctx
-            .deployments
-            .get(seal)
-            .await?
-            .and_then(|d| d.sandbox_id)
-            .as_deref()
-            == Some(sandbox.as_str())
-        {
+        let row = ctx.deployments.get(seal).await?;
+        let bound = row.as_ref().and_then(|d| d.sandbox_id.as_deref()) == Some(sandbox.as_str());
+        let identity_failed = row.as_ref().is_some_and(|d| {
+            matches!(d.storage_stage, StageStatus::Failed { .. })
+                || matches!(d.mint_stage, StageStatus::Failed { .. })
+        });
+        if bound && !identity_failed {
             tracing::warn!(?seal, %sandbox, "operator cleanup target is currently bound; refusing to delete");
             continue;
         }
@@ -2385,13 +2384,20 @@ async fn handle_deploy(
                     },
                 },
             };
-            if let Some(cleanup) = &cleanup_failed {
+            if let (Some(cleanup), Some(sb)) = (
+                &cleanup_failed,
+                d.sandbox_id.as_deref().filter(|s| !s.is_empty()),
+            ) {
                 tracing::warn!(
                     ?seal_id,
+                    sandbox_id = %sb,
                     stage = ?d.container_stage,
                     %cleanup,
-                    "identity failed and the sandbox could not be deleted or stopped"
+                    "identity failed and the sandbox could not be deleted or stopped; queued for the reaper"
                 );
+                if let Err(e) = ctx.deployments.enqueue_operator_teardown(seal_id, sb).await {
+                    tracing::warn!(?seal_id, sandbox_id = %sb, error = %e, "could not queue the orphan sandbox");
+                }
             }
             // Flip c=Failed + clear provision_deadline so the sweep doesn't
             // fire 5min later and overwrite the real failure reason

@@ -5228,6 +5228,20 @@ mod r19_postgres_tests {
             .execute(&pool)
             .await
             .unwrap();
+        repo.prepare_status_boot(seal, Some([7u8; 32]), Address::ZERO)
+            .await
+            .unwrap();
+        repo.set_sandbox_id(seal, "sb-x".into(), Some(vec![0x02; 33]))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE deployments SET container_stage=$2,provision_deadline=$3,provision_timeout_reason='resume_not_started',start_seen_at=$4 WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .bind(&submitted)
+            .bind(expired)
+            .bind(start_seen)
+            .execute(&pool)
+            .await
+            .unwrap();
         assert!(repo
             .record_provision_refusal(seal, "provision refused: bad image".into(), None)
             .await
@@ -5263,11 +5277,23 @@ mod r19_postgres_tests {
             Some(start_seen.timestamp()),
             "settling an abandoned stage keeps the start mark"
         );
+        assert_eq!(
+            repo.get(seal).await.unwrap().unwrap().last_provision_refusal.as_deref(),
+            Some("provision refused: bad image"),
+            "the refusal is still recorded before the start"
+        );
+        let boot = repo.boot_authorization(seal).await.unwrap().expect("the boot binding");
+        assert!(boot.holds_current_ticket(Some("sb-x")));
+        let generation = repo
+            .prepare_status_resume(seal, "sb-x", boot.generation, Address::ZERO)
+            .await
+            .unwrap()
+            .expect("the start job's resume generation");
         assert!(repo
             .transition_runtime(
                 seal,
                 Some("sb-x"),
-                None,
+                Some(generation),
                 StageStatus::Submitted {
                     tx_hash: None,
                     at: Utc::now(),
