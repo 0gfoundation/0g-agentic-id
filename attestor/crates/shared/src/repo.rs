@@ -5263,13 +5263,24 @@ mod r19_postgres_tests {
             Some(start_seen.timestamp()),
             "settling an abandoned stage keeps the start mark"
         );
-        repo.set_provision_deadline(seal, Some(later), Some("resume_not_started".into()))
+        assert!(repo
+            .transition_runtime(
+                seal,
+                Some("sb-x"),
+                None,
+                StageStatus::Submitted {
+                    tx_hash: None,
+                    at: Utc::now(),
+                },
+                Some(later),
+                Some("resume_not_started".into()),
+            )
             .await
-            .unwrap();
+            .unwrap());
         assert_eq!(
             repo.get(seal).await.unwrap().unwrap().last_provision_refusal,
             None,
-            "a deadline write from a new boot attempt clears the refusal"
+            "the owner start's own runtime write clears the refusal"
         );
         let refused_again = "provision refused: still bad";
         assert!(repo
