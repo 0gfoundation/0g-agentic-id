@@ -1058,6 +1058,7 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                         "sandbox stop: container already stopped, noop"
                     );
                     let _ = ctx.deployments.clear_start_seen_at(seal_id).await;
+                    publish_row_state(ctx, seal_id).await?;
                     return Ok(());
                 }
             }
