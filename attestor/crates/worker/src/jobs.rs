@@ -7276,7 +7276,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_owners_failed_stop_clears_the_start_mark() {
+    async fn the_owners_failed_stop_keeps_the_start_mark_while_the_sandbox_runs() {
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_stopped_deployment(&t, seal, 23, "sb-run").await;
@@ -7291,9 +7291,15 @@ mod tests {
         let err = run_stop(&t, seal).await.expect_err("the stop call fails");
         assert!(err.to_string().contains("stop refused"), "{err}");
         assert_eq!(
-            t.deployments.get(seal).await.unwrap().unwrap().start_seen_at,
-            None,
-            "the owner's failed stop clears the start mark"
+            t.deployments
+                .get(seal)
+                .await
+                .unwrap()
+                .unwrap()
+                .start_seen_at
+                .map(|t| t.timestamp()),
+            Some(now.timestamp()),
+            "a failed stop keeps every clock, the owner's included"
         );
     }
 
