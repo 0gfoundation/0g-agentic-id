@@ -8825,6 +8825,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stop_on_a_stopped_row_the_provider_holds_down_publishes_its_state() {
+        for (state, desired) in [("stopped", None), ("started", Some("stopped"))] {
+            let t = make_test_ctx();
+            let seal = dummy_seal();
+            seed_deployment(
+                &t.deployments,
+                seal,
+                Vec::new(),
+                StageStatus::Confirmed { at: Utc::now() },
+                StageStatus::Confirmed { at: Utc::now() },
+                Some(U256::from(105u64)),
+                Some("sb-x".into()),
+            );
+            t.deployments
+                .set_container_stage(
+                    seal,
+                    StageStatus::Stopped {
+                        at: Utc::now(),
+                        reason: "prior_stop".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            t.events.events.lock().unwrap().clear();
+            set_provider_state(&t, Some(state), desired);
+
+            run(
+                &t.ctx,
+                JobPayload::SandboxStop {
+                    seal_id: seal,
+                    sandbox_envelope: dummy_envelope_for("stop", "sb-x"),
+                    delegation: None,
+                },
+            )
+            .await
+            .expect("a stop on a stopped row must return Ok");
+
+            assert_eq!(t.sandbox.stop_calls.load(Ordering::SeqCst), 0, "{state}/{desired:?}");
+            let events = t.events.events.lock().unwrap();
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    WsEvent::ContainerStopped { seal_id, reason } if *seal_id == seal && reason == "prior_stop"
+                )),
+                "{state}/{desired:?}: the row's Stopped state must be published, got {events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn sandbox_stop_noop_when_already_stopped() {
         // Double-click on Stop. The string-match fallback in the handler
         // would also catch this on sandbox's error response, but the
