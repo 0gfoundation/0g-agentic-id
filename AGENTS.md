@@ -29,7 +29,7 @@ cargo test -p attestor-api stop::                  # one module's tests
 # If no local Rust toolchain: run in Docker (needs cmake + protoc for prost-build, and
 # a VM with >= 8GB RAM or the linker gets OOM-killed; colima's 2GB default is not enough):
 docker run --rm -v "$PWD/..":/repo -v cargo-cache:/usr/local/cargo/registry \
-  -e CARGO_TARGET_DIR=/tmp/target -e PROTOC=/usr/bin/protoc -w /repo/attestor rust:1.85 \
+  -e CARGO_TARGET_DIR=/tmp/target -e PROTOC=/usr/bin/protoc -w /repo/attestor rust:1.88 \
   bash -c "apt-get update -qq && apt-get install -y -qq cmake protobuf-compiler >/dev/null && cargo test --workspace"
 
 # sealed — Linux only: internal/privsep uses Linux system calls (O_PATH,

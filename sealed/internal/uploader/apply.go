@@ -247,7 +247,7 @@ func (u *Uploader) resolveKey(
 		if !ok {
 			return nil, nil, fmt.Errorf("uploader.Apply: chain inconsistency (no sealedKey for existing iData)")
 		}
-		dataKey, err := dataplane.UnsealDataKey(sealedKey, u.agentSealPriv)
+		dataKey, err := dataplane.OpenDataKey(sealedKey, u.agentSealPriv, u.agentKEM)
 		if err != nil {
 			return nil, nil, fmt.Errorf("uploader.Apply: unseal data_key: %w", err)
 		}

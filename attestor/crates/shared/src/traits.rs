@@ -238,6 +238,11 @@ pub trait CryptoModule: Send + Sync {
     /// chain/contract is deterministic (safe to call again on retry/recreate).
     async fn derive_agent_seal(&self, seal_id: SealId) -> anyhow::Result<AgentSealKeyPair>;
 
+    /// The agent's post-quantum root: a version-2 KMS key, from which its
+    /// ML-KEM key is derived (`hybrid_kem::agent_kem_key`). Deterministic per
+    /// seal, like agentSeal; fails where the KMS serves no version-2 keys.
+    async fn derive_pq_root(&self, seal_id: SealId) -> anyhow::Result<[u8; 32]>;
+
     fn aes_gcm_encrypt(&self, plaintext: &[u8], key: &[u8; 32]) -> anyhow::Result<Vec<u8>>;
     fn aes_gcm_decrypt(&self, ciphertext: &[u8], key: &[u8; 32]) -> anyhow::Result<Vec<u8>>;
 

@@ -371,6 +371,7 @@ pub(crate) mod tests {
             tee_data_verifier_addr: None,
             console_enabled: true,
             secret_env_enabled: false,
+            pq_keys_enabled: false,
 
             cli_latest: String::new(),
             cli_notes: String::new(),

@@ -47,6 +47,7 @@ import (
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/framework/harness"
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/inference"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/manager"
@@ -289,7 +290,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		cfg.VerifiedFeedbackAddr = anchorValidator(ctx, c.IdentityRegistryOf, c.ContractAddr(),
 			cfg.VerifiedFeedbackAddr, validatorAnchorAttempts, validatorAnchorBackoff)
 	}
-	res, err := chainBootstrap(cfg.ChainRPC, cfg.ContractAddr, cfg.Attestation.SealID, agentSealPriv, cfg.FallbackIndexer, onDial)
+	res, err := chainBootstrap(cfg.ChainRPC, cfg.ContractAddr, cfg.Attestation.SealID, agentSealPriv, prov.AgentKEM, cfg.FallbackIndexer, onDial)
 	if err != nil {
 		logger.Logf("FAIL bootstrap: %v", err)
 		report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, "error", "bootstrap: "+err.Error(), cfg.StatusBinding)
@@ -517,13 +518,16 @@ type chainBootstrapResult struct {
 	owner   string
 	agentID *big.Int
 	client  *chain.Client
+	// agentKEM is the agent's ML-KEM key, which opens hybrid data keys; nil
+	// without a post-quantum root (provision.Result.AgentKEM).
+	agentKEM *hybridkem.Key
 }
 
 // chainBootstrap executes Phase 2 (mint observation, intelligentDatasOf,
 // sealedKey scan, per-entry download + decrypt). Returns nil + error on
 // any unrecoverable failure. onDial (may be nil) runs once the chain client
 // has dialled, before any later step can fail.
-func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte, fallbackIndexer string, onDial func(context.Context, *chain.Client)) (*chainBootstrapResult, error) {
+func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte, agentKEM *hybridkem.Key, fallbackIndexer string, onDial func(context.Context, *chain.Client)) (*chainBootstrapResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), bootstrapTimeout)
 	defer cancel()
 
@@ -581,7 +585,7 @@ func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte,
 			allOK = false
 			continue
 		}
-		entry, ok := decryptEntry(ctx, i, d, sealed, agentSealPriv, fallbackIndexer)
+		entry, ok := decryptEntry(ctx, i, d, sealed, agentSealPriv, agentKEM, fallbackIndexer)
 		if !ok {
 			allOK = false
 			continue
@@ -603,17 +607,18 @@ func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte,
 
 	logger.Logf("OK   bootstrap complete")
 	return &chainBootstrapResult{
-		entries: entries,
-		owner:   ownerHex,
-		agentID: agentID,
-		client:  c,
+		entries:  entries,
+		owner:    ownerHex,
+		agentID:  agentID,
+		client:   c,
+		agentKEM: agentKEM,
 	}, nil
 }
 
 // decryptEntry resolves dataDescription -> indexer + role, downloads the
 // ciphertext (dataplane.Download stages it in a root-only scratch directory
-// and removes it), ECIES-unseals the data_key and AES-GCM decrypts the body.
-func decryptEntry(ctx context.Context, idx int, d chain.IntelligentData, sealedKey, agentSealPriv []byte, fallbackIndexer string) (decryptedEntry, bool) {
+// and removes it), opens the data_key (dataplane.OpenDataKey) and AES-GCM decrypts the body.
+func decryptEntry(ctx context.Context, idx int, d chain.IntelligentData, sealedKey, agentSealPriv []byte, agentKEM *hybridkem.Key, fallbackIndexer string) (decryptedEntry, bool) {
 	tag := fmt.Sprintf("[%d]", idx)
 	dataHashHex := "0x" + hex.EncodeToString(d.DataHash[:])
 
@@ -638,9 +643,9 @@ func decryptEntry(ctx context.Context, idx int, d chain.IntelligentData, sealedK
 		return decryptedEntry{}, false
 	}
 
-	dataKey, err := dataplane.UnsealDataKey(sealedKey, agentSealPriv)
+	dataKey, err := dataplane.OpenDataKey(sealedKey, agentSealPriv, agentKEM)
 	if err != nil {
-		logger.Logf("FAIL bootstrap%s ECIES decrypt sealedKey: %v", tag, err)
+		logger.Logf("FAIL bootstrap%s open sealedKey: %v", tag, err)
 		return decryptedEntry{}, false
 	}
 	plaintext, err := dataplane.Decrypt(blob, dataKey)
@@ -995,6 +1000,7 @@ func startAgent(
 	if err != nil {
 		return fmt.Errorf("init uploader: %w", err)
 	}
+	upload.SetAgentKEM(res.agentKEM)
 	if pc, ok := any(adapter).(framework.PlaintextCommitter); ok && pc.CommitsPlaintext() {
 		upload.SetPlaintextCommitments(true)
 	}

@@ -898,6 +898,25 @@ that is, v1's message followed by the sealed hash. The shared fixture is
 list gets 403: sealed gets no key, and switches to the newest listed version
 (§3.1).
 
+**Hybrid answer** (post-quantum): the discovery answer also has `hybrid_kem`;
+absent means `false`. When it is `true`, a layered claim adds
+`kem_public_key`, a one-time ML-KEM-768 public key made for this boot (`0x`
+and 1184 bytes in hex), and the signature covers
+
+```
+ProvisionBoot.v3:<v2's fields>:<sha256(kem_public_key) hex>
+```
+
+(fixture: `boot-v3.json`, next to v2's). Every ciphertext of the answer is
+then sealed to the container key and this key together
+(`sealed/internal/hybridkem`), each under its own context; sealed refuses an
+ECIES one. An attestor with `ATTESTOR_PQ_KEYS_ENABLED` adds
+`encrypted_pq_root`, 32 bytes from a version-2 KMS key, from which sealed
+derives the agent's own ML-KEM key. With it sealed opens an on-chain
+`sealedKey` in the hybrid form as well as the ECIES one. Nothing writes the
+hybrid form yet: a version before this one cannot open it, and an agent may
+still fall back to one.
+
 **Settings document**: the owner's settings document adds `versions`,
 `{"sealed": "0x<sha256>", "harness": "0x<sha256>"}`, the owner's picks; a
 layer not picked is left out. The attestor still does not parse the document.

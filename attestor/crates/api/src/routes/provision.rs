@@ -18,12 +18,19 @@
 //! (ProvisionBoot.v2), and gets the key only while the trust registry's
 //! sealed list holds it. A claim without a sealed hash is an image without
 //! the loader (`attestor_shared::legacy`).
+//!
+//! Discovery also answers `hybrid_kem`. A layered container then adds a
+//! one-time ML-KEM-768 key to its claim (ProvisionBoot.v3), and every
+//! ciphertext of the answer is sealed to that key and the container key
+//! together (`attestor_shared::hybrid_kem`), so recording the exchange today
+//! gives a later quantum computer nothing. Only such an answer carries the
+//! agent's post-quantum root.
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use attestor_shared::auth::status::{self, ServedSettings};
 use attestor_shared::{
-    image_attestation, ContainerRecord, ProvisionRequest, ProvisionResponse, SealId, WsEvent,
+    hybrid_kem, image_attestation, ContainerRecord, ProvisionRequest, ProvisionResponse, SealId, WsEvent,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
@@ -62,6 +69,7 @@ pub async fn challenge(
         "generation": auth.generation,
         "certificate_required": !recorded,
         "layered": layered,
+        "hybrid_kem": true,
     })))
 }
 
@@ -74,6 +82,31 @@ async fn trust_registry(state: &AppState) -> ApiResult<Option<alloy::primitives:
         .trust_registry()
         .await
         .map_err(|e| ApiError::unavailable(format!("trust registry lookup failed: {e}")))
+}
+
+/// Encrypts the answer of one `/provision` to its container: hybrid when the
+/// claim named a one-time ML-KEM key, ECIES otherwise.
+struct Sealer<'a> {
+    crypto: &'a dyn attestor_shared::CryptoModule,
+    container: &'a [u8],
+    kem: Option<&'a [u8]>,
+}
+
+impl Sealer<'_> {
+    fn seal(&self, context: &[u8], data: &[u8]) -> anyhow::Result<alloy::primitives::Bytes> {
+        match self.kem {
+            Some(kem_public_key) => Ok(hybrid_kem::seal(
+                hybrid_kem::Recipient {
+                    ec_public_key: self.container,
+                    kem_public_key,
+                },
+                context,
+                data,
+            )?
+            .into()),
+            None => Ok(self.crypto.ecies_encrypt(data, self.container)?.into()),
+        }
+    }
 }
 
 /// Which container this request is for, decided before any key is handed out.
@@ -373,16 +406,38 @@ async fn provision(
         }
     }
 
-    // Derive agentSeal_priv and ECIES-encrypt it to the container key.
+    let sealer = Sealer {
+        crypto: state.crypto.as_ref(),
+        container: record.pubkey.as_ref(),
+        kem: req.kem_key(),
+    };
+
+    // Derive agentSeal_priv and encrypt it to the container.
     let seal_kp = state
         .crypto
         .derive_agent_seal(req.seal_id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let encrypted = state
-        .crypto
-        .ecies_encrypt(&seal_kp.priv_key, &record.pubkey)
+    let encrypted = sealer
+        .seal(hybrid_kem::CONTEXT_PROVISION_AGENT_SEAL, &seal_kp.priv_key)
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    // The post-quantum root, never under ECIES alone. A KMS failure fails the
+    // provision (sealed retries a 5xx) rather than booting an agent that
+    // cannot open the data keys sealed to it.
+    let encrypted_pq_root = if state.cfg.pq_keys_enabled && sealer.kem.is_some() {
+        let root = state
+            .crypto
+            .derive_pq_root(req.seal_id)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        Some(
+            sealer
+                .seal(hybrid_kem::CONTEXT_PROVISION_PQ_ROOT, &root)
+                .map_err(|e| ApiError::internal(e.to_string()))?,
+        )
+    } else {
+        None
+    };
 
     // Attach the owner's settings document, sealed to the same key. Opaque
     // bytes in, opaque bytes out; no failure here may take down the boot — a
@@ -393,12 +448,12 @@ async fn provision(
         Some((doc, version)) => match serde_json::to_vec(doc)
             .map_err(|e| anyhow::anyhow!("serialize settings: {e}"))
             .and_then(|bytes| {
-                let ct = state.crypto.ecies_encrypt(&bytes, &record.pubkey)?;
+                let ct = sealer.seal(hybrid_kem::CONTEXT_PROVISION_SETTINGS, &bytes)?;
                 Ok((ct, status::settings_digest(&bytes)))
             }) {
             Ok((ct, digest)) => {
                 served = Some(ServedSettings { version, digest });
-                Some(alloy::primitives::Bytes::from(ct))
+                Some(ct)
             }
             Err(e) => {
                 // Never log the document itself — only that it could not be
@@ -419,8 +474,8 @@ async fn provision(
     // ownership is served. Like settings, a failure here never stops a boot.
     let encrypted_credentials = credentials_for_boot(state, req.seal_id)
         .await
-        .and_then(|bytes| match state.crypto.ecies_encrypt(&bytes, &record.pubkey) {
-            Ok(ct) => Some(alloy::primitives::Bytes::from(ct)),
+        .and_then(|bytes| match sealer.seal(hybrid_kem::CONTEXT_PROVISION_CREDENTIALS, &bytes) {
+            Ok(ct) => Some(ct),
             Err(e) => {
                 tracing::warn!(
                     seal_id = ?req.seal_id,
@@ -436,9 +491,8 @@ async fn provision(
     let token = status::new_status_token();
     let token_packet = serde_json::to_vec(&serde_json::json!({ "token": token }))
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let encrypted_status_binding = state
-        .crypto
-        .ecies_encrypt(&token_packet, &record.pubkey)
+    let encrypted_status_binding = sealer
+        .seal(hybrid_kem::CONTEXT_PROVISION_STATUS, &token_packet)
         .map_err(|e| ApiError::internal(e.to_string()))?;
     // Last check before the commit: a rejected request writes nothing, so
     // the previous token and record stay as they were.
@@ -466,10 +520,11 @@ async fn provision(
         ));
     }
     Ok(ProvisionResponse {
-        encrypted_agent_seal_priv: encrypted.into(),
+        encrypted_agent_seal_priv: encrypted,
         encrypted_settings,
         encrypted_credentials,
-        encrypted_status_binding: encrypted_status_binding.into(),
+        encrypted_status_binding,
+        encrypted_pq_root,
     })
 }
 
@@ -658,6 +713,7 @@ pub(crate) mod tests {
             sandbox_snapshot: "0g-test-sealed".into(),
             sandbox_public_ports: vec![],
             secret_env_enabled: false,
+            pq_keys_enabled: false,
 
             cli_latest: String::new(),
             cli_notes: String::new(),
@@ -770,6 +826,7 @@ pub(crate) mod tests {
                 .max(Utc::now().timestamp_nanos_opt().unwrap())
                 + 1,
             sealed_hash: None,
+            kem_public_key: None,
             container_signature: Default::default(),
         };
         sign_claim(&mut req, private);
@@ -784,6 +841,7 @@ pub(crate) mod tests {
             req.boot_id,
             req.boot_started_at,
             req.sealed_hash,
+            req.kem_key(),
         );
         req.container_signature = PrivateKeySigner::from_bytes(&private.into())
             .unwrap()
@@ -1885,6 +1943,101 @@ pub(crate) mod tests {
             .unwrap()
             .last_provision_error
             .is_none());
+    }
+
+    /// A layered claim with a one-time ML-KEM key (ProvisionBoot.v3).
+    async fn first_hybrid(
+        repo: &InMemoryDeploymentRepo,
+        seal: B256,
+        kem: &hybrid_kem::KemKeyPair,
+    ) -> ProvisionRequest {
+        let mut req = first_layered(repo, seal, SEALED).await;
+        req.kem_public_key = Some(kem.public_key().to_vec().into());
+        sign_claim(&mut req, CONTAINER_PRIV);
+        req
+    }
+
+    #[tokio::test]
+    async fn a_hybrid_claim_gets_every_payload_sealed_to_both_keys() {
+        let doc = serde_json::json!({"model": "m"});
+        for pq_keys in [false, true] {
+            let (mut state, repo, seal) = setup(Some(doc.clone())).await;
+            layered_chain(&mut state, &[SEALED]);
+            state.cfg.pq_keys_enabled = pq_keys;
+            let kem = hybrid_kem::KemKeyPair::generate();
+            let resp = call(&state, first_hybrid(&repo, seal, &kem).await)
+                .await
+                .unwrap();
+            let open = |context: &[u8], ct: &[u8]| {
+                hybrid_kem::open(&CONTAINER_PRIV, &kem, context, ct).unwrap()
+            };
+            assert_eq!(
+                open(
+                    hybrid_kem::CONTEXT_PROVISION_AGENT_SEAL,
+                    &resp.encrypted_agent_seal_priv
+                ),
+                state.crypto.derive_agent_seal(seal).await.unwrap().priv_key
+            );
+            assert_eq!(
+                open(
+                    hybrid_kem::CONTEXT_PROVISION_SETTINGS,
+                    resp.encrypted_settings.as_ref().unwrap()
+                ),
+                serde_json::to_vec(&doc).unwrap()
+            );
+            assert!(open(
+                hybrid_kem::CONTEXT_PROVISION_STATUS,
+                &resp.encrypted_status_binding
+            )
+            .starts_with(b"{\"token\""));
+            match &resp.encrypted_pq_root {
+                Some(ct) => assert_eq!(
+                    open(hybrid_kem::CONTEXT_PROVISION_PQ_ROOT, ct),
+                    state.crypto.derive_pq_root(seal).await.unwrap()
+                ),
+                None => assert!(!pq_keys),
+            }
+            assert_eq!(resp.encrypted_pq_root.is_some(), pq_keys);
+        }
+    }
+
+    /// Without an ML-KEM key in the claim the answer is ECIES as before, and
+    /// the post-quantum root stays home even when it is on.
+    #[tokio::test]
+    async fn an_ecies_claim_never_gets_the_pq_root() {
+        let (mut state, repo, seal) = setup(None).await;
+        layered_chain(&mut state, &[SEALED]);
+        state.cfg.pq_keys_enabled = true;
+        let resp = call(&state, first_layered(&repo, seal, SEALED).await)
+            .await
+            .unwrap();
+        assert!(resp.encrypted_pq_root.is_none());
+        assert!(!hybrid_kem::is_hybrid(&resp.encrypted_agent_seal_priv));
+    }
+
+    #[tokio::test]
+    async fn the_kem_key_is_part_of_the_signed_claim() {
+        let (mut state, repo, seal) = setup(None).await;
+        layered_chain(&mut state, &[SEALED]);
+        let mut req = first_hybrid(&repo, seal, &hybrid_kem::KemKeyPair::generate()).await;
+        // Signed for one key, sent with another.
+        req.kem_public_key = Some(
+            hybrid_kem::KemKeyPair::generate()
+                .public_key()
+                .to_vec()
+                .into(),
+        );
+        assert_eq!(
+            call(&state, req).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+        let mut req = first_hybrid(&repo, seal, &hybrid_kem::KemKeyPair::generate()).await;
+        req.kem_public_key = Some(vec![0; 10].into());
+        sign_claim(&mut req, CONTAINER_PRIV);
+        assert_eq!(
+            call(&state, req).await.unwrap_err().status,
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]

@@ -1362,7 +1362,19 @@ pub struct ProvisionRequest {
     /// ProvisionBoot.v1 (`legacy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_hash: Option<B256>,
+    /// This boot's one-time ML-KEM-768 public key (1184 bytes). Sent only when
+    /// `GET /provision` answered `hybrid_kem`, together with `sealed_hash`, and
+    /// signed into the claim as ProvisionBoot.v3. Every ciphertext of the
+    /// answer is then hybrid (`hybrid_kem`): to this key and the container key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_public_key: Option<Bytes>,
     pub container_signature: Bytes,
+}
+
+impl ProvisionRequest {
+    pub fn kem_key(&self) -> Option<&[u8]> {
+        self.kem_public_key.as_ref().map(|key| key.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1385,6 +1397,10 @@ pub struct ProvisionResponse {
     /// ECIES-encrypted `{"token":"<64 lowercase hex>"}`: the opaque per-boot
     /// status token. The attestor stores only its SHA-256.
     pub encrypted_status_binding: Bytes,
+    /// The agent's post-quantum root (32 bytes; `CryptoModule::derive_pq_root`).
+    /// Only in a hybrid answer, and only with `ATTESTOR_PQ_KEYS_ENABLED`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_pq_root: Option<Bytes>,
 }
 
 // ── /status ─────────────────────────────────────────────────────────────

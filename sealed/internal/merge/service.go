@@ -22,6 +22,7 @@ import (
 
 	"seal-verify/internal/chain"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/manifest"
 	"seal-verify/internal/privsep"
@@ -64,6 +65,9 @@ type Deps struct {
 	// SealPriv is agent_seal_priv: it opens the data keys sealed to this
 	// clone. It never leaves sealed.
 	SealPriv []byte
+	// AgentKEM is the agent's ML-KEM key, which opens hybrid data keys
+	// together with SealPriv; nil without a post-quantum root.
+	AgentKEM *hybridkem.Key
 	// FallbackIndexer is used for a blob whose description names none.
 	FallbackIndexer string
 	// Committed is the clone's roles as the watcher commits them
