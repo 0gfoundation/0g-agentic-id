@@ -139,7 +139,7 @@ func (s *Service) fetchTheirs(ctx context.Context, source *big.Int) (*theirsVers
 				continue
 			}
 			tv.hashes = append(tv.hashes, e.DataHash)
-			key, err := dataplane.UnsealDataKey(sealedKeys[i], d.SealPriv)
+			key, err := dataplane.OpenDataKey(sealedKeys[i], d.SealPriv, d.AgentKEM)
 			if err != nil {
 				return nil, fmt.Errorf("open the source's %s key: %w", role, err)
 			}
@@ -222,7 +222,7 @@ func (s *Service) readRecord(ctx context.Context) (rec *Record, at [32]byte, not
 	if !ok {
 		return unreadable(errors.New("it has no sealed key"))
 	}
-	key, err := dataplane.UnsealDataKey(sealed, d.SealPriv)
+	key, err := dataplane.OpenDataKey(sealed, d.SealPriv, d.AgentKEM)
 	if err != nil {
 		return unreadable(fmt.Errorf("open its key: %w", err))
 	}
@@ -343,7 +343,7 @@ func (s *Service) mintBase(m *mintIData) baseVersion {
 			continue
 		}
 		ref := &roleRef{Role: role, DataHash: e.DataHash, Indexer: indexer}
-		if key, err := dataplane.UnsealDataKey(keys[i], d.SealPriv); err == nil {
+		if key, err := dataplane.OpenDataKey(keys[i], d.SealPriv, d.AgentKEM); err == nil {
 			ref.Key = key
 		}
 		b.refs[role] = ref

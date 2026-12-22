@@ -20,6 +20,8 @@ bytes.workspace = true
 alloy.workspace = true
 
 k256.workspace = true
+ml-kem.workspace = true
+zeroize.workspace = true
 elliptic-curve.workspace = true
 generic-array.workspace = true
 typenum.workspace = true

@@ -356,6 +356,14 @@ ProvisionBoot.v2:0x<seal_id>:<generation>:<sha256(ticket) 十六进制>:<boot_id
 
 即 v1 的原文后面加一段 sealed 哈希。共享样例见 `sealed/internal/inference/testdata/boot-v2.json`。sealed 哈希不在名单里时回 403：sealed 拿不到私钥，换到名单里最新登记的版本（3.1）。
 
+**混合加密的回答**（抗量子）：开机询问的回答还有 `hybrid_kem`，没有这个字段就当 `false`。为 `true` 时，带 sealed 哈希的开机请求加 `kem_public_key`，即容器为这次启动生成的一次性 ML-KEM-768 公钥（`0x` 加 1184 字节的十六进制），容器签名的原文改为
+
+```
+ProvisionBoot.v3:<v2 的各字段>:<sha256(kem_public_key) 十六进制>
+```
+
+共享样例是 v2 样例旁边的 `boot-v3.json`。回答里的每份密文都同时加密给容器公钥和这把公钥（`sealed/internal/hybridkem`），每份各有自己的用途标识；sealed 不接受只用 ECIES 加密的。attestor 打开 `ATTESTOR_PQ_KEYS_ENABLED` 时还会加 `encrypted_pq_root`：来自 KMS 第 2 版密钥的 32 字节，sealed 由它算出 agent 自己的 ML-KEM 密钥。有了这把密钥，链上的 `sealedKey` 不管是 ECIES 还是混合格式，sealed 都能解开。目前没有任何程序写混合格式：更早的版本解不开它，而 agent 还可能退回更早的版本。
+
 **设置文档**：owner 的设置文档加 `versions`：`{"sealed": "0x<sha256>", "harness": "0x<sha256>"}`，是 owner 选的版本，没选的层不写。attestor 照旧不解析设置文档。sealed 收到推送时和开机时按它换版本（3.1、5.3）；选的版本不在名单里就不换，记日志。
 
 **owner 重启**（容器的 `POST /_seal/restart`）：请求体 `{"layer": "harness"}` 或 `{"layer": "sealed"}`，owner 签名，格式和清空对话等 owner 操作相同（标签 `0GSealRestart`，签名里绑定请求体摘要）；同一条签名只认一次，重启后的 sealed 也不再认（用过的请求记在容器磁盘上，只有 root 能读写）。先回复 202，再重启：harness 由 sealed 重启进程；sealed 照停机的步骤停下 agent 后以单独的退出码退出，加载器立即重新启动它，不算作崩溃。只对带加载器的 0g-harness 镜像开放：重启 sealed 要求 attestor 已声明 `layered`，并且这次启动已经确认起来；其他镜像回 501。

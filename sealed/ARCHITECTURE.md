@@ -81,10 +81,13 @@ Phase 1  provision        GET /provision (generation, certificate_required) →
                           POST /provision: the boot claim signed with the container key,
                           plus the certificate only when required; retried with backoff
                           (1 s doubling to 30 s) until 10 min after sealed starts →
-                          ECIES-decrypt, with the one container key, the payloads the
-                          response carries:
+                          decrypt the payloads the response carries, with the container
+                          key alone (ECIES) or, from an attestor that declares
+                          hybrid_kem, with it and this boot's one-time ML-KEM key:
                             · agent_seal_priv                (fatal if absent)
                             · this boot's status receipt     (fatal if absent)
+                            · the agent's post-quantum root  (hybrid answers only; opens
+                              hybrid sealedKeys)
                             · the owner's settings document  (opaque blob; absent for an
                               unconfigured agent, and a decrypt failure is logged and
                               dropped rather than fatal)
