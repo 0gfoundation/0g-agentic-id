@@ -30,6 +30,7 @@ async function proofHeader({ agentId, signer }) {
 
 async function stub({ helloAgentId = 61n, helloSigner = agentSeal, cardServed = false } = {}) {
   const seen = [];
+  const reads = [];
   const header = await proofHeader({ agentId: helloAgentId, signer: helloSigner });
   const server = http.createServer((req, res) => {
     seen.push(req.url);
@@ -44,6 +45,12 @@ async function stub({ helloAgentId = 61n, helloSigner = agentSeal, cardServed = 
       res.end(JSON.stringify({ phase: 'running', agent_card: { url: `${base}/hello` } }));
       return;
     }
+    if (req.url === '/_seal/auth') {
+      seen.push(req.headers['x-auth-message'].split(':')[1]);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ token: 'tok' }));
+      return;
+    }
     if (req.url === '/card.json') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ url: `${base}/hello` }));
@@ -55,10 +62,12 @@ async function stub({ helloAgentId = 61n, helloSigner = agentSeal, cardServed = 
   const base = `http://127.0.0.1:${server.address().port}`;
   const ctx = {
     attestorUrl: base,
+    chain: { id: 16602 },
     addresses: { agenticID: AGENTIC_ID, verifiedFeedback: REGISTRY },
     publicClient: {
       getChainId: async () => 16602,
       readContract: async ({ functionName }) => {
+        reads.push(functionName);
         if (functionName === 'tokenURI') return cardServed ? `${base}/card.json` : UNREACHABLE_CARD;
         if (functionName === 'getSealId') return SEAL_ID;
         if (functionName === 'getAgentSeal') return agentSeal.address;
@@ -68,7 +77,7 @@ async function stub({ helloAgentId = 61n, helloSigner = agentSeal, cardServed = 
     walletClient: { signMessage: async () => `0x${'cd'.repeat(65)}` },
     account: { address: OWNER },
   };
-  return { server, base, seen, agent: new AgentApi(ctx) };
+  return { server, base, seen, reads, agent: new AgentApi(ctx) };
 }
 
 test('an unreadable AgentCard falls back to the attestor URL once /hello proves it is the agent', async () => {
@@ -110,3 +119,48 @@ test('a readable AgentCard decides the URL and the attestor is not asked', async
     s.server.close();
   }
 });
+
+async function withStub(opts, run) {
+  const s = await stub(opts);
+  try {
+    await run(s);
+  } finally {
+    s.server.close();
+  }
+}
+
+test('a known URL opens the agent with one /hello and its two on-chain facts, and says which they were', () => withStub({}, async (s) => {
+  const c = await s.agent.client(61n, { known: { url: `${s.base}/hello` } });
+  assert.deepEqual(s.seen, ['/hello']);
+  assert.deepEqual([...s.reads].sort(), ['getAgentSeal', 'getSealId']);
+  assert.deepEqual(c.identity, { sealId: SEAL_ID, agentSeal: agentSeal.address });
+  assert.equal(c.base, s.base);
+  assert.equal(typeof c.chat, 'function');
+}));
+
+test('a known URL with its facts opens the agent and signs the owner in without a chain read', () => withStub({}, async (s) => {
+  const c = await s.agent.client(61n, { known: { url: s.base, sealId: SEAL_ID, agentSeal: agentSeal.address } });
+  await c.fetch('/v1/models');
+  assert.deepEqual(s.reads, []);
+  assert.deepEqual(s.seen, ['/hello', '/_seal/auth', SEAL_ID, '/v1/models']);
+}));
+
+test('a known agentSeal that changed on chain is read again', () => withStub({}, async (s) => {
+  const c = await s.agent.client(61n, { known: { url: s.base, sealId: SEAL_ID, agentSeal: impostor.address } });
+  assert.deepEqual(s.reads, ['getAgentSeal']);
+  assert.equal(c.identity.agentSeal, agentSeal.address);
+}));
+
+for (const [what, opts] of [['another agent', { helloAgentId: 62n }], ['another key', { helloSigner: impostor }]]) {
+  test(`a known URL signed by ${what} is not used: the chain decides`, () => withStub({ cardServed: true, ...opts }, async (s) => {
+    const c = await s.agent.client(61n, { known: { url: s.base } });
+    assert.ok(s.reads.includes('tokenURI'));
+    assert.ok(s.seen.includes('/card.json'));
+    assert.equal(c.identity, undefined);
+  }));
+}
+
+test('a known URL that does not answer rejects at once, without asking the chain for another', () => withStub({ cardServed: true }, async (s) => {
+  await assert.rejects(() => s.agent.client(61n, { known: { url: 'http://127.0.0.1:1' } }), /agent 61: http:\/\/127\.0\.0\.1:1 did not answer/);
+  assert.ok(!s.reads.includes('tokenURI'));
+}));

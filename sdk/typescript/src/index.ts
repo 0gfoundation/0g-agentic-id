@@ -44,8 +44,9 @@ export type {
   SandboxGrantInfo, SandboxGrantStatus, SandboxCanonicalInput, SandboxEnvelope,
   EnsureSandboxGrantOptions, EnsureSandboxGrantResult, GrantSigner,
 } from './SandboxGrant';
+export type { KnownAgent } from './AgenticID';
 export type {
-  AgentClient, AgentServiceEntry, AgentRoute, ChatMessage, ChatCompletion, AgentTask,
+  AgentClient, AgentIdentity, AgentServiceEntry, AgentRoute, ChatMessage, ChatCompletion, AgentTask,
   AgentActivityInfo, AgentActivityStop, AgentActivityDetail, AgentStep, AgentStepText, AgentStepToolCall, AgentTurnSteps, AgentCommandOutput, HarnessTaskSteps, SkillProposal, SkillProposalState, SkillProposalSummary, AgentTaskInfo, AgentTaskStop, AgentInbox, AgentInboxMessage, AgentSchedule, AgentEvent,
   ChatImage, ChatNotice, UploadedFile, SteerResult, AgentSession, AgentSessionMessage, AgentSessionMessages, SessionPromptResult, HarnessTask, HarnessTaskState, HarnessTaskRecord, HarnessTaskSummary, HarnessTaskFeedEvent, CreateTaskOptions, TaskInputResult, SteerState, AgentFile, AgentFileDir,
 } from './AgentClient';
