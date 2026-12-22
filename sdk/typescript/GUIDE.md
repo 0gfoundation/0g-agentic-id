@@ -807,11 +807,14 @@ const [latest] = await ag.agent.releases();   // newest first
   several chain reads one after another. With its URL in hand (a
   `listMyDeployments` row), pass it: `client(agentId, { known: { url } })`
   reads the agent's `/hello` and its two on-chain facts at the same time and
-  accepts the URL when `/hello` is signed by the agent's on-chain agentSeal.
+  accepts the URL when `/hello` is signed by the agent's on-chain agentSeal,
+  the signature covers this very answer, and the answer names this address as
+  the agent's `public_url`: a host that passes the agent's `/hello` on is not
+  taken for the agent.
   The handle's `identity` holds the two facts (`sealId`, `agentSeal`). Pass
   them back, `{ known: { url, ...identity } }`, and the agent opens and signs
-  the owner in without a chain read; an `agentSeal` that no longer matches is
-  read again. When the URL answers but is not signed by the agent, the handle
+  the owner in without a chain read; when the `agentSeal` no longer matches,
+  both are read again. When the URL answers but is not signed by the agent, the handle
   is resolved from the chain as without `known`; when it does not answer,
   `client` rejects.
 

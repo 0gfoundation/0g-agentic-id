@@ -37,7 +37,8 @@ import { requestKey, requestOnly, storeAfterMint } from './legacy/modelKey';
 import { sha256Hex, type SettingsDoc } from './Settings';
 import { SecretEnvRefusedError, type SecretEnvMode } from './secretEnv';
 import { assertOperatorComputeOptions, type OperatorOptions, type OperatorState } from './Operators';
-import { ServeSession, captureProof, proofFromResponse, parseServeProofHeader, type TaskExchange } from './ServeSession';
+import { ServeSession, captureProof, proofFromResponse, parseServeProofHeader, taskRevealOf, type TaskExchange } from './ServeSession';
+import { taskHashOf } from './taskHash';
 import { listedHashes, trustRegistryOf } from './TrustRegistry';
 import { mergeStatusOf, mergedRoleHashes, upstreamDigest, upstreamRecordOf, type MergeStatus, type UpstreamInfo } from './UpstreamMerge';
 import { SEALED_TAG_PERMISSIONS, type DelegationRecord, type ListedDelegation } from './Delegations';
@@ -61,6 +62,8 @@ export interface KnownAgent {
   sealId?: Hash;
   agentSeal?: Address;
 }
+
+class UnprovenHelloError extends Error {}
 
 interface AgentSurface {
   services: AgentServiceEntry[];
@@ -1182,26 +1185,44 @@ export class AgentApi {
     return new URL(cardUrl).origin;
   }
 
-  private async openKnown(agentId: bigint, known: KnownAgent): Promise<(AgentSurface & { base: string; identity: AgentIdentity }) | undefined> {
-    const base = new URL(known.url).origin;
-    const [res, sealId, seal] = await Promise.all([
-      fetch(`${base}/hello`, { signal: AbortSignal.timeout(10_000) })
-        .catch((e: unknown) => { throw new Error(`agent ${agentId}: ${base} did not answer: ${e instanceof Error ? e.message : String(e)}`); }),
-      known.sealId ?? this.id.getSealId(agentId),
-      known.agentSeal ?? this.id.getAgentSeal(agentId),
-    ]);
+  private async signedHello(agentId: bigint, url: string): Promise<{ base: string; proof: ServeProof; surface: AgentSurface }> {
+    const base = new URL(url).origin;
+    const res = await fetch(`${base}/hello`, { signal: AbortSignal.timeout(10_000) })
+      .catch((e: unknown) => { throw new Error(`agent ${agentId}: ${base} did not answer: ${e instanceof Error ? e.message : String(e)}`); });
     const proof = proofFromResponse(res);
-    if (proof?.agentId !== agentId) return undefined;
-    const session = new ServeSession(this.ctx);
-    const isSignedBy = (address: Address) => session.signedBy(proof, address, BigInt(this.ctx.chain.id));
-    let agentSeal = seal;
-    if (!(await isSignedBy(agentSeal))) {
-      if (!known.agentSeal) return undefined;
-      agentSeal = await this.id.getAgentSeal(agentId);
-      if (!(await isSignedBy(agentSeal))) return undefined;
+    if (!proof) throw new UnprovenHelloError(`${base}/hello carried no X-Agent-Proof`);
+    if (proof.agentId !== agentId) throw new UnprovenHelloError(`${base}/hello is signed as agent ${proof.agentId}, not ${agentId}`);
+    const responseBytes = new Uint8Array(await res.arrayBuffer());
+    const covered = taskRevealOf({ method: 'GET', url: `${base}/hello`, responseBytes, status: res.status })
+      .some((reveal) => taskHashOf(reveal).toLowerCase() === proof.taskHash.toLowerCase());
+    if (!covered) throw new UnprovenHelloError(`${base}/hello is not the answer its X-Agent-Proof signs`);
+    const hello = JSON.parse(new TextDecoder().decode(responseBytes)) as { public_url?: string; services?: AgentServiceEntry[]; routes?: AgentRoute[] };
+    if (!hello.public_url || new URL(hello.public_url).origin !== base) {
+      throw new UnprovenHelloError(`${base}/hello is signed for ${hello.public_url || 'no address'}, not for ${base}`);
     }
-    const hello = (await res.json()) as { services?: AgentServiceEntry[]; routes?: AgentRoute[] };
-    return { base, services: hello.services ?? [], routes: hello.routes ?? [], identity: { sealId, agentSeal } };
+    return { base, proof, surface: { services: hello.services ?? [], routes: hello.routes ?? [] } };
+  }
+
+  private async openKnown(agentId: bigint, known: KnownAgent): Promise<(AgentSurface & { base: string; identity: AgentIdentity }) | undefined> {
+    const fromChain = async (): Promise<AgentIdentity> => {
+      const [sealId, agentSeal] = await Promise.all([this.id.getSealId(agentId), this.id.getAgentSeal(agentId)]);
+      return { sealId, agentSeal };
+    };
+    const kept = known.sealId && known.agentSeal ? { sealId: known.sealId, agentSeal: known.agentSeal } : undefined;
+    const [answer, first] = await Promise.all([
+      this.signedHello(agentId, known.url).catch((e: unknown) => { if (e instanceof UnprovenHelloError) return undefined; throw e; }),
+      kept ?? fromChain(),
+    ]);
+    if (!answer) return undefined;
+    const session = new ServeSession(this.ctx);
+    const isSigner = ({ agentSeal }: AgentIdentity) => session.signedBy(answer.proof, agentSeal, BigInt(this.ctx.chain.id));
+    let identity = first;
+    if (!(await isSigner(identity))) {
+      if (!kept) return undefined;
+      identity = await fromChain();
+      if (!(await isSigner(identity))) return undefined;
+    }
+    return { base: answer.base, ...answer.surface, identity };
   }
 
   private async provenAttestorUrl(agentId: bigint): Promise<string> {
@@ -1212,16 +1233,12 @@ export class AgentApi {
     const row = (await r.json()) as { url?: string; agent_card?: { url?: string } };
     const raw = row.url ?? row.agent_card?.url;
     if (!raw) throw new Error('the attestor lists no serve url (not running)');
-    const origin = new URL(raw).origin;
-    const res = await fetch(`${origin}/hello`, { signal: AbortSignal.timeout(10_000) });
-    const proof = proofFromResponse(res);
-    if (!proof) throw new Error(`${origin}/hello carried no X-Agent-Proof`);
-    if (proof.agentId !== agentId) throw new Error(`${origin}/hello is signed as agent ${proof.agentId}, not ${agentId}`);
+    const { base, proof } = await this.signedHello(agentId, raw);
     const verdict = await new ServeSession(this.ctx).verifyProof(proof);
     if (!verdict.signerMatches || !verdict.notExpired) {
-      throw new Error(`${origin}/hello is not signed by agent ${agentId}'s on-chain agentSeal: ${verdict.reasons.join('; ')}`);
+      throw new Error(`${base}/hello is not signed by agent ${agentId}'s on-chain agentSeal: ${verdict.reasons.join('; ')}`);
     }
-    return origin;
+    return base;
   }
 
   /**
