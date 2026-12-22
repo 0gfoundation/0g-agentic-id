@@ -220,6 +220,7 @@ mod tests {
             console_origins: vec![],
             secret_env_enabled: false,
             pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
 
             cli_latest: String::new(),
             cli_notes: String::new(),

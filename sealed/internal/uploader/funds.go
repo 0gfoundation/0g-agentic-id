@@ -52,7 +52,7 @@ func (u *Uploader) FundsFor(ctx context.Context, applyErr error) (WalletFunds, e
 	}
 	gas := int64(StorageSubmitGas)
 	if applyErr != nil && strings.Contains(applyErr.Error(), "chain.Update") {
-		gas = UpdateGas
+		gas = UpdateGas + u.keyGas
 	}
 	return WalletFunds{Address: addr, Balance: balance, Need: new(big.Int).Mul(price, big.NewInt(gas))}, nil
 }

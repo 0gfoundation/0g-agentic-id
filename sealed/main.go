@@ -300,6 +300,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		failTrial(cfg, "chain bootstrap", transient(err))
 		return
 	}
+	res.hybridDataKeys = prov.HybridDataKeys
 
 	// The owner's sealed secret env needs both agentSeal_priv (Phase 1) and
 	// the on-chain owner (Phase 2), so it opens here, before any adapter
@@ -525,6 +526,8 @@ type chainBootstrapResult struct {
 	// agentKEM is the agent's ML-KEM key, which opens hybrid data keys; nil
 	// without a post-quantum root (provision.Result.AgentKEM).
 	agentKEM *hybridkem.Key
+	// hybridDataKeys: provision.Result.HybridDataKeys.
+	hybridDataKeys bool
 }
 
 // chainBootstrap executes Phase 2 (mint observation, intelligentDatasOf,
@@ -1005,6 +1008,7 @@ func startAgent(
 		return fmt.Errorf("init uploader: %w", err)
 	}
 	upload.SetAgentKEM(res.agentKEM)
+	upload.SetHybridDataKeys(res.hybridDataKeys)
 	if pc, ok := any(adapter).(framework.PlaintextCommitter); ok && pc.CommitsPlaintext() {
 		upload.SetPlaintextCommitments(true)
 	}
@@ -1463,6 +1467,11 @@ func startAgent(
 		startMerges(cfg, adapter, idata, res, agentSealPriv, upload, w, sealedProxy, restartHarness)
 	}()
 	go w.Run(watchCtx)
+	if res.hybridDataKeys { // LEGACY(ecies-data-key)
+		go runRekey(watchCtx, upload, w, sealedProxy.OwnerLocked, func() {
+			commitSucceeded(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
+		})
+	}
 	// A stop (shutdown.go) stops the agent before sealed exits. What the
 	// agent changed since its last commit stays on disk for the next boot
 	// (synced.go).

@@ -123,6 +123,12 @@ type Uploader struct {
 	// agentKEM opens hybrid data keys (SetAgentKEM); nil without a
 	// post-quantum root.
 	agentKEM *hybridkem.Key
+	// hybridDataKeys seals new data keys to agentSeal and agentKEM together
+	// (SetHybridDataKeys).
+	hybridDataKeys bool
+	// keyGas is what the hybrid sealed keys add to the last update tried
+	// (CommitPlan.keyGas), for FundsFor.
+	keyGas int64
 
 	indexerURL string // recorded into dataDescription.storage_ptr.indexer
 
@@ -157,6 +163,13 @@ func (u *Uploader) SetCommitGate(f func() error) { u.commitGate = f }
 // entries' hybrid data keys. A key read from chain goes back as it was, so a
 // hybrid one is never re-sealed with ECIES. Call it before the first Apply.
 func (u *Uploader) SetAgentKEM(k *hybridkem.Key) { u.agentKEM = k }
+
+// SetHybridDataKeys has new data keys sealed to agentSeal and the agent's
+// ML-KEM key together, once the attestor says every sealed that may start this
+// agent opens them. Call it before the first Apply.
+func (u *Uploader) SetHybridDataKeys(on bool) { u.hybridDataKeys = on }
+
+func (u *Uploader) sealsHybrid() bool { return u.hybridDataKeys && u.agentKEM != nil }
 
 // SetPlaintextCommitments turns plaintext commitments on, for an adapter
 // that declares them (framework.PlaintextCommitter). Call it before the

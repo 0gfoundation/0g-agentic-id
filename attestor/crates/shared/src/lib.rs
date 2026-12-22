@@ -8,6 +8,7 @@ pub mod chain;
 pub mod config;
 pub mod credentials_repo;
 pub mod crypto;
+pub mod data_key;
 pub mod error;
 pub mod events;
 pub mod events_bus;

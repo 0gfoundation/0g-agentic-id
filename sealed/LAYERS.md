@@ -914,9 +914,30 @@ then sealed to the container key and this key together
 ECIES one. An attestor with `ATTESTOR_PQ_KEYS_ENABLED` adds
 `encrypted_pq_root`, 32 bytes from a version-2 KMS key, from which sealed
 derives the agent's own ML-KEM key. With it sealed opens an on-chain
-`sealedKey` in the hybrid form as well as the ECIES one. Nothing writes the
-hybrid form yet: a version before this one cannot open it, and an agent may
-still fall back to one.
+`sealedKey` in the hybrid form as well as the ECIES one.
+
+**Hybrid data keys** (`ATTESTOR_PQ_DATA_KEYS_ENABLED`, needs the switch above):
+a mint seals its data keys to agentSeal and the agent's ML-KEM key together,
+and the answer adds `hybrid_data_keys: true`, on which sealed does the same
+for every new data key. An agent that still has ECIES ones moves off them
+(`LEGACY(ecies-data-key)`, `internal/uploader/rekey.go`): one minute after a
+confirmed start, sealed gives every such entry a new data key, encrypts and
+uploads its content again, and commits all of it in one update. Sealing the
+old key in the new form would not help, since the chain already shows it under
+ECIES; for the same reason a clone or a merge re-seals each key in the form it
+has, and the clone moves at its own first start. A wallet that cannot pay for
+the whole move, or a step that fails, leaves the agent on its keys and
+running; sealed tries four times in a boot, over about seven hours, then at
+the next one. What was
+published under the old keys stays readable to whoever opens them. After the
+source of a clone moves, the clone's next merge finds no base for the versions
+under the old key, and the agent decides the units that differ.
+
+It is one way: a sealed that cannot open the hybrid form no longer starts such
+an agent. Turn it on only once every such version is delisted and no image
+without the loader is offered. A hybrid key is about 1.2 KB, and an update
+writes every key again: with 6 entries about 1.1M more gas per commit, and
+4.5M more for the move itself.
 
 **Settings document**: the owner's settings document adds `versions`,
 `{"sealed": "0x<sha256>", "harness": "0x<sha256>"}`, the owner's picks; a

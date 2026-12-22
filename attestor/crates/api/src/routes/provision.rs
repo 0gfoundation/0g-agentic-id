@@ -530,6 +530,7 @@ async fn provision(
         encrypted_settings,
         encrypted_credentials,
         encrypted_status_binding,
+        hybrid_data_keys: state.cfg.pq_data_keys_enabled && encrypted_pq_root.is_some(),
         encrypted_pq_root,
         owner_since: attestor_shared::credentials_repo::epoch_time_backfilled(
             state.chain.as_ref(),
@@ -734,6 +735,7 @@ pub(crate) mod tests {
             sandbox_public_ports: vec![],
             secret_env_enabled: false,
             pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
 
             cli_latest: String::new(),
             cli_notes: String::new(),
@@ -2098,6 +2100,7 @@ pub(crate) mod tests {
             let (mut state, repo, seal) = setup(Some(doc.clone())).await;
             layered_chain(&mut state, &[SEALED]);
             state.cfg.pq_keys_enabled = pq_keys;
+            state.cfg.pq_data_keys_enabled = true;
             let kem = hybrid_kem::KemKeyPair::generate();
             let resp = call(&state, first_hybrid(&repo, seal, &kem).await)
                 .await
@@ -2132,6 +2135,7 @@ pub(crate) mod tests {
                 None => assert!(!pq_keys),
             }
             assert_eq!(resp.encrypted_pq_root.is_some(), pq_keys);
+            assert_eq!(resp.hybrid_data_keys, pq_keys);
         }
     }
 
@@ -2142,10 +2146,12 @@ pub(crate) mod tests {
         let (mut state, repo, seal) = setup(None).await;
         layered_chain(&mut state, &[SEALED]);
         state.cfg.pq_keys_enabled = true;
+        state.cfg.pq_data_keys_enabled = true;
         let resp = call(&state, first_layered(&repo, seal, SEALED).await)
             .await
             .unwrap();
         assert!(resp.encrypted_pq_root.is_none());
+        assert!(!resp.hybrid_data_keys);
         assert!(!hybrid_kem::is_hybrid(&resp.encrypted_agent_seal_priv));
     }
 

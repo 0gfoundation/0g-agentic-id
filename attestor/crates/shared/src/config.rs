@@ -180,6 +180,13 @@ pub struct Config {
     /// version-2 KMS keys: tapp-server >= 0.12.0 and a KMS cluster with K,
     /// checked at startup (`kms::verify_v2_available`).
     pub pq_keys_enabled: bool,
+    /// Env: `ATTESTOR_PQ_DATA_KEYS_ENABLED` (opt-in). Data keys go on chain sealed
+    /// to agentSeal and the agent's ML-KEM key together: a mint seals them so, and
+    /// `/provision` tells sealed to, which also moves an agent that has ECIES ones
+    /// to new data keys. Needs `pq_keys_enabled`. One way: a sealed that cannot
+    /// open hybrid keys no longer starts such an agent, so turn it on only once
+    /// every such version is delisted.
+    pub pq_data_keys_enabled: bool,
     /// Advertised to clients via GET /config as `cli_latest` — the newest
     /// published CLI/SDK version. Empty → not advertised. Set per release.
     pub cli_latest: String,
@@ -353,6 +360,7 @@ impl Config {
                 .unwrap_or_default(),
             secret_env_enabled: parse_opt_in(env_opt("ATTESTOR_SECRET_ENV_ENABLED").as_deref()),
             pq_keys_enabled: parse_opt_in(env_opt("ATTESTOR_PQ_KEYS_ENABLED").as_deref()),
+            pq_data_keys_enabled: parse_opt_in(env_opt("ATTESTOR_PQ_DATA_KEYS_ENABLED").as_deref()),
             cli_latest: env_opt("ATTESTOR_CLI_LATEST").unwrap_or_default(),
             cli_notes: env_opt("ATTESTOR_CLI_NOTES").unwrap_or_default(),
             releases_file: env_opt("ATTESTOR_RELEASES_FILE").unwrap_or_default(),

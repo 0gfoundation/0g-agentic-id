@@ -93,6 +93,24 @@ impl KmsClient for MockKmsClient {
     }
 }
 
+/// Startup guard for the post-quantum switches (`verify_v2_available`), for the
+/// binaries that act on them.
+pub async fn verify_pq_switches(
+    kms: &dyn KmsClient,
+    pq_keys: bool,
+    pq_data_keys: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        pq_keys || !pq_data_keys,
+        "ATTESTOR_PQ_DATA_KEYS_ENABLED needs ATTESTOR_PQ_KEYS_ENABLED: an agent without its \
+         post-quantum root cannot open the data keys sealed to it"
+    );
+    if pq_keys {
+        verify_v2_available(kms).await?;
+    }
+    Ok(())
+}
+
 /// Startup guard for `pq_keys_enabled`: the KMS path serves version-2 keys,
 /// per material and distinct from version 1. A tapp-server before 0.12.0 or a
 /// KMS without K stops the boot here rather than failing every provision.

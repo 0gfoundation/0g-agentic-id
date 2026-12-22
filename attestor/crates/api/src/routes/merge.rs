@@ -18,7 +18,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::Bytes;
 use attestor_shared::{
-    auth::merge::verify_merge_keys_request, MergeKeyEntry, MergeKeysRequest, MergeKeysResponse,
+    auth::merge::verify_merge_keys_request, data_key, MergeKeyEntry, MergeKeysRequest,
+    MergeKeysResponse,
 };
 use axum::extract::State;
 use axum::Json;
@@ -127,27 +128,30 @@ pub async fn handle_keys(
     if clone_kp.address != clone.agent_seal_addr {
         return Err(ApiError::internal("clone agentSeal derivation mismatch"));
     }
-    let mut entries = Vec::with_capacity(idatas.len());
-    for (d, sk) in idatas.into_iter().zip(sealed.iter()) {
-        // Only the roles a merge takes; the framework and legacy config
-        // roles (which can hold the source owner's settings) stay out.
-        if !is_merged_role(&d.description) {
-            continue;
-        }
-        let data_key = state
-            .crypto
-            .ecies_decrypt(sk, &source_kp.priv_key)
-            .map_err(|e| ApiError::internal(format!("unseal source key: {e}")))?;
-        let resealed = state
-            .crypto
-            .ecies_encrypt(&data_key, &clone_kp.pub_key)
-            .map_err(|e| ApiError::internal(format!("seal to clone: {e}")))?;
-        entries.push(MergeKeyEntry {
+    // Only the roles a merge takes; the framework and legacy config roles
+    // (which can hold the source owner's settings) stay out.
+    let (idatas, sealed): (Vec<_>, Vec<_>) = idatas
+        .into_iter()
+        .zip(sealed)
+        .filter(|(d, _)| is_merged_role(&d.description))
+        .unzip();
+    let resealed = data_key::reseal(
+        state.crypto.as_ref(),
+        (source.seal_id, &source_kp),
+        (req.seal_id, &clone_kp),
+        &sealed,
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("re-seal the source keys: {e}")))?;
+    let entries: Vec<_> = idatas
+        .into_iter()
+        .zip(resealed)
+        .map(|(d, sealed_key)| MergeKeyEntry {
             data_description: d.description,
             data_hash: d.data_hash,
-            sealed_key: Bytes::from(resealed),
-        });
-    }
+            sealed_key,
+        })
+        .collect();
     tracing::info!(
         clone = %clone_agent_id,
         source = %source_agent_id,
@@ -185,6 +189,7 @@ mod tests {
     use alloy::signers::SignerSync;
     use attestor_shared::auth::merge::canonical_message;
     use attestor_shared::crypto::RealCrypto;
+    use attestor_shared::hybrid_kem;
     use attestor_shared::mocks::{
         deployment_fixture, InMemoryDeploymentRepo, InMemoryEventBus, InMemoryIdempotencyStore,
         InMemoryJobQueue, MockChain, MockSandbox,
@@ -297,6 +302,36 @@ mod tests {
             key,
             DATA_KEY.to_vec(),
             "the clone's seal opens the source key"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hybrid_source_key_reaches_the_clone_hybrid() {
+        let s = setup().await;
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((U256::from(5u64), true));
+        let crypto = s.state.crypto.as_ref();
+        let source_kp = crypto.derive_agent_seal(SOURCE_SEAL).await.unwrap();
+        let sealed = data_key::seal(crypto, SOURCE_SEAL, &source_kp, &DATA_KEY)
+            .await
+            .unwrap();
+        s.chain.seed_idata(
+            vec![IntelligentData {
+                description: r#"{"role":"skills/"}"#.into(),
+                data_hash: B256::repeat_byte(0x33),
+            }],
+            vec![sealed],
+        );
+        let Json(resp) = call(&s, request(&s.clone_kp.priv_key)).await.unwrap();
+        let kem = hybrid_kem::agent_kem_key(&crypto.derive_pq_root(CLONE_SEAL).await.unwrap());
+        assert_eq!(
+            hybrid_kem::open(
+                &s.clone_kp.priv_key,
+                &kem,
+                hybrid_kem::CONTEXT_DATA_KEY,
+                &resp.entries[0].sealed_key
+            )
+            .unwrap(),
+            DATA_KEY
         );
     }
 

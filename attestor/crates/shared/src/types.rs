@@ -1455,6 +1455,10 @@ pub struct ProvisionResponse {
     /// Only in a hybrid answer, and only with `ATTESTOR_PQ_KEYS_ENABLED`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_pq_root: Option<Bytes>,
+    /// sealed is to seal data keys on chain in the hybrid form, and to move the
+    /// agent off ECIES ones (`ATTESTOR_PQ_DATA_KEYS_ENABLED`). Only with the root.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hybrid_data_keys: bool,
 }
 
 // ── /status ─────────────────────────────────────────────────────────────

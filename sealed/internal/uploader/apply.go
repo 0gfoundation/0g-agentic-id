@@ -10,6 +10,7 @@ import (
 	"seal-verify/internal/chain"
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/logger"
 )
 
@@ -60,6 +61,12 @@ func (u *Uploader) Apply(ctx context.Context, plaintexts map[string][]byte) erro
 // merged content and the record of what it merged together). The caller
 // keeps it from running beside another Apply (watcher.Exclusive).
 func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit) error {
+	return u.apply(ctx, plaintexts, up, false)
+}
+
+// apply is ApplyWith; with rekey, every role with an ECIES data key moves to a
+// new one in the same update (rekey.go).
+func (u *Uploader) apply(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, rekey bool) error {
 	chainEntries, err := u.chain.IntelligentDatasOf(ctx, u.tokenID)
 	if err != nil {
 		return fmt.Errorf("uploader.Apply: read chain entries: %w", err)
@@ -111,6 +118,7 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 
 		chainEntry := findChainEntry(chainEntries, r.Name)
 		cachedChainHash := u.agent.ChainEntry(r.Name).ContentHash
+		moves := rekey && movable(chainEntry, chainSealedKeys) // LEGACY(ecies-data-key)
 
 		switch {
 		case isDefault:
@@ -120,7 +128,7 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 				outcomes = append(outcomes, outcome{r.Name, contentHashHex, ""})
 			}
 
-		case chainEntry != nil && cachedChainHash == contentHashHex:
+		case chainEntry != nil && cachedChainHash == contentHashHex && !moves:
 			// In sync with chain. Reuse the existing entry verbatim — no
 			// new encryption, no new storage upload, sealedKey unchanged.
 			sk, ok := chainSealedKeys[chainEntry.DataHash]
@@ -134,11 +142,18 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 			// Diverged from chain. Encrypt + upload + build fresh entry,
 			// unless an earlier attempt that did not reach the chain built
 			// it already for this plaintext (pending.go).
-			dataKey, sealedKey, err := u.resolveKey(r.Name, chainEntry, chainSealedKeys)
+			var dataKey, sealedKey, oldKey []byte
+			basis := basisOf(chainEntry)
+			if moves { // LEGACY(ecies-data-key)
+				var k pendingKey
+				k, oldKey, basis, err = u.rekeyOf(chainEntry, chainSealedKeys)
+				dataKey, sealedKey = k.dataKey, k.sealedKey
+			} else {
+				dataKey, sealedKey, err = u.resolveKey(r.Name, chainEntry, chainSealedKeys)
+			}
 			if err != nil {
 				return err
 			}
-			basis := basisOf(chainEntry)
 			kid := keyID(dataKey)
 			leaf := u.shapeOf(r.Name) != framework.DirectoryManifest
 			newEntry, reused := u.pending.leaf(r.Name, basis, contentHashHex)
@@ -153,7 +168,7 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 				if leaf {
 					newEntry, err = u.pushLeaf(ctx, r.Name, plaintext, dataKey)
 				} else {
-					newEntry, err = u.pushManifest(ctx, r.Name, plaintext, dataKey, chainEntry, basis)
+					newEntry, err = u.pushManifest(ctx, r.Name, plaintext, dataKey, chainEntry, basis, oldKey)
 				}
 				if err != nil {
 					return err
@@ -176,7 +191,7 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 	}
 
 	// The upstream record goes through as it is, or as up replaces it.
-	upEntry, upSealedKey, err := u.upstreamEntry(ctx, up, chainEntries, chainSealedKeys)
+	upEntry, upSealedKey, err := u.upstreamEntry(ctx, up, chainEntries, chainSealedKeys, rekey)
 	if err != nil {
 		return err
 	}
@@ -216,6 +231,7 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 			return fmt.Errorf("uploader.Apply: %w", err)
 		}
 	}
+	u.keyGas = keyGasOf(newSealedKeys, chainSealedKeys)
 	logger.Logf("uploader.Apply: submitting wholesale update tx (%d entries, %d state changes)",
 		len(newEntries), len(outcomes))
 	if _, err = u.chain.Update(ctx, u.tokenID, newEntries, newSealedKeys, u.agentSealPriv); err != nil {
@@ -253,19 +269,32 @@ func (u *Uploader) resolveKey(
 		}
 		return dataKey, sealedKey, nil
 	}
-	if k, ok := u.pending.key(role); ok {
-		return k.dataKey, k.sealedKey, nil
+	k, err := u.newKey(role)
+	return k.dataKey, k.sealedKey, err
+}
+
+// newKey returns the data key kept under name (a role, or a role's move to a
+// new key: rekeyOf), minting and sealing it the first time.
+func (u *Uploader) newKey(name string) (pendingKey, error) {
+	if k, ok := u.pending.key(name); ok {
+		return k, nil
 	}
 	dataKey, err := dataplane.NewDataKey()
 	if err != nil {
-		return nil, nil, fmt.Errorf("uploader.Apply: new data_key: %w", err)
+		return pendingKey{}, fmt.Errorf("uploader.Apply: new data_key: %w", err)
 	}
-	sealedKey, err := dataplane.SealDataKey(dataKey, u.agentSealPub)
+	var sealedKey []byte
+	if u.sealsHybrid() {
+		sealedKey, err = hybridkem.Seal(u.agentSealPub, u.agentKEM.Public(), hybridkem.ContextDataKey, dataKey)
+	} else { // LEGACY(ecies-data-key)
+		sealedKey, err = dataplane.SealDataKey(dataKey, u.agentSealPub)
+	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("uploader.Apply: seal data_key: %w", err)
+		return pendingKey{}, fmt.Errorf("uploader.Apply: seal data_key: %w", err)
 	}
-	u.pending.keepKey(role, pendingKey{dataKey: dataKey, sealedKey: sealedKey})
-	return dataKey, sealedKey, nil
+	k := pendingKey{dataKey: dataKey, sealedKey: sealedKey}
+	u.pending.keepKey(name, k)
+	return k, nil
 }
 
 // isDeclared returns true if role is one of adapter.Roles().

@@ -115,6 +115,10 @@ type Result struct {
 	// the attestor handed over; it opens hybrid data keys together with
 	// AgentSealPriv. Nil from an attestor that hands out no root.
 	AgentKEM *hybridkem.Key
+	// HybridDataKeys: seal data keys on chain to agentSeal and AgentKEM
+	// together, and move the agent off ECIES ones (uploader.Rekey). Only with
+	// AgentKEM.
+	HybridDataKeys bool
 	// Layered is true when this boot ran the layered flow: the attestor
 	// declared it and took the reported sealed hash. Set when provisioning
 	// failed too, when the attestor declared the flow to a sealed the loader
@@ -164,6 +168,7 @@ type provisionResponse struct {
 	EncryptedCredentials   string          `json:"encrypted_credentials,omitempty"`
 	OwnerSince             json.RawMessage `json:"owner_since,omitempty"`
 	EncryptedPQRoot        string          `json:"encrypted_pq_root,omitempty"`
+	HybridDataKeys         bool            `json:"hybrid_data_keys,omitempty"`
 }
 
 // action is what the retry loop does after an attestor answer.
@@ -550,7 +555,8 @@ func (c *claim) open(body []byte, hybrid bool) (Result, action) {
 	}
 	return Result{AgentSealPriv: agentKey, Settings: settingsBlob, StatusToken: binding.Token,
 		BootID: "0x" + hex.EncodeToString(c.bootID[:]), Credentials: credentialsBlob,
-		OwnerSince: ownerSince, OwnerSinceKnown: ownerSinceKnown, AgentKEM: agentKEM}, proceed
+		OwnerSince: ownerSince, OwnerSinceKnown: ownerSinceKnown, AgentKEM: agentKEM,
+		HybridDataKeys: agentKEM != nil && out.HybridDataKeys}, proceed
 }
 
 func ownerSinceOf(raw json.RawMessage) (int64, bool) {

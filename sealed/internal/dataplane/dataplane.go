@@ -86,7 +86,7 @@ func OpenDataKey(sealedKey, agentSealPriv []byte, agentKEM *hybridkem.Key) ([]by
 	if hybridkem.IsHybrid(sealedKey) {
 		return hybridkem.Open(agentSealPriv, agentKEM, hybridkem.ContextDataKey, sealedKey)
 	}
-	return UnsealDataKey(sealedKey, agentSealPriv)
+	return UnsealDataKey(sealedKey, agentSealPriv) // LEGACY(ecies-data-key)
 }
 
 // UnsealDataKey decrypts an ECIES-sealed data_key with the agent's seal priv
@@ -100,6 +100,9 @@ func UnsealDataKey(sealedKey, agentSealPriv []byte) ([]byte, error) {
 	return plaintext, nil
 }
 
+// LEGACY(ecies-data-key): new keys are sealed hybrid once the attestor says so
+// (uploader.SetHybridDataKeys).
+//
 // SealDataKey wraps a data_key for delivery to the agent. agentSealPubkey
 // must be the secp256k1 compressed public key bytes corresponding to the
 // agent_seal address bound on chain.
