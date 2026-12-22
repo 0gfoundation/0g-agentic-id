@@ -88,9 +88,8 @@ Phase 1  provision        GET /provision (generation, certificate_required) →
                             · the owner's settings document  (opaque blob; absent for an
                               unconfigured agent, and a decrypt failure is logged and
                               dropped rather than fatal)
-                          and, in the clear, the owner's operator grant (`operator_grant`;
-                          absent when no operator is appointed; checked once the chain
-                          is dialled, §7)
+                          and, in the clear, `owner_since` (the unix time the live owner
+                          got the agent; 0 when it was never transferred; §7)
                           then scrub SEAL_BOOT_TICKET / SANDBOX_SEAL_KEY / SANDBOX_SEAL_ATTESTATION / API_KEY
                           ↓
 Phase 2  chain bootstrap  WaitForMint(sealId) → agentId
@@ -300,7 +299,6 @@ sealed/
 │   │                             and the attestor TLS statement
 │   ├── provision/                v3 container certificate; /provision boot claim, retries and
 │   │                             response unpacking
-│   ├── opgrant/                  the owner's runtime operator grant: check it, and what it permits
 │   ├── report/                   /status reporting to attestor
 │   ├── logger/                   structured logging (the shared writer logger.Logf, exposed by proxy as /log.html)
 │   ├── framework/                framework adapter abstraction + optional capability interfaces
@@ -797,70 +795,99 @@ container's `:8080`.
 |---|---|---|
 | `/healthz` | sandbox proxy / ops | liveness probe; returns 200 + a one-liner status |
 | `/hello` | verifier, attestor, ops | returns the agent's identity + `data_hashes` of currentSnapshot (the serve-proof envelope travels in the `X-Agent-Proof` header) |
-| `/_seal/auth` | **owner's wallet**; the operator holding `session` | owner signs `0GSealAuth:{sealId}:{ts}` with EIP-191; sealed verifies the signer == on-chain owner (or the operator, below) and returns the owner's bearer for the framework routes `{token}`; the proxy swaps it for the harness's own on the way in (`framework.BearerTranslator`) |
-| `/_seal/settings` | **owner's wallet**; the operator holding `settings` | `GET` returns the document in force; `POST` replaces it, re-renders and restarts the framework process. Both owner-signed against the **live** on-chain owner; the `POST` signature is additionally bound to a sha256 of the request body, so anything able to alter the request in flight can't keep a valid signature while substituting a different document. The hot path — it exists so changing a model or a thinking level stops needing a container rebuild. Not durable: attestor still holds the owner's document, and the next boot restores it (`internal/proxy/settings.go:40-53`) |
-| `/_seal/claim` | **owner's wallet**; the operator holding `session` | take the single-driver seat (tag `0GSealClaim`, body-digest-bound like the settings push); the displaced client instance gets 409 on its next driving request. Proxy memory only — a restart clears the seat (`internal/proxy/occupancy.go`) |
-| `/_seal/clear` | **owner's wallet**; the operator holding `session` | wipe the agent's persisted conversation and every file beside it (its other sessions, turn records, task list and inbox), and restart the harness (tag `0GSealClear`, seat-gated) (`CONVERSATION.md`) |
-| `/_seal/credentials*`, `/_seal/oauth/callback` | **owner's wallet**; the operator holding `credentials`, for its own set and entries; the callback is the browser of whoever started the login | each holder's credentials for the agent (the owner's, the operator's): load the signer's signed set, list entries, decide requests, read the audit log, start an MCP login; the callback completes one. Served with the credential proxy, its sockets and its CA ([CREDENTIALS.md](CREDENTIALS.md)) |
-| `/_seal/signatures` | **owner's wallet**; the operator holding `logs` | what the sign socket signed and refused (`framework.SigningRules`) (tag `0GSealSignatures`, `?after=<seq>`), one record per signature or refusal with what identifies it (a message's hash and start, a typed-data digest and domain, a transaction's hash, chain, target, value, nonce and selector), the last 1000, kept across restarts of sealed (`internal/proxy/signlog.go`) |
-| `/_seal/compact` | **owner's wallet**; the operator holding `session` | run the harness's own compaction on the default conversation now, no restart (tag `0GSealCompact`, seat-gated): one at a time and a signed message accepted once — each refusal a 409, as is the harness's own "not now" (`internal/proxy/compact.go`, `CONVERSATION.md`) |
-| `/_seal/merge` | **owner's wallet**; the operator holding `merge` | upstream merge (§5, *Upstream merge*). `POST` starts one — tag `0GSealMerge`, the body digest bound in, seat-gated, a signed message accepted once (kept across sealed restarts), body empty or a JSON object: 202 with the status, 409 while a merge runs. `GET` returns the current or last merge's status `{merge_id, state, reason?, source_agent_id?, task_id?, started_at, updated_at, summary?, note?, units?, deferred?}` (`deferred`: the units a committed merge left for the owner) — owner-signed like `GET /_seal/settings` (tag `0GSealMerge`, no body digest), 404 before any merge. `state` is `checking`, `pulling`, `merging`, `applying`, `committed`, `nothing-new` or `failed`. The merge runs as a harness task (`framework.TaskRunner`; 400 `unsupported_framework` for an adapter without it) (`internal/proxy/merge.go`, `merge.go`) |
-| `/_seal/restart` | **owner's wallet**; the operator holding `session` | restart the harness (`{"layer":"harness"}`) or sealed itself (`{"layer":"sealed"}`; the loader starts it again) — tag `0GSealRestart`, seat-gated, a signed message accepted once, 202 before the restart. A sealed restart needs the layered flow and this boot confirmed as up (503 while starting; 501 outside the layered flow) (`internal/proxy/ownerrestart.go`, `ownerrestart.go`) |
+| `/_seal/auth` | **owner's wallet**; a delegation record holding `session` | owner signs `0GSealAuth:{sealId}:{ts}` with EIP-191; sealed verifies the signer == on-chain owner (or a delegation record holder, §7) and returns the owner's bearer for the framework routes `{token}`; the proxy swaps it for the harness's own on the way in (`framework.BearerTranslator`) |
+| `/_seal/settings` | **owner's wallet**; a delegation record holding `settings` | `GET` returns the document in force; `POST` replaces it, re-renders and restarts the framework process. Both owner-signed against the **live** on-chain owner; the `POST` signature is additionally bound to a sha256 of the request body, so anything able to alter the request in flight can't keep a valid signature while substituting a different document. The hot path — it exists so changing a model or a thinking level stops needing a container rebuild. Not durable: attestor still holds the owner's document, and the next boot restores it (`internal/proxy/settings.go:40-53`) |
+| `/_seal/claim` | **owner's wallet**; a delegation record holding `session` | take the single-driver seat (tag `0GSealClaim`, body-digest-bound like the settings push); the displaced client instance gets 409 on its next driving request. Proxy memory only — a restart clears the seat (`internal/proxy/occupancy.go`) |
+| `/_seal/clear` | **owner's wallet**; a delegation record holding `session` | wipe the agent's persisted conversation and every file beside it (its other sessions, turn records, task list and inbox), and restart the harness (tag `0GSealClear`, seat-gated) (`CONVERSATION.md`) |
+| `/_seal/credentials*`, `/_seal/oauth/callback` | **owner's wallet**; a `session` record holding `credentials` (an `operator` record never passes; a credential set is signed by the owner's wallet only); the callback is the browser of whoever started the login | the owner's credentials for the agent: load the owner's signed set, list entries, decide requests, read the audit log, start an MCP login; the callback completes one. Served with the credential proxy, its sockets and its CA ([CREDENTIALS.md](CREDENTIALS.md)) |
+| `/_seal/signatures` | **owner's wallet**; a delegation record holding `logs` | what the sign socket signed and refused (`framework.SigningRules`) (tag `0GSealSignatures`, `?after=<seq>`), one record per signature or refusal with what identifies it (a message's hash and start, a typed-data digest and domain, a transaction's hash, chain, target, value, nonce and selector), the last 1000, kept across restarts of sealed (`internal/proxy/signlog.go`) |
+| `/_seal/compact` | **owner's wallet**; a delegation record holding `session` | run the harness's own compaction on the default conversation now, no restart (tag `0GSealCompact`, seat-gated): one at a time and a signed message accepted once — each refusal a 409, as is the harness's own "not now" (`internal/proxy/compact.go`, `CONVERSATION.md`) |
+| `/_seal/merge` | **owner's wallet**; a delegation record holding `merge` | upstream merge (§5, *Upstream merge*). `POST` starts one — tag `0GSealMerge`, the body digest bound in, seat-gated, a signed message accepted once (kept across sealed restarts), body empty or a JSON object: 202 with the status, 409 while a merge runs. `GET` returns the current or last merge's status `{merge_id, state, reason?, source_agent_id?, task_id?, started_at, updated_at, summary?, note?, units?, deferred?}` (`deferred`: the units a committed merge left for the owner) — owner-signed like `GET /_seal/settings` (tag `0GSealMerge`, no body digest), 404 before any merge. `state` is `checking`, `pulling`, `merging`, `applying`, `committed`, `nothing-new` or `failed`. The merge runs as a harness task (`framework.TaskRunner`; 400 `unsupported_framework` for an adapter without it) (`internal/proxy/merge.go`, `merge.go`) |
+| `/_seal/restart` | **owner's wallet**; a delegation record holding `session` | restart the harness (`{"layer":"harness"}`) or sealed itself (`{"layer":"sealed"}`; the loader starts it again) — tag `0GSealRestart`, seat-gated, a signed message accepted once, 202 before the restart. A sealed restart needs the layered flow and this boot confirmed as up (503 while starting; 501 outside the layered flow) (`internal/proxy/ownerrestart.go`, `ownerrestart.go`) |
 | `/v1/*` | end users, owner | the harness's owner surface, reverse-proxied to the harness, only the endpoints its routes list (`framework.Route.Endpoints`) (bearer-auth; responses never proof-signed — the owner↔agent steering channel); every undeclared path 404s — there is no catch-all relay |
 | `/api/*` | external callers | agent-registered services (exact path, registered over the sign socket's `/services`), reverse-proxied to the agent's loopback backend; responses buffered and proof-signed (`X-Agent-Proof`), even when the backend emits SSE. The `/api/mcp/` namespace belongs to the agent's hosted programs, published with `seal_service_publish` ([MCP_SERVICES.md](MCP_SERVICES.md)); the agent cannot register a path there |
 | `/v1/responses*` | owner | long-task surface (OpenAI Responses subset): the turn is owned by a server-side id, survives dropped connections, resumes via `starting_after`, stops via `POST /{id}/cancel`. Served by the harness itself, declared as the kind `responses` (`POST /v1/responses`, `GET /v1/responses/{id}`, `POST /v1/responses/{id}/cancel`; `internal/framework/harness/spawn.go` `FrameworkRoutes`) |
 | `/v1/inbox`, `/v1/events`, `/v1/activities`, `/v1/tasks`, `/v1/task-feed`, `/v1/proposals`, `/v1/schedules`, `/v1/files`, `/v1/memory`, `/v1/steer`, `/v1/sessions` | owner | declared by 0g-harness as the kinds `inbox` / `events` / `activities` / `tasks` / `task-feed` / `proposals` / `schedules` / `files` / `memory` / `steer` / `sessions`: the agent's skill proposals drafted from hired work, which the owner reviews, applies, refuses or reverts (`/v1/proposals`); the words of turns the agent opened itself (a background job finished, a reminder came due), a resumable live feed of turn, activity, inbox and reminder changes, every turn, background command and subagent with who did it (`/v1/activities`), the owner's tasks (zgh's task model: a piece of work in a session and workspace of its own, ended by an outcome record) and the feed of their changes, the owner's other sessions, the agent's reminders, and file upload into the agent's file inbox `~/inbox` (not the message inbox `/v1/inbox`) plus download and deletion of what the agent put in `~/outbox` (or of the owner's own files in `~/inbox`), a long-term memory consolidation pass on request (`POST /v1/memory/tidy`), and the owner's word for the turn already running (`POST /v1/steer`, read before that turn's next model call; queued as an ordinary turn when no owner turn runs). The SDK offers them only where they are declared (`internal/framework/harness/spawn.go` `FrameworkRoutes`) |
 | `/log` + `/log.html` | ops | sealed bootstrap live log (with phase coloring) |
-| `/log/agent` + `/log/agent.html` | **owner's wallet** (tag `0GSealLog`); the operator holding `logs` | agent subprocess stdout/stderr (live); path resolved via the adapter's `SubprocessLogPath()`. After a restart the log opens with the previous process's last 40 lines and when its log was last written (a crash's stack trace survives the restart that follows it); a process that wrote nothing passes that block on as it is, so the next restart still shows the crash |
+| `/log/agent` + `/log/agent.html` | **owner's wallet** (tag `0GSealLog`); a delegation record holding `logs` | agent subprocess stdout/stderr (live); path resolved via the adapter's `SubprocessLogPath()`. After a restart the log opens with the previous process's last 40 lines and when its log was last written (a crash's stack trace survives the restart that follows it); a process that wrote nothing passes that block on as it is, so the next restart still shows the crash |
 | `unix:///run/seal-sign.sock` | **container-local agent process only** | `/sign/personal_sign` / `/sign/typed_data` / `/sign/transaction` (sign with `agent_seal_priv`; never a raw hash and never EIP-191 version `0x00`, the serve-proof's domain — see below) + `/services` (agent registers the service list that `/hello` advertises) + `/settings` (agent asks for a settings change — see below) + `/environment` (the sandbox's resource limits and use and the provider's notices, which sealed reads from the 0G runner's read-only file for the agent: `internal/proxy/environment.go`) + `/harness/restart` (a restart of the harness) + `/mcp` (the same endpoints and the credential socket's as MCP tools; the reveal socket serves its own) + `/service-host` (the agent's hosted programs: [MCP_SERVICES.md](MCP_SERVICES.md)) + `/skill-experiences` (reports of hired jobs that ran on the agent's skills, which the Harness takes for its skill proposals) |
-
-**The owner's runtime operator.** An owner route also takes the signature
-of the operator the owner appointed (`attestor/OPERATORS.md`): the same
-`X-Auth-Message`, signed by the operator's wallet, when this boot's grant
-lists the permission the route's tag needs (the **Used by** column above;
-the table is `docs/delegation-permissions.json` `sealed_tags`, shared with the
-attestor and the SDK). `/provision` hands the boot the owner's current
-grant, the owner's EIP-191 signature over the exact bytes of an
-`AgenticID.Operator.v1` or `.v2` directive. sealed takes it once the chain is
-dialled, when the directive is for this chain, AgenticID contract and seal,
-is signed by the owner it names and names an operator
-(`internal/opgrant`, `operatorgrant.go`); a grant that does not check out
-leaves the owner alone in control of the boot. The grant stands for the
-boot, since every grant change at the attestor retires the running one. On
-each request the operator's signature counts only while the grant's signer
-is the live on-chain owner and the grant has not expired (`expires_at`); a
-transfer closes the container for the operator as for the owner. A v1 grant
-(start, stop, recreate) opens no route here, and a tag no permission covers
-is the owner's alone. sealed's public log notes the operator's requests, at
-most once per tag every 5 minutes.
 
 **Delegation records.** An owner route also takes a holder-signed request:
 `X-Delegation-Record` (base64 of the record's wire JSON) and
 `X-Delegation-Signature` (the owner's EIP-712 signature over the record), with
-the holder signing the same `X-Auth-Message` an owner signs. It is verified on
-every request — not fixed at boot — by `delegation.Check` against the live
-on-chain owner, the record's rules (session preset, expiry, agents) and the
+the holder signing the same `X-Auth-Message` an owner signs. A record is an
+`AgenticID.Delegation` v1 of kind `session` (the owner's browser, every agent
+the owner owns, the fixed session preset) or `operator` (a platform acting for
+the owner on the listed agents, with permissions only from
+`delegations.operator_allowed`: `start`, `stop`, `status`, `session`, `logs`,
+`settings`, `merge`, never `credentials`). It is verified on every request —
+not fixed at boot — by `delegation.Check` against the live on-chain owner, the
+record's rules (kind, agents, permissions, `issued_at`, expiry) and the
 revocation state, and only for a tag the shared table `sealed_tags` names; a
 tag outside it never accepts a record, so money and ownership stay with the
-owner's own signature. `/_seal/auth` accepted under a record returns a bearer
-minted for that holder, bound to the record id, expiring with the record and
-re-checked on every framework route against the live on-chain owner: a
-transfer refuses it at once, a revocation within one
-heartbeat (5 min) plus the fetch, and a mint drops the expired and revoked
-entries from the table. The status heartbeat also fetches the
-attestor's `GET /delegations/revoked?owner=<owner>&since=<last fetch>` (the
-revoked ids and the owner's session cutoff; a `session` record issued before
-the cutoff is refused) and keeps them in sealed's state directory, so they
-survive a restart. Browser origins the attestor's `GET /config` lists as
-`console_origins` get a CORS answer on `/_seal/*`, `/hello` and the
-framework-declared routes — `Access-Control-Allow-Origin` with that origin, a
-direct preflight answering `GET, POST, PUT, PATCH, DELETE, OPTIONS` and every
-header the console and SDK send (`Authorization`, `Content-Type`,
-`X-Auth-Message`, `X-Auth-Signature`, `X-Delegation-Record`,
-`X-Delegation-Signature`, `X-Client-Instance`, `X-Client-Address`,
-`x-agentic-client`); never
-`Allow-Credentials`, nothing in cookies, and an empty list, like an unlisted
-origin, keeps today's no-CORS behaviour.
+owner's own signature. The rules are the shared table's, in its order
+(`docs/delegations.md`): the first failing one names the refusal, among them
+`outside_operator_set` (an operator record listing a permission outside
+`operator_allowed`), `owner_not_live_owner` and `issued_before_owner`. The
+shared table is `docs/delegation-permissions.json`; sealed carries its lists in
+`internal/delegation` and its tests pin every one of them against the file.
+
+`/provision` answers `owner_since`, the unix time the live owner got the agent
+(0 when it was never transferred). sealed keeps it for the life of the boot and
+every record check takes it: a record issued before it is refused
+(`issued_before_owner`), so a record signed before the agent last changed hands
+never applies again. An absent, null or malformed value is unknown, not 0:
+every record is then refused as `issued_before_owner` until a provision brings
+a unix time, and sealed logs that once. The owner's own requests are not
+affected. The bearer `/_seal/auth` mints under a record carries it too.
+`/_seal/auth` under a record is taken once per signature: a replay within the
+signature's window answers 409, as a replayed holder-signed POST does. A record
+keeps at most 8 bearers and the table at most 4096 (the newest stay). The
+bearer is bound to the record id, expires with the record and is re-checked on
+every framework route against the live on-chain owner and the revocation
+state: a transfer refuses it at once, a revocation within one heartbeat (5 min)
+plus the fetch, and a mint drops the expired and revoked entries from the
+table. A request or stream in flight under a record (an SSE feed or a WebSocket
+upgrade included) is cancelled when a pull marks the record revoked, a session
+cutoff covers it, or the record expires. The owner's own bearer is checked
+first and never waits on that table. The public `/log` takes one line per
+record per hour, naming only the record's kind and the route, never the holder
+or the record id, and keeps its last 5000 lines.
+
+A credential set pushed under a record must be signed by the owner's wallet
+(403 `owner_signature_required`); one the owner's own signature pushes is
+checked as before this contract: a set signed by another key or made for
+another agent answers 400 `invalid_set`, a stale one 409 `stale_version`.
+
+**Revocations.** The boot and then the status heartbeat fetch the attestor's
+`GET /delegations/revoked?owner=<owner>&since=<next>` (the revoked ids and the
+owner's session cutoff; a `session` record issued before the cutoff is
+refused) and keep them in sealed's state directory, so they survive a
+restart. The answer's `as_of` is the attestor's clock when it read them; the
+next pull asks from `as_of` minus 60 seconds, so a revocation written while
+the answer travels is not missed. Without `as_of` (an older attestor) the next
+pull asks from the request's own start minus 60 seconds; the value is never
+later than the request's start and never below 0. At most one pull runs at a
+time: a trigger while one runs does nothing, the heartbeat skips its pull while
+one runs, and a pull gives up after 20 seconds, so an attestor that does not
+answer holds neither the pulls nor the heartbeat. The pull asks for the live
+owner the owner routes resolve, and while that lookup fails it waits for the
+next pull. While the last successful pull is older than 10 minutes, or none
+has succeeded since boot, a record-signed request and a record bearer answer
+503 `{"code":"revocations_stale"}` instead of being checked against
+revocations that may be out of date. Such a request also starts one pull at
+once, at most one every 30 seconds (a record is counted only once its own
+signature verified), so the refusal ends with that pull and not with the next
+heartbeat; the next request after a successful pull goes through, and the
+owner's own signature and bearer are never affected.
+
+The sandbox's preview proxy answers CORS: it sits in front of sealed's `:8080`
+and answers every origin and every preflight. sealed adds only
+`Access-Control-Expose-Headers: X-Agent-Proof`, which the proxy does not
+expose; it sets no `Access-Control-Allow-*` header, answers no preflight
+itself and never relays an upstream's `Access-Control-Allow-Origin`, so the
+proxy's answer is the only one. `console_origins` in the attestor's
+`GET /config` is the attestor's own allow-list; sealed does not read the list.
 
 Exactly three surfaces are proof-signed: `/hello`, `/_seal/auth` and the
 agent-registered `/api/*` services — and only when `VERIFIED_FEEDBACK_ADDR`
