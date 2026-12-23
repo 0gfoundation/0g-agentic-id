@@ -119,7 +119,7 @@ test('agentUrlOf never falls back to the proxy address on the account way', asyn
   assert.equal(agentUrlOf(deposit, 'proxy.example'), 'https://8080-sb-1.proxy.example');
   const account = { ...base, agent_card: undefined, sandbox_way: 'account' };
   assert.equal(agentUrlOf(account, 'proxy.example'), null, 'no self-assembled address on the account way');
-  const placed = { ...account, placement: { payer: '0x' + 'aa'.repeat(20), providerAppId: 'p', previewUrls: { '8080': 'https://acct.example' } } };
+  const placed = { ...account, placement: { payer: '0x' + 'aa'.repeat(20), provider_app_id: 'p', preview_urls: { '8080': 'https://acct.example' } } };
   assert.equal(agentUrlOf(placed, 'proxy.example'), 'https://acct.example');
   void placed;
 });

@@ -112,21 +112,29 @@ export function burnAndRunway(
   return { depositRunning, accountRunning, burnPerMin, runway };
 }
 
-/** A container's address. The proxy self-assembly is the deposit way's
+/** A container's address. The public row `GET /deployment/:seal_id` carries
+ *  `preview_urls` for a sandbox at another provider — that address, when it
+ *  is an http(s) one, wins over the owner's `placement` (which only the
+ *  owner's rows carry). The proxy self-assembly is the deposit way's
  *  fallback only: on the account way the address is what the attestor (or
- *  the owner's placement row) says, or nothing. */
+ *  the row) says, or nothing. */
 export function agentUrlOf(
   d: {
     url?: string | null;
     agent_card?: { url?: string } | null;
     sandbox_id?: string | null;
     sandbox_way?: string | null;
-    placement?: { previewUrls?: Record<string, string> } | null;
+    preview_urls?: Record<string, unknown> | null;
+    placement?: { preview_urls?: Record<string, unknown> } | null;
   },
   proxy: string | null,
 ): string | null {
+  const previewOf = (m: Record<string, unknown> | null | undefined): string | null => {
+    const u = m?.['8080'];
+    return typeof u === 'string' && /^https?:\/\//.test(u) ? u : null;
+  };
   const cardBase = d.agent_card?.url?.replace(/\/hello$/, '');
-  const preview = d.placement?.previewUrls?.['8080'] ?? null;
+  const preview = previewOf(d.preview_urls) ?? previewOf(d.placement?.preview_urls);
   const assembly = d.sandbox_id && proxy && d.sandbox_way !== 'account'
     ? proxy.includes(':')
       ? `http://8080-${d.sandbox_id}.${proxy}`

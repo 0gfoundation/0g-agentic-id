@@ -3157,13 +3157,15 @@ export async function refreshSession(
     phase?: string; url?: string; sandbox_id?: string; sandbox_way?: string;
     agent_card?: { url?: string };
     container_stage?: { state?: string; reason?: string };
+    preview_urls?: Record<string, unknown> | null;
+    placement?: { preview_urls?: Record<string, unknown> } | null;
   };
   s.phase = d.phase ?? s.phase;
   const proxy = await proxyAddrOf(s.attestorUrl);
   // Prefer the attestor's own URL; some builds leave the top-level `url`
   // empty but fill agent_card.url (already the correct https base) — use
   // that (stripping the /hello path) before falling back to self-assembly.
-  const url = agentUrlOf({ ...d, placement: (d as { placement?: unknown }).placement as never }, proxy ?? null) ?? undefined;
+  const url = agentUrlOf(d, proxy ?? null) ?? undefined;
   if (s.phase === 'running' && url) {
     if (!s.client || s.url !== url) await connectSession(s, url);
   } else {
@@ -3312,9 +3314,11 @@ export async function pollRunning(
   for (;;) {
     try {
       const d = (await (await fetch(`${attestorUrl}/deployment/${sealId}`)).json()) as {
-        phase?: string; url?: string; sandbox_id?: string;
+        phase?: string; url?: string; sandbox_id?: string; sandbox_way?: string;
         agent_card?: { url?: string };
         container_stage?: { state?: string; reason?: string; at?: string };
+        preview_urls?: Record<string, unknown> | null;
+        placement?: { preview_urls?: Record<string, unknown> } | null;
       };
       if (!progressed && baseline) {
         const at = Date.parse(d.container_stage?.at ?? '');
@@ -3325,7 +3329,7 @@ export async function pollRunning(
       }
       lastPhase = progressed ? (d.phase ?? lastPhase) : 'queued';
       if (lastPhase !== lastShown) { clearSpinner(); out(`  … ${lastPhase}\n`); lastShown = lastPhase; }
-      const url = agentUrlOf(d as never, cfg.sandbox_proxy_addr ?? null) ?? undefined;
+      const url = agentUrlOf(d, cfg.sandbox_proxy_addr ?? null) ?? undefined;
       if (progressed && d.phase === 'running' && url) return { url };
       const reason = d.container_stage?.state === 'failed' ? d.container_stage?.reason : undefined;
       if (progressed && (d.phase === 'failed' || reason)) {
