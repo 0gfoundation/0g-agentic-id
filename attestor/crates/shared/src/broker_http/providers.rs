@@ -836,6 +836,15 @@ impl Providers {
         Arc::new(self)
     }
 
+    #[cfg(test)]
+    pub(crate) fn directory_sizes(&self) -> Vec<usize> {
+        vec![
+            self.inner.states.lock().unwrap().len(),
+            self.inner.known.lock().unwrap().len(),
+            self.inner.negative.lock().unwrap().len(),
+        ]
+    }
+
     async fn url_of_app(inner: &Arc<Inner>, app_id: &str) -> anyhow::Result<String> {
         if let Some(url) = inner
             .states
@@ -2180,5 +2189,203 @@ mod kept_statement_tests {
             "the new URL is asked within the same request"
         );
         second.stop();
+    }
+}
+
+#[cfg(test)]
+mod unknown_tests {
+    use crate::broker::{BrokerApi, Offer, ProviderDirectory};
+    use crate::broker_http::standin::{Handler, Reaction, Standin};
+    use crate::broker_http::{ListBroker, Providers, ProvidersHooks, ProvidersSettings};
+    use crate::identity::NowFn;
+    use crate::types::SealId;
+    use alloy::primitives::{Address, B256};
+    use alloy::signers::local::PrivateKeySigner;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    const CHAIN_ID: u64 = 16602;
+    const REGISTRY: Address = Address::repeat_byte(0x79);
+    const APP: &str = "app-a";
+
+    fn movable_clock() -> (Arc<AtomicI64>, NowFn) {
+        let time = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
+        let now: NowFn = {
+            let time = time.clone();
+            Arc::new(move || time.load(Ordering::SeqCst))
+        };
+        (time, now)
+    }
+
+    struct UnknownSpki(B256);
+
+    #[async_trait::async_trait]
+    impl crate::broker_http::OwnTlsSpki for UnknownSpki {
+        async fn spki(&self) -> anyhow::Result<B256> {
+            Ok(self.0)
+        }
+        async fn reread_spki(&self) -> anyhow::Result<B256> {
+            Ok(self.0)
+        }
+    }
+
+    struct UnknownFixture {
+        providers: Arc<Providers>,
+        broker: Arc<ListBroker>,
+        server: Standin,
+        server_signer: Arc<Mutex<Address>>,
+        server_key: Arc<Mutex<PrivateKeySigner>>,
+        clock: Arc<AtomicI64>,
+    }
+
+    async fn unknown_fixture() -> UnknownFixture {
+        let key = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x55)).unwrap();
+        let server_signer = Arc::new(Mutex::new(key.address()));
+        let server_key = Arc::new(Mutex::new(key));
+        let signer_for_body = server_signer.clone();
+        let keys_for_body = server_key.clone();
+        let handler: Handler = Arc::new(move |recorded| {
+            if recorded.path.ends_with("/api/info") {
+                return Reaction::Answer {
+                    status: 200,
+                    body: format!(
+                        "{{\"app_id\":\"{APP}\",\"provider_address\":\"{:#x}\"}}",
+                        *signer_for_body.lock().unwrap()
+                    )
+                    .into_bytes(),
+                };
+            }
+            if recorded.path.ends_with("/api/attestor-tls") {
+                let key = keys_for_body.lock().unwrap().clone();
+                let now = chrono::Utc::now().timestamp() as u64;
+                return Reaction::Answer {
+                    status: 200,
+                    body: crate::mocks::signed_attestor_tls(
+                        &key,
+                        CHAIN_ID,
+                        REGISTRY,
+                        &[B256::repeat_byte(1)],
+                        now,
+                        now + 300,
+                    ),
+                };
+            }
+            Reaction::Answer {
+                status: 404,
+                body: b"unseen".to_vec(),
+            }
+        });
+        let server = Standin::start(handler).await;
+        let key = server_key.lock().unwrap().clone();
+        let offers = vec![Offer {
+            app_id: APP.into(),
+            url: server.url.clone(),
+            listed: true,
+            signer: Some(key.address()),
+        }];
+        let broker = Arc::new(ListBroker::new(offers));
+        let (clock, now) = movable_clock();
+        let hooks = ProvidersHooks {
+            resolve_app: None,
+            app_info: None,
+            own_spki: Arc::new(UnknownSpki(B256::repeat_byte(1))),
+            now,
+        };
+        let providers = Arc::new(Providers::new(
+            broker.clone(),
+            CHAIN_ID,
+            REGISTRY,
+            hooks,
+            ProvidersSettings::default(),
+        ));
+        UnknownFixture {
+            providers,
+            broker,
+            server,
+            server_signer,
+            server_key,
+            clock,
+        }
+    }
+
+    #[tokio::test]
+    async fn ten_thousand_unknown_addresses_cost_one_list_and_no_memory() {
+        let f = unknown_fixture().await;
+        let before = f.providers.directory_sizes();
+        let service = crate::sandbox::AdminSigner::from_priv([0x42; 32]).unwrap();
+        let _ = service;
+        for n in 0..10_000u32 {
+            let mut bytes = [0u8; 20];
+            bytes[..4].copy_from_slice(&n.to_be_bytes());
+            let address = Address::from(bytes);
+            assert_eq!(
+                f.providers.attestor_tls_statement(address).await,
+                Err(crate::attestor_tls::RelayError::UnknownProvider),
+                "{address:#x}"
+            );
+        }
+        assert_eq!(f.broker.lists.load(Ordering::SeqCst), 1);
+        assert_eq!(before, f.providers.directory_sizes());
+        f.server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_listing_without_a_signer_serves_after_ready_named_it() {
+        let f = unknown_fixture().await;
+        let signer = f.server_signer.lock().unwrap().clone();
+        f.broker.set_offers(vec![Offer {
+            app_id: APP.into(),
+            url: f.server.url.clone(),
+            listed: true,
+            signer: None,
+        }]);
+        f.providers.ready().await.unwrap();
+        let statement = f.providers.attestor_tls_statement(signer).await;
+        let statement = statement.unwrap();
+        let parsed = crate::attestor_tls::Statement::parse(&statement).unwrap();
+        parsed
+            .verify(
+                signer,
+                CHAIN_ID,
+                REGISTRY,
+                chrono::Utc::now().timestamp() as u64,
+            )
+            .unwrap();
+        f.server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_new_signer_replaces_the_old_one() {
+        let f = unknown_fixture().await;
+        let old = f.server_signer.lock().unwrap().clone();
+        assert!(f
+            .providers
+            .ready()
+            .await
+            .unwrap()
+            .contains(&APP.to_string()));
+        f.providers.attestor_tls_statement(old).await.unwrap();
+
+        let new_key = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x66)).unwrap();
+        *f.server_signer.lock().unwrap() = new_key.address();
+        *f.server_key.lock().unwrap() = new_key.clone();
+        f.clock.fetch_add(241, Ordering::SeqCst);
+        f.providers.issuer(APP).await.unwrap();
+
+        assert_eq!(
+            f.providers.attestor_tls_statement(old).await,
+            Err(crate::attestor_tls::RelayError::UnknownProvider)
+        );
+        f.providers
+            .attestor_tls_statement(new_key.address())
+            .await
+            .unwrap();
+        f.server.stop();
+    }
+
+    #[allow(unused)]
+    fn unused_seal(seal: SealId) -> Option<String> {
+        None
     }
 }
