@@ -353,8 +353,8 @@ NFT owner 可以给已铸造的 agent 指定一名运行时 operator（一份签
 | env | 含义 |
 |---|---|
 | `ATTESTOR_SANDBOX_PROVIDER_ADDR` | 仅开发覆盖（`MOCK_TEE=true`）；生产按 sandbox appId 发现 app_signer |
-| `ATTESTOR_SANDBOX_BROKER_APP_ID` / `ATTESTOR_SANDBOX_BROKER_URL` | 沙箱交易商（sandbox broker）的 TappRegistry app id 和 URL，两值同设同空。设置后，owner 也可以从 0G 账户付费买沙箱：attestor 认证 broker 的 app signer 后替 owner 下单，并按它公开的 provider 清单决定哪些 provider 能承载 agent。非 `MOCK_TEE` 时 URL 必须是 `https`，且不能带账号、查询串或 fragment。broker 不可用不影响 api 或 worker 启动 |
-| `ATTESTOR_SANDBOX_IMAGE_HASHES` | JSON 对象，快照名 → `sha256:<64 位十六进制>`。创建时若命名了这里的快照，订单改为向 broker 指定该镜像而不是名字，这样所有提供此镜像的 provider 都能承载 |
+| `ATTESTOR_SANDBOX_BROKER_APP_ID` / `ATTESTOR_SANDBOX_BROKER_URL` | 沙箱 broker 的 TappRegistry app id 和 URL，两值同设同空。设置后，owner 也可以从 0G 账户付费买沙箱：attestor 认证 broker 的 app signer 后替 owner 下单，并按它公开的 provider 清单决定哪些 provider 能承载 agent。非 `MOCK_TEE` 时 URL 必须是 `https`，且不能带账号、查询串或 fragment。broker 不可用不影响 api 或 worker 启动 |
+| `ATTESTOR_SANDBOX_IMAGE_HASHES` | JSON 对象，快照名 → `sha256:<64 位十六进制>`。创建时若命名了这里的快照，订单改为向 broker 指定该镜像而不是名字，这样所有提供此镜像的 provider 都能承载。运维说明见 [docs/sandbox-broker.md](docs/sandbox-broker.md) |
 | `ATTESTOR_SANDBOX_SERVING_ADDR` | SandboxServing 合约地址（前端 deploy gate 查 owner 余额 ≥ 0.1 OG 用）|
 | `ATTESTOR_SANDBOX_ENDPOINT` | Dev-only locator; production uses the authorized on-chain HTTPS URL |
 | `ATTESTOR_SANDBOX_SNAPSHOT` | 新 agent 容器创建时用的 sealed runtime snapshot，命名为 `agentdna-base-<镜像 digest 的前 8 位十六进制>`。版本换了镜像时指向新快照（[`RELEASING.zh.md`](../RELEASING.zh.md) §4）|
