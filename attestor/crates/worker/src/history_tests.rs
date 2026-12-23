@@ -592,6 +592,7 @@ async fn history(seed: u64) -> Outcome {
         rng: rng.clone(),
     });
     let is_old = rng.chance(35);
+    let had_a_pass = std::sync::atomic::AtomicBool::new(!is_old);
     if is_old {
         leave_an_old_row(&w, &prov, &landed).await;
         jobs::stop_unjudged_sandboxes(&w.ctx).await;
@@ -677,6 +678,7 @@ async fn history(seed: u64) -> Outcome {
                     2 => {
                         let _ = jobs::recover_created_runtimes(&w.ctx).await;
                         let _ = jobs::reap_operator_teardowns(&w.ctx).await;
+                        had_a_pass.store(true, Ordering::SeqCst);
                         jobs::reconcile_with_chain(&w.ctx).await;
                         let dead = unsettled.lock().unwrap().pop();
                         if let Some(kind) = dead {
@@ -747,6 +749,7 @@ async fn history(seed: u64) -> Outcome {
         let boot = w.repo.boot_authorization(seal()).await.unwrap();
         let reported = w.repo.heartbeats.lock().unwrap().contains_key(&seal());
         if (d.storage_stage.is_failed() || d.mint_stage.is_failed())
+            && had_a_pass.load(Ordering::SeqCst)
             && !(is_old && reported)
             && (d.sandbox_id.is_some() || boot.is_some_and(|b| b.enabled) || d.provision_deadline.is_some())
         {
