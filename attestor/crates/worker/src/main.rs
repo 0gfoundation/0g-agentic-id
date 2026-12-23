@@ -163,11 +163,11 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
 
-    let placements = attestor_shared::placements::PostgresPlacementRepo::new(pool.clone());
+    let stores = attestor_shared::placements::Stores::over(pool.clone());
+    let placements = stores.placements.clone();
     let placement_queries: std::sync::Arc<dyn attestor_shared::placements::PlacementsQuery> =
-        placements.clone();
-    let notes: Arc<dyn attestor_shared::placements::CreateNotes> =
-        attestor_shared::placements::PostgresCreateNotes::new(pool.clone());
+        stores.placements.clone();
+    let notes: Arc<dyn attestor_shared::placements::CreateNotes> = stores.notes.clone();
     let broker = match attestor_shared::broker_http::connect(
         &cfg,
         app_priv,
@@ -186,7 +186,7 @@ async fn main() -> anyhow::Result<()> {
         attestor_identity.clone(),
         broker,
         placements.clone(),
-        attestor_shared::sandbox_ways::InMemorySpentEnvelopes::new(),
+        stores.spent.clone(),
         notes.clone(),
     );
     let sandbox: Arc<dyn SandboxClient> = ways.clone();
@@ -373,16 +373,15 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .await;
 
-                let healthz_ok = |sb: String| {
+                let healthz_ok = |(
+                    sb,
+                    urls,
+                ): (
+                    String,
+                    Option<std::collections::BTreeMap<u16, String>>,
+                )| {
                     let ctx = reaper_ctx.clone();
                     async move {
-                        let urls = ctx
-                            .placements
-                            .get(&sb)
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|placement| placement.preview_urls);
                         let url = attestor_shared::agent_card::build_healthz_url(
                             &ctx.cfg.sandbox_proxy_addr,
                             urls.as_ref(),
@@ -410,20 +409,19 @@ async fn main() -> anyhow::Result<()> {
     {
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            let healthz_ok = |sandbox: String| {
+            let healthz_ok = |(
+                sb,
+                urls,
+            ): (
+                String,
+                Option<std::collections::BTreeMap<u16, String>>,
+            )| {
                 let ctx = ctx.clone();
                 async move {
-                    let urls = ctx
-                        .placements
-                        .get(&sandbox)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|placement| placement.preview_urls);
                     let url = attestor_shared::agent_card::build_healthz_url(
                         &ctx.cfg.sandbox_proxy_addr,
                         urls.as_ref(),
-                        &sandbox,
+                        &sb,
                         ctx.cfg.agent_serve_port,
                     );
                     attestor_shared::agent_card::agent_is_healthy(&url).await

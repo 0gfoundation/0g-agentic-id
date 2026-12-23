@@ -382,7 +382,7 @@ async fn all_passes(w: &World, now: DateTime<Utc>) {
         w.events.as_ref(),
         &mut reports,
         &mut sweep::AccountReportPaths::new(None),
-        |_sb: String| async { false },
+        |_| async { false },
         now,
     )
     .await;

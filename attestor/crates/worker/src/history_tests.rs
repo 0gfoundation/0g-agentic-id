@@ -714,7 +714,7 @@ async fn history(seed: u64) -> Outcome {
                             w.events.as_ref(),
                             &mut reports,
                             &mut sweep::AccountReportPaths::new(None),
-                            |_s: String| async move { alive },
+                            |_| async move { alive },
                             Utc::now() + Duration::minutes(rng.below(45) as i64),
                         )
                         .await;

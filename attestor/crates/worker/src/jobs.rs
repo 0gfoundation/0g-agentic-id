@@ -745,7 +745,7 @@ async fn settle_mined_mint(
 
 pub async fn stop_unjudged_sandboxes<H, F>(ctx: &Ctx, healthz_ok: H)
 where
-    H: Fn(String) -> F,
+    H: Fn((String, Option<std::collections::BTreeMap<u16, String>>)) -> F,
     F: std::future::Future<Output = bool>,
 {
     let mut left = loop {
@@ -781,7 +781,7 @@ fn may_still_report(row: &SandboxAtRest) -> bool {
 
 async fn judge_at_rest<H, F>(ctx: &Ctx, row: &SandboxAtRest, healthz_ok: &H) -> anyhow::Result<()>
 where
-    H: Fn(String) -> F,
+    H: Fn((String, Option<std::collections::BTreeMap<u16, String>>)) -> F,
     F: std::future::Future<Output = bool>,
 {
     let view = provider_view(ctx, row.seal_id, Some(&row.sandbox_id)).await;
@@ -793,9 +793,16 @@ where
         view,
         ProviderView::Running | ProviderView::StartPending | ProviderView::StartStuck
     );
-    if runs && !row.has_ticket && healthz_ok(row.sandbox_id.clone()).await {
-        tracing::info!(seal_id = ?row.seal_id, sandbox_id = %row.sandbox_id, "an agent from before AgentDNA 0.4 still answers; left alone");
-        return Ok(());
+    if runs && !row.has_ticket {
+        let urls = ctx
+            .placements
+            .get(&row.sandbox_id)
+            .await?
+            .map(|placement| placement.preview_urls);
+        if healthz_ok((row.sandbox_id.clone(), urls)).await {
+            tracing::info!(seal_id = ?row.seal_id, sandbox_id = %row.sandbox_id, "an agent from before AgentDNA 0.4 still answers; left alone");
+            return Ok(());
+        }
     }
     if !is_still_at_rest(ctx, row).await? {
         return Ok(());
@@ -1077,14 +1084,17 @@ impl ResumeFailure {
 
 fn classify_resume_failure(e: &anyhow::Error, view: &ProviderView) -> ResumeFailure {
     const UNAVAILABLE: &str = "sandbox temporarily unavailable — resume again in a moment";
-    if let Some(broker) = e.downcast_ref::<attestor_shared::broker::BrokerError>() {
-        return ResumeFailure::of(broker.sentence(), broker.is_transient());
-    }
-    if matches!(view, ProviderView::Missing | ProviderView::Broken) {
+    let broker_says_gone = e
+        .downcast_ref::<attestor_shared::broker::BrokerError>()
+        .is_some_and(|broker| broker.status == 404 && broker.code == "not_found");
+    if matches!(view, ProviderView::Missing | ProviderView::Broken) || broker_says_gone {
         return ResumeFailure::of(
             "the sandbox no longer exists or is broken — bring the agent online or reset it to create a new one",
             false,
         );
+    }
+    if let Some(broker) = e.downcast_ref::<attestor_shared::broker::BrokerError>() {
+        return ResumeFailure::of(broker.sentence(), broker.is_transient());
     }
     let Some(se) = e.downcast_ref::<SandboxError>() else {
         return ResumeFailure::of(UNAVAILABLE, true);
@@ -2476,9 +2486,10 @@ async fn refresh_agent_card_url(
         anyhow::bail!("no cached agent_card to refresh");
     }
     let mut card = d.agent_card.clone();
+    let urls = preview_urls(ctx, new_sandbox_id).await?;
     let new_url = attestor_shared::agent_card::public_url(
         &ctx.cfg.sandbox_proxy_addr,
-        preview_urls(ctx, new_sandbox_id).await.as_ref(),
+        urls.as_ref(),
         new_sandbox_id,
         ctx.cfg.agent_serve_port,
         &ctx.cfg.agent_serve_path,
@@ -2513,16 +2524,15 @@ async fn refresh_agent_card_url(
 async fn preview_urls(
     ctx: &Ctx,
     sandbox_id: &str,
-) -> Option<std::collections::BTreeMap<u16, String>> {
+) -> anyhow::Result<Option<std::collections::BTreeMap<u16, String>>> {
     if sandbox_id.is_empty() {
-        return None;
+        return Ok(None);
     }
-    ctx.placements
+    Ok(ctx
+        .placements
         .get(sandbox_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|placement| placement.preview_urls)
+        .await?
+        .map(|placement| placement.preview_urls))
 }
 
 /// The deploy's mint track, as its container's wait sees it.
@@ -3279,6 +3289,7 @@ async fn run_phase2(
     // minting the on-chain identity.
     let sandbox_id = d.sandbox_id.clone().unwrap_or_default();
     let agent_seal_addr = d.agent_seal_addr;
+    let urls = preview_urls(ctx, &sandbox_id).await?;
 
     let agent_card = build_agent_card(AgentCardInputs {
         name,
@@ -3292,7 +3303,7 @@ async fn run_phase2(
         sandbox_proxy_addr: &ctx.cfg.sandbox_proxy_addr,
         agent_serve_port: ctx.cfg.agent_serve_port,
         agent_serve_path: &ctx.cfg.agent_serve_path,
-        preview_urls: preview_urls(ctx, &sandbox_id).await,
+        preview_urls: urls,
     });
 
     // Key under `{oss_key_prefix}/<sealId-hex>/card.json` so a shared
@@ -8982,6 +8993,49 @@ pub(crate) mod tests {
             );
             assert!(!got.transient, "{view:?}");
         }
+        let broker_errors: Vec<(u16, &str)> = vec![
+            (403, "grantee_not_allowed"),
+            (403, "payer_moved"),
+            (409, "no_provider"),
+            (400, "bad_request"),
+            (500, "backend_down"),
+            (404, "not_found"),
+        ];
+        let views = [
+            ProviderView::Running,
+            ProviderView::StartPending,
+            ProviderView::StartStuck,
+            ProviderView::Down,
+            ProviderView::Draining,
+            ProviderView::Unknown,
+            ProviderView::Missing,
+            ProviderView::Broken,
+        ];
+        for (status, code) in broker_errors {
+            let broker = attestor_shared::broker::BrokerError {
+                op: "start".into(),
+                status,
+                code: code.into(),
+                detail: String::new(),
+            };
+            let error: anyhow::Error = broker.clone().into();
+            for view in &views {
+                let got = classify_resume_failure(&error, view);
+                if matches!(view, ProviderView::Missing | ProviderView::Broken)
+                    || (status == 404 && code == "not_found")
+                {
+                    assert!(
+                        got.hint.contains("bring the agent online"),
+                        "{broker} {view:?}: {}",
+                        got.hint
+                    );
+                    assert!(!got.transient, "{broker} {view:?}");
+                } else {
+                    assert_eq!(got.hint, broker.sentence(), "{view:?}");
+                    assert_eq!(got.transient, broker.is_transient(), "{view:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -9640,6 +9694,140 @@ pub(crate) mod tests {
         assert!(d.agent_uri.is_empty());
         assert_eq!(d.i_data[0].ciphertext.as_ref(), b"the only copy");
         assert_eq!(chain.set_uri_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_card_is_never_written_with_the_deposit_providers_address() {
+        let mut t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(9u64)),
+            Some("sb-card".into()),
+        );
+        let preview = std::collections::BTreeMap::from([(
+            8080u16,
+            "https://8080-sb-card.provider.test".to_string(),
+        )]);
+        let rows = attestor_shared::broker::in_memory_placements();
+        attestor_shared::broker::PlacementRepo::record(
+            rows.as_ref(),
+            &attestor_shared::broker::Placement {
+                sandbox_id: "sb-card".into(),
+                broker_app_id: "broker-app".into(),
+                seal_id: seal,
+                payer: Address::ZERO,
+                provider_app_id: "provider-app".into(),
+                preview_urls: preview,
+            },
+        )
+        .await
+        .unwrap();
+        let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        t.ctx.placements = std::sync::Arc::new(UnreadablePlacement {
+            rows,
+            fail: fail.clone(),
+        });
+        run_phase2(&t.ctx, seal, "Sage", "helper", None)
+            .await
+            .expect_err("the placement could not be read");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(d.agent_uri.is_empty(), "{}", d.agent_uri);
+        assert_eq!(t.chain.set_uri_calls.load(Ordering::SeqCst), 0);
+        fail.store(false, Ordering::SeqCst);
+        run_phase2(&t.ctx, seal, "Sage", "helper", None)
+            .await
+            .unwrap();
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert_eq!(t.chain.set_uri_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            d.agent_card["url"]
+                .as_str()
+                .unwrap()
+                .contains("8080-sb-card.provider.test"),
+            "{}",
+            d.agent_card
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_card_is_never_written_with_the_deposit_providers_address() {
+        let mut t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(9u64)),
+            Some("sb-card".into()),
+        );
+        t.deployments
+            .set_agent_uri_and_card(
+                seal,
+                String::new(),
+                serde_json::json!({"name": "Sage", "description": "helper"}),
+            )
+            .await
+            .unwrap();
+        let preview = std::collections::BTreeMap::from([(
+            8080u16,
+            "https://8080-sb-card.provider.test".to_string(),
+        )]);
+        let rows = attestor_shared::broker::in_memory_placements();
+        attestor_shared::broker::PlacementRepo::record(
+            rows.as_ref(),
+            &attestor_shared::broker::Placement {
+                sandbox_id: "sb-card".into(),
+                broker_app_id: "broker-app".into(),
+                seal_id: seal,
+                payer: Address::ZERO,
+                provider_app_id: "provider-app".into(),
+                preview_urls: preview,
+            },
+        )
+        .await
+        .unwrap();
+        let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        t.ctx.placements = std::sync::Arc::new(UnreadablePlacement {
+            rows,
+            fail: fail.clone(),
+        });
+        refresh_agent_card_url(&t.ctx, seal, "sb-card")
+            .await
+            .expect_err("the placement could not be read");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            d.agent_uri.is_empty(),
+            "no card was uploaded and no setAgentURI was sent: {}",
+            d.agent_uri
+        );
+        assert!(
+            !d.agent_card["url"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("provider.test"),
+            "{}",
+            d.agent_card
+        );
+        fail.store(false, Ordering::SeqCst);
+        refresh_agent_card_url(&t.ctx, seal, "sb-card")
+            .await
+            .unwrap();
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            d.agent_card["url"]
+                .as_str()
+                .unwrap()
+                .contains("8080-sb-card.provider.test"),
+            "{}",
+            d.agent_card
+        );
     }
 
     #[test]
@@ -10741,6 +10929,103 @@ pub(crate) mod tests {
             t.sandbox.admin_delete_calls.load(Ordering::SeqCst),
             count,
             "legacy targetless cleanup deleted a managed container"
+        );
+    }
+
+    struct UnreadablePlacement {
+        rows: std::sync::Arc<attestor_shared::broker::InMemoryPlacementRepo>,
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::broker::PlacementRepo for UnreadablePlacement {
+        async fn record(&self, placement: &attestor_shared::broker::Placement) -> anyhow::Result<()> {
+            self.rows.record(placement).await
+        }
+        async fn get(
+            &self,
+            sandbox_id: &str,
+        ) -> anyhow::Result<Option<attestor_shared::broker::Placement>> {
+            if self.fail.swap(false, Ordering::SeqCst) {
+                anyhow::bail!("the placement store does not answer");
+            }
+            self.rows.get(sandbox_id).await
+        }
+        async fn get_many(
+            &self,
+            sandbox_ids: &[String],
+        ) -> anyhow::Result<std::collections::HashMap<String, attestor_shared::broker::Placement>> {
+            self.rows.get_many(sandbox_ids).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_row_at_rest_is_judged_with_its_own_placement() {
+        let mut t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(7u64)),
+            Some("sb-at-rest".into()),
+        );
+        t.deployments
+            .set_container_stage(
+                seal,
+                StageStatus::Failed {
+                    at: Utc::now(),
+                    reason: "provision timeout".into(),
+                },
+            )
+            .await
+            .unwrap();
+        {
+            let mut rows = t.deployments.by_seal.lock().unwrap();
+            rows.get_mut(&seal).unwrap().updated_at =
+                Utc::now() - chrono::Duration::minutes(60);
+        }
+        set_provider_state(&t, Some("started"), None);
+        let preview = std::collections::BTreeMap::from([(
+            8080u16,
+            "https://8080-sb-at-rest.provider.test".to_string(),
+        )]);
+        let rows = attestor_shared::broker::in_memory_placements();
+        attestor_shared::broker::PlacementRepo::record(
+            rows.as_ref(),
+            &attestor_shared::broker::Placement {
+                sandbox_id: "sb-at-rest".into(),
+                broker_app_id: "broker-app".into(),
+                seal_id: seal,
+                payer: Address::ZERO,
+                provider_app_id: "provider-app".into(),
+                preview_urls: preview.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        t.ctx.placements = std::sync::Arc::new(UnreadablePlacement {
+            rows,
+            fail: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        let asked: std::sync::Mutex<
+            Vec<(String, Option<std::collections::BTreeMap<u16, String>>)>,
+        > = std::sync::Mutex::new(Vec::new());
+        let healthz = {
+            let asked = &asked;
+            move |ask: (String, Option<std::collections::BTreeMap<u16, String>>)| {
+                asked.lock().unwrap().push(ask);
+                async move { false }
+            }
+        };
+        stop_unjudged_sandboxes(&t.ctx, healthz).await;
+        assert_eq!(t.sandbox.app_stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            asked.into_inner().unwrap(),
+            vec![("sb-at-rest".to_string(), Some(preview))],
+            "the probe is asked at the placement's preview address"
         );
     }
 
