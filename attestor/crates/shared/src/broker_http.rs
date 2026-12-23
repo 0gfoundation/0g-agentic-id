@@ -22,10 +22,519 @@ pub fn connect(
     Ok(None)
 }
 
+use crate::broker::{BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered, PayerAccount, Placed};
+use crate::identity::{unix_now_fn, BrokerAuthenticator, BrokerGate, BROKER_SILENT};
+use crate::retry::RetryPolicy;
+use crate::sandbox::{created_container_pubkey, sha256_hex, AdminSigner, SandboxGrant};
+use crate::types::{SandboxCreateResponse, SandboxEnvelope, SandboxInfo, SealId};
+use alloy::primitives::Address;
+use async_trait::async_trait;
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+pub struct BrokerLimits {
+    pub connect: Duration,
+    pub create: Duration,
+    pub lifecycle: Duration,
+    pub other: Duration,
+    pub body_limit: usize,
+    pub relay_limit: usize,
+}
+
+impl Default for BrokerLimits {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            create: Duration::from_secs(180),
+            lifecycle: Duration::from_secs(75),
+            other: Duration::from_secs(20),
+            body_limit: 4 * 1024 * 1024,
+            relay_limit: 64 * 1024,
+        }
+    }
+}
+
+pub struct HttpBroker {
+    auth: Arc<BrokerAuthenticator>,
+    signer: AdminSigner,
+    limits: BrokerLimits,
+    https_only: bool,
+}
+
+fn retryable(error: &anyhow::Error, policy: RetryPolicy) -> bool {
+    let Some(error) = error.downcast_ref::<reqwest::Error>() else {
+        return false;
+    };
+    match policy {
+        RetryPolicy::Strict => error.is_connect(),
+        RetryPolicy::Idempotent => error.is_connect() || error.is_timeout() || error.is_request(),
+    }
+}
+
+fn backoff(attempt: u32) -> Duration {
+    match attempt {
+        1 => Duration::from_millis(200),
+        _ => Duration::from_millis(800),
+    }
+}
+
+async fn send_with_retry(
+    op: &'static str,
+    policy: RetryPolicy,
+    mut attempt: impl FnMut() -> futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>,
+) -> anyhow::Result<reqwest::Response> {
+    let mut last: Option<anyhow::Error> = None;
+    for n in 1..=3u32 {
+        let result = attempt().await;
+        let retry = match &result {
+            Ok(response) => {
+                response.status().is_server_error() && policy == RetryPolicy::Idempotent && n < 3
+            }
+            Err(error) => retryable(error, policy) && n < 3,
+        };
+        if !retry {
+            return match result {
+                Ok(response) => Ok(response),
+                Err(error) => Err(error.context(op)),
+            };
+        }
+        last = result.err();
+        tokio::time::sleep(backoff(n)).await;
+    }
+    unreachable!("the retry loop returns on its last attempt")
+}
+
+impl HttpBroker {
+    pub fn new(
+        auth: Arc<BrokerAuthenticator>,
+        signer: AdminSigner,
+        limits: BrokerLimits,
+        https_only: bool,
+    ) -> Self {
+        Self {
+            auth,
+            signer,
+            limits,
+            https_only,
+        }
+    }
+
+    async fn read_body(
+        &self,
+        response: reqwest::Response,
+        limit: usize,
+    ) -> anyhow::Result<Vec<u8>> {
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            body.extend_from_slice(&chunk);
+            anyhow::ensure!(body.len() <= limit, "sandbox broker answer too large");
+        }
+        Ok(body)
+    }
+
+    async fn call(
+        &self,
+        op: &'static str,
+        policy: RetryPolicy,
+        timeout: Duration,
+        method: &str,
+        path_and_query: &str,
+        resource_id: &str,
+        body: Option<Vec<u8>>,
+    ) -> anyhow::Result<(reqwest::StatusCode, Vec<u8>)> {
+        self.auth.gate().check()?;
+        let cached = self.auth.authenticated().await?;
+        let url = format!(
+            "{}{}",
+            cached.identity.base_url.trim_end_matches('/'),
+            path_and_query
+        );
+        let receiver = cached.identity.signer;
+        let signer = &self.signer;
+        let client = cached.client.clone();
+        let method_owned = method.to_string();
+        let method_parsed: reqwest::Method = method_owned
+            .parse()
+            .map_err(|_| anyhow::anyhow!("unsupported method {method_owned:?}"))?;
+        let path_owned = path_and_query.to_string();
+        let resource_owned = resource_id.to_string();
+        let body = body.unwrap_or_default();
+        let response = send_with_retry(op, policy, move || {
+            let signed = match signer.sign_request(
+                receiver,
+                &method_owned,
+                &path_owned,
+                &resource_owned,
+                &body,
+            ) {
+                Ok(signed) => signed,
+                Err(error) => {
+                    return Box::pin(async move { Err(error) })
+                        as futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>;
+                }
+            };
+            let mut request = client
+                .request(method_parsed.clone(), &url)
+                .timeout(timeout)
+                .header("X-Wallet-Address", &signed.wallet)
+                .header("X-Signed-Message", &signed.signed_message)
+                .header("X-Wallet-Signature", &signed.signature);
+            if body.is_empty() {
+                request = request.header("Content-Length", "0");
+            } else {
+                request = request
+                    .header("Content-Type", "application/json")
+                    .body(body.clone());
+            }
+            Box::pin(async move { request.send().await.map_err(Into::into) })
+                as futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>
+        })
+        .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                self.auth.note_no_answer().await;
+                return Err(error.context(anyhow::anyhow!(BROKER_SILENT)));
+            }
+        };
+        let status = response.status();
+        let body = self.read_body(response, self.limits.body_limit).await?;
+        Ok((status, body))
+    }
+
+    fn refusal(op: &'static str, status: reqwest::StatusCode, body: &[u8]) -> anyhow::Error {
+        BrokerError::parse(op, status.as_u16(), &String::from_utf8_lossy(body)).into()
+    }
+}
+
+#[async_trait]
+impl BrokerApi for HttpBroker {
+    async fn identity(&self) -> anyhow::Result<BrokerIdentity> {
+        self.auth.identity().await
+    }
+
+    async fn create(
+        &self,
+        seal_id: SealId,
+        payer: Address,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<Placed> {
+        let body_bytes = serde_json::to_vec(body)?;
+        let (status, raw) = self
+            .call(
+                "create",
+                RetryPolicy::Strict,
+                self.limits.create,
+                "POST",
+                &format!("/api/sandbox?on_behalf_of={payer:#x}"),
+                "",
+                Some(body_bytes),
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::refusal("create", status, &raw));
+        }
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let answer: serde_json::Value = serde_json::from_slice(&raw)?;
+        let id = answer["id"].as_str().unwrap_or_default().to_string();
+        let provider_app_id = answer["provider_app_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        anyhow::ensure!(
+            !id.is_empty() && !provider_app_id.is_empty(),
+            "sandbox broker create: a 2xx answer without a usable id or provider_app_id"
+        );
+        let preview_urls = answer["preview_urls"]
+            .as_object()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(port, url)| {
+                        let port: u16 = port.parse().ok()?;
+                        url.as_str().map(|url| (port, url.to_string()))
+                    })
+                    .collect::<BTreeMap<u16, String>>()
+            })
+            .unwrap_or_default();
+        Ok(Placed {
+            sandbox: SandboxCreateResponse {
+                id,
+                state: answer["state"].as_str().map(str::to_string),
+                created_at: answer["createdAt"].as_str().map(str::to_string),
+                container_pubkey: created_container_pubkey(&text, seal_id),
+            },
+            provider_app_id,
+            preview_urls,
+        })
+    }
+
+    async fn start(&self, sandbox_id: &str) -> anyhow::Result<()> {
+        self.lifecycle("start", sandbox_id).await
+    }
+
+    async fn stop(&self, sandbox_id: &str) -> anyhow::Result<()> {
+        self.lifecycle("stop", sandbox_id).await
+    }
+
+    async fn delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
+        let (status, raw) = self
+            .call(
+                "delete",
+                RetryPolicy::Idempotent,
+                self.limits.lifecycle,
+                "DELETE",
+                &format!("/api/sandbox/{sandbox_id}"),
+                sandbox_id,
+                None,
+            )
+            .await?;
+        if status.is_success()
+            || (status.as_u16() == 404
+                && BrokerError::parse("delete", 404, &String::from_utf8_lossy(&raw)).code
+                    == "not_found")
+        {
+            return Ok(());
+        }
+        Err(Self::refusal("delete", status, &raw))
+    }
+
+    async fn get(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
+        let (status, raw) = self
+            .call(
+                "get",
+                RetryPolicy::Idempotent,
+                self.limits.other,
+                "GET",
+                &format!("/api/sandbox/{sandbox_id}"),
+                sandbox_id,
+                None,
+            )
+            .await?;
+        if status.as_u16() == 404 {
+            let refused = BrokerError::parse("get", 404, &String::from_utf8_lossy(&raw));
+            if refused.code == "not_found" {
+                return Ok(None);
+            }
+            anyhow::bail!("sandbox broker get: a 404 that is not the broker's own");
+        }
+        if !status.is_success() {
+            return Err(Self::refusal("get", status, &raw));
+        }
+        let answer: serde_json::Value = serde_json::from_slice(&raw)?;
+        let id = answer["id"].as_str().unwrap_or_default().to_string();
+        anyhow::ensure!(
+            !id.is_empty(),
+            "sandbox broker get: a 2xx answer without an id"
+        );
+        Ok(Some(SandboxInfo {
+            id,
+            state: answer["state"].as_str().unwrap_or_default().to_string(),
+            desired_state: answer["desiredState"].as_str().map(str::to_string),
+        }))
+    }
+
+    async fn ordered_for(&self, payer: Address) -> anyhow::Result<Vec<Ordered>> {
+        let (status, raw) = self
+            .call(
+                "ordered_for",
+                RetryPolicy::Idempotent,
+                self.limits.other,
+                "GET",
+                &format!("/api/sandbox?on_behalf_of={payer:#x}"),
+                "",
+                None,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::refusal("ordered_for", status, &raw));
+        }
+        let answer: Vec<serde_json::Value> = serde_json::from_slice(&raw)?;
+        Ok(answer
+            .into_iter()
+            .map(|order| Ordered {
+                sandbox_id: order["id"].as_str().unwrap_or_default().to_string(),
+                seal_id: order["labels"]["0g-seal-id"].as_str().and_then(|hex| {
+                    let hex = hex.strip_prefix("0x").unwrap_or(hex);
+                    (hex.len() == 64 && hex::decode(hex).is_ok())
+                        .then(|| SealId::from_slice(&hex::decode(hex).unwrap()))
+                }),
+            })
+            .collect())
+    }
+
+    async fn payer_account(&self, payer: Address) -> anyhow::Result<PayerAccount> {
+        let (status, raw) = self
+            .call(
+                "payer_account",
+                RetryPolicy::Idempotent,
+                self.limits.other,
+                "GET",
+                &format!("/v1/account?on_behalf_of={payer:#x}"),
+                "",
+                None,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::refusal("payer_account", status, &raw));
+        }
+        let answer: serde_json::Value = serde_json::from_slice(&raw)?;
+        Ok(PayerAccount {
+            serve: answer["serve"].as_bool().unwrap_or(false),
+            reason: answer["reason"].as_str().unwrap_or_default().to_string(),
+            left_micros: answer["left_micros"].as_i64(),
+        })
+    }
+
+    async fn grant(&self, owner: Address) -> anyhow::Result<Option<SandboxGrant>> {
+        let (status, raw) = self
+            .call(
+                "grant",
+                RetryPolicy::Idempotent,
+                self.limits.other,
+                "GET",
+                &format!("/api/grants/{owner:#x}/{:#x}", self.signer.address()),
+                "",
+                None,
+            )
+            .await?;
+        if status.as_u16() == 404 {
+            let refused = BrokerError::parse("grant", 404, &String::from_utf8_lossy(&raw));
+            if refused.code == "no grant" {
+                return Ok(None);
+            }
+        }
+        if !status.is_success() {
+            return Err(Self::refusal("grant", status, &raw));
+        }
+        Ok(Some(serde_json::from_slice(&raw)?))
+    }
+
+    async fn relay_grant(
+        &self,
+        envelope: &SandboxEnvelope,
+        body: Option<&str>,
+        _revoke: bool,
+    ) -> anyhow::Result<(u16, String)> {
+        use base64::Engine as _;
+        let msg_bytes = base64::engine::general_purpose::STANDARD
+            .decode(envelope.signed_message_b64.as_bytes())?;
+        let canonical: serde_json::Value = serde_json::from_slice(&msg_bytes)?;
+        let action = canonical["action"].as_str().unwrap_or_default().to_string();
+        let (method, path) = if action == "POST:/api/grants" {
+            ("POST", "/api/grants")
+        } else if let Some(address) = action.strip_prefix("DELETE:/api/grants/0x") {
+            anyhow::ensure!(
+                address.len() == 40 && hex::decode(address).is_ok(),
+                "the signed action names no grant route of the broker: {action:?}"
+            );
+            ("DELETE", &action[7..])
+        } else {
+            anyhow::bail!("the signed action names no grant route of the broker: {action:?}");
+        };
+        self.auth.gate().check()?;
+        let cached = self.auth.authenticated().await?;
+        let url = format!("{}{}", cached.identity.base_url.trim_end_matches('/'), path);
+        let method_parsed: reqwest::Method = method
+            .parse()
+            .map_err(|_| anyhow::anyhow!("unsupported method {method:?}"))?;
+        let signature = format!("0x{}", hex::encode(envelope.wallet_signature.as_ref()));
+        let wallet = format!("{:#x}", envelope.wallet_address);
+        let message = envelope.signed_message_b64.clone();
+        let body_bytes = body.map(str::as_bytes).unwrap_or_default().to_vec();
+        let client = cached.client.clone();
+        let timeout = self.limits.other;
+        let response = send_with_retry("relay_grant", RetryPolicy::Strict, move || {
+            let mut request = client
+                .request(method_parsed.clone(), &url)
+                .timeout(timeout)
+                .header("X-Wallet-Address", &wallet)
+                .header("X-Signed-Message", &message)
+                .header("X-Wallet-Signature", &signature);
+            if body_bytes.is_empty() {
+                request = request.header("Content-Length", "0");
+            } else {
+                request = request.body(body_bytes.clone());
+            }
+            Box::pin(async move { request.send().await.map_err(Into::into) })
+                as futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>
+        })
+        .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                self.auth.note_no_answer().await;
+                return Err(error.context(anyhow::anyhow!(BROKER_SILENT)));
+            }
+        };
+        let status = response.status();
+        let body = self.read_body(response, self.limits.relay_limit).await?;
+        Ok((status.as_u16(), String::from_utf8_lossy(&body).to_string()))
+    }
+
+    async fn offers(&self) -> anyhow::Result<Vec<Offer>> {
+        let (status, raw) = self
+            .call(
+                "offers",
+                RetryPolicy::Idempotent,
+                self.limits.other,
+                "GET",
+                "/v1/listings",
+                "",
+                None,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::refusal("offers", status, &raw));
+        }
+        let answer: Vec<serde_json::Value> = serde_json::from_slice(&raw)?;
+        Ok(answer
+            .into_iter()
+            .filter_map(|entry| {
+                let app_id = entry["app_id"].as_str()?.to_string();
+                if app_id.is_empty() {
+                    return None;
+                }
+                let url = entry["url"].as_str()?.to_string();
+                if self.https_only && !url.starts_with("https://") {
+                    return None;
+                }
+                Some(Offer {
+                    app_id,
+                    url,
+                    listed: entry["state"].as_str() == Some("listed"),
+                    signer: entry["signer"].as_str().and_then(|s| s.parse().ok()),
+                })
+            })
+            .collect())
+    }
+}
+
+impl HttpBroker {
+    async fn lifecycle(&self, verb: &'static str, sandbox_id: &str) -> anyhow::Result<()> {
+        let (status, raw) = self
+            .call(
+                verb,
+                RetryPolicy::Strict,
+                self.limits.lifecycle,
+                "POST",
+                &format!("/api/sandbox/{sandbox_id}/{verb}"),
+                sandbox_id,
+                None,
+            )
+            .await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(Self::refusal(verb, status, &raw))
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod standin {
     use std::collections::HashMap;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -185,9 +694,7 @@ pub(crate) mod standin {
 
 #[cfg(test)]
 mod broker_call_tests {
-    use crate::broker::{
-       BrokerError, BrokerApi, BrokerIdentity,
-    };
+    use crate::broker::{BrokerApi, BrokerError, BrokerIdentity};
     use crate::broker_http::standin::{Reaction, Recorded, Standin};
     use crate::broker_http::{BrokerLimits, HttpBroker};
     use crate::identity::{BrokerAuthSettings, BrokerAuthenticator, BrokerGate};
@@ -195,7 +702,7 @@ mod broker_call_tests {
     use crate::types::{SandboxEnvelope, SandboxInfo, SealId};
     use alloy::primitives::{Address, Bytes};
     use base64::Engine as _;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     const BROKER_SIGNER: Address = Address::repeat_byte(0xb0);
@@ -216,7 +723,9 @@ mod broker_call_tests {
         }
     }
 
-    async fn broker_fixture(handler: crate::broker_http::standin::Handler) -> (HttpBroker, Standin) {
+    async fn broker_fixture(
+        handler: crate::broker_http::standin::Handler,
+    ) -> (HttpBroker, Standin) {
         let server = Standin::start(handler).await;
         let auth = BrokerAuthenticator::new(
             BROKER_APP.into(),
@@ -229,7 +738,7 @@ mod broker_call_tests {
                 ..BrokerAuthSettings::default()
             },
         );
-        let broker = HttpBroker::new(Arc::new(auth), admin(), fast_limits(), false);
+        let broker = HttpBroker::new(Arc::new(auth), admin(), fast_limits(), true);
         (broker, server)
     }
 
@@ -237,7 +746,9 @@ mod broker_call_tests {
         recorded.path == "/api/info" || recorded.path.ends_with("/api/info")
     }
 
-    fn info_handler(inner: crate::broker_http::standin::Handler) -> crate::broker_http::standin::Handler {
+    fn info_handler(
+        inner: crate::broker_http::standin::Handler,
+    ) -> crate::broker_http::standin::Handler {
         Arc::new(move |recorded: &Recorded| {
             if info_route(recorded) {
                 return Reaction::Answer {
@@ -355,7 +866,10 @@ mod broker_call_tests {
     async fn a_create_posts_the_signed_body_to_on_behalf_of_and_parses_the_placed_answer() {
         let seal = SealId::repeat_byte(0xaa);
         let inner = info_handler(Arc::new(|recorded: &Recorded| {
-            answer(200, placed_with_certificate("placed-1", SealId::repeat_byte(0xaa)))
+            answer(
+                200,
+                placed_with_certificate("placed-1", SealId::repeat_byte(0xaa)),
+            )
         }));
         let (broker, server) = broker_fixture(inner).await;
         let body = serde_json::json!({
@@ -365,13 +879,13 @@ mod broker_call_tests {
             "seal_id": hex::encode(SealId::repeat_byte(0xaa).as_slice()),
             "sealed": true,
         });
-        let placed = broker
-            .create(seal, payer(), &body)
-            .await
-            .unwrap();
+        let placed = broker.create(seal, payer(), &body).await.unwrap();
         let recorded = &server.requests.lock().unwrap()[1];
         assert_eq!(recorded.method, "POST");
-        assert_eq!(recorded.path, format!("/api/sandbox?on_behalf_of={:#x}", payer()));
+        assert_eq!(
+            recorded.path,
+            format!("/api/sandbox?on_behalf_of={:#x}", payer())
+        );
         assert_eq!(recorded.body, serde_json::to_vec(&body).unwrap());
         check_signature(
             recorded,
@@ -386,7 +900,10 @@ mod broker_call_tests {
             placed.sandbox.created_at.as_deref(),
             Some("2026-01-01T00:00:00.000Z")
         );
-        assert_eq!(placed.sandbox.container_pubkey.as_deref(), Some(&[0x02; 33][..]));
+        assert_eq!(
+            placed.sandbox.container_pubkey.as_deref(),
+            Some(&[0x02; 33][..])
+        );
         assert_eq!(placed.provider_app_id, "provider-app-1");
         assert_eq!(
             placed.preview_urls,
@@ -423,7 +940,10 @@ mod broker_call_tests {
     #[tokio::test]
     async fn a_refused_create_comes_back_as_the_brokers_error() {
         let inner = info_handler(Arc::new(|_: &Recorded| {
-            answer(403, serde_json::json!({"error": "no_grant", "action": "create"}))
+            answer(
+                403,
+                serde_json::json!({"error": "no_grant", "action": "create"}),
+            )
         }));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker
@@ -432,7 +952,12 @@ mod broker_call_tests {
             .unwrap_err();
         let refused = error.downcast_ref::<BrokerError>().expect("BrokerError");
         assert_eq!(
-            (refused.op, refused.status, refused.code.as_str(), refused.detail.as_str()),
+            (
+                refused.op,
+                refused.status,
+                refused.code.as_str(),
+                refused.detail.as_str()
+            ),
             ("create", 403, "no_grant", "create")
         );
         server.stop();
@@ -441,9 +966,15 @@ mod broker_call_tests {
     #[tokio::test]
     async fn start_and_stop_post_the_signed_lifecycle_routes_once() {
         for verb in ["start", "stop"] {
-            let inner = info_handler(Arc::new(move |_: &Recorded| answer(200, serde_json::json!({}))));
+            let inner = info_handler(Arc::new(move |_: &Recorded| {
+                answer(200, serde_json::json!({}))
+            }));
             let (broker, server) = broker_fixture(inner).await;
-            broker.start("sb-1").await.unwrap();
+            if verb == "start" {
+                broker.start("sb-1").await.unwrap();
+            } else {
+                broker.stop("sb-1").await.unwrap();
+            }
             let recorded = &server.requests.lock().unwrap()[1];
             assert_eq!(recorded.method, "POST");
             assert_eq!(recorded.path, format!("/api/sandbox/sb-1/{verb}"));
@@ -466,7 +997,10 @@ mod broker_call_tests {
         let (broker, server) = broker_fixture(inner).await;
         let error = broker.start("sb-1").await.unwrap_err();
         let refused = error.downcast_ref::<BrokerError>().expect("BrokerError");
-        assert_eq!((refused.op, refused.status, refused.code.as_str()), ("start", 409, "order_in_progress"));
+        assert_eq!(
+            (refused.op, refused.status, refused.code.as_str()),
+            ("start", 409, "order_in_progress")
+        );
         server.stop();
     }
 
@@ -513,7 +1047,7 @@ mod broker_call_tests {
             answer(404, serde_json::json!({"error": "not_found"}))
         }));
         let (broker, server) = broker_fixture(inner).await;
-        assert_eq!(broker.get("sb-1").await.unwrap(), None);
+        assert!(broker.get("sb-1").await.unwrap().is_none());
         server.stop();
 
         let inner = info_handler(Arc::new(|_: &Recorded| {
@@ -523,21 +1057,15 @@ mod broker_call_tests {
             )
         }));
         let (broker, server) = broker_fixture(inner).await;
-        assert_eq!(
-            broker.get("sb-1").await.unwrap(),
-            Some(SandboxInfo {
-                id: "sb-1".into(),
-                state: "stopped".into(),
-                desired_state: Some("started".into()),
-            })
-        );
+        let read = broker.get("sb-1").await.unwrap().unwrap();
+        assert_eq!(read.id, "sb-1");
+        assert_eq!(read.state, "stopped");
+        assert_eq!(read.desired_state.as_deref(), Some("started"));
         server.stop();
 
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            Reaction::Answer {
-                status: 404,
-                body: b"<html>gateway</html>".to_vec(),
-            }
+        let inner = info_handler(Arc::new(|_: &Recorded| Reaction::Answer {
+            status: 404,
+            body: b"<html>gateway</html>".to_vec(),
         }));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker.get("sb-1").await.unwrap_err();
@@ -562,7 +1090,10 @@ mod broker_call_tests {
         let (broker, server) = broker_fixture(inner).await;
         let orders = broker.ordered_for(payer()).await.unwrap();
         let recorded = &server.requests.lock().unwrap()[1];
-        assert_eq!(recorded.path, format!("/api/sandbox?on_behalf_of={:#x}", payer()));
+        assert_eq!(
+            recorded.path,
+            format!("/api/sandbox?on_behalf_of={:#x}", payer())
+        );
         check_signature(
             recorded,
             admin().address(),
@@ -605,7 +1136,10 @@ mod broker_call_tests {
         let (broker, server) = broker_fixture(inner).await;
         let account = broker.payer_account(payer()).await.unwrap();
         let recorded = &server.requests.lock().unwrap()[1];
-        assert_eq!(recorded.path, format!("/v1/account?on_behalf_of={:#x}", payer()));
+        assert_eq!(
+            recorded.path,
+            format!("/v1/account?on_behalf_of={:#x}", payer())
+        );
         check_signature(
             recorded,
             admin().address(),
@@ -630,13 +1164,11 @@ mod broker_call_tests {
             "owner": format!("{:#x}", payer()),
             "grantee": format!("{:#x}", admin().address()),
             "actions": ["create", "start", "stop", "delete"],
-            "valid_until": 4102444800,
+            "valid_until": 4102444800i64,
             "created_at": 1700000000,
             "app_id": BROKER_APP,
         });
-        let inner = info_handler(Arc::new(move |_: &Recorded| {
-            answer(200, grant.clone())
-        }));
+        let inner = info_handler(Arc::new(move |_: &Recorded| answer(200, grant.clone())));
         let (broker, server) = broker_fixture(inner).await;
         let read = broker.grant(payer()).await.unwrap();
         let recorded = &server.requests.lock().unwrap()[1];
@@ -656,7 +1188,12 @@ mod broker_call_tests {
             Some(SandboxGrant {
                 owner: format!("{:#x}", payer()),
                 grantee: format!("{:#x}", admin().address()),
-                actions: vec!["create".into(), "start".into(), "stop".into(), "delete".into()],
+                actions: vec![
+                    "create".into(),
+                    "start".into(),
+                    "stop".into(),
+                    "delete".into()
+                ],
                 valid_until: 4102444800,
                 created_at: 1700000000,
             })
@@ -689,9 +1226,7 @@ mod broker_call_tests {
             {"app_id": "prov-3", "url": "https://prov-3.test", "signer": "", "state": "stopped"},
             {"app_id": "prov-4", "url": "https://prov-4.test", "state": "suspended", "signer": format!("{:#x}", Address::repeat_byte(0x9c))},
         ]);
-        let inner = info_handler(Arc::new(move |_: &Recorded| {
-            answer(200, listings.clone())
-        }));
+        let inner = info_handler(Arc::new(move |_: &Recorded| answer(200, listings.clone())));
         let (broker, server) = broker_fixture(inner).await;
         let offers = broker.offers().await.unwrap();
         let recorded = &server.requests.lock().unwrap()[1];
@@ -734,7 +1269,7 @@ mod broker_call_tests {
             "action": action,
             "expires_at": chrono::Utc::now().timestamp() + 240,
             "nonce": "0123456789abcdef0123456789abcdef",
-            "payload": {"actions": ["create"], "valid_until": 4102444800},
+            "payload": {"actions": ["create"], "valid_until": 4102444800i64},
             "provider": format!("{BROKER_SIGNER:#x}"),
             "resource_id": "",
         });
@@ -762,11 +1297,9 @@ mod broker_call_tests {
     async fn relay_grant_forwards_the_owners_headers_and_body_byte_for_byte() {
         let envelope = owner_envelope("POST:/api/grants");
         let body = r#"{"actions":["create"],"valid_until":4102444800}"#;
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            Reaction::Answer {
-                status: 201,
-                body: b"created".to_vec(),
-            }
+        let inner = info_handler(Arc::new(|_: &Recorded| Reaction::Answer {
+            status: 201,
+            body: b"created".to_vec(),
         }));
         let (broker, server) = broker_fixture(inner).await;
         let (status, answer) = broker
@@ -794,12 +1327,11 @@ mod broker_call_tests {
         assert!(!recorded.headers.contains_key("x-app-id"));
         server.stop();
 
-        let envelope = owner_envelope("DELETE:/api/grants/0x1111111111111111111111111111111111111111");
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            Reaction::Answer {
-                status: 200,
-                body: b"gone".to_vec(),
-            }
+        let envelope =
+            owner_envelope("DELETE:/api/grants/0x1111111111111111111111111111111111111111");
+        let inner = info_handler(Arc::new(|_: &Recorded| Reaction::Answer {
+            status: 200,
+            body: b"gone".to_vec(),
         }));
         let (broker, server) = broker_fixture(inner).await;
         let (status, answer) = broker.relay_grant(&envelope, None, true).await.unwrap();
@@ -823,13 +1355,14 @@ mod broker_call_tests {
             "POST:/api/sandbox",
         ] {
             let envelope = owner_envelope(action);
-            let inner = info_handler(Arc::new(|_: &Recorded| {
-                answer(200, serde_json::json!({}))
-            }));
+            let inner = info_handler(Arc::new(|_: &Recorded| answer(200, serde_json::json!({}))));
             let (broker, server) = broker_fixture(inner).await;
-            let error = broker.relay_grant(&envelope, None, false).await.unwrap_err();
+            let error = broker
+                .relay_grant(&envelope, None, false)
+                .await
+                .unwrap_err();
             assert!(!error.to_string().contains("does not answer"), "{error:#}");
-            assert_eq!(server.count(), 1, "only /api/info was sent");
+            assert_eq!(server.count(), 0, "nothing was sent");
             server.stop();
         }
     }
@@ -837,11 +1370,9 @@ mod broker_call_tests {
     #[tokio::test]
     async fn a_relay_answer_larger_than_sixty_four_kib_is_refused() {
         let envelope = owner_envelope("POST:/api/grants");
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            Reaction::Answer {
-                status: 200,
-                body: vec![b'x'; 65 * 1024],
-            }
+        let inner = info_handler(Arc::new(|_: &Recorded| Reaction::Answer {
+            status: 200,
+            body: vec![b'x'; 65 * 1024],
         }));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker
@@ -858,9 +1389,14 @@ mod broker_call_tests {
             answer(200, placed_body("placed-9"))
         }));
         let (broker, server) = broker_fixture(inner).await;
+        broker.identity().await.unwrap();
         server.stop();
         let addr = server.addr;
-        let call = tokio::spawn(async move { broker.create(SealId::repeat_byte(0xaa), payer(), &serde_json::json!({})).await });
+        let call = tokio::spawn(async move {
+            broker
+                .create(SealId::repeat_byte(0xaa), payer(), &serde_json::json!({}))
+                .await
+        });
         tokio::time::sleep(Duration::from_millis(300)).await;
         let handler = info_handler(Arc::new(|_: &Recorded| {
             answer(200, placed_body("placed-9"))
@@ -868,7 +1404,11 @@ mod broker_call_tests {
         let server = Standin::start_at(handler, addr).await;
         let placed = call.await.unwrap().unwrap();
         assert_eq!(placed.sandbox.id, "placed-9");
-        assert_eq!(server.count(), 1, "one order, the third attempt is the first that lands");
+        assert_eq!(
+            server.count(),
+            1,
+            "one order, the third attempt is the first that lands"
+        );
         server.stop();
     }
 
@@ -896,7 +1436,11 @@ mod broker_call_tests {
         let error = broker.delete("sb-1").await.unwrap_err();
         assert!(error.downcast_ref::<BrokerError>().is_some(), "{error:#}");
         let requests = server.requests.lock().unwrap();
-        assert_eq!(requests.len(), 1 + 3, "one /api/info and three delete attempts");
+        assert_eq!(
+            requests.len(),
+            1 + 3,
+            "one /api/info and three delete attempts"
+        );
         let nonces: Vec<String> = requests[1..]
             .iter()
             .map(|recorded| {
@@ -911,7 +1455,10 @@ mod broker_call_tests {
             .collect();
         assert_eq!(nonces.len(), 3);
         assert_eq!(
-            nonces.iter().collect::<std::collections::HashSet<_>>().len(),
+            nonces
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
             3,
             "every attempt signs anew"
         );
@@ -929,16 +1476,23 @@ mod broker_call_tests {
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5), "{started:?}");
         assert!(
-            error.to_string().contains("the sandbox broker does not answer"),
+            error
+                .to_string()
+                .contains("the sandbox broker does not answer"),
             "{error:#}"
         );
         let started = Instant::now();
         let error = broker.identity().await.unwrap_err();
         assert!(
-            error.to_string().contains("the sandbox broker does not answer"),
+            error
+                .to_string()
+                .contains("the sandbox broker does not answer"),
             "{error:#}"
         );
-        assert!(started.elapsed() < Duration::from_millis(200), "{started:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "{started:?}"
+        );
         server.stop();
     }
 
@@ -953,11 +1507,9 @@ mod broker_call_tests {
         assert!(error.downcast_ref::<BrokerError>().is_none(), "{error:#}");
         server.stop();
 
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            Reaction::Answer {
-                status: 200,
-                body: vec![b'x'; 9 * 1024],
-            }
+        let inner = info_handler(Arc::new(|_: &Recorded| Reaction::Answer {
+            status: 200,
+            body: vec![b'x'; 9 * 1024],
         }));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker
@@ -968,17 +1520,12 @@ mod broker_call_tests {
         assert!(!error.to_string().contains("does not answer"), "{error:#}");
         server.stop();
 
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            Reaction::Answer {
-                status: 200,
-                body: b"<html>".to_vec(),
-            }
+        let inner = info_handler(Arc::new(|_: &Recorded| Reaction::Answer {
+            status: 200,
+            body: b"<html>".to_vec(),
         }));
         let (broker, server) = broker_fixture(inner).await;
-        let error = broker
-            .get("sb-1")
-            .await
-            .unwrap_err();
+        let error = broker.get("sb-1").await.unwrap_err();
         assert!(error.downcast_ref::<BrokerError>().is_none(), "{error:#}");
         server.stop();
     }
@@ -1004,7 +1551,10 @@ mod broker_call_tests {
         server.stop();
 
         let inner = info_handler(Arc::new(|_: &Recorded| {
-            answer(400, serde_json::json!({"error": "bad_request", "field": "env"}))
+            answer(
+                400,
+                serde_json::json!({"error": "bad_request", "field": "env"}),
+            )
         }));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker
@@ -1019,9 +1569,7 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn identity_names_the_broker_and_its_url() {
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            answer(200, serde_json::json!({}))
-        }));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer(200, serde_json::json!({}))));
         let (broker, server) = broker_fixture(inner).await;
         let identity: BrokerIdentity = broker.identity().await.unwrap();
         assert_eq!(identity.app_id, BROKER_APP);
