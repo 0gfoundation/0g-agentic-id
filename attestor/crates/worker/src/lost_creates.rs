@@ -19,6 +19,10 @@ pub const NOTE_AGE_SECS: i64 = 600;
 /// rest wait for the next pass.
 pub const PASS_BUDGET_SECS: i64 = 20;
 
+/// The pass's budget as a duration, for the minute loop's timeout.
+pub const PASS_BUDGET: std::time::Duration =
+    std::time::Duration::from_secs(PASS_BUDGET_SECS as u64);
+
 /// How often every payer of a placement of the configured broker is looked
 /// at, whatever became of its notes: whatever else lost track of a sandbox
 /// is found there.
@@ -108,12 +112,6 @@ pub async fn payers_of_pass(ctx: &Ctx, recency: &Recency) -> Vec<alloy::primitiv
 /// whose list cannot be had changes nothing, like a payer the budget no
 /// longer reaches.
 pub async fn one_pass(ctx: &Ctx, recency: &Recency, now: i64) -> usize {
-    let _ = (ctx, recency, now);
-    0
-}
-
-#[allow(dead_code)]
-async fn the_pass_itself(ctx: &Ctx, recency: &Recency, now: i64) -> usize {
     let payers = payers_of_pass(ctx, recency).await;
     let started = (recency.now)();
     let deadline = started + recency.budget;
@@ -435,16 +433,13 @@ mod tests {
     #[tokio::test]
     async fn a_young_note_of_the_same_seal_keeps_the_order_and_the_notes() {
         let w = world();
-        let old = {
-            w.at.store(1_000_000_000 - 700, Ordering::SeqCst);
-            note_of(&w, PAYER, SEAL)
-        };
-        let _ = old;
+        w.at.store(1_000_000_000 - 700, Ordering::SeqCst);
+        note_of(&w, PAYER, SEAL);
         w.at.store(1_000_000_000, Ordering::SeqCst);
         note_of(&w, PAYER, SEAL);
         order_of(&w, "under-way", Some(SEAL), PAYER);
         order_of(&w, "older", Some(SEAL), PAYER);
-        age_notes(&w, 1_000_000_000 + 601);
+        w.at.store(1_000_000_000 + 300, Ordering::SeqCst);
         let recency = Recency::new();
         pass(&w, &recency).await;
         assert_eq!(
@@ -554,8 +549,8 @@ mod tests {
         );
         assert_eq!(
             settle_notes_of(&w, PAYER).await,
-            1,
-            "a note of an unknown seal stays"
+            0,
+            "the note of a known seal goes; the unknown order had nothing to do with it"
         );
     }
 

@@ -6,10 +6,9 @@ mod failed_deploy_tests;
 mod jobs;
 #[cfg(test)]
 mod lineage;
-mod provision_deadline;
 mod lost_creates;
+mod provision_deadline;
 mod sweep;
-
 
 use attestor_shared::{
     chain::connect_http as chain_connect_http,
@@ -307,8 +306,6 @@ async fn main() -> anyhow::Result<()> {
         let deployments = ctx.deployments.clone();
         let events = ctx.events.clone();
         let sandbox = ctx.sandbox.clone();
-        let sandbox_proxy_addr = cfg.sandbox_proxy_addr.clone();
-        let agent_serve_port = cfg.agent_serve_port;
         let reaper_ctx = ctx.clone();
         // sealed reports through the provider-signed attestor TLS statement;
         // the sweep checks that the provider serves one, as the api relay
@@ -326,7 +323,18 @@ async fn main() -> anyhow::Result<()> {
         };
         let mut account_paths =
             sweep::AccountReportPaths::new(ctx.ways.account().map(|way| way.providers.clone()));
+        let mut lost_recency = lost_creates::Recency::new();
         let placements = ctx.placements.clone();
+        let lost_creates_ctx = ctx.clone();
+        let lost_creates_start = ctx.clone();
+        tokio::spawn(async move {
+            lost_creates::one_pass(
+                &lost_creates_start,
+                &lost_creates::Recency::new(),
+                chrono::Utc::now().timestamp(),
+            )
+            .await;
+        });
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -406,6 +414,19 @@ async fn main() -> anyhow::Result<()> {
                     now,
                 )
                 .await;
+
+                let lost_creates_ctx = lost_creates_ctx.clone();
+                if tokio::time::timeout(
+                    lost_creates::PASS_BUDGET,
+                    lost_creates::one_pass(&lost_creates_ctx, &lost_recency, now.timestamp()),
+                )
+                .await
+                .is_err()
+                {
+                    tracing::warn!(
+                        "the pass of lost creations was cut off by its budget; the payers it did not reach wait for the next minute"
+                    );
+                }
             }
         });
     }
