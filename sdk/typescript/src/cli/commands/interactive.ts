@@ -5382,7 +5382,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           if (args[1]) { say('policy clones always mint to YOUR wallet — drop the <to> argument\n'); continue; }
           params = { sourceAgentId: id, targetOwner: me, authorization: { authData: '0x' } };
         }
-        if (!(await ensureOwnerReady(ag, ask))) { say('clone cancelled — prepaid balance too low\n'); continue; }
+        if (!(await ensureCloneReady(ag, ask))) { say('clone cancelled — prepaid balance too low\n'); continue; }
         say(`cloning agent ${id}… (TEE re-seal + on-chain mint, may take a minute)\n`);
         const r = await ag.agent.clone(params, { wait: 'minted' });
         say(`cloned: new agent ${r.agentId} → ${params.targetOwner}\n`);
@@ -6366,6 +6366,19 @@ async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<strin
     await ag.waitForTransaction(tx);
   }
   return true;
+}
+
+/** A clone buys no sandbox. With a broker it acknowledges the attestor and
+ *  the kms — the roots the broker checks — and asks for nothing else: no
+ *  prepaid balance, no permission. Without a broker, as today: the deposit
+ *  gate of any balance-spending action. */
+async function ensureCloneReady(ag: AgenticID, ask: (q: string) => Promise<string>): Promise<boolean> {
+  if (await brokerOf(ag)) {
+    const ackTx = await ag.ack({ payFrom: '0g-account' });
+    if (ackTx) { say(`acknowledging the trust roots the broker checks (tx ${ackTx}, waiting…)\n`); await ag.agent.waitForTransaction(ackTx); }
+    return true;
+  }
+  return ensureOwnerReady(ag, ask);
 }
 
 async function deployPayFrom(ag: AgenticID, ask: (q: string) => Promise<string>): Promise<'0g-account' | 'deposit' | null> {
