@@ -218,6 +218,11 @@ impl StorageClient for RndStorage {
         anyhow::ensure!(!self.fails(10), "not confirmed");
         self.inner.wait_confirm(tx).await
     }
+    async fn holds(&self, _root: B256) -> anyhow::Result<bool> {
+        self.rng.pause().await;
+        anyhow::ensure!(!self.fails(15), "the index did not answer");
+        Ok(self.landed.load(Ordering::SeqCst))
+    }
 }
 
 impl RndStorage {
@@ -238,15 +243,24 @@ impl ChainClient for RndChain {
         if self.flaky.load(Ordering::SeqCst) && self.rng.chance(15) {
             anyhow::bail!("nonce lock timed out")
         }
+        let minted = self.inner.get_agent_id_by_seal_id(params.seal_id).await?;
+        *self.inner.minted_meanwhile.lock().unwrap() = minted;
         let r = self.inner.register_with_seal(params).await;
         self.rng.pause().await;
         if self.flaky.load(Ordering::SeqCst) && self.rng.chance(10) {
             anyhow::bail!("timed out; broadcast status is unknown")
         }
-        if self.flaky.load(Ordering::SeqCst) && self.rng.chance(10) {
+        if self.flaky.load(Ordering::SeqCst) && minted.is_none() && self.rng.chance(20) {
             if let Ok(tx) = &r {
                 self.inner.seal_to_agent.lock().unwrap().clear();
-                self.inner.dropped.lock().unwrap().insert(*tx);
+                if self.rng.chance(50) {
+                    self.inner.dropped.lock().unwrap().insert(*tx);
+                } else {
+                    let mut receipts = self.inner.receipts.lock().unwrap();
+                    let receipt = receipts.get_mut(tx).unwrap();
+                    receipt.success = false;
+                    receipt.agent_id = None;
+                }
             }
         }
         r
@@ -266,6 +280,9 @@ impl ChainClient for RndChain {
         self.inner.wait_receipt(tx).await
     }
     async fn transaction_outcome(&self, tx: B256) -> anyhow::Result<TransactionOutcome> {
+        if self.flaky.load(Ordering::SeqCst) && self.rng.chance(20) {
+            return Ok(TransactionOutcome::Unknown);
+        }
         self.inner.transaction_outcome(tx).await
     }
     async fn get_agent_id_by_seal_id(&self, s: SealId) -> anyhow::Result<Option<AgentId>> {
@@ -423,6 +440,118 @@ async fn box_reports(repo: &InMemoryDeploymentRepo, prov: &Prov, id: &str, can_b
     prov.say(format!("{id} reports running: accepted={ok}"));
 }
 
+async fn leave_an_old_row(w: &World, prov: &Prov, landed: &std::sync::atomic::AtomicBool) {
+    const OLD: &str = "sb-old";
+    let rng = &prov.rng;
+    let pick = |tags: &[&'static str]| tags[rng.below(tags.len() as u64) as usize];
+    let at = Utc::now() - Duration::days(9);
+    let stage = |tag: &str| match tag {
+        "not_started" => StageStatus::NotStarted,
+        "submitted" => StageStatus::Submitted { tx_hash: None, at },
+        "confirmed" => StageStatus::Confirmed { at },
+        "stopped" => StageStatus::Stopped {
+            at,
+            reason: "user_stop".into(),
+        },
+        _ => StageStatus::Failed {
+            at,
+            reason: "left by an earlier release".into(),
+        },
+    };
+    let tracks = ["confirmed", "failed", "submitted", "not_started"];
+    let container = pick(&["submitted", "confirmed", "stopped", "failed", "not_started"]);
+    let (storage, mint) = (pick(&tracks), pick(&tracks));
+    let ran = container == "confirmed" || rng.chance(40);
+    let is_minted = ran || mint == "confirmed" || rng.chance(50);
+    let agent = U256::from(77u64);
+    landed.store(ran || storage == "confirmed" || rng.chance(30), Ordering::SeqCst);
+    if is_minted {
+        w.chain.seal_to_agent.lock().unwrap().insert(seal(), agent);
+    }
+    if mint == "confirmed" {
+        w.repo.by_agent.lock().unwrap().insert(agent, seal());
+    }
+    let put = |storage: &str, mint: &str, container: &str| {
+        let mut rows = w.repo.by_seal.lock().unwrap();
+        let d = rows.get_mut(&seal()).unwrap();
+        d.storage_stage = stage(storage);
+        d.mint_stage = stage(mint);
+        d.container_stage = stage(container);
+        d.provision_deadline = None;
+    };
+    put("confirmed", "confirmed", "not_started");
+    let holds_one = rng.chance(85);
+    let is_on = match container {
+        "stopped" => false,
+        "failed" => rng.chance(50),
+        _ => rng.chance(85),
+    };
+    if holds_one {
+        w.repo
+            .prepare_status_boot(seal(), Some([7; 32]), Address::ZERO)
+            .await
+            .unwrap();
+        w.repo
+            .set_sandbox_id(seal(), OLD.into(), Some(vec![2; 33]))
+            .await
+            .unwrap();
+        let state = if container != "stopped" && rng.chance(75) {
+            "started"
+        } else {
+            "stopped"
+        };
+        let mut old = Bx {
+            state,
+            ticket: [7; 32],
+            started_at: 1,
+            token: None,
+        };
+        if is_on && state == "started" && rng.chance(70) {
+            old.token = container_provisions(&w.repo, seal()).await;
+        }
+        prov.boxes.lock().unwrap().insert(OLD.into(), old);
+        let mut boots = w.repo.boot_authorizations.lock().unwrap();
+        boots.get_mut(&seal()).unwrap().enabled = is_on;
+    }
+    put(storage, mint, container);
+    if ran || rng.chance(30) {
+        w.repo.heartbeats.lock().unwrap().insert(seal(), at);
+    }
+    let mut rows = w.repo.by_seal.lock().unwrap();
+    let d = rows.get_mut(&seal()).unwrap();
+    d.agent_id = (mint == "confirmed").then_some(agent);
+    d.agent_card = serde_json::json!({"name": "Sage", "description": "helper"});
+    d.i_data = if rng.chance(50) {
+        vec![IDataArtifact {
+            role: "persona".into(),
+            description: "{}".into(),
+            storage_root: attestor_shared::StorageRoot {
+                root_hash: B256::repeat_byte(3),
+                indexer: "indexer.example".into(),
+                size: 32,
+            },
+            sealed_key: Bytes::from_static(b"sealed"),
+            data_hash: B256::repeat_byte(3),
+            ciphertext: Bytes::from(vec![3; 32]),
+        }]
+    } else {
+        Vec::new()
+    };
+    d.phase = attestor_shared::derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
+    w.chain.seed_idata(
+        vec![IntelligentData {
+            description: "{}".into(),
+            data_hash: B256::repeat_byte(3),
+        }],
+        vec![Bytes::from_static(b"sealed")],
+    );
+    prov.say(format!(
+        "old row: storage={storage} mint={mint} container={container} on chain={is_minted} landed={} copy={} sandbox={holds_one} boot on={is_on}",
+        landed.load(Ordering::SeqCst),
+        !d.i_data.is_empty()
+    ));
+}
+
 struct Outcome {
     leaks: Vec<String>,
     broken: Vec<String>,
@@ -462,10 +591,15 @@ async fn history(seed: u64) -> Outcome {
         seen: journaled.clone(),
         rng: rng.clone(),
     });
-    let mut unsettled: Vec<&'static str> = Vec::new();
+    let is_old = rng.chance(35);
+    if is_old {
+        leave_an_old_row(&w, &prov, &landed).await;
+        jobs::stop_unjudged_sandboxes(&w.ctx).await;
+    }
+    let unsettled: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     for step in 0..18 {
         let d = row(&w).await;
-        let pick = if step == 0 { 0 } else { 1 + rng.below(12) };
+        let pick = if step == 0 && !is_old { 0 } else { 1 + rng.below(12) };
         let (kind, payload): (&'static str, Option<JobPayload>) = match pick {
             0 => ("deploy", Some(deploy())),
             1 | 2 => (
@@ -543,6 +677,17 @@ async fn history(seed: u64) -> Outcome {
                     2 => {
                         let _ = jobs::recover_created_runtimes(&w.ctx).await;
                         let _ = jobs::reap_operator_teardowns(&w.ctx).await;
+                        jobs::reconcile_with_chain(&w.ctx).await;
+                        let dead = unsettled.lock().unwrap().pop();
+                        if let Some(kind) = dead {
+                            prov.say(format!("settle {kind} meanwhile"));
+                            jobs::settle_reaped_job(
+                                w.repo.as_ref(),
+                                w.events.as_ref(),
+                                abandoned(kind),
+                            )
+                            .await;
+                        }
                     }
                     3 if !has_job => {
                         prov.say("deadline pass".into());
@@ -583,21 +728,26 @@ async fn history(seed: u64) -> Outcome {
             match res {
                 Err(_) => {
                     prov.say(format!("job {kind} KILLED"));
-                    unsettled.push(kind);
+                    unsettled.lock().unwrap().push(kind);
                 }
                 Ok(r) => prov.say(format!("job {kind}: {:?}", r.map_err(|e| e.to_string()))),
             }
         } else {
             side.await;
         }
-        if !unsettled.is_empty() && rng.chance(50) {
-            let kind = unsettled.remove(0);
+        let dead = {
+            let mut left = unsettled.lock().unwrap();
+            (!left.is_empty() && rng.chance(50)).then(|| left.remove(0))
+        };
+        if let Some(kind) = dead {
             prov.say(format!("settle {kind}"));
             jobs::settle_reaped_job(w.repo.as_ref(), w.events.as_ref(), abandoned(kind)).await;
         }
         let d = row(&w).await;
         let boot = w.repo.boot_authorization(seal()).await.unwrap();
+        let reported = w.repo.heartbeats.lock().unwrap().contains_key(&seal());
         if (d.storage_stage.is_failed() || d.mint_stage.is_failed())
+            && !(is_old && reported)
             && (d.sandbox_id.is_some() || boot.is_some_and(|b| b.enabled) || d.provision_deadline.is_some())
         {
             prov.broken_rule
@@ -608,7 +758,7 @@ async fn history(seed: u64) -> Outcome {
     }
     flaky.store(false, Ordering::SeqCst);
     prov.flaky.store(false, Ordering::SeqCst);
-    for kind in unsettled {
+    for kind in unsettled.into_inner().unwrap() {
         jobs::settle_reaped_job(w.repo.as_ref(), w.events.as_ref(), abandoned(kind)).await;
     }
     let now = Utc::now();
@@ -640,6 +790,9 @@ async fn history(seed: u64) -> Outcome {
             ));
         }
     }
+    let has_copy = d.i_data.iter().any(|a| !a.ciphertext.is_empty());
+    let is_minted = !w.chain.seal_to_agent.lock().unwrap().is_empty();
+    let is_lost = !has_copy && !(is_minted && landed.load(Ordering::SeqCst));
     let mut stuck = None;
     let running_before = d.clone();
     for action in ["retry", "reset"] {
@@ -660,8 +813,7 @@ async fn history(seed: u64) -> Outcome {
             .is_some_and(|b| b.state == "started")
     }) && !d.storage_stage.is_failed()
         && matches!(d.mint_stage, StageStatus::Confirmed { .. });
-    let never_began = d.i_data.is_empty() && d.agent_uri.is_empty() && !landed.load(Ordering::SeqCst);
-    if !up && !never_began {
+    if !up && !is_lost {
         stuck = Some(format!(
             "from {:?}/{}/{}/{} to {:?}/{}/{}/{}",
             running_before.phase,

@@ -9474,6 +9474,45 @@ mod tests {
     }
 
     // ── read_stub_card ────────────────────────────────────────────────
+    #[tokio::test]
+    async fn no_card_is_published_for_an_agent_whose_data_is_not_stored() {
+        let TestCtx {
+            ctx,
+            chain,
+            deployments: repo,
+            ..
+        } = make_test_ctx();
+        let seal = B256::repeat_byte(0x31);
+        let mut d = attestor_shared::mocks::deployment_fixture(seal);
+        d.agent_id = Some(U256::from(4u64));
+        d.agent_uri = String::new();
+        d.mint_stage = StageStatus::Confirmed { at: Utc::now() };
+        d.storage_stage = StageStatus::Failed {
+            at: Utc::now(),
+            reason: "upload[0]: timed out".into(),
+        };
+        d.i_data = vec![IDataArtifact {
+            role: "persona".into(),
+            description: "{}".into(),
+            storage_root: StorageRoot {
+                root_hash: B256::repeat_byte(3),
+                indexer: "indexer.example".into(),
+                size: 32,
+            },
+            sealed_key: Bytes::from_static(b"sealed"),
+            data_hash: B256::repeat_byte(3),
+            ciphertext: Bytes::from_static(b"the only copy"),
+        }];
+        repo.seed(d);
+        run_phase2(&ctx, seal, "Sage", "helper", None)
+            .await
+            .expect_err("its data is not stored");
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert!(d.agent_uri.is_empty());
+        assert_eq!(d.i_data[0].ciphertext.as_ref(), b"the only copy");
+        assert_eq!(chain.set_uri_calls.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn read_stub_card_extracts_required_fields() {
         let card = serde_json::json!({

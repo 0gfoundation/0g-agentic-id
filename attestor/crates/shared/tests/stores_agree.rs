@@ -273,6 +273,10 @@ async fn snapshot(p: &Pair, repo: &dyn DeploymentRepo) -> BTreeMap<&'static str,
     m.insert("ciphertext", d.i_data.iter().any(|a| !a.ciphertext.is_empty()).to_string());
     let unresolved = repo.unresolved_mints(later).await.unwrap();
     m.insert("unresolved mint", unresolved.iter().any(|(s, _)| *s == p.seal).to_string());
+    let at_rest = repo.sandboxes_at_rest().await.unwrap();
+    m.insert("at rest", format!("{:?}", at_rest.into_iter().find(|r| r.seal_id == p.seal)));
+    let unpublished = repo.unpublished_cards(later).await.unwrap();
+    m.insert("unpublished", unpublished.contains(&p.seal).to_string());
     m
 }
 
@@ -307,6 +311,9 @@ enum Op {
     BindAgain,
     BindAfterDeadline,
     Transfer,
+    TransferReadTwice,
+    Arm,
+    EndStart,
 }
 
 async fn apply(p: &Pair, repo: &dyn DeploymentRepo, op: Op) -> String {
@@ -512,6 +519,61 @@ async fn apply(p: &Pair, repo: &dyn DeploymentRepo, op: Op) -> String {
                     .unwrap()
             )
         }
+        Op::TransferReadTwice => {
+            let Some(agent) = repo.get(seal).await.unwrap().unwrap().agent_id else {
+                return "no agent".into();
+            };
+            repo.set_container_stage(seal, stopped).await.unwrap();
+            format!(
+                "{:?}",
+                repo.clear_container_binding(agent, Address::ZERO)
+                    .await
+                    .unwrap()
+            )
+        }
+        Op::Arm => repo
+            .arm_missing_deadlines(now)
+            .await
+            .unwrap()
+            .contains(&seal)
+            .to_string(),
+        Op::EndStart => {
+            let deadline = now - Duration::minutes(1);
+            let held = repo
+                .end_start_without_sandbox(seal, deadline, failed.clone())
+                .await
+                .unwrap();
+            repo.reset_container_track(seal, Some(SB)).await.unwrap();
+            let Ok(generation) = repo
+                .prepare_status_boot(seal, Some([8u8; 32]), Address::ZERO)
+                .await
+            else {
+                return format!("{held} no boot");
+            };
+            let begun = repo
+                .transition_runtime(
+                    seal,
+                    None,
+                    generation,
+                    StageStatus::Submitted {
+                        tx_hash: None,
+                        at: now,
+                    },
+                    Some(deadline),
+                    None,
+                )
+                .await
+                .unwrap();
+            let other = repo
+                .end_start_without_sandbox(seal, now, failed.clone())
+                .await
+                .unwrap();
+            let ended = repo
+                .end_start_without_sandbox(seal, deadline, failed)
+                .await
+                .unwrap();
+            format!("{held} {begun} {other} {ended}")
+        }
         Op::StopRefused => repo
             .record_provision_error(seal, "stop refused: op".into(), false, None)
             .await
@@ -643,6 +705,9 @@ async fn postgres_and_the_mock_agree() {
                             Op::StopRefused,
                             Op::Reset,
                             Op::Transfer,
+                            Op::TransferReadTwice,
+                            Op::Arm,
+                            Op::EndStart,
                         ] {
                             compare(&pool, &s, op, &mut diffs).await;
                             n += 1;
