@@ -629,8 +629,11 @@ pub(crate) mod tests {
     use alloy::signers::local::PrivateKeySigner;
     use alloy::signers::SignerSync;
     use attestor_shared::auth::status::{binding_hash, boot_signing_message};
+    use attestor_shared::broker::{InMemoryPlacementRepo, Placement, PlacementRepo};
+    use attestor_shared::broker_mocks::{account_way, MockBroker, MockProviders, BROKER_APP};
     use attestor_shared::crypto::RealCrypto;
     use attestor_shared::identity::SandboxServiceIdentity;
+    use attestor_shared::sandbox_ways::{InMemorySpentEnvelopes, SandboxWays};
     use attestor_shared::image_attestation::Certificate;
     use attestor_shared::mocks::{
         signed_certificate, ConfigurableSandbox, InMemoryDeploymentRepo, InMemoryEventBus,
@@ -1435,6 +1438,109 @@ pub(crate) mod tests {
             .unwrap()
             .container_record
             .is_some());
+    }
+
+    fn instance(app_id: &str, key: u8) -> (PrivateKeySigner, SandboxServiceIdentity) {
+        let key = PrivateKeySigner::from_bytes(&B256::repeat_byte(key)).unwrap();
+        let instance = SandboxServiceIdentity {
+            provider: key.address(),
+            app_id: app_id.into(),
+            ..identity()
+        };
+        (key, instance)
+    }
+
+    /// The agent's sandbox was ordered through the broker and placed at `prov-a`.
+    async fn place(state: &mut AppState, seal: B256) -> (Arc<MockProviders>, Arc<ConfigurableSandbox>) {
+        let providers = MockProviders::new();
+        for (app, key) in [("prov-a", 0x5a), ("prov-b", 0x5b)] {
+            providers.issuers.lock().unwrap().insert(app.into(), instance(app, key).1);
+        }
+        let placements = Arc::new(InMemoryPlacementRepo::default());
+        placements
+            .record(&Placement {
+                sandbox_id: "sb-1".into(),
+                broker_app_id: BROKER_APP.into(),
+                seal_id: seal,
+                payer: Address::repeat_byte(0x77),
+                provider_app_id: "prov-a".into(),
+                preview_urls: Default::default(),
+            })
+            .await
+            .unwrap();
+        let deposit = Arc::new(ConfigurableSandbox::new());
+        *deposit.authenticated_identity.lock().unwrap() = Some(instance("deposit", 0x5d).1);
+        state.sandbox = Arc::new(SandboxWays::new(
+            deposit.clone(),
+            Some((BROKER_APP.into(), account_way(MockBroker::new(), providers.clone()))),
+            placements,
+            InMemorySpentEnvelopes::new(),
+        ));
+        (providers, deposit)
+    }
+
+    async fn first_from(
+        repo: &InMemoryDeploymentRepo,
+        seal: B256,
+        key: &PrivateKeySigner,
+        issuer: &SandboxServiceIdentity,
+    ) -> ProvisionRequest {
+        let now = Utc::now().timestamp() as u64;
+        let certificate = signed_certificate(
+            key,
+            issuer,
+            seal,
+            &pubkey(CONTAINER_PRIV),
+            B256::from(IMAGE),
+            now,
+        );
+        request(repo, seal, CONTAINER_PRIV, Some(certificate)).await
+    }
+
+    #[tokio::test]
+    async fn a_placed_container_is_certified_only_by_the_provider_it_was_placed_at() {
+        let (a, b, d) = (instance("prov-a", 0x5a), instance("prov-b", 0x5b), instance("deposit", 0x5d));
+        for (whose, key, issuer) in [
+            ("another provider of the broker", &b.0, &b.1),
+            ("the deposit provider", &d.0, &d.1),
+            ("another provider in its name", &b.0, &a.1),
+        ] {
+            let (mut state, repo, seal) = setup(None).await;
+            place(&mut state, seal).await;
+            let error = call(&state, first_from(&repo, seal, key, issuer).await)
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, StatusCode::UNAUTHORIZED, "{whose}: {}", error.message);
+        }
+        let (mut state, repo, seal) = setup(None).await;
+        place(&mut state, seal).await;
+        call(&state, first_from(&repo, seal, &a.0, &a.1).await).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_later_boot_is_held_to_the_provider_it_was_placed_at() {
+        let (mut state, repo, seal) = setup(None).await;
+        let (providers, deposit) = place(&mut state, seal).await;
+        let (key, issuer) = instance("prov-a", 0x5a);
+        call(&state, first_from(&repo, seal, &key, &issuer).await).await.unwrap();
+
+        *deposit.authenticated_identity.lock().unwrap() = Some(instance("deposit", 0x5e).1);
+        call(&state, later(&repo, seal).await).await.unwrap();
+
+        providers.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = call(&state, later(&repo, seal).await).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        providers.down.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let mut again = issuer.clone();
+        again.registered_at += 1;
+        providers.issuers.lock().unwrap().insert("prov-a".into(), again);
+        let error = call(&state, later(&repo, seal).await).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            error.message,
+            "provider instance no longer trusted; reset required"
+        );
     }
 
     #[tokio::test]
