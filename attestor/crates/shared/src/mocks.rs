@@ -881,10 +881,6 @@ pub fn signed_envelope_with_provider(
     resource_id: &str,
     provider: Option<String>,
 ) -> SandboxEnvelope {
-    let sk = SigningKey::from_bytes(priv_bytes.into()).expect("valid signing key");
-    let encoded = sk.verifying_key().to_encoded_point(false);
-    let addr = Address::from_slice(&keccak256(&encoded.as_bytes()[1..])[12..]);
-
     let canonical = CanonicalSignedMessage {
         action: action.into(),
         body_sha256: None,
@@ -895,8 +891,22 @@ pub fn signed_envelope_with_provider(
         resource_id: resource_id.into(),
         agentic_id: None,
     };
-    let msg_bytes = serde_json::to_vec(&canonical).expect("serialize canonical");
-    let digest = crate::sandbox::eip191_digest(&msg_bytes);
+    signed_message(
+        priv_bytes,
+        &serde_json::to_vec(&canonical).expect("serialize canonical"),
+    )
+}
+
+/// `message` as an owner envelope of the wallet of `priv_bytes`.
+pub fn signed_request(priv_bytes: &[u8; 32], message: serde_json::Value) -> SandboxEnvelope {
+    signed_message(priv_bytes, message.to_string().as_bytes())
+}
+
+fn signed_message(priv_bytes: &[u8; 32], msg_bytes: &[u8]) -> SandboxEnvelope {
+    let sk = SigningKey::from_bytes(priv_bytes.into()).expect("valid signing key");
+    let encoded = sk.verifying_key().to_encoded_point(false);
+    let addr = Address::from_slice(&keccak256(&encoded.as_bytes()[1..])[12..]);
+    let digest = crate::sandbox::eip191_digest(msg_bytes);
     let (sig, rec_id): (Signature, RecoveryId) = sk.sign_prehash(&digest).expect("sign prehash");
     let mut sig_65 = [0u8; 65];
     sig_65[..64].copy_from_slice(&sig.to_bytes());
@@ -904,7 +914,7 @@ pub fn signed_envelope_with_provider(
 
     SandboxEnvelope {
         wallet_address: addr,
-        signed_message_b64: base64::engine::general_purpose::STANDARD.encode(&msg_bytes),
+        signed_message_b64: base64::engine::general_purpose::STANDARD.encode(msg_bytes),
         wallet_signature: Bytes::from(sig_65.to_vec()),
     }
 }
@@ -920,6 +930,13 @@ pub fn sandbox_action_matches(action: &str, method: &str, path_and_query: &str) 
 }
 
 // ── SandboxClient mock ──────────────────────────────────────────────────
+
+/// No broker and no placement: every sandbox is the deposit provider's.
+pub fn deposit_only() -> std::sync::Arc<crate::sandbox_ways::SandboxWays> {
+    std::sync::Arc::new(crate::sandbox_ways::SandboxWays::deposit_only(
+        std::sync::Arc::new(MockSandbox),
+    ))
+}
 
 pub struct MockSandbox;
 
@@ -1159,6 +1176,7 @@ impl Default for ConfigurableSandbox {
 impl SandboxClient for ConfigurableSandbox {
     async fn authenticated_service_identity(
         &self,
+        _sandbox_id: &str,
     ) -> anyhow::Result<Option<crate::identity::SandboxServiceIdentity>> {
         if self.identity_fails.load(Ordering::SeqCst) {
             anyhow::bail!("configured discovery failure");

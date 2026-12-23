@@ -556,6 +556,7 @@ mod tests {
             notify: None,
             idempotency: Arc::new(InMemoryIdempotencyStore::new()),
             delegations: attestor_shared::auth::delegation_store::in_memory(),
+            ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
             jobs: jobs.clone(),
             events: Arc::new(InMemoryEventBus::new()),

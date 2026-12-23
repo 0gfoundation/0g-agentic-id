@@ -5,8 +5,8 @@
 //! permanent-workload cleanup. Discovery failures remain retryable.
 
 use attestor_shared::{
-    auth::delegation_store::DelegationRepo, ChainClient, Config, CryptoModule, DeploymentRepo,
-    EventBus, IdempotencyStore, JobQueue, SandboxClient,
+    auth::delegation_store::DelegationRepo, sandbox_ways::SandboxWays, ChainClient, Config,
+    CryptoModule, DeploymentRepo, EventBus, IdempotencyStore, JobQueue, SandboxClient,
 };
 use std::sync::Arc;
 
@@ -18,6 +18,8 @@ pub struct AppState {
     pub crypto: Arc<dyn CryptoModule>,
     pub chain: Arc<dyn ChainClient>,
     pub sandbox: Arc<dyn SandboxClient>,
+    /// How each sandbox is paid, and whether an envelope fits it.
+    pub ways: Arc<SandboxWays>,
 
     pub deployments: Arc<dyn DeploymentRepo>,
     pub credentials: Arc<dyn attestor_shared::credentials_repo::CredentialRepo>,
@@ -109,6 +111,7 @@ pub(crate) fn state_for_tests() -> AppState {
         jobs: Arc::new(InMemoryJobQueue::new()),
         events: Arc::new(InMemoryEventBus::new()),
         delegations: delegation_store::in_memory(),
+        ways: attestor_shared::mocks::deposit_only(),
         sandbox_grantee: None,
     }
 }

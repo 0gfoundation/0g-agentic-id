@@ -795,6 +795,7 @@ impl HttpSandbox {
 impl SandboxClient for HttpSandbox {
     async fn authenticated_service_identity(
         &self,
+        _sandbox_id: &str,
     ) -> anyhow::Result<Option<crate::identity::SandboxServiceIdentity>> {
         let discovery = self.discovery.as_ref().ok_or_else(|| {
             anyhow::anyhow!("workload attestation requires authenticated sandbox discovery")

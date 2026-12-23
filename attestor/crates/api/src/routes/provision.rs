@@ -253,7 +253,12 @@ async fn provision(
         (None, None) => return Err(ApiError::conflict("certificate_required")),
     };
 
-    let identity = match state.sandbox.authenticated_service_identity().await {
+    let sandbox_id = d.sandbox_id.as_deref().unwrap_or_default();
+    let identity = match state
+        .sandbox
+        .authenticated_service_identity(sandbox_id)
+        .await
+    {
         Ok(Some(identity)) if identity.expires_at > Utc::now().timestamp() => identity,
         Ok(_) => {
             return Err(ApiError::unavailable(
@@ -905,6 +910,7 @@ pub(crate) mod tests {
             jobs: Arc::new(InMemoryJobQueue::new()),
             events: Arc::new(InMemoryEventBus::new()),
             delegations: attestor_shared::auth::delegation_store::in_memory(),
+            ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
         };
         set_identity(&mut state, identity());
@@ -1243,6 +1249,7 @@ pub(crate) mod tests {
     impl attestor_shared::SandboxClient for IdentityFailsMeanwhile {
         async fn authenticated_service_identity(
             &self,
+            sandbox_id: &str,
         ) -> anyhow::Result<Option<SandboxServiceIdentity>> {
             self.repo
                 .set_storage_stage(
@@ -1253,7 +1260,7 @@ pub(crate) mod tests {
                     },
                 )
                 .await?;
-            self.inner.authenticated_service_identity().await
+            self.inner.authenticated_service_identity(sandbox_id).await
         }
         async fn create(
             &self,

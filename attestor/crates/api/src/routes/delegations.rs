@@ -767,6 +767,7 @@ mod tests {
             jobs: Arc::new(InMemoryJobQueue::new()),
             events: Arc::new(InMemoryEventBus::new()),
             delegations,
+            ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
         }
     }

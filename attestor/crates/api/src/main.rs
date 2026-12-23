@@ -133,6 +133,9 @@ async fn main() -> anyhow::Result<()> {
         cfg: cfg.clone(),
         crypto,
         chain,
+        ways: Arc::new(attestor_shared::sandbox_ways::SandboxWays::deposit_only(
+            sandbox.clone(),
+        )),
         sandbox,
         deployments,
         credentials: attestor_shared::credentials_repo::PostgresCredentialRepo::new(pool.clone()),

@@ -299,10 +299,12 @@ pub trait SandboxClient: Send + Sync {
     ) -> Result<Bytes, crate::attestor_tls::RelayError> {
         Err(crate::attestor_tls::RelayError::Unavailable)
     }
-    /// Full authenticated issuer scope used by workload attestations. Explicit
-    /// mocks must configure it; the default never authorizes an arbitrary key.
+    /// Full authenticated issuer scope used by workload attestations: of the
+    /// provider that runs `sandbox_id`. Explicit mocks must configure it; the
+    /// default never authorizes an arbitrary key.
     async fn authenticated_service_identity(
         &self,
+        _sandbox_id: &str,
     ) -> anyhow::Result<Option<crate::identity::SandboxServiceIdentity>> {
         Ok(None)
     }
