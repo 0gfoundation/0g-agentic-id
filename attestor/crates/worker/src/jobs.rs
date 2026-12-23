@@ -73,6 +73,13 @@ pub struct Ctx {
     /// Where a sandbox was bought: the public address of a placed sandbox
     /// comes from its placement, not from the proxy address.
     pub placements: Arc<dyn attestor_shared::broker::PlacementRepo>,
+    /// The router itself: the pass of lost creates and the sweep ask it
+    /// which way a sandbox is paid on.
+    pub ways: Arc<attestor_shared::sandbox_ways::SandboxWays>,
+    /// The notes of creates whose answer nobody here has seen yet.
+    pub notes: Arc<dyn attestor_shared::placements::CreateNotes>,
+    /// What the placements table answers about its payers.
+    pub placement_queries: Arc<dyn attestor_shared::placements::PlacementsQuery>,
 }
 
 /// Owner jobs arrive through the authenticated, encrypted queue. Delegated
@@ -3894,6 +3901,11 @@ mod tests {
             ),
             runtime_creates: attestor_shared::runtime_creates::in_memory(),
             placements: attestor_shared::broker::in_memory_placements(),
+            ways: std::sync::Arc::new(attestor_shared::sandbox_ways::SandboxWays::deposit_only(
+                sandbox.clone(),
+            )),
+            notes: attestor_shared::placements::InMemoryCreateNotes::new(),
+            placement_queries: attestor_shared::placements::PlacementsMirror::new(),
         };
         TestCtx {
             ctx,

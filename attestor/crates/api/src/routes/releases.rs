@@ -165,7 +165,8 @@ mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -453,5 +454,4 @@ mod tests {
         quiet.state.cfg.releases_file = String::new();
         assert_eq!(remind_releases(&quiet.state).await.unwrap(), 0);
     }
-
 }

@@ -249,7 +249,8 @@ mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -433,7 +434,10 @@ mod stop_delegation_tests {
         }
     }
 
-    pub(super) fn delegation_headers(record: &DelegationWire, owner: &PrivateKeySigner) -> HeaderMap {
+    pub(super) fn delegation_headers(
+        record: &DelegationWire,
+        owner: &PrivateKeySigner,
+    ) -> HeaderMap {
         let digest = record.signing_hash(1, Address::ZERO).unwrap();
         let sig: Vec<u8> = owner.sign_hash_sync(&digest).unwrap().into();
         let raw = serde_json::to_vec(record).unwrap();
@@ -474,10 +478,7 @@ mod stop_delegation_tests {
             preset(),
         );
         let mut malformed = delegation_headers(&rec, &owner);
-        malformed.insert(
-            "X-Delegation-Record",
-            "not-base64!!!".parse().unwrap(),
-        );
+        malformed.insert("X-Delegation-Record", "not-base64!!!".parse().unwrap());
         let mut unsigned = delegation_headers(&rec, &owner);
         unsigned.remove("X-Delegation-Signature");
         let long_nonce = "n".repeat(200);
@@ -500,13 +501,9 @@ mod stop_delegation_tests {
                 ),
                 framework: None,
             };
-            let (status, _) = handle(
-                axum::extract::State(s.state.clone()),
-                headers,
-                Json(req),
-            )
-            .await
-            .expect("the owner's own envelope ignores the record headers");
+            let (status, _) = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+                .await
+                .expect("the owner's own envelope ignores the record headers");
             assert_eq!(status, StatusCode::ACCEPTED, "{nonce}");
             assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
         }
@@ -519,20 +516,16 @@ mod stop_delegation_tests {
             .unwrap()
             .address();
         let owner = key(&OWNER_PRIV).address();
-        double
-            .grants
-            .lock()
-            .unwrap()
-            .insert(
-                (owner, grantee),
-                attestor_shared::sandbox::SandboxGrant {
-                    owner: format!("{owner:#x}"),
-                    grantee: format!("{grantee:#x}"),
-                    actions: vec!["start".into(), "stop".into()],
-                    valid_until: 0,
-                    created_at: 1,
-                },
-            );
+        double.grants.lock().unwrap().insert(
+            (owner, grantee),
+            attestor_shared::sandbox::SandboxGrant {
+                owner: format!("{owner:#x}"),
+                grantee: format!("{grantee:#x}"),
+                actions: vec!["start".into(), "stop".into()],
+                valid_until: 0,
+                created_at: 1,
+            },
+        );
         let mut state = base.state.clone();
         state.sandbox = double;
         state.sandbox_grantee = Some(admin_hex());
@@ -713,8 +706,8 @@ mod stop_grant_tests {
     use super::*;
     use alloy::primitives::{Address, B256, U256};
     use alloy::signers::SignerSync as _;
-    use attestor_shared::{derive_phase, Deployment, StageStatus};
     use attestor_shared::mocks::ConfigurableSandbox;
+    use attestor_shared::{derive_phase, Deployment, StageStatus};
     use axum::http::HeaderMap;
     use chrono::Utc;
     use std::sync::Arc;
@@ -736,18 +729,20 @@ mod stop_grant_tests {
         };
         let owner = key(&OWNER_PRIV);
         let holder = key(&HOLDER_PRIV);
-        let rec = record(owner.address(), holder.address(), "session", vec![], preset());
+        let rec = record(
+            owner.address(),
+            holder.address(),
+            "session",
+            vec![],
+            preset(),
+        );
         let headers = delegation_headers(&rec, &owner);
         let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
         req.owner = owner.address();
-        let err = handle(
-            axum::extract::State(s.state.clone()),
-            headers,
-            Json(req),
-        )
-        .await
-        .err()
-        .expect("no grant, no stop");
+        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .err()
+            .expect("no grant, no stop");
         assert_eq!(err.status, StatusCode::CONFLICT);
         assert_eq!(err.code, "sandbox_grant_missing", "{}", err.message);
         assert!(
@@ -769,17 +764,19 @@ mod stop_grant_tests {
         let s = super::stop_delegation_tests::granted_stop_setup();
         let owner = key(&OWNER_PRIV);
         let holder = key(&HOLDER_PRIV);
-        let rec = record(owner.address(), holder.address(), "session", vec![], preset());
+        let rec = record(
+            owner.address(),
+            holder.address(),
+            "session",
+            vec![],
+            preset(),
+        );
         let headers = delegation_headers(&rec, &owner);
         let mut req = timed_req(s.seal_id, &HOLDER_PRIV, "stop");
         req.owner = owner.address();
-        let (status, _) = handle(
-            axum::extract::State(s.state.clone()),
-            headers,
-            Json(req),
-        )
-        .await
-        .expect("the grant carries the stop action");
+        let (status, _) = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .expect("the grant carries the stop action");
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
     }
@@ -848,7 +845,8 @@ mod stop_grant_tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -872,7 +870,15 @@ mod stop_grant_tests {
         state.sandbox_grantee = Some(admin_hex());
         state.cfg.sandbox_provider_addr = Some(Address::repeat_byte(0x33));
 
-        super::super::operator::test_support::appoint_v1(&state, seal_id, &key(&OWNER_PRIV), 0, operator, false).await;
+        super::super::operator::test_support::appoint_v1(
+            &state,
+            seal_id,
+            &key(&OWNER_PRIV),
+            0,
+            operator,
+            false,
+        )
+        .await;
         deployments
             .by_seal
             .lock()

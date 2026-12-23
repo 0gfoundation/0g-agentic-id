@@ -4,6 +4,7 @@ use crate::routes::delegations::{
 };
 use crate::state::AppState;
 use alloy::primitives::{Address, B256};
+use alloy::signers::local::PrivateKeySigner;
 use attestor_shared::auth::delegation::DelegationWire;
 use attestor_shared::auth::delegation_store::in_memory;
 use attestor_shared::crypto::RealCrypto;
@@ -12,7 +13,6 @@ use attestor_shared::mocks::{
     MockChain, MockSandbox,
 };
 use attestor_shared::{Config, Deployment, SealId, StageStatus};
-use alloy::signers::local::PrivateKeySigner;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::Json;
@@ -133,7 +133,8 @@ fn state_with(
         provision_deadline: None,
         provision_timeout_reason: None,
         start_seen_at: None,
-        last_provision_error: None, last_provision_refusal: None,
+        last_provision_error: None,
+        last_provision_refusal: None,
         last_provision_error_at: None,
         container_status: None,
         settings: None,
@@ -164,7 +165,8 @@ fn state_with(
         provision_deadline: None,
         provision_timeout_reason: None,
         start_seen_at: None,
-        last_provision_error: None, last_provision_refusal: None,
+        last_provision_error: None,
+        last_provision_refusal: None,
         last_provision_error_at: None,
         container_status: None,
         settings: None,
@@ -361,7 +363,8 @@ async fn the_owner_registers_with_the_pinned_wire_request() {
         provision_deadline: None,
         provision_timeout_reason: None,
         start_seen_at: None,
-        last_provision_error: None, last_provision_refusal: None,
+        last_provision_error: None,
+        last_provision_refusal: None,
         last_provision_error_at: None,
         container_status: None,
         settings: None,
@@ -422,25 +425,45 @@ async fn the_pinned_no_deployment_refusal_matches_the_register_entry() {
         issued_at: Utc::now().timestamp(),
         id: B256::repeat_byte(0x56),
     };
-    let err = register(State(state), HeaderMap::new(), Json(RegisterRequest {
-        record: serde_json::value::RawValue::from_string(serde_json::to_string(&record).unwrap())
+    let err = register(
+        State(state),
+        HeaderMap::new(),
+        Json(RegisterRequest {
+            record: serde_json::value::RawValue::from_string(
+                serde_json::to_string(&record).unwrap(),
+            )
             .unwrap(),
-        signature: format!("0x{}", hex::encode(delegation_sig(&record, &owner, &v))),
-    }))
+            signature: format!("0x{}", hex::encode(delegation_sig(&record, &owner, &v))),
+        }),
+    )
     .await
     .err()
     .expect("an owner with no deployment registers nothing");
-    assert_eq!(err.status, axum::http::StatusCode::from_u16(pinned["status"].as_u64().unwrap() as u16).unwrap());
+    assert_eq!(
+        err.status,
+        axum::http::StatusCode::from_u16(pinned["status"].as_u64().unwrap() as u16).unwrap()
+    );
     assert_eq!(err.code, pinned["body"]["error"]["code"].as_str().unwrap());
-    assert_eq!(err.message, pinned["body"]["error"]["message"].as_str().unwrap());
+    assert_eq!(
+        err.message,
+        pinned["body"]["error"]["message"].as_str().unwrap()
+    );
 }
 
-fn delegation_sig(record: &DelegationWire, owner: &PrivateKeySigner, v: &serde_json::Value) -> Vec<u8> {
+fn delegation_sig(
+    record: &DelegationWire,
+    owner: &PrivateKeySigner,
+    v: &serde_json::Value,
+) -> Vec<u8> {
     use alloy::signers::SignerSync;
     let digest = record
         .signing_hash(
             v["domain"]["chain_id"].as_u64().unwrap(),
-            v["domain"]["verifying_contract"].as_str().unwrap().parse().unwrap(),
+            v["domain"]["verifying_contract"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
         )
         .unwrap();
     owner.sign_hash_sync(&digest).unwrap().into()
@@ -595,9 +618,15 @@ fn the_pinned_wire_signatures_are_made_with_the_vector_keys() {
         let Some(msg) = r["headers"]["X-Auth-Message"].as_str() else {
             continue;
         };
-        let key = if r["name"] == "revoke_holder" { &holder } else { &owner };
+        let key = if r["name"] == "revoke_holder" {
+            &holder
+        } else {
+            &owner
+        };
         let sig: Vec<u8> = key
-            .sign_hash_sync(&alloy::primitives::B256::from(eip191_digest(msg.as_bytes())))
+            .sign_hash_sync(&alloy::primitives::B256::from(eip191_digest(
+                msg.as_bytes(),
+            )))
             .unwrap()
             .into();
         assert_eq!(

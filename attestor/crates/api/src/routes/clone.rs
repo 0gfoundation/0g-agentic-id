@@ -259,7 +259,8 @@ pub async fn handle(
         provision_deadline: None,
         provision_timeout_reason: None,
         start_seen_at: None,
-        last_provision_error: None, last_provision_refusal: None,
+        last_provision_error: None,
+        last_provision_refusal: None,
         last_provision_error_at: None,
         container_status: None,
         settings: None,
@@ -331,10 +332,10 @@ pub(crate) mod tests {
     };
     use attestor_shared::sandbox::eip191_digest;
     use attestor_shared::CloneAuthorization;
-    use axum::http::StatusCode;
     use attestor_shared::{
         AgentId, Config, IDataArtifact, IntelligentData, StageStatus, StorageRoot,
     };
+    use axum::http::StatusCode;
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
     use chrono::Utc;
     use std::sync::Arc;
@@ -461,7 +462,8 @@ pub(crate) mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,

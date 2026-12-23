@@ -45,8 +45,9 @@ pub async fn handle(
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(env.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
-    let canonical: CanonicalSignedMessage = attestor_shared::sandbox::parse_signed_object(&msg_bytes)
-        .map_err(|e| ApiError::malformed_record(format!("envelope JSON: {e}")))?;
+    let canonical: CanonicalSignedMessage =
+        attestor_shared::sandbox::parse_signed_object(&msg_bytes)
+            .map_err(|e| ApiError::malformed_record(format!("envelope JSON: {e}")))?;
     authorize_lifecycle(&state, &d, env).await?;
     check_owner_env(&canonical.payload)
         .map_err(|e| ApiError::bad_request(format!("sandbox envelope: {e}")))?;
@@ -230,7 +231,8 @@ mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -541,7 +543,6 @@ mod tests {
         );
     }
 
-
     #[tokio::test]
     async fn an_owner_retry_with_stray_record_headers_is_ignored_like_every_other_route() {
         let s = make_setup();
@@ -552,14 +553,10 @@ mod tests {
         };
         let mut headers = HeaderMap::new();
         headers.insert("X-Delegation-Record", "e30=".parse().unwrap());
-        let err = handle(
-            axum::extract::State(s.state.clone()),
-            headers,
-            Json(req),
-        )
-        .await
-        .err()
-        .expect("the request still refuses for its own reasons");
+        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .err()
+            .expect("the request still refuses for its own reasons");
         assert!(
             err.message.contains("signed by the agent's owner"),
             "the record header is ignored, as on every other route: {}",

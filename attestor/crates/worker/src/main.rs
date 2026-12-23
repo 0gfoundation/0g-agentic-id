@@ -51,20 +51,7 @@ fn validator_env(addr: Option<alloy::primitives::Address>) -> String {
 /// boundary as ATTESTOR_URL. Every key is always present (extra_env overrides
 /// the payload env, so an absent key would let a payload value through).
 fn container_extra_env(cfg: &Config) -> Vec<(String, String)> {
-    vec![
-        ("CHAIN_RPC_URL".into(), cfg.chain_rpc.clone()),
-        ("INDEXER_URL".into(), cfg.storage_indexer.clone()),
-        (
-            "AGENTIC_ID_ADDR".into(),
-            format!("{:#x}", cfg.agentic_id_addr),
-        ),
-        // ServeProof validator (VerifiedFeedbackRegistry proxy):
-        // sealed signs keccak256(0x19 ‖ 0x00 ‖ validator ‖ proofHash).
-        (
-            "VERIFIED_FEEDBACK_ADDR".into(),
-            validator_env(cfg.verified_feedback_addr),
-        ),
-    ]
+    attestor_shared::sandbox_ways::container_env(cfg)
 }
 
 #[tokio::main]
@@ -175,12 +162,57 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
 
+    let placements = attestor_shared::placements::PostgresPlacementRepo::new(pool.clone());
+    let placement_queries: std::sync::Arc<dyn attestor_shared::placements::PlacementsQuery> =
+        placements.clone();
+    let notes: Arc<dyn attestor_shared::placements::CreateNotes> =
+        attestor_shared::placements::PostgresCreateNotes::new(pool.clone());
+    let broker = match attestor_shared::broker_http::connect(
+        &cfg,
+        app_priv,
+        attestor_identity.clone(),
+    ) {
+        Ok(broker) => broker,
+        Err(error) => {
+            tracing::warn!(%error, "the sandbox broker client could not be built; the deposit way works");
+            None
+        }
+    };
+    let ways = attestor_shared::sandbox_ways::build_router(
+        &cfg,
+        sandbox.clone(),
+        crypto.clone(),
+        attestor_identity.clone(),
+        broker,
+        placements.clone(),
+        attestor_shared::sandbox_ways::InMemorySpentEnvelopes::new(),
+        notes.clone(),
+    );
+    let sandbox: Arc<dyn SandboxClient> = ways.clone();
+    if let Some(broker) = cfg.sandbox_broker.as_ref() {
+        match attestor_shared::placements::PlacementsQuery::count_of_other_brokers(
+            &*placement_queries,
+            &broker.app_id,
+        )
+        .await
+        {
+            Ok(0) => {}
+            Ok(count) => tracing::error!(
+                %count,
+                configured = %broker.app_id,
+                "placements name a sandbox broker other than the configured one; those sandboxes are unavailable"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "could not read how many placements name another broker")
+            }
+        }
+    }
     let ctx = Ctx {
         cfg: cfg.clone(),
         crypto,
         chain,
         storage,
-        sandbox,
+        sandbox: sandbox.clone(),
         deployments,
         events,
         oss,
@@ -191,7 +223,10 @@ async fn main() -> anyhow::Result<()> {
         runtime_creates: attestor_shared::runtime_creates::PostgresRuntimeCreateRepo::new(
             pool.clone(),
         ),
-        placements: attestor_shared::placements::PostgresPlacementRepo::new(pool.clone()),
+        placements,
+        ways: ways.clone(),
+        notes,
+        placement_queries,
     };
 
     // Lineage backfill for owner-mode clones without a recorded source

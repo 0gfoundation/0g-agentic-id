@@ -122,7 +122,8 @@ pub async fn handle(
         provision_deadline: None,
         provision_timeout_reason: None,
         start_seen_at: None,
-        last_provision_error: None, last_provision_refusal: None,
+        last_provision_error: None,
+        last_provision_refusal: None,
         last_provision_error_at: None,
         container_status: None,
         settings: None,
@@ -288,12 +289,9 @@ mod tests {
             sandbox_envelope: None,
             await_credentials: false,
         };
-        let err = handle(
-            axum::extract::State(state),
-            axum::Json(req),
-        )
-        .await
-        .expect_err("a signed canonical is a JSON object, never an array");
+        let err = handle(axum::extract::State(state), axum::Json(req))
+            .await
+            .expect_err("a signed canonical is a JSON object, never an array");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert_eq!(err.code, "malformed_record", "{}", err.message);
     }

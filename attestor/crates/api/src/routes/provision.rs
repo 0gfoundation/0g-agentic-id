@@ -878,7 +878,8 @@ pub(crate) mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings,
@@ -1043,14 +1044,6 @@ pub(crate) mod tests {
         .unwrap();
         (state, repo, seal, owner, operator)
     }
-
-
-
-
-
-
-
-
 
     #[tokio::test]
     async fn delegated_v3_provision_keeps_nft_owner_and_container_proof() {
@@ -1821,11 +1814,7 @@ pub(crate) mod tests {
         state.sandbox = sandbox.clone();
         let events = Arc::new(InMemoryEventBus::new());
         state.events = events.clone();
-        repo.set_provision_deadline(
-            seal,
-            Some(Utc::now() + chrono::Duration::minutes(5)),
-            None,
-        )
+        repo.set_provision_deadline(seal, Some(Utc::now() + chrono::Duration::minutes(5)), None)
             .await
             .unwrap();
         let mut req = first(&repo, seal).await;

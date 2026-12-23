@@ -972,6 +972,70 @@ mod tests {
     }
 }
 
+/// The one way api and worker build the sandbox router: the deposit client
+/// each of them already has, and — when a broker is configured and its
+/// client could be built — the account way over it, with the crypto, the
+/// notes, the provision check and the create body every call of the router
+/// needs. Without a broker the router is the deposit client's own ways, and
+/// everything of it works as today.
+pub fn build_router(
+    cfg: &crate::Config,
+    deposit: Arc<dyn SandboxClient>,
+    crypto: Arc<dyn CryptoModule>,
+    attestor: Option<Arc<crate::identity::AttestorDiscovery>>,
+    broker: Option<AccountWay>,
+    placements: Arc<dyn PlacementRepo>,
+    spent: Arc<dyn SpentEnvelopes>,
+    notes: Arc<dyn crate::placements::CreateNotes>,
+) -> Arc<SandboxWays> {
+    let account = broker
+        .zip(cfg.sandbox_broker.as_ref())
+        .map(|(way, cfg)| (cfg.app_id.clone(), way));
+    let mut ways = SandboxWays::new(deposit, account, placements, spent)
+        .with_crypto(crypto)
+        .with_notes(notes)
+        .with_create_body(
+            cfg.sandbox_public_ports.clone(),
+            cfg.attestor_public_url.clone(),
+            container_env(cfg),
+        )
+        .with_image_hashes(
+            cfg.sandbox_broker
+                .as_ref()
+                .map(|it| it.image_hashes.clone())
+                .unwrap_or_default(),
+        );
+    if let Some(provider) = cfg.sandbox_provider_addr {
+        ways = ways.with_deposit_provider(provider);
+    }
+    if ways.account.is_some() {
+        if let Some(attestor) = attestor {
+            ways = ways.with_provision_guard(StillTrustedByChain::new(attestor));
+        }
+    }
+    Arc::new(ways)
+}
+
+/// The chain, storage and contract config every container this attestor
+/// creates carries, from the attestor's settings and not the owner's
+/// payload.
+pub fn container_env(cfg: &crate::Config) -> Vec<(String, String)> {
+    vec![
+        ("CHAIN_RPC_URL".into(), cfg.chain_rpc.clone()),
+        ("INDEXER_URL".into(), cfg.storage_indexer.clone()),
+        (
+            "AGENTIC_ID_ADDR".into(),
+            format!("{:#x}", cfg.agentic_id_addr),
+        ),
+        (
+            "VERIFIED_FEEDBACK_ADDR".into(),
+            cfg.verified_feedback_addr
+                .map(|a| format!("{a:#x}"))
+                .unwrap_or_default(),
+        ),
+    ]
+}
+
 #[async_trait]
 impl SandboxClient for SandboxWays {
     async fn attestor_tls_statement(
@@ -2115,6 +2179,115 @@ mod route_tests {
             .unwrap()
             .unwrap();
         assert_eq!(identity.provider, DEPOSIT);
+    }
+
+    fn router_cfg(broker: Option<crate::config::SandboxBroker>) -> crate::Config {
+        crate::Config {
+            chain_rpc: "http://rpc.test".into(),
+            chain_id: 1,
+            agentic_id_addr: "0x00000000000000000000000000000000000000a9"
+                .parse()
+                .unwrap(),
+            canonical_addr: Address::ZERO,
+            tapp_registry_addr: Address::ZERO,
+            storage_indexer: "http://indexer.test".into(),
+            sandbox_endpoint: "http://localhost:0".into(),
+            mock_sandbox: true,
+            attestor_public_url: "https://attestor.test".into(),
+            db_url: String::new(),
+            bind: "0.0.0.0:0".into(),
+            job_retention_seconds: 3600,
+            mock_tee: true,
+            mock_app_private_key: None,
+            mock_app_eth_address: None,
+            mock_kms: true,
+            mock_app_secret: None,
+            mock_storage: true,
+            tapp_ip: "127.0.0.1".into(),
+            tapp_port: 0,
+            app_id: None,
+            kms_app_id: None,
+            sandbox_app_id: None,
+            sandbox_provider_addr: Some(DEPOSIT),
+            sandbox_serving_addr: None,
+            sandbox_broker: broker,
+            reputation_registry_addr: None,
+            verified_feedback_addr: None,
+            feedback_batcher_addr: None,
+            clone_gate_addr: None,
+            standard_clone_authorizer_addr: None,
+            tee_data_verifier_addr: None,
+            console_enabled: false,
+            console_origins: vec![],
+            secret_env_enabled: false,
+            cli_latest: String::new(),
+            cli_notes: String::new(),
+            releases_file: String::new(),
+            sandbox_snapshot: "hashed-snapshot".into(),
+            sandbox_public_ports: vec![8080],
+            frameworks: vec![],
+            tapp_socket: None,
+            chain_priority_fee_gwei: 2,
+            chain_max_fee_gwei: 10,
+            indexer_start_block: None,
+            oss_key_prefix: "test".into(),
+            sandbox_proxy_addr: "h.local:80".into(),
+            agent_serve_port: 8080,
+            agent_serve_path: "/hello".into(),
+            agent_dashboard_port: 8080,
+            agent_dashboard_path: "/dashboard".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_router_is_built_the_same_way_with_and_without_a_broker() {
+        let broker = crate::config::SandboxBroker {
+            app_id: BROKER_APP.into(),
+            url: "https://broker.test".into(),
+            image_hashes: std::collections::BTreeMap::from([(
+                "hashed-snapshot".to_string(),
+                format!("sha256:{}", "a".repeat(64)),
+            )]),
+        };
+        let ways = build_router(
+            &router_cfg(Some(broker)),
+            Deposit::up(),
+            Arc::new(crate::crypto::RealCrypto::new_for_test([0; 32])),
+            None,
+            Some(account_way(MockBroker::new(), MockProviders::new())),
+            crate::broker::in_memory_placements(),
+            InMemorySpentEnvelopes::new(),
+            InMemoryCreateNotes::new(),
+        );
+        assert!(ways.account().is_some());
+        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let placed = ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap();
+        assert_eq!(placed.id, "placed-1");
+        assert_eq!(
+            ways.placement("placed-1").await.unwrap().unwrap().payer,
+            owner()
+        );
+
+        let ways = build_router(
+            &router_cfg(None),
+            Deposit::up(),
+            Arc::new(crate::crypto::RealCrypto::new_for_test([0; 32])),
+            None,
+            None,
+            crate::broker::in_memory_placements(),
+            InMemorySpentEnvelopes::new(),
+            InMemoryCreateNotes::new(),
+        );
+        assert!(ways.account().is_none());
+        let envelope = create_envelope_for(None, "n");
+        let placed = ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap();
+        assert_eq!(placed.id, "deposit-1");
     }
 
     #[tokio::test]

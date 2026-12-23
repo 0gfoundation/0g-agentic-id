@@ -276,8 +276,10 @@ mod tests {
         ConfigurableSandbox, InMemoryDeploymentRepo, InMemoryEventBus, InMemoryIdempotencyStore,
         InMemoryJobQueue, MockChain, MockSandbox,
     };
+    use attestor_shared::{
+        derive_phase, Config, Deployment, DeploymentRepo, SandboxEnvelope, SandboxInfo, SealId,
+    };
     use std::sync::atomic::Ordering;
-    use attestor_shared::{derive_phase, Config, Deployment, DeploymentRepo, SandboxEnvelope, SandboxInfo, SealId};
     use std::sync::Arc;
 
     fn test_config() -> Config {
@@ -404,7 +406,8 @@ mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings,
@@ -812,10 +815,11 @@ mod tests {
                     at: Utc::now(),
                 };
             }
-            self.repo.status_bindings.lock().unwrap().insert(
-                B256::from_slice(&SEAL),
-                binding_hash(&new_status_token()),
-            );
+            self.repo
+                .status_bindings
+                .lock()
+                .unwrap()
+                .insert(B256::from_slice(&SEAL), binding_hash(&new_status_token()));
             self.inner.stop_as_app(_seal_id, _sandbox_id).await
         }
     }
@@ -851,10 +855,12 @@ mod tests {
             "the old boot's detail is not the new boot's warning"
         );
         assert!(
-            !events.events.lock().unwrap().iter().any(|e| matches!(
-                e,
-                WsEvent::ContainerWarning { .. }
-            )),
+            !events
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, WsEvent::ContainerWarning { .. })),
             "{:?}",
             events.events.lock().unwrap()
         );
@@ -875,8 +881,15 @@ mod tests {
         let _ = handle(State(s.state.clone()), Json(first))
             .await
             .expect("the first error report is accepted");
-        assert_eq!(sandbox.app_stop_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        sandbox.app_stop_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            sandbox
+                .app_stop_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        sandbox
+            .app_stop_fails
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let second = signed_report(
             &s,
             ContainerReportStatus::Error,
@@ -886,7 +899,9 @@ mod tests {
             .await
             .expect("the repeated report is accepted");
         assert_eq!(
-            sandbox.app_stop_calls.load(std::sync::atomic::Ordering::SeqCst),
+            sandbox
+                .app_stop_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
             1,
             "a Stopped row does not stop its sandbox again"
         );
@@ -912,7 +927,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_error_report_stops_the_sandbox_then_records_stopped() {        let sandbox = Arc::new(ConfigurableSandbox::new());
+    async fn an_error_report_stops_the_sandbox_then_records_stopped() {
+        let sandbox = Arc::new(ConfigurableSandbox::new());
         let (s, events) = with_sandbox(
             make_setup(None, None, 0, 1, StageStatus::Confirmed { at: Utc::now() }),
             sandbox.clone(),
@@ -972,10 +988,9 @@ mod tests {
             e,
             WsEvent::ContainerWarning { reason, .. } if reason == "bootstrap failed"
         )));
-        assert!(!published.iter().any(|e| matches!(
-            e,
-            WsEvent::ContainerFailed { .. }
-        )));
+        assert!(!published
+            .iter()
+            .any(|e| matches!(e, WsEvent::ContainerFailed { .. })));
     }
 
     #[tokio::test]
@@ -1048,7 +1063,10 @@ mod tests {
         }
     }
 
-    fn with_sandbox(mut s: Setup, sandbox: Arc<ConfigurableSandbox>) -> (Setup, Arc<InMemoryEventBus>) {
+    fn with_sandbox(
+        mut s: Setup,
+        sandbox: Arc<ConfigurableSandbox>,
+    ) -> (Setup, Arc<InMemoryEventBus>) {
         let mut state = s.state.clone();
         let events = Arc::new(InMemoryEventBus::new());
         state.sandbox = sandbox;
@@ -1312,6 +1330,11 @@ mod tests {
             credentials: s.state.credentials.clone(),
             runtime_creates: attestor_shared::runtime_creates::in_memory(),
             placements: attestor_shared::broker::in_memory_placements(),
+            ways: std::sync::Arc::new(attestor_shared::sandbox_ways::SandboxWays::deposit_only(
+                sandbox.clone(),
+            )),
+            notes: attestor_shared::placements::InMemoryCreateNotes::new(),
+            placement_queries: attestor_shared::placements::PlacementsMirror::new(),
         };
         // The owner's stop and start name the row's sandbox.
         let canonical = json!({
@@ -1332,7 +1355,7 @@ mod tests {
             JobPayload::SandboxStop {
                 seal_id: s.seal_id,
                 sandbox_envelope: envelope.clone(),
-            delegation: None,
+                delegation: None,
             },
         )
         .await
@@ -1355,7 +1378,7 @@ mod tests {
             JobPayload::SandboxStart {
                 seal_id: s.seal_id,
                 sandbox_envelope: envelope,
-            delegation: None,
+                delegation: None,
             },
         )
         .await

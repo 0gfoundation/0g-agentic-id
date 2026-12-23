@@ -1,4 +1,3 @@
-
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use attestor_shared::SandboxEnvelope;
@@ -61,7 +60,9 @@ async fn discovered_provider(state: &AppState) -> ApiResult<Option<alloy::primit
         .unwrap_or(state.cfg.sandbox_provider_addr))
 }
 
-fn canonical_of(envelope: &SandboxEnvelope) -> ApiResult<attestor_shared::sandbox::CanonicalSignedMessage> {
+fn canonical_of(
+    envelope: &SandboxEnvelope,
+) -> ApiResult<attestor_shared::sandbox::CanonicalSignedMessage> {
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(envelope.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
@@ -88,9 +89,7 @@ fn provider_matches(
         }
         None => {
             if canonical.provider.as_deref().is_none_or(str::is_empty) {
-                return Err(ApiError::bad_request(
-                    "envelope provider must be non-empty",
-                ));
+                return Err(ApiError::bad_request("envelope provider must be non-empty"));
             }
         }
     }
@@ -132,9 +131,10 @@ pub(crate) async fn grant(
     let provider = discovered_provider(&state).await?;
     let canonical = canonical_of(&req.sandbox_envelope)?;
     refuse_legacy_action(&canonical.action)?;
-    let body = req.body.as_deref().ok_or_else(|| {
-        ApiError::bad_request("a grant carries the body the owner signed")
-    })?;
+    let body = req
+        .body
+        .as_deref()
+        .ok_or_else(|| ApiError::bad_request("a grant carries the body the owner signed"))?;
     if canonical.action != "POST:/api/grants" {
         return Err(ApiError::bad_request(format!(
             "envelope action must be \"POST:/api/grants\", got {:?}",
@@ -326,13 +326,10 @@ mod tests {
     #[tokio::test]
     async fn lookup_without_app_identity_is_503() {
         let state = make_state(Arc::new(ConfigurableSandbox::new()), None);
-        let err = lookup(
-            State(state),
-            Query(query(owner_of(&OWNER_PRIV))),
-        )
-        .await
-        .err()
-        .expect("no app identity");
+        let err = lookup(State(state), Query(query(owner_of(&OWNER_PRIV))))
+            .await
+            .err()
+            .expect("no app identity");
         assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(err.message.contains("no app identity"), "{}", err.message);
     }
@@ -350,15 +347,24 @@ mod tests {
         let state = make_state(sandbox, Some(format!("{grantee:#x}")));
         let body = lookup(State(state), Query(query(owner))).await.unwrap().0;
         assert_eq!(body["grantee"], serde_json::json!(format!("{grantee:#x}")));
-        assert_eq!(body["grant"]["actions"], serde_json::json!(["start", "stop"]));
-        assert_eq!(body["grant"]["grantee"], serde_json::json!(format!("{grantee:#x}")));
+        assert_eq!(
+            body["grant"]["actions"],
+            serde_json::json!(["start", "stop"])
+        );
+        assert_eq!(
+            body["grant"]["grantee"],
+            serde_json::json!(format!("{grantee:#x}"))
+        );
     }
 
     #[tokio::test]
     async fn lookup_without_a_grant_answers_null() {
         let owner = owner_of(&OWNER_PRIV);
         let grantee = admin_address();
-        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let state = make_state(
+            Arc::new(ConfigurableSandbox::new()),
+            Some(format!("{grantee:#x}")),
+        );
         let body = lookup(State(state), Query(query(owner))).await.unwrap().0;
         assert_eq!(body["grant"], serde_json::Value::Null);
     }
@@ -403,14 +409,15 @@ mod tests {
     async fn an_array_envelope_is_refused_as_malformed_record() {
         for method in ["POST", "DELETE"] {
             let grantee = admin_address();
-            let state =
-                make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+            let state = make_state(
+                Arc::new(ConfigurableSandbox::new()),
+                Some(format!("{grantee:#x}")),
+            );
             let env = raw_envelope(
                 &OWNER_PRIV,
                 r#"["POST:/api/grants",null,null,2000000000,"n1",null,null,0]"#,
             );
-            let out =
-                relay_json(state, method, Some(request_json(env, None))).await;
+            let out = relay_json(state, method, Some(request_json(env, None))).await;
             assert_eq!(out["error"]["code"], "malformed_record", "{method}: {out}");
         }
     }
@@ -418,60 +425,107 @@ mod tests {
     #[tokio::test]
     async fn a_grant_for_another_resource_is_400() {
         let grantee = admin_address();
-        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let state = make_state(
+            Arc::new(ConfigurableSandbox::new()),
+            Some(format!("{grantee:#x}")),
+        );
         let other = owner_of(&OWNER_PRIV);
-        let env = envelope("grant", &format!("{other:#x}"), Some(format!("{PROVIDER:#x}")));
-        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
-            .await
-            .err()
-            .expect("resource_id must be the grantee");
+        let env = envelope(
+            "grant",
+            &format!("{other:#x}"),
+            Some(format!("{PROVIDER:#x}")),
+        );
+        let err = grant(
+            State(state),
+            Json(GrantRequest {
+                sandbox_envelope: env,
+                body: None,
+            }),
+        )
+        .await
+        .err()
+        .expect("resource_id must be the grantee");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn a_grant_with_an_unexpected_action_is_400() {
         let grantee = admin_address();
-        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
-        let env = envelope("start", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
-        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
-            .await
-            .err()
-            .expect("action must be grant");
+        let state = make_state(
+            Arc::new(ConfigurableSandbox::new()),
+            Some(format!("{grantee:#x}")),
+        );
+        let env = envelope(
+            "start",
+            &format!("{grantee:#x}"),
+            Some(format!("{PROVIDER:#x}")),
+        );
+        let err = grant(
+            State(state),
+            Json(GrantRequest {
+                sandbox_envelope: env,
+                body: None,
+            }),
+        )
+        .await
+        .err()
+        .expect("action must be grant");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn a_grant_without_a_provider_binding_is_400() {
         let grantee = admin_address();
-        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let state = make_state(
+            Arc::new(ConfigurableSandbox::new()),
+            Some(format!("{grantee:#x}")),
+        );
         let env = envelope("grant", &format!("{grantee:#x}"), None);
-        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
-            .await
-            .err()
-            .expect("the provider must be bound");
+        let err = grant(
+            State(state),
+            Json(GrantRequest {
+                sandbox_envelope: env,
+                body: None,
+            }),
+        )
+        .await
+        .err()
+        .expect("the provider must be bound");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn a_grant_for_another_provider_is_400() {
         let grantee = admin_address();
-        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let state = make_state(
+            Arc::new(ConfigurableSandbox::new()),
+            Some(format!("{grantee:#x}")),
+        );
         let env = envelope(
             "grant",
             &format!("{grantee:#x}"),
             Some(format!("{:#x}", Address::repeat_byte(0x44))),
         );
-        let err = grant(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
-            .await
-            .err()
-            .expect("the discovered provider must be named");
+        let err = grant(
+            State(state),
+            Json(GrantRequest {
+                sandbox_envelope: env,
+                body: None,
+            }),
+        )
+        .await
+        .err()
+        .expect("the discovered provider must be named");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn a_grant_with_a_bad_signature_is_401() {
         let grantee = admin_address();
-        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let state = make_state(
+            Arc::new(ConfigurableSandbox::new()),
+            Some(format!("{grantee:#x}")),
+        );
         let body = bound_body();
         let message = bound_message(
             "POST:/api/grants",
@@ -525,12 +579,25 @@ mod tests {
     #[tokio::test]
     async fn a_revoke_with_an_unexpected_action_is_400() {
         let grantee = admin_address();
-        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
-        let env = envelope("grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
-        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
-            .await
-            .err()
-            .expect("action must be revoke-grant");
+        let state = make_state(
+            Arc::new(ConfigurableSandbox::new()),
+            Some(format!("{grantee:#x}")),
+        );
+        let env = envelope(
+            "grant",
+            &format!("{grantee:#x}"),
+            Some(format!("{PROVIDER:#x}")),
+        );
+        let err = revoke(
+            State(state),
+            Json(GrantRequest {
+                sandbox_envelope: env,
+                body: None,
+            }),
+        )
+        .await
+        .err()
+        .expect("action must be revoke-grant");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
@@ -538,31 +605,56 @@ mod tests {
     async fn a_revoke_for_another_resource_is_400() {
         let grantee = admin_address();
         let other = owner_of(&OWNER_PRIV);
-        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
-        let env = envelope("revoke-grant", &format!("{other:#x}"), Some(format!("{PROVIDER:#x}")));
-        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
-            .await
-            .err()
-            .expect("resource_id must be the grantee");
+        let state = make_state(
+            Arc::new(ConfigurableSandbox::new()),
+            Some(format!("{grantee:#x}")),
+        );
+        let env = envelope(
+            "revoke-grant",
+            &format!("{other:#x}"),
+            Some(format!("{PROVIDER:#x}")),
+        );
+        let err = revoke(
+            State(state),
+            Json(GrantRequest {
+                sandbox_envelope: env,
+                body: None,
+            }),
+        )
+        .await
+        .err()
+        .expect("resource_id must be the grantee");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn a_revoke_without_a_provider_binding_is_400() {
         let grantee = admin_address();
-        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let state = make_state(
+            Arc::new(ConfigurableSandbox::new()),
+            Some(format!("{grantee:#x}")),
+        );
         let env = envelope("revoke-grant", &format!("{grantee:#x}"), None);
-        let err = revoke(State(state), Json(GrantRequest { sandbox_envelope: env, body: None }))
-            .await
-            .err()
-            .expect("the provider must be bound");
+        let err = revoke(
+            State(state),
+            Json(GrantRequest {
+                sandbox_envelope: env,
+                body: None,
+            }),
+        )
+        .await
+        .err()
+        .expect("the provider must be bound");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn a_revoke_with_a_bad_signature_is_401() {
         let grantee = admin_address();
-        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
+        let state = make_state(
+            Arc::new(ConfigurableSandbox::new()),
+            Some(format!("{grantee:#x}")),
+        );
         let message = bound_message(
             &format!("DELETE:/api/grants/{grantee:#x}"),
             &format!("{grantee:#x}"),
@@ -588,7 +680,8 @@ mod tests {
 
     fn raw_envelope(priv_bytes: &[u8; 32], message: &str) -> SandboxEnvelope {
         use alloy::signers::{local::PrivateKeySigner, SignerSync as _};
-        let signer = PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(*priv_bytes)).unwrap();
+        let signer =
+            PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(*priv_bytes)).unwrap();
         let digest = attestor_shared::sandbox::eip191_digest(message.as_bytes());
         let sig: Vec<u8> = signer
             .sign_hash_sync(&alloy::primitives::B256::from(digest))
@@ -618,11 +711,7 @@ mod tests {
         br#"{\"actions\":[\"start\",\"stop\"],\"valid_until\":0}"#.to_vec()
     }
 
-    async fn relay(
-        state: AppState,
-        method: &str,
-        body: Option<Vec<u8>>,
-    ) -> axum::http::StatusCode {
+    async fn relay(state: AppState, method: &str, body: Option<Vec<u8>>) -> axum::http::StatusCode {
         use tower::util::ServiceExt as _;
         let request = axum::http::Request::builder()
             .method(method)
@@ -637,11 +726,7 @@ mod tests {
         response.status()
     }
 
-    async fn relay_json(
-        state: AppState,
-        method: &str,
-        body: Option<Vec<u8>>,
-    ) -> serde_json::Value {
+    async fn relay_json(state: AppState, method: &str, body: Option<Vec<u8>>) -> serde_json::Value {
         use tower::util::ServiceExt as _;
         let request = axum::http::Request::builder()
             .method(method)
@@ -664,7 +749,10 @@ mod tests {
         let mut obj = serde_json::Map::new();
         obj.insert("sandbox_envelope".into(), envelope.take());
         if let Some(body) = body {
-            obj.insert("body".into(), serde_json::Value::String(String::from_utf8(body.to_vec()).unwrap()));
+            obj.insert(
+                "body".into(),
+                serde_json::Value::String(String::from_utf8(body.to_vec()).unwrap()),
+            );
         }
         serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap()
     }
@@ -679,7 +767,10 @@ mod tests {
         let message = bound_message(
             "POST:/api/grants",
             &format!("{grantee:#x}"),
-            &format!("0x{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body))),
+            &format!(
+                "0x{}",
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&body))
+            ),
             &format!("{PROVIDER:#x}"),
         );
         let env = raw_envelope(&OWNER_PRIV, &message);
@@ -687,7 +778,9 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(double.relayed_grants.lock().unwrap().len(), 1);
         assert_eq!(
-            double.relayed_grants.lock().unwrap()[0].0.signed_message_b64,
+            double.relayed_grants.lock().unwrap()[0]
+                .0
+                .signed_message_b64,
             env.signed_message_b64
         );
     }
@@ -712,8 +805,7 @@ mod tests {
                 &format!("{PROVIDER:#x}"),
             );
             let env = raw_envelope(&OWNER_PRIV, &message);
-            let status =
-                relay(state, "POST", Some(request_json(env, Some(&grant_body())))).await;
+            let status = relay(state, "POST", Some(request_json(env, Some(&grant_body())))).await;
             assert_eq!(status, StatusCode::CREATED, "{hash}");
             assert_eq!(double.relayed_grants.lock().unwrap().len(), 1, "{hash}");
         }
@@ -743,7 +835,10 @@ mod tests {
         let message = bound_message(
             "POST:/api/grants",
             &format!("{grantee:#x}"),
-            &format!("0x{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"other bytes"))),
+            &format!(
+                "0x{}",
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"other bytes"))
+            ),
             &format!("{PROVIDER:#x}"),
         );
         let env = raw_envelope(&OWNER_PRIV, &message);
@@ -764,7 +859,10 @@ mod tests {
         let message = bound_message(
             &format!("DELETE:/api/grants/{grantee:#x}"),
             &format!("{grantee:#x}"),
-            &format!("0x{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b""))),
+            &format!(
+                "0x{}",
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b""))
+            ),
             &format!("{PROVIDER:#x}"),
         );
         let env = raw_envelope(&OWNER_PRIV, &message);
@@ -782,7 +880,10 @@ mod tests {
         let message = bound_message(
             &format!("DELETE:/api/grants/{other:#x}"),
             &format!("{grantee:#x}"),
-            &format!("0x{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b""))),
+            &format!(
+                "0x{}",
+                hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b""))
+            ),
             &format!("{PROVIDER:#x}"),
         );
         let env = raw_envelope(&OWNER_PRIV, &message);
@@ -817,14 +918,32 @@ mod tests {
         );
         let state = AppState {
             cfg: belonging_config,
-            sandbox_grantee: Some(case["resourceId"].as_str().expect("the grantee").to_string()),
+            sandbox_grantee: Some(
+                case["resourceId"]
+                    .as_str()
+                    .expect("the grantee")
+                    .to_string(),
+            ),
             ..make_state(double.clone(), None)
         };
         let envelope = SandboxEnvelope {
-            wallet_address: case["address"].as_str().expect("the signer").parse().unwrap(),
-            signed_message_b64: case["messageB64"].as_str().expect("the signed message").to_string(),
+            wallet_address: case["address"]
+                .as_str()
+                .expect("the signer")
+                .parse()
+                .unwrap(),
+            signed_message_b64: case["messageB64"]
+                .as_str()
+                .expect("the signed message")
+                .to_string(),
             wallet_signature: alloy::primitives::Bytes::from(
-                hex::decode(case["signature"].as_str().expect("the signature").trim_start_matches("0x")).unwrap(),
+                hex::decode(
+                    case["signature"]
+                        .as_str()
+                        .expect("the signature")
+                        .trim_start_matches("0x"),
+                )
+                .unwrap(),
             ),
         };
         assert_eq!(
@@ -850,11 +969,21 @@ mod tests {
     #[tokio::test]
     async fn a_legacy_grant_action_is_refused_with_request_binding_required() {
         let grantee = admin_address();
-        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some(format!("{grantee:#x}")));
-        let env = envelope("grant", &format!("{grantee:#x}"), Some(format!("{PROVIDER:#x}")));
+        let state = make_state(
+            Arc::new(ConfigurableSandbox::new()),
+            Some(format!("{grantee:#x}")),
+        );
+        let env = envelope(
+            "grant",
+            &format!("{grantee:#x}"),
+            Some(format!("{PROVIDER:#x}")),
+        );
         let err = grant(
             State(state),
-            Json(GrantRequest { sandbox_envelope: env, body: None }),
+            Json(GrantRequest {
+                sandbox_envelope: env,
+                body: None,
+            }),
         )
         .await
         .err()
@@ -865,7 +994,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_bad_owner_in_the_query_is_400() {
-        let state = make_state(Arc::new(ConfigurableSandbox::new()), Some("0x77".to_string()));
+        let state = make_state(
+            Arc::new(ConfigurableSandbox::new()),
+            Some("0x77".to_string()),
+        );
         let err = lookup(
             State(state),
             Query(OwnerParams {
@@ -889,7 +1021,10 @@ mod tests {
         assert_eq!(value.created_at, 17);
         assert_eq!(
             value.owner,
-            format!("{:#x}", Address::from_str("0x1111111111111111111111111111111111111111").unwrap())
+            format!(
+                "{:#x}",
+                Address::from_str("0x1111111111111111111111111111111111111111").unwrap()
+            )
         );
     }
 }

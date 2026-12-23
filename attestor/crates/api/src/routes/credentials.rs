@@ -1,17 +1,15 @@
-
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::{Address, B256};
 use attestor_shared::auth::credentials::{
-    parse_notify_message, parse_owner_message, parse_pending_message,
-    validate_document, verify_writeback, Document, Expect, Writeback, CREDENTIALS_DOMAIN,
-    MAX_DOCUMENT_BYTES,
+    parse_notify_message, parse_owner_message, parse_pending_message, validate_document,
+    verify_writeback, Document, Expect, Writeback, CREDENTIALS_DOMAIN, MAX_DOCUMENT_BYTES,
 };
 use attestor_shared::auth::delegation::{route, Permission};
 use attestor_shared::auth::operator::RuntimeAuthorizationError;
-use attestor_shared::crypto::recover_prehash_signer;
 use attestor_shared::auth::settings::settings_digest_hex;
 use attestor_shared::credentials_repo::StoredCredentials;
+use attestor_shared::crypto::recover_prehash_signer;
 use attestor_shared::notify::{expiry_notice, pending_notice, valid_email};
 use attestor_shared::sandbox::eip191_digest;
 use attestor_shared::{Deployment, SealId};
@@ -132,16 +130,9 @@ pub async fn handle_get(
     Ok(Json(out))
 }
 
-fn set_signer(
-    doc: &Document,
-    chain_id: u64,
-    contract: Address,
-) -> anyhow::Result<Address> {
+fn set_signer(doc: &Document, chain_id: u64, contract: Address) -> anyhow::Result<Address> {
     let digest = doc.set.signing_hash(chain_id, contract)?;
-    let raw = doc
-        .signature
-        .strip_prefix("0x")
-        .unwrap_or(&doc.signature);
+    let raw = doc.signature.strip_prefix("0x").unwrap_or(&doc.signature);
     let bytes = hex::decode(raw)?;
     Ok(recover_prehash_signer(&digest.0, &bytes)?)
 }
@@ -294,13 +285,8 @@ pub async fn handle_writeback(
     Json(req): Json<WritebackRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let d = load(&state, req.seal_id).await?;
-    verify_writeback(
-        req.seal_id,
-        &req.name,
-        &req.writeback,
-        d.agent_seal_addr,
-    )
-    .map_err(|e| ApiError::unauthorized(e.to_string()))?;
+    verify_writeback(req.seal_id, &req.name, &req.writeback, d.agent_seal_addr)
+        .map_err(|e| ApiError::unauthorized(e.to_string()))?;
     // A retained agentSeal signature and boot ID do not extend an operator's
     // authority after grant expiry, revocation or NFT ownership changes.
     // Owner-managed legacy boots keep their existing authorization path.
@@ -695,7 +681,8 @@ pub(crate) mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -1053,17 +1040,45 @@ pub(crate) mod tests {
             "issued_at": Utc::now().timestamp() - 60,
         });
         let bytes = serde_json::to_vec(&canonical).unwrap();
-        let signature: Vec<u8> = s.owner.sign_hash_sync(&B256::from(eip191_digest(&bytes))).unwrap().into();
-        s.state.deployments.compare_and_swap_operator(s.seal_id, 0, OperatorGrant {
-            version: 1, owner: s.owner.address(), signed_message_b64: b64e(&bytes), signature: signature.into(),
-            checkpoint_acceptance: None,
-        }).await.unwrap().unwrap();
-        let generation = s.state.deployments.prepare_operator_boot(
-            s.seal_id, Some([9; 32]), s.owner.address(), operator, 1,
-        ).await.unwrap().unwrap();
-        assert!(s.state.deployments.bind_runtime_sandbox(
-            s.seal_id, "operator-runtime".into(), generation, Some(vec![2; 33]),
-        ).await.unwrap());
+        let signature: Vec<u8> = s
+            .owner
+            .sign_hash_sync(&B256::from(eip191_digest(&bytes)))
+            .unwrap()
+            .into();
+        s.state
+            .deployments
+            .compare_and_swap_operator(
+                s.seal_id,
+                0,
+                OperatorGrant {
+                    version: 1,
+                    owner: s.owner.address(),
+                    signed_message_b64: b64e(&bytes),
+                    signature: signature.into(),
+                    checkpoint_acceptance: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let generation = s
+            .state
+            .deployments
+            .prepare_operator_boot(s.seal_id, Some([9; 32]), s.owner.address(), operator, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(s
+            .state
+            .deployments
+            .bind_runtime_sandbox(
+                s.seal_id,
+                "operator-runtime".into(),
+                generation,
+                Some(vec![2; 33]),
+            )
+            .await
+            .unwrap());
         let boot = B256::repeat_byte(0x42);
         s.creds.set_boot_id(s.seal_id, boot);
         (s, format!("{boot:#x}"))
@@ -1072,17 +1087,32 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn active_operator_boot_may_writeback_owner_allowed_credentials() {
         let (s, boot) = delegated_writeback_setup(0).await;
-        handle_writeback(State(s.state.clone()), Json(writeback(&s, &s.agent_seal, &boot)))
+        handle_writeback(
+            State(s.state.clone()),
+            Json(writeback(&s, &s.agent_seal, &boot)),
+        )
+        .await
+        .unwrap();
+        assert!(s
+            .creds
+            .get(s.seal_id)
             .await
-            .unwrap();
-        assert!(s.creds.get(s.seal_id).await.unwrap().unwrap().writebacks.get("gcp").is_some());
+            .unwrap()
+            .unwrap()
+            .writebacks
+            .get("gcp")
+            .is_some());
     }
 
     #[tokio::test]
     async fn delegated_writeback_rejects_expired_revoked_or_transferred_authority() {
         use attestor_shared::auth::operator::OperatorGrant;
         for cause in ["expired", "revoked", "transferred"] {
-            let expiry = if cause == "expired" { Utc::now().timestamp() - 1 } else { 0 };
+            let expiry = if cause == "expired" {
+                Utc::now().timestamp() - 1
+            } else {
+                0
+            };
             let (s, boot) = delegated_writeback_setup(expiry).await;
             if cause == "transferred" {
                 s.chain.set_owner_of(PrivateKeySigner::random().address());
@@ -1094,17 +1124,48 @@ pub(crate) mod tests {
                     "allow_recreate": false, "expires_at": 0, "issued_at": Utc::now().timestamp(),
                 });
                 let bytes = serde_json::to_vec(&canonical).unwrap();
-                let signature: Vec<u8> = s.owner.sign_hash_sync(&B256::from(eip191_digest(&bytes))).unwrap().into();
-                s.state.deployments.compare_and_swap_operator(s.seal_id, 1, OperatorGrant {
-                    version: 2, owner: s.owner.address(), signed_message_b64: b64e(&bytes), signature: signature.into(),
-                    checkpoint_acceptance: None,
-                }).await.unwrap().unwrap();
+                let signature: Vec<u8> = s
+                    .owner
+                    .sign_hash_sync(&B256::from(eip191_digest(&bytes)))
+                    .unwrap()
+                    .into();
+                s.state
+                    .deployments
+                    .compare_and_swap_operator(
+                        s.seal_id,
+                        1,
+                        OperatorGrant {
+                            version: 2,
+                            owner: s.owner.address(),
+                            signed_message_b64: b64e(&bytes),
+                            signature: signature.into(),
+                            checkpoint_acceptance: None,
+                        },
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
             }
-            let error = handle_writeback(State(s.state.clone()), Json(writeback(&s, &s.agent_seal, &boot)))
+            let error = handle_writeback(
+                State(s.state.clone()),
+                Json(writeback(&s, &s.agent_seal, &boot)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error.status,
+                StatusCode::FORBIDDEN,
+                "writeback accepted after {cause}"
+            );
+            assert!(s
+                .creds
+                .get(s.seal_id)
                 .await
-                .unwrap_err();
-            assert_eq!(error.status, StatusCode::FORBIDDEN, "writeback accepted after {cause}");
-            assert!(s.creds.get(s.seal_id).await.unwrap().unwrap().writebacks.get("gcp").is_none());
+                .unwrap()
+                .unwrap()
+                .writebacks
+                .get("gcp")
+                .is_none());
         }
     }
 
@@ -1267,12 +1328,12 @@ pub(crate) mod tests {
 mod record_tests {
     use super::tests::{document, headers, setup, write};
     use super::*;
-    use attestor_shared::auth::credentials::{notify_message, owner_message, pending_message};
-    use attestor_shared::credentials_repo::CredentialRepo as _;
     use alloy::primitives::B256;
     use alloy::signers::local::PrivateKeySigner;
     use alloy::signers::SignerSync;
+    use attestor_shared::auth::credentials::{notify_message, owner_message, pending_message};
     use attestor_shared::auth::delegation::{DelegationWire, KIND_SESSION, SESSION_PRESET};
+    use attestor_shared::credentials_repo::CredentialRepo as _;
 
     fn with_record(
         signer: &PrivateKeySigner,
@@ -1310,7 +1371,11 @@ mod record_tests {
             kind: kind.into(),
             agents: vec![],
             permissions: permissions.into_iter().map(str::to_string).collect(),
-            expires_at: if kind == KIND_SESSION { now + 86_400 } else { 0 },
+            expires_at: if kind == KIND_SESSION {
+                now + 86_400
+            } else {
+                0
+            },
             issued_at: now,
             id: B256::repeat_byte(0x6b),
         }
@@ -1336,7 +1401,13 @@ mod record_tests {
             .await
             .unwrap();
         assert_eq!(status, StatusCode::OK);
-        let msg = owner_message(CREDENTIALS_DOMAIN, s.seal_id, Utc::now().timestamp(), 0, None);
+        let msg = owner_message(
+            CREDENTIALS_DOMAIN,
+            s.seal_id,
+            Utc::now().timestamp(),
+            0,
+            None,
+        );
         let out = handle_get(
             State(s.state.clone()),
             with_record(&holder, &msg, &rec, &s.owner),
@@ -1362,7 +1433,13 @@ mod record_tests {
         let holder = PrivateKeySigner::random();
         let mut rec = record(&s.owner, &holder, "operator", vec!["credentials"]);
         rec.agents = vec![format!("{:#x}", s.seal_id)];
-        let msg = owner_message(CREDENTIALS_DOMAIN, s.seal_id, Utc::now().timestamp(), 0, None);
+        let msg = owner_message(
+            CREDENTIALS_DOMAIN,
+            s.seal_id,
+            Utc::now().timestamp(),
+            0,
+            None,
+        );
         let err = handle_get(
             State(s.state.clone()),
             with_record(&holder, &msg, &rec, &s.owner),
@@ -1372,7 +1449,11 @@ mod record_tests {
         .err()
         .expect("an operator record never cites credentials");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-        assert!(err.message.contains("outside_operator_set"), "{}", err.message);
+        assert!(
+            err.message.contains("outside_operator_set"),
+            "{}",
+            err.message
+        );
     }
 
     #[tokio::test]
@@ -1397,7 +1478,6 @@ mod record_tests {
         assert_eq!(out.0[0]["pending"], 2);
     }
 
-
     #[tokio::test]
     async fn under_a_record_the_pending_answer_lists_only_seals_with_pending_rows() {
         let s = setup();
@@ -1406,7 +1486,10 @@ mod record_tests {
         let pending_seal = B256::from_slice(&[0xaa; 32]);
         for (seal, agent_seal_addr) in [
             (pending_seal, alloy::primitives::Address::repeat_byte(1)),
-            (B256::repeat_byte(0x99), alloy::primitives::Address::repeat_byte(2)),
+            (
+                B256::repeat_byte(0x99),
+                alloy::primitives::Address::repeat_byte(2),
+            ),
         ] {
             repo.seed(Deployment {
                 seal_id: seal,
@@ -1428,7 +1511,8 @@ mod record_tests {
                 provision_deadline: None,
                 provision_timeout_reason: None,
                 start_seen_at: None,
-                last_provision_error: None, last_provision_refusal: None,
+                last_provision_error: None,
+                last_provision_refusal: None,
                 last_provision_error_at: None,
                 container_status: None,
                 settings: None,
@@ -1454,12 +1538,9 @@ mod record_tests {
             SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
         );
         let msg = pending_message(s.owner.address(), Utc::now().timestamp());
-        let out = handle_pending(
-            State(state),
-            with_record(&holder, &msg, &rec, &s.owner),
-        )
-        .await
-        .expect("the record reads the pending counts");
+        let out = handle_pending(State(state), with_record(&holder, &msg, &rec, &s.owner))
+            .await
+            .expect("the record reads the pending counts");
         let rows = out.0.as_array().unwrap();
         assert_eq!(rows.len(), 1, "only the seal with pending rows answers");
         assert_eq!(rows[0]["seal_id"], serde_json::json!(pending_seal));
@@ -1559,9 +1640,12 @@ mod record_tests {
             SESSION_PRESET.iter().map(|p| p.as_str()).collect(),
         );
         let msg = pending_message(s.owner.address(), Utc::now().timestamp());
-        let out = handle_pending(State(s.state.clone()), with_record(&s.owner, &msg, &rec, &s.owner))
-            .await
-            .expect("the owner's own signature ignores the record headers");
+        let out = handle_pending(
+            State(s.state.clone()),
+            with_record(&s.owner, &msg, &rec, &s.owner),
+        )
+        .await
+        .expect("the owner's own signature ignores the record headers");
         assert_eq!(out.0[0]["pending"], 3);
     }
 
@@ -1634,10 +1718,7 @@ mod record_tests {
         );
         let msg = pending_message(s.owner.address(), Utc::now().timestamp());
         let mut headers = with_record(&holder, &msg, &rec, &s.owner);
-        headers.insert(
-            "X-Delegation-Signature",
-            "not-hex".parse().unwrap(),
-        );
+        headers.insert("X-Delegation-Signature", "not-hex".parse().unwrap());
         let err = handle_pending(State(s.state.clone()), headers)
             .await
             .err()
@@ -1672,7 +1753,11 @@ mod record_tests {
             .expect("POST /credentials/notify is the owner's own signature");
             assert_eq!(err.status, StatusCode::UNAUTHORIZED);
             assert!(
-                s.creds.notify_address(s.owner.address()).await.unwrap().is_none(),
+                s.creds
+                    .notify_address(s.owner.address())
+                    .await
+                    .unwrap()
+                    .is_none(),
                 "nothing was stored"
             );
         }
@@ -1790,14 +1875,13 @@ mod record_tests {
         .expect("a record past the cap cannot act");
         assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(err.code, "too_many_records");
-        assert!(
-            s.state
-                .delegations
-                .get(one_too_many.owner, one_too_many.id)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(s
+            .state
+            .delegations
+            .get(one_too_many.owner, one_too_many.id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -1904,8 +1988,8 @@ mod record_tests {
     }
 
     #[tokio::test]
-    async fn a_session_record_of_an_owner_without_deployments_reads_the_notify_address_without_storing()
-    {
+    async fn a_session_record_of_an_owner_without_deployments_reads_the_notify_address_without_storing(
+    ) {
         let s = setup();
         let ownerless = PrivateKeySigner::random();
         let holder = PrivateKeySigner::random();
@@ -2138,7 +2222,8 @@ mod record_tests {
         .expect("a record of another owner does not read this owner's pending counts");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert!(
-            err.message.contains("the record's owner is not the queried owner"),
+            err.message
+                .contains("the record's owner is not the queried owner"),
             "{}",
             err.message
         );

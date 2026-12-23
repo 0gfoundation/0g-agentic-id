@@ -347,7 +347,10 @@ mod cors_tests {
                 Request::options("/sandbox-grant")
                     .header("Origin", "https://console.example")
                     .header("Access-Control-Request-Method", "DELETE")
-                    .header("Access-Control-Request-Headers", "content-type,x-agentic-client")
+                    .header(
+                        "Access-Control-Request-Headers",
+                        "content-type,x-agentic-client",
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -368,7 +371,10 @@ mod cors_tests {
             .to_str()
             .unwrap()
             .to_string();
-        assert!(headers.split(',').any(|h| h == "x-agentic-client"), "{headers}");
+        assert!(
+            headers.split(',').any(|h| h == "x-agentic-client"),
+            "{headers}"
+        );
     }
 
     #[tokio::test]

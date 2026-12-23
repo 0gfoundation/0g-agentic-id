@@ -1,4 +1,3 @@
-
 use crate::error::{signed_canonical_or, ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::{Address, Bytes};
@@ -530,7 +529,8 @@ mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -649,11 +649,17 @@ mod tests {
     #[tokio::test]
     async fn v062_accepts_an_operator_equal_to_the_owner_or_the_agent_seal_address() {
         let s = setup();
-        let as_owner =
-            handle_set(State(s.state.clone()), Json(request(&s, &OWNER_KEY, &directive(&s, 0, Some(s.owner), false))))
-                .await
-                .unwrap()
-                .0;
+        let as_owner = handle_set(
+            State(s.state.clone()),
+            Json(request(
+                &s,
+                &OWNER_KEY,
+                &directive(&s, 0, Some(s.owner), false),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(as_owner.operator, Some(s.owner));
         let as_seal = handle_set(
             State(s.state.clone()),
@@ -829,10 +835,13 @@ mod tests {
         assert_eq!(summary.operator, Some(s.operator));
         assert_eq!(summary.checkpoint, None);
         assert_eq!(summary.version, 1);
-        let error =
-            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap_err();
+        let error = super::super::start::handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -847,15 +856,23 @@ mod tests {
         appoint(&s, 0, false).await;
         let mut retired = lifecycle(&s, "create", 1);
         retired.framework = Some("openclaw".into());
-        let error = super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(retired))
-            .await
-            .unwrap_err();
+        let error = super::super::start::handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(retired),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::FORBIDDEN);
         let mut request = lifecycle(&s, "create", 1);
         request.framework = Some("0g-harness".into());
-        let (status, _) = super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(request))
-            .await
-            .unwrap();
+        let (status, _) = super::super::start::handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(request),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         let row = s.deployments.get(s.seal_id).await.unwrap().unwrap();
         assert_eq!(row.framework.as_deref(), Some("0g-harness"));
@@ -878,10 +895,13 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(summary.operator, Some(s.operator));
-        let (status, _) =
-            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap();
+        let (status, _) = super::super::start::handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         let error = handle_get(
             State(s.state.clone()),
@@ -1132,10 +1152,13 @@ mod tests {
         .unwrap()
         .0;
         assert_eq!(summary.operator, Some(s.operator));
-        let error =
-            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap_err();
+        let error = super::super::start::handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -1374,10 +1397,13 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
-        let error =
-            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap_err();
+        let error = super::super::start::handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -1398,10 +1424,13 @@ mod tests {
             LifecyclePermission::Recreate
         );
         s.deployments.insert(&deployment).await.unwrap();
-        let error =
-            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap_err();
+        let error = super::super::start::handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -1530,9 +1559,13 @@ mod tests {
         let s = setup();
         appoint(&s, 0, false).await;
         let request = lifecycle(&s, "create", 1);
-        let (status, _) = super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(request))
-            .await
-            .unwrap();
+        let (status, _) = super::super::start::handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(request),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(
             s.deployments.get(s.seal_id).await.unwrap().unwrap().owner,
@@ -1552,17 +1585,24 @@ mod tests {
         let s = setup();
         appoint(&s, 0, false).await;
         let request = lifecycle(&s, "create", 1);
-        let error = super::super::reset::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(request))
-            .await
-            .unwrap_err();
+        let error = super::super::reset::handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(request),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
 
         appoint(&s, 1, true).await;
-        let (status, _) =
-            super::super::reset::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 2)))
-                .await
-                .unwrap();
+        let (status, _) = super::super::reset::handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(lifecycle(&s, "create", 2)),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
@@ -1572,9 +1612,13 @@ mod tests {
         appoint(&s, 0, true).await;
         let mut request = lifecycle(&s, "create", 1);
         request.framework = Some("hermes".into());
-        let error = super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(request))
-            .await
-            .unwrap_err();
+        let error = super::super::start::handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(request),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::FORBIDDEN);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
@@ -1619,9 +1663,13 @@ mod tests {
             let (signed_message_b64, wallet_signature) = signed_value(&OPERATOR_KEY, &message);
             request.sandbox_envelope.signed_message_b64 = signed_message_b64;
             request.sandbox_envelope.wallet_signature = wallet_signature;
-            let error = super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(request))
-                .await
-                .unwrap_err();
+            let error = super::super::start::handle(
+                State(s.state.clone()),
+                axum::http::HeaderMap::new(),
+                Json(request),
+            )
+            .await
+            .unwrap_err();
             assert!(
                 error.status.is_client_error(),
                 "runtime override {field} accepted"
@@ -1636,10 +1684,13 @@ mod tests {
         appoint(&s, 0, false).await;
         let operator = s.operator;
         let chain = enable_payer_checks(&mut s, operator);
-        let (status, _) =
-            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap();
+        let (status, _) = super::super::start::handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(*chain.balance_queries.lock().unwrap(), vec![s.operator]);
         assert!(chain
@@ -1653,10 +1704,13 @@ mod tests {
         appoint(&s, 0, false).await;
         let owner = s.owner;
         let chain = enable_payer_checks(&mut s, owner);
-        let error =
-            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
-                .await
-                .unwrap_err();
+        let error = super::super::start::handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(lifecycle(&s, "create", 1)),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::PAYMENT_REQUIRED);
         assert_eq!(error.code, "insufficient_sandbox_balance");
         assert_eq!(*chain.balance_queries.lock().unwrap(), vec![s.operator]);

@@ -116,10 +116,7 @@ async fn probe(
     let outcome = match info {
         None => Outcome::Failed("the sandbox is gone".to_string()),
         Some(ref i) => {
-            match attestor_shared::sandbox::ProviderView::of(
-                &i.state,
-                i.desired_state.as_deref(),
-            ) {
+            match attestor_shared::sandbox::ProviderView::of(&i.state, i.desired_state.as_deref()) {
                 attestor_shared::sandbox::ProviderView::Draining
                 | attestor_shared::sandbox::ProviderView::Down => {
                     Outcome::Stopped("stopped by the provider".to_string())
@@ -297,11 +294,7 @@ mod tests {
         ) -> anyhow::Result<(u16, String)> {
             unreachable!("probe never relays grants")
         }
-        async fn start_as_app(
-            &self,
-            _seal_id: SealId,
-            _sandbox_id: &str,
-        ) -> anyhow::Result<()> {
+        async fn start_as_app(&self, _seal_id: SealId, _sandbox_id: &str) -> anyhow::Result<()> {
             unreachable!("probe never starts")
         }
         async fn stop_as_app(&self, _seal_id: SealId, _sandbox_id: &str) -> anyhow::Result<()> {
@@ -358,8 +351,18 @@ mod tests {
     #[tokio::test]
     async fn each_not_running_view_records_only_what_the_provider_reports() {
         for (state, desired, tag, reason) in [
-            ("started", Some("stopped"), "Stopped", "stopped by the provider"),
-            ("restoring", Some("archived"), "Stopped", "stopped by the provider"),
+            (
+                "started",
+                Some("stopped"),
+                "Stopped",
+                "stopped by the provider",
+            ),
+            (
+                "restoring",
+                Some("archived"),
+                "Stopped",
+                "stopped by the provider",
+            ),
             ("stopped", None, "Stopped", "stopped by the provider"),
             ("archiving", None, "Stopped", "stopped by the provider"),
             ("error", None, "Failed", "sandbox error"),
@@ -397,7 +400,11 @@ mod tests {
                 assert_eq!(out.flipped_to, None, "{state}/{desired:?}");
             }
             assert_eq!(sandbox.app_stop_calls.load(Ordering::SeqCst), 0, "{state}");
-            assert_eq!(sandbox.admin_delete_calls.load(Ordering::SeqCst), 0, "{state}");
+            assert_eq!(
+                sandbox.admin_delete_calls.load(Ordering::SeqCst),
+                0,
+                "{state}"
+            );
         }
     }
 

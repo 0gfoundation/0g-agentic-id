@@ -11,8 +11,8 @@
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::Address;
-use attestor_shared::auth::delegation::{DelegationWire, PresentedDelegation};
 use attestor_shared::auth::delegation::{DelegatedSigner, Permission};
+use attestor_shared::auth::delegation::{DelegationWire, PresentedDelegation};
 use attestor_shared::auth::operator::{
     LifecyclePermission, RuntimeAuthorizationError, RuntimePrincipal,
 };
@@ -78,13 +78,14 @@ pub(crate) fn presented_delegation(headers: &HeaderMap) -> ApiResult<Option<Pres
                 "missing X-Delegation-Signature",
             )
         })?;
-    let signature = attestor_shared::auth::delegation::parse_delegation_signature(sig).map_err(|e| {
-        ApiError::with_code(
-            axum::http::StatusCode::BAD_REQUEST,
-            "malformed_record",
-            e.to_string(),
-        )
-    })?;
+    let signature =
+        attestor_shared::auth::delegation::parse_delegation_signature(sig).map_err(|e| {
+            ApiError::with_code(
+                axum::http::StatusCode::BAD_REQUEST,
+                "malformed_record",
+                e.to_string(),
+            )
+        })?;
     Ok(Some(PresentedDelegation { record, signature }))
 }
 
@@ -239,12 +240,7 @@ pub(crate) async fn authorize_listing_record(
     attestor_shared::auth::delegation::check_route_permission(record, permission)
         .map_err(listing_refusal)?;
     if owner_level {
-        if !state
-            .deployments
-            .list_by_owner(owner)
-            .await?
-            .is_empty()
-        {
+        if !state.deployments.list_by_owner(owner).await?.is_empty() {
             store_seen_record(state, presented).await?;
         }
         return Ok(None);
@@ -420,9 +416,7 @@ pub(super) async fn check_sandbox_grant(
         ApiError::with_code(
             axum::http::StatusCode::CONFLICT,
             "sandbox_grant_missing",
-            format!(
-                "sandbox_grant_missing: this attestor has no app identity to {action} with"
-            ),
+            format!("sandbox_grant_missing: this attestor has no app identity to {action} with"),
         )
     })?;
     let grantee_addr: Address = grantee
@@ -433,11 +427,7 @@ pub(super) async fn check_sandbox_grant(
         .grant_lookup(principal.owner, grantee_addr)
         .await
         .map_err(|_| ApiError::unavailable("sandbox grant check unavailable"))?;
-    if grant.is_none_or(|g| {
-        !g.actions
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case(action))
-    }) {
+    if grant.is_none_or(|g| !g.actions.iter().any(|a| a.eq_ignore_ascii_case(action))) {
         return Err(ApiError::with_code(
             axum::http::StatusCode::CONFLICT,
             "sandbox_grant_missing",
@@ -551,10 +541,7 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        h.insert(
-            "X-Delegation-Signature",
-            signature_header.parse().unwrap(),
-        );
+        h.insert("X-Delegation-Signature", signature_header.parse().unwrap());
         h
     }
 
@@ -616,15 +603,14 @@ mod tests {
 
     #[test]
     fn a_high_s_signature_is_parsed_but_not_owner_signed_on_the_header_path() {
-        let presented = presented_delegation(&presented_headers(
-            &session_record_json(),
-            HIGH_S_SIGNATURE,
-        ))
-        .expect("a high-S signature parses; the recovery refuses it")
-        .expect("the record itself parses");
+        let presented =
+            presented_delegation(&presented_headers(&session_record_json(), HIGH_S_SIGNATURE))
+                .expect("a high-S signature parses; the recovery refuses it")
+                .expect("the record itself parses");
         assert_eq!(presented.signature.len(), 65);
-        let contract: alloy::primitives::Address =
-            "0x5BB5000000000000000000000000000000000001".parse().unwrap();
+        let contract: alloy::primitives::Address = "0x5BB5000000000000000000000000000000000001"
+            .parse()
+            .unwrap();
         let err = attestor_shared::auth::delegation::verify_delegation_signature(
             &presented.record,
             &presented.signature,
@@ -640,10 +626,7 @@ mod tests {
     fn an_empty_record_header_is_malformed() {
         let mut h = HeaderMap::new();
         h.insert("X-Delegation-Record", "".parse().unwrap());
-        h.insert(
-            "X-Delegation-Signature",
-            OWNER_SIGNATURE.parse().unwrap(),
-        );
+        h.insert("X-Delegation-Signature", OWNER_SIGNATURE.parse().unwrap());
         let err = presented_delegation(&h)
             .err()
             .expect("a present but empty record header is not a record");

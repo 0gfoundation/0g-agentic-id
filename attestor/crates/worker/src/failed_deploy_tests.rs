@@ -295,6 +295,11 @@ fn world() -> World {
         delegations: attestor_shared::auth::delegation_store::in_memory(),
         runtime_creates: attestor_shared::runtime_creates::in_memory(),
         placements: attestor_shared::broker::in_memory_placements(),
+        ways: std::sync::Arc::new(attestor_shared::sandbox_ways::SandboxWays::deposit_only(
+            hooked.clone(),
+        )),
+        notes: attestor_shared::placements::InMemoryCreateNotes::new(),
+        placement_queries: attestor_shared::placements::PlacementsMirror::new(),
     };
     World {
         ctx,

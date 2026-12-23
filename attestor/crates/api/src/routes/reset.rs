@@ -56,8 +56,9 @@ pub async fn handle(
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(req.sandbox_envelope.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
-    let canonical: CanonicalSignedMessage = attestor_shared::sandbox::parse_signed_object(&msg_bytes)
-        .map_err(|e| ApiError::malformed_record(format!("envelope JSON: {e}")))?;
+    let canonical: CanonicalSignedMessage =
+        attestor_shared::sandbox::parse_signed_object(&msg_bytes)
+            .map_err(|e| ApiError::malformed_record(format!("envelope JSON: {e}")))?;
     if canonical.action != "create" {
         return Err(ApiError::bad_request(format!(
             "envelope action must be 'create' for /reset, got {:?}",
@@ -271,7 +272,8 @@ mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -368,9 +370,15 @@ mod tests {
                 reason: "it failed".into(),
             };
             if storage {
-                s.deployments.set_storage_stage(s.seal_id, failed).await.unwrap();
+                s.deployments
+                    .set_storage_stage(s.seal_id, failed)
+                    .await
+                    .unwrap();
             } else {
-                s.deployments.set_mint_stage(s.seal_id, failed).await.unwrap();
+                s.deployments
+                    .set_mint_stage(s.seal_id, failed)
+                    .await
+                    .unwrap();
             }
             let stranger = handle(
                 axum::extract::State(s.state.clone()),

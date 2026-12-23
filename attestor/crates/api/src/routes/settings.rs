@@ -528,7 +528,8 @@ mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -557,7 +558,7 @@ mod tests {
             delegations: attestor_shared::auth::delegation_store::in_memory(),
             ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
-            };
+        };
         Setup {
             state,
             owner,
@@ -1581,11 +1582,13 @@ mod delegation_tests {
 
     #[tokio::test]
     async fn the_read_route_names_every_pinned_vector_refusal() {
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../docs/delegation-vectors.json"
-        ))
-        .expect("shared vectors"))
+        let v: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../docs/delegation-vectors.json"
+            ))
+            .expect("shared vectors"),
+        )
         .expect("shared vectors are JSON");
         super::super::lifecycle_auth::freeze_delegation_now(v["now"].as_i64().unwrap());
         for case in v["cases"].as_array().unwrap() {
@@ -1605,7 +1608,11 @@ mod delegation_tests {
             s.repo.seed(Deployment {
                 seal_id: seal,
                 agent_seal_addr: agent_seal,
-                owner: case["live_owner"].as_str().unwrap().parse::<Address>().unwrap(),
+                owner: case["live_owner"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<Address>()
+                    .unwrap(),
                 agent_id: None,
                 agent_uri: String::new(),
                 agent_card: serde_json::Value::Object(Default::default()),
@@ -1622,7 +1629,8 @@ mod delegation_tests {
                 provision_deadline: None,
                 provision_timeout_reason: None,
                 start_seen_at: None,
-                last_provision_error: None, last_provision_refusal: None,
+                last_provision_error: None,
+                last_provision_refusal: None,
                 last_provision_error_at: None,
                 container_status: None,
                 settings: Some(serde_json::json!({"model": "gpt-oss-120b"})),
@@ -1681,7 +1689,9 @@ mod delegation_tests {
             use base64::Engine as _;
             headers.insert(
                 "X-Delegation-Record",
-                B64.encode(&serde_json::to_vec(&record).unwrap()).parse().unwrap(),
+                B64.encode(&serde_json::to_vec(&record).unwrap())
+                    .parse()
+                    .unwrap(),
             );
             headers.insert(
                 "X-Delegation-Signature",
@@ -1863,11 +1873,7 @@ mod delegation_tests {
         let s = make_setup();
         let holder = holder();
         let record = record(&s.owner, &holder, "session", vec![], preset());
-        s.state
-            .credentials
-            .set_epoch(s.seal_id, 100)
-            .await
-            .unwrap();
+        s.state.credentials.set_epoch(s.seal_id, 100).await.unwrap();
         s.chain.set_block_timestamp(100, record.issued_at + 1);
         let msg = read_msg(s.seal_id);
         let headers = auth_and_record(&holder, &msg, &record, &s.owner);

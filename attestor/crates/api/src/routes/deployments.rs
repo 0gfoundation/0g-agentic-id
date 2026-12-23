@@ -169,9 +169,9 @@ pub async fn handle(
 ) -> ApiResult<Json<serde_json::Value>> {
     match p.owner {
         Some(account_str) => {
-            let account: Address = account_str.parse().map_err(|_| {
-                ApiError::bad_request("owner must be 0x-prefixed 20-byte hex")
-            })?;
+            let account: Address = account_str
+                .parse()
+                .map_err(|_| ApiError::bad_request("owner must be 0x-prefixed 20-byte hex"))?;
             {
                 let signer = verify_deployments_auth(&state, &headers, account)?;
                 if signer == account {
@@ -182,10 +182,9 @@ pub async fn handle(
                     let dtos: Vec<OwnerDeployment> = rows
                         .into_iter()
                         .map(|d| {
-                            let migrate = d
-                                .container_record
-                                .as_ref()
-                                .and_then(|r| releases::migration_for(&releases, r.image_hash, now));
+                            let migrate = d.container_record.as_ref().and_then(|r| {
+                                releases::migration_for(&releases, r.image_hash, now)
+                            });
                             OwnerDeployment {
                                 migrate,
                                 ..OwnerDeployment::from(d)
@@ -208,10 +207,9 @@ pub async fn handle(
                     let dtos: Vec<OwnerDeployment> = rows
                         .into_iter()
                         .map(|d| {
-                            let migrate = d
-                                .container_record
-                                .as_ref()
-                                .and_then(|r| releases::migration_for(&releases, r.image_hash, now));
+                            let migrate = d.container_record.as_ref().and_then(|r| {
+                                releases::migration_for(&releases, r.image_hash, now)
+                            });
                             OwnerDeployment {
                                 migrate,
                                 ..OwnerDeployment::from(d)
@@ -268,7 +266,11 @@ async fn delegation_scoped_rows(
     Ok(rows)
 }
 
-fn verify_deployments_auth(state: &AppState, headers: &HeaderMap, owner: Address) -> ApiResult<Address> {
+fn verify_deployments_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    owner: Address,
+) -> ApiResult<Address> {
     let msg = headers
         .get("X-Auth-Message")
         .and_then(|v| v.to_str().ok())
@@ -340,7 +342,8 @@ mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -355,6 +358,10 @@ mod tests {
 
     mod delegation_listing {
         use super::*;
+        use alloy::primitives::B256;
+        use alloy::signers::local::PrivateKeySigner;
+        use alloy::signers::SignerSync;
+        use attestor_shared::auth::delegation::route::DEPLOYMENTS;
         use attestor_shared::auth::delegation::{DelegationWire, SESSION_PRESET};
         use attestor_shared::auth::delegation_store::in_memory;
         use attestor_shared::crypto::RealCrypto;
@@ -362,12 +369,8 @@ mod tests {
             InMemoryDeploymentRepo, InMemoryEventBus, InMemoryIdempotencyStore, InMemoryJobQueue,
             MockChain, MockSandbox,
         };
-        use attestor_shared::auth::delegation::route::DEPLOYMENTS;
-        use base64::Engine as _;
         use attestor_shared::{Config, DeploymentPhase, SealId};
-        use alloy::primitives::B256;
-        use alloy::signers::local::PrivateKeySigner;
-        use alloy::signers::SignerSync;
+        use base64::Engine as _;
         use chrono::Utc;
         use std::sync::Arc;
 
@@ -375,10 +378,7 @@ mod tests {
         const HOLDER_PRIV: [u8; 32] = [0x55; 32];
         const OTHER_PRIV: [u8; 32] = [0x66; 32];
 
-        fn cap_record_signature(
-            record: &DelegationWire,
-            owner: &PrivateKeySigner,
-        ) -> Vec<u8> {
+        fn cap_record_signature(record: &DelegationWire, owner: &PrivateKeySigner) -> Vec<u8> {
             let digest = record.signing_hash(1, Address::ZERO).unwrap();
             owner.sign_hash_sync(&digest).unwrap().into()
         }
@@ -412,7 +412,8 @@ mod tests {
                 provision_deadline: None,
                 provision_timeout_reason: None,
                 start_seen_at: None,
-                last_provision_error: None, last_provision_refusal: None,
+                last_provision_error: None,
+                last_provision_refusal: None,
                 last_provision_error_at: None,
                 container_status: None,
                 settings: None,
@@ -499,7 +500,11 @@ mod tests {
             )
         }
 
-        fn record(owner: &PrivateKeySigner, holder: &PrivateKeySigner, kind: &str) -> DelegationWire {
+        fn record(
+            owner: &PrivateKeySigner,
+            holder: &PrivateKeySigner,
+            kind: &str,
+        ) -> DelegationWire {
             let now = Utc::now().timestamp();
             DelegationWire {
                 owner: owner.address(),
@@ -539,7 +544,10 @@ mod tests {
             let raw = serde_json::to_vec(record).unwrap();
             let mut h = HeaderMap::new();
             h.insert("X-Auth-Message", msg.parse().unwrap());
-            h.insert("X-Auth-Signature", format!("0x{}", hex::encode(sig)).parse().unwrap());
+            h.insert(
+                "X-Auth-Signature",
+                format!("0x{}", hex::encode(sig)).parse().unwrap(),
+            );
             h.insert(
                 "X-Delegation-Record",
                 base64::engine::general_purpose::STANDARD
@@ -571,7 +579,10 @@ mod tests {
             let raw = serde_json::to_vec(record).unwrap();
             let mut h = HeaderMap::new();
             h.insert("X-Auth-Message", msg.parse().unwrap());
-            h.insert("X-Auth-Signature", format!("0x{}", hex::encode(sig)).parse().unwrap());
+            h.insert(
+                "X-Auth-Signature",
+                format!("0x{}", hex::encode(sig)).parse().unwrap(),
+            );
             h.insert(
                 "X-Delegation-Record",
                 base64::engine::general_purpose::STANDARD
@@ -778,10 +789,8 @@ mod tests {
             let holder = key(&HOLDER_PRIV);
             let now = Utc::now();
             let repo = Arc::new(InMemoryDeploymentRepo::new());
-            for (seal_byte, seal_addr) in [
-                (9u8, holder.address()),
-                (10u8, Address::repeat_byte(4)),
-            ] {
+            for (seal_byte, seal_addr) in [(9u8, holder.address()), (10u8, Address::repeat_byte(4))]
+            {
                 repo.seed(Deployment {
                     seal_id: SealId::repeat_byte(seal_byte),
                     agent_seal_addr: seal_addr,
@@ -802,7 +811,8 @@ mod tests {
                     provision_deadline: None,
                     provision_timeout_reason: None,
                     start_seen_at: None,
-                    last_provision_error: None, last_provision_refusal: None,
+                    last_provision_error: None,
+                    last_provision_refusal: None,
                     last_provision_error_at: None,
                     container_status: None,
                     settings: None,
@@ -830,9 +840,9 @@ mod tests {
             assert_eq!(err.code, "holder_is_agent_seal", "{}", err.message);
         }
 
-
         #[tokio::test]
-        async fn a_bought_back_seal_whose_transfer_time_is_unread_is_left_out_of_a_record_listing_until_the_backfill() {
+        async fn a_bought_back_seal_whose_transfer_time_is_unread_is_left_out_of_a_record_listing_until_the_backfill(
+        ) {
             let (mut state, owner) = state();
             let chain = Arc::new(MockChain::new());
             state.chain = chain.clone();
@@ -900,7 +910,8 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_40_agent_listing_under_a_record_reads_no_chain_and_no_row_of_another_owner_fails_it() {
+        async fn a_40_agent_listing_under_a_record_reads_no_chain_and_no_row_of_another_owner_fails_it(
+        ) {
             let (mut state, owner) = state();
             let chain = Arc::new(MockChain::new());
             state.chain = chain.clone();
@@ -927,7 +938,8 @@ mod tests {
                     provision_deadline: None,
                     provision_timeout_reason: None,
                     start_seen_at: None,
-                    last_provision_error: None, last_provision_refusal: None,
+                    last_provision_error: None,
+                    last_provision_refusal: None,
                     last_provision_error_at: None,
                     container_status: None,
                     settings: None,
@@ -960,7 +972,8 @@ mod tests {
                 provision_deadline: None,
                 provision_timeout_reason: None,
                 start_seen_at: None,
-                last_provision_error: None, last_provision_refusal: None,
+                last_provision_error: None,
+                last_provision_refusal: None,
                 last_provision_error_at: None,
                 container_status: None,
                 settings: None,
@@ -971,9 +984,8 @@ mod tests {
                 created_at: now,
                 updated_at: now,
             });
-            let creds = Arc::new(
-                attestor_shared::credentials_repo::InMemoryCredentialRepo::default(),
-            );
+            let creds =
+                Arc::new(attestor_shared::credentials_repo::InMemoryCredentialRepo::default());
             let state = AppState {
                 deployments: repo,
                 credentials: creds.clone(),
@@ -990,14 +1002,22 @@ mod tests {
             .await
             .expect("a failing chain read drops a row, never the listing");
             let rows = out.as_array().unwrap();
-            assert_eq!(rows.len(), 40, "the 40 owned rows list, the stray row does not");
+            assert_eq!(
+                rows.len(),
+                40,
+                "the 40 owned rows list, the stray row does not"
+            );
             assert!(
                 !rows
                     .iter()
                     .any(|r| r["seal_id"] == serde_json::json!(SealId::repeat_byte(0x81))),
                 "the other owner's row is left out"
             );
-            assert_eq!(chain.owner_of_calls(), 0, "the listing never calls owner_of");
+            assert_eq!(
+                chain.owner_of_calls(),
+                0,
+                "the listing never calls owner_of"
+            );
             assert_eq!(
                 chain.block_timestamp_calls(),
                 0,
@@ -1005,12 +1025,14 @@ mod tests {
             );
         }
 
-
         #[tokio::test]
         async fn a_record_signed_listing_carries_the_migration_notice() {
             let (mut base, owner) = state();
             base.cfg.releases_file = std::env::temp_dir()
-                .join(format!("releases-{}.json", Utc::now().timestamp_nanos_opt().unwrap()))
+                .join(format!(
+                    "releases-{}.json",
+                    Utc::now().timestamp_nanos_opt().unwrap()
+                ))
                 .to_str()
                 .unwrap()
                 .to_string();
@@ -1064,7 +1086,8 @@ mod tests {
                 provision_deadline: None,
                 provision_timeout_reason: None,
                 start_seen_at: None,
-                last_provision_error: None, last_provision_refusal: None,
+                last_provision_error: None,
+                last_provision_refusal: None,
                 last_provision_error_at: None,
                 container_status: None,
                 settings: None,
@@ -1156,7 +1179,12 @@ mod tests {
             ) -> anyhow::Result<attestor_shared::auth::delegation_store::RecordInsert> {
                 self.inner.revoke(id, owner, at).await
             }
-            async fn revoke_of_kind(&self, owner: Address, kind: &str, at: chrono::DateTime<Utc>) -> anyhow::Result<()> {
+            async fn revoke_of_kind(
+                &self,
+                owner: Address,
+                kind: &str,
+                at: chrono::DateTime<Utc>,
+            ) -> anyhow::Result<()> {
                 self.inner.revoke_of_kind(owner, kind, at).await
             }
             async fn session_cutoff(&self, owner: Address) -> anyhow::Result<Option<i64>> {
@@ -1205,7 +1233,8 @@ mod tests {
                 &self,
                 owner: Address,
                 since: i64,
-            ) -> anyhow::Result<(Vec<alloy::primitives::B256>, Option<i64>, Option<i64>)> {
+            ) -> anyhow::Result<(Vec<alloy::primitives::B256>, Option<i64>, Option<i64>)>
+            {
                 self.inner.revocations(owner, since).await
             }
         }
@@ -1252,14 +1281,10 @@ mod tests {
             let holder = key(&HOLDER_PRIV);
             let rec = record(&owner, &holder, "session");
             let stale = Utc::now().timestamp() - AUTH_WINDOW_SECS - 5;
-            let err = list_with(
-                &state,
-                &owner,
-                auth_headers(&holder, &owner, stale, &rec),
-            )
-            .await
-            .err()
-            .expect("a logged signature cannot be replayed forever");
+            let err = list_with(&state, &owner, auth_headers(&holder, &owner, stale, &rec))
+                .await
+                .err()
+                .expect("a logged signature cannot be replayed forever");
             assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
         }
 
@@ -1301,7 +1326,9 @@ mod tests {
             )
             .await
             .err()
-            .expect("an operator record with empty agents is all agents, which the listing refuses");
+            .expect(
+                "an operator record with empty agents is all agents, which the listing refuses",
+            );
             assert_eq!(err.status, axum::http::StatusCode::UNAUTHORIZED);
             assert!(
                 err.message.contains("empty_agents_operator"),

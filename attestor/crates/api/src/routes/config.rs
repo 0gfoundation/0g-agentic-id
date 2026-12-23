@@ -216,11 +216,12 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(response.status(), axum::http::StatusCode::OK);
-            let body: serde_json::Value =
-                serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 1 << 20)
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 1 << 20)
                     .await
-                    .unwrap())
-                    .unwrap();
+                    .unwrap(),
+            )
+            .unwrap();
             assert_eq!(body["sandbox_grantee"], expected);
         }
     }
