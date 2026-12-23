@@ -197,6 +197,22 @@ impl CreateNotes for InMemoryCreateNotes {
     }
 }
 
+pub struct Stores {
+    pub placements: Arc<PostgresPlacementRepo>,
+    pub notes: Arc<PostgresCreateNotes>,
+    pub spent: Arc<PostgresSpentEnvelopes>,
+}
+
+impl Stores {
+    pub fn over(pool: PgPool) -> Arc<Self> {
+        Arc::new(Self {
+            placements: PostgresPlacementRepo::new(pool.clone()),
+            notes: PostgresCreateNotes::new(pool.clone()),
+            spent: PostgresSpentEnvelopes::new(pool),
+        })
+    }
+}
+
 pub struct PostgresPlacementRepo {
     pool: PgPool,
 }

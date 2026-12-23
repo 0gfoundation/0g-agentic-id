@@ -128,9 +128,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.chain_id,
         cfg.agentic_id_addr,
     );
-    let placements = attestor_shared::placements::PostgresPlacementRepo::new(pool.clone());
-    let notes: Arc<dyn attestor_shared::placements::CreateNotes> =
-        attestor_shared::placements::PostgresCreateNotes::new(pool.clone());
+    let stores = attestor_shared::placements::Stores::over(pool.clone());
     let broker = match attestor_shared::broker_http::connect(
         &cfg,
         app_priv,
@@ -148,9 +146,9 @@ async fn main() -> anyhow::Result<()> {
         crypto.clone(),
         attestor_identity.clone(),
         broker,
-        placements,
-        attestor_shared::sandbox_ways::InMemorySpentEnvelopes::new(),
-        notes,
+        stores.placements.clone(),
+        stores.spent.clone(),
+        stores.notes.clone(),
     );
     let sandbox: Arc<dyn SandboxClient> = ways.clone();
     let state = AppState {

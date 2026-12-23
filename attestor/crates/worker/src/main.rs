@@ -164,11 +164,11 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
 
-    let placements = attestor_shared::placements::PostgresPlacementRepo::new(pool.clone());
+    let stores = attestor_shared::placements::Stores::over(pool.clone());
+    let placements = stores.placements.clone();
     let placement_queries: std::sync::Arc<dyn attestor_shared::placements::PlacementsQuery> =
-        placements.clone();
-    let notes: Arc<dyn attestor_shared::placements::CreateNotes> =
-        attestor_shared::placements::PostgresCreateNotes::new(pool.clone());
+        stores.placements.clone();
+    let notes: Arc<dyn attestor_shared::placements::CreateNotes> = stores.notes.clone();
     let broker = match attestor_shared::broker_http::connect(
         &cfg,
         app_priv,
@@ -187,7 +187,7 @@ async fn main() -> anyhow::Result<()> {
         attestor_identity.clone(),
         broker,
         placements.clone(),
-        attestor_shared::sandbox_ways::InMemorySpentEnvelopes::new(),
+        stores.spent.clone(),
         notes.clone(),
     );
     let sandbox: Arc<dyn SandboxClient> = ways.clone();
