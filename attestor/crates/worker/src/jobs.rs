@@ -745,7 +745,7 @@ async fn settle_mined_mint(
 
 pub async fn stop_unjudged_sandboxes<H, F>(ctx: &Ctx, healthz_ok: H)
 where
-    H: Fn(String) -> F,
+    H: Fn((String, Option<std::collections::BTreeMap<u16, String>>)) -> F,
     F: std::future::Future<Output = bool>,
 {
     let mut left = loop {
@@ -781,7 +781,7 @@ fn may_still_report(row: &SandboxAtRest) -> bool {
 
 async fn judge_at_rest<H, F>(ctx: &Ctx, row: &SandboxAtRest, healthz_ok: &H) -> anyhow::Result<()>
 where
-    H: Fn(String) -> F,
+    H: Fn((String, Option<std::collections::BTreeMap<u16, String>>)) -> F,
     F: std::future::Future<Output = bool>,
 {
     let view = provider_view(ctx, row.seal_id, Some(&row.sandbox_id)).await;
@@ -793,9 +793,16 @@ where
         view,
         ProviderView::Running | ProviderView::StartPending | ProviderView::StartStuck
     );
-    if runs && !row.has_ticket && healthz_ok(row.sandbox_id.clone()).await {
-        tracing::info!(seal_id = ?row.seal_id, sandbox_id = %row.sandbox_id, "an agent from before AgentDNA 0.4 still answers; left alone");
-        return Ok(());
+    if runs && !row.has_ticket {
+        let urls = ctx
+            .placements
+            .get(&row.sandbox_id)
+            .await?
+            .map(|placement| placement.preview_urls);
+        if healthz_ok((row.sandbox_id.clone(), urls)).await {
+            tracing::info!(seal_id = ?row.seal_id, sandbox_id = %row.sandbox_id, "an agent from before AgentDNA 0.4 still answers; left alone");
+            return Ok(());
+        }
     }
     if !is_still_at_rest(ctx, row).await? {
         return Ok(());

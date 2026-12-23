@@ -374,16 +374,15 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .await;
 
-                let healthz_ok = |sb: String| {
+                let healthz_ok = |(
+                    sb,
+                    urls,
+                ): (
+                    String,
+                    Option<std::collections::BTreeMap<u16, String>>,
+                )| {
                     let ctx = reaper_ctx.clone();
                     async move {
-                        let urls = ctx
-                            .placements
-                            .get(&sb)
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|placement| placement.preview_urls);
                         let url = attestor_shared::agent_card::build_healthz_url(
                             &ctx.cfg.sandbox_proxy_addr,
                             urls.as_ref(),
@@ -411,20 +410,19 @@ async fn main() -> anyhow::Result<()> {
     {
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            let healthz_ok = |sandbox: String| {
+            let healthz_ok = |(
+                sb,
+                urls,
+            ): (
+                String,
+                Option<std::collections::BTreeMap<u16, String>>,
+            )| {
                 let ctx = ctx.clone();
                 async move {
-                    let urls = ctx
-                        .placements
-                        .get(&sandbox)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|placement| placement.preview_urls);
                     let url = attestor_shared::agent_card::build_healthz_url(
                         &ctx.cfg.sandbox_proxy_addr,
                         urls.as_ref(),
-                        &sandbox,
+                        &sb,
                         ctx.cfg.agent_serve_port,
                     );
                     attestor_shared::agent_card::agent_is_healthy(&url).await
