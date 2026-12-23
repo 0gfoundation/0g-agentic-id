@@ -220,42 +220,36 @@ impl StatementSource for ProviderSource {
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("the provider directory is gone"))?;
         let state = state_of(&inner, &self.app_id);
-        let connection = connection_of(&inner, &state).await?;
-        anyhow::ensure!(
-            connection.key.signer == provider,
-            "the provider changed its signer while its statement was fetched"
-        );
-        let response = match connection
-            .client
-            .get(format!(
-                "{}/api/attestor-tls",
-                connection.key.url.trim_end_matches('/')
-            ))
-            .timeout(inner.settings.fetch_timeout)
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(_) => {
-                note_provider_no_answer(&inner, &state, Some(connection.key.clone()), false);
-                anyhow::bail!("provider {} did not answer its statement", state.app_id);
+        match fetch_statement(&inner, &state, provider).await {
+            Ok(body) => Ok(body),
+            Err(first) => {
+                let tried = state.url.lock().unwrap().clone().unwrap_or_default();
+                let offer_list = Providers::list_after_or_read(&inner).await;
+                let other = offer_list.and_then(|offers| {
+                    offers
+                        .iter()
+                        .find(|entry| entry.app_id == state.app_id && entry.url != tried)
+                        .map(|entry| entry.url.clone())
+                });
+                match other {
+                    Some(url) => {
+                        {
+                            let mut known_urls = inner.known.lock().unwrap();
+                            for known in known_urls.values_mut() {
+                                if known.app_id == state.app_id {
+                                    known.url = url.clone();
+                                }
+                            }
+                        }
+                        set_url(&state, &url);
+                        fetch_statement(&inner, &state, provider)
+                            .await
+                            .map_err(|second| second.context(first))
+                    }
+                    None => Err(first),
+                }
             }
-        };
-        anyhow::ensure!(
-            response.status() == reqwest::StatusCode::OK,
-            "provider /api/attestor-tls answered {}",
-            response.status()
-        );
-        let mut response = response;
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            body.extend_from_slice(&chunk);
-            anyhow::ensure!(
-                body.len() <= crate::attestor_tls::MAX_BODY_BYTES,
-                "provider attestor-tls response too large"
-            );
         }
-        Ok(body)
     }
 
     async fn own_tls_spki(&self) -> anyhow::Result<B256> {
@@ -605,10 +599,15 @@ impl Providers {
                 };
             }
         }
+        Self::read_list(inner).await
+    }
+
+    async fn read_list(inner: &Arc<Inner>) -> Result<Vec<Offer>, OffersMissing> {
         match inner.broker.offers().await {
             Ok(offers) => {
                 *inner.offers_cache.lock().unwrap() = Some((Some(offers.clone()), now(inner)));
                 drop_unused(inner, &offers);
+                adopt_urls(inner, &offers);
                 Ok(offers)
             }
             Err(_) => {
@@ -618,6 +617,24 @@ impl Providers {
         }
     }
 
+    async fn list_after_or_read(inner: &Arc<Inner>) -> Option<Vec<Offer>> {
+        let _flight = inner.offers_flight.lock().await;
+        let (in_hand, at) = inner
+            .offers_cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .cloned()
+            .map_or((None, 0), |(offers, at)| (offers, at));
+        let current = now(inner);
+        if let Some(offers) = in_hand.as_ref() {
+            if current - at < inner.settings.unknown_addr_ttl_secs {
+                return Some(offers.clone());
+            }
+        }
+        Providers::read_list(inner).await.ok().or(in_hand)
+    }
+
     async fn find_app(
         inner: &Arc<Inner>,
         address: Address,
@@ -625,30 +642,6 @@ impl Providers {
         let current = now(inner);
         let known = inner.known.lock().unwrap().get(&address).cloned();
         if let Some(known) = known {
-            let refreshed = Self::offer_list(inner).await.ok().and_then(|offers| {
-                offers
-                    .iter()
-                    .find(|entry| {
-                        entry.app_id == known.app_id
-                            && entry.url != known.url
-                            && entry.signer == Some(address)
-                    })
-                    .cloned()
-            });
-            if let Some(entry) = refreshed {
-                let at = now(inner);
-                let state = state_of(inner, &entry.app_id);
-                set_url(&state, &entry.url);
-                inner.known.lock().unwrap().insert(
-                    address,
-                    Known {
-                        app_id: entry.app_id.clone(),
-                        url: entry.url.clone(),
-                        at,
-                    },
-                );
-                return Ok((entry.app_id.clone(), entry.url.clone()));
-            }
             return Ok((known.app_id, known.url));
         }
         if inner
@@ -740,6 +733,24 @@ impl Providers {
     }
 }
 
+fn adopt_urls(inner: &Arc<Inner>, offers: &[Offer]) {
+    for entry in offers.iter() {
+        if let Some(state) = inner.states.lock().unwrap().get(&entry.app_id) {
+            set_url(state, &entry.url);
+        }
+        inner
+            .known
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .for_each(|(_address, known)| {
+                if known.app_id == entry.app_id {
+                    known.url = entry.url.clone();
+                }
+            });
+    }
+}
+
 fn drop_unused(inner: &Arc<Inner>, offers: &[Offer]) {
     let now = now(inner);
     let listed: HashSet<String> = offers.iter().map(|entry| entry.app_id.clone()).collect();
@@ -752,6 +763,49 @@ fn drop_unused(inner: &Arc<Inner>, offers: &[Offer]) {
         .lock()
         .unwrap()
         .retain(|_address, known| listed.contains(&known.app_id) || now - known.at < drop_after);
+}
+
+async fn fetch_statement(
+    inner: &Arc<Inner>,
+    state: &Arc<ProviderState>,
+    provider: Address,
+) -> anyhow::Result<Vec<u8>> {
+    let connection = connection_of(inner, state).await?;
+    anyhow::ensure!(
+        connection.key.signer == provider,
+        "the provider changed its signer while its statement was fetched"
+    );
+    let response = match connection
+        .client
+        .get(format!(
+            "{}/api/attestor-tls",
+            connection.key.url.trim_end_matches('/')
+        ))
+        .timeout(inner.settings.fetch_timeout)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            note_provider_no_answer(inner, state, Some(connection.key.clone()), false);
+            anyhow::bail!("provider {} did not answer its statement", state.app_id);
+        }
+    };
+    anyhow::ensure!(
+        response.status() == reqwest::StatusCode::OK,
+        "provider /api/attestor-tls answered {}",
+        response.status()
+    );
+    let mut response = response;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        body.extend_from_slice(&chunk);
+        anyhow::ensure!(
+            body.len() <= crate::attestor_tls::MAX_BODY_BYTES,
+            "provider attestor-tls response too large"
+        );
+    }
+    Ok(body)
 }
 
 impl Providers {
@@ -1275,6 +1329,11 @@ mod providers_tests {
             .unwrap();
         assert_eq!(fetches(&server_1), 1);
 
+        f.providers
+            .attestor_tls_statement(key_a.address())
+            .await
+            .ok();
+        server_1.stop();
         let server_2 = provider_server("app-a", key_a.clone(), Serve::Statement(61)).await;
         f.broker.set_offers(vec![offer(
             "app-a",
@@ -1288,9 +1347,12 @@ mod providers_tests {
             .attestor_tls_statement(key_a.address())
             .await
             .unwrap();
-        assert_eq!(fetches(&server_2), 1, "the new URL is taken");
+        assert_eq!(
+            fetches(&server_2),
+            1,
+            "the new URL is taken within the request"
+        );
         assert_eq!(fetches(&server_1), 1);
-        server_1.stop();
         server_2.stop();
     }
 
