@@ -918,6 +918,7 @@ pub(crate) struct ListBroker {
     offers: std::sync::Mutex<Vec<crate::broker::Offer>>,
     pub(crate) lists: std::sync::atomic::AtomicUsize,
     pub(crate) down: std::sync::atomic::AtomicBool,
+    pub(crate) hang: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -927,6 +928,7 @@ impl ListBroker {
             offers: std::sync::Mutex::new(offers),
             lists: std::sync::atomic::AtomicUsize::new(0),
             down: std::sync::atomic::AtomicBool::new(false),
+            hang: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -989,6 +991,9 @@ impl crate::broker::BrokerApi for ListBroker {
     }
     async fn offers(&self) -> anyhow::Result<Vec<crate::broker::Offer>> {
         use std::sync::atomic::Ordering;
+        if self.hang.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         anyhow::ensure!(!self.down.load(Ordering::SeqCst), "no list");
         self.lists.fetch_add(1, Ordering::SeqCst);
         Ok(self.offers.lock().unwrap().clone())
@@ -1909,5 +1914,209 @@ mod ready_tests {
         good_1.stop();
         good_2.stop();
         hangs.stop();
+    }
+}
+
+#[cfg(test)]
+mod kept_statement_tests {
+    use crate::broker::{Offer, ProviderDirectory};
+    use crate::broker_http::standin::{Handler, Reaction, Standin};
+    use crate::broker_http::{ListBroker, Providers, ProvidersHooks, ProvidersSettings};
+    use crate::identity::NowFn;
+    use alloy::primitives::{Address, B256};
+    use alloy::signers::local::PrivateKeySigner;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const CHAIN_ID: u64 = 16602;
+    const REGISTRY: Address = Address::repeat_byte(0x79);
+    const APP: &str = "prov-app";
+
+    fn movable_clock() -> (Arc<AtomicI64>, NowFn) {
+        let time = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
+        let now: NowFn = {
+            let time = time.clone();
+            Arc::new(move || time.load(Ordering::SeqCst))
+        };
+        (time, now)
+    }
+
+    fn info_body(signer: Address) -> Vec<u8> {
+        crate::broker_http::wire::recorded_call("provider info")["body"]
+            .as_str()
+            .unwrap()
+            .replace("prov-app", APP)
+            .replace(
+                "0x0f66762F30c87aF47f0A08c8CC8Cb2D6AA452A66",
+                &format!("{signer:#x}"),
+            )
+            .into_bytes()
+    }
+
+    async fn provider_server(signer: Address, lease: u64) -> Standin {
+        let key = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x55)).unwrap();
+        let _ = key;
+        let signer_address = signer;
+        let statement = {
+            let signing_key = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x55)).unwrap();
+            let now = chrono::Utc::now().timestamp() as u64;
+            crate::mocks::signed_attestor_tls(
+                &signing_key,
+                CHAIN_ID,
+                REGISTRY,
+                &[B256::repeat_byte(1)],
+                now,
+                now + lease,
+            )
+        };
+        let handler: Handler = Arc::new(move |recorded| {
+            if recorded.path.ends_with("/api/info") {
+                return Reaction::Answer {
+                    status: 200,
+                    body: info_body(signer_address),
+                };
+            }
+            Reaction::Answer {
+                status: 200,
+                body: statement.clone(),
+            }
+        });
+        Standin::start(handler).await
+    }
+
+    struct KeptSpki(B256);
+
+    #[async_trait::async_trait]
+    impl crate::broker_http::OwnTlsSpki for KeptSpki {
+        async fn spki(&self) -> anyhow::Result<B256> {
+            Ok(self.0)
+        }
+        async fn reread_spki(&self) -> anyhow::Result<B256> {
+            Ok(self.0)
+        }
+    }
+
+    struct KeptFixture {
+        providers: Arc<Providers>,
+        broker: Arc<ListBroker>,
+        clock: Arc<AtomicI64>,
+    }
+
+    async fn kept_fixture(offers: Vec<Offer>) -> KeptFixture {
+        let broker = Arc::new(ListBroker::new(offers));
+        let (clock, now) = movable_clock();
+        let hooks = ProvidersHooks {
+            resolve_app: None,
+            app_info: None,
+            own_spki: Arc::new(KeptSpki(B256::repeat_byte(1))),
+            now,
+        };
+        let providers = Arc::new(Providers::new(
+            broker.clone(),
+            CHAIN_ID,
+            REGISTRY,
+            hooks,
+            ProvidersSettings {
+                check_timeout: Duration::from_millis(600),
+                info_timeout: Duration::from_millis(300),
+                fetch_timeout: Duration::from_millis(300),
+                ..ProvidersSettings::default()
+            },
+        ));
+        KeptFixture {
+            providers,
+            broker,
+            clock,
+        }
+    }
+
+    fn signer() -> Address {
+        PrivateKeySigner::from_bytes(&B256::repeat_byte(0x55))
+            .unwrap()
+            .address()
+    }
+
+    fn offer(url: String) -> Offer {
+        Offer {
+            app_id: APP.into(),
+            url,
+            listed: true,
+            signer: Some(signer()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kept_statement_answers_while_the_brokers_list_hangs() {
+        let server = provider_server(signer(), 300).await;
+        let f = kept_fixture(vec![offer(server.url.clone())]).await;
+        f.providers.attestor_tls_statement(signer()).await.unwrap();
+
+        f.clock.fetch_add(61, Ordering::SeqCst);
+        f.broker.hang.store(true, Ordering::SeqCst);
+        let mut calls = Vec::new();
+        for _ in 0..100 {
+            let providers = f.providers.clone();
+            calls.push(tokio::spawn(async move {
+                let started = Instant::now();
+                let statement = providers.attestor_tls_statement(signer()).await;
+                (started.elapsed(), statement)
+            }));
+        }
+        let checked =
+            tokio::time::timeout(Duration::from_secs(2), futures::future::join_all(calls)).await;
+        let checked = checked.expect("no request waits for the broker's list");
+        for outcome in checked {
+            let (elapsed, statement) = outcome.unwrap();
+            assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
+            statement.unwrap();
+        }
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_statement_loaded_again_skips_the_brokers_list() {
+        let server = provider_server(signer(), 30).await;
+        let f = kept_fixture(vec![offer(server.url.clone())]).await;
+        f.providers.attestor_tls_statement(signer()).await.unwrap();
+
+        f.clock.fetch_add(61, Ordering::SeqCst);
+        f.broker.hang.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        let reloaded = tokio::time::timeout(
+            Duration::from_secs(2),
+            f.providers.attestor_tls_statement(signer()),
+        )
+        .await;
+        let reloaded = reloaded.expect("the reload does not wait for the list");
+        reloaded.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "{started:?}");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_moved_is_asked_at_its_new_url_within_the_same_request() {
+        let first = provider_server(signer(), 300).await;
+        let f = kept_fixture(vec![offer(first.url.clone())]).await;
+        f.providers.check_reports(APP).await.unwrap();
+
+        first.stop();
+        let second = provider_server(signer(), 300).await;
+        f.broker.set_offers(vec![offer(second.url.clone())]);
+        f.clock.fetch_add(11, Ordering::SeqCst);
+
+        f.providers.check_reports(APP).await.unwrap();
+        assert_eq!(
+            second
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r.path.ends_with("/api/attestor-tls"))
+                .count(),
+            1,
+            "the new URL is asked within the same request"
+        );
+        second.stop();
     }
 }
