@@ -258,6 +258,7 @@ impl crate::attestor_tls::StatementSource for StaticStatementSource {
 // ── ChainClient mock ─────────────────────────────────────────────────────
 
 pub struct MockChain {
+    balance_wei: Mutex<U256>,
     operator_continuity_failure: AtomicBool,
     operator_continuity_rejection: Mutex<Option<crate::traits::OperatorContinuityRejection>>,
     operator_transfers: Mutex<HashMap<AgentId, Vec<u64>>>,
@@ -366,10 +367,14 @@ impl MockChain {
         true
     }
     fn preflight_balance(&self) -> U256 {
-        U256::MAX
+        *self.balance_wei.lock().unwrap()
+    }
+    pub fn set_sandbox_balance(&self, wei: U256) {
+        *self.balance_wei.lock().unwrap() = wei;
     }
     pub fn new() -> Self {
         Self {
+            balance_wei: Mutex::new(U256::MAX),
             operator_continuity_failure: AtomicBool::new(false),
             operator_continuity_rejection: Mutex::new(None),
             operator_transfers: Mutex::new(HashMap::new()),
@@ -1044,6 +1049,8 @@ pub struct ConfigurableSandbox {
     /// The provider and URL that discovery reports; none until set.
     pub service: Mutex<Option<(Address, String)>>,
     pub identity_fails: AtomicBool,
+    /// `service_identity` never returns while set.
+    pub identity_silent: AtomicBool,
     pub attestor_tls: Mutex<Option<std::sync::Arc<crate::attestor_tls::AttestorTlsRelay>>>,
     pub create_id: Mutex<String>,
     pub create_fails: AtomicBool,
@@ -1105,6 +1112,7 @@ impl ConfigurableSandbox {
             authenticated_identity: Mutex::new(None),
             service: Mutex::new(None),
             identity_fails: AtomicBool::new(false),
+            identity_silent: AtomicBool::new(false),
             attestor_tls: Mutex::new(None),
             create_id: Mutex::new("mock-id".to_string()),
             create_fails: AtomicBool::new(false),
@@ -1181,6 +1189,9 @@ impl Default for ConfigurableSandbox {
 #[async_trait]
 impl SandboxClient for ConfigurableSandbox {
     async fn service_identity(&self) -> anyhow::Result<Option<(Address, String)>> {
+        if self.identity_silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         anyhow::ensure!(
             !self.identity_fails.load(Ordering::SeqCst),
             "configured discovery failure"
@@ -3844,6 +3855,10 @@ impl Default for InMemoryIdempotencyStore {
 
 #[async_trait]
 impl IdempotencyStore for InMemoryIdempotencyStore {
+    async fn get(&self, key: &str) -> anyhow::Result<Option<SealId>> {
+        Ok(self.map.lock().unwrap().get(key).copied())
+    }
+
     async fn try_reserve(&self, key: &str, seal_id: SealId) -> anyhow::Result<Option<SealId>> {
         let mut m = self.map.lock().unwrap();
         if let Some(existing) = m.get(key).copied() {

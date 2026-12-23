@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 pub const BROKER_APP: &str = "broker-app";
 pub const BROKER_SIGNER: Address = Address::repeat_byte(0xb0);
@@ -68,6 +69,9 @@ pub struct MockBroker {
     pub down: AtomicBool,
     /// No call ever returns while set, `identity` included.
     pub silent: AtomicBool,
+    /// How long calls of an operation (`grant`, `stop`, …) take.
+    pub takes: Mutex<HashMap<&'static str, Duration>>,
+    pub signer: Mutex<Address>,
     /// A create places its order, but its answer is lost.
     pub loses_create_answers: AtomicBool,
     placed: Mutex<u32>,
@@ -88,6 +92,8 @@ impl MockBroker {
             refusals: Default::default(),
             down: AtomicBool::new(false),
             silent: AtomicBool::new(false),
+            takes: Default::default(),
+            signer: Mutex::new(BROKER_SIGNER),
             loses_create_answers: AtomicBool::new(false),
             placed: Mutex::new(0),
         })
@@ -133,6 +139,10 @@ impl MockBroker {
         if self.silent.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
+        let takes = self.takes.lock().unwrap().get(op).copied();
+        if let Some(takes) = takes {
+            tokio::time::sleep(takes).await;
+        }
         anyhow::ensure!(
             !self.down.load(Ordering::SeqCst),
             "sandbox broker {op}: no answer"
@@ -167,7 +177,7 @@ impl BrokerApi for MockBroker {
         self.answer("identity").await?;
         Ok(BrokerIdentity {
             app_id: BROKER_APP.into(),
-            signer: BROKER_SIGNER,
+            signer: *self.signer.lock().unwrap(),
             base_url: "https://broker.test".into(),
             expires_at: chrono::Utc::now().timestamp() + 240,
         })

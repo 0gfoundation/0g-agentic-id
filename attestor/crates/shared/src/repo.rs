@@ -2389,6 +2389,15 @@ impl PostgresIdempotencyStore {
 
 #[async_trait]
 impl IdempotencyStore for PostgresIdempotencyStore {
+    async fn get(&self, key: &str) -> anyhow::Result<Option<SealId>> {
+        let seal_id: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT seal_id FROM idempotency WHERE key = $1")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(seal_id.map(|bytes| B256::from_slice(&bytes)))
+    }
+
     async fn try_reserve(&self, key: &str, seal_id: SealId) -> anyhow::Result<Option<SealId>> {
         // Try to insert; if a row for `key` exists, return its seal_id.
         let row = sqlx::query(
@@ -5286,6 +5295,25 @@ mod r18_postgres_tests {
             .unwrap());
         sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
             .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_reads_an_idempotency_key_as_it_was_reserved() {
+        let pool = connect(&test_database_url()).await.unwrap();
+        let store = PostgresIdempotencyStore::new(pool.clone());
+        let key = format!("key-{:x}", rand::random::<u128>());
+        let (first, second) = (B256::repeat_byte(1), B256::repeat_byte(2));
+        assert_eq!(store.get(&key).await.unwrap(), None);
+        assert_eq!(store.try_reserve(&key, first).await.unwrap(), None);
+        assert_eq!(store.get(&key).await.unwrap(), Some(first));
+        assert_eq!(store.try_reserve(&key, second).await.unwrap(), Some(first));
+        assert_eq!(store.get(&key).await.unwrap(), Some(first));
+        sqlx::query("DELETE FROM idempotency WHERE key=$1")
+            .bind(&key)
             .execute(&pool)
             .await
             .unwrap();

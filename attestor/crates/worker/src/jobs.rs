@@ -2137,12 +2137,7 @@ async fn handle_resume_deploy(
     //    handle_sandbox_recreate treats a None old_sandbox_id as a fresh
     //    spawn and skips orphan cleanup.
     //    Without the envelope we can't (Daytona auth), so log + return.
-    let needs_fresh_sandbox = match d.container_stage {
-        StageStatus::Failed { .. } | StageStatus::Stopped { .. } => true,
-        StageStatus::NotStarted | StageStatus::Submitted { .. } => d.sandbox_id.is_none(),
-        StageStatus::Confirmed { .. } => false,
-    };
-    if needs_fresh_sandbox {
+    if d.needs_fresh_sandbox() {
         if let Some(env) = sandbox_envelope {
             tracing::info!(
                 ?seal_id,

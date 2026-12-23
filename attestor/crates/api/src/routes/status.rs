@@ -161,8 +161,10 @@ pub async fn handle(
     {
         let stopped = match d.sandbox_id.as_deref().filter(|s| !s.is_empty()) {
             Some(sb) => {
-                let stop = state.sandbox.stop_as_app(report.seal_id, sb);
-                super::ways::answered(&state.ways, sb, stop).await
+                let (sandbox, seal_id, id) =
+                    (state.sandbox.clone(), report.seal_id, sb.to_string());
+                let stop = async move { sandbox.stop_as_app(seal_id, &id).await };
+                super::ways::answered(&state.ways, sb, super::ways::goes_on(stop)).await
             }
             None => Err(anyhow::anyhow!("no sandbox id on the row")),
         };

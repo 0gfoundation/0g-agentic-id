@@ -46,6 +46,8 @@ impl ProvisionGuard for StillTrustedByChain {
 
 /// How far ahead a signed request may expire, as 0g-sandbox has it.
 const LONGEST_REQUEST_SECS: i64 = 300;
+/// Whoever has to know who the broker is waits no longer than this.
+const SELLER_WAITS: Duration = Duration::from_secs(10);
 /// A request about a deposit sandbox does not wait longer than this to learn
 /// that it names the broker.
 const DEPOSIT_WAY_WAITS: Duration = Duration::from_secs(2);
@@ -194,7 +196,7 @@ struct Account {
     app_id: String,
     way: AccountWay,
     /// The answer of [`SandboxWays::signer_shown`] and how long it stands.
-    shown: tokio::sync::Mutex<Option<(Instant, Option<Address>)>>,
+    shown: Arc<tokio::sync::Mutex<Option<(Instant, Option<Address>)>>>,
 }
 
 pub struct SandboxWays {
@@ -209,7 +211,7 @@ pub struct SandboxWays {
     attestor_public_url: String,
     extra_env: Vec<(String, String)>,
     image_hashes: BTreeMap<String, String>,
-    deposit_provider: Option<Address>,
+    deposit_provider: Mutex<Option<Address>>,
 }
 
 impl SandboxWays {
@@ -238,17 +240,27 @@ impl SandboxWays {
             attestor_public_url: String::new(),
             extra_env: Vec::new(),
             image_hashes: BTreeMap::new(),
-            deposit_provider: None,
+            deposit_provider: Mutex::new(None),
         }
     }
 
     /// The address the deposit provider had at its last successful
-    /// discovery: a TLS statement for it goes to the deposit client, every
-    /// other address to the directory first, so a deposit provider that is
-    /// down stops no container of another provider.
-    pub fn with_deposit_provider(mut self, provider: Address) -> Self {
-        self.deposit_provider = Some(provider);
+    /// discovery, kept up to date from then on. A request that names it is the
+    /// deposit provider's whatever the broker does, and a TLS statement for it
+    /// goes to the deposit client; every other address goes to the directory
+    /// first, so a deposit provider that is down stops no container of another
+    /// provider.
+    pub fn with_deposit_provider(self, provider: Address) -> Self {
+        self.remember_deposit_provider(provider);
         self
+    }
+
+    fn remember_deposit_provider(&self, provider: Address) {
+        *self.deposit_provider.lock().unwrap() = Some(provider);
+    }
+
+    fn is_deposit_provider(&self, named: Address) -> bool {
+        *self.deposit_provider.lock().unwrap() == Some(named)
     }
 
     /// Checks an owner envelope's signature before the broker is asked.
@@ -306,27 +318,34 @@ impl SandboxWays {
 
     /// The signer that a client about to sign for the broker names, None while
     /// nobody can say. Whoever asks waits two seconds at most, however many
-    /// ask at once; a lookup that takes longer goes on for the next one.
+    /// ask at once and whoever of them leaves; a lookup that takes longer goes
+    /// on for the next one.
     pub async fn signer_shown(&self) -> Option<Address> {
         let account = self.account.as_ref()?;
-        let mut shown = account.shown.lock().await;
-        if let Some((until, signer)) = *shown {
-            if Instant::now() < until {
-                return signer;
+        let (shown, broker) = (account.shown.clone(), account.way.broker.clone());
+        let answer = tokio::spawn(async move {
+            let mut shown = shown.lock().await;
+            if let Some((until, signer)) = *shown {
+                if Instant::now() < until {
+                    return signer;
+                }
             }
-        }
-        let broker = account.way.broker.clone();
-        let lookup = tokio::spawn(async move { broker.identity().await });
-        let signer = match tokio::time::timeout(SIGNER_WAITS, lookup).await {
-            Ok(Ok(Ok(identity))) => Some(identity.signer),
-            _ => None,
-        };
-        let stands = match signer {
-            Some(_) => SIGNER_KEPT,
-            None => SIGNER_ASKED_AGAIN,
-        };
-        *shown = Some((Instant::now() + stands, signer));
-        signer
+            let lookup = tokio::spawn(async move { broker.identity().await });
+            let signer = match tokio::time::timeout(SIGNER_WAITS, lookup).await {
+                Ok(Ok(Ok(identity))) => Some(identity.signer).filter(|signer| !signer.is_zero()),
+                _ => None,
+            };
+            let stands = match signer {
+                Some(_) => SIGNER_KEPT,
+                None => SIGNER_ASKED_AGAIN,
+            };
+            *shown = Some((Instant::now() + stands, signer));
+            signer
+        });
+        tokio::time::timeout(SIGNER_WAITS, answer)
+            .await
+            .ok()?
+            .ok()?
     }
 
     pub async fn placement(&self, sandbox_id: &str) -> anyhow::Result<Option<Placement>> {
@@ -362,30 +381,41 @@ impl SandboxWays {
     }
 
     /// Asks both sellers at once and waits for neither when the other has
-    /// settled it: one that is down does not hold up the other's customers.
+    /// settled it, and nobody where the last known deposit provider is named:
+    /// one that is down does not hold up the other's customers.
     async fn seller(&self, account: &AccountWay, named: Address) -> anyhow::Result<Way> {
-        let broker = account.broker.identity();
-        let deposit = self.deposit.service_identity();
-        tokio::pin!(broker, deposit);
-        let (mut unknown, mut not_deposit) = (None, false);
-        loop {
-            tokio::select! {
-                identity = &mut broker, if unknown.is_none() => match identity {
-                    Ok(broker) if broker.signer == named => return Ok(Way::Account),
-                    Ok(_) => return Ok(Way::Deposit),
-                    Err(error) => unknown = Some(error),
-                },
-                identity = &mut deposit, if !not_deposit => match identity {
-                    Ok(Some((provider, _))) if provider == named => return Ok(Way::Deposit),
-                    _ => not_deposit = true,
-                },
-                else => break,
+        if self.is_deposit_provider(named) {
+            return Ok(Way::Deposit);
+        }
+        let settled = async {
+            let broker = account.broker.identity();
+            let deposit = self.service_identity();
+            tokio::pin!(broker, deposit);
+            let (mut unknown, mut not_deposit) = (None, false);
+            loop {
+                tokio::select! {
+                    identity = &mut broker, if unknown.is_none() => match identity {
+                        Ok(broker) if broker.signer == named => return Ok(Way::Account),
+                        Ok(_) => return Ok(Way::Deposit),
+                        Err(error) => unknown = Some(error),
+                    },
+                    identity = &mut deposit, if !not_deposit => match identity {
+                        Ok(Some((provider, _))) if provider == named => return Ok(Way::Deposit),
+                        _ => not_deposit = true,
+                    },
+                    else => break,
+                }
             }
-        }
-        if let Some(error) = unknown {
+            Err(unknown.unwrap_or_else(|| anyhow::anyhow!("neither seller answered")))
+        };
+        let way = match tokio::time::timeout(SELLER_WAITS, settled).await {
+            Ok(way) => way,
+            Err(_) => Err(anyhow::anyhow!("no answer in time")),
+        };
+        way.map_err(|error| {
             tracing::warn!(%error, %named, "sandbox broker not authenticated; a create names neither seller for certain");
-        }
-        Err(Refused::Unavailable(BROKER_UNAVAILABLE.into()).into())
+            Refused::Unavailable(BROKER_UNAVAILABLE.into()).into()
+        })
     }
 
     /// For a route, before it takes on a create whose signature it verified.
@@ -394,24 +424,10 @@ impl SandboxWays {
         envelope: &SandboxEnvelope,
         signed: &CanonicalSignedMessage,
     ) -> anyhow::Result<Way> {
-        let way = self.check_deploy(envelope, signed).await?;
-        if way == Way::Account {
-            self.check_unspent(envelope, signed).await?;
-        }
-        Ok(way)
-    }
-
-    /// The same for a request with an idempotency key. Sent a second time it
-    /// brings an envelope that was used by then, and is answered with what the
-    /// first one made.
-    pub async fn check_deploy(
-        &self,
-        envelope: &SandboxEnvelope,
-        signed: &CanonicalSignedMessage,
-    ) -> anyhow::Result<Way> {
         let way = self.way_of_create(signed).await?;
         if way == Way::Account {
             check_request(envelope, envelope.wallet_address, signed, Signed::Create)?;
+            self.check_unspent(envelope, signed).await?;
         }
         Ok(way)
     }
@@ -514,10 +530,13 @@ impl SandboxWays {
         account: &AccountWay,
         signed: &CanonicalSignedMessage,
     ) -> anyhow::Result<()> {
-        let broker = account.broker.identity().await.map_err(|error| {
-            tracing::warn!(%error, "sandbox broker not authenticated");
-            Refused::Unavailable(BROKER_UNAVAILABLE.into())
-        })?;
+        let broker = tokio::time::timeout(SELLER_WAITS, account.broker.identity())
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in time")))
+            .map_err(|error| {
+                tracing::warn!(%error, "sandbox broker not authenticated");
+                Refused::Unavailable(BROKER_UNAVAILABLE.into())
+            })?;
         anyhow::ensure!(
             named_seller(signed) == Some(broker.signer),
             Refused::WrongSeller
@@ -588,7 +607,7 @@ fn check_request(
     }
     if signed.nonce.is_empty() || signed.nonce.len() > 128 {
         return Err(Refused::Request(
-            "the signed request needs a nonce of 1 to 128 characters",
+            "the signed request needs a nonce of 1 to 128 bytes",
         ));
     }
     Ok(())
@@ -1023,28 +1042,142 @@ mod tests {
             .expect("another wallet may use the same nonce");
     }
 
+    fn named(seller: Address) -> CanonicalSignedMessage {
+        read(&request(
+            &OWNER,
+            "create",
+            "",
+            json!({"provider": format!("{seller:#x}")}),
+        ))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nobody_waits_longer_than_ten_seconds_for_a_silent_broker() {
+        use futures::FutureExt as _;
+        let w = world_with(None);
+        w.broker.silent.store(true, Ordering::SeqCst);
+        let sandbox = placed("sb-1", OWNER);
+        w.placements.record(&sandbox).await.unwrap();
+        let create = request(&OWNER, "create", "", json!({}));
+        let start = request(&OWNER, "start", "sb-1", json!({}));
+        let hour = Duration::from_secs(3600);
+        for (name, wait) in [
+            ("a create", async {
+                refusal(w.ways.check_create(&create, &read(&create)).await).to_string()
+            }
+            .boxed_local()),
+            (
+                "a start",
+                async {
+                    let signed = read(&start);
+                    let checked = w.ways.check_start_stop("sb-1", &start, &signed, true);
+                    refusal(checked.await).to_string()
+                }
+                .boxed_local(),
+            ),
+            (
+                "the worker's create",
+                async {
+                    let admitted = w.ways.admit(&create, Signed::Create, &w.crypto);
+                    admitted.await.unwrap_err().to_string()
+                }
+                .boxed_local(),
+            ),
+            (
+                "the worker's start",
+                async {
+                    let admitted = w.ways.admit(&start, Signed::Start(&sandbox), &w.crypto);
+                    admitted.await.unwrap_err().to_string()
+                }
+                .boxed_local(),
+            ),
+        ] {
+            let asked = Instant::now();
+            let said = tokio::time::timeout(hour, wait)
+                .await
+                .unwrap_or_else(|_| panic!("{name} waits for ever"));
+            assert!(said.contains("not available"), "{name}: {said}");
+            assert_eq!(asked.elapsed().as_secs(), 10, "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_names_the_known_deposit_provider_waits_for_nobody() {
+        let moved = Address::repeat_byte(0xd1);
+        let mut w = world_with(Some(Ok(moved)));
+        w.ways = w.ways.with_deposit_provider(DEPOSIT);
+        let asked = Instant::now();
+        w.broker.silent.store(true, Ordering::SeqCst);
+        let way = |seller| {
+            let ways = &w.ways;
+            async move { ways.way_of_create(&named(seller)).await.unwrap() }
+        };
+        assert_eq!(way(DEPOSIT).await, Way::Deposit);
+        assert_eq!(way(moved).await, Way::Deposit, "its own discovery says so");
+        assert_eq!(asked.elapsed().as_millis(), 0);
+        assert!(w.ways.is_deposit_provider(moved), "and is remembered");
+        assert!(!w.ways.is_deposit_provider(DEPOSIT));
+    }
+
     #[tokio::test]
-    async fn a_repeated_deploy_may_bring_the_envelope_the_first_one_used() {
+    async fn a_deposit_provider_whose_identity_is_read_is_known_from_then_on() {
         let w = world();
-        let envelope = request(&OWNER, "create", "", json!({}));
-        w.ways
-            .admit(&envelope, Signed::Create, &w.crypto)
-            .await
-            .unwrap();
-        let signed = read(&envelope);
+        assert!(!w.ways.is_deposit_provider(DEPOSIT));
+        w.ways.service_identity().await.unwrap();
+        assert!(w.ways.is_deposit_provider(DEPOSIT));
+    }
+
+    #[tokio::test]
+    async fn a_broker_without_a_signer_is_shown_as_none() {
+        let w = world();
+        *w.broker.signer.lock().unwrap() = Address::ZERO;
+        assert_eq!(w.ways.signer_shown().await, None);
+    }
+
+    #[test]
+    fn a_public_address_is_a_scheme_a_host_and_perhaps_a_port() {
+        for good in [
+            "https://8080-sb-1.provider.test",
+            "http://8080-sb-1.35.253.41.164.nip.io:4000",
+            "http://localhost:4000",
+        ] {
+            assert!(is_public_address(good), "{good}");
+        }
+        for bad in [
+            "",
+            "8080-sb-1.provider.test",
+            "ftp://provider.test",
+            "javascript://provider.test",
+            "https://",
+            "https://:443",
+            "https://provider.test:",
+            "https://provider.test:0",
+            "https://provider.test:65536",
+            "https://provider.test:443:1",
+            "https://provider.test:+1",
+            "https://provider.test/path",
+            "https://provider.test?x=1",
+            "https://provider.test#x",
+            "https://user@provider.test",
+            "https://provider.test\\",
+            "https://provider.test'",
+            "https://provider.test\"onclick=",
+            "https://provider test",
+            "https://provider.test\n",
+            "https://-provider.test",
+            "https://[::1]:80",
+            "https://prov\u{456}der.test",
+        ] {
+            assert!(!is_public_address(bad), "{bad}");
+        }
+        let named = BTreeMap::from([
+            (8080, "https://8080-sb-1.provider.test/".to_string()),
+            (3000, "javascript:alert(1)".to_string()),
+        ]);
         assert_eq!(
-            w.ways.check_deploy(&envelope, &signed).await.unwrap(),
-            Way::Account
+            public_addresses(named),
+            BTreeMap::from([(8080, "https://8080-sb-1.provider.test".to_string())])
         );
-        assert_eq!(
-            refusal(w.ways.check_create(&envelope, &signed).await),
-            ALREADY_USED
-        );
-        let late = request(&OWNER, "create", "", json!({"expires_at": 1}));
-        assert!(matches!(
-            refusal(w.ways.check_deploy(&late, &read(&late)).await),
-            Refused::Request(_)
-        ));
     }
 
     #[tokio::test]
@@ -1152,8 +1285,7 @@ impl SandboxClient for SandboxWays {
         &self,
         provider: Address,
     ) -> Result<alloy::primitives::Bytes, RelayError> {
-        let deposit_first = self.deposit_provider == Some(provider);
-        if deposit_first {
+        if self.is_deposit_provider(provider) {
             return self.deposit.attestor_tls_statement(provider).await;
         }
         if let Some(account) = &self.account {
@@ -1181,7 +1313,11 @@ impl SandboxClient for SandboxWays {
     }
 
     async fn service_identity(&self) -> anyhow::Result<Option<(Address, String)>> {
-        self.deposit.service_identity().await
+        let identity = self.deposit.service_identity().await?;
+        if let Some((provider, _)) = &identity {
+            self.remember_deposit_provider(*provider);
+        }
+        Ok(identity)
     }
 
     async fn create(
@@ -1280,7 +1416,7 @@ impl SandboxClient for SandboxWays {
             seal_id,
             payer: envelope.wallet_address,
             provider_app_id: placed.provider_app_id.clone(),
-            preview_urls: placed.preview_urls,
+            preview_urls: public_addresses(placed.preview_urls),
         };
         if let Err(error) = self.placements.record(&placement).await {
             if let Err(delete) = account.way.broker.delete(&placed.sandbox.id).await {
@@ -1409,6 +1545,44 @@ impl SandboxWays {
             }
         }
     }
+}
+
+/// What a provider named as public addresses, without those that are none:
+/// they end up in links that owners and visitors follow, and in the card on
+/// chain. An address is a scheme and a host, perhaps a port, and nothing else.
+fn public_addresses(named: BTreeMap<u16, String>) -> BTreeMap<u16, String> {
+    named
+        .into_iter()
+        .filter_map(|(port, address)| {
+            let address = address.strip_suffix('/').unwrap_or(&address);
+            if is_public_address(address) {
+                return Some((port, address.to_string()));
+            }
+            tracing::warn!(port, "a provider named a public address that is none");
+            None
+        })
+        .collect()
+}
+
+fn is_public_address(address: &str) -> bool {
+    let Some(host) = ["https://", "http://"]
+        .iter()
+        .find_map(|scheme| address.strip_prefix(scheme))
+    else {
+        return false;
+    };
+    let (host, port) = match host.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (host, None),
+    };
+    host.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        && port.is_none_or(|port| {
+            port.bytes().all(|digit| digit.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|port| port > 0)
+        })
 }
 
 fn named_providers(payload: &serde_json::Value) -> Option<Vec<String>> {

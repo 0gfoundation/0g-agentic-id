@@ -145,6 +145,8 @@ impl BrokerError {
             ),
             "insufficient_balance" => "the 0G account has too little left for this sandbox; top it up or raise the limit, then bring the agent back online".into(),
             "no_grant" => "this wallet has not allowed AgentDNA to order sandboxes from its 0G account, or that permission has ended; allow it again, then bring the agent back online".into(),
+            "grantee_not_allowed" => "the sandbox broker takes no requests from AgentDNA at the moment; try again later".into(),
+            "payer_moved" => "the wallet that pays for this sandbox belongs to another 0G account now; reset the agent to run it on that one".into(),
             "unknown_key" => "this wallet is not a key of a 0G account; add it to the account, then bring the agent back online".into(),
             "key_not_usable" | "key_unusable" => "this wallet may not use sandboxes in its 0G account: the key has expired, is suspended or lacks the product".into(),
             "no_provider" => "no sandbox provider offers what this agent needs at the moment; try again later".into(),
@@ -384,6 +386,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_missing_permission_asks_the_owner_for_one() {
+        let said = |code: &str| refused(403, &format!(r#"{{"error":"{code}"}}"#)).sentence();
+        assert!(said("no_grant").contains("allow it again"));
+        for code in ["grantee_not_allowed", "payer_moved", "unknown_key"] {
+            let said = said(code);
+            assert!(!said.contains("allow"), "{said}");
+            assert!(!said.contains("permission"), "{said}");
+            assert!(!said.contains("refused this"), "words of its own: {said}");
+        }
+        for code in ["grantee_not_allowed", "payer_moved"] {
+            let refusal = refused(403, &format!(r#"{{"error":"{code}"}}"#));
+            assert!(!refusal.is_transient(), "{code}: a repeat changes nothing");
+        }
+    }
+
+    #[test]
     fn no_sentence_sends_the_owner_to_the_deposit() {
         let mut answers = vec![refused(500, ""), refused(418, ""), refused(400, "{}")];
         for reason in [
@@ -415,6 +433,8 @@ mod tests {
             "create_unanswered",
             "provider_code_not_approved",
             "account_unavailable",
+            "grantee_not_allowed",
+            "payer_moved",
             "bad_request",
             "not_found",
         ] {

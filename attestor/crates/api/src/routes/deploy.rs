@@ -43,6 +43,13 @@ pub async fn handle(
     verify_deploy_signature(&req, state.crypto.as_ref())
         .map_err(|e| signed_canonical_or(e, "owner_signature", ApiError::bad_request))?;
 
+    // Sent again, it is answered with what the first one made, whatever has
+    // changed since: its envelope is used by now, and the first one's sandbox
+    // may have spent the balance.
+    if let Some(existing) = state.idempotency.get(&req.idempotency_key).await? {
+        return already_deployed(&state, &req.idempotency_key, existing).await;
+    }
+
     // Preflight the owner's two prerequisites (trust-roots ack + prepaid
     // sandbox balance) HERE, with request context — otherwise the failure
     // surfaces minutes later as an async worker 402 nobody can attribute.
@@ -70,7 +77,7 @@ pub async fn handle(
         )?;
         state
             .ways
-            .check_deploy(env, &signed)
+            .check_create(env, &signed)
             .await
             .map_err(super::ways::refused)?;
     }
@@ -86,18 +93,7 @@ pub async fn handle(
         .try_reserve(&req.idempotency_key, seal_id)
         .await?
     {
-        // already deployed — return prior sealId
-        tracing::info!(key = %req.idempotency_key, "idempotency hit");
-        let d = state
-            .deployments
-            .get(existing)
-            .await?
-            .ok_or_else(|| ApiError::internal("idempotency points to missing deployment"))?;
-        return Ok(Json(DeployResponse {
-            seal_id: d.seal_id,
-            agent_seal_addr: d.agent_seal_addr,
-            subscribe_url: subscribe_url(&state, d.seal_id),
-        }));
+        return already_deployed(&state, &req.idempotency_key, existing).await;
     }
 
     // insert deployment row (all stages NotStarted). `agent_card` starts
@@ -176,6 +172,25 @@ pub async fn handle(
         seal_id,
         agent_seal_addr: seal_kp.address,
         subscribe_url: subscribe_url(&state, seal_id),
+    }))
+}
+
+/// The answer to a deploy whose key is taken: the agent the first one made.
+async fn already_deployed(
+    state: &AppState,
+    key: &str,
+    existing: attestor_shared::SealId,
+) -> ApiResult<Json<DeployResponse>> {
+    tracing::info!(%key, "idempotency hit");
+    let d = state
+        .deployments
+        .get(existing)
+        .await?
+        .ok_or_else(|| ApiError::internal("idempotency points to missing deployment"))?;
+    Ok(Json(DeployResponse {
+        seal_id: d.seal_id,
+        agent_seal_addr: d.agent_seal_addr,
+        subscribe_url: subscribe_url(state, d.seal_id),
     }))
 }
 

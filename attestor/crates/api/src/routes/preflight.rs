@@ -14,7 +14,7 @@
 //! gate exists to improve errors, not to add an availability dependency —
 //! the worker-side failure still backstops whatever slips through.
 
-use super::ways::{allows, grant_missing, within};
+use super::ways::{allows, grant_missing, turned_away, unavailable, within};
 use crate::error::ApiError;
 use crate::state::AppState;
 use alloy::primitives::{Address, U256};
@@ -73,13 +73,17 @@ async fn check_account_ready(
         within(account.broker.grant(payer)),
         within(account.broker.payer_account(payer)),
     );
-    match grant {
+    let allowed = match grant {
         Ok(grant) if !allows(grant.as_ref(), "create") => return Err(not_allowed()),
-        Ok(_) => {}
+        Ok(_) => true,
         Err(error) => {
+            if let Some(answer) = turned_away(&error) {
+                return Err(answer);
+            }
             tracing::warn!(%payer, %error, "preflight grant read failed (failing open)");
+            false
         }
-    }
+    };
     let (reason, refusal) = match account {
         Ok(account) if account.serve => return Ok(()),
         Ok(account) => (
@@ -92,6 +96,17 @@ async fn check_account_ready(
             },
         ),
         Err(error) => match error.downcast_ref::<BrokerError>() {
+            Some(refusal) if refusal.code == "grantee_not_allowed" => {
+                return Err(unavailable(refusal.sentence()))
+            }
+            // The broker has just shown the payer's permission: asking for it
+            // again would never end.
+            Some(refusal) if refusal.code == "no_grant" && allowed => {
+                tracing::warn!(%payer, "the sandbox broker shows a grant and does not take it");
+                return Err(unavailable(
+                    "the sandbox broker takes no requests from AgentDNA for this wallet at the moment; try again later",
+                ));
+            }
             Some(refusal) if refusal.code == "no_grant" => return Err(not_allowed()),
             Some(refusal)
                 if matches!(

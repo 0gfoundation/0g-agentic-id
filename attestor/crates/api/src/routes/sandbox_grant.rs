@@ -3,7 +3,9 @@
 //! sandbox broker for sandboxes paid from a 0G account. The owner's envelope
 //! names which of them it is for; this attestor hands it on as it was signed.
 
-use super::ways::{broker_unavailable, way_named};
+use super::ways::{
+    broker_unavailable, refused, turned_away, unavailable, within, RELAY_WAITS,
+};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use attestor_shared::sandbox_ways::Way;
@@ -51,9 +53,9 @@ pub(crate) async fn lookup(
                 .ways
                 .account()
                 .ok_or_else(|| ApiError::bad_request("this attestor has no sandbox broker"))?;
-            account.broker.grant(owner).await.map_err(|error| {
+            within(account.broker.grant(owner)).await.map_err(|error| {
                 tracing::warn!(%owner, %error, "grant at the sandbox broker not read");
-                broker_unavailable()
+                turned_away(&error).unwrap_or_else(broker_unavailable)
             })?
         }
         Some(_) => return Err(ApiError::bad_request("way must be deposit or account")),
@@ -145,15 +147,18 @@ fn body_hash_matches(
     Ok(())
 }
 
-/// Whom the owner's envelope is for, and the deposit provider it must name.
+/// The seller the owner's envelope names, once everything else about it has
+/// been checked: nobody waits for a seller over a request that is refused
+/// anyway.
 async fn seller(
     state: &AppState,
-    envelope: &SandboxEnvelope,
-) -> ApiResult<(Way, Option<alloy::primitives::Address>)> {
-    match way_named(state, envelope).await? {
-        Way::Deposit => Ok((Way::Deposit, discovered_provider(state).await?)),
-        Way::Account => Ok((Way::Account, None)),
+    canonical: &attestor_shared::sandbox::CanonicalSignedMessage,
+) -> ApiResult<Way> {
+    let way = state.ways.way_of_create(canonical).await.map_err(refused)?;
+    if way == Way::Deposit {
+        provider_matches(canonical, discovered_provider(state).await?)?;
     }
+    Ok(way)
 }
 
 /// Hands the envelope on as it was signed, and the seller's answer back with
@@ -166,14 +171,18 @@ async fn relay(
     revoke: bool,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let (status, out) = match (way, state.ways.account()) {
-        (Way::Account, Some(account)) => account
-            .broker
-            .relay_grant(envelope, body, revoke)
-            .await
-            .map_err(|error| {
-                tracing::warn!(owner = %envelope.wallet_address, revoke, %error, "grant not handed to the sandbox broker");
-                broker_unavailable()
-            })?,
+        (Way::Account, Some(account)) => tokio::time::timeout(
+            RELAY_WAITS,
+            account.broker.relay_grant(envelope, body, revoke),
+        )
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in time")))
+        .map_err(|error| {
+            tracing::warn!(owner = %envelope.wallet_address, revoke, %error, "grant not handed to the sandbox broker");
+            unavailable(
+                "the sandbox broker did not answer; it may have taken the request, so look at the permission before you sign again",
+            )
+        })?,
         _ => state
             .sandbox
             .relay_grant(envelope, body, revoke)
@@ -191,7 +200,6 @@ pub(crate) async fn grant(
     Json(req): Json<GrantRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let grantee = app_identity(&state)?;
-    let (way, provider) = seller(&state, &req.sandbox_envelope).await?;
     let canonical = canonical_of(&req.sandbox_envelope)?;
     refuse_legacy_action(&canonical.action)?;
     let body = req.body.as_deref().ok_or_else(|| {
@@ -203,9 +211,6 @@ pub(crate) async fn grant(
             canonical.action
         )));
     }
-    if way == Way::Deposit {
-        provider_matches(&canonical, provider)?;
-    }
     body_hash_matches(&canonical, body)?;
     if !canonical.resource_id.eq_ignore_ascii_case(&grantee) {
         return Err(ApiError::bad_request(
@@ -214,6 +219,7 @@ pub(crate) async fn grant(
     }
     attestor_shared::sandbox::verify_envelope(&req.sandbox_envelope, state.crypto.as_ref())
         .map_err(|e| ApiError::unauthorized(format!("envelope: {e}")))?;
+    let way = seller(&state, &canonical).await?;
     relay(&state, way, &req.sandbox_envelope, Some(body), false).await
 }
 
@@ -222,7 +228,6 @@ pub(crate) async fn revoke(
     Json(req): Json<GrantRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let grantee = app_identity(&state)?;
-    let (way, provider) = seller(&state, &req.sandbox_envelope).await?;
     let canonical = canonical_of(&req.sandbox_envelope)?;
     refuse_legacy_action(&canonical.action)?;
     if !canonical.resource_id.eq_ignore_ascii_case(&grantee) {
@@ -235,12 +240,10 @@ pub(crate) async fn revoke(
             "the signed action must name the same grantee the envelope carries",
         ));
     }
-    if way == Way::Deposit {
-        provider_matches(&canonical, provider)?;
-    }
     body_hash_matches(&canonical, "")?;
     attestor_shared::sandbox::verify_envelope(&req.sandbox_envelope, state.crypto.as_ref())
         .map_err(|e| ApiError::unauthorized(format!("envelope: {e}")))?;
+    let way = seller(&state, &canonical).await?;
     relay(&state, way, &req.sandbox_envelope, None, true).await
 }
 

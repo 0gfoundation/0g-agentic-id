@@ -1048,6 +1048,8 @@ pub enum IdentitySettled {
 // ── Idempotency ─────────────────────────────────────────────────────────
 #[async_trait]
 pub trait IdempotencyStore: Send + Sync {
+    /// What `key` is reserved for, None while nobody has used it.
+    async fn get(&self, key: &str) -> anyhow::Result<Option<SealId>>;
     /// Reserve `key` for `seal_id`. If `key` already exists, returns the
     /// previously-reserved `SealId` (caller should dedupe-respond); else
     /// reserves and returns None.

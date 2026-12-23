@@ -635,6 +635,16 @@ pub struct Deployment {
 }
 
 impl Deployment {
+    /// True when only a new sandbox brings the agent up: resuming the deploy
+    /// (`/retry`) then creates one, and otherwise buys nothing.
+    pub fn needs_fresh_sandbox(&self) -> bool {
+        match self.container_stage {
+            StageStatus::Failed { .. } | StageStatus::Stopped { .. } => true,
+            StageStatus::NotStarted | StageStatus::Submitted { .. } => self.sandbox_id.is_none(),
+            StageStatus::Confirmed { .. } => false,
+        }
+    }
+
     /// True once the current container has completed `/provision`: the
     /// timestamp and its container record (key, image, provider instance)
     /// are written.
@@ -1315,6 +1325,41 @@ mod tests {
     }
 
     // ── derive_phase ──────────────────────────────────────────────────
+
+    #[test]
+    fn only_an_agent_whose_sandbox_is_gone_needs_another() {
+        let at = Utc::now();
+        let failed = || StageStatus::Failed {
+            at,
+            reason: "gone".into(),
+        };
+        let stopped = || StageStatus::Stopped {
+            at,
+            reason: "user".into(),
+        };
+        let submitted = || StageStatus::Submitted { tx_hash: None, at };
+        for (stage, sandbox, needed) in [
+            (failed(), Some("sb-1"), true),
+            (failed(), None, true),
+            (stopped(), Some("sb-1"), true),
+            (submitted(), Some("sb-1"), false),
+            (submitted(), None, true),
+            (StageStatus::NotStarted, None, true),
+            (StageStatus::NotStarted, Some("sb-1"), false),
+            (StageStatus::Confirmed { at }, Some("sb-1"), false),
+            (StageStatus::Confirmed { at }, None, false),
+        ] {
+            let mut d = crate::mocks::deployment_fixture(SealId::ZERO);
+            d.sandbox_id = sandbox.map(Into::into);
+            d.container_stage = stage;
+            assert_eq!(
+                d.needs_fresh_sandbox(),
+                needed,
+                "{:?}, {sandbox:?}",
+                d.container_stage
+            );
+        }
+    }
 
     #[test]
     fn derive_phase_failed_short_circuits() {

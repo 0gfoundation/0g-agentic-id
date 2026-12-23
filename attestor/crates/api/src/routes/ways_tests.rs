@@ -5,14 +5,15 @@
 use super::operator::test_support::appoint_v1;
 use super::router;
 use crate::state::{state_for_tests, AppState};
-use alloy::primitives::{Address, B256, U256};
+use alloy::primitives::{keccak256, Address, B256, U256};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::SignerSync;
 use attestor_shared::auth::delegation::{DelegationWire, SESSION_PRESET};
-use attestor_shared::auth::status::BootAuthorization;
+use attestor_shared::auth::status::{self, BootAuthorization};
 use attestor_shared::broker::{InMemoryPlacementRepo, PayerAccount, Placement, PlacementRepo};
 use attestor_shared::broker_mocks::{
-    account_way, BrokerCall, MockBroker, MockProviders, BROKER_APP, BROKER_SIGNER, PROVIDER_APP,
+    account_way, BrokerCall, MockBroker, MockOrder, MockProviders, BROKER_APP, BROKER_SIGNER,
+    PROVIDER_APP,
 };
 use attestor_shared::config::SandboxBroker;
 use attestor_shared::mocks::{
@@ -21,7 +22,9 @@ use attestor_shared::mocks::{
 };
 use attestor_shared::sandbox::{eip191_digest, SandboxGrant};
 use attestor_shared::sandbox_ways::{InMemorySpentEnvelopes, SandboxWays, SpentEnvelopes};
-use attestor_shared::{DeploymentPhase, SandboxEnvelope, SealId, StageStatus};
+use attestor_shared::{
+    ContainerReportStatus, DeploymentPhase, SandboxEnvelope, SealId, StageStatus, StatusReport,
+};
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode};
 use base64::engine::general_purpose::STANDARD as B64;
@@ -98,12 +101,14 @@ fn world() -> World {
         url: "https://broker.test".into(),
         image_hashes: BTreeMap::new(),
     });
-    state.ways = Arc::new(SandboxWays::new(
+    let ways = SandboxWays::new(
         world.deposit.clone(),
         Some((BROKER_APP.into(), way)),
         world.placements.clone(),
         world.spent.clone(),
-    ));
+    );
+    state.ways = Arc::new(ways.with_deposit_provider(DEPOSIT));
+    state.sandbox = state.ways.clone();
     World { state, ..world }
 }
 
@@ -449,7 +454,8 @@ async fn every_route_takes_exactly_the_signatures_that_fit() {
                     let taken = want == route.done();
                     assert_eq!(w.jobs(), usize::from(taken), "{case}");
                     let asked = match (taken && seller == Some(BROKER_SIGNER), route) {
-                        (false, _) | (_, Route::Stop) => vec![],
+                        // The agent runs: a retry buys nothing.
+                        (false, _) | (_, Route::Stop | Route::Retry) => vec![],
                         (true, Route::Start) => vec![BrokerCall::Grant(me)],
                         (true, _) => asked_before_an_order(me),
                     };
@@ -530,7 +536,7 @@ async fn a_signed_request_outside_the_rules_is_refused_before_a_job() {
         ),
         (
             "too long",
-            |m, now| m["expires_at"] = json!(now + 400),
+            |m, now| m["expires_at"] = json!(now + 310),
             "5 minutes at most",
         ),
         (
@@ -550,6 +556,17 @@ async fn a_signed_request_outside_the_rules_is_refused_before_a_job() {
         ),
     ];
     for route in Route::ALL {
+        for (expires_in, nonce) in [(300, 1), (5, 128)] {
+            let w = world();
+            w.allow(wallet(&OWNER));
+            w.bought_by(wallet(&OWNER)).await;
+            let mut message = request(route.action(), Some(BROKER_SIGNER));
+            message["expires_at"] = json!(Utc::now().timestamp() + expires_in);
+            message["nonce"] = json!("n".repeat(nonce));
+            let envelope = signed_request(&OWNER, message);
+            let (status, answer) = w.post(route.path(), route.body(&OWNER, &envelope)).await;
+            assert_eq!(status, route.done(), "{route:?}, at the limit: {answer}");
+        }
         for (name, edit, says) in edits {
             let w = world();
             w.allow(wallet(&OWNER));
@@ -602,6 +619,75 @@ async fn a_used_signature_buys_nothing_more_but_a_repeated_deploy_gets_its_first
     }
 }
 
+#[tokio::test]
+async fn a_repeated_deploy_gets_its_first_answer_whatever_has_changed_since() {
+    let me = wallet(&OWNER);
+    let changes: [(&str, fn(&mut World, Address)); 4] = [
+        ("the account is empty", |w, me| {
+            let account = PayerAccount {
+                serve: false,
+                reason: "no_funds".into(),
+                left_micros: Some(0),
+            };
+            w.broker.accounts.lock().unwrap().insert(me, account);
+        }),
+        ("the grant is gone", |w, _| {
+            w.broker.grants.lock().unwrap().clear();
+        }),
+        ("the broker is down", |w, _| {
+            w.broker.down.store(true, Ordering::SeqCst);
+        }),
+        ("the deposit is empty", |w, _| {
+            w.state.cfg.sandbox_serving_addr = Some(Address::repeat_byte(8));
+            w.chain.set_sandbox_balance(U256::ZERO);
+        }),
+    ];
+    for seller in [BROKER_SIGNER, DEPOSIT] {
+        for (name, change) in changes {
+            let mut w = world();
+            w.allow(me);
+            let envelope = envelope(&OWNER, "create", Some(seller));
+            let body = deploy(&OWNER, "key-1", Some(&envelope));
+            let (status, first) = w.post("/deploy", body.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{first}");
+            change(&mut w, me);
+            let asked = w.broker.calls().len();
+            let (status, again) = w.post("/deploy", body).await;
+            assert_eq!(status, StatusCode::OK, "{name}: {again}");
+            assert_eq!(again, first, "{name}");
+            assert_eq!(w.jobs(), 1, "{name}");
+            assert_eq!(w.broker.calls().len(), asked, "{name}: nobody is asked");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_used_signature_makes_no_second_agent_under_another_key() {
+    let w = world();
+    w.allow(wallet(&OWNER));
+    let envelope = envelope(&OWNER, "create", Some(BROKER_SIGNER));
+    let (status, _) = w
+        .post("/deploy", deploy(&OWNER, "key-1", Some(&envelope)))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let signed: Value =
+        serde_json::from_slice(&B64.decode(&envelope.signed_message_b64).unwrap()).unwrap();
+    let (nonce, until) = (signed["nonce"].as_str(), signed["expires_at"].as_i64());
+    w.spent
+        .spend(envelope.wallet_address, nonce.unwrap(), until.unwrap())
+        .await
+        .unwrap();
+    let agents = w.repo.by_seal.lock().unwrap().len();
+    let (status, answer) = w
+        .post("/deploy", deploy(&OWNER, "key-2", Some(&envelope)))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let message = answer["error"]["message"].as_str().unwrap();
+    assert!(message.contains("used already"), "{message}");
+    assert_eq!(w.jobs(), 1);
+    assert_eq!(w.repo.by_seal.lock().unwrap().len(), agents);
+}
+
 // ── Before an order ───────────────────────────────────────────────────
 
 fn creates() -> impl Iterator<Item = Route> {
@@ -610,7 +696,24 @@ fn creates() -> impl Iterator<Item = Route> {
         .filter(|route| route.action() == "create")
 }
 
+/// The agent's sandbox is gone: a retry buys a new one.
+fn lost_its_sandbox(w: &World) {
+    w.repo
+        .by_seal
+        .lock()
+        .unwrap()
+        .get_mut(&SEAL)
+        .unwrap()
+        .container_stage = StageStatus::Failed {
+        at: Utc::now(),
+        reason: "the sandbox is gone".into(),
+    };
+}
+
 async fn create_for_the_broker(w: &World, route: Route) -> (StatusCode, Value) {
+    if route == Route::Retry {
+        lost_its_sandbox(w);
+    }
     let envelope = envelope(&OWNER, "create", Some(BROKER_SIGNER));
     w.post(route.path(), route.body(&OWNER, &envelope)).await
 }
@@ -698,7 +801,11 @@ async fn a_wallet_that_is_no_usable_key_is_told_so() {
         ("no_grant", "sandbox_grant_missing", None),
     ] {
         let w = world();
-        w.allow(wallet(&OWNER));
+        if reason.is_some() {
+            w.allow(wallet(&OWNER));
+        } else {
+            w.broker.refuse("grant", 502, "registry_unavailable", "");
+        }
         w.broker.refuse("payer_account", 403, code, "");
         let (status, answer) = create_for_the_broker(&w, Route::Reset).await;
         assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{code}: {answer}");
@@ -709,6 +816,93 @@ async fn a_wallet_that_is_no_usable_key_is_told_so() {
         }
         assert_eq!(w.jobs(), 0, "{code}");
     }
+}
+
+#[tokio::test]
+async fn what_is_missing_is_said_in_the_order_it_is_mended() {
+    let w = world();
+    w.broker.refuse("payer_account", 403, "unknown_key", "");
+    let (status, answer) = create_for_the_broker(&w, Route::Reset).await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(answer["error"]["code"], "sandbox_grant_missing", "{answer}");
+}
+
+#[tokio::test]
+async fn a_broker_that_takes_nothing_from_agentdna_is_not_the_payers_to_mend() {
+    let me = wallet(&OWNER);
+    let refusals = [
+        ("payer_account", "no_grant"),
+        ("payer_account", "grantee_not_allowed"),
+        ("grant", "grantee_not_allowed"),
+    ];
+    let check = |case: String, (status, answer): (StatusCode, Value)| {
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{case}: {answer}"
+        );
+        assert_eq!(
+            answer["error"]["code"], "sandbox_broker_unavailable",
+            "{case}"
+        );
+        let message = answer["error"]["message"].as_str().unwrap();
+        assert!(message.contains("takes no requests"), "{case}: {message}");
+        assert!(!message.contains("allow it"), "{case}: {message}");
+    };
+    for (op, code) in refusals {
+        for route in creates() {
+            let w = world();
+            w.allow(me);
+            w.broker.refuse(op, 403, code, "");
+            let case = format!("{route:?}, {op} {code}");
+            check(case, create_for_the_broker(&w, route).await);
+            assert_eq!(w.jobs(), 0);
+        }
+    }
+    for signer in [&OWNER, &HOLDER] {
+        let w = world();
+        w.bought_by(me).await;
+        w.broker.refuse("grant", 403, "grantee_not_allowed", "");
+        check("a start".into(), start_as(&w, signer).await);
+        assert_eq!(w.jobs(), 0);
+    }
+    let w = world();
+    w.broker.refuse("grant", 403, "grantee_not_allowed", "");
+    let uri = format!("/sandbox-grant?owner={me:#x}&way=account");
+    check("the lookup".into(), w.get(&uri).await);
+}
+
+#[tokio::test]
+async fn a_retry_asks_for_money_only_when_it_buys_a_sandbox() {
+    let me = wallet(&OWNER);
+    let body = || lifecycle(&envelope(&OWNER, "create", Some(BROKER_SIGNER)));
+    // Its storage has to be repeated; the sandbox runs.
+    let w = world();
+    w.repo
+        .by_seal
+        .lock()
+        .unwrap()
+        .get_mut(&SEAL)
+        .unwrap()
+        .storage_stage = StageStatus::NotStarted;
+    let (status, answer) = w.post("/retry", body()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert!(w.broker.calls().is_empty());
+
+    let w = world();
+    lost_its_sandbox(&w);
+    let (status, answer) = w.post("/retry", body()).await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{answer}");
+    assert_eq!(w.broker.calls(), asked_before_an_order(me));
+
+    // On the deposit way a retry never asked beforehand.
+    let mut w = world();
+    lost_its_sandbox(&w);
+    w.state.cfg.sandbox_serving_addr = Some(Address::repeat_byte(8));
+    w.chain.set_sandbox_balance(U256::ZERO);
+    let envelope = envelope(&OWNER, "create", Some(DEPOSIT));
+    let (status, answer) = w.post("/retry", lifecycle(&envelope)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
 }
 
 #[tokio::test]
@@ -912,6 +1106,35 @@ async fn a_holder_starts_only_what_the_owner_who_let_them_pays_for() {
 }
 
 #[tokio::test]
+async fn an_operator_cannot_start_what_the_owner_pays_for() {
+    let w = world();
+    w.appoint().await;
+    w.bought_by(wallet(&OWNER)).await;
+    w.allow(wallet(&OWNER));
+    w.allow(wallet(&OPERATOR));
+    let (status, answer) = start_as(&w, &OPERATOR).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"]["code"], "not_the_payer");
+    assert_eq!(w.jobs(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_waits_ten_seconds_for_the_grant() {
+    for (signer, want) in [
+        (&OWNER, StatusCode::ACCEPTED),
+        (&HOLDER, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let w = world();
+        w.bought_by(wallet(&OWNER)).await;
+        w.broker.takes.lock().unwrap().insert("grant", NEVER);
+        let asked = Instant::now();
+        let answer = within_an_hour(start_as(&w, signer)).await;
+        assert_eq!(answer.0, want, "{}", answer.1);
+        assert_eq!(asked.elapsed().as_secs(), 10);
+    }
+}
+
+#[tokio::test]
 async fn a_sandbox_that_cannot_be_resumed_is_said_to_be_so_before_a_grant_is_asked_for() {
     let w = world();
     w.bought_by(wallet(&OWNER)).await;
@@ -1030,6 +1253,86 @@ async fn a_grant_nobody_signed_reaches_no_seller() {
 }
 
 #[tokio::test]
+async fn a_grant_that_is_not_what_was_signed_reaches_no_seller() {
+    let edits: [(&str, bool, fn(&mut Value)); 7] = [
+        ("another body", false, |m| {
+            m["body_sha256"] = json!("00".repeat(32))
+        }),
+        ("no body hash", true, |m| m["body_sha256"] = Value::Null),
+        ("another grantee", false, |m| {
+            m["resource_id"] = json!(format!("{SOMEBODY:#x}"))
+        }),
+        ("another grantee to revoke", true, |m| {
+            m["resource_id"] = json!(format!("{SOMEBODY:#x}"));
+            m["action"] = json!(format!("DELETE:/api/grants/{SOMEBODY:#x}"));
+        }),
+        ("another action", false, |m| {
+            m["action"] = json!("POST:/api/sandbox")
+        }),
+        ("another action to revoke", true, |m| {
+            m["action"] = json!(format!("DELETE:/api/grants/{SOMEBODY:#x}"))
+        }),
+        ("an old signature", false, |m| m["action"] = json!("grant")),
+    ];
+    for seller in [BROKER_SIGNER, DEPOSIT] {
+        for (name, revoke, edit) in edits {
+            let w = world();
+            let envelope = grant_envelope(seller, revoke);
+            let mut message: Value =
+                serde_json::from_slice(&B64.decode(&envelope.signed_message_b64).unwrap()).unwrap();
+            edit(&mut message);
+            let envelope = signed_request(&OWNER, message);
+            let (status, answer) = send_grant(&w, &envelope, revoke).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{seller} {name}: {answer}"
+            );
+            assert!(w.broker.calls().is_empty(), "{seller} {name}");
+            assert!(w.deposit.relayed_grants.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_grant_waits_for_a_silent_broker_no_longer_than_the_broker_takes() {
+    let me = wallet(&OWNER);
+    for revoke in [false, true] {
+        for (hangs, seconds, says) in [
+            ("identity", 10, "not available"),
+            ("relay_grant", 20, "may have"),
+        ] {
+            let w = world();
+            w.broker.takes.lock().unwrap().insert(hangs, NEVER);
+            let envelope = grant_envelope(BROKER_SIGNER, revoke);
+            let asked = Instant::now();
+            let (status, answer) = within_an_hour(send_grant(&w, &envelope, revoke)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+            assert_eq!(answer["error"]["code"], "sandbox_broker_unavailable");
+            let message = answer["error"]["message"].as_str().unwrap();
+            assert!(message.contains(says), "{hangs}: {message}");
+            assert_eq!(asked.elapsed().as_secs(), seconds, "{hangs}");
+        }
+        // Nobody waits for a request that nobody signed.
+        let w = world();
+        w.broker.silent.store(true, Ordering::SeqCst);
+        let mut forged = grant_envelope(BROKER_SIGNER, revoke);
+        forged.wallet_address = SOMEBODY;
+        let asked = Instant::now();
+        let (status, _) = within_an_hour(send_grant(&w, &forged, revoke)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(asked.elapsed().as_secs(), 0);
+    }
+    let w = world();
+    w.broker.takes.lock().unwrap().insert("grant", NEVER);
+    let asked = Instant::now();
+    let uri = format!("/sandbox-grant?owner={me:#x}&way=account");
+    let (status, answer) = within_an_hour(w.get(&uri)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(asked.elapsed().as_secs(), 10);
+}
+
+#[tokio::test]
 async fn a_grant_waits_for_nobody_while_its_seller_is_down() {
     for revoke in [false, true] {
         let w = world();
@@ -1124,12 +1427,46 @@ async fn the_config_shows_whom_to_sign_for_and_waits_two_seconds_at_most() {
     }
     assert_eq!(asked.elapsed().as_secs(), 2, "all of them together");
     w.broker.silent.store(false, Ordering::SeqCst);
-    tokio::time::advance(Duration::from_secs(6)).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
     let (_, answer) = w.get("/config").await;
     assert_eq!(
         answer["sandbox_broker"]["signer"],
         format!("{BROKER_SIGNER:#x}")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn visitors_who_leave_hold_up_nobody_behind_them() {
+    let w = world();
+    w.broker.silent.store(true, Ordering::SeqCst);
+    let leaving = futures::future::join_all(
+        (0..20).map(|_| tokio::time::timeout(Duration::from_millis(1900), w.get("/config"))),
+    );
+    let asked = Instant::now();
+    let staying = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        w.get("/config").await
+    };
+    let (_, (status, answer)) = tokio::join!(leaving, within_an_hour(staying));
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["sandbox_broker"]["signer"], Value::Null);
+    let waited = asked.elapsed().as_millis();
+    assert!(waited <= 2100, "waited {waited} ms");
+    let again = Instant::now();
+    w.get("/config").await;
+    assert_eq!(again.elapsed().as_millis(), 0, "the answer stands for a while");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_config_names_no_signer_once_the_broker_is_gone() {
+    let w = world();
+    let signer = || async { w.get("/config").await.1["sandbox_broker"]["signer"].clone() };
+    assert_eq!(signer().await, format!("{BROKER_SIGNER:#x}"));
+    w.broker.down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(59)).await;
+    assert_eq!(signer().await, format!("{BROKER_SIGNER:#x}"));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(signer().await, Value::Null);
 }
 
 fn owner_headers(owner: &[u8; 32]) -> HeaderMap {
@@ -1220,6 +1557,11 @@ async fn whoever_reads_one_agent_learns_whom_to_sign_for_and_no_more() {
     assert_eq!(account["sandbox_way"], "account");
     let mut same = account.clone();
     same["sandbox_way"] = json!("deposit");
+    assert_eq!(
+        same.as_object_mut().unwrap().remove("preview_urls"),
+        Some(json!({ "8080": format!("https://8080-{SANDBOX}.provider.test") })),
+        "where it answers, as everybody can read in the agent's card"
+    );
     assert_eq!(same, deposit, "nothing else tells the two apart");
 
     w.repo
@@ -1231,6 +1573,22 @@ async fn whoever_reads_one_agent_learns_whom_to_sign_for_and_no_more() {
         .sandbox_id = None;
     let (_, none) = w.get(&uri).await;
     assert!(none.get("sandbox_way").is_none(), "{none}");
+    assert!(none.get("preview_urls").is_none(), "{none}");
+}
+
+#[tokio::test]
+async fn a_sandbox_stays_the_accounts_when_the_broker_is_no_longer_in_use() {
+    let uri = format!("/deployment/{SEAL:#x}");
+    let gone = world_without_a_broker();
+    gone.bought_by(SOMEBODY).await;
+    let other = world();
+    let mut elsewhere = placement(SANDBOX, SOMEBODY);
+    elsewhere.broker_app_id = "the broker before".into();
+    other.placements.record(&elsewhere).await.unwrap();
+    for w in [gone, other] {
+        let (_, answer) = w.get(&uri).await;
+        assert_eq!(answer["sandbox_way"], "account", "{answer}");
+    }
 }
 
 // ── Who waits for the broker ──────────────────────────────────────────
@@ -1245,11 +1603,199 @@ async fn a_probe_waits_ten_seconds_for_the_broker_and_as_before_for_the_deposit_
         .expect_err("a deposit sandbox: no limit of its own");
 
     w.bought_by(wallet(&OWNER)).await;
+    w.broker.takes.lock().unwrap().insert("get", NEVER);
     let asked = Instant::now();
     let (_, answer) = tokio::time::timeout(Duration::from_secs(60), probe())
         .await
         .unwrap_or_else(|_| panic!("a sandbox of the broker: ten seconds"));
     assert_eq!(asked.elapsed().as_secs(), 10, "{answer}");
+}
+
+/// Longer than anybody in a test waits.
+const NEVER: Duration = Duration::from_secs(86_400);
+
+/// An hour is "for ever" in a test whose clock runs by itself.
+async fn within_an_hour<T>(call: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(3600), call)
+        .await
+        .expect("no answer within an hour")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_broker_holds_up_nobody_for_more_than_ten_seconds() {
+    for route in Route::ALL {
+        let w = world();
+        w.bought_by(wallet(&OWNER)).await;
+        w.broker.silent.store(true, Ordering::SeqCst);
+        w.deposit.identity_silent.store(true, Ordering::SeqCst);
+        let envelope = envelope(&OWNER, route.action(), Some(BROKER_SIGNER));
+        let asked = Instant::now();
+        let request = w.post(route.path(), route.body(&OWNER, &envelope));
+        let (status, answer) = within_an_hour(request).await;
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{route:?}: {answer}"
+        );
+        assert_eq!(answer["error"]["code"], "sandbox_broker_unavailable");
+        assert_eq!(asked.elapsed().as_secs(), 10, "{route:?}");
+        assert_eq!(w.jobs(), 0, "{route:?}");
+    }
+}
+
+/// Everything a customer of the deposit provider can ask for.
+async fn ask_as_a_depositor(w: &World) -> Vec<(String, StatusCode, Value, u64)> {
+    let mut answers = Vec::new();
+    for route in Route::ALL {
+        let envelope = envelope(&OWNER, route.action(), Some(DEPOSIT));
+        let asked = Instant::now();
+        let request = w.post(route.path(), route.body(&OWNER, &envelope));
+        let (status, answer) = within_an_hour(request).await;
+        let error = answer.get("error").cloned().unwrap_or(Value::Null);
+        answers.push((format!("{route:?}"), status, error, asked.elapsed().as_secs()));
+    }
+    for revoke in [false, true] {
+        let envelope = grant_envelope(DEPOSIT, revoke);
+        let asked = Instant::now();
+        let (status, answer) = within_an_hour(send_grant(w, &envelope, revoke)).await;
+        let error = answer.get("error").cloned().unwrap_or(Value::Null);
+        let waited = asked.elapsed().as_secs();
+        answers.push((format!("grant, revoke: {revoke}"), status, error, waited));
+    }
+    answers
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_depositor_is_answered_as_if_there_were_no_broker() {
+    for discovery_fails in [false, true] {
+        let before = world_without_a_broker();
+        before
+            .deposit
+            .identity_fails
+            .store(discovery_fails, Ordering::SeqCst);
+        let before = ask_as_a_depositor(&before).await;
+        for (state, set) in [
+            ("up", None),
+            ("down", Some(false)),
+            ("silent", Some(true)),
+        ] {
+            let w = world();
+            w.deposit
+                .identity_fails
+                .store(discovery_fails, Ordering::SeqCst);
+            match set {
+                Some(true) => w.broker.silent.store(true, Ordering::SeqCst),
+                Some(false) => w.broker.down.store(true, Ordering::SeqCst),
+                None => {}
+            }
+            assert_eq!(
+                ask_as_a_depositor(&w).await,
+                before,
+                "broker {state}, discovery fails: {discovery_fails}"
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_or_stop_for_nobody_we_know_waits_two_seconds_and_goes_on_as_today() {
+    for route in [Route::Start, Route::Stop] {
+        let w = world();
+        w.broker.silent.store(true, Ordering::SeqCst);
+        let envelope = envelope(&OWNER, route.action(), Some(THIRD));
+        let asked = Instant::now();
+        let (status, answer) =
+            within_an_hour(w.post(route.path(), lifecycle(&envelope))).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        assert_eq!(asked.elapsed().as_secs(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_deposit_provider_that_moved_is_known_by_its_new_address_from_then_on() {
+    let w = world();
+    *w.deposit.service.lock().unwrap() = Some((THIRD, "https://moved.test".into()));
+    let create = || async {
+        let envelope = envelope(&OWNER, "create", Some(THIRD));
+        w.post("/reset", lifecycle(&envelope)).await
+    };
+    assert_eq!(create().await.0, StatusCode::ACCEPTED);
+    w.broker.down.store(true, Ordering::SeqCst);
+    w.deposit.identity_fails.store(true, Ordering::SeqCst);
+    let (_, answer) = create().await;
+    assert_ne!(
+        answer["error"]["code"], "sandbox_broker_unavailable",
+        "{answer}"
+    );
+}
+
+/// The agent's container says that it failed.
+fn error_report(w: &World) -> Value {
+    const AGENT: [u8; 32] = [0x5e; 32];
+    let token = status::new_status_token();
+    w.repo
+        .status_bindings
+        .lock()
+        .unwrap()
+        .insert(SEAL, status::binding_hash(&token));
+    w.repo
+        .by_seal
+        .lock()
+        .unwrap()
+        .get_mut(&SEAL)
+        .unwrap()
+        .agent_seal_addr = wallet(&AGENT);
+    let mut report = StatusReport {
+        seal_id: SEAL,
+        status: ContainerReportStatus::Error,
+        error_detail: Some("bootstrap failed".into()),
+        status_binding: token,
+        settings_digest: None,
+        credentials_pending: None,
+        agent_seal_signature: Default::default(),
+    };
+    let digest = keccak256(status::canonical_message(&report).as_bytes());
+    let signature: Vec<u8> = key(&AGENT).sign_hash_sync(&digest).unwrap().into();
+    report.agent_seal_signature = signature.into();
+    serde_json::to_value(report).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_that_takes_long_at_the_broker_is_not_taken_back() {
+    let w = world();
+    w.bought_by(wallet(&OWNER)).await;
+    w.broker.orders.lock().unwrap().insert(
+        SANDBOX.into(),
+        MockOrder {
+            seal_id: SEAL,
+            payer: wallet(&OWNER),
+            state: "started".into(),
+            desired_state: None,
+        },
+    );
+    let state = || w.broker.orders.lock().unwrap()[SANDBOX].state.clone();
+    w.broker
+        .takes
+        .lock()
+        .unwrap()
+        .insert("stop", Duration::from_secs(30));
+    let asked = Instant::now();
+    let (status, answer) = within_an_hour(w.post("/status", error_report(&w))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(asked.elapsed().as_secs(), 10, "the container does not wait");
+    assert_eq!(state(), "started");
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert_eq!(state(), "stopped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_report_waits_for_the_deposit_provider_as_before() {
+    let w = world();
+    w.deposit.silent.store(true, Ordering::SeqCst);
+    let report = error_report(&w);
+    tokio::time::timeout(Duration::from_secs(60), w.post("/status", report))
+        .await
+        .expect_err("no limit of its own");
 }
 
 // ── Logs ──────────────────────────────────────────────────────────────

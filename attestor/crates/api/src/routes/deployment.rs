@@ -13,6 +13,7 @@ use attestor_shared::Deployment;
 use axum::extract::{Path, State};
 use axum::Json;
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 #[derive(Serialize)]
 pub struct DeploymentView {
@@ -20,10 +21,15 @@ pub struct DeploymentView {
     deployment: Deployment,
     /// Who sold the sandbox (`deposit` or `account`), for whoever is about to
     /// sign a start or a stop: that names the seller. Absent without a
-    /// sandbox. Who pays and where it runs is the owner's to know
+    /// sandbox. Who pays and which provider runs it is the owner's to know
     /// (`/deployments`).
     #[serde(skip_serializing_if = "Option::is_none")]
     sandbox_way: Option<&'static str>,
+    /// Where the sandbox answers, by port, when its seller is the broker: every
+    /// provider has addresses of its own. The one it serves at stands in the
+    /// agent's card for everybody anyway.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_urls: Option<BTreeMap<u16, String>>,
 }
 
 pub async fn handle(
@@ -38,13 +44,16 @@ pub async fn handle(
         .get(seal_id)
         .await?
         .ok_or_else(|| ApiError::not_found("deployment not found"))?;
-    let sandbox_way = match d.sandbox_id.as_deref().filter(|id| !id.is_empty()) {
-        Some(id) if state.ways.placement(id).await?.is_some() => Some("account"),
-        Some(_) => Some("deposit"),
-        None => None,
+    let (sandbox_way, preview_urls) = match d.sandbox_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => match state.ways.placement(id).await? {
+            Some(placement) => (Some("account"), Some(placement.preview_urls)),
+            None => (Some("deposit"), None),
+        },
+        None => (None, None),
     };
     Ok(Json(DeploymentView {
         deployment: d,
         sandbox_way,
+        preview_urls,
     }))
 }

@@ -56,7 +56,7 @@ pub async fn handle(
         .check_create(env, &canonical)
         .await
         .map_err(super::ways::refused)?;
-    if way == Way::Account {
+    if way == Way::Account && d.needs_fresh_sandbox() {
         super::preflight::check_payer_ready(&state, env.wallet_address, way).await?;
     }
 

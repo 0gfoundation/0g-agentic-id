@@ -622,6 +622,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// A clone creates no sandbox. Where there are two ways to pay for one,
+    /// nobody has to have a deposit to make it.
+    #[tokio::test]
+    async fn only_where_there_is_no_other_way_a_clone_needs_a_deposit() {
+        use attestor_shared::broker_mocks::{account_way, MockBroker, MockProviders, BROKER_APP};
+        use attestor_shared::sandbox_ways::{InMemorySpentEnvelopes, SandboxWays};
+        for with_broker in [true, false] {
+            let mut s = make_setup();
+            let owner = PrivateKeySigner::random();
+            s.chain.set_owner_of(owner.address());
+            s.chain.set_sandbox_balance(alloy::primitives::U256::ZERO);
+            s.state.cfg.sandbox_serving_addr = Some(Address::repeat_byte(8));
+            s.state.cfg.sandbox_provider_addr = Some(Address::repeat_byte(9));
+            if with_broker {
+                s.state.ways = Arc::new(SandboxWays::new(
+                    s.state.sandbox.clone(),
+                    Some((
+                        BROKER_APP.into(),
+                        account_way(MockBroker::new(), MockProviders::new()),
+                    )),
+                    attestor_shared::broker::in_memory_placements(),
+                    InMemorySpentEnvelopes::new(),
+                ));
+            }
+            let req = signed_clone_req(&owner, "idem-1", s.source_agent_id, owner.address());
+            let answer = handle(axum::extract::State(s.state.clone()), axum::Json(req)).await;
+            if with_broker {
+                answer.expect("a clone creates no sandbox");
+            } else {
+                assert_eq!(answer.unwrap_err().code, "insufficient_sandbox_balance");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn clone_rejects_non_owner() {
         let s = make_setup();
