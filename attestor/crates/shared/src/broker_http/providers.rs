@@ -148,7 +148,6 @@ struct Inner {
     settings: ProvidersSettings,
     states: Mutex<HashMap<String, Arc<ProviderState>>>,
     known: Mutex<HashMap<Address, Known>>,
-    negative: Mutex<HashMap<Address, i64>>,
     offers_cache: Mutex<Option<(Option<Vec<Offer>>, i64)>>,
     offers_flight: tokio::sync::Mutex<()>,
 }
@@ -456,6 +455,20 @@ async fn identity_lookup(
         }
         _ => mock_identity(&inner, &state).await?,
     };
+    let at = now(&inner);
+    {
+        let mut known = inner.known.lock().unwrap();
+        known.retain(|_address, entry| entry.app_id != state.app_id);
+        let url = state.url.lock().unwrap().clone().unwrap_or_default();
+        known.insert(
+            fresh.signer,
+            Known {
+                app_id: state.app_id.clone(),
+                url,
+                at,
+            },
+        );
+    }
     *state.identity.lock().unwrap() = Some(fresh.clone());
     Ok(fresh)
 }
@@ -644,15 +657,7 @@ impl Providers {
         if let Some(known) = known {
             return Ok((known.app_id, known.url));
         }
-        if inner
-            .negative
-            .lock()
-            .unwrap()
-            .get(&address)
-            .is_some_and(|until| current < *until)
-        {
-            return Err(RelayError::UnknownProvider);
-        }
+        let _ = current;
         let offers = match Self::offer_list(inner).await {
             Ok(offers) => offers,
             Err(OffersMissing::Unavailable) => return Err(RelayError::Unavailable),
@@ -660,31 +665,17 @@ impl Providers {
         for entry in offers.iter().filter(|entry| entry.signer == Some(address)) {
             let state = state_of(inner, &entry.app_id);
             set_url(&state, &entry.url);
-        }
-        for entry in offers.iter().filter(|entry| entry.signer == Some(address)) {
-            let state = state_of(inner, &entry.app_id);
             let confirmed = match identity_of(inner, &state).await {
                 Ok(identity) => identity.signer == address,
                 Err(_) => false,
             };
             if confirmed {
-                let at = now(inner);
-                inner.known.lock().unwrap().insert(
-                    address,
-                    Known {
-                        app_id: entry.app_id.clone(),
-                        url: entry.url.clone(),
-                        at,
-                    },
-                );
+                if let Some(known) = inner.known.lock().unwrap().get(&address) {
+                    return Ok((known.app_id.clone(), known.url.clone()));
+                }
                 return Ok((entry.app_id.clone(), entry.url.clone()));
             }
         }
-        inner
-            .negative
-            .lock()
-            .unwrap()
-            .insert(address, now(inner) + inner.settings.unknown_addr_ttl_secs);
         Err(RelayError::UnknownProvider)
     }
 
@@ -825,7 +816,6 @@ impl Providers {
                 settings,
                 states: Mutex::new(HashMap::new()),
                 known: Mutex::new(HashMap::new()),
-                negative: Mutex::new(HashMap::new()),
                 offers_cache: Mutex::new(None),
                 offers_flight: tokio::sync::Mutex::new(()),
             }),
@@ -841,7 +831,6 @@ impl Providers {
         vec![
             self.inner.states.lock().unwrap().len(),
             self.inner.known.lock().unwrap().len(),
-            self.inner.negative.lock().unwrap().len(),
         ]
     }
 
