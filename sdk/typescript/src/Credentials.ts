@@ -461,7 +461,17 @@ export interface CredentialWriteOpts {
   agentUrl?: string;
   /** Under a login: signs the set, which only the owner may; the login signs the requests. */
   wallet?: CredentialSetSigner;
+  /** `false`: store the set only; {@link CredentialsApi.apply} hands it to the running agent. */
+  push?: boolean;
 }
+
+/** What a running agent did with a set: the entries it left out, each with its reason. */
+export interface AppliedSet {
+  applied: boolean;
+  skipped: Record<string, string>;
+}
+
+const NOT_APPLIED: AppliedSet = { applied: false, skipped: {} };
 
 export class CredentialsApi {
   /** The newest set seen per agent (see markKey), within this client's life. */
@@ -567,10 +577,10 @@ export class CredentialsApi {
     } as const;
   }
 
-  private async requestHeaders(message: string): Promise<Record<string, string>> {
-    const { walletClient, account } = requireRequestSigner(this.ctx);
+  private async requestHeaders(message: string, wallet?: CredentialSetSigner): Promise<Record<string, string>> {
+    const { walletClient, account } = wallet ?? requireRequestSigner(this.ctx);
     const signature = await walletClient.signMessage({ account, message });
-    return { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) };
+    return { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...(wallet ? {} : recordHeaders(this.ctx)) };
   }
 
   /**
@@ -679,17 +689,32 @@ export class CredentialsApi {
    * container accepts it. A stopped container loads it at the next boot.
    * If a live push fails, `pushWarning` contains the reason.
    */
-  async put(sealId: Hash, entries: CredentialInput[], opts: { baseVersion: number } & CredentialWriteOpts): Promise<{ version: number; applied: boolean; pushWarning?: string }> {
+  async put(sealId: Hash, entries: CredentialInput[], opts: { baseVersion: number } & CredentialWriteOpts): Promise<{ version: number; pushWarning?: string } & AppliedSet> {
     this.admit('put', sealId);
     const signer = this.requireSetSigner(opts.wallet);
     const doc = await this.buildDocument(signer, sealId, entries, opts.baseVersion);
     const version = await this.store(sealId, doc, opts.baseVersion);
-    try {
-      const applied = await this.push(sealId, doc, opts.agentUrl);
-      return { version, applied };
-    } catch (e) {
-      return { version, applied: false, pushWarning: String(e instanceof Error ? e.message : e) };
-    }
+    return { version, ...(await this.handOver(sealId, doc, opts)) };
+  }
+
+  /**
+   * Hand the stored set to the running agent, once more when it did not take
+   * it with the change. `applied` is false when the agent does not run: it
+   * loads the set at its next start. Throws when a running agent refuses it.
+   * A runtime from before logins (0.7.0) takes a set from the owner only:
+   * `wallet` signs that one request.
+   */
+  async apply(sealId: Hash, opts?: { agentUrl?: string; wallet?: CredentialSetSigner }): Promise<AppliedSet> {
+    this.admit('apply', sealId);
+    const wallet = opts?.wallet && this.requireSetSigner(opts.wallet);
+    const { document } = await this.get(sealId);
+    return document ? this.push(sealId.toLowerCase() as Hash, document, opts?.agentUrl, wallet) : NOT_APPLIED;
+  }
+
+  /** The push that follows a stored change: a refusal is told, not thrown, since the change stands. */
+  private async handOver(sealId: Hash, doc: CredentialDocument, opts?: CredentialWriteOpts): Promise<AppliedSet & { pushWarning?: string }> {
+    if (opts?.push === false) return NOT_APPLIED;
+    return this.push(sealId, doc, opts?.agentUrl).catch((e: unknown) => ({ ...NOT_APPLIED, pushWarning: String(e instanceof Error ? e.message : e) }));
   }
 
   /**
@@ -707,7 +732,7 @@ export class CredentialsApi {
     // Stored first, as put does: a container that took a version the
     // attestor never stored would refuse the attestor's set at its next boot.
     const version = await this.store(sealId, doc, current.version);
-    const pushWarning = await this.push(sealId, doc, opts?.agentUrl).then(() => undefined, (e: unknown) => String(e instanceof Error ? e.message : e));
+    const { pushWarning } = await this.handOver(sealId, doc, opts);
     return { version, pushWarning };
   }
 
@@ -759,7 +784,7 @@ export class CredentialsApi {
     sealId: Hash,
     provider: string,
     value: string | SealedModelKey,
-    opts?: CredentialWriteOpts & { push?: boolean; newAgent?: boolean },
+    opts?: CredentialWriteOpts & { newAgent?: boolean },
   ): Promise<{ version: number; valueHash: Hash; pushWarning?: string; sealedTo?: Address }> {
     this.admit('setModelKey', sealId);
     const signer = this.requireSetSigner(opts?.wallet);
@@ -779,7 +804,7 @@ export class CredentialsApi {
       return { doc, version: await this.store(seal, doc, cur.version) };
     };
     let written: Awaited<ReturnType<typeof write>>;
-    if (opts?.newAgent) {
+    if (opts?.newAgent && !opts.wallet) {
       try {
         written = await write({ version: 0, ownerEpoch: 0, document: null, definitions: [] });
       } catch (e) {
@@ -791,8 +816,7 @@ export class CredentialsApi {
     }
     const { doc, version } = written;
     // `push: false`: a container about to be recreated takes it at its boot.
-    const pushWarning = opts?.push === false ? undefined
-      : await this.push(seal, doc, opts?.agentUrl).then(() => undefined, (e: unknown) => String(e instanceof Error ? e.message : e));
+    const { pushWarning } = await this.handOver(seal, doc, opts);
     return { version, valueHash: keccak256(fromB64(doc.values[name])), pushWarning, ...(sealing ? { sealedTo: sealing.address } : {}) };
   }
 
@@ -876,7 +900,7 @@ export class CredentialsApi {
     if (!provider || !view.stored.some((k) => k.provider === provider) || view.inUse.source === 'credentials') return 'in_sync';
     const cur = await this.get(sealId);
     if (!cur.document) return 'in_sync';
-    const applied = await this.push(sealId.toLowerCase() as Hash, cur.document, opts?.agentUrl);
+    const { applied } = await this.push(sealId.toLowerCase() as Hash, cur.document, opts?.agentUrl);
     return applied ? 'pushed' : 'not_running';
   }
 
@@ -992,28 +1016,29 @@ export class CredentialsApi {
     return version;
   }
 
-  private async sealRequest(sealId: Hash, base: string, tag: string, path: string, body?: string): Promise<Response> {
+  private async sealRequest(sealId: Hash, base: string, tag: string, path: string, body?: string, wallet?: CredentialSetSigner): Promise<Response> {
     const audience = new URL(base).origin;
     const ts = Math.floor(Date.now() / 1000);
     // Digest before audience: the audience carries colons and must stay last.
     const message = body !== undefined ? `${tag}:${sealId.toLowerCase()}:${ts}:${await sha256Hex(body)}:${audience}` : `${tag}:${sealId.toLowerCase()}:${ts}:${audience}`;
     return fetch(`${base}${path}`, {
       method: body !== undefined ? 'POST' : 'GET',
-      headers: { ...(await this.requestHeaders(message)), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      headers: { ...(await this.requestHeaders(message, wallet)), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
       body,
       signal: AbortSignal.timeout(20_000),
     });
   }
 
-  private async push(sealId: Hash, doc: CredentialDocument, agentUrl?: string): Promise<boolean> {
+  private async push(sealId: Hash, doc: CredentialDocument, agentUrl?: string, wallet?: CredentialSetSigner): Promise<AppliedSet> {
     const row = agentUrl ? undefined : await this.deploymentRow(sealId);
     // A stopped/deploying container's recorded URL can still exist, but
     // has no process to receive this set. It takes the stored set at boot.
-    if (row?.phase && row.phase !== 'running') return false;
+    if (row?.phase && row.phase !== 'running') return NOT_APPLIED;
     const base = agentUrl ?? this.deploymentUrl(row!);
-    const r = await this.sealRequest(sealId, base, '0GSealCredentials', '/_seal/credentials', JSON.stringify(doc));
-    if (!r.ok) throw new Error(`push to the running agent failed: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`);
-    return true;
+    const r = await this.sealRequest(sealId, base, '0GSealCredentials', '/_seal/credentials', JSON.stringify(doc), wallet);
+    if (!r.ok) throw Object.assign(new Error(`push to the running agent failed: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`), { status: r.status });
+    const { skipped } = (await r.json().catch(() => ({}))) as { skipped?: Record<string, string> | null };
+    return { applied: true, skipped: Object.fromEntries(Object.entries(skipped ?? {}).map(([name, why]) => [plainText(name), plainText(String(why))])) };
   }
 
   /**
@@ -1080,8 +1105,9 @@ export class CredentialsApi {
    * server confirmed; `note` says why not (no revocation endpoint, the agent
    * not running, …), in which case revoke the app's access at the service.
    */
-  async disconnect(sealId: Hash, name: string, opts?: { agentUrl?: string }): Promise<{ version: number; revoked: boolean; forgotten: boolean; removed: boolean; changed?: boolean; note?: string; pushWarning?: string }> {
+  async disconnect(sealId: Hash, name: string, opts?: CredentialWriteOpts): Promise<{ version: number; revoked: boolean; forgotten: boolean; removed: boolean; changed?: boolean; note?: string; pushWarning?: string }> {
     this.admit('disconnect', sealId);
+    if (opts?.wallet) this.requireSetSigner(opts.wallet);
     let revoked = false;
     let changed = false; // the entry changed while the agent disconnected it
     let forgotten = false; // the running agent took the disconnect and forgot the tokens
@@ -1108,7 +1134,7 @@ export class CredentialsApi {
     } catch (e) {
       note = `the agent could not be reached (${e instanceof Error ? e.message : String(e)}): revoke the app's access at the service`;
     }
-    if (holderSigns(this.ctx)) {
+    if (holderSigns(this.ctx) && !opts?.wallet) {
       const { version } = await this.get(sealId);
       return { version, revoked, forgotten, removed: false, ...(changed ? { changed } : {}), ...(note ? { note } : {}) };
     }

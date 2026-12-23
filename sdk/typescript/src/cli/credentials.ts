@@ -821,11 +821,29 @@ function factLines(p: PendingCredentialRequest): string[] {
   return out;
 }
 
+/**
+ * A URL that came from the agent, as one word of a line the owner may paste
+ * into any shell: characters a shell could read as its own are
+ * percent-encoded. `<mcp-url>` when it is not a plain https URL.
+ */
+export function urlWord(raw: unknown): string {
+  try {
+    const url = new URL(String(raw));
+    if (url.protocol === 'https:' && !url.username && !url.password && /^[a-z0-9.-]+(:\d+)?$/.test(url.host)) {
+      return `"${url.href.replace(/%(?![0-9a-f]{2})|[^a-z0-9\-._~:/?&=+,;@%]/gi, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`)}"`;
+    }
+  } catch {
+    return '<mcp-url>';
+  }
+  return '<mcp-url>';
+}
+
 function answerHint(p: PendingCredentialRequest): string {
-  if (p.op === 'login') return `${agentCmd('cred', `connect ${p.name} ${printable(p.params?.url ?? '<mcp-url>')}`)}   (or deny)`;
+  const preset = p.params?.preset;
+  if (p.op === 'login') return `${agentCmd('cred', `connect ${p.name} ${urlWord(p.params?.url)}`)}   (or deny)`;
   // A web login the agent asks for is added by approving it (the agent then saves its own login into it).
   if (p.op === 'add' && p.params?.site) return `${agentCmd('cred', `approve ${printable(p.auth_req_id.slice(0, 10))}`)}   (or deny)`;
-  if (p.op === 'add') return `${agentCmd('cred', `set ${p.name}${p.params?.preset ? ` preset=${printable(p.params.preset)}` : ' …'}`)}   (or deny)`;
+  if (p.op === 'add') return `${agentCmd('cred', `set ${p.name}${Object.keys(CRED_PRESETS).includes(preset ?? '') ? ` preset=${preset}` : ' …'}`)}   (or deny)`;
   return agentCmd('cred', 'approve | deny');
 }
 
@@ -1250,12 +1268,14 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       }
       const others = cur.definitions.filter((d) => d.name !== name).map(inputOf);
       const out = await cred.put(sealId, [...others, entry], { baseVersion: cur.version, ...at }).catch(conflict);
-      if (io.json) return emitOk({ sealId, version: out.version, name, applied: out.applied, pushWarning: out.pushWarning ?? null });
+      if (io.json) return emitOk({ sealId, version: out.version, name, applied: out.applied, skipped: out.skipped ?? {}, pushWarning: out.pushWarning ?? null });
       const gives = (entry.tokenRequest?.take ?? []).map((t) => `[[credential:${derivedName(name, t)}]]`);
       io.out(gives.length && entry.use === 'token_only'
         ? `${stored ? 'changed' : 'added'} ${name}; the agent asks for a token request on ${name} and then uses ${gives.join(', ')}`
         : `${stored ? 'changed' : 'added'} ${name}; the agent writes [[credential:${name}]] where the key goes`);
+      const leftOut = Object.entries(out.skipped ?? {}).find(([n]) => n === name);
       if (out.pushWarning) io.out(`stored, but not applied to the running agent: ${out.pushWarning} — it applies on the next boot`);
+      else if (leftOut) io.out(`stored, but the running agent left it out: ${leftOut[1]}`);
       else io.out(out.applied ? 'applied to the running agent' : 'saved for the next start');
       return;
     }
@@ -1324,7 +1344,7 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       if (sub === 'approve' && item.op !== 'reveal') {
         // Adding a credential or connecting is done, not approved.
         throw new CliError('BAD_FLAG', `a request to ${item.op} ${item.name} is answered by doing it`, {
-          remedy: item.op === 'login' ? `cred <agent> connect ${item.name} ${printable(item.params?.url ?? '<mcp-url>')}` : `cred <agent> set ${item.name} …`,
+          remedy: item.op === 'login' ? `cred <agent> connect ${item.name} ${urlWord(item.params?.url)}` : `cred <agent> set ${item.name} …`,
         });
       }
       if (sub === 'approve') await cred.approveOnce(sealId, item.auth_req_id, { agentUrl: base });

@@ -144,6 +144,7 @@ export {
 export type {
   CredentialSetSigner,
   CredentialWriteOpts,
+  AppliedSet,
   CredentialSigner,
   CredentialMCP,
   CredentialBrowser,
