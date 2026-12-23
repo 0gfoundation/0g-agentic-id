@@ -256,7 +256,12 @@ pub trait ProviderDirectory: Send + Sync {
     /// The listed providers whose containers could report to this attestor
     /// ([`Self::check_reports`]) within the last minutes. A create names them
     /// to the broker, which would place the agent where it can never start.
+    /// While nobody is known to be ready it waits for the first to answer.
     async fn ready(&self) -> anyhow::Result<Vec<String>>;
+
+    /// Checks the listed providers ahead, so that [`Self::ready`] has nobody
+    /// to wait for. The worker asks for it at its start and once a minute.
+    async fn check_listed(&self);
 }
 
 /// The 0G account way of a deployment, shared by api and worker.

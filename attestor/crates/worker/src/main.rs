@@ -303,6 +303,9 @@ async fn main() -> anyhow::Result<()> {
             sweep::AccountReportPaths::new(ctx.ways.account().map(|way| way.providers.clone()));
         let placements = ctx.placements.clone();
         tokio::spawn(lost_creates::run(ctx.clone()));
+        if let Some(way) = ctx.ways.account() {
+            tokio::spawn(sweep::keep_checked(way.providers.clone()));
+        }
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;

@@ -11,7 +11,7 @@ use crate::types::{SandboxCreateResponse, SandboxEnvelope, SandboxInfo, SealId};
 use alloy::primitives::{Address, Bytes};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -367,6 +367,8 @@ pub struct MockProviders {
     pub asked: Mutex<Vec<Address>>,
     /// Providers whose containers cannot report now.
     pub no_reports: Mutex<HashSet<String>>,
+    /// How often [`ProviderDirectory::check_listed`] was asked for.
+    pub looked: AtomicUsize,
     pub down: AtomicBool,
 }
 
@@ -385,6 +387,7 @@ impl MockProviders {
             statements: Default::default(),
             asked: Default::default(),
             no_reports: Default::default(),
+            looked: Default::default(),
             down: AtomicBool::new(false),
         })
     }
@@ -436,6 +439,10 @@ impl ProviderDirectory for MockProviders {
         apps.retain(|app| !silent.contains(app));
         apps.sort();
         Ok(apps)
+    }
+
+    async fn check_listed(&self) {
+        self.looked.fetch_add(1, Ordering::SeqCst);
     }
 }
 

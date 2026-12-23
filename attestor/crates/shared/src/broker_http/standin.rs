@@ -17,6 +17,11 @@ pub(crate) struct Recorded {
 pub(crate) enum Reaction {
     Answer { status: u16, body: Vec<u8> },
     Redirect { to: String },
+    /// 200 with this body after this time.
+    Late {
+        after: std::time::Duration,
+        body: Vec<u8>,
+    },
     Hang,
     Cut,
 }
@@ -214,7 +219,14 @@ where
         body,
     };
     requests.lock().unwrap().push(recorded.clone());
-    match handler(&recorded) {
+    let reaction = match handler(&recorded) {
+        Reaction::Late { after, body } => {
+            tokio::time::sleep(after).await;
+            Reaction::Answer { status: 200, body }
+        }
+        now => now,
+    };
+    match reaction {
         Reaction::Answer { status, body } => {
             let head = format!(
                 "HTTP/1.1 {status} answer\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -236,7 +248,7 @@ where
             );
             let _ = stream.write_all(head.as_bytes()).await;
         }
-        Reaction::Hang => {
+        Reaction::Hang | Reaction::Late { .. } => {
             std::future::pending::<()>().await;
         }
     }

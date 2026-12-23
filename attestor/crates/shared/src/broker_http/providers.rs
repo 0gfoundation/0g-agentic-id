@@ -4,6 +4,7 @@ use crate::identity::{broker_client, AttestorDiscovery, NowFn, SandboxServiceIde
 use alloy::primitives::{Address, Bytes, B256};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
+use futures::stream::{FuturesUnordered, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -50,6 +51,7 @@ pub struct ProvidersSettings {
     pub offers_ttl_secs: i64,
     pub unknown_addr_ttl_secs: i64,
     pub ready_stale_secs: i64,
+    pub check_again_secs: i64,
     pub ready_retry_secs: i64,
     pub ready_budget: Duration,
     pub check_timeout: Duration,
@@ -68,9 +70,10 @@ impl Default for ProvidersSettings {
             offers_ttl_secs: 60,
             unknown_addr_ttl_secs: 10,
             ready_stale_secs: 300,
+            check_again_secs: 30,
             ready_retry_secs: 60,
             ready_budget: Duration::from_secs(10),
-            check_timeout: Duration::from_secs(10),
+            check_timeout: Duration::from_secs(30),
             info_timeout: Duration::from_secs(20),
             fetch_timeout: Duration::from_secs(10),
             lookup_cap: Duration::from_secs(20),
@@ -1032,29 +1035,52 @@ impl ProviderDirectory for Providers {
                 }
             }
         }
-        if !stale.is_empty() {
-            let checks: Vec<_> = stale
-                .iter()
-                .map(|state| Self::check_state(&inner, state))
-                .collect();
-            let _ended = tokio::time::timeout(
-                inner.settings.ready_budget,
-                futures::future::join_all(checks),
-            )
-            .await;
-            for state in stale.iter() {
-                let checks = state.checks.lock().unwrap();
-                if checks
-                    .last_ok
-                    .is_some_and(|checked| current - checked < inner.settings.ready_stale_secs)
-                {
-                    ready.push(state.app_id.clone());
-                }
+        let asked = &inner;
+        let mut checks: FuturesUnordered<_> = stale
+            .iter()
+            .map(|state| async move { (state, Self::check_state(asked, state).await) })
+            .collect();
+        let budget = tokio::time::sleep(inner.settings.ready_budget);
+        tokio::pin!(budget);
+        // Within the budget a create waits for every provider, after it only
+        // for a first one: the only provider may still be looked up.
+        while !(budget.is_elapsed() && !ready.is_empty()) {
+            tokio::select! {
+                ended = checks.next() => match ended {
+                    Some((state, true)) => ready.push(state.app_id.clone()),
+                    Some((_, false)) => {}
+                    None => break,
+                },
+                _ = &mut budget, if !budget.is_elapsed() => {}
             }
         }
         ready.sort();
         ready.dedup();
         Ok(ready)
+    }
+
+    async fn check_listed(&self) {
+        let inner = self.inner.clone();
+        // Without a list there is nobody to check; the directory logs why.
+        let Ok(offers) = Self::offer_list(&inner).await else {
+            return;
+        };
+        let current = now(&inner);
+        let states: Vec<Arc<ProviderState>> = offers
+            .iter()
+            .filter(|entry| entry.listed)
+            .map(|entry| {
+                let state = state_of(&inner, &entry.app_id);
+                set_url(&state, &entry.url);
+                state
+            })
+            .filter(|state| {
+                let checked = state.checks.lock().unwrap().last_ok;
+                !checked.is_some_and(|at| current - at < inner.settings.check_again_secs)
+            })
+            .collect();
+        futures::future::join_all(states.iter().map(|state| Self::check_state(&inner, state)))
+            .await;
     }
 }
 
@@ -2069,7 +2095,7 @@ mod ready_tests {
     use crate::identity::NowFn;
     use alloy::primitives::{Address, B256};
     use alloy::signers::local::PrivateKeySigner;
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -2100,24 +2126,28 @@ mod ready_tests {
     enum Serve {
         Statement(u64),
         Hang,
+        /// A statement that takes this long: the provider has to look this
+        /// attestor up first.
+        Late(Duration),
+        /// A statement once this is true, 503 before.
+        Once(Arc<AtomicBool>),
     }
 
     async fn provider_server(app_id: &str, key: PrivateKeySigner, serve: Serve) -> Standin {
         let app = app_id.to_string();
-        let statement = match serve {
-            Serve::Statement(lease) => {
-                let now = chrono::Utc::now().timestamp() as u64;
-                crate::mocks::signed_attestor_tls(
-                    &key,
-                    CHAIN_ID,
-                    REGISTRY,
-                    &[B256::repeat_byte(1)],
-                    now,
-                    now + lease,
-                )
-            }
-            Serve::Hang => Vec::new(),
+        let lease = match serve {
+            Serve::Statement(lease) => lease,
+            Serve::Hang | Serve::Late(_) | Serve::Once(_) => 300,
         };
+        let now = chrono::Utc::now().timestamp() as u64;
+        let statement = crate::mocks::signed_attestor_tls(
+            &key,
+            CHAIN_ID,
+            REGISTRY,
+            &[B256::repeat_byte(1)],
+            now,
+            now + lease,
+        );
         let handler: Handler = Arc::new(move |recorded| {
             if recorded.path.ends_with("/api/info") {
                 return Reaction::Answer {
@@ -2126,13 +2156,18 @@ mod ready_tests {
                 };
             }
             if recorded.path.ends_with("/api/attestor-tls") {
-                return match serve {
-                    Serve::Statement(_) => Reaction::Answer {
-                        status: 200,
-                        body: statement.clone(),
-                    },
-                    Serve::Hang => Reaction::Hang,
+                let (status, body) = match &serve {
+                    Serve::Hang => return Reaction::Hang,
+                    Serve::Late(after) => {
+                        return Reaction::Late {
+                            after: *after,
+                            body: statement.clone(),
+                        }
+                    }
+                    Serve::Once(up) if !up.load(Ordering::SeqCst) => (503, Vec::new()),
+                    Serve::Statement(_) | Serve::Once(_) => (200, statement.clone()),
                 };
+                return Reaction::Answer { status, body };
             }
             Reaction::Answer {
                 status: 404,
@@ -2156,6 +2191,7 @@ mod ready_tests {
 
     struct ReadyFixture {
         providers: Arc<Providers>,
+        broker: Arc<ListBroker>,
         clock: Arc<AtomicI64>,
         _log: Arc<HookLog>,
     }
@@ -2181,11 +2217,27 @@ mod ready_tests {
             own_spki: Arc::new(ReadySpki(B256::repeat_byte(1))),
             now,
         };
-        let providers = Arc::new(Providers::new(broker, CHAIN_ID, REGISTRY, hooks, settings));
+        let providers = Arc::new(Providers::new(
+            broker.clone(),
+            CHAIN_ID,
+            REGISTRY,
+            hooks,
+            settings,
+        ));
         ReadyFixture {
             providers,
+            broker,
             clock,
             _log: log,
+        }
+    }
+
+    fn listed(app_id: &str, server: &Standin, byte: u8) -> Offer {
+        Offer {
+            app_id: app_id.into(),
+            url: server.url.clone(),
+            listed: true,
+            signer: Some(key(byte).address()),
         }
     }
 
@@ -2242,6 +2294,116 @@ mod ready_tests {
         assert!(started.elapsed() < Duration::from_secs(5), "{started:?}");
         good.stop();
         hangs.stop();
+    }
+
+    /// The first look at a provider after the attestor's start: a cold scan
+    /// takes seconds to verify a node, for this attestor and for the provider.
+    #[tokio::test]
+    async fn a_create_waits_for_the_only_provider_however_slow_the_first_look_is() {
+        let late = Serve::Late(Duration::from_millis(600));
+        let only = provider_server("only", key(0x55), late).await;
+        let limits = ProvidersSettings {
+            ready_budget: Duration::from_millis(100),
+            ..ProvidersSettings::default()
+        };
+        let f = ready_fixture_with(vec![listed("only", &only, 0x55)], limits).await;
+        assert_eq!(f.providers.ready().await.unwrap(), ["only"]);
+        only.stop();
+    }
+
+    #[tokio::test]
+    async fn once_its_budget_is_over_a_create_takes_the_first_that_answers() {
+        let late = Serve::Late(Duration::from_millis(600));
+        let slow = provider_server("slow", key(0x55), late).await;
+        let hangs = provider_server("hangs", key(0x56), Serve::Hang).await;
+        let limits = ProvidersSettings {
+            ready_budget: Duration::from_millis(100),
+            ..ProvidersSettings::default()
+        };
+        let offers = vec![listed("slow", &slow, 0x55), listed("hangs", &hangs, 0x56)];
+        let f = ready_fixture_with(offers, limits).await;
+        let started = Instant::now();
+        assert_eq!(f.providers.ready().await.unwrap(), ["slow"]);
+        assert!(started.elapsed() < Duration::from_secs(5), "{started:?}");
+        slow.stop();
+        hangs.stop();
+    }
+
+    #[tokio::test]
+    async fn a_create_waits_no_longer_than_one_check_when_nobody_answers() {
+        let hangs = provider_server("hangs", key(0x55), Serve::Hang).await;
+        let limits = ProvidersSettings {
+            ready_budget: Duration::from_millis(100),
+            check_timeout: Duration::from_millis(500),
+            ..ProvidersSettings::default()
+        };
+        let f = ready_fixture_with(vec![listed("hangs", &hangs, 0x55)], limits).await;
+        let started = Instant::now();
+        assert!(f.providers.ready().await.unwrap().is_empty());
+        let took = started.elapsed();
+        assert!(took > Duration::from_millis(400), "{took:?}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        hangs.stop();
+    }
+
+    #[test]
+    fn a_check_has_the_time_its_lookup_and_its_question_may_take() {
+        let limits = ProvidersSettings::default();
+        assert!(limits.check_timeout >= limits.lookup_cap + limits.fetch_timeout);
+    }
+
+    #[tokio::test]
+    async fn no_create_waits_for_what_the_minute_has_checked() {
+        let good = provider_server("good", key(0x55), Serve::Statement(300)).await;
+        let stopped = provider_server("stopped", key(0x56), Serve::Statement(300)).await;
+        let offers = vec![
+            listed("good", &good, 0x55),
+            Offer {
+                listed: false,
+                ..listed("stopped", &stopped, 0x56)
+            },
+        ];
+        let f = ready_fixture(offers).await;
+        f.providers.check_listed().await;
+        assert_eq!((fetches(&good), fetches(&stopped)), (1, 0));
+        assert_eq!(f.providers.ready().await.unwrap(), ["good"]);
+        assert_eq!(fetches(&good), 1, "ready has nobody left to ask");
+
+        f.providers.check_listed().await;
+        assert_eq!(fetches(&good), 1, "somebody else has just asked");
+        f.clock.fetch_add(58, Ordering::SeqCst);
+        f.providers.check_listed().await;
+        assert_eq!(fetches(&good), 2, "the next minute asks again");
+
+        f.clock.fetch_add(299, Ordering::SeqCst);
+        assert_eq!(f.providers.ready().await.unwrap(), ["good"]);
+        assert_eq!(fetches(&good), 2, "a late minute keeps no create waiting");
+        good.stop();
+        stopped.stop();
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_is_back_takes_orders_after_the_next_minute() {
+        let up = Arc::new(AtomicBool::new(false));
+        let server = provider_server("back", key(0x55), Serve::Once(up.clone())).await;
+        let f = ready_fixture(vec![listed("back", &server, 0x55)]).await;
+        f.providers.check_listed().await;
+        up.store(true, Ordering::SeqCst);
+        assert!(f.providers.ready().await.unwrap().is_empty());
+        f.clock.fetch_add(58, Ordering::SeqCst);
+        f.providers.check_listed().await;
+        assert_eq!(f.providers.ready().await.unwrap(), ["back"]);
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn without_a_list_the_minute_checks_nobody() {
+        let good = provider_server("good", key(0x55), Serve::Statement(300)).await;
+        let f = ready_fixture(vec![listed("good", &good, 0x55)]).await;
+        f.broker.down.store(true, Ordering::SeqCst);
+        f.providers.check_listed().await;
+        assert_eq!(fetches(&good), 0);
+        good.stop();
     }
 
     #[tokio::test]
