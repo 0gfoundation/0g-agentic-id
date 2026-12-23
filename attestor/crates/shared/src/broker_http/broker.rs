@@ -1301,3 +1301,55 @@ mod broker_call_tests {
         server.stop();
     }
 }
+
+#[cfg(test)]
+mod deadline_tests {
+    use crate::broker::BrokerApi;
+    use crate::broker_http::standin::{Handler, Reaction, Recorded, Standin};
+    use crate::broker_http::wire::{admin, fast_limits};
+    use crate::broker_http::HttpBroker;
+    use crate::identity::{BrokerAuthSettings, BrokerAuthenticator, BrokerGate};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn auth_on(url: &str) -> Arc<BrokerAuthenticator> {
+        Arc::new(BrokerAuthenticator::new(
+            "broker-app".into(),
+            url.to_string(),
+            None,
+            BrokerGate::production(crate::identity::unix_now_fn()),
+            crate::identity::unix_now_fn(),
+            BrokerAuthSettings {
+                info_timeout: Duration::from_millis(400),
+                ..BrokerAuthSettings::default()
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_hanging_peer_ends_the_call_at_its_limit_not_three_times_it() {
+        let info: Handler = Arc::new(|_| Reaction::Answer {
+            status: 200,
+            body: crate::broker_http::wire::recorded(crate::broker_http::wire::BROKER_INFO).1,
+        });
+        let server = Standin::start(info).await;
+        let mut limits = fast_limits();
+        limits.other = Duration::from_millis(400);
+        let broker = HttpBroker::new(auth_on(&server.url), admin(), limits, true);
+        broker.identity().await.unwrap();
+
+        let addr = server.addr;
+        server.stop();
+        let hang: Handler = Arc::new(|_| Reaction::Hang);
+        let server = Standin::start_at(hang, addr).await;
+
+        let started = Instant::now();
+        let error = broker.get("sbx-1").await.err().expect("no answer");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "{elapsed:?} {error:#}"
+        );
+        server.stop();
+    }
+}
