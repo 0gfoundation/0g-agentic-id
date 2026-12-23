@@ -323,18 +323,8 @@ async fn main() -> anyhow::Result<()> {
         };
         let mut account_paths =
             sweep::AccountReportPaths::new(ctx.ways.account().map(|way| way.providers.clone()));
-        let mut lost_recency = lost_creates::Recency::new();
         let placements = ctx.placements.clone();
-        let lost_creates_ctx = ctx.clone();
-        let lost_creates_start = ctx.clone();
-        tokio::spawn(async move {
-            lost_creates::one_pass(
-                &lost_creates_start,
-                &lost_creates::Recency::new(),
-                chrono::Utc::now().timestamp(),
-            )
-            .await;
-        });
+        tokio::spawn(lost_creates::run(ctx.clone()));
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -414,19 +404,6 @@ async fn main() -> anyhow::Result<()> {
                     now,
                 )
                 .await;
-
-                let lost_creates_ctx = lost_creates_ctx.clone();
-                if tokio::time::timeout(
-                    lost_creates::PASS_BUDGET,
-                    lost_creates::one_pass(&lost_creates_ctx, &lost_recency, now.timestamp()),
-                )
-                .await
-                .is_err()
-                {
-                    tracing::warn!(
-                        "the pass of lost creations was cut off by its budget; the payers it did not reach wait for the next minute"
-                    );
-                }
             }
         });
     }

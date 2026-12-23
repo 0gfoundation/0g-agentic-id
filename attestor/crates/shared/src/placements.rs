@@ -43,7 +43,7 @@ struct NoteRow {
     broker_app_id: String,
     seal_id: Vec<u8>,
     payer: String,
-    sent_at: i64,
+    age_secs: i64,
 }
 
 impl TryInto<CreateNote> for NoteRow {
@@ -55,7 +55,7 @@ impl TryInto<CreateNote> for NoteRow {
             seal_id: SealId::try_from(self.seal_id.as_slice())
                 .map_err(|_| anyhow::anyhow!("a note's seal id is not 32 bytes"))?,
             payer: self.payer.parse()?,
-            sent_at: self.sent_at,
+            age_secs: self.age_secs,
         })
     }
 }
@@ -74,8 +74,8 @@ pub struct CreateNote {
     pub broker_app_id: String,
     pub seal_id: SealId,
     pub payer: Address,
-    /// Seconds, Unix epoch, as the database's clock wrote it.
-    pub sent_at: i64,
+    /// By the clock of the store, which also wrote when it was sent.
+    pub age_secs: i64,
 }
 
 #[async_trait]
@@ -88,15 +88,18 @@ pub trait CreateNotes: Send + Sync {
         payer: Address,
     ) -> anyhow::Result<i64>;
 
-    /// Removes the notes whose settles came: the create was refused below
-    /// 500, or every delete of the pass succeeded. One statement.
+    /// Removes these notes: what became of their creates is known.
     async fn settle(&self, ids: &[i64]) -> anyhow::Result<()>;
 
     async fn notes_of(&self, payer: Address) -> anyhow::Result<Vec<CreateNote>>;
 
-    /// The payers with a note older than `older_than_secs`, the one whose
-    /// oldest such note is oldest first.
-    async fn payers_with_old_notes(&self, older_than_secs: i64) -> anyhow::Result<Vec<Address>>;
+    /// The payers with a note of a create at this broker that is at least
+    /// `older_than_secs` old, the one with the oldest first.
+    async fn payers_with_old_notes(
+        &self,
+        broker_app_id: &str,
+        older_than_secs: i64,
+    ) -> anyhow::Result<Vec<Address>>;
 }
 
 #[async_trait]
@@ -110,7 +113,8 @@ pub trait PlacementsQuery: Send + Sync {
 }
 
 pub struct InMemoryCreateNotes {
-    rows: Mutex<Vec<CreateNote>>,
+    /// Each with the time it was sent at.
+    rows: Mutex<Vec<(i64, CreateNote)>>,
     next: AtomicI64,
     now: Box<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -140,48 +144,55 @@ impl CreateNotes for InMemoryCreateNotes {
         payer: Address,
     ) -> anyhow::Result<i64> {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
-        self.rows.lock().unwrap().push(CreateNote {
+        let note = CreateNote {
             id,
             broker_app_id: broker_app_id.into(),
             seal_id,
             payer,
-            sent_at: (self.now)(),
-        });
+            age_secs: 0,
+        };
+        self.rows.lock().unwrap().push(((self.now)(), note));
         Ok(id)
     }
 
     async fn settle(&self, ids: &[i64]) -> anyhow::Result<()> {
         let mut rows = self.rows.lock().unwrap();
-        rows.retain(|note| !ids.contains(&note.id));
+        rows.retain(|(_, note)| !ids.contains(&note.id));
         Ok(())
     }
 
     async fn notes_of(&self, payer: Address) -> anyhow::Result<Vec<CreateNote>> {
-        let mut rows: Vec<CreateNote> = self
-            .rows
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|note| note.payer == payer)
-            .cloned()
-            .collect();
-        rows.sort_by_key(|note| (note.sent_at, note.id));
-        Ok(rows)
+        let now = (self.now)();
+        let mut rows = self.rows.lock().unwrap().clone();
+        rows.retain(|(_, note)| note.payer == payer);
+        rows.sort_by_key(|(sent_at, note)| (*sent_at, note.id));
+        Ok(rows
+            .into_iter()
+            .map(|(sent_at, note)| CreateNote {
+                age_secs: now - sent_at,
+                ..note
+            })
+            .collect())
     }
 
-    async fn payers_with_old_notes(&self, older_than_secs: i64) -> anyhow::Result<Vec<Address>> {
+    async fn payers_with_old_notes(
+        &self,
+        broker_app_id: &str,
+        older_than_secs: i64,
+    ) -> anyhow::Result<Vec<Address>> {
         let now = (self.now)();
-        let mut payer_at: Vec<(Address, i64)> = self
-            .rows
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|note| now - note.sent_at > older_than_secs)
-            .map(|note| (note.payer, note.sent_at))
-            .collect();
-        payer_at.sort();
-        payer_at.dedup_by_key(|(payer, _)| *payer);
-        Ok(payer_at.into_iter().map(|(payer, _)| payer).collect())
+        let mut rows = self.rows.lock().unwrap().clone();
+        rows.retain(|(sent_at, note)| {
+            note.broker_app_id == broker_app_id && now - sent_at >= older_than_secs
+        });
+        rows.sort_by_key(|(sent_at, note)| (*sent_at, note.payer));
+        let mut payers = Vec::new();
+        for (_, note) in rows {
+            if !payers.contains(&note.payer) {
+                payers.push(note.payer);
+            }
+        }
+        Ok(payers)
     }
 }
 
@@ -366,7 +377,8 @@ impl CreateNotes for PostgresCreateNotes {
 
     async fn notes_of(&self, payer: Address) -> anyhow::Result<Vec<CreateNote>> {
         let rows = sqlx::query_as::<_, NoteRow>(
-            "SELECT id,broker_app_id,seal_id,payer,extract(epoch from sent_at)::bigint AS sent_at \
+            "SELECT id,broker_app_id,seal_id,payer, \
+                    floor(extract(epoch from now() - sent_at))::bigint AS age_secs \
              FROM placed_creates WHERE payer=$1 ORDER BY sent_at,id",
         )
         .bind(format!("{payer:#x}"))
@@ -375,13 +387,18 @@ impl CreateNotes for PostgresCreateNotes {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
-    async fn payers_with_old_notes(&self, older_than_secs: i64) -> anyhow::Result<Vec<Address>> {
+    async fn payers_with_old_notes(
+        &self,
+        broker_app_id: &str,
+        older_than_secs: i64,
+    ) -> anyhow::Result<Vec<Address>> {
         let payers: Vec<String> = sqlx::query_scalar(
             "SELECT payer FROM placed_creates \
-             WHERE sent_at < now() - ($1 || ' seconds')::interval \
-             GROUP BY payer ORDER BY min(sent_at)",
+             WHERE broker_app_id=$1 AND sent_at <= now() - make_interval(secs => $2::double precision) \
+             GROUP BY payer ORDER BY min(sent_at),payer",
         )
-        .bind(older_than_secs.to_string())
+        .bind(broker_app_id)
+        .bind(older_than_secs)
         .fetch_all(&self.pool)
         .await?;
         payers
@@ -500,12 +517,7 @@ mod tests {
         assert_eq!(rows[0].broker_app_id, BROKER);
         assert_eq!(rows[0].seal_id, SealId::repeat_byte(1));
         assert_eq!(rows[0].payer, p);
-        assert!(
-            rows[0].sent_at + 3600 > chrono::Utc::now().timestamp()
-                && rows[0].sent_at - 3600 < chrono::Utc::now().timestamp(),
-            "{}",
-            rows[0].sent_at
-        );
+        assert!((0..60).contains(&rows[0].age_secs), "{rows:?}");
         assert!(notes.notes_of(payer(0x22)).await.unwrap().is_empty());
     }
 
@@ -545,7 +557,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            notes.payers_with_old_notes(600).await.unwrap(),
+            notes.payers_with_old_notes(BROKER, 600).await.unwrap(),
             Vec::<Address>::new(),
             "nothing is old yet"
         );
@@ -555,7 +567,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            notes.payers_with_old_notes(600).await.unwrap(),
+            notes.payers_with_old_notes(BROKER, 600).await.unwrap(),
             vec![payer(0x11), payer(0x22), payer(0x33)],
             "0x44's note is the only young one"
         );
@@ -565,7 +577,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            notes.payers_with_old_notes(600).await.unwrap(),
+            notes.payers_with_old_notes(BROKER, 600).await.unwrap(),
             vec![payer(0x11), payer(0x22), payer(0x33)],
             "0x11 stays once, in the place of its oldest note"
         );

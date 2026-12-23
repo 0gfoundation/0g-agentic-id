@@ -1933,6 +1933,8 @@ pub struct InMemoryDeploymentRepo {
     pub set_agent_id_calls: AtomicU64,
     pub set_sandbox_id_calls: AtomicU64,
     pub fail_set_sandbox_id: AtomicBool,
+    /// `get` errors while set.
+    pub fail_get: AtomicBool,
     /// `resolve_abandoned_stages` errors while set.
     pub fail_resolve_abandoned_stages: AtomicBool,
     pub set_i_data_artifacts_calls: AtomicU64,
@@ -2240,6 +2242,7 @@ impl InMemoryDeploymentRepo {
             set_agent_id_calls: AtomicU64::new(0),
             set_sandbox_id_calls: AtomicU64::new(0),
             fail_set_sandbox_id: AtomicBool::new(false),
+            fail_get: AtomicBool::new(false),
             fail_resolve_abandoned_stages: AtomicBool::new(false),
             set_i_data_artifacts_calls: AtomicU64::new(0),
             update_i_data_artifacts_calls: AtomicU64::new(0),
@@ -2739,6 +2742,10 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     }
 
     async fn get(&self, seal_id: SealId) -> anyhow::Result<Option<Deployment>> {
+        anyhow::ensure!(
+            !self.fail_get.load(Ordering::SeqCst),
+            "deployments unavailable"
+        );
         Ok(self.by_seal.lock().unwrap().get(&seal_id).cloned())
     }
 

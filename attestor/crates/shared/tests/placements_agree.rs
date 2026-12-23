@@ -95,14 +95,33 @@ pub async fn notes_agree(notes: Arc<dyn CreateNotes>, old: &OldNote) {
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0].id, stale);
     assert_eq!(rows[1].id, fresh);
-    assert_eq!(rows[1].sent_at - rows[0].sent_at, 700, "the old one first");
+    assert!(rows[1].age_secs < 60, "{rows:?}");
+    assert!(
+        (699..760).contains(&rows[0].age_secs),
+        "the old one first: {rows:?}"
+    );
     notes.settle(&[fresh]).await.unwrap();
     let rows = notes.notes_of(p).await.unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].id, stale, "the settled note went");
-    let payers = notes.payers_with_old_notes(600).await.unwrap();
+    let payers = notes.payers_with_old_notes(BROKER, 600).await.unwrap();
     assert_eq!(payers, vec![payer(0x11), payer(0x22)], "oldest first");
-    let _ = other;
+    let nobody = notes
+        .payers_with_old_notes("last-years-broker", 600)
+        .await
+        .unwrap();
+    assert!(
+        nobody.is_empty(),
+        "those creates were not sent there: {nobody:?}"
+    );
+    assert!(notes
+        .payers_with_old_notes(BROKER, 800)
+        .await
+        .unwrap()
+        .is_empty());
+    notes.settle(&[other]).await.unwrap();
+    let payers = notes.payers_with_old_notes(BROKER, 600).await.unwrap();
+    assert_eq!(payers, vec![payer(0x11)]);
 }
 
 async fn mock_notes(at: Arc<AtomicI64>) -> Arc<InMemoryCreateNotes> {
