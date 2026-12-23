@@ -2483,9 +2483,10 @@ async fn refresh_agent_card_url(
         anyhow::bail!("no cached agent_card to refresh");
     }
     let mut card = d.agent_card.clone();
+    let urls = preview_urls(ctx, new_sandbox_id).await?;
     let new_url = attestor_shared::agent_card::public_url(
         &ctx.cfg.sandbox_proxy_addr,
-        preview_urls(ctx, new_sandbox_id).await.as_ref(),
+        urls.as_ref(),
         new_sandbox_id,
         ctx.cfg.agent_serve_port,
         &ctx.cfg.agent_serve_path,
@@ -2520,16 +2521,15 @@ async fn refresh_agent_card_url(
 async fn preview_urls(
     ctx: &Ctx,
     sandbox_id: &str,
-) -> Option<std::collections::BTreeMap<u16, String>> {
+) -> anyhow::Result<Option<std::collections::BTreeMap<u16, String>>> {
     if sandbox_id.is_empty() {
-        return None;
+        return Ok(None);
     }
-    ctx.placements
+    Ok(ctx
+        .placements
         .get(sandbox_id)
-        .await
-        .ok()
-        .flatten()
-        .map(|placement| placement.preview_urls)
+        .await?
+        .map(|placement| placement.preview_urls))
 }
 
 /// The deploy's mint track, as its container's wait sees it.
@@ -3286,6 +3286,7 @@ async fn run_phase2(
     // minting the on-chain identity.
     let sandbox_id = d.sandbox_id.clone().unwrap_or_default();
     let agent_seal_addr = d.agent_seal_addr;
+    let urls = preview_urls(ctx, &sandbox_id).await?;
 
     let agent_card = build_agent_card(AgentCardInputs {
         name,
@@ -3299,7 +3300,7 @@ async fn run_phase2(
         sandbox_proxy_addr: &ctx.cfg.sandbox_proxy_addr,
         agent_serve_port: ctx.cfg.agent_serve_port,
         agent_serve_path: &ctx.cfg.agent_serve_path,
-        preview_urls: preview_urls(ctx, &sandbox_id).await,
+        preview_urls: urls,
     });
 
     // Key under `{oss_key_prefix}/<sealId-hex>/card.json` so a shared
