@@ -28,19 +28,23 @@ The wallet that signed the create is the *payer*. Only the payer starts the sand
 | `placed_creates` | one note per order, written before the order goes out | a sandbox whose create got no answer is found by nobody |
 
 ## Sandboxes that nobody uses
-An order whose answer was lost leaves a sandbox that somebody pays for and no agent knows. The worker looks for them: once a minute for every payer with a note older than 10 minutes, and at its start and once a day for every payer. It compares the broker's list with the placements, the notes, `runtime_create_results` and the deployments, and deletes at the broker what none of them needs. What it cannot read it leaves alone until the next pass. A sandbox without any trace in this database is never deleted.
+An order whose answer was lost leaves a sandbox that somebody pays for and no agent knows. The worker looks for them: once a minute for every payer with a note older than 10 minutes, and at its start and once a day for everybody who ever paid or owns an agent. It compares the broker's list with the placements, the notes, `runtime_create_results` and the deployments, and deletes at the broker what none of them needs. What it cannot read it leaves alone until the next pass.
+
+A sandbox without a placement is deleted only when it can be the lost answer of a note: same agent, same payer, and the broker took the order on between 2 minutes before and 5 minutes after the note. Any other is left alone and reported as an error.
 
 ## Rules for the operator
 - **One attestor app has one database**, and the api and the worker share it. A second attestor under the same app id with a database of its own would see the first one's sandboxes as unknown.
 - **One attestor in a broker's `GRANTEE_APPS`.** Used nonces are known to one database only.
 - **Keep the two broker settings while placements name that broker.** Taken away or changed, those sandboxes cannot be reached: they are neither started, stopped nor deleted, and stay paid for. Stop or reset the agents first.
-- **After restoring an older database** look for the error in the first row of the next table. Those sandboxes were bought after the backup.
+- **Keep the attestor's own app id while it has open orders.** The broker knows them under this id and shows them to nobody else.
+- **After restoring an older database** empty the table `placed_creates` before the worker starts. Its notes are of creates that were under way during the backup, and this database does not know that they succeeded: the worker would take their sandboxes for lost and delete them. Then look for the error in the first row of the next table: those sandboxes were bought after the backup.
 
 ## What the log says
 | Line | Meaning | What to do |
 |---|---|---|
 | `this attestor ordered a sandbox its database has never heard of` (error) | an older database was restored, or a second attestor runs under this app id | find out which. When no agent needs the sandbox, its payer deletes it at the broker; the line has the sandbox id and the payer |
-| `placements name a sandbox broker other than the configured one` (error, at the worker's start) | the broker's app id was changed | put the old one back, or end those agents |
+| `sandboxes were bought at a broker that is not configured any more` (error, at the worker's start) | the broker's app id was changed or taken away. `agents` run in sandboxes nobody here can reach; `unsettled_creates` got no answer there | put the old one back, or end those agents. For the creates look at that broker's list, then delete the rows of `placed_creates` that name it |
+| `nobody can say which agents these sandboxes are of` (warning, once a day) | their provider does not answer the broker, or does not name them, and there is no placement either | nothing while the provider is down. When it stays: the payer deletes them at the broker; the line has the ids |
 | `a placement write failed and its sandbox could not be deleted at the broker` | database and broker failed one after the other | nothing: the next pass deletes it. When it stays, look at the database |
 | `deleted a sandbox that somebody paid for and no agent used` (warning) | the pass did its work | nothing. Often: creates end without an answer, look at the broker |
 | `lost sandboxes could not be looked for or not be deleted` (warning) | the broker or the database did not answer | nothing, it is tried every minute |
@@ -87,19 +91,23 @@ An order whose answer was lost leaves a sandbox that somebody pays for and no ag
 | `placed_creates` | 每次下单前先写的一条记录 | 创建没有回音的沙盒就没人找得到 |
 
 ## 没人用的沙盒
-下单后没收到回音，会留下一个有人付钱、却没有智能体知道的沙盒。worker 会去找：付款人名下有超过 10 分钟的下单记录时，每分钟查一次；启动时和每天再把所有付款人查一遍。它拿 broker 的清单和上面几张表、`runtime_create_results`、部署记录对比，谁都不需要的就在 broker 上删掉。读不到的先不动，下一轮再看。在本数据库里毫无痕迹的沙盒，绝不删除。
+下单后没收到回音，会留下一个有人付钱、却没有智能体知道的沙盒。worker 会去找：付款人名下有超过 10 分钟的下单记录时，每分钟查一次；启动时和每天再把付过款的人、名下有智能体的人都查一遍。它拿 broker 的清单和上面几张表、`runtime_create_results`、部署记录对比，谁都不需要的就在 broker 上删掉。读不到的先不动，下一轮再看。
+
+没有购买记录的沙盒，只有对得上某一次没回音的下单时才删：同一个智能体、同一个付款人，并且 broker 接单的时间在下单记录之前 2 分钟到之后 5 分钟之间。其他的一律不动，只报错。
 
 ## 运维规则
 - **一个认证器 app 只用一个数据库**，api 和 worker 共用。用同一个 app id 再起一个带独立数据库的认证器，它会把前一个的沙盒都当成陌生的。
 - **一个 broker 的 `GRANTEE_APPS` 里只放一个认证器。** 用过的消息编号只有自己的数据库知道。
 - **还有沙盒记在某个 broker 名下时，不要改动或删掉这两个 broker 设置。** 改了之后，那些沙盒既启动不了，也停不掉、删不掉，钱还在扣。先停止或重置这些智能体。
-- **恢复了旧备份之后**，留意下表第一行的错误：那些沙盒是在备份之后买的。
+- **还有未结束的订单时，不要改认证器自己的 app id。** broker 按这个 id 记着这些订单，换了 id 就看不到了。
+- **恢复了旧备份之后**，先清空 `placed_creates` 表，再启动 worker。表里是备份那一刻正在进行的下单，这个数据库不知道它们后来成功了；不清空的话，worker 会把那些沙盒当成没人要的删掉。然后留意下表第一行的错误：那些沙盒是在备份之后买的。
 
 ## 日志怎么看
 | 日志 | 含义 | 怎么办 |
 |---|---|---|
 | `this attestor ordered a sandbox its database has never heard of`（error） | 恢复过旧数据库，或者有第二个认证器在用同一个 app id | 先查清是哪一种。确认没有智能体需要它之后，由付款人在 broker 上删除；日志里有沙盒 id 和付款人 |
-| `placements name a sandbox broker other than the configured one`（error，worker 启动时） | broker 的 app id 被改过 | 改回去，或者先结束那些智能体 |
+| `sandboxes were bought at a broker that is not configured any more`（error，worker 启动时） | broker 的 app id 被改过或删掉了。`agents` 是这里够不着的智能体数，`unsettled_creates` 是在那边没收到回音的下单数 | 改回去，或者先结束那些智能体。没回音的下单：去那个 broker 的清单上看一眼，再删掉 `placed_creates` 里写着它的行 |
+| `nobody can say which agents these sandboxes are of`（warning，每天一次） | 沙盒所在的 provider 不回答 broker，或者说不出它们，这里也没有购买记录 | provider 没恢复之前不用管；一直出现就由付款人在 broker 上删除，日志里有沙盒 id |
 | `a placement write failed and its sandbox could not be deleted at the broker` | 数据库和 broker 先后出错 | 不用管，下一轮会删掉；一直出现就查数据库 |
 | `deleted a sandbox that somebody paid for and no agent used`（warning） | 清理起了作用 | 不用管；经常出现说明创建常常没有回音，去看 broker |
 | `lost sandboxes could not be looked for or not be deleted`（warning） | broker 或数据库没回应 | 不用管，每分钟重试 |
