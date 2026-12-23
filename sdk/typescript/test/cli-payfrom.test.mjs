@@ -33,17 +33,19 @@ test('pickPayFrom asks once, suggests the last answer, and a bare Enter without 
   const { pickPayFrom, PAY_FROM_QUESTION } = await import('../dist/cli/payFrom.js');
   const { ask, asked } = askOf(['']);
   const say = (t) => asked.push(`SAY:${t}`);
-  assert.equal(await pickPayFrom({ ask, say }, 'dep-1', null, '0G account'), null);
+  assert.equal(await pickPayFrom({ ask, say }, null), null);
   assert.ok(asked[0].includes('0G account'), 'the 0G account is an option');
   assert.ok(asked[0].includes('sandbox deposit'), 'the sandbox deposit is an option');
-  assert.equal(asked[0], PAY_FROM_QUESTION, 'the question asks one thing');
+  assert.ok(asked[0].startsWith(PAY_FROM_QUESTION), 'the question asks one thing');
+  assert.match(asked[0], /\[Enter cancels\]: $/);
   const withSuggestion = askOf(['']);
-  assert.equal(await pickPayFrom({ ask: withSuggestion.ask, say: () => {} }, 'dep-1', '0g-account', null), '0g-account',
+  assert.equal(await pickPayFrom({ ask: withSuggestion.ask, say: () => {} }, '0g-account'), '0g-account',
     'Enter takes the last answer when there is one');
+  void withSuggestion;
   const choosing = askOf(['1']);
-  assert.equal(await pickPayFrom({ ask: choosing.ask, say: () => {} }, 'dep-1', null, '0G account'), '0g-account');
+  assert.equal(await pickPayFrom({ ask: choosing.ask, say: () => {} }, null), '0g-account');
   const deposit = askOf(['2']);
-  assert.equal(await pickPayFrom({ ask: deposit.ask, say: () => {} }, 'dep-1', null, '0G account'), 'deposit');
+  assert.equal(await pickPayFrom({ ask: deposit.ask, say: () => {} }, null), 'deposit');
 });
 
 test('ensureAccountPermission: one sentence, days question, one signature, and Enter cancels', async () => {

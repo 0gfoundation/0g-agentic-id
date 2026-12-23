@@ -7,12 +7,17 @@
 
 import type { SandboxPayFrom } from '../context';
 
-type PayMap = { '0g-account': 'deposit' };
-
-export const PAY_FROM_QUESTION = 'pay for the sandbox from: 1) 0G account  2) sandbox deposit: ';
+export const PAY_FROM_QUESTION = 'pay for the sandbox from: 1) 0G account  2) sandbox deposit';
 export const ACCOUNT_PERMISSION_LEAD =
   'this lets AgentDNA create, start, stop and delete sandboxes paid by this 0G account, until the grant ends or is revoked';
 export const GRANT_DAYS_QUESTION = 'for how many days? (1–366) [Enter cancels]: ';
+
+/** The one question a create asks, saying what Enter will do: take the
+ *  remembered way, or cancel when there is none. */
+export function payFromQuestion(lastAnswer: SandboxPayFrom | null): string {
+  const hint = lastAnswer === '0g-account' ? 'Enter = 0G account' : lastAnswer === 'deposit' ? 'Enter = sandbox deposit' : 'Enter cancels';
+  return `${PAY_FROM_QUESTION} [${hint}]: `;
+}
 
 export function parsePayArg(arg: string | undefined): SandboxPayFrom | null {
   if (arg === undefined || arg === '') return null;
@@ -30,15 +35,14 @@ export function accountDaysToValidUntil(days: number, nowSec: number): number {
   return nowSec + days * 86400;
 }
 
-/** The one question a create asks when the attestor has a broker. Returns
- *  null when the user cancels (a bare Enter with no remembered answer). */
+/** The one question a create asks when the attestor has a broker. Takes the
+ *  remembered answer on a bare Enter — the question says so — and returns
+ *  null when the user cancels with none remembered. */
 export async function pickPayFrom(
   io: { ask: (q: string) => Promise<string>; say: (text: string) => void },
-  _depName: string,
   lastAnswer: SandboxPayFrom | null,
-  leadWord: string,
 ): Promise<SandboxPayFrom | null> {
-  const answer = (await io.ask(PAY_FROM_QUESTION)).trim();
+  const answer = (await io.ask(payFromQuestion(lastAnswer))).trim();
   if (/^1$/.test(answer) || /account/i.test(answer)) return '0g-account';
   if (/^2$/.test(answer) || /deposit/i.test(answer)) return 'deposit';
   if (!answer) {
@@ -46,8 +50,7 @@ export async function pickPayFrom(
     io.say('cancelled — name it with `reset <id> pay=0g-account` when you decide\n');
     return null;
   }
-  void leadWord;
-  throw new Error(`answer 1 (${leadWord}) or 2 (sandbox deposit), not '${answer}'`);
+  throw new Error(`answer 1 (0G account) or 2 (sandbox deposit), not '${answer}'`);
 }
 
 export interface AccountPermissionIo {

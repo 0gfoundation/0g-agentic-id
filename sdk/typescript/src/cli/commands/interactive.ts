@@ -6383,7 +6383,7 @@ async function ensureCloneReady(ag: AgenticID, ask: (q: string) => Promise<strin
 
 async function deployPayFrom(ag: AgenticID, ask: (q: string) => Promise<string>): Promise<'0g-account' | 'deposit' | null> {
   if (!(await brokerOf(ag))) return 'deposit';
-  const picked = await pickPayFrom({ ask, say }, 'the wallet', loadConfig().payFrom ?? null, '0G account');
+  const picked = await pickPayFrom({ ask, say }, loadConfig().payFrom ?? null);
   if (picked) saveConfig({ payFrom: picked });
   return picked;
 }
@@ -6397,7 +6397,7 @@ async function resetPayFrom(o: {
   if (o.given) { saveConfig({ payFrom: o.given }); return o.given; }
   if (o.row.sandboxId) return o.row.payFrom ?? 'deposit';
   if (!(await brokerOf(o.ag))) return 'deposit';
-  const picked = await pickPayFrom({ ask: o.ask, say }, 'the wallet', loadConfig().payFrom ?? null, '0G account');
+  const picked = await pickPayFrom({ ask: o.ask, say }, loadConfig().payFrom ?? null);
   if (picked) saveConfig({ payFrom: picked });
   return picked;
 }
