@@ -1825,6 +1825,79 @@ mod tests {
         assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "nobody is asked");
     }
 
+    struct UnreadableFirst {
+        rows: std::sync::Arc<attestor_shared::placements::PlacementsMirror>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::broker::PlacementRepo for UnreadableFirst {
+        async fn record(&self, placement: &Placement) -> anyhow::Result<()> {
+            self.rows.record(placement).await
+        }
+        async fn get(&self, sandbox_id: &str) -> anyhow::Result<Option<Placement>> {
+            self.rows.get(sandbox_id).await
+        }
+        async fn get_many(
+            &self,
+            sandbox_ids: &[String],
+        ) -> anyhow::Result<std::collections::HashMap<String, Placement>> {
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                anyhow::bail!("the placement store does not answer");
+            }
+            self.rows.get_many(sandbox_ids).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pass_whose_confirmed_placements_cannot_be_read_decides_nothing() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "started", None);
+        let rows = UnreadableFirst {
+            rows: w.placements.clone(),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut reports = std::mem::replace(&mut w.reports, ReportPath::unpinned());
+        let world = &w;
+        let healthz = |_ask: (String, Option<std::collections::BTreeMap<u16, String>>)| {
+            world.healthz_calls.fetch_add(1, Ordering::SeqCst);
+            async { false }
+        };
+        reconcile_stale_runners(
+            &world.repo,
+            &rows,
+            &world.sandbox,
+            &world.events,
+            &mut reports,
+            &mut AccountReportPaths::new(None),
+            healthz,
+            now,
+        )
+        .await;
+        assert!(w.untouched(), "{:?}", w.stage());
+        assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "nobody is asked");
+        reconcile_stale_runners(
+            &world.repo,
+            &rows,
+            &world.sandbox,
+            &world.events,
+            &mut reports,
+            &mut AccountReportPaths::new(None),
+            healthz,
+            now + Duration::minutes(1),
+        )
+        .await;
+        w.reports = reports;
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "the agent stopped answering");
+            }
+            other => panic!("the next good pass judges as before: {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn a_pass_whose_placements_cannot_be_read_decides_nothing() {
         let now = Utc::now();
