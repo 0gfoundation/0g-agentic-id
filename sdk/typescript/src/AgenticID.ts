@@ -129,6 +129,10 @@ export interface ModelKeyLifecycleOpts {
   keepStoredModelKey?: boolean;
   /** Told when the key could not be stored in the credential set (it still goes with the request). */
   onWarn?: (warning: string) => void;
+  /** Who pays for the sandbox this call creates or touches:
+   *  `'0g-account'` or `'deposit'`. See
+   *  {@link import("./context").AgenticIDConfig.payFrom}. */
+  payFrom?: import('./context').SandboxPayFrom;
 }
 
 /**
@@ -183,6 +187,16 @@ function containerStatusOf(raw: unknown): ContainerStatus | null {
 
 export type DeploymentStageRead = { state: string; at?: string; reason?: string };
 export type DeploymentStages = Partial<Record<'storage' | 'mint' | 'container', DeploymentStageRead>>;
+
+/** The placement of a sandbox bought on the account way, as an owner-tier
+ *  row carries it: the paying wallet, the provider app the broker placed it
+ *  with, and the public address of each exposed port. null on the deposit
+ *  way. */
+export interface SandboxPlacement {
+  payer: Address;
+  providerAppId: string;
+  previewUrls: Record<string, string>;
+}
 
 export class StagesUnreadableError extends Error {
   readonly code = 'stages_unreadable';
@@ -1357,6 +1371,8 @@ export class AgentApi {
     createdAt: string | null; lastProvisionError: string | null;
     containerStatus: ContainerStatus | null;
     migrate: AgentMigration | null;
+    payFrom: import('./context').SandboxPayFrom | null;
+    placement: SandboxPlacement | null;
   }>> {
     // slim=1 drops the embedded avatar data-URIs (~95% of the payload); servers
     // predating the param ignore it.
@@ -1417,6 +1433,8 @@ export class AgentApi {
     createdAt: string | null; lastProvisionError: string | null;
     containerStatus: ContainerStatus | null;
     migrate: AgentMigration | null;
+    payFrom: import('./context').SandboxPayFrom | null;
+    placement: SandboxPlacement | null;
   } {
     const card = (r.agent_card as Record<string, unknown>) ?? {};
     // The card's url points at the /hello card endpoint; the base (origin)
@@ -1438,6 +1456,12 @@ export class AgentApi {
       return s?.state === 'failed' && s.reason ? s.reason : null;
     };
     const phase = (r.phase as string) ?? 'unknown';
+    const rawPlacement = (r.placement ?? null) as { payer?: unknown; provider_app_id?: unknown; preview_urls?: unknown } | null;
+    const placement: SandboxPlacement | null = rawPlacement ? {
+      payer: (rawPlacement.payer as Address) ?? '',
+      providerAppId: (rawPlacement.provider_app_id as string) ?? '',
+      previewUrls: (rawPlacement.preview_urls as Record<string, string>) ?? {},
+    } : null;
     const failureReason =
       phase === 'failed'
         ? stageReason(r.storage_stage) ??
@@ -1467,7 +1491,18 @@ export class AgentApi {
       // READ as well as write and is served only by {@link getSettings}. No
       // listing tier carries it, so advertising it here would have meant a
       // field that is null even for a configured agent.
+      // A row with a placement was bought on the account way; one with a
+      // sandbox but no placement is the deposit way; no sandbox, no way.
+      payFrom: placement ? '0g-account' : ((r.sandbox_id as string) ? 'deposit' : null),
+      placement,
     };
+  }
+
+  /** The placement an owner-tier row carries for a sandbox bought on the
+   *  account way: who pays for it, the provider app the broker placed it
+   *  with, and the public address of each port. null on the deposit way. */
+  async deployment(sealId: Hash): Promise<{ sealId: Hash; sandboxId: string | null; payFrom: import('./context').SandboxPayFrom | null }> {
+    return this.attestor.deploymentInfo(sealId);
   }
 
   getOperator(sealId: Hash): Promise<OperatorState> {
@@ -1483,8 +1518,8 @@ export class AgentApi {
     return this.attestor.revokeOperator(sealId, opts);
   }
 
-  async stop(sealId: Hash, sandboxId?: string): Promise<void> {
-    await this.attestor.lifecycle('stop', { sealId, sandboxId, resolveSandbox: !sandboxId });
+  async stop(sealId: Hash, sandboxId?: string, opts: { payFrom?: import('./context').SandboxPayFrom } = {}): Promise<void> {
+    await this.attestor.lifecycle('stop', { sealId, sandboxId, resolveSandbox: !sandboxId, payFrom: opts.payFrom });
   }
   /**
    * Bring an agent online with its owner or appointed operator wallet.
@@ -1517,6 +1552,7 @@ export class AgentApi {
     return this.attestor.lifecycle('start', { sealId, resolveSandbox: true,
       provider: arg?.provider ?? arg?.sealedModelKey?.provider, sealedImage: arg?.sealedImage,
       ...requestKey(arg ?? {}), operatorOptions: arg ?? {},
+      payFrom: arg?.payFrom,
       prepareModelKey: () => this.modelKeyPlan(sealId, arg ?? {}, true) });
   }
   /**
@@ -1546,6 +1582,7 @@ export class AgentApi {
     return this.attestor.lifecycle('reset', { sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider,
       sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}),
       operatorOptions: opts ?? {},
+      payFrom: opts?.payFrom,
       prepareModelKey: () => this.modelKeyPlan(sealId, opts ?? {}, true) });
   }
 
@@ -1649,7 +1686,7 @@ export class AgentApi {
    */
   async retry(sealId: Hash, opts?: ModelKeyLifecycleOpts): Promise<void> {
     const key = await this.modelKeyPlan(sealId, opts ?? {});
-    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key });
+    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key, payFrom: opts?.payFrom });
   }
 
   async deploymentStages(sealId: Hash): Promise<DeploymentStages> {
