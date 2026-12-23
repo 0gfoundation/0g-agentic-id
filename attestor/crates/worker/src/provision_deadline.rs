@@ -234,7 +234,7 @@ async fn reconcile_one(
                 deployments,
                 events,
                 e.seal_id,
-                format!("stop failed: {err}"),
+                format!("stop failed: {}", crate::jobs::stop_failure_words(&err)),
                 now,
             )
             .await;

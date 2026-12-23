@@ -995,6 +995,50 @@ async fn provider_view(ctx: &Ctx, seal_id: SealId, sandbox_id: Option<&str>) -> 
     }
 }
 
+/// What a create's failure tells its owner, and whether trying again is
+/// all it takes: the broker's words for a broker's refusal, the deposit
+/// provider's own classification for everything else.
+pub(crate) fn create_failure_reason(
+    error: &anyhow::Error,
+    balance_again: &str,
+    fail_prefix: &str,
+) -> (bool, String) {
+    let transient = error
+        .downcast_ref::<SandboxError>()
+        .map_or(false, |it| it.is_transient());
+    let reason = if transient && error.to_string().to_lowercase().contains("balance") {
+        format!(
+            "insufficient sandbox balance — run `deposit` (prepaid sandbox balance, NOT /topup which funds agent gas), then {balance_again}"
+        )
+    } else if transient {
+        "sandbox temporarily unavailable — try bring online again in a moment".to_string()
+    } else {
+        format!("{fail_prefix}: {error}")
+    };
+    (transient, reason)
+}
+
+/// What a failure to stop a sandbox tells its owner.
+pub(crate) fn stop_failure_words(error: &anyhow::Error) -> String {
+    error.to_string()
+}
+
+/// A reset that cannot stop the old sandbox fails rather than discard it
+/// online, and a sandbox bought through the broker also tells its owner
+/// why, as a container warning.
+async fn refuse_recreate_without_stopping(
+    ctx: &Ctx,
+    seal_id: SealId,
+    old_sandbox: &str,
+    error: &anyhow::Error,
+) -> anyhow::Error {
+    let _ = (ctx, old_sandbox);
+    anyhow::anyhow!(
+        "sandbox recreate could not stop the old sandbox: {}",
+        stop_failure_words(error)
+    )
+}
+
 /// Owner-facing remediation for a resume that did not start.
 #[derive(Debug, PartialEq, Eq)]
 struct ResumeFailure {
@@ -2196,7 +2240,7 @@ async fn handle_sandbox_recreate(
                 | ProviderView::Unknown
         ) {
             if let Err(e) = ctx.sandbox.stop_as_app(seal_id, old).await {
-                anyhow::bail!("sandbox recreate could not stop the old sandbox: {e}");
+                anyhow::bail!(refuse_recreate_without_stopping(ctx, seal_id, old, &e).await);
             }
         }
     }
@@ -2251,18 +2295,8 @@ async fn handle_sandbox_recreate(
             // rate limit, upstream hiccup) is owner-recoverable — warn + no
             // bail (so we don't hammer create in a retry loop). A FATAL error
             // surfaces as ContainerFailed + bails.
-            let transient = e
-                .downcast_ref::<SandboxError>()
-                .map(|se| se.is_transient())
-                .unwrap_or(false);
-            let balance = e.to_string().to_lowercase().contains("balance");
-            let reason = if transient && balance {
-                "insufficient sandbox balance — run `deposit` (prepaid sandbox balance, NOT /topup which funds agent gas), then bring back online".to_string()
-            } else if transient {
-                "sandbox temporarily unavailable — try bring online again in a moment".to_string()
-            } else {
-                format!("sandbox recreate: {e}")
-            };
+            let (transient, reason) =
+                create_failure_reason(&e, "bring back online", "sandbox recreate");
             if !ctx
                 .deployments
                 .transition_runtime(
@@ -3495,17 +3529,7 @@ async fn run_container_track(
             // the Offline banner tells the owner what to do: a transient
             // condition (balance gap, lock, rate limit, upstream hiccup) →
             // retry hint; anything else → the raw create error.
-            let transient = e
-                .downcast_ref::<SandboxError>()
-                .map(|se| se.is_transient())
-                .unwrap_or(false);
-            let reason = if transient && e.to_string().to_lowercase().contains("balance") {
-                "insufficient sandbox balance — run `deposit` (prepaid sandbox balance, NOT /topup which funds agent gas), then deploy again".to_string()
-            } else if transient {
-                "sandbox temporarily unavailable — try bring online again in a moment".to_string()
-            } else {
-                format!("sandbox create: {e}")
-            };
+            let (transient, reason) = create_failure_reason(&e, "deploy again", "sandbox create");
             if !ctx
                 .deployments
                 .transition_runtime(
@@ -11417,5 +11441,118 @@ mod tests {
             );
             assert_eq!(grant_warnings(&t), 0);
         }
+    }
+
+    fn broker_error(op: &'static str, status: u16, code: &str, detail: &str) -> anyhow::Error {
+        attestor_shared::broker::BrokerError {
+            op,
+            status,
+            code: code.into(),
+            detail: detail.into(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn every_code_of_the_broker_reaches_the_owner_in_its_own_words() {
+        let cases: Vec<(&'static str, u16, &'static str, &'static str)> = vec![
+            ("create", 403, "verdict", "closed"),
+            ("create", 403, "verdict", "sponsor_ending"),
+            ("create", 403, "verdict", "sponsor_cap"),
+            ("create", 403, "verdict", "pay_conflict"),
+            ("create", 403, "verdict", "no_funds"),
+            ("create", 403, "verdict", "account_budget"),
+            ("create", 403, "verdict", "principal_budget"),
+            ("create", 403, "verdict", "key_budget"),
+            ("create", 403, "verdict", ""),
+            ("create", 403, "insufficient_balance", ""),
+            ("create", 403, "no_grant", "create"),
+            ("create", 403, "unknown_key", ""),
+            ("create", 403, "key_not_usable", ""),
+            ("create", 409, "no_provider", ""),
+            ("create", 409, "image_mismatch", ""),
+            ("create", 504, "create_unanswered", ""),
+            ("create", 503, "account_unavailable", ""),
+            ("create", 403, "provider_code_not_approved", ""),
+            ("create", 400, "Sandbox state change in progress", ""),
+            ("create", 400, "bad_request", "regions"),
+            ("create", 502, "", ""),
+            ("create", 503, "", ""),
+        ];
+        for (op, status, code, detail) in cases {
+            let error = broker_error(op, status, code, detail);
+            let server = error
+                .downcast_ref::<attestor_shared::broker::BrokerError>()
+                .unwrap();
+            let expected = server.sentence();
+            let expected_transient = server.is_transient();
+            let (transient, reason) =
+                create_failure_reason(&error, "deploy again", "sandbox create");
+            assert_eq!(reason, expected, "{code} {detail}");
+            assert_eq!(transient, expected_transient, "{code} {detail}");
+            assert!(!reason.to_lowercase().contains("deposit"), "{reason}");
+            assert_eq!(stop_failure_words(&error), expected, "{code} {detail}");
+        }
+    }
+
+    #[test]
+    fn a_resume_failure_reads_the_brokers_words() {
+        for error in [
+            broker_error("start", 403, "insufficient_balance", ""),
+            broker_error("start", 403, "no_grant", "start"),
+            broker_error("start", 400, "Sandbox state change in progress", ""),
+            broker_error("start", 503, "account_unavailable", ""),
+        ] {
+            let server = error
+                .downcast_ref::<attestor_shared::broker::BrokerError>()
+                .unwrap();
+            let classified = classify_resume_failure(&error, &ProviderView::Unknown);
+            assert_eq!(classified.hint, server.sentence(), "{}", server.code);
+            assert_eq!(
+                classified.transient,
+                server.is_transient(),
+                "{}",
+                server.code
+            );
+            assert!(!classified.hint.to_lowercase().contains("deposit"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_that_cannot_stop_a_placed_sandbox_warns_its_owner() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        let refused = broker_error("stop", 403, "no_grant", "stop");
+        let sentence = refused
+            .downcast_ref::<attestor_shared::broker::BrokerError>()
+            .unwrap()
+            .sentence();
+        t.ctx
+            .placements
+            .record(&attestor_shared::broker::Placement {
+                sandbox_id: "sb-old".into(),
+                broker_app_id: "broker-app".into(),
+                seal_id: seal,
+                payer: alloy::primitives::Address::ZERO,
+                provider_app_id: "provider-app".into(),
+                preview_urls: Default::default(),
+            })
+            .await
+            .unwrap();
+        let error = refuse_recreate_without_stopping(&t.ctx, seal, "sb-old", &refused).await;
+        assert!(
+            error.to_string().contains(&sentence),
+            "the owner reads why: {error}"
+        );
+        let warned = t.events.events.lock().unwrap().iter().any(|event| {
+            matches!(
+                event,
+                WsEvent::ContainerWarning { reason, .. } if reason.contains(&sentence)
+            )
+        });
+        assert!(
+            warned,
+            "a placed sandbox's owner hears why it could not be stopped"
+        );
     }
 }
