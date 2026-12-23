@@ -876,16 +876,18 @@ impl ProviderDirectory for Providers {
                 .iter()
                 .map(|state| Self::check_state(&inner, state))
                 .collect();
-            if let Ok(results) = tokio::time::timeout(
+            let _ended = tokio::time::timeout(
                 inner.settings.ready_budget,
                 futures::future::join_all(checks),
             )
-            .await
-            {
-                for (state, ok) in stale.iter().zip(results) {
-                    if ok {
-                        ready.push(state.app_id.clone());
-                    }
+            .await;
+            for state in stale.iter() {
+                let checks = state.checks.lock().unwrap();
+                if checks
+                    .last_ok
+                    .is_some_and(|checked| current - checked < inner.settings.ready_stale_secs)
+                {
+                    ready.push(state.app_id.clone());
                 }
             }
         }
