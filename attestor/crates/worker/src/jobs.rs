@@ -1084,14 +1084,17 @@ impl ResumeFailure {
 
 fn classify_resume_failure(e: &anyhow::Error, view: &ProviderView) -> ResumeFailure {
     const UNAVAILABLE: &str = "sandbox temporarily unavailable — resume again in a moment";
-    if let Some(broker) = e.downcast_ref::<attestor_shared::broker::BrokerError>() {
-        return ResumeFailure::of(broker.sentence(), broker.is_transient());
-    }
-    if matches!(view, ProviderView::Missing | ProviderView::Broken) {
+    let broker_says_gone = e
+        .downcast_ref::<attestor_shared::broker::BrokerError>()
+        .is_some_and(|broker| broker.status == 404 && broker.code == "not_found");
+    if matches!(view, ProviderView::Missing | ProviderView::Broken) || broker_says_gone {
         return ResumeFailure::of(
             "the sandbox no longer exists or is broken — bring the agent online or reset it to create a new one",
             false,
         );
+    }
+    if let Some(broker) = e.downcast_ref::<attestor_shared::broker::BrokerError>() {
+        return ResumeFailure::of(broker.sentence(), broker.is_transient());
     }
     let Some(se) = e.downcast_ref::<SandboxError>() else {
         return ResumeFailure::of(UNAVAILABLE, true);
