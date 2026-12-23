@@ -46,6 +46,7 @@ pub struct ProvidersHooks {
 
 pub struct ProvidersSettings {
     pub identity_margin_secs: i64,
+    pub background_margin_secs: i64,
     pub offers_ttl_secs: i64,
     pub unknown_addr_ttl_secs: i64,
     pub ready_stale_secs: i64,
@@ -54,6 +55,7 @@ pub struct ProvidersSettings {
     pub check_timeout: Duration,
     pub info_timeout: Duration,
     pub fetch_timeout: Duration,
+    pub lookup_cap: Duration,
     pub provider_drop_secs: i64,
 }
 
@@ -61,6 +63,7 @@ impl Default for ProvidersSettings {
     fn default() -> Self {
         Self {
             identity_margin_secs: 5,
+            background_margin_secs: 30,
             offers_ttl_secs: 60,
             unknown_addr_ttl_secs: 10,
             ready_stale_secs: 300,
@@ -69,6 +72,7 @@ impl Default for ProvidersSettings {
             check_timeout: Duration::from_secs(10),
             info_timeout: Duration::from_secs(20),
             fetch_timeout: Duration::from_secs(10),
+            lookup_cap: Duration::from_secs(20),
             provider_drop_secs: 3600,
         }
     }
@@ -117,9 +121,12 @@ enum OffersMissing {
 struct ProviderState {
     app_id: String,
     url: Mutex<Option<String>>,
-    identity: tokio::sync::Mutex<Option<CachedIdentity>>,
-    connection: tokio::sync::Mutex<Option<CachedConnection>>,
+    identity: Mutex<Option<CachedIdentity>>,
+    identity_flight: crate::identity::SingleFlight<CachedIdentity>,
+    connection: Mutex<Option<CachedConnection>>,
+    connection_flight: crate::identity::SingleFlight<CachedConnection>,
     checks: Mutex<CheckState>,
+    checks_flight: crate::identity::SingleFlight<()>,
     last_used: Mutex<i64>,
     relay: AttestorTlsRelay,
 }
@@ -154,9 +161,12 @@ fn state_of(inner: &Arc<Inner>, app_id: &str) -> Arc<ProviderState> {
     let state = Arc::new(ProviderState {
         app_id: app_id.to_string(),
         url: Mutex::new(None),
-        identity: tokio::sync::Mutex::new(None),
-        connection: tokio::sync::Mutex::new(None),
+        identity: Mutex::new(None),
+        identity_flight: crate::identity::SingleFlight::default(),
+        connection: Mutex::new(None),
+        connection_flight: crate::identity::SingleFlight::default(),
         checks: Mutex::new(CheckState::new()),
+        checks_flight: crate::identity::SingleFlight::default(),
         last_used: Mutex::new(0),
         relay: AttestorTlsRelay::new(
             Arc::new(ProviderSource {
@@ -295,16 +305,70 @@ async fn mock_identity(
     })
 }
 
+fn identity_fresh(inner: &Arc<Inner>, state: &Arc<ProviderState>) -> Option<CachedIdentity> {
+    let now = now(inner);
+    state
+        .identity
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|identity| identity.expires_at > now + inner.settings.identity_margin_secs)
+        .cloned()
+}
+
+fn identity_refresh_behind(inner: &Arc<Inner>, state: &Arc<ProviderState>) {
+    let Some(current) = state.identity.lock().unwrap().clone() else {
+        return;
+    };
+    if current.expires_at - now(inner) > inner.settings.background_margin_secs {
+        return;
+    }
+    let for_work = state.clone();
+    let for_call = state.clone();
+    let inner_for_call = inner.clone();
+    let inner_for_work = inner.clone();
+    let wait = inner.settings.info_timeout;
+    let cap = inner.settings.lookup_cap;
+    tokio::spawn(async move {
+        let _ = for_call
+            .identity_flight
+            .run_once(wait, cap, move || {
+                Box::pin(identity_lookup(inner_for_work, for_work))
+            })
+            .await;
+        let _ = inner_for_call;
+    });
+}
+
 async fn identity_of(
     inner: &Arc<Inner>,
     state: &Arc<ProviderState>,
 ) -> anyhow::Result<CachedIdentity> {
-    let mut cached = state.identity.lock().await;
-    if let Some(identity) = cached.as_ref() {
-        if identity.expires_at > now(inner) + inner.settings.identity_margin_secs {
-            return Ok(identity.clone());
-        }
+    if let Some(cached) = identity_fresh(inner, state) {
+        identity_refresh_behind(inner, state);
+        return Ok(cached);
     }
+    let for_work = state.clone();
+    let inner_work = inner.clone();
+    let wait = inner.settings.info_timeout;
+    let cap = inner.settings.lookup_cap;
+    match state
+        .identity_flight
+        .run_once(wait, cap, move || {
+            Box::pin(identity_lookup(inner_work, for_work))
+        })
+        .await
+    {
+        Some(Ok(identity)) => Ok(identity),
+        Some(Err(cause)) => anyhow::bail!("{cause:#}"),
+        None => anyhow::bail!("provider {} did not say who it is in time", state.app_id),
+    }
+}
+
+async fn identity_lookup(
+    inner: Arc<Inner>,
+    state: Arc<ProviderState>,
+) -> anyhow::Result<CachedIdentity> {
     let fresh = match (&inner.hooks.resolve_app, &inner.hooks.app_info) {
         (Some(resolve_app), Some(app_info)) => {
             let resolved = resolve_app(state.app_id.clone()).await?;
@@ -320,7 +384,7 @@ async fn identity_of(
                 "provider registration changed during discovery"
             );
             anyhow::ensure!(
-                resolved.expires_at > now(inner) + inner.settings.identity_margin_secs,
+                resolved.expires_at > now(&inner) + inner.settings.identity_margin_secs,
                 "provider identity lease has run out"
             );
             CachedIdentity {
@@ -330,9 +394,9 @@ async fn identity_of(
                 pins: resolved.pins,
             }
         }
-        _ => mock_identity(inner, state).await?,
+        _ => mock_identity(&inner, &state).await?,
     };
-    *cached = Some(fresh.clone());
+    *state.identity.lock().unwrap() = Some(fresh.clone());
     Ok(fresh)
 }
 
@@ -346,13 +410,41 @@ async fn connection_of(
         .unwrap()
         .clone()
         .ok_or_else(|| anyhow::anyhow!("provider {} has no URL", state.app_id))?;
-    let mut connection = state.connection.lock().await;
-    if let Some(cached) = connection.as_ref() {
-        if cached.url == url {
-            return Ok(cached.clone());
-        }
+    if let Some(cached) = state
+        .connection
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|cached| cached.url == url)
+    {
+        return Ok(cached.clone());
     }
-    let identity = identity_of(inner, state).await?;
+    let for_work = state.clone();
+    let inner_work = inner.clone();
+    let wait = inner.settings.info_timeout;
+    let cap = inner.settings.lookup_cap;
+    match state
+        .connection_flight
+        .run_once(wait, cap, move || {
+            Box::pin(connection_build(inner_work, for_work, url))
+        })
+        .await
+    {
+        Some(Ok(connection)) => Ok(connection),
+        Some(Err(cause)) => anyhow::bail!("{cause:#}"),
+        None => anyhow::bail!(
+            "provider {} did not answer its /api/info in time",
+            state.app_id
+        ),
+    }
+}
+
+async fn connection_build(
+    inner: Arc<Inner>,
+    state: Arc<ProviderState>,
+    url: String,
+) -> anyhow::Result<CachedConnection> {
+    let identity = identity_of(&inner, &state).await?;
     let client = if inner.hooks.resolve_app.is_some() {
         broker_client(identity.pins.clone())?
     } else {
@@ -385,7 +477,7 @@ async fn connection_of(
         url: url.clone(),
         client,
     };
-    *connection = Some(fresh.clone());
+    *state.connection.lock().unwrap() = Some(fresh.clone());
     Ok(fresh)
 }
 
@@ -507,26 +599,47 @@ impl Providers {
     }
 
     async fn check_state(inner: &Arc<Inner>, state: &Arc<ProviderState>) -> bool {
-        let source = ProviderSource {
-            providers: Arc::downgrade(inner),
-            app_id: state.app_id.clone(),
-        };
-        let checked = tokio::time::timeout(
-            inner.settings.check_timeout,
-            check_source(&source, inner.chain_id, inner.registry_address),
-        )
-        .await;
-        let at = now(inner);
-        let mut checks = state.checks.lock().unwrap();
-        let ok = matches!(checked, Ok(Ok(())));
-        if ok {
-            checks.last_ok = Some(at);
-            checks.last_fail = None;
-        } else {
-            checks.last_fail = Some(at);
-        }
-        *state.last_used.lock().unwrap() = at;
-        ok
+        let limit = inner.settings.check_timeout;
+        let cap = inner.settings.check_timeout;
+        let inner_work = inner.clone();
+        let state_work = state.clone();
+        let result = state
+            .checks_flight
+            .run_once(limit, cap, move || {
+                Box::pin(async move {
+                    let source = ProviderSource {
+                        providers: Arc::downgrade(&inner_work),
+                        app_id: state_work.app_id.clone(),
+                    };
+                    let checked = tokio::time::timeout(
+                        inner_work.settings.check_timeout,
+                        check_source(&source, inner_work.chain_id, inner_work.registry_address),
+                    )
+                    .await;
+                    let at = now(&inner_work);
+                    let ok = matches!(checked, Ok(Ok(())));
+                    {
+                        let mut checks = state_work.checks.lock().unwrap();
+                        if ok {
+                            checks.last_ok = Some(at);
+                            checks.last_fail = None;
+                        } else {
+                            checks.last_fail = Some(at);
+                        }
+                    }
+                    *state_work.last_used.lock().unwrap() = at;
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "provider {} serves no attestor TLS statement now",
+                            state_work.app_id
+                        ))
+                    }
+                })
+            })
+            .await;
+        matches!(result, Some(Ok(())))
     }
 }
 

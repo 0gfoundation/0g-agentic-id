@@ -1401,15 +1401,105 @@ struct FailedAuth {
     message: String,
 }
 
-pub struct BrokerAuthenticator {
+pub(crate) struct Flight<R> {
+    result: std::sync::Mutex<Option<Result<R, Arc<anyhow::Error>>>>,
+    done: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+/// One line of work that many callers may need at once. The work runs in a
+/// task of its own, so a caller that goes away ends nothing and the result
+/// is written even when nobody waits any more; everybody who asks meanwhile
+/// waits for the same result, each with a limit of its own, and the whole
+/// work is capped at `cap`.
+pub struct SingleFlight<R> {
+    slot: std::sync::Mutex<Option<Arc<Flight<R>>>>,
+}
+
+impl<R> Default for SingleFlight<R> {
+    fn default() -> Self {
+        Self {
+            slot: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl<R: Clone + Send + 'static> SingleFlight<R> {
+    pub(crate) async fn run_once<F>(
+        &self,
+        limit: Duration,
+        cap: Duration,
+        work: F,
+    ) -> Option<Result<R, Arc<anyhow::Error>>>
+    where
+        F: FnOnce() -> futures::future::BoxFuture<'static, anyhow::Result<R>> + Send + 'static,
+    {
+        let flight = {
+            let mut slot = self.slot.lock().unwrap();
+            match slot.clone() {
+                Some(f) if !f.done.load(std::sync::atomic::Ordering::Acquire) => f,
+                _ => {
+                    let flight = Arc::new(Flight {
+                        result: std::sync::Mutex::new(None),
+                        done: std::sync::atomic::AtomicBool::new(false),
+                        notify: tokio::sync::Notify::new(),
+                    });
+                    *slot = Some(flight.clone());
+                    let task = flight.clone();
+                    tokio::spawn(async move {
+                        let outcome = match tokio::time::timeout(cap, work()).await {
+                            Ok(outcome) => outcome.map_err(Arc::new),
+                            Err(_) => {
+                                Err(Arc::new(anyhow::anyhow!("no answer within the time limit")))
+                            }
+                        };
+                        *task.result.lock().unwrap() = Some(outcome);
+                        task.done.store(true, std::sync::atomic::Ordering::Release);
+                        task.notify.notify_waiters();
+                    });
+                    flight
+                }
+            }
+        };
+        let notified = flight.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let joined = if flight.done.load(std::sync::atomic::Ordering::Acquire) {
+            Ok(())
+        } else {
+            tokio::time::timeout(limit, notified).await
+        };
+        let done = flight.done.load(std::sync::atomic::Ordering::Acquire);
+        if done {
+            let mut slot = self.slot.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &flight))
+            {
+                *slot = None;
+            }
+        }
+        match (done, joined.is_ok()) {
+            (_, true) | (true, false) => flight.result.lock().unwrap().clone(),
+            (false, false) => None,
+        }
+    }
+}
+
+struct AuthInner {
     app_id: String,
     base_url: String,
     resolve: Option<ResolvePeerFn>,
     gate: Arc<BrokerGate>,
-    cached: tokio::sync::Mutex<Option<CachedAuth>>,
-    failure: std::sync::Mutex<Option<FailedAuth>>,
     now: NowFn,
     settings: BrokerAuthSettings,
+    cached: std::sync::Mutex<Option<CachedAuth>>,
+    failure: std::sync::Mutex<Option<FailedAuth>>,
+    flight: SingleFlight<CachedAuth>,
+}
+
+pub struct BrokerAuthenticator {
+    inner: Arc<AuthInner>,
 }
 
 impl BrokerAuthenticator {
@@ -1422,14 +1512,17 @@ impl BrokerAuthenticator {
         settings: BrokerAuthSettings,
     ) -> Self {
         Self {
-            app_id,
-            base_url,
-            resolve,
-            gate,
-            cached: tokio::sync::Mutex::new(None),
-            failure: std::sync::Mutex::new(None),
-            now,
-            settings,
+            inner: Arc::new(AuthInner {
+                app_id,
+                base_url,
+                resolve,
+                gate,
+                now,
+                settings,
+                cached: std::sync::Mutex::new(None),
+                failure: std::sync::Mutex::new(None),
+                flight: SingleFlight::default(),
+            }),
         }
     }
 
@@ -1469,133 +1562,178 @@ impl BrokerAuthenticator {
     }
 
     pub fn gate(&self) -> &Arc<BrokerGate> {
-        &self.gate
-    }
-
-    fn recent_failure(&self) -> Option<String> {
-        let now = (self.now)();
-        let mut failure = self.failure.lock().unwrap();
-        match failure.as_ref() {
-            Some(failed) if now < failed.until => Some(failed.message.clone()),
-            _ => {
-                if failure.is_some() {
-                    *failure = None;
-                }
-                None
-            }
-        }
-    }
-
-    fn record_failure(&self, message: String) {
-        *self.failure.lock().unwrap() = Some(FailedAuth {
-            until: (self.now)() + self.settings.failure_ttl_secs,
-            message,
-        });
+        &self.inner.gate
     }
 
     pub async fn identity(&self) -> anyhow::Result<crate::broker::BrokerIdentity> {
         Ok(self.authenticated().await?.identity)
     }
 
-    pub async fn authenticated_with(&self, _limit: Duration) -> anyhow::Result<CachedAuth> {
-        self.authenticated().await
+    pub async fn authenticated(&self) -> anyhow::Result<CachedAuth> {
+        self.authenticated_with(self.inner.settings.refresh_wait)
+            .await
     }
 
-    pub async fn authenticated(&self) -> anyhow::Result<CachedAuth> {
-        self.gate.check()?;
-        let mut cached = tokio::time::timeout(self.settings.refresh_wait, self.cached.lock())
-            .await
-            .map_err(|_| anyhow::anyhow!(BROKER_SILENT))?;
-        if let Some(current) = &*cached {
-            if current.identity.expires_at > (self.now)() + self.settings.cache_margin_secs {
-                return Ok(current.clone());
-            }
+    pub async fn authenticated_with(&self, limit: Duration) -> anyhow::Result<CachedAuth> {
+        let inner = self.inner.clone();
+        inner.gate.check()?;
+        if let Some(cached) = fresh_auth(&inner) {
+            refresh_behind(&inner, &cached);
+            return Ok(cached);
         }
-        if let Some(failed) = self.recent_failure() {
+        if let Some(failed) = recent_failure(&inner) {
             anyhow::bail!(failed);
         }
-        match self.refresh().await {
-            Ok(fresh) => {
-                *self.failure.lock().unwrap() = None;
-                *cached = Some(fresh.clone());
-                self.gate.answered();
-                Ok(fresh)
-            }
-            Err(error) => {
-                self.record_failure(format!("{error:#}"));
-                Err(error)
-            }
-        }
-    }
-
-    async fn refresh(&self) -> anyhow::Result<CachedAuth> {
-        let (declared, client, expires_at) = match &self.resolve {
-            Some(resolve) => {
-                let peer = resolve(self.app_id.clone()).await?;
-                (peer.signer, peer.client, peer.expires_at)
-            }
-            None => (
-                Address::ZERO,
-                reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(10))
-                    .pool_idle_timeout(Duration::from_secs(10))
-                    .build()?,
-                (self.now)() + self.settings.mock_lease_secs,
-            ),
-        };
-        let url = format!("{}/api/info", self.base_url.trim_end_matches('/'));
-        let response = match client
-            .get(&url)
-            .timeout(self.settings.info_timeout)
-            .send()
+        let lookup = inner.clone();
+        match inner
+            .flight
+            .run_once(limit, inner.settings.lookup_cap, move || {
+                Box::pin(auth_lookup(lookup.clone()))
+            })
             .await
         {
-            Ok(response) => response,
-            Err(_) => {
-                self.gate.no_answer();
-                anyhow::bail!(BROKER_SILENT);
-            }
-        };
-        let status = response.status();
-        anyhow::ensure!(
-            status.is_success(),
-            "sandbox broker /api/info answered {status}"
-        );
-        let body = read_capped(response, self.settings.body_limit).await?;
-        let info: serde_json::Value = serde_json::from_slice(&body)?;
-        let named = info["signer"]
-            .as_str()
-            .and_then(|s| s.parse::<Address>().ok())
-            .ok_or_else(|| anyhow::anyhow!("sandbox broker /api/info names no signer"))?;
-        let signer = if self.resolve.is_some() {
-            anyhow::ensure!(
-                named == declared,
-                "sandbox broker /api/info names another signer"
-            );
-            declared
-        } else {
-            named
-        };
-        if expires_at <= (self.now)() + self.settings.cache_margin_secs {
-            anyhow::bail!("sandbox broker identity lease has run out");
+            Some(Ok(auth)) => Ok(auth),
+            Some(Err(cause)) => anyhow::bail!("{cause:#}"),
+            None => anyhow::bail!("the sandbox broker's identity did not answer in time"),
         }
-        Ok(CachedAuth {
-            identity: crate::broker::BrokerIdentity {
-                app_id: self.app_id.clone(),
-                signer,
-                base_url: self.base_url.clone(),
-                expires_at,
-            },
-            client,
-        })
     }
 
     pub async fn note_no_answer(&self) {
-        *self.cached.lock().await = None;
-        self.gate.no_answer();
+        *self.inner.cached.lock().unwrap() = None;
+        self.inner.gate.no_answer();
     }
+}
+
+fn now_of(inner: &AuthInner) -> i64 {
+    (inner.now)()
+}
+
+fn fresh_auth(inner: &Arc<AuthInner>) -> Option<CachedAuth> {
+    let now = now_of(inner);
+    inner
+        .cached
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|cached| cached.identity.expires_at > now + inner.settings.cache_margin_secs)
+        .cloned()
+}
+
+fn refresh_behind(inner: &Arc<AuthInner>, cached: &CachedAuth) {
+    let left = cached.identity.expires_at - now_of(inner);
+    if left > inner.settings.background_margin_secs {
+        return;
+    }
+    let for_work = inner.clone();
+    let for_call = inner.clone();
+    let wait = inner.settings.refresh_wait;
+    let cap = inner.settings.lookup_cap;
+    tokio::spawn(async move {
+        let _ = for_call
+            .flight
+            .run_once(wait, cap, move || Box::pin(auth_lookup(for_work.clone())))
+            .await;
+    });
+}
+
+fn recent_failure(inner: &AuthInner) -> Option<String> {
+    let now = now_of(inner);
+    let mut failure = inner.failure.lock().unwrap();
+    match failure.as_ref() {
+        Some(failed) if now < failed.until => Some(failed.message.clone()),
+        _ => {
+            if failure.is_some() {
+                *failure = None;
+            }
+            None
+        }
+    }
+}
+
+fn record_failure(inner: &AuthInner, message: String) {
+    *inner.failure.lock().unwrap() = Some(FailedAuth {
+        until: now_of(inner) + inner.settings.failure_ttl_secs,
+        message,
+    });
+}
+
+async fn auth_lookup(inner: Arc<AuthInner>) -> anyhow::Result<CachedAuth> {
+    match refresh_auth(&inner).await {
+        Ok(fresh) => {
+            *inner.failure.lock().unwrap() = None;
+            *inner.cached.lock().unwrap() = Some(fresh.clone());
+            inner.gate.answered();
+            Ok(fresh)
+        }
+        Err(error) => {
+            record_failure(&inner, format!("{error:#}"));
+            Err(error)
+        }
+    }
+}
+
+async fn refresh_auth(inner: &Arc<AuthInner>) -> anyhow::Result<CachedAuth> {
+    let (declared, client, expires_at) = match &inner.resolve {
+        Some(resolve) => {
+            let peer = resolve(inner.app_id.clone()).await?;
+            (peer.signer, peer.client, peer.expires_at)
+        }
+        None => (
+            Address::ZERO,
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .pool_idle_timeout(Duration::from_secs(10))
+                .build()?,
+            now_of(inner) + inner.settings.mock_lease_secs,
+        ),
+    };
+    let url = format!("{}/api/info", inner.base_url.trim_end_matches('/'));
+    let response = match client
+        .get(&url)
+        .timeout(inner.settings.info_timeout)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            inner.gate.no_answer();
+            anyhow::bail!(BROKER_SILENT);
+        }
+    };
+    let status = response.status();
+    anyhow::ensure!(
+        status.is_success(),
+        "sandbox broker /api/info answered {status}"
+    );
+    let body = read_capped(response, inner.settings.body_limit).await?;
+    let info: serde_json::Value = serde_json::from_slice(&body)?;
+    let named = info["signer"]
+        .as_str()
+        .and_then(|s| s.parse::<Address>().ok())
+        .ok_or_else(|| anyhow::anyhow!("sandbox broker /api/info names no signer"))?;
+    let signer = if inner.resolve.is_some() {
+        anyhow::ensure!(
+            named == declared,
+            "sandbox broker /api/info names another signer"
+        );
+        declared
+    } else {
+        named
+    };
+    if expires_at <= now_of(inner) + inner.settings.cache_margin_secs {
+        anyhow::bail!("sandbox broker identity lease has run out");
+    }
+    Ok(CachedAuth {
+        identity: crate::broker::BrokerIdentity {
+            app_id: inner.app_id.clone(),
+            signer,
+            base_url: inner.base_url.clone(),
+            expires_at,
+        },
+        client,
+    })
 }
 
 #[cfg(test)]
