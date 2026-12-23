@@ -6,6 +6,7 @@
  */
 
 import type { SandboxPayFrom } from '../context';
+import { grantCoversAction } from '../SandboxGrant';
 
 export const PAY_FROM_QUESTION = 'pay for the sandbox from: 1) 0G account  2) sandbox deposit';
 export const ACCOUNT_PERMISSION_LEAD =
@@ -78,10 +79,7 @@ export interface AccountPermissionIo {
 export async function ensureAccountPermission(io: AccountPermissionIo, action: 'create' | 'start' = 'create'): Promise<boolean> {
   const status = await io.ag.sandboxGrant.status(io.ownerAddress ?? undefined, { payFrom: '0g-account' });
   const nowSec = io.nowSec ?? Math.floor(Date.now() / 1000);
-  const grant = status.grant;
-  const living = !!grant && Number.isSafeInteger(grant.valid_until) && grant.valid_until > nowSec;
-  const coveringGrant = living && (grant?.actions ?? []).includes(action);
-  if (coveringGrant) return true;
+  if (grantCoversAction(status, action, nowSec)) return true;
   io.say(`${ACCOUNT_PERMISSION_LEAD}. Who pays: this wallet's 0G account.\n`);
   for (;;) {
     const answer = (await io.ask(GRANT_DAYS_QUESTION)).trim();

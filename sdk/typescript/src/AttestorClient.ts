@@ -25,6 +25,7 @@ import {
 } from './context';
 import { SandboxSellerError, accountAnswerOf, wayOfDepositOrAccount } from './SandboxSeller';
 import {
+  grantCoversAction,
   sandboxCanonical,
   sandboxGrantMissingRefusal,
   sandboxGrantRequest,
@@ -526,11 +527,7 @@ export class AttestorClient {
    *  the answer cannot be had (the request then goes on, as today). */
   private async accountGrantOf(who: string): Promise<import('./SandboxGrant').SandboxGrantStatus | null> {
     try {
-      const res = await fetch(`${this.baseUrl()}/sandbox-grant?owner=${getAddress(who)}&way=account`, {
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) return null;
-      return await res.json() as import('./SandboxGrant').SandboxGrantStatus;
+      return await readSandboxGrantStatus(this.baseUrl(), getAddress(who) as Address, '0g-account');
     } catch {
       return null;
     }
@@ -1444,10 +1441,7 @@ export class AttestorClient {
       if (who) {
         const grantAction = create ? 'create' : 'start';
         const status = await this.accountGrantOf(who);
-        const grant = status?.grant;
-        const now = Math.floor(Date.now() / 1000);
-        const living = !!grant && Number.isSafeInteger(grant.valid_until) && grant.valid_until > now;
-        if (status && (!living || !(grant?.actions ?? []).includes(grantAction))) {
+        if (status && !grantCoversAction(status, grantAction, Math.floor(Date.now() / 1000))) {
           throw new SandboxGrantMissingError(
             status.grantee ?? '',
             grantAction,

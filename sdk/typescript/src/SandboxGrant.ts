@@ -257,6 +257,24 @@ export class SandboxGrantSupersededError extends Error {
   }
 }
 
+/** The one check every caller makes: whether the grant this status carries
+ *  covers `action` right now. A grant that has ended, has no end, names
+ *  another action, carries no list of actions, or is null, covers nothing.
+ *  An unreadable answer is the caller's to let through: this sees no grant
+ *  in it. */
+export function grantCoversAction(
+  status: { grant?: { actions?: unknown; valid_until?: unknown } | null } | null,
+  action: string,
+  nowSec: number,
+): boolean {
+  const grant = status?.grant;
+  if (!grant) return false;
+  const validUntil: unknown = grant.valid_until;
+  if (typeof validUntil !== 'number' || !Number.isSafeInteger(validUntil) || validUntil <= nowSec) return false;
+  const actions: unknown = grant.actions;
+  return Array.isArray(actions) && actions.includes(action);
+}
+
 export async function sandboxGrantRequest(
   signer: GrantSigner,
   action: 'grant' | 'revoke',

@@ -31,7 +31,7 @@ import { RECEIPT_WAIT, ZERO_G_TESTNET, ZERO_G_MAINNET } from './constants';
 import { AgenticIDClient, type IntelligentDataResult } from './AgenticIDClient';
 import { ReputationClient } from './ReputationClient';
 import { SandboxClient } from './SandboxClient';
-import { SandboxGrantMissingError } from './SandboxGrant';
+import { SandboxGrantMissingError, grantCoversAction } from './SandboxGrant';
 import { AttestorClient, deployProvider, type CloneParams, type DeployParams, type DeployCloneResponse } from './AttestorClient';
 import { CredentialsApi, CREDENTIAL_SETS_WALLET_MESSAGE, checkModelKeyInput, type SealedModelKey } from './Credentials';
 import { requestKey, requestOnly, storeAfterMint } from './legacy/modelKey';
@@ -386,10 +386,7 @@ export class AgentApi {
     } catch {
       return;
     }
-    const grant = status.grant;
-    const now = Math.floor(Date.now() / 1000);
-    const living = !!grant && Number.isSafeInteger(grant.valid_until) && grant.valid_until > now;
-    if (!living || !(grant?.actions ?? []).includes('create')) {
+    if (!grantCoversAction(status, 'create', Math.floor(Date.now() / 1000))) {
       throw new SandboxGrantMissingError(
         status.grantee ?? '',
         'create',
