@@ -704,6 +704,26 @@ mod broker_call_tests {
     }
 
     #[tokio::test]
+    async fn a_preview_address_without_a_port_costs_neither_the_others_nor_the_create() {
+        let inner = info_handler(Arc::new(|_: &Recorded| {
+            let mut body = placed_body();
+            body["preview_urls"] = serde_json::json!({
+                "8080": "http://8080-sb-1.preview.example",
+                "web": "http://web-sb-1.preview.example",
+                "70000": "http://70000-sb-1.preview.example",
+            });
+            answer(200, body)
+        }));
+        let (broker, server) = broker_fixture(inner).await;
+        let placed = broker
+            .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(placed.preview_urls.into_keys().collect::<Vec<_>>(), [8080]);
+        server.stop();
+    }
+
+    #[tokio::test]
     async fn a_refused_create_comes_back_as_the_brokers_error() {
         let inner = info_handler(Arc::new(|_: &Recorded| {
             answer_from("create without a grant")
