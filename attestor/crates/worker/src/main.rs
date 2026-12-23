@@ -191,6 +191,7 @@ async fn main() -> anyhow::Result<()> {
         runtime_creates: attestor_shared::runtime_creates::PostgresRuntimeCreateRepo::new(
             pool.clone(),
         ),
+        placements: attestor_shared::placements::PostgresPlacementRepo::new(pool.clone()),
     };
 
     // Lineage backfill for owner-mode clones without a recorded source
@@ -335,12 +336,23 @@ async fn main() -> anyhow::Result<()> {
                 .await;
 
                 let healthz_ok = |sb: String| {
-                    let url = attestor_shared::agent_card::build_healthz_url(
-                        &sandbox_proxy_addr,
-                        &sb,
-                        agent_serve_port,
-                    );
-                    async move { attestor_shared::agent_card::agent_is_healthy(&url).await }
+                    let ctx = reaper_ctx.clone();
+                    async move {
+                        let urls = ctx
+                            .placements
+                            .get(&sb)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|placement| placement.preview_urls);
+                        let url = attestor_shared::agent_card::build_healthz_url(
+                            &ctx.cfg.sandbox_proxy_addr,
+                            urls.as_ref(),
+                            &sb,
+                            ctx.cfg.agent_serve_port,
+                        );
+                        attestor_shared::agent_card::agent_is_healthy(&url).await
+                    }
                 };
                 sweep::reconcile_stale_runners(
                     deployments.as_ref(),
@@ -358,10 +370,24 @@ async fn main() -> anyhow::Result<()> {
     {
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            let (proxy, port) = (ctx.cfg.sandbox_proxy_addr.clone(), ctx.cfg.agent_serve_port);
             let healthz_ok = |sandbox: String| {
-                let url = attestor_shared::agent_card::build_healthz_url(&proxy, &sandbox, port);
-                async move { attestor_shared::agent_card::agent_is_healthy(&url).await }
+                let ctx = ctx.clone();
+                async move {
+                    let urls = ctx
+                        .placements
+                        .get(&sandbox)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|placement| placement.preview_urls);
+                    let url = attestor_shared::agent_card::build_healthz_url(
+                        &ctx.cfg.sandbox_proxy_addr,
+                        urls.as_ref(),
+                        &sandbox,
+                        ctx.cfg.agent_serve_port,
+                    );
+                    attestor_shared::agent_card::agent_is_healthy(&url).await
+                }
             };
             jobs::stop_unjudged_sandboxes(&ctx, healthz_ok).await
         });

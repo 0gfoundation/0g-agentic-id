@@ -1,6 +1,8 @@
 use alloy::primitives::Address;
 use attestor_shared::attestor_tls::{self, StatementSource};
-use attestor_shared::{DeploymentRepo, EventBus, SandboxClient, SealId, StageStatus, StaleRunner, WsEvent};
+use attestor_shared::{
+    DeploymentRepo, EventBus, SandboxClient, SealId, StageStatus, StaleRunner, WsEvent,
+};
 use chrono::{DateTime, Duration, Utc};
 use std::future::Future;
 use std::sync::Arc;
@@ -117,10 +119,7 @@ pub(crate) async fn publish_warning(
     {
         Ok(true) => {
             if let Err(e) = events
-                .publish(WsEvent::ContainerWarning {
-                    seal_id,
-                    reason,
-                })
+                .publish(WsEvent::ContainerWarning { seal_id, reason })
                 .await
             {
                 tracing::warn!(?seal_id, error = %e, "sweep: warning publish failed");
@@ -225,87 +224,78 @@ pub async fn reconcile_stale_runners<H, F>(
         };
         let act = match lookup {
             Ok(None) => Act::Fail("the sandbox is gone".to_string(), false, false),
-            Ok(Some(ref i)) => {
-                match seen {
-                    crate::jobs::ProviderView::Missing => unreachable!("Missing comes from the lookup"),
-                    crate::jobs::ProviderView::Broken => Act::Fail(
-                        format!("sandbox {}", i.state),
-                        matches!(i.state.as_str(), "error" | "build_failed"),
-                        false,
-                    ),
-                    crate::jobs::ProviderView::Draining
-                    | crate::jobs::ProviderView::Down => {
-                        Act::Stop("stopped by the provider".to_string(), false)
-                    }
-                    crate::jobs::ProviderView::StartPending => {
-                        publish_warning(
-                            deployments,
-                            events,
-                            seal_id,
-                            START_PENDING_WARNING.to_string(),
-                            now,
-                        )
-                        .await;
-                        Act::Keep
-                    }
-                    crate::jobs::ProviderView::StartStuck => {
-                        let first_seen = match start_seen_at {
-                            Some(first_seen) => first_seen,
-                            None => {
-                                let _ = deployments
-                                    .set_start_seen_at(seal_id, &sb, Some(now))
-                                    .await;
-                                now
-                            }
-                        };
-                        if now - first_seen >= Duration::seconds(SLOW_START_GIVEUP_SECS) {
-                            Act::Stop(
-                                "the provider never finished starting it".to_string(),
-                                true,
-                            )
-                        } else {
-                            tracing::warn!(
-                                ?seal_id,
-                                sandbox_id = %sb,
-                                state = %i.state,
-                                "sweep: the provider has not finished starting the sandbox — leaving the row alone"
-                            );
-                            Act::Keep
+            Ok(Some(ref i)) => match seen {
+                crate::jobs::ProviderView::Missing => unreachable!("Missing comes from the lookup"),
+                crate::jobs::ProviderView::Broken => Act::Fail(
+                    format!("sandbox {}", i.state),
+                    matches!(i.state.as_str(), "error" | "build_failed"),
+                    false,
+                ),
+                crate::jobs::ProviderView::Draining | crate::jobs::ProviderView::Down => {
+                    Act::Stop("stopped by the provider".to_string(), false)
+                }
+                crate::jobs::ProviderView::StartPending => {
+                    publish_warning(
+                        deployments,
+                        events,
+                        seal_id,
+                        START_PENDING_WARNING.to_string(),
+                        now,
+                    )
+                    .await;
+                    Act::Keep
+                }
+                crate::jobs::ProviderView::StartStuck => {
+                    let first_seen = match start_seen_at {
+                        Some(first_seen) => first_seen,
+                        None => {
+                            let _ = deployments.set_start_seen_at(seal_id, &sb, Some(now)).await;
+                            now
                         }
-                    }
-                    crate::jobs::ProviderView::Unknown => {
-                        publish_warning(
-                            deployments,
-                            events,
-                            seal_id,
-                            UNKNOWN_WARNING.to_string(),
-                            now,
-                        )
-                        .await;
+                    };
+                    if now - first_seen >= Duration::seconds(SLOW_START_GIVEUP_SECS) {
+                        Act::Stop("the provider never finished starting it".to_string(), true)
+                    } else {
+                        tracing::warn!(
+                            ?seal_id,
+                            sandbox_id = %sb,
+                            state = %i.state,
+                            "sweep: the provider has not finished starting the sandbox — leaving the row alone"
+                        );
                         Act::Keep
                     }
-                    crate::jobs::ProviderView::Running => {
-                        match probe(reports, &healthz_ok, &sb, now).await {
-                            Probe::Alive => {
-                                publish_warning(
-                                    deployments,
-                                    events,
-                                    seal_id,
-                                    ALIVE_WARNING.to_string(),
-                                    now,
-                                )
-                                .await;
-                                Act::Skip
-                            }
-                            Probe::Hold => Act::Hold,
-                            Probe::Unreachable => Act::Stop(
-                                "the agent stopped answering".to_string(),
-                                true,
-                            ),
+                }
+                crate::jobs::ProviderView::Unknown => {
+                    publish_warning(
+                        deployments,
+                        events,
+                        seal_id,
+                        UNKNOWN_WARNING.to_string(),
+                        now,
+                    )
+                    .await;
+                    Act::Keep
+                }
+                crate::jobs::ProviderView::Running => {
+                    match probe(reports, &healthz_ok, &sb, now).await {
+                        Probe::Alive => {
+                            publish_warning(
+                                deployments,
+                                events,
+                                seal_id,
+                                ALIVE_WARNING.to_string(),
+                                now,
+                            )
+                            .await;
+                            Act::Skip
+                        }
+                        Probe::Hold => Act::Hold,
+                        Probe::Unreachable => {
+                            Act::Stop("the agent stopped answering".to_string(), true)
                         }
                     }
                 }
-            }
+            },
             Err(e) => {
                 tracing::warn!(?seal_id, sandbox_id = %sb, error = %e, "sweep: get_sandbox failed");
                 publish_warning(
@@ -376,8 +366,9 @@ pub async fn reconcile_stale_runners<H, F>(
                 .stale_running_candidates(now, HEARTBEAT_STALENESS_SECS)
                 .await
             {
-                Ok(still) => still.iter().any(|c| c.seal_id == seal_id
-                    && c.sandbox_id.as_deref() == Some(sb.as_str())),
+                Ok(still) => still
+                    .iter()
+                    .any(|c| c.seal_id == seal_id && c.sandbox_id.as_deref() == Some(sb.as_str())),
                 Err(_) => false,
             };
             if !unchanged {
@@ -532,11 +523,7 @@ mod tests {
             Self::with_heartbeat_age(now, Duration::minutes(20), can_report)
         }
 
-        fn with_heartbeat_age(
-            now: DateTime<Utc>,
-            age: Duration,
-            can_report: bool,
-        ) -> Self {
+        fn with_heartbeat_age(now: DateTime<Utc>, age: Duration, can_report: bool) -> Self {
             let repo = InMemoryDeploymentRepo::new();
             running(&repo, now - age, can_report);
             let source = statement_source();
@@ -849,7 +836,11 @@ mod tests {
             for minute in 0..30 {
                 w.sweep(now + Duration::minutes(minute), false, quiet).await;
             }
-            assert!(w.stage_untouched(), "{state:?} {lookup_fails}: {:?}", w.stage());
+            assert!(
+                w.stage_untouched(),
+                "{state:?} {lookup_fails}: {:?}",
+                w.stage()
+            );
 
             assert!(w.warnings().is_empty(), "{state:?} {lookup_fails}");
             assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{state:?}");
@@ -879,8 +870,16 @@ mod tests {
                 w.stage()
             );
             assert!(w.warnings().is_empty(), "{state:?}");
-            assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0, "{state:?}");
-            assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0, "{state:?}");
+            assert_eq!(
+                w.sandbox.admin_delete_calls.load(Ordering::SeqCst),
+                0,
+                "{state:?}"
+            );
+            assert_eq!(
+                w.sandbox.app_stop_calls.load(Ordering::SeqCst),
+                0,
+                "{state:?}"
+            );
         }
     }
 
@@ -891,7 +890,11 @@ mod tests {
         w.reports.check(now - Duration::minutes(20)).await;
         set_state(&w, "starting", None);
         w.sweep(now, false, quiet).await;
-        assert_eq!(w.mark(), Some(now), "the first pass that sees StartStuck stamps the row");
+        assert_eq!(
+            w.mark(),
+            Some(now),
+            "the first pass that sees StartStuck stamps the row"
+        );
         w.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
         w.sweep(now + Duration::minutes(31), false, quiet).await;
         assert_eq!(
@@ -899,10 +902,18 @@ mod tests {
             Some(now),
             "a failed stop keeps the mark, so the clock is not restarted"
         );
-        assert!(matches!(w.stage(), StageStatus::Confirmed { .. }), "{:?}", w.stage());
+        assert!(
+            matches!(w.stage(), StageStatus::Confirmed { .. }),
+            "{:?}",
+            w.stage()
+        );
         w.sandbox.app_stop_fails.store(false, Ordering::SeqCst);
         w.sweep(now + Duration::minutes(32), false, quiet).await;
-        assert!(matches!(w.stage(), StageStatus::Stopped { .. }), "{:?}", w.stage());
+        assert!(
+            matches!(w.stage(), StageStatus::Stopped { .. }),
+            "{:?}",
+            w.stage()
+        );
         assert_eq!(w.mark(), None, "the recorded stop clears the mark");
     }
 
@@ -952,7 +963,11 @@ mod tests {
             w.warnings()
         );
         w.sweep(now + Duration::minutes(6), false, quiet).await;
-        assert_eq!(w.warnings().len(), 2, "the same stop failure is not re-published");
+        assert_eq!(
+            w.warnings().len(),
+            2,
+            "the same stop failure is not re-published"
+        );
     }
 
     fn set_mark(w: &World, at: chrono::DateTime<Utc>) {
@@ -1270,8 +1285,16 @@ mod tests {
                 }
                 other => panic!("{state}: expected Stopped, got {other:?}"),
             }
-            assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0, "{state}");
-            assert_eq!(w.sandbox.admin_delete_calls.load(Ordering::SeqCst), 0, "{state}");
+            assert_eq!(
+                w.sandbox.app_stop_calls.load(Ordering::SeqCst),
+                0,
+                "{state}"
+            );
+            assert_eq!(
+                w.sandbox.admin_delete_calls.load(Ordering::SeqCst),
+                0,
+                "{state}"
+            );
             assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{state}");
         }
     }
@@ -1358,7 +1381,11 @@ mod tests {
                 }
                 other => panic!("{state}/{desired:?}: expected Stopped, got {other:?}"),
             }
-            assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0, "{state}");
+            assert_eq!(
+                w.sandbox.app_stop_calls.load(Ordering::SeqCst),
+                0,
+                "{state}"
+            );
             assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{state}");
         }
     }
@@ -1398,8 +1425,16 @@ mod tests {
             w.reports.check(now - Duration::minutes(20)).await;
             set_state(&w, "teleported", desired);
             w.sweep(now, false, quiet).await;
-            assert!(w.stage_untouched(), "teleported/{desired:?}: {:?}", w.stage());
-            assert_eq!(w.warnings(), vec![UNKNOWN_WARNING.to_string()], "{desired:?}");
+            assert!(
+                w.stage_untouched(),
+                "teleported/{desired:?}: {:?}",
+                w.stage()
+            );
+            assert_eq!(
+                w.warnings(),
+                vec![UNKNOWN_WARNING.to_string()],
+                "{desired:?}"
+            );
             assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "{desired:?}");
         }
     }
@@ -1412,7 +1447,10 @@ mod tests {
         w.sweep(now, false, quiet).await;
         assert!(w.stage_untouched(), "{:?}", w.stage());
         assert_eq!(w.warnings(), vec![UNKNOWN_WARNING.to_string()]);
-        assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "the probe is not the decider for a state the attestor does not know");
+        assert_eq!(
+            w.healthz_calls.load(Ordering::SeqCst),
+            0,
+            "the probe is not the decider for a state the attestor does not know"
+        );
     }
-
 }

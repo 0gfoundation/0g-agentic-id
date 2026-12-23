@@ -294,6 +294,7 @@ fn world() -> World {
         credentials: attestor_shared::credentials_repo::in_memory(),
         delegations: attestor_shared::auth::delegation_store::in_memory(),
         runtime_creates: attestor_shared::runtime_creates::in_memory(),
+        placements: attestor_shared::broker::in_memory_placements(),
     };
     World {
         ctx,
@@ -504,7 +505,9 @@ async fn an_agent_that_runs_keeps_its_sandbox_whatever_the_upload_reports() {
 async fn a_failed_upload_deletes_the_sandbox_and_locks_its_container_out() {
     let mut w = world();
     w.ctx.storage = after_boot(&w, Boot::Provisioned, false);
-    jobs::run(&w.ctx, deploy()).await.expect_err("the upload fails");
+    jobs::run(&w.ctx, deploy())
+        .await
+        .expect_err("the upload fails");
     holds_nothing(&w).await;
     assert_eq!(provider_calls(&w), (1, 0));
     assert_eq!(queued(&w).await, Vec::<String>::new());
@@ -532,7 +535,9 @@ async fn a_sandbox_that_cannot_be_deleted_is_tried_again_until_it_can() {
     let mut w = world();
     w.ctx.storage = after_boot(&w, Boot::Provisioned, false);
     cleanup_fails(&w, true);
-    jobs::run(&w.ctx, deploy()).await.expect_err("the upload fails");
+    jobs::run(&w.ctx, deploy())
+        .await
+        .expect_err("the upload fails");
     holds_nothing(&w).await;
     all_passes(&w, Utc::now() + Duration::hours(1)).await;
     assert_eq!(queued(&w).await, vec!["mock-id"]);
@@ -547,7 +552,9 @@ async fn a_retry_brings_a_new_sandbox_however_the_old_one_went() {
         let storage = after_boot(&w, Boot::Provisioned, false);
         w.ctx.storage = storage.clone();
         cleanup_fails(&w, !cleanup_works_at_once);
-        jobs::run(&w.ctx, deploy()).await.expect_err("the upload fails");
+        jobs::run(&w.ctx, deploy())
+            .await
+            .expect_err("the upload fails");
         storage.fail.store(false, Ordering::SeqCst);
         owner_retries(&w).await;
         let d = row(&w).await;
@@ -580,7 +587,9 @@ async fn owner_retries(w: &World) {
 async fn a_mint_that_fails_before_the_create_costs_no_sandbox() {
     let w = world();
     w.chain.register_fails.store(true, Ordering::SeqCst);
-    jobs::run(&w.ctx, deploy()).await.expect_err("the mint fails");
+    jobs::run(&w.ctx, deploy())
+        .await
+        .expect_err("the mint fails");
     holds_nothing(&w).await;
     assert_eq!(w.sandbox.create_calls.load(Ordering::SeqCst), 0);
     w.chain.register_fails.store(false, Ordering::SeqCst);
@@ -603,7 +612,9 @@ async fn a_reset_after_a_failed_deploy_finishes_the_deploy_and_brings_the_agent_
         storage.fail.store(false, Ordering::SeqCst);
         w.chain.register_fails.store(false, Ordering::SeqCst);
         *w.sandbox.create_id.lock().unwrap() = "sb-reset".into();
-        jobs::run(&w.ctx, reset()).await.expect("the reset finishes it");
+        jobs::run(&w.ctx, reset())
+            .await
+            .expect("the reset finishes it");
         let d = row(&w).await;
         assert_eq!(d.sandbox_id.as_deref(), Some("sb-reset"), "{fails}");
         assert!(matches!(d.storage_stage, StageStatus::Confirmed { .. }));
@@ -716,10 +727,7 @@ impl ChainClient for ReceiptFlakes {
     ) -> anyhow::Result<Vec<IntelligentData>> {
         self.inner.intelligent_datas_of(agent).await
     }
-    async fn sealed_keys_of(
-        &self,
-        agent: attestor_shared::AgentId,
-    ) -> anyhow::Result<Vec<Bytes>> {
+    async fn sealed_keys_of(&self, agent: attestor_shared::AgentId) -> anyhow::Result<Vec<Bytes>> {
         self.inner.sealed_keys_of(agent).await
     }
     async fn clone_authorizer_of(
@@ -802,7 +810,13 @@ impl StorageClient for StorageLandsAfterBoot {
         self.inner.compute_root(data).await
     }
     async fn upload(&self, data: Vec<u8>) -> anyhow::Result<StorageUploadResult> {
-        while self.repo.get(seal()).await?.and_then(|d| d.sandbox_id).is_none() {
+        while self
+            .repo
+            .get(seal())
+            .await?
+            .and_then(|d| d.sandbox_id)
+            .is_none()
+        {
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
         }
         let token = container_provisions(&self.repo, seal()).await.unwrap();
@@ -873,7 +887,7 @@ async fn a_first_report_ends_that_wait() {
     assert_eq!(d.provision_timeout_reason, None);
 }
 
-#[path = "identity_tests.rs"]
-mod identity;
 #[path = "history_tests.rs"]
 mod history;
+#[path = "identity_tests.rs"]
+mod identity;

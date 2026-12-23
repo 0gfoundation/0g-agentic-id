@@ -18,7 +18,9 @@ async fn retry_job(w: &World) -> anyhow::Result<()> {
 struct Rng(Arc<Mutex<u64>>);
 impl Rng {
     fn new(seed: u64) -> Self {
-        Self(Arc::new(Mutex::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)))
+        Self(Arc::new(Mutex::new(
+            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+        )))
     }
     fn next(&self) -> u64 {
         let mut s = self.0.lock().unwrap();
@@ -117,7 +119,8 @@ impl SandboxClient for Prov {
     async fn stop(&self, seal: SealId, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
         let raw = B64.decode(&envelope.signed_message_b64).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        self.stop_as_app(seal, v["resource_id"].as_str().unwrap()).await
+        self.stop_as_app(seal, v["resource_id"].as_str().unwrap())
+            .await
     }
     async fn admin_delete(&self, id: &str) -> anyhow::Result<()> {
         self.rng.pause().await;
@@ -126,10 +129,10 @@ impl SandboxClient for Prov {
         }
         let d = self.repo.get(seal()).await?.unwrap();
         if d.sandbox_id.as_deref() == Some(id) {
-            self.broken_rule
-                .lock()
-                .unwrap()
-                .push(format!("deleted {id} while the row holds it ({:?})", d.phase));
+            self.broken_rule.lock().unwrap().push(format!(
+                "deleted {id} while the row holds it ({:?})",
+                d.phase
+            ));
         }
         if let Some(b) = self.boxes.lock().unwrap().get_mut(id) {
             b.state = "deleted";
@@ -402,10 +405,10 @@ async fn box_provisions(repo: &InMemoryDeploymentRepo, prov: &Prov, id: &str) ->
     if ok {
         let d = repo.get(seal()).await.unwrap().unwrap();
         if d.sandbox_id.as_deref() != Some(id) {
-            prov.broken_rule
-                .lock()
-                .unwrap()
-                .push(format!("{id} got the key but the row holds {:?}", d.sandbox_id));
+            prov.broken_rule.lock().unwrap().push(format!(
+                "{id} got the key but the row holds {:?}",
+                d.sandbox_id
+            ));
         }
         if let Some(b) = prov.boxes.lock().unwrap().get_mut(id) {
             b.token = Some(token);
@@ -464,7 +467,10 @@ async fn leave_an_old_row(w: &World, prov: &Prov, landed: &std::sync::atomic::At
     let ran = container == "confirmed" || rng.chance(40);
     let is_minted = ran || mint == "confirmed" || rng.chance(50);
     let agent = U256::from(77u64);
-    landed.store(ran || storage == "confirmed" || rng.chance(30), Ordering::SeqCst);
+    landed.store(
+        ran || storage == "confirmed" || rng.chance(30),
+        Ordering::SeqCst,
+    );
     if is_minted {
         w.chain.seal_to_agent.lock().unwrap().insert(seal(), agent);
     }
@@ -601,7 +607,11 @@ async fn history(seed: u64) -> Outcome {
     let unsettled: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     for step in 0..18 {
         let d = row(&w).await;
-        let pick = if step == 0 && !is_old { 0 } else { 1 + rng.below(12) };
+        let pick = if step == 0 && !is_old {
+            0
+        } else {
+            1 + rng.below(12)
+        };
         let (kind, payload): (&'static str, Option<JobPayload>) = match pick {
             0 => ("deploy", Some(deploy())),
             1 | 2 => (
@@ -665,7 +675,8 @@ async fn history(seed: u64) -> Outcome {
                                 .filter(|(_, b)| b.state == "started")
                                 .map(|(k, _)| k.clone())
                                 .collect();
-                            (!live.is_empty()).then(|| live[rng.below(live.len() as u64) as usize].clone())
+                            (!live.is_empty())
+                                .then(|| live[rng.below(live.len() as u64) as usize].clone())
                         };
                         if let Some(id) = id {
                             if box_provisions(&w.repo, &prov, &id).await && rng.chance(70) {
@@ -721,7 +732,11 @@ async fn history(seed: u64) -> Outcome {
             }
         };
         if let Some(payload) = payload {
-            let limit = if rng.chance(30) { rng.below(300) } else { 3_600_000 };
+            let limit = if rng.chance(30) {
+                rng.below(300)
+            } else {
+                3_600_000
+            };
             prov.say(format!("job {kind} (killed after {limit} ms)"));
             let job = tokio::time::timeout(
                 std::time::Duration::from_millis(limit),
@@ -752,7 +767,9 @@ async fn history(seed: u64) -> Outcome {
         if (d.storage_stage.is_failed() || d.mint_stage.is_failed())
             && had_a_pass.load(Ordering::SeqCst)
             && !(is_old && reported)
-            && (d.sandbox_id.is_some() || boot.is_some_and(|b| b.enabled) || d.provision_deadline.is_some())
+            && (d.sandbox_id.is_some()
+                || boot.is_some_and(|b| b.enabled)
+                || d.provision_deadline.is_some())
         {
             prov.broken_rule
                 .lock()
@@ -807,7 +824,11 @@ async fn history(seed: u64) -> Outcome {
         } else {
             jobs::run(&w.ctx, reset()).await
         };
-        prov.say(format!("owner's {action}: {:?} (i_data entries {})", res.map_err(|e| e.to_string()), d.i_data.len()));
+        prov.say(format!(
+            "owner's {action}: {:?} (i_data entries {})",
+            res.map_err(|e| e.to_string()),
+            d.i_data.len()
+        ));
     }
     let d = row(&w).await;
     let up = d.sandbox_id.as_ref().is_some_and(|sb| {
@@ -845,14 +866,22 @@ const KNOWN_LEAK: &str = "accepted create never recorded";
 
 #[tokio::test(start_paused = true)]
 async fn random_histories_keep_the_rule_and_leave_a_way_back() {
-    let read = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
+    let read = |name: &str, or: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(or)
+    };
     let (from, n) = (read("FROM", 1), read("HISTORIES", 400));
     let mut wrong: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut first = Vec::new();
     for seed in from..from + n {
         let o = history(seed).await;
         let leaks = o.leaks.into_iter().filter(|l| !l.starts_with(KNOWN_LEAK));
-        let stuck = o.stuck.into_iter().map(|s| format!("not back after a retry and a reset: {s}"));
+        let stuck = o
+            .stuck
+            .into_iter()
+            .map(|s| format!("not back after a retry and a reset: {s}"));
         for what in leaks.chain(o.broken).chain(stuck) {
             let kind = what.split("sb-").next().unwrap_or_default().to_string();
             let seen = wrong.entry(kind).or_insert((0, seed));
@@ -863,5 +892,9 @@ async fn random_histories_keep_the_rule_and_leave_a_way_back() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{n} histories: {wrong:#?}\n{}", first.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "{n} histories: {wrong:#?}\n{}",
+        first.join("\n")
+    );
 }

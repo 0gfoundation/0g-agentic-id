@@ -109,11 +109,7 @@ fn left_by_an_earlier_release(e: Earlier) -> World {
         d.updated_at = Utc::now() - Duration::days(9);
     }
     if e.has_reported {
-        w.repo
-            .heartbeats
-            .lock()
-            .unwrap()
-            .insert(seal(), Utc::now());
+        w.repo.heartbeats.lock().unwrap().insert(seal(), Utc::now());
     }
     w.chain.seal_to_agent.lock().unwrap().insert(seal(), agent);
     let root = B256::repeat_byte(3);
@@ -314,7 +310,10 @@ async fn data_that_is_not_in_storage_buys_nothing_and_the_owner_is_told() {
     });
     minute(&w).await;
     for _ in 0..3 {
-        let said = jobs::run(&w.ctx, reset()).await.expect_err("nothing to boot").to_string();
+        let said = jobs::run(&w.ctx, reset())
+            .await
+            .expect_err("nothing to boot")
+            .to_string();
         assert!(said.contains("not in storage"), "{said}");
     }
     let d = row(&w).await;
@@ -346,9 +345,14 @@ async fn an_index_that_does_not_answer_changes_nothing_and_says_so() {
         holds_its_boot(&w, false).await;
         let before = row(&w).await;
         w.storage.lookup_fails.store(true, Ordering::SeqCst);
-        jobs::run(&w.ctx, start()).await.expect_err("it cannot be told");
+        jobs::run(&w.ctx, start())
+            .await
+            .expect_err("it cannot be told");
         let d = row(&w).await;
-        assert_eq!(d.storage_stage.state_tag(), before.storage_stage.state_tag());
+        assert_eq!(
+            d.storage_stage.state_tag(),
+            before.storage_stage.state_tag()
+        );
         assert_eq!(d.container_stage.state_tag(), "stopped");
         assert_eq!(w.sandbox.start_calls.load(Ordering::SeqCst), 0);
         assert!(warnings(&w).await.iter().any(|r| r.contains("index")));
@@ -452,7 +456,8 @@ async fn a_provider_that_does_not_answer_that_check_is_asked_again() {
     });
     w.sandbox.get_sandbox_fails.store(true, Ordering::SeqCst);
     let ctx = w.ctx.clone();
-    let check = tokio::spawn(async move { jobs::stop_unjudged_sandboxes(&ctx, |_| async { false }).await });
+    let check =
+        tokio::spawn(async move { jobs::stop_unjudged_sandboxes(&ctx, |_| async { false }).await });
     tokio::time::sleep(std::time::Duration::from_secs(300)).await;
     assert_eq!(provider_calls(&w), (0, 0));
     w.sandbox.get_sandbox_fails.store(false, Ordering::SeqCst);
@@ -498,7 +503,9 @@ async fn a_slow_container_of_a_failed_row_may_still_report_after_the_upgrade() {
     changed(2);
     let check = jobs::stop_unjudged_sandboxes(&w.ctx, |_| async { false });
     let soon = std::time::Duration::from_millis(200);
-    tokio::time::timeout(soon, check).await.expect_err("it waits");
+    tokio::time::timeout(soon, check)
+        .await
+        .expect_err("it waits");
     assert_eq!(provider_calls(&w), (0, 0));
     let token = container_provisions(&w.repo, seal()).await.unwrap();
     container_reports_running(&w.repo, seal(), token).await;
@@ -554,7 +561,10 @@ async fn a_start_left_without_a_deadline_gets_one() {
         minute(&w).await;
         let wait = row(&w).await.provision_deadline.unwrap() - now;
         let expected = Duration::minutes(if provisioned { 30 } else { 5 });
-        assert!(wait >= expected && wait < expected + Duration::minutes(1), "{wait}");
+        assert!(
+            wait >= expected && wait < expected + Duration::minutes(1),
+            "{wait}"
+        );
         all_passes(&w, now + Duration::hours(1)).await;
         assert_eq!(provider_calls(&w), (0, 1));
         let d = row(&w).await;
@@ -757,7 +767,9 @@ async fn a_worker_killed_during_the_create_leaves_an_agent_that_can_be_started()
         jobs::settle_reaped_job(w.repo.as_ref(), w.events.as_ref(), abandoned("deploy")).await;
         w.sandbox.create_delay_ms.store(0, Ordering::SeqCst);
         if way == "retry" {
-            retry(&w).await.expect("a retry does not wait for the deadline");
+            retry(&w)
+                .await
+                .expect("a retry does not wait for the deadline");
         } else {
             all_passes(&w, Utc::now() + Duration::minutes(6)).await;
             let d = row(&w).await;
@@ -1070,8 +1082,16 @@ async fn a_verdict_on_an_old_mint_never_touches_a_newer_one() {
         ..Default::default()
     });
     let dropped = failed("dropped");
-    assert!(!w.repo.close_mint(seal(), Some(old), dropped.clone()).await.unwrap());
-    assert!(!w.repo.close_mint(seal(), None, dropped.clone()).await.unwrap());
+    assert!(!w
+        .repo
+        .close_mint(seal(), Some(old), dropped.clone())
+        .await
+        .unwrap());
+    assert!(!w
+        .repo
+        .close_mint(seal(), None, dropped.clone())
+        .await
+        .unwrap());
     assert!(matches!(
         row(&w).await.mint_stage,
         StageStatus::Submitted { .. }
@@ -1179,7 +1199,9 @@ async fn a_deploy_that_never_began_says_so_and_a_retry_buys_nothing() {
         inner: ConfigurableStorage::new("indexer.example"),
         times: 3.into(),
     });
-    jobs::run(&w.ctx, deploy()).await.expect_err("it never began");
+    jobs::run(&w.ctx, deploy())
+        .await
+        .expect_err("it never began");
     holds_nothing(&w).await;
     for way in ["retry", "reset"] {
         let refused = if way == "retry" {
@@ -1280,7 +1302,9 @@ async fn a_sandbox_whose_delete_is_refused_is_stopped_meanwhile() {
     let mut w = world();
     w.ctx.storage = after_boot(&w, Boot::Provisioned, false);
     w.sandbox.admin_delete_fails.store(true, Ordering::SeqCst);
-    jobs::run(&w.ctx, deploy()).await.expect_err("the upload fails");
+    jobs::run(&w.ctx, deploy())
+        .await
+        .expect_err("the upload fails");
     assert!(calls_on(&w, "mock-id", "stop_as_app") > 0);
     assert_eq!(queued(&w).await, vec!["mock-id"]);
 }

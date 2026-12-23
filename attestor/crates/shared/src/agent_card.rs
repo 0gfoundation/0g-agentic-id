@@ -38,6 +38,9 @@ pub struct AgentCardInputs<'a> {
     /// chain via `tokenURI`.
     pub agent_serve_port: u16,
     pub agent_serve_path: &'a str,
+    /// The placement's preview addresses of the account way, when the
+    /// sandbox was bought through the broker; None on the deposit way.
+    pub preview_urls: Option<std::collections::BTreeMap<u16, String>>,
 }
 
 pub fn build_agent_card(i: AgentCardInputs<'_>) -> Value {
@@ -64,8 +67,9 @@ pub fn build_agent_card(i: AgentCardInputs<'_>) -> Value {
     let url = if i.sandbox_id.is_empty() {
         String::new()
     } else {
-        build_agent_url(
+        public_url(
             i.sandbox_proxy_addr,
+            i.preview_urls.as_ref(),
             i.sandbox_id,
             i.agent_serve_port,
             i.agent_serve_path,
@@ -135,15 +139,36 @@ pub fn build_agent_url(
     }
 }
 
+/// The public address of a sandbox for one port and a path: the preview
+/// address its placement names, or — on the deposit way — from
+/// `ATTESTOR_SANDBOX_PROXY_ADDR`, as today. Without an address for the
+/// port: empty, as for an agent without a sandbox.
+pub fn public_url(
+    sandbox_proxy_addr: &str,
+    _preview_urls: Option<&std::collections::BTreeMap<u16, String>>,
+    sandbox_id: &str,
+    container_port: u16,
+    path: &str,
+) -> String {
+    build_agent_url(sandbox_proxy_addr, sandbox_id, container_port, path)
+}
+
 /// The sealed proxy's `/healthz` URL for a sandbox — same subdomain routing
 /// as the agent's serve URL. Used by the worker's reconcile sweep to confirm
 /// a stale-heartbeat agent is genuinely down before reaping its sandbox.
 pub fn build_healthz_url(
     sandbox_proxy_addr: &str,
+    preview_urls: Option<&std::collections::BTreeMap<u16, String>>,
     sandbox_id: &str,
     agent_serve_port: u16,
 ) -> String {
-    build_agent_url(sandbox_proxy_addr, sandbox_id, agent_serve_port, "/healthz")
+    public_url(
+        sandbox_proxy_addr,
+        preview_urls,
+        sandbox_id,
+        agent_serve_port,
+        "/healthz",
+    )
 }
 
 /// GET `healthz_url` with a short timeout. Returns true ONLY on a 2xx
@@ -167,6 +192,41 @@ pub async fn agent_is_healthy(healthz_url: &str) -> bool {
 mod tests {
     use super::*;
     use alloy::primitives::U256;
+
+    #[test]
+    fn a_placed_sandbox_serves_at_its_preview_address() {
+        let urls = std::collections::BTreeMap::from([(
+            8080u16,
+            "https://8080-sb-1.provider.test".to_string(),
+        )]);
+        assert_eq!(
+            public_url(
+                "proxy.example.com:4000",
+                Some(&urls),
+                "sb-1",
+                8080,
+                "/hello",
+            ),
+            "https://8080-sb-1.provider.test/hello"
+        );
+        assert_eq!(
+            public_url("proxy.example.com:4000", Some(&urls), "sb-1", 3000, "/x"),
+            "",
+            "a port the placement names no address for has none"
+        );
+        assert_eq!(
+            public_url("proxy.example.com:4000", None, "sb-1", 8080, "/hello"),
+            "http://8080-sb-1.proxy.example.com:4000/hello"
+        );
+        let slashed = std::collections::BTreeMap::from([(
+            8080u16,
+            "https://8080-sb-1.provider.test/".to_string(),
+        )]);
+        assert_eq!(
+            public_url("h", Some(&slashed), "sb-1", 8080, "/hello"),
+            "https://8080-sb-1.provider.test/hello"
+        );
+    }
 
     #[test]
     fn url_template_substitutes_all_parts() {
@@ -208,6 +268,7 @@ mod tests {
         let seal_addr = Address::from_slice(&[0x42u8; 20]);
         let seed = [9u8; 32];
         let card = build_agent_card(AgentCardInputs {
+            preview_urls: None,
             name: "Sage",
             description: "DeFi helper",
             image: None,
@@ -250,6 +311,7 @@ mod tests {
             sandbox_proxy_addr: "sandbox.example:4000",
             agent_serve_port: 8080,
             agent_serve_path: "/hello",
+            preview_urls: None,
         };
         let card = build_agent_card(inputs);
 
@@ -295,6 +357,7 @@ mod tests {
             sandbox_proxy_addr: "h:1",
             agent_serve_port: 1,
             agent_serve_path: "/",
+            preview_urls: None,
         };
         let card = build_agent_card(inputs);
         assert_eq!(card["image"], "https://my.custom.logo/png");

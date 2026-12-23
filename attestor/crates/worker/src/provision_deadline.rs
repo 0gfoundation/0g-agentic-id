@@ -283,8 +283,8 @@ mod tests {
     use super::*;
     use alloy::primitives::B256;
     use attestor_shared::mocks::{ConfigurableSandbox, InMemoryDeploymentRepo, InMemoryEventBus};
-    use attestor_shared::{SandboxEnvelope, SandboxInfo as Info};
     use attestor_shared::SealId;
+    use attestor_shared::{SandboxEnvelope, SandboxInfo as Info};
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
@@ -390,7 +390,11 @@ mod tests {
         w.set_state(Some("started"), None);
         w.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
         w.run(now).await;
-        assert!(matches!(w.stage(), StageStatus::Submitted { .. }), "{:?}", w.stage());
+        assert!(
+            matches!(w.stage(), StageStatus::Submitted { .. }),
+            "{:?}",
+            w.stage()
+        );
         assert!(w.row().provision_deadline.is_some());
         let warns: Vec<String> = w
             .events
@@ -429,7 +433,10 @@ mod tests {
         w.run(now).await;
         let row = w.row();
         assert!(matches!(row.container_stage, StageStatus::Submitted { .. }));
-        assert_eq!(row.start_seen_at.map(|t| t.timestamp_micros()), Some(now.timestamp_micros()));
+        assert_eq!(
+            row.start_seen_at.map(|t| t.timestamp_micros()),
+            Some(now.timestamp_micros())
+        );
         assert!(row
             .provision_deadline
             .is_some_and(|d| d > now + Duration::seconds(4 * 60)));
@@ -455,7 +462,11 @@ mod tests {
                 }
                 other => panic!("{reason:?}: expected Failed, got {other:?}"),
             }
-            assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 1, "{reason:?}");
+            assert_eq!(
+                w.sandbox.app_stop_calls.load(Ordering::SeqCst),
+                1,
+                "{reason:?}"
+            );
         }
     }
 
@@ -543,7 +554,11 @@ mod tests {
         w.set_state(Some("started"), None);
         w.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
         w.run(now).await;
-        assert!(matches!(w.stage(), StageStatus::Submitted { .. }), "{:?}", w.stage());
+        assert!(
+            matches!(w.stage(), StageStatus::Submitted { .. }),
+            "{:?}",
+            w.stage()
+        );
         assert!(
             w.row().start_seen_at.is_none(),
             "a pass that sees Running clears the mark, a failed stop included"
@@ -553,11 +568,18 @@ mod tests {
     #[tokio::test]
     async fn a_start_stuck_sandbox_past_the_limit_whose_stop_fails_tries_again_at_once() {
         let now = Utc::now();
-        let w = World::new(Some("resume_not_started"), Some(now - Duration::minutes(31)));
+        let w = World::new(
+            Some("resume_not_started"),
+            Some(now - Duration::minutes(31)),
+        );
         w.set_state(Some("creating"), None);
         w.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
         w.run(now).await;
-        assert!(matches!(w.stage(), StageStatus::Submitted { .. }), "{:?}", w.stage());
+        assert!(
+            matches!(w.stage(), StageStatus::Submitted { .. }),
+            "{:?}",
+            w.stage()
+        );
         assert!(
             w.row().start_seen_at.is_some(),
             "a failed stop keeps the StartStuck mark"
@@ -620,7 +642,10 @@ mod tests {
     #[tokio::test]
     async fn a_start_stuck_sandbox_at_30_minutes_is_stopped_as_running() {
         let now = Utc::now();
-        let w = World::new(Some("resume_not_started"), Some(now - Duration::minutes(31)));
+        let w = World::new(
+            Some("resume_not_started"),
+            Some(now - Duration::minutes(31)),
+        );
         w.set_state(Some("creating"), None);
         w.run(now).await;
         match w.stage() {
@@ -646,7 +671,11 @@ mod tests {
                 }
                 other => panic!("{state}: expected Stopped, got {other:?}"),
             }
-            assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0, "{state}");
+            assert_eq!(
+                w.sandbox.app_stop_calls.load(Ordering::SeqCst),
+                0,
+                "{state}"
+            );
 
             let w = World::new(None, None);
             w.set_state(Some(state), desired);
@@ -860,9 +889,7 @@ mod tests {
             "the second pass keeps the row and adds no second event"
         );
         assert_eq!(
-            w.row()
-                .container_status
-                .and_then(|cs| cs.reason.clone()),
+            w.row().container_status.and_then(|cs| cs.reason.clone()),
             Some(crate::sweep::UNKNOWN_WARNING.to_string())
         );
     }
@@ -912,7 +939,8 @@ mod tests {
             "the racing owner start keeps its reason"
         );
         assert!(
-            row.provision_deadline.is_some_and(|dl| dl > now + Duration::minutes(25)),
+            row.provision_deadline
+                .is_some_and(|dl| dl > now + Duration::minutes(25)),
             "the racing owner start keeps its deadline: {:?}",
             row.provision_deadline
         );
@@ -965,4 +993,3 @@ mod tests {
         assert!(row.provision_deadline.is_some());
     }
 }
-
