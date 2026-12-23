@@ -68,6 +68,9 @@ INTERACTIVE SHELL (default — no command)
                          lifecycle without entering the session (reset
                          asks the key)
     settings <id> [k=v]  show/change the agent's configuration document
+    account [allow <days> | revoke]
+                         what this wallet lets AgentDNA pay for from its
+                         0G account, and until when
     balance              prepaid balance + burn rate
     deposit [og]         fund the prepaid balance
     withdraw [og]        refund prepaid funds (time-locked; bare claims)

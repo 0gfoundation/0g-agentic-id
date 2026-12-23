@@ -16,10 +16,10 @@ test('help account finds the entry: what it allows, how long, and what revoke le
   const e = managerHelpFor('account', HELP_LEN);
   assert.ok(e, 'account has no entry in the full help');
   assert.match(e, /account \[allow <days> \| revoke\]/);
-  assert.match(e, /this wallet lets AgentDNA pay for from its 0G account/);
-  assert.match(e, /1 (to|–|-) 366 days/);
+  assert.match(e, /lets AgentDNA pay for from its\s+0G account/);
+  assert.match(e, /1 to\s+366 days/);
   assert.match(e, /revoke ends it/);
-  assert.match(e, /what runs +goes on until it is stopped/);
+  assert.match(e, /what runs goes on until it is\s+stopped/);
 });
 
 test('account stands in the money group, before balance', () => {

@@ -61,7 +61,7 @@ import { burnAndRunway, ensureAccountPermission, parsePayArg, pickPayFrom, agent
 
 // Tab-completion candidates for the active REPL level (canonical names only —
 // aliases like link//unuse still work typed out but don't clutter the list).
-const L1_WORDS = ['list', 'use ', 'hello ', 'call ', 'rate ', 'deploy', 'start ', 'stop ', 'reset ', 'retry ', 'settings ', 'cred ', 'clone ', 'transfer ', 'authorizer ', 'grant ', 'revoke ', 'account', 'balance', 'deposit', 'withdraw', 'ack', 'login', 'whoami', 'status ', 'doctor', 'providers', 'releases', 'help', 'quit'];
+export const L1_WORDS = ['list', 'use ', 'hello ', 'call ', 'rate ', 'deploy', 'start ', 'stop ', 'reset ', 'retry ', 'settings ', 'cred ', 'clone ', 'transfer ', 'authorizer ', 'grant ', 'revoke ', 'account', 'balance', 'deposit', 'withdraw', 'ack', 'login', 'whoami', 'status ', 'doctor', 'providers', 'releases', 'help', 'quit'];
 const L2_WORDS = ['/hello', '/balance', '/topup', '/start', '/stop', '/reset', '/settings', '/cred', '/think', '/clear', '/compact', '/restart', '/merge', '/sessions', '/activities', '/tasks', '/answer', '/proposals', '/result', '/steps', '/output', '/cancel', '/inbox', '/notices', '/schedules', '/attach', '/files', '/download', '/agentlog', '/startuplog', '/signatures', '/use', '/back', '/help', '/quit'];
 let activeCompletions: string[] = L1_WORDS;
 // First-argument completion per command (Tab after the command word).
@@ -4331,14 +4331,19 @@ const L1_HELP_FULL = `manager commands
                           Spends a ticket banked by call/hello (<1h) — no
                           interaction, no rating; picks among multiple
                           tickets; owners cannot rate their own agents
-  deploy                  new-agent wizard (model), then chat
+  deploy                  new-agent wizard (model), then chat; where the
+                          attestor takes a 0G account it asks who pays
   start <id>              start a stopped agent
-  stop <id>               stop a running agent
-  reset <id>              recreate an agent's container on 0g-harness (one
+  stop <id>               stop a running agent (waited for; the row says when)
+  reset <id> [pay=0g-account|deposit]
+                          recreate an agent's container on 0g-harness (one
                           on a retired framework is converted; uses the
-                          stored key from \`login\`)
-  retry <id|sealId>       resume a FAILED deploy/clone under the same identity
-                          (re-runs the failed on-chain stages; reset after)
+                          stored key from \`login\`); a running sandbox
+                          changes its purse only with reset
+  retry <id|sealId> [pay=0g-account|deposit]
+                          resume a FAILED deploy/clone under the same identity
+                          (re-runs the failed on-chain stages; reset after);
+                          a running sandbox changes its purse only with reset
   settings <id> [k=v …]   show the agent's configuration document (which model
                           it thinks with, and how hard); with assignments —
                           model=… provider=… thinking=low|high|max
@@ -4369,6 +4374,12 @@ const L1_HELP_FULL = `manager commands
   grant <id> <buyer>      seller: allow <buyer> to fork this agent (standard
                           policy only; a switch — revoke closes it again)
   revoke <id> <buyer>     seller: close the door for <buyer>
+  account [allow <days> | revoke]
+                          what this wallet lets AgentDNA pay for from its
+                          0G account, and until when: allow <days> (1 to
+                          366 days) permits create, start, stop and delete;
+                          revoke ends it — what runs goes on until it is
+                          stopped
   balance                 prepaid sandbox balance, burn rate, runway
   deposit [og]            fund the prepaid balance (bare: asks how much;
                           Enter cancels)
@@ -4404,7 +4415,7 @@ export function managerHelp(width?: number): string {
 const L1_HELP_GROUPS: ReadonlyArray<readonly [string, string]> = [
   ['agents', 'list [--all] [--running] · use [id] · status <id> · deploy · start/stop/reset <id> · retry <id> · settings <id> · cred <id> · clone <id> · transfer <id> <to>'],
   ['others', 'hello <id> · call <id> · rate <id> · authorizer <id> · grant/revoke <id> <buyer>'],
-  ['money', 'balance · deposit · withdraw'],
+  ['money', 'account [allow <days> | revoke] · balance · deposit · withdraw'],
   ['setup', 'login · whoami · ack · doctor · providers · releases · quit'],
 ];
 
