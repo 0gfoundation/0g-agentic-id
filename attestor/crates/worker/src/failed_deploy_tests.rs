@@ -341,6 +341,16 @@ async fn row(w: &World) -> attestor_shared::Deployment {
     w.repo.get(seal()).await.unwrap().unwrap()
 }
 
+fn is_older(w: &World, minutes: i64) {
+    let mut rows = w.repo.by_seal.lock().unwrap();
+    let d = rows.get_mut(&seal()).unwrap();
+    for stage in [&mut d.storage_stage, &mut d.mint_stage] {
+        if let StageStatus::Submitted { at, .. } | StageStatus::Confirmed { at } = stage {
+            *at = Utc::now() - Duration::minutes(minutes);
+        }
+    }
+}
+
 async fn minute(w: &World) {
     jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
     jobs::reconcile_with_chain(&w.ctx).await;

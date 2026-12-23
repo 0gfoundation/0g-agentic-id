@@ -166,16 +166,6 @@ fn start() -> JobPayload {
     }
 }
 
-fn is_older(w: &World, minutes: i64) {
-    let mut rows = w.repo.by_seal.lock().unwrap();
-    let d = rows.get_mut(&seal()).unwrap();
-    for stage in [&mut d.storage_stage, &mut d.mint_stage] {
-        if let StageStatus::Submitted { at, .. } | StageStatus::Confirmed { at } = stage {
-            *at = Utc::now() - Duration::minutes(minutes);
-        }
-    }
-}
-
 async fn warnings(w: &World) -> Vec<String> {
     let events = w.events.events.lock().unwrap();
     events
@@ -287,7 +277,7 @@ async fn a_stopped_agent_that_ran_before_keeps_its_disk() {
     let d = row(&w).await;
     assert!(matches!(d.storage_stage, StageStatus::Confirmed { .. }));
     assert_eq!(d.sandbox_id.as_deref(), Some(LIVE));
-    assert_eq!(calls_on(&w, LIVE, "start"), 1);
+    assert_eq!(w.sandbox.start_calls.load(Ordering::SeqCst), 1);
     assert_eq!(w.storage.upload_calls.load(Ordering::SeqCst), 0);
     days_pass(&w).await;
     assert_eq!(calls_on(&w, LIVE, "admin_delete"), 0);
@@ -309,7 +299,7 @@ async fn a_plain_start_finishes_an_upload_and_keeps_the_disk() {
     assert!(matches!(d.container_stage, StageStatus::Submitted { .. }));
     assert_eq!(d.sandbox_id.as_deref(), Some(LIVE));
     assert_eq!(w.storage.upload_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(calls_on(&w, LIVE, "start"), 1);
+    assert_eq!(w.sandbox.start_calls.load(Ordering::SeqCst), 1);
     assert_eq!(calls_on(&w, LIVE, "admin_delete"), 0);
 }
 
@@ -358,11 +348,11 @@ async fn an_index_that_does_not_answer_changes_nothing_and_says_so() {
         let d = row(&w).await;
         assert_eq!(d.storage_stage.state_tag(), before.storage_stage.state_tag());
         assert_eq!(d.container_stage.state_tag(), "stopped");
-        assert_eq!(calls_on(&w, LIVE, "start"), 0);
+        assert_eq!(w.sandbox.start_calls.load(Ordering::SeqCst), 0);
         assert!(warnings(&w).await.iter().any(|r| r.contains("index")));
         w.storage.lookup_fails.store(false, Ordering::SeqCst);
         jobs::run(&w.ctx, start()).await.unwrap();
-        assert_eq!(calls_on(&w, LIVE, "start"), 1);
+        assert_eq!(w.sandbox.start_calls.load(Ordering::SeqCst), 1);
     }
 }
 

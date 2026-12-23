@@ -1,7 +1,7 @@
 use super::*;
 use attestor_shared::auth::status::binding_hash;
 use attestor_shared::runtime_creates::{PendingRuntimeCreate, RuntimeCreateRepo};
-use attestor_shared::AgentId;
+use attestor_shared::{AgentId, IDataArtifact};
 use std::collections::{BTreeMap, BTreeSet};
 
 async fn retry_job(w: &World) -> anyhow::Result<()> {
@@ -761,6 +761,7 @@ async fn history(seed: u64) -> Outcome {
     for kind in unsettled.into_inner().unwrap() {
         jobs::settle_reaped_job(w.repo.as_ref(), w.events.as_ref(), abandoned(kind)).await;
     }
+    is_older(&w, 60);
     let now = Utc::now();
     for hours in 1..=8 {
         all_passes(&w, now + Duration::hours(hours)).await;

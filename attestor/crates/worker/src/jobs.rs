@@ -1952,7 +1952,10 @@ async fn resolve_submitted_mint(
                 )
             })?,
     };
-    settle_mined_mint(ctx, seal_id, receipt).await.map(|_| ())
+    match settle_mined_mint(ctx, seal_id, receipt).await? {
+        None => Ok(()),
+        Some(reason) => anyhow::bail!(reason),
+    }
 }
 
 async fn handle_resume_deploy(
