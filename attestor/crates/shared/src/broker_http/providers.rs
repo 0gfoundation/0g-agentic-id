@@ -104,6 +104,7 @@ struct CachedConnection {
 struct CheckState {
     last_ok: Option<i64>,
     last_fail: Option<i64>,
+    last_fail_cause: Option<String>,
 }
 
 impl CheckState {
@@ -111,6 +112,55 @@ impl CheckState {
         Self {
             last_ok: None,
             last_fail: None,
+            last_fail_cause: None,
+        }
+    }
+}
+
+struct Lament {
+    cause: Mutex<Option<(String, i64)>>,
+    quiet_secs: i64,
+    #[cfg(test)]
+    warns: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    infos: std::sync::atomic::AtomicUsize,
+}
+
+impl Lament {
+    fn new(quiet_secs: i64) -> Self {
+        Self {
+            cause: Mutex::new(None),
+            quiet_secs,
+            #[cfg(test)]
+            warns: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            infos: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn failing(&self, thing: &str, cause: &str, at: i64) {
+        let mut state = self.cause.lock().unwrap();
+        let print = match state.as_ref() {
+            None => true,
+            Some((printed_cause, printed_at)) => {
+                printed_cause != cause || at - printed_at >= self.quiet_secs
+            }
+        };
+        if print {
+            tracing::warn!(thing, cause, "provider round: {} fails: {}", thing, cause);
+            #[cfg(test)]
+            self.warns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *state = Some((cause.to_string(), at));
+        }
+    }
+
+    fn recovered(&self, thing: &str) {
+        let mut state = self.cause.lock().unwrap();
+        if state.is_some() {
+            tracing::info!(thing, "provider round: {} works again", thing);
+            #[cfg(test)]
+            self.infos.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *state = None;
         }
     }
 }
@@ -134,6 +184,7 @@ struct ProviderState {
     connection: Mutex<Option<CachedConnection>>,
     connection_flight: crate::identity::SingleFlight<CachedConnection>,
     checks: Mutex<CheckState>,
+    check_lament: Lament,
     checks_flight: crate::identity::SingleFlight<()>,
     lookup_failed_at: Mutex<i64>,
     last_used: Mutex<i64>,
@@ -150,6 +201,8 @@ struct Inner {
     known: Mutex<HashMap<Address, Known>>,
     offers_cache: Mutex<Option<(Option<Vec<Offer>>, i64)>>,
     offers_flight: tokio::sync::Mutex<()>,
+    list_lament: Lament,
+    list_error: Mutex<Option<String>>,
 }
 
 pub struct Providers {
@@ -174,6 +227,7 @@ fn state_of(inner: &Arc<Inner>, app_id: &str) -> Arc<ProviderState> {
         connection: Mutex::new(None),
         connection_flight: crate::identity::SingleFlight::default(),
         checks: Mutex::new(CheckState::new()),
+        check_lament: Lament::new(60),
         checks_flight: crate::identity::SingleFlight::default(),
         lookup_failed_at: Mutex::new(0),
         last_used: Mutex::new(0),
@@ -619,12 +673,17 @@ impl Providers {
         match inner.broker.offers().await {
             Ok(offers) => {
                 *inner.offers_cache.lock().unwrap() = Some((Some(offers.clone()), now(inner)));
+                *inner.list_error.lock().unwrap() = None;
+                inner.list_lament.recovered("the list");
                 drop_unused(inner, &offers);
                 adopt_urls(inner, &offers);
                 Ok(offers)
             }
-            Err(_) => {
+            Err(cause) => {
+                let cause = format!("{cause:#}");
                 *inner.offers_cache.lock().unwrap() = Some((None, now(inner)));
+                *inner.list_error.lock().unwrap() = Some(cause.clone());
+                inner.list_lament.failing("the list", &cause, now(inner));
                 Err(OffersMissing::Unavailable)
             }
         }
@@ -699,16 +758,31 @@ impl Providers {
                     .await;
                     let at = now(&inner_work);
                     let ok = matches!(checked, Ok(Ok(())));
+                    let cause = match &checked {
+                        Ok(Ok(())) => None,
+                        Ok(Err(cause)) => Some(format!("{cause:#}")),
+                        Err(_) => Some("no answer within the check timeout".to_string()),
+                    };
                     {
                         let mut checks = state_work.checks.lock().unwrap();
                         if ok {
                             checks.last_ok = Some(at);
                             checks.last_fail = None;
+                            checks.last_fail_cause = None;
                         } else {
                             checks.last_fail = Some(at);
+                            checks.last_fail_cause.clone_from(&cause);
                         }
                     }
                     *state_work.last_used.lock().unwrap() = at;
+                    match &cause {
+                        Some(cause) => {
+                            state_work
+                                .check_lament
+                                .failing(&state_work.app_id, cause, at)
+                        }
+                        None => state_work.check_lament.recovered(&state_work.app_id),
+                    }
                     if ok {
                         Ok(())
                     } else {
@@ -818,6 +892,8 @@ impl Providers {
                 known: Mutex::new(HashMap::new()),
                 offers_cache: Mutex::new(None),
                 offers_flight: tokio::sync::Mutex::new(()),
+                list_lament: Lament::new(60),
+                list_error: Mutex::new(None),
             }),
         }
     }
@@ -828,7 +904,14 @@ impl Providers {
 
     #[cfg(test)]
     pub(crate) fn lament_counts(&self) -> (usize, usize) {
-        (0, 0)
+        use std::sync::atomic::Ordering as Test;
+        let mut warnings = self.inner.list_lament.warns.load(Test::SeqCst);
+        let mut successes = self.inner.list_lament.infos.load(Test::SeqCst);
+        for state in self.inner.states.lock().unwrap().values() {
+            warnings += state.check_lament.warns.load(Test::SeqCst);
+            successes += state.check_lament.infos.load(Test::SeqCst);
+        }
+        (warnings, successes)
     }
 
     #[cfg(test)]
@@ -896,7 +979,17 @@ impl ProviderDirectory for Providers {
         let state = state_of(&inner, app_id);
         set_url(&state, &url);
         let ok = Self::check_state(&inner, &state).await;
-        anyhow::ensure!(ok, "provider {app_id} serves no attestor TLS statement now");
+        let cause = state
+            .checks
+            .lock()
+            .unwrap()
+            .last_fail_cause
+            .clone()
+            .unwrap_or_default();
+        anyhow::ensure!(
+            ok,
+            "provider {app_id} serves no attestor TLS statement now: {cause}"
+        );
         Ok(())
     }
 
@@ -904,7 +997,10 @@ impl ProviderDirectory for Providers {
         let inner = self.inner.clone();
         let offers = match Self::offer_list(&inner).await {
             Ok(offers) => offers,
-            Err(OffersMissing::Unavailable) => anyhow::bail!("the broker's list cannot be had"),
+            Err(OffersMissing::Unavailable) => {
+                let cause = inner.list_error.lock().unwrap().clone().unwrap_or_default();
+                anyhow::bail!("the broker's list cannot be had: {cause}")
+            }
         };
         let current = now(&inner);
         let mut ready: Vec<String> = Vec::new();
