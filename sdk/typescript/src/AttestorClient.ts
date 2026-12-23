@@ -30,6 +30,7 @@ import {
   sandboxGrantMissingRefusal,
   sandboxGrantRequest,
   sandboxGrantStatus as readSandboxGrantStatus,
+  sandboxGrantStatusValue,
   SandboxGrantMissingError,
   type SandboxGrantStatus,
 } from './SandboxGrant';
@@ -465,10 +466,6 @@ export class AttestorClient {
       .catch(() => { this.cfgPromise = undefined; return {}; });
     return this.cfgPromise;
   }
-  /** The same cached /config read, refusing instead of degrading: a caller
-   *  deciding how a sandbox is paid for must never guess past an answer it
-   *  could not have. An empty {} is "unreadable", the same rule
-   *  {@link getProviderRegistry} applies. */
   async readableAttestorConfig(): Promise<AttestorPublicConfig> {
     const cfg = await this.attestorConfig();
     if (!cfg || Object.keys(cfg).length === 0) throw new Error('GET /config could not be read');
@@ -527,7 +524,7 @@ export class AttestorClient {
    *  the answer cannot be had (the request then goes on, as today). */
   private async accountGrantOf(who: string): Promise<import('./SandboxGrant').SandboxGrantStatus | null> {
     try {
-      return await readSandboxGrantStatus(this.baseUrl(), getAddress(who) as Address, '0g-account');
+      return await sandboxGrantStatusValue(this.baseUrl(), getAddress(who) as Address, '0g-account');
     } catch {
       return null;
     }
@@ -1980,7 +1977,7 @@ export class AttestorClient {
       if (mapped && res.status < 500) throw mapped;
       const err = httpRefusal(path, res.status, text);
       if (res.status < 500) throw err; // 4xx — client/business error, retry won't help
-      lastErr = mapped ?? err; // 5xx — server transient, retry; the last answer's own error wins
+      lastErr = mapped ?? err; // 5xx — server transient, retry
     }
     throw lastErr;
   }

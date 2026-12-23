@@ -257,11 +257,6 @@ export class SandboxGrantSupersededError extends Error {
   }
 }
 
-/** The one check every caller makes: whether the grant this status carries
- *  covers `action` right now. A grant that has ended, has no end, names
- *  another action, carries no list of actions, or is null, covers nothing.
- *  An unreadable answer is the caller's to let through: this sees no grant
- *  in it. */
 export function grantCoversAction(
   status: { grant?: { actions?: unknown; valid_until?: unknown } | null } | null,
   action: string,
@@ -293,6 +288,14 @@ export async function sandboxGrantStatus(
   payFrom?: SandboxPayWay,
 ): Promise<SandboxGrantStatus> {
   if (payFrom === '0g-account') await grantConfig(attestorUrl, payFrom);
+  return sandboxGrantStatusValue(attestorUrl, owner, payFrom);
+}
+
+export async function sandboxGrantStatusValue(
+  attestorUrl: string,
+  owner: Address,
+  payFrom?: SandboxPayWay,
+): Promise<SandboxGrantStatus> {
   const way = payFrom === '0g-account' ? '&way=account' : '';
   const res = await fetch(`${attestorUrl.replace(/\/$/, '')}/sandbox-grant?owner=${getAddress(owner)}${way}`, {
     signal: AbortSignal.timeout(10_000),

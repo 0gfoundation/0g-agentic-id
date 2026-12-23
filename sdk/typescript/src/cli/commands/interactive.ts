@@ -3093,11 +3093,6 @@ async function offeredFrameworks(attestorUrl: string): Promise<string[]> {
 /** /config's sandbox_proxy_addr, fetched once per attestor (used to construct
  *  container URLs — the detail endpoint has no url field). */
 const proxyAddrCache = new Map<string, Promise<string | undefined>>();
-/** Whether this attestor's /config names a sandbox broker. One reader: ag's
- *  own cached /config (a 10 s limit), the same answer every caller in this
- *  client gets — never a second fetch of its own that can fail alone. An
- *  /config that cannot be read is refused, never read as "no broker":
- *  who pays is never guessed. */
 async function brokerOf(ag: AgenticID): Promise<{ app_id: string; url: string; signer: string | null } | null> {
   let cfg: Awaited<ReturnType<AgenticID['attestorConfig']>>;
   try {
@@ -4241,9 +4236,6 @@ async function myRow(ag: AgenticID, refInput: string): Promise<{ sealId: `0x${st
   return { sealId: row.sealId, agentId: minted ? String(row.agentId) : sealPrefixOf(row.sealId), minted, phase: row.phase ?? 'unknown', sandboxId: (row as { sandboxId?: string | null }).sandboxId ?? undefined, framework: (row as { framework?: string | null }).framework ?? null, payFrom: (row as { payFrom?: '0g-account' | 'deposit' | null }).payFrom ?? null };
 }
 
-/** The row a start or reset of an existing sandbox decides who pays from.
- *  A row that cannot be read is an error that says so — never a silently
- *  assumed deposit. */
 async function payWayRowOf(ag: AgenticID, sealId: `0x${string}`): Promise<{ sealId: `0x${string}`; sandboxId: string | null; payFrom: '0g-account' | 'deposit' | null }> {
   try {
     return await ag.agent.deployment(sealId);
@@ -4254,8 +4246,6 @@ async function payWayRowOf(ag: AgenticID, sealId: `0x${string}`): Promise<{ seal
   }
 }
 
-/** The listing rows a lifecycle command decides from: unreadable ones are an
- *  error that says so, never "not found" or a guessed deposit. */
 async function myRowForLifecycle(ag: AgenticID, refInput: string) {
   try {
     return await myRow(ag, refInput);
@@ -5214,8 +5204,6 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             if (r) out(`running — enter with: use ${row.agentId}\n`);
             continue;
           }
-          // No sandbox yet: bring it online as a create, the way asked or
-          // named — the flow reset uses.
           const way = await resetPayFrom({ ag, ask, given: pay, row: { sandboxId: undefined, payFrom: row.payFrom ?? null } });
           if (!way) { say('start cancelled\n'); continue; }
           if (!(await ensureOwnerReady(ag, ask, way))) { say('start cancelled\n'); continue; }
@@ -6389,10 +6377,6 @@ async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<strin
   return true;
 }
 
-/** A clone buys no sandbox. With a broker it acknowledges the attestor and
- *  the kms — the roots the broker checks — and asks for nothing else: no
- *  prepaid balance, no permission. Without a broker, as today: the deposit
- *  gate of any balance-spending action. */
 async function ensureCloneReady(ag: AgenticID, ask: (q: string) => Promise<string>): Promise<boolean> {
   if (await brokerOf(ag)) {
     const ackTx = await ag.ack({ payFrom: '0g-account' });

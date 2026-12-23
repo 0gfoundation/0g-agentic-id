@@ -2088,10 +2088,6 @@ export class AgenticID {
   getBalanceDetail(opts?: { user?: Address; provider?: Address }): Promise<{ balance: bigint; pendingRefund: bigint; refundUnlockAt: bigint }> {
     return this.infra.getBalanceDetail(opts?.user, opts?.provider);
   }
-  /** The attestor's /config as ag itself reads it: the facade's long-lived
-   *  client, one cache, a 10 s limit. Resolves only when the answer could
-   *  actually be read; a caller deciding how a sandbox is paid for never
-   *  guesses past what this says. */
   attestorConfig(): Promise<import('./context').AttestorPublicConfig> {
     return this.attestor.readableAttestorConfig();
   }

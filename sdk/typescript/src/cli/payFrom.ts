@@ -13,8 +13,6 @@ export const ACCOUNT_PERMISSION_LEAD =
   'this lets AgentDNA create, start, stop and delete sandboxes paid by this 0G account, until the grant ends or is revoked';
 export const GRANT_DAYS_QUESTION = 'for how many days? (1–366) [Enter cancels]: ';
 
-/** The one question a create asks, saying what Enter will do: take the
- *  remembered way, or cancel when there is none. */
 export function payFromQuestion(lastAnswer: SandboxPayFrom | null): string {
   const hint = lastAnswer === '0g-account' ? 'Enter = 0G account' : lastAnswer === 'deposit' ? 'Enter = sandbox deposit' : 'Enter cancels';
   return `${PAY_FROM_QUESTION} [${hint}]: `;
@@ -36,9 +34,8 @@ export function accountDaysToValidUntil(days: number, nowSec: number): number {
   return nowSec + days * 86400;
 }
 
-/** The one question a create asks when the attestor has a broker. Takes the
- *  remembered answer on a bare Enter — the question says so — and returns
- *  null when the user cancels with none remembered. */
+/** The one question a create asks when the attestor has a broker. Returns
+ *  null when the user cancels (a bare Enter with no remembered answer). */
 export async function pickPayFrom(
   io: { ask: (q: string) => Promise<string>; say: (text: string) => void },
   lastAnswer: SandboxPayFrom | null,
@@ -70,12 +67,6 @@ export interface AccountPermissionIo {
   nowSec?: number;
 }
 
-/** The permission a create on the account way needs: a living grant that
- *  names the action about to happen — `create` for deploy, reset and
- *  retry, `start` for the start of an existing sandbox. When it is
- *  missing: one sentence on what AgentDNA may then do and who pays, the
- *  days question, one signature, and it goes on. Returns false when the
- *  owner declines. */
 export async function ensureAccountPermission(io: AccountPermissionIo, action: 'create' | 'start' = 'create'): Promise<boolean> {
   const status = await io.ag.sandboxGrant.status(io.ownerAddress ?? undefined, { payFrom: '0g-account' });
   const nowSec = io.nowSec ?? Math.floor(Date.now() / 1000);
@@ -110,12 +101,9 @@ export function burnAndRunway(
   return { depositRunning, accountRunning, burnPerMin, runway };
 }
 
-/** A container's address. The public row `GET /deployment/:seal_id` carries
- *  `preview_urls` for a sandbox at another provider — that address, when it
- *  is an http(s) one, wins over the owner's `placement` (which only the
- *  owner's rows carry). The proxy self-assembly is the deposit way's
+/** A container's address. The proxy self-assembly is the deposit way's
  *  fallback only: on the account way the address is what the attestor (or
- *  the row) says, or nothing. */
+ *  the owner's placement row) says, or nothing. */
 export function agentUrlOf(
   d: {
     url?: string | null;
