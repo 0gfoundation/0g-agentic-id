@@ -39,23 +39,6 @@ const JOB_HEARTBEAT: Duration = Duration::from_secs(30);
 /// executing keeps heartbeating.
 const JOB_ABANDONED_AFTER_SECS: i64 = 5 * 60;
 
-/// `VERIFIED_FEEDBACK_ADDR` value for the container env. Unset → the key is
-/// STILL injected, empty: extra_env overrides the deployer-signed payload's
-/// env, so a blank keeps an owner-supplied validator from passing through,
-/// and sealed reads empty as "no validator" (no X-Agent-Proof, never a
-/// fallback to the legacy personal_sign wrap).
-fn validator_env(addr: Option<alloy::primitives::Address>) -> String {
-    addr.map(|a| format!("{a:#x}")).unwrap_or_default()
-}
-
-/// Attestor-injected container env: the container's view of chain / storage /
-/// contract config comes from us, not the deployer's payload. Same trust
-/// boundary as ATTESTOR_URL. Every key is always present (extra_env overrides
-/// the payload env, so an absent key would let a payload value through).
-fn container_extra_env(cfg: &Config) -> Vec<(String, String)> {
-    attestor_shared::sandbox_ways::container_env(cfg)
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     init_tracing();
@@ -133,7 +116,7 @@ async fn main() -> anyhow::Result<()> {
         let client = HttpSandbox::new(
             cfg.sandbox_endpoint.clone(),
             cfg.attestor_public_url.clone(),
-            container_extra_env(&cfg),
+            attestor_shared::sandbox_ways::container_env(&cfg),
             // Public-port allowlist (ATTESTOR_SANDBOX_PUBLIC_PORTS): when set,
             // create bodies carry `publicPorts` so only the agent-serving
             // port is publicly reachable. Empty = all-ports-public (default).
