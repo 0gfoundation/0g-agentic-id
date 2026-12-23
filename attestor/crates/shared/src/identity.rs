@@ -1368,8 +1368,10 @@ pub struct BrokerAuthSettings {
     pub cache_margin_secs: i64,
     pub refresh_wait: Duration,
     pub failure_ttl_secs: i64,
+    pub background_margin_secs: i64,
     pub mock_lease_secs: i64,
     pub info_timeout: Duration,
+    pub lookup_cap: Duration,
     pub body_limit: usize,
 }
 
@@ -1379,8 +1381,10 @@ impl Default for BrokerAuthSettings {
             cache_margin_secs: 5,
             refresh_wait: Duration::from_secs(20),
             failure_ttl_secs: 3,
+            background_margin_secs: 30,
             mock_lease_secs: 240,
             info_timeout: Duration::from_secs(20),
+            lookup_cap: Duration::from_secs(20),
             body_limit: 4 * 1024 * 1024,
         }
     }
@@ -1491,6 +1495,10 @@ impl BrokerAuthenticator {
 
     pub async fn identity(&self) -> anyhow::Result<crate::broker::BrokerIdentity> {
         Ok(self.authenticated().await?.identity)
+    }
+
+    pub async fn authenticated_with(&self, _limit: Duration) -> anyhow::Result<CachedAuth> {
+        self.authenticated().await
     }
 
     pub async fn authenticated(&self) -> anyhow::Result<CachedAuth> {
@@ -1916,5 +1924,241 @@ mod broker_identity_tests {
             "a 500 is an answer, so no thirty-second window holds the calls back"
         );
         server.stop();
+    }
+}
+
+#[cfg(test)]
+mod shared_lookup_tests {
+    use super::{
+        BrokerAuthSettings, BrokerAuthenticator, BrokerGate, NowFn, ResolvePeerFn, ResolvedPeer,
+    };
+    use crate::broker_http::standin::{Reaction, Standin};
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn movable_clock() -> (Arc<AtomicI64>, NowFn) {
+        let time = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
+        let now: NowFn = {
+            let time = time.clone();
+            Arc::new(move || time.load(Ordering::SeqCst))
+        };
+        (time, now)
+    }
+
+    fn plain_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(500))
+            .build()
+            .unwrap()
+    }
+
+    fn info_body(signer: alloy::primitives::Address) -> Vec<u8> {
+        serde_json::json!({"app_id": "broker-app", "signer": format!("{signer:#x}")})
+            .to_string()
+            .into_bytes()
+    }
+
+    struct LookupFixture {
+        auth: Arc<BrokerAuthenticator>,
+        resolves: Arc<AtomicUsize>,
+        resolved_signer: Arc<Mutex<alloy::primitives::Address>>,
+        info_signer: Arc<Mutex<alloy::primitives::Address>>,
+        server: Standin,
+        clock: Arc<AtomicI64>,
+    }
+
+    impl LookupFixture {
+        async fn new(
+            resolve_delay: Duration,
+            info_signer: alloy::primitives::Address,
+            lease: i64,
+            settings: BrokerAuthSettings,
+        ) -> LookupFixture {
+            let (clock, now) = movable_clock();
+            let resolves = Arc::new(AtomicUsize::new(0));
+            let resolved_signer = Arc::new(Mutex::new(info_signer));
+            let info_signer = Arc::new(Mutex::new(info_signer));
+            let resolve: ResolvePeerFn = {
+                let resolves = resolves.clone();
+                let resolved_signer = resolved_signer.clone();
+                let clock = clock.clone();
+                Arc::new(move |_app_id: String| {
+                    let resolves = resolves.clone();
+                    let signer = *resolved_signer.lock().unwrap();
+                    let clock = clock.clone();
+                    Box::pin(async move {
+                        resolves.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(resolve_delay).await;
+                        Ok(ResolvedPeer {
+                            signer,
+                            client: plain_client(),
+                            expires_at: clock.load(Ordering::SeqCst) + lease,
+                        })
+                    })
+                        as futures::future::BoxFuture<'static, anyhow::Result<ResolvedPeer>>
+                })
+            };
+            let handler_info = info_signer.clone();
+            let handler: crate::broker_http::standin::Handler =
+                Arc::new(move |_| Reaction::Answer {
+                    status: 200,
+                    body: info_body(*handler_info.lock().unwrap()),
+                });
+            let server = Standin::start(handler).await;
+            let auth = Arc::new(BrokerAuthenticator::new(
+                "broker-app".into(),
+                server.url.clone(),
+                Some(resolve),
+                Arc::new(BrokerGate::new(30, now.clone())),
+                now,
+                settings,
+            ));
+            LookupFixture {
+                auth,
+                resolves,
+                resolved_signer,
+                info_signer,
+                server,
+                clock,
+            }
+        }
+    }
+
+    fn fast_settings(lease: i64, lookup_cap: Duration) -> BrokerAuthSettings {
+        BrokerAuthSettings {
+            mock_lease_secs: lease,
+            info_timeout: Duration::from_millis(400),
+            refresh_wait: Duration::from_millis(500),
+            lookup_cap,
+            ..BrokerAuthSettings::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_goes_away_does_not_end_the_lookup_for_the_next_one() {
+        let f = LookupFixture::new(
+            Duration::from_millis(200),
+            alloy::primitives::Address::repeat_byte(0xb0),
+            240,
+            fast_settings(240, Duration::from_secs(5)),
+        )
+        .await;
+        let started = Instant::now();
+        let error = f
+            .auth
+            .authenticated_with(Duration::from_millis(50))
+            .await
+            .err()
+            .expect("the caller's own limit ends its wait");
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "{started:?}"
+        );
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 1);
+        let identity = f.auth.identity().await.unwrap();
+        assert_eq!(
+            identity.signer,
+            alloy::primitives::Address::repeat_byte(0xb0)
+        );
+        assert_eq!(
+            f.resolves.load(Ordering::SeqCst),
+            1,
+            "the next caller has the same lookup's result"
+        );
+        f.server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_resolve_that_never_returns_errors_at_the_cap_and_a_new_one_starts_after_the_failure_ttl(
+    ) {
+        let resolves = Arc::new(AtomicUsize::new(0));
+        let (clock, now) = movable_clock();
+        let resolves_hook = resolves.clone();
+        let clock_hook = clock.clone();
+        let resolve: ResolvePeerFn = Arc::new(move |_app_id: String| {
+            let resolves = resolves_hook.clone();
+            let clock = clock_hook.clone();
+            Box::pin(async move {
+                resolves.fetch_add(1, Ordering::SeqCst);
+                let lease = clock.load(Ordering::SeqCst) + 240;
+                std::future::pending::<()>().await;
+                #[allow(unreachable_code)]
+                Ok(ResolvedPeer {
+                    signer: alloy::primitives::Address::repeat_byte(0xb0),
+                    client: plain_client(),
+                    expires_at: lease,
+                })
+            }) as futures::future::BoxFuture<'static, anyhow::Result<ResolvedPeer>>
+        });
+        let handler: crate::broker_http::standin::Handler = Arc::new(|_| Reaction::Answer {
+            status: 200,
+            body: info_body(alloy::primitives::Address::repeat_byte(0xb0)),
+        });
+        let server = Standin::start(handler).await;
+        let auth = Arc::new(BrokerAuthenticator::new(
+            "broker-app".into(),
+            server.url.clone(),
+            Some(resolve),
+            Arc::new(BrokerGate::new(30, now.clone())),
+            now,
+            fast_settings(240, Duration::from_millis(200)),
+        ));
+        let started = Instant::now();
+        let failed = tokio::time::timeout(Duration::from_secs(2), auth.identity()).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "{started:?}"
+        );
+        let error = failed.expect("the lookup's own limit ends it").unwrap_err();
+        assert_eq!(resolves.load(Ordering::SeqCst), 1);
+        clock.fetch_add(4, Ordering::SeqCst);
+        let second = tokio::time::timeout(Duration::from_secs(2), auth.identity()).await;
+        assert_eq!(
+            resolves.load(Ordering::SeqCst),
+            2,
+            "after the failure's three seconds a new lookup starts"
+        );
+        drop(second);
+        drop(error);
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_lease_with_twenty_seconds_left_serves_the_old_identity_and_refreshes_behind_it() {
+        let f = LookupFixture::new(
+            Duration::from_millis(50),
+            alloy::primitives::Address::repeat_byte(0xb0),
+            80,
+            fast_settings(80, Duration::from_secs(5)),
+        )
+        .await;
+        let first = f.auth.identity().await.unwrap();
+        assert_eq!(first.signer, alloy::primitives::Address::repeat_byte(0xb0));
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 1);
+        f.clock.fetch_add(61, Ordering::SeqCst);
+        *f.resolved_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb1);
+        *f.info_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb1);
+        let started = Instant::now();
+        let still_old = f.auth.identity().await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "{started:?}"
+        );
+        assert_eq!(
+            still_old.signer,
+            alloy::primitives::Address::repeat_byte(0xb0)
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let fresh = f.auth.identity().await.unwrap();
+        assert_eq!(fresh.signer, alloy::primitives::Address::repeat_byte(0xb1));
+        assert_eq!(
+            f.resolves.load(Ordering::SeqCst),
+            2,
+            "one background refresh, not one per caller"
+        );
+        f.server.stop();
     }
 }
