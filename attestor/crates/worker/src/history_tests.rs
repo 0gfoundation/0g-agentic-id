@@ -709,9 +709,11 @@ async fn history(seed: u64) -> Outcome {
                         let alive = rng.chance(70);
                         sweep::reconcile_stale_runners(
                             w.repo.as_ref(),
+                            w.ctx.placements.as_ref(),
                             w.ctx.sandbox.as_ref(),
                             w.events.as_ref(),
                             &mut reports,
+                            &mut sweep::AccountReportPaths::new(None),
                             |_s: String| async move { alive },
                             Utc::now() + Duration::minutes(rng.below(45) as i64),
                         )

@@ -430,6 +430,13 @@ pub trait DeploymentRepo: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The sandboxes of the rows in the container stage `confirmed`: the
+    /// sweep keeps one report path per provider that runs an agent of the
+    /// account way, whether or not its heartbeat is stale yet.
+    async fn confirmed_sandboxes(&self) -> anyhow::Result<Vec<(SealId, String)>> {
+        Ok(Vec::new())
+    }
+
     async fn settle_identities(&self) -> anyhow::Result<Vec<(SealId, IdentitySettled)>> {
         Ok(Vec::new())
     }

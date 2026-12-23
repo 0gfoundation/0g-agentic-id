@@ -512,3 +512,31 @@ EXCEPTION
     WHEN duplicate_table THEN NULL;
 END
 $$;
+
+CREATE TABLE IF NOT EXISTS sandbox_placements (
+    sandbox_id text primary key,
+    broker_app_id text not null,
+    seal_id bytea not null,
+    payer text not null,
+    provider_app_id text not null,
+    preview_urls jsonb not null,
+    created_at timestamptz not null default now()
+);
+
+CREATE TABLE IF NOT EXISTS spent_envelopes (
+    wallet text,
+    nonce text,
+    expires_at bigint,
+    primary key (wallet, nonce)
+);
+CREATE INDEX IF NOT EXISTS spent_envelopes_expires_at ON spent_envelopes (expires_at);
+
+CREATE TABLE IF NOT EXISTS placed_creates (
+    id bigserial primary key,
+    broker_app_id text not null,
+    seal_id bytea not null,
+    payer text not null,
+    sent_at timestamptz not null default now()
+);
+CREATE INDEX IF NOT EXISTS placed_creates_payer ON placed_creates (payer);
+CREATE INDEX IF NOT EXISTS placed_creates_sent_at ON placed_creates (sent_at);

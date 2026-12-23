@@ -5,17 +5,44 @@
 //! ([`Placement`]). The deposit provider checks a relayed envelope itself; the
 //! broker never sees one, so what the provider would check is checked here.
 
+use crate::attestor_tls::RelayError;
 use crate::broker::{AccountWay, InMemoryPlacementRepo, Placement, PlacementRepo};
-use crate::sandbox::{verify_envelope, CanonicalSignedMessage, SandboxError};
+use crate::identity::SandboxServiceIdentity;
+use crate::sandbox::{verify_envelope, CanonicalSignedMessage, SandboxError, SandboxGrant};
 use crate::traits::{CryptoModule, SandboxClient};
-use crate::types::SandboxEnvelope;
+use crate::types::{SandboxCreateResponse, SandboxEnvelope, SandboxInfo, SealId};
 use alloy::primitives::Address;
 use async_trait::async_trait;
 use base64::Engine as _;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
+
+/// What a create of the account way checks of this attestor itself, as
+/// `HttpSandbox::create` does on the deposit way: never start a container
+/// this attestor could no longer provision.
+#[async_trait]
+pub trait ProvisionGuard: Send + Sync {
+    async fn still_trusted(&self) -> anyhow::Result<()>;
+}
+
+pub struct StillTrustedByChain {
+    discovery: Arc<crate::identity::AttestorDiscovery>,
+}
+
+impl StillTrustedByChain {
+    pub fn new(discovery: Arc<crate::identity::AttestorDiscovery>) -> Arc<Self> {
+        Arc::new(Self { discovery })
+    }
+}
+
+#[async_trait]
+impl ProvisionGuard for StillTrustedByChain {
+    async fn still_trusted(&self) -> anyhow::Result<()> {
+        self.discovery.snapshot().await.map(drop)
+    }
+}
 
 /// How far ahead a signed request may expire, as 0g-sandbox has it.
 const LONGEST_REQUEST_SECS: i64 = 300;
@@ -36,27 +63,56 @@ pub trait SpentEnvelopes: Send + Sync {
     async fn is_spent(&self, wallet: Address, nonce: &str) -> anyhow::Result<bool>;
 }
 
-#[derive(Default)]
-pub struct InMemorySpentEnvelopes(Mutex<HashMap<(Address, String), i64>>);
+pub struct InMemorySpentEnvelopes(
+    Mutex<HashMap<(Address, String), i64>>,
+    Box<dyn Fn() -> i64 + Send + Sync>,
+);
+
+impl Default for InMemorySpentEnvelopes {
+    fn default() -> Self {
+        Self(
+            Mutex::new(HashMap::new()),
+            Box::new(|| chrono::Utc::now().timestamp()),
+        )
+    }
+}
 
 impl InMemorySpentEnvelopes {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// The database's clock differs from the worker's; the twin takes one,
+    /// so a test can age a spent envelope.
+    pub fn with_now(now: impl Fn() -> i64 + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(HashMap::new()), Box::new(now)))
+    }
+    pub fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
     }
 }
 
 #[async_trait]
 impl SpentEnvelopes for InMemorySpentEnvelopes {
     async fn spend(&self, wallet: Address, nonce: &str, expires_at: i64) -> anyhow::Result<bool> {
+        let now = (self.1)();
         let mut spent = self.0.lock().unwrap();
-        Ok(spent
-            .insert((wallet, nonce.to_string()), expires_at)
-            .is_none())
+        spent.retain(|_, expires| *expires + crate::placements::SPENT_ENVELOPE_GRACE_SECS > now);
+        let expired = |row: &i64| *row <= now;
+        let fresh = spent.get(&(wallet, nonce.to_string())).is_none_or(expired);
+        if fresh {
+            spent.insert((wallet, nonce.to_string()), expires_at);
+        }
+        Ok(fresh)
     }
 
     async fn is_spent(&self, wallet: Address, nonce: &str) -> anyhow::Result<bool> {
-        let spent = self.0.lock().unwrap();
-        Ok(spent.contains_key(&(wallet, nonce.to_string())))
+        let now = (self.1)();
+        let mut spent = self.0.lock().unwrap();
+        spent.retain(|_, expires| *expires + crate::placements::SPENT_ENVELOPE_GRACE_SECS > now);
+        Ok(spent
+            .get(&(wallet, nonce.to_string()))
+            .is_some_and(|expires| *expires > now))
     }
 }
 
@@ -146,6 +202,14 @@ pub struct SandboxWays {
     account: Option<Account>,
     placements: Arc<dyn PlacementRepo>,
     spent: Arc<dyn SpentEnvelopes>,
+    crypto: Option<Arc<dyn CryptoModule>>,
+    notes: Option<Arc<dyn crate::placements::CreateNotes>>,
+    guard: Option<Arc<dyn ProvisionGuard>>,
+    public_ports: Vec<u16>,
+    attestor_public_url: String,
+    extra_env: Vec<(String, String)>,
+    image_hashes: BTreeMap<String, String>,
+    deposit_provider: Option<Address>,
 }
 
 impl SandboxWays {
@@ -167,7 +231,63 @@ impl SandboxWays {
             }),
             placements,
             spent,
+            crypto: None,
+            notes: None,
+            guard: None,
+            public_ports: Vec::new(),
+            attestor_public_url: String::new(),
+            extra_env: Vec::new(),
+            image_hashes: BTreeMap::new(),
+            deposit_provider: None,
         }
+    }
+
+    /// The address the deposit provider had at its last successful
+    /// discovery: a TLS statement for it goes to the deposit client, every
+    /// other address to the directory first, so a deposit provider that is
+    /// down stops no container of another provider.
+    pub fn with_deposit_provider(mut self, provider: Address) -> Self {
+        self.deposit_provider = Some(provider);
+        self
+    }
+
+    /// Checks an owner envelope's signature before the broker is asked.
+    pub fn with_crypto(mut self, crypto: Arc<dyn CryptoModule>) -> Self {
+        self.crypto = Some(crypto);
+        self
+    }
+
+    /// Where the notes of creates are kept until they are settled.
+    pub fn with_notes(mut self, notes: Arc<dyn crate::placements::CreateNotes>) -> Self {
+        self.notes = Some(notes);
+        self
+    }
+
+    /// The attestor's own check before it starts a container.
+    pub fn with_provision_guard(mut self, guard: Arc<dyn ProvisionGuard>) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
+    /// What every create body this attestor signs carries, on either way:
+    /// the public-port allowlist and the environment it hands containers.
+    pub fn with_create_body(
+        mut self,
+        public_ports: Vec<u16>,
+        attestor_public_url: String,
+        extra_env: Vec<(String, String)>,
+    ) -> Self {
+        self.public_ports = public_ports;
+        self.attestor_public_url = attestor_public_url;
+        self.extra_env = extra_env;
+        self
+    }
+
+    /// `ATTESTOR_SANDBOX_IMAGE_HASHES`: a snapshot named here is asked for
+    /// by its image instead.
+    pub fn with_image_hashes(mut self, image_hashes: BTreeMap<String, String>) -> Self {
+        self.image_hashes = image_hashes;
+        self
     }
 
     pub fn deposit_only(deposit: Arc<dyn SandboxClient>) -> Self {
@@ -959,5 +1079,1477 @@ mod tests {
             .admit(&envelope, Signed::Create, &w.crypto)
             .await
             .expect("the same envelope once the broker is back");
+    }
+}
+
+/// The one way api and worker build the sandbox router: the deposit client
+/// each of them already has, and — when a broker is configured and its
+/// client could be built — the account way over it, with the crypto, the
+/// notes, the provision check and the create body every call of the router
+/// needs. Without a broker the router is the deposit client's own ways, and
+/// everything of it works as today.
+pub fn build_router(
+    cfg: &crate::Config,
+    deposit: Arc<dyn SandboxClient>,
+    crypto: Arc<dyn CryptoModule>,
+    attestor: Option<Arc<crate::identity::AttestorDiscovery>>,
+    broker: Option<AccountWay>,
+    placements: Arc<dyn PlacementRepo>,
+    spent: Arc<dyn SpentEnvelopes>,
+    notes: Arc<dyn crate::placements::CreateNotes>,
+) -> Arc<SandboxWays> {
+    let account = broker
+        .zip(cfg.sandbox_broker.as_ref())
+        .map(|(way, cfg)| (cfg.app_id.clone(), way));
+    let mut ways = SandboxWays::new(deposit, account, placements, spent)
+        .with_crypto(crypto)
+        .with_notes(notes)
+        .with_create_body(
+            cfg.sandbox_public_ports.clone(),
+            cfg.attestor_public_url.clone(),
+            container_env(cfg),
+        )
+        .with_image_hashes(
+            cfg.sandbox_broker
+                .as_ref()
+                .map(|it| it.image_hashes.clone())
+                .unwrap_or_default(),
+        );
+    if let Some(provider) = cfg.sandbox_provider_addr {
+        ways = ways.with_deposit_provider(provider);
+    }
+    if ways.account.is_some() {
+        if let Some(attestor) = attestor {
+            ways = ways.with_provision_guard(StillTrustedByChain::new(attestor));
+        }
+    }
+    Arc::new(ways)
+}
+
+/// The chain, storage and contract config every container this attestor
+/// creates carries, from the attestor's settings and not the owner's
+/// payload.
+pub fn container_env(cfg: &crate::Config) -> Vec<(String, String)> {
+    vec![
+        ("CHAIN_RPC_URL".into(), cfg.chain_rpc.clone()),
+        ("INDEXER_URL".into(), cfg.storage_indexer.clone()),
+        (
+            "AGENTIC_ID_ADDR".into(),
+            format!("{:#x}", cfg.agentic_id_addr),
+        ),
+        (
+            "VERIFIED_FEEDBACK_ADDR".into(),
+            cfg.verified_feedback_addr
+                .map(|a| format!("{a:#x}"))
+                .unwrap_or_default(),
+        ),
+    ]
+}
+
+#[async_trait]
+impl SandboxClient for SandboxWays {
+    async fn attestor_tls_statement(
+        &self,
+        provider: Address,
+    ) -> Result<alloy::primitives::Bytes, RelayError> {
+        let deposit_first = self.deposit_provider == Some(provider);
+        if deposit_first {
+            return self.deposit.attestor_tls_statement(provider).await;
+        }
+        if let Some(account) = &self.account {
+            match account.way.providers.attestor_tls_statement(provider).await {
+                Err(RelayError::UnknownProvider) => {}
+                other => return other,
+            }
+        }
+        self.deposit.attestor_tls_statement(provider).await
+    }
+
+    async fn authenticated_service_identity(
+        &self,
+        sandbox_id: &str,
+    ) -> anyhow::Result<Option<SandboxServiceIdentity>> {
+        if let Some(placement) = self.placements.get(sandbox_id).await? {
+            let account = self.account_of(&placement)?;
+            return Ok(Some(
+                account.providers.issuer(&placement.provider_app_id).await?,
+            ));
+        }
+        self.deposit
+            .authenticated_service_identity(sandbox_id)
+            .await
+    }
+
+    async fn service_identity(&self) -> anyhow::Result<Option<(Address, String)>> {
+        self.deposit.service_identity().await
+    }
+
+    async fn create(
+        &self,
+        seal_id: SealId,
+        envelope: &SandboxEnvelope,
+        boot_ticket: Option<&str>,
+    ) -> anyhow::Result<SandboxCreateResponse> {
+        let signed = read_signed(envelope)?;
+        if self.way_of_create(&signed).await? == Way::Deposit {
+            return self.deposit.create(seal_id, envelope, boot_ticket).await;
+        }
+        let account = self
+            .account
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("this attestor has no sandbox broker"))?;
+        let ready = account.way.providers.ready().await?;
+        let providers: Vec<String> = match named_providers(&signed.payload) {
+            Some(named) => ready
+                .into_iter()
+                .filter(|app| named.contains(app))
+                .collect(),
+            None => ready,
+        };
+        if providers.is_empty() {
+            return Err(crate::broker::BrokerError {
+                op: "create",
+                status: 409,
+                code: "no_provider".into(),
+                detail: String::new(),
+            }
+            .into());
+        }
+        if let Some(guard) = &self.guard {
+            guard.still_trusted().await?;
+        }
+        let mut obj = crate::sandbox::shared_create_body(
+            &signed.payload,
+            seal_id,
+            &self.public_ports,
+            &self.attestor_public_url,
+            &self.extra_env,
+            boot_ticket,
+        )?;
+        obj.insert("sealed".into(), serde_json::Value::Bool(true));
+        obj.insert("sealed_only".into(), serde_json::Value::Bool(true));
+        if let Some(snapshot) = obj.get("snapshot").and_then(|s| s.as_str()) {
+            if let Some(hash) = self.image_hashes.get(snapshot) {
+                obj.remove("snapshot");
+                obj.insert("image_hash".into(), serde_json::Value::String(hash.clone()));
+            }
+        }
+        obj.insert(
+            "providers".into(),
+            serde_json::Value::Array(
+                providers
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+        let body = serde_json::Value::Object(obj);
+        self.admit(envelope, Signed::Create, self.crypto()?).await?;
+        let note = match &self.notes {
+            Some(notes) => Some(
+                notes
+                    .note(&account.app_id, seal_id, envelope.wallet_address)
+                    .await?,
+            ),
+            None => None,
+        };
+        let placed = match account
+            .way
+            .broker
+            .create(seal_id, envelope.wallet_address, &body)
+            .await
+        {
+            Ok(placed) => placed,
+            Err(error) => {
+                if let (Some(notes), Some(note)) = (&self.notes, note) {
+                    let refused = error
+                        .downcast_ref::<crate::broker::BrokerError>()
+                        .map_or(false, |refused| refused.status < 500);
+                    if refused {
+                        if let Err(settle) = notes.settle(std::slice::from_ref(&note)).await {
+                            tracing::warn!(error = %settle, "a refused create's note could not be settled");
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let placement = Placement {
+            sandbox_id: placed.sandbox.id.clone(),
+            broker_app_id: account.app_id.clone(),
+            seal_id,
+            payer: envelope.wallet_address,
+            provider_app_id: placed.provider_app_id.clone(),
+            preview_urls: placed.preview_urls,
+        };
+        if let Err(error) = self.placements.record(&placement).await {
+            if let Err(delete) = account.way.broker.delete(&placed.sandbox.id).await {
+                tracing::error!(
+                    %error, %delete, sandbox_id = %placed.sandbox.id,
+                    "a placement write failed and its sandbox could not be deleted at the broker"
+                );
+            }
+            return Err(error);
+        }
+        Ok(placed.sandbox)
+    }
+
+    async fn start(&self, seal_id: SealId, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+        let signed = read_signed(envelope)?;
+        if let Some(placement) = self
+            .check_start_stop(&signed.resource_id, envelope, &signed, true)
+            .await?
+        {
+            let account = self.account_of(&placement)?;
+            self.admit(envelope, Signed::Start(&placement), self.crypto()?)
+                .await?;
+            account.broker.start(&placement.sandbox_id).await
+        } else {
+            self.deposit.start(seal_id, envelope).await
+        }
+    }
+
+    async fn stop(&self, seal_id: SealId, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+        let signed = read_signed(envelope)?;
+        if let Some(placement) = self
+            .check_start_stop(&signed.resource_id, envelope, &signed, false)
+            .await?
+        {
+            let account = self.account_of(&placement)?;
+            self.admit(envelope, Signed::Stop(&placement), self.crypto()?)
+                .await?;
+            account.broker.stop(&placement.sandbox_id).await
+        } else {
+            self.deposit.stop(seal_id, envelope).await
+        }
+    }
+
+    async fn admin_delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
+        if let Some(placement) = self.placements.get(sandbox_id).await? {
+            let account = self.account_of(&placement)?;
+            return account.broker.delete(&placement.sandbox_id).await;
+        }
+        self.deposit.admin_delete(sandbox_id).await
+    }
+
+    async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
+        if let Some(placement) = self.placements.get(sandbox_id).await? {
+            let account = self.account_of(&placement)?;
+            return account.broker.get(&placement.sandbox_id).await;
+        }
+        self.deposit.get_sandbox(sandbox_id).await
+    }
+
+    async fn grant_lookup(
+        &self,
+        owner: Address,
+        grantee: Address,
+    ) -> anyhow::Result<Option<SandboxGrant>> {
+        self.deposit.grant_lookup(owner, grantee).await
+    }
+
+    async fn relay_grant(
+        &self,
+        envelope: &SandboxEnvelope,
+        body: Option<&str>,
+        revoke: bool,
+    ) -> anyhow::Result<(u16, String)> {
+        let signed = read_signed(envelope)?;
+        if self.way_of_create(&signed).await? == Way::Account {
+            if let Some(account) = &self.account {
+                return account.way.broker.relay_grant(envelope, body, revoke).await;
+            }
+        }
+        self.deposit.relay_grant(envelope, body, revoke).await
+    }
+
+    async fn start_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        self.as_app(seal_id, sandbox_id, "start").await
+    }
+
+    async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        self.as_app(seal_id, sandbox_id, "stop").await
+    }
+}
+
+impl SandboxWays {
+    fn crypto(&self) -> anyhow::Result<&dyn CryptoModule> {
+        self.crypto
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("the sandbox router has no crypto module"))
+    }
+
+    async fn as_app(&self, seal_id: SealId, sandbox_id: &str, verb: &str) -> anyhow::Result<()> {
+        let Some(placement) = self.placements.get(sandbox_id).await? else {
+            return match verb {
+                "start" => self.deposit.start_as_app(seal_id, sandbox_id).await,
+                _ => self.deposit.stop_as_app(seal_id, sandbox_id).await,
+            };
+        };
+        let account = self.account_of(&placement)?;
+        let call = match verb {
+            "start" => account.broker.start(&placement.sandbox_id),
+            _ => account.broker.stop(&placement.sandbox_id),
+        };
+        let _ = seal_id;
+        match call.await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if let Some(refused) = error.downcast_ref::<crate::broker::BrokerError>() {
+                    if refused.code == "no_grant" {
+                        return Err(SandboxError {
+                            op: format!("sandbox {verb} as app"),
+                            status: Some(403),
+                            message: refused.sentence(),
+                        }
+                        .into());
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+}
+
+fn named_providers(payload: &serde_json::Value) -> Option<Vec<String>> {
+    let mut named: Vec<String> = payload
+        .get("providers")
+        .and_then(|p| p.as_array())
+        .map(|apps| {
+            apps.iter()
+                .filter_map(|app| app.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(one) = payload.get("provider_app_id").and_then(|p| p.as_str()) {
+        named.push(one.to_string());
+    }
+    (!named.is_empty()).then_some(named)
+}
+
+fn read_signed(envelope: &SandboxEnvelope) -> anyhow::Result<CanonicalSignedMessage> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(envelope.signed_message_b64.as_bytes())
+        .map_err(|e| anyhow::anyhow!("envelope: base64 decode failed: {e}"))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use crate::broker_mocks::{
+        account_way, MockBroker, MockProviders, BROKER_APP, BROKER_SIGNER, PROVIDER_APP,
+        PROVIDER_SIGNER,
+    };
+    use crate::crypto::RealCrypto;
+    use crate::mocks::signed_request;
+    use crate::placements::{CreateNotes, InMemoryCreateNotes};
+    use crate::types::{SandboxCreateResponse, SandboxInfo};
+    use alloy::primitives::Bytes;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const DEPOSIT: Address = Address::repeat_byte(0xd0);
+    const OWNER: [u8; 32] = [7; 32];
+
+    struct Deposit {
+        identity: Option<anyhow::Result<Address, String>>,
+        statement: Option<Bytes>,
+        provider_identity: Option<SandboxServiceIdentity>,
+        calls: Mutex<Vec<&'static str>>,
+        refuse: AtomicBool,
+    }
+
+    impl Deposit {
+        fn up() -> Arc<Self> {
+            Arc::new(Self {
+                identity: Some(Ok(DEPOSIT)),
+                statement: Some(Bytes::from_static(b"deposit statement")),
+                provider_identity: None,
+                calls: Mutex::new(Vec::new()),
+                refuse: AtomicBool::new(false),
+            })
+        }
+
+        fn down() -> Arc<Self> {
+            Arc::new(Self {
+                identity: Some(Err("the deposit provider is down".into())),
+                statement: None,
+                provider_identity: None,
+                calls: Mutex::new(Vec::new()),
+                refuse: AtomicBool::new(false),
+            })
+        }
+
+        fn with_identity(mut self: Arc<Self>, identity: SandboxServiceIdentity) -> Arc<Self> {
+            let raw = Arc::get_mut(&mut self).unwrap();
+            raw.provider_identity = Some(identity);
+            self
+        }
+
+        fn calls(&self) -> Vec<&'static str> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn note(&self, call: &'static str) -> anyhow::Result<()> {
+            self.calls.lock().unwrap().push(call);
+            anyhow::ensure!(
+                !self.refuse.load(Ordering::SeqCst),
+                "deposit provider: {call} refused"
+            );
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl SandboxClient for Deposit {
+        async fn attestor_tls_statement(&self, provider: Address) -> Result<Bytes, RelayError> {
+            self.note("tls").map_err(|_| RelayError::Unavailable)?;
+            let _ = provider;
+            if matches!(&self.identity, Some(Err(_))) {
+                return Err(RelayError::Unavailable);
+            }
+            self.statement.clone().ok_or(RelayError::UnknownProvider)
+        }
+
+        async fn authenticated_service_identity(
+            &self,
+            _sandbox_id: &str,
+        ) -> anyhow::Result<Option<SandboxServiceIdentity>> {
+            self.note("identity")?;
+            Ok(self.provider_identity.clone())
+        }
+
+        async fn service_identity(&self) -> anyhow::Result<Option<(Address, String)>> {
+            self.note("service_identity")?;
+            match &self.identity {
+                Some(Ok(provider)) => Ok(Some((*provider, "https://deposit.test".into()))),
+                Some(Err(why)) => anyhow::bail!("{why}"),
+                None => std::future::pending().await,
+            }
+        }
+
+        async fn create(
+            &self,
+            seal_id: SealId,
+            _envelope: &SandboxEnvelope,
+            _ticket: Option<&str>,
+        ) -> anyhow::Result<SandboxCreateResponse> {
+            let _ = seal_id;
+            self.note("create")?;
+            Ok(SandboxCreateResponse {
+                id: "deposit-1".into(),
+                state: Some("started".into()),
+                created_at: None,
+                container_pubkey: None,
+            })
+        }
+
+        async fn start(&self, _seal: SealId, _envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+            self.note("start").map_err(Into::into)
+        }
+
+        async fn stop(&self, _seal: SealId, _envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+            self.note("stop").map_err(Into::into)
+        }
+
+        async fn admin_delete(&self, _sandbox_id: &str) -> anyhow::Result<()> {
+            self.note("admin_delete").map_err(Into::into)
+        }
+
+        async fn get_sandbox(&self, _sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
+            self.note("get_sandbox")?;
+            Ok(Some(SandboxInfo {
+                id: "deposit-1".into(),
+                state: "started".into(),
+                desired_state: Some("started".into()),
+            }))
+        }
+
+        async fn grant_lookup(
+            &self,
+            _owner: Address,
+            _grantee: Address,
+        ) -> anyhow::Result<Option<SandboxGrant>> {
+            self.note("grant_lookup")?;
+            Ok(None)
+        }
+
+        async fn relay_grant(
+            &self,
+            _envelope: &SandboxEnvelope,
+            _body: Option<&str>,
+            _revoke: bool,
+        ) -> anyhow::Result<(u16, String)> {
+            self.note("relay_grant")?;
+            Ok((200, "{}".into()))
+        }
+
+        async fn start_as_app(&self, _seal: SealId, _sandbox_id: &str) -> anyhow::Result<()> {
+            self.note("start_as_app").map_err(Into::into)
+        }
+
+        async fn stop_as_app(&self, _seal: SealId, _sandbox_id: &str) -> anyhow::Result<()> {
+            self.note("stop_as_app").map_err(Into::into)
+        }
+    }
+
+    struct RefusingGuard;
+
+    #[async_trait]
+    impl ProvisionGuard for RefusingGuard {
+        async fn still_trusted(&self) -> anyhow::Result<()> {
+            anyhow::bail!("this attestor is no longer trusted")
+        }
+    }
+
+    struct FailingPlacements(Arc<dyn PlacementRepo>);
+
+    #[async_trait]
+    impl PlacementRepo for FailingPlacements {
+        async fn record(&self, _placement: &Placement) -> anyhow::Result<()> {
+            anyhow::bail!("the placements table is down")
+        }
+        async fn get(&self, sandbox_id: &str) -> anyhow::Result<Option<Placement>> {
+            self.0.get(sandbox_id).await
+        }
+        async fn get_many(
+            &self,
+            sandbox_ids: &[String],
+        ) -> anyhow::Result<HashMap<String, Placement>> {
+            self.0.get_many(sandbox_ids).await
+        }
+    }
+
+    struct Routed {
+        ways: Arc<SandboxWays>,
+        broker: Arc<MockBroker>,
+        providers: Arc<MockProviders>,
+        deposit: Arc<Deposit>,
+        placements: Arc<crate::broker::InMemoryPlacementRepo>,
+        notes: Arc<InMemoryCreateNotes>,
+        broker_app: String,
+    }
+
+    fn routed(deposit: Arc<Deposit>, broker: Option<Arc<MockBroker>>) -> Routed {
+        let broker = broker.unwrap_or_else(MockBroker::new);
+        let providers = MockProviders::new();
+        let placements = crate::broker::in_memory_placements();
+        let notes = InMemoryCreateNotes::new();
+        let ways = Arc::new(
+            SandboxWays::new(
+                deposit.clone(),
+                Some((
+                    BROKER_APP.into(),
+                    account_way(broker.clone(), providers.clone()),
+                )),
+                placements.clone(),
+                InMemorySpentEnvelopes::new(),
+            )
+            .with_crypto(Arc::new(RealCrypto::new_for_test([0; 32])))
+            .with_notes(notes.clone())
+            .with_create_body(
+                vec![8080],
+                "https://attestor.test".into(),
+                vec![("CHAIN_RPC_URL".into(), "http://rpc.test".into())],
+            )
+            .with_image_hashes(BTreeMap::from([(
+                "hashed-snapshot".to_string(),
+                format!("sha256:{}", "a".repeat(64)),
+            )]))
+            .with_deposit_provider(DEPOSIT),
+        );
+        Routed {
+            ways,
+            broker,
+            providers,
+            deposit,
+            placements,
+            notes,
+            broker_app: BROKER_APP.into(),
+        }
+    }
+
+    fn world() -> Routed {
+        routed(Deposit::up(), None)
+    }
+
+    fn owner() -> Address {
+        signed_request(&OWNER, json!({})).wallet_address
+    }
+
+    fn create_envelope(payload: serde_json::Value) -> SandboxEnvelope {
+        signed_request(
+            &OWNER,
+            json!({
+                "action": "create",
+                "expires_at": chrono::Utc::now().timestamp() + 180,
+                "nonce": "n-create",
+                "payload": payload,
+                "provider": format!("{BROKER_SIGNER:#x}"),
+                "resource_id": "",
+            }),
+        )
+    }
+
+    fn call_envelope(action: &str, id: &str, nonce: &str) -> SandboxEnvelope {
+        call_envelope_for(Some(format!("{BROKER_SIGNER:#x}")), action, id, nonce)
+    }
+
+    fn call_envelope_for(
+        provider: Option<String>,
+        action: &str,
+        id: &str,
+        nonce: &str,
+    ) -> SandboxEnvelope {
+        signed_request(
+            &OWNER,
+            json!({
+                "action": action,
+                "expires_at": chrono::Utc::now().timestamp() + 180,
+                "nonce": nonce,
+                "payload": {},
+                "provider": provider,
+                "resource_id": id,
+            }),
+        )
+    }
+
+    async fn placed(r: &Routed, id: &str) -> Placement {
+        r.broker.next_id.lock().unwrap().replace(id.to_string());
+        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        r.ways
+            .create(SealId::repeat_byte(1), &envelope, Some("boot"))
+            .await
+            .unwrap();
+        r.placements.get(id).await.unwrap().unwrap()
+    }
+
+    async fn create_body_of(r: &Routed) -> serde_json::Value {
+        let envelope = create_envelope(json!({
+            "snapshot": "hashed-snapshot",
+            "env": {"API_KEY": "k"},
+            "sealed": false,
+            "sealed_only": false,
+            "name": "agent",
+        }));
+        r.ways
+            .create(SealId::repeat_byte(1), &envelope, Some("boot"))
+            .await
+            .unwrap();
+        match r.broker.calls().first() {
+            Some(crate::broker_mocks::BrokerCall::Create { body, .. }) => body.clone(),
+            other => panic!("no create at the broker: {other:?}"),
+        }
+    }
+
+    fn bad(error: &anyhow::Error, says: &str) -> String {
+        let text = format!("{error:#}");
+        assert!(text.contains(says), "{text}");
+        text
+    }
+
+    #[tokio::test]
+    async fn an_account_create_signs_the_bodys_shared_parts_and_its_own() {
+        let r = world();
+        let body = create_body_of(&r).await;
+        assert_eq!(
+            body["seal_id"],
+            hex::encode(SealId::repeat_byte(1).as_slice())
+        );
+        assert_eq!(body["sealed"], true);
+        assert_eq!(body["sealed_only"], true);
+        assert_eq!(body["providers"], json!(["provider-app"]));
+        assert_eq!(body["image_hash"], format!("sha256:{}", "a".repeat(64)));
+        assert!(body.get("snapshot").is_none(), "{body}");
+        assert_eq!(body["name"], "agent");
+        assert_eq!(
+            body["env"],
+            json!({
+                "API_KEY": "k",
+                "ATTESTOR_URL": "https://attestor.test",
+                "CHAIN_RPC_URL": "http://rpc.test",
+                "SEAL_BOOT_TICKET": "boot",
+            }),
+            "{body}"
+        );
+        assert_eq!(body["publicPorts"], json!([8080]));
+        assert_eq!(
+            r.notes.notes_of(owner()).await.unwrap().len(),
+            1,
+            "the note is written before the create is sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_placement_is_written_before_the_caller_learns_the_id() {
+        let r = world();
+        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let seal = SealId::repeat_byte(1);
+        let placed = r.ways.create(seal, &envelope, None).await.unwrap();
+        assert_eq!(placed.id, "placed-1");
+        let placement = r.placements.get("placed-1").await.unwrap().unwrap();
+        assert_eq!(placement.broker_app_id, r.broker_app);
+        assert_eq!(placement.payer, owner());
+        assert_eq!(placement.seal_id, seal);
+        assert_eq!(
+            placement.preview_urls,
+            BTreeMap::from([(8080u16, format!("https://8080-placed-1.provider.test"))])
+        );
+
+        let refusing = routed(Deposit::up(), None);
+        refusing
+            .broker
+            .next_id
+            .lock()
+            .unwrap()
+            .replace("placed-2".into());
+        let failing = Arc::new(FailingPlacements(
+            refusing.placements.clone() as Arc<dyn PlacementRepo>
+        ));
+        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let w2 = SandboxWays::new(
+            refusing.deposit.clone(),
+            Some((
+                BROKER_APP.into(),
+                account_way(refusing.broker.clone(), refusing.providers.clone()),
+            )),
+            failing,
+            InMemorySpentEnvelopes::new(),
+        )
+        .with_crypto(Arc::new(RealCrypto::new_for_test([0; 32])))
+        .with_notes(refusing.notes.clone());
+        let error = w2
+            .create(SealId::repeat_byte(2), &envelope, None)
+            .await
+            .unwrap_err();
+        bad(&error, "placements table is down");
+        let calls = refusing.broker.calls();
+        assert!(
+            matches!(
+                calls.as_slice(),
+                [crate::broker_mocks::BrokerCall::Create { .. }, crate::broker_mocks::BrokerCall::Delete(id)] if id == "placed-2"
+            ),
+            "{calls:?}"
+        );
+        assert!(
+            refusing.broker.orders.lock().unwrap().is_empty(),
+            "the sandbox nobody tracks is deleted at the broker"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refusal_below_500_settles_the_note_and_one_above_keeps_it() {
+        let r = world();
+        r.broker.refuse("create", 403, "no_grant", "create");
+        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let error = r
+            .ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap_err();
+        bad(&error, "no_grant");
+        assert!(
+            r.notes.notes_of(owner()).await.unwrap().is_empty(),
+            "a refusal below 500 settles the note"
+        );
+
+        let r = world();
+        r.broker.refuse("create", 502, "", "");
+        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        assert!(r
+            .ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .is_err());
+        assert_eq!(
+            r.notes.notes_of(owner()).await.unwrap().len(),
+            1,
+            "a failure above keeps the note for the pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_create_answer_keeps_its_note_and_its_order() {
+        let r = world();
+        r.broker.loses_create_answers.store(true, Ordering::SeqCst);
+        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let error = r
+            .ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap_err();
+        bad(&error, "no answer");
+        assert_eq!(r.notes.notes_of(owner()).await.unwrap().len(), 1);
+        assert!(
+            !r.broker.orders.lock().unwrap().is_empty(),
+            "the order nobody knows stays with the broker"
+        );
+    }
+
+    #[tokio::test]
+    async fn nobody_is_left_when_no_provider_can_host_the_agent() {
+        let r = world();
+        r.providers
+            .no_reports
+            .lock()
+            .unwrap()
+            .insert(PROVIDER_APP.into());
+        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let error = r
+            .ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap_err();
+        bad(&error, "no_provider");
+        assert_eq!(r.broker.calls(), vec![]);
+        assert!(
+            r.notes.notes_of(owner()).await.unwrap().is_empty(),
+            "nothing was noted"
+        );
+        r.providers.no_reports.lock().unwrap().clear();
+        let again = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        r.ways
+            .create(SealId::repeat_byte(1), &again, None)
+            .await
+            .expect("the envelope was refused before it was spent");
+    }
+
+    #[tokio::test]
+    async fn the_payer_names_providers_and_ready_narrows_them() {
+        let r = world();
+        let envelope = create_envelope(json!({
+            "snapshot": "hashed-snapshot",
+            "providers": ["provider-app", "somewhere-else"],
+        }));
+        r.ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap();
+        match r.broker.calls().first() {
+            Some(crate::broker_mocks::BrokerCall::Create { body, .. }) => {
+                assert_eq!(body["providers"], json!(["provider-app"]));
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let r = world();
+        let envelope = create_envelope(json!({
+            "snapshot": "hashed-snapshot",
+            "providers": ["nowhere"],
+        }));
+        let error = r
+            .ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap_err();
+        bad(&error, "no_provider");
+        assert_eq!(r.broker.calls(), vec![]);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_without_an_image_hash_stays_by_name() {
+        let r = world();
+        let envelope = create_envelope(json!({"snapshot": "by-name"}));
+        r.ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap();
+        match r.broker.calls().first() {
+            Some(crate::broker_mocks::BrokerCall::Create { body, .. }) => {
+                assert_eq!(body["snapshot"], "by-name");
+                assert!(body.get("image_hash").is_none(), "{body}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_that_names_the_deposit_way_touches_no_broker() {
+        let r = world();
+        let envelope = signed_request(
+            &OWNER,
+            json!({
+                "action": "create",
+                "expires_at": chrono::Utc::now().timestamp() + 180,
+                "nonce": "n",
+                "payload": {"snapshot": "s"},
+                "provider": format!("{DEPOSIT:#x}"),
+                "resource_id": "",
+            }),
+        );
+        let placed = r
+            .ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap();
+        assert_eq!(placed.id, "deposit-1");
+        assert_eq!(r.broker.calls(), vec![]);
+        assert!(r.notes.notes_of(owner()).await.unwrap().is_empty());
+
+        let no_seller = create_envelope_for(None, "n2");
+        let placed = r
+            .ways
+            .create(SealId::repeat_byte(1), &no_seller, None)
+            .await
+            .unwrap();
+        assert_eq!(placed.id, "deposit-1");
+        assert_eq!(r.broker.calls(), vec![]);
+    }
+
+    fn fresh_create_envelope() -> SandboxEnvelope {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        signed_request(
+            &OWNER,
+            json!({
+                "action": "create",
+                "expires_at": chrono::Utc::now().timestamp() + 180,
+                "nonce": format!("n-create-{n}"),
+                "payload": {"snapshot": "hashed-snapshot"},
+                "provider": format!("{BROKER_SIGNER:#x}"),
+                "resource_id": "",
+            }),
+        )
+    }
+
+    fn create_envelope_for(provider: Option<String>, nonce: &str) -> SandboxEnvelope {
+        signed_request(
+            &OWNER,
+            json!({
+                "action": "create",
+                "expires_at": chrono::Utc::now().timestamp() + 180,
+                "nonce": nonce,
+                "payload": {"snapshot": "s"},
+                "provider": provider,
+                "resource_id": "",
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_create_fails_when_this_attestor_could_no_longer_provision() {
+        let r = world();
+        let r2 = Routed {
+            broker: r.broker.clone(),
+            providers: r.providers.clone(),
+            deposit: r.deposit.clone(),
+            placements: r.placements.clone(),
+            notes: r.notes.clone(),
+            broker_app: r.broker_app.clone(),
+            ways: Arc::new(
+                SandboxWays::new(
+                    r.deposit.clone(),
+                    Some((
+                        BROKER_APP.into(),
+                        account_way(r.broker.clone(), r.providers.clone()),
+                    )),
+                    r.placements.clone(),
+                    InMemorySpentEnvelopes::new(),
+                )
+                .with_crypto(Arc::new(RealCrypto::new_for_test([0; 32])))
+                .with_notes(r.notes.clone())
+                .with_provision_guard(Arc::new(RefusingGuard)),
+            ),
+        };
+        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let error = r2
+            .ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap_err();
+        bad(&error, "no longer trusted");
+        assert_eq!(r2.broker.calls(), vec![]);
+    }
+
+    #[tokio::test]
+    async fn one_envelope_buys_one_broker_call_even_of_two_workers() {
+        let r = world();
+        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let seal = SealId::repeat_byte(1);
+        let (one, two) = tokio::join!(
+            r.ways.create(seal, &envelope, None),
+            r.ways.create(seal, &envelope, None),
+        );
+        let oks = [&one, &two].iter().filter(|r| r.is_ok()).count();
+        assert_eq!(oks, 1, "{one:?} {two:?}");
+        assert_eq!(
+            r.broker
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, crate::broker_mocks::BrokerCall::Create { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn start_and_stop_go_by_the_placement_and_spend_their_envelope() {
+        let r = world();
+        let placement = placed(&r, "sb-1").await;
+        let start = call_envelope("start", "sb-1", "n-start");
+        r.ways.start(placement.seal_id, &start).await.unwrap();
+        match r.broker.calls().get(1) {
+            Some(crate::broker_mocks::BrokerCall::Start(id)) => assert_eq!(id, "sb-1"),
+            other => panic!("{other:?}"),
+        }
+        let again = r.ways.start(placement.seal_id, &start).await;
+        bad(&again.unwrap_err(), "used already");
+        assert_eq!(
+            r.broker
+                .calls()
+                .iter()
+                .filter(|c| matches!(c, crate::broker_mocks::BrokerCall::Start(_)))
+                .count(),
+            1,
+            "the spent envelope never buys a second call"
+        );
+
+        let stop = call_envelope("stop", "sb-1", "n-stop");
+        r.ways.stop(placement.seal_id, &stop).await.unwrap();
+        assert!(matches!(
+            r.broker.calls().last(),
+            Some(crate::broker_mocks::BrokerCall::Stop(id)) if id == "sb-1"
+        ));
+
+        let to_deposit = signed_request(
+            &OWNER,
+            json!({
+                "action": "stop",
+                "expires_at": chrono::Utc::now().timestamp() + 180,
+                "nonce": "n-3",
+                "payload": {},
+                "provider": format!("{DEPOSIT:#x}"),
+                "resource_id": "sb-1",
+            }),
+        );
+        let error = r
+            .ways
+            .stop(placement.seal_id, &to_deposit)
+            .await
+            .unwrap_err();
+        bad(&error, "another way");
+        let by_stranger = {
+            let mut e = call_envelope("start", "sb-1", "n-4");
+            e.wallet_address = Address::repeat_byte(9);
+            e
+        };
+        let error = r
+            .ways
+            .start(placement.seal_id, &by_stranger)
+            .await
+            .unwrap_err();
+        bad(&error, "only the wallet that pays");
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_without_a_row_never_reaches_the_broker() {
+        let r = world();
+        let to_deposit = call_envelope_for(Some(format!("{DEPOSIT:#x}")), "stop", "deposit-1", "n");
+        r.ways
+            .stop(SealId::repeat_byte(1), &to_deposit)
+            .await
+            .unwrap();
+        r.ways.admin_delete("deposit-1").await.unwrap();
+        r.ways.get_sandbox("deposit-1").await.unwrap();
+        r.ways
+            .start_as_app(SealId::repeat_byte(1), "deposit-1")
+            .await
+            .unwrap();
+        r.ways
+            .stop_as_app(SealId::repeat_byte(1), "deposit-1")
+            .await
+            .unwrap();
+        let calls = r.deposit.calls();
+        assert_eq!(calls.last(), Some(&"stop_as_app"), "{calls:?}");
+        assert!(
+            calls.iter().all(|call| {
+                call.starts_with("stop")
+                    || *call == "admin_delete"
+                    || *call == "get_sandbox"
+                    || *call == "start_as_app"
+                    || *call == "service_identity"
+            }),
+            "{calls:?}"
+        );
+        assert_eq!(
+            r.broker.calls().len(),
+            0,
+            "a sandbox without a row never reaches the broker"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_placed_sandbox_never_reaches_the_deposit_client() {
+        let r = world();
+        placed(&r, "sb-1").await;
+        let info = r.ways.get_sandbox("sb-1").await.unwrap();
+        assert_eq!(info.as_ref().unwrap().state, "started");
+        r.ways
+            .start_as_app(SealId::repeat_byte(1), "sb-1")
+            .await
+            .unwrap();
+        r.ways
+            .stop_as_app(SealId::repeat_byte(1), "sb-1")
+            .await
+            .unwrap();
+        r.ways.admin_delete("sb-1").await.unwrap();
+        let calls = r.broker.calls();
+        assert!(matches!(
+            calls.get(0),
+            Some(crate::broker_mocks::BrokerCall::Create { .. })
+        ));
+        assert!(
+            matches!(calls.get(1), Some(crate::broker_mocks::BrokerCall::Get(id)) if id == "sb-1")
+        );
+        assert!(
+            matches!(calls.get(2), Some(crate::broker_mocks::BrokerCall::Start(id)) if id == "sb-1")
+        );
+        assert!(
+            matches!(calls.get(3), Some(crate::broker_mocks::BrokerCall::Stop(id)) if id == "sb-1")
+        );
+        assert!(
+            matches!(calls.get(4), Some(crate::broker_mocks::BrokerCall::Delete(id)) if id == "sb-1")
+        );
+        assert!(
+            r.deposit
+                .calls()
+                .iter()
+                .all(|call| *call == "service_identity"),
+            "the deposit client only answered who the seller is: {:?}",
+            r.deposit.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_of_another_or_unconfigured_broker_is_unavailable() {
+        let r = world();
+        let placement = placed(&r, "sb-1").await;
+        r.placements
+            .record(&Placement {
+                sandbox_id: "sb-2".into(),
+                broker_app_id: "last-years-broker".into(),
+                ..placement.clone()
+            })
+            .await
+            .unwrap();
+        for error in [
+            r.ways
+                .admin_delete("sb-2")
+                .await
+                .map(drop::<()>)
+                .unwrap_err(),
+            r.ways
+                .get_sandbox("sb-2")
+                .await
+                .map(drop::<Option<SandboxInfo>>)
+                .unwrap_err(),
+            r.ways
+                .start_as_app(SealId::repeat_byte(1), "sb-2")
+                .await
+                .unwrap_err(),
+        ] {
+            bad(&error, "last-years-broker");
+        }
+        assert_eq!(r.broker.calls().len(), 1, "only the create");
+        assert!(
+            r.deposit
+                .calls()
+                .iter()
+                .all(|call| *call == "service_identity"),
+            "no seller is asked about another broker's sandbox: {:?}",
+            r.deposit.calls()
+        );
+
+        let no_broker = SandboxWays::new(
+            r.deposit.clone(),
+            None,
+            r.placements.clone(),
+            InMemorySpentEnvelopes::new(),
+        );
+        let error = no_broker.admin_delete("sb-1").await.unwrap_err();
+        bad(&error, "not the one in use");
+        let error = no_broker
+            .stop_as_app(SealId::repeat_byte(1), "sb-2")
+            .await
+            .unwrap_err();
+        bad(&error, "last-years-broker");
+    }
+
+    #[tokio::test]
+    async fn the_identity_of_a_placed_sandbox_is_its_providers() {
+        let r = world();
+        placed(&r, "sb-1").await;
+        let identity = r
+            .ways
+            .authenticated_service_identity("sb-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(identity.provider, PROVIDER_SIGNER);
+        assert_eq!(identity.app_id, PROVIDER_APP);
+
+        let deposit_identity = SandboxServiceIdentity {
+            provider: DEPOSIT,
+            chain_id: 1,
+            registry_address: Address::ZERO,
+            app_id: "deposit-app".into(),
+            registered_at: 1,
+            expires_at: i64::MAX,
+        };
+        let r = routed(Deposit::up().with_identity(deposit_identity.clone()), None);
+        let identity = r
+            .ways
+            .authenticated_service_identity("deposit-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(identity.provider, DEPOSIT);
+    }
+
+    fn router_cfg(broker: Option<crate::config::SandboxBroker>) -> crate::Config {
+        crate::Config {
+            chain_rpc: "http://rpc.test".into(),
+            chain_id: 1,
+            agentic_id_addr: "0x00000000000000000000000000000000000000a9"
+                .parse()
+                .unwrap(),
+            canonical_addr: Address::ZERO,
+            tapp_registry_addr: Address::ZERO,
+            storage_indexer: "http://indexer.test".into(),
+            sandbox_endpoint: "http://localhost:0".into(),
+            mock_sandbox: true,
+            attestor_public_url: "https://attestor.test".into(),
+            db_url: String::new(),
+            bind: "0.0.0.0:0".into(),
+            job_retention_seconds: 3600,
+            mock_tee: true,
+            mock_app_private_key: None,
+            mock_app_eth_address: None,
+            mock_kms: true,
+            mock_app_secret: None,
+            mock_storage: true,
+            tapp_ip: "127.0.0.1".into(),
+            tapp_port: 0,
+            app_id: None,
+            kms_app_id: None,
+            sandbox_app_id: None,
+            sandbox_provider_addr: Some(DEPOSIT),
+            sandbox_serving_addr: None,
+            sandbox_broker: broker,
+            reputation_registry_addr: None,
+            verified_feedback_addr: None,
+            feedback_batcher_addr: None,
+            clone_gate_addr: None,
+            standard_clone_authorizer_addr: None,
+            tee_data_verifier_addr: None,
+            console_enabled: false,
+            console_origins: vec![],
+            secret_env_enabled: false,
+            cli_latest: String::new(),
+            cli_notes: String::new(),
+            releases_file: String::new(),
+            sandbox_snapshot: "hashed-snapshot".into(),
+            sandbox_public_ports: vec![8080],
+            frameworks: vec![],
+            tapp_socket: None,
+            chain_priority_fee_gwei: 2,
+            chain_max_fee_gwei: 10,
+            indexer_start_block: None,
+            oss_key_prefix: "test".into(),
+            sandbox_proxy_addr: "h.local:80".into(),
+            agent_serve_port: 8080,
+            agent_serve_path: "/hello".into(),
+            agent_dashboard_port: 8080,
+            agent_dashboard_path: "/dashboard".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_router_is_built_the_same_way_with_and_without_a_broker() {
+        let broker = crate::config::SandboxBroker {
+            app_id: BROKER_APP.into(),
+            url: "https://broker.test".into(),
+            image_hashes: std::collections::BTreeMap::from([(
+                "hashed-snapshot".to_string(),
+                format!("sha256:{}", "a".repeat(64)),
+            )]),
+        };
+        let ways = build_router(
+            &router_cfg(Some(broker)),
+            Deposit::up(),
+            Arc::new(crate::crypto::RealCrypto::new_for_test([0; 32])),
+            None,
+            Some(account_way(MockBroker::new(), MockProviders::new())),
+            crate::broker::in_memory_placements(),
+            InMemorySpentEnvelopes::new(),
+            InMemoryCreateNotes::new(),
+        );
+        assert!(ways.account().is_some());
+        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let placed = ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap();
+        assert_eq!(placed.id, "placed-1");
+        assert_eq!(
+            ways.placement("placed-1").await.unwrap().unwrap().payer,
+            owner()
+        );
+
+        let ways = build_router(
+            &router_cfg(None),
+            Deposit::up(),
+            Arc::new(crate::crypto::RealCrypto::new_for_test([0; 32])),
+            None,
+            None,
+            crate::broker::in_memory_placements(),
+            InMemorySpentEnvelopes::new(),
+            InMemoryCreateNotes::new(),
+        );
+        assert!(ways.account().is_none());
+        let envelope = create_envelope_for(None, "n");
+        let placed = ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap();
+        assert_eq!(placed.id, "deposit-1");
+    }
+
+    #[tokio::test]
+    async fn an_account_lifecycle_leaves_no_order_without_a_placement() {
+        let r = world();
+        let no_orphan_orders = |placed: &Routed| {
+            let orders: Vec<String> = placed
+                .broker
+                .orders
+                .lock()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            for id in orders {
+                let placed = placed as &Routed;
+                let row = placed.placements.get(&id);
+                let row = futures::executor::block_on(row).unwrap();
+                assert!(row.is_some(), "the order {id} has no placement");
+            }
+        };
+        let envelope = fresh_create_envelope();
+        r.ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap();
+        no_orphan_orders(&r);
+
+        let stop = call_envelope("stop", "placed-1", "n-stop");
+        r.ways.stop(SealId::repeat_byte(1), &stop).await.unwrap();
+        no_orphan_orders(&r);
+
+        let start = call_envelope("start", "placed-1", "n-start");
+        r.ways.start(SealId::repeat_byte(1), &start).await.unwrap();
+        no_orphan_orders(&r);
+
+        let reset_stop = call_envelope("stop", "placed-1", "n-reset");
+        r.ways
+            .stop(SealId::repeat_byte(1), &reset_stop)
+            .await
+            .unwrap();
+        r.ways
+            .stop_as_app(SealId::repeat_byte(1), "placed-1")
+            .await
+            .unwrap();
+        let again = fresh_create_envelope();
+        r.ways
+            .create(SealId::repeat_byte(1), &again, None)
+            .await
+            .unwrap();
+        no_orphan_orders(&r);
+
+        r.broker.down.store(true, Ordering::SeqCst);
+        let during_outage = fresh_create_envelope();
+        assert!(r
+            .ways
+            .create(SealId::repeat_byte(2), &during_outage, None)
+            .await
+            .is_err());
+        r.broker.down.store(false, Ordering::SeqCst);
+        no_orphan_orders(&r);
+        let outaged = fresh_create_envelope();
+        r.ways
+            .create(SealId::repeat_byte(2), &outaged, None)
+            .await
+            .unwrap();
+        no_orphan_orders(&r);
+    }
+
+    #[tokio::test]
+    async fn an_app_call_without_a_grant_reads_as_grant_missing() {
+        let r = world();
+        placed(&r, "sb-1").await;
+        r.broker.refuse("start", 403, "no_grant", "start");
+        let error = r
+            .ways
+            .start_as_app(SealId::repeat_byte(1), "sb-1")
+            .await
+            .unwrap_err();
+        let refused = error
+            .downcast_ref::<SandboxError>()
+            .expect("the grant refusal is a sandbox error");
+        assert_eq!(refused.status, Some(403));
+        assert!(
+            refused.message.contains("has not allowed AgentDNA"),
+            "{refused}"
+        );
+        r.ways
+            .stop_as_app(SealId::repeat_byte(1), "sb-1")
+            .await
+            .expect("stopping needs no grant, so it still happens");
+    }
+
+    #[tokio::test]
+    async fn a_tls_statement_goes_to_the_directory_first() {
+        let r = world();
+        r.providers
+            .statements
+            .lock()
+            .unwrap()
+            .insert(PROVIDER_SIGNER, Bytes::from_static(b"directory"));
+        let statement = r
+            .ways
+            .attestor_tls_statement(PROVIDER_SIGNER)
+            .await
+            .unwrap();
+        assert_eq!(statement.as_ref(), b"directory");
+        assert!(
+            r.deposit.calls().is_empty(),
+            "a provider of the directory never waits for the deposit client"
+        );
+
+        let unknown = Address::repeat_byte(0x77);
+        let statement = r.ways.attestor_tls_statement(unknown).await.unwrap();
+        assert_eq!(statement.as_ref(), b"deposit statement");
+        assert_eq!(r.deposit.calls(), vec!["tls"]);
+
+        let r = routed(Deposit::down(), None);
+        r.providers
+            .statements
+            .lock()
+            .unwrap()
+            .insert(PROVIDER_SIGNER, Bytes::from_static(b"directory"));
+        let statement = r
+            .ways
+            .attestor_tls_statement(PROVIDER_SIGNER)
+            .await
+            .unwrap();
+        assert_eq!(
+            statement.as_ref(),
+            b"directory",
+            "the deposit provider being down stops nobody"
+        );
+        let error = r.ways.attestor_tls_statement(unknown).await;
+        assert!(matches!(error, Err(RelayError::Unavailable)), "{error:?}");
+        let deposit_itself = r.ways.attestor_tls_statement(DEPOSIT).await;
+        assert!(deposit_itself.is_err(), "the deposit provider is down");
     }
 }

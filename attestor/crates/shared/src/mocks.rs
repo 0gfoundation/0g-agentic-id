@@ -3603,6 +3603,22 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         }
     }
 
+    async fn confirmed_sandboxes(&self) -> anyhow::Result<Vec<(SealId, String)>> {
+        let rows = self.by_seal.lock().unwrap();
+        Ok(rows
+            .values()
+            .filter_map(|d| {
+                matches!(
+                    d.container_stage,
+                    crate::types::StageStatus::Confirmed { .. }
+                )
+                .then(|| d.sandbox_id.clone())
+                .flatten()
+                .map(|sb| (d.seal_id, sb))
+            })
+            .collect())
+    }
+
     async fn stale_running_candidates(
         &self,
         now: chrono::DateTime<chrono::Utc>,

@@ -2191,6 +2191,25 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         Ok(attempts)
     }
 
+    async fn confirmed_sandboxes(&self) -> anyhow::Result<Vec<(SealId, String)>> {
+        let rows = sqlx::query(
+            "SELECT seal_id, sandbox_id FROM deployments \
+             WHERE container_stage->>'state' = 'confirmed' \
+               AND sandbox_id IS NOT NULL AND sandbox_id <> ''",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let bytes: &[u8] = row.try_get("seal_id")?;
+            out.push((
+                B256::from_slice(bytes),
+                row.try_get::<String, _>("sandbox_id")?,
+            ));
+        }
+        Ok(out)
+    }
+
     async fn stale_running_candidates(
         &self,
         now: DateTime<Utc>,

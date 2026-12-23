@@ -294,6 +294,12 @@ fn world() -> World {
         credentials: attestor_shared::credentials_repo::in_memory(),
         delegations: attestor_shared::auth::delegation_store::in_memory(),
         runtime_creates: attestor_shared::runtime_creates::in_memory(),
+        placements: attestor_shared::broker::in_memory_placements(),
+        ways: std::sync::Arc::new(attestor_shared::sandbox_ways::SandboxWays::deposit_only(
+            hooked.clone(),
+        )),
+        notes: attestor_shared::placements::InMemoryCreateNotes::new(),
+        placement_queries: attestor_shared::placements::PlacementsMirror::new(),
     };
     World {
         ctx,
@@ -371,9 +377,11 @@ async fn all_passes(w: &World, now: DateTime<Utc>) {
     let mut reports = sweep::ReportPath::unpinned();
     sweep::reconcile_stale_runners(
         w.repo.as_ref(),
+        w.ctx.placements.as_ref(),
         w.ctx.sandbox.as_ref(),
         w.events.as_ref(),
         &mut reports,
+        &mut sweep::AccountReportPaths::new(None),
         |_sb: String| async { false },
         now,
     )

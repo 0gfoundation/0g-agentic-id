@@ -705,6 +705,37 @@ fn apply_boot_ticket(env: &mut serde_json::Map<String, serde_json::Value>, ticke
     }
 }
 
+/// The parts of a create body that both ways share, from the seller's own
+/// payload: the seal id as sandbox's protocol slot, the public-port
+/// allowlist, the environment this attestor hands containers (with the
+/// owner's allow-list enforced) and the boot ticket. The account way adds
+/// its own fields on top of this.
+pub fn shared_create_body(
+    payload: &serde_json::Value,
+    seal_id: SealId,
+    public_ports: &[u16],
+    attestor_public_url: &str,
+    extra_env: &[(String, String)],
+    boot_ticket: Option<&str>,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let mut body = payload.clone();
+    let obj = body.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!("sandbox create: canonical.payload must be a JSON object")
+    })?;
+    obj.insert(
+        "seal_id".into(),
+        serde_json::Value::String(hex::encode(seal_id.as_slice())),
+    );
+    apply_public_ports(obj, public_ports);
+    apply_attestor_env(obj, attestor_public_url, extra_env)?;
+    let env_obj = obj
+        .get_mut("env")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("apply_attestor_env validated env");
+    apply_boot_ticket(env_obj, boot_ticket);
+    Ok(obj.clone())
+}
+
 impl HttpSandbox {
     fn admin_wallet_headers(
         signer: &AdminSigner,
@@ -843,29 +874,14 @@ impl SandboxClient for HttpSandbox {
         let canonical: CanonicalSignedMessage = parse_signed_object(&msg_bytes)
             .map_err(|e| anyhow::anyhow!("sandbox create: parse canonical JSON: {e}"))?;
 
-        let seal_hex = hex::encode(seal_id.as_slice());
-
-        let mut body = canonical.payload.clone();
-        let obj = body.as_object_mut().ok_or_else(|| {
-            anyhow::anyhow!("sandbox create: canonical.payload must be a JSON object")
-        })?;
-
-        obj.insert("seal_id".into(), serde_json::Value::String(seal_hex));
-
-        // Optional public-port allowlist. When configured
-        // (ATTESTOR_SANDBOX_PUBLIC_PORTS), inject it like seal_id so only the
-        // agent-serving port(s) stay publicly reachable — SSH/toolbox/any
-        // stray port falls back to Daytona auth. Skipped when the signed
-        // payload already carries its own `publicPorts` (an explicit deployer
-        // choice wins) or when unconfigured (empty → field omitted →
-        // all-ports-public, safe against providers still on stock Daytona).
-        apply_public_ports(obj, &self.public_ports);
-
-        apply_attestor_env(obj, &self.attestor_public_url, &self.extra_env)?;
-        let env_obj = obj
-            .get_mut("env")
-            .and_then(serde_json::Value::as_object_mut)
-            .expect("apply_attestor_env validated env");
+        let body = shared_create_body(
+            &canonical.payload,
+            seal_id,
+            &self.public_ports,
+            &self.attestor_public_url,
+            &self.extra_env,
+            boot_ticket,
+        )?;
         // Never start a container this attestor could no longer provision.
         if let Some(identity) = &self.attestor_identity {
             identity.snapshot().await?;
@@ -873,7 +889,6 @@ impl SandboxClient for HttpSandbox {
         // The self-check can block; acquire the sandbox lease afterwards.
         let connection = self.connection().await?;
         self.check_provider(&canonical, &connection)?;
-        apply_boot_ticket(env_obj, boot_ticket);
 
         let sig_hex = format!("0x{}", hex::encode(envelope.wallet_signature.as_ref()));
         let addr_hex = format!("{:#x}", envelope.wallet_address);

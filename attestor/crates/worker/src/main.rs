@@ -4,7 +4,9 @@
 #[cfg(test)]
 mod failed_deploy_tests;
 mod jobs;
+#[cfg(test)]
 mod lineage;
+mod lost_creates;
 mod provision_deadline;
 mod sweep;
 
@@ -51,20 +53,7 @@ fn validator_env(addr: Option<alloy::primitives::Address>) -> String {
 /// boundary as ATTESTOR_URL. Every key is always present (extra_env overrides
 /// the payload env, so an absent key would let a payload value through).
 fn container_extra_env(cfg: &Config) -> Vec<(String, String)> {
-    vec![
-        ("CHAIN_RPC_URL".into(), cfg.chain_rpc.clone()),
-        ("INDEXER_URL".into(), cfg.storage_indexer.clone()),
-        (
-            "AGENTIC_ID_ADDR".into(),
-            format!("{:#x}", cfg.agentic_id_addr),
-        ),
-        // ServeProof validator (VerifiedFeedbackRegistry proxy):
-        // sealed signs keccak256(0x19 ‖ 0x00 ‖ validator ‖ proofHash).
-        (
-            "VERIFIED_FEEDBACK_ADDR".into(),
-            validator_env(cfg.verified_feedback_addr),
-        ),
-    ]
+    attestor_shared::sandbox_ways::container_env(cfg)
 }
 
 #[tokio::main]
@@ -175,12 +164,57 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
 
+    let placements = attestor_shared::placements::PostgresPlacementRepo::new(pool.clone());
+    let placement_queries: std::sync::Arc<dyn attestor_shared::placements::PlacementsQuery> =
+        placements.clone();
+    let notes: Arc<dyn attestor_shared::placements::CreateNotes> =
+        attestor_shared::placements::PostgresCreateNotes::new(pool.clone());
+    let broker = match attestor_shared::broker_http::connect(
+        &cfg,
+        app_priv,
+        attestor_identity.clone(),
+    ) {
+        Ok(broker) => broker,
+        Err(error) => {
+            tracing::warn!(%error, "the sandbox broker client could not be built; the deposit way works");
+            None
+        }
+    };
+    let ways = attestor_shared::sandbox_ways::build_router(
+        &cfg,
+        sandbox.clone(),
+        crypto.clone(),
+        attestor_identity.clone(),
+        broker,
+        placements.clone(),
+        attestor_shared::sandbox_ways::InMemorySpentEnvelopes::new(),
+        notes.clone(),
+    );
+    let sandbox: Arc<dyn SandboxClient> = ways.clone();
+    if let Some(broker) = cfg.sandbox_broker.as_ref() {
+        match attestor_shared::placements::PlacementsQuery::count_of_other_brokers(
+            &*placement_queries,
+            &broker.app_id,
+        )
+        .await
+        {
+            Ok(0) => {}
+            Ok(count) => tracing::error!(
+                %count,
+                configured = %broker.app_id,
+                "placements name a sandbox broker other than the configured one; those sandboxes are unavailable"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "could not read how many placements name another broker")
+            }
+        }
+    }
     let ctx = Ctx {
         cfg: cfg.clone(),
         crypto,
         chain,
         storage,
-        sandbox,
+        sandbox: sandbox.clone(),
         deployments,
         events,
         oss,
@@ -191,6 +225,10 @@ async fn main() -> anyhow::Result<()> {
         runtime_creates: attestor_shared::runtime_creates::PostgresRuntimeCreateRepo::new(
             pool.clone(),
         ),
+        placements,
+        ways: ways.clone(),
+        notes,
+        placement_queries,
     };
 
     // Lineage backfill for owner-mode clones without a recorded source
@@ -268,8 +306,6 @@ async fn main() -> anyhow::Result<()> {
         let deployments = ctx.deployments.clone();
         let events = ctx.events.clone();
         let sandbox = ctx.sandbox.clone();
-        let sandbox_proxy_addr = cfg.sandbox_proxy_addr.clone();
-        let agent_serve_port = cfg.agent_serve_port;
         let reaper_ctx = ctx.clone();
         // sealed reports through the provider-signed attestor TLS statement;
         // the sweep checks that the provider serves one, as the api relay
@@ -285,6 +321,20 @@ async fn main() -> anyhow::Result<()> {
             ),
             _ => sweep::ReportPath::unpinned(),
         };
+        let mut account_paths =
+            sweep::AccountReportPaths::new(ctx.ways.account().map(|way| way.providers.clone()));
+        let mut lost_recency = lost_creates::Recency::new();
+        let placements = ctx.placements.clone();
+        let lost_creates_ctx = ctx.clone();
+        let lost_creates_start = ctx.clone();
+        tokio::spawn(async move {
+            lost_creates::one_pass(
+                &lost_creates_start,
+                &lost_creates::Recency::new(),
+                chrono::Utc::now().timestamp(),
+            )
+            .await;
+        });
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -335,22 +385,48 @@ async fn main() -> anyhow::Result<()> {
                 .await;
 
                 let healthz_ok = |sb: String| {
-                    let url = attestor_shared::agent_card::build_healthz_url(
-                        &sandbox_proxy_addr,
-                        &sb,
-                        agent_serve_port,
-                    );
-                    async move { attestor_shared::agent_card::agent_is_healthy(&url).await }
+                    let ctx = reaper_ctx.clone();
+                    async move {
+                        let urls = ctx
+                            .placements
+                            .get(&sb)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|placement| placement.preview_urls);
+                        let url = attestor_shared::agent_card::build_healthz_url(
+                            &ctx.cfg.sandbox_proxy_addr,
+                            urls.as_ref(),
+                            &sb,
+                            ctx.cfg.agent_serve_port,
+                        );
+                        attestor_shared::agent_card::agent_is_healthy(&url).await
+                    }
                 };
                 sweep::reconcile_stale_runners(
                     deployments.as_ref(),
+                    placements.as_ref(),
                     sandbox.as_ref(),
                     events.as_ref(),
                     &mut reports,
+                    &mut account_paths,
                     healthz_ok,
                     now,
                 )
                 .await;
+
+                let lost_creates_ctx = lost_creates_ctx.clone();
+                if tokio::time::timeout(
+                    lost_creates::PASS_BUDGET,
+                    lost_creates::one_pass(&lost_creates_ctx, &lost_recency, now.timestamp()),
+                )
+                .await
+                .is_err()
+                {
+                    tracing::warn!(
+                        "the pass of lost creations was cut off by its budget; the payers it did not reach wait for the next minute"
+                    );
+                }
             }
         });
     }
@@ -358,10 +434,24 @@ async fn main() -> anyhow::Result<()> {
     {
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            let (proxy, port) = (ctx.cfg.sandbox_proxy_addr.clone(), ctx.cfg.agent_serve_port);
             let healthz_ok = |sandbox: String| {
-                let url = attestor_shared::agent_card::build_healthz_url(&proxy, &sandbox, port);
-                async move { attestor_shared::agent_card::agent_is_healthy(&url).await }
+                let ctx = ctx.clone();
+                async move {
+                    let urls = ctx
+                        .placements
+                        .get(&sandbox)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|placement| placement.preview_urls);
+                    let url = attestor_shared::agent_card::build_healthz_url(
+                        &ctx.cfg.sandbox_proxy_addr,
+                        urls.as_ref(),
+                        &sandbox,
+                        ctx.cfg.agent_serve_port,
+                    );
+                    attestor_shared::agent_card::agent_is_healthy(&url).await
+                }
             };
             jobs::stop_unjudged_sandboxes(&ctx, healthz_ok).await
         });
