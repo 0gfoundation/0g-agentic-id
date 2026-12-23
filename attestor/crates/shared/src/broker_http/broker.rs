@@ -1,6 +1,4 @@
-use crate::broker::{
-    BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered, PayerAccount, Placed,
-};
+use crate::broker::{BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered, PayerAccount, Placed};
 use crate::identity::{BrokerAuthenticator, BROKER_SILENT};
 use crate::retry::RetryPolicy;
 use crate::sandbox::{created_container_pubkey, AdminSigner, SandboxGrant};
@@ -62,7 +60,6 @@ async fn send_with_retry(
     policy: RetryPolicy,
     mut attempt: impl FnMut() -> futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>,
 ) -> anyhow::Result<reqwest::Response> {
-    let mut last: Option<anyhow::Error> = None;
     for n in 1..=3u32 {
         let result = attempt().await;
         let retry = match &result {
@@ -77,7 +74,6 @@ async fn send_with_retry(
                 Err(error) => Err(error.context(op)),
             };
         }
-        last = result.err();
         tokio::time::sleep(backoff(n)).await;
     }
     unreachable!("the retry loop returns on its last attempt")
@@ -510,7 +506,6 @@ impl HttpBroker {
     }
 }
 
-
 #[cfg(test)]
 mod broker_call_tests {
     use crate::broker::{BrokerApi, BrokerError, BrokerIdentity};
@@ -518,10 +513,10 @@ mod broker_call_tests {
     use crate::broker_http::{BrokerLimits, HttpBroker};
     use crate::identity::{BrokerAuthSettings, BrokerAuthenticator, BrokerGate};
     use crate::sandbox::{sha256_hex, AdminSigner, SandboxGrant};
-    use crate::types::{SandboxEnvelope, SandboxInfo, SealId};
+    use crate::types::{SandboxEnvelope, SealId};
     use alloy::primitives::{Address, Bytes};
     use base64::Engine as _;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     const BROKER_SIGNER: Address = Address::repeat_byte(0xb0);
@@ -684,7 +679,7 @@ mod broker_call_tests {
     #[tokio::test]
     async fn a_create_posts_the_signed_body_to_on_behalf_of_and_parses_the_placed_answer() {
         let seal = SealId::repeat_byte(0xaa);
-        let inner = info_handler(Arc::new(|recorded: &Recorded| {
+        let inner = info_handler(Arc::new(|_: &Recorded| {
             answer(
                 200,
                 placed_with_certificate("placed-1", SealId::repeat_byte(0xaa)),

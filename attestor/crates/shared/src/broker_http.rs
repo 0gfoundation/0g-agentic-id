@@ -6,7 +6,12 @@ mod providers;
 #[cfg(test)]
 pub(crate) mod standin;
 
-pub use providers::{Providers};
+pub use providers::{
+    AppInfoFn, OwnTlsSpki, Providers, ProvidersHooks, ProvidersSettings, ResolveAppFn, ResolvedApp,
+};
+
+#[cfg(test)]
+pub(crate) use providers::{HookLog, ListBroker};
 
 pub use broker::{BrokerLimits, HttpBroker};
 

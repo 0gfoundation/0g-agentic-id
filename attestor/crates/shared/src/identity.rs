@@ -1337,7 +1337,7 @@ pub type ResolvePeerFn = std::sync::Arc<
         + Sync,
 >;
 
-fn broker_client(pins: Vec<String>) -> anyhow::Result<reqwest::Client> {
+pub(crate) fn broker_client(pins: Vec<String>) -> anyhow::Result<reqwest::Client> {
     anyhow::ensure!(!pins.is_empty(), "no attested TLS pins");
     Ok(reqwest::Client::builder()
         .use_preconfigured_tls(crate::pinned_tls::client_config(pins))
@@ -1595,7 +1595,6 @@ mod broker_identity_tests {
     use super::{
         BrokerAuthSettings, BrokerAuthenticator, BrokerGate, NowFn, ResolvePeerFn, ResolvedPeer,
     };
-    use crate::broker::BrokerIdentity;
     use crate::broker_http::standin::{Reaction, Standin};
     use alloy::primitives::Address;
     use futures::future::BoxFuture;
@@ -1640,7 +1639,6 @@ mod broker_identity_tests {
         auth: BrokerAuthenticator,
         resolves: Arc<AtomicUsize>,
         resolved_signer: Arc<Mutex<Address>>,
-        resolved_lease: Arc<Mutex<i64>>,
         info_signer: Arc<Mutex<Address>>,
         server: Standin,
         clock: Arc<AtomicI64>,
@@ -1651,17 +1649,14 @@ mod broker_identity_tests {
             let (clock, now) = movable_clock();
             let resolves = Arc::new(AtomicUsize::new(0));
             let resolved_signer = Arc::new(Mutex::new(resolved_signer));
-            let resolved_lease = Arc::new(Mutex::new(lease));
             let info_signer = Arc::new(Mutex::new(info_signer));
             let resolve: ResolvePeerFn = {
                 let resolves = resolves.clone();
                 let resolved_signer = resolved_signer.clone();
-                let resolved_lease = resolved_lease.clone();
                 let clock = clock.clone();
                 Arc::new(move |_app_id: String| {
                     let resolves = resolves.clone();
                     let signer = *resolved_signer.lock().unwrap();
-                    let lease = *resolved_lease.lock().unwrap();
                     let clock = clock.clone();
                     Box::pin(async move {
                         resolves.fetch_add(1, Ordering::SeqCst);
@@ -1692,7 +1687,6 @@ mod broker_identity_tests {
                 auth,
                 resolves,
                 resolved_signer,
-                resolved_lease,
                 info_signer,
                 server,
                 clock,

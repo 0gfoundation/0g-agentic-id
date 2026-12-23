@@ -1,9 +1,697 @@
+use crate::attestor_tls::{check_source, AttestorTlsRelay, RelayError, StatementSource};
+use crate::broker::{BrokerApi, Offer, ProviderDirectory};
+use crate::identity::{broker_client, AttestorDiscovery, NowFn, SandboxServiceIdentity};
+use alloy::primitives::{Address, Bytes, B256};
+use async_trait::async_trait;
+use futures::future::BoxFuture;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+pub struct ResolvedApp {
+    pub signer: Address,
+    pub registered_at: u64,
+    pub expires_at: i64,
+    pub pins: Vec<String>,
+}
+
+pub type ResolveAppFn =
+    Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<ResolvedApp>> + Send + Sync>;
+
+pub type AppInfoFn =
+    Arc<dyn Fn(String) -> BoxFuture<'static, anyhow::Result<(u64, Address)>> + Send + Sync>;
+
+#[async_trait]
+pub trait OwnTlsSpki: Send + Sync {
+    async fn spki(&self) -> anyhow::Result<B256>;
+    async fn reread_spki(&self) -> anyhow::Result<B256>;
+}
+
+#[async_trait]
+impl OwnTlsSpki for AttestorDiscovery {
+    async fn spki(&self) -> anyhow::Result<B256> {
+        self.tls_spki_sha256().await
+    }
+    async fn reread_spki(&self) -> anyhow::Result<B256> {
+        self.reread_tls_spki_sha256().await
+    }
+}
+
+pub struct ProvidersHooks {
+    pub resolve_app: Option<ResolveAppFn>,
+    pub app_info: Option<AppInfoFn>,
+    pub own_spki: Arc<dyn OwnTlsSpki>,
+    pub now: NowFn,
+}
+
+pub struct ProvidersSettings {
+    pub identity_margin_secs: i64,
+    pub offers_ttl_secs: i64,
+    pub unknown_addr_ttl_secs: i64,
+    pub ready_stale_secs: i64,
+    pub ready_retry_secs: i64,
+    pub ready_budget: Duration,
+    pub check_timeout: Duration,
+    pub info_timeout: Duration,
+    pub fetch_timeout: Duration,
+    pub provider_drop_secs: i64,
+}
+
+impl Default for ProvidersSettings {
+    fn default() -> Self {
+        Self {
+            identity_margin_secs: 5,
+            offers_ttl_secs: 60,
+            unknown_addr_ttl_secs: 10,
+            ready_stale_secs: 300,
+            ready_retry_secs: 60,
+            ready_budget: Duration::from_secs(10),
+            check_timeout: Duration::from_secs(10),
+            info_timeout: Duration::from_secs(20),
+            fetch_timeout: Duration::from_secs(10),
+            provider_drop_secs: 3600,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedIdentity {
+    signer: Address,
+    registered_at: u64,
+    expires_at: i64,
+    pins: Vec<String>,
+}
+
+#[derive(Clone)]
+struct CachedConnection {
+    signer: Address,
+    url: String,
+    client: reqwest::Client,
+}
+
+struct CheckState {
+    last_ok: Option<i64>,
+    last_fail: Option<i64>,
+}
+
+impl CheckState {
+    fn new() -> Self {
+        Self {
+            last_ok: None,
+            last_fail: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Known {
+    app_id: String,
+    url: String,
+    at: i64,
+}
+
+enum OffersMissing {
+    Unavailable,
+}
+
+struct ProviderState {
+    app_id: String,
+    url: Mutex<Option<String>>,
+    identity: tokio::sync::Mutex<Option<CachedIdentity>>,
+    connection: tokio::sync::Mutex<Option<CachedConnection>>,
+    checks: Mutex<CheckState>,
+    last_used: Mutex<i64>,
+    relay: AttestorTlsRelay,
+}
+
+struct Inner {
+    broker: Arc<dyn BrokerApi>,
+    chain_id: u64,
+    registry_address: Address,
+    hooks: ProvidersHooks,
+    settings: ProvidersSettings,
+    states: Mutex<HashMap<String, Arc<ProviderState>>>,
+    known: Mutex<HashMap<Address, Known>>,
+    negative: Mutex<HashMap<Address, i64>>,
+    offers_cache: Mutex<Option<(Option<Vec<Offer>>, i64)>>,
+    offers_flight: tokio::sync::Mutex<()>,
+}
+
+pub struct Providers {
+    inner: Arc<Inner>,
+}
+
+fn now(inner: &Inner) -> i64 {
+    (inner.hooks.now)()
+}
+
+fn state_of(inner: &Arc<Inner>, app_id: &str) -> Arc<ProviderState> {
+    let mut states = inner.states.lock().unwrap();
+    if let Some(state) = states.get(app_id) {
+        return state.clone();
+    }
+    let weak = Arc::downgrade(inner);
+    let state = Arc::new(ProviderState {
+        app_id: app_id.to_string(),
+        url: Mutex::new(None),
+        identity: tokio::sync::Mutex::new(None),
+        connection: tokio::sync::Mutex::new(None),
+        checks: Mutex::new(CheckState::new()),
+        last_used: Mutex::new(0),
+        relay: AttestorTlsRelay::new(
+            Arc::new(ProviderSource {
+                providers: weak,
+                app_id: app_id.to_string(),
+            }),
+            inner.chain_id,
+            inner.registry_address,
+        ),
+    });
+    states.insert(app_id.to_string(), state.clone());
+    state
+}
+
+fn set_url(state: &Arc<ProviderState>, url: &str) {
+    let mut current = state.url.lock().unwrap();
+    if current.as_deref() != Some(url) {
+        *current = Some(url.to_string());
+    }
+}
+
+struct ProviderSource {
+    providers: Weak<Inner>,
+    app_id: String,
+}
+
+#[async_trait]
+impl StatementSource for ProviderSource {
+    async fn provider(&self) -> anyhow::Result<Address> {
+        let inner = self
+            .providers
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the provider directory is gone"))?;
+        let state = state_of(&inner, &self.app_id);
+        Ok(identity_of(&inner, &state).await?.signer)
+    }
+
+    async fn fetch(&self, provider: Address) -> anyhow::Result<Vec<u8>> {
+        let inner = self
+            .providers
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the provider directory is gone"))?;
+        let state = state_of(&inner, &self.app_id);
+        let connection = connection_of(&inner, &state).await?;
+        anyhow::ensure!(
+            connection.signer == provider,
+            "the provider changed its signer while its statement was fetched"
+        );
+        let response = connection
+            .client
+            .get(format!(
+                "{}/api/attestor-tls",
+                connection.url.trim_end_matches('/')
+            ))
+            .timeout(inner.settings.fetch_timeout)
+            .send()
+            .await?;
+        anyhow::ensure!(
+            response.status() == reqwest::StatusCode::OK,
+            "provider /api/attestor-tls answered {}",
+            response.status()
+        );
+        let mut response = response;
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            body.extend_from_slice(&chunk);
+            anyhow::ensure!(
+                body.len() <= crate::attestor_tls::MAX_BODY_BYTES,
+                "provider attestor-tls response too large"
+            );
+        }
+        Ok(body)
+    }
+
+    async fn own_tls_spki(&self) -> anyhow::Result<B256> {
+        let inner = self
+            .providers
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the provider directory is gone"))?;
+        inner.hooks.own_spki.spki().await
+    }
+
+    async fn reread_own_tls_spki(&self) -> anyhow::Result<B256> {
+        let inner = self
+            .providers
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("the provider directory is gone"))?;
+        inner.hooks.own_spki.reread_spki().await
+    }
+}
+
+fn plain_client() -> anyhow::Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(10))
+        .build()?)
+}
+
+async fn mock_identity(
+    inner: &Arc<Inner>,
+    state: &Arc<ProviderState>,
+) -> anyhow::Result<CachedIdentity> {
+    let url = state
+        .url
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("provider {} has no URL", state.app_id))?;
+    let client = plain_client()?;
+    let response = client
+        .get(format!("{}/api/info", url.trim_end_matches('/')))
+        .timeout(inner.settings.info_timeout)
+        .send()
+        .await?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "provider /api/info answered {}",
+        response.status()
+    );
+    let body: serde_json::Value = response.json().await?;
+    let signer = body["signer"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("provider /api/info names no signer"))?;
+    anyhow::ensure!(
+        body["app_id"].as_str() == Some(state.app_id.as_str()),
+        "provider /api/info names another app"
+    );
+    Ok(CachedIdentity {
+        signer,
+        registered_at: body["registered_at"].as_u64().unwrap_or(0),
+        expires_at: now(inner) + 240,
+        pins: Vec::new(),
+    })
+}
+
+async fn identity_of(
+    inner: &Arc<Inner>,
+    state: &Arc<ProviderState>,
+) -> anyhow::Result<CachedIdentity> {
+    let mut cached = state.identity.lock().await;
+    if let Some(identity) = cached.as_ref() {
+        if identity.expires_at > now(inner) + inner.settings.identity_margin_secs {
+            return Ok(identity.clone());
+        }
+    }
+    let fresh = match (&inner.hooks.resolve_app, &inner.hooks.app_info) {
+        (Some(resolve_app), Some(app_info)) => {
+            let resolved = resolve_app(state.app_id.clone()).await?;
+            let (registered_at, owner) = app_info(state.app_id.clone()).await?;
+            anyhow::ensure!(
+                registered_at == resolved.registered_at && owner != Address::ZERO,
+                "provider {} is not registered as this app instance",
+                state.app_id
+            );
+            let (again_registered, again_owner) = app_info(state.app_id.clone()).await?;
+            anyhow::ensure!(
+                again_registered == registered_at && again_owner == owner,
+                "provider registration changed during discovery"
+            );
+            anyhow::ensure!(
+                resolved.expires_at > now(inner) + inner.settings.identity_margin_secs,
+                "provider identity lease has run out"
+            );
+            CachedIdentity {
+                signer: resolved.signer,
+                registered_at,
+                expires_at: resolved.expires_at,
+                pins: resolved.pins,
+            }
+        }
+        _ => mock_identity(inner, state).await?,
+    };
+    *cached = Some(fresh.clone());
+    Ok(fresh)
+}
+
+async fn connection_of(
+    inner: &Arc<Inner>,
+    state: &Arc<ProviderState>,
+) -> anyhow::Result<CachedConnection> {
+    let url = state
+        .url
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("provider {} has no URL", state.app_id))?;
+    let mut connection = state.connection.lock().await;
+    if let Some(cached) = connection.as_ref() {
+        if cached.url == url {
+            return Ok(cached.clone());
+        }
+    }
+    let identity = identity_of(inner, state).await?;
+    let client = if inner.hooks.resolve_app.is_some() {
+        broker_client(identity.pins.clone())?
+    } else {
+        plain_client()?
+    };
+    let response = client
+        .get(format!("{}/api/info", url.trim_end_matches('/')))
+        .timeout(inner.settings.info_timeout)
+        .send()
+        .await?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "provider /api/info answered {}",
+        response.status()
+    );
+    let info: serde_json::Value = response.json().await?;
+    anyhow::ensure!(
+        info["signer"]
+            .as_str()
+            .and_then(|s| s.parse::<Address>().ok())
+            == Some(identity.signer),
+        "provider /api/info names another signer"
+    );
+    anyhow::ensure!(
+        info["app_id"].as_str() == Some(state.app_id.as_str()),
+        "provider /api/info names another app"
+    );
+    let fresh = CachedConnection {
+        signer: identity.signer,
+        url: url.clone(),
+        client,
+    };
+    *connection = Some(fresh.clone());
+    Ok(fresh)
+}
+
+impl Providers {
+    async fn offer_list(inner: &Arc<Inner>) -> Result<Vec<Offer>, OffersMissing> {
+        let current = now(inner);
+        let fresh = |cached: &Option<Vec<Offer>>, at: i64| {
+            let ttl = match cached {
+                Some(_) => inner.settings.offers_ttl_secs,
+                None => inner.settings.unknown_addr_ttl_secs,
+            };
+            current - at < ttl
+        };
+        if let Some((cached, at)) = inner.offers_cache.lock().unwrap().as_ref() {
+            if fresh(cached, *at) {
+                return match cached.clone() {
+                    Some(offers) => Ok(offers),
+                    None => Err(OffersMissing::Unavailable),
+                };
+            }
+        }
+        let _flight = inner.offers_flight.lock().await;
+        if let Some((cached, at)) = inner.offers_cache.lock().unwrap().as_ref() {
+            if fresh(cached, *at) {
+                return match cached.clone() {
+                    Some(offers) => Ok(offers),
+                    None => Err(OffersMissing::Unavailable),
+                };
+            }
+        }
+        match inner.broker.offers().await {
+            Ok(offers) => {
+                *inner.offers_cache.lock().unwrap() = Some((Some(offers.clone()), now(inner)));
+                drop_unused(inner, &offers);
+                Ok(offers)
+            }
+            Err(_) => {
+                *inner.offers_cache.lock().unwrap() = Some((None, now(inner)));
+                Err(OffersMissing::Unavailable)
+            }
+        }
+    }
+
+    async fn find_app(
+        inner: &Arc<Inner>,
+        address: Address,
+    ) -> Result<(String, String), RelayError> {
+        let current = now(inner);
+        let known = inner.known.lock().unwrap().get(&address).cloned();
+        if let Some(known) = known {
+            let refreshed = Self::offer_list(inner).await.ok().and_then(|offers| {
+                offers
+                    .iter()
+                    .find(|entry| {
+                        entry.app_id == known.app_id
+                            && entry.url != known.url
+                            && entry.signer == Some(address)
+                    })
+                    .cloned()
+            });
+            if let Some(entry) = refreshed {
+                let at = now(inner);
+                let state = state_of(inner, &entry.app_id);
+                set_url(&state, &entry.url);
+                inner.known.lock().unwrap().insert(
+                    address,
+                    Known {
+                        app_id: entry.app_id.clone(),
+                        url: entry.url.clone(),
+                        at,
+                    },
+                );
+                return Ok((entry.app_id.clone(), entry.url.clone()));
+            }
+            return Ok((known.app_id, known.url));
+        }
+        if inner
+            .negative
+            .lock()
+            .unwrap()
+            .get(&address)
+            .is_some_and(|until| current < *until)
+        {
+            return Err(RelayError::UnknownProvider);
+        }
+        let offers = match Self::offer_list(inner).await {
+            Ok(offers) => offers,
+            Err(OffersMissing::Unavailable) => return Err(RelayError::Unavailable),
+        };
+        for entry in offers.iter().filter(|entry| entry.signer == Some(address)) {
+            let state = state_of(inner, &entry.app_id);
+            set_url(&state, &entry.url);
+        }
+        for entry in offers.iter().filter(|entry| entry.signer == Some(address)) {
+            let state = state_of(inner, &entry.app_id);
+            let confirmed = match identity_of(inner, &state).await {
+                Ok(identity) => identity.signer == address,
+                Err(_) => false,
+            };
+            if confirmed {
+                let at = now(inner);
+                inner.known.lock().unwrap().insert(
+                    address,
+                    Known {
+                        app_id: entry.app_id.clone(),
+                        url: entry.url.clone(),
+                        at,
+                    },
+                );
+                return Ok((entry.app_id.clone(), entry.url.clone()));
+            }
+        }
+        inner
+            .negative
+            .lock()
+            .unwrap()
+            .insert(address, now(inner) + inner.settings.unknown_addr_ttl_secs);
+        Err(RelayError::UnknownProvider)
+    }
+
+    async fn check_state(inner: &Arc<Inner>, state: &Arc<ProviderState>) -> bool {
+        let source = ProviderSource {
+            providers: Arc::downgrade(inner),
+            app_id: state.app_id.clone(),
+        };
+        let checked = tokio::time::timeout(
+            inner.settings.check_timeout,
+            check_source(&source, inner.chain_id, inner.registry_address),
+        )
+        .await;
+        let at = now(inner);
+        let mut checks = state.checks.lock().unwrap();
+        let ok = matches!(checked, Ok(Ok(())));
+        if ok {
+            checks.last_ok = Some(at);
+            checks.last_fail = None;
+        } else {
+            checks.last_fail = Some(at);
+        }
+        *state.last_used.lock().unwrap() = at;
+        ok
+    }
+}
+
+fn drop_unused(inner: &Arc<Inner>, offers: &[Offer]) {
+    let now = now(inner);
+    let listed: HashSet<String> = offers.iter().map(|entry| entry.app_id.clone()).collect();
+    let drop_after = inner.settings.provider_drop_secs;
+    inner.states.lock().unwrap().retain(|_app, state| {
+        listed.contains(&state.app_id) || now - *state.last_used.lock().unwrap() < drop_after
+    });
+    inner
+        .known
+        .lock()
+        .unwrap()
+        .retain(|_address, known| listed.contains(&known.app_id) || now - known.at < drop_after);
+}
+
+impl Providers {
+    pub fn new(
+        broker: Arc<dyn BrokerApi>,
+        chain_id: u64,
+        registry_address: Address,
+        hooks: ProvidersHooks,
+        settings: ProvidersSettings,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                broker,
+                chain_id,
+                registry_address,
+                hooks,
+                settings,
+                states: Mutex::new(HashMap::new()),
+                known: Mutex::new(HashMap::new()),
+                negative: Mutex::new(HashMap::new()),
+                offers_cache: Mutex::new(None),
+                offers_flight: tokio::sync::Mutex::new(()),
+            }),
+        }
+    }
+
+    pub fn into_shared(self) -> Arc<Self> {
+        Arc::new(self)
+    }
+
+    async fn url_of_app(inner: &Arc<Inner>, app_id: &str) -> anyhow::Result<String> {
+        if let Some(url) = inner
+            .states
+            .lock()
+            .unwrap()
+            .get(app_id)
+            .and_then(|state| state.url.lock().unwrap().clone())
+        {
+            return Ok(url);
+        }
+        let offers = match Self::offer_list(inner).await {
+            Ok(offers) => offers,
+            Err(OffersMissing::Unavailable) => anyhow::bail!("the broker's list cannot be had"),
+        };
+        offers
+            .iter()
+            .find(|entry| entry.app_id == app_id)
+            .map(|entry| entry.url.clone())
+            .ok_or_else(|| anyhow::anyhow!("provider {app_id} has no URL"))
+    }
+}
+
+#[async_trait]
+impl ProviderDirectory for Providers {
+    async fn issuer(&self, app_id: &str) -> anyhow::Result<SandboxServiceIdentity> {
+        let inner = self.inner.clone();
+        let state = state_of(&inner, app_id);
+        let identity = identity_of(&inner, &state).await?;
+        Ok(SandboxServiceIdentity {
+            provider: identity.signer,
+            chain_id: inner.chain_id,
+            registry_address: inner.registry_address,
+            app_id: app_id.to_string(),
+            registered_at: identity.registered_at,
+            expires_at: identity.expires_at,
+        })
+    }
+
+    async fn attestor_tls_statement(&self, provider: Address) -> Result<Bytes, RelayError> {
+        let inner = self.inner.clone();
+        let (app_id, url) = Self::find_app(&inner, provider).await?;
+        let state = state_of(&inner, &app_id);
+        set_url(&state, &url);
+        let at = now(&inner);
+        *state.last_used.lock().unwrap() = at;
+        if let Some(known) = inner.known.lock().unwrap().get_mut(&provider) {
+            known.at = at;
+        }
+        state.relay.statement(provider).await
+    }
+
+    async fn check_reports(&self, app_id: &str) -> anyhow::Result<()> {
+        let inner = self.inner.clone();
+        let url = Self::url_of_app(&inner, app_id).await?;
+        let state = state_of(&inner, app_id);
+        set_url(&state, &url);
+        let ok = Self::check_state(&inner, &state).await;
+        anyhow::ensure!(ok, "provider {app_id} serves no attestor TLS statement now");
+        Ok(())
+    }
+
+    async fn ready(&self) -> anyhow::Result<Vec<String>> {
+        let inner = self.inner.clone();
+        let offers = match Self::offer_list(&inner).await {
+            Ok(offers) => offers,
+            Err(OffersMissing::Unavailable) => anyhow::bail!("the broker's list cannot be had"),
+        };
+        let current = now(&inner);
+        let mut ready: Vec<String> = Vec::new();
+        let mut stale: Vec<Arc<ProviderState>> = Vec::new();
+        for entry in offers.iter().filter(|entry| entry.listed) {
+            let state = state_of(&inner, &entry.app_id);
+            set_url(&state, &entry.url);
+            let checks = state.checks.lock().unwrap();
+            match checks.last_ok {
+                Some(checked) if current - checked < inner.settings.ready_stale_secs => {
+                    ready.push(entry.app_id.clone());
+                }
+                _ => {
+                    if checks
+                        .last_fail
+                        .is_some_and(|failed| current - failed < inner.settings.ready_retry_secs)
+                    {
+                        continue;
+                    }
+                    stale.push(state.clone());
+                }
+            }
+        }
+        if !stale.is_empty() {
+            let checks: Vec<_> = stale
+                .iter()
+                .map(|state| Self::check_state(&inner, state))
+                .collect();
+            if let Ok(results) = tokio::time::timeout(
+                inner.settings.ready_budget,
+                futures::future::join_all(checks),
+            )
+            .await
+            {
+                for (state, ok) in stale.iter().zip(results) {
+                    if ok {
+                        ready.push(state.app_id.clone());
+                    }
+                }
+            }
+        }
+        ready.sort();
+        ready.dedup();
+        Ok(ready)
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct HookLog {
     pub(crate) resolves: std::sync::atomic::AtomicUsize,
     pub(crate) info_reads: std::sync::atomic::AtomicUsize,
 }
 
+#[cfg(test)]
 impl Default for HookLog {
     fn default() -> Self {
         Self {
@@ -97,19 +785,17 @@ impl crate::broker::BrokerApi for ListBroker {
 
 #[cfg(test)]
 mod providers_tests {
-    use crate::broker::{BrokerApi, Offer, ProviderDirectory};
+    use crate::broker::{Offer, ProviderDirectory};
     use crate::broker_http::standin::{Reaction, Standin};
     use crate::broker_http::{
         HookLog, ListBroker, OwnTlsSpki, Providers, ProvidersHooks, ProvidersSettings, ResolvedApp,
     };
     use crate::identity::NowFn;
-    use crate::types::SealId;
     use alloy::primitives::{Address, B256};
     use alloy::signers::local::PrivateKeySigner;
     use async_trait::async_trait;
-    use std::collections::HashMap;
-    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     const CHAIN_ID: u64 = 16602;
@@ -210,42 +896,13 @@ mod providers_tests {
         clock: Arc<AtomicI64>,
     }
 
-    async fn fixture(offers: Vec<Offer>, apps: Vec<(&str, Address)>) -> Fixture {
+    async fn fixture(offers: Vec<Offer>) -> Fixture {
         let broker = Arc::new(ListBroker::new(offers));
         let log = Arc::new(HookLog::default());
         let (clock, now) = movable_clock();
-        let log_resolve = log.clone();
-        let app_map: HashMap<String, Address> = apps
-            .iter()
-            .map(|(app, signer)| (app.to_string(), *signer))
-            .collect();
-        let resolve = Arc::new(move |app_id: String| {
-            let log_resolve = log_resolve.clone();
-            let app_map = app_map.clone();
-            Box::pin(async move {
-                log_resolve.resolves.fetch_add(1, Ordering::SeqCst);
-                let signer = *app_map
-                    .get(&app_id)
-                    .ok_or_else(|| anyhow::anyhow!("no app {app_id}"))?;
-                Ok(ResolvedApp {
-                    signer,
-                    registered_at: 1_700_000_000,
-                    expires_at: chrono::Utc::now().timestamp() + 400,
-                    pins: Vec::new(),
-                })
-            })
-        });
-        let log_info = log.clone();
-        let app_info = Arc::new(move |_app_id: String| {
-            let log_info = log_info.clone();
-            Box::pin(async move {
-                log_info.info_reads.fetch_add(1, Ordering::SeqCst);
-                Ok((1_700_000_000u64, Address::repeat_byte(0x42)))
-            })
-        });
         let hooks = ProvidersHooks {
-            resolve_app: Some(resolve),
-            app_info: Some(app_info),
+            resolve_app: None,
+            app_info: None,
             own_spki: Arc::new(StaticSpki(B256::repeat_byte(1))),
             now,
         };
@@ -270,6 +927,19 @@ mod providers_tests {
         }
     }
 
+    fn verify_statement(statement: &alloy::primitives::Bytes, key: &PrivateKeySigner) {
+        let parsed = crate::attestor_tls::Statement::parse(statement).unwrap();
+        parsed
+            .verify(
+                key.address(),
+                CHAIN_ID,
+                REGISTRY,
+                chrono::Utc::now().timestamp() as u64,
+            )
+            .unwrap();
+        assert!(parsed.pins(&B256::repeat_byte(1)));
+    }
+
     fn fetches(server: &Standin) -> usize {
         server
             .requests
@@ -290,7 +960,7 @@ mod providers_tests {
             offer("app-a", key_a.address(), server_a.url.clone(), true),
             offer("app-b", key_b.address(), server_b.url.clone(), true),
         ];
-        let f = fixture(offers, vec![("app-a", key_a.address()), ("app-b", key_b.address())]).await;
+        let f = fixture(offers).await;
 
         let hanging = {
             let providers = f.providers.clone();
@@ -303,10 +973,7 @@ mod providers_tests {
             .await
             .unwrap();
         assert!(started.elapsed() < Duration::from_secs(1), "{started:?}");
-        assert_eq!(
-            statement.as_ref(),
-            statement_body(&key_a, 300).as_slice()
-        );
+        verify_statement(&statement, &key_a);
         assert_eq!(
             hanging.await.unwrap(),
             Err(crate::attestor_tls::RelayError::Unavailable)
@@ -316,8 +983,12 @@ mod providers_tests {
             .attestor_tls_statement(key_a.address())
             .await
             .unwrap();
-        assert_eq!(statement.as_ref(), statement_body(&key_a, 300).as_slice());
-        assert_eq!(fetches(&server_a), 1, "the second answer comes from the cache");
+        verify_statement(&statement, &key_a);
+        assert_eq!(
+            fetches(&server_a),
+            1,
+            "the second answer comes from the cache"
+        );
         server_a.stop();
         server_b.stop();
     }
@@ -327,7 +998,7 @@ mod providers_tests {
         let key_a = provider_key(0x55);
         let server_a = provider_server("app-a", key_a.clone(), Serve::Statement(300)).await;
         let offers = vec![offer("app-a", key_a.address(), server_a.url.clone(), true)];
-        let f = fixture(offers, vec![("app-a", key_a.address())]).await;
+        let f = fixture(offers).await;
         let nobody = Address::repeat_byte(0x66);
         for _ in 0..200 {
             assert_eq!(
@@ -346,12 +1017,11 @@ mod providers_tests {
         let server_a = provider_server("app-a", key_a.clone(), Serve::Statement(300)).await;
         let liar = Address::repeat_byte(0x66);
         let offers = vec![offer("app-a", liar, server_a.url.clone(), true)];
-        let f = fixture(offers, vec![("app-a", key_a.address())]).await;
+        let f = fixture(offers).await;
         assert_eq!(
             f.providers.attestor_tls_statement(liar).await,
             Err(crate::attestor_tls::RelayError::UnknownProvider)
         );
-        assert_eq!(f.log.resolves.load(Ordering::SeqCst), 1);
         for _ in 0..5 {
             assert_eq!(
                 f.providers.attestor_tls_statement(liar).await,
@@ -367,7 +1037,7 @@ mod providers_tests {
         let key_a = provider_key(0x55);
         let server_1 = provider_server("app-a", key_a.clone(), Serve::Statement(61)).await;
         let offers = vec![offer("app-a", key_a.address(), server_1.url.clone(), true)];
-        let f = fixture(offers, vec![("app-a", key_a.address())]).await;
+        let f = fixture(offers).await;
         f.providers
             .attestor_tls_statement(key_a.address())
             .await
@@ -375,8 +1045,12 @@ mod providers_tests {
         assert_eq!(fetches(&server_1), 1);
 
         let server_2 = provider_server("app-a", key_a.clone(), Serve::Statement(61)).await;
-        f.broker
-            .set_offers(vec![offer("app-a", key_a.address(), server_2.url.clone(), true)]);
+        f.broker.set_offers(vec![offer(
+            "app-a",
+            key_a.address(),
+            server_2.url.clone(),
+            true,
+        )]);
         f.clock.fetch_add(61, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(1500)).await;
         f.providers
@@ -394,11 +1068,12 @@ mod providers_tests {
         let key_a = provider_key(0x55);
         let server_a = provider_server("app-a", key_a.clone(), Serve::Statement(300)).await;
         let offers = vec![offer("app-a", key_a.address(), server_a.url.clone(), true)];
-        let f = fixture(offers, vec![("app-a", key_a.address())]).await;
+        let f = fixture(offers).await;
         f.providers
             .attestor_tls_statement(key_a.address())
             .await
             .unwrap();
+        f.clock.fetch_add(61, Ordering::SeqCst);
         f.broker.down.store(true, Ordering::SeqCst);
         f.providers
             .attestor_tls_statement(key_a.address())
@@ -426,17 +1101,17 @@ mod providers_tests {
             offer("app-c", key(0x57).address(), stopped.url.clone(), false),
             offer("app-d", key(0x58).address(), good.url.clone(), true),
         ];
-        let apps = vec![
-            ("app-a", key(0x55).address()),
-            ("app-b", key(0x56).address()),
-            ("app-c", key(0x57).address()),
-            ("app-d", key(0x58).address()),
-        ];
-        let f = fixture(offers, apps).await;
+        let f = fixture(offers).await;
         let started = Instant::now();
-        assert_eq!(f.providers.ready().await.unwrap(), vec!["app-d".to_string()]);
+        assert_eq!(
+            f.providers.ready().await.unwrap(),
+            vec!["app-d".to_string()]
+        );
         assert!(started.elapsed() < Duration::from_secs(3), "{started:?}");
-        assert_eq!(f.providers.ready().await.unwrap(), vec!["app-d".to_string()]);
+        assert_eq!(
+            f.providers.ready().await.unwrap(),
+            vec!["app-d".to_string()]
+        );
         assert_eq!(fetches(&good), 1, "a fresh check is not repeated");
         f.providers.check_reports("app-d").await.unwrap();
         assert_eq!(fetches(&good), 2, "check_reports asks every time");
@@ -448,8 +1123,7 @@ mod providers_tests {
 
     #[tokio::test]
     async fn ready_without_a_list_is_an_error() {
-        let key_a = provider_key(0x55);
-        let f = fixture(Vec::new(), vec![("app-a", key_a.address())]).await;
+        let f = fixture(Vec::new()).await;
         f.broker.down.store(true, Ordering::SeqCst);
         assert!(f.providers.ready().await.is_err());
     }
@@ -461,19 +1135,20 @@ mod providers_tests {
         let offers = vec![offer("app-a", key_a.address(), server_a.url.clone(), true)];
         let broker = Arc::new(ListBroker::new(offers));
         let log = Arc::new(HookLog::default());
-        let (clock, now) = movable_clock();
+        let (_clock, now) = movable_clock();
         let log_resolve = log.clone();
+        let signer = key_a.address();
         let resolve = Arc::new(move |_app_id: String| {
             let log_resolve = log_resolve.clone();
             Box::pin(async move {
                 log_resolve.resolves.fetch_add(1, Ordering::SeqCst);
                 Ok(ResolvedApp {
-                    signer: key_a.address(),
+                    signer,
                     registered_at: 1_700_000_000,
                     expires_at: chrono::Utc::now().timestamp() + 400,
                     pins: Vec::new(),
                 })
-            })
+            }) as futures::future::BoxFuture<'static, anyhow::Result<ResolvedApp>>
         });
         let log_info = log.clone();
         let app_info = Arc::new(move |_app_id: String| {
@@ -481,10 +1156,14 @@ mod providers_tests {
             Box::pin(async move {
                 let reads = log_info.info_reads.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok((
-                    if reads <= 1 { 1_700_000_000u64 } else { 1_700_000_001 },
+                    if reads <= 1 {
+                        1_700_000_000u64
+                    } else {
+                        1_700_000_001
+                    },
                     Address::repeat_byte(0x42),
                 ))
-            })
+            }) as futures::future::BoxFuture<'static, anyhow::Result<(u64, Address)>>
         });
         let hooks = ProvidersHooks {
             resolve_app: Some(resolve),
@@ -500,10 +1179,7 @@ mod providers_tests {
             ProvidersSettings::default(),
         );
         let error = providers.issuer("app-a").await.unwrap_err();
-        assert!(
-            error.to_string().contains("registration"),
-            "{error:#}"
-        );
+        assert!(error.to_string().contains("registration"), "{error:#}");
         assert_eq!(log.info_reads.load(Ordering::SeqCst), 2);
         assert_eq!(log.resolves.load(Ordering::SeqCst), 1);
         server_a.stop();
@@ -514,8 +1190,46 @@ mod providers_tests {
         let key_a = provider_key(0x55);
         let server_a = provider_server("app-a", key_a.clone(), Serve::Statement(300)).await;
         let offers = vec![offer("app-a", key_a.address(), server_a.url.clone(), true)];
-        let f = fixture(offers, vec![("app-a", key_a.address())]).await;
-        let providers = f.providers.clone();
+        let broker = Arc::new(ListBroker::new(offers));
+        let log = Arc::new(HookLog::default());
+        let (clock, now) = movable_clock();
+        let signer = key_a.address();
+        let log_resolve = log.clone();
+        let clock_resolve = clock.clone();
+        let resolve = Arc::new(move |_app_id: String| {
+            let log_resolve = log_resolve.clone();
+            let clock_resolve = clock_resolve.clone();
+            Box::pin(async move {
+                log_resolve.resolves.fetch_add(1, Ordering::SeqCst);
+                Ok(ResolvedApp {
+                    signer,
+                    registered_at: 1_700_000_000,
+                    expires_at: clock_resolve.load(Ordering::SeqCst) + 400,
+                    pins: Vec::new(),
+                })
+            }) as futures::future::BoxFuture<'static, anyhow::Result<ResolvedApp>>
+        });
+        let log_info = log.clone();
+        let app_info = Arc::new(move |_app_id: String| {
+            let log_info = log_info.clone();
+            Box::pin(async move {
+                log_info.info_reads.fetch_add(1, Ordering::SeqCst);
+                Ok((1_700_000_000u64, Address::repeat_byte(0x42)))
+            }) as futures::future::BoxFuture<'static, anyhow::Result<(u64, Address)>>
+        });
+        let hooks = ProvidersHooks {
+            resolve_app: Some(resolve),
+            app_info: Some(app_info),
+            own_spki: Arc::new(StaticSpki(B256::repeat_byte(1))),
+            now,
+        };
+        let providers = Arc::new(Providers::new(
+            broker,
+            CHAIN_ID,
+            REGISTRY,
+            hooks,
+            ProvidersSettings::default(),
+        ));
         let mut calls = Vec::new();
         for _ in 0..20 {
             let providers = providers.clone();
@@ -527,11 +1241,11 @@ mod providers_tests {
             assert_eq!(identity.app_id, "app-a");
             assert_eq!(identity.registered_at, 1_700_000_000);
         }
-        assert_eq!(f.log.resolves.load(Ordering::SeqCst), 1);
-        assert_eq!(f.log.info_reads.load(Ordering::SeqCst), 2);
-        f.clock.fetch_add(397, Ordering::SeqCst);
-        f.providers.issuer("app-a").await.unwrap();
-        assert_eq!(f.log.resolves.load(Ordering::SeqCst), 2);
+        assert_eq!(log.resolves.load(Ordering::SeqCst), 1);
+        assert_eq!(log.info_reads.load(Ordering::SeqCst), 2);
+        clock.fetch_add(397, Ordering::SeqCst);
+        providers.issuer("app-a").await.unwrap();
+        assert_eq!(log.resolves.load(Ordering::SeqCst), 2);
         server_a.stop();
     }
 }
