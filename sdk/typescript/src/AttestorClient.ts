@@ -464,6 +464,15 @@ export class AttestorClient {
       .catch(() => { this.cfgPromise = undefined; return {}; });
     return this.cfgPromise;
   }
+  /** The same cached /config read, refusing instead of degrading: a caller
+   *  deciding how a sandbox is paid for must never guess past an answer it
+   *  could not have. An empty {} is "unreadable", the same rule
+   *  {@link getProviderRegistry} applies. */
+  async readableAttestorConfig(): Promise<AttestorPublicConfig> {
+    const cfg = await this.attestorConfig();
+    if (!cfg || Object.keys(cfg).length === 0) throw new Error('GET /config could not be read');
+    return cfg;
+  }
   private async resolveProviderAddr(): Promise<string> {
     return (await this.attestorConfig()).sandbox_provider_addr ?? '';
   }

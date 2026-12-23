@@ -3093,11 +3093,21 @@ async function offeredFrameworks(attestorUrl: string): Promise<string[]> {
 /** /config's sandbox_proxy_addr, fetched once per attestor (used to construct
  *  container URLs — the detail endpoint has no url field). */
 const proxyAddrCache = new Map<string, Promise<string | undefined>>();
-function brokerCacheOf(attestorUrl: string): Promise<{ app_id: string; url: string; signer: string | null } | null> {
-  return fetch(`${attestorUrl}/config`)
-    .then((r) => r.json())
-    .then((c) => (c as { sandbox_broker?: { app_id: string; url: string; signer: string | null } | null }).sandbox_broker ?? null)
-    .catch(() => null);
+/** Whether this attestor's /config names a sandbox broker. One reader: ag's
+ *  own cached /config (a 10 s limit), the same answer every caller in this
+ *  client gets — never a second fetch of its own that can fail alone. An
+ *  /config that cannot be read is refused, never read as "no broker":
+ *  who pays is never guessed. */
+async function brokerOf(ag: AgenticID): Promise<{ app_id: string; url: string; signer: string | null } | null> {
+  let cfg: Awaited<ReturnType<AgenticID['attestorConfig']>>;
+  try {
+    cfg = await ag.attestorConfig();
+  } catch (e) {
+    throw new CliError('UNKNOWN', "the attestor's /config could not be read — cannot tell how a sandbox is paid for here; try again", {
+      details: { cause: e instanceof Error ? e.message : String(e) },
+    });
+  }
+  return cfg.sandbox_broker ?? null;
 }
 
 function proxyAddrOf(attestorUrl: string): Promise<string | undefined> {
@@ -4227,6 +4237,32 @@ async function myRow(ag: AgenticID, refInput: string): Promise<{ sealId: `0x${st
   return { sealId: row.sealId, agentId: minted ? String(row.agentId) : sealPrefixOf(row.sealId), minted, phase: row.phase ?? 'unknown', sandboxId: (row as { sandboxId?: string | null }).sandboxId ?? undefined, framework: (row as { framework?: string | null }).framework ?? null, payFrom: (row as { payFrom?: '0g-account' | 'deposit' | null }).payFrom ?? null };
 }
 
+/** The row a start or reset of an existing sandbox decides who pays from.
+ *  A row that cannot be read is an error that says so — never a silently
+ *  assumed deposit. */
+async function payWayRowOf(ag: AgenticID, sealId: `0x${string}`): Promise<{ sealId: `0x${string}`; sandboxId: string | null; payFrom: '0g-account' | 'deposit' | null }> {
+  try {
+    return await ag.agent.deployment(sealId);
+  } catch (e) {
+    throw new CliError('UNKNOWN', "the agent's /deployment row could not be read — cannot tell how its sandbox is paid for; try again", {
+      details: { cause: e instanceof Error ? e.message : String(e) },
+    });
+  }
+}
+
+/** The listing rows a lifecycle command decides from: unreadable ones are an
+ *  error that says so, never "not found" or a guessed deposit. */
+async function myRowForLifecycle(ag: AgenticID, refInput: string) {
+  try {
+    return await myRow(ag, refInput);
+  } catch (e) {
+    if (e instanceof CliError) throw e;
+    throw new CliError('UNKNOWN', 'your agent rows could not be read — cannot tell how its sandbox is paid for; try again', {
+      details: { cause: e instanceof Error ? e.message : String(e) },
+    });
+  }
+}
+
 /** `0x` + the first 10 hex of a sealId: an unminted agent's handle. */
 function sealPrefixOf(sealId: string): string {
   return `0x${sealId.slice(2, 12)}`;
@@ -4858,7 +4894,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         if (args.length > 2) { say('usage: account [allow <days> | revoke]\n'); continue; }
         const ag = await withWallet(ctx);
         const attestorUrl = requireAttestorUrl(ctx.env);
-        if (!(await brokerCacheOf(attestorUrl))) { say('this attestor takes no 0G account\n'); continue; }
+        if (!(await brokerOf(ag))) { say('this attestor takes no 0G account\n'); continue; }
         const sub = args[0] ?? '';
         if (sub === '') {
           const st = await ag.sandboxGrant.status(undefined, { payFrom: '0g-account' });
@@ -5137,7 +5173,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         if (!args[0]) { say(`usage: ${cmd} <agentId|sealId>${cmd === 'stop' ? '' : ' [pay=0g-account|deposit]'}\n`); continue; }
         const ag = await withWallet(ctx);
         const attestorUrl = requireAttestorUrl(ctx.env);
-        const row = await myRow(ag, args[0]);
+        const row = await myRowForLifecycle(ag, args[0]);
         // Still deploying (minted or not): the deploy brings it up itself;
         // start/reset would act on a container that is not there yet.
         if (row.phase === 'deploying' && cmd !== 'stop') {
@@ -5173,7 +5209,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         // is converted at the boot this reset starts.
         // LEGACY(framework-migration): the retired-framework note.
         say(retiredFrameworkNote(row.framework, await offeredFrameworks(attestorUrl)));
-        const way = await resetPayFrom({ ag, ask, attestorUrl, given: parsePayArg(args[1]), row });
+        const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row });
         if (!way) { say('reset cancelled\n'); continue; }
         const plan = await resetInferencePlan(ag, row.sealId, await readDeploymentFacts(attestorUrl, row.sealId));
         const provider = plan.provider;
@@ -5201,11 +5237,18 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         // `reset <id>` to bring the agent up.
         if (!args[0]) { say('usage: retry <agentId|sealId> [pay=0g-account|deposit]\n'); continue; }
         const ag = await withWallet(ctx);
-        const row = await findAgentRow(ag, args[0]);
+        let row: Awaited<ReturnType<typeof findAgentRow>>;
+        try {
+          row = await findAgentRow(ag, args[0]);
+        } catch (e) {
+          throw new CliError('UNKNOWN', 'your agent rows could not be read — cannot tell how its sandbox is paid for; try again', {
+            details: { cause: e instanceof Error ? e.message : String(e) },
+          });
+        }
         if (!row) throw agentNotFound(args[0]);
         const label = row.agentId != null ? String(row.agentId) : sealPrefixOf(row.sealId);
         if (row.phase !== 'failed') { say(`agent ${label} is ${row.phase} — retry only applies to a deploy that failed\n`); continue; }
-        const way = await resetPayFrom({ ag, ask, attestorUrl: requireAttestorUrl(ctx.env), given: parsePayArg(args[1]), row: { sandboxId: row.sandboxId ?? undefined, payFrom: row.payFrom } });
+        const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row: { sandboxId: row.sandboxId ?? undefined, payFrom: row.payFrom } });
         if (!way) { say('retry cancelled — no seller chosen\n'); continue; }
         if (way === '0g-account' && !(await ensureAccountPermission({ ag, ask, say }))) { say('retry cancelled\n'); continue; }
         say(`retrying agent ${label}: running its failed steps again (Esc does not stop this; it can take a minute)…\n`);
@@ -6325,8 +6368,8 @@ async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<strin
   return true;
 }
 
-async function deployPayFrom(attestorUrl: string, ask: (q: string) => Promise<string>): Promise<'0g-account' | 'deposit' | null> {
-  if (!(await brokerCacheOf(attestorUrl))) return 'deposit' as never;
+async function deployPayFrom(ag: AgenticID, ask: (q: string) => Promise<string>): Promise<'0g-account' | 'deposit' | null> {
+  if (!(await brokerOf(ag))) return 'deposit';
   const picked = await pickPayFrom({ ask, say }, 'the wallet', loadConfig().payFrom ?? null, '0G account');
   if (picked) saveConfig({ payFrom: picked });
   return picked;
@@ -6335,13 +6378,12 @@ async function deployPayFrom(attestorUrl: string, ask: (q: string) => Promise<st
 async function resetPayFrom(o: {
   ag: AgenticID;
   ask: (q: string) => Promise<string>;
-  attestorUrl: string;
   given: '0g-account' | 'deposit' | null;
   row: { sandboxId?: string; payFrom?: '0g-account' | 'deposit' | null };
 }): Promise<'0g-account' | 'deposit' | null> {
   if (o.given) { saveConfig({ payFrom: o.given }); return o.given; }
   if (o.row.sandboxId) return o.row.payFrom ?? 'deposit';
-  if (!(await brokerCacheOf(o.attestorUrl))) return 'deposit';
+  if (!(await brokerOf(o.ag))) return 'deposit';
   const picked = await pickPayFrom({ ask: o.ask, say }, 'the wallet', loadConfig().payFrom ?? null, '0G account');
   if (picked) saveConfig({ payFrom: picked });
   return picked;
@@ -6384,7 +6426,7 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   // container is actually provisioned, so skip both in mint-only mode.
   const provision = !(await ask('bring it online now (start a container)? [Y/n]: ')).trim().toLowerCase().startsWith('n');
 
-  const payFrom: '0g-account' | 'deposit' | null = provision ? await deployPayFrom(attestorUrl, ask) : null;
+  const payFrom: '0g-account' | 'deposit' | null = provision ? await deployPayFrom(ag, ask) : null;
   if (provision && !payFrom) throw new CliError('WALLET_REQUIRED', 'deploy cancelled — no way to pay chosen', { remedy: 'once minted, bring it up with `reset <id> pay=0g-account` or leave it on `pay=deposit`' });
   const apiKey = provision ? (await pickModelKey(provider, keyPrompt(ask), { optional: mayGoKeyless(provider) })) ?? undefined : undefined;
   if (provision && !(await ensureOwnerReady(ag, ask, payFrom ?? undefined))) throw new CliError('WALLET_REQUIRED', 'deploy cancelled — prepaid balance too low', { remedy: 'run `deposit`, then `deploy` again' });
@@ -7579,11 +7621,12 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         if (s.phase === 'running') { out('already running\n'); continue; }
         if (s.phase !== 'stopped' || !s.sandboxId) { out(`agent is ${s.phase} — a plain start cannot revive it; use /reset\n`); continue; }
         if (await operatorRuns(s)) continue;
-        const info = await s.ag.agent.deployment(s.sealId).catch(() => null);
-        if (!(await ensureOwnerReady(s.ag, ask, info?.payFrom ?? 'deposit'))) { out('start cancelled\n'); continue; }
+        const info = await payWayRowOf(s.ag, s.sealId);
+        if (!info.payFrom) { out("the agent's /deployment row does not say how its sandbox is paid for; try again\n"); continue; }
+        if (!(await ensureOwnerReady(s.ag, ask, info.payFrom))) { out('start cancelled\n'); continue; }
         out('starting…\n');
         const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
-        await (info?.payFrom === '0g-account' ? s.ag.agent.start(s.sealId, { payFrom: '0g-account' }) : s.ag.agent.start(s.sealId, s.sandboxId));
+        await (info.payFrom === '0g-account' ? s.ag.agent.start(s.sealId, { payFrom: '0g-account' }) : s.ag.agent.start(s.sealId, s.sandboxId));
         const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline);
         if (!r) continue;
         await connectSession(s, r.url);
@@ -7607,7 +7650,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const provider = plan.provider;
         await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId });
         const key = await resetModelKey(s.ag.credentials, s.sealId, provider, keyPrompt(ask));
-        const way = await resetPayFrom({ ag: s.ag, ask, attestorUrl: s.attestorUrl, given: null, row: { sandboxId: s.sandboxId ?? undefined, payFrom: (await s.ag.agent.deployment(s.sealId).catch(() => null))?.payFrom ?? null } });
+        const way = await resetPayFrom({ ag: s.ag, ask, given: null, row: { sandboxId: s.sandboxId ?? undefined, payFrom: (await payWayRowOf(s.ag, s.sealId)).payFrom } });
         if (!way) { out('reset cancelled — no way to pay chosen\n'); continue; }
         if (!(await ensureOwnerReady(s.ag, ask, way))) { out('reset cancelled\n'); continue; }
         await applyResetInference(s.ag, s.sealId, plan, out);
