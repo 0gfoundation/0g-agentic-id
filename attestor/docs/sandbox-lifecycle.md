@@ -23,7 +23,7 @@ All six follow one rule. The first three follow the table below; the last three 
   - for the deadline, the row is still Submitted past its deadline.
 
   The write after the stop carries the same condition.
-- **Only `error` and `build_failed` sandboxes are deleted.**
+- **These paths delete only `error` and `build_failed` sandboxes.** Sandboxes that no row holds any more are deleted by the reaper (under "The other paths").
 
 ## The provider's view
 There is one classifier, `ProviderView::of(state, desired_state)`, used by all three paths.
@@ -46,7 +46,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - The first pass of either the sweep or the deadline that sees it stores `start_seen_at` in the row, using the worker's clock.
 - `start_seen_at` is cleared:
   - when a pass sees Running, StartPending, Draining, Down, Missing or Broken. Unknown keeps it, so an unreachable provider cannot restart the clock;
-  - on every owner start, stop, reset and transfer, including a start that changes nothing;
+  - on every owner start (including one that changes nothing), every owner stop that succeeds, every reset and every transfer. A failed stop, the owner's included, keeps it;
   - on a new deploy;
   - after the stop that ends the limit succeeded and the row was recorded.
 - StartPending has no limit: the provider is working on the start, and the owner can stop it.
@@ -57,7 +57,8 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **"A warning"** means the row's warning field holds the sentence, so the console shows it. A `ContainerWarning` event is published when the sentence changes, not on every pass. A log line alone is not a warning.
 - **"Deadline 5 minutes ahead"** writes only `provision_deadline`, on the condition that the row is still Submitted with the deadline and reason the pass read. It keeps the recorded refusal and `start_seen_at`.
 - **A new boot attempt** (a start, resume, reset, retry, deploy or transfer arming a new deadline) clears the recorded refusal. Nothing else does: not the 5-minute extension, not settling an abandoned stage.
-- **A failed stop keeps every clock.** For StartStuck the mark stays, so the next pass tries again at once. Only a pass that sees Running, StartPending, Draining, Down, Missing or Broken clears it.
+- **A failed stop keeps every clock**, the owner's stop included. For StartStuck the mark stays, so the next pass tries again at once. A pass that sees Running, StartPending, Draining, Down, Missing or Broken clears it, in the sweep and the deadline alike.
+- **Settling an abandoned stage** keeps `provision_timeout_reason`, `start_seen_at` and the refusal. It is not a new boot attempt.
 
 | View | Heartbeat sweep (Confirmed, heartbeat stale) | Provision deadline (Submitted, past the deadline) | Owner's stop (any stage) |
 |---|---|---|---|
@@ -78,6 +79,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
     - Broken: Failed;
     - anything else: the job fails with the call's reason, and the console shows "Couldn't stop".
   - When the conditional write misses because the row changed, the job publishes the row's current state, never `Ok` with nothing.
+- **The deadline runs until the first report.** A start, reset or deploy arms it 5 minutes ahead. An accepted `/provision` moves it to 30 minutes ahead. The first status report clears it.
 - **A start of an existing sandbox** (resume, or start after a stop) arms `provision_timeout_reason = resume_not_started` with its deadline. A new deploy arms it empty. Every write of a deadline sets both values.
 - **A stopped row whose container reports later** is accepted only through an owner start. A Submitted row accepts a container that reports, as today.
 - **A row whose container cannot report** (no `container_pubkey`, a boot from before tickets) is not judged by the heartbeat sweep. The deadline and the owner's stop apply to it as to any row.
@@ -88,7 +90,11 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **A container's `error` report.** sealed sends it when the agent cannot run (bootstrap, harness choice, the supervisor out of retries); a failed data commit is a `warning`, never an `error`. The report starts the sweep's stop: stop, then Stopped "the agent reported an error: <detail>", so a plain start can try again with its data. If the stop fails, the row keeps its stage with the detail as its warning, and the next report or sweep pass tries again.
 - **The public `/probe`** uses `ProviderView::of`. It never stops anything. It records only what the provider reports as not running: Draining or Down give Stopped, Missing gives Failed "the sandbox is gone", Broken gives Failed. Every other view changes nothing.
 - **A refused `/provision`** (401 or 403 for the authorized boot) records the refusal on the row as its warning and keeps the row Submitted. The deadline then decides by the table, and its Failed or Stopped outcome becomes Failed "<the refusal>", because a plain start would be refused again.
-- **A deploy whose identity step fails** deletes or stops the new sandbox first. If that fails, the row stays Submitted with the reason as its warning, and the deadline decides by the table.
+- **A deploy whose storage or mint failed holds no sandbox.** The write that records Failed for either step does the rest in the same transaction: it takes the sandbox off the row, ends its boot, clears the deadline, sets the container to not started, and puts the sandbox on the teardown list.
+  - Its container can neither provision nor report any more, also when the failure lands in the middle of its `/provision`.
+  - No boot is prepared for such a row. `/start` and `/reset` answer 409 `identity_failed`. The owner retries the deploy, and the retry creates a new sandbox.
+  - A step has failed only when its stage says Failed. A mint whose receipt could not be read stays Submitted, and its sandbox stays with it.
+- **The reaper** deletes every sandbox on the teardown list, each minute until the provider confirms it. It never deletes a sandbox that a row still holds. Each pass first takes the sandbox off every row whose storage or mint is Failed, which covers rows of earlier releases.
 
 ## Where this is written
 - This document is the attestor's own description of the rule; the shared contract `docs/delegations.md` (and zh) only points to it, so changes to the sweep do not change the contract files.
@@ -123,7 +129,8 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
   - 对截止期，该行仍然是超过截止期的 Submitted。
 
   停止之后的写入携带相同的条件。
-- **只有 `error` 和 `build_failed` 的沙箱会被删除。**
+- **这些路径只删除 `error` 和 `build_failed` 的沙箱。** 不再被任何行持有的沙箱
+  由回收器删除（见"其他路径"）。
 
 ## provider 的视图
 
@@ -151,7 +158,8 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - `start_seen_at` 在以下情况清除：
   - 一次经过看到 Running、StartPending、Draining、Down、Missing 或
     Broken 时。Unknown 保留它，因此无法访问的 provider 不能重启计时；
-  - 每次所有者的启动、停止、重置和转移，包括什么都没改变的启动；
+  - 每次所有者的启动（包括什么都没改变的）、每次成功的所有者停止、每次重置
+    和每次转移。失败的停止保留它，所有者的停止也不例外；
   - 新部署时；
   - 结束时限的停止成功且行被记录之后。
 - StartPending 没有时限：provider 正在处理启动，所有者可以停止它。
@@ -170,9 +178,11 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **新的启动尝试**（设置新截止期的启动、恢复、重置、重试、部署或转移）
   清除已记录的拒绝。其他任何情况都不清除：既不是顺延 5 分钟，也不是处
   理一个被遗弃的阶段。
-- **失败的停止保留所有计时。** 对 StartStuck 标记保留，因此下一次经过立
-  即重试。只有看到 Running、StartPending、Draining、Down、Missing 或
-  Broken 的经过才清除它。
+- **失败的停止保留所有计时**，所有者的停止也不例外。对 StartStuck 标记保
+  留，因此下一次经过立即重试。看到 Running、StartPending、Draining、Down、
+  Missing 或 Broken 的经过会清除它，清扫和截止期一样。
+- **处理一个被遗弃的阶段**保留 `provision_timeout_reason`、`start_seen_at`
+  和拒绝原因。它不是新的启动尝试。
 
 | 视图 | 心跳清扫（Confirmed，心跳过期） | 供应截止期（Submitted，超过截止期） | 所有者的停止（任意阶段） |
 |---|---|---|---|
@@ -195,6 +205,8 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
     - 其他情况：作业以调用的原因失败，控制台显示 "Couldn't stop"。
   - 条件写入因该行已变化而落空时，作业发布该行的当前状态，绝不以 `Ok`
     无声结束。
+- **截止期一直计到第一次上报。** 启动、重置或部署把它设在 5 分钟之后；被接
+  受的 `/provision` 把它移到 30 分钟之后；第一次状态上报清除它。
 - **对已有沙箱的启动**（恢复，或停止后的再启动）连同其截止期设置
   `provision_timeout_reason = resume_not_started`。新部署设置为空。截止
   期的每次写入都同时写入这两个值。
@@ -224,8 +236,18 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **被拒绝的 `/provision`**（对已授权启动的 401 或 403）把拒绝原因作为该
   行的警告记录下来，并保持 Submitted。截止期随后按表决定，其 Failed 或
   Stopped 的结果变为 Failed "<拒绝原因>"，因为普通启动会再次被拒绝。
-- **身份步骤失败的部署**先删除或停止新沙箱。若失败，该行保持 Submitted，
-  原因作为它的警告，由截止期按表决定。
+- **存储或铸造失败的部署不持有沙箱。** 记录任一步骤 Failed 的那次写入在同
+  一个事务里完成其余工作：把沙箱从该行解绑，结束它的启动，清除截止期，把
+  容器设为未启动，并把沙箱放进待删除列表。
+  - 它的容器从此既不能 `/provision` 也不能上报，即使失败发生在它的
+    `/provision` 进行到一半时。
+  - 不会为这样的行准备启动。`/start` 和 `/reset` 回答 409
+    `identity_failed`。所有者重试部署，重试会创建新的沙箱。
+  - 只有阶段写着 Failed 才算步骤失败。读不到回执的铸造保持 Submitted，它
+    的沙箱也保留。
+- **回收器**每分钟删除待删除列表里的每个沙箱，直到 provider 确认。它从不删
+  除仍被某一行持有的沙箱。每次经过先把沙箱从所有存储或铸造为 Failed 的行
+  上解绑，早先版本留下的行也因此被覆盖。
 
 ## 本文的位置
 

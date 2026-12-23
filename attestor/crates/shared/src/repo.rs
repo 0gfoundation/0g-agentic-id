@@ -362,8 +362,6 @@ fn grant_checkpoint_number(grant: &crate::auth::operator::OperatorGrant) -> Opti
         .map(|checkpoint| checkpoint.number)
 }
 
-/// Commit the exact cleanup target and all runtime retirement state together.
-/// Callers hold the deployment row before touching grants, boots or the outbox.
 fn identity_failed(row: &sqlx::postgres::PgRow) -> anyhow::Result<bool> {
     let storage: StageStatus = serde_json::from_value(row.try_get("storage_stage")?)?;
     let mint: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
@@ -383,6 +381,8 @@ async fn retire_failed_identity(
     retire_runtime(tx, seal, &row).await
 }
 
+/// Commit the exact cleanup target and all runtime retirement state together.
+/// Callers hold the deployment row before touching grants, boots or the outbox.
 async fn retire_runtime(
     tx: &mut Transaction<'_, Postgres>,
     seal: &[u8],

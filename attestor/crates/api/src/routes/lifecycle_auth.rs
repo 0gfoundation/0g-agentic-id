@@ -491,9 +491,6 @@ pub(super) fn boot_authorization_error(error: RuntimeAuthorizationError) -> ApiE
     }
 }
 
-/// Delegating compute management does not let an operator change the agent's
-/// framework or select a different runtime image. The worker repeats this
-/// validation against its configuration immediately before creating compute.
 pub(super) fn refuse_failed_deploy(d: &Deployment) -> ApiResult<()> {
     if d.storage_stage.is_failed() || d.mint_stage.is_failed() {
         return Err(ApiError::with_code(
@@ -505,6 +502,9 @@ pub(super) fn refuse_failed_deploy(d: &Deployment) -> ApiResult<()> {
     Ok(())
 }
 
+/// Delegating compute management does not let an operator change the agent's
+/// framework or select a different runtime image. The worker repeats this
+/// validation against its configuration immediately before creating compute.
 pub(super) fn validate_operator_create(
     state: &AppState,
     deployment: &Deployment,
