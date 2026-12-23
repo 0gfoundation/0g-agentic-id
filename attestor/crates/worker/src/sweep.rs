@@ -209,11 +209,6 @@ impl AccountReportPaths {
         }
     }
 
-    /// Whether this pass knows a provider: its agents' report path.
-    pub fn knows(&self, app_id: &str) -> bool {
-        self.up_since.contains_key(app_id)
-    }
-
     /// Keeps only the providers this pass runs agents of; the rest start
     /// again when they return.
     pub fn only(&mut self, apps: &[String]) {
@@ -887,7 +882,7 @@ mod tests {
             "still running: not stale yet"
         );
         assert!(
-            account.knows("provider-app"),
+            account.up_since.contains_key("provider-app"),
             "the pass kept one report path per provider of a placed agent"
         );
         reconcile_stale_runners(

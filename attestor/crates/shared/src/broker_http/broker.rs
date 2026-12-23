@@ -528,6 +528,7 @@ impl HttpBroker {
 
 #[cfg(test)]
 mod broker_call_tests {
+    use super::{send_with_retry, RetryPolicy};
     use crate::broker::{BrokerApi, BrokerError, BrokerIdentity};
     use crate::broker_http::standin::{Reaction, Recorded, Standin};
     use crate::broker_http::wire::{
@@ -1141,6 +1142,45 @@ mod broker_call_tests {
             1,
             "one order, the third attempt is the first that lands"
         );
+        server.stop();
+    }
+
+    /// Runs [`send_with_retry`] against `url` and says how long each attempt
+    /// was given.
+    async fn attempts(url: &str, policy: RetryPolicy, limit: Duration) -> Vec<Duration> {
+        let given = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (log, url) = (given.clone(), url.to_string());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let sent = send_with_retry("create", policy, limit, move |left| {
+            log.lock().unwrap().push(left);
+            let request = client.get(&url).timeout(Duration::from_millis(100));
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(request.send().await?)
+            })
+        });
+        sent.await.unwrap_err();
+        let given = given.lock().unwrap().clone();
+        given
+    }
+
+    #[tokio::test]
+    async fn the_attempts_share_one_time_limit() {
+        let limit = Duration::from_secs(9);
+        let given = attempts("http://127.0.0.1:1/", RetryPolicy::Strict, limit).await;
+        assert_eq!(given.len(), 3);
+        // Each took 300 ms, and the pauses are 200 and 800 ms.
+        assert!(given[1] <= limit - Duration::from_millis(500), "{given:?}");
+        assert!(given[2] <= limit - Duration::from_millis(1600), "{given:?}");
+    }
+
+    #[tokio::test]
+    async fn a_create_that_may_have_arrived_is_not_sent_again() {
+        let server = Standin::start(Arc::new(|_: &Recorded| Reaction::Hang)).await;
+        let limit = Duration::from_secs(9);
+        for (policy, sent) in [(RetryPolicy::Strict, 1), (RetryPolicy::Idempotent, 3)] {
+            assert_eq!(attempts(&server.url, policy, limit).await.len(), sent);
+        }
         server.stop();
     }
 

@@ -1077,6 +1077,8 @@ impl Default for HookLog {
 #[cfg(test)]
 pub(crate) struct ListBroker {
     offers: std::sync::Mutex<Vec<crate::broker::Offer>>,
+    /// How often the list was asked for, and how often it was given.
+    pub(crate) asked: std::sync::atomic::AtomicUsize,
     pub(crate) lists: std::sync::atomic::AtomicUsize,
     pub(crate) down: std::sync::atomic::AtomicBool,
     pub(crate) hang: std::sync::atomic::AtomicBool,
@@ -1087,6 +1089,7 @@ impl ListBroker {
     pub(crate) fn new(offers: Vec<crate::broker::Offer>) -> Self {
         Self {
             offers: std::sync::Mutex::new(offers),
+            asked: std::sync::atomic::AtomicUsize::new(0),
             lists: std::sync::atomic::AtomicUsize::new(0),
             down: std::sync::atomic::AtomicBool::new(false),
             hang: std::sync::atomic::AtomicBool::new(false),
@@ -1152,6 +1155,7 @@ impl crate::broker::BrokerApi for ListBroker {
     }
     async fn offers(&self) -> anyhow::Result<Vec<crate::broker::Offer>> {
         use std::sync::atomic::Ordering;
+        self.asked.fetch_add(1, Ordering::SeqCst);
         if self.hang.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
@@ -1163,6 +1167,8 @@ impl crate::broker::BrokerApi for ListBroker {
 
 #[cfg(test)]
 mod providers_tests {
+    use super::ProviderSource;
+    use crate::attestor_tls::StatementSource;
     use crate::broker::{Offer, ProviderDirectory};
     use crate::broker_http::standin::{Reaction, Standin};
     use crate::broker_http::{
@@ -1226,6 +1232,7 @@ mod providers_tests {
 
     enum Serve {
         Statement(u64),
+        Bytes(usize),
         None,
         Hang,
     }
@@ -1244,6 +1251,10 @@ mod providers_tests {
                     Serve::Statement(lease) => Reaction::Answer {
                         status: 200,
                         body: statement_body(&key, lease),
+                    },
+                    Serve::Bytes(size) => Reaction::Answer {
+                        status: 200,
+                        body: vec![b' '; size],
                     },
                     Serve::None => Reaction::Answer {
                         status: 404,
@@ -1340,6 +1351,119 @@ mod providers_tests {
             .iter()
             .filter(|r| r.path.ends_with("/api/attestor-tls"))
             .count()
+    }
+
+    fn source(f: &Fixture, app_id: &str) -> ProviderSource {
+        ProviderSource {
+            providers: Arc::downgrade(&f.providers.inner),
+            app_id: app_id.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_moved_is_asked_where_the_newest_list_has_it() {
+        let key = provider_key(0x55);
+        let old = provider_server("app-a", key.clone(), Serve::None).await;
+        let new = provider_server("app-a", key.clone(), Serve::Statement(300)).await;
+        let at = |server: &Standin| vec![offer("app-a", key.address(), server.url.clone(), true)];
+        let f = fixture(at(&old)).await;
+        assert_eq!(f.providers.ready().await.unwrap(), Vec::<String>::new());
+        assert_eq!(fetches(&old), 1);
+        f.broker.set_offers(at(&new));
+        f.clock.fetch_add(11, Ordering::SeqCst);
+        let statement = f.providers.attestor_tls_statement(key.address()).await;
+        verify_statement(&statement.unwrap(), &key);
+        assert_eq!((fetches(&old), fetches(&new)), (2, 1));
+        old.stop();
+        new.stop();
+    }
+
+    #[tokio::test]
+    async fn a_list_that_cannot_be_read_is_asked_for_once_in_ten_seconds() {
+        let key = provider_key(0x55);
+        let server = provider_server("app-a", key.clone(), Serve::None).await;
+        let f = fixture(vec![offer(
+            "app-a",
+            key.address(),
+            server.url.clone(),
+            true,
+        )])
+        .await;
+        let source = source(&f, "app-a");
+        for (secs, down, asked) in [
+            (0, false, 1),
+            (11, true, 2),
+            (0, true, 2),
+            (9, true, 2),
+            (1, true, 3),
+        ] {
+            f.clock.fetch_add(secs, Ordering::SeqCst);
+            f.broker.down.store(down, Ordering::SeqCst);
+            source.fetch(key.address()).await.unwrap_err();
+            assert_eq!(f.broker.asked.load(Ordering::SeqCst), asked, "{secs}");
+        }
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn no_statement_is_fetched_for_a_signer_the_provider_does_not_have() {
+        let key = provider_key(0x55);
+        let server = provider_server("app-a", key.clone(), Serve::Statement(300)).await;
+        let f = fixture(vec![offer(
+            "app-a",
+            key.address(),
+            server.url.clone(),
+            true,
+        )])
+        .await;
+        let source = source(&f, "app-a");
+        let error = source.fetch(Address::repeat_byte(0x66)).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("changed its signer"),
+            "{error:#}"
+        );
+        assert_eq!(fetches(&server), 0);
+        source.fetch(key.address()).await.unwrap();
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_statement_longer_than_any_real_one_is_not_read_to_its_end() {
+        let most = crate::attestor_tls::MAX_BODY_BYTES;
+        for (size, taken) in [(most, true), (most + 1, false), (64 * most, false)] {
+            let key = provider_key(0x55);
+            let server = provider_server("app-a", key.clone(), Serve::Bytes(size)).await;
+            let f = fixture(vec![offer(
+                "app-a",
+                key.address(),
+                server.url.clone(),
+                true,
+            )])
+            .await;
+            let fetched = source(&f, "app-a").fetch(key.address()).await;
+            assert_eq!(fetched.is_ok(), taken, "{size}");
+            server.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_off_the_list_is_forgotten_an_hour_after_its_last_use() {
+        let (key_a, key_b) = (provider_key(0x55), provider_key(0x56));
+        let server_a = provider_server("app-a", key_a.clone(), Serve::Statement(300)).await;
+        let server_b = provider_server("app-b", key_b.clone(), Serve::Statement(300)).await;
+        let a = offer("app-a", key_a.address(), server_a.url.clone(), true);
+        let b = offer("app-b", key_b.address(), server_b.url.clone(), true);
+        let f = fixture(vec![a.clone(), b]).await;
+        assert_eq!(f.providers.ready().await.unwrap(), ["app-a", "app-b"]);
+        assert_eq!(f.providers.directory_sizes(), [2, 2]);
+        f.broker.set_offers(vec![a]);
+        for (secs, known) in [(3599, 2), (60, 1)] {
+            f.clock.fetch_add(secs, Ordering::SeqCst);
+            assert_eq!(f.providers.ready().await.unwrap(), ["app-a"]);
+            assert_eq!(f.providers.directory_sizes(), [known, known], "{secs}");
+        }
+        server_a.stop();
+        server_b.stop();
     }
 
     #[tokio::test]
@@ -1660,7 +1784,7 @@ mod restart_tests {
     use alloy::primitives::{Address, B256};
     use alloy::signers::local::PrivateKeySigner;
     use futures::future::BoxFuture;
-    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -1728,6 +1852,8 @@ mod restart_tests {
         providers: Arc<Providers>,
         resolves: Arc<AtomicUsize>,
         pins: Arc<Mutex<&'static str>>,
+        /// When the chain says the app was registered.
+        registered_at: Arc<AtomicU64>,
         clock: Arc<AtomicI64>,
     }
 
@@ -1760,8 +1886,11 @@ mod restart_tests {
                 })
             }) as BoxFuture<'static, anyhow::Result<ResolvedApp>>
         });
-        let app_info = Arc::new(|_app_id: String| {
-            Box::pin(async move { Ok((1_700_000_000u64, Address::repeat_byte(0x42))) })
+        let registered_at = Arc::new(AtomicU64::new(1_700_000_000));
+        let registered = registered_at.clone();
+        let app_info = Arc::new(move |_app_id: String| {
+            let at = registered.load(Ordering::SeqCst);
+            Box::pin(async move { Ok((at, Address::repeat_byte(0x42))) })
                 as BoxFuture<'static, anyhow::Result<(u64, Address)>>
         });
         let hooks = ProvidersHooks {
@@ -1793,6 +1922,7 @@ mod restart_tests {
             providers,
             resolves,
             pins,
+            registered_at,
             clock,
         }
     }
@@ -1816,6 +1946,43 @@ mod restart_tests {
     }
 
     #[tokio::test]
+    async fn no_statement_is_fetched_from_who_says_it_is_another_provider() {
+        let stranger = Address::repeat_byte(0x99);
+        for (app_id, signer) in [("another-app", prov_signer()), (PROV, stranger)] {
+            let answers = provider_handler();
+            let handler: Handler = Arc::new(move |recorded| {
+                if recorded.path.ends_with("/api/info") {
+                    let body = info_body(app_id, signer);
+                    return Reaction::Answer { status: 200, body };
+                }
+                answers(recorded)
+            });
+            let server = Standin::start_tls(handler, CERT_A, KEY_A).await;
+            let f = restart_fixture(server.url.clone(), 400).await;
+            let error = f.providers.check_reports(PROV).await.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("names another app"),
+                "{error:#}"
+            );
+            assert_eq!(server.count(), 1, "{app_id} {signer}: only /api/info");
+            server.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_app_that_was_registered_again_is_not_the_one_the_resolver_names() {
+        let f = restart_fixture("https://127.0.0.1:1".into(), 400).await;
+        assert_eq!(
+            f.providers.issuer(PROV).await.unwrap().provider,
+            prov_signer()
+        );
+        f.clock.fetch_add(400, Ordering::SeqCst);
+        f.registered_at.fetch_add(1, Ordering::SeqCst);
+        let error = f.providers.issuer(PROV).await.unwrap_err();
+        assert!(format!("{error:#}").contains("app instance"), "{error:#}");
+    }
+
+    #[tokio::test]
     async fn a_provider_that_restarts_with_a_new_key_is_found_again_within_the_same_check() {
         let server_a = Standin::start_tls(provider_handler(), CERT_A, KEY_A).await;
         let f = restart_fixture(server_a.url.clone(), 400).await;
@@ -1823,13 +1990,8 @@ mod restart_tests {
 
         let addr = server_a.addr;
         server_a.stop();
-        let server_b = Standin::start_tls_at(
-            provider_handler(),
-            &addr.to_string(),
-            CERT_B,
-            KEY_B,
-        )
-        .await;
+        let server_b =
+            Standin::start_tls_at(provider_handler(), &addr.to_string(), CERT_B, KEY_B).await;
         *f.pins.lock().unwrap() = PIN_B;
 
         f.providers.check_reports(PROV).await.unwrap();
@@ -1868,13 +2030,8 @@ mod restart_tests {
         f.providers.check_reports(PROV).await.unwrap();
         let addr = server_a.addr;
         server_a.stop();
-        let server_b = Standin::start_tls_at(
-            provider_handler(),
-            &addr.to_string(),
-            CERT_B,
-            KEY_B,
-        )
-        .await;
+        let server_b =
+            Standin::start_tls_at(provider_handler(), &addr.to_string(), CERT_B, KEY_B).await;
         let got_error = |value: bool| (!value).then_some(());
         assert!(got_error(f.providers.check_reports(PROV).await.is_err()).is_none());
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -2004,6 +2161,17 @@ mod ready_tests {
     }
 
     async fn ready_fixture(offers: Vec<Offer>) -> ReadyFixture {
+        let limits = ProvidersSettings {
+            check_timeout: Duration::from_millis(600),
+            ready_budget: Duration::from_millis(300),
+            info_timeout: Duration::from_millis(300),
+            fetch_timeout: Duration::from_millis(500),
+            ..ProvidersSettings::default()
+        };
+        ready_fixture_with(offers, limits).await
+    }
+
+    async fn ready_fixture_with(offers: Vec<Offer>, settings: ProvidersSettings) -> ReadyFixture {
         let broker = Arc::new(ListBroker::new(offers));
         let log = Arc::new(HookLog::default());
         let (clock, now) = movable_clock();
@@ -2013,19 +2181,7 @@ mod ready_tests {
             own_spki: Arc::new(ReadySpki(B256::repeat_byte(1))),
             now,
         };
-        let providers = Arc::new(Providers::new(
-            broker,
-            CHAIN_ID,
-            REGISTRY,
-            hooks,
-            ProvidersSettings {
-                check_timeout: Duration::from_millis(600),
-                ready_budget: Duration::from_millis(300),
-                info_timeout: Duration::from_millis(300),
-                fetch_timeout: Duration::from_millis(500),
-                ..ProvidersSettings::default()
-            },
-        ));
+        let providers = Arc::new(Providers::new(broker, CHAIN_ID, REGISTRY, hooks, settings));
         ReadyFixture {
             providers,
             clock,
@@ -2045,6 +2201,47 @@ mod ready_tests {
             .iter()
             .filter(|r| r.path.ends_with("/api/attestor-tls"))
             .count()
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_takes_no_orders_is_never_ready() {
+        let good = provider_server("good", key(0x55), Serve::Statement(300)).await;
+        let stopped = provider_server("stopped", key(0x56), Serve::Statement(300)).await;
+        let offer = |app_id: &str, server: &Standin, byte: u8| Offer {
+            app_id: app_id.into(),
+            url: server.url.clone(),
+            listed: app_id == "good",
+            signer: Some(key(byte).address()),
+        };
+        let offers = vec![offer("good", &good, 0x55), offer("stopped", &stopped, 0x56)];
+        let f = ready_fixture(offers).await;
+        assert_eq!(f.providers.ready().await.unwrap(), ["good"]);
+        assert_eq!((fetches(&good), fetches(&stopped)), (1, 0));
+        good.stop();
+        stopped.stop();
+    }
+
+    #[tokio::test]
+    async fn a_create_waits_for_a_hanging_provider_no_longer_than_its_budget() {
+        let good = provider_server("good", key(0x55), Serve::Statement(300)).await;
+        let hangs = provider_server("hangs", key(0x56), Serve::Hang).await;
+        let offer = |app_id: &str, server: &Standin, byte: u8| Offer {
+            app_id: app_id.into(),
+            url: server.url.clone(),
+            listed: true,
+            signer: Some(key(byte).address()),
+        };
+        let offers = vec![offer("good", &good, 0x55), offer("hangs", &hangs, 0x56)];
+        let limits = ProvidersSettings {
+            ready_budget: Duration::from_millis(500),
+            ..ProvidersSettings::default()
+        };
+        let f = ready_fixture_with(offers, limits).await;
+        let started = Instant::now();
+        assert_eq!(f.providers.ready().await.unwrap(), ["good"]);
+        assert!(started.elapsed() < Duration::from_secs(5), "{started:?}");
+        good.stop();
+        hangs.stop();
     }
 
     #[tokio::test]
