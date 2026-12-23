@@ -38,6 +38,7 @@ export function accountAnswerOf(
   } catch {
     return null;
   }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const code = parsed?.error?.code;
   const message = typeof parsed.error?.message === 'string' ? parsed.error.message : String(code ?? '');
   if (typeof code !== 'string') return null;
