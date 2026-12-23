@@ -46,6 +46,7 @@ const RETRY_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(6
 const DROPPED_MINT: &str = "the chain dropped its mint transaction; retry the deploy";
 const NEVER_STORED: &str =
     "its data was never stored and no copy is left; create the agent again";
+const NOTHING_TO_MINT: &str = "nothing is left to mint it from; create the agent again";
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -1710,8 +1711,8 @@ async fn try_complete_identity(
     }
     if !is_minted(&d) {
         if artifacts.is_empty() {
-            fail_mint(ctx, seal_id, NEVER_STORED.to_string()).await?;
-            anyhow::bail!(NEVER_STORED);
+            fail_mint(ctx, seal_id, NOTHING_TO_MINT.to_string()).await?;
+            anyhow::bail!(NOTHING_TO_MINT);
         }
         tracing::info!(?seal_id, "resume: minting it again");
         let mint_params = MintParams {
@@ -3060,26 +3061,7 @@ async fn run_storage_track(
         }
         let result = match ctx.storage.upload(art.ciphertext.to_vec()).await {
             Ok(r) => r,
-            Err(e) => {
-                let now = Utc::now();
-                let reason = format!("upload[{idx}]: {e}");
-                ctx.deployments
-                    .set_storage_stage(
-                        seal_id,
-                        StageStatus::Failed {
-                            at: now,
-                            reason: reason.clone(),
-                        },
-                    )
-                    .await?;
-                ctx.events
-                    .publish(WsEvent::StorageFailed {
-                        seal_id,
-                        reason: reason.clone(),
-                    })
-                    .await?;
-                anyhow::bail!(reason);
-            }
+            Err(e) => return fail_storage(ctx, seal_id, format!("upload[{idx}]: {e}")).await,
         };
         ctx.events
             .publish(WsEvent::StorageSubmitted {
@@ -3093,23 +3075,7 @@ async fn run_storage_track(
     // wait all uploads confirm (mock: instant; serial wait is fine for v0)
     if let Some(tx) = last_tx {
         if let Err(e) = ctx.storage.wait_confirm(tx).await {
-            let reason = format!("upload confirmation: {e}");
-            ctx.deployments
-                .set_storage_stage(
-                    seal_id,
-                    StageStatus::Failed {
-                        at: Utc::now(),
-                        reason: reason.clone(),
-                    },
-                )
-                .await?;
-            ctx.events
-                .publish(WsEvent::StorageFailed {
-                    seal_id,
-                    reason: reason.clone(),
-                })
-                .await?;
-            anyhow::bail!(reason);
+            return fail_storage(ctx, seal_id, format!("upload confirmation: {e}")).await;
         }
     }
 
@@ -3129,6 +3095,29 @@ async fn run_storage_track(
 
     let _ = artifacts; // for future per-entry stage tracking
     Ok(())
+}
+
+async fn fail_storage(ctx: &Ctx, seal_id: SealId, reason: String) -> anyhow::Result<()> {
+    let failed = StageStatus::Failed {
+        at: Utc::now(),
+        reason: reason.clone(),
+    };
+    ctx.deployments.set_storage_stage(seal_id, failed).await?;
+    let now = load(ctx, seal_id).await?.storage_stage;
+    if matches!(now, StageStatus::Confirmed { .. }) {
+        tracing::warn!(?seal_id, %reason, "an upload reported a failure, but the agent runs with its data");
+        return ctx
+            .events
+            .publish(WsEvent::StorageConfirmed { seal_id })
+            .await;
+    }
+    ctx.events
+        .publish(WsEvent::StorageFailed {
+            seal_id,
+            reason: reason.clone(),
+        })
+        .await?;
+    anyhow::bail!(reason)
 }
 
 async fn run_mint_track(ctx: &Ctx, seal_id: SealId, params: MintParams) -> anyhow::Result<()> {
@@ -5687,7 +5676,7 @@ mod tests {
             .await
             .expect_err("empty-artifact resume must fail");
         assert!(
-            err.to_string().contains("no persisted mint artifacts"),
+            err.to_string().contains("nothing is left to mint it from"),
             "must name the real cause, got: {err}"
         );
         assert_eq!(
@@ -5697,7 +5686,7 @@ mod tests {
         );
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(
-            matches!(&d.mint_stage, StageStatus::Failed { reason, .. } if reason.contains("no persisted mint artifacts"))
+            matches!(&d.mint_stage, StageStatus::Failed { reason, .. } if reason.contains("nothing is left to mint it from"))
         );
     }
 
@@ -9722,27 +9711,20 @@ mod tests {
         assert!(d.i_data.iter().all(|a| a.ciphertext.is_empty()));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn recreate_retries_orphan_delete_past_transient_409() {
-        // The back-to-back-reset leak: deleting the OLD sandbox while it is
-        // still mid-creation gets a 409 "state change in progress". One-shot
-        // best-effort left it running (and billing) forever — the retry must
-        // push past transient refusals. (start_paused: the 20s backoffs
-        // auto-advance.)
+    #[tokio::test]
+    async fn a_replaced_sandbox_that_cannot_be_deleted_yet_is_queued_and_deleted_later() {
         let t = make_test_ctx();
         let seal = dummy_seal();
-        let art = artifact_with_ciphertext(0x75);
         seed_deployment(
             &t.deployments,
             seal,
-            vec![art],
+            vec![artifact_with_ciphertext(0x75)],
             StageStatus::Confirmed { at: Utc::now() },
             StageStatus::Confirmed { at: Utc::now() },
             Some(U256::from(31u64)),
             Some("sb-old".into()),
         );
         write_stub_card(&t.deployments, seal, "Sage");
-        // First two deletes answer 409, third succeeds.
         t.sandbox.admin_delete_fail_times.store(2, Ordering::SeqCst);
         *t.sandbox.fail_status.lock().unwrap() = Some(409);
         *t.sandbox.fail_msg.lock().unwrap() = Some("Sandbox state change in progress".into());
@@ -9750,23 +9732,19 @@ mod tests {
         handle_sandbox_recreate(&t.ctx, seal, dummy_envelope("create"))
             .await
             .expect("recreate must succeed");
+        let queued = || async { t.deployments.pending_operator_teardowns().await.unwrap() };
+        assert_eq!(queued().await, vec![(seal, "sb-old".to_string())]);
+        assert_eq!(reap_operator_teardowns(&t.ctx).await.unwrap(), 0);
+        assert_eq!(reap_operator_teardowns(&t.ctx).await.unwrap(), 1);
 
-        assert_eq!(
-            t.sandbox.admin_delete_calls.load(Ordering::SeqCst),
-            3,
-            "must retry past transient 409s until the delete lands"
-        );
+        assert_eq!(queued().await, Vec::new());
+        assert_eq!(t.sandbox.admin_delete_calls.load(Ordering::SeqCst), 3);
         assert_eq!(
             t.sandbox.last_admin_delete_id.lock().unwrap().as_deref(),
-            Some("sb-old"),
-            "must target the OLD sandbox"
+            Some("sb-old")
         );
         let d = t.deployments.get(seal).await.unwrap().unwrap();
-        assert_eq!(
-            d.sandbox_id.as_deref(),
-            Some("mock-id"),
-            "deployment points at the new sandbox"
-        );
+        assert_eq!(d.sandbox_id.as_deref(), Some("mock-id"));
     }
 
     #[tokio::test]

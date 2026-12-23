@@ -417,30 +417,26 @@ async fn deleted_within_a_day(w: &World) {
 
 #[tokio::test]
 async fn a_worker_killed_at_the_cleanup_leaves_the_sandbox_to_the_reaper() {
-    for boot in [Boot::Provisioned, Boot::Running] {
-        let mut w = world();
-        w.ctx.storage = after_boot(&w, boot, false);
-        *w.hooked.on_delete.lock().unwrap() = Some(hook(|_| std::future::pending::<()>()));
-        let job = tokio::time::timeout(
-            std::time::Duration::from_millis(700),
-            jobs::run(&w.ctx, deploy()),
-        )
-        .await;
-        assert!(job.is_err());
-        holds_nothing(&w).await;
-        assert_eq!(queued(&w).await, vec!["mock-id"]);
-        assert!(
-            jobs::settle_reaped_job(w.repo.as_ref(), w.events.as_ref(), abandoned("deploy")).await
-        );
-        deleted_within_a_day(&w).await;
-        holds_nothing(&w).await;
-    }
+    let mut w = world();
+    w.ctx.storage = after_boot(&w, Boot::Provisioned, false);
+    *w.hooked.on_delete.lock().unwrap() = Some(hook(|_| std::future::pending::<()>()));
+    let job = tokio::time::timeout(
+        std::time::Duration::from_millis(700),
+        jobs::run(&w.ctx, deploy()),
+    )
+    .await;
+    assert!(job.is_err());
+    holds_nothing(&w).await;
+    assert_eq!(queued(&w).await, vec!["mock-id"]);
+    assert!(jobs::settle_reaped_job(w.repo.as_ref(), w.events.as_ref(), abandoned("deploy")).await);
+    deleted_within_a_day(&w).await;
+    holds_nothing(&w).await;
 }
 
 #[tokio::test]
 async fn a_worker_killed_during_the_upload_leaves_the_sandbox_to_the_reaper() {
     let mut w = world();
-    w.ctx.storage = after_boot(&w, Boot::Running, true);
+    w.ctx.storage = after_boot(&w, Boot::Provisioned, true);
     let job = tokio::time::timeout(
         std::time::Duration::from_millis(700),
         jobs::run(&w.ctx, deploy()),
@@ -451,6 +447,32 @@ async fn a_worker_killed_during_the_upload_leaves_the_sandbox_to_the_reaper() {
     assert!(jobs::settle_reaped_job(w.repo.as_ref(), w.events.as_ref(), abandoned("deploy")).await);
     holds_nothing(&w).await;
     deleted_within_a_day(&w).await;
+}
+
+#[tokio::test]
+async fn an_agent_that_runs_keeps_its_sandbox_whatever_the_upload_reports() {
+    for killed in [false, true] {
+        let mut w = world();
+        w.ctx.storage = after_boot(&w, Boot::Running, killed);
+        let job = tokio::time::timeout(
+            std::time::Duration::from_millis(700),
+            jobs::run(&w.ctx, deploy()),
+        )
+        .await;
+        assert_eq!(job.is_err(), killed);
+        if killed {
+            jobs::settle_reaped_job(w.repo.as_ref(), w.events.as_ref(), abandoned("deploy")).await;
+        } else {
+            job.unwrap().expect("its data is there: it runs with it");
+        }
+        jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
+        let d = row(&w).await;
+        assert_eq!(d.phase, attestor_shared::DeploymentPhase::Running);
+        assert!(matches!(d.storage_stage, StageStatus::Confirmed { .. }));
+        assert_eq!(d.sandbox_id.as_deref(), Some("mock-id"));
+        assert_eq!(d.agent_uri.is_empty(), killed);
+        assert_eq!(provider_calls(&w), (0, 0));
+    }
 }
 
 #[tokio::test]
@@ -483,7 +505,7 @@ async fn a_failed_upload_deletes_the_sandbox_and_locks_its_container_out() {
 #[tokio::test]
 async fn a_sandbox_that_cannot_be_deleted_is_tried_again_until_it_can() {
     let mut w = world();
-    w.ctx.storage = after_boot(&w, Boot::Running, false);
+    w.ctx.storage = after_boot(&w, Boot::Provisioned, false);
     cleanup_fails(&w, true);
     jobs::run(&w.ctx, deploy()).await.expect_err("the upload fails");
     holds_nothing(&w).await;
@@ -542,67 +564,34 @@ async fn a_mint_that_fails_before_the_create_costs_no_sandbox() {
 }
 
 #[tokio::test]
-async fn a_reset_during_the_cleanup_or_after_it_is_refused_and_creates_nothing() {
-    let mut w = world();
-    w.ctx.storage = after_boot(&w, Boot::Provisioned, false);
-    let ctx_b = Ctx {
-        sandbox: w.sandbox.clone(),
-        ..w.ctx.clone()
-    };
-    *w.hooked.on_delete.lock().unwrap() = Some(hook(move |_| {
-        let ctx = ctx_b.clone();
-        async move {
-            let refused = jobs::run(&ctx, reset()).await.expect_err("refused");
-            assert!(refused
-                .downcast_ref::<attestor_shared::traits::IdentityFailed>()
-                .is_some());
+async fn a_reset_after_a_failed_deploy_finishes_the_deploy_and_brings_the_agent_up() {
+    for fails in ["the upload", "the mint"] {
+        let mut w = world();
+        let storage = after_boot(&w, Boot::Provisioned, false);
+        if fails == "the upload" {
+            w.ctx.storage = storage.clone();
+        } else {
+            w.chain.register_fails.store(true, Ordering::SeqCst);
         }
-    }));
-    jobs::run(&w.ctx, deploy()).await.expect_err("the upload fails");
-    jobs::run(&w.ctx, reset()).await.expect_err("refused");
-    assert_eq!(w.sandbox.create_calls.load(Ordering::SeqCst), 1);
-    holds_nothing(&w).await;
+        jobs::run(&w.ctx, deploy()).await.expect_err("it fails");
+        holds_nothing(&w).await;
+        storage.fail.store(false, Ordering::SeqCst);
+        w.chain.register_fails.store(false, Ordering::SeqCst);
+        *w.sandbox.create_id.lock().unwrap() = "sb-reset".into();
+        jobs::run(&w.ctx, reset()).await.expect("the reset finishes it");
+        let d = row(&w).await;
+        assert_eq!(d.sandbox_id.as_deref(), Some("sb-reset"), "{fails}");
+        assert!(matches!(d.storage_stage, StageStatus::Confirmed { .. }));
+        assert!(matches!(d.mint_stage, StageStatus::Confirmed { .. }));
+        assert!(!d.agent_uri.is_empty() && d.i_data.is_empty());
+        assert!(container_provisions(&w.repo, seal()).await.is_some());
+    }
 }
 
 fn reset() -> JobPayload {
     JobPayload::SandboxRecreate {
         seal_id: seal(),
         sandbox_envelope: envelope("create", ""),
-    }
-}
-
-#[tokio::test]
-async fn a_row_an_earlier_release_left_with_a_sandbox_loses_it() {
-    for (storage_failed, stage) in [
-        (
-            true,
-            StageStatus::Submitted {
-                tx_hash: None,
-                at: Utc::now(),
-            },
-        ),
-        (false, StageStatus::Confirmed { at: Utc::now() }),
-    ] {
-        let w = world();
-        {
-            let mut rows = w.repo.by_seal.lock().unwrap();
-            let d = rows.get_mut(&seal()).unwrap();
-            let failed = StageStatus::Failed {
-                at: Utc::now(),
-                reason: "upload[0]: timed out".into(),
-            };
-            if storage_failed {
-                d.storage_stage = failed;
-            } else {
-                d.mint_stage = failed;
-            }
-            d.container_stage = stage;
-            d.sandbox_id = Some("sb-old".into());
-        }
-        jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
-        assert_eq!(provider_calls(&w), (1, 0));
-        holds_nothing(&w).await;
-        assert_eq!(queued(&w).await, Vec::<String>::new());
     }
 }
 
@@ -858,3 +847,8 @@ async fn a_first_report_ends_that_wait() {
     assert_eq!(d.provision_deadline, None);
     assert_eq!(d.provision_timeout_reason, None);
 }
+
+#[path = "identity_tests.rs"]
+mod identity;
+#[path = "history_tests.rs"]
+mod history;
