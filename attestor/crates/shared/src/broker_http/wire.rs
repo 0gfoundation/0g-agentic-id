@@ -60,6 +60,7 @@ pub(crate) fn recorded_json(name: &str) -> serde_json::Value {
 }
 
 pub(crate) const BROKER_INFO: &str = "broker info";
+pub(crate) const PROVIDER_INFO: &str = "provider info";
 
 pub(crate) fn answer_from(name: &str) -> Reaction {
     let (status, body) = recorded(name);

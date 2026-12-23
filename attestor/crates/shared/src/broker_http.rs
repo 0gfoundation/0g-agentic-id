@@ -3,6 +3,8 @@ mod providers;
 #[cfg(test)]
 pub(crate) mod standin;
 #[cfg(test)]
+pub(crate) mod tls;
+#[cfg(test)]
 pub(crate) mod wire;
 
 pub use providers::{

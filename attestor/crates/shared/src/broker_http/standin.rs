@@ -59,6 +59,27 @@ impl Standin {
         }
     }
 
+    pub(crate) async fn start_tls(
+        handler: Handler,
+        certificate: &'static str,
+        key: &'static str,
+    ) -> Standin {
+        Self::start_tls_at(handler, "127.0.0.1:0", certificate, key).await
+    }
+
+    pub(crate) async fn start_tls_at(
+        handler: Handler,
+        addr: &str,
+        certificate: &'static str,
+        key: &'static str,
+    ) -> Standin {
+        let _ = (certificate, key);
+        let listener = TcpListener::bind(addr).await.unwrap();
+        let mut standin = Self::serve(listener, handler);
+        standin.url = format!("https://{}", standin.addr);
+        standin
+    }
+
     pub(crate) fn stop(&self) {
         self.task.abort();
     }
