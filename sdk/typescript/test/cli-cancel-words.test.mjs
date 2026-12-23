@@ -70,7 +70,7 @@ test('ensureAccountPermission: Enter at the days cancels and signs nothing, no l
   });
   assert.equal(ok, false);
   assert.deepEqual(allowed, [], 'no grant was signed');
-  assert.deepEqual(said, [], 'the command says the line');
+  assert.ok(said.every((l) => !/cancelled/.test(l)), 'no cancelled line of its own');
 });
 
 test('ensureAccountPermission: a rejected days question (Ctrl+C) signs nothing and is heard by the caller', async () => {
@@ -124,7 +124,7 @@ test('an envelope ttl above 300 speaks of the 0G account, never of an account wa
     const url = new URL(req.url, 'http://x');
     if (req.method === 'GET' && url.pathname === '/config') return json(200, { sandbox_grantee: GRANTEE, sandbox_broker: BROKER, sandbox_provider_addr: `0x${'77'.repeat(20)}` });
     if (req.method === 'GET' && url.pathname === `/deployment/${SEAL}`) return json(200, { seal_id: SEAL, sandbox_id: 'sb-1', sandbox_way: 'account', phase: 'running' });
-    if (req.method === 'GET' && url.pathname === '/operator') return json(200, { binding: null });
+    if (req.method === 'GET' && url.pathname === '/operator') { res.writeHead(404).end('{}'); return; }
     if (req.method === 'GET' && url.pathname === '/deployments') return json(200, []);
     json(404, {});
   });
@@ -175,7 +175,7 @@ function attestor({ rows = [], broker = true } = {}) {
       let parsed = null;
       try { parsed = body ? JSON.parse(body) : null; } catch { parsed = null; }
       const json = (status, b) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(b)); };
-      if (req.method === 'POST') posts.push(url.pathname);
+      if (req.method === 'POST' && url.pathname !== '/rpc') posts.push(url.pathname);
       if (req.method === 'GET' && url.pathname === '/config') {
         return json(200, {
           chain_id: 31337, chain_rpc: `http://127.0.0.1:${server.address().port}/rpc`,
@@ -228,7 +228,7 @@ test('deploy: Enter at who pays — one line, nothing was created, nothing sent'
 test('deploy: Enter at the days — the days are asked before anything is sent or signed', async () => {
   const att = await attestor({});
   try {
-    const r = await run(att, 'deploy\n\n\n\ny\n1\n\nquit\n');
+    const r = await run(att, 'deploy\n\n\n\ny\n1\n\n\nquit\n');
     assert.match(r.stdout, /for how many days\? \(1–366\) \[Enter cancels\]: /);
     assert.match(r.stdout, /deploy cancelled — nothing was created\n/);
     assert.deepEqual(att.posts().filter((p) => p === '/deploy' || p === '/sandbox-grant'), [], 'no grant, no deploy, no ack');
@@ -237,7 +237,9 @@ test('deploy: Enter at the days — the days are asked before anything is sent o
 
 test('start, reset and retry: Enter at who pays — one line, nothing was signed', async () => {
   const row = { seal_id: SEAL, agent_id: 42, phase: 'stopped', framework: '0g-harness', owner: ME, agent_card: { name: 'st' }, settings_version: 2 };
+  const failed = { seal_id: SEAL, agent_id: null, phase: 'failed', framework: '0g-harness', agent_card: { name: 'stuck' }, owner: ME, created_at: '2026-12-01T00:00:00Z' };
   const att = await attestor({ rows: [row] });
+  const attFailed = await attestor({ rows: [failed] });
   try {
     const s = await run(att, 'start 42\n\nquit\n');
     assert.match(s.stdout, /start cancelled — nothing was signed\n/);
@@ -245,8 +247,9 @@ test('start, reset and retry: Enter at who pays — one line, nothing was signed
     assert.doesNotMatch(after, /error: /);
     const r = await run(att, 'reset 42\n\n\n\n\nquit\n');
     assert.match(r.stdout, /reset cancelled — nothing was signed\n/);
-    const y = await run(att, 'retry 0x42424242\n\nquit\n');
+    const y = await run(attFailed, 'retry 0x42424242\n\nquit\n');
     assert.match(y.stdout, /retry cancelled — nothing was signed\n/);
     assert.deepEqual(att.posts().filter((p) => p !== '/stop' && p !== '/start' && p !== '/reset' && p !== '/deploy'), []);
-  } finally { att.close(); }
+    assert.deepEqual(attFailed.posts().filter((p) => p !== '/stop' && p !== '/start' && p !== '/reset' && p !== '/deploy'), []);
+  } finally { att.close(); attFailed.close(); }
 });

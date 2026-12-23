@@ -504,7 +504,7 @@ export class AttestorClient {
   ) {
     const { walletClient, account } = requireRequestSigner(this.ctx);
     if (payFrom === '0g-account' && ttlSec > 300) {
-      throw new Error(`envelopeTtlSec above 300 is refused on the 0G account way: the attestor takes no longer one (got ${ttlSec})`);
+      throw new Error(`envelopeTtlSec above 300 is refused when the 0G account pays: the attestor takes no longer one (got ${ttlSec})`);
     }
     // Provider binding (0g-sandbox#93, anti cross-provider replay): inserted
     // between payload and resource_id (alphabetical), omitted when unknown —
@@ -1813,7 +1813,7 @@ export class AttestorClient {
     if (params.sandbox && deployWay === '0g-account') {
       const ttl = params.envelopeTtlSec ?? 180;
       if (ttl > 300) {
-        throw new Error(`envelopeTtlSec above 300 is refused on the 0G account way: the attestor takes no longer one (got ${ttl})`);
+        throw new Error(`envelopeTtlSec above 300 is refused when the 0G account pays: the attestor takes no longer one (got ${ttl})`);
       }
       await this.accountSeller();
     }

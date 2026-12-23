@@ -31,7 +31,7 @@ test('without a remembered answer the question ends with [Enter cancels], and En
   const said = [];
   assert.equal(await pickPayFrom({ ask, say: (t) => said.push(t) }, null), null);
   assert.match(asked[0], /\[Enter cancels\]: $/, asked[0]);
-  assert.match(said[0], /cancelled — name it with `reset <id> pay=/);
+  assert.deepEqual(said, [], 'the command says the cancelled line, not the question');
 });
 
 test('an answer still names a way by number or word, and anything else is refused', async () => {

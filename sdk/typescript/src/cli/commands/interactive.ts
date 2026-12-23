@@ -5281,7 +5281,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
               continue;
             }
             if (row.phase !== 'stopped') { say(`agent ${row.agentId} is ${row.phase} — a plain start cannot revive it; run: reset ${row.agentId}\n`); continue; }
-            if (!(await ensureOwnerReady(ag, ask, way, 'start'))) { say('start cancelled\n'); continue; }
+            if (!(await ensureOwnerReady(ag, ask, way, 'start', 'start'))) { if (way !== '0g-account') say('start cancelled\n'); continue; }
             say(`starting agent ${row.agentId}…\n`);
             const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
             await ag.agent.start(row.sealId, row.sandboxId);
@@ -5290,8 +5290,8 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             continue;
           }
           const way = await resetPayFrom({ ag, ask, given: pay, row: { sandboxId: undefined, payFrom: row.payFrom ?? null } });
-          if (!way) { say('start cancelled\n'); continue; }
-          if (!(await ensureOwnerReady(ag, ask, way))) { say('start cancelled\n'); continue; }
+          if (!way) { say('start cancelled — nothing was signed\n'); continue; }
+          if (!(await ensureOwnerReady(ag, ask, way, undefined, 'start'))) { if (way !== '0g-account') say('start cancelled\n'); continue; }
           say(`starting agent ${row.agentId}…\n`);
           const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
           await ag.agent.start(row.sealId, { payFrom: way });
@@ -5304,12 +5304,12 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         // LEGACY(framework-migration): the retired-framework note.
         say(retiredFrameworkNote(row.framework, await offeredFrameworks(attestorUrl)));
         const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row });
-        if (!way) { say('reset cancelled\n'); continue; }
+        if (!way) { say('reset cancelled — nothing was signed\n'); continue; }
         const plan = await resetInferencePlan(ag, row.sealId, await readDeploymentFacts(attestorUrl, row.sealId));
         const provider = plan.provider;
         await ag.agent.assertProviderSupported(provider, { sealId: row.sealId });
         const key = await resetModelKey(ag.credentials, row.sealId, provider, keyPrompt(ask));
-        if (!(await ensureOwnerReady(ag, ask, way))) { say('reset cancelled\n'); continue; }
+        if (!(await ensureOwnerReady(ag, ask, way, undefined, 'reset'))) { if (way !== '0g-account') say('reset cancelled\n'); continue; }
         await applyResetInference(ag, row.sealId, plan, out);
         say(`resetting agent ${row.agentId}…\n`);
         forgetAgentConversations(String(row.agentId));
@@ -5343,8 +5343,8 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         const label = row.agentId != null ? String(row.agentId) : sealPrefixOf(row.sealId);
         if (row.phase !== 'failed') { say(`agent ${label} is ${row.phase} — retry only applies to a deploy that failed\n`); continue; }
         const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row: { sandboxId: row.sandboxId ?? undefined, payFrom: row.payFrom } });
-        if (!way) { say('retry cancelled — no way to pay chosen\n'); continue; }
-        if (way === '0g-account' && !(await ensureAccountPermission({ ag, ask, say }))) { say('retry cancelled\n'); continue; }
+        if (!way) { say('retry cancelled — nothing was signed\n'); continue; }
+        if (way === '0g-account' && !(await ensureAccountPermission({ ag, ask, say }))) { say('retry cancelled — nothing was signed\n'); continue; }
         say(`retrying agent ${label}: running its failed steps again (Esc does not stop this; it can take a minute)…\n`);
         try {
           const agentId = await retryMintRecovery(ag.agent, row.sealId, { payFrom: way });
@@ -6396,12 +6396,17 @@ function keyPrompt(ask: (q: string) => Promise<string>) {
 /** Trust-root ack (once per owner) + a prepaid-balance gate that ASKS before
  *  spending: under 0.1 OG, report the shortfall and offer to deposit now.
  *  Gates every balance-spending action (deploy/start/reset). Returns false
- *  when the user declines (caller should abort the action). */
-async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<string>, payFrom?: '0g-account' | 'deposit', action: 'create' | 'start' = 'create'): Promise<boolean> {
+ *  when the user declines (caller should abort the action). On the 0G account
+ *  the days are asked FIRST, so a cancelled question leaves nothing signed
+ *  and nothing sent; the one cancelled line is said here, from `cmd`. */
+async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<string>, payFrom?: '0g-account' | 'deposit', action: 'create' | 'start' = 'create', cmd?: 'deploy' | 'start' | 'reset' | 'retry'): Promise<boolean> {
   if (payFrom === '0g-account') {
+    if (!(await ensureAccountPermission({ ag, ask, say }, action))) {
+      say(`${cmd ?? 'start'} cancelled — ${cmd === 'deploy' ? 'nothing was created' : 'nothing was signed'}\n`);
+      return false;
+    }
     const ackTx = await ag.ack({ payFrom: '0g-account' });
     if (ackTx) { say(`acknowledging the trust roots the broker checks (tx ${ackTx}, waiting…)\n`); await ag.agent.waitForTransaction(ackTx); }
-    if (!(await ensureAccountPermission({ ag, ask, say }, action))) { say('cancelled — without the permission nothing on the account way is signed\n'); return false; }
     return true;
   }
   // ack (may send a tx) and the effective-balance read are independent —
@@ -6530,12 +6535,11 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   const provision = !(await ask('bring it online now (start a container)? [Y/n]: ')).trim().toLowerCase().startsWith('n');
 
   const payFrom: '0g-account' | 'deposit' | null = provision ? await deployPayFrom(ag, ask) : null;
-  if (provision && !payFrom) throw new CliError('WALLET_REQUIRED', 'deploy cancelled — no way to pay chosen', { remedy: 'once minted, bring it up with `reset <id> pay=0g-account` or leave it on `pay=deposit`' });
+  if (provision && !payFrom) { say('deploy cancelled — nothing was created\n'); return null; }
   const apiKey = provision ? (await pickModelKey(provider, keyPrompt(ask), { optional: mayGoKeyless(provider) })) ?? undefined : undefined;
-  if (provision && !(await ensureOwnerReady(ag, ask, payFrom ?? undefined))) {
-    throw new CliError('WALLET_REQUIRED',
-      payFrom === '0g-account' ? 'deploy cancelled — the permission was not given' : 'deploy cancelled — prepaid balance too low',
-      { remedy: payFrom === '0g-account' ? '`account allow <days>`, then `deploy` again' : 'run `deposit`, then `deploy` again' });
+  if (provision && !(await ensureOwnerReady(ag, ask, payFrom ?? undefined, 'create', 'deploy'))) {
+    if (payFrom === '0g-account') return null;
+    throw new CliError('WALLET_REQUIRED', 'deploy cancelled — prepaid balance too low', { remedy: 'run `deposit`, then `deploy` again' });
   }
   say(`\ndeploying ${name} (${framework} · ${model})${provision ? ` — paid from the ${payFrom === '0g-account' ? '0G account' : 'sandbox deposit'}` : ' — mint only'}…\n`);
   const { deployment: dep, agentId } = await deployWithInference(ag, { name, provider, model, provision, apiKey, payFrom: payFrom ?? undefined });
@@ -7738,7 +7742,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         if (await operatorRuns(s)) continue;
         const info = await payWayRowOf(s.ag, s.sealId);
         if (!info.payFrom) { out("the agent's /deployment row does not say how its sandbox is paid for; try again\n"); continue; }
-        if (!(await ensureOwnerReady(s.ag, ask, info.payFrom, 'start'))) { out('start cancelled\n'); continue; }
+        if (!(await ensureOwnerReady(s.ag, ask, info.payFrom, 'start', 'start'))) { if (info.payFrom !== '0g-account') out('start cancelled\n'); continue; }
         out('starting…\n');
         const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
         await s.ag.agent.start(s.sealId, s.sandboxId);
@@ -7766,8 +7770,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         await s.ag.agent.assertProviderSupported(provider, { sealId: s.sealId });
         const key = await resetModelKey(s.ag.credentials, s.sealId, provider, keyPrompt(ask));
         const way = await resetPayFrom({ ag: s.ag, ask, given: null, row: { sandboxId: s.sandboxId ?? undefined, payFrom: (await payWayRowOf(s.ag, s.sealId)).payFrom } });
-        if (!way) { out('reset cancelled — no way to pay chosen\n'); continue; }
-        if (!(await ensureOwnerReady(s.ag, ask, way))) { out('reset cancelled\n'); continue; }
+        if (!way) { out('reset cancelled — nothing was signed\n'); continue; }
+        if (!(await ensureOwnerReady(s.ag, ask, way, undefined, 'reset'))) { if (way !== '0g-account') out('reset cancelled\n'); continue; }
         await applyResetInference(s.ag, s.sealId, plan, out);
         out('resetting…\n');
         const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);

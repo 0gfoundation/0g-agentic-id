@@ -181,7 +181,7 @@ function checkGrantActions(actions: readonly AnyGrantAction[], validUntil: numbe
   }
   if (payFrom === '0g-account') {
     if (!Number.isSafeInteger(validUntil) || validUntil <= now) {
-      throw new Error('a grant on the account way always ends: validUntil is a Unix time in the future');
+      throw new Error('a grant on the 0G account always ends: validUntil is a Unix time in the future');
     }
     if (validUntil > now + ACCOUNT_GRANT_MAX_SEC) {
       throw new Error(`a grant ends at most 366 days ahead (got ${Math.floor((validUntil - now) / 86400)} days)`);
@@ -337,7 +337,7 @@ export async function ensureSandboxGrant(opts: EnsureSandboxGrantOptions): Promi
   const now = opts.now ?? Math.floor(Date.now() / 1000);
   checkGrantActions(wanted, opts.validUntil ?? 0, now, opts.payFrom);
   if (account && (opts.validUntil === undefined || !Number.isSafeInteger(opts.validUntil))) {
-    throw new Error('ensureSandboxGrant on the account way needs validUntil: a grant on it always ends');
+    throw new Error('ensureSandboxGrant for the 0G account needs validUntil: a grant on the 0G account always ends');
   }
   let owner = (opts.owner ?? opts.walletClient?.account?.address) as Address | undefined;
   if (!owner && opts.provider) {

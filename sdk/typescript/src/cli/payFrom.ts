@@ -35,7 +35,8 @@ export function accountDaysToValidUntil(days: number, nowSec: number): number {
 }
 
 /** The one question a create asks when the attestor has a broker. Returns
- *  null when the user cancels (a bare Enter with no remembered answer). */
+ *  null when the user cancels (a bare Enter with no remembered answer); the
+ *  caller says the cancelled line. */
 export async function pickPayFrom(
   io: { ask: (q: string) => Promise<string>; say: (text: string) => void },
   lastAnswer: SandboxPayFrom | null,
@@ -45,7 +46,6 @@ export async function pickPayFrom(
   if (/^2$/.test(answer) || /deposit/i.test(answer)) return 'deposit';
   if (!answer) {
     if (lastAnswer) return lastAnswer;
-    io.say('cancelled — name it with `reset <id> pay=0g-account` when you decide\n');
     return null;
   }
   throw new Error(`answer 1 (0G account) or 2 (sandbox deposit), not '${answer}'`);
@@ -67,6 +67,10 @@ export interface AccountPermissionIo {
   nowSec?: number;
 }
 
+/** Ask the days and grant them. A cancelled question returns false and says
+ *  nothing: the caller says the one cancelled line, and with the question
+ *  asked before the acknowledgement is sent, nothing was signed by then
+ *  either. */
 export async function ensureAccountPermission(io: AccountPermissionIo, action: 'create' | 'start' = 'create'): Promise<boolean> {
   const status = await io.ag.sandboxGrant.status(io.ownerAddress ?? undefined, { payFrom: '0g-account' });
   const nowSec = io.nowSec ?? Math.floor(Date.now() / 1000);
@@ -74,7 +78,7 @@ export async function ensureAccountPermission(io: AccountPermissionIo, action: '
   io.say(`${ACCOUNT_PERMISSION_LEAD}. Who pays: this wallet's 0G account.\n`);
   for (;;) {
     const answer = (await io.ask(GRANT_DAYS_QUESTION)).trim();
-    if (!answer) { io.say('cancelled — nothing was signed\n'); return false; }
+    if (!answer) return false;
     const days = Number(answer);
     try {
       const validUntil = accountDaysToValidUntil(days, nowSec);
