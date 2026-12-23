@@ -463,9 +463,12 @@ impl BrokerApi for HttpBroker {
         if !status.is_success() {
             return Err(Self::refusal("offers", status, &raw));
         }
-        let answer: Vec<serde_json::Value> = serde_json::from_slice(&raw)?;
-        Ok(answer
-            .into_iter()
+        let answer: serde_json::Value = serde_json::from_slice(&raw)?;
+        let listings = answer["listings"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("sandbox broker list: no listings in the answer"))?;
+        Ok(listings
+            .iter()
             .filter_map(|entry| {
                 let app_id = entry["app_id"].as_str()?.to_string();
                 if app_id.is_empty() {
@@ -525,8 +528,6 @@ mod broker_call_tests {
     fn admin_signer() -> crate::sandbox::AdminSigner {
         admin()
     }
-
-
 
     async fn broker_fixture(
         handler: crate::broker_http::standin::Handler,
@@ -619,9 +620,7 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn a_create_posts_the_signed_body_to_on_behalf_of_and_parses_the_placed_answer() {
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            answer_from("create")
-        }));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from("create")));
         let (broker, server) = broker_fixture(inner).await;
         let body = serde_json::json!({
             "snapshot": "agentic-1",
@@ -687,9 +686,9 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn a_refused_create_comes_back_as_the_brokers_error() {
-        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
-            "create without a grant",
-        )));
+        let inner = info_handler(Arc::new(|_: &Recorded| {
+            answer_from("create without a grant")
+        }));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker
             .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
@@ -734,9 +733,9 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn a_refused_lifecycle_call_comes_back_as_the_brokers_error() {
-        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
-            "start without a grant",
-        )));
+        let inner = info_handler(Arc::new(|_: &Recorded| {
+            answer_from("start without a grant")
+        }));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker.start("sb-1").await.unwrap_err();
         let refused = error.downcast_ref::<BrokerError>().expect("BrokerError");
@@ -796,16 +795,16 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn a_get_maps_not_found_to_none_and_keeps_everything_else() {
-        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
-            "a sandbox of somebody else",
-        )));
+        let inner = info_handler(Arc::new(|_: &Recorded| {
+            answer_from("a sandbox of somebody else")
+        }));
         let (broker, server) = broker_fixture(inner).await;
         assert!(broker.get("sb-1").await.unwrap().is_none());
         server.stop();
 
-        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
-            "sandbox that is stopped",
-        )));
+        let inner = info_handler(Arc::new(|_: &Recorded| {
+            answer_from("sandbox that is stopped")
+        }));
         let (broker, server) = broker_fixture(inner).await;
         let read = broker.get("sb-1").await.unwrap().unwrap();
         assert_eq!(read.id, "sbx-1-2");
@@ -825,12 +824,11 @@ mod broker_call_tests {
     #[tokio::test]
     async fn ordered_for_reads_the_seal_id_from_the_label() {
         let inner = info_handler(Arc::new(|_: &Recorded| {
-            let mut orders = crate::broker_http::wire::recorded_json(
-                "sandboxes ordered for the user",
-            )
-            .as_array()
-            .unwrap()
-            .clone();
+            let mut orders =
+                crate::broker_http::wire::recorded_json("sandboxes ordered for the user")
+                    .as_array()
+                    .unwrap()
+                    .clone();
             orders.push(serde_json::json!({"id": "sb-2", "labels": {"0g-seal-id": "no-hex"}}));
             orders.push(serde_json::json!({"id": "sb-3", "labels": {}}));
             orders.push(serde_json::json!({"id": "sb-4"}));
@@ -876,9 +874,7 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn payer_account_reads_the_answer() {
-        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
-            "account that serves",
-        )));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from("account that serves")));
         let (broker, server) = broker_fixture(inner).await;
         let account = broker.payer_account(payer()).await.unwrap();
         let recorded = &server.requests.lock().unwrap()[1];
@@ -938,9 +934,7 @@ mod broker_call_tests {
         );
         server.stop();
 
-        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
-            "no grant to look up",
-        )));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from("no grant to look up")));
         let (broker, server) = broker_fixture(inner).await;
         assert_eq!(broker.grant(payer()).await.unwrap(), None);
         server.stop();
@@ -962,9 +956,13 @@ mod broker_call_tests {
             .as_array()
             .unwrap()
             .clone();
-        listings.push(serde_json::json!({"app_id": "", "url": "https://empty.test", "state": "listed"}));
+        listings.push(
+            serde_json::json!({"app_id": "", "url": "https://empty.test", "state": "listed"}),
+        );
         listings.push(serde_json::json!({"url": "https://no-app.test", "state": "listed"}));
-        listings.push(serde_json::json!({"app_id": "prov-2", "url": "http://plain.test", "state": "listed"}));
+        listings.push(
+            serde_json::json!({"app_id": "prov-2", "url": "http://plain.test", "state": "listed"}),
+        );
         listings.push(serde_json::json!({"app_id": "prov-3", "url": "https://prov-3.test", "signer": "", "state": "stopped"}));
         listings.push(serde_json::json!({"app_id": "prov-4", "url": "https://prov-4.test", "state": "suspended", "signer": format!("{:#x}", Address::repeat_byte(0x9c))}));
         let listings = serde_json::json!({"listings": listings});
@@ -1010,9 +1008,9 @@ mod broker_call_tests {
     async fn relay_grant_forwards_the_owners_headers_and_body_byte_for_byte() {
         let envelope = owner_envelope("POST:/api/grants");
         let body = r#"{"actions":["create"],"valid_until":4102444800}"#;
-        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
-            "the owner allows the app",
-        )));
+        let inner = info_handler(Arc::new(|_: &Recorded| {
+            answer_from("the owner allows the app")
+        }));
         let (broker, server) = broker_fixture(inner).await;
         let (status, answer) = broker
             .relay_grant(&envelope, Some(body), false)
@@ -1044,9 +1042,9 @@ mod broker_call_tests {
 
         let envelope =
             owner_envelope("DELETE:/api/grants/0x1111111111111111111111111111111111111111");
-        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
-            "the owner takes the grant back",
-        )));
+        let inner = info_handler(Arc::new(|_: &Recorded| {
+            answer_from("the owner takes the grant back")
+        }));
         let (broker, server) = broker_fixture(inner).await;
         let (status, answer) = broker.relay_grant(&envelope, None, true).await.unwrap();
         let revoked = crate::broker_http::wire::recorded("the owner takes the grant back").1;

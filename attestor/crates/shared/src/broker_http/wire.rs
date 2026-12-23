@@ -11,22 +11,22 @@ use std::time::Duration;
 
 pub(crate) const BROKER_APP: &str = "broker-app";
 pub(crate) const BROKER_SIGNER: Address = Address::new([
-    0xc0, 0xd5, 0x1b, 0x82, 0x8a, 0xa4, 0x21, 0x13, 0x27, 0xd0, 0xe0, 0x78, 0xe6, 0xab, 0x85,
-    0x52, 0x7a, 0xba, 0x26, 0x29,
+    0xc0, 0xd5, 0x1b, 0x82, 0x8a, 0xa4, 0x21, 0x13, 0x27, 0xd0, 0xe0, 0x78, 0xe6, 0xab, 0x85, 0x52,
+    0x7a, 0xba, 0x26, 0x29,
 ]);
 pub(crate) const RECORDED_USER: Address = Address::new([
-    0x98, 0x0f, 0xc1, 0xb3, 0x5f, 0x89, 0x6d, 0xd0, 0xa1, 0xdc, 0x00, 0x6e, 0xdb, 0x15, 0x8c,
-    0x70, 0x98, 0xd7, 0xce, 0xef,
+    0x98, 0x0f, 0xc1, 0xb3, 0x5f, 0x89, 0x6d, 0xd0, 0xa1, 0xdc, 0x00, 0x6e, 0xdb, 0x15, 0x8c, 0x70,
+    0x98, 0xd7, 0xce, 0xef,
 ]);
 pub(crate) const RECORDED_PROVIDER_SIGNER: Address = Address::new([
-    0x0f, 0x66, 0x76, 0x62, 0xf3, 0x0c, 0x87, 0xaf, 0x47, 0xf0, 0xa0, 0x8c, 0x8c, 0xc8, 0xcb,
-    0x2d, 0x6a, 0xa4, 0x52, 0xa6,
+    0x0f, 0x66, 0x76, 0x2f, 0x30, 0xc8, 0x7a, 0xf4, 0x7f, 0x0a, 0x08, 0xc8, 0xcc, 0x8c, 0xb2, 0xd6,
+    0xaa, 0x45, 0x2a, 0x66,
 ]);
 pub(crate) const RECORDED_SEAL: SealId = SealId::repeat_byte(0x7a);
 pub(crate) const RECORDED_CONTAINER_KEY: [u8; 33] = [
-    0x02, 0xb5, 0x93, 0x59, 0xde, 0xd8, 0x6a, 0x4a, 0x31, 0x04, 0x18, 0xd7, 0x65, 0x51, 0xa2,
-    0xa3, 0x4b, 0x0b, 0x6b, 0xbc, 0xd8, 0x4b, 0x03, 0xd3, 0xaa, 0x44, 0xfe, 0xf7, 0x75, 0x04,
-    0x42, 0xa0, 0xe9,
+    0x02, 0xb5, 0x93, 0x59, 0xde, 0xd8, 0x6a, 0x4a, 0x31, 0x04, 0x18, 0xd7, 0x65, 0x51, 0xa2, 0xa3,
+    0x4b, 0x0b, 0x6b, 0xbc, 0xd8, 0x4b, 0x03, 0xd3, 0xaa, 0x44, 0xfe, 0xf7, 0x75, 0x04, 0x42, 0xa0,
+    0xe9,
 ];
 
 fn wire() -> &'static serde_json::Value {
@@ -192,7 +192,12 @@ pub(crate) mod tests {
         let grant = broker.grant(RECORDED_USER).await.unwrap().unwrap();
         assert_eq!(
             grant.actions,
-            vec!["create".to_string(), "start".to_string(), "stop".to_string(), "delete".to_string()]
+            vec![
+                "create".to_string(),
+                "start".to_string(),
+                "stop".to_string(),
+                "delete".to_string()
+            ]
         );
         assert_eq!(grant.valid_until, 1798050478);
         server.stop();
@@ -209,7 +214,10 @@ pub(crate) mod tests {
         assert_eq!(placed.provider_app_id, "prov-app");
         assert_eq!(
             placed.preview_urls,
-            std::collections::BTreeMap::from([(8080, "http://8080-sbx-1-2.preview.example".to_string())])
+            std::collections::BTreeMap::from([(
+                8080,
+                "http://8080-sbx-1-2.preview.example".to_string()
+            )])
         );
         assert_eq!(
             placed.sandbox.container_pubkey.as_deref(),
@@ -232,7 +240,12 @@ pub(crate) mod tests {
                 .unwrap_err();
             let refused = refusal_of(&error);
             assert_eq!(
-                (refused.op, refused.status, refused.code.as_str(), refused.detail.as_str()),
+                (
+                    refused.op,
+                    refused.status,
+                    refused.code.as_str(),
+                    refused.detail.as_str()
+                ),
                 ("create", status, code, detail),
                 "{name}"
             );
@@ -292,10 +305,7 @@ pub(crate) mod tests {
 
         for name in ["a sandbox of somebody else", "sandbox that is gone"] {
             let (broker, server) = recorded_broker(name).await;
-            assert!(
-                broker.get("sbx-1-2").await.unwrap().is_none(),
-                "{name}"
-            );
+            assert!(broker.get("sbx-1-2").await.unwrap().is_none(), "{name}");
             server.stop();
         }
     }
@@ -327,7 +337,12 @@ pub(crate) mod tests {
         let error = broker.start("sbx-1-2").await.unwrap_err();
         let refused = refusal_of(&error);
         assert_eq!(
-            (refused.op, refused.status, refused.code.as_str(), refused.detail.as_str()),
+            (
+                refused.op,
+                refused.status,
+                refused.code.as_str(),
+                refused.detail.as_str()
+            ),
             ("start", 403, "no_grant", "start")
         );
         server.stop();
@@ -347,7 +362,10 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(status, 200);
-        assert_eq!(body, String::from_utf8_lossy(&recorded("the owner allows the app").1));
+        assert_eq!(
+            body,
+            String::from_utf8_lossy(&recorded("the owner allows the app").1)
+        );
         server.stop();
 
         let (broker, server) = recorded_broker("the owner takes the grant back").await;

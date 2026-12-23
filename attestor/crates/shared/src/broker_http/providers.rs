@@ -279,10 +279,10 @@ async fn mock_identity(
         response.status()
     );
     let body: serde_json::Value = response.json().await?;
-    let signer = body["signer"]
+    let signer = body["provider_address"]
         .as_str()
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow::anyhow!("provider /api/info names no signer"))?;
+        .ok_or_else(|| anyhow::anyhow!("provider /api/info names no provider_address"))?;
     anyhow::ensure!(
         body["app_id"].as_str() == Some(state.app_id.as_str()),
         "provider /api/info names another app"
@@ -370,11 +370,11 @@ async fn connection_of(
     );
     let info: serde_json::Value = response.json().await?;
     anyhow::ensure!(
-        info["signer"]
+        info["provider_address"]
             .as_str()
             .and_then(|s| s.parse::<Address>().ok())
             == Some(identity.signer),
-        "provider /api/info names another signer"
+        "provider /api/info names another app signer"
     );
     anyhow::ensure!(
         info["app_id"].as_str() == Some(state.app_id.as_str()),
