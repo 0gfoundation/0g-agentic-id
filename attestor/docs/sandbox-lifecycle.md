@@ -98,7 +98,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 An agent's identity is complete when its data is stored and its mint is confirmed.
 - **What the row itself proves counts more than what a step reported.**
   - An agent id is read only from chain, so a row that has one is minted.
-  - A container reports that it runs only after it has read the mint and every data entry. So the data of a running agent is stored, whatever its upload reported.
+  - A container reports that it runs only after it has read the mint and every data entry. So the data of a running agent is stored, whatever its upload reported, and it is minted; while its id is not recorded, the mint is open and is looked up on chain.
   - The same holds for an agent that reported in the past and whose encrypted copy is gone from the row. Only rows of earlier releases can be in that state.
 - **A failed identity holds no sandbox.** The write that records Failed for storage or mint takes the sandbox off the row, ends its boot, clears the deadline, sets the container to not started, and puts the sandbox on the teardown list, all in one transaction. Its container can neither provision nor report any more.
   - One exception: a row whose agent has reported before, and whose encrypted copy is still there, keeps its sandbox. The attestor cannot tell whether that agent ever ran, and a retry repairs it.
@@ -270,7 +270,8 @@ A create that the provider accepted, but whose answer never reached the attestor
 - **行本身能证明的，优先于某一步的报告。**
   - agent id 只从链上读取，所以有 id 的行就是已铸造。
   - 容器读到铸造结果和每一份数据之后，才会上报自己在运行。所以正在运行的 agent，
-    数据一定已存好，不管上传当时报告了什么。
+    数据一定已存好，不管上传当时报告了什么；它也一定已经铸造，只是 id 还没记录时，
+    铸造保持未结束，到链上去查。
   - 过去上报过、而行里的加密副本已经不在的 agent 也一样。只有早先版本留下的行会
     是这种状态。
 - **身份失败的行不持有沙箱。** 记录存储或铸造 Failed 的那次写入，在同一个事务里把

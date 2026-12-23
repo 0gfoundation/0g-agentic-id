@@ -432,16 +432,28 @@ pub fn proven_identity(
     now: chrono::DateTime<chrono::Utc>,
 ) -> (StageStatus, StageStatus) {
     let confirmed = |stage: &StageStatus| matches!(stage, StageStatus::Confirmed { .. });
-    let ran = confirmed(container)
-        || (storage.is_failed() && evidence.has_reported && !evidence.has_ciphertext);
-    let prove = |stage: StageStatus, is_proven: bool| {
-        if is_proven && !confirmed(&stage) {
-            StageStatus::Confirmed { at: now }
-        } else {
-            stage
-        }
+    let runs = confirmed(container);
+    let is_stored =
+        runs || (storage.is_failed() && evidence.has_reported && !evidence.has_ciphertext);
+    let storage = if is_stored && !confirmed(&storage) {
+        StageStatus::Confirmed { at: now }
+    } else {
+        storage
     };
-    (prove(storage, ran), prove(mint, evidence.has_agent_id))
+    let mint = match mint {
+        StageStatus::Confirmed { .. } => mint,
+        _ if evidence.has_agent_id => StageStatus::Confirmed { at: now },
+        StageStatus::NotStarted if runs || evidence.has_reported => StageStatus::Submitted {
+            tx_hash: None,
+            at: now,
+        },
+        StageStatus::Failed { .. } if runs => StageStatus::Submitted {
+            tx_hash: None,
+            at: now,
+        },
+        _ => mint,
+    };
+    (storage, mint)
 }
 
 /// The sandbox provider instance that signed a container certificate: its

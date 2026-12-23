@@ -152,7 +152,7 @@ async fn such_an_agent_can_be_reset_afterwards() {
 }
 
 #[tokio::test]
-async fn a_running_agent_whose_id_was_never_recorded_is_left_alone_until_it_is_known() {
+async fn a_running_agent_whose_id_was_never_recorded_gets_it_from_the_chain() {
     let w = left_by_an_earlier_release(Earlier {
         storage: confirmed(),
         mint: failed("receipt: timed out"),
@@ -160,12 +160,47 @@ async fn a_running_agent_whose_id_was_never_recorded_is_left_alone_until_it_is_k
         ..Default::default()
     });
     jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
-    assert_eq!(row(&w).await.sandbox_id.as_deref(), Some(LIVE));
-    w.repo.set_agent_id(seal(), U256::from(5u64)).await.unwrap();
     let d = row(&w).await;
+    assert_eq!(d.sandbox_id.as_deref(), Some(LIVE));
+    assert_eq!(d.phase, DeploymentPhase::Running);
+    assert!(matches!(d.mint_stage, StageStatus::Submitted { .. }));
+    {
+        let mut rows = w.repo.by_seal.lock().unwrap();
+        let d = rows.get_mut(&seal()).unwrap();
+        d.mint_stage = StageStatus::Submitted {
+            tx_hash: None,
+            at: Utc::now() - Duration::minutes(11),
+        };
+    }
+    jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
+    let d = row(&w).await;
+    assert_eq!(d.agent_id, Some(U256::from(5u64)));
     assert!(matches!(d.mint_stage, StageStatus::Confirmed { .. }));
     assert_eq!(d.phase, DeploymentPhase::Running);
     assert_eq!(provider_calls(&w), (0, 0));
+}
+
+#[tokio::test]
+async fn an_agent_that_ran_before_its_mint_was_recorded_is_looked_up_on_chain() {
+    let w = left_by_an_earlier_release(Earlier {
+        storage: confirmed(),
+        mint: StageStatus::NotStarted,
+        container: stopped(),
+        has_id: false,
+        ..Default::default()
+    });
+    jobs::settle_reaped_job(w.repo.as_ref(), w.events.as_ref(), abandoned("deploy")).await;
+    let d = row(&w).await;
+    assert!(matches!(
+        d.mint_stage,
+        StageStatus::Submitted { tx_hash: None, .. }
+    ));
+    assert_eq!(d.sandbox_id.as_deref(), Some(LIVE));
+    *w.sandbox.create_id.lock().unwrap() = "sb-new".into();
+    jobs::run(&w.ctx, reset()).await.unwrap();
+    let d = row(&w).await;
+    assert!(d.agent_id.is_some());
+    assert_eq!(d.sandbox_id.as_deref(), Some("sb-new"));
 }
 
 #[tokio::test]

@@ -949,7 +949,8 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         let seals: Vec<Vec<u8>> = sqlx::query_scalar(
             "SELECT seal_id FROM deployments
              WHERE (agent_id IS NOT NULL AND mint_stage->>'state' <> 'confirmed')
-                OR (container_stage->>'state' = 'confirmed' AND storage_stage->>'state' <> 'confirmed')
+                OR (container_stage->>'state' = 'confirmed'
+                    AND (storage_stage->>'state' <> 'confirmed' OR mint_stage->>'state' IN ('not_started','failed')))
                 OR ((storage_stage->>'state' = 'failed' OR mint_stage->>'state' = 'failed')
                     AND COALESCE(sandbox_id, '') <> '')",
         )
@@ -1609,17 +1610,19 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         container_deadline: DateTime<Utc>,
     ) -> anyhow::Result<AbandonedStages> {
         let mut tx = deployment_tx(&self.pool).await?;
-        let Some(row) = sqlx::query(
-            "SELECT storage_stage, mint_stage FROM deployments WHERE seal_id = $1 FOR UPDATE",
-        )
-        .bind(seal_id.as_slice())
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
+        let is_there: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM deployments WHERE seal_id = $1 FOR UPDATE")
+                .bind(seal_id.as_slice())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if is_there.is_none() {
             return Ok(AbandonedStages::default());
-        };
-        let mut storage: StageStatus = serde_json::from_value(row.try_get("storage_stage")?)?;
-        let mut mint: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
+        }
+        let Identity {
+            mut storage,
+            mut mint,
+            ..
+        } = settle_identity(&mut tx, seal_id.as_slice()).await?;
         let was_open = completes_identity
             && matches!(
                 storage,

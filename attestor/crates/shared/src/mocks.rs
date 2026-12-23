@@ -2310,7 +2310,12 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             let has_failed = d.storage_stage.is_failed() || d.mint_stage.is_failed();
             let holds_one = d.sandbox_id.as_deref().is_some_and(|s| !s.is_empty());
             if (d.agent_id.is_some() && !confirmed(&d.mint_stage))
-                || (confirmed(&d.container_stage) && !confirmed(&d.storage_stage))
+                || (confirmed(&d.container_stage)
+                    && (!confirmed(&d.storage_stage)
+                        || matches!(
+                            d.mint_stage,
+                            StageStatus::NotStarted | StageStatus::Failed { .. }
+                        )))
                 || (has_failed && holds_one)
             {
                 if let Some(outcome) = self.settle_identity(d) {
@@ -3094,6 +3099,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         let Some(d) = g.get_mut(&seal_id) else {
             return Ok(Default::default());
         };
+        let _ = self.settle_identity(d);
         let was_open = completes_identity
             && matches!(
                 d.storage_stage,
