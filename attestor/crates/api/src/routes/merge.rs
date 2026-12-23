@@ -18,8 +18,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::Bytes;
 use attestor_shared::{
-    auth::merge::verify_merge_keys_request, data_key, MergeKeyEntry, MergeKeysRequest,
-    MergeKeysResponse,
+    auth::merge::verify_merge_keys_request, data_key, AgentId, IntelligentData, MergeKeyEntry,
+    MergeKeysRequest, MergeKeysResponse,
 };
 use axum::extract::State;
 use axum::Json;
@@ -79,41 +79,10 @@ pub async fn handle_keys(
         .ok_or_else(|| {
             ApiError::not_found("the clone's source is not an agent of this attestor")
         })?;
-    // The source's iData and keys as one version. They are two reads, paired
-    // by index: a commit between them could pair one role's description
-    // with another role's key. So the iData is read again after the keys,
-    // and the pair is kept only when both iData reads agree.
-    let mut reads = 0;
-    let (idatas, sealed) = loop {
-        reads += 1;
-        let before = state
-            .chain
-            .intelligent_datas_of(source_agent_id)
-            .await
-            .map_err(|e| ApiError::unavailable(format!("intelligent_datas_of: {e}")))?;
-        let sealed = state
-            .chain
-            .sealed_keys_of(source_agent_id)
-            .await
-            .map_err(|e| ApiError::unavailable(format!("sealed_keys_of: {e}")))?;
-        let after = state
-            .chain
-            .intelligent_datas_of(source_agent_id)
-            .await
-            .map_err(|e| ApiError::unavailable(format!("intelligent_datas_of: {e}")))?;
-        let same = before.len() == after.len()
-            && before
-                .iter()
-                .zip(&after)
-                .all(|(a, b)| a.data_hash == b.data_hash && a.description == b.description);
-        if same {
-            break (after, sealed);
-        }
-        if reads >= MERGE_KEYS_READS {
-            return Err(ApiError::unavailable(
-                "the source agent committed while its keys were read; try again",
-            ));
-        }
+    let (idatas, sealed) = match req.block {
+        None => current_version(&state, source_agent_id).await?,
+        // LEGACY(ecies-data-key)
+        Some(block) => past_version(&state, clone_agent_id, source_agent_id, block).await?,
     };
     if idatas.len() != sealed.len() {
         return Err(ApiError::internal(format!(
@@ -164,6 +133,78 @@ pub async fn handle_keys(
     }))
 }
 
+/// The source's current iData and sealed keys, paired by index.
+async fn current_version(
+    state: &AppState,
+    source_agent_id: AgentId,
+) -> ApiResult<(Vec<IntelligentData>, Vec<Bytes>)> {
+    // The source's iData and keys as one version. They are two reads, paired
+    // by index: a commit between them could pair one role's description
+    // with another role's key. So the iData is read again after the keys,
+    // and the pair is kept only when both iData reads agree.
+    let mut reads = 0;
+    loop {
+        reads += 1;
+        let before = state
+            .chain
+            .intelligent_datas_of(source_agent_id)
+            .await
+            .map_err(|e| ApiError::unavailable(format!("intelligent_datas_of: {e}")))?;
+        let sealed = state
+            .chain
+            .sealed_keys_of(source_agent_id)
+            .await
+            .map_err(|e| ApiError::unavailable(format!("sealed_keys_of: {e}")))?;
+        let after = state
+            .chain
+            .intelligent_datas_of(source_agent_id)
+            .await
+            .map_err(|e| ApiError::unavailable(format!("intelligent_datas_of: {e}")))?;
+        let same = before.len() == after.len()
+            && before
+                .iter()
+                .zip(&after)
+                .all(|(a, b)| a.data_hash == b.data_hash && a.description == b.description);
+        if same {
+            return Ok((after, sealed));
+        }
+        if reads >= MERGE_KEYS_READS {
+            return Err(ApiError::unavailable(
+                "the source agent committed while its keys were read; try again",
+            ));
+        }
+    }
+}
+
+/// LEGACY(ecies-data-key): the source's iData and sealed keys as of `block`, the block the
+/// clone's upstream record names. A source that moved to new data keys no longer has on chain
+/// the keys of the version the clone last merged, which the clone needs as its base.
+///
+/// Only for a block at which the clone existed and could merge: it had these keys then. A clone
+/// minted after the move never did, and does not get them now.
+async fn past_version(
+    state: &AppState,
+    clone_agent_id: AgentId,
+    source_agent_id: AgentId,
+    block: u64,
+) -> ApiResult<(Vec<IntelligentData>, Vec<Bytes>)> {
+    let (source_then, allowed_then) = state
+        .chain
+        .merge_allowed_at(clone_agent_id, block)
+        .await
+        .map_err(|e| ApiError::unavailable(format!("mergeAllowed at block {block}: {e}")))?;
+    if source_then != source_agent_id || !allowed_then {
+        return Err(ApiError::forbidden(format!(
+            "the clone could not merge its source at block {block}"
+        )));
+    }
+    state
+        .chain
+        .idata_and_keys_at(source_agent_id, block)
+        .await
+        .map_err(|e| ApiError::unavailable(format!("source iData at block {block}: {e}")))
+}
+
 /// How many times /merge/keys reads the source's iData and keys when the
 /// source commits between the reads.
 const MERGE_KEYS_READS: usize = 3;
@@ -194,7 +235,7 @@ mod tests {
         deployment_fixture, InMemoryDeploymentRepo, InMemoryEventBus, InMemoryIdempotencyStore,
         InMemoryJobQueue, MockChain, MockSandbox,
     };
-    use attestor_shared::{AgentSealKeyPair, CryptoModule, IntelligentData};
+    use attestor_shared::{AgentSealKeyPair, CryptoModule};
     use axum::http::StatusCode;
     use std::sync::Arc;
 
@@ -272,6 +313,7 @@ mod tests {
             seal_id: CLONE_SEAL,
             timestamp: Utc::now().timestamp(),
             agent_seal_signature: Bytes::new(),
+            block: None,
         };
         let digest = alloy::primitives::keccak256(canonical_message(&req).as_bytes());
         req.agent_seal_signature =
@@ -333,6 +375,64 @@ mod tests {
             .unwrap(),
             DATA_KEY
         );
+    }
+
+    #[tokio::test]
+    async fn the_keys_from_before_the_source_moved_go_to_a_clone_that_could_merge_then() {
+        let s = setup().await;
+        let five = U256::from(5u64);
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((five, true));
+        let source_kp = s.state.crypto.derive_agent_seal(SOURCE_SEAL).await.unwrap();
+        let old = s
+            .state
+            .crypto
+            .ecies_encrypt(&[0x7u8; 32], &source_kp.pub_key)
+            .unwrap();
+        let datas = vec![
+            IntelligentData {
+                description: r#"{"role":"skills/"}"#.into(),
+                data_hash: B256::repeat_byte(0x11),
+            },
+            IntelligentData {
+                description: r#"{"role":"config.yaml"}"#.into(),
+                data_hash: B256::repeat_byte(0x12),
+            },
+        ];
+        let keys = vec![Bytes::from(old.clone()), Bytes::from(old)];
+        for (block, verdict) in [
+            (90, (U256::ZERO, false)), // before the clone was minted
+            (95, (five, false)),       // the policy said no then
+            (97, (U256::from(9u64), true)),
+            (100, (five, true)),
+        ] {
+            let past = (verdict, datas.clone(), keys.clone());
+            s.chain.past.lock().unwrap().insert(block, past);
+        }
+        let at = |block| {
+            let mut req = request(&s.clone_kp.priv_key);
+            req.block = Some(block);
+            call(&s, req)
+        };
+
+        let Json(resp) = at(100).await.unwrap();
+        assert_eq!(resp.entries.len(), 1, "config roles are not handed out");
+        assert_eq!(resp.entries[0].data_hash, B256::repeat_byte(0x11));
+        let key = s
+            .state
+            .crypto
+            .ecies_decrypt(&resp.entries[0].sealed_key, &s.clone_kp.priv_key)
+            .unwrap();
+        assert_eq!(key, vec![0x7u8; 32]);
+
+        for block in [90, 95, 97] {
+            assert_eq!(at(block).await.unwrap_err().status, StatusCode::FORBIDDEN);
+        }
+        // A node without the state of that block.
+        let e = at(50).await.unwrap_err();
+        assert_eq!(e.status, StatusCode::SERVICE_UNAVAILABLE);
+        // Allowed then, not now.
+        *s.chain.clone_gate.merge_verdict.lock().unwrap() = Some((five, false));
+        assert_eq!(at(100).await.unwrap_err().status, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

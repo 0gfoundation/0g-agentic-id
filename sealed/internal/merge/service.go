@@ -654,18 +654,23 @@ func (s *Service) againBase(ctx context.Context, du DeferredUnit, tRef, bRef *ro
 		return UnitBase{Known: true, Hash: o.units[du.Path]}, o, ""
 	}
 	name := unitName(du.Role, du.Path)
-	var key []byte
-	indexer := s.deps.FallbackIndexer
+	var o *opened
+	var err error
+	tried := false
+	// theirs' key, or the one of the version last merged when the source
+	// has moved to a new one since (LEGACY(ecies-data-key): useOldKeys).
 	for _, r := range []*roleRef{tRef, bRef} {
-		if r != nil && r.Key != nil {
-			key, indexer = r.Key, r.Indexer
+		if r == nil || r.Key == nil {
+			continue
+		}
+		tried = true
+		if o, err = s.open(ctx, &roleRef{Role: du.Role, DataHash: h, Key: r.Key, Indexer: r.Indexer}); err == nil {
 			break
 		}
 	}
-	if key == nil {
+	if !tried {
 		return UnitBase{}, nil, fmt.Sprintf("%s, left for the owner last time, has no base now (no key for its role), so it is for the agent as a unit without one.", name)
 	}
-	o, err := s.open(ctx, &roleRef{Role: du.Role, DataHash: h, Key: key, Indexer: indexer})
 	if err != nil {
 		return UnitBase{}, nil, fmt.Sprintf("%s, left for the owner last time, has no base now (%v), so it is for the agent as a unit without one.", name, err)
 	}

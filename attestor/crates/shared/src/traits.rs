@@ -203,6 +203,24 @@ pub trait ChainClient: Send + Sync {
         anyhow::bail!("merge_allowed: not supported by this chain client")
     }
 
+    /// LEGACY(ecies-data-key): `merge_allowed` as of `block`.
+    async fn merge_allowed_at(
+        &self,
+        _clone_agent_id: AgentId,
+        _block: u64,
+    ) -> anyhow::Result<(AgentId, bool)> {
+        anyhow::bail!("merge_allowed_at: not supported by this chain client")
+    }
+
+    /// LEGACY(ecies-data-key): `intelligent_datas_of` and `sealed_keys_of` as of `block`.
+    async fn idata_and_keys_at(
+        &self,
+        _agent_id: AgentId,
+        _block: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, Vec<Bytes>)> {
+        anyhow::bail!("idata_and_keys_at: not supported by this chain client")
+    }
+
     /// CloneGate `recordCloneSource` — the trusted attestor records the
     /// source of a clone minted before CloneGate 1.2.0 (lineage backfill).
     async fn record_clone_source(

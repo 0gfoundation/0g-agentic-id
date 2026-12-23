@@ -300,6 +300,9 @@ pub struct MockChain {
     pub sealed_keys_read_moves_source: Mutex<Option<(Vec<IntelligentData>, Vec<Bytes>)>>,
     /// CloneGate 1.2.0 knobs (clone upstream merge).
     pub clone_gate: MockCloneGate,
+    /// LEGACY(ecies-data-key): past blocks: what `merge_allowed_at` and `idata_and_keys_at`
+    /// answer there; a block not in it is one the node has no state for.
+    pub past: Mutex<HashMap<u64, MockPast>>,
     /// What `identity_registry_of` answers: `Some(addr)` = the registry's
     /// getIdentityRegistry(); `None` (default) = the read fails.
     identity_registry: Mutex<Option<Address>>,
@@ -402,6 +405,7 @@ impl MockChain {
             last_clone_from: Mutex::new(None),
             sealed_keys_read_moves_source: Mutex::new(None),
             clone_gate: MockCloneGate::default(),
+            past: Mutex::new(HashMap::new()),
             identity_registry: Mutex::new(None),
             trust_registry: Mutex::new(None),
             trust_registry_failure: AtomicBool::new(false),
@@ -772,6 +776,27 @@ impl ChainClient for MockChain {
 
     async fn merge_allowed(&self, _clone_agent_id: AgentId) -> anyhow::Result<(AgentId, bool)> {
         self.clone_gate.merge()
+    }
+
+    async fn merge_allowed_at(
+        &self,
+        _clone_agent_id: AgentId,
+        block: u64,
+    ) -> anyhow::Result<(AgentId, bool)> {
+        let past = self.past.lock().unwrap();
+        let p = past.get(&block);
+        Ok(p.ok_or_else(|| anyhow::anyhow!("mock: missing trie node"))?.0)
+    }
+
+    async fn idata_and_keys_at(
+        &self,
+        _agent_id: AgentId,
+        block: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, Vec<Bytes>)> {
+        let past = self.past.lock().unwrap();
+        let p = past.get(&block);
+        let p = p.ok_or_else(|| anyhow::anyhow!("mock: missing trie node"))?;
+        Ok((p.1.clone(), p.2.clone()))
     }
 
     async fn record_clone_source(
@@ -1387,6 +1412,9 @@ pub struct MockCloneGate {
     /// Every `record_clone_source` call: (source, clone, to, caller).
     pub recorded: Mutex<Vec<(AgentId, AgentId, Address, Address)>>,
 }
+
+/// One past block of a MockChain: the CloneGate verdict, the iData and the sealed keys.
+pub type MockPast = ((AgentId, bool), Vec<IntelligentData>, Vec<Bytes>);
 
 impl MockCloneGate {
     fn source_of(&self, clone: AgentId) -> AgentId {

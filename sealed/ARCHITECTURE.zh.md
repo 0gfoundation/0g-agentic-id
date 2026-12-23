@@ -498,7 +498,8 @@ pulling    theirs:attestor POST /merge/keys——源当前跟踪的那几项，�
            克隆的 `upstream` 记录给出相同的 digest(只算跟踪的角色的 dataHash),且没有留给 owner 的单元 →
              nothing-new;从没合并过的克隆，源的跟踪角色还是铸造时那些 → 也是 nothing-new
              (不提交记录);记录打不开(比如它的 blob 没了)时当作没有记录
-           base:记录里的 merged 列表，每个 role 用 theirs 里同一 role 的密钥打开;
+           base:记录里的 merged 列表，每个 role 用 theirs 里同一 role 的密钥打开
+             (源之后换过数据密钥的:用它在记录那个区块时的密钥,POST /merge/keys 带 `block`,LEGACY(ecies-data-key));
              没有记录(或记录指向另一个来源)时，用克隆自己在 mint 区块的 iData,
              mint 区块对历史 ownerOf(clone) 调用做二分查找得到;历史读不到 → 没有 base;
              记录里留给 owner 的单元用它自己的 base:记录写明的那个 role blob 里的

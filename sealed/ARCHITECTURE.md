@@ -586,7 +586,8 @@ pulling    theirs: attestor POST /merge/keys — the source's current tracked ro
              it was minted with → nothing-new too (no record committed); a record that cannot be opened (its blob
              gone, say) counts as none
            base: the record's merged list, each role opened with theirs' key for that
-             role; without a record (or one naming another source), the clone's own
+             role (a source that moved to new data keys since: the keys it had at the
+             record's block, `block` in POST /merge/keys, LEGACY(ecies-data-key)); without a record (or one naming another source), the clone's own
              iData at its mint block, found by binary search over historical
              ownerOf(clone) calls; history that cannot be read → no base; a unit
              the record left for the owner has its own base: the unit in the role

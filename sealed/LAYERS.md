@@ -930,8 +930,12 @@ the whole move, or a step that fails, leaves the agent on its keys and
 running; sealed tries four times in a boot, over about seven hours, then at
 the next one. What was
 published under the old keys stays readable to whoever opens them. After the
-source of a clone moves, the clone's next merge finds no base for the versions
-under the old key, and the agent decides the units that differ.
+source of a clone moves, the version the clone last merged is still under the
+old keys: the clone names the block of that merge in `POST /merge/keys`, and
+the attestor reads the keys the source had there, for a block at which the
+clone existed and could merge. When the node has no state for that block, that
+one merge has no base, and the agent decides the units that differ. A source
+that moved also needs its clones on a sealed that opens the hybrid form.
 
 It is one way: a sealed that cannot open the hybrid form no longer starts such
 an agent. Turn it on only once every such version is delisted and no image

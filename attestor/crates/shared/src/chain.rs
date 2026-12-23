@@ -820,6 +820,51 @@ where
         Ok((r.sourceAgentId, r.allowed))
     }
 
+    async fn merge_allowed_at(
+        &self,
+        clone_agent_id: AgentId,
+        block: u64,
+    ) -> anyhow::Result<(AgentId, bool)> {
+        let gate = self.clone_gate.ok_or_else(|| {
+            anyhow::anyhow!("clone gate not configured (ATTESTOR_CLONE_GATE_ADDR unset)")
+        })?;
+        let c = ICloneGate::new(gate, self.provider.clone());
+        let r = c
+            .mergeAllowed(clone_agent_id)
+            .block(block.into())
+            .call()
+            .await?;
+        Ok((r.sourceAgentId, r.allowed))
+    }
+
+    async fn idata_and_keys_at(
+        &self,
+        agent_id: AgentId,
+        block: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, Vec<Bytes>)> {
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        let datas = c
+            .intelligentDatasOf(agent_id)
+            .block(block.into())
+            .call()
+            .await?
+            ._0;
+        let keys = c
+            .sealedKeysOf(agent_id)
+            .block(block.into())
+            .call()
+            .await?
+            ._0;
+        let datas = datas
+            .into_iter()
+            .map(|d| IntelligentData {
+                description: d.dataDescription,
+                data_hash: d.dataHash,
+            })
+            .collect();
+        Ok((datas, keys))
+    }
+
     async fn record_clone_source(
         &self,
         source_agent_id: AgentId,

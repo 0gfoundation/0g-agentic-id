@@ -1636,6 +1636,11 @@ pub struct MergeKeysRequest {
     /// Unix seconds; refused outside ±`MERGE_KEYS_MAX_SKEW_SECS`.
     pub timestamp: i64,
     pub agent_seal_signature: Bytes,
+    /// LEGACY(ecies-data-key): the source's keys as of this block instead of its current ones,
+    /// for the version the clone last merged. Not signed: the answer is sealed to the clone
+    /// either way, and an attestor from before this field answers with the current keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<u64>,
 }
 
 /// One of the source's current iData entries with its data key sealed to the
