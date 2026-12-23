@@ -1408,11 +1408,6 @@ pub(crate) struct Flight<R> {
     notify: tokio::sync::Notify,
 }
 
-/// One line of work that many callers may need at once. The work runs in a
-/// task of its own, so a caller that goes away ends nothing and the result
-/// is written even when nobody waits any more; everybody who asks meanwhile
-/// waits for the same result, each with a limit of its own, and the whole
-/// work is capped at `cap`.
 pub struct SingleFlight<R> {
     slot: std::sync::Mutex<Option<Arc<Flight<R>>>>,
 }
