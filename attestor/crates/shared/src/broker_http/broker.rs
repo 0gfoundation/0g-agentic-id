@@ -335,6 +335,7 @@ impl BrokerApi for HttpBroker {
         let answer: Vec<serde_json::Value> = serde_json::from_slice(&raw)?;
         Ok(answer
             .into_iter()
+            .filter(|order| order["id"].as_str().is_some_and(|id| !id.is_empty()))
             .map(|order| Ordered {
                 sandbox_id: order["id"].as_str().unwrap_or_default().to_string(),
                 seal_id: order["labels"]["0g-seal-id"].as_str().and_then(|hex| {
@@ -362,8 +363,11 @@ impl BrokerApi for HttpBroker {
             return Err(Self::refusal("payer_account", status, &raw));
         }
         let answer: serde_json::Value = serde_json::from_slice(&raw)?;
+        let serve = answer["serve"]
+            .as_bool()
+            .ok_or_else(|| anyhow::anyhow!("the broker's account answer has no boolean serve"))?;
         Ok(PayerAccount {
-            serve: answer["serve"].as_bool().unwrap_or(false),
+            serve,
             reason: answer["reason"].as_str().unwrap_or_default().to_string(),
             left_micros: answer["left_micros"].as_i64(),
         })
