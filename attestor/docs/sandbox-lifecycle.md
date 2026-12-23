@@ -23,7 +23,7 @@ All six follow one rule. The first three follow the table below; the last three 
   - for the deadline, the row is still Submitted past its deadline.
 
   The write after the stop carries the same condition.
-- **Only `error` and `build_failed` sandboxes are deleted.**
+- **These paths delete only `error` and `build_failed` sandboxes.** Sandboxes that no row holds any more are deleted by the reaper (under "The other paths").
 
 ## The provider's view
 There is one classifier, `ProviderView::of(state, desired_state)`, used by all three paths.
@@ -46,7 +46,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - The first pass of either the sweep or the deadline that sees it stores `start_seen_at` in the row, using the worker's clock.
 - `start_seen_at` is cleared:
   - when a pass sees Running, StartPending, Draining, Down, Missing or Broken. Unknown keeps it, so an unreachable provider cannot restart the clock;
-  - on every owner start, stop, reset and transfer, including a start that changes nothing;
+  - on every owner start (including one that changes nothing), every owner stop that succeeds, every reset and every transfer. A failed stop, the owner's included, keeps it;
   - on a new deploy;
   - after the stop that ends the limit succeeded and the row was recorded.
 - StartPending has no limit: the provider is working on the start, and the owner can stop it.
@@ -57,11 +57,12 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **"A warning"** means the row's warning field holds the sentence, so the console shows it. A `ContainerWarning` event is published when the sentence changes, not on every pass. A log line alone is not a warning.
 - **"Deadline 5 minutes ahead"** writes only `provision_deadline`, on the condition that the row is still Submitted with the deadline and reason the pass read. It keeps the recorded refusal and `start_seen_at`.
 - **A new boot attempt** (a start, resume, reset, retry, deploy or transfer arming a new deadline) clears the recorded refusal. Nothing else does: not the 5-minute extension, not settling an abandoned stage.
-- **A failed stop keeps every clock.** For StartStuck the mark stays, so the next pass tries again at once. Only a pass that sees Running, StartPending, Draining, Down, Missing or Broken clears it.
+- **A failed stop keeps every clock**, the owner's stop included. For StartStuck the mark stays, so the next pass tries again at once. A pass that sees Running, StartPending, Draining, Down, Missing or Broken clears it, in the sweep and the deadline alike.
+- **Settling an abandoned stage** keeps `provision_timeout_reason`, `start_seen_at` and the refusal, unless it records a failed identity, which ends the boot. It is not a new boot attempt.
 
 | View | Heartbeat sweep (Confirmed, heartbeat stale) | Provision deadline (Submitted, past the deadline) | Owner's stop (any stage) |
 |---|---|---|---|
-| Running | Probe `/healthz`. If it answers, keep, with a warning. If not: stop, then Stopped "the agent stopped answering". | Stop, then: for a start of an existing sandbox, Stopped `resume_not_started`; for a new deploy, Failed "provision timeout". | Stop, then Stopped. |
+| Running | Probe `/healthz`. If it answers, keep, with a warning. If not: stop, then Stopped "the agent stopped answering". | Stop, then: for a start of an existing sandbox, Stopped `resume_not_started`; for a new deploy, Failed "provision timeout", or "the agent never reported that it runs" once its container has provisioned. | Stop, then Stopped. |
 | StartPending | Keep, with a warning "the provider is restarting it". | Keep Submitted; set the deadline 5 minutes ahead. | Stop, then Stopped. |
 | StartStuck | Under 30 minutes: keep. At 30 minutes: stop, then Stopped "the provider never finished starting it". | Under 30 minutes: keep Submitted, deadline 5 minutes ahead. At 30 minutes: as Running. | Stop, then Stopped. |
 | Draining | Stopped "stopped by the provider", no call. | As Down. | Stopped, no call. |
@@ -78,6 +79,10 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
     - Broken: Failed;
     - anything else: the job fails with the call's reason, and the console shows "Couldn't stop".
   - When the conditional write misses because the row changed, the job publishes the row's current state, never `Ok` with nothing.
+- **The deadline runs until the agent reports that it runs.** A start, reset or deploy arms it 5 minutes ahead. The first accepted `/provision` of a boot moves it to 30 minutes ahead; a container that restarts and provisions again under the same boot does not move it. A `starting` report keeps it; every other report clears it.
+- **A Submitted row always has a deadline.** One without (earlier releases cleared it at the first `/provision`) gets one at the next pass: 30 minutes ahead when its container has provisioned, else 5. When its agent has reported before, the outcome is Stopped `resume_not_started`. A container from before AgentDNA 0.4 cannot report, so its row gets none.
+- **A Submitted row past its deadline without a sandbox** means that its worker stopped during the create. While a created sandbox is still waiting to be recorded, the deadline moves 5 minutes ahead. Otherwise the row becomes Failed "no sandbox was created for it" and its boot ends, so a sandbox that turns up later is deleted.
+- **A created sandbox that is recorded after the deadline ended its row** is kept: the row becomes Submitted again with a deadline 5 minutes ahead.
 - **A start of an existing sandbox** (resume, or start after a stop) arms `provision_timeout_reason = resume_not_started` with its deadline. A new deploy arms it empty. Every write of a deadline sets both values.
 - **A stopped row whose container reports later** is accepted only through an owner start. A Submitted row accepts a container that reports, as today.
 - **A row whose container cannot report** (no `container_pubkey`, a boot from before tickets) is not judged by the heartbeat sweep. The deadline and the owner's stop apply to it as to any row.
@@ -88,7 +93,36 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **A container's `error` report.** sealed sends it when the agent cannot run (bootstrap, harness choice, the supervisor out of retries); a failed data commit is a `warning`, never an `error`. The report starts the sweep's stop: stop, then Stopped "the agent reported an error: <detail>", so a plain start can try again with its data. If the stop fails, the row keeps its stage with the detail as its warning, and the next report or sweep pass tries again.
 - **The public `/probe`** uses `ProviderView::of`. It never stops anything. It records only what the provider reports as not running: Draining or Down give Stopped, Missing gives Failed "the sandbox is gone", Broken gives Failed. Every other view changes nothing.
 - **A refused `/provision`** (401 or 403 for the authorized boot) records the refusal on the row as its warning and keeps the row Submitted. The deadline then decides by the table, and its Failed or Stopped outcome becomes Failed "<the refusal>", because a plain start would be refused again.
-- **A deploy whose identity step fails** deletes or stops the new sandbox first. If that fails, the row stays Submitted with the reason as its warning, and the deadline decides by the table.
+- **A check once after every start of the worker** covers what earlier releases can have left running: a Failed or not started row that holds a sandbox, and a running row whose boot is switched off (a transfer that was not finished). The provider is read for each. A sandbox it reports running or starting is stopped, not deleted; the running row becomes Stopped "its start was no longer authorized".
+  - A container that may still report is given 30 minutes from the last change of its row.
+  - A container from before AgentDNA 0.4 cannot report. It is stopped only when its `/healthz` does not answer.
+  - A sandbox that cannot be read or stopped is tried again a minute later.
+- **The reaper** deletes every sandbox on the teardown list, each minute until the provider confirms it. While the provider refuses the delete, it stops the sandbox. It never deletes a sandbox that a row still holds. The list is filled by a failed deploy, a reset or retry that replaced a sandbox, a transfer, and an operator change, each in the transaction that takes the sandbox off its row (a replaced sandbox: right after its successor is recorded).
+
+## The identity
+An agent's identity is complete when its data is stored and its mint is confirmed.
+- **What the row itself proves counts more than what a step reported.**
+  - An agent id is read only from chain, so a row that has one is minted.
+  - A container reports that it runs only after it has read the mint and every data entry. So the data of a running agent is stored, whatever its upload reported, and it is minted; while its id is not recorded, the mint is open and is looked up on chain.
+- **The storage network decides when the row cannot.** When the upload was not confirmed and no encrypted copy is left, the storage index is asked for every entry the chain names. All there: the data is stored. One missing: the job ends with "its data is not in storage now and no copy is left", nothing is created, and the next try asks again. No answer: nothing changes, and a `ContainerWarning` event says why.
+- **A failed identity holds no sandbox.** The write that records Failed for storage or mint takes the sandbox off the row, ends its boot, clears the deadline, sets the container to not started, and puts the sandbox on the teardown list, all in one transaction. Its container can neither provision nor report any more.
+  - One exception: a row whose agent has reported before keeps its sandbox, because the row alone cannot tell whether that agent ever ran. Only rows of earlier releases can be in that state. A plain start completes the identity and uses the same sandbox again; a reset or retry replaces it.
+- **Every start by the owner completes the identity first.** `/start`, `/retry` and `/reset` store the data again from the encrypted copy, look the mint up on chain, mint again if there is none, and only then start or create the sandbox. The encrypted copy is dropped only after both steps are confirmed and the card is published.
+  - A start by an operator or by a record is refused while the identity is not complete: only the owner's wallet finishes a deploy.
+  - An agent that was never minted and has no copy left cannot be repaired. The reason says so, and the agent has to be created again.
+- **No step stays open without a job.** When a deploy, clone, retry or reset ends early, by an error or because its worker stopped, a step that had not ended becomes Failed. A job that cannot write that is left to the job reaper, which repeats it. A start that is cut off leaves its step open, and the next start, reset or retry goes on with it.
+- **A mint that was sent stays Submitted until the chain answers.** The indexer records the agent id when it sees the mint. A mint still open after 10 minutes is looked up:
+  - the agent is on chain: confirmed;
+  - the transaction reverted: Failed;
+  - the chain no longer knows the transaction: Failed, and a retry sends it again.
+
+  An owner's try within those 10 minutes waits up to a minute for the receipt and does not send a second mint. A verdict is written only while the row still holds the transaction it is about. A mint that reverts because an earlier one landed after all counts as minted.
+- **An agent that runs without a published card** (its deploy ended between the mint and the card) gets its card 10 minutes after its identity was confirmed.
+- **Each minute** the attestor applies these rules to every row, so rows of earlier releases are corrected too. The lookups on chain run apart from the passes over sandboxes, so a chain that does not answer holds up neither a stop nor a delete.
+
+## Known limits
+- A create that the provider accepted, but whose answer never reached the attestor, leaves a sandbox nobody knows. The window is the time between the provider's answer and the record of it. Its container never gets the agent's key. Ending it needs a list of sandboxes by agent from the provider.
+- The owner's signed request is valid for a few minutes (3 in the SDK). A reset or start that first had to store data or mint can outlive it. The identity is complete then, and the owner sends the request again.
 
 ## Where this is written
 - This document is the attestor's own description of the rule; the shared contract `docs/delegations.md` (and zh) only points to it, so changes to the sweep do not change the contract files.
@@ -123,7 +157,8 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
   - 对截止期，该行仍然是超过截止期的 Submitted。
 
   停止之后的写入携带相同的条件。
-- **只有 `error` 和 `build_failed` 的沙箱会被删除。**
+- **这些路径只删除 `error` 和 `build_failed` 的沙箱。** 不再被任何行持有的沙箱
+  由回收器删除（见"其他路径"）。
 
 ## provider 的视图
 
@@ -151,7 +186,8 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - `start_seen_at` 在以下情况清除：
   - 一次经过看到 Running、StartPending、Draining、Down、Missing 或
     Broken 时。Unknown 保留它，因此无法访问的 provider 不能重启计时；
-  - 每次所有者的启动、停止、重置和转移，包括什么都没改变的启动；
+  - 每次所有者的启动（包括什么都没改变的）、每次成功的所有者停止、每次重置
+    和每次转移。失败的停止保留它，所有者的停止也不例外；
   - 新部署时；
   - 结束时限的停止成功且行被记录之后。
 - StartPending 没有时限：provider 正在处理启动，所有者可以停止它。
@@ -170,13 +206,15 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **新的启动尝试**（设置新截止期的启动、恢复、重置、重试、部署或转移）
   清除已记录的拒绝。其他任何情况都不清除：既不是顺延 5 分钟，也不是处
   理一个被遗弃的阶段。
-- **失败的停止保留所有计时。** 对 StartStuck 标记保留，因此下一次经过立
-  即重试。只有看到 Running、StartPending、Draining、Down、Missing 或
-  Broken 的经过才清除它。
+- **失败的停止保留所有计时**，所有者的停止也不例外。对 StartStuck 标记保
+  留，因此下一次经过立即重试。看到 Running、StartPending、Draining、Down、
+  Missing 或 Broken 的经过会清除它，清扫和截止期一样。
+- **处理一个被遗弃的阶段**保留 `provision_timeout_reason`、`start_seen_at`
+  和拒绝原因，除非它记录了身份失败（那会结束该次启动）。它不是新的启动尝试。
 
 | 视图 | 心跳清扫（Confirmed，心跳过期） | 供应截止期（Submitted，超过截止期） | 所有者的停止（任意阶段） |
 |---|---|---|---|
-| Running | 探测 `/healthz`。有应答则保留，并给出警告。无应答：先停止，再记录 Stopped "the agent stopped answering"。 | 先停止，再：对已有沙箱的启动，记录 Stopped `resume_not_started`；对新部署，记录 Failed "provision timeout"。 | 先停止，再记录 Stopped。 |
+| Running | 探测 `/healthz`。有应答则保留，并给出警告。无应答：先停止，再记录 Stopped "the agent stopped answering"。 | 先停止，再：对已有沙箱的启动，记录 Stopped `resume_not_started`；对新部署，记录 Failed "provision timeout"，容器已经 `/provision` 过的则记录 "the agent never reported that it runs"。 | 先停止，再记录 Stopped。 |
 | StartPending | 保留，并给出警告 "the provider is restarting it"。 | 保持 Submitted；截止时间顺延 5 分钟。 | 先停止，再记录 Stopped。 |
 | StartStuck | 30 分钟以内：保留。满 30 分钟：先停止，再记录 Stopped "the provider never finished starting it"。 | 30 分钟以内：保持 Submitted，截止时间顺延 5 分钟。满 30 分钟：按 Running 处理。 | 先停止，再记录 Stopped。 |
 | Draining | 记录 Stopped "stopped by the provider"，不调用。 | 按 Down 处理。 | 记录 Stopped，不调用。 |
@@ -195,6 +233,19 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
     - 其他情况：作业以调用的原因失败，控制台显示 "Couldn't stop"。
   - 条件写入因该行已变化而落空时，作业发布该行的当前状态，绝不以 `Ok`
     无声结束。
+- **截止期一直计到 agent 上报它在运行。** 启动、重置或部署把它设在 5 分钟之
+  后；一次启动里第一个被接受的 `/provision` 把它移到 30 分钟之后，容器在同一次
+  启动里重启并再次 `/provision` 不会再移动它。`starting` 上报保留它，其他上报
+  清除它。
+- **Submitted 的行总有截止期。**没有截止期的行（早先版本在第一次 `/provision` 时把它
+  清掉了）在下一次经过时补上：容器已经 `/provision` 过的，设在 30 分钟之后；否则设在
+  5 分钟之后。agent 过去上报过的，结果记为 Stopped `resume_not_started`。AgentDNA 0.4
+  之前的容器无法上报，它的行不补截止期。
+- **超过截止期、却没有沙箱的 Submitted 行**，说明 worker 在创建途中停了。如果
+  已创建的沙箱还在等待记录，截止期顺延 5 分钟；否则该行变为 Failed "no sandbox
+  was created for it"，这次启动随之结束，之后才出现的沙箱会被删除。
+- **截止期结束该行之后才记录下来的沙箱**会保留：该行回到 Submitted，截止期重新
+  设在 5 分钟之后。
 - **对已有沙箱的启动**（恢复，或停止后的再启动）连同其截止期设置
   `provision_timeout_reason = resume_not_started`。新部署设置为空。截止
   期的每次写入都同时写入这两个值。
@@ -224,8 +275,65 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **被拒绝的 `/provision`**（对已授权启动的 401 或 403）把拒绝原因作为该
   行的警告记录下来，并保持 Submitted。截止期随后按表决定，其 Failed 或
   Stopped 的结果变为 Failed "<拒绝原因>"，因为普通启动会再次被拒绝。
-- **身份步骤失败的部署**先删除或停止新沙箱。若失败，该行保持 Submitted，
-  原因作为它的警告，由截止期按表决定。
+- **worker 每次启动之后检查一次**早先版本可能留下、仍在运行的沙箱：持有沙箱的 Failed
+  行或未启动行，以及启动授权已关闭、却仍记为运行中的行（没做完的转移）。逐个读取
+  provider：报告运行中或正在启动的沙箱会被停止，不删除；那条运行中的行变为 Stopped
+  "its start was no longer authorized"。
+  - 还可能上报的容器，从该行最后一次变化起给它 30 分钟。
+  - AgentDNA 0.4 之前的容器无法上报，只有在它的 `/healthz` 没有应答时才停止。
+  - 读不到或停不掉的，一分钟后再试。
+- **回收器**每分钟删除待删除列表里的每个沙箱，直到 provider 确认。provider 拒绝
+  删除期间，它先把沙箱停掉。它从不删除仍被某一行持有的沙箱。进入列表的有：失败
+  的部署、重置或重试换下的沙箱、转移、operator 变更；都在把沙箱从行上解绑的同一
+  个事务里写入（被换下的沙箱：在新沙箱记录之后立即写入）。
+
+## 身份
+
+数据已存好、铸造已确认，agent 的身份才算完整。
+
+- **行本身能证明的，优先于某一步的报告。**
+  - agent id 只从链上读取，所以有 id 的行就是已铸造。
+  - 容器读到铸造结果和每一份数据之后，才会上报自己在运行。所以正在运行的 agent，
+    数据一定已存好，不管上传当时报告了什么；它也一定已经铸造，只是 id 还没记录时，
+    铸造保持未结束，到链上去查。
+- **行本身说明不了时，由存储网络决定。**上传没有确认、加密副本也已经不在时，按链上列
+  出的每一份数据去问存储索引。都在：数据已存好。缺一份：作业以 "its data is not in
+  storage now and no copy is left" 结束，不创建任何东西，下一次再试时重新去问。没有
+  回答：什么都不改变，由一个 `ContainerWarning` 事件说明原因。
+- **身份失败的行不持有沙箱。** 记录存储或铸造 Failed 的那次写入，在同一个事务里把
+  沙箱从该行解绑、结束它的启动、清除截止期、把容器设为未启动，并把沙箱放进待删除
+  列表。它的容器从此既不能 `/provision` 也不能上报。
+  - 一个例外：agent 过去上报过的行保留它的沙箱，因为只看这一行无法判断它是否真的运行
+    过。只有早先版本留下的行会是这种状态。普通启动会补完身份并继续使用同一个沙箱；重置
+    或重试会换掉它。
+- **所有者每次启动之前，先把身份补完整。** `/start`、`/retry` 和 `/reset`，都会用加密副本重
+  新存数据、到链上查铸造结果、没有就重新铸造，然后才启动或创建沙箱。只有两步都确认、名
+  片也发布之后，才丢弃加密副本。
+  - 身份不完整时，operator 或授权记录发起的启动会被拒绝：只有所有者的钱包能补完部署。
+  - 从未铸造、也没有副本的 agent 无法修复。原因里会写明，需要重新创建 agent。
+- **没有作业在跑，就没有悬着的步骤。** 部署、克隆、重试或重置提前结束时（出错，或
+  worker 停了），还没结束的步骤变为 Failed。写不进去的作业留给作业回收器重复处理。
+  中途被打断的启动会留下一个没结束的步骤，下一次启动、重置或重试接着做完。
+- **已发出的铸造保持 Submitted，直到链上给出结果。** 索引器看到铸造时记录 agent
+  id。10 分钟后仍未结束的铸造会去链上查：
+  - agent 已在链上：确认；
+  - 交易被回滚：记为 Failed；
+  - 链上已经不认识这笔交易：记为 Failed，重试会重新发送。
+
+  在这 10 分钟之内，所有者的重试最多等一分钟回执，不发第二笔铸造。只有当该行仍记着那笔
+  交易时，才写入对它的结论。因为前一笔其实已经上链而被回滚的铸造，算作已铸造。
+- **正在运行、却没有发布名片的 agent**（部署在铸造与名片之间结束），在身份确认 10 分钟
+  之后补发名片。
+- **每分钟**都对所有行应用这些规则，因此早先版本留下的行也会被纠正。链上查询与沙箱的各
+  次经过分开运行，链没有回答时，既不耽误停止，也不耽误删除。
+
+## 已知局限
+
+- provider 接受了创建、但它的回答没有到达认证器时，会留下一个谁都不知道的沙箱。这个
+  窗口是从 provider 回答到认证器记录之间的时间。它的容器永远拿不到 agent 的密钥。要
+  清理它，需要 provider 提供按 agent 列出沙箱的接口。
+- 所有者签名的请求只在几分钟内有效（SDK 为 3 分钟）。重置或启动如果先要存数据或铸造，
+  可能超过这个时间。这时身份已经补完整，所有者重新发送请求即可。
 
 ## 本文的位置
 

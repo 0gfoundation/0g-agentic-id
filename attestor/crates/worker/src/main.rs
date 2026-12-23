@@ -1,6 +1,8 @@
 //! Attestor worker. Consumes jobs from Postgres, drives deploy / sandbox
 //! lifecycle actions.
 
+#[cfg(test)]
+mod failed_deploy_tests;
 mod jobs;
 mod lineage;
 mod provision_deadline;
@@ -325,6 +327,7 @@ async fn main() -> anyhow::Result<()> {
                 let now = chrono::Utc::now();
                 provision_deadline::reconcile_provision_timeouts(
                     deployments.as_ref(),
+                    reaper_ctx.runtime_creates.as_ref(),
                     sandbox.as_ref(),
                     events.as_ref(),
                     now,
@@ -348,6 +351,27 @@ async fn main() -> anyhow::Result<()> {
                     now,
                 )
                 .await;
+            }
+        });
+    }
+
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let (proxy, port) = (ctx.cfg.sandbox_proxy_addr.clone(), ctx.cfg.agent_serve_port);
+            let healthz_ok = |sandbox: String| {
+                let url = attestor_shared::agent_card::build_healthz_url(&proxy, &sandbox, port);
+                async move { attestor_shared::agent_card::agent_is_healthy(&url).await }
+            };
+            jobs::stop_unjudged_sandboxes(&ctx, healthz_ok).await
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                jobs::reconcile_with_chain(&ctx).await;
             }
         });
     }
@@ -378,6 +402,9 @@ async fn main() -> anyhow::Result<()> {
                             tracing::error!(error = %e, %job_id, "failed to mark complete");
                         }
                         tracing::info!(%job_id, kind, ?seal_id, "job done");
+                    }
+                    Some(Err(e)) if jobs::is_unsettled(&e) => {
+                        tracing::error!(error = ?e, %job_id, kind, ?seal_id, "job failed and its stages are still open; left to the reaper");
                     }
                     Some(Err(e)) if jobs::is_revoked_during_create(&e) => {
                         tracing::warn!(

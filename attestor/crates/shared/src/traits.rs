@@ -33,6 +33,14 @@ pub struct OperatorCheckpointSuperseded {
     pub minimum_block: u64,
 }
 
+pub const FIRST_REPORT_SECS: i64 = 30 * 60;
+pub const PROVISION_SECS: i64 = 5 * 60;
+pub const RESUME_NOT_STARTED: &str = "resume_not_started";
+
+#[derive(Debug, thiserror::Error)]
+#[error("its deploy did not finish; retry the deploy first")]
+pub struct IdentityFailed;
+
 // ── Chain ───────────────────────────────────────────────────────────────
 #[async_trait]
 pub trait ChainClient: Send + Sync {
@@ -42,6 +50,11 @@ pub trait ChainClient: Send + Sync {
     async fn wait_receipt(&self, tx_hash: TxHash) -> anyhow::Result<ReceiptSummary>;
 
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>>;
+
+    async fn transaction_outcome(&self, _tx_hash: TxHash) -> anyhow::Result<TransactionOutcome> {
+        Ok(TransactionOutcome::Pending)
+    }
+
     async fn owner_of(&self, agent_id: AgentId) -> anyhow::Result<Address>;
     async fn operator_checkpoint(
         &self,
@@ -269,6 +282,10 @@ pub trait StorageClient: Send + Sync {
     async fn upload(&self, data: Vec<u8>) -> anyhow::Result<StorageUploadResult>;
 
     async fn wait_confirm(&self, tx_hash: TxHash) -> anyhow::Result<()>;
+
+    async fn holds(&self, _root: B256) -> anyhow::Result<bool> {
+        anyhow::bail!("storage lookups are not implemented")
+    }
 }
 
 // ── Sandbox ─────────────────────────────────────────────────────────────
@@ -409,6 +426,53 @@ pub trait DeploymentRepo: Send + Sync {
 
     async fn pending_operator_teardowns(&self) -> anyhow::Result<Vec<(SealId, String)>> {
         Ok(Vec::new())
+    }
+
+    async fn settle_identities(&self) -> anyhow::Result<Vec<(SealId, IdentitySettled)>> {
+        Ok(Vec::new())
+    }
+
+    async fn unresolved_mints(
+        &self,
+        _before: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<(SealId, Option<TxHash>)>> {
+        Ok(Vec::new())
+    }
+
+    async fn unpublished_cards(
+        &self,
+        _before: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<SealId>> {
+        Ok(Vec::new())
+    }
+
+    async fn arm_missing_deadlines(
+        &self,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<SealId>> {
+        Ok(Vec::new())
+    }
+
+    async fn sandboxes_at_rest(&self) -> anyhow::Result<Vec<SandboxAtRest>> {
+        Ok(Vec::new())
+    }
+
+    async fn close_mint(
+        &self,
+        _seal_id: SealId,
+        _tx_hash: Option<TxHash>,
+        _failed: StageStatus,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("closing a mint is not implemented")
+    }
+
+    async fn end_start_without_sandbox(
+        &self,
+        _seal_id: SealId,
+        _deadline: chrono::DateTime<chrono::Utc>,
+        _stage: StageStatus,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
     }
 
     async fn complete_operator_teardown(
@@ -878,21 +942,10 @@ pub trait DeploymentRepo: Send + Sync {
         boot: Option<SettingsBoot>,
     ) -> anyhow::Result<Option<i32>>;
 
-    /// Settle the stages an abandoned job (`ReapCause::Abandoned`) left in
-    /// flight, in one transaction:
-    ///   - storage `Submitted` → `Failed`, so `/retry` re-uploads;
-    ///   - with `starts_identity` (`JobPayload::starts_identity`), storage
-    ///     and mint `NotStarted` → `Failed`: nothing else starts them;
-    ///   - container `Submitted` without a provision deadline gets
-    ///     `container_deadline`, under the same condition as
-    ///     `set_provision_deadline`, leaving the outcome to the
-    ///     provision-timeout sweep (the container may still provision).
-    /// Mint `Submitted` is left alone: its transaction may have landed, and
-    /// `/retry` reconciles it by receipt. Every other stage is untouched.
     async fn resolve_abandoned_stages(
         &self,
         seal_id: SealId,
-        starts_identity: bool,
+        completes_identity: bool,
         reason: String,
         now: chrono::DateTime<chrono::Utc>,
         container_deadline: chrono::DateTime<chrono::Utc>,
@@ -964,6 +1017,23 @@ pub struct ExpiredProvision {
     pub timeout_reason: Option<String>,
     pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
     pub deadline: chrono::DateTime<chrono::Utc>,
+    pub provisioned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxAtRest {
+    pub seal_id: SealId,
+    pub sandbox_id: String,
+    pub stage: String,
+    pub changed_at: chrono::DateTime<chrono::Utc>,
+    pub is_boot_on: bool,
+    pub has_ticket: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentitySettled {
+    Proven,
+    Retired,
 }
 
 // ── Idempotency ─────────────────────────────────────────────────────────

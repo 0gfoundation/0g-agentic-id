@@ -26,7 +26,7 @@ use alloy::primitives::B256;
 use alloy::primitives::{Address, Bytes, TxHash, U256};
 use alloy::providers::fillers::{ChainIdFiller, NonceFiller, NonceManager};
 use alloy::providers::{Provider, ProviderBuilder};
-use alloy::rpc::types::{Filter, TransactionRequest};
+use alloy::rpc::types::{Filter, TransactionReceipt, TransactionRequest};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use alloy::sol_types::{SolCall, SolEvent};
@@ -34,6 +34,9 @@ use alloy::transports::{Transport, TransportResult};
 use async_trait::async_trait;
 use std::marker::PhantomData;
 use std::sync::Arc;
+
+const RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+const RECEIPT_POLL: std::time::Duration = std::time::Duration::from_secs(10);
 
 sol!(
     #[sol(rpc)]
@@ -238,6 +241,32 @@ pub fn decode_revert_data_in_error(err: &str) -> Option<String> {
 /// Map any chain-RPC error to anyhow::Error, appending the decoded
 /// revert name if present. Used on `.map_err(decode_err)` at every
 /// `estimate_gas` / `send_transaction` call site.
+fn summary_of(tx_hash: TxHash, receipt: &TransactionReceipt) -> ReceiptSummary {
+    let success = receipt.status();
+    let block_number = receipt.block_number.unwrap_or(0);
+    let agent_id = receipt.inner.logs().iter().find_map(|log| {
+        if let Ok(ev) = AgenticID::Registered::decode_log(&log.inner, true) {
+            return Some(ev.data.agentId);
+        }
+        ICloneGate::ClonedFrom::decode_log(&log.inner, true)
+            .ok()
+            .map(|ev| ev.data.newAgentId)
+    });
+    tracing::info!(
+        ?tx_hash,
+        block_number,
+        success,
+        ?agent_id,
+        "alloy: receipt mined"
+    );
+    ReceiptSummary {
+        tx_hash,
+        block_number,
+        success,
+        agent_id,
+    }
+}
+
 fn decode_err<E: std::fmt::Display>(e: E) -> anyhow::Error {
     let s = e.to_string();
     match decode_revert_data_in_error(&s) {
@@ -546,42 +575,44 @@ where
     }
 
     async fn wait_receipt(&self, tx_hash: TxHash) -> anyhow::Result<ReceiptSummary> {
-        use std::time::Duration;
-        for _ in 0..300 {
-            if let Some(receipt) = self.provider.get_transaction_receipt(tx_hash).await? {
-                let success = receipt.status();
-                let block_number = receipt.block_number.unwrap_or(0);
-
-                // Mint-transaction agent ids: `Registered` (deploy and every
-                // registerWithSeal — the gate's cloneFrom mints through it, so
-                // clone receipts carry it too) with the gate's `ClonedFrom`
-                // as a redundant fallback.
-                let agent_id = receipt.inner.logs().iter().find_map(|log| {
-                    if let Ok(ev) = AgenticID::Registered::decode_log(&log.inner, true) {
-                        return Some(ev.data.agentId);
-                    }
-                    ICloneGate::ClonedFrom::decode_log(&log.inner, true)
-                        .ok()
-                        .map(|ev| ev.data.newAgentId)
-                });
-
-                tracing::info!(
-                    ?tx_hash,
-                    block_number,
-                    success,
-                    ?agent_id,
-                    "alloy: receipt mined"
-                );
-                return Ok(ReceiptSummary {
-                    tx_hash,
-                    block_number,
-                    success,
-                    agent_id,
-                });
+        let mut last_error = None;
+        let until = tokio::time::Instant::now() + RECEIPT_WAIT;
+        while tokio::time::Instant::now() < until {
+            let poll = self.provider.get_transaction_receipt(tx_hash);
+            let polled = match tokio::time::timeout(RECEIPT_POLL, poll).await {
+                Ok(Ok(receipt)) => receipt,
+                Ok(Err(e)) => {
+                    tracing::warn!(?tx_hash, error = %e, "alloy: receipt poll failed; polling on");
+                    last_error = Some(e.to_string());
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!(?tx_hash, "alloy: receipt poll had no answer; polling on");
+                    last_error = Some("no answer from the chain".to_string());
+                    None
+                }
+            };
+            if let Some(receipt) = polled {
+                return Ok(summary_of(tx_hash, &receipt));
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
-        anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?}");
+        match last_error {
+            Some(e) => anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?} (last poll error: {e})"),
+            None => anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?}"),
+        }
+    }
+
+    async fn transaction_outcome(&self, tx_hash: TxHash) -> anyhow::Result<TransactionOutcome> {
+        let receipt = self.provider.get_transaction_receipt(tx_hash);
+        if let Some(receipt) = tokio::time::timeout(RECEIPT_POLL, receipt).await?? {
+            return Ok(TransactionOutcome::Mined(summary_of(tx_hash, &receipt)));
+        }
+        let read = self.provider.get_transaction_by_hash(tx_hash);
+        Ok(match tokio::time::timeout(RECEIPT_POLL, read).await?? {
+            Some(_) => TransactionOutcome::Pending,
+            None => TransactionOutcome::Unknown,
+        })
     }
 
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>> {

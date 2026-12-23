@@ -358,6 +358,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reset_of_a_failed_deploy_is_queued_for_its_owner_only() {
+        for storage in [true, false] {
+            let s = make_setup();
+            let failed = StageStatus::Failed {
+                at: Utc::now(),
+                reason: "it failed".into(),
+            };
+            if storage {
+                s.deployments.set_storage_stage(s.seal_id, failed).await.unwrap();
+            } else {
+                s.deployments.set_mint_stage(s.seal_id, failed).await.unwrap();
+            }
+            let stranger = handle(
+                axum::extract::State(s.state.clone()),
+                HeaderMap::new(),
+                Json(signed_req(s.seal_id, &ATTACKER_PRIV, "create")),
+            )
+            .await
+            .err()
+            .expect("refused");
+            assert_eq!(stranger.status, StatusCode::UNAUTHORIZED);
+            assert!(s.jobs.submitted.lock().unwrap().is_empty());
+            let (status, _) = handle(
+                axum::extract::State(s.state.clone()),
+                HeaderMap::new(),
+                Json(signed_req(s.seal_id, &OWNER_PRIV, "create")),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert!(matches!(
+                s.jobs.submitted.lock().unwrap().as_slice(),
+                [JobPayload::SandboxRecreate { .. }]
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn an_array_envelope_is_refused_as_malformed_record() {
         let s = make_setup();
         let raw = r#"["create",null,null,2000000000,"n1",null,null,"sb-old"]"#;

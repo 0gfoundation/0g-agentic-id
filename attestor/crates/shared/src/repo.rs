@@ -4,10 +4,10 @@
 //! All updates recompute `phase` from the current stage states so callers
 //! never have to worry about keeping it consistent.
 
-use crate::traits::{DeploymentRepo, IdempotencyStore};
+use crate::traits::{DeploymentRepo, IdempotencyStore, IdentitySettled};
 use crate::types::*;
 use crate::SCHEMA_SQL;
-use alloy::primitives::{Address, B256, U256};
+use alloy::primitives::{Address, TxHash, B256, U256};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::postgres::PgPoolOptions;
@@ -186,22 +186,18 @@ impl PostgresDeploymentRepo {
             stage,
             StageStatus::Stopped { .. } | StageStatus::Failed { .. }
         );
-        let deadline = if stopped || provisioned {
-            None
+        let keeps_deadline = provisioned && !stopped;
+        let (deadline, deadline_reason) = if stopped {
+            (None, None)
         } else {
-            deadline
-        };
-        let deadline_reason = if stopped || provisioned {
-            None
-        } else {
-            deadline_reason
+            (deadline, deadline_reason)
         };
         let storage: StageStatus = serde_json::from_value(row.try_get("storage_stage")?)?;
         let mint: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
         let phase = derive_phase(&storage, &mint, &stage);
-        sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,provision_deadline=$4,provision_timeout_reason=$5,start_seen_at=NULL,last_provision_refusal=NULL,container_status=CASE WHEN $6 THEN NULL ELSE container_status END,updated_at=now() WHERE seal_id=$1")
+        sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,provision_deadline=CASE WHEN $7 THEN provision_deadline ELSE $4 END,provision_timeout_reason=CASE WHEN $7 THEN provision_timeout_reason ELSE $5 END,start_seen_at=NULL,last_provision_refusal=NULL,container_status=CASE WHEN $6 THEN NULL ELSE container_status END,updated_at=now() WHERE seal_id=$1")
             .bind(seal.as_slice()).bind(serde_json::to_value(stage)?).bind(phase.serde_tag())
-            .bind(deadline).bind(deadline_reason).bind(stopped).execute(&mut *tx).await?;
+            .bind(deadline).bind(deadline_reason).bind(stopped).bind(keeps_deadline).execute(&mut *tx).await?;
         if stopped {
             sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,generation=generation+1 WHERE seal_id=$1")
                 .bind(seal.as_slice()).execute(&mut *tx).await?;
@@ -264,11 +260,15 @@ impl PostgresDeploymentRepo {
         expected: Option<(&str, i64)>,
     ) -> anyhow::Result<Option<i64>> {
         let mut tx = deployment_tx(&self.pool).await?;
-        let deployment =
-            sqlx::query("SELECT sandbox_id FROM deployments WHERE seal_id=$1 FOR UPDATE")
-                .bind(seal.as_slice())
-                .fetch_one(&mut *tx)
-                .await?;
+        let deployment = sqlx::query(
+            "SELECT sandbox_id,storage_stage,mint_stage FROM deployments WHERE seal_id=$1 FOR UPDATE",
+        )
+        .bind(seal.as_slice())
+        .fetch_one(&mut *tx)
+        .await?;
+        if identity_failed(&deployment)? {
+            return Err(crate::traits::IdentityFailed.into());
+        }
         if let Some((_, version)) = operator {
             let current: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM operator_grants WHERE seal_id=$1 AND version=$2 AND owner=$3 AND NOT transfer_invalidated)")
                 .bind(seal.as_slice()).bind(version).bind(owner.as_slice()).fetch_one(&mut *tx).await?;
@@ -360,6 +360,72 @@ fn grant_checkpoint_number(grant: &crate::auth::operator::OperatorGrant) -> Opti
         .operator
         .and(directive.checkpoint)
         .map(|checkpoint| checkpoint.number)
+}
+
+fn identity_failed(row: &sqlx::postgres::PgRow) -> anyhow::Result<bool> {
+    let storage: StageStatus = serde_json::from_value(row.try_get("storage_stage")?)?;
+    let mint: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
+    Ok(storage.is_failed() || mint.is_failed())
+}
+
+struct Identity {
+    storage: StageStatus,
+    mint: StageStatus,
+    is_changed: bool,
+    is_retired: bool,
+}
+
+async fn settle_identity(
+    tx: &mut Transaction<'_, Postgres>,
+    seal: &[u8],
+) -> anyhow::Result<Identity> {
+    let row = sqlx::query(
+        "SELECT sandbox_id,storage_stage,mint_stage,container_stage,agent_id IS NOT NULL AS has_agent_id,
+                last_heartbeat IS NOT NULL AS has_reported
+         FROM deployments WHERE seal_id=$1 FOR UPDATE",
+    )
+    .bind(seal)
+    .fetch_one(&mut **tx)
+    .await?;
+    let before: [StageStatus; 2] = [
+        serde_json::from_value(row.try_get("storage_stage")?)?,
+        serde_json::from_value(row.try_get("mint_stage")?)?,
+    ];
+    let container: StageStatus = serde_json::from_value(row.try_get("container_stage")?)?;
+    let evidence = IdentityEvidence {
+        has_agent_id: row.try_get("has_agent_id")?,
+        has_reported: row.try_get("has_reported")?,
+    };
+    let [storage, mint] = before.clone();
+    let (storage, mint) = proven_identity(storage, mint, &container, evidence, Utc::now());
+    let is_changed = storage.state_tag() != before[0].state_tag()
+        || mint.state_tag() != before[1].state_tag();
+    let phase = derive_phase(&storage, &mint, &container);
+    sqlx::query("UPDATE deployments SET storage_stage=$2,mint_stage=$3,phase=$4 WHERE seal_id=$1")
+        .bind(seal)
+        .bind(serde_json::to_value(&storage)?)
+        .bind(serde_json::to_value(&mint)?)
+        .bind(phase.serde_tag())
+        .execute(&mut **tx)
+        .await?;
+    let has_failed = storage.is_failed() || mint.is_failed();
+    let is_retired =
+        has_failed && !evidence.has_reported && !matches!(container, StageStatus::Confirmed { .. });
+    if is_retired {
+        let row = sqlx::query(
+            "SELECT sandbox_id,storage_stage,mint_stage FROM deployments WHERE seal_id=$1",
+        )
+        .bind(seal)
+        .fetch_one(&mut **tx)
+        .await?;
+        retire_runtime(tx, seal, &row).await?;
+    }
+    Ok(Identity {
+        storage,
+        mint,
+        is_changed,
+        is_retired,
+    })
 }
 
 /// Commit the exact cleanup target and all runtime retirement state together.
@@ -739,6 +805,23 @@ impl DeploymentRepo for PostgresDeploymentRepo {
             .bind(sandbox)
             .execute(&mut *tx)
             .await?;
+        let is_over = sqlx::query(
+            "UPDATE deployments SET container_stage=$2,provision_deadline=now()+make_interval(secs=>$3),provision_timeout_reason=NULL,start_seen_at=NULL,last_provision_refusal=NULL
+             WHERE seal_id=$1 AND container_stage->>'state' IN ('failed','stopped')",
+        )
+        .bind(seal.as_slice())
+        .bind(serde_json::to_value(StageStatus::Submitted {
+            tx_hash: None,
+            at: Utc::now(),
+        })?)
+        .bind(crate::traits::PROVISION_SECS as f64)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            > 0;
+        if is_over {
+            settle_identity(&mut tx, seal.as_slice()).await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -858,6 +941,199 @@ impl DeploymentRepo for PostgresDeploymentRepo {
 
     async fn set_mint_stage(&self, seal_id: SealId, stage: StageStatus) -> anyhow::Result<()> {
         self.update_stage(seal_id, "mint_stage", stage).await
+    }
+
+    async fn settle_identities(&self) -> anyhow::Result<Vec<(SealId, IdentitySettled)>> {
+        let seals: Vec<Vec<u8>> = sqlx::query_scalar(
+            "SELECT seal_id FROM deployments
+             WHERE (agent_id IS NOT NULL AND mint_stage->>'state' <> 'confirmed')
+                OR (container_stage->>'state' = 'confirmed'
+                    AND (storage_stage->>'state' <> 'confirmed' OR mint_stage->>'state' IN ('not_started','failed')))
+                OR ((storage_stage->>'state' = 'failed' OR mint_stage->>'state' = 'failed')
+                    AND (COALESCE(sandbox_id, '') <> '' OR container_stage->>'state' = 'submitted'))",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut settled = Vec::new();
+        for seal in &seals {
+            let outcome: anyhow::Result<Identity> = async {
+                let mut tx = deployment_tx(&self.pool).await?;
+                let identity = settle_identity(&mut tx, seal).await?;
+                tx.commit().await?;
+                Ok(identity)
+            }
+            .await;
+            let seal_id = B256::from_slice(seal);
+            match outcome {
+                Ok(identity) if identity.is_retired => {
+                    settled.push((seal_id, IdentitySettled::Retired));
+                }
+                Ok(identity) if identity.is_changed => {
+                    settled.push((seal_id, IdentitySettled::Proven));
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(?seal_id, error = %e, "a row's identity could not be settled"),
+            }
+        }
+        Ok(settled)
+    }
+
+    async fn unresolved_mints(
+        &self,
+        before: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<(SealId, Option<TxHash>)>> {
+        let rows = sqlx::query(
+            "SELECT seal_id,mint_stage FROM deployments
+             WHERE agent_id IS NULL AND mint_stage->>'state' = 'submitted'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut open = Vec::new();
+        for row in rows {
+            let seal: Vec<u8> = row.try_get("seal_id")?;
+            match serde_json::from_value(row.try_get("mint_stage")?) {
+                Ok(StageStatus::Submitted { tx_hash, at }) if at < before => {
+                    open.push((at, B256::from_slice(&seal), tx_hash));
+                }
+                _ => {}
+            }
+        }
+        open.sort();
+        open.truncate(50);
+        Ok(open.into_iter().map(|(_, seal, tx)| (seal, tx)).collect())
+    }
+
+    async fn close_mint(
+        &self,
+        seal_id: SealId,
+        tx_hash: Option<TxHash>,
+        failed: StageStatus,
+    ) -> anyhow::Result<bool> {
+        let mut tx = deployment_tx(&self.pool).await?;
+        let closed = sqlx::query(
+            "UPDATE deployments SET mint_stage=$3,updated_at=now()
+             WHERE seal_id=$1 AND agent_id IS NULL AND mint_stage->>'state'='submitted'
+               AND mint_stage->>'tx_hash' IS NOT DISTINCT FROM $2",
+        )
+        .bind(seal_id.as_slice())
+        .bind(tx_hash.map(|h| format!("{h:#x}")))
+        .bind(serde_json::to_value(&failed)?)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if closed == 0 {
+            return Ok(false);
+        }
+        settle_identity(&mut tx, seal_id.as_slice()).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn unpublished_cards(&self, before: DateTime<Utc>) -> anyhow::Result<Vec<SealId>> {
+        let rows = sqlx::query(
+            "SELECT seal_id,storage_stage,mint_stage FROM deployments
+             WHERE agent_uri = '' AND agent_id IS NOT NULL
+               AND container_stage->>'state' = 'confirmed'
+               AND storage_stage->>'state' = 'confirmed' AND mint_stage->>'state' = 'confirmed'
+             ORDER BY random()",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let long_confirmed = |stage: serde_json::Value| {
+            matches!(serde_json::from_value(stage), Ok(StageStatus::Confirmed { at }) if at < before)
+        };
+        let mut due = Vec::new();
+        for row in rows {
+            if long_confirmed(row.try_get("storage_stage")?)
+                && long_confirmed(row.try_get("mint_stage")?)
+            {
+                due.push(B256::from_slice(row.try_get("seal_id")?));
+            }
+        }
+        due.truncate(3);
+        Ok(due)
+    }
+
+    async fn arm_missing_deadlines(&self, now: DateTime<Utc>) -> anyhow::Result<Vec<SealId>> {
+        let seals: Vec<Vec<u8>> = sqlx::query_scalar(
+            "UPDATE deployments d
+             SET provision_deadline = $1::timestamptz + make_interval(secs => CASE
+                     WHEN EXISTS(SELECT 1 FROM container_status_bindings b
+                                 WHERE b.seal_id = d.seal_id AND b.enabled AND b.binding_hash IS NOT NULL)
+                     THEN $2 ELSE $3 END),
+                 provision_timeout_reason = CASE
+                     WHEN last_heartbeat IS NOT NULL THEN $4 ELSE provision_timeout_reason END,
+                 updated_at = now()
+             WHERE container_stage->>'state' = 'submitted' AND provision_deadline IS NULL
+               AND (COALESCE(sandbox_id, '') = ''
+                    OR EXISTS(SELECT 1 FROM container_status_bindings b
+                              WHERE b.seal_id = d.seal_id AND b.ticket_issued_at IS NOT NULL))
+             RETURNING seal_id",
+        )
+        .bind(now)
+        .bind(crate::traits::FIRST_REPORT_SECS as f64)
+        .bind(crate::traits::PROVISION_SECS as f64)
+        .bind(crate::traits::RESUME_NOT_STARTED)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(seals.iter().map(|s| B256::from_slice(s)).collect())
+    }
+
+    async fn sandboxes_at_rest(&self) -> anyhow::Result<Vec<crate::traits::SandboxAtRest>> {
+        let rows = sqlx::query(
+            "SELECT d.seal_id, d.sandbox_id, d.container_stage->>'state' AS stage, d.updated_at,
+                    COALESCE(b.enabled, FALSE) AS is_boot_on, b.ticket_issued_at IS NOT NULL AS has_ticket
+             FROM deployments d LEFT JOIN container_status_bindings b USING (seal_id)
+             WHERE COALESCE(d.sandbox_id, '') <> ''
+               AND (d.container_stage->>'state' IN ('failed', 'not_started')
+                    OR (d.container_stage->>'state' = 'confirmed' AND b.enabled = FALSE))
+             ORDER BY d.updated_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                Ok(crate::traits::SandboxAtRest {
+                    seal_id: B256::from_slice(row.try_get("seal_id")?),
+                    sandbox_id: row.try_get("sandbox_id")?,
+                    stage: row.try_get("stage")?,
+                    changed_at: row.try_get("updated_at")?,
+                    is_boot_on: row.try_get("is_boot_on")?,
+                    has_ticket: row.try_get("has_ticket")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn end_start_without_sandbox(
+        &self,
+        seal_id: SealId,
+        deadline: DateTime<Utc>,
+        stage: StageStatus,
+    ) -> anyhow::Result<bool> {
+        let mut tx = deployment_tx(&self.pool).await?;
+        let Some(row) = sqlx::query(
+            "SELECT storage_stage,mint_stage FROM deployments
+             WHERE seal_id=$1 AND container_stage->>'state'='submitted'
+               AND COALESCE(sandbox_id,'')='' AND provision_deadline=$2
+             FOR UPDATE",
+        )
+        .bind(seal_id.as_slice())
+        .bind(deadline)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(false);
+        };
+        let storage: StageStatus = serde_json::from_value(row.try_get("storage_stage")?)?;
+        let mint: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
+        let phase = derive_phase(&storage, &mint, &stage);
+        sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,provision_deadline=NULL,provision_timeout_reason=NULL,start_seen_at=NULL,last_provision_refusal=NULL,container_status=NULL,updated_at=now() WHERE seal_id=$1")
+            .bind(seal_id.as_slice()).bind(serde_json::to_value(stage)?).bind(phase.serde_tag()).execute(&mut *tx).await?;
+        sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,generation=generation+1 WHERE seal_id=$1")
+            .bind(seal_id.as_slice()).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn set_container_stage(&self, seal_id: SealId, stage: StageStatus) -> anyhow::Result<()> {
@@ -987,11 +1263,14 @@ impl DeploymentRepo for PostgresDeploymentRepo {
     }
 
     async fn set_agent_id(&self, seal_id: SealId, agent_id: AgentId) -> anyhow::Result<()> {
+        let mut tx = deployment_tx(&self.pool).await?;
         sqlx::query("UPDATE deployments SET agent_id = $1, updated_at = now() WHERE seal_id = $2")
             .bind(agent_id_to_text(&agent_id))
             .bind(seal_id.as_slice())
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        settle_identity(&mut tx, seal_id.as_slice()).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1032,50 +1311,22 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         let Some(row) = row else { return Ok(None) };
         let seal: Vec<u8> = row.try_get("seal_id")?;
         let sandbox: Option<String> = row.try_get("sandbox_id")?;
-        let stale_grant: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM operator_grants WHERE seal_id=$1 AND owner<>$2)",
-        )
-        .bind(&seal)
-        .bind(live_owner.as_slice())
-        .fetch_one(&mut *tx)
-        .await?;
         sqlx::query("UPDATE operator_grants SET version=version+1,transfer_invalidated=TRUE,updated_at=now() WHERE seal_id=$1 AND owner<>$2 AND NOT transfer_invalidated")
             .bind(&seal).bind(live_owner.as_slice()).execute(&mut *tx).await?;
-        let auth = sqlx::query("SELECT authorized_owner,authorized_operator,authorized_sandbox_id,enabled FROM container_status_bindings WHERE seal_id=$1")
+        let auth = sqlx::query("SELECT authorized_owner,authorized_sandbox_id,enabled FROM container_status_bindings WHERE seal_id=$1")
             .bind(&seal).fetch_optional(&mut *tx).await?;
-        let mut retire_delegated = false;
         if let Some(auth) = auth {
             let owner: Option<Vec<u8>> = auth.try_get("authorized_owner")?;
+            let authorized: Option<String> = auth.try_get("authorized_sandbox_id")?;
+            let holds_theirs = authorized.is_some() && authorized == sandbox;
             if owner.as_deref() == Some(live_owner.as_slice())
-                && auth.try_get::<bool, _>("enabled")?
+                && (holds_theirs || auth.try_get::<bool, _>("enabled")?)
             {
-                let authorized: Option<String> = auth.try_get("authorized_sandbox_id")?;
                 tx.commit().await?;
-                return Ok(if authorized.is_some() && authorized == sandbox {
-                    None
-                } else {
-                    sandbox
-                });
+                return Ok(if holds_theirs { None } else { sandbox });
             }
-            retire_delegated = stale_grant
-                && owner.as_deref() != Some(live_owner.as_slice())
-                && auth
-                    .try_get::<Option<Vec<u8>>, _>("authorized_operator")?
-                    .is_some();
         }
-        if retire_delegated {
-            retire_runtime(&mut tx, &seal, &row).await?;
-        } else {
-            // Preserve the existing owner-direct transfer behavior.
-            sqlx::query(&format!(
-                "UPDATE deployments SET {CLEAR_CONTAINER_RECORD},updated_at=now() WHERE seal_id=$1"
-            ))
-            .bind(&seal)
-            .execute(&mut *tx)
-            .await?;
-            sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,generation=generation+1 WHERE seal_id=$1")
-                .bind(&seal).execute(&mut *tx).await?;
-        }
+        retire_runtime(&mut tx, &seal, &row).await?;
         tx.commit().await?;
         Ok(sandbox)
     }
@@ -1407,7 +1658,9 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         now: DateTime<Utc>,
     ) -> anyhow::Result<Vec<crate::traits::ExpiredProvision>> {
         let rows = sqlx::query(
-            "SELECT seal_id, sandbox_id, provision_timeout_reason, start_seen_at, provision_deadline
+            "SELECT seal_id, sandbox_id, provision_timeout_reason, start_seen_at, provision_deadline,
+                    EXISTS(SELECT 1 FROM container_status_bindings b
+                           WHERE b.seal_id = deployments.seal_id AND b.enabled AND b.binding_hash IS NOT NULL) AS provisioned
              FROM deployments
              WHERE provision_deadline IS NOT NULL
                AND provision_deadline < $1
@@ -1425,6 +1678,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
                 timeout_reason: row.try_get("provision_timeout_reason")?,
                 start_seen_at: row.try_get("start_seen_at")?,
                 deadline: row.try_get("provision_deadline")?,
+                provisioned: row.try_get("provisioned")?,
             });
         }
         Ok(out)
@@ -1437,100 +1691,109 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         expired_before: DateTime<Utc>,
         stage: StageStatus,
     ) -> anyhow::Result<bool> {
-        let phase = match stage {
-            StageStatus::Stopped { .. } => "stopped",
-            _ => "offline",
-        };
-        let written = sqlx::query(
-            "UPDATE deployments
-             SET container_stage = $1, phase = $2,
-                 provision_deadline = NULL, provision_timeout_reason = NULL,
-                 start_seen_at = NULL, last_provision_refusal = NULL,
-                 container_status = NULL, updated_at = now()
-             WHERE seal_id = $3
-               AND sandbox_id = $4
+        let mut tx = deployment_tx(&self.pool).await?;
+        let Some(row) = sqlx::query(
+            "SELECT storage_stage, mint_stage FROM deployments
+             WHERE seal_id = $1
+               AND sandbox_id = $2
                AND container_stage->>'state' = 'submitted'
                AND provision_deadline IS NOT NULL
-               AND provision_deadline < $5",
+               AND provision_deadline < $3
+             FOR UPDATE",
         )
-        .bind(serde_json::to_value(stage)?)
-        .bind(phase)
         .bind(seal_id.as_slice())
         .bind(sandbox_id)
         .bind(expired_before)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?
-        .rows_affected();
-        Ok(written == 1)
+        else {
+            return Ok(false);
+        };
+        let storage: StageStatus = serde_json::from_value(row.try_get("storage_stage")?)?;
+        let mint: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
+        let phase = derive_phase(&storage, &mint, &stage);
+        sqlx::query(
+            "UPDATE deployments
+             SET container_stage = $2, phase = $3,
+                 provision_deadline = NULL, provision_timeout_reason = NULL,
+                 start_seen_at = NULL, last_provision_refusal = NULL,
+                 container_status = NULL, updated_at = now()
+             WHERE seal_id = $1",
+        )
+        .bind(seal_id.as_slice())
+        .bind(serde_json::to_value(stage)?)
+        .bind(phase.serde_tag())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn resolve_abandoned_stages(
         &self,
         seal_id: SealId,
-        starts_identity: bool,
+        completes_identity: bool,
         reason: String,
         now: DateTime<Utc>,
         container_deadline: DateTime<Utc>,
     ) -> anyhow::Result<AbandonedStages> {
         let mut tx = deployment_tx(&self.pool).await?;
-        let Some(row) = sqlx::query(
-            "SELECT storage_stage, mint_stage, container_stage, provision_deadline
-             FROM deployments WHERE seal_id = $1 FOR UPDATE",
-        )
-        .bind(seal_id.as_slice())
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
+        let is_there: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM deployments WHERE seal_id = $1 FOR UPDATE")
+                .bind(seal_id.as_slice())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if is_there.is_none() {
             return Ok(AbandonedStages::default());
-        };
-        let mut storage: StageStatus = serde_json::from_value(row.try_get("storage_stage")?)?;
-        let mut mint: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
-        let container: StageStatus = serde_json::from_value(row.try_get("container_stage")?)?;
-        let mut deadline: Option<DateTime<Utc>> = row.try_get("provision_deadline")?;
-
+        }
+        let Identity {
+            mut storage,
+            mut mint,
+            ..
+        } = settle_identity(&mut tx, seal_id.as_slice()).await?;
+        let was_open = completes_identity
+            && matches!(
+                storage,
+                StageStatus::NotStarted | StageStatus::Submitted { .. }
+            );
+        let was_unminted = completes_identity && matches!(mint, StageStatus::NotStarted);
         let failed = StageStatus::Failed { at: now, reason };
-        let mut out = AbandonedStages::default();
-        if matches!(storage, StageStatus::Submitted { .. })
-            || (starts_identity && matches!(storage, StageStatus::NotStarted))
-        {
+        if was_open {
             storage = failed.clone();
-            out.storage_failed = true;
         }
-        if starts_identity && matches!(mint, StageStatus::NotStarted) {
+        if was_unminted {
             mint = failed;
-            out.mint_failed = true;
         }
-        if matches!(container, StageStatus::Submitted { .. }) && deadline.is_none() {
-            // Same guard as `set_provision_deadline`: a container that has
-            // already provisioned is never given a deadline.
-            let provisioned: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM container_status_bindings
-                 WHERE seal_id=$1 AND enabled=TRUE AND binding_hash IS NOT NULL)",
+        let mut out = AbandonedStages::default();
+        if was_open || was_unminted {
+            sqlx::query(
+                "UPDATE deployments SET storage_stage = $2, mint_stage = $3, updated_at = now() WHERE seal_id = $1",
             )
             .bind(seal_id.as_slice())
-            .fetch_one(&mut *tx)
+            .bind(serde_json::to_value(&storage)?)
+            .bind(serde_json::to_value(&mint)?)
+            .execute(&mut *tx)
             .await?;
-            if !provisioned {
-                deadline = Some(container_deadline);
-                out.container_deadline_set = true;
-            }
+            let identity = settle_identity(&mut tx, seal_id.as_slice()).await?;
+            storage = identity.storage;
+            mint = identity.mint;
+            out.storage_failed = was_open && storage.is_failed();
+            out.mint_failed = was_unminted && mint.is_failed();
         }
-        if out == AbandonedStages::default() {
-            return Ok(out);
+        if !storage.is_failed() && !mint.is_failed() {
+            out.container_deadline_set = sqlx::query(
+                "UPDATE deployments SET provision_deadline = $2, updated_at = now()
+                 WHERE seal_id = $1 AND container_stage->>'state' = 'submitted' AND provision_deadline IS NULL
+                   AND NOT EXISTS(SELECT 1 FROM container_status_bindings
+                                  WHERE seal_id=$1 AND enabled=TRUE AND binding_hash IS NOT NULL)",
+            )
+            .bind(seal_id.as_slice())
+            .bind(container_deadline)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                > 0;
         }
-        let phase = derive_phase(&storage, &mint, &container);
-        sqlx::query(
-            "UPDATE deployments
-             SET storage_stage = $2, mint_stage = $3, provision_deadline = $4, phase = $5, updated_at = now()
-             WHERE seal_id = $1",
-        )
-        .bind(seal_id.as_slice())
-        .bind(serde_json::to_value(&storage)?)
-        .bind(serde_json::to_value(&mint)?)
-        .bind(deadline)
-        .bind(phase.serde_tag())
-        .execute(&mut *tx)
-        .await?;
         tx.commit().await?;
         Ok(out)
     }
@@ -1702,6 +1965,12 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         {
             return Ok(false);
         }
+        let is_first: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM container_status_bindings WHERE seal_id=$1 AND binding_hash IS NULL)",
+        )
+        .bind(seal_id.as_slice())
+        .fetch_one(&mut *tx)
+        .await?;
         let n=sqlx::query("UPDATE container_status_bindings SET binding_hash=$2,boot_id=$3,boot_started_at=$4,served_settings_version=$8,served_settings_digest=$9 WHERE seal_id=$1 AND enabled=TRUE AND generation=$5 AND ticket_hash=$6 AND boot_started_at<$4 AND authorized_sandbox_id=$7")
             .bind(seal_id.as_slice()).bind(token_hash.as_slice()).bind(claim.boot_id.as_slice()).bind(claim.started_at).bind(claim.generation).bind(claim.ticket_hash.as_slice()).bind(sandbox.as_deref())
             .bind(served.map(|s| s.version)).bind(served.map(|s| s.digest.to_vec()))
@@ -1713,7 +1982,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         // An accepted boot also clears the last rejection and the last
         // status report: neither describes this boot.
         let provider = &record.provider;
-        let n = sqlx::query("UPDATE deployments SET container_pubkey=$2,container_image_hash=$3,provider_chain_id=$4,provider_registry_address=$5,provider_app_id=$6,provider_registered_at=$7,provider_signer=$8,provisioned_at=COALESCE(provisioned_at,now()),provision_deadline=NULL,provision_timeout_reason=NULL,start_seen_at=NULL,last_provision_error=NULL,last_provision_error_at=NULL,last_provision_refusal=NULL,container_status=NULL WHERE seal_id=$1 AND (container_pubkey IS NULL OR (container_pubkey=$2 AND container_image_hash=$3 AND provider_chain_id=$4 AND provider_registry_address=$5 AND provider_app_id=$6 AND provider_registered_at=$7 AND provider_signer=$8))")
+        let n = sqlx::query("UPDATE deployments SET container_pubkey=$2,container_image_hash=$3,provider_chain_id=$4,provider_registry_address=$5,provider_app_id=$6,provider_registered_at=$7,provider_signer=$8,provisioned_at=COALESCE(provisioned_at,now()),provision_deadline=CASE WHEN container_stage->>'state'<>'submitted' THEN NULL WHEN $10 OR provision_deadline IS NULL THEN now()+make_interval(secs=>$9) ELSE provision_deadline END,provision_timeout_reason=CASE WHEN container_stage->>'state'='submitted' THEN provision_timeout_reason END,start_seen_at=NULL,last_provision_error=NULL,last_provision_error_at=NULL,last_provision_refusal=NULL,container_status=NULL WHERE seal_id=$1 AND (container_pubkey IS NULL OR (container_pubkey=$2 AND container_image_hash=$3 AND provider_chain_id=$4 AND provider_registry_address=$5 AND provider_app_id=$6 AND provider_registered_at=$7 AND provider_signer=$8))")
             .bind(seal_id.as_slice())
             .bind(record.pubkey.as_ref())
             .bind(record.image_hash.as_slice())
@@ -1722,6 +1991,8 @@ impl DeploymentRepo for PostgresDeploymentRepo {
             .bind(&provider.app_id)
             .bind(i64::try_from(provider.registered_at)?)
             .bind(provider.signer.as_slice())
+            .bind(crate::traits::FIRST_REPORT_SECS as f64)
+            .bind(is_first)
             .execute(&mut *tx)
             .await?
             .rows_affected();
@@ -1796,8 +2067,13 @@ impl DeploymentRepo for PostgresDeploymentRepo {
             && d.settings_confirmed_version < d.settings_version
             && d.settings.is_some();
         let phase = derive_phase(&d.storage_stage, &d.mint_stage, &stage);
-        sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,last_heartbeat=now(),updated_at=now(), settings_last_good=CASE WHEN $4 THEN settings ELSE settings_last_good END,settings_confirmed_version=CASE WHEN $4 THEN settings_version ELSE settings_confirmed_version END,settings_attempts=CASE WHEN $4 THEN 0 ELSE settings_attempts END,container_status=$5 WHERE seal_id=$1")
-            .bind(seal_id.as_slice()).bind(serde_json::to_value(stage)?).bind(phase.serde_tag()).bind(confirm).bind(serde_json::to_value(status)?).execute(&mut *tx).await?;
+        let runs = matches!(stage, StageStatus::Confirmed { .. });
+        let starts = matches!(stage, StageStatus::Submitted { .. });
+        sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,last_heartbeat=CASE WHEN $6 THEN now() ELSE last_heartbeat END,updated_at=now(),provision_deadline=CASE WHEN $7 THEN provision_deadline END,provision_timeout_reason=CASE WHEN $7 THEN provision_timeout_reason END, settings_last_good=CASE WHEN $4 THEN settings ELSE settings_last_good END,settings_confirmed_version=CASE WHEN $4 THEN settings_version ELSE settings_confirmed_version END,settings_attempts=CASE WHEN $4 THEN 0 ELSE settings_attempts END,container_status=$5 WHERE seal_id=$1")
+            .bind(seal_id.as_slice()).bind(serde_json::to_value(stage)?).bind(phase.serde_tag()).bind(confirm).bind(serde_json::to_value(status)?).bind(runs).bind(starts).execute(&mut *tx).await?;
+        if runs {
+            settle_identity(&mut tx, seal_id.as_slice()).await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -2074,25 +2350,7 @@ impl PostgresDeploymentRepo {
             .execute(&mut *tx)
             .await?;
 
-        // Recompute phase from all stages.
-        let row = sqlx::query(
-            "SELECT storage_stage, mint_stage, container_stage FROM deployments WHERE seal_id = $1",
-        )
-        .bind(seal_id.as_slice())
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let s: StageStatus = serde_json::from_value(row.try_get("storage_stage")?)?;
-        let m: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
-        let c: StageStatus = serde_json::from_value(row.try_get("container_stage")?)?;
-        let phase = derive_phase(&s, &m, &c);
-
-        sqlx::query("UPDATE deployments SET phase = $1 WHERE seal_id = $2")
-            .bind(phase.serde_tag())
-            .bind(seal_id.as_slice())
-            .execute(&mut *tx)
-            .await?;
-
+        settle_identity(&mut tx, seal_id.as_slice()).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -2283,7 +2541,7 @@ mod settings_retry_tests {
             AbandonedStages {
                 storage_failed: true,
                 mint_failed: false,
-                container_deadline_set: true
+                container_deadline_set: false
             }
         );
         let d = repo.get(seal).await.unwrap().unwrap();
@@ -2295,17 +2553,37 @@ mod settings_retry_tests {
                 ..
             }
         ));
-        assert!(matches!(d.container_stage, StageStatus::Submitted { .. }));
-        assert_eq!(
-            d.provision_deadline.map(|t| t.timestamp()),
-            Some(deadline.timestamp())
-        );
+        assert!(matches!(d.container_stage, StageStatus::NotStarted));
+        assert_eq!(d.provision_deadline, None);
         assert_eq!(d.phase, DeploymentPhase::Failed);
         assert_eq!(
             repo.resolve_abandoned_stages(seal, true, "again".into(), now, deadline)
                 .await
                 .unwrap(),
             AbandonedStages::default()
+        );
+
+        let minted = B256::from(rand::random::<[u8; 32]>());
+        let done = serde_json::to_value(StageStatus::Confirmed { at: now }).unwrap();
+        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,storage_stage,mint_stage,container_stage) VALUES($1,$2,$2,$3,$3,$4)")
+            .bind(minted.as_slice()).bind(Address::ZERO.as_slice())
+            .bind(done).bind(submitted(None))
+            .execute(&pool).await.unwrap();
+        assert_eq!(
+            repo.resolve_abandoned_stages(minted, true, "abandoned".into(), now, deadline)
+                .await
+                .unwrap(),
+            AbandonedStages {
+                storage_failed: false,
+                mint_failed: false,
+                container_deadline_set: true
+            }
+        );
+        let d = repo.get(minted).await.unwrap().unwrap();
+        assert!(matches!(d.container_stage, StageStatus::Submitted { .. }));
+        assert_eq!(
+            d.provision_deadline.map(|t| t.timestamp()),
+            Some(deadline.timestamp())
         );
 
         // Never started: only a job that starts the identity tracks fails them.
@@ -2337,7 +2615,7 @@ mod settings_retry_tests {
         assert!(matches!(d.container_stage, StageStatus::NotStarted));
 
         sqlx::query("DELETE FROM deployments WHERE seal_id = ANY($1)")
-            .bind(vec![seal.to_vec(), fresh.to_vec()])
+            .bind(vec![seal.to_vec(), minted.to_vec(), fresh.to_vec()])
             .execute(&pool)
             .await
             .unwrap();
@@ -3782,13 +4060,17 @@ mod operator_storage_tests {
             )
             .await
             .unwrap());
-        assert!(repo
+        let first_report = repo
             .get(seal)
             .await
             .unwrap()
             .unwrap()
             .provision_deadline
-            .is_none());
+            .expect("a provisioned container has a deadline for its first report");
+        assert!(
+            (first_report - Utc::now()).num_seconds() > crate::traits::FIRST_REPORT_SECS - 60,
+            "the callback does not shorten it"
+        );
         assert!(repo
             .prepare_status_boot(seal, None, owner)
             .await
@@ -5256,11 +5538,17 @@ mod r19_postgres_tests {
             Some("provision refused: bad image"),
             "the five-minute extension keeps the refusal"
         );
+        sqlx::query("UPDATE deployments SET storage_stage=$2,provision_deadline=NULL WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .bind(&confirmed)
+            .execute(&pool)
+            .await
+            .unwrap();
         let out = repo
             .resolve_abandoned_stages(seal, true, "abandoned".into(), now, later)
             .await
             .unwrap();
-        assert!(out.storage_failed, "the settle actually wrote");
+        assert!(out.container_deadline_set, "the settle actually wrote");
         let settled = repo.get(seal).await.unwrap().unwrap();
         assert_eq!(
             settled.last_provision_refusal.as_deref(),

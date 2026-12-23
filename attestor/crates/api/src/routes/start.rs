@@ -642,6 +642,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_create_for_a_failed_deploy_is_queued_and_the_job_finishes_the_deploy_first() {
+        let s = make_setup();
+        s.deployments
+            .set_mint_stage(
+                s.seal_id,
+                StageStatus::Failed {
+                    at: Utc::now(),
+                    reason: "it failed".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(signed_req(s.seal_id, &OWNER_PRIV, "create")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(matches!(
+            s.jobs.submitted.lock().unwrap().as_slice(),
+            [JobPayload::SandboxRecreate { .. }]
+        ));
+    }
+
+    #[tokio::test]
     async fn action_stop_is_rejected_with_400() {
         // /start is for bringing back online; signing a "stop" envelope
         // and POSTing to /start would be a frontend bug. Make sure we
