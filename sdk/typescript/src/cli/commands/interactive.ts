@@ -58,6 +58,7 @@ import { MODEL_KEY_PREFIX } from '../../Credentials';
 import { elapsedText, pickTurnWord, stepTokens, tokensText } from '../turnWords';
 import { configuredInferenceKey, requireConfiguredInferenceKey, resetInferencePlan, applyResetInference, readDeploymentFacts, requiresProviderReset, deployWithInference } from '../inference';
 import { burnAndRunway, ensureAccountPermission, parsePayArg, pickPayFrom, agentUrlOf, accountDaysToValidUntil } from '../payFrom';
+import { grantCoversAction } from '../../SandboxGrant';
 
 // Tab-completion candidates for the active REPL level (canonical names only —
 // aliases like link//unuse still work typed out but don't clutter the list).
@@ -5093,20 +5094,46 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         const dflt = loadConfig().inferenceProvider ?? '0g-compute';
         for (const row of labelled('providers', 12, providerKeyRows(dflt, knownProviders.map((p) => p.id), (id) => !!configuredInferenceKey(id)))) out(`${row}\n`);
         if (key && ctx.env.attestorUrl) {
-          // The three status reads are independent — fetch them in parallel
+          // The status reads are independent — fetch them in parallel
           // (they were serial: 2.9s measured; parallel is bounded by the
-          // slowest, ~1.5s).
+          // slowest, ~1.5s). Where the attestor takes a 0G account, the trust
+          // root line is about the roots that way needs (the deposit-only
+          // ones follow in brackets), and one more line says what this
+          // wallet lets AgentDNA pay for from its 0G account.
           const ag2 = await withWallet(ctx);
-          const [ackRes, dRes, eff] = await Promise.all([
+          const brokered = await ag2.attestorConfig().then((c) => !!c.sandbox_broker).catch(() => false);
+          const [ackRes, dRes, eff, accAckRes, grantRes] = await Promise.all([
             ag2.ackStatus().then((r) => ({ ok: true as const, r })).catch((e: Error) => ({ ok: false as const, e })),
             ag2.getBalanceDetail().then((r) => ({ ok: true as const, r })).catch((e: Error) => ({ ok: false as const, e })),
             ag2.getEffectiveBalance().catch(() => null),
+            brokered ? ag2.ackStatus(undefined, { payFrom: '0g-account' }).then((r) => ({ ok: true as const, r })).catch((e: Error) => ({ ok: false as const, e })) : Promise.resolve(null),
+            brokered ? ag2.sandboxGrant.status(undefined, { payFrom: '0g-account' }).then((r) => ({ ok: true as const, r })).catch((e: Error) => ({ ok: false as const, e })) : Promise.resolve(null),
           ]);
-          if (ackRes.ok) {
-            const { allAcked, missing } = ackRes.r;
-            out(`trust root  ${allAcked ? 'acknowledged' : `missing ${missing.join(', ')} — run \`ack\``}\n`);
+          if (!brokered) {
+            if (ackRes.ok) {
+              const { allAcked, missing } = ackRes.r;
+              out(`trust root  ${allAcked ? 'acknowledged' : `missing ${missing.join(', ')} — run \`ack\``}\n`);
+            } else {
+              out(`trust root  (could not be read: ${cleanCell(explainError(ackRes.e).message)})\n`);
+            }
+          } else if (accAckRes?.ok) {
+            const { allAcked, missing } = accAckRes.r;
+            const depositOnly = ackRes.ok && !ackRes.r.allAcked ? ` (deposit: missing ${ackRes.r.missing.join(', ')} — run \`ack\`)` : '';
+            out(`trust root  ${allAcked ? `acknowledged${depositOnly}` : `missing ${missing.join(', ')} — run \`ack\`${depositOnly}`}\n`);
           } else {
-            out(`trust root  (could not be read: ${cleanCell(explainError(ackRes.e).message)})\n`);
+            out(`trust root  (could not be read: ${cleanCell(explainError((accAckRes as { ok: false; e: Error } | null)?.e ?? new Error('no answer')).message)})\n`);
+          }
+          if (brokered) {
+            if (grantRes?.ok) {
+              const st = grantRes.r;
+              if (grantCoversAction(st, 'create', Math.floor(Date.now() / 1000))) {
+                out(`0G account  allowed until ${new Date((st.grant?.valid_until ?? 0) * 1000).toLocaleString()}: ${(st.grant?.actions ?? []).join(', ')}\n`);
+              } else {
+                out('0G account  nothing allowed — account allow <days> allows it\n');
+              }
+            } else {
+              out(`0G account  (could not be read: ${cleanCell(explainError((grantRes as { ok: false; e: Error } | null)?.e ?? new Error('no answer')).message)})\n`);
+            }
           }
           try {
             if (!dRes.ok) throw dRes.e;

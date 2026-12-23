@@ -39,6 +39,9 @@ interface StatusData {
   failureReason: string | null;
   /** Present only when phase=failed: the recommended recovery action. */
   hint?: string;
+  /** Who pays for the agent's sandbox, from the public row's `sandbox_way`:
+   *  '0g-account', 'deposit', or null (no sandbox, or the row would not say). */
+  payFrom: '0g-account' | 'deposit' | null;
 }
 
 type Row = Awaited<ReturnType<AgenticID['agent']['listDeployments']>>[number];
@@ -139,6 +142,12 @@ export async function run(ctx: CommandContext): Promise<void> {
     } catch { /* stays null */ }
   }
 
+  // — who pays for its sandbox, from the public row's sandbox_way —
+  let payFrom: StatusData['payFrom'] = null;
+  if (sealId) {
+    try { payFrom = (await ag.agent.deployment(sealId)).payFrom; } catch { payFrom = null; }
+  }
+
   const data: StatusData = {
     agentId: agentId ?? row?.agentId ?? null,
     sealId,
@@ -149,6 +158,7 @@ export async function run(ctx: CommandContext): Promise<void> {
     name: row?.name ?? null,
     createdAt: row?.createdAt ?? null,
     failureReason: row?.lastProvisionError ?? null,
+    payFrom,
   };
   if (data.phase === 'failed') {
     // retry preserves the minted identity; a redeploy would orphan it.
@@ -166,6 +176,7 @@ export async function run(ctx: CommandContext): Promise<void> {
   print(`agentSeal: ${show(data.agentSeal)}`);
   print(`owner:     ${show(data.owner)}`);
   print(`phase:     ${show(data.phase)}`);
+  if (data.payFrom === '0g-account') print(`paid by:   0G account`);
   print(`name:      ${show(data.name)}`);
   print(`createdAt: ${show(data.createdAt)}`);
   print(`failure:   ${show(data.failureReason)}`);
