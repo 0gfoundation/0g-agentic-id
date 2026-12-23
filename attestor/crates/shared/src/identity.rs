@@ -1394,6 +1394,7 @@ impl Default for BrokerAuthSettings {
 pub struct CachedAuth {
     pub identity: crate::broker::BrokerIdentity,
     pub client: reqwest::Client,
+    pub(crate) generation: u64,
 }
 
 struct FailedAuth {
@@ -1496,6 +1497,7 @@ struct AuthInner {
     cached: std::sync::Mutex<Option<CachedAuth>>,
     failure: std::sync::Mutex<Option<FailedAuth>>,
     flight: SingleFlight<CachedAuth>,
+    generation: std::sync::atomic::AtomicU64,
 }
 
 pub struct BrokerAuthenticator {
@@ -1522,6 +1524,7 @@ impl BrokerAuthenticator {
                 cached: std::sync::Mutex::new(None),
                 failure: std::sync::Mutex::new(None),
                 flight: SingleFlight::default(),
+                generation: std::sync::atomic::AtomicU64::new(1),
             }),
         }
     }
@@ -1598,8 +1601,14 @@ impl BrokerAuthenticator {
         }
     }
 
-    pub async fn note_no_answer(&self) {
-        *self.inner.cached.lock().unwrap() = None;
+    pub async fn note_no_answer(&self, used: u64) {
+        let mut cached = self.inner.cached.lock().unwrap();
+        if cached
+            .as_ref()
+            .is_some_and(|current| current.generation == used)
+        {
+            *cached = None;
+        }
         self.inner.gate.no_answer();
     }
 }
@@ -1659,8 +1668,11 @@ fn record_failure(inner: &AuthInner, message: String) {
 
 async fn auth_lookup(inner: Arc<AuthInner>) -> anyhow::Result<CachedAuth> {
     match refresh_auth(&inner).await {
-        Ok(fresh) => {
+        Ok(mut fresh) => {
             *inner.failure.lock().unwrap() = None;
+            fresh.generation = inner
+                .generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             *inner.cached.lock().unwrap() = Some(fresh.clone());
             inner.gate.answered();
             Ok(fresh)
@@ -1733,6 +1745,7 @@ async fn refresh_auth(inner: &Arc<AuthInner>) -> anyhow::Result<CachedAuth> {
             expires_at,
         },
         client,
+        generation: 0,
     })
 }
 
@@ -1909,7 +1922,8 @@ mod broker_identity_tests {
         assert_eq!(first.signer, Address::repeat_byte(0xb0));
         *f.resolved_signer.lock().unwrap() = Address::repeat_byte(0xb1);
         *f.info_signer.lock().unwrap() = Address::repeat_byte(0xb1);
-        f.auth.note_no_answer().await;
+        let failed_call_used = f.auth.authenticated().await.unwrap();
+        f.auth.note_no_answer(failed_call_used.generation).await;
         f.clock.fetch_add(31, Ordering::SeqCst);
         let second = f.auth.identity().await.unwrap();
         assert_eq!(second.signer, Address::repeat_byte(0xb1));
@@ -2326,7 +2340,8 @@ mod shared_lookup_tests {
             2,
             "the lease ran low, so a new lookup ran behind the old identity"
         );
-        f.auth.note_no_answer().await;
+        f.auth.note_no_answer(failed_call_used.generation).await;
+        f.clock.fetch_add(31, Ordering::SeqCst);
         *f.resolved_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb2);
         *f.info_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb2);
         let identity = f.auth.identity().await.unwrap();

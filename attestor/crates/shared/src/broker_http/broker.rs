@@ -169,7 +169,7 @@ impl HttpBroker {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                self.auth.note_no_answer().await;
+                self.auth.note_no_answer(cached.generation).await;
                 return Err(error.context(anyhow::anyhow!(BROKER_SILENT)));
             }
         };
@@ -439,7 +439,7 @@ impl BrokerApi for HttpBroker {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                self.auth.note_no_answer().await;
+                self.auth.note_no_answer(cached.generation).await;
                 return Err(error.context(anyhow::anyhow!(BROKER_SILENT)));
             }
         };

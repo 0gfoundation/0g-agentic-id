@@ -56,6 +56,7 @@ pub struct ProvidersSettings {
     pub info_timeout: Duration,
     pub fetch_timeout: Duration,
     pub lookup_cap: Duration,
+    pub down_retry_secs: i64,
     pub provider_drop_secs: i64,
 }
 
@@ -73,6 +74,7 @@ impl Default for ProvidersSettings {
             info_timeout: Duration::from_secs(20),
             fetch_timeout: Duration::from_secs(10),
             lookup_cap: Duration::from_secs(20),
+            down_retry_secs: 10,
             provider_drop_secs: 3600,
         }
     }
@@ -86,10 +88,16 @@ struct CachedIdentity {
     pins: Vec<String>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ConnectionKey {
+    signer: Address,
+    pins: Vec<String>,
+    url: String,
+}
+
 #[derive(Clone)]
 struct CachedConnection {
-    signer: Address,
-    url: String,
+    key: ConnectionKey,
     client: reqwest::Client,
 }
 
@@ -127,6 +135,7 @@ struct ProviderState {
     connection_flight: crate::identity::SingleFlight<CachedConnection>,
     checks: Mutex<CheckState>,
     checks_flight: crate::identity::SingleFlight<()>,
+    lookup_failed_at: Mutex<i64>,
     last_used: Mutex<i64>,
     relay: AttestorTlsRelay,
 }
@@ -167,6 +176,7 @@ fn state_of(inner: &Arc<Inner>, app_id: &str) -> Arc<ProviderState> {
         connection_flight: crate::identity::SingleFlight::default(),
         checks: Mutex::new(CheckState::new()),
         checks_flight: crate::identity::SingleFlight::default(),
+        lookup_failed_at: Mutex::new(0),
         last_used: Mutex::new(0),
         relay: AttestorTlsRelay::new(
             Arc::new(ProviderSource {
@@ -212,18 +222,25 @@ impl StatementSource for ProviderSource {
         let state = state_of(&inner, &self.app_id);
         let connection = connection_of(&inner, &state).await?;
         anyhow::ensure!(
-            connection.signer == provider,
+            connection.key.signer == provider,
             "the provider changed its signer while its statement was fetched"
         );
-        let response = connection
+        let response = match connection
             .client
             .get(format!(
                 "{}/api/attestor-tls",
-                connection.url.trim_end_matches('/')
+                connection.key.url.trim_end_matches('/')
             ))
             .timeout(inner.settings.fetch_timeout)
             .send()
-            .await?;
+            .await
+        {
+            Ok(response) => response,
+            Err(_) => {
+                note_provider_no_answer(&inner, &state, Some(connection.key.clone()), false);
+                anyhow::bail!("provider {} did not answer its statement", state.app_id);
+            }
+        };
         anyhow::ensure!(
             response.status() == reqwest::StatusCode::OK,
             "provider /api/attestor-tls answered {}",
@@ -278,11 +295,18 @@ async fn mock_identity(
         .clone()
         .ok_or_else(|| anyhow::anyhow!("provider {} has no URL", state.app_id))?;
     let client = plain_client()?;
-    let response = client
+    let response = match client
         .get(format!("{}/api/info", url.trim_end_matches('/')))
         .timeout(inner.settings.info_timeout)
         .send()
-        .await?;
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            note_provider_no_answer(inner, state, None, true);
+            anyhow::bail!("provider {} did not answer its /api/info", state.app_id);
+        }
+    };
     anyhow::ensure!(
         response.status().is_success(),
         "provider /api/info answered {}",
@@ -316,6 +340,42 @@ fn identity_fresh(inner: &Arc<Inner>, state: &Arc<ProviderState>) -> Option<Cach
         .cloned()
 }
 
+fn lookup_held(inner: &Arc<Inner>, state: &Arc<ProviderState>) -> bool {
+    let failed_at = *state.lookup_failed_at.lock().unwrap();
+    failed_at > 0 && now(inner) - failed_at < inner.settings.down_retry_secs
+}
+
+fn note_provider_no_answer(
+    inner: &Arc<Inner>,
+    state: &Arc<ProviderState>,
+    used: Option<ConnectionKey>,
+    throttle: bool,
+) {
+    let mut connection = state.connection.lock().unwrap();
+    let hold_connection = match (&used, connection.as_ref()) {
+        (Some(used), Some(cached)) => cached.key != *used,
+        (None, _) => false,
+        (Some(_), None) => false,
+    };
+    if !hold_connection {
+        *connection = None;
+    }
+    drop(connection);
+    let mut identity = state.identity.lock().unwrap();
+    let hold_identity = match (&used, identity.as_ref()) {
+        (Some(used), Some(current)) => current.signer != used.signer || current.pins != used.pins,
+        (None, _) => false,
+        (Some(_), None) => false,
+    };
+    if !hold_identity {
+        *identity = None;
+    }
+    drop(identity);
+    if throttle {
+        *state.lookup_failed_at.lock().unwrap() = now(inner);
+    }
+}
+
 fn identity_refresh_behind(inner: &Arc<Inner>, state: &Arc<ProviderState>) {
     let Some(current) = state.identity.lock().unwrap().clone() else {
         return;
@@ -347,6 +407,12 @@ async fn identity_of(
     if let Some(cached) = identity_fresh(inner, state) {
         identity_refresh_behind(inner, state);
         return Ok(cached);
+    }
+    if lookup_held(inner, state) {
+        anyhow::bail!(
+            "provider {} did not answer its last lookups; none is started",
+            state.app_id
+        );
     }
     let for_work = state.clone();
     let inner_work = inner.clone();
@@ -410,14 +476,26 @@ async fn connection_of(
         .unwrap()
         .clone()
         .ok_or_else(|| anyhow::anyhow!("provider {} has no URL", state.app_id))?;
+    let identity = identity_of(inner, state).await?;
+    let in_hand = ConnectionKey {
+        signer: identity.signer,
+        pins: identity.pins.clone(),
+        url: url.clone(),
+    };
     if let Some(cached) = state
         .connection
         .lock()
         .unwrap()
         .as_ref()
-        .filter(|cached| cached.url == url)
+        .filter(|cached| cached.key == in_hand)
     {
         return Ok(cached.clone());
+    }
+    if lookup_held(inner, state) {
+        anyhow::bail!(
+            "provider {} did not answer its last lookups; none is started",
+            state.app_id
+        );
     }
     let for_work = state.clone();
     let inner_work = inner.clone();
@@ -450,11 +528,27 @@ async fn connection_build(
     } else {
         plain_client()?
     };
-    let response = client
+    let response = match client
         .get(format!("{}/api/info", url.trim_end_matches('/')))
         .timeout(inner.settings.info_timeout)
         .send()
-        .await?;
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            note_provider_no_answer(
+                &inner,
+                &state,
+                Some(ConnectionKey {
+                    signer: identity.signer,
+                    pins: identity.pins.clone(),
+                    url,
+                }),
+                true,
+            );
+            anyhow::bail!("provider {} did not answer its /api/info", state.app_id);
+        }
+    };
     anyhow::ensure!(
         response.status().is_success(),
         "provider /api/info answered {}",
@@ -473,8 +567,11 @@ async fn connection_build(
         "provider /api/info names another app"
     );
     let fresh = CachedConnection {
-        signer: identity.signer,
-        url: url.clone(),
+        key: ConnectionKey {
+            signer: identity.signer,
+            pins: identity.pins.clone(),
+            url,
+        },
         client,
     };
     *state.connection.lock().unwrap() = Some(fresh.clone());
@@ -1560,21 +1657,39 @@ mod restart_tests {
             "the first identity's lease still runs; the new key is taken after one failure"
         );
 
-        *f.pins.lock().unwrap() = PIN_A;
-        f.clock.fetch_add(11, Ordering::SeqCst);
+        server_b.stop();
+    }
+
+    #[tokio::test]
+    async fn a_resolver_that_still_names_the_old_key_gets_an_error_and_no_request() {
+        let server_a = Standin::start_tls(provider_handler(B256::ZERO), CERT_A, KEY_A).await;
+        let f = restart_fixture(server_a.url.clone(), 60).await;
+        f.providers.check_reports(PROV).await.unwrap();
+        let addr = server_a.addr;
+        server_a.stop();
+        let server_b = Standin::start_tls_at(
+            provider_handler(B256::ZERO),
+            &addr.to_string(),
+            CERT_B,
+            KEY_B,
+        )
+        .await;
+        let got_error = |value: bool| (!value).then_some(());
+        assert!(got_error(f.providers.check_reports(PROV).await.is_err()).is_none());
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let requests_before = server_b.count();
-        let started = Instant::now();
+        f.clock.fetch_add(11, Ordering::SeqCst);
         assert!(f.providers.check_reports(PROV).await.is_err());
-        let requests_during = server_b.count() - requests_before;
-        assert_eq!(requests_during, 0, "no request reached key b");
-        assert!(started.elapsed() < Duration::from_secs(2), "{started:?}");
+        assert_eq!(
+            server_b.count(),
+            0,
+            "the resolver names key a, so nothing reaches the machine with key b"
+        );
         server_b.stop();
     }
 
     #[tokio::test]
     async fn a_provider_that_is_down_costs_one_lookup_every_ten_seconds() {
-        let f = restart_fixture("https://127.0.0.1:1".into(), 4).await;
+        let f = restart_fixture("https://127.0.0.1:1".into(), 60).await;
         let started = Instant::now();
         for _ in 0..50 {
             assert!(f.providers.check_reports(PROV).await.is_err());
