@@ -153,3 +153,12 @@ test('the usage text names pay= for reset and retry only', async () => {
     assert.doesNotMatch(r.stdout.slice(r.stdout.indexOf('usage: start')), /start <agentId\|sealId> \[pay/);
   } finally { att.close(); }
 });
+
+test('five questions: Enter at the pay question of a sandbox-less start cancels, nothing signed or sent', async () => {
+  const att = await attestor({ rows: [offlineRow()] });
+  try {
+    const r = await run(att, 'start 42\n\nquit\n');
+    assert.match(r.stdout, /start cancelled/, r.stdout);
+    assert.equal(att.posts().length, 0, `nothing was sent: ${JSON.stringify(att.posts())}`);
+  } finally { att.close(); }
+});

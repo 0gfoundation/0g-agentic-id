@@ -50,7 +50,7 @@ function run(att, input, env = {}) {
  * n-th GET /deployment/:seal. Rows: the public listing, the owner listing,
  * the detail row. Every request is logged.
  */
-function attestor({ configOk = () => true, rowOk = () => true, ownerOk = () => true, publicRows = [], ownerRows = [], detail = {}, phase = 'stopped' } = {}) {
+function attestor({ configOk = () => true, rowOk = () => true, ownerOk = () => true, grantFails = false, publicRows = [], ownerRows = [], detail = {}, phase = 'stopped' } = {}) {
   const log = [];
   let configN = 0;
   let rowN = 0;
@@ -94,13 +94,17 @@ function attestor({ configOk = () => true, rowOk = () => true, ownerOk = () => t
         return json(200, { settings: { provider: '0g-compute' }, version: 1 });
       }
       if (req.method === 'GET' && url.pathname === '/sandbox-grant') {
+        if (grantFails) return json(503, { error: { code: 'down', message: 'grant read down' } });
         return json(200, { grantee: `0x${'ee'.repeat(20)}`, grant: null });
       }
       if (req.method === 'GET' && (url.pathname === '/api/balance' || url.pathname === '/hello')) {
         return json(200, url.pathname === '/api/balance' ? { balanceWei: '0x1000000000000000000' } : {});
       }
       if (url.pathname === '/rpc') {
-        const one = (r) => ({ jsonrpc: '2.0', id: r.id, result: r.method === 'eth_chainId' ? '0x7a69' : `0x${'0'.repeat(64)}` });
+        const one = (r) => {
+          if (r.method === 'eth_call' && (r.params?.[0]?.data ?? '').slice(0, 10) === '0x0daa2b8d') return { jsonrpc: '2.0', id: r.id, result: `0x${'0'.repeat(63)}1` };
+          return { jsonrpc: '2.0', id: r.id, result: r.method === 'eth_chainId' ? '0x7a69' : `0x${'0'.repeat(64)}` };
+        };
         return json(200, Array.isArray(body) ? body.map(one) : one(body));
       }
       if (req.method === 'POST') return json(200, { ok: true, seal_id: SEAL, agent_seal_addr: ME });
@@ -202,6 +206,21 @@ test('/reset: a row that cannot be read for its pay way stops the reset with the
   try {
     const r = await run(att, 'use 42\n/reset\ny\n\n\n\n\nquit\n');
     assert.match(r.stdout, UNREADABLE, r.stdout);
+    assert.equal(posts(att.log).length, 0, `no lifecycle POST was sent: ${JSON.stringify(posts(att.log))}`);
+    assert.equal(signedTx(att.log), 0, 'no transaction was signed');
+  } finally { att.close(); }
+});
+
+test('five questions: a grant status that cannot be read is an error naming it; nothing signed, nothing POSTed', async () => {
+  const att = await attestor({
+    configOk: () => true,
+    publicRows: [{ seal_id: SEAL, agent_id: 42, phase: 'stopped', framework: '0g-harness', owner: ME, agent_card: { name: 'st', url: 'https://8080-sb-1.proxy.example/hello' }, created_at: '2026-11-18T00:00:00Z' }],
+    ownerRows: [{ seal_id: SEAL, agent_id: 42, phase: 'stopped', sandbox_id: 'sb-1', sandbox_way: 'account', placement: { payer: ME, preview_urls: { '8080': 'https://8080-sb-1.proxy.example' } }, framework: '0g-harness', owner: ME, agent_card: { name: 'st', url: 'https://8080-sb-1.proxy.example/hello' }, created_at: '2026-11-18T00:00:00Z' }],
+    grantFails: true,
+  });
+  try {
+    const r = await run(att, 'start 42\nquit\n');
+    assert.match(r.stdout, /sandbox-grant/, 'the error names what could not be read');
     assert.equal(posts(att.log).length, 0, `no lifecycle POST was sent: ${JSON.stringify(posts(att.log))}`);
     assert.equal(signedTx(att.log), 0, 'no transaction was signed');
   } finally { att.close(); }
