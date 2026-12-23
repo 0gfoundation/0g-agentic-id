@@ -10744,6 +10744,103 @@ pub(crate) mod tests {
         );
     }
 
+    struct UnreadablePlacement {
+        rows: std::sync::Arc<attestor_shared::broker::InMemoryPlacementRepo>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::broker::PlacementRepo for UnreadablePlacement {
+        async fn record(&self, placement: &attestor_shared::broker::Placement) -> anyhow::Result<()> {
+            self.rows.record(placement).await
+        }
+        async fn get(
+            &self,
+            sandbox_id: &str,
+        ) -> anyhow::Result<Option<attestor_shared::broker::Placement>> {
+            if self.fail.swap(false, Ordering::SeqCst) {
+                anyhow::bail!("the placement store does not answer");
+            }
+            self.rows.get(sandbox_id).await
+        }
+        async fn get_many(
+            &self,
+            sandbox_ids: &[String],
+        ) -> anyhow::Result<std::collections::HashMap<String, attestor_shared::broker::Placement>> {
+            self.rows.get_many(sandbox_ids).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_row_at_rest_is_judged_with_its_own_placement() {
+        let mut t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(7u64)),
+            Some("sb-at-rest".into()),
+        );
+        t.deployments
+            .set_container_stage(
+                seal,
+                StageStatus::Failed {
+                    at: Utc::now(),
+                    reason: "provision timeout".into(),
+                },
+            )
+            .await
+            .unwrap();
+        {
+            let mut rows = t.deployments.by_seal.lock().unwrap();
+            rows.get_mut(&seal).unwrap().updated_at =
+                Utc::now() - chrono::Duration::minutes(60);
+        }
+        set_provider_state(&t, Some("started"), None);
+        let preview = std::collections::BTreeMap::from([(
+            8080u16,
+            "https://8080-sb-at-rest.provider.test".to_string(),
+        )]);
+        let rows = attestor_shared::broker::in_memory_placements();
+        attestor_shared::broker::PlacementRepo::record(
+            rows.as_ref(),
+            &attestor_shared::broker::Placement {
+                sandbox_id: "sb-at-rest".into(),
+                broker_app_id: "broker-app".into(),
+                seal_id: seal,
+                payer: Address::ZERO,
+                provider_app_id: "provider-app".into(),
+                preview_urls: preview.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        t.ctx.placements = std::sync::Arc::new(UnreadablePlacement {
+            rows,
+            fail: std::sync::atomic::AtomicBool::new(true),
+        });
+        let asked: std::sync::Mutex<
+            Vec<(String, Option<std::collections::BTreeMap<u16, String>>)>,
+        > = std::sync::Mutex::new(Vec::new());
+        let healthz = {
+            let asked = &asked;
+            move |ask: (String, Option<std::collections::BTreeMap<u16, String>>)| {
+                asked.lock().unwrap().push(ask);
+                async move { false }
+            }
+        };
+        stop_unjudged_sandboxes(&t.ctx, healthz).await;
+        assert_eq!(t.sandbox.app_stop_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            asked.into_inner().unwrap(),
+            vec![("sb-at-rest".to_string(), Some(preview))],
+            "the probe is asked at the placement's preview address"
+        );
+    }
+
     use super::*;
     use attestor_shared::auth::delegation::{DelegationWire, SESSION_PRESET};
 

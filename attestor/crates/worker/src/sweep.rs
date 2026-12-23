@@ -579,6 +579,7 @@ mod tests {
     use super::*;
     use alloy::primitives::B256;
     use alloy::signers::local::PrivateKeySigner;
+    use attestor_shared::broker::Placement;
     use attestor_shared::mocks::{
         signed_attestor_tls, ConfigurableSandbox, InMemoryDeploymentRepo, InMemoryEventBus,
         StaticStatementSource,
@@ -1689,6 +1690,330 @@ mod tests {
         assert!(w.stage_untouched(), "{:?}", w.stage());
         assert_eq!(w.warnings(), vec![UNKNOWN_WARNING.to_string()]);
         assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "the probe is not the decider for a state the attestor does not know");
+    }
+
+    struct UnreadablePlacements {
+        rows: std::sync::Arc<attestor_shared::placements::PlacementsMirror>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::broker::PlacementRepo for UnreadablePlacements {
+        async fn record(&self, placement: &Placement) -> anyhow::Result<()> {
+            self.rows.record(placement).await
+        }
+        async fn get(&self, sandbox_id: &str) -> anyhow::Result<Option<Placement>> {
+            self.rows.get(sandbox_id).await
+        }
+        async fn get_many(
+            &self,
+            sandbox_ids: &[String],
+        ) -> anyhow::Result<std::collections::HashMap<String, Placement>> {
+            if self.fail.load(Ordering::SeqCst) {
+                anyhow::bail!("the placement store does not answer");
+            }
+            self.rows.get_many(sandbox_ids).await
+        }
+    }
+
+    async fn sweep_over(
+        w: &mut World,
+        placements: &UnreadablePlacements,
+        now: DateTime<Utc>,
+        healthy: bool,
+    ) {
+        let mut reports = std::mem::replace(&mut w.reports, ReportPath::unpinned());
+        let world = &*w;
+        let healthz = move |_sb: String| {
+            world.healthz_calls.fetch_add(1, Ordering::SeqCst);
+            async move { healthy }
+        };
+        reconcile_stale_runners(
+            &world.repo,
+            placements,
+            &world.sandbox,
+            &world.events,
+            &mut reports,
+            &mut AccountReportPaths::new(None),
+            healthz,
+            now,
+        )
+        .await;
+        w.reports = reports;
+    }
+
+    #[tokio::test]
+    async fn a_pass_whose_placements_cannot_be_read_decides_nothing() {
+        let now = Utc::now();
+        let mut w = World::new(now);
+        w.reports.check(now - Duration::minutes(20)).await;
+        set_state(&w, "started", None);
+        let rows = UnreadablePlacements {
+            rows: w.placements.clone(),
+            fail: std::sync::atomic::AtomicBool::new(true),
+        };
+        sweep_over(&mut w, &rows, now, false).await;
+        assert!(w.untouched(), "{:?}", w.stage());
+        assert_eq!(w.healthz_calls.load(Ordering::SeqCst), 0, "nobody is asked");
+        sweep_over(&mut w, &rows, now + Duration::minutes(1), false).await;
+        assert!(w.untouched(), "a store that fails for good holds every pass");
+        rows.fail.store(false, Ordering::SeqCst);
+        sweep_over(&mut w, &rows, now + Duration::minutes(2), false).await;
+        match w.stage() {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "the agent stopped answering");
+            }
+            other => panic!("the next good pass judges as before: {other:?}"),
+        }
+    }
+
+    struct LatePlacements {
+        rows: std::sync::Arc<attestor_shared::placements::PlacementsMirror>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::broker::PlacementRepo for LatePlacements {
+        async fn record(&self, placement: &Placement) -> anyhow::Result<()> {
+            self.rows.record(placement).await
+        }
+        async fn get(&self, sandbox_id: &str) -> anyhow::Result<Option<Placement>> {
+            self.rows.get(sandbox_id).await
+        }
+        async fn get_many(
+            &self,
+            sandbox_ids: &[String],
+        ) -> anyhow::Result<std::collections::HashMap<String, Placement>> {
+            if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Ok(Default::default());
+            }
+            self.rows.get_many(sandbox_ids).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_candidate_the_pass_did_not_know_when_it_began_is_judged_by_its_own_provider() {
+        let now = Utc::now();
+        let repo = InMemoryDeploymentRepo::new();
+        running(&repo, now - Duration::minutes(20), true);
+        let placements = attestor_shared::placements::PlacementsMirror::new();
+        place(&placements, "sb-1", "provider-app").await;
+        let late = LatePlacements {
+            rows: placements,
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let sandbox = ConfigurableSandbox::new();
+        *sandbox.sandbox_state.lock().unwrap() = Some("started".into());
+        let events = InMemoryEventBus::new();
+        let mut deposits = ReportPath::unpinned();
+        let mut account =
+            AccountReportPaths::new(Some(attestor_shared::broker_mocks::MockProviders::new()));
+        let healthz_calls = AtomicU64::new(0);
+        let silent = {
+            let healthz_calls = &healthz_calls;
+            move |_sb: String| {
+                healthz_calls.fetch_add(1, Ordering::SeqCst);
+                async move { false }
+            }
+        };
+        reconcile_stale_runners(
+            &repo,
+            &late,
+            &sandbox,
+            &events,
+            &mut deposits,
+            &mut account,
+            silent,
+            now,
+        )
+        .await;
+        assert!(
+            matches!(stage_of(&repo), StageStatus::Confirmed { .. }),
+            "the candidate's own provider's report path holds it, not the deposit way's: {:?}",
+            stage_of(&repo)
+        );
+        assert_eq!(healthz_calls.load(Ordering::SeqCst), 0);
+        for minute in [16, 32] {
+            reconcile_stale_runners(
+                &repo,
+                &late,
+                &sandbox,
+                &events,
+                &mut deposits,
+                &mut account,
+                silent,
+                now + Duration::minutes(minute),
+            )
+            .await;
+        }
+        assert!(
+            matches!(stage_of(&repo), StageStatus::Confirmed { .. }),
+            "its own provider's window has to pass first: {:?}",
+            stage_of(&repo)
+        );
+        reconcile_stale_runners(
+            &repo,
+            &late,
+            &sandbox,
+            &events,
+            &mut deposits,
+            &mut account,
+            silent,
+            now + Duration::minutes(48),
+        )
+        .await;
+        match stage_of(&repo) {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "the agent stopped answering");
+            }
+            other => panic!("judged by its own provider once the window passed: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_fails_the_last_check_needs_a_full_window_again() {
+        let now = Utc::now();
+        let repo = InMemoryDeploymentRepo::new();
+        running(&repo, now - Duration::minutes(20), true);
+        let placements = attestor_shared::placements::PlacementsMirror::new();
+        place(&placements, "sb-1", "provider-app").await;
+        let sandbox = ConfigurableSandbox::new();
+        *sandbox.sandbox_state.lock().unwrap() = Some("started".into());
+        let events = InMemoryEventBus::new();
+        let mut deposits = ReportPath::unpinned();
+        let providers = attestor_shared::broker_mocks::MockProviders::new();
+        let mut account = AccountReportPaths::new(Some(providers.clone()));
+        let silent = |_sb: String| async { false };
+        for minute in 0..16 {
+            reconcile_stale_runners(
+                &repo,
+                placements.as_ref(),
+                &sandbox,
+                &events,
+                &mut deposits,
+                &mut account,
+                silent,
+                now + Duration::minutes(minute),
+            )
+            .await;
+        }
+        providers
+            .no_reports
+            .lock()
+            .unwrap()
+            .insert(attestor_shared::broker_mocks::PROVIDER_APP.into());
+        reconcile_stale_runners(
+            &repo,
+            placements.as_ref(),
+            &sandbox,
+            &events,
+            &mut deposits,
+            &mut account,
+            silent,
+            now + Duration::minutes(16),
+        )
+        .await;
+        assert!(matches!(stage_of(&repo), StageStatus::Confirmed { .. }));
+        providers
+            .no_reports
+            .lock()
+            .unwrap()
+            .remove(attestor_shared::broker_mocks::PROVIDER_APP);
+        reconcile_stale_runners(
+            &repo,
+            placements.as_ref(),
+            &sandbox,
+            &events,
+            &mut deposits,
+            &mut account,
+            silent,
+            now + Duration::minutes(17),
+        )
+        .await;
+        assert!(
+            matches!(stage_of(&repo), StageStatus::Confirmed { .. }),
+            "the failed check starts the provider's window again: {:?}",
+            stage_of(&repo)
+        );
+        reconcile_stale_runners(
+            &repo,
+            placements.as_ref(),
+            &sandbox,
+            &events,
+            &mut deposits,
+            &mut account,
+            silent,
+            now + Duration::minutes(32),
+        )
+        .await;
+        assert!(
+            matches!(stage_of(&repo), StageStatus::Stopped { .. }),
+            "a full window later the silent agent is stopped: {:?}",
+            stage_of(&repo)
+        );
+    }
+
+    async fn placed(
+        sb: &str,
+        urls: Option<std::collections::BTreeMap<u16, String>>,
+    ) -> std::sync::Arc<attestor_shared::placements::PlacementsMirror> {
+        let rows = attestor_shared::placements::PlacementsMirror::new();
+        use attestor_shared::broker::PlacementRepo as _;
+        rows.record(&Placement {
+            sandbox_id: sb.into(),
+            broker_app_id: "broker-app".into(),
+            seal_id: B256::from(SEAL),
+            payer: alloy::primitives::Address::ZERO,
+            provider_app_id: "provider-app".into(),
+            preview_urls: urls.unwrap_or_default(),
+        })
+        .await
+        .unwrap();
+        rows
+    }
+
+    #[tokio::test]
+    async fn the_probe_is_asked_at_the_preview_address_of_a_placed_sandbox() {
+        let preview = std::collections::BTreeMap::from([(
+            8080u16,
+            "https://8080-sb-1.provider.test".to_string(),
+        )]);
+        for (urls, sandbox_id) in [(Some(preview), "sb-1"), (None, "sb-1")] {
+            let now = Utc::now();
+            let repo = InMemoryDeploymentRepo::new();
+            running(&repo, now - Duration::minutes(20), true);
+            let placements = placed("sb-1", urls.clone()).await;
+            let sandbox = ConfigurableSandbox::new();
+            *sandbox.sandbox_state.lock().unwrap() = Some("started".into());
+            let events = InMemoryEventBus::new();
+            let mut deposits = ReportPath::unpinned();
+            let mut account = AccountReportPaths::new(None);
+            let asked: std::sync::Mutex<Vec<(String, Option<std::collections::BTreeMap<u16, String>>)>> =
+                std::sync::Mutex::new(Vec::new());
+            let probe = {
+                let asked = &asked;
+                move |ask: (String, Option<std::collections::BTreeMap<u16, String>>)| {
+                    asked.lock().unwrap().push(ask);
+                    async move { false }
+                }
+            };
+            reconcile_stale_runners(
+                &repo,
+                placements.as_ref(),
+                &sandbox,
+                &events,
+                &mut deposits,
+                &mut account,
+                probe,
+                now,
+            )
+            .await;
+            assert_eq!(
+                asked.into_inner().unwrap(),
+                vec![("sb-1".to_string(), urls.clone())],
+                "{sandbox_id}"
+            );
+        }
     }
 
 }
