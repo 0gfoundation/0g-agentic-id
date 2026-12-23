@@ -5249,7 +5249,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         const label = row.agentId != null ? String(row.agentId) : sealPrefixOf(row.sealId);
         if (row.phase !== 'failed') { say(`agent ${label} is ${row.phase} — retry only applies to a deploy that failed\n`); continue; }
         const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row: { sandboxId: row.sandboxId ?? undefined, payFrom: row.payFrom } });
-        if (!way) { say('retry cancelled — no seller chosen\n'); continue; }
+        if (!way) { say('retry cancelled — no way to pay chosen\n'); continue; }
         if (way === '0g-account' && !(await ensureAccountPermission({ ag, ask, say }))) { say('retry cancelled\n'); continue; }
         say(`retrying agent ${label}: running its failed steps again (Esc does not stop this; it can take a minute)…\n`);
         try {
@@ -6442,7 +6442,11 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
   const payFrom: '0g-account' | 'deposit' | null = provision ? await deployPayFrom(ag, ask) : null;
   if (provision && !payFrom) throw new CliError('WALLET_REQUIRED', 'deploy cancelled — no way to pay chosen', { remedy: 'once minted, bring it up with `reset <id> pay=0g-account` or leave it on `pay=deposit`' });
   const apiKey = provision ? (await pickModelKey(provider, keyPrompt(ask), { optional: mayGoKeyless(provider) })) ?? undefined : undefined;
-  if (provision && !(await ensureOwnerReady(ag, ask, payFrom ?? undefined))) throw new CliError('WALLET_REQUIRED', 'deploy cancelled — prepaid balance too low', { remedy: 'run `deposit`, then `deploy` again' });
+  if (provision && !(await ensureOwnerReady(ag, ask, payFrom ?? undefined))) {
+    throw new CliError('WALLET_REQUIRED',
+      payFrom === '0g-account' ? 'deploy cancelled — the permission was not given' : 'deploy cancelled — prepaid balance too low',
+      { remedy: payFrom === '0g-account' ? '`account allow <days>`, then `deploy` again' : 'run `deposit`, then `deploy` again' });
+  }
   say(`\ndeploying ${name} (${framework} · ${model})${provision ? ` — paid from the ${payFrom === '0g-account' ? '0G account' : 'sandbox deposit'}` : ' — mint only'}…\n`);
   const { deployment: dep, agentId } = await deployWithInference(ag, { name, provider, model, provision, apiKey, payFrom: payFrom ?? undefined });
   if (!provision) {
