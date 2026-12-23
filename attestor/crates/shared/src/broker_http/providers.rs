@@ -1702,3 +1702,210 @@ mod restart_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod ready_tests {
+    use crate::broker::{Offer, ProviderDirectory};
+    use crate::broker_http::standin::{Handler, Reaction, Standin};
+    use crate::broker_http::{HookLog, ListBroker, Providers, ProvidersHooks, ProvidersSettings};
+    use crate::identity::NowFn;
+    use alloy::primitives::{Address, B256};
+    use alloy::signers::local::PrivateKeySigner;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    const CHAIN_ID: u64 = 16602;
+    const REGISTRY: Address = Address::repeat_byte(0x79);
+
+    fn movable_clock() -> (Arc<AtomicI64>, NowFn) {
+        let time = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
+        let now: NowFn = {
+            let time = time.clone();
+            Arc::new(move || time.load(Ordering::SeqCst))
+        };
+        (time, now)
+    }
+
+    fn info_body(app_id: &str, signer: Address) -> Vec<u8> {
+        crate::broker_http::wire::recorded_call("provider info")["body"]
+            .as_str()
+            .unwrap()
+            .replace("prov-app", app_id)
+            .replace(
+                "0x0f66762F30c87aF47f0A08c8CC8Cb2D6AA452A66",
+                &format!("{signer:#x}"),
+            )
+            .into_bytes()
+    }
+
+    enum Serve {
+        Statement(u64),
+        Hang,
+    }
+
+    async fn provider_server(app_id: &str, key: PrivateKeySigner, serve: Serve) -> Standin {
+        let app = app_id.to_string();
+        let statement = match serve {
+            Serve::Statement(lease) => {
+                let now = chrono::Utc::now().timestamp() as u64;
+                crate::mocks::signed_attestor_tls(
+                    &key,
+                    CHAIN_ID,
+                    REGISTRY,
+                    &[B256::repeat_byte(1)],
+                    now,
+                    now + lease,
+                )
+            }
+            Serve::Hang => Vec::new(),
+        };
+        let handler: Handler = Arc::new(move |recorded| {
+            if recorded.path.ends_with("/api/info") {
+                return Reaction::Answer {
+                    status: 200,
+                    body: info_body(&app, key.address()),
+                };
+            }
+            if recorded.path.ends_with("/api/attestor-tls") {
+                return match serve {
+                    Serve::Statement(_) => Reaction::Answer {
+                        status: 200,
+                        body: statement.clone(),
+                    },
+                    Serve::Hang => Reaction::Hang,
+                };
+            }
+            Reaction::Answer {
+                status: 404,
+                body: b"unseen route".to_vec(),
+            }
+        });
+        Standin::start(handler).await
+    }
+
+    struct ReadySpki(B256);
+
+    #[async_trait::async_trait]
+    impl crate::broker_http::OwnTlsSpki for ReadySpki {
+        async fn spki(&self) -> anyhow::Result<B256> {
+            Ok(self.0)
+        }
+        async fn reread_spki(&self) -> anyhow::Result<B256> {
+            Ok(self.0)
+        }
+    }
+
+    struct ReadyFixture {
+        providers: Arc<Providers>,
+        clock: Arc<AtomicI64>,
+        _log: Arc<HookLog>,
+    }
+
+    async fn ready_fixture(offers: Vec<Offer>) -> ReadyFixture {
+        let broker = Arc::new(ListBroker::new(offers));
+        let log = Arc::new(HookLog::default());
+        let (clock, now) = movable_clock();
+        let hooks = ProvidersHooks {
+            resolve_app: None,
+            app_info: None,
+            own_spki: Arc::new(ReadySpki(B256::repeat_byte(1))),
+            now,
+        };
+        let providers = Arc::new(Providers::new(
+            broker,
+            CHAIN_ID,
+            REGISTRY,
+            hooks,
+            ProvidersSettings {
+                check_timeout: Duration::from_millis(600),
+                ready_budget: Duration::from_millis(300),
+                info_timeout: Duration::from_millis(300),
+                fetch_timeout: Duration::from_millis(500),
+                ..ProvidersSettings::default()
+            },
+        ));
+        ReadyFixture {
+            providers,
+            clock,
+            _log: log,
+        }
+    }
+
+    fn key(byte: u8) -> PrivateKeySigner {
+        PrivateKeySigner::from_bytes(&B256::repeat_byte(byte)).unwrap()
+    }
+
+    fn fetches(server: &Standin) -> usize {
+        server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path.ends_with("/api/attestor-tls"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn one_hanging_provider_does_not_cost_the_others_their_results() {
+        let good_1 = provider_server("good-1", key(0x55), Serve::Statement(300)).await;
+        let good_2 = provider_server("good-2", key(0x56), Serve::Statement(300)).await;
+        let hangs = provider_server("hangs", key(0x57), Serve::Hang).await;
+        let f = ready_fixture(vec![
+            Offer {
+                app_id: "good-1".into(),
+                url: good_1.url.clone(),
+                listed: true,
+                signer: Some(key(0x55).address()),
+            },
+            Offer {
+                app_id: "good-2".into(),
+                url: good_2.url.clone(),
+                listed: true,
+                signer: Some(key(0x56).address()),
+            },
+            Offer {
+                app_id: "hangs".into(),
+                url: hangs.url.clone(),
+                listed: true,
+                signer: Some(key(0x57).address()),
+            },
+        ])
+        .await;
+
+        let started = Instant::now();
+        assert_eq!(
+            f.providers.ready().await.unwrap(),
+            vec!["good-1".to_string(), "good-2".to_string()]
+        );
+        assert!(started.elapsed() < Duration::from_secs(2), "{started:?}");
+
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let started = Instant::now();
+        assert_eq!(
+            f.providers.ready().await.unwrap(),
+            vec!["good-1".to_string(), "good-2".to_string()]
+        );
+        assert!(started.elapsed() < Duration::from_millis(50), "{started:?}");
+        assert_eq!(fetches(&good_1), 1, "the second ready asks nobody");
+        assert_eq!(fetches(&good_2), 1, "the second ready asks nobody");
+
+        f.clock.fetch_add(301, Ordering::SeqCst);
+        let first = {
+            let providers = f.providers.clone();
+            tokio::spawn(async move { providers.ready().await })
+        };
+        let second = {
+            let providers = f.providers.clone();
+            tokio::spawn(async move { providers.ready().await })
+        };
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(fetches(&good_1), 2, "each provider is asked once");
+        assert_eq!(fetches(&good_2), 2, "each provider is asked once");
+        assert_eq!(fetches(&hangs), 2, "the hanging one is asked once too");
+        good_1.stop();
+        good_2.stop();
+        hangs.stop();
+    }
+}
