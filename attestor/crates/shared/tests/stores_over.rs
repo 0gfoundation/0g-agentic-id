@@ -1,7 +1,3 @@
-//! One envelope buys one call, over every process and every restart: two
-//! routers, each with its own `Stores::over` of the same database, one
-//! broker behind both. Requires an isolated Postgres.
-
 use attestor_shared::broker_mocks::{
     account_way, BrokerCall, MockBroker, MockProviders, BROKER_APP, BROKER_SIGNER,
 };

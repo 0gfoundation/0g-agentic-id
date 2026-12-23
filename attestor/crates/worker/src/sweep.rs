@@ -286,8 +286,7 @@ fn asking_window() -> std::time::Duration {
 }
 
 /// One pass over the stale running deployments. `healthz_ok` probes the
-/// agent's `/healthz`, given the sandbox id and the preview addresses of
-/// its placement.
+/// agent's `/healthz` in the given sandbox.
 pub async fn reconcile_stale_runners<H, F>(
     deployments: &dyn DeploymentRepo,
     placements: &dyn attestor_shared::broker::PlacementRepo,
