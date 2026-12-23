@@ -355,6 +355,20 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move { jobs::stop_unjudged_sandboxes(&ctx).await });
+    }
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                jobs::reconcile_with_chain(&ctx).await;
+            }
+        });
+    }
+
     // polling loop
     loop {
         match queue.claim_next(&worker_id).await {

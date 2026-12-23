@@ -26,7 +26,7 @@ use ethers::middleware::SignerMiddleware;
 use ethers::providers::Middleware;
 use ethers::providers::{Http, Provider};
 use ethers::signers::{LocalWallet, Signer};
-use ethers::types::{BlockId, BlockNumber};
+use ethers::types::{BlockId, BlockNumber, H256};
 use zg_storage_client::cmd::upload::{FinalityRequirement, UploadOption};
 use zg_storage_client::core::in_mem::DataInMemory;
 use zg_storage_client::indexer::client::IndexerClient;
@@ -36,6 +36,7 @@ type Web3Client = Arc<SignerMiddleware<Provider<Http>, LocalWallet>>;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const LOCKED_UPLOAD_TIMEOUT: Duration = Duration::from_secs(750);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn chain_provider(chain_rpc: &str, rpc_timeout: Duration) -> Result<Provider<Http>> {
     let url = reqwest_legacy::Url::parse(chain_rpc)
@@ -217,6 +218,24 @@ impl StorageClient for ZgStorage {
         );
         Ok(())
     }
+
+    async fn holds(&self, root: B256) -> Result<bool> {
+        let lookup = self
+            .indexer
+            .get_file_locations(H256::from_slice(root.as_slice()));
+        match tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
+            .await
+            .context("the storage index did not answer")?
+        {
+            Ok(nodes) => Ok(nodes.is_some_and(|n| !n.is_empty())),
+            Err(e) if is_file_not_found(&e.message) => Ok(false),
+            Err(e) => Err(anyhow::anyhow!("the storage index could not be read: {e}")),
+        }
+    }
+}
+
+fn is_file_not_found(message: &str) -> bool {
+    message.to_lowercase().contains("file not found")
 }
 
 #[cfg(test)]

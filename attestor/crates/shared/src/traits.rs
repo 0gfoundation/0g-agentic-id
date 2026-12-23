@@ -35,6 +35,7 @@ pub struct OperatorCheckpointSuperseded {
 
 pub const FIRST_REPORT_SECS: i64 = 30 * 60;
 pub const PROVISION_SECS: i64 = 5 * 60;
+pub const RESUME_NOT_STARTED: &str = "resume_not_started";
 
 #[derive(Debug, thiserror::Error)]
 #[error("its deploy did not finish; retry the deploy first")]
@@ -50,8 +51,8 @@ pub trait ChainClient: Send + Sync {
 
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>>;
 
-    async fn transaction_is_known(&self, _tx_hash: TxHash) -> anyhow::Result<bool> {
-        Ok(true)
+    async fn transaction_outcome(&self, _tx_hash: TxHash) -> anyhow::Result<TransactionOutcome> {
+        Ok(TransactionOutcome::Pending)
     }
 
     async fn owner_of(&self, agent_id: AgentId) -> anyhow::Result<Address>;
@@ -281,6 +282,10 @@ pub trait StorageClient: Send + Sync {
     async fn upload(&self, data: Vec<u8>) -> anyhow::Result<StorageUploadResult>;
 
     async fn wait_confirm(&self, tx_hash: TxHash) -> anyhow::Result<()>;
+
+    async fn holds(&self, _root: B256) -> anyhow::Result<bool> {
+        anyhow::bail!("storage lookups are not implemented")
+    }
 }
 
 // ── Sandbox ─────────────────────────────────────────────────────────────
@@ -432,6 +437,33 @@ pub trait DeploymentRepo: Send + Sync {
         _before: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<Vec<(SealId, Option<TxHash>)>> {
         Ok(Vec::new())
+    }
+
+    async fn unpublished_cards(
+        &self,
+        _before: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<SealId>> {
+        Ok(Vec::new())
+    }
+
+    async fn arm_missing_deadlines(
+        &self,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<SealId>> {
+        Ok(Vec::new())
+    }
+
+    async fn sandboxes_at_rest(&self) -> anyhow::Result<Vec<SandboxAtRest>> {
+        Ok(Vec::new())
+    }
+
+    async fn end_start_without_sandbox(
+        &self,
+        _seal_id: SealId,
+        _deadline: chrono::DateTime<chrono::Utc>,
+        _stage: StageStatus,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
     }
 
     async fn complete_operator_teardown(
@@ -977,6 +1009,13 @@ pub struct ExpiredProvision {
     pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
     pub deadline: chrono::DateTime<chrono::Utc>,
     pub provisioned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxAtRest {
+    pub seal_id: SealId,
+    pub sandbox_id: String,
+    pub stage: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

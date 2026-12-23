@@ -258,11 +258,15 @@ impl ChainClient for RndChain {
         if self.flaky.load(Ordering::SeqCst) && self.rng.chance(20) {
             anyhow::bail!("timeout waiting for tx receipt")
         }
-        anyhow::ensure!(self.transaction_is_known(tx).await?, "no receipt in time");
+        let outcome = self.transaction_outcome(tx).await?;
+        anyhow::ensure!(
+            !matches!(outcome, TransactionOutcome::Unknown),
+            "no receipt in time"
+        );
         self.inner.wait_receipt(tx).await
     }
-    async fn transaction_is_known(&self, tx: B256) -> anyhow::Result<bool> {
-        self.inner.transaction_is_known(tx).await
+    async fn transaction_outcome(&self, tx: B256) -> anyhow::Result<TransactionOutcome> {
+        self.inner.transaction_outcome(tx).await
     }
     async fn get_agent_id_by_seal_id(&self, s: SealId) -> anyhow::Result<Option<AgentId>> {
         self.inner.get_agent_id_by_seal_id(s).await

@@ -26,7 +26,7 @@ use alloy::primitives::B256;
 use alloy::primitives::{Address, Bytes, TxHash, U256};
 use alloy::providers::fillers::{ChainIdFiller, NonceFiller, NonceManager};
 use alloy::providers::{Provider, ProviderBuilder};
-use alloy::rpc::types::{Filter, TransactionRequest};
+use alloy::rpc::types::{Filter, TransactionReceipt, TransactionRequest};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use alloy::sol_types::{SolCall, SolEvent};
@@ -241,6 +241,32 @@ pub fn decode_revert_data_in_error(err: &str) -> Option<String> {
 /// Map any chain-RPC error to anyhow::Error, appending the decoded
 /// revert name if present. Used on `.map_err(decode_err)` at every
 /// `estimate_gas` / `send_transaction` call site.
+fn summary_of(tx_hash: TxHash, receipt: &TransactionReceipt) -> ReceiptSummary {
+    let success = receipt.status();
+    let block_number = receipt.block_number.unwrap_or(0);
+    let agent_id = receipt.inner.logs().iter().find_map(|log| {
+        if let Ok(ev) = AgenticID::Registered::decode_log(&log.inner, true) {
+            return Some(ev.data.agentId);
+        }
+        ICloneGate::ClonedFrom::decode_log(&log.inner, true)
+            .ok()
+            .map(|ev| ev.data.newAgentId)
+    });
+    tracing::info!(
+        ?tx_hash,
+        block_number,
+        success,
+        ?agent_id,
+        "alloy: receipt mined"
+    );
+    ReceiptSummary {
+        tx_hash,
+        block_number,
+        success,
+        agent_id,
+    }
+}
+
 fn decode_err<E: std::fmt::Display>(e: E) -> anyhow::Error {
     let s = e.to_string();
     match decode_revert_data_in_error(&s) {
@@ -567,35 +593,7 @@ where
                 }
             };
             if let Some(receipt) = polled {
-                let success = receipt.status();
-                let block_number = receipt.block_number.unwrap_or(0);
-
-                // Mint-transaction agent ids: `Registered` (deploy and every
-                // registerWithSeal — the gate's cloneFrom mints through it, so
-                // clone receipts carry it too) with the gate's `ClonedFrom`
-                // as a redundant fallback.
-                let agent_id = receipt.inner.logs().iter().find_map(|log| {
-                    if let Ok(ev) = AgenticID::Registered::decode_log(&log.inner, true) {
-                        return Some(ev.data.agentId);
-                    }
-                    ICloneGate::ClonedFrom::decode_log(&log.inner, true)
-                        .ok()
-                        .map(|ev| ev.data.newAgentId)
-                });
-
-                tracing::info!(
-                    ?tx_hash,
-                    block_number,
-                    success,
-                    ?agent_id,
-                    "alloy: receipt mined"
-                );
-                return Ok(ReceiptSummary {
-                    tx_hash,
-                    block_number,
-                    success,
-                    agent_id,
-                });
+                return Ok(summary_of(tx_hash, &receipt));
             }
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
@@ -605,9 +603,16 @@ where
         }
     }
 
-    async fn transaction_is_known(&self, tx_hash: TxHash) -> anyhow::Result<bool> {
+    async fn transaction_outcome(&self, tx_hash: TxHash) -> anyhow::Result<TransactionOutcome> {
+        let receipt = self.provider.get_transaction_receipt(tx_hash);
+        if let Some(receipt) = tokio::time::timeout(RECEIPT_POLL, receipt).await?? {
+            return Ok(TransactionOutcome::Mined(summary_of(tx_hash, &receipt)));
+        }
         let read = self.provider.get_transaction_by_hash(tx_hash);
-        Ok(tokio::time::timeout(RECEIPT_POLL, read).await??.is_some())
+        Ok(match tokio::time::timeout(RECEIPT_POLL, read).await?? {
+            Some(_) => TransactionOutcome::Pending,
+            None => TransactionOutcome::Unknown,
+        })
     }
 
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>> {

@@ -41,10 +41,8 @@ async fn end_without_sandbox(
     now: DateTime<Utc>,
 ) {
     let ended = async {
-        let boot = deployments.boot_authorization(e.seal_id).await?;
-        let generation = boot.map(|b| b.generation);
-        if let Some(generation) = generation {
-            if creates.has_pending(e.seal_id, generation).await? {
+        if let Some(boot) = deployments.boot_authorization(e.seal_id).await? {
+            if creates.has_pending(e.seal_id, boot.generation).await? {
                 extend(deployments, &e, now).await;
                 return Ok(false);
             }
@@ -54,14 +52,7 @@ async fn end_without_sandbox(
             reason: NO_SANDBOX.to_string(),
         };
         deployments
-            .transition_runtime(
-                e.seal_id,
-                e.sandbox_id.as_deref(),
-                generation,
-                failed,
-                None,
-                None,
-            )
+            .end_start_without_sandbox(e.seal_id, e.deadline, failed)
             .await
     }
     .await;

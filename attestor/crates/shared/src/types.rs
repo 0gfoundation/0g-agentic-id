@@ -421,7 +421,6 @@ pub fn derive_phase(
 pub struct IdentityEvidence {
     pub has_agent_id: bool,
     pub has_reported: bool,
-    pub has_ciphertext: bool,
 }
 
 pub fn proven_identity(
@@ -433,9 +432,7 @@ pub fn proven_identity(
 ) -> (StageStatus, StageStatus) {
     let confirmed = |stage: &StageStatus| matches!(stage, StageStatus::Confirmed { .. });
     let runs = confirmed(container);
-    let is_stored =
-        runs || (storage.is_failed() && evidence.has_reported && !evidence.has_ciphertext);
-    let storage = if is_stored && !confirmed(&storage) {
+    let storage = if runs && !confirmed(&storage) {
         StageStatus::Confirmed { at: now }
     } else {
         storage
@@ -1712,6 +1709,13 @@ pub struct ReceiptSummary {
     pub success: bool,
     /// Extracted from `Registered(agentId, ...)` event when present.
     pub agent_id: Option<AgentId>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TransactionOutcome {
+    Unknown,
+    Pending,
+    Mined(ReceiptSummary),
 }
 
 // ── Jobs ────────────────────────────────────────────────────────────────

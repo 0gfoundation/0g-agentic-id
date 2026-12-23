@@ -12,7 +12,7 @@ use attestor_shared::{
     ChainClient, CloneFromParams, Config, ContainerRecord, ContainerReportStatus, ContainerStatus,
     DeploymentRepo, IDataInput, IntelligentData, JobId, JobPayload, MintParams, ProviderInstance,
     ReapCause, ReapedJob, ReceiptSummary, SandboxClient, SandboxCreateResponse, SandboxEnvelope,
-    SandboxInfo, SealId, StageStatus, StorageClient, StorageUploadResult,
+    SandboxInfo, SealId, StageStatus, StorageClient, StorageUploadResult, TransactionOutcome,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::{DateTime, Duration, Utc};
@@ -91,6 +91,7 @@ where
 struct HookedSandbox {
     inner: Arc<ConfigurableSandbox>,
     on_delete: Mutex<Option<Hook>>,
+    on_get: Mutex<Option<Hook>>,
 }
 
 #[async_trait::async_trait]
@@ -117,6 +118,10 @@ impl SandboxClient for HookedSandbox {
         self.inner.admin_delete(sandbox).await
     }
     async fn get_sandbox(&self, sandbox: &str) -> anyhow::Result<Option<SandboxInfo>> {
+        let hook = self.on_get.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook(sandbox.to_string()).await;
+        }
         self.inner.get_sandbox(sandbox).await
     }
     async fn grant_lookup(
@@ -253,6 +258,7 @@ struct World {
     chain: Arc<ConfigurableChain>,
     sandbox: Arc<ConfigurableSandbox>,
     hooked: Arc<HookedSandbox>,
+    storage: Arc<ConfigurableStorage>,
     repo: Arc<InMemoryDeploymentRepo>,
     events: Arc<InMemoryEventBus>,
 }
@@ -267,17 +273,19 @@ fn world() -> World {
     let hooked = Arc::new(HookedSandbox {
         inner: sandbox.clone(),
         on_delete: Mutex::new(None),
+        on_get: Mutex::new(None),
     });
     let repo = Arc::new(InMemoryDeploymentRepo::new());
     let events = Arc::new(InMemoryEventBus::new());
     let mut d = attestor_shared::mocks::deployment_fixture(seal());
     d.owner = Address::ZERO;
     repo.seed(d);
+    let storage = Arc::new(ConfigurableStorage::new("indexer.example"));
     let ctx = Ctx {
         cfg: cfg(),
         crypto: Arc::new(RealCrypto::new_for_test([0u8; 32])),
         chain: chain.clone(),
-        storage: Arc::new(ConfigurableStorage::new("indexer.example")),
+        storage: storage.clone(),
         sandbox: hooked.clone(),
         deployments: repo.clone(),
         events: events.clone(),
@@ -291,6 +299,7 @@ fn world() -> World {
         chain,
         sandbox,
         hooked,
+        storage,
         repo,
         events,
     }
@@ -332,9 +341,14 @@ async fn row(w: &World) -> attestor_shared::Deployment {
     w.repo.get(seal()).await.unwrap().unwrap()
 }
 
+async fn minute(w: &World) {
+    jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
+    jobs::reconcile_with_chain(&w.ctx).await;
+}
+
 async fn all_passes(w: &World, now: DateTime<Utc>) {
     jobs::recover_created_runtimes(&w.ctx).await.unwrap();
-    jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
+    minute(w).await;
     provision_deadline::reconcile_provision_timeouts(
         w.repo.as_ref(),
         w.ctx.runtime_creates.as_ref(),

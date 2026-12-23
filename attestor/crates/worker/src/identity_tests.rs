@@ -69,6 +69,7 @@ struct Earlier {
     has_id: bool,
     has_reported: bool,
     has_ciphertext: bool,
+    is_in_storage: bool,
 }
 
 impl Default for Earlier {
@@ -80,6 +81,7 @@ impl Default for Earlier {
             has_id: true,
             has_reported: true,
             has_ciphertext: false,
+            is_in_storage: true,
         }
     }
 }
@@ -113,7 +115,76 @@ fn left_by_an_earlier_release(e: Earlier) -> World {
             .insert(seal(), Utc::now());
     }
     w.chain.seal_to_agent.lock().unwrap().insert(seal(), agent);
+    let root = B256::repeat_byte(3);
+    w.chain.seed_idata(
+        vec![IntelligentData {
+            description: "{}".into(),
+            data_hash: root,
+        }],
+        vec![Bytes::from_static(b"sealed")],
+    );
+    if e.is_in_storage {
+        w.storage.held.lock().unwrap().insert(root);
+    }
     w
+}
+
+async fn holds_its_boot(w: &World, provisioned: bool) {
+    let put = |storage, mint, container| {
+        let mut rows = w.repo.by_seal.lock().unwrap();
+        let d = rows.get_mut(&seal()).unwrap();
+        d.storage_stage = storage;
+        d.mint_stage = mint;
+        d.container_stage = container;
+        d.provision_deadline = None;
+    };
+    let before = row(w).await;
+    put(confirmed(), confirmed(), StageStatus::NotStarted);
+    w.repo
+        .prepare_status_boot(seal(), Some([7; 32]), Address::ZERO)
+        .await
+        .unwrap();
+    w.repo
+        .set_sandbox_id(seal(), LIVE.into(), Some(vec![2; 33]))
+        .await
+        .unwrap();
+    if provisioned {
+        container_provisions(&w.repo, seal()).await.unwrap();
+    }
+    put(
+        before.storage_stage,
+        before.mint_stage,
+        before.container_stage,
+    );
+}
+
+fn start() -> JobPayload {
+    JobPayload::SandboxStart {
+        seal_id: seal(),
+        sandbox_envelope: envelope("start", LIVE),
+        delegation: None,
+    }
+}
+
+fn is_older(w: &World, minutes: i64) {
+    let mut rows = w.repo.by_seal.lock().unwrap();
+    let d = rows.get_mut(&seal()).unwrap();
+    for stage in [&mut d.storage_stage, &mut d.mint_stage] {
+        if let StageStatus::Submitted { at, .. } | StageStatus::Confirmed { at } = stage {
+            *at = Utc::now() - Duration::minutes(minutes);
+        }
+    }
+}
+
+async fn warnings(w: &World) -> Vec<String> {
+    let events = w.events.events.lock().unwrap();
+    events
+        .iter()
+        .filter_map(|e| match e {
+            WsEvent::ContainerWarning { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -172,7 +243,7 @@ async fn a_running_agent_whose_id_was_never_recorded_gets_it_from_the_chain() {
             at: Utc::now() - Duration::minutes(11),
         };
     }
-    jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
+    minute(&w).await;
     let d = row(&w).await;
     assert_eq!(d.agent_id, Some(U256::from(5u64)));
     assert!(matches!(d.mint_stage, StageStatus::Confirmed { .. }));
@@ -209,11 +280,301 @@ async fn a_stopped_agent_that_ran_before_keeps_its_disk() {
         container: stopped(),
         ..Default::default()
     });
+    holds_its_boot(&w, false).await;
+    days_pass(&w).await;
+    assert_eq!(row(&w).await.sandbox_id.as_deref(), Some(LIVE));
+    jobs::run(&w.ctx, start()).await.unwrap();
+    let d = row(&w).await;
+    assert!(matches!(d.storage_stage, StageStatus::Confirmed { .. }));
+    assert_eq!(d.sandbox_id.as_deref(), Some(LIVE));
+    assert_eq!(calls_on(&w, LIVE, "start"), 1);
+    assert_eq!(w.storage.upload_calls.load(Ordering::SeqCst), 0);
+    days_pass(&w).await;
+    assert_eq!(calls_on(&w, LIVE, "admin_delete"), 0);
+}
+
+#[tokio::test]
+async fn a_plain_start_finishes_an_upload_and_keeps_the_disk() {
+    let w = left_by_an_earlier_release(Earlier {
+        container: stopped(),
+        has_ciphertext: true,
+        is_in_storage: false,
+        ..Default::default()
+    });
+    holds_its_boot(&w, false).await;
+    minute(&w).await;
+    jobs::run(&w.ctx, start()).await.unwrap();
+    let d = row(&w).await;
+    assert!(matches!(d.storage_stage, StageStatus::Confirmed { .. }));
+    assert!(matches!(d.container_stage, StageStatus::Submitted { .. }));
+    assert_eq!(d.sandbox_id.as_deref(), Some(LIVE));
+    assert_eq!(w.storage.upload_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls_on(&w, LIVE, "start"), 1);
+    assert_eq!(calls_on(&w, LIVE, "admin_delete"), 0);
+}
+
+#[tokio::test]
+async fn data_that_is_not_in_storage_buys_nothing_and_the_owner_is_told() {
+    let w = left_by_an_earlier_release(Earlier {
+        container: failed("bootstrap: one or more iData entries failed to decrypt"),
+        is_in_storage: false,
+        ..Default::default()
+    });
+    minute(&w).await;
+    for _ in 0..3 {
+        let said = jobs::run(&w.ctx, reset()).await.expect_err("nothing to boot").to_string();
+        assert!(said.contains("not in storage"), "{said}");
+    }
+    let d = row(&w).await;
+    assert!(
+        matches!(&d.storage_stage, StageStatus::Failed { reason, .. } if reason.contains("not in storage"))
+    );
+    assert_eq!(w.sandbox.create_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(d.sandbox_id.as_deref(), Some(LIVE));
+    w.storage.held.lock().unwrap().insert(B256::repeat_byte(3));
+    jobs::run(&w.ctx, reset()).await.unwrap();
+    assert_eq!(w.sandbox.create_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_index_that_does_not_answer_changes_nothing_and_says_so() {
+    for open in [false, true] {
+        let w = left_by_an_earlier_release(Earlier {
+            storage: if open {
+                StageStatus::Submitted {
+                    tx_hash: None,
+                    at: Utc::now() - Duration::days(9),
+                }
+            } else {
+                failed("upload[0]: timed out")
+            },
+            container: stopped(),
+            ..Default::default()
+        });
+        holds_its_boot(&w, false).await;
+        let before = row(&w).await;
+        w.storage.lookup_fails.store(true, Ordering::SeqCst);
+        jobs::run(&w.ctx, start()).await.expect_err("it cannot be told");
+        let d = row(&w).await;
+        assert_eq!(d.storage_stage.state_tag(), before.storage_stage.state_tag());
+        assert_eq!(d.container_stage.state_tag(), "stopped");
+        assert_eq!(calls_on(&w, LIVE, "start"), 0);
+        assert!(warnings(&w).await.iter().any(|r| r.contains("index")));
+        w.storage.lookup_fails.store(false, Ordering::SeqCst);
+        jobs::run(&w.ctx, start()).await.unwrap();
+        assert_eq!(calls_on(&w, LIVE, "start"), 1);
+    }
+}
+
+#[tokio::test]
+async fn the_first_reset_of_an_agent_without_a_sandbox_works() {
+    let w = left_by_an_earlier_release(Earlier {
+        container: StageStatus::NotStarted,
+        ..Default::default()
+    });
+    {
+        let mut rows = w.repo.by_seal.lock().unwrap();
+        rows.get_mut(&seal()).unwrap().sandbox_id = None;
+    }
+    days_pass(&w).await;
+    jobs::run(&w.ctx, reset()).await.unwrap();
+    assert!(row(&w).await.sandbox_id.is_some());
+}
+
+#[tokio::test]
+async fn a_sandbox_left_running_under_a_failed_row_is_stopped_and_kept() {
+    for (reason, reported) in [
+        ("provision timeout", false),
+        ("supervisor exhausted retries", true),
+        ("agent unreachable", true),
+    ] {
+        let w = left_by_an_earlier_release(Earlier {
+            storage: confirmed(),
+            container: failed(reason),
+            has_reported: reported,
+            ..Default::default()
+        });
+        holds_its_boot(&w, true).await;
+        jobs::stop_unjudged_sandboxes(&w.ctx).await;
+        assert_eq!(provider_calls(&w), (0, 1), "{reason}");
+        let d = row(&w).await;
+        assert!(d.container_stage.is_failed());
+        assert_eq!(d.sandbox_id.as_deref(), Some(LIVE));
+        *w.sandbox.sandbox_state.lock().unwrap() = Some("stopped".into());
+        jobs::stop_unjudged_sandboxes(&w.ctx).await;
+        assert_eq!(provider_calls(&w), (0, 1), "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn healthy_stopped_and_starting_rows_are_not_looked_at_by_that_check() {
+    for container in [
+        confirmed(),
+        stopped(),
+        StageStatus::Submitted {
+            tx_hash: None,
+            at: Utc::now(),
+        },
+    ] {
+        let w = left_by_an_earlier_release(Earlier {
+            storage: confirmed(),
+            container,
+            ..Default::default()
+        });
+        holds_its_boot(&w, true).await;
+        jobs::stop_unjudged_sandboxes(&w.ctx).await;
+        assert_eq!(provider_calls(&w), (0, 0));
+        assert_eq!(w.sandbox.get_sandbox_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn an_owner_who_starts_during_that_check_keeps_the_sandbox() {
+    let w = left_by_an_earlier_release(Earlier {
+        storage: confirmed(),
+        container: failed("provision timeout"),
+        ..Default::default()
+    });
+    holds_its_boot(&w, false).await;
+    let repo = w.repo.clone();
+    *w.hooked.on_get.lock().unwrap() = Some(hook(move |_| {
+        let repo = repo.clone();
+        async move {
+            let mut rows = repo.by_seal.lock().unwrap();
+            rows.get_mut(&seal()).unwrap().container_stage = StageStatus::Submitted {
+                tx_hash: None,
+                at: Utc::now(),
+            };
+        }
+    }));
+    jobs::stop_unjudged_sandboxes(&w.ctx).await;
+    assert_eq!(provider_calls(&w), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_that_does_not_answer_that_check_is_asked_again() {
+    let w = left_by_an_earlier_release(Earlier {
+        storage: confirmed(),
+        container: failed("provision timeout"),
+        ..Default::default()
+    });
+    w.sandbox.get_sandbox_fails.store(true, Ordering::SeqCst);
+    let ctx = w.ctx.clone();
+    let check = tokio::spawn(async move { jobs::stop_unjudged_sandboxes(&ctx).await });
+    tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+    assert_eq!(provider_calls(&w), (0, 0));
+    w.sandbox.get_sandbox_fails.store(false, Ordering::SeqCst);
+    check.await.unwrap();
+    assert_eq!(provider_calls(&w), (0, 1));
+}
+
+#[tokio::test]
+async fn a_sellers_sandbox_under_a_running_row_is_stopped() {
+    for (state, tag) in [(Some("started"), "stopped"), (None, "failed")] {
+        let w = left_by_an_earlier_release(Earlier {
+            storage: confirmed(),
+            ..Default::default()
+        });
+        holds_its_boot(&w, true).await;
+        w.repo
+            .boot_authorizations
+            .lock()
+            .unwrap()
+            .get_mut(&seal())
+            .unwrap()
+            .enabled = false;
+        *w.sandbox.sandbox_state.lock().unwrap() = state.map(Into::into);
+        jobs::stop_unjudged_sandboxes(&w.ctx).await;
+        assert_eq!(provider_calls(&w), (0, u64::from(state.is_some())));
+        assert_eq!(row(&w).await.container_stage.state_tag(), tag);
+    }
+}
+
+#[tokio::test]
+async fn a_start_left_without_a_deadline_gets_one() {
+    for (provisioned, reported) in [(true, true), (true, false), (false, true), (false, false)] {
+        let w = left_by_an_earlier_release(Earlier {
+            storage: confirmed(),
+            container: StageStatus::Submitted {
+                tx_hash: None,
+                at: Utc::now(),
+            },
+            has_reported: reported,
+            ..Default::default()
+        });
+        holds_its_boot(&w, provisioned).await;
+        let now = Utc::now();
+        minute(&w).await;
+        let wait = row(&w).await.provision_deadline.unwrap() - now;
+        let expected = Duration::minutes(if provisioned { 30 } else { 5 });
+        assert!(wait >= expected && wait < expected + Duration::minutes(1), "{wait}");
+        all_passes(&w, now + Duration::hours(1)).await;
+        assert_eq!(provider_calls(&w), (0, 1));
+        let d = row(&w).await;
+        let tag = if reported { "stopped" } else { "failed" };
+        assert_eq!(d.container_stage.state_tag(), tag);
+        assert_eq!(d.sandbox_id.as_deref(), Some(LIVE));
+    }
+}
+
+#[tokio::test]
+async fn a_start_without_a_sandbox_ends_although_its_boot_is_off() {
+    let w = left_by_an_earlier_release(Earlier {
+        storage: confirmed(),
+        container: StageStatus::Submitted {
+            tx_hash: None,
+            at: Utc::now(),
+        },
+        has_reported: false,
+        ..Default::default()
+    });
+    holds_its_boot(&w, false).await;
+    {
+        let mut rows = w.repo.by_seal.lock().unwrap();
+        rows.get_mut(&seal()).unwrap().sandbox_id = None;
+        let mut boots = w.repo.boot_authorizations.lock().unwrap();
+        let boot = boots.get_mut(&seal()).unwrap();
+        boot.enabled = false;
+        boot.sandbox_id = None;
+    }
     days_pass(&w).await;
     let d = row(&w).await;
-    assert_eq!(d.phase, DeploymentPhase::Stopped);
-    assert_eq!(d.sandbox_id.as_deref(), Some(LIVE));
-    assert_eq!(calls_on(&w, LIVE, "admin_delete"), 0);
+    assert!(
+        matches!(&d.container_stage, StageStatus::Failed { reason, .. } if reason == "no sandbox was created for it")
+    );
+}
+
+#[tokio::test]
+async fn a_transfer_read_twice_leaves_the_new_owners_stopped_sandbox_alone() {
+    let w = left_by_an_earlier_release(Earlier {
+        storage: confirmed(),
+        container: stopped(),
+        ..Default::default()
+    });
+    let agent = U256::from(5u64);
+    w.repo.by_agent.lock().unwrap().insert(agent, seal());
+    holds_its_boot(&w, false).await;
+    w.repo
+        .boot_authorizations
+        .lock()
+        .unwrap()
+        .get_mut(&seal())
+        .unwrap()
+        .enabled = false;
+    let taken = w
+        .repo
+        .clear_container_binding(agent, Address::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(taken, None);
+    assert_eq!(row(&w).await.sandbox_id.as_deref(), Some(LIVE));
+    let taken = w
+        .repo
+        .clear_container_binding(agent, Address::repeat_byte(9))
+        .await
+        .unwrap();
+    assert_eq!(taken.as_deref(), Some(LIVE));
+    assert_eq!(row(&w).await.sandbox_id, None);
 }
 
 #[tokio::test]
@@ -404,11 +765,15 @@ impl ChainClient for Dropping {
         Ok(tx)
     }
     async fn wait_receipt(&self, tx: B256) -> anyhow::Result<ReceiptSummary> {
-        anyhow::ensure!(self.transaction_is_known(tx).await?, "no receipt in time");
+        let outcome = self.transaction_outcome(tx).await?;
+        anyhow::ensure!(
+            !matches!(outcome, TransactionOutcome::Unknown),
+            "no receipt in time"
+        );
         self.inner.wait_receipt(tx).await
     }
-    async fn transaction_is_known(&self, tx: B256) -> anyhow::Result<bool> {
-        self.inner.transaction_is_known(tx).await
+    async fn transaction_outcome(&self, tx: B256) -> anyhow::Result<TransactionOutcome> {
+        self.inner.transaction_outcome(tx).await
     }
     async fn get_agent_id_by_seal_id(&self, seal: SealId) -> anyhow::Result<Option<AgentId>> {
         self.inner.get_agent_id_by_seal_id(seal).await
@@ -471,10 +836,15 @@ async fn a_dropped_mint_is_sent_again_by_a_retry() {
         first: 1,
     });
     jobs::run(&w.ctx, deploy()).await.expect_err("no receipt");
-    assert!(matches!(
-        row(&w).await.mint_stage,
-        StageStatus::Submitted { .. }
-    ));
+    let before = row(&w).await;
+    let said = retry(&w).await.expect_err("too early to tell").to_string();
+    assert!(said.contains("try again in a few"), "{said}");
+    let d = row(&w).await;
+    assert!(matches!(d.mint_stage, StageStatus::Submitted { .. }));
+    assert_eq!(d.sandbox_id, before.sandbox_id);
+    assert!(d.sandbox_id.is_some());
+    assert_eq!(w.chain.register_calls.load(Ordering::SeqCst), 1);
+    is_older(&w, 11);
     retry(&w).await.unwrap();
     let d = row(&w).await;
     assert_eq!(w.chain.register_calls.load(Ordering::SeqCst), 2);
@@ -490,22 +860,14 @@ async fn a_dropped_mint_is_called_failed_after_ten_minutes_and_not_before() {
         first: 1,
     });
     jobs::run(&w.ctx, deploy()).await.expect_err("no receipt");
-    let age = |minutes: i64| {
-        let mut rows = w.repo.by_seal.lock().unwrap();
-        let d = rows.get_mut(&seal()).unwrap();
-        let StageStatus::Submitted { at, .. } = &mut d.mint_stage else {
-            panic!("{:?}", d.mint_stage)
-        };
-        *at = Utc::now() - Duration::minutes(minutes);
-    };
-    age(9);
-    jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
+    is_older(&w, 9);
+    minute(&w).await;
     assert!(matches!(
         row(&w).await.mint_stage,
         StageStatus::Submitted { .. }
     ));
-    age(11);
-    jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
+    is_older(&w, 11);
+    minute(&w).await;
     holds_nothing(&w).await;
     retry(&w).await.unwrap();
     assert!(row(&w).await.sandbox_id.is_some());
@@ -519,14 +881,8 @@ async fn a_mint_that_is_still_pending_is_waited_for() {
     });
     jobs::run(&w.ctx, deploy()).await.expect_err("no receipt");
     w.chain.seal_to_agent.lock().unwrap().clear();
-    {
-        let mut rows = w.repo.by_seal.lock().unwrap();
-        let d = rows.get_mut(&seal()).unwrap();
-        if let StageStatus::Submitted { at, .. } = &mut d.mint_stage {
-            *at = Utc::now() - Duration::hours(1);
-        }
-    }
-    jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
+    is_older(&w, 60);
+    minute(&w).await;
     retry(&w).await.expect_err("still no receipt");
     let d = row(&w).await;
     assert!(matches!(d.mint_stage, StageStatus::Submitted { .. }));
@@ -543,18 +899,111 @@ async fn a_mint_whose_receipt_nobody_read_is_found_on_chain() {
     jobs::run(&w.ctx, deploy()).await.expect_err("no receipt");
     let token = container_provisions(&w.repo, seal()).await.unwrap();
     container_reports_running(&w.repo, seal(), token).await;
-    {
-        let mut rows = w.repo.by_seal.lock().unwrap();
-        let d = rows.get_mut(&seal()).unwrap();
-        if let StageStatus::Submitted { at, .. } = &mut d.mint_stage {
-            *at = Utc::now() - Duration::minutes(11);
-        }
-    }
+    is_older(&w, 11);
     *w.sandbox.sandbox_state.lock().unwrap() = None;
     all_passes(&w, Utc::now() + Duration::hours(1)).await;
     let d = row(&w).await;
     assert!(d.agent_id.is_some());
     assert_eq!(d.phase, DeploymentPhase::Offline);
+}
+
+#[tokio::test]
+async fn a_reverted_mint_whose_receipt_was_never_read_is_called_failed() {
+    let w = world();
+    w.chain.receipts_unread.store(true, Ordering::SeqCst);
+    jobs::run(&w.ctx, deploy()).await.expect_err("no receipt");
+    w.chain.seal_to_agent.lock().unwrap().clear();
+    for receipt in w.chain.receipts.lock().unwrap().values_mut() {
+        receipt.success = false;
+        receipt.agent_id = None;
+    }
+    is_older(&w, 11);
+    minute(&w).await;
+    let d = row(&w).await;
+    assert!(
+        matches!(&d.mint_stage, StageStatus::Failed { reason, .. } if reason.contains("reverted"))
+    );
+    holds_nothing(&w).await;
+}
+
+#[tokio::test]
+async fn a_second_mint_that_reverts_because_the_first_one_landed_is_not_a_failure() {
+    let w = world();
+    w.chain.receipts_unread.store(true, Ordering::SeqCst);
+    jobs::run(&w.ctx, deploy()).await.expect_err("no receipt");
+    w.chain.receipts_unread.store(false, Ordering::SeqCst);
+    w.chain.seal_to_agent.lock().unwrap().clear();
+    let first = *w.chain.receipts.lock().unwrap().keys().next().unwrap();
+    w.chain.dropped.lock().unwrap().insert(first);
+    *w.chain.minted_meanwhile.lock().unwrap() = Some(U256::from(41u64));
+    is_older(&w, 11);
+    *w.sandbox.create_id.lock().unwrap() = "sb-second".into();
+    retry(&w).await.unwrap();
+    let d = row(&w).await;
+    assert_eq!(w.chain.register_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(d.agent_id, Some(U256::from(41u64)));
+    assert!(matches!(d.mint_stage, StageStatus::Confirmed { .. }));
+    assert_eq!(d.sandbox_id.as_deref(), Some("sb-second"));
+    assert!(!d.agent_uri.is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_whose_deploy_ended_before_its_card_gets_it_once() {
+    let w = world();
+    w.chain.receipts_unread.store(true, Ordering::SeqCst);
+    jobs::run(&w.ctx, deploy()).await.expect_err("no receipt");
+    let token = container_provisions(&w.repo, seal()).await.unwrap();
+    container_reports_running(&w.repo, seal(), token).await;
+    is_older(&w, 11);
+    minute(&w).await;
+    assert!(row(&w).await.agent_uri.is_empty());
+    is_older(&w, 9);
+    minute(&w).await;
+    assert!(row(&w).await.agent_uri.is_empty());
+    is_older(&w, 11);
+    minute(&w).await;
+    minute(&w).await;
+    let d = row(&w).await;
+    assert_eq!(d.phase, DeploymentPhase::Running);
+    assert!(!d.agent_uri.is_empty());
+    assert!(d.agent_card.get("url").is_some());
+    assert_eq!(w.chain.set_uri_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chain_that_hangs_does_not_hold_up_the_deletes() {
+    let w = world();
+    w.chain.receipts_unread.store(true, Ordering::SeqCst);
+    jobs::run(&w.ctx, deploy()).await.expect_err("no receipt");
+    is_older(&w, 11);
+    w.chain.lookups_hang.store(true, Ordering::SeqCst);
+    w.repo
+        .enqueue_operator_teardown(seal(), "sb-revoked")
+        .await
+        .unwrap();
+    let from = tokio::time::Instant::now();
+    jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
+    assert!(from.elapsed().as_secs() < 5);
+    assert_eq!(calls_on(&w, "sb-revoked", "admin_delete"), 1);
+}
+
+#[tokio::test]
+async fn a_strangers_reset_completes_nothing() {
+    let w = left_by_an_earlier_release(Earlier {
+        container: stopped(),
+        has_ciphertext: true,
+        ..Default::default()
+    });
+    let mut theirs = envelope("create", "");
+    theirs.wallet_address = Address::repeat_byte(0x66);
+    let payload = JobPayload::SandboxRecreate {
+        seal_id: seal(),
+        sandbox_envelope: theirs,
+    };
+    jobs::run(&w.ctx, payload).await.expect_err("not theirs");
+    assert!(row(&w).await.storage_stage.is_failed());
+    assert_eq!(w.storage.upload_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(w.sandbox.create_calls.load(Ordering::SeqCst), 0);
 }
 
 struct RootFails {

@@ -13,13 +13,15 @@ use attestor_shared::{
     oss::OssClient,
     runtime_creates::{PendingRuntimeCreate, RuntimeCreateRepo},
     sandbox::{envelope_names_sandbox, SandboxError, NOT_CURRENT_SANDBOX},
-    traits::IdentitySettled,
+    traits::{IdentitySettled, SandboxAtRest, RESUME_NOT_STARTED},
     AbandonedStages, AgentId, AgentSealKeyPair, ChainClient, CloneFromParams, CloneRetryParams, Config,
     CryptoModule, Deployment, DeploymentRepo, EventBus, IDataArtifact, IDataInput, IntelligentData,
-    JobCloneAuth, JobId, JobPayload, JobQueue, MintParams, ReapCause, ReapedJob, SandboxClient,
-    SandboxEnvelope, SealId, StageStatus, StorageClient, StorageRoot, WsEvent,
+    JobCloneAuth, JobId, JobPayload, JobQueue, MintParams, ReapCause, ReapedJob, ReceiptSummary,
+    SandboxClient, SandboxEnvelope, SealId, StageStatus, StorageClient, StorageRoot,
+    TransactionOutcome, WsEvent,
 };
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Wall-clock window for the container to complete `/provision` after
@@ -44,8 +46,11 @@ pub(crate) const AFTER_MINT_GRACE: std::time::Duration = std::time::Duration::fr
 const MINT_UNRESOLVED_AFTER: ChronoDuration = ChronoDuration::minutes(10);
 const RETRY_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 const DROPPED_MINT: &str = "the chain dropped its mint transaction; retry the deploy";
+const AT_REST_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 const NEVER_STORED: &str =
     "its data was never stored and no copy is left; create the agent again";
+const NOT_IN_STORAGE: &str = "its data is not in storage now and no copy is left; \
+     try again later, or create the agent again";
 const NOTHING_TO_MINT: &str = "nothing is left to mint it from; create the agent again";
 
 #[derive(Clone)]
@@ -598,6 +603,14 @@ async fn cleanup_unbound_runtime(ctx: &Ctx, seal: SealId, sandbox: &str) -> anyh
 
 pub async fn reap_operator_teardowns(ctx: &Ctx) -> anyhow::Result<usize> {
     settle_identities(ctx).await;
+    match ctx.deployments.arm_missing_deadlines(Utc::now()).await {
+        Ok(armed) => {
+            for seal_id in armed {
+                tracing::warn!(?seal_id, "a start had no deadline; it has one from now on");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "arming missing deadlines failed"),
+    }
     let pending = ctx.deployments.pending_operator_teardowns().await?;
     reap(ctx, pending).await
 }
@@ -622,11 +635,11 @@ async fn settle_identities(ctx: &Ctx) {
         }
         Err(e) => tracing::warn!(error = %e, "settling identities failed"),
     }
-    match ctx
-        .deployments
-        .unresolved_mints(Utc::now() - MINT_UNRESOLVED_AFTER)
-        .await
-    {
+}
+
+pub async fn reconcile_with_chain(ctx: &Ctx) {
+    let before = Utc::now() - MINT_UNRESOLVED_AFTER;
+    match ctx.deployments.unresolved_mints(before).await {
         Ok(unresolved) => {
             for (seal_id, tx_hash) in unresolved {
                 if let Err(e) = resolve_old_mint(ctx, seal_id, tx_hash).await {
@@ -636,18 +649,148 @@ async fn settle_identities(ctx: &Ctx) {
         }
         Err(e) => tracing::warn!(error = %e, "reading unresolved mints failed"),
     }
+    match ctx.deployments.unpublished_cards(before).await {
+        Ok(unpublished) => {
+            for seal_id in unpublished {
+                if let Err(e) = publish_card(ctx, seal_id).await {
+                    tracing::warn!(?seal_id, error = %e, "a missing card could not be published");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "reading unpublished cards failed"),
+    }
+}
+
+async fn publish_card(ctx: &Ctx, seal_id: SealId) -> anyhow::Result<()> {
+    let d = load(ctx, seal_id).await?;
+    let (name, description, image) = match d.clone_params {
+        Some(recipe) => (recipe.name, recipe.description, recipe.image),
+        None => read_stub_card(&d.agent_card)?,
+    };
+    run_phase2(ctx, seal_id, &name, &description, image.as_deref()).await
 }
 
 async fn resolve_old_mint(ctx: &Ctx, seal_id: SealId, tx_hash: Option<B256>) -> anyhow::Result<()> {
     if let Some(agent_id) = ctx.chain.get_agent_id_by_seal_id(seal_id).await? {
         return record_minted(ctx, seal_id, agent_id).await;
     }
-    if let Some(tx_hash) = tx_hash {
-        if ctx.chain.transaction_is_known(tx_hash).await? {
-            return Ok(());
+    let outcome = match tx_hash {
+        Some(tx_hash) => ctx.chain.transaction_outcome(tx_hash).await?,
+        None => TransactionOutcome::Unknown,
+    };
+    match outcome {
+        TransactionOutcome::Pending => Ok(()),
+        TransactionOutcome::Unknown => fail_mint(ctx, seal_id, DROPPED_MINT.to_string()).await,
+        TransactionOutcome::Mined(receipt) => {
+            settle_mined_mint(ctx, seal_id, receipt).await.map(|_| ())
         }
     }
-    fail_mint(ctx, seal_id, DROPPED_MINT.to_string()).await
+}
+
+async fn settle_mined_mint(
+    ctx: &Ctx,
+    seal_id: SealId,
+    receipt: ReceiptSummary,
+) -> anyhow::Result<Option<String>> {
+    let minted = match (receipt.success, receipt.agent_id) {
+        (true, Some(agent_id)) => Some(agent_id),
+        _ => ctx.chain.get_agent_id_by_seal_id(seal_id).await?,
+    };
+    if let Some(agent_id) = minted {
+        record_minted(ctx, seal_id, agent_id).await?;
+        return Ok(None);
+    }
+    let reason = if receipt.success {
+        format!(
+            "mint tx mined but no Registered event in receipt {:?} \
+             (likely wrong contract address)",
+            receipt.tx_hash
+        )
+    } else {
+        format!("mint tx reverted: {:?}", receipt.tx_hash)
+    };
+    fail_mint(ctx, seal_id, reason.clone()).await?;
+    Ok(Some(reason))
+}
+
+pub async fn stop_unjudged_sandboxes(ctx: &Ctx) {
+    let mut left: VecDeque<SandboxAtRest> = loop {
+        match ctx.deployments.sandboxes_at_rest().await {
+            Ok(rows) => break rows.into(),
+            Err(e) => {
+                tracing::warn!(error = %e, "reading the sandboxes at rest failed; trying again");
+                tokio::time::sleep(AT_REST_RETRY).await;
+            }
+        }
+    };
+    tracing::info!(count = left.len(), "checking the sandboxes that no pass looks at");
+    while let Some(row) = left.pop_front() {
+        if let Err(e) = judge_at_rest(ctx, &row).await {
+            tracing::warn!(seal_id = ?row.seal_id, sandbox_id = %row.sandbox_id, error = %e, "a sandbox at rest could not be judged; trying again later");
+            left.push_back(row);
+            tokio::time::sleep(AT_REST_RETRY).await;
+        }
+    }
+}
+
+async fn judge_at_rest(ctx: &Ctx, row: &SandboxAtRest) -> anyhow::Result<()> {
+    let view = provider_view(ctx, row.seal_id, Some(&row.sandbox_id)).await;
+    anyhow::ensure!(
+        !matches!(view, ProviderView::Unknown),
+        "the provider could not be read"
+    );
+    if !is_still_at_rest(ctx, row).await? {
+        return Ok(());
+    }
+    if matches!(
+        view,
+        ProviderView::Running | ProviderView::StartPending | ProviderView::StartStuck
+    ) {
+        ctx.sandbox.stop_as_app(row.seal_id, &row.sandbox_id).await?;
+        tracing::warn!(seal_id = ?row.seal_id, sandbox_id = %row.sandbox_id, stage = %row.stage, "stopped a sandbox that no pass looks at");
+    }
+    if row.stage != "confirmed" {
+        return Ok(());
+    }
+    let (at, stopped) = (Utc::now(), "its start was no longer authorized".to_string());
+    let stage = match view {
+        ProviderView::Missing => StageStatus::Failed {
+            at,
+            reason: "the sandbox is gone".into(),
+        },
+        ProviderView::Broken => StageStatus::Failed {
+            at,
+            reason: "sandbox error".into(),
+        },
+        _ => StageStatus::Stopped {
+            at,
+            reason: stopped,
+        },
+    };
+    if ctx
+        .deployments
+        .set_container_stage_if(row.seal_id, &row.sandbox_id, "confirmed", None, stage)
+        .await?
+    {
+        publish_row_state(ctx, row.seal_id).await?;
+    }
+    Ok(())
+}
+
+async fn is_still_at_rest(ctx: &Ctx, row: &SandboxAtRest) -> anyhow::Result<bool> {
+    let Some(d) = ctx.deployments.get(row.seal_id).await? else {
+        return Ok(false);
+    };
+    if d.container_stage.state_tag() != row.stage
+        || d.sandbox_id.as_deref() != Some(row.sandbox_id.as_str())
+    {
+        return Ok(false);
+    }
+    if row.stage != "confirmed" {
+        return Ok(true);
+    }
+    let boot = ctx.deployments.boot_authorization(row.seal_id).await?;
+    Ok(boot.is_some_and(|b| !b.enabled))
 }
 
 async fn fail_mint(ctx: &Ctx, seal_id: SealId, reason: String) -> anyhow::Result<()> {
@@ -1003,6 +1146,14 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             // failed after it was queued) from starting a container that can
             // only go offline.
             let boot = ctx.deployments.boot_authorization(seal_id).await?;
+            let is_resumable = boot
+                .as_ref()
+                .is_some_and(|b| sandbox_id.is_some() && b.holds_current_ticket(sandbox_id.as_deref()));
+            if is_resumable {
+                if let Err(e) = try_complete_identity(ctx, seal_id, Vec::new()).await {
+                    return Err(say_why(ctx, seal_id, e).await);
+                }
+            }
             let generation = match (sandbox_id.as_deref(), boot) {
                 (Some(sandbox), Some(boot)) if boot.holds_current_ticket(Some(sandbox)) => {
                     match principal.operator_version {
@@ -1059,7 +1210,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                             at: Utc::now(),
                         },
                         Some(Utc::now() + PROVISION_TIMEOUT),
-                        Some("resume_not_started".into()),
+                        Some(RESUME_NOT_STARTED.into()),
                     )
                     .await?,
                 "runtime authorization changed before start"
@@ -1652,8 +1803,20 @@ async fn complete_identity(
 ) -> anyhow::Result<Deployment> {
     match try_complete_identity(ctx, seal_id, carried).await {
         Ok(d) => Ok(d),
-        Err(e) => Err(settled_failure(ctx, seal_id, e).await),
+        Err(e) => {
+            let e = say_why(ctx, seal_id, e).await;
+            Err(settled_failure(ctx, seal_id, e).await)
+        }
     }
+}
+
+async fn say_why(ctx: &Ctx, seal_id: SealId, e: anyhow::Error) -> anyhow::Error {
+    let reason = format!("{e:#}");
+    let _ = ctx
+        .events
+        .publish(WsEvent::ContainerWarning { seal_id, reason })
+        .await;
+    e
 }
 
 async fn try_complete_identity(
@@ -1665,8 +1828,8 @@ async fn try_complete_identity(
     if is_complete(&d) {
         return Ok(d);
     }
-    if let StageStatus::Submitted { tx_hash, .. } = d.mint_stage {
-        resolve_submitted_mint(ctx, seal_id, tx_hash).await?;
+    if let StageStatus::Submitted { tx_hash, at } = d.mint_stage {
+        resolve_submitted_mint(ctx, seal_id, tx_hash, at).await?;
         d = load(ctx, seal_id).await?;
     }
     let is_minted = |d: &Deployment| matches!(d.mint_stage, StageStatus::Confirmed { .. });
@@ -1699,15 +1862,11 @@ async fn try_complete_identity(
     };
     if !matches!(d.storage_stage, StageStatus::Confirmed { .. }) {
         if artifacts.iter().all(|a| a.ciphertext.is_empty()) {
-            let failed = StageStatus::Failed {
-                at: Utc::now(),
-                reason: NEVER_STORED.to_string(),
-            };
-            ctx.deployments.set_storage_stage(seal_id, failed).await?;
-            anyhow::bail!(NEVER_STORED);
+            find_in_storage(ctx, seal_id, d.agent_id).await?;
+        } else {
+            tracing::info!(?seal_id, "resume: storing its data again");
+            run_storage_track(ctx, seal_id, &artifacts).await?;
         }
-        tracing::info!(?seal_id, "resume: storing its data again");
-        run_storage_track(ctx, seal_id, &artifacts).await?;
     }
     if !is_minted(&d) {
         if artifacts.is_empty() {
@@ -1735,10 +1894,38 @@ async fn try_complete_identity(
     load(ctx, seal_id).await
 }
 
+async fn find_in_storage(
+    ctx: &Ctx,
+    seal_id: SealId,
+    agent_id: Option<AgentId>,
+) -> anyhow::Result<()> {
+    let Some(agent_id) = agent_id else {
+        return fail_storage(ctx, seal_id, NEVER_STORED.to_string()).await;
+    };
+    let entries = ctx.chain.intelligent_datas_of(agent_id).await?;
+    if entries.is_empty() {
+        return fail_storage(ctx, seal_id, NEVER_STORED.to_string()).await;
+    }
+    for entry in &entries {
+        if !ctx.storage.holds(entry.data_hash).await? {
+            tracing::warn!(?seal_id, root = ?entry.data_hash, "resume: an entry is not in storage");
+            return fail_storage(ctx, seal_id, NOT_IN_STORAGE.to_string()).await;
+        }
+    }
+    tracing::info!(?seal_id, "resume: its data is in storage");
+    ctx.deployments
+        .set_storage_stage(seal_id, StageStatus::Confirmed { at: Utc::now() })
+        .await?;
+    ctx.events
+        .publish(WsEvent::StorageConfirmed { seal_id })
+        .await
+}
+
 async fn resolve_submitted_mint(
     ctx: &Ctx,
     seal_id: SealId,
     tx_hash: Option<B256>,
+    sent_at: DateTime<Utc>,
 ) -> anyhow::Result<()> {
     if let Some(agent_id) = ctx.chain.get_agent_id_by_seal_id(seal_id).await? {
         return record_minted(ctx, seal_id, agent_id).await;
@@ -1749,17 +1936,23 @@ async fn resolve_submitted_mint(
              retaining Submitted, reconcile before retrying"
         );
     };
-    if !ctx.chain.transaction_is_known(tx_hash).await? {
-        return fail_mint(ctx, seal_id, DROPPED_MINT.to_string()).await;
-    }
-    let receipt = finish_submitted_mint(ctx, seal_id, tx_hash);
-    match tokio::time::timeout(RETRY_RECEIPT_WAIT, receipt).await {
-        Ok(done) => done,
-        Err(_) => anyhow::bail!(
-            "mint receipt for submitted transaction {tx_hash:?} unavailable after a minute; \
-             retaining Submitted, retry later"
-        ),
-    }
+    let receipt = match ctx.chain.transaction_outcome(tx_hash).await? {
+        TransactionOutcome::Mined(receipt) => receipt,
+        TransactionOutcome::Unknown if sent_at < Utc::now() - MINT_UNRESOLVED_AFTER => {
+            return fail_mint(ctx, seal_id, DROPPED_MINT.to_string()).await;
+        }
+        _ => tokio::time::timeout(RETRY_RECEIPT_WAIT, ctx.chain.wait_receipt(tx_hash))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|read| read)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "its mint was sent, but the chain has not answered yet; try again in a few \
+                     minutes ({tx_hash:?}: {e:#})"
+                )
+            })?,
+    };
+    settle_mined_mint(ctx, seal_id, receipt).await.map(|_| ())
 }
 
 async fn handle_resume_deploy(
@@ -3174,70 +3367,10 @@ async fn finish_submitted_mint(ctx: &Ctx, seal_id: SealId, submit: B256) -> anyh
              retaining Submitted, reconcile before retrying: {err:#}"
         )
     })?;
-    if !receipt.success {
-        let now = Utc::now();
-        let reason = format!("mint tx reverted: {:?}", receipt.tx_hash);
-        ctx.deployments
-            .set_mint_stage(
-                seal_id,
-                StageStatus::Failed {
-                    at: now,
-                    reason: reason.clone(),
-                },
-            )
-            .await?;
-        ctx.events
-            .publish(WsEvent::MintFailed {
-                seal_id,
-                reason: reason.clone(),
-            })
-            .await?;
-        anyhow::bail!(reason);
+    match settle_mined_mint(ctx, seal_id, receipt).await? {
+        None => Ok(()),
+        Some(reason) => anyhow::bail!(reason),
     }
-
-    // Receipt status=1 but no `Registered` event = the tx landed on
-    // chain but didn't produce an AgenticID NFT. Most common cause:
-    // attestor configured with a wrong `agentic_id_addr` (sends to a
-    // non-AgenticID contract that just accepts the call without emitting
-    // our event). Without an agent_id, phase 2 has nothing to write to,
-    // so this is functionally a mint failure — mark it as such instead
-    // of recording m=Confirmed which misleads the UI into showing
-    // "off-chain (mint pending)" forever.
-    let Some(agent_id) = receipt.agent_id else {
-        let now = Utc::now();
-        let reason = format!(
-            "mint tx mined but no Registered event in receipt {:?} \
-             (likely wrong contract address)",
-            receipt.tx_hash
-        );
-        ctx.deployments
-            .set_mint_stage(
-                seal_id,
-                StageStatus::Failed {
-                    at: now,
-                    reason: reason.clone(),
-                },
-            )
-            .await?;
-        ctx.events
-            .publish(WsEvent::MintFailed {
-                seal_id,
-                reason: reason.clone(),
-            })
-            .await?;
-        anyhow::bail!(reason);
-    };
-
-    ctx.deployments.set_agent_id(seal_id, agent_id).await?;
-    ctx.events
-        .publish(WsEvent::MintConfirmed { seal_id, agent_id })
-        .await?;
-
-    let now = Utc::now();
-    ctx.deployments
-        .set_mint_stage(seal_id, StageStatus::Confirmed { at: now })
-        .await?;
-    Ok(())
 }
 
 async fn run_container_track(
