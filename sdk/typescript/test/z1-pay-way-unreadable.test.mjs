@@ -50,7 +50,7 @@ function run(att, input, env = {}) {
  * n-th GET /deployment/:seal. Rows: the public listing, the owner listing,
  * the detail row. Every request is logged.
  */
-function attestor({ configOk = () => true, rowOk = () => true, ownerOk = () => true, grantFails = false, publicRows = [], ownerRows = [], detail = {}, phase = 'stopped' } = {}) {
+function attestor({ configOk = () => true, configDelayMs = 0, rowOk = () => true, ownerOk = () => true, grantFails = false, publicRows = [], ownerRows = [], detail = {}, phase = 'stopped' } = {}) {
   const log = [];
   let configN = 0;
   let rowN = 0;
@@ -64,6 +64,10 @@ function attestor({ configOk = () => true, rowOk = () => true, ownerOk = () => t
       log.push({ method: req.method, path: url.pathname + url.search, body });
       const json = (status, b) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(b)); };
       if (req.method === 'GET' && url.pathname === '/config') {
+        if (configDelayMs && configN > 0) {
+          setTimeout(() => { configN += 1; if (!configOk(configN)) return json(503, { error: { code: 'down', message: 'config down' } }); json(200, { chain_id: 31337, ok: true }); }, configDelayMs);
+          return;
+        }
         configN += 1;
         if (!configOk(configN)) return json(503, { error: { code: 'down', message: 'config down' } });
         return json(200, {
@@ -222,6 +226,46 @@ test('five questions: a grant status that cannot be read is an error naming it; 
     const r = await run(att, 'start 42\nquit\n');
     assert.match(r.stdout, /sandbox-grant/, 'the error names what could not be read');
     assert.equal(posts(att.log).length, 0, `no lifecycle POST was sent: ${JSON.stringify(posts(att.log))}`);
+    assert.equal(signedTx(att.log), 0, 'no transaction was signed');
+  } finally { att.close(); }
+});
+
+test('five questions: Ctrl+C at the permission question cancels, nothing signed or sent', async () => {
+  const att = await attestor({});
+  let killed = false;
+  const r = await new Promise((resolve, reject) => {
+    const home = mkdtempSync(join(tmpdir(), 'z1-ctrlc-'));
+    const child = spawn(process.execPath, [MAIN], {
+      env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: att.url, AGENTIC_PRIVATE_KEY: KEY },
+    });
+    let stdout = '';
+    child.stdout.on('data', (d) => {
+      stdout += d;
+      if (/this lets AgentDNA/.test(d) && !killed) {
+        killed = true;
+        setTimeout(() => child.kill('SIGINT'), 400);
+      }
+    });
+    child.stderr.on('data', () => {});
+    child.on('error', reject);
+    const t = setTimeout(() => { child.kill('SIGKILL'); }, 30000);
+    child.on('close', (code) => { clearTimeout(t); resolve({ code, stdout }); });
+    child.stdin.on('error', () => {});
+    child.stdin.end('deploy\n\n\n\n\n1\n\n');
+  });
+  try {
+    assert.match(r.stdout, /this lets AgentDNA create, start, stop and delete sandboxes paid by this 0G account/, 'the permission question was reached');
+    assert.equal(posts(att.log).length, 0, `nothing was sent: ${JSON.stringify(posts(att.log))}`);
+    assert.equal(signedTx(att.log), 0, 'no transaction was signed');
+  } finally { att.close(); }
+});
+
+test('five questions: a /config that answers too late is the unreadable error, nothing signed or sent', async () => {
+  const att = await attestor({ configOk: () => true, configDelayMs: 12000 });
+  try {
+    const r = await run(att, 'account\nquit\n');
+    assert.match(r.stdout, UNREADABLE, r.stdout);
+    assert.equal(posts(att.log).length, 0, `nothing was sent: ${JSON.stringify(posts(att.log))}`);
     assert.equal(signedTx(att.log), 0, 'no transaction was signed');
   } finally { att.close(); }
 });
