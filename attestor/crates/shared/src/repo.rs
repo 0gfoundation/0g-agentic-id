@@ -1473,31 +1473,42 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         expired_before: DateTime<Utc>,
         stage: StageStatus,
     ) -> anyhow::Result<bool> {
-        let phase = match stage {
-            StageStatus::Stopped { .. } => "stopped",
-            _ => "offline",
-        };
-        let written = sqlx::query(
-            "UPDATE deployments
-             SET container_stage = $1, phase = $2,
-                 provision_deadline = NULL, provision_timeout_reason = NULL,
-                 start_seen_at = NULL, last_provision_refusal = NULL,
-                 container_status = NULL, updated_at = now()
-             WHERE seal_id = $3
-               AND sandbox_id = $4
+        let mut tx = deployment_tx(&self.pool).await?;
+        let Some(row) = sqlx::query(
+            "SELECT storage_stage, mint_stage FROM deployments
+             WHERE seal_id = $1
+               AND sandbox_id = $2
                AND container_stage->>'state' = 'submitted'
                AND provision_deadline IS NOT NULL
-               AND provision_deadline < $5",
+               AND provision_deadline < $3
+             FOR UPDATE",
         )
-        .bind(serde_json::to_value(stage)?)
-        .bind(phase)
         .bind(seal_id.as_slice())
         .bind(sandbox_id)
         .bind(expired_before)
-        .execute(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?
-        .rows_affected();
-        Ok(written == 1)
+        else {
+            return Ok(false);
+        };
+        let storage: StageStatus = serde_json::from_value(row.try_get("storage_stage")?)?;
+        let mint: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
+        let phase = derive_phase(&storage, &mint, &stage);
+        sqlx::query(
+            "UPDATE deployments
+             SET container_stage = $2, phase = $3,
+                 provision_deadline = NULL, provision_timeout_reason = NULL,
+                 start_seen_at = NULL, last_provision_refusal = NULL,
+                 container_status = NULL, updated_at = now()
+             WHERE seal_id = $1",
+        )
+        .bind(seal_id.as_slice())
+        .bind(serde_json::to_value(stage)?)
+        .bind(phase.serde_tag())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn resolve_abandoned_stages(
@@ -2330,7 +2341,7 @@ mod settings_retry_tests {
             AbandonedStages {
                 storage_failed: true,
                 mint_failed: false,
-                container_deadline_set: true
+                container_deadline_set: false
             }
         );
         let d = repo.get(seal).await.unwrap().unwrap();
@@ -2342,17 +2353,37 @@ mod settings_retry_tests {
                 ..
             }
         ));
-        assert!(matches!(d.container_stage, StageStatus::Submitted { .. }));
-        assert_eq!(
-            d.provision_deadline.map(|t| t.timestamp()),
-            Some(deadline.timestamp())
-        );
+        assert!(matches!(d.container_stage, StageStatus::NotStarted));
+        assert_eq!(d.provision_deadline, None);
         assert_eq!(d.phase, DeploymentPhase::Failed);
         assert_eq!(
             repo.resolve_abandoned_stages(seal, true, "again".into(), now, deadline)
                 .await
                 .unwrap(),
             AbandonedStages::default()
+        );
+
+        let minted = B256::from(rand::random::<[u8; 32]>());
+        let done = serde_json::to_value(StageStatus::Confirmed { at: now }).unwrap();
+        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,storage_stage,mint_stage,container_stage) VALUES($1,$2,$2,$3,$3,$4)")
+            .bind(minted.as_slice()).bind(Address::ZERO.as_slice())
+            .bind(done).bind(submitted(None))
+            .execute(&pool).await.unwrap();
+        assert_eq!(
+            repo.resolve_abandoned_stages(minted, true, "abandoned".into(), now, deadline)
+                .await
+                .unwrap(),
+            AbandonedStages {
+                storage_failed: false,
+                mint_failed: false,
+                container_deadline_set: true
+            }
+        );
+        let d = repo.get(minted).await.unwrap().unwrap();
+        assert!(matches!(d.container_stage, StageStatus::Submitted { .. }));
+        assert_eq!(
+            d.provision_deadline.map(|t| t.timestamp()),
+            Some(deadline.timestamp())
         );
 
         // Never started: only a job that starts the identity tracks fails them.
@@ -2384,7 +2415,7 @@ mod settings_retry_tests {
         assert!(matches!(d.container_stage, StageStatus::NotStarted));
 
         sqlx::query("DELETE FROM deployments WHERE seal_id = ANY($1)")
-            .bind(vec![seal.to_vec(), fresh.to_vec()])
+            .bind(vec![seal.to_vec(), minted.to_vec(), fresh.to_vec()])
             .execute(&pool)
             .await
             .unwrap();
@@ -3829,13 +3860,17 @@ mod operator_storage_tests {
             )
             .await
             .unwrap());
-        assert!(repo
+        let first_report = repo
             .get(seal)
             .await
             .unwrap()
             .unwrap()
             .provision_deadline
-            .is_none());
+            .expect("a provisioned container has a deadline for its first report");
+        assert!(
+            (first_report - Utc::now()).num_seconds() > crate::traits::FIRST_REPORT_SECS - 60,
+            "the callback does not shorten it"
+        );
         assert!(repo
             .prepare_status_boot(seal, None, owner)
             .await
@@ -5303,11 +5338,17 @@ mod r19_postgres_tests {
             Some("provision refused: bad image"),
             "the five-minute extension keeps the refusal"
         );
+        sqlx::query("UPDATE deployments SET storage_stage=$2,provision_deadline=NULL WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .bind(&confirmed)
+            .execute(&pool)
+            .await
+            .unwrap();
         let out = repo
             .resolve_abandoned_stages(seal, true, "abandoned".into(), now, later)
             .await
             .unwrap();
-        assert!(out.storage_failed, "the settle actually wrote");
+        assert!(out.container_deadline_set, "the settle actually wrote");
         let settled = repo.get(seal).await.unwrap().unwrap();
         assert_eq!(
             settled.last_provision_refusal.as_deref(),

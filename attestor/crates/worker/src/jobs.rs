@@ -4641,10 +4641,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deploy_bails_and_reaps_orphan_when_mint_fails() {
-        // Mint (identity) fails while the container track created a sandbox.
-        // The deploy must bail (identity is the point), the orphan sandbox
-        // must be admin_deleted, and setAgentURI must NOT run.
+    async fn deploy_bails_and_leaves_no_sandbox_when_mint_fails() {
         let t = make_test_ctx();
         let seal = dummy_seal();
         seed_deployment(
@@ -4673,9 +4670,9 @@ mod tests {
 
         assert!(res.is_err(), "identity failure must fail the deploy");
         assert_eq!(
+            t.sandbox.create_calls.load(Ordering::SeqCst),
             t.sandbox.admin_delete_calls.load(Ordering::SeqCst),
-            1,
-            "orphan sandbox must be reaped"
+            "every sandbox it created is deleted"
         );
         assert_eq!(
             t.chain.set_uri_calls.load(Ordering::SeqCst),
@@ -4684,119 +4681,7 @@ mod tests {
         );
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert_eq!(d.phase, DeploymentPhase::Failed, "mint failure = Failed");
-    }
-
-    #[tokio::test]
-    async fn deploy_identity_failure_whose_sandbox_cleanup_fails_keeps_the_row_submitted() {
-        let t = make_test_ctx();
-        let seal = dummy_seal();
-        seed_fresh_row(
-            &t.deployments,
-            seal,
-            Address::from([0x55; 20]),
-            Address::ZERO,
-        );
-        t.chain.register_fails.store(true, Ordering::SeqCst);
-        t.sandbox.admin_delete_fails.store(true, Ordering::SeqCst);
-        t.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
-
-        let res = handle_deploy(
-            &t.ctx,
-            seal,
-            Address::ZERO,
-            default_test_i_data(),
-            "Sage".to_string(),
-            "DeFi helper".to_string(),
-            None,
-            Some(dummy_envelope("create")),
-            false,
-        )
-        .await;
-
-        assert!(res.is_err(), "identity failure fails the deploy");
-        assert_eq!(
-            t.sandbox.admin_delete_calls.load(Ordering::SeqCst),
-            1,
-            "the orphan delete is tried first"
-        );
-        assert_eq!(
-            t.sandbox.app_stop_calls.load(Ordering::SeqCst),
-            1,
-            "the stop is tried when the delete fails"
-        );
-        let d = t.deployments.get(seal).await.unwrap().unwrap();
-        assert!(
-            matches!(d.container_stage, StageStatus::Submitted { .. }),
-            "{:?}",
-            d.container_stage
-        );
-        assert!(
-            d.provision_deadline.is_some(),
-            "the deadline decides the row: {:?}",
-            d.provision_deadline
-        );
-        assert!(
-            d.container_status
-                .as_ref()
-                .and_then(|cs| cs.reason.clone())
-                .is_some(),
-            "the failed cleanup is the row's warning"
-        );
-    }
-
-    #[tokio::test]
-    async fn deploy_identity_failure_whose_cleanup_fails_queues_the_sandbox_for_the_reaper() {
-        let t = make_test_ctx();
-        let seal = dummy_seal();
-        seed_fresh_row(
-            &t.deployments,
-            seal,
-            Address::from([0x55; 20]),
-            Address::ZERO,
-        );
-        t.chain.register_fails.store(true, Ordering::SeqCst);
-        t.sandbox.admin_delete_fails.store(true, Ordering::SeqCst);
-        t.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
-        let _ = handle_deploy(
-            &t.ctx,
-            seal,
-            Address::ZERO,
-            default_test_i_data(),
-            "Sage".to_string(),
-            "DeFi helper".to_string(),
-            None,
-            Some(dummy_envelope("create")),
-            false,
-        )
-        .await;
-        let sandbox = t
-            .deployments
-            .get(seal)
-            .await
-            .unwrap()
-            .unwrap()
-            .sandbox_id
-            .expect("the sandbox stays bound to the row");
-        assert!(
-            t.deployments
-                .pending_operator_teardowns()
-                .await
-                .unwrap()
-                .contains(&(seal, sandbox.clone())),
-            "the sandbox nobody could delete or stop is queued for the reaper"
-        );
-        t.sandbox.admin_delete_fails.store(false, Ordering::SeqCst);
-        assert_eq!(reap_operator_teardowns(&t.ctx).await.unwrap(), 1);
-        assert_eq!(
-            t.sandbox.last_admin_delete_id.lock().unwrap().as_deref(),
-            Some(sandbox.as_str())
-        );
-        assert!(t
-            .deployments
-            .pending_operator_teardowns()
-            .await
-            .unwrap()
-            .is_empty());
+        assert_eq!(d.sandbox_id, None);
     }
 
     #[tokio::test]
@@ -5060,10 +4945,11 @@ mod tests {
         );
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(
-            matches!(d.container_stage, StageStatus::Failed { .. }),
-            "the container stage says why: {:?}",
+            matches!(d.container_stage, StageStatus::NotStarted),
+            "{:?}",
             d.container_stage
         );
+        assert_eq!(d.phase, DeploymentPhase::Failed);
     }
 
     /// With `await_credentials` and the set stored, the deploy creates its
@@ -9882,7 +9768,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn abandoned_deploy_fails_its_tracks_and_defers_the_container() {
+    async fn abandoned_deploy_fails_its_tracks_and_ends_the_container() {
         let repo = InMemoryDeploymentRepo::new();
         let events = InMemoryEventBus::new();
         let seal = B256::repeat_byte(0x31);
@@ -9910,11 +9796,8 @@ mod tests {
 
         let d = repo.get(seal).await.unwrap().unwrap();
         assert!(d.storage_stage.is_failed() && d.mint_stage.is_failed());
-        assert!(matches!(d.container_stage, StageStatus::Submitted { .. }));
-        let deadline = d
-            .provision_deadline
-            .expect("provision sweep owns the container");
-        assert!((deadline - Utc::now()).num_seconds() > 240);
+        assert!(matches!(d.container_stage, StageStatus::NotStarted));
+        assert_eq!(d.provision_deadline, None);
         assert_eq!(d.phase, DeploymentPhase::Failed);
         assert!(matches!(
             events.events.lock().unwrap().as_slice(),

@@ -1181,9 +1181,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_container_whose_identity_failed_is_refused_and_the_row_stays_submitted() {
+    async fn a_container_whose_deploy_failed_is_refused() {
         for track in ["storage", "mint"] {
             let (state, repo, seal) = setup(None).await;
+            let request = first(&repo, seal).await;
             let failed = StageStatus::Failed {
                 at: chrono::Utc::now(),
                 reason: "mint reverted".into(),
@@ -1192,6 +1193,31 @@ pub(crate) mod tests {
                 repo.set_storage_stage(seal, failed).await.unwrap();
             } else {
                 repo.set_mint_stage(seal, failed).await.unwrap();
+            }
+            let error = call(&state, request).await.unwrap_err();
+            assert_eq!(error.status, StatusCode::FORBIDDEN, "{track}");
+            let d = repo.get(seal).await.unwrap().unwrap();
+            assert_eq!(d.sandbox_id, None, "{track}");
+            assert!(d.container_record.is_none(), "{track}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_row_of_an_earlier_release_whose_identity_failed_is_refused_and_stays_submitted() {
+        for track in ["storage", "mint"] {
+            let (state, repo, seal) = setup(None).await;
+            let failed = StageStatus::Failed {
+                at: chrono::Utc::now(),
+                reason: "mint reverted".into(),
+            };
+            {
+                let mut rows = repo.by_seal.lock().unwrap();
+                let d = rows.get_mut(&seal).unwrap();
+                if track == "storage" {
+                    d.storage_stage = failed;
+                } else {
+                    d.mint_stage = failed;
+                }
             }
             let error = call(&state, first(&repo, seal).await).await.unwrap_err();
             assert_eq!(error.status, StatusCode::CONFLICT, "{track}");

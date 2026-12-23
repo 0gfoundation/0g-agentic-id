@@ -460,13 +460,20 @@ async fn postgres_and_the_mock_agree() {
             }
         }
     }
-    for storage in ["confirmed", "failed"] {
+    let identities = [
+        ("confirmed", "confirmed"),
+        ("failed", "confirmed"),
+        ("submitted", "confirmed"),
+        ("confirmed", "submitted"),
+        ("confirmed", "failed"),
+    ];
+    for (storage, mint) in identities {
         for container in containers {
             for deadline in [false, true] {
                 for provisioned in [false, true] {
                     let s = Seed {
                         storage,
-                        mint: "confirmed",
+                        mint,
                         container,
                         deadline,
                         provisioned,
