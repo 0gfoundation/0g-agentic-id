@@ -1565,6 +1565,18 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 
+// A value as an argument of an inline handler.
+function arg(value) {
+  return escapeHtml(JSON.stringify(String(value ?? '')));
+}
+
+// An address that becomes a link here, '' unless it is one of the web.
+function webUrl(address) {
+  let url;
+  try { url = new URL(address); } catch { return ''; }
+  return url.protocol === 'https:' || url.protocol === 'http:' ? url.href.replaceAll("'", '%27') : '';
+}
+
 // ───────────────────────────────────────────────────────────────────
 // Custom select dropdown — replaces every native <select> with a fully
 // styled popup. The native <select> stays in the DOM (visually hidden)
@@ -2351,7 +2363,7 @@ async function sandboxBroker(sealId) {
   };
   if ((await read(`/deployment/${sealId}`)).sandbox_way !== 'account') return '';
   const { sandbox_broker: broker } = await read('/config');
-  if (!broker || !broker.signer) {
+  if (!broker || !Number(broker.signer)) {
     throw new Error('the sandbox broker is not available right now; try again');
   }
   return broker.signer;
@@ -2365,19 +2377,14 @@ function paidFromDeposit() {
 
 // Where an agent's sandbox answers, without a path: the deposit provider's
 // address comes from /config, one that a 0G account pays for may run at any
-// provider, so its address is the one in the agent's card, once that names
-// this sandbox.
+// provider, which named an address for every port it opened.
 function sandboxOrigin(dep, port) {
   const cfg = State.config || {};
   const sandboxId = dep.sandbox_id || '';
   if (!sandboxId) return '';
   if (dep.sandbox_way === 'account') {
-    let url;
-    try { url = new URL((dep.agent_card || {}).url); } catch { return ''; }
-    const named = `${cfg.agent_serve_port}-${sandboxId}.`;
-    return url.host.startsWith(named)
-      ? `${url.protocol}//${port}-${sandboxId}.${url.host.slice(named.length)}`
-      : '';
+    const url = webUrl((dep.preview_urls || {})[port]);
+    return url && new URL(url).origin;
   }
   if (!cfg.sandbox_proxy_addr) return '';
   // Mirrors attestor/shared/agent_card::build_agent_url: a bare host is a real
@@ -3280,7 +3287,7 @@ function handleDeployEvent(evt, sealId) {
       <div class="row" style="align-items:center;justify-content:space-between;gap:12px">
         <small class="hint">Agent is live. Optional: fund its evolution wallet so it can commit memory on chain.</small>
         <span style="display:flex;gap:8px;flex-shrink:0">
-          ${sealAddr ? `<button class="btn" onclick="openSealTopUpModal('${escapeHtml(sealAddr)}', ${escapeHtml(JSON.stringify(name))})">Fund evolution gas</button>` : ''}
+          ${sealAddr ? `<button class="btn" onclick="openSealTopUpModal(${arg(sealAddr)}, ${arg(name)})">Fund evolution gas</button>` : ''}
           <button class="btn" onclick="backToDeployForm()">Deploy another</button>
           <button class="btn btn-primary" onclick="navigate('#/agent/${escapeHtml(sealId)}')">View agent →</button>
         </span>
@@ -3850,7 +3857,7 @@ function paintDetail(dep) {
   // Serve URL: prefer on-chain agent_card.url (canonical truth) when present;
   // fallback to client-side reconstruction from /config + sandbox_id.
   const serveOrigin = sandboxOrigin(dep, cfg.agent_serve_port);
-  const serveUrl = card.url || (serveOrigin ? `${serveOrigin}${cfg.agent_serve_path}` : '');
+  const serveUrl = webUrl(card.url) || (serveOrigin ? `${serveOrigin}${cfg.agent_serve_path}` : '');
   // Base origin of the dashboard host (no path). Used both for the SIWE
   // call (`<base>/_seal/auth`) and for assembling the tokenized URL we
   // navigate to (`<base>` + `dashboard_url` from the auth response).
@@ -3938,7 +3945,7 @@ function paintDetail(dep) {
     <details class="dd">
       <summary><span class="dd-label">View</span>${ddCaret}</summary>
       <div class="menu">
-        ${(isLive && dashboardBaseUrl) ? `<a href="#" onclick="event.preventDefault(); this.closest('details').open=false; openDashboard('${escapeHtml(sealId)}', '${escapeHtml(dashboardBaseUrl)}')">Open dashboard</a>` : ''}
+        ${(isLive && dashboardBaseUrl) ? `<a href="#" onclick="event.preventDefault(); this.closest('details').open=false; openDashboard(${arg(sealId)}, ${arg(dashboardBaseUrl)})">Open dashboard</a>` : ''}
         <a target="_blank" rel="noopener" onclick="this.closest('details').open=false" href="${escapeHtml(dashboardBaseUrl)}/log.html">Startup log</a>
         <a target="_blank" rel="noopener" onclick="this.closest('details').open=false" href="${escapeHtml(dashboardBaseUrl)}/log/agent.html">Agent log</a>
       </div>
@@ -3952,9 +3959,9 @@ function paintDetail(dep) {
     <details class="dd">
       <summary><span class="dd-label">Manage</span>${ddCaret}</summary>
       <div class="menu">
-        ${canStop ? `<a href="#" onclick="event.preventDefault(); this.closest('details').open=false; actionStop('${escapeHtml(sealId)}', '${escapeHtml(sandboxId)}')">Stop</a>` : ''}
-        ${canResume ? `<a href="#" onclick="event.preventDefault(); this.closest('details').open=false; bringOnline('${escapeHtml(sealId)}', '${escapeHtml(sandboxId || '')}', true)">Resume</a>` : ''}
-        ${canReset ? `<a href="#" class="danger" onclick="event.preventDefault(); this.closest('details').open=false; resetAgent('${escapeHtml(sealId)}', '${escapeHtml(sandboxId || '')}')">Reset</a>` : ''}
+        ${canStop ? `<a href="#" onclick="event.preventDefault(); this.closest('details').open=false; actionStop(${arg(sealId)}, ${arg(sandboxId)})">Stop</a>` : ''}
+        ${canResume ? `<a href="#" onclick="event.preventDefault(); this.closest('details').open=false; bringOnline(${arg(sealId)}, ${arg(sandboxId)}, true)">Resume</a>` : ''}
+        ${canReset ? `<a href="#" class="danger" onclick="event.preventDefault(); this.closest('details').open=false; resetAgent(${arg(sealId)}, ${arg(sandboxId)})">Reset</a>` : ''}
       </div>
     </details>` : '';
   // Action row CTAs are reserved for "something needs your attention"
@@ -3964,8 +3971,8 @@ function paintDetail(dep) {
   const heroActions = !ownerMatches ? '' : `
     <div class="actions">
       ${viewDropdown}
-      ${isIncomplete ? `<button class="icon-btn primary" onclick="bringOnline('${escapeHtml(sealId)}', '${escapeHtml(sandboxId || '')}', false)"><span class="ico">${ICO.refresh}</span> Retry</button>` : ''}
-      ${isOffline ? `<button class="icon-btn primary" title="Spin up a fresh sandbox container. On-chain memory and skills are preserved." onclick="bringOnline('${escapeHtml(sealId)}', '${escapeHtml(sandboxId || '')}', false)"><span class="ico">${ICO.refresh}</span> Bring online</button>` : ''}
+      ${isIncomplete ? `<button class="icon-btn primary" onclick="bringOnline(${arg(sealId)}, ${arg(sandboxId)}, false)"><span class="ico">${ICO.refresh}</span> Retry</button>` : ''}
+      ${isOffline ? `<button class="icon-btn primary" title="Spin up a fresh sandbox container. On-chain memory and skills are preserved." onclick="bringOnline(${arg(sealId)}, ${arg(sandboxId)}, false)"><span class="ico">${ICO.refresh}</span> Bring online</button>` : ''}
       ${manageDropdown}
     </div>`;
 
@@ -4002,7 +4009,7 @@ function paintDetail(dep) {
         <span class="k">${escapeHtml(label)}</span>
         <span class="v" title="${fullVal}">${escapeHtml(shortAddr(val))}</span>
         <span class="icons">
-          <button class="icon-action" title="Copy ${escapeHtml(label)}" onclick="copyText('${fullVal}').then(()=>toast('${escapeHtml(label)} copied','success'),()=>toast('Copy failed','error'))">${ICO.copy}</button>
+          <button class="icon-action" title="Copy ${escapeHtml(label)}" onclick="copyText(${arg(val)}).then(()=>toast(${arg(`${label} copied`)},'success'),()=>toast('Copy failed','error'))">${ICO.copy}</button>
         </span>
       </div>`;
   };
@@ -4016,7 +4023,7 @@ function paintDetail(dep) {
         <span class="k">${escapeHtml(label)}</span>
         <span class="v" title="${fullVal}">${escapeHtml(short)}</span>
         <span class="icons">
-          <button class="icon-action" title="Copy ${escapeHtml(label)}" onclick="copyText('${fullVal}').then(()=>toast('${escapeHtml(label)} copied','success'),()=>toast('Copy failed','error'))">${ICO.copy}</button>
+          <button class="icon-action" title="Copy ${escapeHtml(label)}" onclick="copyText(${arg(val)}).then(()=>toast(${arg(`${label} copied`)},'success'),()=>toast('Copy failed','error'))">${ICO.copy}</button>
         </span>
       </div>`;
   };
@@ -4066,8 +4073,8 @@ function paintDetail(dep) {
           <span class="k">Agent URI</span>
           <span class="v" title="${escapeHtml(dep.agent_uri)}">${escapeHtml(dep.agent_uri.length > 24 ? dep.agent_uri.slice(0, 18) + '…' : dep.agent_uri)}</span>
           <span class="icons">
-            <button class="icon-action" title="Copy URI" onclick="copyText('${escapeHtml(dep.agent_uri)}').then(()=>toast('URI copied','success'),()=>toast('Copy failed','error'))">${ICO.copy}</button>
-            <a class="icon-action" title="Open" href="${escapeHtml(dep.agent_uri)}" target="_blank" rel="noopener">${ICO.external}</a>
+            <button class="icon-action" title="Copy URI" onclick="copyText(${arg(dep.agent_uri)}).then(()=>toast('URI copied','success'),()=>toast('Copy failed','error'))">${ICO.copy}</button>
+            ${webUrl(dep.agent_uri) ? `<a class="icon-action" title="Open" href="${escapeHtml(webUrl(dep.agent_uri))}" target="_blank" rel="noopener">${ICO.external}</a>` : ''}
           </span>
         </div>` : ''}
         ${sandboxId ? `
@@ -4075,7 +4082,7 @@ function paintDetail(dep) {
           <span class="k">Sandbox ID</span>
           <span class="v" title="${escapeHtml(sandboxId)}">${escapeHtml(sandboxId.length > 18 ? sandboxId.slice(0, 8) + '…' + sandboxId.slice(-6) : sandboxId)}</span>
           <span class="icons">
-            <button class="icon-action" title="Copy Sandbox ID" onclick="copyText('${escapeHtml(sandboxId)}').then(()=>toast('Sandbox ID copied','success'),()=>toast('Copy failed','error'))">${ICO.copy}</button>
+            <button class="icon-action" title="Copy Sandbox ID" onclick="copyText(${arg(sandboxId)}).then(()=>toast('Sandbox ID copied','success'),()=>toast('Copy failed','error'))">${ICO.copy}</button>
           </span>
         </div>` : ''}
         ${plainRow('Name', name)}
@@ -4097,8 +4104,8 @@ function paintDetail(dep) {
           <span class="serve-sub">— say hi to this agent</span>
         </div>
         <div class="serve-actions">
-          <button class="icon-btn primary" id="btnSayHi" onclick="sayHiToAgent('${escapeHtml(serveUrl)}', '${escapeHtml(agentSealAddr || '')}', '${escapeHtml(dep.agent_id || '')}')"><span class="ico">${ICO.wave}</span> Say hi</button>
-          <button class="icon-btn" onclick="copyText(${escapeHtml(JSON.stringify(`curl -i -H 'Accept: application/json' ${serveUrl}`))}).then(()=>toast('curl copied','success'),()=>toast('Copy failed','error'))"><span class="ico">${ICO.copy}</span> Copy curl</button>
+          <button class="icon-btn primary" id="btnSayHi" onclick="sayHiToAgent(${arg(serveUrl)}, ${arg(agentSealAddr)}, ${arg(dep.agent_id)})"><span class="ico">${ICO.wave}</span> Say hi</button>
+          <button class="icon-btn" onclick="copyText(${arg(`curl -i -H 'Accept: application/json' '${serveUrl}'`)}).then(()=>toast('curl copied','success'),()=>toast('Copy failed','error'))"><span class="ico">${ICO.copy}</span> Copy curl</button>
         </div>
       </div>
       <a class="serve-url" href="${escapeHtml(serveUrl)}" target="_blank" rel="noopener">${escapeHtml(serveUrl)}</a>
