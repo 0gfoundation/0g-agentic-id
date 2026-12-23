@@ -8990,6 +8990,49 @@ pub(crate) mod tests {
             );
             assert!(!got.transient, "{view:?}");
         }
+        let broker_errors: Vec<(u16, &str)> = vec![
+            (403, "grantee_not_allowed"),
+            (403, "payer_moved"),
+            (409, "no_provider"),
+            (400, "bad_request"),
+            (500, "backend_down"),
+            (404, "not_found"),
+        ];
+        let views = [
+            ProviderView::Running,
+            ProviderView::StartPending,
+            ProviderView::StartStuck,
+            ProviderView::Down,
+            ProviderView::Draining,
+            ProviderView::Unknown,
+            ProviderView::Missing,
+            ProviderView::Broken,
+        ];
+        for (status, code) in broker_errors {
+            let broker = attestor_shared::broker::BrokerError {
+                op: "start".into(),
+                status,
+                code: code.into(),
+                detail: String::new(),
+            };
+            let error: anyhow::Error = broker.clone().into();
+            for view in &views {
+                let got = classify_resume_failure(&error, view);
+                if matches!(view, ProviderView::Missing | ProviderView::Broken)
+                    || (status == 404 && code == "not_found")
+                {
+                    assert!(
+                        got.hint.contains("bring the agent online"),
+                        "{broker} {view:?}: {}",
+                        got.hint
+                    );
+                    assert!(!got.transient, "{broker} {view:?}");
+                } else {
+                    assert_eq!(got.hint, broker.sentence(), "{view:?}");
+                    assert_eq!(got.transient, broker.is_transient(), "{view:?}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
