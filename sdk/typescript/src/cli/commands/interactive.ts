@@ -850,17 +850,20 @@ export function commitAlert(warning: string, topped: boolean): string | null {
 
 export const shortAddress = (a: string): string => (a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
 
-export function agentCardView(c: { agentId: string; phase: string; failure?: string; stale?: boolean; card?: AgentCardData; now?: number; operator?: string | null }): InkCard {
+export function agentCardView(c: { agentId: string; phase: string; failure?: string; stale?: boolean; card?: AgentCardData; now?: number; operator?: string | null; payFrom?: '0g-account' | 'deposit' | null }): InkCard {
   const d = c.card ?? {};
   const running = c.phase === 'running';
+  const account = !c.operator && c.payFrom === '0g-account';
   const money = [
     d.gasWei != null ? `agent wallet ${cardOg(d.gasWei)}` : '',
     c.operator
       ? `sandbox paid by operator ${shortAddress(c.operator)}`
-      : d.prepaidWei != null ? `prepaid ${cardOg(d.prepaidWei)}${d.availableWei != null && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${d.runwayMin != null ? ` ≈ ${runwayText(d.runwayMin)}` : ''}` : '',
+      : account
+        ? 'sandbox paid from the 0G account'
+        : d.prepaidWei != null ? `prepaid ${cardOg(d.prepaidWei)}${d.availableWei != null && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${d.runwayMin != null ? ` ≈ ${runwayText(d.runwayMin)}` : ''}` : '',
   ].filter(Boolean).join(' · ');
   const alerts: string[] = [];
-  if (!c.operator && d.availableWei != null && d.availableWei < SPENDABLE_MIN_WEI) alerts.push(spentAlert(d.prepaidWei ?? undefined, d.availableWei));
+  if (!c.operator && !account && d.availableWei != null && d.availableWei < SPENDABLE_MIN_WEI) alerts.push(spentAlert(d.prepaidWei ?? undefined, d.availableWei));
   if (c.stale) alerts.push('attestor unreachable');
   if (!running && c.failure && c.phase !== 'failed') alerts.push(`last error: ${c.failure}`);
   const low = d.gasWei != null && d.gasWei < LOW_GAS_WEI;
@@ -1068,16 +1071,19 @@ const rememberAgentIds = (rows: Array<{ agentId?: unknown; sealId?: string }>): 
   if (ids.length) knownAgentIds = [...new Set(ids)];
   for (const r of rows) if (r.sealId && r.agentId !== undefined && r.agentId !== null) knownSeals.set(String(r.agentId), r.sealId);
 };
-/** How many of the owner's agents run, as their listing last read says (noteRunning): the cards' runway. */
+/** How many of the owner's deposit-paid agents run, as their listing last
+ *  read says (noteRunning): the cards' runway. The count comes from
+ *  burnAndRunway, the one place that counts — an agent the 0G account pays
+ *  for burns no deposit. */
 let runningNow: number | null = null;
-/** The owner's own listing read (not the public one): how many run. */
-function noteRunning(rows: ReadonlyArray<{ phase: string }>): void {
-  runningNow = rows.filter((r) => r.phase === 'running').length;
+/** The owner's own listing read (not the public one): how many deposit-paid agents run. */
+function noteRunning(rows: ReadonlyArray<{ phase: string; payFrom?: '0g-account' | 'deposit' | null }>): void {
+  runningNow = burnAndRunway(rows as Array<{ phase: string; payFrom: '0g-account' | 'deposit' | null }>, 1n, null).depositRunning;
 }
 /**
- * About how long the prepaid balance lasts the owner's agents running now
- * (one, when none runs): the same on the manager's card and an agent's.
- * Exported for the tests.
+ * About how long the prepaid balance lasts the owner's deposit-paid agents
+ * running now (one, when none runs): the same on the manager's card and an
+ * agent's. Exported for the tests.
  */
 export function accountRunway(rc: { prepaidBalanceWei: bigint | null; costPerMinWei: bigint; estimatedRunwayMinutes: number | null }, running: number | null = runningNow, availableWei: bigint | null = null): number | null {
   // What can be spent (the provider's available balance: the prepaid less
@@ -2197,11 +2203,12 @@ async function readCard(s: Session): Promise<void> {
   const avail = rc ? await availableBalance(s.ag) : null;
   if (rc) { card.gasWei = rc.sealGasWei; card.prepaidWei = rc.prepaidBalanceWei; card.availableWei = avail; card.runwayMin = accountRunway(rc, undefined, avail); }
   if (mine !== undefined) { card.warning = mine ? warningOf(mine.containerStatus) : null; card.warningAt = mine?.containerStatus?.at; }
+  if (mine !== undefined && mine) { s.payFrom = mine.payFrom ?? null; s.payer = mine.placement?.payer ?? null; }
 }
 
 /** The card in the transcript, where no view pins it (the plain prompt): one line, and what needs the owner. */
 function printCardPlain(s: Session): void {
-  const v = agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator });
+  const v = agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator, payFrom: s.payFrom });
   out(`● ${v.title} · ${v.status} · ${v.money}\n`);
   for (const a of v.alerts) out(`⚠ ${a}\n`);
 }
@@ -2282,6 +2289,10 @@ interface Session {
   agentId: string;
   agentSeal?: `0x${string}`; // for /topup; from deploy//hello, else read from chain on demand
   operator?: string | null;
+  /** How the agent's sandbox is paid for, from the owner's row: '0g-account'
+   *  (with `payer`, who pays for it), 'deposit', or null when no row said. */
+  payFrom?: '0g-account' | 'deposit' | null;
+  payer?: `0x${string}` | null;
   /** Needed by /reset (which image) and the chat model selector. Not exposed
    *  by the attestor post-mint, so it is PICKED by the user when first
    *  needed (deploy knows it; use/attach does not). */
@@ -4532,17 +4543,19 @@ export function homeRows(rows: readonly HomeAgent[] | null, o: { width: number; 
   return out;
 }
 
-/** What the wallet's card shows besides who: read on start, after each command, every minute (managerRepl readMine). */
-export interface WalletCardData { nativeWei?: bigint; prepaidWei?: bigint; availableWei?: bigint; costPerMinWei?: bigint; running?: number; total?: number }
+/** What the wallet's card shows besides who: read on start, after each command, every minute (managerRepl readMine). The rate and the runway come from burnAndRunway: only the deposit-paid running agents burn the prepaid balance. */
+export interface WalletCardData { nativeWei?: bigint; prepaidWei?: bigint; availableWei?: bigint; burnPerMinWei?: bigint; runwayMin?: number | null; depositRunning?: number; accountRunning?: number; total?: number }
 
 /**
  * The wallet's card, pinned at the manager's foot: the wallet and the
  * attestor, whether the trust root is acknowledged, the wallet's balance and
- * the prepaid sandbox balance with about how long it lasts the agents
- * running now, and what needs the owner (a prepaid balance that runs out
- * within 2 h, no model key, the notices). Exported for the tests.
+ * the prepaid sandbox balance with about how long it lasts the deposit-paid
+ * agents running now, and what needs the owner (a prepaid balance that runs
+ * out within 2 h, no model key, the notices). Where the attestor takes a 0G
+ * account, the alert about stopping sandboxes shows only while a running
+ * agent is paid from the deposit. Exported for the tests.
  */
-export function walletCardView(o: { host: string; wallet: string | null; ack: string; modelKey: boolean; notices: readonly string[]; data: WalletCardData; stale?: boolean }): InkCard {
+export function walletCardView(o: { host: string; wallet: string | null; ack: string; modelKey: boolean; notices: readonly string[]; data: WalletCardData; stale?: boolean; broker?: boolean }): InkCard {
   const d = o.data;
   const title = `${o.wallet ? `wallet ${o.wallet.slice(0, 6)}…${o.wallet.slice(-4)}` : 'no wallet'} · ${o.host || 'no attestor'}`;
   let status = 'ready';
@@ -4553,17 +4566,14 @@ export function walletCardView(o: { host: string; wallet: string | null; ack: st
   else if (o.ack) { status = `ack ${o.ack}`; tone = 'idle'; }
   const money: string[] = [];
   if (d.nativeWei !== undefined) money.push(`wallet ${cardOg(d.nativeWei)}`);
-  let runwayMin: number | null = null;
+  const runwayMin = d.runwayMin ?? null;
   if (d.prepaidWei !== undefined) {
-    // What can be spent: the provider's available balance (the prepaid less what is owed or queued) when read.
-    const spendable = d.availableWei ?? d.prepaidWei;
-    const burn = (d.costPerMinWei ?? 0n) * BigInt(d.running ?? 0);
-    runwayMin = burn > 0n ? Number(spendable / burn) : null;
     money.push(`prepaid ${cardOg(d.prepaidWei)}${d.availableWei !== undefined && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${runwayMin !== null ? ` ≈ ${runwayText(runwayMin)}` : ''}`);
   }
   const alerts: string[] = [];
   if (o.stale) alerts.push('the attestor did not answer — balances as last read');
-  if (d.availableWei !== undefined && d.availableWei < SPENDABLE_MIN_WEI) alerts.push(spentAlert(d.prepaidWei, d.availableWei));
+  if (d.availableWei !== undefined && d.availableWei < SPENDABLE_MIN_WEI
+    && (!o.broker || (d.depositRunning ?? 0) > 0)) alerts.push(spentAlert(d.prepaidWei, d.availableWei));
   else if (runwayMin !== null && runwayMin < 120) alerts.push(`the prepaid balance lasts about ${runwayText(runwayMin)} more at this rate — deposit`);
   if (o.wallet && o.host && !o.modelKey) alerts.push('no model key — login adds one (deploy and reset need it)');
   alerts.push(...o.notices);
@@ -4601,24 +4611,26 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
   const host = (): string => hostOf(ctx.env.attestorUrl);
   // The owner's agents and the wallet's balances, read for the home and the
   // card: on start, after each command, every minute while the prompt is up.
-  const mine: { rows: HomeAgent[] | null; data: WalletCardData; readAt: number; stale: boolean; reading: Promise<void> | null } = { rows: null, data: {}, readAt: 0, stale: false, reading: null };
+  const mine: { rows: HomeAgent[] | null; data: WalletCardData; broker: boolean; readAt: number; stale: boolean; reading: Promise<void> | null } = { rows: null, data: {}, broker: false, readAt: 0, stale: false, reading: null };
   const readMine = (): Promise<void> => {
     if (mine.reading) return mine.reading;
     mine.reading = (async () => {
       if (!(ctx.env.privateKey ?? loadKey()) || !ctx.env.attestorUrl) return;
       try {
         const ag = await withWallet(ctx);
-        const [rows, est, native, avail] = await Promise.all([
+        const [rows, est, native, avail, brokered] = await Promise.all([
           ag.agent.listMyDeployments(),
           ag.agent.estimateCosts().catch(() => null),
           ag.nativeBalance().catch(() => null),
           availableBalance(ag),
+          ag.attestorConfig().then((c) => !!c.sandbox_broker).catch(() => false),
         ]);
         rememberAgentIds(rows);
         noteRunning(rows);
         mine.rows = rows.map(homeAgentOf);
-        const running = rows.filter((r) => r.phase === 'running').length;
-        mine.data = { nativeWei: native ?? undefined, prepaidWei: est?.prepaidBalanceWei ?? undefined, availableWei: avail ?? undefined, costPerMinWei: est?.costPerMinWei, running, total: rows.length };
+        const burn = burnAndRunway(rows, est?.costPerMinWei ?? 0n, avail ?? null);
+        mine.broker = brokered;
+        mine.data = { nativeWei: native ?? undefined, prepaidWei: est?.prepaidBalanceWei ?? undefined, availableWei: avail ?? undefined, burnPerMinWei: burn.burnPerMin, runwayMin: burn.runway, depositRunning: burn.depositRunning, accountRunning: burn.accountRunning, total: rows.length };
         mine.stale = false;
       } catch {
         mine.stale = true;
@@ -4712,8 +4724,8 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
     const scr = managerInk;
     scr.context = {
       agent: () => 'manager',
-      counts: () => (mine.data.total !== undefined ? `${mine.data.running ?? 0} of ${mine.data.total} running` : ''),
-      card: () => walletCardView({ host: host(), wallet: cardWallet, ack, modelKey: cardModelKey, notices: cardNotices, data: mine.data, stale: mine.stale }),
+      counts: () => (mine.data.total !== undefined ? `${(mine.data.depositRunning ?? 0) + (mine.data.accountRunning ?? 0)} of ${mine.data.total} running` : ''),
+      card: () => walletCardView({ host: host(), wallet: cardWallet, ack, modelKey: cardModelKey, notices: cardNotices, data: mine.data, stale: mine.stale, broker: mine.broker }),
       keys: () => 'Tab completes · help · Ctrl-O picks an agent',
       commands: () => L1_WORDS,
     };
@@ -6636,6 +6648,10 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
     warning: mine ? warningOf(mine.containerStatus) : null,
     warningAt: mine ? mine.containerStatus?.at : undefined,
   };
+  // The owner's row says who pays for the sandbox: the card and /balance
+  // speak of that purse, never of a deposit that is not being spent.
+  s.payFrom = mine ? mine.payFrom ?? null : null;
+  s.payer = mine ? mine.placement?.payer ?? null : null;
   s.avatar = art;
   const connected = s.phase === 'running' && !!s.url;
   const failure = connected ? undefined : await failureReasonOf(attestorUrl, row.sealId);
@@ -7307,7 +7323,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const note = phaseNote(s.phase, s.failure);
         return s.stale ? `${note ? `${note} · ` : ''}attestor unreachable` : note;
       },
-      card: () => ({ ...agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator }), asks: waitingNow.map(askLine) }),
+      card: () => ({ ...agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator, payFrom: s.payFrom }), asks: waitingNow.map(askLine) }),
       keys: () => (isTaskSession(s.sessionId) ? `typing goes to the task${s.sessionTitle ? ` "${cleanCell(s.sessionTitle)}"` : ''} · Esc stops its run · /answer · Tab completes` : ''),
       commands: () => L2_WORDS,
     };
@@ -7319,7 +7335,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   if (!activeInk) {
     printEntryCard(s);
     out(`${sessionHeader(s)}\n`);
-    for (const a of agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator }).alerts) out(`⚠ ${a}\n`);
+    for (const a of agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator, payFrom: s.payFrom }).alerts) out(`⚠ ${a}\n`);
   }
   // What the prompt counts changed: the prompt on screen says so.
   const recount = (): void => {
@@ -7622,6 +7638,8 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const op = await operatorOf(s);
         if (op) {
           out(`sandbox — run and paid for by its operator ${op}, not from your prepaid balance\n`);
+        } else if (s.payFrom === '0g-account') {
+          out(`sandbox — paid by the hour from the 0G account ${s.payer ? shortAddress(s.payer) : '(payer unknown)'}, not from your sandbox deposit\n`);
         } else {
           out('you — your prepaid account, pays the sandbox by the hour\n');
           moneyBlock(rc.prepaidBalanceWei, eff, effErr);
