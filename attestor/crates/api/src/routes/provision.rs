@@ -1206,6 +1206,111 @@ pub(crate) mod tests {
         }
     }
 
+    struct IdentityFailsMeanwhile {
+        inner: Arc<ConfigurableSandbox>,
+        repo: Arc<InMemoryDeploymentRepo>,
+        seal: B256,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::SandboxClient for IdentityFailsMeanwhile {
+        async fn authenticated_service_identity(
+            &self,
+        ) -> anyhow::Result<Option<SandboxServiceIdentity>> {
+            self.repo
+                .set_storage_stage(
+                    self.seal,
+                    StageStatus::Failed {
+                        at: Utc::now(),
+                        reason: "upload[0]: timed out".into(),
+                    },
+                )
+                .await?;
+            self.inner.authenticated_service_identity().await
+        }
+        async fn create(
+            &self,
+            seal: B256,
+            envelope: &attestor_shared::SandboxEnvelope,
+            ticket: Option<&str>,
+        ) -> anyhow::Result<attestor_shared::SandboxCreateResponse> {
+            self.inner.create(seal, envelope, ticket).await
+        }
+        async fn start(
+            &self,
+            seal: B256,
+            envelope: &attestor_shared::SandboxEnvelope,
+        ) -> anyhow::Result<()> {
+            self.inner.start(seal, envelope).await
+        }
+        async fn stop(
+            &self,
+            seal: B256,
+            envelope: &attestor_shared::SandboxEnvelope,
+        ) -> anyhow::Result<()> {
+            self.inner.stop(seal, envelope).await
+        }
+        async fn admin_delete(&self, sandbox: &str) -> anyhow::Result<()> {
+            self.inner.admin_delete(sandbox).await
+        }
+        async fn get_sandbox(
+            &self,
+            sandbox: &str,
+        ) -> anyhow::Result<Option<attestor_shared::SandboxInfo>> {
+            self.inner.get_sandbox(sandbox).await
+        }
+        async fn grant_lookup(
+            &self,
+            owner: Address,
+            grantee: Address,
+        ) -> anyhow::Result<Option<attestor_shared::sandbox::SandboxGrant>> {
+            self.inner.grant_lookup(owner, grantee).await
+        }
+        async fn relay_grant(
+            &self,
+            envelope: &attestor_shared::SandboxEnvelope,
+            body: Option<&str>,
+            revoke: bool,
+        ) -> anyhow::Result<(u16, String)> {
+            self.inner.relay_grant(envelope, body, revoke).await
+        }
+        async fn start_as_app(&self, seal: B256, sandbox: &str) -> anyhow::Result<()> {
+            self.inner.start_as_app(seal, sandbox).await
+        }
+        async fn stop_as_app(&self, seal: B256, sandbox: &str) -> anyhow::Result<()> {
+            self.inner.stop_as_app(seal, sandbox).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_container_whose_deploy_fails_during_its_provision_gets_no_key() {
+        let (mut state, repo, seal) = setup(None).await;
+        {
+            let mut rows = repo.by_seal.lock().unwrap();
+            let d = rows.get_mut(&seal).unwrap();
+            d.provision_deadline = Some(Utc::now() + chrono::Duration::minutes(5));
+        }
+        repo.set_container_warning(
+            seal,
+            "identity failed and the sandbox could not be deleted or stopped".into(),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let inner = Arc::new(ConfigurableSandbox::new());
+        *inner.authenticated_identity.lock().unwrap() = Some(identity());
+        state.sandbox = Arc::new(IdentityFailsMeanwhile {
+            inner,
+            repo: repo.clone(),
+            seal,
+        });
+        let res = call(&state, first(&repo, seal).await).await;
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert!(res.is_err());
+        assert!(d.container_record.is_none());
+        assert_eq!(d.sandbox_id, None);
+    }
+
     #[tokio::test]
     async fn no_record_and_no_certificate_is_409_certificate_required() {
         let (state, repo, seal) = setup(None).await;

@@ -79,6 +79,7 @@ pub async fn handle(
         &headers,
     )
     .await?;
+    super::lifecycle_auth::refuse_failed_deploy(&d)?;
     validate_operator_create(
         &state,
         &d,
@@ -354,6 +355,41 @@ mod tests {
         match &submitted[0] {
             JobPayload::SandboxRecreate { seal_id, .. } => assert_eq!(*seal_id, s.seal_id),
             other => panic!("expected SandboxRecreate, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_whose_deploy_failed_is_409_and_queues_nothing() {
+        for storage in [true, false] {
+            let s = make_setup();
+            let failed = StageStatus::Failed {
+                at: Utc::now(),
+                reason: "it failed".into(),
+            };
+            if storage {
+                s.deployments.set_storage_stage(s.seal_id, failed).await.unwrap();
+            } else {
+                s.deployments.set_mint_stage(s.seal_id, failed).await.unwrap();
+            }
+            let err = handle(
+                axum::extract::State(s.state.clone()),
+                HeaderMap::new(),
+                Json(signed_req(s.seal_id, &OWNER_PRIV, "create")),
+            )
+            .await
+            .err()
+            .expect("refused");
+            assert_eq!((err.status, err.code), (StatusCode::CONFLICT, "identity_failed"));
+            assert!(s.jobs.submitted.lock().unwrap().is_empty());
+            let stranger = handle(
+                axum::extract::State(s.state.clone()),
+                HeaderMap::new(),
+                Json(signed_req(s.seal_id, &ATTACKER_PRIV, "create")),
+            )
+            .await
+            .err()
+            .expect("refused");
+            assert_eq!(stranger.status, StatusCode::UNAUTHORIZED);
         }
     }
 

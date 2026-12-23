@@ -33,6 +33,12 @@ pub struct OperatorCheckpointSuperseded {
     pub minimum_block: u64,
 }
 
+pub const FIRST_REPORT_SECS: i64 = 30 * 60;
+
+#[derive(Debug, thiserror::Error)]
+#[error("its deploy did not finish; retry the deploy first")]
+pub struct IdentityFailed;
+
 // ── Chain ───────────────────────────────────────────────────────────────
 #[async_trait]
 pub trait ChainClient: Send + Sync {
@@ -408,6 +414,10 @@ pub trait DeploymentRepo: Send + Sync {
     }
 
     async fn pending_operator_teardowns(&self) -> anyhow::Result<Vec<(SealId, String)>> {
+        Ok(Vec::new())
+    }
+
+    async fn retire_failed_identities(&self) -> anyhow::Result<Vec<SealId>> {
         Ok(Vec::new())
     }
 

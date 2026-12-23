@@ -589,15 +589,34 @@ async fn cleanup_unbound_runtime(ctx: &Ctx, seal: SealId, sandbox: &str) -> anyh
 }
 
 pub async fn reap_operator_teardowns(ctx: &Ctx) -> anyhow::Result<usize> {
+    for seal in ctx.deployments.retire_failed_identities().await? {
+        tracing::warn!(?seal, "a failed deploy still held a sandbox; queued for the reaper");
+    }
+    let pending = ctx.deployments.pending_operator_teardowns().await?;
+    reap(ctx, pending).await
+}
+
+async fn reap_teardowns_of(ctx: &Ctx, seal_id: SealId) {
+    let reaped = match ctx.deployments.pending_operator_teardowns().await {
+        Ok(pending) => reap(ctx, pending.into_iter().filter(|(seal, _)| *seal == seal_id).collect()).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = reaped {
+        tracing::warn!(?seal_id, error = %e, "sandbox cleanup left to the reaper");
+    }
+}
+
+async fn reap(ctx: &Ctx, pending: Vec<(SealId, String)>) -> anyhow::Result<usize> {
     let mut removed = 0;
-    for (seal, sandbox) in ctx.deployments.pending_operator_teardowns().await? {
-        let row = ctx.deployments.get(seal).await?;
-        let bound = row.as_ref().and_then(|d| d.sandbox_id.as_deref()) == Some(sandbox.as_str());
-        let identity_failed = row.as_ref().is_some_and(|d| {
-            matches!(d.storage_stage, StageStatus::Failed { .. })
-                || matches!(d.mint_stage, StageStatus::Failed { .. })
-        });
-        if bound && !identity_failed {
+    for (seal, sandbox) in pending {
+        let bound = ctx
+            .deployments
+            .get(seal)
+            .await?
+            .and_then(|d| d.sandbox_id)
+            .as_deref()
+            == Some(sandbox.as_str());
+        if bound {
             tracing::warn!(?seal, %sandbox, "operator cleanup target is currently bound; refusing to delete");
             continue;
         }
@@ -606,6 +625,7 @@ pub async fn reap_operator_teardowns(ctx: &Ctx) -> anyhow::Result<usize> {
                 ctx.deployments
                     .complete_operator_teardown(seal, &sandbox)
                     .await?;
+                tracing::info!(?seal, %sandbox, "operator cleanup: sandbox deleted");
                 removed += 1;
             }
             Err(e) => {
@@ -1433,8 +1453,11 @@ async fn handle_sandbox_teardown(
             ?seal_id,
             sandbox_id = %sb,
             error = %e,
-            "teardown: admin_delete failed (non-fatal; runtime GC will reap)"
+            "teardown: admin_delete failed; queued for the reaper"
         );
+        ctx.deployments
+            .enqueue_operator_teardown(seal_id, &sb)
+            .await?;
     }
     // Reset the container track so the deployment shows Ready (provisioned on
     // chain + storage, no running container), NOT Stopped (implies resumable —
@@ -2360,97 +2383,10 @@ async fn handle_deploy(
     // agent is still minted, and `run_phase2` finalizes its card/URI with
     // an empty `url` (the runtime fills it in later via Bring online). The
     // agent lands Offline (minted, no running container), recoverable.
-    let identity_failed = storage_res.is_err() || mint_res.is_err();
-    if identity_failed {
-        // Identity failed → there's no agent to finalize. Any sandbox that
-        // container_track managed to create is now an orphan (no on-chain
-        // identity points at it); kill it before bailing so it doesn't
-        // burn sandbox quota.
-        if let Ok(Some(d)) = ctx.deployments.get(seal_id).await {
-            let cleanup_failed = match d.sandbox_id.as_deref().filter(|s| !s.is_empty()) {
-                None => None,
-                Some(sb) => match ctx.sandbox.admin_delete(sb).await {
-                    Ok(()) => {
-                        tracing::info!(
-                            ?seal_id,
-                            sandbox_id = %sb,
-                            "admin_delete: cleaned orphan sandbox after identity failure"
-                        );
-                        None
-                    }
-                    Err(delete_err) => match ctx.sandbox.stop_as_app(seal_id, sb).await {
-                        Ok(()) => None,
-                        Err(stop_err) => Some(format!("{delete_err}; {stop_err}")),
-                    },
-                },
-            };
-            if let (Some(cleanup), Some(sb)) = (
-                &cleanup_failed,
-                d.sandbox_id.as_deref().filter(|s| !s.is_empty()),
-            ) {
-                tracing::warn!(
-                    ?seal_id,
-                    sandbox_id = %sb,
-                    stage = ?d.container_stage,
-                    %cleanup,
-                    "identity failed and the sandbox could not be deleted or stopped; queued for the reaper"
-                );
-                if let Err(e) = ctx.deployments.enqueue_operator_teardown(seal_id, sb).await {
-                    tracing::warn!(?seal_id, sandbox_id = %sb, error = %e, "could not queue the orphan sandbox");
-                }
-            }
-            // Flip c=Failed + clear provision_deadline so the sweep doesn't
-            // fire 5min later and overwrite the real failure reason
-            // (mint/storage) with a misleading "provision timeout". Only
-            // when c was still active — a genuine container_failed keeps
-            // its own reason.
-            if matches!(
-                d.container_stage,
-                StageStatus::Submitted { .. } | StageStatus::NotStarted
-            ) {
-                let now = Utc::now();
-                match cleanup_failed {
-                    None => {
-                        let _ = ctx
-                            .deployments
-                            .set_container_stage(
-                                seal_id,
-                                StageStatus::Failed {
-                                    at: now,
-                                    reason: "skipped — identity (storage/mint) failed".to_string(),
-                                },
-                            )
-                            .await;
-                        let _ = ctx.deployments.set_provision_deadline(seal_id, None, None).await;
-                    }
-                    Some(cleanup) => {
-                        let reason = format!(
-                            "identity failed and the sandbox could not be deleted or stopped: {cleanup}"
-                        );
-                        if ctx
-                            .deployments
-                            .set_container_warning(seal_id, reason.clone(), now)
-                            .await
-                            .unwrap_or(false)
-                        {
-                            let _ = ctx
-                                .events
-                                .publish(WsEvent::ContainerWarning {
-                                    seal_id,
-                                    reason,
-                                })
-                                .await;
-                        }
-                    }
-                }
-            }
-        }
-        // Propagate the identity error; both tracks already recorded their
-        // own stage updates. Never `container_res?` — a container failure
-        // is not an identity failure.
+    if storage_res.is_err() || mint_res.is_err() {
+        reap_teardowns_of(ctx, seal_id).await;
         storage_res?;
         mint_res?;
-        return Ok(()); // unreachable: one of the two above is Err
     }
 
     // Identity succeeded. A container-only failure is intentionally NOT
@@ -3111,7 +3047,25 @@ async fn run_storage_track(
 
     // wait all uploads confirm (mock: instant; serial wait is fine for v0)
     if let Some(tx) = last_tx {
-        ctx.storage.wait_confirm(tx).await?;
+        if let Err(e) = ctx.storage.wait_confirm(tx).await {
+            let reason = format!("upload confirmation: {e}");
+            ctx.deployments
+                .set_storage_stage(
+                    seal_id,
+                    StageStatus::Failed {
+                        at: Utc::now(),
+                        reason: reason.clone(),
+                    },
+                )
+                .await?;
+            ctx.events
+                .publish(WsEvent::StorageFailed {
+                    seal_id,
+                    reason: reason.clone(),
+                })
+                .await?;
+            anyhow::bail!(reason);
+        }
     }
 
     let now = Utc::now();

@@ -547,8 +547,17 @@ where
 
     async fn wait_receipt(&self, tx_hash: TxHash) -> anyhow::Result<ReceiptSummary> {
         use std::time::Duration;
+        let mut last_error = None;
         for _ in 0..300 {
-            if let Some(receipt) = self.provider.get_transaction_receipt(tx_hash).await? {
+            let polled = match self.provider.get_transaction_receipt(tx_hash).await {
+                Ok(receipt) => receipt,
+                Err(e) => {
+                    tracing::warn!(?tx_hash, error = %e, "alloy: receipt poll failed; polling on");
+                    last_error = Some(e);
+                    None
+                }
+            };
+            if let Some(receipt) = polled {
                 let success = receipt.status();
                 let block_number = receipt.block_number.unwrap_or(0);
 
@@ -581,7 +590,10 @@ where
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?}");
+        match last_error {
+            Some(e) => anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?} (last poll error: {e})"),
+            None => anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?}"),
+        }
     }
 
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>> {

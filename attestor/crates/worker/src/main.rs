@@ -1,6 +1,8 @@
 //! Attestor worker. Consumes jobs from Postgres, drives deploy / sandbox
 //! lifecycle actions.
 
+#[cfg(test)]
+mod failed_deploy_tests;
 mod jobs;
 mod lineage;
 mod provision_deadline;

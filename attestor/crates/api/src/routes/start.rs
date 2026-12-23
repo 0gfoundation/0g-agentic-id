@@ -87,6 +87,7 @@ pub async fn handle(
     let principal =
         authorize_runtime_lifecycle(&state, &d, &req.sandbox_envelope, permission, &headers)
             .await?;
+    super::lifecycle_auth::refuse_failed_deploy(&d)?;
     let delegated = principal.actor != principal.owner
         && super::lifecycle_auth::presented_delegation(&headers)?.is_some();
     if action == "start" && delegated {
@@ -639,6 +640,31 @@ mod tests {
             JobPayload::SandboxRecreate { seal_id, .. } => assert_eq!(*seal_id, s.seal_id),
             other => panic!("expected SandboxRecreate, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn an_agent_whose_deploy_failed_is_409_and_queues_nothing() {
+        let s = make_setup();
+        s.deployments
+            .set_mint_stage(
+                s.seal_id,
+                StageStatus::Failed {
+                    at: Utc::now(),
+                    reason: "it failed".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(signed_req(s.seal_id, &OWNER_PRIV, "create")),
+        )
+        .await
+        .err()
+        .expect("refused");
+        assert_eq!((err.status, err.code), (StatusCode::CONFLICT, "identity_failed"));
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
