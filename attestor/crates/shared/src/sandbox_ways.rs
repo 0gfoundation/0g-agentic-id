@@ -430,6 +430,17 @@ impl SandboxWays {
         Ok(way)
     }
 
+    /// For whoever gives something up for a create before sending it: whether
+    /// the request can still buy anything. It was checked when it was taken
+    /// on, but may have run out or been used since.
+    pub async fn check_create_again(&self, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+        if self.account.is_none() {
+            return Ok(());
+        }
+        let signed = read_signed(envelope)?;
+        self.check_create(envelope, &signed).await.map(drop)
+    }
+
     /// For a route, before it takes on a start or stop whose signature it
     /// verified. `Some` = a sandbox of the account way, and the envelope fits.
     pub async fn check_start_stop(

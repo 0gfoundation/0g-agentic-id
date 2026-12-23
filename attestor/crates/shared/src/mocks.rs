@@ -2772,6 +2772,13 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         Ok(self.by_seal.lock().unwrap().values().cloned().collect())
     }
 
+    async fn owners(&self) -> anyhow::Result<Vec<Address>> {
+        anyhow::ensure!(!self.fail_get.load(Ordering::SeqCst), "db unavailable");
+        let agents = self.by_seal.lock().unwrap();
+        let owners: std::collections::BTreeSet<Address> = agents.values().map(|d| d.owner).collect();
+        Ok(owners.into_iter().collect())
+    }
+
     async fn set_storage_stage(&self, seal_id: SealId, stage: StageStatus) -> anyhow::Result<()> {
         self.set_storage_stage_calls.fetch_add(1, Ordering::SeqCst);
         self.mut_with(seal_id, |d| {

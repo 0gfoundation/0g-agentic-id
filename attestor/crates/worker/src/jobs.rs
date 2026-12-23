@@ -2266,6 +2266,16 @@ async fn handle_sandbox_recreate(
                 | ProviderView::StartStuck
                 | ProviderView::Unknown
         ) {
+            if let Err(error) = ctx.ways.check_create_again(&envelope).await {
+                let reason = format!("the agent was not reset: {error}");
+                ctx.events
+                    .publish(WsEvent::ContainerWarning {
+                        seal_id,
+                        reason: reason.clone(),
+                    })
+                    .await?;
+                anyhow::bail!(reason);
+            }
             if let Err(e) = ctx.sandbox.stop_as_app(seal_id, old).await {
                 anyhow::bail!(refuse_recreate_without_stopping(ctx, seal_id, old, &e).await);
             }

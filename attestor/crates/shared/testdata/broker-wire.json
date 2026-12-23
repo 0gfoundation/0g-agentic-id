@@ -13,21 +13,21 @@
       "method": "GET",
       "path": "/api/info",
       "status": 200,
-      "body": "{\"account\":{\"broker_app_id\":\"broker-app\",\"checkin\":{\"at\":1798046816,\"error\":\"\",\"failed_at\":0,\"note\":\"\",\"state\":\"pending\"},\"payout\":\"\",\"rate\":{\"cpu_ksec_micros\":1000,\"disk_gb_kmin_micros\":3000,\"mem_gb_ksec_micros\":2000},\"region\":\"eu-west\"},\"app_id\":\"prov-app\",\"chain_id\":16602,\"compute_price_per_sec\":\"16667\",\"contract_address\":\"0x00000000000000000000000000000000000000c1\",\"create_fee\":\"5000000\",\"min_balance\":\"65001200\",\"node_address\":\"0x80C126b1841fcFa09741a8275F67a25508De1E1B\",\"owner_address\":\"0x3988cd501406fc5176e8e5ee66d4e4f9717b1ca9\",\"provider_address\":\"0x0f66762F30c87aF47f0A08c8CC8Cb2D6AA452A66\",\"provider_endorsement\":\"0xa32a4cce71ff346aa34e9ecb6958e5b02184dd34e7719478244459cd7bbbc4552cf04709dd7e5a3c3343ebf67f82d7543405119bd19917e35ec37d862b8c392e1b\",\"provider_in_evidence\":true,\"provider_key_material\":\"70726f7669646572\",\"provider_key_source\":\"kms\",\"rpc_url\":\"http://45.90.11.10:8545\",\"sealed_only\":true,\"settler\":{\"address\":\"0x0f66762F30c87aF47f0A08c8CC8Cb2D6AA452A66\",\"balance_wei\":\"1000000000000000000\",\"gas_price_wei\":\"1000000000\",\"one_tx_cost_wei\":\"300000000000000\",\"status\":\"healthy\",\"warning_threshold_wei\":\"30000000000000000\"},\"signer\":{\"app_id\":\"prov-app\",\"local\":\"0x80C126b1841fcFa09741a8275F67a25508De1E1B\",\"node_active\":true,\"status\":\"aligned\"},\"voucher_interval_sec\":3600}"
+      "body": "{\"account\":{\"broker_app_id\":\"broker-app\",\"checkin\":{\"at\":1798057104,\"error\":\"\",\"failed_at\":0,\"note\":\"\",\"state\":\"pending\"},\"payout\":\"\",\"rate\":{\"cpu_ksec_micros\":1000,\"disk_gb_kmin_micros\":3000,\"mem_gb_ksec_micros\":2000},\"region\":\"eu-west\"},\"app_id\":\"prov-app\",\"chain_id\":16602,\"compute_price_per_sec\":\"16667\",\"contract_address\":\"0x00000000000000000000000000000000000000c1\",\"create_fee\":\"5000000\",\"min_balance\":\"65001200\",\"node_address\":\"0x80C126b1841fcFa09741a8275F67a25508De1E1B\",\"owner_address\":\"0x3988cd501406fc5176e8e5ee66d4e4f9717b1ca9\",\"provider_address\":\"0x0f66762F30c87aF47f0A08c8CC8Cb2D6AA452A66\",\"provider_endorsement\":\"0xa32a4cce71ff346aa34e9ecb6958e5b02184dd34e7719478244459cd7bbbc4552cf04709dd7e5a3c3343ebf67f82d7543405119bd19917e35ec37d862b8c392e1b\",\"provider_in_evidence\":true,\"provider_key_material\":\"70726f7669646572\",\"provider_key_source\":\"kms\",\"rpc_url\":\"http://45.90.14.10:8545\",\"sealed_only\":true,\"settler\":{\"address\":\"0x0f66762F30c87aF47f0A08c8CC8Cb2D6AA452A66\",\"balance_wei\":\"1000000000000000000\",\"gas_price_wei\":\"1000000000\",\"one_tx_cost_wei\":\"300000000000000\",\"status\":\"healthy\",\"warning_threshold_wei\":\"30000000000000000\"},\"signer\":{\"app_id\":\"prov-app\",\"local\":\"0x80C126b1841fcFa09741a8275F67a25508De1E1B\",\"node_active\":true,\"status\":\"aligned\"},\"voucher_interval_sec\":3600}"
     },
     {
       "name": "price list",
       "method": "GET",
       "path": "/v1/listings",
       "status": 200,
-      "body": "{\"listings\":[{\"app_id\":\"prov-app\",\"url\":\"https://45.90.11.20:8443\",\"signer\":\"0x0f66762f30c87af47f0a08c8cc8cb2d6aa452a66\",\"state\":\"listed\",\"rate\":{\"cpu_ksec_micros\":1000,\"mem_gb_ksec_micros\":2000,\"disk_gb_kmin_micros\":3000},\"sealed_only\":true,\"refresh_note\":\"\",\"owner\":\"0x3988cd501406fc5176e8e5ee66d4e4f9717b1ca9\",\"region\":\"eu-west\",\"code\":\"release 1\",\"snapshots\":[{\"name\":\"agentdna-base\",\"image_hash\":\"sha256:17cc45b8920d09a4f39744c859818abc6fdc1b48654650f9bc4ebf88b51d1fd0\",\"cpu\":2,\"mem_gb\":4,\"disk_gb\":10,\"hourly_micros\":37800}]}]}"
+      "body": "{\"listings\":[{\"app_id\":\"prov-app\",\"url\":\"https://45.90.14.20:8443\",\"signer\":\"0x0f66762f30c87af47f0a08c8cc8cb2d6aa452a66\",\"state\":\"listed\",\"rate\":{\"cpu_ksec_micros\":1000,\"mem_gb_ksec_micros\":2000,\"disk_gb_kmin_micros\":3000},\"sealed_only\":true,\"refresh_note\":\"\",\"owner\":\"0x3988cd501406fc5176e8e5ee66d4e4f9717b1ca9\",\"region\":\"eu-west\",\"code\":\"release 1\",\"snapshots\":[{\"name\":\"agentdna-base\",\"image_hash\":\"sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932\",\"cpu\":2,\"mem_gb\":4,\"disk_gb\":10,\"hourly_micros\":37800}]}]}"
     },
     {
       "name": "statement",
       "method": "GET",
       "path": "/api/attestor-tls",
       "status": 200,
-      "body": "{\"version\":3,\"chain_id\":16602,\"registry_address\":\"0x00000000000000000000000000000000000000a1\",\"tls_spki_sha256\":[\"115d7731ce13fcb5298b4a00e106acde30b7bf15d23789f40e97e1a8b754251f\"],\"issued_at\":1798046878,\"expires_at\":1798046938,\"signature\":\"0x71da973111a3e7e135ab1a48baac2814a2da45cd30c5f88a1c191146402483e41c8318d887d2a4ac67f0ca1b361e66863f3a063e5dfcc8bb2245ca02f16b57241c\"}"
+      "body": "{\"version\":3,\"chain_id\":16602,\"registry_address\":\"0x00000000000000000000000000000000000000a1\",\"tls_spki_sha256\":[\"2c4da1101f421b05e2448ca9897b4d0139d076e66db6e938ca6914b13c64012c\"],\"issued_at\":1798057165,\"expires_at\":1798057225,\"signature\":\"0xc13a36c580e6affc7c8eb0b056c7cc7d3f689ae3b7800e361a8f9a5c80983f357062327d32521e29ba7f857f7acf53278a6d1a77bdaf29500f0b0b25c6aeb7ef1c\"}"
     },
     {
       "name": "a path the broker does not have",
@@ -62,14 +62,14 @@
       "method": "POST",
       "path": "/api/grants",
       "status": 200,
-      "body": "{\"owner\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"grantee\":\"0x1b13c1ef24a8010f96b5211f6dd97414e9f83571\",\"app_id\":\"dna-app\",\"actions\":[\"create\",\"start\",\"stop\",\"delete\"],\"valid_until\":1798050478,\"created_at\":1798046878}"
+      "body": "{\"owner\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"grantee\":\"0x1b13c1ef24a8010f96b5211f6dd97414e9f83571\",\"app_id\":\"dna-app\",\"actions\":[\"create\",\"start\",\"stop\",\"delete\"],\"valid_until\":1798060765,\"created_at\":1798057165}"
     },
     {
       "name": "the grant",
       "method": "GET",
       "path": "/api/grants/0x980fc1b35f896dd0a1dc006edb158c7098d7ceef/0x1b13c1ef24a8010f96b5211f6dd97414e9f83571",
       "status": 200,
-      "body": "{\"owner\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"grantee\":\"0x1b13c1ef24a8010f96b5211f6dd97414e9f83571\",\"app_id\":\"dna-app\",\"actions\":[\"create\",\"start\",\"stop\",\"delete\"],\"valid_until\":1798050478,\"created_at\":1798046878}"
+      "body": "{\"owner\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"grantee\":\"0x1b13c1ef24a8010f96b5211f6dd97414e9f83571\",\"app_id\":\"dna-app\",\"actions\":[\"create\",\"start\",\"stop\",\"delete\"],\"valid_until\":1798060765,\"created_at\":1798057165}"
     },
     {
       "name": "account that serves",
@@ -83,42 +83,42 @@
       "method": "POST",
       "path": "/api/sandbox?on_behalf_of=0x980fc1b35f896dd0a1dc006edb158c7098d7ceef",
       "status": 200,
-      "body": "{\"cpu\":2,\"disk\":10,\"env\":{\"SANDBOX_SEAL_ATTESTATION\":\"{\\\"version\\\":3,\\\"chain_id\\\":16602,\\\"registry_address\\\":\\\"0x00000000000000000000000000000000000000a1\\\",\\\"app_id\\\":\\\"prov-app\\\",\\\"registered_at\\\":1700000001,\\\"seal_id\\\":\\\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\\\",\\\"pubkey\\\":\\\"0x02b59359ded86a4a310418d76551a2a34b0b6bbcd84b03d3aa44fef7750442a0e9\\\",\\\"image_hash\\\":\\\"sha256:17cc45b8920d09a4f39744c859818abc6fdc1b48654650f9bc4ebf88b51d1fd0\\\",\\\"ts\\\":1798046878,\\\"signature\\\":\\\"0x02bbe16a4a2fabc170a519d9a8dbef8a452856b04c7c5e7d69834f4196d1530e3cb68963b7b60b7933bdce30b4029e98d788f6328f357dbf1613b50d749ded131c\\\"}\"},\"hourly_micros\":37800,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"6c439076-e798-4560-ac18-a6417d80adfc\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"preview_urls\":{\"8080\":\"http://8080-sbx-1-2.preview.example\"},\"provider_app_id\":\"prov-app\",\"rate\":{\"cpu_ksec_micros\":1000,\"mem_gb_ksec_micros\":2000,\"disk_gb_kmin_micros\":3000},\"size\":{\"cpu\":2,\"disk_gb\":10,\"mem_gb\":4},\"snapshot\":\"agentdna-base\",\"state\":\"started\"}"
+      "body": "{\"cpu\":2,\"disk\":10,\"env\":{\"SANDBOX_SEAL_ATTESTATION\":\"{\\\"version\\\":3,\\\"chain_id\\\":16602,\\\"registry_address\\\":\\\"0x00000000000000000000000000000000000000a1\\\",\\\"app_id\\\":\\\"prov-app\\\",\\\"registered_at\\\":1700000001,\\\"seal_id\\\":\\\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\\\",\\\"pubkey\\\":\\\"0x03ef2a3733d28265a5e8fb686aca8f9583763836f9c6d0a9432404849238d9967d\\\",\\\"image_hash\\\":\\\"sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932\\\",\\\"ts\\\":1798057165,\\\"signature\\\":\\\"0x28c091700ff2dc07a1c3d84872ac49abe09155fc59e2f24b54bfc4eca054c6cd7623829c0ba8af0cbd68632d6f79fb9bf367a02f54d42b0df6752054e3e3797f1c\\\"}\"},\"hourly_micros\":37800,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"66ab2d26-a990-4ab7-acbd-9035bd0d6841\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"preview_urls\":{\"8080\":\"http://8080-sbx-1-2.preview.example\"},\"provider_app_id\":\"prov-app\",\"rate\":{\"cpu_ksec_micros\":1000,\"mem_gb_ksec_micros\":2000,\"disk_gb_kmin_micros\":3000},\"size\":{\"cpu\":2,\"disk_gb\":10,\"mem_gb\":4},\"snapshot\":\"agentdna-base\",\"state\":\"started\"}"
     },
     {
       "name": "sandbox that runs",
       "method": "GET",
       "path": "/api/sandbox/sbx-1-2",
       "status": 200,
-      "body": "{\"cpu\":2,\"disk\":10,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"6c439076-e798-4560-ac18-a6417d80adfc\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"snapshot\":\"agentdna-base\",\"state\":\"started\"}"
+      "body": "{\"cpu\":2,\"disk\":10,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"66ab2d26-a990-4ab7-acbd-9035bd0d6841\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"snapshot\":\"agentdna-base\",\"state\":\"started\"}"
     },
     {
       "name": "sandboxes ordered for the user",
       "method": "GET",
       "path": "/api/sandbox?on_behalf_of=0x980fc1b35f896dd0a1dc006edb158c7098d7ceef",
       "status": 200,
-      "body": "[{\"cpu\":2,\"disk\":10,\"hourly_micros\":37800,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"6c439076-e798-4560-ac18-a6417d80adfc\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"ordered_by\":\"dna-app\",\"provider_app_id\":\"prov-app\",\"rate\":{\"cpu_ksec_micros\":1000,\"mem_gb_ksec_micros\":2000,\"disk_gb_kmin_micros\":3000},\"snapshot\":\"agentdna-base\",\"state\":\"started\"}]"
+      "body": "[{\"cpu\":2,\"disk\":10,\"hourly_micros\":37800,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"66ab2d26-a990-4ab7-acbd-9035bd0d6841\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"ordered_at\":1798057165,\"ordered_by\":\"dna-app\",\"provider_app_id\":\"prov-app\",\"rate\":{\"cpu_ksec_micros\":1000,\"mem_gb_ksec_micros\":2000,\"disk_gb_kmin_micros\":3000},\"snapshot\":\"agentdna-base\",\"state\":\"started\"}]"
     },
     {
       "name": "stop",
       "method": "POST",
       "path": "/api/sandbox/sbx-1-2/stop",
       "status": 200,
-      "body": "{\"cpu\":2,\"disk\":10,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"6c439076-e798-4560-ac18-a6417d80adfc\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"snapshot\":\"agentdna-base\",\"state\":\"stopped\"}"
+      "body": "{\"cpu\":2,\"disk\":10,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"66ab2d26-a990-4ab7-acbd-9035bd0d6841\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"snapshot\":\"agentdna-base\",\"state\":\"stopped\"}"
     },
     {
       "name": "sandbox that is stopped",
       "method": "GET",
       "path": "/api/sandbox/sbx-1-2",
       "status": 200,
-      "body": "{\"cpu\":2,\"disk\":10,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"6c439076-e798-4560-ac18-a6417d80adfc\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"snapshot\":\"agentdna-base\",\"state\":\"stopped\"}"
+      "body": "{\"cpu\":2,\"disk\":10,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"66ab2d26-a990-4ab7-acbd-9035bd0d6841\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"snapshot\":\"agentdna-base\",\"state\":\"stopped\"}"
     },
     {
       "name": "start",
       "method": "POST",
       "path": "/api/sandbox/sbx-1-2/start",
       "status": 200,
-      "body": "{\"cpu\":2,\"disk\":10,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"6c439076-e798-4560-ac18-a6417d80adfc\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"snapshot\":\"agentdna-base\",\"state\":\"started\"}"
+      "body": "{\"cpu\":2,\"disk\":10,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"66ab2d26-a990-4ab7-acbd-9035bd0d6841\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"snapshot\":\"agentdna-base\",\"state\":\"started\"}"
     },
     {
       "name": "nobody offers the image",
@@ -146,7 +146,7 @@
       "method": "POST",
       "path": "/api/grants",
       "status": 200,
-      "body": "{\"owner\":\"0x6876e8e2d890ddd7dbf2ea34b417c6370719bcef\",\"grantee\":\"0x1b13c1ef24a8010f96b5211f6dd97414e9f83571\",\"app_id\":\"dna-app\",\"actions\":[\"create\",\"start\",\"stop\",\"delete\"],\"valid_until\":1798050478,\"created_at\":1798046878}"
+      "body": "{\"owner\":\"0x6876e8e2d890ddd7dbf2ea34b417c6370719bcef\",\"grantee\":\"0x1b13c1ef24a8010f96b5211f6dd97414e9f83571\",\"app_id\":\"dna-app\",\"actions\":[\"create\",\"start\",\"stop\",\"delete\"],\"valid_until\":1798060765,\"created_at\":1798057165}"
     },
     {
       "name": "account that has no money",
@@ -195,7 +195,7 @@
       "method": "DELETE",
       "path": "/api/sandbox/sbx-1-2",
       "status": 200,
-      "body": "{\"cpu\":2,\"disk\":10,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"6c439076-e798-4560-ac18-a6417d80adfc\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"snapshot\":\"agentdna-base\",\"state\":\"started\"}"
+      "body": "{\"cpu\":2,\"disk\":10,\"id\":\"sbx-1-2\",\"labels\":{\"0g-billing\":\"account\",\"0g-image\":\"snapshot:agentdna-base\",\"0g-key\":\"0x980fc1b35f896dd0a1dc006edb158c7098d7ceef\",\"0g-order\":\"66ab2d26-a990-4ab7-acbd-9035bd0d6841\",\"0g-principal\":\"pr-1\",\"0g-rate\":\"1000:2000:3000\",\"0g-seal-id\":\"7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a\",\"0g-sealed\":\"true\",\"daytona-owner\":\"acct:acc-1\"},\"memory\":4,\"name\":\"recorded\",\"snapshot\":\"agentdna-base\",\"state\":\"started\"}"
     },
     {
       "name": "sandbox that is gone",

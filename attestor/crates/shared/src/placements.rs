@@ -43,6 +43,7 @@ struct NoteRow {
     broker_app_id: String,
     seal_id: Vec<u8>,
     payer: String,
+    sent_at: i64,
     age_secs: i64,
 }
 
@@ -55,6 +56,7 @@ impl TryInto<CreateNote> for NoteRow {
             seal_id: SealId::try_from(self.seal_id.as_slice())
                 .map_err(|_| anyhow::anyhow!("a note's seal id is not 32 bytes"))?,
             payer: self.payer.parse()?,
+            sent_at: self.sent_at,
             age_secs: self.age_secs,
         })
     }
@@ -75,7 +77,9 @@ pub struct CreateNote {
     pub broker_app_id: String,
     pub seal_id: SealId,
     pub payer: Address,
-    /// By the clock of the store, which also wrote when it was sent.
+    /// Right before the create went out, by the clock of the store.
+    pub sent_at: i64,
+    /// By the same clock.
     pub age_secs: i64,
 }
 
@@ -101,6 +105,9 @@ pub trait CreateNotes: Send + Sync {
         broker_app_id: &str,
         older_than_secs: i64,
     ) -> anyhow::Result<Vec<Address>>;
+
+    /// How many creates noted for another broker are not settled.
+    async fn count_at_other_brokers(&self, broker_app_id: &str) -> anyhow::Result<usize>;
 }
 
 #[async_trait]
@@ -108,14 +115,12 @@ pub trait PlacementsQuery: Send + Sync {
     /// Every wallet that ever paid for a placement of this broker.
     async fn payers_of_broker(&self, broker_app_id: &str) -> anyhow::Result<Vec<Address>>;
 
-    /// How many placements name another broker than the configured one: the
-    /// worker says this at its start.
-    async fn count_of_other_brokers(&self, broker_app_id: &str) -> anyhow::Result<usize>;
+    /// The sandboxes bought at another broker, those that are gone included.
+    async fn at_other_brokers(&self, broker_app_id: &str) -> anyhow::Result<Vec<String>>;
 }
 
 pub struct InMemoryCreateNotes {
-    /// Each with the time it was sent at.
-    rows: Mutex<Vec<(i64, CreateNote)>>,
+    rows: Mutex<Vec<CreateNote>>,
     next: AtomicI64,
     now: Box<dyn Fn() -> i64 + Send + Sync>,
 }
@@ -150,30 +155,28 @@ impl CreateNotes for InMemoryCreateNotes {
             broker_app_id: broker_app_id.into(),
             seal_id,
             payer,
+            sent_at: (self.now)(),
             age_secs: 0,
         };
-        self.rows.lock().unwrap().push(((self.now)(), note));
+        self.rows.lock().unwrap().push(note);
         Ok(id)
     }
 
     async fn settle(&self, ids: &[i64]) -> anyhow::Result<()> {
         let mut rows = self.rows.lock().unwrap();
-        rows.retain(|(_, note)| !ids.contains(&note.id));
+        rows.retain(|note| !ids.contains(&note.id));
         Ok(())
     }
 
     async fn notes_of(&self, payer: Address) -> anyhow::Result<Vec<CreateNote>> {
         let now = (self.now)();
         let mut rows = self.rows.lock().unwrap().clone();
-        rows.retain(|(_, note)| note.payer == payer);
-        rows.sort_by_key(|(sent_at, note)| (*sent_at, note.id));
-        Ok(rows
-            .into_iter()
-            .map(|(sent_at, note)| CreateNote {
-                age_secs: now - sent_at,
-                ..note
-            })
-            .collect())
+        rows.retain(|note| note.payer == payer);
+        rows.sort_by_key(|note| (note.sent_at, note.id));
+        for note in &mut rows {
+            note.age_secs = now - note.sent_at;
+        }
+        Ok(rows)
     }
 
     async fn payers_with_old_notes(
@@ -183,17 +186,25 @@ impl CreateNotes for InMemoryCreateNotes {
     ) -> anyhow::Result<Vec<Address>> {
         let now = (self.now)();
         let mut rows = self.rows.lock().unwrap().clone();
-        rows.retain(|(sent_at, note)| {
-            note.broker_app_id == broker_app_id && now - sent_at >= older_than_secs
+        rows.retain(|note| {
+            note.broker_app_id == broker_app_id && now - note.sent_at >= older_than_secs
         });
-        rows.sort_by_key(|(sent_at, note)| (*sent_at, note.payer));
+        rows.sort_by_key(|note| (note.sent_at, note.payer));
         let mut payers = Vec::new();
-        for (_, note) in rows {
+        for note in rows {
             if !payers.contains(&note.payer) {
                 payers.push(note.payer);
             }
         }
         Ok(payers)
+    }
+
+    async fn count_at_other_brokers(&self, broker_app_id: &str) -> anyhow::Result<usize> {
+        let rows = self.rows.lock().unwrap();
+        Ok(rows
+            .iter()
+            .filter(|note| note.broker_app_id != broker_app_id)
+            .count())
     }
 }
 
@@ -298,13 +309,13 @@ impl PlacementsQuery for PostgresPlacementRepo {
             .collect()
     }
 
-    async fn count_of_other_brokers(&self, broker_app_id: &str) -> anyhow::Result<usize> {
-        let n: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM sandbox_placements WHERE broker_app_id <> $1")
-                .bind(broker_app_id)
-                .fetch_one(&self.pool)
-                .await?;
-        Ok(n as usize)
+    async fn at_other_brokers(&self, broker_app_id: &str) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT sandbox_id FROM sandbox_placements WHERE broker_app_id <> $1 ORDER BY sandbox_id",
+        )
+        .bind(broker_app_id)
+        .fetch_all(&self.pool)
+        .await?)
     }
 }
 
@@ -395,6 +406,7 @@ impl CreateNotes for PostgresCreateNotes {
     async fn notes_of(&self, payer: Address) -> anyhow::Result<Vec<CreateNote>> {
         let rows = sqlx::query_as::<_, NoteRow>(
             "SELECT id,broker_app_id,seal_id,payer, \
+                    floor(extract(epoch from sent_at))::bigint AS sent_at, \
                     floor(extract(epoch from now() - sent_at))::bigint AS age_secs \
              FROM placed_creates WHERE payer=$1 ORDER BY sent_at,id",
         )
@@ -422,6 +434,15 @@ impl CreateNotes for PostgresCreateNotes {
             .into_iter()
             .map(|p| p.parse().map_err(anyhow::Error::from))
             .collect()
+    }
+
+    async fn count_at_other_brokers(&self, broker_app_id: &str) -> anyhow::Result<usize> {
+        let n: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM placed_creates WHERE broker_app_id <> $1")
+                .bind(broker_app_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(n as usize)
     }
 }
 
@@ -481,14 +502,17 @@ impl PlacementsQuery for PlacementsMirror {
         Ok(payers)
     }
 
-    async fn count_of_other_brokers(&self, broker_app_id: &str) -> anyhow::Result<usize> {
-        Ok(self
+    async fn at_other_brokers(&self, broker_app_id: &str) -> anyhow::Result<Vec<String>> {
+        let mut ids: Vec<String> = self
             .seen
             .lock()
             .unwrap()
-            .values()
-            .filter(|(broker, _)| broker != broker_app_id)
-            .count())
+            .iter()
+            .filter(|(_, (broker, _))| broker != broker_app_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        Ok(ids)
     }
 }
 
@@ -652,11 +676,7 @@ mod tests {
             rows.payers_of_broker(BROKER).await.unwrap(),
             vec![payer(0x11), payer(0x22)]
         );
-        assert_eq!(
-            rows.count_of_other_brokers(BROKER).await.unwrap(),
-            1,
-            "sb-3 belongs to another broker"
-        );
-        assert_eq!(rows.count_of_other_brokers("nothing").await.unwrap(), 4);
+        assert_eq!(rows.at_other_brokers(BROKER).await.unwrap(), ["sb-3"]);
+        assert_eq!(rows.at_other_brokers("").await.unwrap().len(), 4);
     }
 }

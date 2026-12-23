@@ -1771,6 +1771,7 @@ async fn a_stop_that_takes_long_at_the_broker_is_not_taken_back() {
             payer: wallet(&OWNER),
             state: "started".into(),
             desired_state: None,
+            ordered_at: None,
         },
     );
     let state = || w.broker.orders.lock().unwrap()[SANDBOX].state.clone();

@@ -1,11 +1,14 @@
 use alloy::primitives::Address;
 use attestor_shared::broker::{Placement, PlacementRepo};
+use attestor_shared::mocks::{deployment_fixture, InMemoryDeploymentRepo};
 use attestor_shared::placements::PlacementsMirror;
 use attestor_shared::placements::{
     CreateNotes, InMemoryCreateNotes, PlacementsQuery, PostgresCreateNotes, PostgresPlacementRepo,
     PostgresSpentEnvelopes,
 };
+use attestor_shared::repo::PostgresDeploymentRepo;
 use attestor_shared::sandbox_ways::{InMemorySpentEnvelopes, SpentEnvelopes};
+use attestor_shared::traits::DeploymentRepo;
 use attestor_shared::types::SealId;
 use sqlx::PgPool;
 use std::collections::BTreeMap;
@@ -57,7 +60,8 @@ async fn placements_agree(repo: &dyn PlacementRepo, query: &dyn PlacementsQuery)
         vec![payer(0x11), payer(0x22)]
     );
     assert!(query.payers_of_broker("none").await.unwrap().is_empty());
-    assert_eq!(query.count_of_other_brokers(BROKER).await.unwrap(), 0);
+    assert!(query.at_other_brokers(BROKER).await.unwrap().is_empty());
+    assert_eq!(query.at_other_brokers("").await.unwrap(), ["sb-1", "sb-2"]);
 }
 
 async fn spent_agree(spent: &dyn SpentEnvelopes) {
@@ -96,6 +100,12 @@ pub async fn notes_agree(notes: Arc<dyn CreateNotes>, old: &OldNote) {
     assert_eq!(rows[0].id, stale);
     assert_eq!(rows[1].id, fresh);
     assert!(rows[1].age_secs < 60, "{rows:?}");
+    let now = chrono::Utc::now().timestamp();
+    for row in &rows {
+        assert!((now - row.sent_at - row.age_secs).abs() < 60, "{rows:?}");
+    }
+    assert_eq!(notes.count_at_other_brokers(BROKER).await.unwrap(), 0);
+    assert_eq!(notes.count_at_other_brokers("").await.unwrap(), 3);
     assert!(
         (699..760).contains(&rows[0].age_secs),
         "the old one first: {rows:?}"
@@ -122,6 +132,18 @@ pub async fn notes_agree(notes: Arc<dyn CreateNotes>, old: &OldNote) {
     notes.settle(&[other]).await.unwrap();
     let payers = notes.payers_with_old_notes(BROKER, 600).await.unwrap();
     assert_eq!(payers, vec![payer(0x11)]);
+}
+
+async fn owners_agree(repo: &dyn DeploymentRepo) {
+    let before = repo.owners().await.unwrap();
+    for (seal, owner) in [(0xa1, 0xb2), (0xa2, 0xb1), (0xa3, 0xb2)] {
+        let mut agent = deployment_fixture(SealId::repeat_byte(seal));
+        agent.owner = payer(owner);
+        repo.insert(&agent).await.unwrap();
+    }
+    let mut owners = repo.owners().await.unwrap();
+    owners.retain(|owner| !before.contains(owner));
+    assert_eq!(owners, [payer(0xb1), payer(0xb2)], "each once");
 }
 
 async fn mock_notes(at: Arc<AtomicI64>) -> Arc<InMemoryCreateNotes> {
@@ -171,6 +193,7 @@ async fn the_mock_stores_agree_with_themselves() {
     let at = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
     let notes = mock_notes(at.clone()).await;
     notes_agree(notes, &mock_old_note(at)).await;
+    owners_agree(&InMemoryDeploymentRepo::new()).await;
 }
 
 #[tokio::test]
@@ -187,6 +210,7 @@ async fn postgres_and_the_mock_agree() {
     spent_agree(spent.as_ref()).await;
     spent_agree(InMemorySpentEnvelopes::new().as_ref()).await;
     notes_agree(notes, &pg_old_note(pool.clone())).await;
+    owners_agree(PostgresDeploymentRepo::new(pool.clone()).as_ref()).await;
     let at = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
     notes_agree(mock_notes(at.clone()).await, &mock_old_note(at)).await;
 }

@@ -69,6 +69,9 @@ pub struct Ordered {
     /// The sandbox's label `0g-seal-id`. None when its provider did not
     /// answer the broker just now, or when the label is no seal id.
     pub seal_id: Option<SealId>,
+    /// When the broker took the create on, by its clock. None from a broker
+    /// that does not say it.
+    pub ordered_at: Option<i64>,
 }
 
 /// What the broker says about the account of a wallet that allowed this

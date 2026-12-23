@@ -50,6 +50,7 @@ pub struct MockOrder {
     pub payer: Address,
     pub state: String,
     pub desired_state: Option<String>,
+    pub ordered_at: Option<i64>,
 }
 
 pub struct MockBroker {
@@ -222,6 +223,7 @@ impl BrokerApi for MockBroker {
                 payer,
                 state: "started".into(),
                 desired_state: Some("started".into()),
+                ordered_at: Some(chrono::Utc::now().timestamp()),
             },
         );
         anyhow::ensure!(
@@ -299,6 +301,7 @@ impl BrokerApi for MockBroker {
             .map(|(id, order)| Ordered {
                 sandbox_id: id.clone(),
                 seal_id: (!self.unlabelled.lock().unwrap().contains(id)).then_some(order.seal_id),
+                ordered_at: order.ordered_at,
             })
             .collect())
     }

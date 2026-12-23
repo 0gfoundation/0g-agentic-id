@@ -343,6 +343,7 @@ impl BrokerApi for HttpBroker {
                     (hex.len() == 64 && hex::decode(hex).is_ok())
                         .then(|| SealId::from_slice(&hex::decode(hex).unwrap()))
                 }),
+                ordered_at: order["ordered_at"].as_i64(),
             })
             .collect())
     }
@@ -531,6 +532,7 @@ mod broker_call_tests {
     use crate::broker_http::standin::{Reaction, Recorded, Standin};
     use crate::broker_http::wire::{
         admin, answer_from, fast_limits, owner_envelope, recorded, BROKER_APP, BROKER_SIGNER,
+        RECORDED_GRANT_AT, RECORDED_GRANT_UNTIL, RECORDED_ORDER_AT, RECORDED_PROVIDER_URL,
         RECORDED_SEAL, RECORDED_USER,
     };
     use crate::broker_http::HttpBroker;
@@ -845,7 +847,7 @@ mod broker_call_tests {
                     .as_array()
                     .unwrap()
                     .clone();
-            orders.push(serde_json::json!({"id": "sb-2", "labels": {"0g-seal-id": "no-hex"}}));
+            orders.push(serde_json::json!({"id": "sb-2", "labels": {"0g-seal-id": "no-hex"}, "ordered_at": 1_800_000_000}));
             orders.push(serde_json::json!({"id": "sb-3", "labels": {}}));
             orders.push(serde_json::json!({"id": "sb-4"}));
             answer(200, serde_json::Value::Array(orders))
@@ -870,18 +872,22 @@ mod broker_call_tests {
                 crate::broker::Ordered {
                     sandbox_id: "sbx-1-2".into(),
                     seal_id: Some(RECORDED_SEAL),
+                    ordered_at: Some(RECORDED_ORDER_AT),
                 },
                 crate::broker::Ordered {
                     sandbox_id: "sb-2".into(),
                     seal_id: None,
+                    ordered_at: Some(1_800_000_000),
                 },
                 crate::broker::Ordered {
                     sandbox_id: "sb-3".into(),
                     seal_id: None,
+                    ordered_at: None,
                 },
                 crate::broker::Ordered {
                     sandbox_id: "sb-4".into(),
                     seal_id: None,
+                    ordered_at: None,
                 },
             ]
         );
@@ -944,8 +950,8 @@ mod broker_call_tests {
                     "stop".into(),
                     "delete".into()
                 ],
-                valid_until: 1798050478,
-                created_at: 1798046878,
+                valid_until: RECORDED_GRANT_UNTIL,
+                created_at: RECORDED_GRANT_AT,
             })
         );
         server.stop();
@@ -999,7 +1005,7 @@ mod broker_call_tests {
             vec![
                 crate::broker::Offer {
                     app_id: "prov-app".into(),
-                    url: "https://45.90.11.20:8443".into(),
+                    url: RECORDED_PROVIDER_URL.into(),
                     listed: true,
                     signer: Some(crate::broker_http::wire::RECORDED_PROVIDER_SIGNER),
                 },

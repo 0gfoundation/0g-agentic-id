@@ -190,24 +190,6 @@ async fn main() -> anyhow::Result<()> {
         notes.clone(),
     );
     let sandbox: Arc<dyn SandboxClient> = ways.clone();
-    if let Some(broker) = cfg.sandbox_broker.as_ref() {
-        match attestor_shared::placements::PlacementsQuery::count_of_other_brokers(
-            &*placement_queries,
-            &broker.app_id,
-        )
-        .await
-        {
-            Ok(0) => {}
-            Ok(count) => tracing::error!(
-                %count,
-                configured = %broker.app_id,
-                "placements name a sandbox broker other than the configured one; those sandboxes are unavailable"
-            ),
-            Err(error) => {
-                tracing::warn!(%error, "could not read how many placements name another broker")
-            }
-        }
-    }
     let ctx = Ctx {
         cfg: cfg.clone(),
         crypto,
@@ -229,6 +211,20 @@ async fn main() -> anyhow::Result<()> {
         notes,
         placement_queries,
     };
+    match lost_creates::elsewhere(&ctx).await {
+        Ok(lost_creates::Elsewhere {
+            agents: 0,
+            creates: 0,
+        }) => {}
+        Ok(elsewhere) => tracing::error!(
+            agents = elsewhere.agents,
+            unsettled_creates = elsewhere.creates,
+            configured = ?cfg.sandbox_broker.as_ref().map(|broker| &broker.app_id),
+            "sandboxes were bought at a broker that is not configured any more: those agents cannot be \
+             reached, and nobody deletes the sandboxes of creates that got no answer"
+        ),
+        Err(error) => tracing::warn!(%error, "could not read what was bought at another broker"),
+    }
 
     // Lineage backfill for owner-mode clones without a recorded source
     // (docs/clone-merge.md): at start and then every hour, so a gate

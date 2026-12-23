@@ -935,6 +935,17 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         rows.iter().map(row_to_deployment).collect()
     }
 
+    async fn owners(&self) -> anyhow::Result<Vec<Address>> {
+        let owners: Vec<Vec<u8>> =
+            sqlx::query_scalar("SELECT DISTINCT owner FROM deployments ORDER BY owner")
+                .fetch_all(&self.pool)
+                .await?;
+        owners
+            .iter()
+            .map(|owner| Address::try_from(owner.as_slice()).map_err(anyhow::Error::from))
+            .collect()
+    }
+
     async fn set_storage_stage(&self, seal_id: SealId, stage: StageStatus) -> anyhow::Result<()> {
         self.update_stage(seal_id, "storage_stage", stage).await
     }

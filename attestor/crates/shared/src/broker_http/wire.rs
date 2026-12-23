@@ -23,10 +23,14 @@ pub(crate) const RECORDED_PROVIDER_SIGNER: Address = Address::new([
     0xaa, 0x45, 0x2a, 0x66,
 ]);
 pub(crate) const RECORDED_SEAL: SealId = SealId::repeat_byte(0x7a);
+pub(crate) const RECORDED_PROVIDER_URL: &str = "https://45.90.14.20:8443";
+pub(crate) const RECORDED_ORDER_AT: i64 = 1798057165;
+pub(crate) const RECORDED_GRANT_AT: i64 = 1798057165;
+pub(crate) const RECORDED_GRANT_UNTIL: i64 = 1798060765;
 pub(crate) const RECORDED_CONTAINER_KEY: [u8; 33] = [
-    0x02, 0xb5, 0x93, 0x59, 0xde, 0xd8, 0x6a, 0x4a, 0x31, 0x04, 0x18, 0xd7, 0x65, 0x51, 0xa2, 0xa3,
-    0x4b, 0x0b, 0x6b, 0xbc, 0xd8, 0x4b, 0x03, 0xd3, 0xaa, 0x44, 0xfe, 0xf7, 0x75, 0x04, 0x42, 0xa0,
-    0xe9,
+    0x03, 0xef, 0x2a, 0x37, 0x33, 0xd2, 0x82, 0x65, 0xa5, 0xe8, 0xfb, 0x68, 0x6a, 0xca, 0x8f, 0x95,
+    0x83, 0x76, 0x38, 0x36, 0xf9, 0xc6, 0xd0, 0xa9, 0x43, 0x24, 0x04, 0x84, 0x92, 0x38, 0xd9, 0x96,
+    0x7d,
 ];
 
 fn wire() -> &'static serde_json::Value {
@@ -175,7 +179,7 @@ pub(crate) mod tests {
             offers,
             vec![Offer {
                 app_id: "prov-app".into(),
-                url: "https://45.90.11.20:8443".into(),
+                url: RECORDED_PROVIDER_URL.into(),
                 listed: true,
                 signer: Some(RECORDED_PROVIDER_SIGNER),
             }]
@@ -200,7 +204,7 @@ pub(crate) mod tests {
                 "delete".to_string()
             ]
         );
-        assert_eq!(grant.valid_until, 1798050478);
+        assert_eq!(grant.valid_until, RECORDED_GRANT_UNTIL);
         server.stop();
     }
 
@@ -319,6 +323,7 @@ pub(crate) mod tests {
             vec![Ordered {
                 sandbox_id: "sbx-1-2".into(),
                 seal_id: Some(RECORDED_SEAL),
+                ordered_at: Some(RECORDED_ORDER_AT),
             }]
         );
         server.stop();
@@ -420,6 +425,7 @@ pub(crate) mod tests {
             vec![Ordered {
                 sandbox_id: "sbx-1-2".into(),
                 seal_id: Some(RECORDED_SEAL),
+                ordered_at: Some(RECORDED_ORDER_AT),
             }]
         );
         server.stop();

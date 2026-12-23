@@ -577,6 +577,8 @@ pub trait DeploymentRepo: Send + Sync {
     /// List every deployment this attestor has handled, newest first.
     /// Used by the Discovery page (public, no owner filter).
     async fn list_all(&self) -> anyhow::Result<Vec<Deployment>>;
+    /// Every wallet that owns an agent, each once.
+    async fn owners(&self) -> anyhow::Result<Vec<Address>>;
 
     async fn set_storage_stage(&self, seal_id: SealId, stage: StageStatus) -> anyhow::Result<()>;
     async fn set_mint_stage(&self, seal_id: SealId, stage: StageStatus) -> anyhow::Result<()>;
