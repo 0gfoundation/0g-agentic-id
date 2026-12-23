@@ -4,6 +4,7 @@ export * from './DelegationLogin';
 export { createOperatorRecord, registerDelegation } from './DelegationRecords';
 export type { CreateOperatorRecordOptions, IssuedDelegation, RecordSigner } from './DelegationRecords';
 export * from './SandboxGrant';
+export * from './SandboxSeller';
 export { AttestorClient } from './AttestorClient';
 export {
   AgentOutOfScopeError, MissingPermissionError, OwnerWalletRequiredError, requireDelegatedAgent, requireDelegatedPermission,

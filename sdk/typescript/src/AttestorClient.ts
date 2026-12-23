@@ -23,7 +23,7 @@ import {
   MissingPermissionError, OwnerWalletRequiredError, holderLacks, holderSigns, recordHeaders, requestOwner, requireDelegatedAgent,
   requireDelegatedPermission, requireWallet, requireRequestSigner, type Ctx, type AttestorPublicConfig, type SandboxPayFrom,
 } from './context';
-import { SandboxSellerError, wayOfDepositOrAccount } from './SandboxSeller';
+import { SandboxSellerError, accountAnswerOf, wayOfDepositOrAccount } from './SandboxSeller';
 import {
   sandboxCanonical,
   sandboxGrantMissingRefusal,
@@ -1496,8 +1496,11 @@ export class AttestorClient {
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
+      const grantee = (await this.attestorConfig()).sandbox_grantee ?? '';
+      const mapped = accountAnswerOf(res.status, text, (action, payFrom, message) =>
+        new SandboxGrantMissingError(grantee, (action ?? op) as 'start' | 'stop' | 'reset' | 'create', message, payFrom));
+      if (mapped) throw mapped;
       if (res.status === 409 && sandboxGrantMissingRefusal(text)) {
-        const grantee = (await this.attestorConfig()).sandbox_grantee ?? '';
         throw new SandboxGrantMissingError(grantee, op, text);
       }
       throw httpRefusal(path, res.status, text);
@@ -1734,6 +1737,10 @@ export class AttestorClient {
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
+      const grantee = (await this.attestorConfig()).sandbox_grantee ?? '';
+      const mapped = accountAnswerOf(res.status, text, (action, payFrom, message) =>
+        new SandboxGrantMissingError(grantee, action as 'start' | 'stop' | 'reset' | 'create', message, payFrom));
+      if (mapped) throw mapped;
       throw httpRefusal('/retry', res.status, text);
     }
   }
@@ -1933,6 +1940,10 @@ export class AttestorClient {
       }
       if (res.ok) return (await res.json()) as DeployCloneResponse;
       const text = await res.text().catch(() => '');
+      const grantee = (await this.attestorConfig()).sandbox_grantee ?? '';
+      const mapped = accountAnswerOf(res.status, text, (action, payFrom, message) =>
+        new SandboxGrantMissingError(grantee, action as 'start' | 'stop' | 'reset' | 'create', message, payFrom));
+      if (mapped && res.status < 500) throw mapped;
       const err = httpRefusal(path, res.status, text);
       if (res.status < 500) throw err; // 4xx — client/business error, retry won't help
       lastErr = err; // 5xx — server transient, retry

@@ -35,8 +35,11 @@ export class SandboxGrantMissingError extends Error {
   readonly code = 'sandbox_grant_missing';
   constructor(
     readonly grantee: string,
-    readonly action: 'start' | 'stop' | 'reset',
+    readonly action: 'start' | 'stop' | 'reset' | 'create',
     message: string,
+    /** The way the call was on when the grant was missing: `'0g-account'`
+     *  when the attestor said so (its answer carries `way`), else null. */
+    readonly payFrom: import('./context').SandboxPayFrom | null = null,
   ) {
     super(message);
     this.name = 'SandboxGrantMissingError';
