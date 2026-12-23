@@ -21,7 +21,7 @@ const ADDRESSES = {
   tappRegistry: CONTRACT,
   sandboxServing: CONTRACT,
 };
-const APP_IDS = { attestor_app_id: 'app-attestor', kms_app_id: 'app-kms', sandbox_app_id: 'app-sandbox' };
+const APP_IDS = { attestor_app_id: 'app-attestor', kms_app_id: 'app-kms', sandbox_app_id: 'app-sandbox', sandbox_grantee: '0x' + 'ee'.repeat(20) };
 
 function attestorServer({ grant, deployStatus = 200, broker = true } = {}) {
   const seen = [];
@@ -60,6 +60,7 @@ function attestorServer({ grant, deployStatus = 200, broker = true } = {}) {
 function stubClient({ acked = () => true } = {}) {
   return {
     readContract: async ({ functionName, args }) => {
+      if (functionName === 'getAgentSeal') return '0x' + '99'.repeat(20);
       assert.equal(functionName, 'isAcknowledged');
       return acked(args[1]);
     },
@@ -69,6 +70,7 @@ function stubClient({ acked = () => true } = {}) {
 function agAt(port, { acked, addresses = ADDRESSES } = {}) {
   const ag = new AgentDNA({ attestorUrl: `http://127.0.0.1:${port}`, account: OWNER, addresses });
   ag['ctx'].publicClient = stubClient({ acked });
+  ag['ctx'].walletClient = { ...ag['ctx'].walletClient, writeContract: async () => '0xtx' };
   return ag;
 }
 

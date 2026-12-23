@@ -34,13 +34,17 @@ export class SandboxClient {
    */
   async resolveAppIds(): Promise<string[]> {
     if (this.ctx.componentAppIdsExplicit) return this.ctx.componentAppIds;
-    const cfg = await this.ctx.attestorConfig();
+    const cfg = await this.attestorConfig();
     if (cfg) {
       const ids = [cfg.attestor_app_id, cfg.kms_app_id, cfg.sandbox_app_id]
         .filter((s): s is string => !!s && s.length > 0);
       if (ids.length > 0) return ids;
     }
     return this.ctx.componentAppIds;
+  }
+
+  private async attestorConfig(): Promise<import('./context').AttestorPublicConfig | null> {
+    return this.ctx.attestorConfig();
   }
 
   /** Sandbox provider address: explicit arg wins, else attestor /config. */
@@ -55,13 +59,20 @@ export class SandboxClient {
 
   // ── ack ──────────────────────────────────────────────────────────────────
 
-  /** Which of the configured component appIds `user` still needs to acknowledge. */
-  async ackStatus(user?: Address): Promise<{ allAcked: boolean; missing: string[] }> {
+  /** Which of the configured component appIds `user` still needs to
+   *  acknowledge. With `payFrom: '0g-account'` the sandbox provider is not
+   *  one of them: the broker checks the providers' code there, so only the
+   *  attestor and the kms remain. */
+  async ackStatus(user?: Address, opts: { payFrom?: import('./context').SandboxPayFrom } = {}): Promise<{ allAcked: boolean; missing: string[] }> {
     const addr = user ?? this.ctx.account?.address;
     if (!addr) throw new Error('no user address (pass one or set account)');
     const appIds = await this.resolveAppIds();
+    const sandboxAppId = (await this.attestorConfig())?.sandbox_app_id;
+    const ids = opts.payFrom === '0g-account' && sandboxAppId
+      ? appIds.filter((id) => id !== sandboxAppId)
+      : appIds;
     const flags = await Promise.all(
-      appIds.map((appId) =>
+      ids.map((appId) =>
         this.ctx.publicClient.readContract({
           address: this.tappRegistry,
           abi: tappRegistryAbi,
@@ -70,17 +81,18 @@ export class SandboxClient {
         }) as Promise<boolean>,
       ),
     );
-    const missing = appIds.filter((_, i) => !flags[i]);
+    const missing = ids.filter((_, i) => !flags[i]);
     return { allAcked: missing.length === 0, missing };
   }
 
   /**
    * Acknowledge the whole component set in one tx. Returns null (no tx) when
-   * everything is already acknowledged.
+   *  everything is already acknowledged. With `payFrom: '0g-account'` the
+   *  sandbox provider's slot is not part of the set (see {@link ackStatus}).
    */
-  async ack(): Promise<WriteContractReturnType | null> {
+  async ack(opts: { payFrom?: import('./context').SandboxPayFrom } = {}): Promise<WriteContractReturnType | null> {
     const { walletClient, account } = requireWallet(this.ctx);
-    const { missing } = await this.ackStatus(account.address);
+    const { missing } = await this.ackStatus(account.address, opts);
     if (missing.length === 0) return null;
     return walletClient.writeContract({
       address: this.tappRegistry,

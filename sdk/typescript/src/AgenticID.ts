@@ -31,6 +31,7 @@ import { RECEIPT_WAIT, ZERO_G_TESTNET, ZERO_G_MAINNET } from './constants';
 import { AgenticIDClient, type IntelligentDataResult } from './AgenticIDClient';
 import { ReputationClient } from './ReputationClient';
 import { SandboxClient } from './SandboxClient';
+import { SandboxGrantMissingError } from './SandboxGrant';
 import { AttestorClient, deployProvider, type CloneParams, type DeployParams, type DeployCloneResponse } from './AttestorClient';
 import { CredentialsApi, CREDENTIAL_SETS_WALLET_MESSAGE, checkModelKeyInput, type SealedModelKey } from './Credentials';
 import { requestKey, requestOnly, storeAfterMint } from './legacy/modelKey';
@@ -319,12 +320,19 @@ export class AgentApi {
    * read errors fail open — the attestor re-checks at accept anyway.
    * Opt out per call with `{ preflight: false }`.
    */
-  private async preflightOwnerReady(checkSandboxBalance = true): Promise<void> {
+  private async preflightOwnerReady(opts: { createsSandbox: boolean; checksBalance: boolean; payFrom?: import('./context').SandboxPayFrom }): Promise<void> {
     const who = this.ctx.account?.address;
     if (!who) return; // browser-wallet flows preflight in their own UI
+    const cfg = (await this.ctx.attestorConfig()) ?? {};
+    const withBroker = !!cfg.sandbox_broker;
+    // On the account way the broker checks the providers' code, so the
+    // sandbox slot is not this client's to acknowledge. A mint-only deploy or
+    // a clone creates nothing yet: with a broker, the later create checks its
+    // own way and its own trust roots.
+    const twoAcks = opts.payFrom === '0g-account' || (withBroker && !opts.createsSandbox);
     if (this.ctx.addresses.tappRegistry !== ZERO) {
       try {
-        const { allAcked, missing } = await this.infra.ackStatus(who);
+        const { allAcked, missing } = await this.infra.ackStatus(who, twoAcks ? { payFrom: '0g-account' } : {});
         if (!allAcked) {
           throw new Error(
             `trust roots not acknowledged for ${who}: ${missing.join(', ')} — call ack() once, then retry`,
@@ -335,7 +343,8 @@ export class AgentApi {
         // chain read failed — fail open, attestor re-checks at accept
       }
     }
-    if (checkSandboxBalance && this.ctx.addresses.sandboxServing !== ZERO) {
+    const skipBalance = opts.payFrom === '0g-account' || (withBroker && !opts.createsSandbox);
+    if (opts.checksBalance && !skipBalance && this.ctx.addresses.sandboxServing !== ZERO) {
       try {
         // Prefer the provider's EFFECTIVE balance (on-chain minus reservations
         // minus outstanding off-chain debt) — the number its create/start
@@ -361,7 +370,33 @@ export class AgentApi {
         // provider unknown or read failed — fail open (same backstop)
       }
     }
+    if (opts.createsSandbox && opts.payFrom === '0g-account') {
+      await this.requireAccountCreateGrant(who);
+    }
     await this.preflightCanReceiveNfts(who);
+  }
+
+  /** The payer's grant at the broker must name `create` and live, or the
+   *  request is refused here instead of dying in the attestor's worker. An
+   *  answer that cannot be had lets the request through, as today. */
+  private async requireAccountCreateGrant(who: Address): Promise<void> {
+    let status: import('./SandboxGrant').SandboxGrantStatus;
+    try {
+      status = await this.attestor.sandboxGrantStatus(who, { payFrom: '0g-account' });
+    } catch {
+      return;
+    }
+    const grant = status.grant;
+    const now = Math.floor(Date.now() / 1000);
+    const living = !!grant && Number.isSafeInteger(grant.valid_until) && grant.valid_until > now;
+    if (!living || !(grant?.actions ?? []).includes('create')) {
+      throw new SandboxGrantMissingError(
+        status.grantee ?? '',
+        'create',
+        "this wallet's grant on its 0G account names no create, or has ended — allow it again with ag.sandboxGrant.allow({ payFrom: '0g-account', actions, validUntil })",
+        '0g-account',
+      );
+    }
   }
 
   /**
@@ -438,7 +473,7 @@ export class AgentApi {
         "deploy: wait:'running' needs a sandbox to provision — a mint-only deploy (no sandbox) has no container to wait on; use wait:'minted'",
       );
     }
-    if (opts?.preflight !== false) await this.preflightOwnerReady(!!params.sandbox);
+    if (opts?.preflight !== false) await this.preflightOwnerReady({ createsSandbox: !!params.sandbox, checksBalance: !!params.sandbox, payFrom: params.sandbox?.payFrom ?? this.ctx.payFrom });
     // The key goes into the credential set as the agent is created: the
     // attestor takes the deploying owner's set before the mint, and holds
     // the container until it is stored (`awaitCredentials`), so the first
@@ -492,7 +527,7 @@ export class AgentApi {
   clone(params: CloneParams, opts: { wait: 'minted' } & WaitMintOpts): Promise<MintedResponse>;
   clone(params: CloneParams, opts?: { wait?: undefined } & WaitMintOpts): Promise<DeployAccepted>;
   async clone(params: CloneParams, opts?: { wait?: WaitLevel } & WaitMintOpts): Promise<DeployAccepted | MintedResponse | RunningResponse> {
-    if (opts?.preflight !== false) await this.preflightOwnerReady();
+    if (opts?.preflight !== false) await this.preflightOwnerReady({ createsSandbox: false, checksBalance: true });
     assertSealBound(await this.id.getAgentSeal(params.sourceAgentId), 'clone');
     const stagesBefore: DeploymentStages = {};
     const accepted = { ...acceptedOf(await this.attestor.clone(params)), stagesBefore };
@@ -2025,11 +2060,11 @@ export class AgenticID {
 
   // — trust-root acknowledgment (spans attestor + kms + sandbox-provider) —
   /** Acknowledge the TEE trust-root component set in one batched tx; null if already done. */
-  ack(): Promise<WriteContractReturnType | null> { return this.infra.ack(); }
+  ack(opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<WriteContractReturnType | null> { return this.infra.ack(opts); }
   /** TappRegistry details for every trust-root component (code hashes, ackVersion, nodes) — the data ack() signs off on. */
   components(user?: Address) { return this.infra.components(user); }
   /** Which configured components `user` (or the connected account) still needs to acknowledge. */
-  ackStatus(user?: Address): Promise<{ allAcked: boolean; missing: string[] }> { return this.infra.ackStatus(user); }
+  ackStatus(user?: Address, opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<{ allAcked: boolean; missing: string[] }> { return this.infra.ackStatus(user, opts); }
 
   // — prepaid sandbox balance —
   /** Fund a prepaid sandbox balance (payable). Recipient defaults to the caller; provider to the attestor /config's. */

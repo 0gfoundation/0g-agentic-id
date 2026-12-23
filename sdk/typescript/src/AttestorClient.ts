@@ -513,6 +513,20 @@ export class AttestorClient {
     };
   }
 
+  /** The payer's account-way grant, as the attestor relays it, or null when
+   *  the answer cannot be had (the request then goes on, as today). */
+  private async accountGrantOf(who: string): Promise<import('./SandboxGrant').SandboxGrantStatus | null> {
+    try {
+      const res = await fetch(`${this.baseUrl()}/sandbox-grant?owner=${getAddress(who)}&way=account`, {
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) return null;
+      return await res.json() as import('./SandboxGrant').SandboxGrantStatus;
+    } catch {
+      return null;
+    }
+  }
+
   async sandboxGrantStatus(owner: Address, opts: { payFrom?: SandboxPayFrom } = {}): Promise<SandboxGrantStatus> {
     if (!isAddress(owner)) throw new Error('sandboxGrantStatus: owner must be an address');
     return readSandboxGrantStatus(this.baseUrl(), owner, opts.payFrom);
@@ -1416,6 +1430,25 @@ export class AttestorClient {
     const way = create
       ? (params.payFrom ?? (op === 'reset' && existingWay ? existingWay : undefined) ?? this.ctx.payFrom ?? 'deposit')
       : (existingWay ?? params.payFrom ?? this.ctx.payFrom);
+    if (way === '0g-account' && op !== 'stop') {
+      const who = requestOwner(this.ctx);
+      if (who) {
+        const grantAction = create ? 'create' : 'start';
+        const status = await this.accountGrantOf(who);
+        const grant = status?.grant;
+        const now = Math.floor(Date.now() / 1000);
+        const living = !!grant && Number.isSafeInteger(grant.valid_until) && grant.valid_until > now;
+        if (status && (!living || !(grant?.actions ?? []).includes(grantAction))) {
+          throw new SandboxGrantMissingError(
+            status.grantee ?? '',
+            grantAction,
+            `this wallet's grant on its 0G account names no ${grantAction}, or has ended — allow it again with ag.sandboxGrant.allow({ payFrom: '0g-account', actions, validUntil })`,
+            '0g-account',
+          );
+        }
+        // an answer that cannot be had lets the request through, as today
+      }
+    }
     const ttl = params.envelopeTtlSec ?? 180;
     if (create && holderSigns(this.ctx)) throw new OwnerWalletRequiredError(SANDBOX_CREATE_WALLET_MESSAGE);
     if (!create && !sandboxId) throw new Error(`${op}: sandboxId is required`);
