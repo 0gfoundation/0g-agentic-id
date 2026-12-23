@@ -21,19 +21,146 @@ use crate::Config;
 use std::sync::Arc;
 
 /// The broker of `cfg.sandbox_broker` and the providers it places orders with.
-/// Asks nobody yet: a broker that is down keeps neither api nor worker from
-/// starting. Without `attestor` (MOCK_TEE) peers are taken at their word over
-/// their plain URLs.
+/// Asks nobody: a broker that is down keeps neither api nor worker from
+/// starting, and both wait for the deposit provider when they start. Without
+/// `attestor` (MOCK_TEE) peers are taken at their word over their plain URLs.
 pub fn connect(
     cfg: &Config,
-    _app_private_key: [u8; 32],
-    _attestor: Option<Arc<AttestorDiscovery>>,
+    app_private_key: [u8; 32],
+    attestor: Option<Arc<AttestorDiscovery>>,
 ) -> anyhow::Result<Option<AccountWay>> {
+    let Some(broker) = &cfg.sandbox_broker else {
+        return Ok(None);
+    };
+    let url = reqwest::Url::parse(&broker.url)?;
     anyhow::ensure!(
-        cfg.sandbox_broker.is_none(),
-        "this build has no sandbox broker client"
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "ATTESTOR_SANDBOX_BROKER_URL must carry no credentials, query or fragment"
     );
-    Ok(None)
+    if !cfg.mock_tee {
+        anyhow::ensure!(
+            url.scheme() == "https",
+            "ATTESTOR_SANDBOX_BROKER_URL must be https"
+        );
+    }
+    let gate = crate::identity::BrokerGate::production(crate::identity::unix_now_fn());
+    let auth = if cfg.mock_tee {
+        crate::identity::BrokerAuthenticator::new(
+            broker.app_id.clone(),
+            broker.url.clone(),
+            None,
+            gate.clone(),
+            crate::identity::unix_now_fn(),
+            crate::identity::BrokerAuthSettings::default(),
+        )
+    } else {
+        crate::identity::BrokerAuthenticator::production(
+            cfg,
+            &broker.app_id,
+            &broker.url,
+            gate.clone(),
+        )?
+    };
+    let signer = crate::sandbox::AdminSigner::from_priv(app_private_key)?;
+    let broker_client: Arc<dyn crate::broker::BrokerApi> =
+        Arc::new(crate::broker_http::HttpBroker::new(
+            Arc::new(auth),
+            crate::sandbox::AdminSigner::from_priv(app_private_key)?,
+            crate::broker_http::BrokerLimits::default(),
+            !cfg.mock_tee,
+        ));
+    let providers = crate::broker_http::Providers::new(
+        broker_client.clone(),
+        cfg.chain_id,
+        cfg.tapp_registry_addr,
+        provider_hooks(cfg, app_private_key, attestor),
+        crate::broker_http::ProvidersSettings::default(),
+    )
+    .into_shared();
+    Ok(Some(AccountWay {
+        broker: broker_client,
+        providers,
+    }))
+}
+
+struct MockOwnSpki(alloy::primitives::B256);
+
+#[async_trait::async_trait]
+impl crate::broker_http::OwnTlsSpki for MockOwnSpki {
+    async fn spki(&self) -> anyhow::Result<alloy::primitives::B256> {
+        Ok(self.0)
+    }
+    async fn reread_spki(&self) -> anyhow::Result<alloy::primitives::B256> {
+        Ok(self.0)
+    }
+}
+
+fn provider_hooks(
+    cfg: &Config,
+    app_private_key: [u8; 32],
+    attestor: Option<Arc<AttestorDiscovery>>,
+) -> ProvidersHooks {
+    let resolve_app: Option<ResolveAppFn> = (!cfg.mock_tee).then(|| {
+        let cfg = cfg.clone();
+        let resolve: ResolveAppFn = Arc::new(move |app_id: String| {
+            let cfg = cfg.clone();
+            Box::pin(async move {
+                let resolved = crate::identity::resolve(&cfg, &app_id).await?;
+                let (signer, pins, expires_at) = crate::identity::validate_resolved(
+                    cfg.chain_id,
+                    cfg.tapp_registry_addr,
+                    &app_id,
+                    &resolved,
+                    chrono::Utc::now().timestamp(),
+                )?;
+                Ok(ResolvedApp {
+                    signer,
+                    registered_at: resolved.registered_at as u64,
+                    expires_at,
+                    pins,
+                })
+            }) as futures::future::BoxFuture<'static, anyhow::Result<ResolvedApp>>
+        });
+        resolve
+    });
+    let app_info: Option<AppInfoFn> = (!cfg.mock_tee).then(|| {
+        let cfg = cfg.clone();
+        let info: AppInfoFn = Arc::new(move |app_id: String| {
+            let cfg = cfg.clone();
+            Box::pin(async move {
+                let provider = crate::identity::identity_provider(
+                    cfg.chain_rpc.parse()?,
+                    crate::nonce_submit::RPC_TIMEOUT,
+                )?;
+                let registry =
+                    crate::identity::IdentityRegistry::new(cfg.tapp_registry_addr, &provider);
+                let app = registry.getAppInfo(app_id).call().await?.info;
+                let registered: u64 = app
+                    .registeredAt
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("registeredAt out of range"))?;
+                Ok((registered, app.owner))
+            })
+                as futures::future::BoxFuture<
+                    'static,
+                    anyhow::Result<(u64, alloy::primitives::Address)>,
+                >
+        });
+        info
+    });
+    let own_spki = match attestor {
+        Some(attestor) => attestor as Arc<dyn crate::broker_http::OwnTlsSpki>,
+        None => Arc::new(MockOwnSpki(alloy::primitives::keccak256(app_private_key))),
+    };
+    ProvidersHooks {
+        resolve_app,
+        app_info,
+        own_spki,
+        now: crate::identity::unix_now_fn(),
+    }
 }
 
 #[cfg(test)]
@@ -131,10 +258,12 @@ mod connect_tests {
 
     #[tokio::test]
     async fn connect_builds_a_working_account_way_in_mock_mode() {
-        let handler: crate::broker_http::standin::Handler = Arc::new(|_| Reaction::Answer {
+        let handler: crate::broker_http::standin::Handler = Arc::new(|_| {
+            Reaction::Answer {
             status: 200,
             body: br#"{"app_id": "broker-app", "signer": "0x0123456789abcdef0123456789abcdef01234567"}"#
                 .to_vec(),
+        }
         });
         let server = Standin::start(handler).await;
         let cfg = broker(&server.url, true);

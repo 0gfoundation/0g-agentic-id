@@ -15,7 +15,7 @@ const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(180);
 type IdentityProvider =
     alloy::providers::RootProvider<alloy::transports::http::Http<reqwest::Client>>;
 
-fn identity_provider(
+pub(crate) fn identity_provider(
     url: reqwest::Url,
     request_timeout: Duration,
 ) -> anyhow::Result<IdentityProvider> {
@@ -664,7 +664,7 @@ pub async fn resolve(
     Ok(response)
 }
 
-fn validate_resolved(
+pub(crate) fn validate_resolved(
     chain_id: u64,
     registry: Address,
     app_id: &str,

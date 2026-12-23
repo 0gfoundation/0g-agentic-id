@@ -478,6 +478,8 @@ load-bearing ones, grouped:
 | env | Meaning |
 |---|---|
 | `ATTESTOR_SANDBOX_PROVIDER_ADDR` | Dev-only override (`MOCK_TEE=true`); production resolves app_signer from sandbox appId |
+| `ATTESTOR_SANDBOX_BROKER_APP_ID` / `ATTESTOR_SANDBOX_BROKER_URL` | The sandbox broker's TappRegistry app id and URL, both or neither. When set, an owner may also pay a sandbox from a 0G account: the attestor authenticates the broker's app signer and orders sandboxes on the owner's behalf, and its public provider list tells which providers can host an agent. The URL must be `https` outside `MOCK_TEE`, with no credentials, query or fragment. A broker that is down never keeps api or worker from starting |
+| `ATTESTOR_SANDBOX_IMAGE_HASHES` | JSON object, snapshot name → `sha256:<64 hex>`. When a create names a snapshot listed here, the order asks the broker for that image instead of the name, so every provider that advertises the image can host it |
 | `ATTESTOR_SANDBOX_SERVING_ADDR` | SandboxServing contract address. The frontend deploy gate uses it to check owner balance ≥ 0.1 OG |
 | `ATTESTOR_SANDBOX_ENDPOINT` | Dev-only locator; production uses the authorized on-chain HTTPS URL |
 | `ATTESTOR_SANDBOX_SNAPSHOT` | Sealed runtime snapshot new agent containers are created from, named `agentdna-base-<first 8 hex digits of the image digest>`. Point it at the new snapshot when a release changes the image ([`RELEASING.md`](../RELEASING.md) §4) |
