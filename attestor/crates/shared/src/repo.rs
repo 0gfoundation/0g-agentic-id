@@ -69,6 +69,15 @@ pub async fn try_session_lock(pool: &PgPool, id: i64) -> anyhow::Result<Option<S
 pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
     let pool = PgPoolOptions::new()
         .max_connections(16)
+        // sqlx 0.8 can give a connection back with its transaction open: when
+        // a `begin` is dropped before it is answered. Whoever gets it next is
+        // told that a row is written which nobody else can see.
+        .after_release(|connection, _| {
+            Box::pin(async move {
+                sqlx::Executor::execute(connection, "BEGIN; ROLLBACK").await?;
+                Ok(true)
+            })
+        })
         .connect(url)
         .await?;
 
