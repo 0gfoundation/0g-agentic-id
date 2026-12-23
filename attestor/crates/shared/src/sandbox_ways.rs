@@ -15,12 +15,18 @@ use base64::Engine as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// How far ahead a signed request may expire, as 0g-sandbox has it.
 const LONGEST_REQUEST_SECS: i64 = 300;
 /// A request about a deposit sandbox does not wait longer than this to learn
 /// that it names the broker.
 const DEPOSIT_WAY_WAITS: Duration = Duration::from_secs(2);
+/// A page that shows the broker's signer waits this long for it, keeps what it
+/// learned and asks again after a failure.
+const SIGNER_WAITS: Duration = Duration::from_secs(2);
+const SIGNER_KEPT: Duration = Duration::from_secs(60);
+const SIGNER_ASKED_AGAIN: Duration = Duration::from_secs(5);
 
 /// The owner envelopes that already bought their one call to the broker.
 #[async_trait]
@@ -131,6 +137,8 @@ impl Signed<'_> {
 struct Account {
     app_id: String,
     way: AccountWay,
+    /// The answer of [`SandboxWays::signer_shown`] and how long it stands.
+    shown: tokio::sync::Mutex<Option<(Instant, Option<Address>)>>,
 }
 
 pub struct SandboxWays {
@@ -152,7 +160,11 @@ impl SandboxWays {
     ) -> Self {
         Self {
             deposit,
-            account: broker.map(|(app_id, way)| Account { app_id, way }),
+            account: broker.map(|(app_id, way)| Account {
+                app_id,
+                way,
+                shown: Default::default(),
+            }),
             placements,
             spent,
         }
@@ -170,6 +182,31 @@ impl SandboxWays {
     /// None while no broker is configured.
     pub fn account(&self) -> Option<&AccountWay> {
         self.account.as_ref().map(|account| &account.way)
+    }
+
+    /// The signer that a client about to sign for the broker names, None while
+    /// nobody can say. Whoever asks waits two seconds at most, however many
+    /// ask at once; a lookup that takes longer goes on for the next one.
+    pub async fn signer_shown(&self) -> Option<Address> {
+        let account = self.account.as_ref()?;
+        let mut shown = account.shown.lock().await;
+        if let Some((until, signer)) = *shown {
+            if Instant::now() < until {
+                return signer;
+            }
+        }
+        let broker = account.way.broker.clone();
+        let lookup = tokio::spawn(async move { broker.identity().await });
+        let signer = match tokio::time::timeout(SIGNER_WAITS, lookup).await {
+            Ok(Ok(Ok(identity))) => Some(identity.signer),
+            _ => None,
+        };
+        let stands = match signer {
+            Some(_) => SIGNER_KEPT,
+            None => SIGNER_ASKED_AGAIN,
+        };
+        *shown = Some((Instant::now() + stands, signer));
+        signer
     }
 
     pub async fn placement(&self, sandbox_id: &str) -> anyhow::Result<Option<Placement>> {
@@ -237,10 +274,24 @@ impl SandboxWays {
         envelope: &SandboxEnvelope,
         signed: &CanonicalSignedMessage,
     ) -> anyhow::Result<Way> {
+        let way = self.check_deploy(envelope, signed).await?;
+        if way == Way::Account {
+            self.check_unspent(envelope, signed).await?;
+        }
+        Ok(way)
+    }
+
+    /// The same for a request with an idempotency key. Sent a second time it
+    /// brings an envelope that was used by then, and is answered with what the
+    /// first one made.
+    pub async fn check_deploy(
+        &self,
+        envelope: &SandboxEnvelope,
+        signed: &CanonicalSignedMessage,
+    ) -> anyhow::Result<Way> {
         let way = self.way_of_create(signed).await?;
         if way == Way::Account {
-            check_request(envelope, signed, Signed::Create)?;
-            self.check_unspent(envelope, signed).await?;
+            check_request(envelope, envelope.wallet_address, signed, Signed::Create)?;
         }
         Ok(way)
     }
@@ -249,6 +300,20 @@ impl SandboxWays {
     /// verified. `Some` = a sandbox of the account way, and the envelope fits.
     pub async fn check_start_stop(
         &self,
+        sandbox_id: &str,
+        envelope: &SandboxEnvelope,
+        signed: &CanonicalSignedMessage,
+        start: bool,
+    ) -> anyhow::Result<Option<Placement>> {
+        self.check_start_stop_for(envelope.wallet_address, sandbox_id, envelope, signed, start)
+            .await
+    }
+
+    /// The same where the envelope's signer acts for `wallet`, which signed a
+    /// delegation: only the payer lets somebody spend the payer's money.
+    pub async fn check_start_stop_for(
+        &self,
+        wallet: Address,
         sandbox_id: &str,
         envelope: &SandboxEnvelope,
         signed: &CanonicalSignedMessage,
@@ -271,7 +336,7 @@ impl SandboxWays {
         };
         self.check_seller(self.account_of(&placement)?, signed)
             .await?;
-        check_request(envelope, signed, call)?;
+        check_request(envelope, wallet, signed, call)?;
         self.check_unspent(envelope, signed).await?;
         Ok(Some(placement))
     }
@@ -312,7 +377,8 @@ impl SandboxWays {
         self.check_seller(account, &signed)
             .await
             .map_err(not_sent)?;
-        check_request(envelope, &signed, call).map_err(|error| not_sent(error.into()))?;
+        check_request(envelope, envelope.wallet_address, &signed, call)
+            .map_err(|error| not_sent(error.into()))?;
         if !self
             .spent
             .spend(envelope.wallet_address, &signed.nonce, signed.expires_at)
@@ -363,10 +429,12 @@ fn named_seller(signed: &CanonicalSignedMessage) -> Option<Address> {
 }
 
 /// The rules of 0g-sandbox's own middleware for a signed request, and that
-/// only the payer starts a sandbox. Who is named as `provider` and whether the
-/// nonce is new are asked elsewhere: they need the network or the database.
+/// only the payer starts a sandbox (`wallet` asks, or lets somebody ask). Who
+/// is named as `provider` and whether the nonce is new are asked elsewhere:
+/// they need the network or the database.
 fn check_request(
     envelope: &SandboxEnvelope,
+    wallet: Address,
     signed: &CanonicalSignedMessage,
     call: Signed<'_>,
 ) -> Result<(), Refused> {
@@ -394,7 +462,7 @@ fn check_request(
         }));
     }
     if let Signed::Start(placement) = call {
-        if envelope.wallet_address != placement.payer {
+        if wallet != placement.payer {
             return Err(Refused::NotThePayer(placement.payer));
         }
     }
@@ -833,6 +901,48 @@ mod tests {
             .admit(&other, Signed::Create, &w.crypto)
             .await
             .expect("another wallet may use the same nonce");
+    }
+
+    #[tokio::test]
+    async fn a_repeated_deploy_may_bring_the_envelope_the_first_one_used() {
+        let w = world();
+        let envelope = request(&OWNER, "create", "", json!({}));
+        w.ways
+            .admit(&envelope, Signed::Create, &w.crypto)
+            .await
+            .unwrap();
+        let signed = read(&envelope);
+        assert_eq!(
+            w.ways.check_deploy(&envelope, &signed).await.unwrap(),
+            Way::Account
+        );
+        assert_eq!(
+            refusal(w.ways.check_create(&envelope, &signed).await),
+            ALREADY_USED
+        );
+        let late = request(&OWNER, "create", "", json!({"expires_at": 1}));
+        assert!(matches!(
+            refusal(w.ways.check_deploy(&late, &read(&late)).await),
+            Refused::Request(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_start_under_a_delegation_is_the_payers_own() {
+        let w = world();
+        let placement = placed("sb-a", OWNER);
+        w.placements.record(&placement).await.unwrap();
+        let start = request(&OTHER, "start", "sb-a", json!({}));
+        let signed = read(&start);
+        let by = |wallet| {
+            w.ways
+                .check_start_stop_for(wallet, "sb-a", &start, &signed, true)
+        };
+        assert_eq!(by(placement.payer).await.unwrap(), Some(placement.clone()));
+        assert_eq!(
+            refusal(by(start.wallet_address).await),
+            Refused::NotThePayer(placement.payer)
+        );
     }
 
     #[tokio::test]

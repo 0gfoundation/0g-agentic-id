@@ -12,11 +12,24 @@ use alloy::primitives::B256;
 use attestor_shared::Deployment;
 use axum::extract::{Path, State};
 use axum::Json;
+use serde::Serialize;
+
+#[derive(Serialize)]
+pub struct DeploymentView {
+    #[serde(flatten)]
+    deployment: Deployment,
+    /// Who sold the sandbox (`deposit` or `account`), for whoever is about to
+    /// sign a start or a stop: that names the seller. Absent without a
+    /// sandbox. Who pays and where it runs is the owner's to know
+    /// (`/deployments`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sandbox_way: Option<&'static str>,
+}
 
 pub async fn handle(
     State(state): State<AppState>,
     Path(seal_id_hex): Path<String>,
-) -> ApiResult<Json<Deployment>> {
+) -> ApiResult<Json<DeploymentView>> {
     let seal_id: B256 = seal_id_hex
         .parse()
         .map_err(|_| ApiError::bad_request("seal_id must be 0x-prefixed 32-byte hex"))?;
@@ -25,5 +38,13 @@ pub async fn handle(
         .get(seal_id)
         .await?
         .ok_or_else(|| ApiError::not_found("deployment not found"))?;
-    Ok(Json(d))
+    let sandbox_way = match d.sandbox_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) if state.ways.placement(id).await?.is_some() => Some("account"),
+        Some(_) => Some("deposit"),
+        None => None,
+    };
+    Ok(Json(DeploymentView {
+        deployment: d,
+        sandbox_way,
+    }))
 }

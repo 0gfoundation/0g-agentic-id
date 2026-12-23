@@ -2314,9 +2314,11 @@ async function keyEnvFor(sealId, apiKey) {
 // that does not name its current provider, so a missing /config refuses here,
 // before the wallet prompt, rather than in the worker after the request.
 // No address (an attestor without discovery) keeps the legacy layout.
-async function signSandboxEnvelope(action, resourceId, payload = {}) {
+// `broker` is the sandbox broker's signer (sandboxBroker), for a sandbox that
+// a 0G account pays for: that one is the broker's, not the provider's.
+async function signSandboxEnvelope(action, resourceId, payload = {}, broker = '') {
   if (!State.config) throw new Error('GET /config did not load; reload the page and try again');
-  const addr = State.config.sandbox_provider_addr;
+  const addr = broker || State.config.sandbox_provider_addr;
   const provider = addr && addr !== '0x0000000000000000000000000000000000000000' ? addr : '';
   const canonical = JSON.stringify({
     action,
@@ -2335,6 +2337,54 @@ async function signSandboxEnvelope(action, resourceId, payload = {}) {
       wallet_signature: sig,
     },
   };
+}
+
+// The signer that a start or stop of this agent's sandbox has to name when a
+// 0G account pays for it, '' for a sandbox paid from a deposit. Both are read
+// anew: a sandbox bought since the page loaded may be the broker's, and the
+// attestor may have reached the broker only now.
+async function sandboxBroker(sealId) {
+  const read = async (path) => {
+    const r = await fetch(path);
+    if (!r.ok) throw new Error(`${path} ${r.status}: ${await r.text()}`);
+    return r.json();
+  };
+  if ((await read(`/deployment/${sealId}`)).sandbox_way !== 'account') return '';
+  const { sandbox_broker: broker } = await read('/config');
+  if (!broker || !broker.signer) {
+    throw new Error('the sandbox broker is not available right now; try again');
+  }
+  return broker.signer;
+}
+
+// This page buys new sandboxes only from the deposit provider. Where a 0G
+// account could have paid for the old one, that has to be said.
+function paidFromDeposit() {
+  return (State.config || {}).sandbox_broker ? ' Your sandbox deposit pays for the new one.' : '';
+}
+
+// Where an agent's sandbox answers, without a path: the deposit provider's
+// address comes from /config, one that a 0G account pays for may run at any
+// provider, so its address is the one in the agent's card, once that names
+// this sandbox.
+function sandboxOrigin(dep, port) {
+  const cfg = State.config || {};
+  const sandboxId = dep.sandbox_id || '';
+  if (!sandboxId) return '';
+  if (dep.sandbox_way === 'account') {
+    let url;
+    try { url = new URL((dep.agent_card || {}).url); } catch { return ''; }
+    const named = `${cfg.agent_serve_port}-${sandboxId}.`;
+    return url.host.startsWith(named)
+      ? `${url.protocol}//${port}-${sandboxId}.${url.host.slice(named.length)}`
+      : '';
+  }
+  if (!cfg.sandbox_proxy_addr) return '';
+  // Mirrors attestor/shared/agent_card::build_agent_url: a bare host is a real
+  // domain fronted by TLS, host:port a dev/IP plain-HTTP proxy. A signed
+  // request sent to http:// would lose its envelope in the redirect to https.
+  const scheme = cfg.sandbox_proxy_addr.includes(':') ? 'http' : 'https';
+  return `${scheme}://${port}-${sandboxId}.${cfg.sandbox_proxy_addr}`;
 }
 
 // ───────────────────────────────────────────────────────────────────
@@ -3797,27 +3847,14 @@ function paintDetail(dep) {
 
   const sandboxId = dep.sandbox_id || '';
   const cfg = State.config || {};
-  // Scheme inference shared by serveUrl + dashboard URL fallback paths:
-  // mirrors attestor/shared/agent_card::build_agent_url. A bare host
-  // (no port in sandbox_proxy_addr) is a real domain fronted by TLS →
-  // https; host:port is a dev/IP plain-HTTP proxy → http. Without this,
-  // a TLS-fronted agent whose on-chain agent_card.url isn't populated
-  // yet falls through to a hardcoded http://, and any signed request
-  // hits an HTTP→HTTPS redirect that mangles the envelope.
-  const proxyScheme = cfg.sandbox_proxy_addr && cfg.sandbox_proxy_addr.includes(':') ? 'http' : 'https';
   // Serve URL: prefer on-chain agent_card.url (canonical truth) when present;
   // fallback to client-side reconstruction from /config + sandbox_id.
-  const serveUrl = card.url
-    || (sandboxId && cfg.sandbox_proxy_addr
-        ? `${proxyScheme}://${cfg.agent_serve_port}-${sandboxId}.${cfg.sandbox_proxy_addr}${cfg.agent_serve_path}`
-        : '');
+  const serveOrigin = sandboxOrigin(dep, cfg.agent_serve_port);
+  const serveUrl = card.url || (serveOrigin ? `${serveOrigin}${cfg.agent_serve_path}` : '');
   // Base origin of the dashboard host (no path). Used both for the SIWE
   // call (`<base>/_seal/auth`) and for assembling the tokenized URL we
   // navigate to (`<base>` + `dashboard_url` from the auth response).
-  const dashboardScheme = proxyScheme;
-  const dashboardBaseUrl = (sandboxId && cfg.sandbox_proxy_addr)
-    ? `${dashboardScheme}://${cfg.agent_dashboard_port}-${sandboxId}.${cfg.sandbox_proxy_addr}`
-    : '';
+  const dashboardBaseUrl = sandboxOrigin(dep, cfg.agent_dashboard_port);
   // Plain path-suffixed URL — kept around as a fallback link target if the
   // auth flow ever fails (user can still see the dashboard's login page).
   const dashboardUrl = dashboardBaseUrl
@@ -4453,7 +4490,8 @@ async function lifecycleAction(verb, sealId, sandboxId) {
   }
   _lifecycleInflight.add(guardKey);
   try {
-    const { envelope } = await signSandboxEnvelope(verb, sandboxId, {});
+    const broker = await sandboxBroker(sealId);
+    const { envelope } = await signSandboxEnvelope(verb, sandboxId, {}, broker);
     const r = await fetch(`/${verb}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -4551,9 +4589,13 @@ window.bringOnline = async function (sealId, sandboxId, useStart) {
     // Stopped with a hint; a create lands the agent in Offline). Both
     // calls are no-ops when already satisfied; a falsey return means the
     // user dismissed the modal, so abort (finally still releases the
-    // in-flight guard).
-    if (!await ensureTrustRootsAcked()) return;
-    if (!await ensureSandboxBalance()) return;
+    // in-flight guard). A sandbox that a 0G account pays for is resumed
+    // there: the deposit provider is neither trusted nor paid for it.
+    const broker = useStart ? await sandboxBroker(sealId) : '';
+    if (!broker) {
+      if (!await ensureTrustRootsAcked()) return;
+      if (!await ensureSandboxBalance()) return;
+    }
 
     const action = useStart ? 'start' : 'create';
     // start: bind envelope to existing sandbox_id (Daytona auth checks
@@ -4580,7 +4622,7 @@ window.bringOnline = async function (sealId, sandboxId, useStart) {
         body: 'A fresh sandbox will be spawned (image re-pulled). ' +
               'On-chain identity, memory, and skills are preserved; ' +
               'any in-container runtime state that isn\'t already on ' +
-              'chain is lost.',
+              'chain is lost.' + paidFromDeposit(),
         confirmLabel: 'Restore',
       });
       if (!result) return;
@@ -4590,7 +4632,7 @@ window.bringOnline = async function (sealId, sandboxId, useStart) {
       // effect on Restore/Reset, not just fresh deploys.
       payload = { snapshot, sealed: true, env };
     }
-    const { envelope } = await signSandboxEnvelope(action, resourceId, payload);
+    const { envelope } = await signSandboxEnvelope(action, resourceId, payload, broker);
 
     const url = useStart ? '/start' : '/retry';
     const r = await fetch(url, {
@@ -4648,7 +4690,7 @@ window.resetAgent = async function (sealId, sandboxId) {
           'agent\'s on-chain identity stays the same; any in-container ' +
           'runtime state that hasn\'t been written to chain will be lost. ' +
           'Use this if a same-tag image was rebuilt, or the agent is ' +
-          'stuck in a state Retry / Start can\'t fix.',
+          'stuck in a state Retry / Start can\'t fix.' + paidFromDeposit(),
     confirmLabel: 'Reset',
   });
   if (!result) return;

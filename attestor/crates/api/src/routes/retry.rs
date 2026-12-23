@@ -16,6 +16,7 @@ use super::lifecycle_auth::authorize_lifecycle;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use attestor_shared::sandbox::{check_owner_env, CanonicalSignedMessage};
+use attestor_shared::sandbox_ways::Way;
 use attestor_shared::{JobPayload, RetryRequest, StageStatus};
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -50,6 +51,14 @@ pub async fn handle(
     authorize_lifecycle(&state, &d, env).await?;
     check_owner_env(&canonical.payload)
         .map_err(|e| ApiError::bad_request(format!("sandbox envelope: {e}")))?;
+    let way = state
+        .ways
+        .check_create(env, &canonical)
+        .await
+        .map_err(super::ways::refused)?;
+    if way == Way::Account {
+        super::preflight::check_payer_ready(&state, env.wallet_address, way).await?;
+    }
 
     // Carry the resume context (ciphertext/root/sealed_key) in the job. It's
     // derived from a random dataKey and can't be recomputed, so any track that

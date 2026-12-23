@@ -1,6 +1,12 @@
+//! `/sandbox-grant`: an owner lets this attestor act on the sandboxes the owner
+//! pays for. The grant is kept by the seller: the deposit provider, or the
+//! sandbox broker for sandboxes paid from a 0G account. The owner's envelope
+//! names which of them it is for; this attestor hands it on as it was signed.
 
+use super::ways::{broker_unavailable, way_named};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+use attestor_shared::sandbox_ways::Way;
 use attestor_shared::SandboxEnvelope;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -11,6 +17,8 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 pub struct OwnerParams {
     pub owner: String,
+    /// `deposit` (the default) or `account`.
+    pub way: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -32,11 +40,24 @@ pub(crate) async fn lookup(
     let grantee_addr: alloy::primitives::Address = grantee
         .parse()
         .map_err(|e| ApiError::internal(format!("sandbox_grantee: {e}")))?;
-    let grant = state
-        .sandbox
-        .grant_lookup(owner, grantee_addr)
-        .await
-        .map_err(|_| ApiError::unavailable("sandbox grant check unavailable"))?;
+    let grant = match p.way.as_deref() {
+        None | Some("deposit") => state
+            .sandbox
+            .grant_lookup(owner, grantee_addr)
+            .await
+            .map_err(|_| ApiError::unavailable("sandbox grant check unavailable"))?,
+        Some("account") => {
+            let account = state
+                .ways
+                .account()
+                .ok_or_else(|| ApiError::bad_request("this attestor has no sandbox broker"))?;
+            account.broker.grant(owner).await.map_err(|error| {
+                tracing::warn!(%owner, %error, "grant at the sandbox broker not read");
+                broker_unavailable()
+            })?
+        }
+        Some(_) => return Err(ApiError::bad_request("way must be deposit or account")),
+    };
     Ok(Json(serde_json::json!({
         "grantee": grantee,
         "grant": grant,
@@ -124,12 +145,53 @@ fn body_hash_matches(
     Ok(())
 }
 
+/// Whom the owner's envelope is for, and the deposit provider it must name.
+async fn seller(
+    state: &AppState,
+    envelope: &SandboxEnvelope,
+) -> ApiResult<(Way, Option<alloy::primitives::Address>)> {
+    match way_named(state, envelope).await? {
+        Way::Deposit => Ok((Way::Deposit, discovered_provider(state).await?)),
+        Way::Account => Ok((Way::Account, None)),
+    }
+}
+
+/// Hands the envelope on as it was signed, and the seller's answer back with
+/// its status, a refusal too.
+async fn relay(
+    state: &AppState,
+    way: Way,
+    envelope: &SandboxEnvelope,
+    body: Option<&str>,
+    revoke: bool,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let (status, out) = match (way, state.ways.account()) {
+        (Way::Account, Some(account)) => account
+            .broker
+            .relay_grant(envelope, body, revoke)
+            .await
+            .map_err(|error| {
+                tracing::warn!(owner = %envelope.wallet_address, revoke, %error, "grant not handed to the sandbox broker");
+                broker_unavailable()
+            })?,
+        _ => state
+            .sandbox
+            .relay_grant(envelope, body, revoke)
+            .await
+            .map_err(|_| ApiError::unavailable("sandbox grant relay unavailable"))?,
+    };
+    let code = StatusCode::from_u16(status)
+        .map_err(|e| ApiError::internal(format!("provider status {status}: {e}")))?;
+    let value = serde_json::from_str(&out).unwrap_or(serde_json::Value::String(out));
+    Ok((code, Json(value)))
+}
+
 pub(crate) async fn grant(
     State(state): State<AppState>,
     Json(req): Json<GrantRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let grantee = app_identity(&state)?;
-    let provider = discovered_provider(&state).await?;
+    let (way, provider) = seller(&state, &req.sandbox_envelope).await?;
     let canonical = canonical_of(&req.sandbox_envelope)?;
     refuse_legacy_action(&canonical.action)?;
     let body = req.body.as_deref().ok_or_else(|| {
@@ -141,7 +203,9 @@ pub(crate) async fn grant(
             canonical.action
         )));
     }
-    provider_matches(&canonical, provider)?;
+    if way == Way::Deposit {
+        provider_matches(&canonical, provider)?;
+    }
     body_hash_matches(&canonical, body)?;
     if !canonical.resource_id.eq_ignore_ascii_case(&grantee) {
         return Err(ApiError::bad_request(
@@ -150,15 +214,7 @@ pub(crate) async fn grant(
     }
     attestor_shared::sandbox::verify_envelope(&req.sandbox_envelope, state.crypto.as_ref())
         .map_err(|e| ApiError::unauthorized(format!("envelope: {e}")))?;
-    let (status, out) = state
-        .sandbox
-        .relay_grant(&req.sandbox_envelope, Some(body), false)
-        .await
-        .map_err(|_| ApiError::unavailable("sandbox grant relay unavailable"))?;
-    let code = StatusCode::from_u16(status)
-        .map_err(|e| ApiError::internal(format!("provider status {status}: {e}")))?;
-    let value = serde_json::from_str(&out).unwrap_or(serde_json::Value::String(out));
-    Ok((code, Json(value)))
+    relay(&state, way, &req.sandbox_envelope, Some(body), false).await
 }
 
 pub(crate) async fn revoke(
@@ -166,7 +222,7 @@ pub(crate) async fn revoke(
     Json(req): Json<GrantRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let grantee = app_identity(&state)?;
-    let provider = discovered_provider(&state).await?;
+    let (way, provider) = seller(&state, &req.sandbox_envelope).await?;
     let canonical = canonical_of(&req.sandbox_envelope)?;
     refuse_legacy_action(&canonical.action)?;
     if !canonical.resource_id.eq_ignore_ascii_case(&grantee) {
@@ -179,19 +235,13 @@ pub(crate) async fn revoke(
             "the signed action must name the same grantee the envelope carries",
         ));
     }
-    provider_matches(&canonical, provider)?;
+    if way == Way::Deposit {
+        provider_matches(&canonical, provider)?;
+    }
     body_hash_matches(&canonical, "")?;
     attestor_shared::sandbox::verify_envelope(&req.sandbox_envelope, state.crypto.as_ref())
         .map_err(|e| ApiError::unauthorized(format!("envelope: {e}")))?;
-    let (status, out) = state
-        .sandbox
-        .relay_grant(&req.sandbox_envelope, None, true)
-        .await
-        .map_err(|_| ApiError::unavailable("sandbox grant relay unavailable"))?;
-    let code = StatusCode::from_u16(status)
-        .map_err(|e| ApiError::internal(format!("provider status {status}: {e}")))?;
-    let value = serde_json::from_str(&out).unwrap_or(serde_json::Value::String(out));
-    Ok((code, Json(value)))
+    relay(&state, way, &req.sandbox_envelope, None, true).await
 }
 
 #[cfg(test)]
@@ -320,6 +370,7 @@ mod tests {
     fn query(owner: Address) -> OwnerParams {
         OwnerParams {
             owner: format!("{owner:#x}"),
+            way: None,
         }
     }
 
@@ -870,6 +921,7 @@ mod tests {
             State(state),
             Query(OwnerParams {
                 owner: "not-an-address".into(),
+                way: None,
             }),
         )
         .await

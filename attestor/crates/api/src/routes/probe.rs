@@ -18,8 +18,10 @@
 //! *accelerate* the discovery of a truly-dead container, which is the
 //! desired behavior.
 
+use super::ways::answered;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+use attestor_shared::sandbox_ways::SandboxWays;
 use attestor_shared::{
     DeploymentPhase, DeploymentRepo, EventBus, SandboxClient, SealId, StageStatus, WsEvent,
 };
@@ -52,6 +54,7 @@ pub async fn handle(
     probe(
         state.deployments.as_ref(),
         state.sandbox.as_ref(),
+        &state.ways,
         state.events.as_ref(),
         req,
     )
@@ -61,6 +64,7 @@ pub async fn handle(
 async fn probe(
     deployments: &dyn DeploymentRepo,
     sandbox: &dyn SandboxClient,
+    ways: &SandboxWays,
     events: &dyn EventBus,
     req: ProbeRequest,
 ) -> ApiResult<Json<ProbeResponse>> {
@@ -93,7 +97,8 @@ async fn probe(
         }));
     };
 
-    let info = match sandbox.get_sandbox(sandbox_id).await {
+    let looked_up = answered(ways, sandbox_id, sandbox.get_sandbox(sandbox_id)).await;
+    let info = match looked_up {
         Ok(v) => v,
         Err(e) => {
             // Transport / auth / parse failure. Don't mutate state — a
@@ -212,7 +217,9 @@ async fn probe(
 mod tests {
     use super::*;
     use alloy::primitives::B256;
-    use attestor_shared::mocks::{ConfigurableSandbox, InMemoryDeploymentRepo, InMemoryEventBus};
+    use attestor_shared::mocks::{
+        deposit_only, ConfigurableSandbox, InMemoryDeploymentRepo, InMemoryEventBus,
+    };
     use attestor_shared::{SandboxCreateResponse, SandboxEnvelope, SandboxInfo};
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
@@ -322,7 +329,7 @@ mod tests {
         let sandbox = ConfigurableSandbox::new();
         *sandbox.sandbox_state.lock().unwrap() = None;
         let events = InMemoryEventBus::new();
-        let out = probe(repo.as_ref(), &sandbox, &events, request())
+        let out = probe(repo.as_ref(), &sandbox, &deposit_only(), &events, request())
             .await
             .unwrap();
         assert_eq!(out.flipped_to.as_deref(), Some("the sandbox is gone"));
@@ -341,7 +348,7 @@ mod tests {
                 answer,
             };
             let events = InMemoryEventBus::new();
-            let out = probe(repo.as_ref(), &sandbox, &events, request())
+            let out = probe(repo.as_ref(), &sandbox, &deposit_only(), &events, request())
                 .await
                 .unwrap();
             assert_eq!(out.flipped_to, None, "{answer:?}");
@@ -372,7 +379,7 @@ mod tests {
             *sandbox.sandbox_state.lock().unwrap() = Some(state.into());
             *sandbox.sandbox_desired_state.lock().unwrap() = desired.map(Into::into);
             let events = InMemoryEventBus::new();
-            let out = probe(repo.as_ref(), &sandbox, &events, request())
+            let out = probe(repo.as_ref(), &sandbox, &deposit_only(), &events, request())
                 .await
                 .unwrap();
             let d = repo.get(B256::from(SEAL)).await.unwrap().unwrap();
@@ -409,7 +416,7 @@ mod tests {
         *sandbox.sandbox_state.lock().unwrap() = Some("archived".into());
         *sandbox.sandbox_desired_state.lock().unwrap() = Some("started".into());
         let events = InMemoryEventBus::new();
-        let out = probe(repo.as_ref(), &sandbox, &events, request())
+        let out = probe(repo.as_ref(), &sandbox, &deposit_only(), &events, request())
             .await
             .unwrap();
         assert_eq!(out.flipped_to, None);
@@ -434,7 +441,7 @@ mod tests {
         let sandbox = ConfigurableSandbox::new();
         *sandbox.sandbox_state.lock().unwrap() = Some("stopped".into());
         let events = InMemoryEventBus::new();
-        let out = probe(repo.as_ref(), &sandbox, &events, request())
+        let out = probe(repo.as_ref(), &sandbox, &deposit_only(), &events, request())
             .await
             .unwrap();
         assert_eq!(out.flipped_to, None);

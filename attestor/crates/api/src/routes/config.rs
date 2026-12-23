@@ -14,6 +14,16 @@ use axum::extract::State;
 use axum::Json;
 use serde::Serialize;
 
+/// Whom an owner signs for when a 0G account pays for the sandbox.
+#[derive(Serialize)]
+pub struct SandboxBrokerInfo {
+    pub app_id: String,
+    pub url: String,
+    /// null while this attestor cannot authenticate the broker: there is
+    /// nobody to sign for then.
+    pub signer: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct ConfigResponse {
     pub sandbox_proxy_addr: String,
@@ -35,6 +45,9 @@ pub struct ConfigResponse {
     pub sandbox_provider_addr: Option<String>,
     pub sandbox_serving_addr: Option<String>,
     pub sandbox_snapshot: String,
+    /// Absent where sandboxes are paid from a deposit only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_broker: Option<SandboxBrokerInfo>,
 
     // Protocol-domain siblings of agentic_id_addr, served so ONE URL
     // describes the whole environment (SDK bootstrap) — the attestor
@@ -126,6 +139,14 @@ pub async fn handle(
         state.cfg.sandbox_provider_addr,
         Some(state.cfg.sandbox_endpoint.clone()),
     ));
+    let sandbox_broker = match &state.cfg.sandbox_broker {
+        Some(broker) => Some(SandboxBrokerInfo {
+            app_id: broker.app_id.clone(),
+            url: broker.url.clone(),
+            signer: state.ways.signer_shown().await.map(|a| format!("{a:#x}")),
+        }),
+        None => None,
+    };
     Ok(Json(ConfigResponse {
         sandbox_proxy_addr: state.cfg.sandbox_proxy_addr.clone(),
         agent_serve_port: state.cfg.agent_serve_port,
@@ -143,6 +164,7 @@ pub async fn handle(
         sandbox_provider_addr: provider.map(|a| format!("{:#x}", a)),
         sandbox_serving_addr: state.cfg.sandbox_serving_addr.map(|a| format!("{:#x}", a)),
         sandbox_snapshot: state.cfg.sandbox_snapshot.clone(),
+        sandbox_broker,
         reputation_registry_addr: state
             .cfg
             .reputation_registry_addr
@@ -244,6 +266,7 @@ mod tests {
             sandbox_provider_addr: None,
             sandbox_serving_addr: None,
             sandbox_snapshot: String::new(),
+            sandbox_broker: None,
             reputation_registry_addr: None,
             verified_feedback_addr: None,
             feedback_batcher_addr: None,

@@ -66,6 +66,8 @@ pub struct MockBroker {
     refusals: Mutex<HashMap<&'static str, BrokerError>>,
     /// No call gets an answer while set, `identity` included.
     pub down: AtomicBool,
+    /// No call ever returns while set, `identity` included.
+    pub silent: AtomicBool,
     /// A create places its order, but its answer is lost.
     pub loses_create_answers: AtomicBool,
     placed: Mutex<u32>,
@@ -85,6 +87,7 @@ impl MockBroker {
             relay_answer: Mutex::new((200, "{}".into())),
             refusals: Default::default(),
             down: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             loses_create_answers: AtomicBool::new(false),
             placed: Mutex::new(0),
         })
@@ -121,12 +124,15 @@ impl MockBroker {
         self.calls.lock().unwrap().clone()
     }
 
-    fn take(&self, op: &'static str, call: BrokerCall) -> anyhow::Result<()> {
+    async fn take(&self, op: &'static str, call: BrokerCall) -> anyhow::Result<()> {
         self.calls.lock().unwrap().push(call);
-        self.answer(op)
+        self.answer(op).await
     }
 
-    fn answer(&self, op: &'static str) -> anyhow::Result<()> {
+    async fn answer(&self, op: &'static str) -> anyhow::Result<()> {
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         anyhow::ensure!(
             !self.down.load(Ordering::SeqCst),
             "sandbox broker {op}: no answer"
@@ -158,7 +164,7 @@ impl MockBroker {
 #[async_trait]
 impl BrokerApi for MockBroker {
     async fn identity(&self) -> anyhow::Result<BrokerIdentity> {
-        self.answer("identity")?;
+        self.answer("identity").await?;
         Ok(BrokerIdentity {
             app_id: BROKER_APP.into(),
             signer: BROKER_SIGNER,
@@ -180,7 +186,8 @@ impl BrokerApi for MockBroker {
                 payer,
                 body: body.clone(),
             },
-        )?;
+        )
+        .await?;
         let id = self.next_id.lock().unwrap().take().unwrap_or_else(|| {
             let mut placed = self.placed.lock().unwrap();
             *placed += 1;
@@ -225,23 +232,23 @@ impl BrokerApi for MockBroker {
     }
 
     async fn start(&self, sandbox_id: &str) -> anyhow::Result<()> {
-        self.take("start", BrokerCall::Start(sandbox_id.into()))?;
+        self.take("start", BrokerCall::Start(sandbox_id.into())).await?;
         self.set_state("start", sandbox_id, "started")
     }
 
     async fn stop(&self, sandbox_id: &str) -> anyhow::Result<()> {
-        self.take("stop", BrokerCall::Stop(sandbox_id.into()))?;
+        self.take("stop", BrokerCall::Stop(sandbox_id.into())).await?;
         self.set_state("stop", sandbox_id, "stopped")
     }
 
     async fn delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
-        self.take("delete", BrokerCall::Delete(sandbox_id.into()))?;
+        self.take("delete", BrokerCall::Delete(sandbox_id.into())).await?;
         self.orders.lock().unwrap().remove(sandbox_id);
         Ok(())
     }
 
     async fn get(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
-        self.take("get", BrokerCall::Get(sandbox_id.into()))?;
+        self.take("get", BrokerCall::Get(sandbox_id.into())).await?;
         Ok(self
             .orders
             .lock()
@@ -255,7 +262,7 @@ impl BrokerApi for MockBroker {
     }
 
     async fn ordered_for(&self, payer: Address) -> anyhow::Result<Vec<Ordered>> {
-        self.take("ordered_for", BrokerCall::OrderedFor(payer))?;
+        self.take("ordered_for", BrokerCall::OrderedFor(payer)).await?;
         Ok(self
             .orders
             .lock()
@@ -270,7 +277,7 @@ impl BrokerApi for MockBroker {
     }
 
     async fn payer_account(&self, payer: Address) -> anyhow::Result<PayerAccount> {
-        self.take("payer_account", BrokerCall::PayerAccount(payer))?;
+        self.take("payer_account", BrokerCall::PayerAccount(payer)).await?;
         Ok(self
             .accounts
             .lock()
@@ -285,7 +292,7 @@ impl BrokerApi for MockBroker {
     }
 
     async fn grant(&self, owner: Address) -> anyhow::Result<Option<SandboxGrant>> {
-        self.take("grant", BrokerCall::Grant(owner))?;
+        self.take("grant", BrokerCall::Grant(owner)).await?;
         Ok(self
             .grants
             .lock()
@@ -310,12 +317,13 @@ impl BrokerApi for MockBroker {
                 body: body.map(str::to_string),
                 revoke,
             },
-        )?;
+        )
+        .await?;
         Ok(self.relay_answer.lock().unwrap().clone())
     }
 
     async fn offers(&self) -> anyhow::Result<Vec<Offer>> {
-        self.answer("offers")?;
+        self.answer("offers").await?;
         Ok(self.offers.lock().unwrap().clone())
     }
 }

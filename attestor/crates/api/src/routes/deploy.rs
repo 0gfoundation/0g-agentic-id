@@ -6,7 +6,7 @@ use alloy::primitives::Address;
 use attestor_shared::{
     auth::deploy::verify_deploy_signature,
     derive_phase,
-    sandbox::{check_owner_env, verify_envelope},
+    sandbox::{check_owner_env, verify_envelope, CanonicalSignedMessage},
     CryptoModule, DeployRequest, DeployResponse, Deployment, DeploymentPhase, JobPayload,
     SandboxEnvelope, StageStatus, WsEvent,
 };
@@ -46,8 +46,9 @@ pub async fn handle(
     // Preflight the owner's two prerequisites (trust-roots ack + prepaid
     // sandbox balance) HERE, with request context — otherwise the failure
     // surfaces minutes later as an async worker 402 nobody can attribute.
-    if req.sandbox_envelope.is_some() {
-        super::preflight::check_owner_ready(&state, req.owner).await?;
+    if let Some(env) = &req.sandbox_envelope {
+        let way = super::ways::way_named(&state, env).await?;
+        super::preflight::check_payer_ready(&state, req.owner, way).await?;
     } else {
         // Mint-only owners may delegate compute to an operator later. They
         // acknowledge trust roots without funding a sandbox account.
@@ -61,12 +62,17 @@ pub async fn handle(
     //    Optional: absent = mint-only deploy (no container provisioned; the
     //    agent lands Offline and is brought online later via /start).
     if let Some(env) = &req.sandbox_envelope {
-        check_sandbox_envelope(
+        let signed = check_sandbox_envelope(
             env,
             req.owner,
             state.crypto.as_ref(),
             Utc::now().timestamp(),
         )?;
+        state
+            .ways
+            .check_deploy(env, &signed)
+            .await
+            .map_err(super::ways::refused)?;
     }
 
     // generate sealId + agentSeal
@@ -181,7 +187,7 @@ fn check_sandbox_envelope(
     owner: Address,
     crypto: &dyn CryptoModule,
     now_secs: i64,
-) -> ApiResult<()> {
+) -> ApiResult<CanonicalSignedMessage> {
     if env.wallet_address != owner {
         return Err(ApiError::bad_request(
             "sandbox envelope signer must match deploy owner",
@@ -210,7 +216,7 @@ fn check_sandbox_envelope(
     // when the job reaches the sandbox create.
     check_owner_env(&canonical.payload)
         .map_err(|e| ApiError::bad_request(format!("sandbox envelope: {e}")))?;
-    Ok(())
+    Ok(canonical)
 }
 
 fn subscribe_url(state: &AppState, seal_id: attestor_shared::SealId) -> String {

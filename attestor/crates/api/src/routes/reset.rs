@@ -92,7 +92,12 @@ pub async fn handle(
     // agent's NEW owner learns "you haven't acked / deposited" right here,
     // not from a worker 402 after "accepted". (The exact failure mode our
     // lifecycle e2e used to hit.)
-    super::preflight::check_owner_ready(&state, principal.actor).await?;
+    let way = state
+        .ways
+        .check_create(&req.sandbox_envelope, &canonical)
+        .await
+        .map_err(super::ways::refused)?;
+    super::preflight::check_payer_ready(&state, principal.actor, way).await?;
 
     // Keep the row's recorded framework in sync when the owner switches
     // harness on reset (review #154 F1): without this the next default reset

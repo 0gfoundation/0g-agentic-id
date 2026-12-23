@@ -1041,6 +1041,8 @@ pub struct ConfigurableSandbox {
     pub app_stop_fails: AtomicBool,
     /// Authenticated issuer scope is opt-in; no arbitrary-signer acceptance.
     pub authenticated_identity: Mutex<Option<crate::identity::SandboxServiceIdentity>>,
+    /// The provider and URL that discovery reports; none until set.
+    pub service: Mutex<Option<(Address, String)>>,
     pub identity_fails: AtomicBool,
     pub attestor_tls: Mutex<Option<std::sync::Arc<crate::attestor_tls::AttestorTlsRelay>>>,
     pub create_id: Mutex<String>,
@@ -1065,6 +1067,8 @@ pub struct ConfigurableSandbox {
     pub sandbox_state: Mutex<Option<String>>,
     pub sandbox_desired_state: Mutex<Option<String>>,
     pub get_sandbox_fails: AtomicBool,
+    /// `get_sandbox` and `stop_as_app` never return while set.
+    pub silent: AtomicBool,
     pub get_sandbox_calls: AtomicU64,
     pub create_calls: AtomicU64,
     pub start_calls: AtomicU64,
@@ -1099,6 +1103,7 @@ impl ConfigurableSandbox {
             app_stop_fails: AtomicBool::new(false),
             create_delay_ms: AtomicU64::new(0),
             authenticated_identity: Mutex::new(None),
+            service: Mutex::new(None),
             identity_fails: AtomicBool::new(false),
             attestor_tls: Mutex::new(None),
             create_id: Mutex::new("mock-id".to_string()),
@@ -1112,6 +1117,7 @@ impl ConfigurableSandbox {
             sandbox_state: Mutex::new(Some("started".to_string())),
             sandbox_desired_state: Mutex::new(None),
             get_sandbox_fails: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             get_sandbox_calls: AtomicU64::new(0),
             create_calls: AtomicU64::new(0),
             start_calls: AtomicU64::new(0),
@@ -1174,6 +1180,14 @@ impl Default for ConfigurableSandbox {
 
 #[async_trait]
 impl SandboxClient for ConfigurableSandbox {
+    async fn service_identity(&self) -> anyhow::Result<Option<(Address, String)>> {
+        anyhow::ensure!(
+            !self.identity_fails.load(Ordering::SeqCst),
+            "configured discovery failure"
+        );
+        Ok(self.service.lock().unwrap().clone())
+    }
+
     async fn authenticated_service_identity(
         &self,
         _sandbox_id: &str,
@@ -1259,6 +1273,9 @@ impl SandboxClient for ConfigurableSandbox {
     async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
         self.get_sandbox_calls.fetch_add(1, Ordering::SeqCst);
         self.record("get_sandbox", None, false, Some(sandbox_id.to_string()));
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.get_sandbox_fails.load(Ordering::SeqCst) {
             anyhow::bail!("configured to fail");
         }
@@ -1342,6 +1359,9 @@ impl SandboxClient for ConfigurableSandbox {
     async fn stop_as_app(&self, _seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
         self.app_stop_calls.fetch_add(1, Ordering::SeqCst);
         self.record("stop_as_app", None, true, Some(sandbox_id.to_string()));
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.app_stop_fails.load(Ordering::SeqCst) {
             return Err(self.fail_error());
         }

@@ -61,7 +61,18 @@ pub async fn handle(
         &headers,
     )
     .await?;
-    if principal.actor != principal.owner
+    let placement = state
+        .ways
+        .check_start_stop(
+            d.sandbox_id.as_deref().unwrap_or_default(),
+            &req.sandbox_envelope,
+            &canonical,
+            false,
+        )
+        .await
+        .map_err(super::ways::refused)?;
+    if placement.is_none()
+        && principal.actor != principal.owner
         && super::lifecycle_auth::presented_delegation(&headers)?.is_some()
     {
         super::lifecycle_auth::check_sandbox_grant(&state, &principal, "stop").await?;

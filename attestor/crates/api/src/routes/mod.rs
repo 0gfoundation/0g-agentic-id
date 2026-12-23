@@ -34,6 +34,9 @@ mod settings;
 mod start;
 mod status;
 mod stop;
+mod ways;
+#[cfg(test)]
+mod ways_tests;
 mod ws;
 
 // Static assets — embedded into the binary at compile time so deployment

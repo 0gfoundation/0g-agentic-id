@@ -160,7 +160,10 @@ pub async fn handle(
             .await?
     {
         let stopped = match d.sandbox_id.as_deref().filter(|s| !s.is_empty()) {
-            Some(sb) => state.sandbox.stop_as_app(report.seal_id, sb).await,
+            Some(sb) => {
+                let stop = state.sandbox.stop_as_app(report.seal_id, sb);
+                super::ways::answered(&state.ways, sb, stop).await
+            }
             None => Err(anyhow::anyhow!("no sandbox id on the row")),
         };
         match stopped {

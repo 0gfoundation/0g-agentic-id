@@ -14,13 +14,104 @@
 //! gate exists to improve errors, not to add an availability dependency —
 //! the worker-side failure still backstops whatever slips through.
 
+use super::ways::{allows, grant_missing, within};
 use crate::error::ApiError;
 use crate::state::AppState;
 use alloy::primitives::{Address, U256};
+use attestor_shared::broker::{AccountWay, BrokerError};
+use attestor_shared::sandbox_ways::Way;
 use attestor_shared::traits::ChainClient;
+use axum::http::StatusCode;
 
 /// 0.1 OG — the same floor the console's top-up gate uses.
 const MIN_SANDBOX_BALANCE_WEI: U256 = U256::from_limbs([100_000_000_000_000_000u64, 0, 0, 0]);
+
+/// What `payer` needs before a sandbox is created on `way`.
+pub async fn check_payer_ready(
+    state: &AppState,
+    payer: Address,
+    way: Way,
+) -> Result<(), ApiError> {
+    match (way, state.ways.account()) {
+        (Way::Account, Some(account)) => check_account_ready(state, payer, account).await,
+        _ => check_owner_ready(state, payer).await,
+    }
+}
+
+/// The apps whose code an owner acknowledges. With `sandbox` it is the deposit
+/// provider's too; what the broker chooses from, the broker checks.
+fn trust_roots(state: &AppState, sandbox: bool) -> Vec<(&'static str, Option<&str>)> {
+    let mut roots = vec![
+        ("attestor", state.cfg.app_id.as_deref()),
+        ("kms", state.cfg.kms_app_id.as_deref()),
+    ];
+    if sandbox {
+        roots.push(("sandbox", state.cfg.sandbox_app_id.as_deref()));
+    }
+    roots
+}
+
+/// A 0G account pays when its wallet has allowed this attestor to order and
+/// the account serves. An answer that cannot be had lets the request through.
+async fn check_account_ready(
+    state: &AppState,
+    payer: Address,
+    account: &AccountWay,
+) -> Result<(), ApiError> {
+    check_inner(
+        state.chain.as_ref(),
+        payer,
+        state.cfg.tapp_registry_addr,
+        &trust_roots(state, false),
+        None,
+        None,
+    )
+    .await?;
+
+    let not_allowed = || grant_missing(StatusCode::PAYMENT_REQUIRED, "create");
+    let (grant, account) = tokio::join!(
+        within(account.broker.grant(payer)),
+        within(account.broker.payer_account(payer)),
+    );
+    match grant {
+        Ok(grant) if !allows(grant.as_ref(), "create") => return Err(not_allowed()),
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%payer, %error, "preflight grant read failed (failing open)");
+        }
+    }
+    let (reason, refusal) = match account {
+        Ok(account) if account.serve => return Ok(()),
+        Ok(account) => (
+            account.reason.clone(),
+            BrokerError {
+                op: "account",
+                status: 403,
+                code: "verdict".into(),
+                detail: account.reason,
+            },
+        ),
+        Err(error) => match error.downcast_ref::<BrokerError>() {
+            Some(refusal) if refusal.code == "no_grant" => return Err(not_allowed()),
+            Some(refusal)
+                if matches!(
+                    refusal.code.as_str(),
+                    "unknown_key" | "key_not_usable" | "key_unusable"
+                ) =>
+            {
+                (refusal.code.clone(), refusal.clone())
+            }
+            _ => {
+                tracing::warn!(%payer, %error, "preflight account read failed (failing open)");
+                return Ok(());
+            }
+        },
+    };
+    Err(
+        ApiError::precondition("account_refused", refusal.sentence())
+            .with_details(serde_json::json!({ "reason": reason })),
+    )
+}
 
 /// Check trust-roots ack + sandbox balance for `owner`. `Ok(())` when both
 /// pass or are unconfigured; `Err(402 …)` with code `trust_roots_not_acked`
@@ -37,30 +128,33 @@ pub async fn check_owner_ready(state: &AppState, owner: Address) -> Result<(), A
         state.chain.as_ref(),
         owner,
         state.cfg.tapp_registry_addr,
-        &[
-            ("attestor", state.cfg.app_id.as_deref()),
-            ("kms", state.cfg.kms_app_id.as_deref()),
-            ("sandbox", state.cfg.sandbox_app_id.as_deref()),
-        ],
+        &trust_roots(state, true),
         state.cfg.sandbox_serving_addr,
         provider,
     )
     .await
 }
 
+/// A clone creates no sandbox: with two ways to pay for one, whoever brings it
+/// online later is asked then.
+pub async fn check_cloner_ready(state: &AppState, cloner: Address) -> Result<(), ApiError> {
+    if state.ways.account().is_some() {
+        check_owner_trust_ready(state, cloner).await
+    } else {
+        check_owner_ready(state, cloner).await
+    }
+}
+
 /// Minting an agent does not allocate compute. The NFT owner still
 /// acknowledges the configured trust roots, but need not fund a sandbox
-/// balance when a delegated operator will provision and pay for it later.
+/// balance when a delegated operator will provision and pay for it later. The
+/// deposit provider is a trust root only while nobody else runs sandboxes.
 pub async fn check_owner_trust_ready(state: &AppState, owner: Address) -> Result<(), ApiError> {
     check_inner(
         state.chain.as_ref(),
         owner,
         state.cfg.tapp_registry_addr,
-        &[
-            ("attestor", state.cfg.app_id.as_deref()),
-            ("kms", state.cfg.kms_app_id.as_deref()),
-            ("sandbox", state.cfg.sandbox_app_id.as_deref()),
-        ],
+        &trust_roots(state, state.ways.account().is_none()),
         None,
         None,
     )

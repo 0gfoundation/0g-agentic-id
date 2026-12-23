@@ -21,6 +21,7 @@
 use super::lifecycle_auth::{
     authorize_runtime_lifecycle, check_sandbox_grant, validate_operator_create,
 };
+use super::ways::{check_start_allowed, refused};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use attestor_shared::auth::operator::LifecyclePermission;
@@ -89,8 +90,27 @@ pub async fn handle(
             .await?;
     let delegated = principal.actor != principal.owner
         && super::lifecycle_auth::presented_delegation(&headers)?.is_some();
-    if action == "start" && delegated {
-        check_sandbox_grant(&state, &principal, "start").await?;
+    let mut placement = None;
+    if action == "start" {
+        let payer = if delegated {
+            principal.owner
+        } else {
+            principal.actor
+        };
+        placement = state
+            .ways
+            .check_start_stop_for(
+                payer,
+                d.sandbox_id.as_deref().unwrap_or_default(),
+                &req.sandbox_envelope,
+                &canonical,
+                true,
+            )
+            .await
+            .map_err(refused)?;
+        if placement.is_none() && delegated {
+            check_sandbox_grant(&state, &principal, "start").await?;
+        }
     }
     if action == "create" {
         validate_operator_create(
@@ -100,7 +120,12 @@ pub async fn handle(
             req.framework.as_deref(),
             &canonical.payload,
         )?;
-        super::preflight::check_owner_ready(&state, principal.actor).await?;
+        let way = state
+            .ways
+            .check_create(&req.sandbox_envelope, &canonical)
+            .await
+            .map_err(refused)?;
+        super::preflight::check_payer_ready(&state, principal.actor, way).await?;
     }
 
     // First-provision (action="create") may carry a framework, same contract
@@ -141,6 +166,9 @@ pub async fn handle(
         return Err(ApiError::conflict(
             attestor_shared::auth::status::NOT_RESUMABLE,
         ));
+    }
+    if let Some(placement) = &placement {
+        check_start_allowed(&state, placement, delegated).await?;
     }
     let delegation = if delegated {
         super::lifecycle_auth::presented_delegation(&headers)?
