@@ -414,6 +414,43 @@ await ag.agent.runtimeCosts(agentId);    // + that agent's evolution-gas balance
 // Pass { cpu, memGb } if the container spec differs.
 ```
 
+## Paying from a 0G account
+
+An attestor that names a `sandbox_broker` in `GET /config` can also buy a
+sandbox through that broker, paid from a 0G account key of your wallet instead
+of the prepaid sandbox deposit. That way the SDK reads no balance and shows no
+figure of it: what the attestor says about the account (`AccountRefusedError`,
+with the attestor's own sentence) is what you see. A grant on this way always
+ends — days are the caller's to name, at most 366.
+
+```ts
+// one grant: for this wallet's 0G account, this attestor may create, start,
+// stop and delete sandboxes for 90 days — one signature, replaced on renewal
+const until = Math.floor(Date.now() / 1000) + 90 * 86400;
+await ag.sandboxGrant.allow({ payFrom: '0g-account', actions: ['create', 'start', 'stop', 'delete'], validUntil: until });
+await ag.sandboxGrant.status(undefined, { payFrom: '0g-account' }); // what holds now (grant: actions, valid_until)
+
+// every row says the way: '0g-account' | 'deposit' | null
+const rows = await ag.agent.listMyDeployments();                    // rows[0].payFrom, rows[0].placement
+const { sandboxId, payFrom } = await ag.agent.deployment(rows[0].sealId);
+
+// deploy names the way it pays from; start/stop of an existing sandbox
+// follow the way it was bought on (naming the other one is refused unsigned)
+await ag.agent.deploy({ name: 'Sage', description: 'helps', idempotencyKey: 'sage-1',
+  sandbox: { payFrom: '0g-account' } }, { wait: 'minted' });
+await ag.agent.start(rows[0].sealId, { payFrom: payFrom ?? 'deposit' });
+await ag.agent.stop(rows[0].sealId, sandboxId ?? rows[0].sandboxId!);
+```
+
+A deploy on this way checks only the attestor and kms acknowledgements (the
+broker checks the providers) and a living grant naming `create`; a start
+needs the grant that names `start`; a stop needs none. In the CLI `deploy`
+asks once who pays, `reset <id> [pay=0g-account|deposit]` moves an agent
+between the ways (only a reset moves it), and `account [allow <days>|revoke]`
+manages the permission.
+
+---
+
 ## Interacting with a running agent
 
 `ag.agent.client(agentId)` resolves the URL on chain — one handle for every caller; owner ops (`chat`/`chatStream`/`logs`) are present only when `ag` holds the owner key. Multi-window apps: pass `{ instanceId }` — the container seats ONE driving client at a time (a displaced window gets 409; `claimAgent` takes the seat over; callers without an id bypass the gate). See the [guide](./GUIDE.md#agagent--lifecycle--reads).
