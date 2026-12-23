@@ -6200,7 +6200,7 @@ mod tests {
         )
         .await
         .expect_err("an unknown hash must not be resubmitted");
-        assert!(err.to_string().contains("without a transaction hash"));
+        assert!(err.to_string().contains("still being looked up on chain"));
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(matches!(
             d.mint_stage,

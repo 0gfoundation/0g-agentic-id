@@ -1271,6 +1271,13 @@ mod tests {
             StageStatus::Confirmed { at: Utc::now() },
         );
         s.repo
+            .by_seal
+            .lock()
+            .unwrap()
+            .get_mut(&s.seal_id)
+            .unwrap()
+            .owner = Address::ZERO;
+        s.repo
             .prepare_status_boot(s.seal_id, Some([9; 32]), Address::ZERO)
             .await
             .unwrap();
