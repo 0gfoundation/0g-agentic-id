@@ -465,7 +465,7 @@ async fn everybody_who_ever_paid_is_looked_at_first_and_once_a_day() {
     }
     w.pass().await;
     assert_eq!(w.looked_at(), [ALICE, BOB]);
-    tokio::time::advance(BETWEEN_ROUNDS - Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_secs(24 * 3600 - 1)).await;
     w.pass().await;
     assert!(w.looked_at().is_empty());
     tokio::time::advance(Duration::from_secs(1)).await;
@@ -534,7 +534,7 @@ async fn the_worker_looks_every_minute() {
     w.noted(AGENT, ALICE).await;
     w.ordered("lost", AGENT, ALICE);
     w.after(600);
-    tokio::time::sleep(BETWEEN_PASSES - Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_secs(58)).await;
     assert!(w.deleted().is_empty());
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(w.deleted(), ["lost"]);

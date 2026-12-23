@@ -1,7 +1,7 @@
 //! The account way's own tables: where a sandbox was bought
 //! (`sandbox_placements`), which owner envelopes already bought their one
 //! call to the broker (`spent_envelopes`), and the note of every create
-//! whose answer nobody here has seen yet (`placed_creates`, §5).
+//! whose answer nobody here has seen yet (`placed_creates`).
 
 use crate::broker::{Placement, PlacementRepo};
 use crate::sandbox_ways::SpentEnvelopes;
@@ -67,7 +67,8 @@ impl TryInto<CreateNote> for NoteRow {
 pub const SPENT_ENVELOPE_GRACE_SECS: i64 = 600;
 
 /// A note of a create that was sent to a broker. The create's answer may
-/// never arrive; the pass of §5 reads these rows to find what it ordered.
+/// never arrive; the worker's pass of lost creates reads these rows to find
+/// what it ordered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CreateNote {
     pub id: i64,
@@ -107,8 +108,8 @@ pub trait PlacementsQuery: Send + Sync {
     /// Every wallet that ever paid for a placement of this broker.
     async fn payers_of_broker(&self, broker_app_id: &str) -> anyhow::Result<Vec<Address>>;
 
-    /// How many placements name another broker than the configured one
-    /// (§2): the worker says this at its start.
+    /// How many placements name another broker than the configured one: the
+    /// worker says this at its start.
     async fn count_of_other_brokers(&self, broker_app_id: &str) -> anyhow::Result<usize>;
 }
 

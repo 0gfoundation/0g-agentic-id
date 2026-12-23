@@ -76,9 +76,9 @@ async fn spent_agree(spent: &dyn SpentEnvelopes) {
     );
 }
 
-/// How each store writes a note that is old enough for the pass of §5: the
-/// twin's clock jumps back for it, Postgres is seeded with an older
-/// `sent_at` written by the database's own clock.
+/// How each store writes a note that is old enough for the pass of lost
+/// creates: the twin's clock jumps back for it, Postgres is seeded with an
+/// older `sent_at` written by the database's own clock.
 struct OldNote {
     make: Box<
         dyn Fn(Arc<dyn CreateNotes>, SealId, Address) -> futures::future::BoxFuture<'static, i64>
