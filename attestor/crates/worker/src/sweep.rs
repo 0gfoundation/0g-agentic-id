@@ -223,18 +223,62 @@ impl AccountReportPaths {
         }
     }
 
-    /// Ask every kept provider, side by side, within the window.
-    pub async fn check_all(&mut self, _now: DateTime<Utc>) {
-        let _ = &self.up_since;
+    /// Ask every kept provider, side by side, within the window. A provider
+    /// that does not answer in time counts as down for this pass.
+    pub async fn check_all(&mut self, now: DateTime<Utc>) {
+        let Some(providers) = self.providers.clone() else {
+            return;
+        };
+        let apps: Vec<String> = self.up_since.keys().cloned().collect();
+        let mut asked = futures::future::join_all(apps.iter().map(|app| {
+            let providers = providers.clone();
+            let app = app.clone();
+            async move {
+                let answer = tokio::time::timeout(asking_window(), {
+                    let providers = providers.clone();
+                    let app = app.clone();
+                    async move { providers.check_reports(&app).await.is_ok() }
+                })
+                .await;
+                (app, answer.unwrap_or(false))
+            }
+        }))
+        .await;
+        for (app, ok) in asked.drain(..) {
+            if ok {
+                self.up_since
+                    .entry(app)
+                    .and_modify(|since| {
+                        if since.is_none() {
+                            *since = Some(now);
+                        }
+                    })
+                    .or_insert(Some(now));
+            } else {
+                self.up_since.insert(app, None);
+            }
+        }
     }
 
-    fn covered(&self, _app_id: &str, _now: DateTime<Utc>) -> bool {
-        false
+    fn covered(&self, app_id: &str, now: DateTime<Utc>) -> bool {
+        matches!(self.up_since.get(app_id), Some(Some(up)) if *up + window() <= now)
     }
 
-    async fn check(&mut self, _app_id: &str) -> bool {
-        false
+    async fn check(&mut self, app_id: &str) -> bool {
+        let answer = match &self.providers {
+            Some(providers) => tokio::time::timeout(asking_window(), async move {
+                providers.check_reports(app_id).await.is_ok()
+            })
+            .await
+            .unwrap_or(false),
+            None => false,
+        };
+        answer
     }
+}
+
+fn asking_window() -> std::time::Duration {
+    std::time::Duration::from_secs(10)
 }
 
 /// One pass over the stale running deployments. `healthz_ok` probes the
