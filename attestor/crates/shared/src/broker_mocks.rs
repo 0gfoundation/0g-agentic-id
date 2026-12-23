@@ -382,6 +382,18 @@ impl ProviderDirectory for MockProviders {
         );
         self.issuer(app_id).await.map(drop)
     }
+
+    async fn ready(&self) -> anyhow::Result<Vec<String>> {
+        anyhow::ensure!(
+            !self.down.load(Ordering::SeqCst),
+            "provider discovery unavailable"
+        );
+        let silent = self.no_reports.lock().unwrap();
+        let mut apps: Vec<String> = self.issuers.lock().unwrap().keys().cloned().collect();
+        apps.retain(|app| !silent.contains(app));
+        apps.sort();
+        Ok(apps)
+    }
 }
 
 pub fn account_way(broker: Arc<MockBroker>, providers: Arc<MockProviders>) -> AccountWay {

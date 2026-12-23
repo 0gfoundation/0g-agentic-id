@@ -53,6 +53,9 @@ pub struct Placed {
 pub struct Offer {
     pub app_id: String,
     pub url: String,
+    /// It takes new orders (`"state":"listed"`). The others still run what was
+    /// ordered before.
+    pub listed: bool,
     /// The provider's app signer as the broker resolved it. It only tells
     /// which app to look up for a signer: [`ProviderDirectory`] resolves that
     /// app itself.
@@ -112,7 +115,7 @@ impl BrokerError {
     /// owner has put money in, raised a limit or allowed this attestor again.
     pub fn is_transient(&self) -> bool {
         match self.code.as_str() {
-            "bad_request" => false,
+            "bad_request" | "provider_code_not_approved" => false,
             "verdict"
             | "insufficient_balance"
             | "no_grant"
@@ -123,7 +126,13 @@ impl BrokerError {
             | "image_mismatch"
             | "size_mismatch"
             | "rate_mismatch" => true,
-            _ => matches!(self.status, 408 | 409 | 429) || self.status >= 500,
+            // The broker hands the runtime's refusals on in its words, and the
+            // runtime calls a lock it holds a 400.
+            text => {
+                matches!(self.status, 408 | 409 | 429)
+                    || self.status >= 500
+                    || self.status == 400 && text.to_lowercase().contains("in progress")
+            }
         }
     }
 
@@ -141,6 +150,7 @@ impl BrokerError {
             "no_provider" => "no sandbox provider offers what this agent needs at the moment; try again later".into(),
             "image_mismatch" | "size_mismatch" | "rate_mismatch" => "the sandbox provider changed its offer while the sandbox was created; try again".into(),
             "create_unanswered" => "the sandbox provider did not answer in time; a sandbox that still comes up is deleted; try again in a few minutes".into(),
+            "provider_code_not_approved" => "the provider of this sandbox runs a version that is not approved, so the sandbox cannot be started there; reset the agent to move it to another provider".into(),
             "account_unavailable" => "the 0G account service does not answer at the moment; try again later".into(),
             "bad_request" => format!("the sandbox broker does not accept this request ({})", self.detail),
             _ if self.is_transient() => "the sandbox broker or its provider cannot do this at the moment; try again later".into(),
@@ -237,6 +247,11 @@ pub trait ProviderDirectory: Send + Sync {
     /// provider serves, right now, a statement the relay would hand out. Asks
     /// it every time (`crate::attestor_tls::check_source`).
     async fn check_reports(&self, app_id: &str) -> anyhow::Result<()>;
+
+    /// The listed providers whose containers could report to this attestor
+    /// ([`Self::check_reports`]) within the last minutes. A create names them
+    /// to the broker, which would place the agent where it can never start.
+    async fn ready(&self) -> anyhow::Result<Vec<String>>;
 }
 
 /// The 0G account way of a deployment, shared by api and worker.
@@ -251,6 +266,9 @@ pub struct AccountWay {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
     pub sandbox_id: String,
+    /// The broker that placed it. Another one does not know the sandbox and
+    /// would call it gone.
+    pub broker_app_id: String,
     pub seal_id: SealId,
     pub payer: Address,
     pub provider_app_id: String,
@@ -345,14 +363,21 @@ mod tests {
             "key_not_usable",
             "no_provider",
             "image_mismatch",
+            "Sandbox state change in progress",
         ] {
             assert!(
-                refused(403, &format!(r#"{{"error":"{code}"}}"#)).is_transient(),
+                refused(
+                    if code.contains(' ') { 400 } else { 403 },
+                    &format!(r#"{{"error":"{code}"}}"#)
+                )
+                .is_transient(),
                 "{code}"
             );
         }
         assert!(!refused(400, r#"{"error":"bad_request","field":"regions"}"#).is_transient());
         assert!(!refused(401, r#"{"error":"bad_signature"}"#).is_transient());
+        assert!(!refused(403, r#"{"error":"provider_code_not_approved"}"#).is_transient());
+        assert!(!refused(403, r#"{"error":"a check in progress"}"#).is_transient());
         for status in [408, 409, 429, 500, 502, 503, 504] {
             assert!(refused(status, "").is_transient(), "{status}");
         }
@@ -388,6 +413,7 @@ mod tests {
             "size_mismatch",
             "rate_mismatch",
             "create_unanswered",
+            "provider_code_not_approved",
             "account_unavailable",
             "bad_request",
             "not_found",
@@ -409,6 +435,7 @@ mod tests {
         let repo = in_memory_placements();
         let placement = Placement {
             sandbox_id: "sb-1".into(),
+            broker_app_id: "broker-app".into(),
             seal_id: SealId::from([7; 32]),
             payer: Address::repeat_byte(1),
             provider_app_id: "provider-app".into(),
