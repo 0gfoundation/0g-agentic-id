@@ -357,7 +357,14 @@ async fn main() -> anyhow::Result<()> {
 
     {
         let ctx = ctx.clone();
-        tokio::spawn(async move { jobs::stop_unjudged_sandboxes(&ctx).await });
+        tokio::spawn(async move {
+            let (proxy, port) = (ctx.cfg.sandbox_proxy_addr.clone(), ctx.cfg.agent_serve_port);
+            let healthz_ok = |sandbox: String| {
+                let url = attestor_shared::agent_card::build_healthz_url(&proxy, &sandbox, port);
+                async move { attestor_shared::agent_card::agent_is_healthy(&url).await }
+            };
+            jobs::stop_unjudged_sandboxes(&ctx, healthz_ok).await
+        });
     }
     {
         let ctx = ctx.clone();

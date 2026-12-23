@@ -1648,8 +1648,12 @@ impl ChainClient for ConfigurableChain {
         Ok(self.preflight_balance())
     }
 
-    async fn token_uri(&self, _agent_id: AgentId) -> anyhow::Result<String> {
-        Ok(String::new())
+    async fn token_uri(&self, agent_id: AgentId) -> anyhow::Result<String> {
+        let last = self.last_set_uri.lock().unwrap().clone();
+        Ok(last
+            .filter(|(agent, _)| *agent == agent_id)
+            .map(|(_, uri)| uri)
+            .unwrap_or_default())
     }
 
     async fn intelligent_datas_of(
@@ -2430,8 +2434,13 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         let heartbeats = self.heartbeats.lock().unwrap();
         let mut armed = Vec::new();
         for d in rows.values_mut() {
+            let holds_one = d.sandbox_id.as_deref().is_some_and(|s| !s.is_empty());
+            let has_ticket = boots
+                .get(&d.seal_id)
+                .is_some_and(|b| b.ticket_issued_at.is_some());
             if !matches!(d.container_stage, StageStatus::Submitted { .. })
                 || d.provision_deadline.is_some()
+                || (holds_one && !has_ticket)
             {
                 continue;
             }
@@ -2470,8 +2479,32 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                 seal_id: d.seal_id,
                 sandbox_id: d.sandbox_id.clone().unwrap_or_default(),
                 stage: d.container_stage.state_tag().to_string(),
+                changed_at: d.updated_at,
+                is_boot_on: boots.get(&d.seal_id).is_some_and(|b| b.enabled),
+                has_ticket: boots
+                    .get(&d.seal_id)
+                    .is_some_and(|b| b.ticket_issued_at.is_some()),
             })
             .collect())
+    }
+
+    async fn close_mint(
+        &self,
+        seal_id: SealId,
+        tx_hash: Option<TxHash>,
+        failed: StageStatus,
+    ) -> anyhow::Result<bool> {
+        let mut rows = self.by_seal.lock().unwrap();
+        let Some(d) = rows.get_mut(&seal_id) else {
+            return Ok(false);
+        };
+        let is_theirs = matches!(&d.mint_stage, StageStatus::Submitted { tx_hash: held, .. } if *held == tx_hash);
+        if d.agent_id.is_some() || !is_theirs {
+            return Ok(false);
+        }
+        d.mint_stage = failed;
+        let _ = self.settle_identity(d);
+        Ok(true)
     }
 
     async fn end_start_without_sandbox(

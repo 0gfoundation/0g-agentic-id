@@ -538,6 +538,7 @@ async fn leave_an_old_row(w: &World, prov: &Prov, landed: &std::sync::atomic::At
         Vec::new()
     };
     d.phase = attestor_shared::derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
+    d.updated_at = at;
     w.chain.seed_idata(
         vec![IntelligentData {
             description: "{}".into(),
@@ -595,7 +596,7 @@ async fn history(seed: u64) -> Outcome {
     let had_a_pass = std::sync::atomic::AtomicBool::new(!is_old);
     if is_old {
         leave_an_old_row(&w, &prov, &landed).await;
-        jobs::stop_unjudged_sandboxes(&w.ctx).await;
+        jobs::stop_unjudged_sandboxes(&w.ctx, |_| async { false }).await;
     }
     let unsettled: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
     for step in 0..18 {

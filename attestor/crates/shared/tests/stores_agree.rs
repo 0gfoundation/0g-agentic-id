@@ -274,7 +274,7 @@ async fn snapshot(p: &Pair, repo: &dyn DeploymentRepo) -> BTreeMap<&'static str,
     let unresolved = repo.unresolved_mints(later).await.unwrap();
     m.insert("unresolved mint", unresolved.iter().any(|(s, _)| *s == p.seal).to_string());
     let at_rest = repo.sandboxes_at_rest().await.unwrap();
-    m.insert("at rest", format!("{:?}", at_rest.into_iter().find(|r| r.seal_id == p.seal)));
+    m.insert("at rest", format!("{:?}", at_rest.into_iter().find(|r| r.seal_id == p.seal).map(|r| (r.sandbox_id, r.stage, r.is_boot_on, r.has_ticket))));
     let unpublished = repo.unpublished_cards(later).await.unwrap();
     m.insert("unpublished", unpublished.contains(&p.seal).to_string());
     m
@@ -314,6 +314,7 @@ enum Op {
     TransferReadTwice,
     Arm,
     EndStart,
+    CloseMint,
 }
 
 async fn apply(p: &Pair, repo: &dyn DeploymentRepo, op: Op) -> String {
@@ -537,6 +538,21 @@ async fn apply(p: &Pair, repo: &dyn DeploymentRepo, op: Op) -> String {
             .unwrap()
             .contains(&seal)
             .to_string(),
+        Op::CloseMint => {
+            let tx = B256::repeat_byte(0x5a);
+            let other = repo
+                .close_mint(seal, Some(B256::repeat_byte(1)), failed.clone())
+                .await
+                .unwrap();
+            let without = repo.close_mint(seal, None, failed.clone()).await.unwrap();
+            let sent = StageStatus::Submitted {
+                tx_hash: Some(tx),
+                at: now,
+            };
+            repo.set_mint_stage(seal, sent).await.unwrap();
+            let theirs = repo.close_mint(seal, Some(tx), failed).await.unwrap();
+            format!("{other} {without} {theirs}")
+        }
         Op::EndStart => {
             let deadline = now - Duration::minutes(1);
             let held = repo
@@ -650,6 +666,7 @@ async fn postgres_and_the_mock_agree() {
                             Op::StorageFailed,
                             Op::StorageDone,
                             Op::MintFailed,
+                            Op::CloseMint,
                             Op::AgentId,
                             Op::Running,
                         ] {

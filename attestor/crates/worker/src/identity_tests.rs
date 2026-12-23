@@ -106,6 +106,7 @@ fn left_by_an_earlier_release(e: Earlier) -> World {
         };
         d.sandbox_id = Some(LIVE.into());
         d.container_record = Some(record());
+        d.updated_at = Utc::now() - Duration::days(9);
     }
     if e.has_reported {
         w.repo
@@ -137,6 +138,7 @@ async fn holds_its_boot(w: &World, provisioned: bool) {
         d.mint_stage = mint;
         d.container_stage = container;
         d.provision_deadline = None;
+        d.updated_at = Utc::now() - Duration::days(9);
     };
     let before = row(w).await;
     put(confirmed(), confirmed(), StageStatus::NotStarted);
@@ -385,13 +387,13 @@ async fn a_sandbox_left_running_under_a_failed_row_is_stopped_and_kept() {
             ..Default::default()
         });
         holds_its_boot(&w, true).await;
-        jobs::stop_unjudged_sandboxes(&w.ctx).await;
+        jobs::stop_unjudged_sandboxes(&w.ctx, |_| async { false }).await;
         assert_eq!(provider_calls(&w), (0, 1), "{reason}");
         let d = row(&w).await;
         assert!(d.container_stage.is_failed());
         assert_eq!(d.sandbox_id.as_deref(), Some(LIVE));
         *w.sandbox.sandbox_state.lock().unwrap() = Some("stopped".into());
-        jobs::stop_unjudged_sandboxes(&w.ctx).await;
+        jobs::stop_unjudged_sandboxes(&w.ctx, |_| async { false }).await;
         assert_eq!(provider_calls(&w), (0, 1), "{reason}");
     }
 }
@@ -412,7 +414,7 @@ async fn healthy_stopped_and_starting_rows_are_not_looked_at_by_that_check() {
             ..Default::default()
         });
         holds_its_boot(&w, true).await;
-        jobs::stop_unjudged_sandboxes(&w.ctx).await;
+        jobs::stop_unjudged_sandboxes(&w.ctx, |_| async { false }).await;
         assert_eq!(provider_calls(&w), (0, 0));
         assert_eq!(w.sandbox.get_sandbox_calls.load(Ordering::SeqCst), 0);
     }
@@ -437,7 +439,7 @@ async fn an_owner_who_starts_during_that_check_keeps_the_sandbox() {
             };
         }
     }));
-    jobs::stop_unjudged_sandboxes(&w.ctx).await;
+    jobs::stop_unjudged_sandboxes(&w.ctx, |_| async { false }).await;
     assert_eq!(provider_calls(&w), (0, 0));
 }
 
@@ -450,7 +452,7 @@ async fn a_provider_that_does_not_answer_that_check_is_asked_again() {
     });
     w.sandbox.get_sandbox_fails.store(true, Ordering::SeqCst);
     let ctx = w.ctx.clone();
-    let check = tokio::spawn(async move { jobs::stop_unjudged_sandboxes(&ctx).await });
+    let check = tokio::spawn(async move { jobs::stop_unjudged_sandboxes(&ctx, |_| async { false }).await });
     tokio::time::sleep(std::time::Duration::from_secs(300)).await;
     assert_eq!(provider_calls(&w), (0, 0));
     w.sandbox.get_sandbox_fails.store(false, Ordering::SeqCst);
@@ -474,10 +476,65 @@ async fn a_sellers_sandbox_under_a_running_row_is_stopped() {
             .unwrap()
             .enabled = false;
         *w.sandbox.sandbox_state.lock().unwrap() = state.map(Into::into);
-        jobs::stop_unjudged_sandboxes(&w.ctx).await;
+        jobs::stop_unjudged_sandboxes(&w.ctx, |_| async { false }).await;
         assert_eq!(provider_calls(&w), (0, u64::from(state.is_some())));
         assert_eq!(row(&w).await.container_stage.state_tag(), tag);
     }
+}
+
+#[tokio::test]
+async fn a_slow_container_of_a_failed_row_may_still_report_after_the_upgrade() {
+    let w = left_by_an_earlier_release(Earlier {
+        storage: confirmed(),
+        container: failed("provision timeout"),
+        has_reported: false,
+        ..Default::default()
+    });
+    holds_its_boot(&w, false).await;
+    let changed = |minutes: i64| {
+        let mut rows = w.repo.by_seal.lock().unwrap();
+        rows.get_mut(&seal()).unwrap().updated_at = Utc::now() - Duration::minutes(minutes);
+    };
+    changed(2);
+    let check = jobs::stop_unjudged_sandboxes(&w.ctx, |_| async { false });
+    let soon = std::time::Duration::from_millis(200);
+    tokio::time::timeout(soon, check).await.expect_err("it waits");
+    assert_eq!(provider_calls(&w), (0, 0));
+    let token = container_provisions(&w.repo, seal()).await.unwrap();
+    container_reports_running(&w.repo, seal(), token).await;
+    assert_eq!(row(&w).await.phase, DeploymentPhase::Running);
+    jobs::stop_unjudged_sandboxes(&w.ctx, |_| async { false }).await;
+    assert_eq!(provider_calls(&w), (0, 0));
+}
+
+#[tokio::test]
+async fn an_agent_that_cannot_report_is_only_stopped_when_it_does_not_answer() {
+    for container in [
+        failed("agent unreachable"),
+        StageStatus::Submitted {
+            tx_hash: None,
+            at: Utc::now() - Duration::days(60),
+        },
+    ] {
+        for answers in [true, false] {
+            let w = left_by_an_earlier_release(Earlier {
+                storage: confirmed(),
+                container: container.clone(),
+                ..Default::default()
+            });
+            rows_without_a_record(&w);
+            jobs::stop_unjudged_sandboxes(&w.ctx, |_| async move { answers }).await;
+            days_pass(&w).await;
+            let stops = u64::from(container.is_failed() && !answers);
+            assert_eq!(provider_calls(&w), (0, stops), "{container:?} {answers}");
+            assert_eq!(row(&w).await.sandbox_id.as_deref(), Some(LIVE));
+        }
+    }
+}
+
+fn rows_without_a_record(w: &World) {
+    let mut rows = w.repo.by_seal.lock().unwrap();
+    rows.get_mut(&seal()).unwrap().container_record = None;
 }
 
 #[tokio::test]
@@ -976,6 +1033,51 @@ async fn an_agent_whose_deploy_ended_before_its_card_gets_it_once() {
     assert!(!d.agent_uri.is_empty());
     assert!(d.agent_card.get("url").is_some());
     assert_eq!(w.chain.set_uri_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_card_whose_transaction_went_out_unseen_is_not_sent_again() {
+    let w = left_by_an_earlier_release(Earlier {
+        storage: confirmed(),
+        ..Default::default()
+    });
+    {
+        let mut rows = w.repo.by_seal.lock().unwrap();
+        rows.get_mut(&seal()).unwrap().agent_uri = String::new();
+    }
+    is_older(&w, 11);
+    w.chain.set_uri_fails.store(true, Ordering::SeqCst);
+    for _ in 0..30 {
+        minute(&w).await;
+    }
+    assert_eq!(w.chain.set_uri_calls.load(Ordering::SeqCst), 1);
+    assert!(!row(&w).await.agent_uri.is_empty());
+}
+
+#[tokio::test]
+async fn a_verdict_on_an_old_mint_never_touches_a_newer_one() {
+    let (old, new) = (B256::repeat_byte(0x99), B256::repeat_byte(0xa1));
+    let sent = |tx: B256| StageStatus::Submitted {
+        tx_hash: Some(tx),
+        at: Utc::now() - Duration::minutes(30),
+    };
+    let w = left_by_an_earlier_release(Earlier {
+        storage: confirmed(),
+        mint: sent(new),
+        container: StageStatus::NotStarted,
+        has_id: false,
+        has_reported: false,
+        ..Default::default()
+    });
+    let dropped = failed("dropped");
+    assert!(!w.repo.close_mint(seal(), Some(old), dropped.clone()).await.unwrap());
+    assert!(!w.repo.close_mint(seal(), None, dropped.clone()).await.unwrap());
+    assert!(matches!(
+        row(&w).await.mint_stage,
+        StageStatus::Submitted { .. }
+    ));
+    assert!(w.repo.close_mint(seal(), Some(new), dropped).await.unwrap());
+    assert!(row(&w).await.mint_stage.is_failed());
 }
 
 #[tokio::test(start_paused = true)]

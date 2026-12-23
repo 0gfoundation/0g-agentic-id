@@ -984,38 +984,74 @@ impl DeploymentRepo for PostgresDeploymentRepo {
     ) -> anyhow::Result<Vec<(SealId, Option<TxHash>)>> {
         let rows = sqlx::query(
             "SELECT seal_id,mint_stage FROM deployments
-             WHERE agent_id IS NULL AND mint_stage->>'state' = 'submitted'
-               AND (mint_stage->>'at')::timestamptz < $1
-             ORDER BY (mint_stage->>'at')::timestamptz LIMIT 50",
+             WHERE agent_id IS NULL AND mint_stage->>'state' = 'submitted'",
         )
-        .bind(before)
         .fetch_all(&self.pool)
         .await?;
-        let mut out = Vec::new();
+        let mut open = Vec::new();
         for row in rows {
             let seal: Vec<u8> = row.try_get("seal_id")?;
-            if let Ok(StageStatus::Submitted { tx_hash, .. }) =
-                serde_json::from_value(row.try_get("mint_stage")?)
-            {
-                out.push((B256::from_slice(&seal), tx_hash));
+            match serde_json::from_value(row.try_get("mint_stage")?) {
+                Ok(StageStatus::Submitted { tx_hash, at }) if at < before => {
+                    open.push((at, B256::from_slice(&seal), tx_hash));
+                }
+                _ => {}
             }
         }
-        Ok(out)
+        open.sort();
+        open.truncate(50);
+        Ok(open.into_iter().map(|(_, seal, tx)| (seal, tx)).collect())
+    }
+
+    async fn close_mint(
+        &self,
+        seal_id: SealId,
+        tx_hash: Option<TxHash>,
+        failed: StageStatus,
+    ) -> anyhow::Result<bool> {
+        let mut tx = deployment_tx(&self.pool).await?;
+        let closed = sqlx::query(
+            "UPDATE deployments SET mint_stage=$3,updated_at=now()
+             WHERE seal_id=$1 AND agent_id IS NULL AND mint_stage->>'state'='submitted'
+               AND mint_stage->>'tx_hash' IS NOT DISTINCT FROM $2",
+        )
+        .bind(seal_id.as_slice())
+        .bind(tx_hash.map(|h| format!("{h:#x}")))
+        .bind(serde_json::to_value(&failed)?)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if closed == 0 {
+            return Ok(false);
+        }
+        settle_identity(&mut tx, seal_id.as_slice()).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn unpublished_cards(&self, before: DateTime<Utc>) -> anyhow::Result<Vec<SealId>> {
-        let seals: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT seal_id FROM deployments
+        let rows = sqlx::query(
+            "SELECT seal_id,storage_stage,mint_stage FROM deployments
              WHERE agent_uri = '' AND agent_id IS NOT NULL
                AND container_stage->>'state' = 'confirmed'
-               AND storage_stage->>'state' = 'confirmed' AND (storage_stage->>'at')::timestamptz < $1
-               AND mint_stage->>'state' = 'confirmed' AND (mint_stage->>'at')::timestamptz < $1
-             ORDER BY created_at LIMIT 3",
+               AND storage_stage->>'state' = 'confirmed' AND mint_stage->>'state' = 'confirmed'
+             ORDER BY random()",
         )
-        .bind(before)
         .fetch_all(&self.pool)
         .await?;
-        Ok(seals.iter().map(|s| B256::from_slice(s)).collect())
+        let long_confirmed = |stage: serde_json::Value| {
+            matches!(serde_json::from_value(stage), Ok(StageStatus::Confirmed { at }) if at < before)
+        };
+        let mut due = Vec::new();
+        for row in rows {
+            if long_confirmed(row.try_get("storage_stage")?)
+                && long_confirmed(row.try_get("mint_stage")?)
+            {
+                due.push(B256::from_slice(row.try_get("seal_id")?));
+            }
+        }
+        due.truncate(3);
+        Ok(due)
     }
 
     async fn arm_missing_deadlines(&self, now: DateTime<Utc>) -> anyhow::Result<Vec<SealId>> {
@@ -1029,6 +1065,9 @@ impl DeploymentRepo for PostgresDeploymentRepo {
                      WHEN last_heartbeat IS NOT NULL THEN $4 ELSE provision_timeout_reason END,
                  updated_at = now()
              WHERE container_stage->>'state' = 'submitted' AND provision_deadline IS NULL
+               AND (COALESCE(sandbox_id, '') = ''
+                    OR EXISTS(SELECT 1 FROM container_status_bindings b
+                              WHERE b.seal_id = d.seal_id AND b.ticket_issued_at IS NOT NULL))
              RETURNING seal_id",
         )
         .bind(now)
@@ -1042,7 +1081,8 @@ impl DeploymentRepo for PostgresDeploymentRepo {
 
     async fn sandboxes_at_rest(&self) -> anyhow::Result<Vec<crate::traits::SandboxAtRest>> {
         let rows = sqlx::query(
-            "SELECT d.seal_id, d.sandbox_id, d.container_stage->>'state' AS stage
+            "SELECT d.seal_id, d.sandbox_id, d.container_stage->>'state' AS stage, d.updated_at,
+                    COALESCE(b.enabled, FALSE) AS is_boot_on, b.ticket_issued_at IS NOT NULL AS has_ticket
              FROM deployments d LEFT JOIN container_status_bindings b USING (seal_id)
              WHERE COALESCE(d.sandbox_id, '') <> ''
                AND (d.container_stage->>'state' IN ('failed', 'not_started')
@@ -1057,6 +1097,9 @@ impl DeploymentRepo for PostgresDeploymentRepo {
                     seal_id: B256::from_slice(row.try_get("seal_id")?),
                     sandbox_id: row.try_get("sandbox_id")?,
                     stage: row.try_get("stage")?,
+                    changed_at: row.try_get("updated_at")?,
+                    is_boot_on: row.try_get("is_boot_on")?,
+                    has_ticket: row.try_get("has_ticket")?,
                 })
             })
             .collect()

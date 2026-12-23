@@ -457,6 +457,15 @@ pub trait DeploymentRepo: Send + Sync {
         Ok(Vec::new())
     }
 
+    async fn close_mint(
+        &self,
+        _seal_id: SealId,
+        _tx_hash: Option<TxHash>,
+        _failed: StageStatus,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("closing a mint is not implemented")
+    }
+
     async fn end_start_without_sandbox(
         &self,
         _seal_id: SealId,
@@ -1016,6 +1025,9 @@ pub struct SandboxAtRest {
     pub seal_id: SealId,
     pub sandbox_id: String,
     pub stage: String,
+    pub changed_at: chrono::DateTime<chrono::Utc>,
+    pub is_boot_on: bool,
+    pub has_ticket: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

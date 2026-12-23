@@ -13,7 +13,7 @@ use attestor_shared::{
     oss::OssClient,
     runtime_creates::{PendingRuntimeCreate, RuntimeCreateRepo},
     sandbox::{envelope_names_sandbox, SandboxError, NOT_CURRENT_SANDBOX},
-    traits::{IdentitySettled, SandboxAtRest, RESUME_NOT_STARTED},
+    traits::{IdentitySettled, SandboxAtRest, FIRST_REPORT_SECS, RESUME_NOT_STARTED},
     AbandonedStages, AgentId, AgentSealKeyPair, ChainClient, CloneFromParams, CloneRetryParams, Config,
     CryptoModule, Deployment, DeploymentRepo, EventBus, IDataArtifact, IDataInput, IntelligentData,
     JobCloneAuth, JobId, JobPayload, JobQueue, MintParams, ReapCause, ReapedJob, ReceiptSummary,
@@ -21,7 +21,6 @@ use attestor_shared::{
     TransactionOutcome, WsEvent,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Wall-clock window for the container to complete `/provision` after
@@ -52,6 +51,7 @@ const NEVER_STORED: &str =
 const NOT_IN_STORAGE: &str = "its data is not in storage now and no copy is left; \
      try again later, or create the agent again";
 const NOTHING_TO_MINT: &str = "nothing is left to mint it from; create the agent again";
+const OWNER_FINISHES: &str = "its deploy did not finish, and only its owner's wallet can finish it";
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -680,11 +680,31 @@ async fn resolve_old_mint(ctx: &Ctx, seal_id: SealId, tx_hash: Option<B256>) -> 
     };
     match outcome {
         TransactionOutcome::Pending => Ok(()),
-        TransactionOutcome::Unknown => fail_mint(ctx, seal_id, DROPPED_MINT.to_string()).await,
+        TransactionOutcome::Unknown => {
+            close_mint(ctx, seal_id, tx_hash, DROPPED_MINT.to_string()).await
+        }
         TransactionOutcome::Mined(receipt) => {
             settle_mined_mint(ctx, seal_id, receipt).await.map(|_| ())
         }
     }
+}
+
+async fn close_mint(
+    ctx: &Ctx,
+    seal_id: SealId,
+    tx_hash: Option<B256>,
+    reason: String,
+) -> anyhow::Result<()> {
+    let failed = StageStatus::Failed {
+        at: Utc::now(),
+        reason: reason.clone(),
+    };
+    if ctx.deployments.close_mint(seal_id, tx_hash, failed).await? {
+        ctx.events
+            .publish(WsEvent::MintFailed { seal_id, reason })
+            .await?;
+    }
+    Ok(())
 }
 
 async fn settle_mined_mint(
@@ -709,14 +729,18 @@ async fn settle_mined_mint(
     } else {
         format!("mint tx reverted: {:?}", receipt.tx_hash)
     };
-    fail_mint(ctx, seal_id, reason.clone()).await?;
+    close_mint(ctx, seal_id, Some(receipt.tx_hash), reason.clone()).await?;
     Ok(Some(reason))
 }
 
-pub async fn stop_unjudged_sandboxes(ctx: &Ctx) {
-    let mut left: VecDeque<SandboxAtRest> = loop {
+pub async fn stop_unjudged_sandboxes<H, F>(ctx: &Ctx, healthz_ok: H)
+where
+    H: Fn(String) -> F,
+    F: std::future::Future<Output = bool>,
+{
+    let mut left = loop {
         match ctx.deployments.sandboxes_at_rest().await {
-            Ok(rows) => break rows.into(),
+            Ok(rows) => break rows,
             Err(e) => {
                 tracing::warn!(error = %e, "reading the sandboxes at rest failed; trying again");
                 tokio::time::sleep(AT_REST_RETRY).await;
@@ -724,28 +748,49 @@ pub async fn stop_unjudged_sandboxes(ctx: &Ctx) {
         }
     };
     tracing::info!(count = left.len(), "checking the sandboxes that no pass looks at");
-    while let Some(row) = left.pop_front() {
-        if let Err(e) = judge_at_rest(ctx, &row).await {
-            tracing::warn!(seal_id = ?row.seal_id, sandbox_id = %row.sandbox_id, error = %e, "a sandbox at rest could not be judged; trying again later");
-            left.push_back(row);
+    while !left.is_empty() {
+        let mut again = Vec::new();
+        for row in left {
+            if may_still_report(&row) {
+                again.push(row);
+            } else if let Err(e) = judge_at_rest(ctx, &row, &healthz_ok).await {
+                tracing::warn!(seal_id = ?row.seal_id, sandbox_id = %row.sandbox_id, error = %e, "a sandbox at rest could not be judged; trying again later");
+                again.push(row);
+            }
+        }
+        left = again;
+        if !left.is_empty() {
             tokio::time::sleep(AT_REST_RETRY).await;
         }
     }
 }
 
-async fn judge_at_rest(ctx: &Ctx, row: &SandboxAtRest) -> anyhow::Result<()> {
+fn may_still_report(row: &SandboxAtRest) -> bool {
+    row.is_boot_on && row.changed_at > Utc::now() - ChronoDuration::seconds(FIRST_REPORT_SECS)
+}
+
+async fn judge_at_rest<H, F>(ctx: &Ctx, row: &SandboxAtRest, healthz_ok: &H) -> anyhow::Result<()>
+where
+    H: Fn(String) -> F,
+    F: std::future::Future<Output = bool>,
+{
     let view = provider_view(ctx, row.seal_id, Some(&row.sandbox_id)).await;
     anyhow::ensure!(
         !matches!(view, ProviderView::Unknown),
         "the provider could not be read"
     );
+    let runs = matches!(
+        view,
+        ProviderView::Running | ProviderView::StartPending | ProviderView::StartStuck
+    );
+    if runs && !row.has_ticket && healthz_ok(row.sandbox_id.clone()).await {
+        tracing::info!(seal_id = ?row.seal_id, sandbox_id = %row.sandbox_id, "an agent from before AgentDNA 0.4 still answers; left alone");
+        return Ok(());
+    }
     if !is_still_at_rest(ctx, row).await? {
         return Ok(());
     }
-    if matches!(
-        view,
-        ProviderView::Running | ProviderView::StartPending | ProviderView::StartStuck
-    ) {
+    if runs {
         ctx.sandbox.stop_as_app(row.seal_id, &row.sandbox_id).await?;
         tracing::warn!(seal_id = ?row.seal_id, sandbox_id = %row.sandbox_id, stage = %row.stage, "stopped a sandbox that no pass looks at");
     }
@@ -1149,8 +1194,14 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             let is_resumable = boot
                 .as_ref()
                 .is_some_and(|b| sandbox_id.is_some() && b.holds_current_ticket(sandbox_id.as_deref()));
-            if is_resumable {
-                if let Err(e) = try_complete_identity(ctx, seal_id, Vec::new()).await {
+            if is_resumable && !deployment.as_ref().is_some_and(is_complete) {
+                let is_owner = presented.is_none() && principal.actor == principal.owner;
+                let finished = if is_owner {
+                    try_complete_identity(ctx, seal_id, Vec::new()).await.map(|_| ())
+                } else {
+                    Err(anyhow::anyhow!(OWNER_FINISHES))
+                };
+                if let Err(e) = finished {
                     return Err(say_why(ctx, seal_id, e).await);
                 }
             }
@@ -1936,7 +1987,7 @@ async fn resolve_submitted_mint(
     let receipt = match ctx.chain.transaction_outcome(tx_hash).await? {
         TransactionOutcome::Mined(receipt) => receipt,
         TransactionOutcome::Unknown if sent_at < Utc::now() - MINT_UNRESOLVED_AFTER => {
-            return fail_mint(ctx, seal_id, DROPPED_MINT.to_string()).await;
+            return close_mint(ctx, seal_id, Some(tx_hash), DROPPED_MINT.to_string()).await;
         }
         _ => tokio::time::timeout(RETRY_RECEIPT_WAIT, ctx.chain.wait_receipt(tx_hash))
             .await
@@ -3191,8 +3242,10 @@ async fn run_phase2(
     // setAgentURI on chain — indexer's URIUpdated handler will observe
     // this and broadcast to subscribers, but we also emit immediately
     // so frontends don't wait for the indexer lag.
-    let tx_hash = ctx.chain.set_agent_uri(agent_id, uri.clone()).await?;
-    tracing::info!(?tx_hash, %agent_id, "setAgentURI tx submitted");
+    if ctx.chain.token_uri(agent_id).await.ok().as_deref() != Some(uri.as_str()) {
+        let tx_hash = ctx.chain.set_agent_uri(agent_id, uri.clone()).await?;
+        tracing::info!(?tx_hash, %agent_id, "setAgentURI tx submitted");
+    }
 
     ctx.deployments
         .set_agent_uri_and_card(seal_id, uri.clone(), agent_card)
@@ -11043,6 +11096,51 @@ mod sandbox_grant_tests {
             && c.sandbox_id.as_deref() == Some("sb-worker-1")));
         let d = t.deployments.get(seal).await.unwrap().unwrap();
         assert!(matches!(d.container_stage, StageStatus::Submitted { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_record_cannot_finish_a_deploy() {
+        let (t, owner, holder) = session_fixture().await;
+        let seal = dummy_seal();
+        seed_session_start_state(&t, seal, owner).await;
+        let record = session_record(owner, holder);
+        record_seen(&t, &record).await;
+        set_provider_state(&t, Some("stopped"), Some("stopped"));
+        {
+            let failed = || StageStatus::Failed {
+                at: Utc::now(),
+                reason: "left by an earlier release".into(),
+            };
+            let mut rows = t.deployments.by_seal.lock().unwrap();
+            let d = rows.get_mut(&seal).unwrap();
+            d.agent_id = None;
+            d.storage_stage = failed();
+            d.mint_stage = failed();
+            d.i_data = vec![artifact_with_ciphertext(0x72)];
+            t.deployments
+                .heartbeats
+                .lock()
+                .unwrap()
+                .insert(seal, Utc::now());
+        }
+        let refused = run(
+            &t.ctx,
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: holder_start_envelope(&t, "sb-worker-1"),
+                delegation: None,
+            },
+        )
+        .await
+        .expect_err("only the owner's wallet finishes a deploy");
+        assert!(refused.to_string().contains("only its owner's wallet"));
+        assert_eq!(t.storage.upload_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(t.chain.register_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(t.sandbox.app_start_calls.load(Ordering::SeqCst), 0);
+        let said = t.events.events.lock().unwrap().iter().any(|e| {
+            matches!(e, WsEvent::ContainerWarning { reason, .. } if reason.contains("only its owner's wallet"))
+        });
+        assert!(said);
     }
 
     #[tokio::test]
