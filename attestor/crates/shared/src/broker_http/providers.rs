@@ -914,6 +914,12 @@ mod providers_tests {
     const CHAIN_ID: u64 = 16602;
     const REGISTRY: Address = Address::repeat_byte(0x79);
 
+    fn prov_signer() -> Address {
+        PrivateKeySigner::from_bytes(&B256::repeat_byte(0x55))
+            .unwrap()
+            .address()
+    }
+
     fn movable_clock() -> (Arc<AtomicI64>, NowFn) {
         let time = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
         let now: NowFn = {
@@ -1368,5 +1374,216 @@ mod providers_tests {
         providers.issuer("app-a").await.unwrap();
         assert_eq!(log.resolves.load(Ordering::SeqCst), 2);
         server_a.stop();
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use crate::broker::{Offer, ProviderDirectory};
+    use crate::broker_http::standin::{Handler, Reaction, Standin};
+    use crate::broker_http::tls::{PIN_A, PIN_B};
+    use crate::broker_http::{ListBroker, Providers, ProvidersHooks, ResolvedApp};
+    use crate::identity::NowFn;
+    use alloy::primitives::{Address, B256};
+    use alloy::signers::local::PrivateKeySigner;
+    use futures::future::BoxFuture;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    const CHAIN_ID: u64 = 16602;
+    const REGISTRY: Address = Address::repeat_byte(0x79);
+    const PROV: &str = "prov-app";
+    const CERT_A: &str = include_str!("../../testdata/tls-a.cert.pem");
+    const KEY_A: &str = include_str!("../../testdata/tls-a.key.pem");
+    const CERT_B: &str = include_str!("../../testdata/tls-b.cert.pem");
+    const KEY_B: &str = include_str!("../../testdata/tls-b.key.pem");
+
+    fn prov_signer() -> Address {
+        PrivateKeySigner::from_bytes(&B256::repeat_byte(0x55))
+            .unwrap()
+            .address()
+    }
+
+    fn movable_clock() -> (Arc<AtomicI64>, NowFn) {
+        let time = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
+        let now: NowFn = {
+            let time = time.clone();
+            Arc::new(move || time.load(Ordering::SeqCst))
+        };
+        (time, now)
+    }
+
+    fn info_body(app_id: &str, signer: Address) -> Vec<u8> {
+        let record = crate::broker_http::wire::recorded_call("provider info");
+        record["body"]
+            .as_str()
+            .unwrap()
+            .replace("prov-app", app_id)
+            .replace(
+                "0x0f66762F30c87aF47f0A08c8CC8Cb2D6AA452A66",
+                &format!("{signer:#x}"),
+            )
+            .into_bytes()
+    }
+
+    fn statement_body(key: &PrivateKeySigner, lease: u64) -> Vec<u8> {
+        let now = chrono::Utc::now().timestamp() as u64;
+        crate::mocks::signed_attestor_tls(
+            key,
+            CHAIN_ID,
+            REGISTRY,
+            &[B256::repeat_byte(1)],
+            now,
+            now + lease,
+        )
+    }
+
+    struct RestartSpki(B256);
+
+    #[async_trait::async_trait]
+    impl crate::broker_http::OwnTlsSpki for RestartSpki {
+        async fn spki(&self) -> anyhow::Result<B256> {
+            Ok(self.0)
+        }
+        async fn reread_spki(&self) -> anyhow::Result<B256> {
+            Ok(self.0)
+        }
+    }
+
+    struct RestartFixture {
+        providers: Arc<Providers>,
+        resolves: Arc<AtomicUsize>,
+        pins: Arc<Mutex<&'static str>>,
+        clock: Arc<AtomicI64>,
+    }
+
+    async fn restart_fixture(url: String, lease: i64) -> RestartFixture {
+        let (clock, now) = movable_clock();
+        let resolves = Arc::new(AtomicUsize::new(0));
+        let pins = Arc::new(Mutex::new(PIN_A));
+        let clock_hook = clock.clone();
+        let resolve_logged = resolves.clone();
+        let pins_resolved = pins.clone();
+        let resolve = Arc::new(move |_app_id: String| {
+            let clock = clock_hook.clone();
+            let resolves = resolve_logged.clone();
+            let pin = pins_resolved.clone();
+            Box::pin(async move {
+                resolves.fetch_add(1, Ordering::SeqCst);
+                Ok(ResolvedApp {
+                    signer: prov_signer(),
+                    registered_at: 1_700_000_000,
+                    expires_at: clock.load(Ordering::SeqCst) + lease,
+                    pins: vec![(*pin.lock().unwrap()).to_string()],
+                })
+            }) as BoxFuture<'static, anyhow::Result<ResolvedApp>>
+        });
+        let app_info = Arc::new(|_app_id: String| {
+            Box::pin(async move { Ok((1_700_000_000u64, Address::repeat_byte(0x42))) })
+                as BoxFuture<'static, anyhow::Result<(u64, Address)>>
+        });
+        let hooks = ProvidersHooks {
+            resolve_app: Some(resolve),
+            app_info: Some(app_info),
+            own_spki: Arc::new(RestartSpki(B256::repeat_byte(1))),
+            now,
+        };
+        let broker = Arc::new(ListBroker::new(vec![Offer {
+            app_id: PROV.into(),
+            url,
+            listed: true,
+            signer: Some(prov_signer()),
+        }]));
+        let providers = Arc::new(Providers::new(
+            broker,
+            CHAIN_ID,
+            REGISTRY,
+            hooks,
+            crate::broker_http::ProvidersSettings {
+                check_timeout: Duration::from_millis(800),
+                info_timeout: Duration::from_millis(800),
+                fetch_timeout: Duration::from_millis(800),
+                lookup_cap: Duration::from_secs(5),
+                ..crate::broker_http::ProvidersSettings::default()
+            },
+        ));
+        RestartFixture {
+            providers,
+            resolves,
+            pins,
+            clock,
+        }
+    }
+
+    fn provider_handler(cert_key: B256) -> Handler {
+        let key = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x55)).unwrap();
+        let statement = statement_body(&key, 300);
+        let app = PROV.to_string();
+        let _ = cert_key;
+        Arc::new(move |recorded| {
+            if recorded.path.ends_with("/api/info") {
+                return Reaction::Answer {
+                    status: 200,
+                    body: info_body(&app, key.address()),
+                };
+            }
+            Reaction::Answer {
+                status: 200,
+                body: statement.clone(),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_restarts_with_a_new_key_is_found_again_at_most_one_check_later() {
+        let server_a = Standin::start_tls(provider_handler(B256::ZERO), CERT_A, KEY_A).await;
+        let f = restart_fixture(server_a.url.clone(), 400).await;
+        f.providers.check_reports(PROV).await.unwrap();
+
+        let addr = server_a.addr;
+        server_a.stop();
+        let server_b = Standin::start_tls_at(
+            provider_handler(B256::ZERO),
+            &addr.to_string(),
+            CERT_B,
+            KEY_B,
+        )
+        .await;
+        *f.pins.lock().unwrap() = PIN_B;
+
+        assert!(f.providers.check_reports(PROV).await.is_err());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        f.providers.check_reports(PROV).await.unwrap();
+        assert!(
+            f.resolves.load(Ordering::SeqCst) <= 3,
+            "the first identity's lease still runs; the new key is taken after one failure"
+        );
+
+        *f.pins.lock().unwrap() = PIN_A;
+        f.clock.fetch_add(11, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let requests_before = server_b.count();
+        let started = Instant::now();
+        assert!(f.providers.check_reports(PROV).await.is_err());
+        let requests_during = server_b.count() - requests_before;
+        assert_eq!(requests_during, 0, "no request reached key b");
+        assert!(started.elapsed() < Duration::from_secs(2), "{started:?}");
+        server_b.stop();
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_is_down_costs_one_lookup_every_ten_seconds() {
+        let f = restart_fixture("https://127.0.0.1:1".into(), 4).await;
+        let started = Instant::now();
+        for _ in 0..50 {
+            assert!(f.providers.check_reports(PROV).await.is_err());
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{started:?}");
+        assert_eq!(
+            f.resolves.load(Ordering::SeqCst),
+            1,
+            "fifty calls within a second cost one lookup"
+        );
     }
 }

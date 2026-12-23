@@ -2299,4 +2299,48 @@ mod shared_lookup_tests {
         );
         f.server.stop();
     }
+
+    #[tokio::test]
+    async fn a_failed_call_drops_only_the_identity_it_used_and_not_a_newer_one() {
+        let f = LookupFixture::new(
+            Duration::from_millis(10),
+            alloy::primitives::Address::repeat_byte(0xb0),
+            40,
+            fast_settings(40, Duration::from_secs(5)),
+        )
+        .await;
+        f.auth.identity().await.unwrap();
+        let failed_call_used = f.auth.authenticated().await.unwrap();
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 1);
+        *f.resolved_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb1);
+        *f.info_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb1);
+        f.clock.fetch_add(11, Ordering::SeqCst);
+        let still_old = f.auth.identity().await.unwrap();
+        assert_eq!(
+            still_old.signer,
+            alloy::primitives::Address::repeat_byte(0xb0)
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            f.resolves.load(Ordering::SeqCst),
+            2,
+            "the lease ran low, so a new lookup ran behind the old identity"
+        );
+        f.auth.note_no_answer().await;
+        *f.resolved_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb2);
+        *f.info_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb2);
+        let identity = f.auth.identity().await.unwrap();
+        assert_eq!(
+            identity.signer,
+            alloy::primitives::Address::repeat_byte(0xb1),
+            "the failed call's note ends nothing newer than what it used"
+        );
+        assert_eq!(
+            f.resolves.load(Ordering::SeqCst),
+            2,
+            "no new lookup was needed"
+        );
+        drop(failed_call_used);
+        f.server.stop();
+    }
 }
