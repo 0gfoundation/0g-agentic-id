@@ -1275,3 +1275,319 @@ mod tests {
         assert!(pinned_client(Vec::new()).is_err());
     }
 }
+
+#[cfg(test)]
+mod broker_identity_tests {
+    use super::{
+        BrokerAuthSettings, BrokerAuthenticator, BrokerGate, NowFn, ResolvedPeer, ResolvePeerFn,
+    };
+    use crate::broker::BrokerIdentity;
+    use crate::broker_http::standin::{Reaction, Standin};
+    use alloy::primitives::Address;
+    use futures::future::BoxFuture;
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn movable_clock() -> (Arc<AtomicI64>, NowFn) {
+        let time = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
+        let now: NowFn = {
+            let time = time.clone();
+            Arc::new(move || time.load(Ordering::SeqCst))
+        };
+        (time, now)
+    }
+
+    fn plain_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(500))
+            .build()
+            .unwrap()
+    }
+
+    fn info_body(signer: Address) -> Vec<u8> {
+        serde_json::json!({"app_id": "broker-app", "signer": format!("{signer:#x}")})
+            .to_string()
+            .into_bytes()
+    }
+
+    fn fast_settings(lease: i64) -> BrokerAuthSettings {
+        BrokerAuthSettings {
+            mock_lease_secs: lease,
+            info_timeout: Duration::from_millis(300),
+            refresh_wait: Duration::from_millis(400),
+            ..BrokerAuthSettings::default()
+        }
+    }
+
+    struct Fixture {
+        auth: BrokerAuthenticator,
+        resolves: Arc<AtomicUsize>,
+        resolved_signer: Arc<Mutex<Address>>,
+        resolved_lease: Arc<Mutex<i64>>,
+        info_signer: Arc<Mutex<Address>>,
+        server: Standin,
+        clock: Arc<AtomicI64>,
+    }
+
+    impl Fixture {
+        async fn new(info_signer: Address, resolved_signer: Address, lease: i64) -> Fixture {
+            let (clock, now) = movable_clock();
+            let resolves = Arc::new(AtomicUsize::new(0));
+            let resolved_signer = Arc::new(Mutex::new(resolved_signer));
+            let resolved_lease = Arc::new(Mutex::new(lease));
+            let info_signer = Arc::new(Mutex::new(info_signer));
+            let resolve: ResolvePeerFn = {
+                let resolves = resolves.clone();
+                let resolved_signer = resolved_signer.clone();
+                let resolved_lease = resolved_lease.clone();
+                Arc::new(move |_app_id: String| {
+                    let resolves = resolves.clone();
+                    let signer = *resolved_signer.lock().unwrap();
+                    let lease = *resolved_lease.lock().unwrap();
+                    Box::pin(async move {
+                        resolves.fetch_add(1, Ordering::SeqCst);
+                        Ok(ResolvedPeer {
+                            signer,
+                            client: plain_client(),
+                            expires_at: lease,
+                        })
+                    }) as BoxFuture<'static, anyhow::Result<ResolvedPeer>>
+                })
+            };
+            let handler_info = info_signer.clone();
+            let handler: crate::broker_http::standin::Handler = Arc::new(move |_| {
+                Reaction::Answer {
+                    status: 200,
+                    body: info_body(*handler_info.lock().unwrap()),
+                }
+            });
+            let server = Standin::start(handler).await;
+            let auth = BrokerAuthenticator::new(
+                "broker-app".into(),
+                server.url.clone(),
+                Some(resolve),
+                Arc::new(BrokerGate::new(30, now.clone())),
+                now,
+                fast_settings(lease),
+            );
+            Fixture {
+                auth,
+                resolves,
+                resolved_signer,
+                resolved_lease,
+                info_signer,
+                server,
+                clock,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_info_answer_naming_another_signer_is_refused_and_cached_for_three_seconds() {
+        let f = Fixture::new(Address::repeat_byte(0x99), Address::repeat_byte(0xb0), 240).await;
+        let error = f.auth.identity().await.unwrap_err();
+        assert!(
+            error.to_string().contains("another signer"),
+            "{error:#}"
+        );
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 1);
+        let started = Instant::now();
+        let error = f.auth.identity().await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(150));
+        assert!(error.to_string().contains("another signer"), "{error:#}");
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 1);
+        f.clock.fetch_add(4, Ordering::SeqCst);
+        f.auth.identity().await.unwrap_err();
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn an_expired_lease_reads_the_broker_again() {
+        let (clock, now) = movable_clock();
+        let resolves = Arc::new(AtomicUsize::new(0));
+        let lease = Arc::new(Mutex::new(0i64));
+        let resolve: ResolvePeerFn = {
+            let resolves = resolves.clone();
+            let lease = lease.clone();
+            Arc::new(move |_app_id: String| {
+                let resolves = resolves.clone();
+                let lease = *lease.lock().unwrap();
+                Box::pin(async move {
+                    resolves.fetch_add(1, Ordering::SeqCst);
+                    Ok(ResolvedPeer {
+                        signer: Address::repeat_byte(0xb0),
+                        client: plain_client(),
+                        expires_at: lease,
+                    })
+                }) as BoxFuture<'static, anyhow::Result<ResolvedPeer>>
+            })
+        };
+        let info_signer = Arc::new(Mutex::new(Address::repeat_byte(0xb0)));
+        let handler_info = info_signer.clone();
+        let handler: crate::broker_http::standin::Handler = Arc::new(move |_| Reaction::Answer {
+            status: 200,
+            body: info_body(*handler_info.lock().unwrap()),
+        });
+        let server = Standin::start(handler).await;
+        *lease.lock().unwrap() = clock.load(Ordering::SeqCst) + 40;
+        let auth = BrokerAuthenticator::new(
+            "broker-app".into(),
+            server.url.clone(),
+            Some(resolve),
+            Arc::new(BrokerGate::new(30, now.clone())),
+            now,
+            fast_settings(40),
+        );
+        let first = auth.identity().await.unwrap();
+        assert_eq!(first.signer, Address::repeat_byte(0xb0));
+        clock.fetch_add(36, Ordering::SeqCst);
+        auth.identity().await.unwrap();
+        assert_eq!(resolves.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_transport_failure_drops_the_cached_identity_so_a_new_key_is_found_again() {
+        let mut f = Fixture::new(Address::repeat_byte(0xb0), Address::repeat_byte(0xb0), 240).await;
+        let first = f.auth.identity().await.unwrap();
+        assert_eq!(first.signer, Address::repeat_byte(0xb0));
+        *f.resolved_signer.lock().unwrap() = Address::repeat_byte(0xb1);
+        *f.info_signer.lock().unwrap() = Address::repeat_byte(0xb1);
+        f.auth.note_no_answer().await;
+        let second = f.auth.identity().await.unwrap();
+        assert_eq!(second.signer, Address::repeat_byte(0xb1));
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn twenty_calls_at_once_make_one_resolve() {
+        let f = Fixture::new(Address::repeat_byte(0xb0), Address::repeat_byte(0xb0), 240).await;
+        let auth = Arc::new(f.auth);
+        let mut calls = Vec::new();
+        for _ in 0..20 {
+            let auth = auth.clone();
+            calls.push(tokio::spawn(async move { auth.identity().await }));
+        }
+        for call in calls {
+            assert_eq!(
+                call.await.unwrap().unwrap().signer,
+                Address::repeat_byte(0xb0)
+            );
+        }
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 1);
+        assert_eq!(f.server.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_hanging_peer_ends_at_the_limit_for_callers_and_waiters() {
+        let (clock, now) = movable_clock();
+        let resolve: ResolvePeerFn = Arc::new(|_app_id: String| {
+            Box::pin(async move {
+                Ok(ResolvedPeer {
+                    signer: Address::repeat_byte(0xb0),
+                    client: plain_client(),
+                    expires_at: clock.load(Ordering::SeqCst) + 240,
+                })
+            }) as BoxFuture<'static, anyhow::Result<ResolvedPeer>>
+        });
+        let handler: crate::broker_http::standin::Handler = Arc::new(|_| Reaction::Hang);
+        let server = Standin::start(handler).await;
+        let auth = Arc::new(BrokerAuthenticator::new(
+            "broker-app".into(),
+            server.url.clone(),
+            Some(resolve),
+            Arc::new(BrokerGate::new(30, now.clone())),
+            now,
+            fast_settings(240),
+        ));
+        let started = Instant::now();
+        let mut calls = Vec::new();
+        for _ in 0..2 {
+            let auth = auth.clone();
+            calls.push(tokio::spawn(async move { auth.identity().await }));
+        }
+        for call in calls {
+            assert!(call.await.unwrap().is_err());
+        }
+        assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[tokio::test]
+    async fn after_a_call_without_an_answer_the_next_ones_fail_fast_for_thirty_seconds() {
+        let mut f = Fixture::new(Address::repeat_byte(0xb0), Address::repeat_byte(0xb0), 40).await;
+        f.auth.identity().await.unwrap();
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 1);
+        f.server.stop();
+        f.clock.fetch_add(36, Ordering::SeqCst);
+        let started = Instant::now();
+        let error = f.auth.identity().await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(1500), "{started:?}");
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 2);
+        let started = Instant::now();
+        let error = f.auth.identity().await.unwrap_err();
+        assert!(error.to_string().contains("the sandbox broker does not answer"), "{error:#}");
+        assert!(started.elapsed() < Duration::from_millis(50), "{started:?}");
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 2);
+        f.clock.fetch_add(30, Ordering::SeqCst);
+        let error = f.auth.identity().await.unwrap_err();
+        assert!(
+            !error.to_string().contains("does not answer"),
+            "one call must go out again: {error:#}"
+        );
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 3);
+        let handler: crate::broker_http::standin::Handler = Arc::new(|_| Reaction::Answer {
+            status: 200,
+            body: info_body(Address::repeat_byte(0xb0)),
+        });
+        let addr = f.server.addr;
+        f.server.stop();
+        let server = Standin::start_at(handler, addr).await;
+        f.clock.fetch_add(30, Ordering::SeqCst);
+        assert_eq!(f.auth.identity().await.unwrap().signer, Address::repeat_byte(0xb0));
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn without_a_resolver_the_info_answer_names_the_signer_over_http() {
+        let (clock, now) = movable_clock();
+        let handler: crate::broker_http::standin::Handler = Arc::new(|_| Reaction::Answer {
+            status: 200,
+            body: info_body(Address::repeat_byte(0x77)),
+        });
+        let server = Standin::start(handler).await;
+        let auth = BrokerAuthenticator::new(
+            "broker-app".into(),
+            server.url.clone(),
+            None,
+            Arc::new(BrokerGate::new(30, now.clone())),
+            now,
+            fast_settings(240),
+        );
+        let identity = auth.identity().await.unwrap();
+        assert_eq!(identity.signer, Address::repeat_byte(0x77));
+        assert_eq!(identity.app_id, "broker-app");
+        assert_eq!(identity.base_url, server.url);
+        assert!(identity.expires_at > clock.load(Ordering::SeqCst));
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_broker_that_answers_any_status_is_not_marked_silent() {
+        let mut f = Fixture::new(Address::repeat_byte(0xb0), Address::repeat_byte(0xb0), 40).await;
+        f.auth.identity().await.unwrap();
+        let handler: crate::broker_http::standin::Handler =
+            Arc::new(|_| Reaction::Answer { status: 500, body: b"{}"[..].to_vec() });
+        let addr = f.server.addr;
+        f.server.stop();
+        let server = Standin::start_at(handler, addr).await;
+        f.clock.fetch_add(36, Ordering::SeqCst);
+        let error = f.auth.identity().await.unwrap_err();
+        assert!(!error.to_string().contains("does not answer"), "{error:#}");
+        let started = Instant::now();
+        f.auth.identity().await.unwrap_err();
+        assert!(started.elapsed() > Duration::from_millis(1));
+        server.stop();
+    }
+}
