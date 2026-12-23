@@ -827,6 +827,11 @@ impl Providers {
     }
 
     #[cfg(test)]
+    pub(crate) fn lament_counts(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    #[cfg(test)]
     pub(crate) fn directory_sizes(&self) -> Vec<usize> {
         vec![
             self.inner.states.lock().unwrap().len(),
@@ -2376,5 +2381,153 @@ mod unknown_tests {
     #[allow(unused)]
     fn unused_seal(seal: SealId) -> Option<String> {
         None
+    }
+}
+
+#[cfg(test)]
+mod cause_tests {
+    use crate::broker::{BrokerApi, Offer, ProviderDirectory};
+    use crate::broker_http::standin::{Handler, Reaction, Standin};
+    use crate::broker_http::{ListBroker, Providers, ProvidersHooks, ProvidersSettings};
+    use crate::identity::NowFn;
+    use alloy::primitives::{Address, B256};
+    use alloy::signers::local::PrivateKeySigner;
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const CHAIN_ID: u64 = 16602;
+    const REGISTRY: Address = Address::repeat_byte(0x79);
+    const APP: &str = "cause-app";
+
+    struct CauseSpki(B256);
+
+    #[async_trait::async_trait]
+    impl crate::broker_http::OwnTlsSpki for CauseSpki {
+        async fn spki(&self) -> anyhow::Result<B256> {
+            Ok(self.0)
+        }
+        async fn reread_spki(&self) -> anyhow::Result<B256> {
+            Ok(self.0)
+        }
+    }
+
+    struct CauseFixture {
+        providers: Arc<Providers>,
+        broker: Arc<ListBroker>,
+        server: Standin,
+        good: Arc<AtomicBool>,
+        _clock: Arc<AtomicI64>,
+    }
+
+    async fn cause_fixture() -> CauseFixture {
+        let key = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x55)).unwrap();
+        let good = Arc::new(AtomicBool::new(false));
+        let good_info = good.clone();
+        let info_signer = key.address();
+        let handler: Handler = Arc::new(move |recorded| {
+            if recorded.path.ends_with("/api/attestor-tls") {
+                if !good_info.load(Ordering::SeqCst) {
+                    return Reaction::Answer {
+                        status: 404,
+                        body: b"no statement".to_vec(),
+                    };
+                }
+                let now = chrono::Utc::now().timestamp() as u64;
+                return Reaction::Answer {
+                    status: 200,
+                    body: crate::mocks::signed_attestor_tls(
+                        &key,
+                        CHAIN_ID,
+                        REGISTRY,
+                        &[B256::repeat_byte(1)],
+                        now,
+                        now + 300,
+                    ),
+                };
+            }
+            Reaction::Answer {
+                status: 200,
+                body: format!(
+                    "{{\"app_id\":\"{APP}\",\"provider_address\":\"{:#x}\"}}",
+                    info_signer
+                )
+                .into_bytes(),
+            }
+        });
+        let server = Standin::start(handler).await;
+        let broker = Arc::new(ListBroker::new(vec![Offer {
+            app_id: APP.into(),
+            url: server.url.clone(),
+            listed: true,
+            signer: Some(info_signer),
+        }]));
+        let time = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
+        let now: NowFn = {
+            let time = time.clone();
+            Arc::new(move || time.load(Ordering::SeqCst))
+        };
+        let hooks = ProvidersHooks {
+            resolve_app: None,
+            app_info: None,
+            own_spki: Arc::new(CauseSpki(B256::repeat_byte(1))),
+            now,
+        };
+        let providers = Arc::new(Providers::new(
+            broker.clone(),
+            CHAIN_ID,
+            REGISTRY,
+            hooks,
+            ProvidersSettings {
+                ..ProvidersSettings::default()
+            },
+        ));
+        CauseFixture {
+            providers,
+            broker,
+            server,
+            good,
+            _clock: time,
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_names_the_cause_of_the_missing_list() {
+        let f = cause_fixture().await;
+        f.broker.down.store(true, Ordering::SeqCst);
+        let error = f.providers.ready().await.err().expect("ready fails");
+        assert!(error.to_string().contains("no list"), "{error:#}");
+        f.server.stop();
+    }
+
+    #[tokio::test]
+    async fn check_reports_carries_the_cause() {
+        let f = cause_fixture().await;
+        let error = f
+            .providers
+            .check_reports(APP)
+            .await
+            .err()
+            .expect("the check fails");
+        assert!(
+            error.to_string().contains("attestor-tls answered 404"),
+            "{error:#}"
+        );
+        f.server.stop();
+    }
+
+    #[tokio::test]
+    async fn ten_failures_of_the_same_kind_write_one_warning_then_one_success_line() {
+        let f = cause_fixture().await;
+        for _ in 0..10 {
+            assert!(f.providers.check_reports(APP).await.is_err());
+        }
+        assert_eq!(f.providers.lament_counts().0, 1);
+        f.good.store(true, Ordering::SeqCst);
+        f.providers.check_reports(APP).await.unwrap();
+        let (warnings, successes) = f.providers.lament_counts();
+        assert_eq!(warnings, 1, "one line, not ten");
+        assert_eq!(successes, 1);
+        f.server.stop();
     }
 }
