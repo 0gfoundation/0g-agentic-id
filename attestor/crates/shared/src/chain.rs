@@ -35,6 +35,9 @@ use async_trait::async_trait;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+const RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+const RECEIPT_POLL: std::time::Duration = std::time::Duration::from_secs(10);
+
 sol!(
     #[sol(rpc)]
     #[derive(Debug)]
@@ -546,14 +549,20 @@ where
     }
 
     async fn wait_receipt(&self, tx_hash: TxHash) -> anyhow::Result<ReceiptSummary> {
-        use std::time::Duration;
         let mut last_error = None;
-        for _ in 0..300 {
-            let polled = match self.provider.get_transaction_receipt(tx_hash).await {
-                Ok(receipt) => receipt,
-                Err(e) => {
+        let until = tokio::time::Instant::now() + RECEIPT_WAIT;
+        while tokio::time::Instant::now() < until {
+            let poll = self.provider.get_transaction_receipt(tx_hash);
+            let polled = match tokio::time::timeout(RECEIPT_POLL, poll).await {
+                Ok(Ok(receipt)) => receipt,
+                Ok(Err(e)) => {
                     tracing::warn!(?tx_hash, error = %e, "alloy: receipt poll failed; polling on");
-                    last_error = Some(e);
+                    last_error = Some(e.to_string());
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!(?tx_hash, "alloy: receipt poll had no answer; polling on");
+                    last_error = Some("no answer from the chain".to_string());
                     None
                 }
             };
@@ -588,12 +597,17 @@ where
                     agent_id,
                 });
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         match last_error {
             Some(e) => anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?} (last poll error: {e})"),
             None => anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?}"),
         }
+    }
+
+    async fn transaction_is_known(&self, tx_hash: TxHash) -> anyhow::Result<bool> {
+        let read = self.provider.get_transaction_by_hash(tx_hash);
+        Ok(tokio::time::timeout(RECEIPT_POLL, read).await??.is_some())
     }
 
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>> {

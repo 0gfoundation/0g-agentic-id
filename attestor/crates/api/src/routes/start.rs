@@ -87,7 +87,6 @@ pub async fn handle(
     let principal =
         authorize_runtime_lifecycle(&state, &d, &req.sandbox_envelope, permission, &headers)
             .await?;
-    super::lifecycle_auth::refuse_failed_deploy(&d)?;
     let delegated = principal.actor != principal.owner
         && super::lifecycle_auth::presented_delegation(&headers)?.is_some();
     if action == "start" && delegated {
@@ -643,7 +642,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_agent_whose_deploy_failed_is_409_and_queues_nothing() {
+    async fn a_create_for_a_failed_deploy_is_queued_and_the_job_finishes_the_deploy_first() {
         let s = make_setup();
         s.deployments
             .set_mint_stage(
@@ -655,16 +654,18 @@ mod tests {
             )
             .await
             .unwrap();
-        let err = handle(
+        let (status, _) = handle(
             axum::extract::State(s.state.clone()),
             HeaderMap::new(),
             Json(signed_req(s.seal_id, &OWNER_PRIV, "create")),
         )
         .await
-        .err()
-        .expect("refused");
-        assert_eq!((err.status, err.code), (StatusCode::CONFLICT, "identity_failed"));
-        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(matches!(
+            s.jobs.submitted.lock().unwrap().as_slice(),
+            [JobPayload::SandboxRecreate { .. }]
+        ));
     }
 
     #[tokio::test]

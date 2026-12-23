@@ -34,6 +34,7 @@ pub struct OperatorCheckpointSuperseded {
 }
 
 pub const FIRST_REPORT_SECS: i64 = 30 * 60;
+pub const PROVISION_SECS: i64 = 5 * 60;
 
 #[derive(Debug, thiserror::Error)]
 #[error("its deploy did not finish; retry the deploy first")]
@@ -48,6 +49,11 @@ pub trait ChainClient: Send + Sync {
     async fn wait_receipt(&self, tx_hash: TxHash) -> anyhow::Result<ReceiptSummary>;
 
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>>;
+
+    async fn transaction_is_known(&self, _tx_hash: TxHash) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+
     async fn owner_of(&self, agent_id: AgentId) -> anyhow::Result<Address>;
     async fn operator_checkpoint(
         &self,
@@ -417,7 +423,14 @@ pub trait DeploymentRepo: Send + Sync {
         Ok(Vec::new())
     }
 
-    async fn retire_failed_identities(&self) -> anyhow::Result<Vec<SealId>> {
+    async fn settle_identities(&self) -> anyhow::Result<Vec<(SealId, IdentitySettled)>> {
+        Ok(Vec::new())
+    }
+
+    async fn unresolved_mints(
+        &self,
+        _before: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<(SealId, Option<TxHash>)>> {
         Ok(Vec::new())
     }
 
@@ -888,21 +901,10 @@ pub trait DeploymentRepo: Send + Sync {
         boot: Option<SettingsBoot>,
     ) -> anyhow::Result<Option<i32>>;
 
-    /// Settle the stages an abandoned job (`ReapCause::Abandoned`) left in
-    /// flight, in one transaction:
-    ///   - storage `Submitted` → `Failed`, so `/retry` re-uploads;
-    ///   - with `starts_identity` (`JobPayload::starts_identity`), storage
-    ///     and mint `NotStarted` → `Failed`: nothing else starts them;
-    ///   - container `Submitted` without a provision deadline gets
-    ///     `container_deadline`, under the same condition as
-    ///     `set_provision_deadline`, leaving the outcome to the
-    ///     provision-timeout sweep (the container may still provision).
-    /// Mint `Submitted` is left alone: its transaction may have landed, and
-    /// `/retry` reconciles it by receipt. Every other stage is untouched.
     async fn resolve_abandoned_stages(
         &self,
         seal_id: SealId,
-        starts_identity: bool,
+        completes_identity: bool,
         reason: String,
         now: chrono::DateTime<chrono::Utc>,
         container_deadline: chrono::DateTime<chrono::Utc>,
@@ -974,6 +976,13 @@ pub struct ExpiredProvision {
     pub timeout_reason: Option<String>,
     pub start_seen_at: Option<chrono::DateTime<chrono::Utc>>,
     pub deadline: chrono::DateTime<chrono::Utc>,
+    pub provisioned: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentitySettled {
+    Proven,
+    Retired,
 }
 
 // ── Idempotency ─────────────────────────────────────────────────────────

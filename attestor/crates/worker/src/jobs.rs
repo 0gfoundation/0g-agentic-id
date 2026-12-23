@@ -13,7 +13,8 @@ use attestor_shared::{
     oss::OssClient,
     runtime_creates::{PendingRuntimeCreate, RuntimeCreateRepo},
     sandbox::{envelope_names_sandbox, SandboxError, NOT_CURRENT_SANDBOX},
-    AgentId, AgentSealKeyPair, ChainClient, CloneFromParams, CloneRetryParams, Config,
+    traits::IdentitySettled,
+    AbandonedStages, AgentId, AgentSealKeyPair, ChainClient, CloneFromParams, CloneRetryParams, Config,
     CryptoModule, Deployment, DeploymentRepo, EventBus, IDataArtifact, IDataInput, IntelligentData,
     JobCloneAuth, JobId, JobPayload, JobQueue, MintParams, ReapCause, ReapedJob, SandboxClient,
     SandboxEnvelope, SealId, StageStatus, StorageClient, StorageRoot, WsEvent,
@@ -39,6 +40,12 @@ pub(crate) const AWAIT_CREDENTIALS: std::time::Duration = std::time::Duration::f
 /// runs one job at a time, so a set that never comes holds every other
 /// job for no longer than the mint plus this.
 pub(crate) const AFTER_MINT_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+const MINT_UNRESOLVED_AFTER: ChronoDuration = ChronoDuration::minutes(10);
+const RETRY_RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+const DROPPED_MINT: &str = "the chain dropped its mint transaction; retry the deploy";
+const NEVER_STORED: &str =
+    "its data was never stored and no copy is left; create the agent again";
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -589,11 +596,72 @@ async fn cleanup_unbound_runtime(ctx: &Ctx, seal: SealId, sandbox: &str) -> anyh
 }
 
 pub async fn reap_operator_teardowns(ctx: &Ctx) -> anyhow::Result<usize> {
-    for seal in ctx.deployments.retire_failed_identities().await? {
-        tracing::warn!(?seal, "a failed deploy still held a sandbox; queued for the reaper");
-    }
+    settle_identities(ctx).await;
     let pending = ctx.deployments.pending_operator_teardowns().await?;
     reap(ctx, pending).await
+}
+
+async fn settle_identities(ctx: &Ctx) {
+    match ctx.deployments.settle_identities().await {
+        Ok(settled) => {
+            for (seal_id, how) in settled {
+                match how {
+                    IdentitySettled::Proven => {
+                        tracing::info!(?seal_id, "identity stages corrected by what the row proves")
+                    }
+                    IdentitySettled::Retired => tracing::warn!(
+                        ?seal_id,
+                        "a failed deploy still held a sandbox that never ran; queued for deletion"
+                    ),
+                }
+                if let Err(e) = publish_row_state(ctx, seal_id).await {
+                    tracing::warn!(?seal_id, error = %e, "publish of a settled identity failed");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "settling identities failed"),
+    }
+    match ctx
+        .deployments
+        .unresolved_mints(Utc::now() - MINT_UNRESOLVED_AFTER)
+        .await
+    {
+        Ok(unresolved) => {
+            for (seal_id, tx_hash) in unresolved {
+                if let Err(e) = resolve_old_mint(ctx, seal_id, tx_hash).await {
+                    tracing::warn!(?seal_id, error = %e, "an unresolved mint could not be looked up");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "reading unresolved mints failed"),
+    }
+}
+
+async fn resolve_old_mint(ctx: &Ctx, seal_id: SealId, tx_hash: Option<B256>) -> anyhow::Result<()> {
+    if let Some(agent_id) = ctx.chain.get_agent_id_by_seal_id(seal_id).await? {
+        return record_minted(ctx, seal_id, agent_id).await;
+    }
+    if let Some(tx_hash) = tx_hash {
+        if ctx.chain.transaction_is_known(tx_hash).await? {
+            return Ok(());
+        }
+    }
+    fail_mint(ctx, seal_id, DROPPED_MINT.to_string()).await
+}
+
+async fn fail_mint(ctx: &Ctx, seal_id: SealId, reason: String) -> anyhow::Result<()> {
+    ctx.deployments
+        .set_mint_stage(
+            seal_id,
+            StageStatus::Failed {
+                at: Utc::now(),
+                reason: reason.clone(),
+            },
+        )
+        .await?;
+    ctx.events
+        .publish(WsEvent::MintFailed { seal_id, reason })
+        .await
 }
 
 async fn reap_teardowns_of(ctx: &Ctx, seal_id: SealId) {
@@ -629,7 +697,8 @@ async fn reap(ctx: &Ctx, pending: Vec<(SealId, String)>) -> anyhow::Result<usize
                 removed += 1;
             }
             Err(e) => {
-                tracing::warn!(?seal, %sandbox, error = %e, "operator cleanup deferred; will retry")
+                let stopped = ctx.sandbox.stop_as_app(seal, &sandbox).await;
+                tracing::warn!(?seal, %sandbox, error = %e, stopped = stopped.is_ok(), "operator cleanup deferred; will retry")
             }
         }
     }
@@ -778,7 +847,72 @@ fn classify_resume_failure(e: &anyhow::Error, view: &ProviderView) -> ResumeFail
     ResumeFailure { hint, transient }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{job}; its open stages could not be settled: {settle}")]
+struct Unsettled {
+    job: String,
+    settle: String,
+}
+
+pub fn is_unsettled(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| cause.is::<Unsettled>())
+}
+
+struct BestEffortEvents(Arc<dyn EventBus>);
+
+#[async_trait::async_trait]
+impl EventBus for BestEffortEvents {
+    async fn publish(&self, event: WsEvent) -> anyhow::Result<()> {
+        if let Err(e) = self.0.publish(event).await {
+            tracing::warn!(error = %e, "an event was not published");
+        }
+        Ok(())
+    }
+    async fn subscribe(
+        &self,
+        seal_id: SealId,
+    ) -> anyhow::Result<attestor_shared::traits::EventSubscription> {
+        self.0.subscribe(seal_id).await
+    }
+}
+
 pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
+    let ctx = &Ctx {
+        events: Arc::new(BestEffortEvents(ctx.events.clone())),
+        ..ctx.clone()
+    };
+    let seal_id = payload.seal_id();
+    let begins_identity = matches!(
+        payload,
+        JobPayload::Deploy { .. } | JobPayload::Clone { .. }
+    );
+    let done = run_job(ctx, payload).await;
+    match done {
+        Err(e) if begins_identity => Err(settled_failure(ctx, seal_id, e).await),
+        done => done,
+    }
+}
+
+async fn settled_failure(ctx: &Ctx, seal_id: SealId, e: anyhow::Error) -> anyhow::Error {
+    match settle_open_stages(
+        ctx.deployments.as_ref(),
+        ctx.events.as_ref(),
+        seal_id,
+        true,
+        format!("{e:#}"),
+    )
+    .await
+    {
+        Ok(_) => e,
+        Err(settle) => Unsettled {
+            job: format!("{e:#}"),
+            settle: format!("{settle:#}"),
+        }
+        .into(),
+    }
+}
+
+async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
     match payload {
         JobPayload::Deploy {
             seal_id,
@@ -1448,16 +1582,23 @@ async fn handle_sandbox_teardown(
         sandbox_id = %sb,
         "ownership transfer: tearing down prior owner's sandbox"
     );
-    if let Err(e) = ctx.sandbox.admin_delete(&sb).await {
-        tracing::warn!(
-            ?seal_id,
-            sandbox_id = %sb,
-            error = %e,
-            "teardown: admin_delete failed; queued for the reaper"
-        );
-        ctx.deployments
-            .enqueue_operator_teardown(seal_id, &sb)
-            .await?;
+    match ctx.sandbox.admin_delete(&sb).await {
+        Ok(()) => {
+            ctx.deployments
+                .complete_operator_teardown(seal_id, &sb)
+                .await?
+        }
+        Err(e) => {
+            tracing::warn!(
+                ?seal_id,
+                sandbox_id = %sb,
+                error = %e,
+                "teardown: admin_delete failed; queued for the reaper"
+            );
+            ctx.deployments
+                .enqueue_operator_teardown(seal_id, &sb)
+                .await?;
+        }
     }
     // Reset the container track so the deployment shows Ready (provisioned on
     // chain + storage, no running container), NOT Stopped (implies resumable —
@@ -1484,180 +1625,166 @@ async fn handle_sandbox_teardown(
     Ok(())
 }
 
-/// Soft-retry: reconciles a submitted mint, then walks the deployment row
-/// and re-runs any track whose current `StageStatus` is `Failed`. The container
-/// track is *not* touched here — sandbox creation requires a freshly-signed envelope
-/// which lives in `/start`'s flow. Phase 2 also runs idempotently if
-/// it hadn't completed yet.
+fn is_complete(d: &Deployment) -> bool {
+    matches!(d.storage_stage, StageStatus::Confirmed { .. })
+        && matches!(d.mint_stage, StageStatus::Confirmed { .. })
+}
+
+async fn load(ctx: &Ctx, seal_id: SealId) -> anyhow::Result<Deployment> {
+    ctx.deployments
+        .get(seal_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the deployment vanished"))
+}
+
+async fn record_minted(ctx: &Ctx, seal_id: SealId, agent_id: AgentId) -> anyhow::Result<()> {
+    ctx.deployments.set_agent_id(seal_id, agent_id).await?;
+    ctx.events
+        .publish(WsEvent::MintConfirmed { seal_id, agent_id })
+        .await
+}
+
+async fn complete_identity(
+    ctx: &Ctx,
+    seal_id: SealId,
+    carried: Vec<IDataArtifact>,
+) -> anyhow::Result<Deployment> {
+    match try_complete_identity(ctx, seal_id, carried).await {
+        Ok(d) => Ok(d),
+        Err(e) => Err(settled_failure(ctx, seal_id, e).await),
+    }
+}
+
+async fn try_complete_identity(
+    ctx: &Ctx,
+    seal_id: SealId,
+    carried: Vec<IDataArtifact>,
+) -> anyhow::Result<Deployment> {
+    let mut d = load(ctx, seal_id).await?;
+    if is_complete(&d) {
+        return Ok(d);
+    }
+    if let StageStatus::Submitted { tx_hash, .. } = d.mint_stage {
+        resolve_submitted_mint(ctx, seal_id, tx_hash).await?;
+        d = load(ctx, seal_id).await?;
+    }
+    let is_minted = |d: &Deployment| matches!(d.mint_stage, StageStatus::Confirmed { .. });
+    if !is_minted(&d) {
+        if let Some(agent_id) = ctx.chain.get_agent_id_by_seal_id(seal_id).await? {
+            tracing::info!(?seal_id, %agent_id, "resume: the mint is on chain already, recording it");
+            record_minted(ctx, seal_id, agent_id).await?;
+            d = load(ctx, seal_id).await?;
+        }
+    }
+    if let (Some(recipe), false) = (d.clone_params.clone(), is_minted(&d)) {
+        tracing::info!(?seal_id, "resume(clone): running the clone again from its recipe");
+        handle_clone(
+            ctx,
+            seal_id,
+            recipe.source_seal_id,
+            d.owner,
+            recipe.name,
+            recipe.description,
+            recipe.image,
+            recipe.authorization.with_owner_signer(recipe.owner_signer),
+        )
+        .await?;
+        return load(ctx, seal_id).await;
+    }
+    let artifacts = if d.i_data.is_empty() {
+        carried
+    } else {
+        d.i_data.clone()
+    };
+    if !matches!(d.storage_stage, StageStatus::Confirmed { .. }) {
+        if artifacts.iter().all(|a| a.ciphertext.is_empty()) {
+            let failed = StageStatus::Failed {
+                at: Utc::now(),
+                reason: NEVER_STORED.to_string(),
+            };
+            ctx.deployments.set_storage_stage(seal_id, failed).await?;
+            anyhow::bail!(NEVER_STORED);
+        }
+        tracing::info!(?seal_id, "resume: storing its data again");
+        run_storage_track(ctx, seal_id, &artifacts).await?;
+    }
+    if !is_minted(&d) {
+        if artifacts.is_empty() {
+            fail_mint(ctx, seal_id, NEVER_STORED.to_string()).await?;
+            anyhow::bail!(NEVER_STORED);
+        }
+        tracing::info!(?seal_id, "resume: minting it again");
+        let mint_params = MintParams {
+            to: d.owner,
+            agent_uri: String::new(),
+            metadata: Vec::new(),
+            intelligent_datas: artifacts
+                .iter()
+                .map(|a| IntelligentData {
+                    description: a.description.clone(),
+                    data_hash: a.data_hash,
+                })
+                .collect(),
+            sealed_keys: artifacts.iter().map(|a| a.sealed_key.clone()).collect(),
+            agent_seal: d.agent_seal_addr,
+            seal_id,
+        };
+        run_mint_track(ctx, seal_id, mint_params).await?;
+    }
+    load(ctx, seal_id).await
+}
+
+async fn resolve_submitted_mint(
+    ctx: &Ctx,
+    seal_id: SealId,
+    tx_hash: Option<B256>,
+) -> anyhow::Result<()> {
+    if let Some(agent_id) = ctx.chain.get_agent_id_by_seal_id(seal_id).await? {
+        return record_minted(ctx, seal_id, agent_id).await;
+    }
+    let Some(tx_hash) = tx_hash else {
+        anyhow::bail!(
+            "resume: mint Submitted without a transaction hash and no on-chain agent; \
+             retaining Submitted, reconcile before retrying"
+        );
+    };
+    if !ctx.chain.transaction_is_known(tx_hash).await? {
+        return fail_mint(ctx, seal_id, DROPPED_MINT.to_string()).await;
+    }
+    let receipt = finish_submitted_mint(ctx, seal_id, tx_hash);
+    match tokio::time::timeout(RETRY_RECEIPT_WAIT, receipt).await {
+        Ok(done) => done,
+        Err(_) => anyhow::bail!(
+            "mint receipt for submitted transaction {tx_hash:?} unavailable after a minute; \
+             retaining Submitted, retry later"
+        ),
+    }
+}
+
 async fn handle_resume_deploy(
     ctx: &Ctx,
     seal_id: SealId,
-    // Pre-mint resume context carried by the job (from `/retry`). Empty once
-    // minted — post-mint the authoritative iData is read from chain, so these
-    // aren't needed. Not read from the deployment row: that snapshot is only a
-    // transient pre-mint holder and is blanked after phase 2.
     artifacts: Vec<IDataArtifact>,
     sandbox_envelope: Option<SandboxEnvelope>,
 ) -> anyhow::Result<()> {
-    let mut d = ctx
-        .deployments
-        .get(seal_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("resume: deployment vanished"))?;
-    // Reconcile a known submitted mint before either deploy or clone
-    // retry dispatch. A receipt transport failure never authorizes another
-    // registerWithSeal/cloneFrom, even if the indexer already filled agent_id.
-    if let StageStatus::Submitted { tx_hash, .. } = &d.mint_stage {
-        if let Some(agent_id) = ctx.chain.get_agent_id_by_seal_id(seal_id).await? {
-            ctx.deployments.set_agent_id(seal_id, agent_id).await?;
-            ctx.deployments
-                .set_mint_stage(seal_id, StageStatus::Confirmed { at: Utc::now() })
-                .await?;
-            ctx.events
-                .publish(WsEvent::MintConfirmed { seal_id, agent_id })
-                .await?;
-        } else {
-            let Some(tx_hash) = tx_hash else {
-                anyhow::bail!(
-                    "resume: mint Submitted without a transaction hash and no on-chain agent; \
-                     retaining Submitted, reconcile before retrying"
-                );
-            };
-            finish_submitted_mint(ctx, seal_id, *tx_hash).await?;
-        }
-        d = ctx.deployments.get(seal_id).await?.ok_or_else(|| {
-            anyhow::anyhow!("resume: deployment vanished after mint reconciliation")
-        })?;
-    }
-
-    // ── Clone rows: re-drive the original clone, not the deploy tracks ──
-    // A clone persists NO artifacts (the re-seal output would go stale the
-    // moment the source evolves — the #27 lesson), so the deploy-shaped
-    // resume below would re-submit an EMPTY mint (ERC7857EmptyData, #147).
-    // Instead the row carries the clone's static recipe; recompute the
-    // perishable materials from live chain state by re-running handle_clone.
-    if let Some(cp) = d.clone_params.clone() {
-        if d.agent_id.is_none() && !matches!(d.mint_stage, StageStatus::Confirmed { .. }) {
-            // Receipt-loss guard first (mirrors the mint track): if the
-            // original mint actually landed, record it instead of re-minting
-            // (handle_clone has no such check and would revert SealIdTaken).
-            if let Some(agent_id) = ctx.chain.get_agent_id_by_seal_id(seal_id).await? {
-                tracing::info!(?seal_id, %agent_id, "resume(clone): mint already on chain, recording");
-                ctx.deployments.set_agent_id(seal_id, agent_id).await?;
-                let now = Utc::now();
-                ctx.deployments
-                    .set_mint_stage(seal_id, StageStatus::Confirmed { at: now })
-                    .await?;
-                ctx.events
-                    .publish(WsEvent::MintConfirmed { seal_id, agent_id })
-                    .await?;
-                run_phase2(ctx, seal_id, &cp.name, &cp.description, cp.image.as_deref()).await?;
-                return Ok(());
-            }
-            tracing::info!(
-                ?seal_id,
-                "resume(clone): re-running handle_clone from the persisted recipe"
-            );
-            return handle_clone(
+    let before = load(ctx, seal_id).await?;
+    let finishes_clone = before.clone_params.is_some()
+        && (before.agent_uri.is_empty()
+            || !matches!(before.mint_stage, StageStatus::Confirmed { .. }));
+    let d = complete_identity(ctx, seal_id, artifacts).await?;
+    if finishes_clone {
+        if let (Some(recipe), true) = (&d.clone_params, d.agent_uri.is_empty()) {
+            run_phase2(
                 ctx,
                 seal_id,
-                cp.source_seal_id,
-                d.owner,
-                cp.name,
-                cp.description,
-                cp.image,
-                cp.authorization.with_owner_signer(cp.owner_signer),
+                &recipe.name,
+                &recipe.description,
+                recipe.image.as_deref(),
             )
-            .await;
+            .await?;
         }
-        // A clone identity finalizes before its owner creates a runtime,
-        // so no sandbox/envelope is required to finish its pending card.
-        if d.agent_id.is_some()
-            && matches!(d.mint_stage, StageStatus::Confirmed { .. })
-            && d.agent_uri.is_empty()
-        {
-            run_phase2(ctx, seal_id, &cp.name, &cp.description, cp.image.as_deref()).await?;
-            return Ok(());
-        }
-        // An existing card is already finalized. Continue through the
-        // normal BringOnline path when an envelope accompanies the retry.
+        return Ok(());
     }
-
-    // ── Storage track retry ──
-    if matches!(d.storage_stage, StageStatus::Failed { .. }) {
-        tracing::info!(?seal_id, "resume: re-running storage track");
-        // run_storage_track skips entries whose ciphertext was cleared
-        // (confirmed earlier) and re-uploads only what's still pending.
-        run_storage_track(ctx, seal_id, &artifacts).await?;
-    }
-
-    // ── Mint track retry ──
-    if matches!(d.mint_stage, StageStatus::Failed { .. }) {
-        tracing::info!(?seal_id, "resume: re-running mint track");
-        // First, check chain — maybe the original mint actually landed
-        // and we just lost the receipt. If so, treat as Confirmed.
-        let already_minted = ctx.chain.get_agent_id_by_seal_id(seal_id).await?;
-        if let Some(agent_id) = already_minted {
-            tracing::info!(?seal_id, %agent_id, "resume: mint already on chain, recording");
-            ctx.deployments.set_agent_id(seal_id, agent_id).await?;
-            let now = Utc::now();
-            ctx.deployments
-                .set_mint_stage(seal_id, StageStatus::Confirmed { at: now })
-                .await?;
-            ctx.events
-                .publish(WsEvent::MintConfirmed { seal_id, agent_id })
-                .await?;
-        } else {
-            // Mint never made it on chain. Resubmit using the artifacts
-            // carried by the job — same dataHashes / sealedKeys / agentSeal.
-            // Known-dead interception: with nothing to mint, the tx would
-            // revert ERC7857EmptyData on chain — fail HERE with the real
-            // cause instead of burning gas on a guaranteed revert. (Reached
-            // by pre-#147 clone rows, whose recipe was never persisted.)
-            if artifacts.is_empty() {
-                let now = Utc::now();
-                let reason = "resume: no persisted mint artifacts — unrecoverable \
-                              (clone row from before the retry recipe was stored? \
-                              re-run the clone itself)"
-                    .to_string();
-                ctx.deployments
-                    .set_mint_stage(
-                        seal_id,
-                        StageStatus::Failed {
-                            at: now,
-                            reason: reason.clone(),
-                        },
-                    )
-                    .await?;
-                ctx.events
-                    .publish(WsEvent::MintFailed {
-                        seal_id,
-                        reason: reason.clone(),
-                    })
-                    .await?;
-                anyhow::bail!(reason);
-            }
-            let mint_params = MintParams {
-                to: d.owner,
-                agent_uri: String::new(),
-                metadata: Vec::new(),
-                intelligent_datas: artifacts
-                    .iter()
-                    .map(|a| IntelligentData {
-                        description: a.description.clone(),
-                        data_hash: a.data_hash,
-                    })
-                    .collect(),
-                sealed_keys: artifacts.iter().map(|a| a.sealed_key.clone()).collect(),
-                agent_seal: d.agent_seal_addr,
-                seal_id,
-            };
-            run_mint_track(ctx, seal_id, mint_params).await?;
-        }
-    }
-
-    // Re-load deployment after potential storage/mint retries above.
-    let d = ctx.deployments.get(seal_id).await?.expect("just had it");
 
     // ── Container escalation → SandboxRecreate. Fires when there's no
     //    serving container AND no existing sandbox to drive phase 2 with:
@@ -1683,11 +1810,11 @@ async fn handle_resume_deploy(
     //    handle_sandbox_recreate treats a None old_sandbox_id as a fresh
     //    spawn and skips orphan cleanup.
     //    Without the envelope we can't (Daytona auth), so log + return.
-    let needs_fresh_sandbox = matches!(
-        d.container_stage,
-        StageStatus::Failed { .. } | StageStatus::Stopped { .. }
-    ) || (matches!(d.container_stage, StageStatus::NotStarted)
-        && d.sandbox_id.is_none());
+    let needs_fresh_sandbox = match d.container_stage {
+        StageStatus::Failed { .. } | StageStatus::Stopped { .. } => true,
+        StageStatus::NotStarted | StageStatus::Submitted { .. } => d.sandbox_id.is_none(),
+        StageStatus::Confirmed { .. } => false,
+    };
     if needs_fresh_sandbox {
         if let Some(env) = sandbox_envelope {
             tracing::info!(
@@ -1775,14 +1902,10 @@ async fn handle_sandbox_recreate(
 ) -> anyhow::Result<()> {
     // Capture the old sandbox_id BEFORE we overwrite — needed for
     // best-effort orphan cleanup at the end of this handler.
-    let deployment = ctx.deployments.get(seal_id).await?;
-    let old_sandbox_id = deployment.as_ref().and_then(|d| d.sandbox_id.clone());
-    let permission = create_permission(
-        deployment
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("unknown runtime deployment"))?,
-    );
+    let permission = create_permission(&load(ctx, seal_id).await?);
     let principal = authorize_job(ctx, seal_id, &envelope, permission).await?;
+    let deployment = complete_identity(ctx, seal_id, Vec::new()).await?;
+    let old_sandbox_id = deployment.sandbox_id.clone();
     if let Some(boot) = ctx.deployments.boot_authorization(seal_id).await? {
         if boot.enabled
             && boot.sandbox_id.is_none()
@@ -1850,11 +1973,9 @@ async fn handle_sandbox_recreate(
         .publish(WsEvent::ContainerStarting { seal_id })
         .await?;
     // Fence the previous boot before granting this revision its fresh attempt.
-    if let Some(d) = &deployment {
-        ctx.deployments
-            .retry_settings(seal_id, d.settings_version)
-            .await?;
-    }
+    ctx.deployments
+        .retry_settings(seal_id, deployment.settings_version)
+        .await?;
     let resp = match ctx
         .sandbox
         .create(seal_id, &envelope, Some(&boot_ticket))
@@ -1961,59 +2082,15 @@ async fn handle_sandbox_recreate(
         }
         return Err(e.context("persist new sandbox ID"));
     }
-    let persisted_new = true;
-
-    // Best-effort orphan cleanup. Only fires when:
-    //   - we actually had a previous sandbox_id (Some)
-    //   - it differs from the new id (defensive: don't kill the new one)
-    //   - the new id was successfully persisted (don't strand the deployment)
-    // Failures are logged, not propagated — admin_delete is a luxury;
-    // sandbox runtime GC eventually reclaims either way.
-    if persisted_new {
-        if let Some(old) = old_sandbox_id.filter(|o| !o.is_empty() && *o != resp.id) {
-            // Retry transient refusals: a back-to-back reset hits the OLD
-            // sandbox while it is still mid-creation and the provider answers
-            // 409 "state change in progress" — which clears within a minute.
-            // One-shot best-effort left a healthy started orphan running (and
-            // billing) forever with this agent's seal: nothing GCs a healthy
-            // sandbox, so the old "runtime GC reclaims either way" assumption
-            // was wrong. Bounded: 5 tries over ~100s, then warn and move on.
-            let mut deleted = false;
-            for attempt in 1..=5u32 {
-                match ctx.sandbox.admin_delete(&old).await {
-                    Ok(()) => {
-                        deleted = true;
-                        break;
-                    }
-                    Err(e) => {
-                        let transient = e
-                            .downcast_ref::<SandboxError>()
-                            .map(|se| se.is_transient())
-                            .unwrap_or(false);
-                        if !transient || attempt == 5 {
-                            tracing::warn!(
-                                ?seal_id,
-                                old_sandbox_id = %old,
-                                error = %e,
-                                attempt,
-                                "orphan admin_delete failed (non-fatal) — old sandbox may keep running AND billing; delete it manually"
-                            );
-                            break;
-                        }
-                        tracing::info!(
-                            ?seal_id,
-                            old_sandbox_id = %old,
-                            attempt,
-                            "orphan admin_delete refused transiently (e.g. 409 state change in progress) — retrying"
-                        );
-                        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-                    }
-                }
-            }
-            if deleted {
-                tracing::info!(?seal_id, old_sandbox_id = %old, "orphan sandbox deleted");
-            }
+    if let Some(old) = old_sandbox_id.filter(|o| !o.is_empty() && *o != resp.id) {
+        if let Err(e) = ctx
+            .deployments
+            .enqueue_operator_teardown(seal_id, &old)
+            .await
+        {
+            tracing::error!(?seal_id, old_sandbox_id = %old, error = %e, "the replaced sandbox could not be queued for deletion");
         }
+        reap_teardowns_of(ctx, seal_id).await;
     }
 
     // Two paths depending on whether phase 2 already ran for this
@@ -2228,6 +2305,62 @@ async fn credential_set_stored(ctx: &Ctx, seal_id: SealId) -> bool {
     matches!(ctx.credentials.get(seal_id).await, Ok(Some(c)) if c.owner_epoch == epoch)
 }
 
+async fn prepare_deploy(
+    ctx: &Ctx,
+    seal_id: SealId,
+    inputs: &[IDataInput],
+    name: &str,
+    description: &str,
+    image: Option<&str>,
+) -> anyhow::Result<(Address, Vec<IDataArtifact>)> {
+    load(ctx, seal_id).await?;
+    let seal = ctx.crypto.derive_agent_seal(seal_id).await?;
+    let mut artifacts = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let plaintext = serde_json::to_vec(&input.plaintext)?;
+        let data_key = ctx.crypto.random_key_32();
+        let ciphertext = ctx.crypto.aes_gcm_encrypt(&plaintext, &data_key)?;
+        let root = ctx.storage.compute_root(&ciphertext).await?;
+        let sealed = ctx.crypto.ecies_encrypt(&data_key, &seal.pub_key)?;
+        let size = ciphertext.len();
+        let on_chain_description = serde_json::json!({
+            "role":        input.role,
+            "extra":       input.extra,
+            "storage_ptr": {
+                "root_hash": format!("0x{}", hex::encode(root.as_slice())),
+                "indexer":   ctx.cfg.storage_indexer,
+                "size":      size,
+            },
+            "encryption":  "AES-GCM-256",
+        })
+        .to_string();
+        artifacts.push(IDataArtifact {
+            role: input.role.clone(),
+            description: on_chain_description,
+            storage_root: StorageRoot {
+                root_hash: root,
+                indexer: ctx.cfg.storage_indexer.clone(),
+                size: size as u64,
+            },
+            sealed_key: Bytes::from(sealed),
+            data_hash: root,
+            ciphertext: Bytes::from(ciphertext),
+        });
+    }
+    ctx.deployments
+        .set_i_data_artifacts(seal_id, artifacts.clone(), String::new())
+        .await?;
+    let stub_card = serde_json::json!({
+        "name":        name,
+        "description": description,
+        "image":       image,
+    });
+    ctx.deployments
+        .set_agent_uri_and_card(seal_id, String::new(), stub_card)
+        .await?;
+    Ok((seal.address, artifacts))
+}
+
 async fn handle_deploy(
     ctx: &Ctx,
     seal_id: SealId,
@@ -2239,91 +2372,33 @@ async fn handle_deploy(
     sandbox_envelope: Option<SandboxEnvelope>,
     await_credentials: bool,
 ) -> anyhow::Result<()> {
-    // WYSIWYS: the owner-signed i_data is encrypted and minted verbatim —
-    // no synthesis, no per-role merging. The deploy edge already enforced
-    // the framework binding.
-
-    // Load the deployment to get agent_seal_addr + pubkey.
-    let deployment = ctx
-        .deployments
-        .get(seal_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("deployment not found for seal_id"))?;
-
-    // Re-derive agent seal to get pubkey (priv is discarded right after).
-    let seal_kp = ctx.crypto.derive_agent_seal(seal_id).await?;
-    let agent_seal_pub = seal_kp.pub_key.clone();
-
-    // Encrypt each iData; ciphertext is persisted alongside the artifact
-    // so a failed storage upload can be retried byte-for-byte (same hash
-    // matches what mint wrote on chain). Cleared after storage Confirmed.
-    let mut artifacts: Vec<IDataArtifact> = Vec::with_capacity(i_data_inputs.len());
-
-    for input in &i_data_inputs {
-        let plaintext = serde_json::to_vec(&input.plaintext)?;
-        let data_key = ctx.crypto.random_key_32();
-        let ciphertext = ctx.crypto.aes_gcm_encrypt(&plaintext, &data_key)?;
-        let root = ctx.storage.compute_root(&ciphertext).await?;
-        let sealed = ctx.crypto.ecies_encrypt(&data_key, &agent_seal_pub)?;
-
-        // Build the on-chain description JSON (shadows user-supplied
-        // `description` inside this block — intentional scoping).
-        let storage_ptr = serde_json::json!({
-            "root_hash": format!("0x{}", hex::encode(root.as_slice())),
-            "indexer":   ctx.cfg.storage_indexer,
-            "size":      ciphertext.len(),
-        });
-        let on_chain_description = serde_json::json!({
-            "role":        input.role,
-            "extra":       input.extra,
-            "storage_ptr": storage_ptr,
-            "encryption":  "AES-GCM-256",
-        })
-        .to_string();
-
-        let ct_len = ciphertext.len();
-        artifacts.push(IDataArtifact {
-            role: input.role.clone(),
-            description: on_chain_description,
-            storage_root: StorageRoot {
-                root_hash: root,
-                indexer: ctx.cfg.storage_indexer.clone(),
-                size: ct_len as u64,
-            },
-            sealed_key: Bytes::from(sealed),
-            data_hash: root,
-            ciphertext: Bytes::from(ciphertext),
-        });
-    }
-
-    // Two-phase agent_uri: mint with empty string; worker fills the
-    // canonical OSS URL via setAgentURI after AgentCard upload (phase 2).
-    // Trusted-attestor auth on the contract (see contracts #1) makes this
-    // second write possible without owner re-signing.
-    let agent_uri = String::new();
-
-    ctx.deployments
-        .set_i_data_artifacts(seal_id, artifacts.clone(), agent_uri.clone())
-        .await?;
-
-    // Pre-write a stub AgentCard with the owner-supplied name/description/
-    // image. Phase 2 overwrites this with the full ERC-721 + ERC-8004
-    // shape later, but if anything Phase 1+ goes sideways (storage flake,
-    // mint receipt timeout, etc.) recovery flows can pull these fields
-    // from the cache rather than re-asking the owner / re-fetching jobs.
-    let stub_card = serde_json::json!({
-        "name":        name,
-        "description": description,
-        "image":       image,
-    });
-    ctx.deployments
-        .set_agent_uri_and_card(seal_id, String::new(), stub_card)
-        .await?;
+    let (agent_seal, artifacts) = {
+        let mut pauses = [300u64, 2_000].into_iter();
+        loop {
+            let prepared = prepare_deploy(
+                ctx,
+                seal_id,
+                &i_data_inputs,
+                &name,
+                &description,
+                image.as_deref(),
+            )
+            .await;
+            match (prepared, pauses.next()) {
+                (Ok(prepared), _) => break prepared,
+                (Err(e), Some(ms)) => {
+                    tracing::warn!(?seal_id, error = %e, "deploy: preparing its data failed; trying again");
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                }
+                (Err(e), None) => return Err(e.context("preparing its data")),
+            }
+        }
+    };
 
     // Build mint params up-front (dataHashes are from local compute).
     let mint_params = MintParams {
         to: owner,
-        agent_uri: agent_uri.clone(),
+        agent_uri: String::new(),
         metadata: Vec::new(), // v0: skip metadata
         intelligent_datas: artifacts
             .iter()
@@ -2333,7 +2408,7 @@ async fn handle_deploy(
             })
             .collect(),
         sealed_keys: artifacts.iter().map(|a| a.sealed_key.clone()).collect(),
-        agent_seal: seal_kp.address,
+        agent_seal,
         seal_id,
     };
 
@@ -2399,7 +2474,6 @@ async fn handle_deploy(
     // Identity finalize: AgentCard → OSS → setAgentURI → ciphertext cleanup.
     run_phase2(ctx, seal_id, &name, &description, image.as_deref()).await?;
 
-    let _ = deployment; // silence unused
     Ok(())
 }
 
@@ -2767,7 +2841,7 @@ async fn run_clone_from_track(
         Err(e) => {
             // The transaction may have gone out and minted after all.
             if let Some(agent_id) = minted_already(ctx, seal_id).await {
-                record_clone_minted(ctx, seal_id, agent_id).await?;
+                record_minted(ctx, seal_id, agent_id).await?;
                 return Ok(CloneFromOutcome::Minted);
             }
             if retry_if_moved && source_moved(ctx, source_agent_id, &submitted).await {
@@ -2815,7 +2889,7 @@ async fn run_clone_from_track(
     if !receipt.success {
         // An earlier attempt may have minted it (this one then reverts).
         if let Some(agent_id) = minted_already(ctx, seal_id).await {
-            record_clone_minted(ctx, seal_id, agent_id).await?;
+            record_minted(ctx, seal_id, agent_id).await?;
             return Ok(CloneFromOutcome::Minted);
         }
     }
@@ -2850,7 +2924,7 @@ async fn run_clone_from_track(
     let agent_id = receipt
         .agent_id
         .ok_or_else(|| anyhow::anyhow!("cloneFrom receipt missing ClonedFrom event"))?;
-    record_clone_minted(ctx, seal_id, agent_id).await?;
+    record_minted(ctx, seal_id, agent_id).await?;
     Ok(CloneFromOutcome::Minted)
 }
 
@@ -2862,19 +2936,6 @@ async fn minted_already(ctx: &Ctx, seal_id: SealId) -> Option<AgentId> {
         .await
         .ok()
         .flatten()
-}
-
-/// Records a clone's mint: the stage Confirmed, its agent id, the event.
-async fn record_clone_minted(ctx: &Ctx, seal_id: SealId, agent_id: AgentId) -> anyhow::Result<()> {
-    let now = Utc::now();
-    ctx.deployments
-        .set_mint_stage(seal_id, StageStatus::Confirmed { at: now })
-        .await?;
-    ctx.deployments.set_agent_id(seal_id, agent_id).await?;
-    ctx.events
-        .publish(WsEvent::MintConfirmed { seal_id, agent_id })
-        .await?;
-    Ok(())
 }
 
 /// Phase 2: build the canonical AgentCard, upload to OSS, write
@@ -2899,6 +2960,7 @@ async fn run_phase2(
     let agent_id: AgentId = d
         .agent_id
         .ok_or_else(|| anyhow::anyhow!("phase 2: agent_id not recorded"))?;
+    anyhow::ensure!(is_complete(&d), "phase 2: its data is not stored yet");
     // Identity finalize is independent of the runtime: the card's only
     // sandbox-dependent field is `url`, and that's empty (filled later by
     // refresh_agent_card_url, OSS-only) when no container exists yet. So we
@@ -2976,23 +3038,6 @@ async fn run_storage_track(
     seal_id: SealId,
     artifacts: &[IDataArtifact],
 ) -> anyhow::Result<()> {
-    // Guard against a false confirm. If a retry arrives with no ciphertext to
-    // (re)upload while storage previously Failed, the loop below would skip
-    // everything and mark Confirmed — masking an agent whose iData never
-    // landed. Fail loudly instead so the deploy stays Failed and visible.
-    // (A fresh deploy with zero iData has storage_stage != Failed and still
-    // confirms correctly.)
-    if artifacts.is_empty() {
-        if let Some(d) = ctx.deployments.get(seal_id).await? {
-            if matches!(d.storage_stage, StageStatus::Failed { .. }) {
-                anyhow::bail!(
-                    "storage retry carries no ciphertext (iData snapshot missing); \
-                     cannot re-upload — refusing to confirm an empty storage track"
-                );
-            }
-        }
-    }
-
     let now = Utc::now();
     ctx.deployments
         .set_storage_stage(
@@ -3417,13 +3462,6 @@ pub async fn reap_and_settle(
     }
 }
 
-/// Follow-up for a job `JobQueue::reap` failed. An expired relay job never
-/// ran, so its deployment is as the owner left it: only tell them to sign
-/// again. An abandoned job may have left stages in flight: settle them with
-/// `DeploymentRepo::resolve_abandoned_stages`, which never touches a
-/// submitted mint and leaves a submitted container to the provision-timeout
-/// sweep. Re-running it is harmless (a settled deployment has nothing left
-/// to change, so no event repeats). `false`: settling failed; retry later.
 pub async fn settle_reaped_job(
     deployments: &dyn DeploymentRepo,
     events: &dyn EventBus,
@@ -3444,45 +3482,58 @@ pub async fn settle_reaped_job(
             }
         }
         ReapCause::Abandoned => {
-            let reason =
-                "interrupted: the worker stopped before the job finished — retry".to_string();
-            let starts_identity = job.kind.as_deref().is_some_and(JobPayload::starts_identity);
-            let now = Utc::now();
-            let settled = match deployments
-                .resolve_abandoned_stages(
-                    seal_id,
-                    starts_identity,
-                    reason.clone(),
-                    now,
-                    now + PROVISION_TIMEOUT,
-                )
-                .await
-            {
-                Ok(settled) => settled,
+            let completes = job
+                .kind
+                .as_deref()
+                .is_some_and(JobPayload::completes_identity);
+            let reason = "interrupted: the worker stopped before the job finished — retry";
+            match settle_open_stages(deployments, events, seal_id, completes, reason.into()).await {
+                Ok(settled) => {
+                    tracing::info!(?seal_id, ?settled, "abandoned job's stages settled")
+                }
                 Err(e) => {
                     tracing::warn!(?seal_id, error = %e, "settling an abandoned job's stages failed; retried next sweep");
                     return false;
-                }
-            };
-            tracing::info!(?seal_id, ?settled, "abandoned job's stages settled");
-            let mut failed = Vec::new();
-            if settled.storage_failed {
-                failed.push(WsEvent::StorageFailed {
-                    seal_id,
-                    reason: reason.clone(),
-                });
-            }
-            if settled.mint_failed {
-                failed.push(WsEvent::MintFailed { seal_id, reason });
-            }
-            for event in failed {
-                if let Err(e) = events.publish(event).await {
-                    tracing::warn!(?seal_id, error = %e, "publish stage failure failed");
                 }
             }
         }
     }
     true
+}
+
+async fn settle_open_stages(
+    deployments: &dyn DeploymentRepo,
+    events: &dyn EventBus,
+    seal_id: SealId,
+    completes_identity: bool,
+    reason: String,
+) -> anyhow::Result<AbandonedStages> {
+    let now = Utc::now();
+    let settled = deployments
+        .resolve_abandoned_stages(
+            seal_id,
+            completes_identity,
+            reason.clone(),
+            now,
+            now + PROVISION_TIMEOUT,
+        )
+        .await?;
+    let mut failed = Vec::new();
+    if settled.storage_failed {
+        failed.push(WsEvent::StorageFailed {
+            seal_id,
+            reason: reason.clone(),
+        });
+    }
+    if settled.mint_failed {
+        failed.push(WsEvent::MintFailed { seal_id, reason });
+    }
+    for event in failed {
+        if let Err(e) = events.publish(event).await {
+            tracing::warn!(?seal_id, error = %e, "publish stage failure failed");
+        }
+    }
+    Ok(settled)
 }
 
 #[cfg(test)]

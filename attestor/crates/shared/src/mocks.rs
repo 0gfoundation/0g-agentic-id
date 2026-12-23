@@ -8,7 +8,7 @@
 use crate::events::WsEvent;
 use crate::sandbox::CanonicalSignedMessage;
 use crate::traits::{
-    ChainClient, DeploymentRepo, EventBus, IdempotencyStore, JobQueue, SandboxClient, StorageClient,
+    ChainClient, DeploymentRepo, EventBus, IdempotencyStore, JobQueue, SandboxClient, StorageClient, IdentitySettled,
 };
 use crate::types::*;
 use alloy::primitives::{keccak256, Address, Bytes, TxHash, B256, U256};
@@ -1450,6 +1450,7 @@ pub struct ConfigurableChain {
     pub clone_from_moved_minted: AtomicBool,
     /// CloneGate 1.2.0 knobs (clone upstream merge).
     pub clone_gate: MockCloneGate,
+    pub dropped: Mutex<HashSet<TxHash>>,
 }
 
 impl ConfigurableChain {
@@ -1477,6 +1478,7 @@ impl ConfigurableChain {
             clone_from_moved_mines: AtomicBool::new(false),
             clone_from_moved_minted: AtomicBool::new(false),
             clone_gate: MockCloneGate::default(),
+            dropped: Mutex::new(HashSet::new()),
         }
     }
 
@@ -1563,6 +1565,10 @@ impl ChainClient for ConfigurableChain {
             .get(&tx_hash)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("mock receipt not found"))
+    }
+
+    async fn transaction_is_known(&self, tx_hash: TxHash) -> anyhow::Result<bool> {
+        Ok(!self.dropped.lock().unwrap().contains(&tx_hash))
     }
 
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>> {
@@ -1875,11 +1881,31 @@ impl InMemoryDeploymentRepo {
         self.heartbeats.lock().unwrap().remove(&seal);
     }
 
-    fn settle_identity(&self, d: &mut Deployment) {
+    fn settle_identity(&self, d: &mut Deployment) -> Option<IdentitySettled> {
+        let before = (d.storage_stage.state_tag(), d.mint_stage.state_tag());
+        let evidence = IdentityEvidence {
+            has_agent_id: d.agent_id.is_some(),
+            has_reported: self.heartbeats.lock().unwrap().contains_key(&d.seal_id),
+            has_ciphertext: d.i_data.iter().any(|a| !a.ciphertext.is_empty()),
+        };
+        (d.storage_stage, d.mint_stage) = proven_identity(
+            d.storage_stage.clone(),
+            d.mint_stage.clone(),
+            &d.container_stage,
+            evidence,
+            chrono::Utc::now(),
+        );
         d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
-        if d.storage_stage.is_failed() || d.mint_stage.is_failed() {
+        let has_failed = d.storage_stage.is_failed() || d.mint_stage.is_failed();
+        if has_failed
+            && !evidence.has_reported
+            && !matches!(d.container_stage, StageStatus::Confirmed { .. })
+        {
             self.retire_row(d);
+            return Some(IdentitySettled::Retired);
         }
+        (before != (d.storage_stage.state_tag(), d.mint_stage.state_tag()))
+            .then_some(IdentitySettled::Proven)
     }
 
     fn transition_runtime_inner(
@@ -2276,17 +2302,40 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         Ok(pending)
     }
 
-    async fn retire_failed_identities(&self) -> anyhow::Result<Vec<SealId>> {
+    async fn settle_identities(&self) -> anyhow::Result<Vec<(SealId, IdentitySettled)>> {
         let mut rows = self.by_seal.lock().unwrap();
-        let mut retired = Vec::new();
+        let mut settled = Vec::new();
         for d in rows.values_mut() {
+            let confirmed = |stage: &StageStatus| matches!(stage, StageStatus::Confirmed { .. });
+            let has_failed = d.storage_stage.is_failed() || d.mint_stage.is_failed();
             let holds_one = d.sandbox_id.as_deref().is_some_and(|s| !s.is_empty());
-            if holds_one && (d.storage_stage.is_failed() || d.mint_stage.is_failed()) {
-                self.retire_row(d);
-                retired.push(d.seal_id);
+            if (d.agent_id.is_some() && !confirmed(&d.mint_stage))
+                || (confirmed(&d.container_stage) && !confirmed(&d.storage_stage))
+                || (has_failed && holds_one)
+            {
+                if let Some(outcome) = self.settle_identity(d) {
+                    settled.push((d.seal_id, outcome));
+                }
             }
         }
-        Ok(retired)
+        Ok(settled)
+    }
+
+    async fn unresolved_mints(
+        &self,
+        before: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<Vec<(SealId, Option<TxHash>)>> {
+        let rows = self.by_seal.lock().unwrap();
+        Ok(rows
+            .values()
+            .filter(|d| d.agent_id.is_none())
+            .filter_map(|d| match &d.mint_stage {
+                StageStatus::Submitted { tx_hash, at } if *at < before => {
+                    Some((d.seal_id, *tx_hash))
+                }
+                _ => None,
+            })
+            .collect())
     }
 
     async fn complete_operator_teardown(&self, seal: SealId, sandbox: &str) -> anyhow::Result<()> {
@@ -2393,6 +2442,23 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         auth.container_pubkey = pin;
         d.sandbox_id = Some(sandbox);
         d.updated_at = chrono::Utc::now();
+        if matches!(
+            d.container_stage,
+            StageStatus::Failed { .. } | StageStatus::Stopped { .. }
+        ) {
+            let now = chrono::Utc::now();
+            d.container_stage = StageStatus::Submitted {
+                tx_hash: None,
+                at: now,
+            };
+            d.provision_deadline =
+                Some(now + chrono::Duration::seconds(crate::traits::PROVISION_SECS));
+            d.provision_timeout_reason = None;
+            d.start_seen_at = None;
+            d.last_provision_refusal = None;
+            drop(auths);
+            let _ = self.settle_identity(d);
+        }
         Ok(true)
     }
 
@@ -2457,7 +2523,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         self.set_storage_stage_calls.fetch_add(1, Ordering::SeqCst);
         self.mut_with(seal_id, |d| {
             d.storage_stage = stage;
-            self.settle_identity(d);
+            let _ = self.settle_identity(d);
         })
     }
 
@@ -2465,7 +2531,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         self.set_mint_stage_calls.fetch_add(1, Ordering::SeqCst);
         self.mut_with(seal_id, |d| {
             d.mint_stage = stage;
-            self.settle_identity(d);
+            let _ = self.settle_identity(d);
         })
     }
 
@@ -2562,7 +2628,10 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     async fn set_agent_id(&self, seal_id: SealId, agent_id: AgentId) -> anyhow::Result<()> {
         self.set_agent_id_calls.fetch_add(1, Ordering::SeqCst);
         self.by_agent.lock().unwrap().insert(agent_id, seal_id);
-        self.mut_with(seal_id, |d| d.agent_id = Some(agent_id))
+        self.mut_with(seal_id, |d| {
+            d.agent_id = Some(agent_id);
+            let _ = self.settle_identity(d);
+        })
     }
 
     async fn set_framework(&self, seal_id: SealId, framework: String) -> anyhow::Result<()> {
@@ -2604,9 +2673,8 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             return Ok(None);
         };
         let sandbox = d.sandbox_id.clone();
-        let mut stale_grant = false;
         if let Some(grant) = self.operator_grants.lock().unwrap().get_mut(&seal) {
-            stale_grant = grant.owner != live_owner;
+            let stale_grant = grant.owner != live_owner;
             let mut invalidated = self.operator_transfer_invalidated.lock().unwrap();
             if stale_grant && !invalidated.contains(&seal) {
                 grant.version = grant
@@ -2616,7 +2684,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                 invalidated.insert(seal);
             }
         }
-        let mut retire_delegated = false;
         if let Some(a) = self.boot_authorizations.lock().unwrap().get(&seal) {
             if a.enabled && a.owner == Some(live_owner) {
                 return Ok(if a.sandbox_id.is_some() && a.sandbox_id == sandbox {
@@ -2625,15 +2692,8 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                     sandbox
                 });
             }
-            retire_delegated = stale_grant && a.owner != Some(live_owner) && a.operator.is_some();
         }
-        if retire_delegated {
-            self.retire_row(d);
-        } else {
-            self.revoke_status_boot(seal);
-        }
-        d.container_record = None;
-        d.container_status = None;
+        self.retire_row(d);
         Ok(sandbox)
     }
 
@@ -2839,6 +2899,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         &self,
         now: chrono::DateTime<chrono::Utc>,
     ) -> anyhow::Result<Vec<crate::traits::ExpiredProvision>> {
+        let provisioned = self.status_bindings.lock().unwrap().clone();
         let g = self.by_seal.lock().unwrap();
         Ok(g.values()
             .filter(|d| {
@@ -2851,6 +2912,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                 timeout_reason: d.provision_timeout_reason.clone(),
                 start_seen_at: d.start_seen_at,
                 deadline: d.provision_deadline.expect("expired rows carry a deadline"),
+                provisioned: provisioned.contains_key(&d.seal_id),
             })
             .collect())
     }
@@ -3019,7 +3081,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     async fn resolve_abandoned_stages(
         &self,
         seal_id: SealId,
-        starts_identity: bool,
+        completes_identity: bool,
         reason: String,
         now: chrono::DateTime<chrono::Utc>,
         container_deadline: chrono::DateTime<chrono::Utc>,
@@ -3032,20 +3094,27 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         let Some(d) = g.get_mut(&seal_id) else {
             return Ok(Default::default());
         };
+        let was_open = completes_identity
+            && matches!(
+                d.storage_stage,
+                StageStatus::NotStarted | StageStatus::Submitted { .. }
+            );
+        let was_unminted = completes_identity && matches!(d.mint_stage, StageStatus::NotStarted);
         let failed = StageStatus::Failed { at: now, reason };
-        let mut out = AbandonedStages::default();
-        if matches!(d.storage_stage, StageStatus::Submitted { .. })
-            || (starts_identity && matches!(d.storage_stage, StageStatus::NotStarted))
-        {
+        if was_open {
             d.storage_stage = failed.clone();
-            out.storage_failed = true;
         }
-        if starts_identity && matches!(d.mint_stage, StageStatus::NotStarted) {
+        if was_unminted {
             d.mint_stage = failed;
-            out.mint_failed = true;
         }
-        let identity_failed = d.storage_stage.is_failed() || d.mint_stage.is_failed();
-        if !identity_failed
+        let mut out = AbandonedStages::default();
+        if was_open || was_unminted {
+            let _ = self.settle_identity(d);
+            out.storage_failed = was_open && d.storage_stage.is_failed();
+            out.mint_failed = was_unminted && d.mint_stage.is_failed();
+        }
+        if !d.storage_stage.is_failed()
+            && !d.mint_stage.is_failed()
             && matches!(d.container_stage, StageStatus::Submitted { .. })
             && d.provision_deadline.is_none()
             && !provisioned
@@ -3054,7 +3123,6 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             out.container_deadline_set = true;
         }
         if out != Default::default() {
-            self.settle_identity(d);
             d.updated_at = now;
         }
         Ok(out)
@@ -3137,10 +3205,14 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         a.started_at = claim.started_at;
         d.container_record = Some(record.clone());
         d.provisioned_at.get_or_insert(chrono::Utc::now());
+        let is_first = !self.status_bindings.lock().unwrap().contains_key(&seal);
         if matches!(d.container_stage, StageStatus::Submitted { .. }) {
-            d.provision_deadline = Some(
-                chrono::Utc::now() + chrono::Duration::seconds(crate::traits::FIRST_REPORT_SECS),
-            );
+            if is_first || d.provision_deadline.is_none() {
+                d.provision_deadline = Some(
+                    chrono::Utc::now()
+                        + chrono::Duration::seconds(crate::traits::FIRST_REPORT_SECS),
+                );
+            }
         } else {
             d.provision_deadline = None;
             d.provision_timeout_reason = None;
@@ -3186,9 +3258,12 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         {
             return Ok(false);
         }
+        let runs = matches!(stage, StageStatus::Confirmed { .. });
+        if !matches!(stage, StageStatus::Submitted { .. }) {
+            d.provision_deadline = None;
+            d.provision_timeout_reason = None;
+        }
         d.container_stage = stage;
-        d.provision_deadline = None;
-        d.provision_timeout_reason = None;
         d.phase = derive_phase(&d.storage_stage, &d.mint_stage, &d.container_stage);
         d.container_status = Some(status.clone());
         let served = self.served_settings.lock().unwrap().get(&seal_id).copied();
@@ -3201,10 +3276,13 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             d.settings_confirmed_version = d.settings_version;
             d.settings_attempts = 0;
         }
-        self.heartbeats
-            .lock()
-            .unwrap()
-            .insert(seal_id, chrono::Utc::now());
+        if runs {
+            self.heartbeats
+                .lock()
+                .unwrap()
+                .insert(seal_id, chrono::Utc::now());
+            let _ = self.settle_identity(d);
+        }
         self.mark_heartbeat_calls.fetch_add(1, Ordering::SeqCst);
         self.set_container_stage_calls
             .fetch_add(1, Ordering::SeqCst);

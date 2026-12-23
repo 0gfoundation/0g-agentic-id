@@ -417,6 +417,33 @@ pub fn derive_phase(
     DeploymentPhase::Deploying
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdentityEvidence {
+    pub has_agent_id: bool,
+    pub has_reported: bool,
+    pub has_ciphertext: bool,
+}
+
+pub fn proven_identity(
+    storage: StageStatus,
+    mint: StageStatus,
+    container: &StageStatus,
+    evidence: IdentityEvidence,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (StageStatus, StageStatus) {
+    let confirmed = |stage: &StageStatus| matches!(stage, StageStatus::Confirmed { .. });
+    let ran = confirmed(container)
+        || (storage.is_failed() && evidence.has_reported && !evidence.has_ciphertext);
+    let prove = |stage: StageStatus, is_proven: bool| {
+        if is_proven && !confirmed(&stage) {
+            StageStatus::Confirmed { at: now }
+        } else {
+            stage
+        }
+    };
+    (prove(storage, ran), prove(mint, evidence.has_agent_id))
+}
+
 /// The sandbox provider instance that signed a container certificate: its
 /// TappRegistry scope and the recovered provider signer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1825,11 +1852,11 @@ impl JobPayload {
         }
     }
 
-    /// Whether the job drives a new deployment's storage and mint tracks
-    /// from `NotStarted`. Nothing else starts them, so if such a job dies the
-    /// reaper fails the tracks it never started.
-    pub fn starts_identity(kind: &str) -> bool {
-        matches!(kind, "deploy" | "clone")
+    pub fn completes_identity(kind: &str) -> bool {
+        matches!(
+            kind,
+            "deploy" | "clone" | "resume_deploy" | "sandbox_recreate"
+        )
     }
 
     /// When the job stops being runnable (unix seconds): the owner envelope's

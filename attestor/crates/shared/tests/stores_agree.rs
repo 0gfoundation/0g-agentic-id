@@ -3,7 +3,8 @@ use attestor_shared::auth::status::BootClaim;
 use attestor_shared::mocks::InMemoryDeploymentRepo;
 use attestor_shared::repo::{connect, PostgresDeploymentRepo};
 use attestor_shared::{
-    ContainerRecord, Deployment, DeploymentRepo, ProviderInstance, SealId, StageStatus,
+    ContainerRecord, Deployment, DeploymentRepo, IDataArtifact, ProviderInstance, SealId,
+    StageStatus, StorageRoot,
 };
 use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
@@ -35,6 +36,61 @@ struct Seed {
     container: &'static str,
     deadline: bool,
     provisioned: bool,
+    evidence: Evidence,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Evidence {
+    minted: bool,
+    reported: bool,
+    ciphertext: bool,
+}
+
+const EVIDENCE: [Evidence; 5] = [
+    Evidence {
+        minted: false,
+        reported: true,
+        ciphertext: true,
+    },
+    Evidence {
+        minted: false,
+        reported: false,
+        ciphertext: true,
+    },
+    Evidence {
+        minted: true,
+        reported: true,
+        ciphertext: false,
+    },
+    Evidence {
+        minted: true,
+        reported: false,
+        ciphertext: false,
+    },
+    Evidence {
+        minted: true,
+        reported: false,
+        ciphertext: true,
+    },
+];
+
+fn artifact(ciphertext: bool) -> IDataArtifact {
+    IDataArtifact {
+        role: "persona".into(),
+        description: "{}".into(),
+        storage_root: StorageRoot {
+            root_hash: B256::repeat_byte(3),
+            indexer: "indexer.example".into(),
+            size: 32,
+        },
+        sealed_key: Bytes::from_static(b"sealed"),
+        data_hash: B256::repeat_byte(3),
+        ciphertext: if ciphertext {
+            Bytes::from_static(b"ciphertext")
+        } else {
+            Bytes::new()
+        },
+    }
 }
 
 struct Pair {
@@ -80,7 +136,10 @@ async fn seed(pool: &PgPool, s: &Seed) -> Pair {
     let mem = InMemoryDeploymentRepo::new();
     let seal = B256::from(rand::random::<[u8; 32]>());
     let t0 = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
-    let d = attestor_shared::mocks::deployment_fixture(seal);
+    let mut d = attestor_shared::mocks::deployment_fixture(seal);
+    d.i_data = vec![artifact(s.evidence.ciphertext)];
+    let agent = alloy::primitives::U256::from_be_bytes(seal.0) >> 8;
+    d.agent_id = s.evidence.minted.then_some(agent);
     pg.insert(&d).await.unwrap();
     mem.insert(&d).await.unwrap();
     for repo in [pg.as_ref() as &dyn DeploymentRepo, &mem] {
@@ -116,7 +175,7 @@ async fn seed(pool: &PgPool, s: &Seed) -> Pair {
         .bind(deadline)
         .bind(mark)
         .bind(&warning)
-        .bind(beat)
+        .bind(s.evidence.reported.then_some(beat))
         .bind(serde_json::to_value(phase).unwrap().as_str().unwrap().to_string())
         .execute(pool)
         .await
@@ -134,7 +193,11 @@ async fn seed(pool: &PgPool, s: &Seed) -> Pair {
         d.last_provision_refusal = Some("seed refusal".into());
         d.container_status = Some(serde_json::from_value(warning).unwrap());
     }
-    mem.heartbeats.lock().unwrap().insert(seal, beat);
+    if s.evidence.reported {
+        mem.heartbeats.lock().unwrap().insert(seal, beat);
+    } else {
+        mem.heartbeats.lock().unwrap().remove(&seal);
+    }
     Pair {
         pool: pool.clone(),
         pg,
@@ -157,6 +220,10 @@ fn deadline_from(t0: DateTime<Utc>, at: DateTime<Utc>) -> String {
     let first_report = Duration::seconds(attestor_shared::traits::FIRST_REPORT_SECS);
     if (at - t0 - first_report).num_seconds().abs() < 120 {
         return "for the first report".into();
+    }
+    let provision = Duration::seconds(attestor_shared::traits::PROVISION_SECS);
+    if (at - t0 - provision).num_seconds().abs() < 120 {
+        return "to provision".into();
     }
     at.timestamp_micros().to_string()
 }
@@ -200,8 +267,12 @@ async fn snapshot(p: &Pair, repo: &dyn DeploymentRepo) -> BTreeMap<&'static str,
     m.insert("record", d.container_record.is_some().to_string());
     m.insert("boot", format!("{} gen {} sb {:?}", boot.enabled, boot.generation, boot.sandbox_id));
     m.insert("sweep", format!("{:?}", stale.map(|c| (c.sandbox_id, c.can_report, c.start_seen_at.is_some()))));
-    m.insert("expired", format!("{:?}", expired.map(|c| (c.sandbox_id, c.timeout_reason, c.start_seen_at.is_some()))));
+    m.insert("expired", format!("{:?}", expired.map(|c| (c.sandbox_id, c.timeout_reason, c.start_seen_at.is_some(), c.provisioned))));
     m.insert("queued", format!("{queued:?}"));
+    m.insert("agent", d.agent_id.is_some().to_string());
+    m.insert("ciphertext", d.i_data.iter().any(|a| !a.ciphertext.is_empty()).to_string());
+    let unresolved = repo.unresolved_mints(later).await.unwrap();
+    m.insert("unresolved mint", unresolved.iter().any(|(s, _)| *s == p.seal).to_string());
     m
 }
 
@@ -228,9 +299,14 @@ enum Op {
     MintFailed,
     StorageDone,
     NewBoot,
-    RetireFailed,
+    SettleAll,
     StopRefused,
     Reset,
+    AgentId,
+    Starting,
+    BindAgain,
+    BindAfterDeadline,
+    Transfer,
 }
 
 async fn apply(p: &Pair, repo: &dyn DeploymentRepo, op: Op) -> String {
@@ -377,12 +453,65 @@ async fn apply(p: &Pair, repo: &dyn DeploymentRepo, op: Op) -> String {
                 .await
                 .map_err(|e| e.to_string())
         ),
-        Op::RetireFailed => repo
-            .retire_failed_identities()
+        Op::SettleAll => {
+            let settled = repo.settle_identities().await.unwrap();
+            let mine = settled.into_iter().find(|(s, _)| *s == seal);
+            format!("{:?}", mine.map(|(_, how)| how))
+        }
+        Op::AgentId => {
+            let agent = alloy::primitives::U256::from_be_bytes(seal.0) >> 8;
+            repo.set_agent_id(seal, agent).await.unwrap();
+            String::new()
+        }
+        Op::Starting => repo
+            .apply_status_report(
+                seal,
+                [9u8; 32],
+                StageStatus::Submitted {
+                    tx_hash: None,
+                    at: now,
+                },
+                None,
+                &serde_json::from_value(serde_json::json!({"level":"starting","at":now})).unwrap(),
+            )
             .await
             .unwrap()
-            .contains(&seal)
             .to_string(),
+        Op::BindAgain => {
+            let mut out = String::new();
+            for token in [[7u8; 32], [8u8; 32]] {
+                let c = claim(repo, seal).await;
+                let bound = repo.bind_status_boot(seal, &record(), token, None, &c).await;
+                out += &format!("{} ", bound.unwrap());
+                repo.set_provision_deadline_if(
+                    seal,
+                    now - Duration::minutes(1),
+                    Some("resume_not_started".into()),
+                    now - Duration::minutes(2),
+                )
+                .await
+                .unwrap();
+            }
+            out
+        }
+        Op::BindAfterDeadline => {
+            let boot = repo.boot_authorization(seal).await.unwrap().unwrap();
+            repo.bind_runtime_sandbox(seal, "sb-late".into(), boot.generation, None)
+                .await
+                .unwrap()
+                .to_string()
+        }
+        Op::Transfer => {
+            let Some(agent) = repo.get(seal).await.unwrap().unwrap().agent_id else {
+                return "no agent".into();
+            };
+            format!(
+                "{:?}",
+                repo.clear_container_binding(agent, Address::repeat_byte(9))
+                    .await
+                    .unwrap()
+            )
+        }
         Op::StopRefused => repo
             .record_provision_error(seal, "stop refused: op".into(), false, None)
             .await
@@ -439,20 +568,30 @@ async fn postgres_and_the_mock_agree() {
     let mut n = 0;
     let tracks = ["not_started", "submitted", "confirmed", "failed"];
     let containers = ["not_started", "submitted", "confirmed", "stopped", "failed"];
-    for storage in tracks {
-        for mint in tracks {
-            for container in containers {
-                for deadline in [false, true] {
-                    for provisioned in [false, true] {
+    for evidence in EVIDENCE {
+        for storage in tracks {
+            for mint in tracks {
+                for container in containers {
+                    for (deadline, provisioned) in [(false, false), (false, true), (true, true)] {
                         let s = Seed {
                             storage,
                             mint,
                             container,
                             deadline,
                             provisioned,
+                            evidence,
                         };
-                        for id in [false, true] {
-                            compare(&pool, &s, Op::Settle(id), &mut diffs).await;
+                        for op in [
+                            Op::Settle(false),
+                            Op::Settle(true),
+                            Op::SettleAll,
+                            Op::StorageFailed,
+                            Op::StorageDone,
+                            Op::MintFailed,
+                            Op::AgentId,
+                            Op::Running,
+                        ] {
+                            compare(&pool, &s, op, &mut diffs).await;
                             n += 1;
                         }
                     }
@@ -471,41 +610,43 @@ async fn postgres_and_the_mock_agree() {
         for container in containers {
             for deadline in [false, true] {
                 for provisioned in [false, true] {
-                    let s = Seed {
-                        storage,
-                        mint,
-                        container,
-                        deadline,
-                        provisioned,
-                    };
-                    for op in [
-                        Op::MarkSet,
-                        Op::MarkClear,
-                        Op::MarkClearAll,
-                        Op::Extend,
-                        Op::DeadlineStage(true),
-                        Op::DeadlineStage(false),
-                        Op::SweepStage,
-                        Op::OwnerStage,
-                        Op::Warning,
-                        Op::Bind,
-                        Op::Running,
-                        Op::StopDone,
-                        Op::BootAgain,
-                        Op::Enqueue,
-                        Op::EnqueueDone,
-                        Op::ContainerFailed,
-                        Op::ClearDeadline,
-                        Op::StorageFailed,
-                        Op::MintFailed,
-                        Op::StorageDone,
-                        Op::NewBoot,
-                        Op::RetireFailed,
-                        Op::StopRefused,
-                        Op::Reset,
-                    ] {
-                        compare(&pool, &s, op, &mut diffs).await;
-                        n += 1;
+                    for evidence in [EVIDENCE[0], EVIDENCE[3]] {
+                        let s = Seed {
+                            storage,
+                            mint,
+                            container,
+                            deadline,
+                            provisioned,
+                            evidence,
+                        };
+                        for op in [
+                            Op::MarkSet,
+                            Op::MarkClear,
+                            Op::MarkClearAll,
+                            Op::Extend,
+                            Op::DeadlineStage(true),
+                            Op::DeadlineStage(false),
+                            Op::SweepStage,
+                            Op::OwnerStage,
+                            Op::Warning,
+                            Op::Bind,
+                            Op::BindAgain,
+                            Op::BindAfterDeadline,
+                            Op::Starting,
+                            Op::StopDone,
+                            Op::BootAgain,
+                            Op::Enqueue,
+                            Op::EnqueueDone,
+                            Op::ContainerFailed,
+                            Op::ClearDeadline,
+                            Op::NewBoot,
+                            Op::StopRefused,
+                            Op::Reset,
+                            Op::Transfer,
+                        ] {
+                            compare(&pool, &s, op, &mut diffs).await;
+                            n += 1;
+                        }
                     }
                 }
             }

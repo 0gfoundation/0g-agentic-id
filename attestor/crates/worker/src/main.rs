@@ -327,6 +327,7 @@ async fn main() -> anyhow::Result<()> {
                 let now = chrono::Utc::now();
                 provision_deadline::reconcile_provision_timeouts(
                     deployments.as_ref(),
+                    reaper_ctx.runtime_creates.as_ref(),
                     sandbox.as_ref(),
                     events.as_ref(),
                     now,
@@ -380,6 +381,9 @@ async fn main() -> anyhow::Result<()> {
                             tracing::error!(error = %e, %job_id, "failed to mark complete");
                         }
                         tracing::info!(%job_id, kind, ?seal_id, "job done");
+                    }
+                    Some(Err(e)) if jobs::is_unsettled(&e) => {
+                        tracing::error!(error = ?e, %job_id, kind, ?seal_id, "job failed and its stages are still open; left to the reaper");
                     }
                     Some(Err(e)) if jobs::is_revoked_during_create(&e) => {
                         tracing::warn!(

@@ -337,6 +337,7 @@ async fn all_passes(w: &World, now: DateTime<Utc>) {
     jobs::reap_operator_teardowns(&w.ctx).await.unwrap();
     provision_deadline::reconcile_provision_timeouts(
         w.repo.as_ref(),
+        w.ctx.runtime_creates.as_ref(),
         w.ctx.sandbox.as_ref(),
         w.events.as_ref(),
         now,

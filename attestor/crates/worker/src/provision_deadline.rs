@@ -1,3 +1,4 @@
+use attestor_shared::runtime_creates::RuntimeCreateRepo;
 use attestor_shared::traits::ExpiredProvision;
 use attestor_shared::{DeploymentRepo, EventBus, SandboxClient, StageStatus, WsEvent};
 use chrono::{DateTime, Duration, Utc};
@@ -6,9 +7,12 @@ use crate::jobs::ProviderView;
 use crate::sweep::SLOW_START_GIVEUP_SECS;
 
 pub const EXTEND_BY_SECS: i64 = 5 * 60;
+const NO_SANDBOX: &str = "no sandbox was created for it";
+const NEVER_REPORTED: &str = "the agent never reported that it runs";
 
 pub async fn reconcile_provision_timeouts(
     deployments: &dyn DeploymentRepo,
+    creates: &dyn RuntimeCreateRepo,
     sandbox: &dyn SandboxClient,
     events: &dyn EventBus,
     now: DateTime<Utc>,
@@ -21,7 +25,61 @@ pub async fn reconcile_provision_timeouts(
         }
     };
     for e in expired {
-        reconcile_one(deployments, sandbox, events, e, now).await;
+        if e.sandbox_id.as_deref().unwrap_or("").is_empty() {
+            end_without_sandbox(deployments, creates, events, e, now).await;
+        } else {
+            reconcile_one(deployments, sandbox, events, e, now).await;
+        }
+    }
+}
+
+async fn end_without_sandbox(
+    deployments: &dyn DeploymentRepo,
+    creates: &dyn RuntimeCreateRepo,
+    events: &dyn EventBus,
+    e: ExpiredProvision,
+    now: DateTime<Utc>,
+) {
+    let ended = async {
+        let boot = deployments.boot_authorization(e.seal_id).await?;
+        let generation = boot.map(|b| b.generation);
+        if let Some(generation) = generation {
+            if creates.has_pending(e.seal_id, generation).await? {
+                extend(deployments, &e, now).await;
+                return Ok(false);
+            }
+        }
+        let failed = StageStatus::Failed {
+            at: now,
+            reason: NO_SANDBOX.to_string(),
+        };
+        deployments
+            .transition_runtime(
+                e.seal_id,
+                e.sandbox_id.as_deref(),
+                generation,
+                failed,
+                None,
+                None,
+            )
+            .await
+    }
+    .await;
+    match ended {
+        Ok(true) => {
+            tracing::warn!(?e.seal_id, "provision deadline: no sandbox was ever bound; the start is over");
+            let _ = events
+                .publish(WsEvent::ContainerFailed {
+                    seal_id: e.seal_id,
+                    reason: NO_SANDBOX.to_string(),
+                })
+                .await;
+        }
+        Ok(false) => {}
+        Err(err) => {
+            let err: anyhow::Error = err;
+            tracing::warn!(?e.seal_id, error = %err, "provision deadline: a start without a sandbox could not be ended");
+        }
     }
 }
 
@@ -33,7 +91,11 @@ fn spent_stage(e: &ExpiredProvision, now: DateTime<Utc>) -> StageStatus {
         },
         None => StageStatus::Failed {
             at: now,
-            reason: "provision timeout".to_string(),
+            reason: if e.provisioned {
+                NEVER_REPORTED.to_string()
+            } else {
+                "provision timeout".to_string()
+            },
         },
     }
 }
@@ -272,7 +334,14 @@ mod tests {
         }
 
         async fn run(&self, now: DateTime<Utc>) {
-            reconcile_provision_timeouts(&self.repo, &self.sandbox, &self.events, now).await;
+            reconcile_provision_timeouts(
+                &self.repo,
+                attestor_shared::runtime_creates::in_memory().as_ref(),
+                &self.sandbox,
+                &self.events,
+                now,
+            )
+            .await;
         }
 
         fn stage(&self) -> StageStatus {
@@ -831,7 +900,14 @@ mod tests {
             repo: repo.clone(),
         };
         let events = InMemoryEventBus::new();
-        reconcile_provision_timeouts(repo.as_ref(), &sandbox, &events, now).await;
+        reconcile_provision_timeouts(
+            repo.as_ref(),
+            attestor_shared::runtime_creates::in_memory().as_ref(),
+            &sandbox,
+            &events,
+            now,
+        )
+        .await;
         let row = repo
             .by_seal
             .lock()
@@ -874,7 +950,14 @@ mod tests {
             repo: repo.clone(),
         };
         let events = InMemoryEventBus::new();
-        reconcile_provision_timeouts(repo.as_ref(), &sandbox, &events, now).await;
+        reconcile_provision_timeouts(
+            repo.as_ref(),
+            attestor_shared::runtime_creates::in_memory().as_ref(),
+            &sandbox,
+            &events,
+            now,
+        )
+        .await;
         assert_eq!(
             sandbox.inner.app_stop_calls.load(Ordering::SeqCst),
             0,

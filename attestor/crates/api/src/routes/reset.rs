@@ -79,7 +79,6 @@ pub async fn handle(
         &headers,
     )
     .await?;
-    super::lifecycle_auth::refuse_failed_deploy(&d)?;
     validate_operator_create(
         &state,
         &d,
@@ -359,7 +358,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_agent_whose_deploy_failed_is_409_and_queues_nothing() {
+    async fn a_reset_of_a_failed_deploy_is_queued_for_its_owner_only() {
         for storage in [true, false] {
             let s = make_setup();
             let failed = StageStatus::Failed {
@@ -371,16 +370,6 @@ mod tests {
             } else {
                 s.deployments.set_mint_stage(s.seal_id, failed).await.unwrap();
             }
-            let err = handle(
-                axum::extract::State(s.state.clone()),
-                HeaderMap::new(),
-                Json(signed_req(s.seal_id, &OWNER_PRIV, "create")),
-            )
-            .await
-            .err()
-            .expect("refused");
-            assert_eq!((err.status, err.code), (StatusCode::CONFLICT, "identity_failed"));
-            assert!(s.jobs.submitted.lock().unwrap().is_empty());
             let stranger = handle(
                 axum::extract::State(s.state.clone()),
                 HeaderMap::new(),
@@ -390,6 +379,19 @@ mod tests {
             .err()
             .expect("refused");
             assert_eq!(stranger.status, StatusCode::UNAUTHORIZED);
+            assert!(s.jobs.submitted.lock().unwrap().is_empty());
+            let (status, _) = handle(
+                axum::extract::State(s.state.clone()),
+                HeaderMap::new(),
+                Json(signed_req(s.seal_id, &OWNER_PRIV, "create")),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert!(matches!(
+                s.jobs.submitted.lock().unwrap().as_slice(),
+                [JobPayload::SandboxRecreate { .. }]
+            ));
         }
     }
 
