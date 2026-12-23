@@ -5170,7 +5170,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
 
       if (cmd === 'stop' || cmd === 'start' || cmd === 'reset') {
         // Manager-level lifecycle: act and stay at L1 (enter with `use` to chat).
-        if (!args[0]) { say(`usage: ${cmd} <agentId|sealId>${cmd === 'stop' ? '' : ' [pay=0g-account|deposit]'}\n`); continue; }
+        if (!args[0]) { say(`usage: ${cmd} <agentId|sealId>${cmd === 'reset' ? ' [pay=0g-account|deposit]' : ''}\n`); continue; }
         const ag = await withWallet(ctx);
         const attestorUrl = requireAttestorUrl(ctx.env);
         const row = await myRowForLifecycle(ag, args[0]);
@@ -5193,14 +5193,31 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         }
         if (cmd === 'start') {
           if (row.phase === 'running') { say(`agent ${row.agentId} is already running\n`); continue; }
-          if (row.phase !== 'stopped' || !row.sandboxId) { say(`agent ${row.agentId} is ${row.phase} — a plain start cannot revive it; run: reset ${row.agentId}\n`); continue; }
-          if (args[1] !== undefined) parsePayArg(args[1]);
-          const way = row.payFrom ?? 'deposit';
-          if (!(await ensureOwnerReady(ag, ask, way, 'start'))) { say('start cancelled\n'); continue; }
+          if (row.phase === 'deploying') { say(`agent ${row.agentId} is still deploying\n`); continue; }
+          const pay = args[1] !== undefined ? parsePayArg(args[1]) : null;
+          if (row.sandboxId) {
+            const way = row.payFrom ?? 'deposit';
+            if (pay && pay !== way) {
+              say(`this agent's sandbox is paid from the ${way === '0g-account' ? '0G account' : 'sandbox deposit'}; only \`reset ${row.agentId} pay=…\` moves it\n`);
+              continue;
+            }
+            if (row.phase !== 'stopped') { say(`agent ${row.agentId} is ${row.phase} — a plain start cannot revive it; run: reset ${row.agentId}\n`); continue; }
+            if (!(await ensureOwnerReady(ag, ask, way, 'start'))) { say('start cancelled\n'); continue; }
+            say(`starting agent ${row.agentId}…\n`);
+            const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
+            await ag.agent.start(row.sealId, row.sandboxId);
+            const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline);
+            if (r) out(`running — enter with: use ${row.agentId}\n`);
+            continue;
+          }
+          // No sandbox yet: bring it online as a create, the way asked or
+          // named — the flow reset uses.
+          const way = await resetPayFrom({ ag, ask, given: pay, row: { sandboxId: undefined, payFrom: row.payFrom ?? null } });
+          if (!way) { say('start cancelled\n'); continue; }
+          if (!(await ensureOwnerReady(ag, ask, way))) { say('start cancelled\n'); continue; }
           say(`starting agent ${row.agentId}…\n`);
           const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
-          const pay = parsePayArg(args[1]);
-          await (pay ? ag.agent.start(row.sealId, { payFrom: pay }) : ag.agent.start(row.sealId, row.sandboxId));
+          await ag.agent.start(row.sealId, { payFrom: way });
           const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline);
           if (r) out(`running — enter with: use ${row.agentId}\n`);
           continue;
@@ -7643,7 +7660,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         if (!(await ensureOwnerReady(s.ag, ask, info.payFrom, 'start'))) { out('start cancelled\n'); continue; }
         out('starting…\n');
         const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
-        await (info.payFrom === '0g-account' ? s.ag.agent.start(s.sealId, { payFrom: '0g-account' }) : s.ag.agent.start(s.sealId, s.sandboxId));
+        await s.ag.agent.start(s.sealId, s.sandboxId);
         const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline);
         if (!r) continue;
         await connectSession(s, r.url);
