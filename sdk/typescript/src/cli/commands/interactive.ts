@@ -5196,7 +5196,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           if (row.phase !== 'stopped' || !row.sandboxId) { say(`agent ${row.agentId} is ${row.phase} — a plain start cannot revive it; run: reset ${row.agentId}\n`); continue; }
           if (args[1] !== undefined) parsePayArg(args[1]);
           const way = row.payFrom ?? 'deposit';
-          if (!(await ensureOwnerReady(ag, ask, way))) { say('start cancelled\n'); continue; }
+          if (!(await ensureOwnerReady(ag, ask, way, 'start'))) { say('start cancelled\n'); continue; }
           say(`starting agent ${row.agentId}…\n`);
           const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
           const pay = parsePayArg(args[1]);
@@ -6303,11 +6303,11 @@ function keyPrompt(ask: (q: string) => Promise<string>) {
  *  spending: under 0.1 OG, report the shortfall and offer to deposit now.
  *  Gates every balance-spending action (deploy/start/reset). Returns false
  *  when the user declines (caller should abort the action). */
-async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<string>, payFrom?: '0g-account' | 'deposit'): Promise<boolean> {
+async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<string>, payFrom?: '0g-account' | 'deposit', action: 'create' | 'start' = 'create'): Promise<boolean> {
   if (payFrom === '0g-account') {
     const ackTx = await ag.ack({ payFrom: '0g-account' });
     if (ackTx) { say(`acknowledging the trust roots the broker checks (tx ${ackTx}, waiting…)\n`); await ag.agent.waitForTransaction(ackTx); }
-    if (!(await ensureAccountPermission({ ag, ask, say }))) { say('cancelled — without the permission nothing on the account way is signed\n'); return false; }
+    if (!(await ensureAccountPermission({ ag, ask, say }, action))) { say('cancelled — without the permission nothing on the account way is signed\n'); return false; }
     return true;
   }
   // ack (may send a tx) and the effective-balance read are independent —
@@ -7623,7 +7623,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         if (await operatorRuns(s)) continue;
         const info = await payWayRowOf(s.ag, s.sealId);
         if (!info.payFrom) { out("the agent's /deployment row does not say how its sandbox is paid for; try again\n"); continue; }
-        if (!(await ensureOwnerReady(s.ag, ask, info.payFrom))) { out('start cancelled\n'); continue; }
+        if (!(await ensureOwnerReady(s.ag, ask, info.payFrom, 'start'))) { out('start cancelled\n'); continue; }
         out('starting…\n');
         const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
         await (info.payFrom === '0g-account' ? s.ag.agent.start(s.sealId, { payFrom: '0g-account' }) : s.ag.agent.start(s.sealId, s.sandboxId));

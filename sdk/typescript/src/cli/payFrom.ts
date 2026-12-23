@@ -67,15 +67,17 @@ export interface AccountPermissionIo {
 }
 
 /** The permission a create on the account way needs: a living grant that
- *  names create. When it is missing: one sentence on what AgentDNA may then
- *  do and who pays, the days question, one signature, and it goes on.
- *  Returns false when the owner declines. */
-export async function ensureAccountPermission(io: AccountPermissionIo): Promise<boolean> {
+ *  names the action about to happen — `create` for deploy, reset and
+ *  retry, `start` for the start of an existing sandbox. When it is
+ *  missing: one sentence on what AgentDNA may then do and who pays, the
+ *  days question, one signature, and it goes on. Returns false when the
+ *  owner declines. */
+export async function ensureAccountPermission(io: AccountPermissionIo, action: 'create' | 'start' = 'create'): Promise<boolean> {
   const status = await io.ag.sandboxGrant.status(io.ownerAddress ?? undefined, { payFrom: '0g-account' });
   const nowSec = io.nowSec ?? Math.floor(Date.now() / 1000);
   const grant = status.grant;
   const living = !!grant && Number.isSafeInteger(grant.valid_until) && grant.valid_until > nowSec;
-  const coveringGrant = living && (grant?.actions ?? []).includes('create');
+  const coveringGrant = living && (grant?.actions ?? []).includes(action);
   if (coveringGrant) return true;
   io.say(`${ACCOUNT_PERMISSION_LEAD}. Who pays: this wallet's 0G account.\n`);
   for (;;) {
