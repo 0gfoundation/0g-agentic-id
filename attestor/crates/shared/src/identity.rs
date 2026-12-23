@@ -1368,8 +1368,10 @@ pub struct BrokerAuthSettings {
     pub cache_margin_secs: i64,
     pub refresh_wait: Duration,
     pub failure_ttl_secs: i64,
+    pub background_margin_secs: i64,
     pub mock_lease_secs: i64,
     pub info_timeout: Duration,
+    pub lookup_cap: Duration,
     pub body_limit: usize,
 }
 
@@ -1379,8 +1381,10 @@ impl Default for BrokerAuthSettings {
             cache_margin_secs: 5,
             refresh_wait: Duration::from_secs(20),
             failure_ttl_secs: 3,
+            background_margin_secs: 30,
             mock_lease_secs: 240,
             info_timeout: Duration::from_secs(20),
+            lookup_cap: Duration::from_secs(20),
             body_limit: 4 * 1024 * 1024,
         }
     }
@@ -1390,6 +1394,7 @@ impl Default for BrokerAuthSettings {
 pub struct CachedAuth {
     pub identity: crate::broker::BrokerIdentity,
     pub client: reqwest::Client,
+    pub(crate) generation: u64,
 }
 
 struct FailedAuth {
@@ -1397,15 +1402,106 @@ struct FailedAuth {
     message: String,
 }
 
-pub struct BrokerAuthenticator {
+pub(crate) struct Flight<R> {
+    result: std::sync::Mutex<Option<Result<R, Arc<anyhow::Error>>>>,
+    done: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+/// One line of work that many callers may need at once. The work runs in a
+/// task of its own, so a caller that goes away ends nothing and the result
+/// is written even when nobody waits any more; everybody who asks meanwhile
+/// waits for the same result, each with a limit of its own, and the whole
+/// work is capped at `cap`.
+pub struct SingleFlight<R> {
+    slot: std::sync::Mutex<Option<Arc<Flight<R>>>>,
+}
+
+impl<R> Default for SingleFlight<R> {
+    fn default() -> Self {
+        Self {
+            slot: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+impl<R: Clone + Send + 'static> SingleFlight<R> {
+    pub(crate) async fn run_once<F>(
+        &self,
+        limit: Duration,
+        cap: Duration,
+        work: F,
+    ) -> Option<Result<R, Arc<anyhow::Error>>>
+    where
+        F: FnOnce() -> futures::future::BoxFuture<'static, anyhow::Result<R>> + Send + 'static,
+    {
+        let flight = {
+            let mut slot = self.slot.lock().unwrap();
+            match slot.clone() {
+                Some(f) if !f.done.load(std::sync::atomic::Ordering::Acquire) => f,
+                _ => {
+                    let flight = Arc::new(Flight {
+                        result: std::sync::Mutex::new(None),
+                        done: std::sync::atomic::AtomicBool::new(false),
+                        notify: tokio::sync::Notify::new(),
+                    });
+                    *slot = Some(flight.clone());
+                    let task = flight.clone();
+                    tokio::spawn(async move {
+                        let outcome = match tokio::time::timeout(cap, work()).await {
+                            Ok(outcome) => outcome.map_err(Arc::new),
+                            Err(_) => {
+                                Err(Arc::new(anyhow::anyhow!("no answer within the time limit")))
+                            }
+                        };
+                        *task.result.lock().unwrap() = Some(outcome);
+                        task.done.store(true, std::sync::atomic::Ordering::Release);
+                        task.notify.notify_waiters();
+                    });
+                    flight
+                }
+            }
+        };
+        let notified = flight.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let joined = if flight.done.load(std::sync::atomic::Ordering::Acquire) {
+            Ok(())
+        } else {
+            tokio::time::timeout(limit, notified).await
+        };
+        let done = flight.done.load(std::sync::atomic::Ordering::Acquire);
+        if done {
+            let mut slot = self.slot.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &flight))
+            {
+                *slot = None;
+            }
+        }
+        match (done, joined.is_ok()) {
+            (_, true) | (true, false) => flight.result.lock().unwrap().clone(),
+            (false, false) => None,
+        }
+    }
+}
+
+struct AuthInner {
     app_id: String,
     base_url: String,
     resolve: Option<ResolvePeerFn>,
     gate: Arc<BrokerGate>,
-    cached: tokio::sync::Mutex<Option<CachedAuth>>,
-    failure: std::sync::Mutex<Option<FailedAuth>>,
     now: NowFn,
     settings: BrokerAuthSettings,
+    cached: std::sync::Mutex<Option<CachedAuth>>,
+    failure: std::sync::Mutex<Option<FailedAuth>>,
+    flight: SingleFlight<CachedAuth>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+pub struct BrokerAuthenticator {
+    inner: Arc<AuthInner>,
 }
 
 impl BrokerAuthenticator {
@@ -1418,14 +1514,18 @@ impl BrokerAuthenticator {
         settings: BrokerAuthSettings,
     ) -> Self {
         Self {
-            app_id,
-            base_url,
-            resolve,
-            gate,
-            cached: tokio::sync::Mutex::new(None),
-            failure: std::sync::Mutex::new(None),
-            now,
-            settings,
+            inner: Arc::new(AuthInner {
+                app_id,
+                base_url,
+                resolve,
+                gate,
+                now,
+                settings,
+                cached: std::sync::Mutex::new(None),
+                failure: std::sync::Mutex::new(None),
+                flight: SingleFlight::default(),
+                generation: std::sync::atomic::AtomicU64::new(1),
+            }),
         }
     }
 
@@ -1465,28 +1565,7 @@ impl BrokerAuthenticator {
     }
 
     pub fn gate(&self) -> &Arc<BrokerGate> {
-        &self.gate
-    }
-
-    fn recent_failure(&self) -> Option<String> {
-        let now = (self.now)();
-        let mut failure = self.failure.lock().unwrap();
-        match failure.as_ref() {
-            Some(failed) if now < failed.until => Some(failed.message.clone()),
-            _ => {
-                if failure.is_some() {
-                    *failure = None;
-                }
-                None
-            }
-        }
-    }
-
-    fn record_failure(&self, message: String) {
-        *self.failure.lock().unwrap() = Some(FailedAuth {
-            until: (self.now)() + self.settings.failure_ttl_secs,
-            message,
-        });
+        &self.inner.gate
     }
 
     pub async fn identity(&self) -> anyhow::Result<crate::broker::BrokerIdentity> {
@@ -1494,100 +1573,180 @@ impl BrokerAuthenticator {
     }
 
     pub async fn authenticated(&self) -> anyhow::Result<CachedAuth> {
-        self.gate.check()?;
-        let mut cached = tokio::time::timeout(self.settings.refresh_wait, self.cached.lock())
+        self.authenticated_with(self.inner.settings.refresh_wait)
             .await
-            .map_err(|_| anyhow::anyhow!(BROKER_SILENT))?;
-        if let Some(current) = &*cached {
-            if current.identity.expires_at > (self.now)() + self.settings.cache_margin_secs {
-                return Ok(current.clone());
-            }
+    }
+
+    pub async fn authenticated_with(&self, limit: Duration) -> anyhow::Result<CachedAuth> {
+        let inner = self.inner.clone();
+        inner.gate.check()?;
+        if let Some(cached) = fresh_auth(&inner) {
+            refresh_behind(&inner, &cached);
+            return Ok(cached);
         }
-        if let Some(failed) = self.recent_failure() {
+        if let Some(failed) = recent_failure(&inner) {
             anyhow::bail!(failed);
         }
-        match self.refresh().await {
-            Ok(fresh) => {
-                *self.failure.lock().unwrap() = None;
-                *cached = Some(fresh.clone());
-                self.gate.answered();
-                Ok(fresh)
-            }
-            Err(error) => {
-                self.record_failure(format!("{error:#}"));
-                Err(error)
-            }
-        }
-    }
-
-    async fn refresh(&self) -> anyhow::Result<CachedAuth> {
-        let (declared, client, expires_at) = match &self.resolve {
-            Some(resolve) => {
-                let peer = resolve(self.app_id.clone()).await?;
-                (peer.signer, peer.client, peer.expires_at)
-            }
-            None => (
-                Address::ZERO,
-                reqwest::Client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(10))
-                    .pool_idle_timeout(Duration::from_secs(10))
-                    .build()?,
-                (self.now)() + self.settings.mock_lease_secs,
-            ),
-        };
-        let url = format!("{}/api/info", self.base_url.trim_end_matches('/'));
-        let response = match client
-            .get(&url)
-            .timeout(self.settings.info_timeout)
-            .send()
+        let lookup = inner.clone();
+        match inner
+            .flight
+            .run_once(limit, inner.settings.lookup_cap, move || {
+                Box::pin(auth_lookup(lookup.clone()))
+            })
             .await
         {
-            Ok(response) => response,
-            Err(_) => {
-                self.gate.no_answer();
-                anyhow::bail!(BROKER_SILENT);
-            }
-        };
-        let status = response.status();
-        anyhow::ensure!(
-            status.is_success(),
-            "sandbox broker /api/info answered {status}"
-        );
-        let body = read_capped(response, self.settings.body_limit).await?;
-        let info: serde_json::Value = serde_json::from_slice(&body)?;
-        let named = info["signer"]
-            .as_str()
-            .and_then(|s| s.parse::<Address>().ok())
-            .ok_or_else(|| anyhow::anyhow!("sandbox broker /api/info names no signer"))?;
-        let signer = if self.resolve.is_some() {
-            anyhow::ensure!(
-                named == declared,
-                "sandbox broker /api/info names another signer"
-            );
-            declared
-        } else {
-            named
-        };
-        if expires_at <= (self.now)() + self.settings.cache_margin_secs {
-            anyhow::bail!("sandbox broker identity lease has run out");
+            Some(Ok(auth)) => Ok(auth),
+            Some(Err(cause)) => anyhow::bail!("{cause:#}"),
+            None => anyhow::bail!("the sandbox broker's identity did not answer in time"),
         }
-        Ok(CachedAuth {
-            identity: crate::broker::BrokerIdentity {
-                app_id: self.app_id.clone(),
-                signer,
-                base_url: self.base_url.clone(),
-                expires_at,
-            },
-            client,
-        })
     }
 
-    pub async fn note_no_answer(&self) {
-        *self.cached.lock().await = None;
-        self.gate.no_answer();
+    pub async fn note_no_answer(&self, used: u64) {
+        let mut cached = self.inner.cached.lock().unwrap();
+        if cached
+            .as_ref()
+            .is_some_and(|current| current.generation == used)
+        {
+            *cached = None;
+        }
+        self.inner.gate.no_answer();
     }
+}
+
+fn now_of(inner: &AuthInner) -> i64 {
+    (inner.now)()
+}
+
+fn fresh_auth(inner: &Arc<AuthInner>) -> Option<CachedAuth> {
+    let now = now_of(inner);
+    inner
+        .cached
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|cached| cached.identity.expires_at > now + inner.settings.cache_margin_secs)
+        .cloned()
+}
+
+fn refresh_behind(inner: &Arc<AuthInner>, cached: &CachedAuth) {
+    let left = cached.identity.expires_at - now_of(inner);
+    if left > inner.settings.background_margin_secs {
+        return;
+    }
+    let for_work = inner.clone();
+    let for_call = inner.clone();
+    let wait = inner.settings.refresh_wait;
+    let cap = inner.settings.lookup_cap;
+    tokio::spawn(async move {
+        let _ = for_call
+            .flight
+            .run_once(wait, cap, move || Box::pin(auth_lookup(for_work.clone())))
+            .await;
+    });
+}
+
+fn recent_failure(inner: &AuthInner) -> Option<String> {
+    let now = now_of(inner);
+    let mut failure = inner.failure.lock().unwrap();
+    match failure.as_ref() {
+        Some(failed) if now < failed.until => Some(failed.message.clone()),
+        _ => {
+            if failure.is_some() {
+                *failure = None;
+            }
+            None
+        }
+    }
+}
+
+fn record_failure(inner: &AuthInner, message: String) {
+    *inner.failure.lock().unwrap() = Some(FailedAuth {
+        until: now_of(inner) + inner.settings.failure_ttl_secs,
+        message,
+    });
+}
+
+async fn auth_lookup(inner: Arc<AuthInner>) -> anyhow::Result<CachedAuth> {
+    match refresh_auth(&inner).await {
+        Ok(mut fresh) => {
+            *inner.failure.lock().unwrap() = None;
+            fresh.generation = inner
+                .generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *inner.cached.lock().unwrap() = Some(fresh.clone());
+            inner.gate.answered();
+            Ok(fresh)
+        }
+        Err(error) => {
+            record_failure(&inner, format!("{error:#}"));
+            Err(error)
+        }
+    }
+}
+
+async fn refresh_auth(inner: &Arc<AuthInner>) -> anyhow::Result<CachedAuth> {
+    let (declared, client, expires_at) = match &inner.resolve {
+        Some(resolve) => {
+            let peer = resolve(inner.app_id.clone()).await?;
+            (peer.signer, peer.client, peer.expires_at)
+        }
+        None => (
+            Address::ZERO,
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .pool_idle_timeout(Duration::from_secs(10))
+                .build()?,
+            now_of(inner) + inner.settings.mock_lease_secs,
+        ),
+    };
+    let url = format!("{}/api/info", inner.base_url.trim_end_matches('/'));
+    let response = match client
+        .get(&url)
+        .timeout(inner.settings.info_timeout)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            inner.gate.no_answer();
+            anyhow::bail!(BROKER_SILENT);
+        }
+    };
+    let status = response.status();
+    anyhow::ensure!(
+        status.is_success(),
+        "sandbox broker /api/info answered {status}"
+    );
+    let body = read_capped(response, inner.settings.body_limit).await?;
+    let info: serde_json::Value = serde_json::from_slice(&body)?;
+    let named = info["signer"]
+        .as_str()
+        .and_then(|s| s.parse::<Address>().ok())
+        .ok_or_else(|| anyhow::anyhow!("sandbox broker /api/info names no signer"))?;
+    let signer = if inner.resolve.is_some() {
+        anyhow::ensure!(
+            named == declared,
+            "sandbox broker /api/info names another signer"
+        );
+        declared
+    } else {
+        named
+    };
+    if expires_at <= now_of(inner) + inner.settings.cache_margin_secs {
+        anyhow::bail!("sandbox broker identity lease has run out");
+    }
+    Ok(CachedAuth {
+        identity: crate::broker::BrokerIdentity {
+            app_id: inner.app_id.clone(),
+            signer,
+            base_url: inner.base_url.clone(),
+            expires_at,
+        },
+        client,
+        generation: 0,
+    })
 }
 
 #[cfg(test)]
@@ -1763,7 +1922,8 @@ mod broker_identity_tests {
         assert_eq!(first.signer, Address::repeat_byte(0xb0));
         *f.resolved_signer.lock().unwrap() = Address::repeat_byte(0xb1);
         *f.info_signer.lock().unwrap() = Address::repeat_byte(0xb1);
-        f.auth.note_no_answer().await;
+        let failed_call_used = f.auth.authenticated().await.unwrap();
+        f.auth.note_no_answer(failed_call_used.generation).await;
         f.clock.fetch_add(31, Ordering::SeqCst);
         let second = f.auth.identity().await.unwrap();
         assert_eq!(second.signer, Address::repeat_byte(0xb1));
@@ -1916,5 +2076,286 @@ mod broker_identity_tests {
             "a 500 is an answer, so no thirty-second window holds the calls back"
         );
         server.stop();
+    }
+}
+
+#[cfg(test)]
+mod shared_lookup_tests {
+    use super::{
+        BrokerAuthSettings, BrokerAuthenticator, BrokerGate, NowFn, ResolvePeerFn, ResolvedPeer,
+    };
+    use crate::broker_http::standin::{Reaction, Standin};
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn movable_clock() -> (Arc<AtomicI64>, NowFn) {
+        let time = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
+        let now: NowFn = {
+            let time = time.clone();
+            Arc::new(move || time.load(Ordering::SeqCst))
+        };
+        (time, now)
+    }
+
+    fn plain_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_millis(500))
+            .build()
+            .unwrap()
+    }
+
+    fn info_body(signer: alloy::primitives::Address) -> Vec<u8> {
+        serde_json::json!({"app_id": "broker-app", "signer": format!("{signer:#x}")})
+            .to_string()
+            .into_bytes()
+    }
+
+    struct LookupFixture {
+        auth: Arc<BrokerAuthenticator>,
+        resolves: Arc<AtomicUsize>,
+        resolved_signer: Arc<Mutex<alloy::primitives::Address>>,
+        info_signer: Arc<Mutex<alloy::primitives::Address>>,
+        server: Standin,
+        clock: Arc<AtomicI64>,
+    }
+
+    impl LookupFixture {
+        async fn new(
+            resolve_delay: Duration,
+            info_signer: alloy::primitives::Address,
+            lease: i64,
+            settings: BrokerAuthSettings,
+        ) -> LookupFixture {
+            let (clock, now) = movable_clock();
+            let resolves = Arc::new(AtomicUsize::new(0));
+            let resolved_signer = Arc::new(Mutex::new(info_signer));
+            let info_signer = Arc::new(Mutex::new(info_signer));
+            let resolve: ResolvePeerFn = {
+                let resolves = resolves.clone();
+                let resolved_signer = resolved_signer.clone();
+                let clock = clock.clone();
+                Arc::new(move |_app_id: String| {
+                    let resolves = resolves.clone();
+                    let signer = *resolved_signer.lock().unwrap();
+                    let clock = clock.clone();
+                    Box::pin(async move {
+                        resolves.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(resolve_delay).await;
+                        Ok(ResolvedPeer {
+                            signer,
+                            client: plain_client(),
+                            expires_at: clock.load(Ordering::SeqCst) + lease,
+                        })
+                    })
+                        as futures::future::BoxFuture<'static, anyhow::Result<ResolvedPeer>>
+                })
+            };
+            let handler_info = info_signer.clone();
+            let handler: crate::broker_http::standin::Handler =
+                Arc::new(move |_| Reaction::Answer {
+                    status: 200,
+                    body: info_body(*handler_info.lock().unwrap()),
+                });
+            let server = Standin::start(handler).await;
+            let auth = Arc::new(BrokerAuthenticator::new(
+                "broker-app".into(),
+                server.url.clone(),
+                Some(resolve),
+                Arc::new(BrokerGate::new(30, now.clone())),
+                now,
+                settings,
+            ));
+            LookupFixture {
+                auth,
+                resolves,
+                resolved_signer,
+                info_signer,
+                server,
+                clock,
+            }
+        }
+    }
+
+    fn fast_settings(lease: i64, lookup_cap: Duration) -> BrokerAuthSettings {
+        BrokerAuthSettings {
+            mock_lease_secs: lease,
+            info_timeout: Duration::from_millis(400),
+            refresh_wait: Duration::from_millis(500),
+            lookup_cap,
+            ..BrokerAuthSettings::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_goes_away_does_not_end_the_lookup_for_the_next_one() {
+        let f = LookupFixture::new(
+            Duration::from_millis(200),
+            alloy::primitives::Address::repeat_byte(0xb0),
+            240,
+            fast_settings(240, Duration::from_secs(5)),
+        )
+        .await;
+        let started = Instant::now();
+        let error = f
+            .auth
+            .authenticated_with(Duration::from_millis(50))
+            .await
+            .err()
+            .expect("the caller's own limit ends its wait");
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "{started:?}"
+        );
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 1);
+        let identity = f.auth.identity().await.unwrap();
+        assert_eq!(
+            identity.signer,
+            alloy::primitives::Address::repeat_byte(0xb0)
+        );
+        assert_eq!(
+            f.resolves.load(Ordering::SeqCst),
+            1,
+            "the next caller has the same lookup's result"
+        );
+        f.server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_resolve_that_never_returns_errors_at_the_cap_and_a_new_one_starts_after_the_failure_ttl(
+    ) {
+        let resolves = Arc::new(AtomicUsize::new(0));
+        let (clock, now) = movable_clock();
+        let resolves_hook = resolves.clone();
+        let clock_hook = clock.clone();
+        let resolve: ResolvePeerFn = Arc::new(move |_app_id: String| {
+            let resolves = resolves_hook.clone();
+            let clock = clock_hook.clone();
+            Box::pin(async move {
+                resolves.fetch_add(1, Ordering::SeqCst);
+                let lease = clock.load(Ordering::SeqCst) + 240;
+                std::future::pending::<()>().await;
+                #[allow(unreachable_code)]
+                Ok(ResolvedPeer {
+                    signer: alloy::primitives::Address::repeat_byte(0xb0),
+                    client: plain_client(),
+                    expires_at: lease,
+                })
+            }) as futures::future::BoxFuture<'static, anyhow::Result<ResolvedPeer>>
+        });
+        let handler: crate::broker_http::standin::Handler = Arc::new(|_| Reaction::Answer {
+            status: 200,
+            body: info_body(alloy::primitives::Address::repeat_byte(0xb0)),
+        });
+        let server = Standin::start(handler).await;
+        let auth = Arc::new(BrokerAuthenticator::new(
+            "broker-app".into(),
+            server.url.clone(),
+            Some(resolve),
+            Arc::new(BrokerGate::new(30, now.clone())),
+            now,
+            fast_settings(240, Duration::from_millis(200)),
+        ));
+        let started = Instant::now();
+        let failed = tokio::time::timeout(Duration::from_secs(2), auth.identity()).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "{started:?}"
+        );
+        let error = failed.expect("the lookup's own limit ends it").unwrap_err();
+        assert_eq!(resolves.load(Ordering::SeqCst), 1);
+        clock.fetch_add(4, Ordering::SeqCst);
+        let second = tokio::time::timeout(Duration::from_secs(2), auth.identity()).await;
+        assert_eq!(
+            resolves.load(Ordering::SeqCst),
+            2,
+            "after the failure's three seconds a new lookup starts"
+        );
+        drop(second);
+        drop(error);
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_lease_with_twenty_seconds_left_serves_the_old_identity_and_refreshes_behind_it() {
+        let f = LookupFixture::new(
+            Duration::from_millis(50),
+            alloy::primitives::Address::repeat_byte(0xb0),
+            80,
+            fast_settings(80, Duration::from_secs(5)),
+        )
+        .await;
+        let first = f.auth.identity().await.unwrap();
+        assert_eq!(first.signer, alloy::primitives::Address::repeat_byte(0xb0));
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 1);
+        f.clock.fetch_add(61, Ordering::SeqCst);
+        *f.resolved_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb1);
+        *f.info_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb1);
+        let started = Instant::now();
+        let still_old = f.auth.identity().await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "{started:?}"
+        );
+        assert_eq!(
+            still_old.signer,
+            alloy::primitives::Address::repeat_byte(0xb0)
+        );
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let fresh = f.auth.identity().await.unwrap();
+        assert_eq!(fresh.signer, alloy::primitives::Address::repeat_byte(0xb1));
+        assert_eq!(
+            f.resolves.load(Ordering::SeqCst),
+            2,
+            "one background refresh, not one per caller"
+        );
+        f.server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_drops_only_the_identity_it_used_and_not_a_newer_one() {
+        let f = LookupFixture::new(
+            Duration::from_millis(10),
+            alloy::primitives::Address::repeat_byte(0xb0),
+            40,
+            fast_settings(40, Duration::from_secs(5)),
+        )
+        .await;
+        f.auth.identity().await.unwrap();
+        let failed_call_used = f.auth.authenticated().await.unwrap();
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 1);
+        *f.resolved_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb1);
+        *f.info_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb1);
+        f.clock.fetch_add(11, Ordering::SeqCst);
+        let still_old = f.auth.identity().await.unwrap();
+        assert_eq!(
+            still_old.signer,
+            alloy::primitives::Address::repeat_byte(0xb0)
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            f.resolves.load(Ordering::SeqCst),
+            2,
+            "the lease ran low, so a new lookup ran behind the old identity"
+        );
+        f.auth.note_no_answer(failed_call_used.generation).await;
+        f.clock.fetch_add(31, Ordering::SeqCst);
+        *f.resolved_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb2);
+        *f.info_signer.lock().unwrap() = alloy::primitives::Address::repeat_byte(0xb2);
+        let identity = f.auth.identity().await.unwrap();
+        assert_eq!(
+            identity.signer,
+            alloy::primitives::Address::repeat_byte(0xb1),
+            "the failed call's note ends nothing newer than what it used"
+        );
+        assert_eq!(
+            f.resolves.load(Ordering::SeqCst),
+            2,
+            "no new lookup was needed"
+        );
+        drop(failed_call_used);
+        f.server.stop();
     }
 }

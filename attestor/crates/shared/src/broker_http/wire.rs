@@ -74,9 +74,9 @@ pub(crate) fn admin() -> AdminSigner {
 pub(crate) fn fast_limits() -> BrokerLimits {
     BrokerLimits {
         connect: Duration::from_millis(300),
-        create: Duration::from_millis(400),
-        lifecycle: Duration::from_millis(400),
-        other: Duration::from_millis(400),
+        create: Duration::from_secs(3),
+        lifecycle: Duration::from_secs(3),
+        other: Duration::from_secs(3),
         body_limit: 8 * 1024,
         relay_limit: 64 * 1024,
     }

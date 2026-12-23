@@ -58,10 +58,20 @@ fn backoff(attempt: u32) -> Duration {
 async fn send_with_retry(
     op: &'static str,
     policy: RetryPolicy,
-    mut attempt: impl FnMut() -> futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>,
+    deadline: Duration,
+    mut attempt: impl FnMut(
+        std::time::Duration,
+    )
+        -> futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>,
 ) -> anyhow::Result<reqwest::Response> {
+    let started = std::time::Instant::now();
+    let mut carried: Option<anyhow::Result<reqwest::Response>> = None;
     for n in 1..=3u32 {
-        let result = attempt().await;
+        let left = deadline.saturating_sub(started.elapsed());
+        if n > 1 && left < Duration::from_secs(1) {
+            break;
+        }
+        let result = attempt(left).await;
         let retry = match &result {
             Ok(response) => {
                 response.status().is_server_error() && policy == RetryPolicy::Idempotent && n < 3
@@ -74,9 +84,19 @@ async fn send_with_retry(
                 Err(error) => Err(error.context(op)),
             };
         }
+        carried = Some(match result {
+            Ok(response) => Err(anyhow::anyhow!(
+                "the idempotent call was refused: {}",
+                response.status()
+            )),
+            Err(error) => Err(error.context(op)),
+        });
         tokio::time::sleep(backoff(n)).await;
+        if deadline.saturating_sub(started.elapsed()) < Duration::from_secs(1) {
+            break;
+        }
     }
-    unreachable!("the retry loop returns on its last attempt")
+    carried.expect("one attempt ran before the deadline ended it")
 }
 
 impl HttpBroker {
@@ -135,7 +155,7 @@ impl HttpBroker {
         let path_owned = path_and_query.to_string();
         let resource_owned = resource_id.to_string();
         let body = body.unwrap_or_default();
-        let response = send_with_retry(op, policy, move || {
+        let response = send_with_retry(op, policy, timeout, move |remaining| {
             let signed = match signer.sign_request(
                 receiver,
                 &method_owned,
@@ -151,7 +171,7 @@ impl HttpBroker {
             };
             let mut request = client
                 .request(method_parsed.clone(), &url)
-                .timeout(timeout)
+                .timeout(remaining)
                 .header("X-Wallet-Address", &signed.wallet)
                 .header("X-Signed-Message", &signed.signed_message)
                 .header("X-Wallet-Signature", &signed.signature);
@@ -169,7 +189,7 @@ impl HttpBroker {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                self.auth.note_no_answer().await;
+                self.auth.note_no_answer(cached.generation).await;
                 return Err(error.context(anyhow::anyhow!(BROKER_SILENT)));
             }
         };
@@ -420,26 +440,31 @@ impl BrokerApi for HttpBroker {
         let body_bytes = body.map(str::as_bytes).unwrap_or_default().to_vec();
         let client = cached.client.clone();
         let timeout = self.limits.other;
-        let response = send_with_retry("relay_grant", RetryPolicy::Strict, move || {
-            let mut request = client
-                .request(method_parsed.clone(), &url)
-                .timeout(timeout)
-                .header("X-Wallet-Address", &wallet)
-                .header("X-Signed-Message", &message)
-                .header("X-Wallet-Signature", &signature);
-            if body_bytes.is_empty() {
-                request = request.header("Content-Length", "0");
-            } else {
-                request = request.body(body_bytes.clone());
-            }
-            Box::pin(async move { request.send().await.map_err(Into::into) })
-                as futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>
-        })
+        let response = send_with_retry(
+            "relay_grant",
+            RetryPolicy::Strict,
+            timeout,
+            move |remaining| {
+                let mut request = client
+                    .request(method_parsed.clone(), &url)
+                    .timeout(remaining)
+                    .header("X-Wallet-Address", &wallet)
+                    .header("X-Signed-Message", &message)
+                    .header("X-Wallet-Signature", &signature);
+                if body_bytes.is_empty() {
+                    request = request.header("Content-Length", "0");
+                } else {
+                    request = request.body(body_bytes.clone());
+                }
+                Box::pin(async move { request.send().await.map_err(Into::into) })
+                    as futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>
+            },
+        )
         .await;
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                self.auth.note_no_answer().await;
+                self.auth.note_no_answer(cached.generation).await;
                 return Err(error.context(anyhow::anyhow!(BROKER_SILENT)));
             }
         };
@@ -1298,6 +1323,58 @@ mod broker_call_tests {
         assert_eq!(identity.app_id, BROKER_APP);
         assert_eq!(identity.signer, BROKER_SIGNER);
         assert_eq!(identity.base_url, server.url);
+        server.stop();
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use crate::broker::BrokerApi;
+    use crate::broker_http::standin::{Handler, Reaction, Recorded, Standin};
+    use crate::broker_http::wire::{admin, fast_limits};
+    use crate::broker_http::HttpBroker;
+    use crate::identity::{BrokerAuthSettings, BrokerAuthenticator, BrokerGate};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn auth_on(url: &str) -> Arc<BrokerAuthenticator> {
+        Arc::new(BrokerAuthenticator::new(
+            "broker-app".into(),
+            url.to_string(),
+            None,
+            BrokerGate::production(crate::identity::unix_now_fn()),
+            crate::identity::unix_now_fn(),
+            BrokerAuthSettings {
+                info_timeout: Duration::from_millis(400),
+                ..BrokerAuthSettings::default()
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_hanging_peer_ends_the_call_at_its_limit_not_three_times_it() {
+        let info: Handler = Arc::new(|_| Reaction::Answer {
+            status: 200,
+            body: crate::broker_http::wire::recorded(crate::broker_http::wire::BROKER_INFO).1,
+        });
+        let server = Standin::start(info).await;
+        let mut limits = fast_limits();
+        limits.other = Duration::from_millis(400);
+        let broker = HttpBroker::new(auth_on(&server.url), admin(), limits, true);
+        broker.identity().await.unwrap();
+
+        let addr = server.addr;
+        server.stop();
+        let hang: Handler = Arc::new(|_| Reaction::Hang);
+        let server = Standin::start_at(hang, addr).await;
+
+        let started = Instant::now();
+        let error = broker.get("sbx-1").await.err().expect("no answer");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "{elapsed:?} {error:#}"
+        );
         server.stop();
     }
 }
