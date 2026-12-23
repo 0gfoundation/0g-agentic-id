@@ -508,6 +508,24 @@ async fn a_start_left_without_a_deadline_gets_one() {
 }
 
 #[tokio::test]
+async fn a_failed_row_that_waits_for_a_sandbox_stops_waiting() {
+    let w = left_by_an_earlier_release(Earlier {
+        container: StageStatus::Submitted {
+            tx_hash: None,
+            at: Utc::now(),
+        },
+        has_reported: false,
+        ..Default::default()
+    });
+    {
+        let mut rows = w.repo.by_seal.lock().unwrap();
+        rows.get_mut(&seal()).unwrap().sandbox_id = None;
+    }
+    minute(&w).await;
+    holds_nothing(&w).await;
+}
+
+#[tokio::test]
 async fn a_start_without_a_sandbox_ends_although_its_boot_is_off() {
     let w = left_by_an_earlier_release(Earlier {
         storage: confirmed(),

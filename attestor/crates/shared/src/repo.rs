@@ -950,7 +950,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
                 OR (container_stage->>'state' = 'confirmed'
                     AND (storage_stage->>'state' <> 'confirmed' OR mint_stage->>'state' IN ('not_started','failed')))
                 OR ((storage_stage->>'state' = 'failed' OR mint_stage->>'state' = 'failed')
-                    AND COALESCE(sandbox_id, '') <> '')",
+                    AND (COALESCE(sandbox_id, '') <> '' OR container_stage->>'state' = 'submitted'))",
         )
         .fetch_all(&self.pool)
         .await?;

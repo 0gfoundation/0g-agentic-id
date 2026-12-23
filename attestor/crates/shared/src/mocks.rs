@@ -2366,7 +2366,8 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                             d.mint_stage,
                             StageStatus::NotStarted | StageStatus::Failed { .. }
                         )))
-                || (has_failed && holds_one)
+                || (has_failed
+                    && (holds_one || matches!(d.container_stage, StageStatus::Submitted { .. })))
             {
                 if let Some(outcome) = self.settle_identity(d) {
                     settled.push((d.seal_id, outcome));
