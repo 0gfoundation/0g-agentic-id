@@ -1014,6 +1014,29 @@ async fn a_strangers_reset_completes_nothing() {
     assert_eq!(w.sandbox.create_calls.load(Ordering::SeqCst), 0);
 }
 
+#[tokio::test]
+async fn an_agent_that_was_never_minted_belongs_to_its_recorded_owner() {
+    let w = world();
+    w.chain.register_fails.store(true, Ordering::SeqCst);
+    jobs::run(&w.ctx, deploy()).await.expect_err("no mint");
+    w.chain.register_fails.store(false, Ordering::SeqCst);
+    let (minted, made) = (
+        w.chain.register_calls.load(Ordering::SeqCst),
+        w.sandbox.create_calls.load(Ordering::SeqCst),
+    );
+    let mut theirs = envelope("create", "");
+    theirs.wallet_address = Address::repeat_byte(0x66);
+    let payload = JobPayload::SandboxRecreate {
+        seal_id: seal(),
+        sandbox_envelope: theirs,
+    };
+    jobs::run(&w.ctx, payload).await.expect_err("not theirs");
+    assert_eq!(w.chain.register_calls.load(Ordering::SeqCst), minted);
+    assert_eq!(w.sandbox.create_calls.load(Ordering::SeqCst), made);
+    jobs::run(&w.ctx, reset()).await.unwrap();
+    assert_eq!(w.chain.register_calls.load(Ordering::SeqCst), minted + 1);
+}
+
 struct RootFails {
     inner: ConfigurableStorage,
     times: std::sync::atomic::AtomicU64,
