@@ -820,6 +820,23 @@ export class AttestorClient {
     };
   }
 
+  /** The public /deployment row's stop-relevant fields — the phase, last_provision_error
+   *  and its at — or null when the row cannot be read. No signature is asked for. */
+  async stopMarkRow(sealId: `0x${string}`): Promise<{ phase: string | null; lastProvisionError: string | null; lastProvisionErrorAt: string | null } | null> {
+    try {
+      const r = await fetch(`${this.baseUrl()}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) });
+      if (!r.ok) return null;
+      const d = (await r.json()) as { phase?: string; last_provision_error?: string; last_provision_error_at?: string };
+      return {
+        phase: d.phase ?? null,
+        lastProvisionError: d.last_provision_error ?? null,
+        lastProvisionErrorAt: d.last_provision_error_at ?? null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * The agent's public deployment row (`GET /deployment/:sealId`). An
    * unreadable row refuses, naming `purpose`: the call that needs it posts to

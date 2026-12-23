@@ -30,6 +30,7 @@ export { AgenticID as AgentDNA, AgenticID, AgentApi, AdminApi, ReputationApi } f
 export type { DelegationsApi, SandboxPlacement } from './AgenticID';
 export type { ContainerStatus, DeployAccepted, WaitLevel, ModelKeyLifecycleOpts } from './AgenticID';
 export { SandboxSellerError, AccountRefusedError } from './SandboxSeller';
+export { StopRefusedError } from './AgenticID';
 export type { SandboxPayFrom, SandboxBrokerConfig, AttestorPublicConfig } from './context';
 export { fetchReleases, releaseNoticeOf, agentMigrationOf } from './Releases';
 export type { ReleaseNotice, ReleaseMigration, AgentMigration, MigrationState } from './Releases';

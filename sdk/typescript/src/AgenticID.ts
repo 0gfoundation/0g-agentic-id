@@ -215,6 +215,36 @@ function freshFailedStage(stages: DeploymentStages, before: DeploymentStages): s
   return null;
 }
 
+/** A stop the attestor's worker could not carry out (the provider or the
+ *  broker refused it): the agent keeps running and is paid for until it is
+ *  stopped. `reason` is the row's text after its `stop refused: ` prefix. */
+export class StopRefusedError extends Error {
+  readonly reason: string;
+  constructor(reason: string) {
+    super(`stop refused: ${reason}`);
+    this.name = 'StopRefusedError';
+    this.reason = reason;
+  }
+}
+
+/** The wait for a stop's landing was aborted: the stop request itself was
+ *  taken on and keeps going server-side; only the waiting ended. */
+export class StopWaitCancelledError extends Error {
+  constructor() {
+    super('the wait for the stop was ended; the stop itself continues server-side');
+    this.name = 'StopWaitCancelledError';
+  }
+}
+
+/** The wait for a stop ran out of time: the stop request was taken on, and
+ *  the agent has not stopped yet — it still runs and is paid for. */
+export class StopTimedOutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`the agent has not stopped yet: it still runs and is still paid for after ${Math.round(timeoutMs / 1000)}s`);
+    this.name = 'StopTimedOutError';
+  }
+}
+
 export class AgentApi {
   private readonly id: AgenticIDClient;
   private readonly attestor: AttestorClient;
@@ -1550,8 +1580,45 @@ export class AgentApi {
     return this.attestor.revokeOperator(sealId, opts);
   }
 
-  async stop(sealId: Hash, sandboxId?: string, opts: { payFrom?: import('./context').SandboxPayFrom } = {}): Promise<void> {
+  /**
+   * Owner- or operator-signed. Ask the attestor to stop the agent's sandbox.
+   * The attestor answers 202 and its worker carries the stop out, so this
+   * resolves once the request is taken on — the stop has not happened yet;
+   * the agent keeps running until the row says otherwise.
+   *
+   * Pass `wait: 'stopped'` to also block until it has landed. The public row
+   * `GET /deployment/:sealId` is read once before the request (the first read
+   * that answers is the baseline; one that cannot be read never keeps the
+   * stop from being sent) and then every 2 s:
+   *  - any phase but `running` → resolved, with that phase;
+   *  - a `last_provision_error` starting `stop refused: ` whose `at` is not
+   *    the baseline's → {@link StopRefusedError};
+   *  - `timeoutMs` (90 s) without either → {@link StopTimedOutError}.
+   *
+   * `signal` ends the wait only — the stop request was already sent.
+   */
+  async stop(sealId: Hash, sandboxId?: string, opts: { payFrom?: import('./context').SandboxPayFrom; wait?: 'stopped'; timeoutMs?: number; pollIntervalMs?: number; signal?: AbortSignal } = {}): Promise<{ phase: string } | void> {
+    const before = opts.wait === 'stopped' ? await this.attestor.stopMarkRow(sealId) : null;
     await this.attestor.lifecycle('stop', { sealId, sandboxId, resolveSandbox: !sandboxId, payFrom: opts.payFrom });
+    if (opts.wait !== 'stopped') return;
+    const interval = opts.pollIntervalMs ?? 2_000;
+    const deadline = Date.now() + (opts.timeoutMs ?? 90_000);
+    for (;;) {
+      if (opts.signal?.aborted) throw new StopWaitCancelledError();
+      await new Promise((r) => setTimeout(r, interval));
+      if (opts.signal?.aborted) throw new StopWaitCancelledError();
+      const row = await this.attestor.stopMarkRow(sealId);
+      if (row) {
+        if (row.phase !== null && row.phase !== 'running') return { phase: row.phase };
+        if (row.lastProvisionError !== null
+          && row.lastProvisionError.startsWith('stop refused: ')
+          && row.lastProvisionErrorAt !== null
+          && row.lastProvisionErrorAt !== before?.lastProvisionErrorAt) {
+          throw new StopRefusedError(row.lastProvisionError.slice('stop refused: '.length));
+        }
+      }
+      if (Date.now() >= deadline) throw new StopTimedOutError(opts.timeoutMs ?? 90_000);
+    }
   }
   /**
    * Bring an agent online with its owner or appointed operator wallet.

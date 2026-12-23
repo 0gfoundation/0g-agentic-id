@@ -21,6 +21,7 @@ import { containerUrl } from '../containerUrl';
 import { SDK_VERSION } from '../../constants';
 import { parseEther, keccak256, isAddress, type Address } from 'viem';
 import type { AgenticID, AgentApi, ModelKeyLifecycleOpts } from '../../AgenticID';
+import { StopRefusedError, StopWaitCancelledError, StopTimedOutError } from '../../AgenticID';
 import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, AgentSession, AgentSessionMessage, AgentSessionMessages, AgentSchedule, AgentActivityInfo, AgentActivityStop, HarnessTask, HarnessTaskPlan, HarnessTaskRecord, HarnessTaskSummary, SkillProposal, SkillProposalSummary, ChatImage, ChatMessage, ChatNotice, SteerState } from '../../AgentClient';
 import type { ServeProof, SignatureRecord, TaskReveal } from '../../types';
 import { taskHashOf, requestUriCandidates } from '../../taskHash';
@@ -3382,6 +3383,33 @@ async function waitRunningInterruptible(irq: Interrupt, attestorUrl: string, sea
   }
 }
 
+/** A stop's wait, wired to the Esc/Ctrl-C interrupt like waitRunningInterruptible:
+ *  cancelling ends the WAIT only — the stop request was sent and keeps going
+ *  server-side. A refused or timed-out stop is the caller's to say; null is a
+ *  cancelled wait. */
+async function waitStopInterruptible(irq: Interrupt, run: (signal: AbortSignal) => Promise<{ phase: string } | void>): Promise<{ phase: string } | void | null> {
+  const ac = new AbortController();
+  irq.streaming = ac;
+  const restore = historyAside(activeRl);
+  try {
+    return await duringWait(() => run(ac.signal));
+  } catch (e) {
+    if (e instanceof StopWaitCancelledError || ac.signal.aborted) {
+      out('\n(wait ended — the stop continues server-side; `list` shows when it is through)\n');
+      return null;
+    }
+    throw e;
+  } finally {
+    restore?.(true);
+    irq.streaming = null;
+  }
+}
+
+/** What a stop that did not land says at this prompt, with what to do next. */
+function stopRefusedText(agentId: string, reason: string | null, again: string): string {
+  return `agent ${agentId} still runs and is still paid for${reason ? `: ${reason}` : ''} — ${again}\n`;
+}
+
 type KeyFn = (s: string | undefined, key: InkKey | undefined) => void | false;
 
 /** What one stretch with the keys set aside has seen. */
@@ -5181,7 +5209,14 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         }
         if (cmd === 'stop') {
           if (row.phase !== 'running' || !row.sandboxId) { say(`agent ${row.agentId} is ${row.phase} — nothing to stop\n`); continue; }
-          await ag.agent.stop(row.sealId, row.sandboxId);
+          say(`stopping agent ${row.agentId}…\n`);
+          try {
+            await waitStopInterruptible(irq, (signal) => ag.agent.stop(row.sealId, row.sandboxId, { wait: 'stopped', signal }));
+          } catch (e) {
+            if (e instanceof StopRefusedError) { say(stopRefusedText(row.agentId, e.reason, `run \`stop ${row.agentId}\` again`)); continue; }
+            if (e instanceof StopTimedOutError) { say(stopRefusedText(row.agentId, null, '`list` shows when it is through')); continue; }
+            throw e;
+          }
           say(`agent ${row.agentId} stopped\n`);
           continue;
         }
@@ -7621,22 +7656,24 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         if (s.phase !== 'running' || !s.sandboxId) { out(`agent is ${s.phase} — nothing to stop\n`); continue; }
         if (await operatorRuns(s)) continue;
         if (!(await confirmImpact([`stop agent ${s.agentId}'s sandbox: ${runningText(await workRunning())}; /start brings it back with its data`]))) { out('not stopped\n'); continue; }
-        out('stopping…\n'); await s.ag.agent.stop(s.sealId, s.sandboxId);
-        s.phase = 'stopped'; s.url = undefined; s.client = undefined;
-        // Stop is async server-side: until the attestor row flips, the
-        // loop-top auto-refresh would happily reconnect to the dying
-        // container (typed text then "chats" into the void) and a bare-Enter
-        // refresh would contradict the 'stopped.' we just printed
-        // (feedback.md F16/F17). Wait for the row, bounded.
-        const deadline = Date.now() + 45_000;
-        while (Date.now() < deadline) {
-          try {
-            const d = (await (await fetch(`${s.attestorUrl}/deployment/${s.sealId}`, { signal: AbortSignal.timeout(10_000) })).json()) as { phase?: string };
-            if (d.phase && d.phase !== 'running') { s.phase = d.phase; break; }
-          } catch { /* transient — keep waiting */ }
-          await new Promise((r) => setTimeout(r, 2000));
+        out(`stopping agent ${s.agentId}…\n`);
+        try {
+          // The stop is async server-side: until the attestor row flips, the
+          // session keeps its phase, address and client (the loop-top
+          // auto-refresh would happily reconnect to the dying container, and
+          // a bare-Enter refresh would contradict the stop we just asked for).
+          const r = await waitStopInterruptible(irq, (signal) => s.ag.agent.stop(s.sealId, s.sandboxId, { wait: 'stopped', signal }));
+          if (r) {
+            s.phase = r.phase || 'stopped';
+            s.url = undefined;
+            s.client = undefined;
+          }
+        } catch (e) {
+          if (e instanceof StopRefusedError) { out(stopRefusedText(s.agentId, e.reason, 'run `/stop` again')); continue; }
+          if (e instanceof StopTimedOutError) { out(stopRefusedText(s.agentId, null, '`list` in the manager shows when it is through')); continue; }
+          throw e;
         }
-        out('stopped. /start brings it back.\n');
+        out(`agent ${s.agentId} stopped. /start brings it back.\n`);
         continue;
       }
       if (line === '/start') {

@@ -215,7 +215,13 @@ await ag.agent.balanceOf(owner);            // → 5n      agents owned by `owne
 await ag.agent.topUpAgentSeal(await ag.agent.getAgentSeal(agentId), parseEther('0.01'));   // → "0x…"
 
 // runtime lifecycle (owner or appointed operator; on-chain identity preserved)
+// stop only asks the attestor: it answers 202 and its worker carries the stop
+// out — without `wait` the call returns as soon as the request is taken on.
 await ag.agent.stop(sealId, sandboxId);
+// `wait: 'stopped'` blocks until the public row says it landed: it resolves
+// on any phase but `running`, throws StopRefusedError when the row records a
+// new `stop refused: …`, and after `timeoutMs` (90 s) that it still runs.
+await ag.agent.stop(sealId, sandboxId, { wait: 'stopped' });
 await ag.agent.start(sealId, sandboxId);      // resume a STOPPED container
 await ag.agent.start(sealId, { apiKey });     // owner: resume current sandbox, or first provision if no mapping
 await ag.agent.reset(sealId, { framework, apiKey });   // recreate an EXISTING container
