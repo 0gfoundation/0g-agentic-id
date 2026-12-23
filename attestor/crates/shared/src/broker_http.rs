@@ -61,7 +61,15 @@ pub(crate) mod standin {
         }
 
         pub(crate) async fn start_at(handler: Handler, addr: std::net::SocketAddr) -> Standin {
-            let listener = TcpListener::bind(addr).await.unwrap();
+            let listener = loop {
+                match TcpListener::bind(addr).await {
+                    Ok(listener) => break listener,
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
             Self::serve(listener, handler)
         }
 
@@ -86,9 +94,15 @@ pub(crate) mod standin {
         }
     }
 
-    async fn serve_forever(listener: TcpListener, handler: Handler, requests: Arc<Mutex<Vec<Recorded>>>) {
+    async fn serve_forever(
+        listener: TcpListener,
+        handler: Handler,
+        requests: Arc<Mutex<Vec<Recorded>>>,
+    ) {
         loop {
-            let Ok((socket, _)) = listener.accept().await else { return };
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
             let handler = handler.clone();
             let requests = requests.clone();
             tokio::spawn(async move {
@@ -165,8 +179,6 @@ pub(crate) mod standin {
     }
 
     fn find_header_end(buf: &[u8]) -> Option<usize> {
-        buf.windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .map(|p| p + 4)
+        buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
     }
 }
