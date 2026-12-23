@@ -451,6 +451,18 @@ async function safely<T>(f: () => T | Promise<T>): Promise<T | undefined> {
   }
 }
 
+/** The owner's wallet, handed to a write by a client that works under a login. */
+export interface CredentialSetSigner {
+  walletClient: WalletClient;
+  account: Account;
+}
+
+export interface CredentialWriteOpts {
+  agentUrl?: string;
+  /** Under a login: signs the set, which only the owner may; the login signs the requests. */
+  wallet?: CredentialSetSigner;
+}
+
 export class CredentialsApi {
   /** The newest set seen per agent (see markKey), within this client's life. */
   private readonly marks = new Map<string, Mark>();
@@ -471,7 +483,13 @@ export class CredentialsApi {
     requireDelegatedPermission(this.ctx, permission, `credentials.${what}`);
   }
 
-  private requireSetSigner(): { walletClient: WalletClient; account: Account } {
+  private requireSetSigner(wallet?: CredentialSetSigner): CredentialSetSigner {
+    if (wallet) {
+      if (getAddress(wallet.account.address) !== getAddress(this.setOwner())) {
+        throw new Error(`credentials: a set is signed by the owner, ${this.setOwner()}, not by ${wallet.account.address}`);
+      }
+      return wallet;
+    }
     if (holderSigns(this.ctx)) throw new OwnerWalletRequiredError(CREDENTIAL_SETS_WALLET_MESSAGE);
     return requireWallet(this.ctx);
   }
@@ -661,10 +679,10 @@ export class CredentialsApi {
    * container accepts it. A stopped container loads it at the next boot.
    * If a live push fails, `pushWarning` contains the reason.
    */
-  async put(sealId: Hash, entries: CredentialInput[], opts: { baseVersion: number; agentUrl?: string }): Promise<{ version: number; applied: boolean; pushWarning?: string }> {
+  async put(sealId: Hash, entries: CredentialInput[], opts: { baseVersion: number } & CredentialWriteOpts): Promise<{ version: number; applied: boolean; pushWarning?: string }> {
     this.admit('put', sealId);
-    this.requireSetSigner();
-    const doc = await this.buildDocument(sealId, entries, opts.baseVersion);
+    const signer = this.requireSetSigner(opts.wallet);
+    const doc = await this.buildDocument(signer, sealId, entries, opts.baseVersion);
     const version = await this.store(sealId, doc, opts.baseVersion);
     try {
       const applied = await this.push(sealId, doc, opts.agentUrl);
@@ -680,12 +698,12 @@ export class CredentialsApi {
    * running container did not take it (it then applies at the next boot).
    * Revoke the key at its provider as well: removing it here does not.
    */
-  async remove(sealId: Hash, name: string, opts?: { agentUrl?: string }): Promise<{ version: number; pushWarning?: string }> {
+  async remove(sealId: Hash, name: string, opts?: CredentialWriteOpts): Promise<{ version: number; pushWarning?: string }> {
     this.admit('remove', sealId);
-    this.requireSetSigner();
+    const signer = this.requireSetSigner(opts?.wallet);
     const current = await this.get(sealId);
     const keep = current.definitions.filter((d) => d.name !== name).map((d) => inputOf(d));
-    const doc = await this.buildDocument(sealId, keep, current.version, current);
+    const doc = await this.buildDocument(signer, sealId, keep, current.version, current);
     // Stored first, as put does: a container that took a version the
     // attestor never stored would refuse the attestor's set at its next boot.
     const version = await this.store(sealId, doc, current.version);
@@ -694,9 +712,9 @@ export class CredentialsApi {
   }
 
   /** Turn advance permission to reveal one entry on or off. */
-  async setAllowReveal(sealId: Hash, name: string, allow: boolean, opts?: { agentUrl?: string }): Promise<{ version: number; pushWarning?: string }> {
+  async setAllowReveal(sealId: Hash, name: string, allow: boolean, opts?: CredentialWriteOpts): Promise<{ version: number; pushWarning?: string }> {
     this.admit('setAllowReveal', sealId);
-    this.requireSetSigner();
+    this.requireSetSigner(opts?.wallet);
     const current = await this.get(sealId);
     const def = current.definitions.find((d) => d.name === name);
     if (!def) throw new Error(`credentials: no entry named ${name}`);
@@ -713,7 +731,7 @@ export class CredentialsApi {
       throw new Error(`credentials: ${name} is a signing key: it signs and is never revealed`);
     }
     const next = current.definitions.map((d) => (d.name === name ? { ...inputOf(d), allowReveal: allow } : inputOf(d)));
-    return this.put(sealId, next, { baseVersion: current.version, agentUrl: opts?.agentUrl });
+    return this.put(sealId, next, { ...opts, baseVersion: current.version });
   }
 
   /**
@@ -734,21 +752,22 @@ export class CredentialsApi {
    * created a moment ago by this wallet (`AgentApi.deploy`) and has no set
    * yet, so the read is skipped (two signatures); should one be stored by
    * then, the write is refused as a conflict and made again after a read.
+   * Under a login, `wallet` signs the new set and nothing else: one signature.
    * `sealedTo`: the agentSeal address a key given in clear was sealed to.
    */
   async setModelKey(
     sealId: Hash,
     provider: string,
     value: string | SealedModelKey,
-    opts?: { agentUrl?: string; push?: boolean; newAgent?: boolean },
+    opts?: CredentialWriteOpts & { push?: boolean; newAgent?: boolean },
   ): Promise<{ version: number; valueHash: Hash; pushWarning?: string; sealedTo?: Address }> {
     this.admit('setModelKey', sealId);
-    this.requireSetSigner();
+    const signer = this.requireSetSigner(opts?.wallet);
     const seal = sealId.toLowerCase() as Hash;
     const name = modelKeyNameOf(provider);
     const given = typeof value === 'string'
       ? { value: checkModelKey(value) }
-      : { sealedValue: checkSealedModelKey(value, seal, provider, requireWallet(this.ctx).account.address) };
+      : { sealedValue: checkSealedModelKey(value, seal, provider, signer.account.address) };
     const binding = await this.attestor.modelKeyBinding(provider, seal);
     const entry: EntryInput = { name, ...given, hosts: [], positions: [], use: 'model', inference: { provider, ...binding } };
     // A key given in clear is sealed here, to the key the attestor names
@@ -756,7 +775,7 @@ export class CredentialsApi {
     const sealing = given.value !== undefined ? await this.sealingKey(seal) : undefined;
     const write = async (cur: Awaited<ReturnType<CredentialsApi['get']>>) => {
       const others = cur.definitions.filter((d) => d.name !== name).map(inputOf);
-      const doc = await this.buildDocument(seal, [...others, entry], cur.version, cur, sealing);
+      const doc = await this.buildDocument(signer, seal, [...others, entry], cur.version, cur, sealing);
       return { doc, version: await this.store(seal, doc, cur.version) };
     };
     let written: Awaited<ReturnType<typeof write>>;
@@ -810,9 +829,9 @@ export class CredentialsApi {
   }
 
   /** Remove the agent's model key for one provider (see {@link setModelKey}). */
-  async removeModelKey(sealId: Hash, provider: string, opts?: { agentUrl?: string }): Promise<{ version: number; pushWarning?: string }> {
+  async removeModelKey(sealId: Hash, provider: string, opts?: CredentialWriteOpts): Promise<{ version: number; pushWarning?: string }> {
     this.admit('removeModelKey', sealId);
-    this.requireSetSigner();
+    this.requireSetSigner(opts?.wallet);
     return this.remove(sealId, modelKeyName(provider), opts);
   }
 
@@ -869,13 +888,13 @@ export class CredentialsApi {
   }
 
   private async buildDocument(
+    { walletClient, account }: CredentialSetSigner,
     sealId: Hash,
     entries: EntryInput[],
     baseVersion: number,
     current?: Awaited<ReturnType<CredentialsApi['get']>>,
     sealing?: { bytes: Uint8Array; address: Address },
   ): Promise<CredentialDocument> {
-    const { walletClient, account } = requireWallet(this.ctx);
     const seal = sealId.toLowerCase() as Hash;
     const cur = current ?? (await this.get(seal));
     if (cur.version !== baseVersion) throw new CredentialsConflictError(cur.version, cur.ownerEpoch);

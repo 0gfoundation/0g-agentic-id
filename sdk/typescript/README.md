@@ -95,7 +95,15 @@ The holder key is generated and kept in the browser. Money and ownership
 the wallet: under the login alone `ag.credentials` lists entries, answers
 pending requests and runs the web-login routes, while `put`, `remove`,
 `setAllowReveal`, `setModelKey`, `sealModelKey`, `removeModelKey` and
-`setNotifyAddress` throw `OwnerWalletRequiredError`. Sign out everywhere is
+`setNotifyAddress` throw `OwnerWalletRequiredError`. Hand the writes the owner's
+wallet and it signs the new set, once; the login signs everything around it:
+
+```ts
+await ag.credentials.put(sealId, entries, { baseVersion, wallet: { walletClient, account } });
+await ag.credentials.setModelKey(sealId, '0g-compute', key, { wallet: { walletClient, account } });
+```
+
+Sign out everywhere is
 `ag.delegations.revokeSessions()`, which the wallet signs. The bundle is
 proven free of Node built-ins by an esbuild test in `npm test`.
 
