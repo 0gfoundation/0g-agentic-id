@@ -30,12 +30,35 @@ pub trait SpentEnvelopes: Send + Sync {
     async fn is_spent(&self, wallet: Address, nonce: &str) -> anyhow::Result<bool>;
 }
 
-#[derive(Default)]
-pub struct InMemorySpentEnvelopes(Mutex<HashMap<(Address, String), i64>>);
+pub struct InMemorySpentEnvelopes(
+    Mutex<HashMap<(Address, String), i64>>,
+    Box<dyn Fn() -> i64 + Send + Sync>,
+);
+
+impl Default for InMemorySpentEnvelopes {
+    fn default() -> Self {
+        Self(
+            Mutex::new(HashMap::new()),
+            Box::new(|| chrono::Utc::now().timestamp()),
+        )
+    }
+}
 
 impl InMemorySpentEnvelopes {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// The database's clock differs from the worker's; the twin takes one,
+    /// so a test can age a spent envelope.
+    pub fn with_now(now: impl Fn() -> i64 + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self(
+            Mutex::new(HashMap::new()),
+            Box::new(now),
+        ))
+    }
+    pub fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
     }
 }
 

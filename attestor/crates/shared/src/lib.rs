@@ -32,6 +32,7 @@ pub mod retired_frameworks;
 pub mod retry;
 pub mod runtime_creates;
 pub mod sandbox;
+pub mod placements;
 pub mod sandbox_ways;
 pub mod storage_zg;
 pub mod tapp_grpc;
