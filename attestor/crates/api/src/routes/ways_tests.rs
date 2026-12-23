@@ -1271,6 +1271,13 @@ impl std::io::Write for Lines {
 async fn no_log_line_carries_a_signature_or_what_was_signed() {
     let lines = Lines::default();
     let writer = lines.clone();
+    // As long as there is one subscriber, tracing asks only the thread that
+    // meets a log line first, and that may be another test's.
+    let _second = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish(),
+    );
     let _guard = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_max_level(tracing::Level::TRACE)
@@ -1305,9 +1312,7 @@ async fn no_log_line_carries_a_signature_or_what_was_signed() {
     }
     let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
     assert!(log.contains("start request"), "the log is captured");
-    assert!(
-        log.contains("grant not handed to the sandbox broker") || log.contains("not authenticated")
-    );
+    assert!(log.contains("not authenticated"), "the broker's too");
     for secret in secrets {
         assert!(!log.contains(&secret), "{secret}");
     }
