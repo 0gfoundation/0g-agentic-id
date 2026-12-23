@@ -7,7 +7,7 @@
 use crate::traits::{DeploymentRepo, IdempotencyStore, IdentitySettled};
 use crate::types::*;
 use crate::SCHEMA_SQL;
-use alloy::primitives::{Address, B256, U256};
+use alloy::primitives::{Address, TxHash, B256, U256};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use sqlx::postgres::PgPoolOptions;
