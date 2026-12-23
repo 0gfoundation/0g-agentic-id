@@ -2,8 +2,8 @@ import type { Address, Hex, WalletClient } from 'viem';
 import { getAddress, sha256, stringToBytes, toHex } from 'viem';
 import type { RuntimeBinding } from './Operators';
 import type { EIP1193Provider } from './DelegationLogin';
-import { b64encode } from './AttestorClient';
-import { SandboxSellerError } from './SandboxSeller';
+import { b64encode, httpRefusal } from './AttestorClient';
+import { SandboxSellerError, accountAnswerOf } from './SandboxSeller';
 import { webcrypto } from './webcrypto';
 
 export interface SandboxGrantInfo {
@@ -279,7 +279,12 @@ export async function sandboxGrantStatus(
   const res = await fetch(`${attestorUrl.replace(/\/$/, '')}/sandbox-grant?owner=${getAddress(owner)}${way}`, {
     signal: AbortSignal.timeout(10_000),
   });
-  if (!res.ok) throw Object.assign(new Error(`GET /sandbox-grant: HTTP ${res.status}`), { httpStatus: res.status, httpWhat: '/sandbox-grant' });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    const mapped = accountAnswerOf(res.status, text, (action, way2, message) =>
+      new SandboxGrantMissingError('', action as SandboxGrantMissingError['action'], message, way2));
+    throw mapped ?? httpRefusal('/sandbox-grant', res.status, text);
+  }
   return await res.json() as SandboxGrantStatus;
 }
 

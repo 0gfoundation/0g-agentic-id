@@ -349,7 +349,7 @@ const SEALED_NEEDS_AGENT =
  * apart (`httpStatus`, `httpWhat`, `httpBody`), so a caller that shows it to
  * a person (the CLI) can say what the server said instead of its raw body.
  */
-function httpRefusal(what: string, status: number, body: string, failed = true): Error & { httpStatus: number; httpWhat: string; httpBody: string; code?: string } {
+export function httpRefusal(what: string, status: number, body: string, failed = true): Error & { httpStatus: number; httpWhat: string; httpBody: string; code?: string } {
   const error = Object.assign(new Error(`${what}${failed ? ' failed' : ''}: HTTP ${status} ${body}`), { httpStatus: status, httpWhat: what, httpBody: body }) as Error & { httpStatus: number; httpWhat: string; httpBody: string; code?: string };
   try {
     const parsed = JSON.parse(body) as { error?: { code?: unknown } };
