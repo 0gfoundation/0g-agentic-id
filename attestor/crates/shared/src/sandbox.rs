@@ -174,7 +174,11 @@ impl std::error::Error for SignedObjectParseError {}
 
 pub fn parse_signed_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
     let is_json_ws = |b: &u8| matches!(*b, b' ' | b'\t' | b'\n' | b'\r');
-    if bytes.iter().find(|b| !is_json_ws(b)).is_none_or(|b| *b != b'{') {
+    if bytes
+        .iter()
+        .find(|b| !is_json_ws(b))
+        .is_none_or(|b| *b != b'{')
+    {
         return Err(anyhow::Error::new(SignedObjectParseError(
             "a signed message is a JSON object, not any other JSON value".to_owned(),
         )));
@@ -278,17 +282,18 @@ impl ProviderView {
         ];
         const END_STATES: [&str; 4] = ["stopped", "stopping", "archived", "archiving"];
         match (state, desired_state) {
-            ("error" | "build_failed" | "destroyed" | "destroying", _)
-            | (_, Some("destroyed")) => Self::Broken,
-            (s, Some("stopped" | "archived"))
-                if s == "started" || START_STATES.contains(&s) =>
-            {
+            ("error" | "build_failed" | "destroyed" | "destroying", _) | (_, Some("destroyed")) => {
+                Self::Broken
+            }
+            (s, Some("stopped" | "archived")) if s == "started" || START_STATES.contains(&s) => {
                 Self::Draining
             }
             ("started", _) => Self::Running,
             (start_state, None) if START_STATES.contains(&start_state) => Self::StartStuck,
             (_, Some("started")) if START_STATES.contains(&state) => Self::StartPending,
-            (end_state, _) if END_STATES.contains(&end_state) && desired_state == Some("started") => {
+            (end_state, _)
+                if END_STATES.contains(&end_state) && desired_state == Some("started") =>
+            {
                 Self::StartPending
             }
             (end_state, _) if END_STATES.contains(&end_state) => Self::Down,
@@ -348,7 +353,8 @@ impl AdminSigner {
             provider: Some(format!("{receiver:#x}")),
             resource_id: resource_id.to_string(),
         })?;
-        let (signed_message, signature, wallet) = HttpSandbox::admin_wallet_headers(self, &message)?;
+        let (signed_message, signature, wallet) =
+            HttpSandbox::admin_wallet_headers(self, &message)?;
         Ok(SignedRequest {
             wallet,
             signed_message,
@@ -705,6 +711,37 @@ fn apply_boot_ticket(env: &mut serde_json::Map<String, serde_json::Value>, ticke
     }
 }
 
+/// The parts of a create body that both ways share, from the seller's own
+/// payload: the seal id as sandbox's protocol slot, the public-port
+/// allowlist, the environment this attestor hands containers (with the
+/// owner's allow-list enforced) and the boot ticket. The account way adds
+/// its own fields on top of this.
+pub fn shared_create_body(
+    payload: &serde_json::Value,
+    seal_id: SealId,
+    public_ports: &[u16],
+    attestor_public_url: &str,
+    extra_env: &[(String, String)],
+    boot_ticket: Option<&str>,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let mut body = payload.clone();
+    let obj = body.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!("sandbox create: canonical.payload must be a JSON object")
+    })?;
+    obj.insert(
+        "seal_id".into(),
+        serde_json::Value::String(hex::encode(seal_id.as_slice())),
+    );
+    apply_public_ports(obj, public_ports);
+    apply_attestor_env(obj, attestor_public_url, extra_env)?;
+    let env_obj = obj
+        .get_mut("env")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("apply_attestor_env validated env");
+    apply_boot_ticket(env_obj, boot_ticket);
+    Ok(obj.clone())
+}
+
 impl HttpSandbox {
     fn admin_wallet_headers(
         signer: &AdminSigner,
@@ -843,29 +880,14 @@ impl SandboxClient for HttpSandbox {
         let canonical: CanonicalSignedMessage = parse_signed_object(&msg_bytes)
             .map_err(|e| anyhow::anyhow!("sandbox create: parse canonical JSON: {e}"))?;
 
-        let seal_hex = hex::encode(seal_id.as_slice());
-
-        let mut body = canonical.payload.clone();
-        let obj = body.as_object_mut().ok_or_else(|| {
-            anyhow::anyhow!("sandbox create: canonical.payload must be a JSON object")
-        })?;
-
-        obj.insert("seal_id".into(), serde_json::Value::String(seal_hex));
-
-        // Optional public-port allowlist. When configured
-        // (ATTESTOR_SANDBOX_PUBLIC_PORTS), inject it like seal_id so only the
-        // agent-serving port(s) stay publicly reachable — SSH/toolbox/any
-        // stray port falls back to Daytona auth. Skipped when the signed
-        // payload already carries its own `publicPorts` (an explicit deployer
-        // choice wins) or when unconfigured (empty → field omitted →
-        // all-ports-public, safe against providers still on stock Daytona).
-        apply_public_ports(obj, &self.public_ports);
-
-        apply_attestor_env(obj, &self.attestor_public_url, &self.extra_env)?;
-        let env_obj = obj
-            .get_mut("env")
-            .and_then(serde_json::Value::as_object_mut)
-            .expect("apply_attestor_env validated env");
+        let body = shared_create_body(
+            &canonical.payload,
+            seal_id,
+            &self.public_ports,
+            &self.attestor_public_url,
+            &self.extra_env,
+            boot_ticket,
+        )?;
         // Never start a container this attestor could no longer provision.
         if let Some(identity) = &self.attestor_identity {
             identity.snapshot().await?;
@@ -873,7 +895,6 @@ impl SandboxClient for HttpSandbox {
         // The self-check can block; acquire the sandbox lease afterwards.
         let connection = self.connection().await?;
         self.check_provider(&canonical, &connection)?;
-        apply_boot_ticket(env_obj, boot_ticket);
 
         let sig_hex = format!("0x{}", hex::encode(envelope.wallet_signature.as_ref()));
         let addr_hex = format!("{:#x}", envelope.wallet_address);
@@ -1127,9 +1148,12 @@ impl SandboxClient for HttpSandbox {
             "{}/api/grants/{owner:#x}/{grantee:#x}",
             connection.base_url.trim_end_matches('/'),
         );
-        let res = send_text_in_snapshot(&connection, "sandbox grant_lookup", RetryPolicy::Idempotent, || {
-            connection.http.get(&url)
-        })
+        let res = send_text_in_snapshot(
+            &connection,
+            "sandbox grant_lookup",
+            RetryPolicy::Idempotent,
+            || connection.http.get(&url),
+        )
         .await;
         if res.is_err() {
             if let Some(discovery) = &self.discovery {
@@ -1915,7 +1939,8 @@ mod tests {
             .err()
             .expect("the first-byte check refuses the form feed itself");
         assert!(
-            err.to_string().contains("a signed message is a JSON object"),
+            err.to_string()
+                .contains("a signed message is a JSON object"),
             "the refusal must come from the first-byte check, got {err}"
         );
     }
@@ -2065,10 +2090,9 @@ mod tests {
 
     #[test]
     fn the_rust_encoder_round_trips_0g_sandbox_signed_messages_byte_for_byte() {
-        let vectors: serde_json::Value = serde_json::from_str(include_str!(
-            "../testdata/0g-sandbox-signer-vectors.json"
-        ))
-        .expect("the 0g-sandbox signer vectors");
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/0g-sandbox-signer-vectors.json"))
+                .expect("the 0g-sandbox signer vectors");
         for case in vectors
             .as_array()
             .expect("cases")
@@ -2105,7 +2129,14 @@ mod tests {
                 _ => "{}",
             };
             socket
-                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes())
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .as_bytes(),
+                )
                 .await
                 .unwrap();
             let _ = request_seen.send(text);
@@ -2156,7 +2187,10 @@ mod tests {
     #[tokio::test]
     async fn an_app_identity_start_is_request_bound() {
         let canonical = bound_admin_request_capture(BoundAdminOp::Start).await;
-        assert_eq!(canonical["action"], serde_json::json!("POST:/api/sandbox/sb-9/start"));
+        assert_eq!(
+            canonical["action"],
+            serde_json::json!("POST:/api/sandbox/sb-9/start")
+        );
         assert_eq!(
             canonical["body_sha256"].as_str().unwrap_or_default(),
             empty_body_sha256()
@@ -2166,7 +2200,10 @@ mod tests {
     #[tokio::test]
     async fn an_admin_delete_is_request_bound() {
         let canonical = bound_admin_request_capture(BoundAdminOp::Delete).await;
-        assert_eq!(canonical["action"], serde_json::json!("DELETE:/api/sandbox/sb-4/force"));
+        assert_eq!(
+            canonical["action"],
+            serde_json::json!("DELETE:/api/sandbox/sb-4/force")
+        );
         assert_eq!(
             canonical["body_sha256"].as_str().unwrap_or_default(),
             empty_body_sha256()
@@ -2176,7 +2213,10 @@ mod tests {
     #[tokio::test]
     async fn a_get_sandbox_is_request_bound() {
         let canonical = bound_admin_request_capture(BoundAdminOp::Get).await;
-        assert_eq!(canonical["action"], serde_json::json!("GET:/api/sandbox/sb-4"));
+        assert_eq!(
+            canonical["action"],
+            serde_json::json!("GET:/api/sandbox/sb-4")
+        );
         assert_eq!(
             canonical["body_sha256"].as_str().unwrap_or_default(),
             empty_body_sha256()
@@ -2253,7 +2293,10 @@ mod tests {
             .recover_signer(&eip191_digest(&msg_bytes), &sig)
             .unwrap();
         assert_eq!(recovered, signer.address());
-        assert_eq!(headers["x-wallet-address"], format!("{:#x}", signer.address()));
+        assert_eq!(
+            headers["x-wallet-address"],
+            format!("{:#x}", signer.address())
+        );
     }
 
     #[test]
@@ -2262,7 +2305,13 @@ mod tests {
         let receiver = Address::repeat_byte(0xb0);
         let signed_message = || {
             let request = signer
-                .sign_request(receiver, "POST", "/api/sandbox?on_behalf_of=0x01", "", b"{}")
+                .sign_request(
+                    receiver,
+                    "POST",
+                    "/api/sandbox?on_behalf_of=0x01",
+                    "",
+                    b"{}",
+                )
                 .unwrap();
             assert_eq!(request.wallet, format!("{:#x}", signer.address()));
             let envelope = SandboxEnvelope {
