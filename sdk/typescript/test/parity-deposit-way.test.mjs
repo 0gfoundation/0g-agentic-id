@@ -23,7 +23,7 @@ const SEAL = `0x${'42'.repeat(32)}`;
 const CONTAINER = 'https://8080-sb-1.proxy.example';
 
 const run = (att, input) => new Promise((resolve, reject) => {
-  const home = mkdtempSync(join(tmpdir(), 'z1-parity-'));
+  const home = mkdtempSync(join(tmpdir(), 'parity-deposit-'));
   const child = spawn(process.execPath, [MAIN], {
     env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: att.url, AGENTIC_PRIVATE_KEY: KEY },
   });

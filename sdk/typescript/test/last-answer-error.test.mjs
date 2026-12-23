@@ -3,12 +3,12 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { getAddress } from 'viem';
 
-process.env.XDG_CONFIG_HOME ??= '/tmp/z2-post-xdg';
+process.env.XDG_CONFIG_HOME ??= '/tmp/last-answer-error-xdg';
 
 const { AttestorClient, SandboxSellerError } = await import('../dist/index.js');
 
 /**
- * Z2: the transient-retry POSTs (/deploy, /clone) keep trying as today, but
+ * the transient-retry POSTs (/deploy, /clone) keep trying as today, but
  * what is thrown at the end is the mapped error of the last answer when
  * there is one — a 503 sandbox_broker_unavailable reaches the caller as a
  * SandboxSellerError carrying the attestor's own sentence, not a plain

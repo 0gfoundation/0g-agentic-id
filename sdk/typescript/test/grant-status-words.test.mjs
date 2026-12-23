@@ -3,13 +3,13 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { getAddress } from 'viem';
 
-process.env.XDG_CONFIG_HOME ??= '/tmp/z4-grantstatus-xdg';
+process.env.XDG_CONFIG_HOME ??= '/tmp/grant-status-words-xdg';
 
 const { sandboxGrantStatus } = await import('../dist/SandboxGrant.js');
 const { SandboxSellerError } = await import('../dist/SandboxSeller.js');
 
 /**
- * Z4: sandboxGrantStatus carries the body's words on both ways again, and a
+ * sandboxGrantStatus carries the body's words on both ways again, and a
  * 503 sandbox_broker_unavailable is a SandboxSellerError. The deposit way's
  * plain error is byte for byte the one on e2e24754.
  */

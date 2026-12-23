@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-process.env.XDG_CONFIG_HOME ??= '/tmp/z3-answers-xdg';
+process.env.XDG_CONFIG_HOME ??= '/tmp/grant-answers-xdg';
 
 const { SandboxSellerError, AccountRefusedError, accountAnswerOf } = await import('../dist/SandboxSeller.js');
 
 /**
- * Z3: an answer that is JSON but no object is "none of them" — the plain
+ * an answer that is JSON but no object is "none of them" — the plain
  * error of before — never a TypeError out of the error path.
  */
 

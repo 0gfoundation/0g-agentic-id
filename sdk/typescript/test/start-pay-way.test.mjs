@@ -10,7 +10,7 @@ import { privateKeyToAccount } from 'viem/accounts';
 import { toFunctionSelector } from 'viem';
 
 /**
- * Z9: the way of an existing sandbox is fixed. start and /start call the
+ * the way of an existing sandbox is fixed. start and /start call the
  * form that starts the stored sandbox; a pay= that differs from the
  * sandbox's own way is refused before anything is signed; an agent without
  * a sandbox starts as reset does (the way asked or named, create needed);
@@ -23,7 +23,7 @@ const ME = privateKeyToAccount(KEY).address;
 const SEAL = `0x${'42'.repeat(32)}`;
 
 const run = (att, input) => new Promise((resolve, reject) => {
-  const home = mkdtempSync(join(tmpdir(), 'z9-start-'));
+  const home = mkdtempSync(join(tmpdir(), 'start-pay-way-'));
   const child = spawn(process.execPath, [MAIN], {
     env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: att.url, AGENTIC_PRIVATE_KEY: KEY },
   });

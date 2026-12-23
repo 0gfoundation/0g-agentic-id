@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
 
 /**
- * Who pays is never guessed (Z1): when the CLI cannot read whether the
+ * Who pays is never guessed: when the CLI cannot read whether the
  * attestor has a broker, or a row that says how a sandbox is paid for, the
  * command stops with an error naming what could not be read, nothing is
  * signed and nothing is POSTed. "Could not be read" is never "deposit".
@@ -29,7 +29,7 @@ const UNREADABLE = /could not be read[^\n]*try again/;
 
 function run(att, input, env = {}) {
   return new Promise((resolve, reject) => {
-    const home = mkdtempSync(join(tmpdir(), 'z1-pay-'));
+    const home = mkdtempSync(join(tmpdir(), 'pay-way-unreadable-'));
     const child = spawn(process.execPath, [MAIN], {
       env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: att.url, AGENTIC_PRIVATE_KEY: KEY, ...env },
     });
@@ -234,7 +234,7 @@ test('five questions: Ctrl+C at the permission question cancels, nothing signed 
   const att = await attestor({});
   let killed = false;
   const r = await new Promise((resolve, reject) => {
-    const home = mkdtempSync(join(tmpdir(), 'z1-ctrlc-'));
+    const home = mkdtempSync(join(tmpdir(), 'pay-way-ctrlc-'));
     const child = spawn(process.execPath, [MAIN], {
       env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: att.url, AGENTIC_PRIVATE_KEY: KEY },
     });

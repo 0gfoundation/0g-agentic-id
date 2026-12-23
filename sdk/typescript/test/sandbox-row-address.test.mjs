@@ -4,10 +4,10 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'z10-url-xdg'));
+process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'sandbox-row-address-xdg'));
 
 /**
- * Z10: the address of a sandbox at another provider comes from the public
+ * the address of a sandbox at another provider comes from the public
  * row's own preview_urls — the row GET /deployment/:seal_id now carries for
  * an account-way agent — before the owner's placement; only http: and https:
  * addresses count; both ways, with and without a card.

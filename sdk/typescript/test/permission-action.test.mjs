@@ -4,10 +4,10 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'z5-perm-xdg'));
+process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'permission-action-xdg'));
 
 /**
- * Z5: the permission is asked for the action that is about to happen —
+ * the permission is asked for the action that is about to happen —
  * `create` for deploy, reset and retry, `start` for the start of an
  * existing sandbox. A grant that names only the other action does not
  * pass. The question and the signature stay the same (all four actions).
