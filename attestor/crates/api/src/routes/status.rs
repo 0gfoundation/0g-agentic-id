@@ -1311,6 +1311,7 @@ mod tests {
             oss: attestor_shared::oss::OssClient::for_test(),
             credentials: s.state.credentials.clone(),
             runtime_creates: attestor_shared::runtime_creates::in_memory(),
+            placements: attestor_shared::broker::in_memory_placements(),
         };
         // The owner's stop and start name the row's sandbox.
         let canonical = json!({
