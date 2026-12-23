@@ -59,6 +59,8 @@ pub struct MockBroker {
     pub next_id: Mutex<Option<String>>,
     pub container_pubkey: Mutex<Option<Vec<u8>>>,
     pub provider_app_id: Mutex<String>,
+    /// What providers name as public addresses, when not the usual ones.
+    pub preview_urls: Mutex<Option<BTreeMap<u16, String>>>,
     pub grants: Mutex<HashMap<Address, SandboxGrant>>,
     pub accounts: Mutex<HashMap<Address, PayerAccount>>,
     pub offers: Mutex<Vec<Offer>>,
@@ -74,6 +76,10 @@ pub struct MockBroker {
     pub signer: Mutex<Address>,
     /// A create places its order, but its answer is lost.
     pub loses_create_answers: AtomicBool,
+    /// Sandboxes the list knows no label of: their provider does not answer.
+    pub unlabelled: Mutex<HashSet<String>>,
+    /// Runs with every call before it is answered; its error is the answer.
+    pub meanwhile: Mutex<Option<Box<dyn Fn(&BrokerCall) -> anyhow::Result<()> + Send>>>,
     placed: Mutex<u32>,
 }
 
@@ -85,6 +91,7 @@ impl MockBroker {
             next_id: Default::default(),
             container_pubkey: Default::default(),
             provider_app_id: Mutex::new(PROVIDER_APP.into()),
+            preview_urls: Default::default(),
             grants: Default::default(),
             accounts: Default::default(),
             offers: Default::default(),
@@ -95,6 +102,8 @@ impl MockBroker {
             takes: Default::default(),
             signer: Mutex::new(BROKER_SIGNER),
             loses_create_answers: AtomicBool::new(false),
+            unlabelled: Default::default(),
+            meanwhile: Default::default(),
             placed: Mutex::new(0),
         })
     }
@@ -131,7 +140,10 @@ impl MockBroker {
     }
 
     async fn take(&self, op: &'static str, call: BrokerCall) -> anyhow::Result<()> {
-        self.calls.lock().unwrap().push(call);
+        self.calls.lock().unwrap().push(call.clone());
+        if let Some(meanwhile) = self.meanwhile.lock().unwrap().as_ref() {
+            meanwhile(&call)?;
+        }
         self.answer(op).await
     }
 
@@ -226,11 +238,12 @@ impl BrokerApi for MockBroker {
                     .collect()
             })
             .unwrap_or_else(|| vec![8080]);
+        let usual = ports
+            .into_iter()
+            .map(|port| (port, format!("https://{port}-{id}.provider.test")))
+            .collect();
         Ok(Placed {
-            preview_urls: ports
-                .into_iter()
-                .map(|port| (port, format!("https://{port}-{id}.provider.test")))
-                .collect(),
+            preview_urls: self.preview_urls.lock().unwrap().clone().unwrap_or(usual),
             sandbox: SandboxCreateResponse {
                 id,
                 state: Some("started".into()),
@@ -242,17 +255,20 @@ impl BrokerApi for MockBroker {
     }
 
     async fn start(&self, sandbox_id: &str) -> anyhow::Result<()> {
-        self.take("start", BrokerCall::Start(sandbox_id.into())).await?;
+        self.take("start", BrokerCall::Start(sandbox_id.into()))
+            .await?;
         self.set_state("start", sandbox_id, "started")
     }
 
     async fn stop(&self, sandbox_id: &str) -> anyhow::Result<()> {
-        self.take("stop", BrokerCall::Stop(sandbox_id.into())).await?;
+        self.take("stop", BrokerCall::Stop(sandbox_id.into()))
+            .await?;
         self.set_state("stop", sandbox_id, "stopped")
     }
 
     async fn delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
-        self.take("delete", BrokerCall::Delete(sandbox_id.into())).await?;
+        self.take("delete", BrokerCall::Delete(sandbox_id.into()))
+            .await?;
         self.orders.lock().unwrap().remove(sandbox_id);
         Ok(())
     }
@@ -272,7 +288,8 @@ impl BrokerApi for MockBroker {
     }
 
     async fn ordered_for(&self, payer: Address) -> anyhow::Result<Vec<Ordered>> {
-        self.take("ordered_for", BrokerCall::OrderedFor(payer)).await?;
+        self.take("ordered_for", BrokerCall::OrderedFor(payer))
+            .await?;
         Ok(self
             .orders
             .lock()
@@ -281,13 +298,14 @@ impl BrokerApi for MockBroker {
             .filter(|(_, order)| order.payer == payer)
             .map(|(id, order)| Ordered {
                 sandbox_id: id.clone(),
-                seal_id: Some(order.seal_id),
+                seal_id: (!self.unlabelled.lock().unwrap().contains(id)).then_some(order.seal_id),
             })
             .collect())
     }
 
     async fn payer_account(&self, payer: Address) -> anyhow::Result<PayerAccount> {
-        self.take("payer_account", BrokerCall::PayerAccount(payer)).await?;
+        self.take("payer_account", BrokerCall::PayerAccount(payer))
+            .await?;
         Ok(self
             .accounts
             .lock()
@@ -342,6 +360,8 @@ impl BrokerApi for MockBroker {
 pub struct MockProviders {
     pub issuers: Mutex<HashMap<String, SandboxServiceIdentity>>,
     pub statements: Mutex<HashMap<Address, Bytes>>,
+    /// Whose statements this was asked for.
+    pub asked: Mutex<Vec<Address>>,
     /// Providers whose containers cannot report now.
     pub no_reports: Mutex<HashSet<String>>,
     pub down: AtomicBool,
@@ -360,6 +380,7 @@ impl MockProviders {
         Arc::new(Self {
             issuers: Mutex::new(HashMap::from([(PROVIDER_APP.to_string(), provider)])),
             statements: Default::default(),
+            asked: Default::default(),
             no_reports: Default::default(),
             down: AtomicBool::new(false),
         })
@@ -382,6 +403,7 @@ impl ProviderDirectory for MockProviders {
     }
 
     async fn attestor_tls_statement(&self, provider: Address) -> Result<Bytes, RelayError> {
+        self.asked.lock().unwrap().push(provider);
         if self.down.load(Ordering::SeqCst) {
             return Err(RelayError::Unavailable);
         }

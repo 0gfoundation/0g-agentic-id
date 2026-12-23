@@ -324,6 +324,7 @@ impl SandboxWays {
         let account = self.account.as_ref()?;
         let (shown, broker) = (account.shown.clone(), account.way.broker.clone());
         let answer = tokio::spawn(async move {
+            // Held for two seconds at most, and what it leaves stands longer.
             let mut shown = shown.lock().await;
             if let Some((until, signer)) = *shown {
                 if Instant::now() < until {
@@ -342,10 +343,7 @@ impl SandboxWays {
             *shown = Some((Instant::now() + stands, signer));
             signer
         });
-        tokio::time::timeout(SIGNER_WAITS, answer)
-            .await
-            .ok()?
-            .ok()?
+        answer.await.ok()?
     }
 
     pub async fn placement(&self, sandbox_id: &str) -> anyhow::Result<Option<Placement>> {
@@ -604,6 +602,9 @@ fn check_request(
         if wallet != placement.payer {
             return Err(Refused::NotThePayer(placement.payer));
         }
+    }
+    if let Signed::Create = call {
+        named_providers(&signed.payload)?;
     }
     if signed.nonce.is_empty() || signed.nonce.len() > 128 {
         return Err(Refused::Request(
@@ -1062,10 +1063,11 @@ mod tests {
         let start = request(&OWNER, "start", "sb-1", json!({}));
         let hour = Duration::from_secs(3600);
         for (name, wait) in [
-            ("a create", async {
-                refusal(w.ways.check_create(&create, &read(&create)).await).to_string()
-            }
-            .boxed_local()),
+            (
+                "a create",
+                async { refusal(w.ways.check_create(&create, &read(&create)).await).to_string() }
+                    .boxed_local(),
+            ),
             (
                 "a start",
                 async {
@@ -1134,6 +1136,80 @@ mod tests {
         assert_eq!(w.ways.signer_shown().await, None);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn the_signer_a_page_shows_is_asked_for_once_a_minute() {
+        let moved = Address::repeat_byte(0xb1);
+        let w = world();
+        let after = |secs| tokio::time::sleep(Duration::from_secs(secs));
+        assert_eq!(w.ways.signer_shown().await, Some(BROKER_SIGNER));
+        *w.broker.signer.lock().unwrap() = moved;
+        after(59).await;
+        assert_eq!(w.ways.signer_shown().await, Some(BROKER_SIGNER));
+        after(1).await;
+        assert_eq!(w.ways.signer_shown().await, Some(moved));
+        w.broker.down.store(true, Ordering::SeqCst);
+        after(60).await;
+        assert_eq!(w.ways.signer_shown().await, None);
+        w.broker.down.store(false, Ordering::SeqCst);
+        after(4).await;
+        assert_eq!(w.ways.signer_shown().await, None);
+        after(1).await;
+        assert_eq!(w.ways.signer_shown().await, Some(moved));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_page_waits_longer_than_two_seconds_for_the_signer() {
+        let w = world();
+        w.broker.silent.store(true, Ordering::SeqCst);
+        let asked = Instant::now();
+        let pages = (0..20).map(|_| w.ways.signer_shown());
+        assert_eq!(futures::future::join_all(pages).await, [None; 20]);
+        assert_eq!(asked.elapsed().as_secs(), 2);
+    }
+
+    #[test]
+    fn named_providers_are_one_condition_or_two() {
+        for (payload, named) in [
+            (json!({}), None),
+            (json!({"providers": null, "provider_app_id": null}), None),
+            (json!({"providers": ["a", "b"]}), Some(vec!["a", "b"])),
+            (json!({"provider_app_id": "a"}), Some(vec!["a"])),
+            (
+                json!({"providers": ["a", "b"], "provider_app_id": "b"}),
+                Some(vec!["b"]),
+            ),
+            (
+                json!({"providers": ["a"], "provider_app_id": "b"}),
+                Some(vec![]),
+            ),
+        ] {
+            let named = named.map(|apps| apps.into_iter().map(String::from).collect());
+            assert_eq!(named_providers(&payload), Ok(named), "{payload}");
+        }
+        for payload in [
+            json!({"providers": "a"}),
+            json!({"providers": []}),
+            json!({"providers": ["a", 1]}),
+            json!({"providers": {"a": true}}),
+            json!({"provider_app_id": 1}),
+            json!({"provider_app_id": ""}),
+            json!({"provider_app_id": ["a"]}),
+        ] {
+            let refused = named_providers(&payload);
+            assert!(matches!(refused, Err(Refused::Request(_))), "{payload}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_with_garbled_providers_is_refused_by_the_route() {
+        let w = world();
+        let envelope = request(&OWNER, "create", "", json!({"payload": {"providers": "a"}}));
+        assert_eq!(
+            refusal(w.ways.check_create(&envelope, &read(&envelope)).await),
+            Refused::Request("providers has to be a list of app ids")
+        );
+    }
+
     #[test]
     fn a_public_address_is_a_scheme_a_host_and_perhaps_a_port() {
         for good in [
@@ -1148,6 +1224,7 @@ mod tests {
             "8080-sb-1.provider.test",
             "ftp://provider.test",
             "javascript://provider.test",
+            "javascript:alert",
             "https://",
             "https://:443",
             "https://provider.test:",
@@ -1285,16 +1362,20 @@ impl SandboxClient for SandboxWays {
         &self,
         provider: Address,
     ) -> Result<alloy::primitives::Bytes, RelayError> {
-        if self.is_deposit_provider(provider) {
-            return self.deposit.attestor_tls_statement(provider).await;
+        let directory = match &self.account {
+            Some(account) if !self.is_deposit_provider(provider) => &account.way.providers,
+            _ => return self.deposit.attestor_tls_statement(provider).await,
+        };
+        let theirs = directory.attestor_tls_statement(provider).await;
+        if theirs.is_ok() {
+            return theirs;
         }
-        if let Some(account) = &self.account {
-            match account.way.providers.attestor_tls_statement(provider).await {
-                Err(RelayError::UnknownProvider) => {}
-                other => return other,
-            }
+        // It may be the deposit provider's, which nobody has asked yet or
+        // which has moved; not even a directory that is down is in its way.
+        match self.deposit.attestor_tls_statement(provider).await {
+            Err(RelayError::UnknownProvider) => theirs,
+            deposits => deposits,
         }
-        self.deposit.attestor_tls_statement(provider).await
     }
 
     async fn authenticated_service_identity(
@@ -1334,8 +1415,13 @@ impl SandboxClient for SandboxWays {
             .account
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("this attestor has no sandbox broker"))?;
+        let named = named_providers(&signed.payload).map_err(|refused| SandboxError {
+            op: "create".into(),
+            status: None,
+            message: refused.to_string(),
+        })?;
         let ready = account.way.providers.ready().await?;
-        let providers: Vec<String> = match named_providers(&signed.payload) {
+        let providers: Vec<String> = match named {
             Some(named) => ready
                 .into_iter()
                 .filter(|app| named.contains(app))
@@ -1436,6 +1522,7 @@ impl SandboxClient for SandboxWays {
             .check_start_stop(&signed.resource_id, envelope, &signed, true)
             .await?
         {
+            same_agent(&placement, seal_id)?;
             let account = self.account_of(&placement)?;
             self.admit(envelope, Signed::Start(&placement), self.crypto()?)
                 .await?;
@@ -1451,6 +1538,7 @@ impl SandboxClient for SandboxWays {
             .check_start_stop(&signed.resource_id, envelope, &signed, false)
             .await?
         {
+            same_agent(&placement, seal_id)?;
             let account = self.account_of(&placement)?;
             self.admit(envelope, Signed::Stop(&placement), self.crypto()?)
                 .await?;
@@ -1522,12 +1610,12 @@ impl SandboxWays {
                 _ => self.deposit.stop_as_app(seal_id, sandbox_id).await,
             };
         };
+        same_agent(&placement, seal_id)?;
         let account = self.account_of(&placement)?;
         let call = match verb {
             "start" => account.broker.start(&placement.sandbox_id),
             _ => account.broker.stop(&placement.sandbox_id),
         };
-        let _ = seal_id;
         match call.await {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -1585,20 +1673,39 @@ fn is_public_address(address: &str) -> bool {
         })
 }
 
-fn named_providers(payload: &serde_json::Value) -> Option<Vec<String>> {
-    let mut named: Vec<String> = payload
-        .get("providers")
-        .and_then(|p| p.as_array())
+/// The providers the payer named, None when any will do. The broker takes the
+/// one and the list as two conditions, and so does this.
+fn named_providers(payload: &serde_json::Value) -> Result<Option<Vec<String>>, Refused> {
+    let given = |name: &str| payload.get(name).filter(|value| !value.is_null());
+    let list = given("providers")
         .map(|apps| {
-            apps.iter()
-                .filter_map(|app| app.as_str().map(str::to_string))
-                .collect()
+            serde_json::from_value::<Vec<String>>(apps.clone())
+                .ok()
+                .filter(|apps| !apps.is_empty())
+                .ok_or(Refused::Request("providers has to be a list of app ids"))
         })
-        .unwrap_or_default();
-    if let Some(one) = payload.get("provider_app_id").and_then(|p| p.as_str()) {
-        named.push(one.to_string());
-    }
-    (!named.is_empty()).then_some(named)
+        .transpose()?;
+    let one = given("provider_app_id")
+        .map(|app| {
+            app.as_str()
+                .filter(|app| !app.is_empty())
+                .ok_or(Refused::Request("provider_app_id has to be an app id"))
+        })
+        .transpose()?;
+    Ok(match (list, one) {
+        (list, None) => list,
+        (None, Some(one)) => Some(vec![one.into()]),
+        (Some(list), Some(one)) => Some(list.into_iter().filter(|app| app == one).collect()),
+    })
+}
+
+fn same_agent(placement: &Placement, seal_id: SealId) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        placement.seal_id == seal_id,
+        "sandbox {} was bought for another agent",
+        placement.sandbox_id
+    );
+    Ok(())
 }
 
 fn read_signed(envelope: &SandboxEnvelope) -> anyhow::Result<CanonicalSignedMessage> {
@@ -1653,6 +1760,13 @@ mod route_tests {
                 calls: Mutex::new(Vec::new()),
                 refuse: AtomicBool::new(false),
             })
+        }
+
+        /// Up, but asked for the statement of somebody else.
+        fn without_statement() -> Arc<Self> {
+            let mut deposit = Self::up();
+            Arc::get_mut(&mut deposit).unwrap().statement = None;
+            deposit
         }
 
         fn with_identity(mut self: Arc<Self>, identity: SandboxServiceIdentity) -> Arc<Self> {
@@ -2679,6 +2793,79 @@ mod route_tests {
             .stop_as_app(SealId::repeat_byte(1), "sb-1")
             .await
             .expect("stopping needs no grant, so it still happens");
+    }
+
+    #[tokio::test]
+    async fn an_agent_starts_and_stops_no_sandbox_of_another() {
+        let r = world();
+        placed(&r, "sb-1").await;
+        let another = SealId::repeat_byte(2);
+        let start = call_envelope("start", "sb-1", "n-1");
+        let stop = call_envelope("stop", "sb-1", "n-2");
+        for refused in [
+            r.ways.start(another, &start).await,
+            r.ways.stop(another, &stop).await,
+            r.ways.start_as_app(another, "sb-1").await,
+            r.ways.stop_as_app(another, "sb-1").await,
+        ] {
+            bad(&refused.unwrap_err(), "was bought for another agent");
+        }
+        assert_eq!(r.broker.calls().len(), 1, "only the create was sent");
+        let own = SealId::repeat_byte(1);
+        r.ways.start(own, &start).await.expect("it was not spent");
+    }
+
+    #[tokio::test]
+    async fn garbled_providers_place_an_agent_nowhere() {
+        let r = world();
+        let envelope = create_envelope(json!({"snapshot": "s", "providers": ["provider-app", 1]}));
+        let create = r.ways.create(SealId::repeat_byte(1), &envelope, None);
+        let error = create.await.unwrap_err();
+        assert!(error.downcast_ref::<SandboxError>().is_some(), "{error}");
+        bad(&error, "providers has to be a list of app ids");
+        assert!(r.broker.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_public_addresses_of_a_provider_are_kept() {
+        let r = world();
+        *r.broker.preview_urls.lock().unwrap() = Some(BTreeMap::from([
+            (8080, "https://8080-sb-1.provider.test/".to_string()),
+            (3000, "javascript:alert".to_string()),
+        ]));
+        assert_eq!(
+            placed(&r, "sb-1").await.preview_urls,
+            BTreeMap::from([(8080, "https://8080-sb-1.provider.test".to_string())])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tls_statement_comes_from_whoever_has_it() {
+        let unknown = Address::repeat_byte(0x77);
+        let deposits = Ok("deposit statement");
+        let unavailable = Err("Unavailable");
+        for (directory_up, deposit, address, said) in [
+            (false, Deposit::up(), DEPOSIT, deposits),
+            (false, Deposit::up(), unknown, deposits),
+            (false, Deposit::without_statement(), unknown, unavailable),
+            (false, Deposit::down(), unknown, unavailable),
+            (
+                true,
+                Deposit::without_statement(),
+                unknown,
+                Err("UnknownProvider"),
+            ),
+            (true, Deposit::down(), unknown, unavailable),
+        ] {
+            let r = routed(deposit, None);
+            r.providers.down.store(!directory_up, Ordering::SeqCst);
+            let statement = r.ways.attestor_tls_statement(address).await;
+            let statement = statement.as_ref().map(|s| std::str::from_utf8(s).unwrap());
+            let kind = statement.map_err(|error| format!("{error:?}"));
+            assert_eq!(kind, said.map_err(String::from), "{directory_up} {address}");
+            let asked = r.providers.asked.lock().unwrap().clone();
+            assert!(!asked.contains(&DEPOSIT), "it is known without a question");
+        }
     }
 
     #[tokio::test]
