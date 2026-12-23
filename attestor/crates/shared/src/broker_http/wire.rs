@@ -356,6 +356,76 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_payer_account_answer_without_a_boolean_serve_is_refused() {
+        for edited in [
+            {
+                let mut body = recorded_json("account that serves");
+                body.as_object_mut().unwrap().remove("serve");
+                body
+            },
+            {
+                let mut body = recorded_json("account that serves");
+                body["serve"] = serde_json::json!("yes");
+                body
+            },
+        ] {
+            let body = serde_json::to_vec(&edited).unwrap();
+            let (broker, server) =
+                recorded_broker_on(std::sync::Arc::new(move |recorded: &Recorded| {
+                    if recorded.path == "/api/info" {
+                        return answer_from(BROKER_INFO);
+                    }
+                    Reaction::Answer {
+                        status: 200,
+                        body: body.clone(),
+                    }
+                }))
+                .await;
+            let error = broker
+                .payer_account(RECORDED_USER)
+                .await
+                .err()
+                .expect("no boolean serve is no answer the owner can be refused with");
+            assert!(
+                error.downcast_ref::<crate::broker::BrokerError>().is_none(),
+                "{error:#}"
+            );
+            server.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_order_without_an_id_is_left_out() {
+        let mut orders = recorded_json("sandboxes ordered for the user")
+            .as_array()
+            .unwrap()
+            .clone();
+        let nameless = serde_json::json!({"labels": {"0g-seal-id": "no-id-here"}});
+        orders.push(nameless);
+        let body = serde_json::to_vec(&serde_json::Value::Array(orders)).unwrap();
+        let (broker, server) =
+            recorded_broker_on(std::sync::Arc::new(move |recorded: &Recorded| {
+                if recorded.path == "/api/info" {
+                    return answer_from(BROKER_INFO);
+                }
+                Reaction::Answer {
+                    status: 200,
+                    body: body.clone(),
+                }
+            }))
+            .await;
+        let read = broker.ordered_for(RECORDED_USER).await.unwrap();
+        assert_eq!(
+            read,
+            vec![Ordered {
+                sandbox_id: "sbx-1-2".into(),
+                seal_id: Some(RECORDED_SEAL),
+            }]
+        );
+        server.stop();
+    }
+
+    #[tokio::test]
     async fn relay_grant_passes_the_recorded_statuses_and_bodies_through() {
         let (broker, server) = recorded_broker("the owner allows the app").await;
         let (status, body) = broker
