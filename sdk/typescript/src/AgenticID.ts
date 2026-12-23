@@ -1919,9 +1919,9 @@ export class AgenticID {
   readonly reputation: ReputationApi;
   readonly delegations: DelegationsApi;
   readonly sandboxGrant: {
-    status(owner?: Address): Promise<import('./SandboxGrant').SandboxGrantStatus>;
-    allow(opts?: { actions?: ('start' | 'stop')[]; validUntil?: number }): Promise<void>;
-    revoke(): Promise<void>;
+    status(owner?: Address, opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<import('./SandboxGrant').SandboxGrantStatus>;
+    allow(opts?: { actions?: ('start' | 'stop' | 'create' | 'delete')[]; validUntil?: number; payFrom?: import('./context').SandboxPayFrom }): Promise<void>;
+    revoke(opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<void>;
   };
   /** Owner credentials served by the agent's sealed credential proxy. */
   readonly credentials: CredentialsApi;
@@ -1949,13 +1949,13 @@ export class AgenticID {
       revokeAll: (opts) => this.attestor.revokeDelegationKind(opts.kind),
     };
     this.sandboxGrant = {
-      status: (owner) => {
+      status: (owner, opts) => {
         const who = owner ?? requestOwner(this.ctx);
         if (!who) throw new Error('sandboxGrant.status: pass the owner, or construct the client with a wallet or a login');
-        return this.attestor.sandboxGrantStatus(who);
+        return this.attestor.sandboxGrantStatus(who, opts);
       },
       allow: (opts) => this.attestor.allowSandboxGrant(opts),
-      revoke: () => this.attestor.revokeSandboxGrant(),
+      revoke: (opts) => this.attestor.revokeSandboxGrant(opts),
     };
   }
 

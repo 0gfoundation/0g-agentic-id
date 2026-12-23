@@ -28,6 +28,7 @@ import {
   sandboxCanonical,
   sandboxGrantMissingRefusal,
   sandboxGrantRequest,
+  sandboxGrantStatus as readSandboxGrantStatus,
   SandboxGrantMissingError,
   type SandboxGrantStatus,
 } from './SandboxGrant';
@@ -512,28 +513,25 @@ export class AttestorClient {
     };
   }
 
-  async sandboxGrantStatus(owner: Address): Promise<SandboxGrantStatus> {
+  async sandboxGrantStatus(owner: Address, opts: { payFrom?: SandboxPayFrom } = {}): Promise<SandboxGrantStatus> {
     if (!isAddress(owner)) throw new Error('sandboxGrantStatus: owner must be an address');
-    const res = await fetch(`${this.baseUrl()}/sandbox-grant?owner=${getAddress(owner)}`, {
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!res.ok) throw httpRefusal('/sandbox-grant', res.status, await res.text().catch(() => ''));
-    return await res.json() as SandboxGrantStatus;
+    return readSandboxGrantStatus(this.baseUrl(), owner, opts.payFrom);
   }
 
-  async allowSandboxGrant(opts: { actions?: ('start' | 'stop')[]; validUntil?: number } = {}): Promise<void> {
+  async allowSandboxGrant(opts: { actions?: ('start' | 'stop' | 'create' | 'delete')[]; validUntil?: number; payFrom?: SandboxPayFrom } = {}): Promise<void> {
     if (holderSigns(this.ctx)) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
     await sandboxGrantRequest(
       { attestorUrl: this.baseUrl(), walletClient: this.ctx.walletClient, owner: this.ctx.account?.address },
       'grant',
-      opts.actions ?? ['start', 'stop'],
+      opts.actions ?? (opts.payFrom === '0g-account' ? ['create', 'start', 'stop', 'delete'] : ['start', 'stop']),
       opts.validUntil ?? 0,
+      opts.payFrom,
     );
   }
 
-  async revokeSandboxGrant(): Promise<void> {
+  async revokeSandboxGrant(opts: { payFrom?: SandboxPayFrom } = {}): Promise<void> {
     if (holderSigns(this.ctx)) throw new OwnerWalletRequiredError("a sandbox grant is signed by the owner's wallet");
-    await sandboxGrantRequest({ attestorUrl: this.baseUrl(), walletClient: this.ctx.walletClient, owner: this.ctx.account?.address }, 'revoke');
+    await sandboxGrantRequest({ attestorUrl: this.baseUrl(), walletClient: this.ctx.walletClient, owner: this.ctx.account?.address }, 'revoke', [], 0, opts.payFrom);
   }
 
   async listDelegationRecords(owner?: Address): Promise<ListedDelegation[]> {

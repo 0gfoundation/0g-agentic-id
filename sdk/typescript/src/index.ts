@@ -38,9 +38,11 @@ export {
   sandboxCanonical,
   sandboxGrantBody,
   sandboxGrantRequest,
+  sandboxGrantStatus,
   ensureSandboxGrant,
   SandboxGrantUnavailableError,
   SandboxGrantMissingError,
+  SandboxGrantSupersededError,
 } from './SandboxGrant';
 export type {
   SandboxGrantInfo, SandboxGrantStatus, SandboxCanonicalInput, SandboxEnvelope,

@@ -246,11 +246,19 @@ test('the deposit way of allow and revoke works without a validUntil, as today',
 });
 
 test('a deposit way without validUntil stays 0, an account grant never has one', async () => {
+  await withMock({}, async (s) => {
+    const ag = agAt(s.port);
+    await ag.sandboxGrant.allow({ actions: ['start', 'stop'] });
+    const { decoded } = await decodeGrantPost(s);
+    assert.equal(decoded.payload.valid_until, undefined, 'the deposit way keeps its open grant');
+  });
   await withMock({ config: { sandbox_broker: { app_id: 'b', url: 'https://b', signer: BROKER_SIGNER } } }, async (s) => {
     const ag = agAt(s.port);
-    await ag.sandboxGrant.allow({ payFrom: '0g-account', actions: ['create'], validUntil: 0 });
-    const { decoded } = await decodeGrantPost(s);
-    assert.equal(decoded.payload.valid_until > 0, true, 'the account way never has an open grant');
+    await assert.rejects(
+      ag.sandboxGrant.allow({ payFrom: '0g-account', actions: ['create'], validUntil: 0 }),
+      /validUntil/,
+    );
+    assert.equal(s.seen.some((r) => r.method === 'POST'), false, 'the account way never has an open grant');
   });
 });
 

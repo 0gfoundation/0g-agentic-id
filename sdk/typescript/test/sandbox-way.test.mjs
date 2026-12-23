@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { getAddress } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
 
 process.env.XDG_CONFIG_HOME ??= '/tmp/sandbox-way-xdg';
 
@@ -274,7 +275,7 @@ async function agAt(port, opts = {}) {
   return new A({
     attestorUrl: `http://127.0.0.1:${port}`,
     addresses: ADDRESSES,
-    account: OWNER,
+    account: privateKeyToAccount('0x' + '3c'.repeat(32)),
     ...opts,
   });
 }

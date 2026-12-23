@@ -3,6 +3,7 @@ import { getAddress, sha256, stringToBytes, toHex } from 'viem';
 import type { RuntimeBinding } from './Operators';
 import type { EIP1193Provider } from './DelegationLogin';
 import { b64encode } from './AttestorClient';
+import { SandboxSellerError } from './SandboxSeller';
 import { webcrypto } from './webcrypto';
 
 export interface SandboxGrantInfo {
@@ -111,9 +112,17 @@ export function sandboxCanonical({
 
 export const SANDBOX_GRANTS_PATH = '/api/grants';
 const GRANT_ACTIONS = ['start', 'stop'] as const;
+const ACCOUNT_GRANT_ACTIONS = ['create', 'start', 'stop', 'delete'] as const;
 const GRANT_TTL_SEC = 180;
+const ACCOUNT_GRANT_MAX_SEC = 366 * 86400;
 
-export function sandboxGrantBody(actions: readonly ('start' | 'stop')[], validUntil = 0): string {
+export type AccountGrantAction = 'create' | 'start' | 'stop' | 'delete';
+export type AnyGrantAction = 'start' | 'stop' | AccountGrantAction;
+export type SandboxPayWay = import('./context').SandboxPayFrom;
+
+export function sandboxGrantBody(actions: readonly ('start' | 'stop')[], validUntil?: number): string;
+export function sandboxGrantBody(actions: readonly AccountGrantAction[], validUntil: number): string;
+export function sandboxGrantBody(actions: readonly AnyGrantAction[], validUntil = 0): string {
   return JSON.stringify({ actions: [...actions], valid_until: validUntil });
 }
 
@@ -131,11 +140,25 @@ export interface SandboxGrantTarget {
   provider: Address;
 }
 
-async function grantConfig(attestorUrl: string): Promise<SandboxGrantTarget> {
+async function grantConfig(attestorUrl: string, payFrom?: SandboxPayWay): Promise<SandboxGrantTarget> {
   const res = await fetch(`${attestorUrl.replace(/\/$/, '')}/config`, { signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw new Error(`GET /config: HTTP ${res.status}`);
-  const cfg = await res.json() as { sandbox_grantee?: string | null; sandbox_provider_addr?: string };
+  const cfg = await res.json() as {
+    sandbox_grantee?: string | null;
+    sandbox_provider_addr?: string;
+    sandbox_broker?: { app_id?: string; url?: string; signer?: string | null };
+  };
   if (!cfg.sandbox_grantee || !isAddressLike(cfg.sandbox_grantee)) throw new SandboxGrantUnavailableError();
+  if (payFrom === '0g-account') {
+    const signer = cfg.sandbox_broker?.signer;
+    if (!signer || !isAddressLike(signer)) {
+      throw new SandboxSellerError(
+        'sandbox_broker_unavailable',
+        'the sandbox broker cannot be reached: GET /config names no app signer to sign for',
+      );
+    }
+    return { grantee: cfg.sandbox_grantee as Address, provider: signer as Address };
+  }
   if (!cfg.sandbox_provider_addr || !isAddressLike(cfg.sandbox_provider_addr)) {
     throw new SandboxGrantUnavailableError('GET /config carries no sandbox_provider_addr: a grant message names the sandbox provider');
   }
@@ -146,13 +169,24 @@ function isAddressLike(value: string): boolean {
   return /^0x[0-9a-fA-F]{40}$/.test(value);
 }
 
-function checkGrantActions(actions: readonly ('start' | 'stop')[], validUntil: number, now: number): void {
-  if (!Array.isArray(actions) || actions.length === 0) throw new Error('a sandbox grant names at least one of start and stop');
+function checkGrantActions(actions: readonly AnyGrantAction[], validUntil: number, now: number, payFrom?: SandboxPayWay): void {
+  const allowed = payFrom === '0g-account' ? ACCOUNT_GRANT_ACTIONS : GRANT_ACTIONS;
+  const setName = payFrom === '0g-account' ? 'create, start, stop or delete' : 'start or stop';
+  if (!Array.isArray(actions) || actions.length === 0) throw new Error('a sandbox grant names at least one action');
   const seen = new Set<string>();
   for (const a of actions) {
-    if (!(GRANT_ACTIONS as readonly string[]).includes(a)) throw new Error(`a sandbox grant names start or stop, not ${JSON.stringify(a)}`);
+    if (!(allowed as readonly string[]).includes(a)) throw new Error(`a sandbox grant names ${setName}, not ${JSON.stringify(a)}`);
     if (seen.has(a)) throw new Error(`a sandbox grant names ${a} once`);
     seen.add(a);
+  }
+  if (payFrom === '0g-account') {
+    if (!Number.isSafeInteger(validUntil) || validUntil <= now) {
+      throw new Error('a grant on the account way always ends: validUntil is a Unix time in the future');
+    }
+    if (validUntil > now + ACCOUNT_GRANT_MAX_SEC) {
+      throw new Error(`a grant ends at most 366 days ahead (got ${Math.floor((validUntil - now) / 86400)} days)`);
+    }
+    return;
   }
   if (!Number.isSafeInteger(validUntil) || validUntil < 0 || (validUntil !== 0 && validUntil <= now)) {
     throw new Error('a sandbox grant validUntil is 0 (no end) or a Unix time in the future');
@@ -163,11 +197,12 @@ async function signGrant(
   signer: GrantSigner,
   target: SandboxGrantTarget,
   action: 'grant' | 'revoke',
-  actions: readonly ('start' | 'stop')[] = [],
+  actions: readonly AnyGrantAction[] = [],
   validUntil = 0,
+  payFrom?: SandboxPayWay,
 ): Promise<{ envelope: SandboxEnvelope; body: string | undefined }> {
   const now = signer.now ?? Math.floor(Date.now() / 1000);
-  if (action === 'grant') checkGrantActions(actions, validUntil, now);
+  if (action === 'grant') checkGrantActions(actions, validUntil, now, payFrom);
   let owner = (signer.owner ?? signer.walletClient?.account?.address) as Address | undefined;
   if (!owner && signer.provider) {
     const accounts = (await signer.provider.request({ method: 'eth_requestAccounts' })) as string[];
@@ -181,7 +216,9 @@ async function signGrant(
   const message = sandboxCanonical({
     action: action === 'grant' ? `POST:${SANDBOX_GRANTS_PATH}` : `DELETE:${SANDBOX_GRANTS_PATH}/${target.grantee}`,
     resourceId: target.grantee,
-    payload: {},
+    payload: payFrom === '0g-account' && action === 'grant'
+      ? { actions: [...actions], valid_until: validUntil }
+      : {},
     provider: target.provider,
     ttlSec: GRANT_TTL_SEC,
     now,
@@ -203,19 +240,47 @@ async function relayGrant(attestorUrl: string, envelope: SandboxEnvelope, body: 
   });
   const text = await res.text().catch(() => '');
   if (!res.ok) {
+    let code: unknown;
+    try { code = (JSON.parse(text) as { error?: { code?: unknown } })?.error?.code; } catch { /* a plain body keeps its raw refusal */ }
+    if (res.status === 409 && code === 'superseded') {
+      throw new SandboxGrantSupersededError();
+    }
     throw Object.assign(new Error(`/sandbox-grant failed: HTTP ${res.status} ${text}`), { httpStatus: res.status, httpWhat: '/sandbox-grant', httpBody: text });
+  }
+}
+
+export class SandboxGrantSupersededError extends Error {
+  readonly code = 'superseded';
+  constructor() {
+    super('this wallet has granted or revoked something later; that stays');
+    this.name = 'SandboxGrantSupersededError';
   }
 }
 
 export async function sandboxGrantRequest(
   signer: GrantSigner,
   action: 'grant' | 'revoke',
-  actions: readonly ('start' | 'stop')[] = [],
+  actions: readonly AnyGrantAction[] = [],
   validUntil = 0,
+  payFrom?: SandboxPayWay,
 ): Promise<void> {
-  const target = await grantConfig(signer.attestorUrl);
-  const signed = await signGrant(signer, target, action, actions, validUntil);
+  const target = await grantConfig(signer.attestorUrl, payFrom);
+  const signed = await signGrant(signer, target, action, actions, validUntil, payFrom);
   await relayGrant(signer.attestorUrl, signed.envelope, signed.body, action === 'revoke');
+}
+
+export async function sandboxGrantStatus(
+  attestorUrl: string,
+  owner: Address,
+  payFrom?: SandboxPayWay,
+): Promise<SandboxGrantStatus> {
+  if (payFrom === '0g-account') await grantConfig(attestorUrl, payFrom);
+  const way = payFrom === '0g-account' ? '&way=account' : '';
+  const res = await fetch(`${attestorUrl.replace(/\/$/, '')}/sandbox-grant?owner=${getAddress(owner)}${way}`, {
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) throw Object.assign(new Error(`GET /sandbox-grant: HTTP ${res.status}`), { httpStatus: res.status, httpWhat: '/sandbox-grant' });
+  return await res.json() as SandboxGrantStatus;
 }
 
 export interface EnsureSandboxGrantOptions {
@@ -223,8 +288,12 @@ export interface EnsureSandboxGrantOptions {
   provider?: EIP1193Provider;
   walletClient?: Pick<WalletClient, 'account' | 'signMessage'>;
   owner?: Address;
-  actions?: ('start' | 'stop')[];
+  actions?: AnyGrantAction[];
+  /** Required on the account way: a grant on it always ends. */
+  validUntil?: number;
   now?: number;
+  /** `'0g-account'` to ensure the grant at the sandbox broker. */
+  payFrom?: SandboxPayWay;
 }
 
 export interface EnsureSandboxGrantResult {
@@ -236,10 +305,14 @@ const GRANT_MIN_REMAINING_SEC = 60;
 
 export async function ensureSandboxGrant(opts: EnsureSandboxGrantOptions): Promise<EnsureSandboxGrantResult> {
   const base = opts.attestorUrl.replace(/\/$/, '');
-  const target = await grantConfig(base);
-  const wanted = opts.actions ?? ['start', 'stop'];
+  const target = await grantConfig(base, opts.payFrom);
+  const account = opts.payFrom === '0g-account';
+  const wanted = opts.actions ?? (account ? ['create', 'start', 'stop', 'delete'] : ['start', 'stop']);
   const now = opts.now ?? Math.floor(Date.now() / 1000);
-  checkGrantActions(wanted, 0, now);
+  checkGrantActions(wanted, opts.validUntil ?? 0, now, opts.payFrom);
+  if (account && (opts.validUntil === undefined || !Number.isSafeInteger(opts.validUntil))) {
+    throw new Error('ensureSandboxGrant on the account way needs validUntil: a grant on it always ends');
+  }
   let owner = (opts.owner ?? opts.walletClient?.account?.address) as Address | undefined;
   if (!owner && opts.provider) {
     const accounts = (await opts.provider.request({ method: 'eth_requestAccounts' })) as string[];
@@ -248,23 +321,31 @@ export async function ensureSandboxGrant(opts: EnsureSandboxGrantOptions): Promi
   }
   if (!owner) throw new Error('ensureSandboxGrant: pass owner, a walletClient with an account, or a provider');
   owner = getAddress(owner);
-  const statusRes = await fetch(`${base}/sandbox-grant?owner=${owner}`, { signal: AbortSignal.timeout(10_000) });
-  if (!statusRes.ok) throw new Error(`GET /sandbox-grant: HTTP ${statusRes.status}`);
-  const status = await statusRes.json() as SandboxGrantStatus;
+  const status = await sandboxGrantStatus(base, owner, opts.payFrom);
   const grant = status.grant;
+  const storedLiving = account
+    ? !!(grant && Number.isSafeInteger(grant.valid_until) && grant.valid_until > now)
+    : !!(grant && (grant.valid_until === 0 || grant.valid_until > now));
   const covering = grant
+    && storedLiving
     && wanted.every((a) => grant.actions?.includes(a))
-    && (grant.valid_until === 0 || grant.valid_until > now + GRANT_MIN_REMAINING_SEC);
+    && (account
+      ? grant.valid_until > now + GRANT_MIN_REMAINING_SEC
+      : grant.valid_until === 0 || grant.valid_until > now + GRANT_MIN_REMAINING_SEC);
   if (covering) return { grantee: target.grantee, prompted: false };
   if (!opts.walletClient && !opts.provider) {
     throw new Error('ensureSandboxGrant: pass a provider or a walletClient to sign the grant');
   }
+  const grantedActions = account
+    ? Array.from(new Set([...wanted, ...(storedLiving ? grant?.actions ?? [] : [])])) as AnyGrantAction[]
+    : wanted;
   const signed = await signGrant(
     { attestorUrl: base, walletClient: opts.walletClient, provider: opts.provider, owner, now },
     target,
     'grant',
-    wanted,
-    0,
+    grantedActions,
+    opts.validUntil ?? 0,
+    opts.payFrom,
   );
   await relayGrant(base, signed.envelope, signed.body, false);
   return { grantee: target.grantee, prompted: true };
