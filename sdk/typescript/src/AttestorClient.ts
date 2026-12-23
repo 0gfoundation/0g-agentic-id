@@ -1986,7 +1986,7 @@ export class AttestorClient {
       if (mapped && res.status < 500) throw mapped;
       const err = httpRefusal(path, res.status, text);
       if (res.status < 500) throw err; // 4xx — client/business error, retry won't help
-      lastErr = err; // 5xx — server transient, retry
+      lastErr = mapped ?? err; // 5xx — server transient, retry; the last answer's own error wins
     }
     throw lastErr;
   }
