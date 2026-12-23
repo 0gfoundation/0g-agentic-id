@@ -536,23 +536,10 @@ async fn build_kms_client(cfg: &Config) -> anyhow::Result<Arc<dyn KmsClient>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{container_extra_env, validator_env};
     use alloy::primitives::Address;
     use attestor_shared::Config;
+    use attestor_shared::sandbox_ways::container_env;
     use std::collections::BTreeMap;
-
-    #[test]
-    fn validator_env_is_lowercase_hex_or_blank() {
-        let vf: alloy::primitives::Address = "0x00000000000000000000000000000000000000B7"
-            .parse()
-            .unwrap();
-        assert_eq!(
-            validator_env(Some(vf)),
-            "0x00000000000000000000000000000000000000b7"
-        );
-        // Blank, not omitted: the key must still override the payload env.
-        assert_eq!(validator_env(None), "");
-    }
 
     fn test_config() -> Config {
         Config {
@@ -616,7 +603,7 @@ mod tests {
     }
 
     fn env_map(cfg: &Config) -> BTreeMap<String, String> {
-        let env = container_extra_env(cfg);
+        let env = container_env(cfg);
         let map: BTreeMap<_, _> = env.iter().cloned().collect();
         assert_eq!(
             map.len(),
