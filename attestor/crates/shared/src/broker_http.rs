@@ -1,6 +1,3 @@
-//! [`crate::broker::BrokerApi`] and [`crate::broker::ProviderDirectory`] over
-//! HTTPS, each peer pinned to the TLS key its tapp node attests.
-
 mod broker;
 mod providers;
 #[cfg(test)]
@@ -20,10 +17,6 @@ use crate::identity::AttestorDiscovery;
 use crate::Config;
 use std::sync::Arc;
 
-/// The broker of `cfg.sandbox_broker` and the providers it places orders with.
-/// Asks nobody: a broker that is down keeps neither api nor worker from
-/// starting, and both wait for the deposit provider when they start. Without
-/// `attestor` (MOCK_TEE) peers are taken at their word over their plain URLs.
 pub fn connect(
     cfg: &Config,
     app_private_key: [u8; 32],
