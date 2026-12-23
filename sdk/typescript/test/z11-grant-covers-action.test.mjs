@@ -32,3 +32,38 @@ test('table: what covers an action', () => {
   const endsNow = { ...living, valid_until: now };
   assert.equal(grantCoversAction({ grantee: 'g', grant: endsNow }, 'create', now), false, 'ending exactly now is not living');
 });
+
+test('an answer that cannot be had lets the request through, as today', async () => {
+  const { AttestorClient } = await import('../dist/AttestorClient.js');
+  const { createServer } = await import('node:http');
+  const { getAddress } = await import('viem');
+  const SEAL = `0x${'5e'.repeat(32)}`;
+  const server = createServer((req, res) => {
+    const json = (code, b) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(b)); };
+    const url = new URL(req.url, 'http://x');
+    if (req.method === 'GET' && url.pathname === '/config') {
+      return json(200, { sandbox_provider_addr: '0x' + '77'.repeat(20), sandbox_grantee: '0x' + 'ee'.repeat(20), sandbox_broker: { app_id: 'b', url: 'https://b', signer: '0x' + '3c'.repeat(20) } });
+    }
+    if (req.method === 'GET' && url.pathname === '/sandbox-grant') return json(503, { error: { code: 'down', message: 'grant read down' } });
+    if (req.method === 'GET' && url.pathname === '/operator') return json(404, { error: 'not found' });
+    if (req.method === 'GET' && url.pathname === `/deployment/${SEAL}`) {
+      return json(200, { seal_id: SEAL, agent_id: 42, phase: 'stopped', settings_version: 2, sandbox_id: 'sb-1', sandbox_way: 'account' });
+    }
+    if (req.method === 'POST') return json(200, { ok: true });
+    json(404, {});
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const ctx = {
+      attestorUrl: `http://127.0.0.1:${server.address().port}`,
+      addresses: { agenticID: '0x' + 'cc'.repeat(20) },
+      chain: { id: 16602 },
+      account: { address: getAddress('0x' + 'aa'.repeat(20)) },
+      walletClient: { signMessage: async () => `0x${'ab'.repeat(65)}` },
+    };
+    const c = new AttestorClient(ctx);
+    await c.lifecycle('start', { sealId: SEAL, payFrom: '0g-account' });
+  } finally {
+    server.close();
+  }
+});
