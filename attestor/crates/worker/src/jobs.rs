@@ -9649,6 +9649,140 @@ pub(crate) mod tests {
         assert_eq!(chain.set_uri_calls.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn a_card_is_never_written_with_the_deposit_providers_address() {
+        let mut t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(9u64)),
+            Some("sb-card".into()),
+        );
+        let preview = std::collections::BTreeMap::from([(
+            8080u16,
+            "https://8080-sb-card.provider.test".to_string(),
+        )]);
+        let rows = attestor_shared::broker::in_memory_placements();
+        attestor_shared::broker::PlacementRepo::record(
+            rows.as_ref(),
+            &attestor_shared::broker::Placement {
+                sandbox_id: "sb-card".into(),
+                broker_app_id: "broker-app".into(),
+                seal_id: seal,
+                payer: Address::ZERO,
+                provider_app_id: "provider-app".into(),
+                preview_urls: preview,
+            },
+        )
+        .await
+        .unwrap();
+        let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        t.ctx.placements = std::sync::Arc::new(UnreadablePlacement {
+            rows,
+            fail: fail.clone(),
+        });
+        run_phase2(&t.ctx, seal, "Sage", "helper", None)
+            .await
+            .expect_err("the placement could not be read");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(d.agent_uri.is_empty(), "{}", d.agent_uri);
+        assert_eq!(t.chain.set_uri_calls.load(Ordering::SeqCst), 0);
+        fail.store(false, Ordering::SeqCst);
+        run_phase2(&t.ctx, seal, "Sage", "helper", None)
+            .await
+            .unwrap();
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert_eq!(t.chain.set_uri_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            d.agent_card["url"]
+                .as_str()
+                .unwrap()
+                .contains("8080-sb-card.provider.test"),
+            "{}",
+            d.agent_card
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_card_is_never_written_with_the_deposit_providers_address() {
+        let mut t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(9u64)),
+            Some("sb-card".into()),
+        );
+        t.deployments
+            .set_agent_uri_and_card(
+                seal,
+                String::new(),
+                serde_json::json!({"name": "Sage", "description": "helper"}),
+            )
+            .await
+            .unwrap();
+        let preview = std::collections::BTreeMap::from([(
+            8080u16,
+            "https://8080-sb-card.provider.test".to_string(),
+        )]);
+        let rows = attestor_shared::broker::in_memory_placements();
+        attestor_shared::broker::PlacementRepo::record(
+            rows.as_ref(),
+            &attestor_shared::broker::Placement {
+                sandbox_id: "sb-card".into(),
+                broker_app_id: "broker-app".into(),
+                seal_id: seal,
+                payer: Address::ZERO,
+                provider_app_id: "provider-app".into(),
+                preview_urls: preview,
+            },
+        )
+        .await
+        .unwrap();
+        let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        t.ctx.placements = std::sync::Arc::new(UnreadablePlacement {
+            rows,
+            fail: fail.clone(),
+        });
+        refresh_agent_card_url(&t.ctx, seal, "sb-card")
+            .await
+            .expect_err("the placement could not be read");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            d.agent_uri.is_empty(),
+            "no card was uploaded and no setAgentURI was sent: {}",
+            d.agent_uri
+        );
+        assert!(
+            !d.agent_card["url"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("provider.test"),
+            "{}",
+            d.agent_card
+        );
+        fail.store(false, Ordering::SeqCst);
+        refresh_agent_card_url(&t.ctx, seal, "sb-card")
+            .await
+            .unwrap();
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            d.agent_card["url"]
+                .as_str()
+                .unwrap()
+                .contains("8080-sb-card.provider.test"),
+            "{}",
+            d.agent_card
+        );
+    }
+
     #[test]
     fn read_stub_card_extracts_required_fields() {
         let card = serde_json::json!({
@@ -10753,7 +10887,7 @@ pub(crate) mod tests {
 
     struct UnreadablePlacement {
         rows: std::sync::Arc<attestor_shared::broker::InMemoryPlacementRepo>,
-        fail: std::sync::atomic::AtomicBool,
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     #[async_trait::async_trait]
@@ -10827,7 +10961,7 @@ pub(crate) mod tests {
         .unwrap();
         t.ctx.placements = std::sync::Arc::new(UnreadablePlacement {
             rows,
-            fail: std::sync::atomic::AtomicBool::new(true),
+            fail: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         });
         let asked: std::sync::Mutex<
             Vec<(String, Option<std::collections::BTreeMap<u16, String>>)>,
