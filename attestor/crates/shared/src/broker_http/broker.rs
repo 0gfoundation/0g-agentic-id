@@ -1382,6 +1382,19 @@ mod broker_call_tests {
     }
 
     #[tokio::test]
+    async fn a_redirect_is_not_followed() {
+        let inner = info_handler(Arc::new(|_| Reaction::Redirect {
+            to: "http://127.0.0.1:1/elsewhere".into(),
+        }));
+        let (broker, server) = broker_fixture(inner).await;
+        let error = broker.delete("sb-1").await.unwrap_err();
+        let refused = error.downcast_ref::<BrokerError>().expect("BrokerError");
+        assert_eq!(refused.status, 302, "the 302 itself, not where it points");
+        assert_eq!(server.count(), 2, "only /api/info and the one request");
+        server.stop();
+    }
+
+    #[tokio::test]
     async fn identity_names_the_broker_and_its_url() {
         let inner = info_handler(Arc::new(|_: &Recorded| answer(200, serde_json::json!({}))));
         let (broker, server) = broker_fixture(inner).await;

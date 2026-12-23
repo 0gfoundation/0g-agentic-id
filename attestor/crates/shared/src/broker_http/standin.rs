@@ -14,9 +14,9 @@ pub(crate) struct Recorded {
 #[derive(Clone)]
 pub(crate) enum Reaction {
     Answer { status: u16, body: Vec<u8> },
+    Redirect { to: String },
     Hang,
     Cut,
-    Close,
 }
 
 pub(crate) type Handler = Arc<dyn Fn(&Recorded) -> Reaction + Send + Sync>;
@@ -141,11 +141,14 @@ async fn serve_forever(
                             )
                             .await;
                 }
+                Reaction::Redirect { to } => {
+                    let head = format!(
+                        "HTTP/1.1 302 found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                }
                 Reaction::Hang => {
                     std::future::pending::<()>().await;
-                }
-                Reaction::Close => {
-                    let _ = socket.shutdown().await;
                 }
             }
         });
