@@ -167,6 +167,22 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// A refusal as the deposit way reports it to the worker: what is wrong with
+/// the signed request is a [`SandboxError`] that "was not sent", so its owner
+/// signs again; anything else is a plain error.
+fn not_sent(op: &str, error: anyhow::Error) -> anyhow::Error {
+    match error.downcast::<Refused>() {
+        Ok(Refused::Unavailable(why)) => anyhow::anyhow!(why),
+        Ok(refused) => SandboxError {
+            op: op.into(),
+            status: None,
+            message: refused.to_string(),
+        }
+        .into(),
+        Err(other) => other,
+    }
+}
+
 /// One call an owner signed for.
 #[derive(Clone, Copy, Debug)]
 pub enum Signed<'a> {
@@ -496,16 +512,7 @@ impl SandboxWays {
         call: Signed<'_>,
         crypto: &dyn CryptoModule,
     ) -> anyhow::Result<CanonicalSignedMessage> {
-        let not_sent = |error: anyhow::Error| match error.downcast::<Refused>() {
-            Ok(Refused::Unavailable(why)) => anyhow::anyhow!(why),
-            Ok(refused) => SandboxError {
-                op: call.action().into(),
-                status: None,
-                message: refused.to_string(),
-            }
-            .into(),
-            Err(other) => other,
-        };
+        let not_sent = |error| not_sent(call.action(), error);
         let account = match call {
             Signed::Create => self.account().ok_or_else(|| {
                 anyhow::anyhow!("this attestor has no sandbox broker; pay from a deposit")
@@ -1426,11 +1433,8 @@ impl SandboxClient for SandboxWays {
             .account
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("this attestor has no sandbox broker"))?;
-        let named = named_providers(&signed.payload).map_err(|refused| SandboxError {
-            op: "create".into(),
-            status: None,
-            message: refused.to_string(),
-        })?;
+        let named = named_providers(&signed.payload)
+            .map_err(|refused| not_sent("create", refused.into()))?;
         let ready = account.way.providers.ready().await?;
         let providers: Vec<String> = match named {
             Some(named) => ready
@@ -1531,7 +1535,8 @@ impl SandboxClient for SandboxWays {
         let signed = read_signed(envelope)?;
         if let Some(placement) = self
             .check_start_stop(&signed.resource_id, envelope, &signed, true)
-            .await?
+            .await
+            .map_err(|error| not_sent("start", error))?
         {
             same_agent(&placement, seal_id)?;
             let account = self.account_of(&placement)?;
@@ -1547,7 +1552,8 @@ impl SandboxClient for SandboxWays {
         let signed = read_signed(envelope)?;
         if let Some(placement) = self
             .check_start_stop(&signed.resource_id, envelope, &signed, false)
-            .await?
+            .await
+            .map_err(|error| not_sent("stop", error))?
         {
             same_agent(&placement, seal_id)?;
             let account = self.account_of(&placement)?;
@@ -2048,6 +2054,14 @@ mod route_tests {
         text
     }
 
+    /// What the worker reads as "sign again", from either way.
+    fn never_sent(error: &anyhow::Error, says: &str) {
+        let refused = error.downcast_ref::<SandboxError>();
+        let refused = refused.unwrap_or_else(|| panic!("{error:#}"));
+        assert_eq!(refused.status, None, "{refused}");
+        assert!(refused.message.contains(says), "{refused}");
+    }
+
     #[tokio::test]
     async fn an_account_create_signs_the_bodys_shared_parts_and_its_own() {
         let r = world();
@@ -2393,7 +2407,7 @@ mod route_tests {
             other => panic!("{other:?}"),
         }
         let again = r.ways.start(placement.seal_id, &start).await;
-        bad(&again.unwrap_err(), "used already");
+        never_sent(&again.unwrap_err(), "used already");
         assert_eq!(
             r.broker
                 .calls()
@@ -2427,7 +2441,7 @@ mod route_tests {
             .stop(placement.seal_id, &to_deposit)
             .await
             .unwrap_err();
-        bad(&error, "another way");
+        never_sent(&error, "another way");
         let by_stranger = {
             let mut e = call_envelope("start", "sb-1", "n-4");
             e.wallet_address = Address::repeat_byte(9);
@@ -2438,7 +2452,7 @@ mod route_tests {
             .start(placement.seal_id, &by_stranger)
             .await
             .unwrap_err();
-        bad(&error, "only the wallet that pays");
+        never_sent(&error, "only the wallet that pays");
     }
 
     #[tokio::test]
