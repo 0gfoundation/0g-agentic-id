@@ -1,0 +1,208 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { createServer } from 'node:http';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { privateKeyToAccount } from 'viem/accounts';
+
+/**
+ * Who pays is never guessed (Z1): when the CLI cannot read whether the
+ * attestor has a broker, or a row that says how a sandbox is paid for, the
+ * command stops with an error naming what could not be read, nothing is
+ * signed and nothing is POSTed. "Could not be read" is never "deposit".
+ *
+ * One test per command: the read that decides who pays (the broker for
+ * deploy/reset/retry/account, the row for start//start//reset) fails.
+ */
+
+const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
+const KEY = `0x${'11'.repeat(32)}`;
+const ME = privateKeyToAccount(KEY).address;
+const SEAL = `0x${'42'.repeat(32)}`;
+const PROVIDER = `0x${'77'.repeat(20)}`;
+const BROKER = { app_id: 'broker-app', url: 'https://broker.example', signer: `0x${'3c'.repeat(20)}` };
+
+const UNREADABLE = /could not be read[^\n]*try again/;
+
+function run(att, input, env = {}) {
+  return new Promise((resolve, reject) => {
+    const home = mkdtempSync(join(tmpdir(), 'z1-pay-'));
+    const child = spawn(process.execPath, [MAIN], {
+      env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: att.url, AGENTIC_PRIVATE_KEY: KEY, ...env },
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d));
+    child.stderr.on('data', (d) => (stderr += d));
+    child.on('error', reject);
+    const t = setTimeout(() => { child.kill('SIGKILL'); }, 60000);
+    child.on('close', (code) => { clearTimeout(t); resolve({ code, stdout, stderr }); });
+  });
+}
+
+/**
+ * A mock attestor. `configOk(n)` decides the n-th GET /config; `rowOk(n)` the
+ * n-th GET /deployment/:seal. Rows: the public listing, the owner listing,
+ * the detail row. Every request is logged.
+ */
+function attestor({ configOk = () => true, rowOk = () => true, ownerOk = () => true, publicRows = [], ownerRows = [], detail = {}, phase = 'stopped' } = {}) {
+  const log = [];
+  let configN = 0;
+  let rowN = 0;
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const url = new URL(req.url, 'http://x');
+      const text = Buffer.concat(chunks).toString('utf8');
+      const body = text ? JSON.parse(text) : null;
+      log.push({ method: req.method, path: url.pathname + url.search, body });
+      const json = (status, b) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(b)); };
+      if (req.method === 'GET' && url.pathname === '/config') {
+        configN += 1;
+        if (!configOk(configN)) return json(503, { error: { code: 'down', message: 'config down' } });
+        return json(200, {
+          chain_id: 31337,
+          chain_rpc: `http://127.0.0.1:${server.address().port}/rpc`,
+          frameworks: [{ name: '0g-harness' }],
+          sandbox_provider_addr: PROVIDER,
+          sandbox_serving_addr: `0x${'55'.repeat(20)}`,
+          tapp_registry_addr: `0x${'66'.repeat(20)}`,
+          attestor_app_id: 'app-attestor', kms_app_id: 'app-kms', sandbox_app_id: 'app-sandbox',
+          sandbox_grantee: `0x${'ee'.repeat(20)}`,
+          sandbox_broker: BROKER,
+        });
+      }
+      if (req.method === 'GET' && url.pathname === '/deployments') {
+        if (url.searchParams.get('owner')) {
+          if (!ownerOk()) return json(503, { error: { code: 'down', message: 'owner listing down' } });
+          return json(200, ownerRows);
+        }
+        return json(200, publicRows);
+      }
+      if (req.method === 'GET' && url.pathname === `/deployment/${SEAL}`) {
+        rowN += 1;
+        if (!rowOk(rowN)) return json(503, { error: { code: 'down', message: 'row down' } });
+        return json(200, { seal_id: SEAL, agent_id: 42, phase, settings_version: 2, ...detail });
+      }
+      if (req.method === 'GET' && url.pathname.startsWith('/settings')) {
+        return json(200, { settings: { provider: '0g-compute' }, version: 1 });
+      }
+      if (req.method === 'GET' && url.pathname === '/sandbox-grant') {
+        return json(200, { grantee: `0x${'ee'.repeat(20)}`, grant: null });
+      }
+      if (req.method === 'GET' && (url.pathname === '/api/balance' || url.pathname === '/hello')) {
+        return json(200, url.pathname === '/api/balance' ? { balanceWei: '0x1000000000000000000' } : {});
+      }
+      if (url.pathname === '/rpc') {
+        const one = (r) => ({ jsonrpc: '2.0', id: r.id, result: r.method === 'eth_chainId' ? '0x7a69' : `0x${'0'.repeat(64)}` });
+        return json(200, Array.isArray(body) ? body.map(one) : one(body));
+      }
+      if (req.method === 'POST') return json(200, { ok: true, seal_id: SEAL, agent_seal_addr: ME });
+      json(404, { error: 'not found' });
+    });
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
+    url: `http://127.0.0.1:${server.address().port}`,
+    log,
+    close: () => { server.closeAllConnections?.(); server.close(); },
+  })));
+}
+
+const posts = (log) => log.filter((r) => r.method === 'POST' && r.path !== '/rpc').map((r) => r.path);
+const signedTx = (log) => log.filter((r) => r.path === '/rpc' && Array.isArray(r.body) && r.body.some((c) => c.method === 'eth_sendRawTransaction')).length;
+
+test('account: an attestor whose /config cannot be read is an error, never "takes no 0G account"; nothing signed, nothing POSTed', async () => {
+  const att = await attestor({ configOk: (n) => n === 1 });
+  try {
+    const r = await run(att, 'account\nquit\n');
+    assert.match(r.stdout, UNREADABLE, r.stdout);
+    assert.match(r.stdout, /\/config/, 'the error names what could not be read');
+    assert.doesNotMatch(r.stdout, /takes no 0G account/);
+    assert.equal(posts(att.log).length, 0, `no POST was sent: ${JSON.stringify(posts(att.log))}`);
+    assert.equal(signedTx(att.log), 0, 'no transaction was signed');
+  } finally { att.close(); }
+});
+
+test('deploy: a broker that cannot be read is never silently "the deposit" — the way is asked, nothing is signed or POSTed before the answer', async () => {
+  const att = await attestor({ configOk: (n) => n <= 11 });
+  try {
+    const r = await run(att, 'deploy\n\n\n\n\n\nquit\n');
+    assert.match(r.stdout, /pay for the sandbox from: 1\) 0G account {2}2\) sandbox deposit/, 'the way is asked, never assumed');
+    assert.doesNotMatch(r.stdout, /paid from the sandbox deposit|prepaid sandbox balance|deposit how much/, r.stdout);
+    assert.equal(posts(att.log).length, 0, `no lifecycle POST was sent: ${JSON.stringify(posts(att.log))}`);
+    assert.equal(signedTx(att.log), 0, 'no transaction was signed');
+  } finally { att.close(); }
+});
+
+test('retry: a broker that cannot be read stops the retry; nothing signed, nothing POSTed', async () => {
+  const att = await attestor({
+    configOk: (n) => n === 1,
+    publicRows: [{ seal_id: SEAL, agent_id: null, phase: 'failed', framework: '0g-harness', owner: ME, agent_card: { name: 'stuck' }, created_at: '2026-11-18T00:00:00Z' }],
+  });
+  try {
+    const r = await run(att, 'retry 0x42\nquit\n');
+    assert.match(r.stdout, UNREADABLE, r.stdout);
+    assert.equal(posts(att.log).length, 0, `no POST was sent: ${JSON.stringify(posts(att.log))}`);
+    assert.equal(signedTx(att.log), 0, 'no transaction was signed');
+  } finally { att.close(); }
+});
+
+test('reset: a broker that cannot be read stops the reset of a sandbox-less agent; nothing signed, nothing POSTed', async () => {
+  const att = await attestor({
+    configOk: (n) => n === 1,
+    publicRows: [{ seal_id: SEAL, agent_id: 42, phase: 'offline', framework: '0g-harness', owner: ME, agent_card: { name: 'off' }, created_at: '2026-11-18T00:00:00Z' }],
+    ownerRows: [{ seal_id: SEAL, agent_id: 42, phase: 'offline', framework: '0g-harness', owner: ME, agent_card: { name: 'off' }, created_at: '2026-11-18T00:00:00Z' }],
+  });
+  try {
+    const r = await run(att, 'reset 42\n\n\n\nquit\n');
+    assert.match(r.stdout, UNREADABLE, r.stdout);
+    assert.match(r.stdout, /\/config/);
+    assert.equal(posts(att.log).length, 0, `no lifecycle POST was sent: ${JSON.stringify(posts(att.log))}`);
+    assert.equal(signedTx(att.log), 0, 'no transaction was signed');
+  } finally { att.close(); }
+});
+
+test('start: an owner listing that cannot be read stops the start with the sentence; nothing signed, nothing POSTed', async () => {
+  const att = await attestor({ ownerOk: () => false });
+  try {
+    const r = await run(att, 'start 42\nquit\n');
+    assert.match(r.stdout, UNREADABLE, r.stdout);
+    assert.equal(posts(att.log).length, 0, `no lifecycle POST was sent: ${JSON.stringify(posts(att.log))}`);
+    assert.equal(signedTx(att.log), 0, 'no transaction was signed');
+  } finally { att.close(); }
+});
+
+test('/start: a row that cannot be read stops the start with the sentence; nothing signed, nothing POSTed', async () => {
+  const att = await attestor({
+    rowOk: () => false,
+    publicRows: [{ seal_id: SEAL, agent_id: 42, phase: 'stopped', framework: '0g-harness', owner: ME, agent_card: { name: 'st', url: 'https://8080-sb-1.proxy.example/hello' }, created_at: '2026-11-18T00:00:00Z' }],
+    ownerRows: [{ seal_id: SEAL, agent_id: 42, phase: 'stopped', sandbox_id: 'sb-1', sandbox_way: 'account', placement: { payer: ME, preview_urls: { '8080': 'https://8080-sb-1.proxy.example' } }, framework: '0g-harness', owner: ME, agent_card: { name: 'st', url: 'https://8080-sb-1.proxy.example/hello' }, created_at: '2026-11-18T00:00:00Z' }],
+  });
+  try {
+    const r = await run(att, 'use 42\n/start\nquit\n');
+    assert.match(r.stdout, UNREADABLE, r.stdout);
+    assert.equal(posts(att.log).length, 0, `no lifecycle POST was sent: ${JSON.stringify(posts(att.log))}`);
+    assert.equal(signedTx(att.log), 0, 'no transaction was signed');
+  } finally { att.close(); }
+});
+
+test('/reset: a row that cannot be read for its pay way stops the reset with the sentence; nothing signed, nothing POSTed', async () => {
+  const att = await attestor({
+    rowOk: (n) => n <= 3,
+    publicRows: [{ seal_id: SEAL, agent_id: 42, phase: 'stopped', framework: '0g-harness', owner: ME, agent_card: { name: 'st', url: 'https://8080-sb-1.proxy.example/hello' }, created_at: '2026-11-18T00:00:00Z' }],
+    ownerRows: [{ seal_id: SEAL, agent_id: 42, phase: 'stopped', sandbox_id: 'sb-1', sandbox_way: 'account', placement: { payer: ME, preview_urls: { '8080': 'https://8080-sb-1.proxy.example' } }, framework: '0g-harness', owner: ME, agent_card: { name: 'st', url: 'https://8080-sb-1.proxy.example/hello' }, created_at: '2026-11-18T00:00:00Z' }],
+    detail: { sandbox_id: 'sb-1', sandbox_way: 'account' },
+  });
+  try {
+    const r = await run(att, 'use 42\n/reset\ny\n\n\n\n\nquit\n');
+    assert.match(r.stdout, UNREADABLE, r.stdout);
+    assert.equal(posts(att.log).length, 0, `no lifecycle POST was sent: ${JSON.stringify(posts(att.log))}`);
+    assert.equal(signedTx(att.log), 0, 'no transaction was signed');
+  } finally { att.close(); }
+});
