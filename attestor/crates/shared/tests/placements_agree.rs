@@ -1,8 +1,9 @@
 use alloy::primitives::Address;
-use attestor_shared::broker::{in_memory_placements, Placement, PlacementRepo};
+use attestor_shared::broker::{Placement, PlacementRepo};
+use attestor_shared::placements::PlacementsMirror;
 use attestor_shared::placements::{
-    CreateNotes, InMemoryCreateNotes, PlacementsQuery, PostgresCreateNotes,
-    PostgresPlacementRepo, PostgresSpentEnvelopes,
+    CreateNotes, InMemoryCreateNotes, PlacementsQuery, PostgresCreateNotes, PostgresPlacementRepo,
+    PostgresSpentEnvelopes,
 };
 use attestor_shared::sandbox_ways::{InMemorySpentEnvelopes, SpentEnvelopes};
 use attestor_shared::types::SealId;
@@ -24,10 +25,7 @@ fn placement(sandbox_id: &str, p: Address) -> Placement {
         seal_id: SealId::repeat_byte(7),
         payer: p,
         provider_app_id: "provider-app".into(),
-        preview_urls: BTreeMap::from([(
-            8080,
-            format!("https://8080-{sandbox_id}.provider.test"),
-        )]),
+        preview_urls: BTreeMap::from([(8080, format!("https://8080-{sandbox_id}.provider.test"))]),
     }
 }
 
@@ -64,15 +62,16 @@ async fn placements_agree(repo: &dyn PlacementRepo, query: &dyn PlacementsQuery)
 
 async fn spent_agree(spent: &dyn SpentEnvelopes) {
     let wallet = payer(0x11);
-    assert!(spent.spend(wallet, "n-1", 1300).await.unwrap());
+    let expires_at = chrono::Utc::now().timestamp() + 300;
+    assert!(spent.spend(wallet, "n-1", expires_at).await.unwrap());
     assert!(
-        !spent.spend(wallet, "n-1", 1300).await.unwrap(),
+        !spent.spend(wallet, "n-1", expires_at).await.unwrap(),
         "one envelope buys one call"
     );
     assert!(spent.is_spent(wallet, "n-1").await.unwrap());
     assert!(!spent.is_spent(wallet, "n-2").await.unwrap());
     assert!(
-        spent.spend(payer(0x22), "n-1", 1300).await.unwrap(),
+        spent.spend(payer(0x22), "n-1", expires_at).await.unwrap(),
         "another wallet may use the same nonce"
     );
 }
@@ -96,7 +95,7 @@ pub async fn notes_agree(notes: Arc<dyn CreateNotes>, old: &OldNote) {
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert_eq!(rows[0].id, stale);
     assert_eq!(rows[1].id, fresh);
-    assert_eq!(rows[1].sent_at - rows[0].sent_at, 60, "the old one first");
+    assert_eq!(rows[1].sent_at - rows[0].sent_at, 700, "the old one first");
     notes.settle(&[fresh]).await.unwrap();
     let rows = notes.notes_of(p).await.unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -115,9 +114,9 @@ fn mock_old_note(at: Arc<AtomicI64>) -> OldNote {
         make: Box::new(move |notes: Arc<dyn CreateNotes>, seal, payer| {
             let at = at.clone();
             Box::pin(async move {
-                let back = at.fetch_sub(60, Ordering::SeqCst) - 60;
+                let back = at.fetch_sub(700, Ordering::SeqCst) - 700;
                 let id = notes.note(BROKER, seal, payer).await.unwrap();
-                at.store(back + 60, Ordering::SeqCst);
+                at.store(back + 700, Ordering::SeqCst);
                 id
             })
         }),
@@ -132,7 +131,7 @@ fn pg_old_note(pool: PgPool) -> OldNote {
                 let _ = notes;
                 sqlx::query_scalar::<_, i64>(
                     "INSERT INTO placed_creates(broker_app_id,seal_id,payer,sent_at) \
-                     VALUES($1,$2,$3,now() - interval '60 seconds') RETURNING id",
+                     VALUES($1,$2,$3,now() - interval '700 seconds') RETURNING id",
                 )
                 .bind(BROKER)
                 .bind(seal.as_slice())
@@ -147,10 +146,10 @@ fn pg_old_note(pool: PgPool) -> OldNote {
 
 #[tokio::test]
 async fn the_mock_stores_agree_with_themselves() {
-    let rows = in_memory_placements();
+    let rows = PlacementsMirror::new();
     placements_agree(rows.as_ref(), rows.as_ref()).await;
     spent_agree(InMemorySpentEnvelopes::new().as_ref()).await;
-    let at = Arc::new(AtomicI64::new(1000));
+    let at = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
     let notes = mock_notes(at.clone()).await;
     notes_agree(notes, &mock_old_note(at)).await;
 }
@@ -163,12 +162,12 @@ async fn postgres_and_the_mock_agree() {
     let rows = PostgresPlacementRepo::new(pool.clone());
     let spent = PostgresSpentEnvelopes::new(pool.clone());
     let notes: Arc<dyn CreateNotes> = PostgresCreateNotes::new(pool.clone());
-    let mock_rows = in_memory_placements();
+    let mock_rows = PlacementsMirror::new();
     placements_agree(rows.as_ref(), rows.as_ref()).await;
     placements_agree(mock_rows.as_ref(), mock_rows.as_ref()).await;
     spent_agree(spent.as_ref()).await;
     spent_agree(InMemorySpentEnvelopes::new().as_ref()).await;
     notes_agree(notes, &pg_old_note(pool.clone())).await;
-    let at = Arc::new(AtomicI64::new(1000));
+    let at = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
     notes_agree(mock_notes(at.clone()).await, &mock_old_note(at)).await;
 }

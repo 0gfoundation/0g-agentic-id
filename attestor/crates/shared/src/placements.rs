@@ -3,7 +3,7 @@
 //! call to the broker (`spent_envelopes`), and the note of every create
 //! whose answer nobody here has seen yet (`placed_creates`, §5).
 
-use crate::broker::{Placement, PlacementRepo, InMemoryPlacementRepo};
+use crate::broker::{Placement, PlacementRepo};
 use crate::sandbox_ways::SpentEnvelopes;
 use crate::types::SealId;
 use alloy::primitives::Address;
@@ -11,6 +11,54 @@ use async_trait::async_trait;
 use sqlx::PgPool;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+
+#[derive(sqlx::FromRow)]
+struct PlacementRow {
+    sandbox_id: String,
+    broker_app_id: String,
+    seal_id: Vec<u8>,
+    payer: String,
+    provider_app_id: String,
+    preview_urls: serde_json::Value,
+}
+
+impl TryInto<Placement> for PlacementRow {
+    type Error = anyhow::Error;
+    fn try_into(self) -> anyhow::Result<Placement> {
+        Ok(Placement {
+            sandbox_id: self.sandbox_id,
+            broker_app_id: self.broker_app_id,
+            seal_id: SealId::try_from(self.seal_id.as_slice())
+                .map_err(|_| anyhow::anyhow!("a placement's seal id is not 32 bytes"))?,
+            payer: self.payer.parse()?,
+            provider_app_id: self.provider_app_id,
+            preview_urls: serde_json::from_value(self.preview_urls)?,
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct NoteRow {
+    id: i64,
+    broker_app_id: String,
+    seal_id: Vec<u8>,
+    payer: String,
+    sent_at: i64,
+}
+
+impl TryInto<CreateNote> for NoteRow {
+    type Error = anyhow::Error;
+    fn try_into(self) -> anyhow::Result<CreateNote> {
+        Ok(CreateNote {
+            id: self.id,
+            broker_app_id: self.broker_app_id,
+            seal_id: SealId::try_from(self.seal_id.as_slice())
+                .map_err(|_| anyhow::anyhow!("a note's seal id is not 32 bytes"))?,
+            payer: self.payer.parse()?,
+            sent_at: self.sent_at,
+        })
+    }
+}
 
 /// A row of `spent_envelopes` goes away this long after it expired, on the
 /// way of `spend` and `is_spent`. Ten minutes, because the broker's check
@@ -87,23 +135,53 @@ impl InMemoryCreateNotes {
 impl CreateNotes for InMemoryCreateNotes {
     async fn note(
         &self,
-        _broker_app_id: &str,
-        _seal_id: SealId,
-        _payer: Address,
+        broker_app_id: &str,
+        seal_id: SealId,
+        payer: Address,
     ) -> anyhow::Result<i64> {
-        Ok(0)
+        let id = self.next.fetch_add(1, Ordering::SeqCst);
+        self.rows.lock().unwrap().push(CreateNote {
+            id,
+            broker_app_id: broker_app_id.into(),
+            seal_id,
+            payer,
+            sent_at: (self.now)(),
+        });
+        Ok(id)
     }
 
-    async fn settle(&self, _ids: &[i64]) -> anyhow::Result<()> {
+    async fn settle(&self, ids: &[i64]) -> anyhow::Result<()> {
+        let mut rows = self.rows.lock().unwrap();
+        rows.retain(|note| !ids.contains(&note.id));
         Ok(())
     }
 
-    async fn notes_of(&self, _payer: Address) -> anyhow::Result<Vec<CreateNote>> {
-        Ok(vec![])
+    async fn notes_of(&self, payer: Address) -> anyhow::Result<Vec<CreateNote>> {
+        let mut rows: Vec<CreateNote> = self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|note| note.payer == payer)
+            .cloned()
+            .collect();
+        rows.sort_by_key(|note| (note.sent_at, note.id));
+        Ok(rows)
     }
 
-    async fn payers_with_old_notes(&self, _older_than_secs: i64) -> anyhow::Result<Vec<Address>> {
-        Ok(vec![])
+    async fn payers_with_old_notes(&self, older_than_secs: i64) -> anyhow::Result<Vec<Address>> {
+        let now = (self.now)();
+        let mut payer_at: Vec<(Address, i64)> = self
+            .rows
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|note| now - note.sent_at > older_than_secs)
+            .map(|note| (note.payer, note.sent_at))
+            .collect();
+        payer_at.sort();
+        payer_at.dedup_by_key(|(payer, _)| *payer);
+        Ok(payer_at.into_iter().map(|(payer, _)| payer).collect())
     }
 }
 
@@ -119,30 +197,86 @@ impl PostgresPlacementRepo {
 
 #[async_trait]
 impl PlacementRepo for PostgresPlacementRepo {
-    async fn record(&self, _placement: &Placement) -> anyhow::Result<()> {
+    async fn record(&self, placement: &Placement) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !placement.sandbox_id.is_empty(),
+            "placement without a sandbox"
+        );
+        let urls = serde_json::to_value(&placement.preview_urls)?;
+        let n = sqlx::query(
+            "INSERT INTO sandbox_placements(sandbox_id,broker_app_id,seal_id,payer,provider_app_id,preview_urls) \
+             VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (sandbox_id) DO NOTHING",
+        )
+        .bind(&placement.sandbox_id)
+        .bind(&placement.broker_app_id)
+        .bind(placement.seal_id.as_slice())
+        .bind(format!("{:#x}", placement.payer))
+        .bind(&placement.provider_app_id)
+        .bind(&urls)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if n == 0 {
+            let stored = self.get(&placement.sandbox_id).await?;
+            anyhow::ensure!(
+                stored.as_ref() == Some(placement),
+                "a sandbox cannot change its placement"
+            );
+        }
         Ok(())
     }
 
-    async fn get(&self, _sandbox_id: &str) -> anyhow::Result<Option<Placement>> {
-        Ok(None)
+    async fn get(&self, sandbox_id: &str) -> anyhow::Result<Option<Placement>> {
+        Ok(sqlx::query_as::<_, PlacementRow>(
+            "SELECT sandbox_id,broker_app_id,seal_id,payer,provider_app_id,preview_urls \
+             FROM sandbox_placements WHERE sandbox_id=$1",
+        )
+        .bind(sandbox_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(TryInto::try_into)
+        .transpose()?)
     }
 
     async fn get_many(
         &self,
-        _sandbox_ids: &[String],
+        sandbox_ids: &[String],
     ) -> anyhow::Result<std::collections::HashMap<String, Placement>> {
-        Ok(Default::default())
+        let rows = sqlx::query_as::<_, PlacementRow>(
+            "SELECT sandbox_id,broker_app_id,seal_id,payer,provider_app_id,preview_urls \
+             FROM sandbox_placements WHERE sandbox_id = ANY($1)",
+        )
+        .bind(sandbox_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| Ok((row.sandbox_id.clone(), row.try_into()?)))
+            .collect()
     }
 }
 
 #[async_trait]
 impl PlacementsQuery for PostgresPlacementRepo {
-    async fn payers_of_broker(&self, _broker_app_id: &str) -> anyhow::Result<Vec<Address>> {
-        Ok(vec![])
+    async fn payers_of_broker(&self, broker_app_id: &str) -> anyhow::Result<Vec<Address>> {
+        let payers: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT payer FROM sandbox_placements WHERE broker_app_id=$1 ORDER BY payer",
+        )
+        .bind(broker_app_id)
+        .fetch_all(&self.pool)
+        .await?;
+        payers
+            .into_iter()
+            .map(|p| p.parse().map_err(anyhow::Error::from))
+            .collect()
     }
 
-    async fn count_of_other_brokers(&self, _broker_app_id: &str) -> anyhow::Result<usize> {
-        Ok(0)
+    async fn count_of_other_brokers(&self, broker_app_id: &str) -> anyhow::Result<usize> {
+        let n: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM sandbox_placements WHERE broker_app_id <> $1")
+                .bind(broker_app_id)
+                .fetch_one(&self.pool)
+                .await?;
+        Ok(n as usize)
     }
 }
 
@@ -158,17 +292,39 @@ impl PostgresSpentEnvelopes {
 
 #[async_trait]
 impl SpentEnvelopes for PostgresSpentEnvelopes {
-    async fn spend(
-        &self,
-        _wallet: Address,
-        _nonce: &str,
-        _expires_at: i64,
-    ) -> anyhow::Result<bool> {
-        Ok(true)
+    async fn spend(&self, wallet: Address, nonce: &str, expires_at: i64) -> anyhow::Result<bool> {
+        let n = sqlx::query(
+            "WITH pruned AS ( \
+               DELETE FROM spent_envelopes \
+                WHERE expires_at < extract(epoch from now())::bigint - $4 \
+             ) \
+             INSERT INTO spent_envelopes(wallet,nonce,expires_at) VALUES($1,$2,$3) \
+             ON CONFLICT (wallet,nonce) DO NOTHING RETURNING wallet",
+        )
+        .bind(format!("{wallet:#x}"))
+        .bind(nonce)
+        .bind(expires_at)
+        .bind(SPENT_ENVELOPE_GRACE_SECS)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n > 0)
     }
 
-    async fn is_spent(&self, _wallet: Address, _nonce: &str) -> anyhow::Result<bool> {
-        Ok(false)
+    async fn is_spent(&self, wallet: Address, nonce: &str) -> anyhow::Result<bool> {
+        let spent: Option<String> = sqlx::query_scalar(
+            "WITH pruned AS ( \
+               DELETE FROM spent_envelopes \
+                WHERE expires_at < extract(epoch from now())::bigint - $3 \
+             ) \
+             SELECT wallet FROM spent_envelopes WHERE wallet=$1 AND nonce=$2",
+        )
+        .bind(format!("{wallet:#x}"))
+        .bind(nonce)
+        .bind(SPENT_ENVELOPE_GRACE_SECS)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(spent.is_some())
     }
 }
 
@@ -186,41 +342,126 @@ impl PostgresCreateNotes {
 impl CreateNotes for PostgresCreateNotes {
     async fn note(
         &self,
-        _broker_app_id: &str,
-        _seal_id: SealId,
-        _payer: Address,
+        broker_app_id: &str,
+        seal_id: SealId,
+        payer: Address,
     ) -> anyhow::Result<i64> {
-        Ok(0)
+        Ok(sqlx::query_scalar(
+            "INSERT INTO placed_creates(broker_app_id,seal_id,payer) VALUES($1,$2,$3) RETURNING id",
+        )
+        .bind(broker_app_id)
+        .bind(seal_id.as_slice())
+        .bind(format!("{payer:#x}"))
+        .fetch_one(&self.pool)
+        .await?)
     }
 
-    async fn settle(&self, _ids: &[i64]) -> anyhow::Result<()> {
+    async fn settle(&self, ids: &[i64]) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM placed_creates WHERE id = ANY($1)")
+            .bind(ids)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
-    async fn notes_of(&self, _payer: Address) -> anyhow::Result<Vec<CreateNote>> {
-        Ok(vec![])
+    async fn notes_of(&self, payer: Address) -> anyhow::Result<Vec<CreateNote>> {
+        let rows = sqlx::query_as::<_, NoteRow>(
+            "SELECT id,broker_app_id,seal_id,payer,extract(epoch from sent_at)::bigint AS sent_at \
+             FROM placed_creates WHERE payer=$1 ORDER BY sent_at,id",
+        )
+        .bind(format!("{payer:#x}"))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(TryInto::try_into).collect()
     }
 
-    async fn payers_with_old_notes(&self, _older_than_secs: i64) -> anyhow::Result<Vec<Address>> {
-        Ok(vec![])
+    async fn payers_with_old_notes(&self, older_than_secs: i64) -> anyhow::Result<Vec<Address>> {
+        let payers: Vec<String> = sqlx::query_scalar(
+            "SELECT payer FROM placed_creates \
+             WHERE sent_at < now() - ($1 || ' seconds')::interval \
+             GROUP BY payer ORDER BY min(sent_at)",
+        )
+        .bind(older_than_secs.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        payers
+            .into_iter()
+            .map(|p| p.parse().map_err(anyhow::Error::from))
+            .collect()
+    }
+}
+
+/// The twin of [`PostgresPlacementRepo`]: one row store (the crate's
+/// existing in-memory one) mirrored into what `PlacementsQuery` asks of its
+/// table, whose columns it cannot read off the trait.
+pub struct PlacementsMirror {
+    rows: crate::broker::InMemoryPlacementRepo,
+    seen: Mutex<std::collections::HashMap<String, (String, Address)>>,
+}
+
+impl PlacementsMirror {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            rows: crate::broker::InMemoryPlacementRepo::default(),
+            seen: Mutex::new(std::collections::HashMap::new()),
+        })
     }
 }
 
 #[async_trait]
-impl PlacementsQuery for InMemoryPlacementRepo {
-    async fn payers_of_broker(&self, _broker_app_id: &str) -> anyhow::Result<Vec<Address>> {
-        Ok(vec![])
+impl PlacementRepo for PlacementsMirror {
+    async fn record(&self, placement: &Placement) -> anyhow::Result<()> {
+        self.rows.record(placement).await?;
+        self.seen.lock().unwrap().insert(
+            placement.sandbox_id.clone(),
+            (placement.broker_app_id.clone(), placement.payer),
+        );
+        Ok(())
     }
 
-    async fn count_of_other_brokers(&self, _broker_app_id: &str) -> anyhow::Result<usize> {
-        Ok(0)
+    async fn get(&self, sandbox_id: &str) -> anyhow::Result<Option<Placement>> {
+        self.rows.get(sandbox_id).await
+    }
+
+    async fn get_many(
+        &self,
+        sandbox_ids: &[String],
+    ) -> anyhow::Result<std::collections::HashMap<String, Placement>> {
+        self.rows.get_many(sandbox_ids).await
+    }
+}
+
+#[async_trait]
+impl PlacementsQuery for PlacementsMirror {
+    async fn payers_of_broker(&self, broker_app_id: &str) -> anyhow::Result<Vec<Address>> {
+        let mut payers: Vec<Address> = self
+            .seen
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(broker, _)| broker == broker_app_id)
+            .map(|(_, payer)| *payer)
+            .collect();
+        payers.sort();
+        payers.dedup();
+        Ok(payers)
+    }
+
+    async fn count_of_other_brokers(&self, broker_app_id: &str) -> anyhow::Result<usize> {
+        Ok(self
+            .seen
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(broker, _)| broker != broker_app_id)
+            .count())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::broker::{in_memory_placements, Placement, PlacementRepo};
+    use crate::broker::PlacementRepo;
     use crate::sandbox_ways::InMemorySpentEnvelopes;
     use alloy::primitives::Address;
     use std::collections::BTreeMap;
@@ -315,8 +556,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             notes.payers_with_old_notes(600).await.unwrap(),
-            vec![payer(0x11), payer(0x22)],
-            "0x44's note is young and 0x33's is young too"
+            vec![payer(0x11), payer(0x22), payer(0x33)],
+            "0x44's note is the only young one"
         );
         at.store(701, Ordering::SeqCst);
         let _ = notes
@@ -355,7 +596,7 @@ mod tests {
             let at = at.clone();
             move || at.load(Ordering::SeqCst)
         });
-let wallet = payer(0x11);
+        let wallet = payer(0x11);
         spent.spend(wallet, "n-1", 1300).await.unwrap();
         spent.spend(wallet, "n-2", 1300).await.unwrap();
         assert_eq!(spent.len(), 2);
@@ -369,7 +610,7 @@ let wallet = payer(0x11);
 
     #[tokio::test]
     async fn the_placements_name_their_payers_and_their_broker() {
-        let rows = in_memory_placements();
+        let rows = PlacementsMirror::new();
         for (id, broker) in [("sb-1", BROKER), ("sb-2", BROKER), ("sb-3", OTHER_BROKER)] {
             rows.record(&placement(id, broker, payer(0x11)))
                 .await

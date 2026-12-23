@@ -65,15 +65,26 @@ impl InMemorySpentEnvelopes {
 #[async_trait]
 impl SpentEnvelopes for InMemorySpentEnvelopes {
     async fn spend(&self, wallet: Address, nonce: &str, expires_at: i64) -> anyhow::Result<bool> {
+        let now = (self.1)();
         let mut spent = self.0.lock().unwrap();
-        Ok(spent
-            .insert((wallet, nonce.to_string()), expires_at)
-            .is_none())
+        spent.retain(|_, expires| *expires + crate::placements::SPENT_ENVELOPE_GRACE_SECS > now);
+        let expired = |row: &i64| *row <= now;
+        let fresh = spent
+            .get(&(wallet, nonce.to_string()))
+            .is_none_or(expired);
+        if fresh {
+            spent.insert((wallet, nonce.to_string()), expires_at);
+        }
+        Ok(fresh)
     }
 
     async fn is_spent(&self, wallet: Address, nonce: &str) -> anyhow::Result<bool> {
-        let spent = self.0.lock().unwrap();
-        Ok(spent.contains_key(&(wallet, nonce.to_string())))
+        let now = (self.1)();
+        let mut spent = self.0.lock().unwrap();
+        spent.retain(|_, expires| *expires + crate::placements::SPENT_ENVELOPE_GRACE_SECS > now);
+        Ok(spent
+            .get(&(wallet, nonce.to_string()))
+            .is_some_and(|expires| *expires > now))
     }
 }
 
