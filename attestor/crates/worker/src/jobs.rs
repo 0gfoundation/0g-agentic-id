@@ -3787,7 +3787,7 @@ async fn settle_open_stages(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use alloy::primitives::{Address, B256, U256};
     use attestor_shared::crypto::RealCrypto;
@@ -3808,7 +3808,7 @@ mod tests {
 
     // ── Test fixtures ─────────────────────────────────────────────────
 
-    fn test_config() -> Config {
+    pub(crate) fn test_config() -> Config {
         Config {
             chain_rpc: "http://localhost:0".into(),
             chain_id: 1,
