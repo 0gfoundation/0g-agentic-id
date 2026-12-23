@@ -5272,7 +5272,6 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         }
         if (cmd === 'start') {
           if (row.phase === 'running') { say(`agent ${row.agentId} is already running\n`); continue; }
-          if (row.phase === 'deploying') { say(`agent ${row.agentId} is still deploying\n`); continue; }
           const pay = args[1] !== undefined ? parsePayArg(args[1]) : null;
           if (row.sandboxId) {
             const way = row.payFrom ?? 'deposit';
