@@ -4,6 +4,9 @@ pub mod agent_card;
 pub mod attestor_tls;
 pub mod auth;
 pub mod avatar;
+pub mod broker;
+pub mod broker_http;
+pub mod broker_mocks;
 pub mod chain;
 pub mod config;
 pub mod credentials_repo;
@@ -29,6 +32,7 @@ pub mod retired_frameworks;
 pub mod retry;
 pub mod runtime_creates;
 pub mod sandbox;
+pub mod sandbox_ways;
 pub mod storage_zg;
 pub mod tapp_grpc;
 pub mod tee;
@@ -38,7 +42,7 @@ pub mod types;
 #[cfg(test)]
 mod chain_i_data_tests;
 
-pub use config::{Config, Framework};
+pub use config::{Config, Framework, SandboxBroker};
 pub use error::{AttestorError, Result};
 pub use events::WsEvent;
 pub use traits::{

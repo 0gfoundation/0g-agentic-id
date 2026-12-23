@@ -219,6 +219,7 @@ fn config_stub() -> Config {
         sandbox_app_id: None,
         sandbox_provider_addr: None,
         sandbox_serving_addr: None,
+        sandbox_broker: None,
         reputation_registry_addr: None,
         verified_feedback_addr: None,
         feedback_batcher_addr: None,

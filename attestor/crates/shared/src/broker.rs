@@ -1,0 +1,437 @@
+//! Sandboxes paid from the owner's 0G account.
+//!
+//! An owner pays for an agent's sandbox in one of two ways: from a deposit
+//! held at one sandbox provider (`sandbox::HttpSandbox`), or from a 0G account
+//! through the sandbox broker, which places every order with a provider it
+//! chooses. The broker is an app in TappRegistry, as this attestor and the
+//! providers are; `Config::sandbox_broker` names it by app id and URL.
+//!
+//! The owner's signature decides the way. An envelope names whom it is meant
+//! for (`canonical.provider`): the deposit provider's app signer, or the
+//! broker's. The broker takes a request only from whoever signed its final
+//! body, and this attestor still completes a create (seal id, boot ticket,
+//! public ports). So it checks the owner's envelope itself and then orders
+//! under its own app signer, `on_behalf_of` the wallet that signed. The owner
+//! allowed that beforehand with one grant at the broker.
+//!
+//! A sandbox stays on the way it was created on ([`Placement`]): start, stop,
+//! delete and lookup follow the sandbox, not the agent and not the setting.
+
+use crate::attestor_tls::RelayError;
+use crate::identity::SandboxServiceIdentity;
+use crate::sandbox::SandboxGrant;
+use crate::types::{SandboxCreateResponse, SandboxEnvelope, SandboxInfo, SealId};
+use alloy::primitives::{Address, Bytes};
+use async_trait::async_trait;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+/// The broker as this node's tapp authenticated it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrokerIdentity {
+    pub app_id: String,
+    /// The broker's app signer. An owner's envelope for this way names it as
+    /// `provider`, and so does every request this attestor signs.
+    pub signer: Address,
+    pub base_url: String,
+    pub expires_at: i64,
+}
+
+/// A sandbox the broker placed with a provider.
+#[derive(Clone, Debug)]
+pub struct Placed {
+    pub sandbox: SandboxCreateResponse,
+    /// TappRegistry app id of the provider that runs it.
+    pub provider_app_id: String,
+    /// The public address of each public port as the provider names it, for
+    /// example `https://8080-<id>.<domain>`, without a path.
+    pub preview_urls: BTreeMap<u16, String>,
+}
+
+/// An entry of the broker's public list, reduced to what this attestor reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub app_id: String,
+    pub url: String,
+    /// The provider's app signer as the broker resolved it. It only tells
+    /// which app to look up for a signer: [`ProviderDirectory`] resolves that
+    /// app itself.
+    pub signer: Option<Address>,
+}
+
+/// An open order this attestor placed for a payer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ordered {
+    pub sandbox_id: String,
+    /// The sandbox's label `0g-seal-id`. None when its provider did not
+    /// answer the broker just now, or when the label is no seal id.
+    pub seal_id: Option<SealId>,
+}
+
+/// What the broker says about the account of a wallet that allowed this
+/// attestor to order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PayerAccount {
+    pub serve: bool,
+    pub reason: String,
+    pub left_micros: Option<i64>,
+}
+
+/// An answer of the broker that is no success.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrokerError {
+    pub op: &'static str,
+    pub status: u16,
+    /// `error` of the JSON answer (`no_grant`, `verdict`, `no_provider`, …),
+    /// empty when the answer carries none.
+    pub code: String,
+    /// What the answer adds to its code: its `reason`, `action` or `field`.
+    pub detail: String,
+}
+
+impl BrokerError {
+    pub fn parse(op: &'static str, status: u16, body: &str) -> Self {
+        let answer: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+        let text = |key: &str| {
+            answer[key]
+                .as_str()
+                .map(|s| s.chars().take(200).collect::<String>())
+        };
+        Self {
+            op,
+            status,
+            code: text("error").unwrap_or_default(),
+            detail: ["reason", "action", "field"]
+                .into_iter()
+                .find_map(text)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// True when the same order can go through later: by itself, or once the
+    /// owner has put money in, raised a limit or allowed this attestor again.
+    pub fn is_transient(&self) -> bool {
+        match self.code.as_str() {
+            "bad_request" => false,
+            "verdict"
+            | "insufficient_balance"
+            | "no_grant"
+            | "unknown_key"
+            | "key_not_usable"
+            | "key_unusable"
+            | "no_provider"
+            | "image_mismatch"
+            | "size_mismatch"
+            | "rate_mismatch" => true,
+            _ => matches!(self.status, 408 | 409 | 429) || self.status >= 500,
+        }
+    }
+
+    /// What the owner reads.
+    pub fn sentence(&self) -> String {
+        match self.code.as_str() {
+            "verdict" => format!(
+                "the 0G account does not pay for this sandbox: {}",
+                reason_in_words(&self.detail)
+            ),
+            "insufficient_balance" => "the 0G account has too little left for this sandbox; top it up or raise the limit, then bring the agent back online".into(),
+            "no_grant" => "this wallet has not allowed AgentDNA to order sandboxes from its 0G account, or that permission has ended; allow it again, then bring the agent back online".into(),
+            "unknown_key" => "this wallet is not a key of a 0G account; add it to the account, then bring the agent back online".into(),
+            "key_not_usable" | "key_unusable" => "this wallet may not use sandboxes in its 0G account: the key has expired, is suspended or lacks the product".into(),
+            "no_provider" => "no sandbox provider offers what this agent needs at the moment; try again later".into(),
+            "image_mismatch" | "size_mismatch" | "rate_mismatch" => "the sandbox provider changed its offer while the sandbox was created; try again".into(),
+            "create_unanswered" => "the sandbox provider did not answer in time; a sandbox that still comes up is deleted; try again in a few minutes".into(),
+            "account_unavailable" => "the 0G account service does not answer at the moment; try again later".into(),
+            "bad_request" => format!("the sandbox broker does not accept this request ({})", self.detail),
+            _ if self.is_transient() => "the sandbox broker or its provider cannot do this at the moment; try again later".into(),
+            _ => format!("the sandbox broker refused this ({} {})", self.status, self.code),
+        }
+    }
+}
+
+fn reason_in_words(reason: &str) -> &str {
+    match reason {
+        "closed" => "the account is closed",
+        "sponsor_ending" => "its sponsor has ended the sponsorship",
+        "sponsor_cap" => "its sponsor's limit is reached",
+        "pay_conflict" => "its payment has to be sorted out in the 0G account",
+        "no_funds" => "it has no money left",
+        "account_budget" => "the account's limit is reached",
+        "principal_budget" => "this member's limit is reached",
+        "key_budget" => "the limit set for this wallet is reached",
+        "" => "it gave no reason",
+        other => other,
+    }
+}
+
+impl std::fmt::Display for BrokerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "sandbox broker {}: {} {} {}",
+            self.op, self.status, self.code, self.detail
+        )
+    }
+}
+
+impl std::error::Error for BrokerError {}
+
+/// The sandbox broker's routes that this attestor uses, each signed by its app
+/// signer. A refusal is a [`BrokerError`]; every other failure (no answer, an
+/// unreadable one, the broker cannot be authenticated now) is a plain error.
+#[async_trait]
+pub trait BrokerApi: Send + Sync {
+    async fn identity(&self) -> anyhow::Result<BrokerIdentity>;
+
+    /// `POST /api/sandbox?on_behalf_of=<payer>` with `body` as it stands. A
+    /// create whose answer was lost may still have placed an order.
+    async fn create(
+        &self,
+        seal_id: SealId,
+        payer: Address,
+        body: &serde_json::Value,
+    ) -> anyhow::Result<Placed>;
+
+    async fn start(&self, sandbox_id: &str) -> anyhow::Result<()>;
+    async fn stop(&self, sandbox_id: &str) -> anyhow::Result<()>;
+
+    /// Success also when the sandbox is gone or its delete is under way.
+    async fn delete(&self, sandbox_id: &str) -> anyhow::Result<()>;
+
+    /// None: the broker has no such open order of this attestor.
+    async fn get(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>>;
+
+    /// `GET /api/sandbox?on_behalf_of=<payer>`.
+    async fn ordered_for(&self, payer: Address) -> anyhow::Result<Vec<Ordered>>;
+
+    /// `GET /v1/account?on_behalf_of=<payer>`.
+    async fn payer_account(&self, payer: Address) -> anyhow::Result<PayerAccount>;
+
+    /// The grant `owner` gave this attestor. None: there is none, or it ended.
+    async fn grant(&self, owner: Address) -> anyhow::Result<Option<SandboxGrant>>;
+
+    /// Hands the owner's own signed grant or revocation on, and the broker's
+    /// answer back.
+    async fn relay_grant(
+        &self,
+        envelope: &SandboxEnvelope,
+        body: Option<&str>,
+        revoke: bool,
+    ) -> anyhow::Result<(u16, String)>;
+
+    /// `GET /v1/listings`: the providers the broker places orders with.
+    async fn offers(&self) -> anyhow::Result<Vec<Offer>>;
+}
+
+/// The providers the broker places orders with, authenticated by this node.
+#[async_trait]
+pub trait ProviderDirectory: Send + Sync {
+    /// The app instance of `app_id` and the app signer its certificates carry,
+    /// from this node's tapp and TappRegistry. The broker is not asked.
+    async fn issuer(&self, app_id: &str) -> anyhow::Result<SandboxServiceIdentity>;
+
+    /// The latest statement of this attestor's TLS pins that `provider` signed.
+    async fn attestor_tls_statement(&self, provider: Address) -> Result<Bytes, RelayError>;
+
+    /// Ok while the containers at `app_id` can report to this attestor: that
+    /// provider serves, right now, a statement the relay would hand out. Asks
+    /// it every time (`crate::attestor_tls::check_source`).
+    async fn check_reports(&self, app_id: &str) -> anyhow::Result<()>;
+}
+
+/// The 0G account way of a deployment, shared by api and worker.
+#[derive(Clone)]
+pub struct AccountWay {
+    pub broker: Arc<dyn BrokerApi>,
+    pub providers: Arc<dyn ProviderDirectory>,
+}
+
+/// Where a sandbox bought from a 0G account runs. A sandbox without a row was
+/// bought from a deposit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub sandbox_id: String,
+    pub seal_id: SealId,
+    pub payer: Address,
+    pub provider_app_id: String,
+    pub preview_urls: BTreeMap<u16, String>,
+}
+
+#[async_trait]
+pub trait PlacementRepo: Send + Sync {
+    /// Kept for good: a delete that is repeated months later still has to go
+    /// the way the sandbox was bought on.
+    async fn record(&self, placement: &Placement) -> anyhow::Result<()>;
+    async fn get(&self, sandbox_id: &str) -> anyhow::Result<Option<Placement>>;
+    /// One query for a whole list; an id without a row is left out.
+    async fn get_many(&self, sandbox_ids: &[String]) -> anyhow::Result<HashMap<String, Placement>>;
+}
+
+#[derive(Default)]
+pub struct InMemoryPlacementRepo {
+    rows: Mutex<HashMap<String, Placement>>,
+}
+
+pub fn in_memory_placements() -> Arc<InMemoryPlacementRepo> {
+    Arc::new(InMemoryPlacementRepo::default())
+}
+
+#[async_trait]
+impl PlacementRepo for InMemoryPlacementRepo {
+    async fn record(&self, placement: &Placement) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !placement.sandbox_id.is_empty(),
+            "placement without a sandbox"
+        );
+        let mut rows = self.rows.lock().unwrap();
+        if let Some(stored) = rows.get(&placement.sandbox_id) {
+            anyhow::ensure!(stored == placement, "a sandbox cannot change its placement");
+            return Ok(());
+        }
+        rows.insert(placement.sandbox_id.clone(), placement.clone());
+        Ok(())
+    }
+
+    async fn get(&self, sandbox_id: &str) -> anyhow::Result<Option<Placement>> {
+        Ok(self.rows.lock().unwrap().get(sandbox_id).cloned())
+    }
+
+    async fn get_many(&self, sandbox_ids: &[String]) -> anyhow::Result<HashMap<String, Placement>> {
+        let rows = self.rows.lock().unwrap();
+        Ok(sandbox_ids
+            .iter()
+            .filter_map(|id| rows.get(id).map(|p| (id.clone(), p.clone())))
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(status: u16, body: &str) -> BrokerError {
+        BrokerError::parse("create", status, body)
+    }
+
+    #[test]
+    fn an_answer_that_is_no_success_keeps_its_code_and_what_it_adds() {
+        let e = refused(403, r#"{"error":"verdict","reason":"no_funds"}"#);
+        assert_eq!(
+            (e.code.as_str(), e.detail.as_str()),
+            ("verdict", "no_funds")
+        );
+        let e = refused(403, r#"{"error":"no_grant","action":"create"}"#);
+        assert_eq!((e.code.as_str(), e.detail.as_str()), ("no_grant", "create"));
+        let e = refused(400, r#"{"error":"bad_request","field":"regions"}"#);
+        assert_eq!(
+            (e.code.as_str(), e.detail.as_str()),
+            ("bad_request", "regions")
+        );
+        for body in ["", "<html>", "[]", "null", r#"{"error":7}"#] {
+            let e = refused(502, body);
+            assert_eq!((e.code.as_str(), e.detail.as_str()), ("", ""), "{body}");
+        }
+        let long = format!(r#"{{"error":"{}"}}"#, "x".repeat(5000));
+        assert_eq!(refused(500, &long).code.len(), 200);
+    }
+
+    #[test]
+    fn what_the_owner_can_put_right_may_be_tried_again_and_a_wrong_request_not() {
+        for code in [
+            "verdict",
+            "insufficient_balance",
+            "no_grant",
+            "unknown_key",
+            "key_not_usable",
+            "no_provider",
+            "image_mismatch",
+        ] {
+            assert!(
+                refused(403, &format!(r#"{{"error":"{code}"}}"#)).is_transient(),
+                "{code}"
+            );
+        }
+        assert!(!refused(400, r#"{"error":"bad_request","field":"regions"}"#).is_transient());
+        assert!(!refused(401, r#"{"error":"bad_signature"}"#).is_transient());
+        for status in [408, 409, 429, 500, 502, 503, 504] {
+            assert!(refused(status, "").is_transient(), "{status}");
+        }
+    }
+
+    #[test]
+    fn no_sentence_sends_the_owner_to_the_deposit() {
+        let mut answers = vec![refused(500, ""), refused(418, ""), refused(400, "{}")];
+        for reason in [
+            "closed",
+            "sponsor_ending",
+            "sponsor_cap",
+            "pay_conflict",
+            "no_funds",
+            "account_budget",
+            "principal_budget",
+            "key_budget",
+            "",
+        ] {
+            answers.push(refused(
+                403,
+                &format!(r#"{{"error":"verdict","reason":"{reason}"}}"#),
+            ));
+        }
+        for code in [
+            "insufficient_balance",
+            "no_grant",
+            "unknown_key",
+            "key_not_usable",
+            "key_unusable",
+            "no_provider",
+            "image_mismatch",
+            "size_mismatch",
+            "rate_mismatch",
+            "create_unanswered",
+            "account_unavailable",
+            "bad_request",
+            "not_found",
+        ] {
+            answers.push(refused(409, &format!(r#"{{"error":"{code}"}}"#)));
+        }
+        for answer in answers {
+            let sentence = answer.sentence();
+            assert!(!sentence.to_lowercase().contains("deposit"), "{sentence}");
+            assert!(
+                !sentence.contains('_') || answer.code == "not_found",
+                "{sentence}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_placement_is_written_once_and_never_changes() {
+        let repo = in_memory_placements();
+        let placement = Placement {
+            sandbox_id: "sb-1".into(),
+            seal_id: SealId::from([7; 32]),
+            payer: Address::repeat_byte(1),
+            provider_app_id: "provider-app".into(),
+            preview_urls: BTreeMap::from([(8080, "https://8080-sb-1.provider.test".into())]),
+        };
+        repo.record(&placement).await.unwrap();
+        repo.record(&placement).await.unwrap();
+        let moved = Placement {
+            provider_app_id: "another-app".into(),
+            ..placement.clone()
+        };
+        assert!(repo.record(&moved).await.is_err());
+        let nameless = Placement {
+            sandbox_id: String::new(),
+            ..placement.clone()
+        };
+        assert!(repo.record(&nameless).await.is_err());
+        assert_eq!(repo.get("sb-1").await.unwrap(), Some(placement.clone()));
+        assert_eq!(repo.get("sb-2").await.unwrap(), None);
+        let many = repo
+            .get_many(&["sb-2".into(), "sb-1".into()])
+            .await
+            .unwrap();
+        assert_eq!(many, HashMap::from([("sb-1".to_string(), placement)]));
+    }
+}

@@ -323,6 +323,49 @@ impl AdminSigner {
             address: Address::from(addr_bytes),
         })
     }
+
+    /// Signs one request to `receiver`, an app that reads 0g-sandbox's signed
+    /// messages: bound to the method, path, query and body, for one use within
+    /// four minutes. `resource_id` is what the receiver acts on, empty where
+    /// its route names nothing.
+    pub fn sign_request(
+        &self,
+        receiver: Address,
+        method: &str,
+        path_and_query: &str,
+        resource_id: &str,
+        body: &[u8],
+    ) -> anyhow::Result<SignedRequest> {
+        let mut nonce = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let message = serde_json::to_vec(&CanonicalSignedMessage {
+            action: format!("{method}:{path_and_query}"),
+            body_sha256: Some(sha256_hex(body)),
+            agentic_id: None,
+            expires_at: chrono::Utc::now().timestamp() + 240,
+            nonce: hex::encode(nonce),
+            payload: serde_json::Value::Object(Default::default()),
+            provider: Some(format!("{receiver:#x}")),
+            resource_id: resource_id.to_string(),
+        })?;
+        let (signed_message, signature, wallet) = HttpSandbox::admin_wallet_headers(self, &message)?;
+        Ok(SignedRequest {
+            wallet,
+            signed_message,
+            signature,
+        })
+    }
+}
+
+/// What [`AdminSigner::sign_request`] puts into a request's headers.
+#[derive(Clone, Debug)]
+pub struct SignedRequest {
+    /// `X-Wallet-Address`
+    pub wallet: String,
+    /// `X-Signed-Message`
+    pub signed_message: String,
+    /// `X-Wallet-Signature`
+    pub signature: String,
 }
 
 /// Inject the `publicPorts` allowlist (0g-sandbox#57) into a create body.
@@ -644,7 +687,7 @@ fn check_envelope_provider(
 /// stripped). The certificate's signature is checked at the first
 /// `/provision`; here only its key is taken, so that provision can require
 /// the container this create made.
-fn created_container_pubkey(body: &str, seal_id: SealId) -> Option<Vec<u8>> {
+pub(crate) fn created_container_pubkey(body: &str, seal_id: SealId) -> Option<Vec<u8>> {
     let response: serde_json::Value = serde_json::from_str(body).ok()?;
     let raw = response
         .get("env")?
@@ -2210,5 +2253,31 @@ mod tests {
             .unwrap();
         assert_eq!(recovered, signer.address());
         assert_eq!(headers["x-wallet-address"], format!("{:#x}", signer.address()));
+    }
+
+    #[test]
+    fn a_signed_request_is_bound_to_everything_it_sends_and_never_repeats() {
+        let signer = AdminSigner::from_priv([0x42; 32]).unwrap();
+        let receiver = Address::repeat_byte(0xb0);
+        let signed_message = || {
+            let request = signer
+                .sign_request(receiver, "POST", "/api/sandbox?on_behalf_of=0x01", "", b"{}")
+                .unwrap();
+            assert_eq!(request.wallet, format!("{:#x}", signer.address()));
+            let envelope = SandboxEnvelope {
+                wallet_address: signer.address(),
+                signed_message_b64: request.signed_message,
+                wallet_signature: request.signature.parse().unwrap(),
+            };
+            verify_envelope(&envelope, &crypto_for_tests()).expect("signed by the app signer")
+        };
+        let message = signed_message();
+        assert_eq!(message.action, "POST:/api/sandbox?on_behalf_of=0x01");
+        assert_eq!(message.body_sha256, Some(sha256_hex(b"{}")));
+        assert_eq!(message.provider, Some(format!("{receiver:#x}")));
+        assert_eq!(message.resource_id, "");
+        let left = message.expires_at - chrono::Utc::now().timestamp();
+        assert!((200..=300).contains(&left), "expires in {left} s");
+        assert_ne!(message.nonce, signed_message().nonce);
     }
 }
