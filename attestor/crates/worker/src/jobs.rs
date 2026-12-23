@@ -1003,6 +1003,9 @@ pub(crate) fn create_failure_reason(
     balance_again: &str,
     fail_prefix: &str,
 ) -> (bool, String) {
+    if let Some(broker) = error.downcast_ref::<attestor_shared::broker::BrokerError>() {
+        return (broker.is_transient(), broker.sentence());
+    }
     let transient = error
         .downcast_ref::<SandboxError>()
         .map_or(false, |it| it.is_transient());
@@ -1020,7 +1023,9 @@ pub(crate) fn create_failure_reason(
 
 /// What a failure to stop a sandbox tells its owner.
 pub(crate) fn stop_failure_words(error: &anyhow::Error) -> String {
-    error.to_string()
+    error
+        .downcast_ref::<attestor_shared::broker::BrokerError>()
+        .map_or_else(|| error.to_string(), |broker| broker.sentence())
 }
 
 /// A reset that cannot stop the old sandbox fails rather than discard it
@@ -1032,7 +1037,22 @@ async fn refuse_recreate_without_stopping(
     old_sandbox: &str,
     error: &anyhow::Error,
 ) -> anyhow::Error {
-    let _ = (ctx, old_sandbox);
+    let placed = ctx
+        .placements
+        .get(old_sandbox)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    if placed {
+        let _ = ctx
+            .events
+            .publish(WsEvent::ContainerWarning {
+                seal_id,
+                reason: stop_failure_words(error),
+            })
+            .await;
+    }
     anyhow::anyhow!(
         "sandbox recreate could not stop the old sandbox: {}",
         stop_failure_words(error)
@@ -1042,53 +1062,61 @@ async fn refuse_recreate_without_stopping(
 /// Owner-facing remediation for a resume that did not start.
 #[derive(Debug, PartialEq, Eq)]
 struct ResumeFailure {
-    hint: &'static str,
+    hint: String,
     /// The cause clears on its own, so the job itself succeeds.
     transient: bool,
 }
 
+impl ResumeFailure {
+    fn of(hint: impl Into<String>, transient: bool) -> Self {
+        Self {
+            hint: hint.into(),
+            transient,
+        }
+    }
+}
+
 fn classify_resume_failure(e: &anyhow::Error, view: &ProviderView) -> ResumeFailure {
     const UNAVAILABLE: &str = "sandbox temporarily unavailable — resume again in a moment";
+    if let Some(broker) = e.downcast_ref::<attestor_shared::broker::BrokerError>() {
+        return ResumeFailure::of(broker.sentence(), broker.is_transient());
+    }
     if matches!(view, ProviderView::Missing | ProviderView::Broken) {
-        return ResumeFailure {
-            hint: "the sandbox no longer exists or is broken — bring the agent online or reset it to create a new one",
-            transient: false,
-        };
+        return ResumeFailure::of(
+            "the sandbox no longer exists or is broken — bring the agent online or reset it to create a new one",
+            false,
+        );
     }
     let Some(se) = e.downcast_ref::<SandboxError>() else {
-        return ResumeFailure {
-            hint: UNAVAILABLE,
-            transient: true,
-        };
+        return ResumeFailure::of(UNAVAILABLE, true);
     };
-    let (hint, transient) = match se.status {
-        None => (
+    match se.status {
+        None => ResumeFailure::of(
             "the signed resume request was rejected before it was sent — refresh, then resume again with a fresh signature",
             false,
         ),
-        Some(402) if se.message.to_lowercase().contains("acknowledg") => (
+        Some(402) if se.message.to_lowercase().contains("acknowledg") => ResumeFailure::of(
             "sandbox provider not acknowledged — acknowledge it again (SDK `ack()`), then resume",
             false,
         ),
-        Some(402) => (
+        Some(402) => ResumeFailure::of(
             "insufficient sandbox balance — run `deposit` (prepaid sandbox balance, NOT /topup which funds agent gas), then resume",
             true,
         ),
-        Some(401) => (
+        Some(401) => ResumeFailure::of(
             "the signed resume request expired or was already used — resume again with a fresh signature",
             false,
         ),
-        Some(403) => (
+        Some(403) => ResumeFailure::of(
             "the sandbox provider refused the request — resume again, and reset the agent if it persists",
             false,
         ),
-        Some(_) if se.is_transient() => (UNAVAILABLE, true),
-        Some(_) => (
+        Some(_) if se.is_transient() => ResumeFailure::of(UNAVAILABLE, true),
+        Some(_) => ResumeFailure::of(
             "could not resume the sandbox — resume again, or reset the agent",
             false,
         ),
-    };
-    ResumeFailure { hint, transient }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

@@ -2118,6 +2118,30 @@ mod route_tests {
     }
 
     #[tokio::test]
+    async fn an_app_call_without_a_grant_reads_as_grant_missing() {
+        let r = world();
+        placed(&r, "sb-1").await;
+        r.broker.refuse("start", 403, "no_grant", "start");
+        let error = r
+            .ways
+            .start_as_app(SealId::repeat_byte(1), "sb-1")
+            .await
+            .unwrap_err();
+        let refused = error
+            .downcast_ref::<SandboxError>()
+            .expect("the grant refusal is a sandbox error");
+        assert_eq!(refused.status, Some(403));
+        assert!(
+            refused.message.contains("has not allowed AgentDNA"),
+            "{refused}"
+        );
+        r.ways
+            .stop_as_app(SealId::repeat_byte(1), "sb-1")
+            .await
+            .expect("stopping needs no grant, so it still happens");
+    }
+
+    #[tokio::test]
     async fn a_tls_statement_goes_to_the_directory_first() {
         let r = world();
         r.providers
