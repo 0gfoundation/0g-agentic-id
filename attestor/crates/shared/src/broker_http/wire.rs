@@ -54,6 +54,10 @@ pub(crate) fn recorded(name: &str) -> (u16, Vec<u8>) {
     )
 }
 
+pub(crate) fn recorded_poor() -> Address {
+    wire()["poor"].as_str().unwrap().parse().unwrap()
+}
+
 pub(crate) fn recorded_json(name: &str) -> serde_json::Value {
     let (_, body) = recorded(name);
     serde_json::from_slice(&body).expect("a json answer")
@@ -229,14 +233,18 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn create_refusals_keep_the_recorded_status_and_words() {
-        for (name, status, code, detail) in [
-            ("create without a grant", 403u16, "no_grant", "create"),
-            ("create without money", 403, "verdict", "no_funds"),
-            ("nobody offers the image", 409, "no_provider", ""),
+        for (name, status, code, detail, payer) in [
+            ("create without a grant", 403u16, "no_grant", "create", 0),
+            ("create without money", 403, "verdict", "no_funds", 1),
+            ("nobody offers the image", 409, "no_provider", "", 0),
         ] {
             let (broker, server) = recorded_broker(name).await;
+            let who = match payer {
+                0 => RECORDED_USER,
+                _ => recorded_poor(),
+            };
             let error = broker
-                .create(RECORDED_SEAL, RECORDED_USER, &serde_json::json!({}))
+                .create(RECORDED_SEAL, who, &serde_json::json!({}))
                 .await
                 .unwrap_err();
             let refused = refusal_of(&error);
@@ -269,7 +277,7 @@ pub(crate) mod tests {
 
         let (broker, server) = recorded_broker("account that has no money").await;
         assert_eq!(
-            broker.payer_account(RECORDED_USER).await.unwrap(),
+            broker.payer_account(recorded_poor()).await.unwrap(),
             PayerAccount {
                 serve: false,
                 reason: "no_funds".into(),
