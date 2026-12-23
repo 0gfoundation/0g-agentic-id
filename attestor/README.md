@@ -20,7 +20,9 @@ Three binaries share a single Postgres and expose HTTP + WebSocket:
 - **worker**: async job consumer. Runs storage encrypted uploads,
   mint txs, and sandbox lifecycle calls. Carries a 60s sweep loop
   covering job retention, the job reaper, provision deadlines, and
-  heartbeat staleness.
+  heartbeat staleness; a second loop that asks the chain about open
+  mints; and one check after each start for sandboxes that no sweep
+  looks at (`docs/sandbox-lifecycle.md`).
 - **indexer**: on-chain event listener and AgentCard rebuilder.
   After persisting to Postgres, it pushes updates to the frontend
   over WS via the EventBus.
@@ -54,7 +56,7 @@ it fails the storage stage and an unsent mint if they are still open, so the
 next create can complete them; a failed identity gives up its sandbox
 (`docs/sandbox-lifecycle.md`, "The identity"). It gives a `Submitted`
 container without a provision deadline the standard 5 min one, and never
-touches a `Submitted` mint: the chain decides that one. A reaped row records
+touches a `Submitted` mint: the chain decides that one. A reaped job records
 its cause until that follow-up has run, so a follow-up that errors, or a
 sweeping worker that exits first, is retried on the next sweep, and the
 retention sweep keeps the row meanwhile. A worker that was only stalled
@@ -68,8 +70,9 @@ when it gives one: a deleted sandbox marks the agent failed, an `error`
 sandbox marks it failed and deletes the sandbox, and any other state that is
 not running marks it stopped, so the owner can resume it. A started sandbox,
 or one the provider cannot report, is decided by the agent's `/healthz`:
-unreachable marks the agent failed and the sweep stops its sandbox — never
-deleted, so its billing ends while its disk is kept. A sandbox the provider
+when it does not answer, the sweep stops the sandbox and marks the agent
+stopped. The sandbox is not deleted, so its billing ends while its disk is
+kept. A sandbox the provider
 keeps in a start state with no desired state is stopped the same way after
 half an hour of stale heartbeat, its row Stopped. That verdict
 rests on the stale heartbeat, so it applies only to a container that could

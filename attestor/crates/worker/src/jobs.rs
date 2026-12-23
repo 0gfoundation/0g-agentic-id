@@ -93,7 +93,7 @@ async fn authorize_lifecycle_job(
         .ok_or_else(|| anyhow::anyhow!("unknown runtime deployment"))?;
     let owner = match d.agent_id {
         Some(agent) => ctx.chain.owner_of(agent).await?,
-        None => envelope.wallet_address,
+        None => d.owner,
     };
     if owner == envelope.wallet_address {
         return Ok((
@@ -1931,10 +1931,7 @@ async fn resolve_submitted_mint(
         return record_minted(ctx, seal_id, agent_id).await;
     }
     let Some(tx_hash) = tx_hash else {
-        anyhow::bail!(
-            "resume: mint Submitted without a transaction hash and no on-chain agent; \
-             retaining Submitted, reconcile before retrying"
-        );
+        anyhow::bail!("its mint is still being looked up on chain; try again in a few minutes");
     };
     let receipt = match ctx.chain.transaction_outcome(tx_hash).await? {
         TransactionOutcome::Mined(receipt) => receipt,

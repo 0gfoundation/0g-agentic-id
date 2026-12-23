@@ -16,7 +16,9 @@ Attestor 代表 owner 发起 mint tx、给经过 RA 的 Agent TEE 派
   `/status` 接收、`/probe` 同步探活、WebSocket 实时事件推送
 - **worker** — 异步任务消费者；跑 storage 加密上传 / mint tx /
   sandbox 生命周期；带 60s sweep loop（job retention + job reaper +
-  provision deadline + heartbeat staleness）
+  provision deadline + heartbeat staleness），另有一个 loop 到链上查询未结束的
+  mint，每次启动后还会检查一次 sweep 不看的 sandbox（见
+  `docs/sandbox-lifecycle.md`）
 - **indexer** — 链上事件监听 + AgentCard 重建；Postgres 落库后通过
   EventBus 推 WS 给前端
 
@@ -54,8 +56,8 @@ sweep 还会把容器已经 15 min 没有发 `/status` 的 running deployment �
 对账。provider 给出答复时以它为准：sandbox 已删除则把 agent 标为 failed；sandbox 处于
 `error` 则标为 failed 并删除 sandbox；其他非运行状态标为 stopped，owner 可以 resume。
 sandbox 处于 started，或 provider 查不到它的状态时，由 agent 的 `/healthz` 决定：
-不可达就把 agent 标为 failed，并由 sweep 停掉它的 sandbox——绝不删除，计费就此结束、
-磁盘保留。provider 让 sandbox 一直停在起始状态且没有期望状态时，心跳过期满半小时同样
+没有应答时，sweep 停掉它的 sandbox，并把 agent 标为 stopped；不删除 sandbox，计费就此
+结束、磁盘保留。provider 让 sandbox 一直停在起始状态且没有期望状态时，心跳过期满半小时同样
 停掉，行记为 Stopped。这个判断依赖心跳过期，所以只适用于本可以
 上报的容器。首次 provision 不是在 0.4 下完成的容器无法上报：attestor 拒绝它的上报。
 对这样的容器只看 provider 的答复；不会探测它，也不会因为不可达而删除它。0.4 容器只有在
