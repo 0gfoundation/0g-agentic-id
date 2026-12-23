@@ -117,51 +117,29 @@ impl CheckState {
     }
 }
 
-struct Lament {
-    cause: Mutex<Option<(String, i64)>>,
-    quiet_secs: i64,
-    #[cfg(test)]
-    warns: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    infos: std::sync::atomic::AtomicUsize,
+/// What the log said last about something that fails: a cause is said once a
+/// minute, and its end once.
+#[derive(Default)]
+struct Trouble {
+    said: Mutex<Option<(String, i64)>>,
 }
 
-impl Lament {
-    fn new(quiet_secs: i64) -> Self {
-        Self {
-            cause: Mutex::new(None),
-            quiet_secs,
-            #[cfg(test)]
-            warns: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            infos: std::sync::atomic::AtomicUsize::new(0),
+impl Trouble {
+    /// True when the log has to say it now.
+    fn goes_on(&self, cause: &str, at: i64) -> bool {
+        let mut said = self.said.lock().unwrap();
+        let recent = said
+            .as_ref()
+            .is_some_and(|(before, when)| before == cause && at - when < 60);
+        if !recent {
+            *said = Some((cause.to_string(), at));
         }
+        !recent
     }
 
-    fn failing(&self, thing: &str, cause: &str, at: i64) {
-        let mut state = self.cause.lock().unwrap();
-        let print = match state.as_ref() {
-            None => true,
-            Some((printed_cause, printed_at)) => {
-                printed_cause != cause || at - printed_at >= self.quiet_secs
-            }
-        };
-        if print {
-            tracing::warn!(thing, cause, "provider round: {} fails: {}", thing, cause);
-            #[cfg(test)]
-            self.warns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            *state = Some((cause.to_string(), at));
-        }
-    }
-
-    fn recovered(&self, thing: &str) {
-        let mut state = self.cause.lock().unwrap();
-        if state.is_some() {
-            tracing::info!(thing, "provider round: {} works again", thing);
-            #[cfg(test)]
-            self.infos.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            *state = None;
-        }
+    /// True when the log said that it fails.
+    fn ends(&self) -> bool {
+        self.said.lock().unwrap().take().is_some()
     }
 }
 
@@ -184,7 +162,7 @@ struct ProviderState {
     connection: Mutex<Option<CachedConnection>>,
     connection_flight: crate::identity::SingleFlight<CachedConnection>,
     checks: Mutex<CheckState>,
-    check_lament: Lament,
+    trouble: Trouble,
     checks_flight: crate::identity::SingleFlight<()>,
     lookup_failed_at: Mutex<i64>,
     last_used: Mutex<i64>,
@@ -201,7 +179,7 @@ struct Inner {
     known: Mutex<HashMap<Address, Known>>,
     offers_cache: Mutex<Option<(Option<Vec<Offer>>, i64)>>,
     offers_flight: tokio::sync::Mutex<()>,
-    list_lament: Lament,
+    list_trouble: Trouble,
     list_error: Mutex<Option<String>>,
 }
 
@@ -227,7 +205,7 @@ fn state_of(inner: &Arc<Inner>, app_id: &str) -> Arc<ProviderState> {
         connection: Mutex::new(None),
         connection_flight: crate::identity::SingleFlight::default(),
         checks: Mutex::new(CheckState::new()),
-        check_lament: Lament::new(60),
+        trouble: Trouble::default(),
         checks_flight: crate::identity::SingleFlight::default(),
         lookup_failed_at: Mutex::new(0),
         last_used: Mutex::new(0),
@@ -273,36 +251,34 @@ impl StatementSource for ProviderSource {
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("the provider directory is gone"))?;
         let state = state_of(&inner, &self.app_id);
-        match fetch_statement(&inner, &state, provider).await {
-            Ok(body) => Ok(body),
-            Err(first) => {
-                let tried = state.url.lock().unwrap().clone().unwrap_or_default();
-                let offer_list = Providers::list_after_or_read(&inner).await;
-                let other = offer_list.and_then(|offers| {
-                    offers
-                        .iter()
-                        .find(|entry| entry.app_id == state.app_id && entry.url != tried)
-                        .map(|entry| entry.url.clone())
-                });
-                match other {
-                    Some(url) => {
-                        {
-                            let mut known_urls = inner.known.lock().unwrap();
-                            for known in known_urls.values_mut() {
-                                if known.app_id == state.app_id {
-                                    known.url = url.clone();
-                                }
-                            }
-                        }
-                        set_url(&state, &url);
-                        fetch_statement(&inner, &state, provider)
-                            .await
-                            .map_err(|second| second.context(first))
+        let first = match fetch_statement(&inner, &state, provider).await {
+            Ok(body) => return Ok(body),
+            Err(first) => first,
+        };
+        let tried = state.url.lock().unwrap().clone().unwrap_or_default();
+        let newest = Providers::newest_list(&inner).await.ok();
+        let moved_to = newest.and_then(|offers| {
+            offers
+                .into_iter()
+                .find(|entry| entry.app_id == state.app_id && entry.url != tried)
+                .map(|entry| entry.url)
+        });
+        match moved_to {
+            Some(url) => {
+                for known in inner.known.lock().unwrap().values_mut() {
+                    if known.app_id == state.app_id {
+                        known.url = url.clone();
                     }
-                    None => Err(first),
                 }
+                set_url(&state, &url);
             }
+            // It may have restarted with a new TLS key.
+            None if first.is::<Unanswered>() => {}
+            None => return Err(first),
         }
+        fetch_statement(&inner, &state, provider)
+            .await
+            .map_err(|second| second.context(first))
     }
 
     async fn own_tls_spki(&self) -> anyhow::Result<B256> {
@@ -432,7 +408,6 @@ fn identity_refresh_behind(inner: &Arc<Inner>, state: &Arc<ProviderState>) {
     }
     let for_work = state.clone();
     let for_call = state.clone();
-    let inner_for_call = inner.clone();
     let inner_for_work = inner.clone();
     let wait = inner.settings.info_timeout;
     let cap = inner.settings.lookup_cap;
@@ -443,7 +418,6 @@ fn identity_refresh_behind(inner: &Arc<Inner>, state: &Arc<ProviderState>) {
                 Box::pin(identity_lookup(inner_for_work, for_work))
             })
             .await;
-        let _ = inner_for_call;
     });
 }
 
@@ -674,7 +648,9 @@ impl Providers {
             Ok(offers) => {
                 *inner.offers_cache.lock().unwrap() = Some((Some(offers.clone()), now(inner)));
                 *inner.list_error.lock().unwrap() = None;
-                inner.list_lament.recovered("the list");
+                if inner.list_trouble.ends() {
+                    tracing::info!("the sandbox broker's list can be read again");
+                }
                 drop_unused(inner, &offers);
                 adopt_urls(inner, &offers);
                 Ok(offers)
@@ -682,60 +658,83 @@ impl Providers {
             Err(cause) => {
                 let cause = format!("{cause:#}");
                 *inner.offers_cache.lock().unwrap() = Some((None, now(inner)));
-                *inner.list_error.lock().unwrap() = Some(cause.clone());
-                inner.list_lament.failing("the list", &cause, now(inner));
+                if inner.list_trouble.goes_on(&cause, now(inner)) {
+                    tracing::warn!(%cause, "the sandbox broker's list cannot be read");
+                }
+                *inner.list_error.lock().unwrap() = Some(cause);
                 Err(OffersMissing::Unavailable)
             }
         }
     }
 
-    async fn list_after_or_read(inner: &Arc<Inner>) -> Option<Vec<Offer>> {
+    /// The list as it was at most ten seconds ago. Callers that come together
+    /// read it once.
+    async fn newest_list(inner: &Arc<Inner>) -> Result<Vec<Offer>, OffersMissing> {
         let _flight = inner.offers_flight.lock().await;
-        let (in_hand, at) = inner
-            .offers_cache
-            .lock()
-            .unwrap()
-            .as_ref()
-            .cloned()
-            .map_or((None, 0), |(offers, at)| (offers, at));
-        let current = now(inner);
-        if let Some(offers) = in_hand.as_ref() {
-            if current - at < inner.settings.unknown_addr_ttl_secs {
-                return Some(offers.clone());
+        let in_hand = inner.offers_cache.lock().unwrap().clone();
+        if let Some((list, at)) = in_hand {
+            if now(inner) - at < inner.settings.unknown_addr_ttl_secs {
+                return list.ok_or(OffersMissing::Unavailable);
             }
         }
-        Providers::read_list(inner).await.ok().or(in_hand)
+        Self::read_list(inner).await
     }
 
+    /// The provider that signs as `address`. A provider is unknown only when
+    /// the newest list has no entry that could be it; an entry that could be
+    /// it but cannot be looked up now makes the answer `Unavailable`.
     async fn find_app(
         inner: &Arc<Inner>,
         address: Address,
     ) -> Result<(String, String), RelayError> {
-        let current = now(inner);
-        let known = inner.known.lock().unwrap().get(&address).cloned();
-        if let Some(known) = known {
-            return Ok((known.app_id, known.url));
+        if let Some(known) = inner.known.lock().unwrap().get(&address) {
+            return Ok((known.app_id.clone(), known.url.clone()));
         }
-        let _ = current;
-        let offers = match Self::offer_list(inner).await {
-            Ok(offers) => offers,
-            Err(OffersMissing::Unavailable) => return Err(RelayError::Unavailable),
-        };
-        for entry in offers.iter().filter(|entry| entry.signer == Some(address)) {
-            let state = state_of(inner, &entry.app_id);
-            set_url(&state, &entry.url);
-            let confirmed = match identity_of(inner, &state).await {
-                Ok(identity) => identity.signer == address,
-                Err(_) => false,
-            };
-            if confirmed {
-                if let Some(known) = inner.known.lock().unwrap().get(&address) {
-                    return Ok((known.app_id.clone(), known.url.clone()));
-                }
-                return Ok((entry.app_id.clone(), entry.url.clone()));
+        let missing = |OffersMissing::Unavailable| RelayError::Unavailable;
+        let in_hand = Self::offer_list(inner).await.map_err(missing)?;
+        if let Some(found) = Self::signing_as(inner, &in_hand, address, Some(address)).await? {
+            return Ok(found);
+        }
+        let newest = Self::newest_list(inner).await.map_err(missing)?;
+        // A broker that has just started does not know every signer yet.
+        for named in [Some(address), None] {
+            if let Some(found) = Self::signing_as(inner, &newest, address, named).await? {
+                return Ok(found);
             }
         }
         Err(RelayError::UnknownProvider)
+    }
+
+    /// Looks up, all at once, the entries whose signer the list gives as
+    /// `named`.
+    async fn signing_as(
+        inner: &Arc<Inner>,
+        offers: &[Offer],
+        address: Address,
+        named: Option<Address>,
+    ) -> Result<Option<(String, String)>, RelayError> {
+        let lookups = offers
+            .iter()
+            .filter(|entry| entry.signer == named)
+            .map(|entry| async move {
+                let state = state_of(inner, &entry.app_id);
+                set_url(&state, &entry.url);
+                (entry, identity_of(inner, &state).await)
+            });
+        let mut unanswered = false;
+        for (entry, identity) in futures::future::join_all(lookups).await {
+            match identity {
+                Ok(identity) if identity.signer == address => {
+                    return Ok(Some((entry.app_id.clone(), entry.url.clone())));
+                }
+                Ok(_) => {}
+                Err(_) => unanswered = true,
+            }
+        }
+        if unanswered {
+            return Err(RelayError::Unavailable);
+        }
+        Ok(None)
     }
 
     async fn check_state(inner: &Arc<Inner>, state: &Arc<ProviderState>) -> bool {
@@ -775,13 +774,15 @@ impl Providers {
                         }
                     }
                     *state_work.last_used.lock().unwrap() = at;
+                    let provider = &state_work.app_id;
                     match &cause {
-                        Some(cause) => {
-                            state_work
-                                .check_lament
-                                .failing(&state_work.app_id, cause, at)
+                        Some(cause) if state_work.trouble.goes_on(cause, at) => {
+                            tracing::warn!(%provider, %cause, "no container of this provider can reach this attestor");
                         }
-                        None => state_work.check_lament.recovered(&state_work.app_id),
+                        None if state_work.trouble.ends() => {
+                            tracing::info!(%provider, "containers of this provider can reach this attestor again");
+                        }
+                        _ => {}
                     }
                     if ok {
                         Ok(())
@@ -830,6 +831,12 @@ fn drop_unused(inner: &Arc<Inner>, offers: &[Offer]) {
         .retain(|_address, known| listed.contains(&known.app_id) || now - known.at < drop_after);
 }
 
+/// The connection to a provider gave no answer, other than by running into
+/// its time limit: asking a provider that hangs again would double the wait.
+#[derive(Debug, thiserror::Error)]
+#[error("provider {0} did not answer its statement")]
+struct Unanswered(String);
+
 async fn fetch_statement(
     inner: &Arc<Inner>,
     state: &Arc<ProviderState>,
@@ -840,7 +847,7 @@ async fn fetch_statement(
         connection.key.signer == provider,
         "the provider changed its signer while its statement was fetched"
     );
-    let response = match connection
+    let asked = connection
         .client
         .get(format!(
             "{}/api/attestor-tls",
@@ -848,12 +855,17 @@ async fn fetch_statement(
         ))
         .timeout(inner.settings.fetch_timeout)
         .send()
-        .await
-    {
+        .await;
+    let response = match asked {
         Ok(response) => response,
-        Err(_) => {
-            note_provider_no_answer(inner, state, Some(connection.key.clone()), false);
-            anyhow::bail!("provider {} did not answer its statement", state.app_id);
+        Err(error) => {
+            note_provider_no_answer(inner, state, Some(connection.key), false);
+            anyhow::ensure!(
+                !error.is_timeout(),
+                "provider {} did not answer its statement in time",
+                state.app_id
+            );
+            return Err(Unanswered(state.app_id.clone()).into());
         }
     };
     anyhow::ensure!(
@@ -892,7 +904,7 @@ impl Providers {
                 known: Mutex::new(HashMap::new()),
                 offers_cache: Mutex::new(None),
                 offers_flight: tokio::sync::Mutex::new(()),
-                list_lament: Lament::new(60),
+                list_trouble: Trouble::default(),
                 list_error: Mutex::new(None),
             }),
         }
@@ -902,16 +914,12 @@ impl Providers {
         Arc::new(self)
     }
 
+    /// The cause the log named last for this provider, until it works again.
     #[cfg(test)]
-    pub(crate) fn lament_counts(&self) -> (usize, usize) {
-        use std::sync::atomic::Ordering as Test;
-        let mut warnings = self.inner.list_lament.warns.load(Test::SeqCst);
-        let mut successes = self.inner.list_lament.infos.load(Test::SeqCst);
-        for state in self.inner.states.lock().unwrap().values() {
-            warnings += state.check_lament.warns.load(Test::SeqCst);
-            successes += state.check_lament.infos.load(Test::SeqCst);
-        }
-        (warnings, successes)
+    pub(crate) fn said_about(&self, app_id: &str) -> Option<String> {
+        let state = self.inner.states.lock().unwrap().get(app_id).cloned()?;
+        let said = state.trouble.said.lock().unwrap().clone();
+        said.map(|(cause, _)| cause)
     }
 
     #[cfg(test)]
@@ -1724,6 +1732,14 @@ mod restart_tests {
     }
 
     async fn restart_fixture(url: String, lease: i64) -> RestartFixture {
+        restart_fixture_waiting(url, lease, Duration::from_millis(800)).await
+    }
+
+    async fn restart_fixture_waiting(
+        url: String,
+        lease: i64,
+        fetch_timeout: Duration,
+    ) -> RestartFixture {
         let (clock, now) = movable_clock();
         let resolves = Arc::new(AtomicUsize::new(0));
         let pins = Arc::new(Mutex::new(PIN_A));
@@ -1768,7 +1784,7 @@ mod restart_tests {
             crate::broker_http::ProvidersSettings {
                 check_timeout: Duration::from_millis(800),
                 info_timeout: Duration::from_millis(800),
-                fetch_timeout: Duration::from_millis(800),
+                fetch_timeout,
                 lookup_cap: Duration::from_secs(5),
                 ..crate::broker_http::ProvidersSettings::default()
             },
@@ -1781,11 +1797,10 @@ mod restart_tests {
         }
     }
 
-    fn provider_handler(cert_key: B256) -> Handler {
+    fn provider_handler() -> Handler {
         let key = PrivateKeySigner::from_bytes(&B256::repeat_byte(0x55)).unwrap();
         let statement = statement_body(&key, 300);
         let app = PROV.to_string();
-        let _ = cert_key;
         Arc::new(move |recorded| {
             if recorded.path.ends_with("/api/info") {
                 return Reaction::Answer {
@@ -1801,15 +1816,15 @@ mod restart_tests {
     }
 
     #[tokio::test]
-    async fn a_provider_that_restarts_with_a_new_key_is_found_again_at_most_one_check_later() {
-        let server_a = Standin::start_tls(provider_handler(B256::ZERO), CERT_A, KEY_A).await;
+    async fn a_provider_that_restarts_with_a_new_key_is_found_again_within_the_same_check() {
+        let server_a = Standin::start_tls(provider_handler(), CERT_A, KEY_A).await;
         let f = restart_fixture(server_a.url.clone(), 400).await;
         f.providers.check_reports(PROV).await.unwrap();
 
         let addr = server_a.addr;
         server_a.stop();
         let server_b = Standin::start_tls_at(
-            provider_handler(B256::ZERO),
+            provider_handler(),
             &addr.to_string(),
             CERT_B,
             KEY_B,
@@ -1817,26 +1832,44 @@ mod restart_tests {
         .await;
         *f.pins.lock().unwrap() = PIN_B;
 
-        assert!(f.providers.check_reports(PROV).await.is_err());
-        tokio::time::sleep(Duration::from_millis(150)).await;
         f.providers.check_reports(PROV).await.unwrap();
-        assert!(
-            f.resolves.load(Ordering::SeqCst) <= 3,
-            "the first identity's lease still runs; the new key is taken after one failure"
-        );
+        assert_eq!(f.resolves.load(Ordering::SeqCst), 2);
 
         server_b.stop();
     }
 
     #[tokio::test]
+    async fn a_provider_that_hangs_is_asked_once() {
+        let answers = provider_handler();
+        let hangs = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hangs_now = hangs.clone();
+        let handler: Handler = Arc::new(move |recorded| {
+            if hangs_now.load(Ordering::SeqCst) && recorded.path.ends_with("/api/attestor-tls") {
+                return Reaction::Hang;
+            }
+            answers(recorded)
+        });
+        let server = Standin::start_tls(handler, CERT_A, KEY_A).await;
+        let f = restart_fixture_waiting(server.url.clone(), 400, Duration::from_millis(150)).await;
+        f.providers.check_reports(PROV).await.unwrap();
+        let before = server.count();
+        hangs.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        assert!(f.providers.check_reports(PROV).await.is_err());
+        assert!(started.elapsed() < Duration::from_millis(300));
+        assert_eq!(server.count() - before, 1);
+        server.stop();
+    }
+
+    #[tokio::test]
     async fn a_resolver_that_still_names_the_old_key_gets_an_error_and_no_request() {
-        let server_a = Standin::start_tls(provider_handler(B256::ZERO), CERT_A, KEY_A).await;
+        let server_a = Standin::start_tls(provider_handler(), CERT_A, KEY_A).await;
         let f = restart_fixture(server_a.url.clone(), 60).await;
         f.providers.check_reports(PROV).await.unwrap();
         let addr = server_a.addr;
         server_a.stop();
         let server_b = Standin::start_tls_at(
-            provider_handler(B256::ZERO),
+            provider_handler(),
             &addr.to_string(),
             CERT_B,
             KEY_B,
@@ -2288,10 +2321,9 @@ mod unknown_tests {
     use crate::broker_http::standin::{Handler, Reaction, Standin};
     use crate::broker_http::{ListBroker, Providers, ProvidersHooks, ProvidersSettings};
     use crate::identity::NowFn;
-    use crate::types::SealId;
     use alloy::primitives::{Address, B256};
     use alloy::signers::local::PrivateKeySigner;
-    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -2403,8 +2435,6 @@ mod unknown_tests {
     async fn ten_thousand_unknown_addresses_cost_one_list_and_no_memory() {
         let f = unknown_fixture().await;
         let before = f.providers.directory_sizes();
-        let service = crate::sandbox::AdminSigner::from_priv([0x42; 32]).unwrap();
-        let _ = service;
         for n in 0..10_000u32 {
             let mut bytes = [0u8; 20];
             bytes[..4].copy_from_slice(&n.to_be_bytes());
@@ -2474,9 +2504,90 @@ mod unknown_tests {
         f.server.stop();
     }
 
-    #[allow(unused)]
-    fn unused_seal(seal: SealId) -> Option<String> {
-        None
+    fn unnamed(f: &UnknownFixture) -> Offer {
+        Offer {
+            app_id: APP.into(),
+            url: f.server.url.clone(),
+            listed: true,
+            signer: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_the_broker_let_in_a_moment_ago_is_served() {
+        let f = unknown_fixture().await;
+        let signer = *f.server_signer.lock().unwrap();
+        let named = Offer {
+            signer: Some(signer),
+            ..unnamed(&f)
+        };
+        f.broker.set_offers(vec![]);
+        assert_eq!(
+            f.providers.attestor_tls_statement(signer).await,
+            Err(crate::attestor_tls::RelayError::UnknownProvider)
+        );
+        f.broker.set_offers(vec![named]);
+        f.clock.fetch_add(9, Ordering::SeqCst);
+        assert_eq!(
+            f.providers.attestor_tls_statement(signer).await,
+            Err(crate::attestor_tls::RelayError::UnknownProvider)
+        );
+        assert_eq!(f.broker.lists.load(Ordering::SeqCst), 1);
+        f.clock.fetch_add(1, Ordering::SeqCst);
+        f.providers.attestor_tls_statement(signer).await.unwrap();
+        assert_eq!(f.broker.lists.load(Ordering::SeqCst), 2);
+        f.server.stop();
+    }
+
+    #[tokio::test]
+    async fn an_old_list_that_cannot_be_read_again_calls_nobody_unknown() {
+        let f = unknown_fixture().await;
+        let nobody = Address::repeat_byte(0x66);
+        assert_eq!(
+            f.providers.attestor_tls_statement(nobody).await,
+            Err(crate::attestor_tls::RelayError::UnknownProvider)
+        );
+        f.broker.down.store(true, Ordering::SeqCst);
+        f.clock.fetch_add(11, Ordering::SeqCst);
+        assert_eq!(
+            f.providers.attestor_tls_statement(nobody).await,
+            Err(crate::attestor_tls::RelayError::Unavailable)
+        );
+        f.server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_listed_provider_that_cannot_be_looked_up_is_not_unknown() {
+        for signer_known in [true, false] {
+            let f = unknown_fixture().await;
+            let signer = *f.server_signer.lock().unwrap();
+            f.broker.set_offers(vec![Offer {
+                signer: signer_known.then_some(signer),
+                ..unnamed(&f)
+            }]);
+            f.server.stop();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(
+                f.providers.attestor_tls_statement(signer).await,
+                Err(crate::attestor_tls::RelayError::Unavailable),
+                "the list names its signer: {signer_known}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listing_without_a_signer_serves_at_the_first_request() {
+        let f = unknown_fixture().await;
+        let signer = *f.server_signer.lock().unwrap();
+        f.broker.set_offers(vec![unnamed(&f)]);
+        f.providers.attestor_tls_statement(signer).await.unwrap();
+        assert_eq!(
+            f.providers
+                .attestor_tls_statement(Address::repeat_byte(0x66))
+                .await,
+            Err(crate::attestor_tls::RelayError::UnknownProvider)
+        );
+        f.server.stop();
     }
 }
 
@@ -2613,17 +2724,28 @@ mod cause_tests {
     }
 
     #[tokio::test]
-    async fn ten_failures_of_the_same_kind_write_one_warning_then_one_success_line() {
+    async fn the_log_names_the_cause_until_the_provider_works_again() {
         let f = cause_fixture().await;
-        for _ in 0..10 {
-            assert!(f.providers.check_reports(APP).await.is_err());
-        }
-        assert_eq!(f.providers.lament_counts().0, 1);
+        assert_eq!(f.providers.said_about(APP), None);
+        assert!(f.providers.check_reports(APP).await.is_err());
+        let cause = f.providers.said_about(APP).expect("a cause");
+        assert!(cause.contains("attestor-tls answered 404"), "{cause}");
         f.good.store(true, Ordering::SeqCst);
         f.providers.check_reports(APP).await.unwrap();
-        let (warnings, successes) = f.providers.lament_counts();
-        assert_eq!(warnings, 1, "one line, not ten");
-        assert_eq!(successes, 1);
+        assert_eq!(f.providers.said_about(APP), None);
         f.server.stop();
+    }
+
+    #[test]
+    fn a_cause_is_said_once_a_minute_and_its_end_once() {
+        let trouble = super::Trouble::default();
+        assert!(!trouble.ends());
+        assert!(trouble.goes_on("no answer", 100));
+        assert!(!trouble.goes_on("no answer", 159));
+        assert!(trouble.goes_on("no answer", 160));
+        assert!(trouble.goes_on("another", 161));
+        assert!(trouble.ends());
+        assert!(!trouble.ends());
+        assert!(trouble.goes_on("another", 162));
     }
 }

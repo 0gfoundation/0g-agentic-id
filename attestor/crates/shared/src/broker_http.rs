@@ -61,7 +61,6 @@ pub fn connect(
             gate.clone(),
         )?
     };
-    let signer = crate::sandbox::AdminSigner::from_priv(app_private_key)?;
     let broker_client: Arc<dyn crate::broker::BrokerApi> =
         Arc::new(crate::broker_http::HttpBroker::new(
             Arc::new(auth),

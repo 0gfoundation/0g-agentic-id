@@ -55,48 +55,35 @@ fn backoff(attempt: u32) -> Duration {
     }
 }
 
+/// Up to three attempts within one `limit`. Another one starts only when it
+/// has a second left after its pause; until then the last answer stands.
 async fn send_with_retry(
     op: &'static str,
     policy: RetryPolicy,
-    deadline: Duration,
+    limit: Duration,
     mut attempt: impl FnMut(
-        std::time::Duration,
+        Duration,
     )
         -> futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>,
 ) -> anyhow::Result<reqwest::Response> {
     let started = std::time::Instant::now();
-    let mut carried: Option<anyhow::Result<reqwest::Response>> = None;
-    for n in 1..=3u32 {
-        let left = deadline.saturating_sub(started.elapsed());
-        if n > 1 && left < Duration::from_secs(1) {
-            break;
-        }
-        let result = attempt(left).await;
-        let retry = match &result {
+    let mut n = 1;
+    loop {
+        let result = attempt(limit.saturating_sub(started.elapsed())).await;
+        let worth_another = match &result {
             Ok(response) => {
-                response.status().is_server_error() && policy == RetryPolicy::Idempotent && n < 3
+                response.status().is_server_error() && policy == RetryPolicy::Idempotent
             }
-            Err(error) => retryable(error, policy) && n < 3,
+            Err(error) => retryable(error, policy),
         };
-        if !retry {
-            return match result {
-                Ok(response) => Ok(response),
-                Err(error) => Err(error.context(op)),
-            };
+        let pause = backoff(n);
+        let left = limit.saturating_sub(started.elapsed());
+        if !worth_another || n == 3 || left < pause + Duration::from_secs(1) {
+            return result.map_err(|error| error.context(op));
         }
-        carried = Some(match result {
-            Ok(response) => Err(anyhow::anyhow!(
-                "the idempotent call was refused: {}",
-                response.status()
-            )),
-            Err(error) => Err(error.context(op)),
-        });
-        tokio::time::sleep(backoff(n)).await;
-        if deadline.saturating_sub(started.elapsed()) < Duration::from_secs(1) {
-            break;
-        }
+        tokio::time::sleep(pause).await;
+        n += 1;
     }
-    carried.expect("one attempt ran before the deadline ended it")
 }
 
 impl HttpBroker {
@@ -1375,6 +1362,39 @@ mod deadline_tests {
             elapsed < Duration::from_millis(900),
             "{elapsed:?} {error:#}"
         );
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn an_error_that_comes_late_is_still_the_brokers_answer() {
+        let handler: Handler = Arc::new(|recorded: &Recorded| {
+            if recorded.path == "/api/info" {
+                return Reaction::Answer {
+                    status: 200,
+                    body: crate::broker_http::wire::recorded(crate::broker_http::wire::BROKER_INFO)
+                        .1,
+                };
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            Reaction::Answer {
+                status: 500,
+                body: br#"{"error":"the store is busy"}"#.to_vec(),
+            }
+        });
+        let server = Standin::start(handler).await;
+        let mut limits = fast_limits();
+        limits.other = Duration::from_millis(1200);
+        let broker = HttpBroker::new(auth_on(&server.url), admin(), limits, true);
+        broker.identity().await.unwrap();
+        let before = server.count();
+        for _ in 0..2 {
+            let error = broker.get("sbx-1").await.err().expect("a refusal");
+            let refusal = error
+                .downcast_ref::<crate::broker::BrokerError>()
+                .unwrap_or_else(|| panic!("the broker answered, yet: {error:#}"));
+            assert_eq!(refusal.status, 500);
+        }
+        assert_eq!(server.count() - before, 2);
         server.stop();
     }
 }

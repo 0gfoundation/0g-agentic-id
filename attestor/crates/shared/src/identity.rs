@@ -1448,11 +1448,17 @@ impl<R: Clone + Send + 'static> SingleFlight<R> {
                     *slot = Some(flight.clone());
                     let task = flight.clone();
                     tokio::spawn(async move {
-                        let outcome = match tokio::time::timeout(cap, work()).await {
-                            Ok(outcome) => outcome.map_err(Arc::new),
-                            Err(_) => {
+                        // A task of its own again: a panic in the work ends as
+                        // an error here, and the flight still lands.
+                        let ended =
+                            tokio::spawn(async move { tokio::time::timeout(cap, work()).await })
+                                .await;
+                        let outcome = match ended {
+                            Ok(Ok(outcome)) => outcome.map_err(Arc::new),
+                            Ok(Err(_)) => {
                                 Err(Arc::new(anyhow::anyhow!("no answer within the time limit")))
                             }
+                            Err(broke) => Err(Arc::new(anyhow::anyhow!("the work broke: {broke}"))),
                         };
                         *task.result.lock().unwrap() = Some(outcome);
                         task.done.store(true, std::sync::atomic::Ordering::Release);
@@ -1484,6 +1490,36 @@ impl<R: Clone + Send + 'static> SingleFlight<R> {
             (_, true) | (true, false) => flight.result.lock().unwrap().clone(),
             (false, false) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod single_flight_tests {
+    use super::SingleFlight;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const LIMIT: Duration = Duration::from_millis(400);
+
+    #[tokio::test]
+    async fn work_that_panics_is_an_error_and_the_next_call_starts_anew() {
+        let flight = SingleFlight::<u32>::default();
+        let runs = Arc::new(AtomicUsize::new(0));
+        for expected in [None, Some(7)] {
+            let runs = runs.clone();
+            let outcome = flight
+                .run_once(LIMIT, LIMIT, move || {
+                    Box::pin(async move {
+                        assert_ne!(runs.fetch_add(1, Ordering::SeqCst), 0, "the first run breaks");
+                        Ok(7)
+                    })
+                })
+                .await
+                .expect("an outcome within the limit");
+            assert_eq!(outcome.ok(), expected);
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 }
 
