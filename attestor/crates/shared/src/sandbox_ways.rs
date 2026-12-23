@@ -1887,6 +1887,22 @@ mod route_tests {
         assert_eq!(r.broker.calls(), vec![]);
     }
 
+    fn fresh_create_envelope() -> SandboxEnvelope {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        signed_request(
+            &OWNER,
+            json!({
+                "action": "create",
+                "expires_at": chrono::Utc::now().timestamp() + 180,
+                "nonce": format!("n-create-{n}"),
+                "payload": {"snapshot": "hashed-snapshot"},
+                "provider": format!("{BROKER_SIGNER:#x}"),
+                "resource_id": "",
+            }),
+        )
+    }
+
     fn create_envelope_for(provider: Option<String>, nonce: &str) -> SandboxEnvelope {
         signed_request(
             &OWNER,
@@ -2288,6 +2304,73 @@ mod route_tests {
             .await
             .unwrap();
         assert_eq!(placed.id, "deposit-1");
+    }
+
+    #[tokio::test]
+    async fn an_account_lifecycle_leaves_no_order_without_a_placement() {
+        let r = world();
+        let no_orphan_orders = |placed: &Routed| {
+            let orders: Vec<String> = placed
+                .broker
+                .orders
+                .lock()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            for id in orders {
+                let placed = placed as &Routed;
+                let row = placed.placements.get(&id);
+                let row = futures::executor::block_on(row).unwrap();
+                assert!(row.is_some(), "the order {id} has no placement");
+            }
+        };
+        let envelope = fresh_create_envelope();
+        r.ways
+            .create(SealId::repeat_byte(1), &envelope, None)
+            .await
+            .unwrap();
+        no_orphan_orders(&r);
+
+        let stop = call_envelope("stop", "placed-1", "n-stop");
+        r.ways.stop(SealId::repeat_byte(1), &stop).await.unwrap();
+        no_orphan_orders(&r);
+
+        let start = call_envelope("start", "placed-1", "n-start");
+        r.ways.start(SealId::repeat_byte(1), &start).await.unwrap();
+        no_orphan_orders(&r);
+
+        let reset_stop = call_envelope("stop", "placed-1", "n-reset");
+        r.ways
+            .stop(SealId::repeat_byte(1), &reset_stop)
+            .await
+            .unwrap();
+        r.ways
+            .stop_as_app(SealId::repeat_byte(1), "placed-1")
+            .await
+            .unwrap();
+        let again = fresh_create_envelope();
+        r.ways
+            .create(SealId::repeat_byte(1), &again, None)
+            .await
+            .unwrap();
+        no_orphan_orders(&r);
+
+        r.broker.down.store(true, Ordering::SeqCst);
+        let during_outage = fresh_create_envelope();
+        assert!(r
+            .ways
+            .create(SealId::repeat_byte(2), &during_outage, None)
+            .await
+            .is_err());
+        r.broker.down.store(false, Ordering::SeqCst);
+        no_orphan_orders(&r);
+        let outaged = fresh_create_envelope();
+        r.ways
+            .create(SealId::repeat_byte(2), &outaged, None)
+            .await
+            .unwrap();
+        no_orphan_orders(&r);
     }
 
     #[tokio::test]
