@@ -145,11 +145,17 @@ pub fn build_agent_url(
 /// port: empty, as for an agent without a sandbox.
 pub fn public_url(
     sandbox_proxy_addr: &str,
-    _preview_urls: Option<&std::collections::BTreeMap<u16, String>>,
+    preview_urls: Option<&std::collections::BTreeMap<u16, String>>,
     sandbox_id: &str,
     container_port: u16,
     path: &str,
 ) -> String {
+    if let Some(preview_urls) = preview_urls {
+        return match preview_urls.get(&container_port) {
+            Some(base) => format!("{}{}", base.trim_end_matches('/'), path),
+            None => String::new(),
+        };
+    }
     build_agent_url(sandbox_proxy_addr, sandbox_id, container_port, path)
 }
 
