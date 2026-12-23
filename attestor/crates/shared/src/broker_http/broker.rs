@@ -58,10 +58,20 @@ fn backoff(attempt: u32) -> Duration {
 async fn send_with_retry(
     op: &'static str,
     policy: RetryPolicy,
-    mut attempt: impl FnMut() -> futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>,
+    deadline: Duration,
+    mut attempt: impl FnMut(
+        std::time::Duration,
+    )
+        -> futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>,
 ) -> anyhow::Result<reqwest::Response> {
+    let started = std::time::Instant::now();
+    let mut carried: Option<anyhow::Result<reqwest::Response>> = None;
     for n in 1..=3u32 {
-        let result = attempt().await;
+        let left = deadline.saturating_sub(started.elapsed());
+        if n > 1 && left < Duration::from_secs(1) {
+            break;
+        }
+        let result = attempt(left).await;
         let retry = match &result {
             Ok(response) => {
                 response.status().is_server_error() && policy == RetryPolicy::Idempotent && n < 3
@@ -74,9 +84,19 @@ async fn send_with_retry(
                 Err(error) => Err(error.context(op)),
             };
         }
+        carried = Some(match result {
+            Ok(response) => Err(anyhow::anyhow!(
+                "the idempotent call was refused: {}",
+                response.status()
+            )),
+            Err(error) => Err(error.context(op)),
+        });
         tokio::time::sleep(backoff(n)).await;
+        if deadline.saturating_sub(started.elapsed()) < Duration::from_secs(1) {
+            break;
+        }
     }
-    unreachable!("the retry loop returns on its last attempt")
+    carried.expect("one attempt ran before the deadline ended it")
 }
 
 impl HttpBroker {
@@ -135,7 +155,7 @@ impl HttpBroker {
         let path_owned = path_and_query.to_string();
         let resource_owned = resource_id.to_string();
         let body = body.unwrap_or_default();
-        let response = send_with_retry(op, policy, move || {
+        let response = send_with_retry(op, policy, timeout, move |remaining| {
             let signed = match signer.sign_request(
                 receiver,
                 &method_owned,
@@ -151,7 +171,7 @@ impl HttpBroker {
             };
             let mut request = client
                 .request(method_parsed.clone(), &url)
-                .timeout(timeout)
+                .timeout(remaining)
                 .header("X-Wallet-Address", &signed.wallet)
                 .header("X-Signed-Message", &signed.signed_message)
                 .header("X-Wallet-Signature", &signed.signature);
@@ -420,21 +440,26 @@ impl BrokerApi for HttpBroker {
         let body_bytes = body.map(str::as_bytes).unwrap_or_default().to_vec();
         let client = cached.client.clone();
         let timeout = self.limits.other;
-        let response = send_with_retry("relay_grant", RetryPolicy::Strict, move || {
-            let mut request = client
-                .request(method_parsed.clone(), &url)
-                .timeout(timeout)
-                .header("X-Wallet-Address", &wallet)
-                .header("X-Signed-Message", &message)
-                .header("X-Wallet-Signature", &signature);
-            if body_bytes.is_empty() {
-                request = request.header("Content-Length", "0");
-            } else {
-                request = request.body(body_bytes.clone());
-            }
-            Box::pin(async move { request.send().await.map_err(Into::into) })
-                as futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>
-        })
+        let response = send_with_retry(
+            "relay_grant",
+            RetryPolicy::Strict,
+            timeout,
+            move |remaining| {
+                let mut request = client
+                    .request(method_parsed.clone(), &url)
+                    .timeout(remaining)
+                    .header("X-Wallet-Address", &wallet)
+                    .header("X-Signed-Message", &message)
+                    .header("X-Wallet-Signature", &signature);
+                if body_bytes.is_empty() {
+                    request = request.header("Content-Length", "0");
+                } else {
+                    request = request.body(body_bytes.clone());
+                }
+                Box::pin(async move { request.send().await.map_err(Into::into) })
+                    as futures::future::BoxFuture<'static, anyhow::Result<reqwest::Response>>
+            },
+        )
         .await;
         let response = match response {
             Ok(response) => response,
