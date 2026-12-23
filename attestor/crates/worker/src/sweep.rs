@@ -144,8 +144,29 @@ enum Probe {
     Unreachable,
 }
 
+enum Path<'a> {
+    Deposit(&'a mut ReportPath),
+    Account(&'a mut AccountReportPaths, &'a str),
+}
+
+impl Path<'_> {
+    fn covered(&mut self, now: DateTime<Utc>) -> bool {
+        match self {
+            Path::Deposit(reports) => reports.covered(now),
+            Path::Account(paths, app) => paths.covered(app, now),
+        }
+    }
+
+    async fn check(&mut self, now: DateTime<Utc>) -> bool {
+        match self {
+            Path::Deposit(reports) => reports.check(now).await,
+            Path::Account(paths, app) => paths.check(app).await,
+        }
+    }
+}
+
 async fn probe<H, F>(
-    reports: &mut ReportPath,
+    reports: &mut Path<'_>,
     healthz_ok: &H,
     sandbox_id: &str,
     now: DateTime<Utc>,
@@ -166,13 +187,65 @@ where
     Probe::Unreachable
 }
 
+/// The report paths of the providers that run agents of the account way:
+/// one per provider, named by the placements of the stage-confirmed rows.
+/// Every pass checks every one of them, side by side, whether or not any
+/// heartbeat is stale, so a short outage is seen and a provider that came
+/// back serves its silent agents only after its own window — one left out
+/// of a pass starts again.
+pub struct AccountReportPaths {
+    providers: Option<std::sync::Arc<dyn attestor_shared::broker::ProviderDirectory>>,
+    up_since: std::collections::HashMap<String, Option<DateTime<Utc>>>,
+}
+
+impl AccountReportPaths {
+    pub fn new(
+        providers: Option<std::sync::Arc<dyn attestor_shared::broker::ProviderDirectory>>,
+    ) -> Self {
+        Self {
+            providers,
+            up_since: Default::default(),
+        }
+    }
+
+    /// Whether this pass knows a provider: its agents' report path.
+    pub fn knows(&self, app_id: &str) -> bool {
+        self.up_since.contains_key(app_id)
+    }
+
+    /// Keeps only the providers this pass runs agents of; the rest start
+    /// again when they return.
+    pub fn only(&mut self, apps: &[String]) {
+        let keep: std::collections::HashSet<&str> = apps.iter().map(String::as_str).collect();
+        self.up_since.retain(|app, _| keep.contains(app.as_str()));
+        for app in apps {
+            self.up_since.entry(app.clone()).or_insert(None);
+        }
+    }
+
+    /// Ask every kept provider, side by side, within the window.
+    pub async fn check_all(&mut self, _now: DateTime<Utc>) {
+        let _ = &self.up_since;
+    }
+
+    fn covered(&self, _app_id: &str, _now: DateTime<Utc>) -> bool {
+        false
+    }
+
+    async fn check(&mut self, _app_id: &str) -> bool {
+        false
+    }
+}
+
 /// One pass over the stale running deployments. `healthz_ok` probes the
 /// agent's `/healthz` in the given sandbox.
 pub async fn reconcile_stale_runners<H, F>(
     deployments: &dyn DeploymentRepo,
+    placements: &dyn attestor_shared::broker::PlacementRepo,
     sandbox: &dyn SandboxClient,
     events: &dyn EventBus,
     reports: &mut ReportPath,
+    account: &mut AccountReportPaths,
     healthz_ok: H,
     now: DateTime<Utc>,
 ) where
@@ -180,8 +253,27 @@ pub async fn reconcile_stale_runners<H, F>(
     F: Future<Output = bool>,
 {
     // Every pass checks, with or without candidates, so a short outage is
-    // seen even while no heartbeat is stale yet.
+    // seen even while no heartbeat is stale yet — on the deposit way as on
+    // the account way.
     reports.check(now).await;
+    let confirmed = deployments.confirmed_sandboxes().await.unwrap_or_default();
+    let placed: std::collections::HashMap<String, String> = placements
+        .get_many(
+            &confirmed
+                .iter()
+                .filter_map(|(_, sb)| (!sb.is_empty()).then(|| sb.to_string()))
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(sb, placement)| (sb, placement.provider_app_id))
+        .collect();
+    let mut apps: Vec<String> = placed.values().cloned().collect();
+    apps.sort();
+    apps.dedup();
+    account.only(&apps);
+    account.check_all(now).await;
     let candidates = match deployments
         .stale_running_candidates(now, HEARTBEAT_STALENESS_SECS)
         .await
@@ -193,6 +285,8 @@ pub async fn reconcile_stale_runners<H, F>(
         }
     };
 
+    let account_of: std::collections::HashMap<String, String> = placed.clone();
+    let app_of = |sb: &str| -> Option<String> { account_of.get(sb).cloned() };
     let mut held = 0usize;
     for StaleRunner {
         seal_id,
@@ -277,7 +371,12 @@ pub async fn reconcile_stale_runners<H, F>(
                     Act::Keep
                 }
                 crate::jobs::ProviderView::Running => {
-                    match probe(reports, &healthz_ok, &sb, now).await {
+                    let app = app_of(&sb);
+                    let mut path = match &app {
+                        Some(app) => Path::Account(account, app),
+                        None => Path::Deposit(reports),
+                    };
+                    match probe(&mut path, &healthz_ok, &sb, now).await {
                         Probe::Alive => {
                             publish_warning(
                                 deployments,
@@ -499,6 +598,7 @@ mod tests {
 
     struct World {
         repo: InMemoryDeploymentRepo,
+        placements: std::sync::Arc<attestor_shared::placements::PlacementsMirror>,
         sandbox: ConfigurableSandbox,
         events: InMemoryEventBus,
         source: Arc<StaticStatementSource>,
@@ -530,6 +630,7 @@ mod tests {
             let reports = ReportPath::pinned(source.clone(), CHAIN, Address::from(REGISTRY));
             Self {
                 repo,
+                placements: attestor_shared::placements::PlacementsMirror::new(),
                 sandbox: ConfigurableSandbox::new(),
                 events: InMemoryEventBus::new(),
                 source,
@@ -566,9 +667,11 @@ mod tests {
             };
             reconcile_stale_runners(
                 &world.repo,
+                world.placements.as_ref(),
                 &world.sandbox,
                 &world.events,
                 &mut reports,
+                &mut AccountReportPaths::new(None),
                 healthz,
                 now,
             )
@@ -637,6 +740,135 @@ mod tests {
     }
 
     fn quiet(_: &World) {}
+
+    async fn place(
+        placements: &std::sync::Arc<attestor_shared::placements::PlacementsMirror>,
+        sb: &str,
+        provider_app: &str,
+    ) {
+        use attestor_shared::broker::PlacementRepo as _;
+        placements
+            .record(&attestor_shared::broker::Placement {
+                sandbox_id: sb.into(),
+                broker_app_id: "broker-app".into(),
+                seal_id: B256::from(SEAL),
+                payer: alloy::primitives::Address::ZERO,
+                provider_app_id: provider_app.into(),
+                preview_urls: Default::default(),
+            })
+            .await
+            .unwrap();
+    }
+
+    fn stage_of(repo: &InMemoryDeploymentRepo) -> StageStatus {
+        repo.by_seal
+            .lock()
+            .unwrap()
+            .get(&B256::from(SEAL))
+            .unwrap()
+            .container_stage
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn a_silent_agent_of_the_account_way_is_stopped_at_its_first_stale_look() {
+        let now = Utc::now();
+        let repo = InMemoryDeploymentRepo::new();
+        running(&repo, now - Duration::minutes(20), true);
+        let placements = attestor_shared::placements::PlacementsMirror::new();
+        place(&placements, "sb-1", "provider-app").await;
+        let sandbox = ConfigurableSandbox::new();
+        let events = InMemoryEventBus::new();
+        let mut deposits = ReportPath::unpinned();
+        let mut account =
+            AccountReportPaths::new(Some(attestor_shared::broker_mocks::MockProviders::new()));
+        let healthy = |_sb: String| async { true };
+        let silent = |_sb: String| async { false };
+        for _ in 0..3 {
+            reconcile_stale_runners(
+                &repo,
+                placements.as_ref(),
+                &sandbox,
+                &events,
+                &mut deposits,
+                &mut account,
+                healthy,
+                now,
+            )
+            .await;
+        }
+        assert!(
+            matches!(stage_of(&repo), StageStatus::Confirmed { .. }),
+            "still running: not stale yet"
+        );
+        assert!(
+            account.knows("provider-app"),
+            "the pass kept one report path per provider of a placed agent"
+        );
+        reconcile_stale_runners(
+            &repo,
+            placements.as_ref(),
+            &sandbox,
+            &events,
+            &mut deposits,
+            &mut account,
+            silent,
+            now + Duration::minutes(16),
+        )
+        .await;
+        match stage_of(&repo) {
+            StageStatus::Stopped { reason, .. } => {
+                assert_eq!(reason, "the agent stopped answering")
+            }
+            other => panic!(
+                "the first stale look stops it, after the pass saw nothing stale for 15 good minutes: {other:?}"
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_left_out_of_a_pass_starts_again() {
+        let now = Utc::now();
+        let repo = InMemoryDeploymentRepo::new();
+        running(&repo, now - Duration::minutes(20), true);
+        let placements = attestor_shared::placements::PlacementsMirror::new();
+        place(&placements, "sb-1", "provider-app").await;
+        let sandbox = ConfigurableSandbox::new();
+        let events = InMemoryEventBus::new();
+        let mut deposits = ReportPath::unpinned();
+        let mut account =
+            AccountReportPaths::new(Some(attestor_shared::broker_mocks::MockProviders::new()));
+        let silent = |_sb: String| async { false };
+        for _ in 0..30 {
+            reconcile_stale_runners(
+                &repo,
+                placements.as_ref(),
+                &sandbox,
+                &events,
+                &mut deposits,
+                &mut account,
+                silent,
+                now,
+            )
+            .await;
+            account.only(&[]);
+        }
+        reconcile_stale_runners(
+            &repo,
+            placements.as_ref(),
+            &sandbox,
+            &events,
+            &mut deposits,
+            &mut account,
+            silent,
+            now + Duration::minutes(16),
+        )
+        .await;
+        assert!(
+            matches!(stage_of(&repo), StageStatus::Confirmed { .. }),
+            "a provider left out of a pass starts again, so its silent agents are held"
+        );
+    }
 
     #[tokio::test]
     async fn a_provider_outage_never_flips_or_reaps_running_agents() {

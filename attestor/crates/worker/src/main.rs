@@ -4,9 +4,11 @@
 #[cfg(test)]
 mod failed_deploy_tests;
 mod jobs;
+#[cfg(test)]
 mod lineage;
 mod provision_deadline;
 mod sweep;
+
 
 use attestor_shared::{
     chain::connect_http as chain_connect_http,
@@ -321,6 +323,9 @@ async fn main() -> anyhow::Result<()> {
             ),
             _ => sweep::ReportPath::unpinned(),
         };
+        let mut account_paths =
+            sweep::AccountReportPaths::new(ctx.ways.account().map(|way| way.providers.clone()));
+        let placements = ctx.placements.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -391,9 +396,11 @@ async fn main() -> anyhow::Result<()> {
                 };
                 sweep::reconcile_stale_runners(
                     deployments.as_ref(),
+                    placements.as_ref(),
                     sandbox.as_ref(),
                     events.as_ref(),
                     &mut reports,
+                    &mut account_paths,
                     healthz_ok,
                     now,
                 )

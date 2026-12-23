@@ -8,7 +8,8 @@
 use crate::events::WsEvent;
 use crate::sandbox::CanonicalSignedMessage;
 use crate::traits::{
-    ChainClient, DeploymentRepo, EventBus, IdempotencyStore, JobQueue, SandboxClient, StorageClient, IdentitySettled,
+    ChainClient, DeploymentRepo, EventBus, IdempotencyStore, IdentitySettled, JobQueue,
+    SandboxClient, StorageClient,
 };
 use crate::types::*;
 use alloy::primitives::{keccak256, Address, Bytes, TxHash, B256, U256};
@@ -58,10 +59,7 @@ pub fn signed_envelope_with_payload(
     )
 }
 
-pub fn signed_envelope_raw_bytes(
-    priv_bytes: &[u8; 32],
-    msg_bytes: &[u8],
-) -> SandboxEnvelope {
+pub fn signed_envelope_raw_bytes(priv_bytes: &[u8; 32], msg_bytes: &[u8]) -> SandboxEnvelope {
     let sk = SigningKey::from_bytes(priv_bytes.into()).expect("valid signing key");
     let encoded = sk.verifying_key().to_encoded_point(false);
     let addr = Address::from_slice(&keccak256(&encoded.as_bytes()[1..])[12..]);
@@ -1317,7 +1315,11 @@ impl SandboxClient for ConfigurableSandbox {
             "the signed body hash must be the request body's"
         );
         self.record(
-            if revoke { "relay_revoke" } else { "relay_grant" },
+            if revoke {
+                "relay_revoke"
+            } else {
+                "relay_grant"
+            },
             Some(envelope.clone()),
             false,
             None,
@@ -1382,7 +1384,8 @@ pub fn deployment_fixture(seal_id: SealId) -> Deployment {
         provision_deadline: None,
         provision_timeout_reason: None,
         start_seen_at: None,
-        last_provision_error: None, last_provision_refusal: None,
+        last_provision_error: None,
+        last_provision_refusal: None,
         last_provision_error_at: None,
         container_status: None,
         settings: None,
@@ -1867,7 +1870,10 @@ impl StorageClient for ConfigurableStorage {
     }
 
     async fn holds(&self, root: B256) -> anyhow::Result<bool> {
-        anyhow::ensure!(!self.lookup_fails.load(Ordering::SeqCst), "the storage index is away");
+        anyhow::ensure!(
+            !self.lookup_fails.load(Ordering::SeqCst),
+            "the storage index is away"
+        );
         Ok(self.held.lock().unwrap().contains(&root))
     }
 }
@@ -2686,7 +2692,15 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         deadline: Option<chrono::DateTime<chrono::Utc>>,
         deadline_reason: Option<String>,
     ) -> anyhow::Result<bool> {
-        self.transition_runtime_inner(seal, sandbox, generation, stage, deadline, deadline_reason, false)
+        self.transition_runtime_inner(
+            seal,
+            sandbox,
+            generation,
+            stage,
+            deadline,
+            deadline_reason,
+            false,
+        )
     }
 
     async fn complete_runtime_stop(
@@ -2762,13 +2776,13 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
                 d.container_status = None;
                 d.provision_deadline = None;
                 d.provision_timeout_reason = None;
-            d.last_provision_refusal = None;
+                d.last_provision_refusal = None;
                 d.start_seen_at = None;
             }
             if matches!(stage, StageStatus::Submitted { .. }) {
                 d.provision_deadline = None;
                 d.provision_timeout_reason = None;
-            d.last_provision_refusal = None;
+                d.last_provision_refusal = None;
                 d.start_seen_at = None;
             }
             d.container_stage = stage;
@@ -2832,7 +2846,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         d.provisioned_at = None;
         d.provision_deadline = None;
         d.provision_timeout_reason = None;
-            d.last_provision_refusal = None;
+        d.last_provision_refusal = None;
         d.start_seen_at = None;
         d.container_record = None;
         d.container_status = None;
@@ -3068,7 +3082,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
             if mark_failed {
                 d.provision_deadline = None;
                 d.provision_timeout_reason = None;
-            d.last_provision_refusal = None;
+                d.last_provision_refusal = None;
                 d.start_seen_at = None;
                 d.container_stage = StageStatus::Failed {
                     at: now,
@@ -3171,7 +3185,7 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         }
         d.provision_deadline = None;
         d.provision_timeout_reason = None;
-            d.last_provision_refusal = None;
+        d.last_provision_refusal = None;
         d.start_seen_at = None;
         d.container_stage = stage;
         d.container_status = None;
@@ -3581,6 +3595,22 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         } else {
             Ok(None)
         }
+    }
+
+    async fn confirmed_sandboxes(&self) -> anyhow::Result<Vec<(SealId, String)>> {
+        let rows = self.by_seal.lock().unwrap();
+        Ok(rows
+            .values()
+            .filter_map(|d| {
+                matches!(
+                    d.container_stage,
+                    crate::types::StageStatus::Confirmed { .. }
+                )
+                .then(|| d.sandbox_id.clone())
+                .flatten()
+                .map(|sb| (d.seal_id, sb))
+            })
+            .collect())
     }
 
     async fn stale_running_candidates(

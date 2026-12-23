@@ -377,9 +377,11 @@ async fn all_passes(w: &World, now: DateTime<Utc>) {
     let mut reports = sweep::ReportPath::unpinned();
     sweep::reconcile_stale_runners(
         w.repo.as_ref(),
+        w.ctx.placements.as_ref(),
         w.ctx.sandbox.as_ref(),
         w.events.as_ref(),
         &mut reports,
+        &mut sweep::AccountReportPaths::new(None),
         |_sb: String| async { false },
         now,
     )

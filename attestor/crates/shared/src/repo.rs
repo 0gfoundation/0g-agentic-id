@@ -398,8 +398,8 @@ async fn settle_identity(
     };
     let [storage, mint] = before.clone();
     let (storage, mint) = proven_identity(storage, mint, &container, evidence, Utc::now());
-    let is_changed = storage.state_tag() != before[0].state_tag()
-        || mint.state_tag() != before[1].state_tag();
+    let is_changed =
+        storage.state_tag() != before[0].state_tag() || mint.state_tag() != before[1].state_tag();
     let phase = derive_phase(&storage, &mint, &container);
     sqlx::query("UPDATE deployments SET storage_stage=$2,mint_stage=$3,phase=$4 WHERE seal_id=$1")
         .bind(seal)
@@ -972,7 +972,9 @@ impl DeploymentRepo for PostgresDeploymentRepo {
                     settled.push((seal_id, IdentitySettled::Proven));
                 }
                 Ok(_) => {}
-                Err(e) => tracing::warn!(?seal_id, error = %e, "a row's identity could not be settled"),
+                Err(e) => {
+                    tracing::warn!(?seal_id, error = %e, "a row's identity could not be settled")
+                }
             }
         }
         Ok(settled)
@@ -1039,9 +1041,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         )
         .fetch_all(&self.pool)
         .await?;
-        let long_confirmed = |stage: serde_json::Value| {
-            matches!(serde_json::from_value(stage), Ok(StageStatus::Confirmed { at }) if at < before)
-        };
+        let long_confirmed = |stage: serde_json::Value| matches!(serde_json::from_value(stage), Ok(StageStatus::Confirmed { at }) if at < before);
         let mut due = Vec::new();
         for row in rows {
             if long_confirmed(row.try_get("storage_stage")?)
@@ -2191,6 +2191,25 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         Ok(attempts)
     }
 
+    async fn confirmed_sandboxes(&self) -> anyhow::Result<Vec<(SealId, String)>> {
+        let rows = sqlx::query(
+            "SELECT seal_id, sandbox_id FROM deployments \
+             WHERE container_stage->>'state' = 'confirmed' \
+               AND sandbox_id IS NOT NULL AND sandbox_id <> ''",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let bytes: &[u8] = row.try_get("seal_id")?;
+            out.push((
+                B256::from_slice(bytes),
+                row.try_get::<String, _>("sandbox_id")?,
+            ));
+        }
+        Ok(out)
+    }
+
     async fn stale_running_candidates(
         &self,
         now: DateTime<Utc>,
@@ -2249,10 +2268,12 @@ impl DeploymentRepo for PostgresDeploymentRepo {
     }
 
     async fn clear_start_seen_at(&self, seal_id: SealId) -> anyhow::Result<()> {
-        sqlx::query("UPDATE deployments SET start_seen_at = NULL, updated_at = now() WHERE seal_id = $1")
-            .bind(seal_id.as_slice())
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE deployments SET start_seen_at = NULL, updated_at = now() WHERE seal_id = $1",
+        )
+        .bind(seal_id.as_slice())
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -3665,12 +3686,11 @@ mod settings_retry_tests {
                 .unwrap(),
             "no deadline means no conditional write"
         );
-        assert!(
-            repo.expired_provision_candidates(Utc::now())
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(repo
+            .expired_provision_candidates(Utc::now())
+            .await
+            .unwrap()
+            .is_empty());
         sqlx::query("UPDATE deployments SET provision_deadline=$2 WHERE seal_id=$1")
             .bind(seal.as_slice())
             .bind(Utc::now() - chrono::Duration::minutes(1))
@@ -3681,8 +3701,8 @@ mod settings_retry_tests {
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].seal_id, seal);
         assert_eq!(expired[0].sandbox_id.as_deref(), Some("sb-1"));
-        assert!(
-            repo.set_provision_stage_if(
+        assert!(repo
+            .set_provision_stage_if(
                 seal,
                 "sb-1",
                 Utc::now() - chrono::Duration::minutes(1),
@@ -3692,8 +3712,7 @@ mod settings_retry_tests {
                 },
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         let d = repo.get(seal).await.unwrap().unwrap();
         assert!(matches!(d.container_stage, StageStatus::Stopped { .. }));
         assert!(d.provision_deadline.is_none());
@@ -3717,10 +3736,7 @@ mod settings_retry_tests {
         let pool = connect(&test_database_url()).await.unwrap();
         let repo = PostgresDeploymentRepo::new(pool.clone());
         let seal = B256::from(rand::random::<[u8; 32]>());
-        let confirmed = serde_json::to_value(StageStatus::Confirmed {
-            at: Utc::now(),
-        })
-        .unwrap();
+        let confirmed = serde_json::to_value(StageStatus::Confirmed { at: Utc::now() }).unwrap();
         sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,storage_stage,mint_stage,container_stage,phase,sandbox_id) VALUES($1,$2,$2,$3,$3,$4,'deploying','sb-1')")
             .bind(seal.as_slice())
             .bind(Address::ZERO.as_slice())
@@ -3738,7 +3754,10 @@ mod settings_retry_tests {
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].seal_id, seal);
         assert_eq!(expired[0].sandbox_id.as_deref(), Some("sb-1"));
-        assert_eq!(expired[0].timeout_reason.as_deref(), Some("resume_not_started"));
+        assert_eq!(
+            expired[0].timeout_reason.as_deref(),
+            Some("resume_not_started")
+        );
         assert!(repo
             .set_provision_stage_if(
                 seal,
@@ -3868,7 +3887,8 @@ mod operator_storage_tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -4015,7 +4035,11 @@ mod operator_storage_tests {
             .await
             .unwrap());
         assert_eq!(
-            repo.get(seal).await.unwrap().unwrap().last_provision_refusal,
+            repo.get(seal)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_provision_refusal,
             None,
             "a new boot attempt clears the recorded refusal"
         );
@@ -5082,14 +5106,24 @@ mod operator_storage_tests {
         assert!(repo
             .set_provision_deadline_if(
                 seal,
-                repo.get(seal).await.unwrap().unwrap().provision_deadline.unwrap(),
+                repo.get(seal)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .provision_deadline
+                    .unwrap(),
                 Some("resume_not_started".into()),
                 later
             )
             .await
             .unwrap());
         assert_eq!(
-            repo.get(seal).await.unwrap().unwrap().last_provision_refusal.as_deref(),
+            repo.get(seal)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_provision_refusal
+                .as_deref(),
             Some("provision refused: bad image"),
             "the five-minute extension keeps the refusal"
         );
@@ -5099,7 +5133,12 @@ mod operator_storage_tests {
             .unwrap();
         assert!(out.storage_failed, "the settle actually wrote");
         assert_eq!(
-            repo.get(seal).await.unwrap().unwrap().last_provision_refusal.as_deref(),
+            repo.get(seal)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_provision_refusal
+                .as_deref(),
             Some("provision refused: bad image"),
             "settling an abandoned stage keeps the refusal"
         );
@@ -5256,7 +5295,10 @@ mod r18_postgres_tests {
             d.provision_deadline.map(|t| t.timestamp_micros()),
             Some(later.timestamp_micros())
         );
-        assert_eq!(d.provision_timeout_reason.as_deref(), Some("resume_not_started"));
+        assert_eq!(
+            d.provision_timeout_reason.as_deref(),
+            Some("resume_not_started")
+        );
         assert!(!repo
             .set_provision_deadline_if(seal, deadline, Some("resume_not_started".into()), later)
             .await
@@ -5287,11 +5329,23 @@ mod r18_postgres_tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(repo.set_container_warning(seal, "one sentence".into(), now).await.unwrap());
-        assert!(!repo.set_container_warning(seal, "one sentence".into(), now).await.unwrap());
-        assert!(repo.set_container_warning(seal, "another sentence".into(), now).await.unwrap());
+        assert!(repo
+            .set_container_warning(seal, "one sentence".into(), now)
+            .await
+            .unwrap());
+        assert!(!repo
+            .set_container_warning(seal, "one sentence".into(), now)
+            .await
+            .unwrap());
+        assert!(repo
+            .set_container_warning(seal, "another sentence".into(), now)
+            .await
+            .unwrap());
         let d = repo.get(seal).await.unwrap().unwrap();
-        assert_eq!(d.container_status.and_then(|cs| cs.reason), Some("another sentence".into()));
+        assert_eq!(
+            d.container_status.and_then(|cs| cs.reason),
+            Some("another sentence".into())
+        );
         sqlx::query("UPDATE deployments SET container_status=jsonb_build_object('level','warning','at',to_jsonb($2)) WHERE seal_id=$1")
             .bind(seal.as_slice())
             .bind(now)
@@ -5342,9 +5396,9 @@ mod r18_postgres_tests {
             .unwrap();
     }
 
-#[tokio::test]
-#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
-async fn postgres_provision_refusal_is_written_once_and_cleared_by_every_deadline_write() {
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_provision_refusal_is_written_once_and_cleared_by_every_deadline_write() {
         let pool = connect(&test_database_url()).await.unwrap();
         let repo = PostgresDeploymentRepo::new(pool.clone());
         let now = Utc::now();
@@ -5384,13 +5438,15 @@ async fn postgres_provision_refusal_is_written_once_and_cleared_by_every_deadlin
             at: now,
         })
         .unwrap();
-        sqlx::query("UPDATE deployments SET container_stage=$2,provision_deadline=$3 WHERE seal_id=$1")
-            .bind(seal.as_slice())
-            .bind(&submitted)
-            .bind(now - chrono::Duration::minutes(1))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE deployments SET container_stage=$2,provision_deadline=$3 WHERE seal_id=$1",
+        )
+        .bind(seal.as_slice())
+        .bind(&submitted)
+        .bind(now - chrono::Duration::minutes(1))
+        .execute(&pool)
+        .await
+        .unwrap();
         sqlx::query("UPDATE deployments SET container_stage=$2,sandbox_id='sb-x' WHERE seal_id=$1")
             .bind(seal.as_slice())
             .bind(&submitted)
@@ -5418,7 +5474,6 @@ async fn postgres_provision_refusal_is_written_once_and_cleared_by_every_deadlin
             .unwrap();
     }
 }
-
 
 #[cfg(test)]
 mod r19_postgres_tests {
@@ -5463,7 +5518,12 @@ mod r19_postgres_tests {
             .await
             .unwrap());
         assert_eq!(
-            repo.get(seal).await.unwrap().unwrap().container_status.and_then(|cs| cs.reason),
+            repo.get(seal)
+                .await
+                .unwrap()
+                .unwrap()
+                .container_status
+                .and_then(|cs| cs.reason),
             Some("a detail".to_string())
         );
         sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
@@ -5534,16 +5594,23 @@ mod r19_postgres_tests {
             .await
             .unwrap());
         assert_eq!(
-            repo.get(seal).await.unwrap().unwrap().last_provision_refusal.as_deref(),
+            repo.get(seal)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_provision_refusal
+                .as_deref(),
             Some("provision refused: bad image"),
             "the five-minute extension keeps the refusal"
         );
-        sqlx::query("UPDATE deployments SET storage_stage=$2,provision_deadline=NULL WHERE seal_id=$1")
-            .bind(seal.as_slice())
-            .bind(&confirmed)
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE deployments SET storage_stage=$2,provision_deadline=NULL WHERE seal_id=$1",
+        )
+        .bind(seal.as_slice())
+        .bind(&confirmed)
+        .execute(&pool)
+        .await
+        .unwrap();
         let out = repo
             .resolve_abandoned_stages(seal, true, "abandoned".into(), now, later)
             .await
@@ -5566,11 +5633,20 @@ mod r19_postgres_tests {
             "settling an abandoned stage keeps the start mark"
         );
         assert_eq!(
-            repo.get(seal).await.unwrap().unwrap().last_provision_refusal.as_deref(),
+            repo.get(seal)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_provision_refusal
+                .as_deref(),
             Some("provision refused: bad image"),
             "the refusal is still recorded before the start"
         );
-        let boot = repo.boot_authorization(seal).await.unwrap().expect("the boot binding");
+        let boot = repo
+            .boot_authorization(seal)
+            .await
+            .unwrap()
+            .expect("the boot binding");
         assert!(boot.holds_current_ticket(Some("sb-x")));
         let generation = repo
             .prepare_status_resume(seal, "sb-x", boot.generation, Address::ZERO)
@@ -5592,7 +5668,11 @@ mod r19_postgres_tests {
             .await
             .unwrap());
         assert_eq!(
-            repo.get(seal).await.unwrap().unwrap().last_provision_refusal,
+            repo.get(seal)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_provision_refusal,
             None,
             "the owner start's own runtime write clears the refusal"
         );
@@ -5602,7 +5682,12 @@ mod r19_postgres_tests {
             .await
             .unwrap());
         assert!(repo
-            .set_provision_deadline_if(seal, later, Some("resume_not_started".into()), later + chrono::Duration::minutes(5))
+            .set_provision_deadline_if(
+                seal,
+                later,
+                Some("resume_not_started".into()),
+                later + chrono::Duration::minutes(5)
+            )
             .await
             .unwrap());
         assert!(repo
@@ -5622,7 +5707,11 @@ mod r19_postgres_tests {
             other => panic!("the deadline's final write recorded the refusal: {other:?}"),
         }
         assert_eq!(
-            repo.get(seal).await.unwrap().unwrap().last_provision_refusal,
+            repo.get(seal)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_provision_refusal,
             None,
             "the deadline's final write clears the refusal"
         );

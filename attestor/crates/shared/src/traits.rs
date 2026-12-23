@@ -430,6 +430,13 @@ pub trait DeploymentRepo: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The sandboxes of the rows in the container stage `confirmed`: the
+    /// sweep keeps one report path per provider that runs an agent of the
+    /// account way, whether or not its heartbeat is stale yet.
+    async fn confirmed_sandboxes(&self) -> anyhow::Result<Vec<(SealId, String)>> {
+        Ok(Vec::new())
+    }
+
     async fn settle_identities(&self) -> anyhow::Result<Vec<(SealId, IdentitySettled)>> {
         Ok(Vec::new())
     }
@@ -1000,7 +1007,8 @@ pub trait DeploymentRepo: Send + Sync {
 /// A running deployment whose last heartbeat is older than the staleness
 /// window.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StaleRunner {    pub seal_id: SealId,
+pub struct StaleRunner {
+    pub seal_id: SealId,
     pub sandbox_id: Option<String>,
     /// Whether the current container completed a 0.4 provision (the row
     /// holds its container record), so it holds a status token and a silent
