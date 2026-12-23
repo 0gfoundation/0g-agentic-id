@@ -3546,7 +3546,7 @@ async fn run_container_track(
             // the Offline banner tells the owner what to do: a transient
             // condition (balance gap, lock, rate limit, upstream hiccup) →
             // retry hint; anything else → the raw create error.
-            let (transient, reason) = create_failure_reason(&e, "deploy again", "sandbox create");
+            let (_, reason) = create_failure_reason(&e, "deploy again", "sandbox create");
             if !ctx
                 .deployments
                 .transition_runtime(

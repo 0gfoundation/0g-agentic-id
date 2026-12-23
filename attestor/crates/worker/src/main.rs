@@ -4,7 +4,6 @@
 #[cfg(test)]
 mod failed_deploy_tests;
 mod jobs;
-#[cfg(test)]
 mod lineage;
 mod lost_creates;
 mod provision_deadline;
