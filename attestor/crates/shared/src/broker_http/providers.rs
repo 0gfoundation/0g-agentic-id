@@ -827,8 +827,16 @@ mod providers_tests {
     }
 
     fn info_body(app_id: &str, signer: Address) -> Vec<u8> {
-        serde_json::json!({"app_id": app_id, "signer": format!("{signer:#x}")})
-            .to_string()
+        replace_provider_info(app_id, &format!("{signer:#x}"))
+    }
+
+    fn replace_provider_info(app_id: &str, signer: &str) -> Vec<u8> {
+        let body = crate::broker_http::wire::recorded_call("provider info")["body"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let body = body.replace("prov-app", app_id);
+        body.replace("0x0f66762F30c87aF47f0A08c8CC8Cb2D6AA452A66", signer)
             .into_bytes()
     }
 

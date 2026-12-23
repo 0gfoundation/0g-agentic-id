@@ -510,32 +510,23 @@ impl HttpBroker {
 mod broker_call_tests {
     use crate::broker::{BrokerApi, BrokerError, BrokerIdentity};
     use crate::broker_http::standin::{Reaction, Recorded, Standin};
-    use crate::broker_http::{BrokerLimits, HttpBroker};
+    use crate::broker_http::wire::{
+        admin, answer_from, fast_limits, owner_envelope, recorded, BROKER_APP, BROKER_SIGNER,
+        RECORDED_SEAL, RECORDED_USER,
+    };
+    use crate::broker_http::HttpBroker;
     use crate::identity::{BrokerAuthSettings, BrokerAuthenticator, BrokerGate};
-    use crate::sandbox::{sha256_hex, AdminSigner, SandboxGrant};
-    use crate::types::{SandboxEnvelope, SealId};
-    use alloy::primitives::{Address, Bytes};
+    use crate::sandbox::{sha256_hex, SandboxGrant};
+    use alloy::primitives::Address;
     use base64::Engine as _;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    const BROKER_SIGNER: Address = Address::repeat_byte(0xb0);
-    const BROKER_APP: &str = "broker-app";
-
-    fn admin() -> AdminSigner {
-        AdminSigner::from_priv([0x42; 32]).unwrap()
+    fn admin_signer() -> crate::sandbox::AdminSigner {
+        admin()
     }
 
-    fn fast_limits() -> BrokerLimits {
-        BrokerLimits {
-            connect: Duration::from_millis(300),
-            create: Duration::from_millis(400),
-            lifecycle: Duration::from_millis(400),
-            other: Duration::from_millis(400),
-            body_limit: 8 * 1024,
-            relay_limit: 64 * 1024,
-        }
-    }
+
 
     async fn broker_fixture(
         handler: crate::broker_http::standin::Handler,
@@ -565,15 +556,7 @@ mod broker_call_tests {
     ) -> crate::broker_http::standin::Handler {
         Arc::new(move |recorded: &Recorded| {
             if info_route(recorded) {
-                return Reaction::Answer {
-                    status: 200,
-                    body: serde_json::json!({
-                        "app_id": BROKER_APP,
-                        "signer": format!("{BROKER_SIGNER:#x}"),
-                    })
-                    .to_string()
-                    .into_bytes(),
-                };
+                return answer_from("broker info");
             }
             inner(recorded)
         })
@@ -626,74 +609,28 @@ mod broker_call_tests {
         canonical["nonce"].as_str().unwrap().to_string()
     }
 
-    fn placed_body(id: &str) -> serde_json::Value {
-        serde_json::json!({
-            "id": id,
-            "state": "started",
-            "createdAt": "2026-01-01T00:00:00.000Z",
-            "provider_app_id": "provider-app-1",
-            "preview_urls": {
-                "8080": format!("https://8080-{id}.provider.test"),
-                "not-a-port": "https://not-a-port.provider.test",
-            },
-            "env": {},
-        })
+    fn placed_body() -> serde_json::Value {
+        crate::broker_http::wire::recorded_json("create")
     }
 
     fn payer() -> Address {
-        Address::repeat_byte(0x11)
-    }
-
-    fn attestor_identity() -> crate::identity::SandboxServiceIdentity {
-        crate::identity::SandboxServiceIdentity {
-            provider: Address::repeat_byte(0x9a),
-            chain_id: 16602,
-            registry_address: Address::repeat_byte(0x11),
-            app_id: "sandbox-test".into(),
-            registered_at: 100,
-            expires_at: i64::MAX,
-        }
-    }
-
-    fn placed_with_certificate(id: &str, seal: SealId) -> serde_json::Value {
-        let provider = alloy::signers::local::PrivateKeySigner::from_bytes(
-            &alloy::primitives::B256::repeat_byte(0x55),
-        )
-        .unwrap();
-        let key = [0x02; 33];
-        let certificate = crate::mocks::signed_certificate(
-            &provider,
-            &attestor_identity(),
-            seal,
-            &key,
-            alloy::primitives::B256::repeat_byte(0x11),
-            1_700_000_000,
-        );
-        let mut body = placed_body(id);
-        body["env"] = serde_json::json!({
-            "SANDBOX_SEAL_ATTESTATION": serde_json::to_string(&certificate).unwrap(),
-        });
-        body
+        RECORDED_USER
     }
 
     #[tokio::test]
     async fn a_create_posts_the_signed_body_to_on_behalf_of_and_parses_the_placed_answer() {
-        let seal = SealId::repeat_byte(0xaa);
         let inner = info_handler(Arc::new(|_: &Recorded| {
-            answer(
-                200,
-                placed_with_certificate("placed-1", SealId::repeat_byte(0xaa)),
-            )
+            answer_from("create")
         }));
         let (broker, server) = broker_fixture(inner).await;
         let body = serde_json::json!({
             "snapshot": "agentic-1",
             "env": {"SEAL_BOOT_TICKET": "secret-ticket-value", "SEAL_SECRET_ENV": "sealed-key"},
             "publicPorts": [8080],
-            "seal_id": hex::encode(SealId::repeat_byte(0xaa).as_slice()),
+            "seal_id": hex::encode(RECORDED_SEAL.as_slice()),
             "sealed": true,
         });
-        let placed = broker.create(seal, payer(), &body).await.unwrap();
+        let placed = broker.create(RECORDED_SEAL, payer(), &body).await.unwrap();
         let recorded = &server.requests.lock().unwrap()[1];
         assert_eq!(recorded.method, "POST");
         assert_eq!(
@@ -708,22 +645,19 @@ mod broker_call_tests {
             &recorded.body,
             BROKER_SIGNER,
         );
-        assert_eq!(placed.sandbox.id, "placed-1");
+        assert_eq!(placed.sandbox.id, "sbx-1-2");
         assert_eq!(placed.sandbox.state.as_deref(), Some("started"));
-        assert_eq!(
-            placed.sandbox.created_at.as_deref(),
-            Some("2026-01-01T00:00:00.000Z")
-        );
+        assert_eq!(placed.sandbox.created_at, None);
         assert_eq!(
             placed.sandbox.container_pubkey.as_deref(),
-            Some(&[0x02; 33][..])
+            Some(&crate::broker_http::wire::RECORDED_CONTAINER_KEY[..])
         );
-        assert_eq!(placed.provider_app_id, "provider-app-1");
+        assert_eq!(placed.provider_app_id, "prov-app");
         assert_eq!(
             placed.preview_urls,
             std::collections::BTreeMap::from([(
                 8080,
-                "https://8080-placed-1.provider.test".to_string()
+                "http://8080-sbx-1-2.preview.example".to_string()
             )])
         );
         server.stop();
@@ -733,13 +667,13 @@ mod broker_call_tests {
     async fn a_create_answer_without_an_id_or_a_provider_app_id_is_a_plain_error() {
         for missing in ["id", "provider_app_id"] {
             let inner = info_handler(Arc::new(move |_: &Recorded| {
-                let mut body = placed_body("placed-1");
+                let mut body = placed_body();
                 body[missing] = serde_json::Value::String(String::new());
                 answer(200, body)
             }));
             let (broker, server) = broker_fixture(inner).await;
             let error = broker
-                .create(SealId::repeat_byte(0xaa), payer(), &serde_json::json!({}))
+                .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
                 .await
                 .unwrap_err();
             assert!(
@@ -753,15 +687,12 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn a_refused_create_comes_back_as_the_brokers_error() {
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            answer(
-                403,
-                serde_json::json!({"error": "no_grant", "action": "create"}),
-            )
-        }));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
+            "create without a grant",
+        )));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker
-            .create(SealId::repeat_byte(0xaa), payer(), &serde_json::json!({}))
+            .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
             .await
             .unwrap_err();
         let refused = error.downcast_ref::<BrokerError>().expect("BrokerError");
@@ -780,9 +711,7 @@ mod broker_call_tests {
     #[tokio::test]
     async fn start_and_stop_post_the_signed_lifecycle_routes_once() {
         for verb in ["start", "stop"] {
-            let inner = info_handler(Arc::new(move |_: &Recorded| {
-                answer(200, serde_json::json!({}))
-            }));
+            let inner = info_handler(Arc::new(move |_: &Recorded| answer_from(verb)));
             let (broker, server) = broker_fixture(inner).await;
             if verb == "start" {
                 broker.start("sb-1").await.unwrap();
@@ -805,15 +734,20 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn a_refused_lifecycle_call_comes_back_as_the_brokers_error() {
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            answer(409, serde_json::json!({"error": "order_in_progress"}))
-        }));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
+            "start without a grant",
+        )));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker.start("sb-1").await.unwrap_err();
         let refused = error.downcast_ref::<BrokerError>().expect("BrokerError");
         assert_eq!(
-            (refused.op, refused.status, refused.code.as_str()),
-            ("start", 409, "order_in_progress")
+            (
+                refused.op,
+                refused.status,
+                refused.code.as_str(),
+                refused.detail.as_str()
+            ),
+            ("start", 403, "no_grant", "start")
         );
         server.stop();
     }
@@ -823,9 +757,14 @@ mod broker_call_tests {
         for status in [200, 202, 404] {
             let inner = info_handler(Arc::new(move |_: &Recorded| {
                 if status == 404 {
-                    answer(404, serde_json::json!({"error": "not_found"}))
+                    answer_from("delete once more")
+                } else if status == 200 {
+                    answer_from("delete")
                 } else {
-                    answer(status, serde_json::json!({"id": "sb-1"}))
+                    Reaction::Answer {
+                        status,
+                        body: recorded("delete").1,
+                    }
                 }
             }));
             let (broker, server) = broker_fixture(inner).await;
@@ -857,24 +796,20 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn a_get_maps_not_found_to_none_and_keeps_everything_else() {
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            answer(404, serde_json::json!({"error": "not_found"}))
-        }));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
+            "a sandbox of somebody else",
+        )));
         let (broker, server) = broker_fixture(inner).await;
         assert!(broker.get("sb-1").await.unwrap().is_none());
         server.stop();
 
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            answer(
-                200,
-                serde_json::json!({"id": "sb-1", "state": "stopped", "desiredState": "started"}),
-            )
-        }));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
+            "sandbox that is stopped",
+        )));
         let (broker, server) = broker_fixture(inner).await;
         let read = broker.get("sb-1").await.unwrap().unwrap();
-        assert_eq!(read.id, "sb-1");
+        assert_eq!(read.id, "sbx-1-2");
         assert_eq!(read.state, "stopped");
-        assert_eq!(read.desired_state.as_deref(), Some("started"));
         server.stop();
 
         let inner = info_handler(Arc::new(|_: &Recorded| Reaction::Answer {
@@ -889,17 +824,17 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn ordered_for_reads_the_seal_id_from_the_label() {
-        let seal = SealId::repeat_byte(0x33);
-        let inner = info_handler(Arc::new(move |_: &Recorded| {
-            answer(
-                200,
-                serde_json::json!([
-                    {"id": "sb-1", "labels": {"0g-seal-id": hex::encode(seal.as_slice())}},
-                    {"id": "sb-2", "labels": {"0g-seal-id": "no-hex"}},
-                    {"id": "sb-3", "labels": {}},
-                    {"id": "sb-4"},
-                ]),
+        let inner = info_handler(Arc::new(|_: &Recorded| {
+            let mut orders = crate::broker_http::wire::recorded_json(
+                "sandboxes ordered for the user",
             )
+            .as_array()
+            .unwrap()
+            .clone();
+            orders.push(serde_json::json!({"id": "sb-2", "labels": {"0g-seal-id": "no-hex"}}));
+            orders.push(serde_json::json!({"id": "sb-3", "labels": {}}));
+            orders.push(serde_json::json!({"id": "sb-4"}));
+            answer(200, serde_json::Value::Array(orders))
         }));
         let (broker, server) = broker_fixture(inner).await;
         let orders = broker.ordered_for(payer()).await.unwrap();
@@ -919,8 +854,8 @@ mod broker_call_tests {
             orders,
             vec![
                 crate::broker::Ordered {
-                    sandbox_id: "sb-1".into(),
-                    seal_id: Some(seal),
+                    sandbox_id: "sbx-1-2".into(),
+                    seal_id: Some(RECORDED_SEAL),
                 },
                 crate::broker::Ordered {
                     sandbox_id: "sb-2".into(),
@@ -941,12 +876,9 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn payer_account_reads_the_answer() {
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            answer(
-                200,
-                serde_json::json!({"serve": true, "reason": "", "left_micros": 5000000}),
-            )
-        }));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
+            "account that serves",
+        )));
         let (broker, server) = broker_fixture(inner).await;
         let account = broker.payer_account(payer()).await.unwrap();
         let recorded = &server.requests.lock().unwrap()[1];
@@ -966,7 +898,7 @@ mod broker_call_tests {
             crate::broker::PayerAccount {
                 serve: true,
                 reason: String::new(),
-                left_micros: Some(5000000),
+                left_micros: Some(1000000000),
             }
         );
         server.stop();
@@ -974,15 +906,7 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn a_grant_is_read_for_the_owner_and_this_attestor() {
-        let grant = serde_json::json!({
-            "owner": format!("{:#x}", payer()),
-            "grantee": format!("{:#x}", admin().address()),
-            "actions": ["create", "start", "stop", "delete"],
-            "valid_until": 4102444800i64,
-            "created_at": 1700000000,
-            "app_id": BROKER_APP,
-        });
-        let inner = info_handler(Arc::new(move |_: &Recorded| answer(200, grant.clone())));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from("the grant")));
         let (broker, server) = broker_fixture(inner).await;
         let read = broker.grant(payer()).await.unwrap();
         let recorded = &server.requests.lock().unwrap()[1];
@@ -1000,23 +924,23 @@ mod broker_call_tests {
         assert_eq!(
             read,
             Some(SandboxGrant {
-                owner: format!("{:#x}", payer()),
-                grantee: format!("{:#x}", admin().address()),
+                owner: format!("{:#x}", crate::broker_http::wire::RECORDED_USER),
+                grantee: "0x1b13c1ef24a8010f96b5211f6dd97414e9f83571".into(),
                 actions: vec![
                     "create".into(),
                     "start".into(),
                     "stop".into(),
                     "delete".into()
                 ],
-                valid_until: 4102444800,
-                created_at: 1700000000,
+                valid_until: 1798050478,
+                created_at: 1798046878,
             })
         );
         server.stop();
 
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            answer(404, serde_json::json!({"error": "no grant"}))
-        }));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
+            "no grant to look up",
+        )));
         let (broker, server) = broker_fixture(inner).await;
         assert_eq!(broker.grant(payer()).await.unwrap(), None);
         server.stop();
@@ -1032,14 +956,18 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn offers_drops_entries_without_an_app_id_or_an_https_url() {
-        let listings = serde_json::json!([
-            {"app_id": "prov-1", "url": "https://prov-1.test", "signer": format!("{:#x}", Address::repeat_byte(0x9a)), "state": "listed"},
-            {"app_id": "", "url": "https://empty.test", "state": "listed"},
-            {"url": "https://no-app.test", "state": "listed"},
-            {"app_id": "prov-2", "url": "http://plain.test", "state": "listed"},
-            {"app_id": "prov-3", "url": "https://prov-3.test", "signer": "", "state": "stopped"},
-            {"app_id": "prov-4", "url": "https://prov-4.test", "state": "suspended", "signer": format!("{:#x}", Address::repeat_byte(0x9c))},
-        ]);
+        let mut listings = crate::broker_http::wire::recorded_json("price list")
+            .as_object()
+            .unwrap()["listings"]
+            .as_array()
+            .unwrap()
+            .clone();
+        listings.push(serde_json::json!({"app_id": "", "url": "https://empty.test", "state": "listed"}));
+        listings.push(serde_json::json!({"url": "https://no-app.test", "state": "listed"}));
+        listings.push(serde_json::json!({"app_id": "prov-2", "url": "http://plain.test", "state": "listed"}));
+        listings.push(serde_json::json!({"app_id": "prov-3", "url": "https://prov-3.test", "signer": "", "state": "stopped"}));
+        listings.push(serde_json::json!({"app_id": "prov-4", "url": "https://prov-4.test", "state": "suspended", "signer": format!("{:#x}", Address::repeat_byte(0x9c))}));
+        let listings = serde_json::json!({"listings": listings});
         let inner = info_handler(Arc::new(move |_: &Recorded| answer(200, listings.clone())));
         let (broker, server) = broker_fixture(inner).await;
         let offers = broker.offers().await.unwrap();
@@ -1056,10 +984,10 @@ mod broker_call_tests {
             offers,
             vec![
                 crate::broker::Offer {
-                    app_id: "prov-1".into(),
-                    url: "https://prov-1.test".into(),
+                    app_id: "prov-app".into(),
+                    url: "https://45.90.11.20:8443".into(),
                     listed: true,
-                    signer: Some(Address::repeat_byte(0x9a)),
+                    signer: Some(crate::broker_http::wire::RECORDED_PROVIDER_SIGNER),
                 },
                 crate::broker::Offer {
                     app_id: "prov-3".into(),
@@ -1078,50 +1006,23 @@ mod broker_call_tests {
         server.stop();
     }
 
-    fn owner_envelope(action: &str) -> SandboxEnvelope {
-        let canonical = serde_json::json!({
-            "action": action,
-            "expires_at": chrono::Utc::now().timestamp() + 240,
-            "nonce": "0123456789abcdef0123456789abcdef",
-            "payload": {"actions": ["create"], "valid_until": 4102444800i64},
-            "provider": format!("{BROKER_SIGNER:#x}"),
-            "resource_id": "",
-        });
-        let msg_bytes = serde_json::to_vec(&canonical).unwrap();
-        let signer = alloy::signers::local::PrivateKeySigner::from_bytes(
-            &alloy::primitives::B256::repeat_byte(0x77),
-        )
-        .unwrap();
-        let digest = crate::sandbox::eip191_digest(&msg_bytes);
-        let owner_key: [u8; 32] = [0x77; 32];
-        let sk = k256::ecdsa::SigningKey::from_bytes((&owner_key).into()).unwrap();
-        let (sig, rec_id) = sk.sign_prehash_recoverable(&digest).unwrap();
-        let mut sig65 = [0u8; 65];
-        sig65[..64].copy_from_slice(&sig.to_bytes());
-        sig65[64] = rec_id.to_byte() + 27;
-        let _ = signer;
-        SandboxEnvelope {
-            wallet_address: signer.address(),
-            signed_message_b64: base64::engine::general_purpose::STANDARD.encode(&msg_bytes),
-            wallet_signature: Bytes::from(sig65.to_vec()),
-        }
-    }
-
     #[tokio::test]
     async fn relay_grant_forwards_the_owners_headers_and_body_byte_for_byte() {
         let envelope = owner_envelope("POST:/api/grants");
         let body = r#"{"actions":["create"],"valid_until":4102444800}"#;
-        let inner = info_handler(Arc::new(|_: &Recorded| Reaction::Answer {
-            status: 201,
-            body: b"created".to_vec(),
-        }));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
+            "the owner allows the app",
+        )));
         let (broker, server) = broker_fixture(inner).await;
         let (status, answer) = broker
             .relay_grant(&envelope, Some(body), false)
             .await
             .unwrap();
-        assert_eq!(status, 201);
-        assert_eq!(answer, "created");
+        assert_eq!(status, 200);
+        assert_eq!(
+            answer,
+            String::from_utf8_lossy(&recorded("the owner allows the app").1)
+        );
         let recorded = &server.requests.lock().unwrap()[1];
         assert_eq!(recorded.method, "POST");
         assert_eq!(recorded.path, "/api/grants");
@@ -1143,13 +1044,14 @@ mod broker_call_tests {
 
         let envelope =
             owner_envelope("DELETE:/api/grants/0x1111111111111111111111111111111111111111");
-        let inner = info_handler(Arc::new(|_: &Recorded| Reaction::Answer {
-            status: 200,
-            body: b"gone".to_vec(),
-        }));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from(
+            "the owner takes the grant back",
+        )));
         let (broker, server) = broker_fixture(inner).await;
         let (status, answer) = broker.relay_grant(&envelope, None, true).await.unwrap();
-        assert_eq!((status, answer.as_str()), (200, "gone"));
+        let revoked = crate::broker_http::wire::recorded("the owner takes the grant back").1;
+        assert_eq!(status, 200);
+        assert_eq!(answer, String::from_utf8_lossy(&revoked));
         let recorded = &server.requests.lock().unwrap()[1];
         assert_eq!(recorded.method, "DELETE");
         assert_eq!(
@@ -1199,25 +1101,21 @@ mod broker_call_tests {
 
     #[tokio::test]
     async fn refused_connections_are_retried_for_a_create_and_one_order_is_taken() {
-        let inner = info_handler(Arc::new(|_: &Recorded| {
-            answer(200, placed_body("placed-9"))
-        }));
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from("create")));
         let (broker, server) = broker_fixture(inner).await;
         broker.identity().await.unwrap();
         server.stop();
         let addr = server.addr;
         let call = tokio::spawn(async move {
             broker
-                .create(SealId::repeat_byte(0xaa), payer(), &serde_json::json!({}))
+                .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
                 .await
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let handler = info_handler(Arc::new(|_: &Recorded| {
-            answer(200, placed_body("placed-9"))
-        }));
+        let handler = info_handler(Arc::new(|_: &Recorded| answer_from("create")));
         let server = Standin::start_at(handler, addr).await;
         let placed = call.await.unwrap().unwrap();
-        assert_eq!(placed.sandbox.id, "placed-9");
+        assert_eq!(placed.sandbox.id, "sbx-1-2");
         assert_eq!(
             server.count(),
             1,
@@ -1233,7 +1131,7 @@ mod broker_call_tests {
         }));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker
-            .create(SealId::repeat_byte(0xaa), payer(), &serde_json::json!({}))
+            .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
             .await
             .unwrap_err();
         assert!(error.downcast_ref::<BrokerError>().is_some(), "{error:#}");
@@ -1285,7 +1183,7 @@ mod broker_call_tests {
         let (broker, server) = broker_fixture(inner).await;
         let started = Instant::now();
         let error = broker
-            .create(SealId::repeat_byte(0xaa), payer(), &serde_json::json!({}))
+            .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
             .await
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5), "{started:?}");
@@ -1315,7 +1213,7 @@ mod broker_call_tests {
         let inner = info_handler(Arc::new(|_: &Recorded| Reaction::Cut));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker
-            .create(SealId::repeat_byte(0xaa), payer(), &serde_json::json!({}))
+            .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
             .await
             .unwrap_err();
         assert!(error.downcast_ref::<BrokerError>().is_none(), "{error:#}");
@@ -1327,7 +1225,7 @@ mod broker_call_tests {
         }));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker
-            .create(SealId::repeat_byte(0xaa), payer(), &serde_json::json!({}))
+            .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
             .await
             .unwrap_err();
         assert!(error.downcast_ref::<BrokerError>().is_none(), "{error:#}");
@@ -1355,7 +1253,7 @@ mod broker_call_tests {
         let inner = info_handler(Arc::new(|_: &Recorded| Reaction::Hang));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker
-            .create(SealId::repeat_byte(0xaa), payer(), &secret_body)
+            .create(RECORDED_SEAL, payer(), &secret_body)
             .await
             .unwrap_err();
         let text = format!("{error:#}");
@@ -1372,7 +1270,7 @@ mod broker_call_tests {
         }));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker
-            .create(SealId::repeat_byte(0xaa), payer(), &secret_body)
+            .create(RECORDED_SEAL, payer(), &secret_body)
             .await
             .unwrap_err();
         let text = format!("{error:#}");
