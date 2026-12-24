@@ -130,6 +130,32 @@ test('409 wrong_seller, 409 not_the_payer and 503 sandbox_broker_unavailable bec
   }
 });
 
+test('after a refusal the next request is signed for the seller /config names by then', async () => {
+  const NEXT = '0x90F79bf6EB2c4f870365E785982E1f101E93b906';
+  const WRONG = { error: { code: 'wrong_seller', message: 'signed for another seller' } };
+  const STALE = { error: { code: 'bad_request', message: 'owner envelope targets another provider; refresh config and sign again' } };
+  const onAccount = [{ sandbox_broker: BROKER }, { sandbox_broker: { ...BROKER, signer: NEXT } }, BROKER.signer];
+  const onDeposit = [{}, { sandbox_provider_addr: NEXT }, PROVIDER];
+  for (const [what, path, status, body, [before, after, first], ask] of [
+    ['a stop on the account way', '/stop', 409, WRONG, onAccount, (c) => c.lifecycle('stop', { sealId: SEAL, sandboxId: 'sb-1' })],
+    ['a stop on the deposit way', '/stop', 400, STALE, onDeposit, (c) => c.lifecycle('stop', { sealId: SEAL, sandboxId: 'sb-1' })],
+    ['a retry', '/retry', 409, WRONG, onAccount, (c) => c.retry({ sealId: SEAL, payFrom: '0g-account' })],
+    ['a deploy', '/deploy', 409, WRONG, onAccount, (c) => c.deploy(DEPLOY_PARAMS)],
+  ]) {
+    const refusals = [{ path, status, body }];
+    const config = { ...before };
+    await withRefusals({ refusals, config }, async ({ c, signed }) => {
+      const signedFor = () => JSON.parse(signed.at(-1)).provider;
+      await assert.rejects(ask(c), what);
+      assert.equal(signedFor(), first, what);
+      refusals.length = 0;
+      Object.assign(config, after);
+      await ask(c);
+      assert.equal(signedFor(), NEXT, what);
+    });
+  }
+});
+
 test('an answer without these fields stays the plain refusal it is today', async () => {
   await withRefusals({ refusals: [{
     path: '/stop', status: 409,

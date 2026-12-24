@@ -1580,17 +1580,7 @@ export class AttestorClient {
       // it keeps its framework, createTarget).
       body: JSON.stringify({ seal_id: params.sealId, owner: authority.owner, sandbox_envelope: envelope, ...(create ? { framework } : {}) }),
     });
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      const grantee = (await this.attestorConfig()).sandbox_grantee ?? '';
-      const mapped = accountAnswerOf(res.status, text, (action, payFrom, message) =>
-        new SandboxGrantMissingError(grantee, (action ?? op) as 'start' | 'stop' | 'reset' | 'create', message, payFrom));
-      if (mapped) throw mapped;
-      if (res.status === 409 && sandboxGrantMissingRefusal(text)) {
-        throw new SandboxGrantMissingError(grantee, op, text);
-      }
-      throw httpRefusal(path, res.status, text);
-    }
+    if (!res.ok) throw await this.refusalOf(path, res, op);
   }
 
   // ── owner settings ──────────────────────────────────────────────────────
@@ -1830,14 +1820,7 @@ export class AttestorClient {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
     });
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      const grantee = (await this.attestorConfig()).sandbox_grantee ?? '';
-      const mapped = accountAnswerOf(res.status, text, (action, payFrom, message) =>
-        new SandboxGrantMissingError(grantee, action as 'start' | 'stop' | 'reset' | 'create', message, payFrom));
-      if (mapped) throw mapped;
-      throw httpRefusal('/retry', res.status, text);
-    }
+    if (!res.ok) throw await this.refusalOf('/retry', res, 'create');
   }
 
   /**
@@ -2039,15 +2022,24 @@ export class AttestorClient {
         continue;
       }
       if (res.ok) return (await res.json()) as DeployCloneResponse;
-      const text = await res.text().catch(() => '');
-      const grantee = (await this.attestorConfig()).sandbox_grantee ?? '';
-      const mapped = accountAnswerOf(res.status, text, (action, payFrom, message) =>
-        new SandboxGrantMissingError(grantee, action as 'start' | 'stop' | 'reset' | 'create', message, payFrom));
-      if (mapped && res.status < 500) throw mapped;
-      const err = httpRefusal(path, res.status, text);
-      if (res.status < 500) throw err; // 4xx — client/business error, retry won't help
-      lastErr = mapped ?? err; // 5xx — server transient, retry
+      const refusal = await this.refusalOf(path, res, 'create');
+      if (res.status < 500) throw refusal; // 4xx — client/business error, retry won't help
+      lastErr = refusal; // 5xx — server transient, retry
     }
     throw lastErr;
+  }
+
+  /** The error of a signed request the attestor answered with a refusal. A
+   *  4xx also drops the /config this client keeps: the envelope named the
+   *  seller from there, and the next one is signed for whom it names then. */
+  private async refusalOf(path: string, res: Response, op: SandboxGrantMissingError['action']): Promise<Error> {
+    const text = await res.text().catch(() => '');
+    const grantee = (await this.attestorConfig()).sandbox_grantee ?? '';
+    if (res.status < 500) this.cfgPromise = undefined;
+    const typed = accountAnswerOf(res.status, text, (action, payFrom, message) =>
+      new SandboxGrantMissingError(grantee, (action ?? op) as SandboxGrantMissingError['action'], message, payFrom));
+    if (typed) return typed;
+    if (res.status === 409 && sandboxGrantMissingRefusal(text)) return new SandboxGrantMissingError(grantee, op, text);
+    return httpRefusal(path, res.status, text);
   }
 }
