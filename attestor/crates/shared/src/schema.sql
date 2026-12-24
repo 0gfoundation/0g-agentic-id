@@ -171,6 +171,12 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS expires_at      TIMESTAMPTZ;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS heartbeat_at    TIMESTAMPTZ;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS reap_cause      TEXT;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS reap_settled_at TIMESTAMPTZ;
+-- The claim of a lane walks the pending jobs oldest-first and, for each,
+-- asks whether an older job of the same agent is still open; that probe is
+-- per-seal, so it reads the open jobs of one agent and not the whole queue.
+CREATE INDEX IF NOT EXISTS idx_jobs_open_agents
+    ON jobs (seal_id, created_at)
+    WHERE status = 'pending' OR status = 'running';
 
 CREATE TABLE IF NOT EXISTS indexer_checkpoints (
     name       TEXT PRIMARY KEY,

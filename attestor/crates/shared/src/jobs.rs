@@ -23,6 +23,47 @@ use std::sync::Arc;
 /// judges expiry on its own clock.
 const EXPIRY_MARGIN_SECS: i64 = 30;
 
+const CLAIM_SQL: &str = r#"
+                WITH next AS (
+                    SELECT j.id, j.payload FROM jobs j
+                     WHERE j.status = 'pending'
+                       AND CASE WHEN $3::text = 'stops'
+                                THEN j.kind = 'sandbox_stop'
+                                ELSE j.kind IS NULL OR j.kind <> 'sandbox_stop'
+                           END
+                       AND (j.expires_at IS NULL
+                            OR j.expires_at > now() + ($2::bigint * interval '1 second'))
+                       AND NOT EXISTS (
+                           SELECT 1 FROM jobs o
+                            WHERE o.seal_id IS NOT NULL
+                              AND o.seal_id = j.seal_id
+                              AND (o.created_at, o.id) < (j.created_at, j.id)
+                              AND (
+                                  (o.status = 'pending'
+                                   AND (o.expires_at IS NULL
+                                        OR o.expires_at > now()
+                                            + ($2::bigint * interval '1 second')))
+                                  OR (o.status = 'running'
+                                      AND COALESCE(o.heartbeat_at, o.picked_at, o.created_at)
+                                          > now()
+                                            - interval '60 seconds')
+                              )
+                       )
+                     ORDER BY j.created_at
+                     LIMIT 1
+                     FOR UPDATE SKIP LOCKED
+                )
+                UPDATE jobs
+                   SET status       = 'running',
+                       picked_by    = $1,
+                       picked_at    = now(),
+                       heartbeat_at = now(),
+                       payload      = NULL
+                  FROM next
+                 WHERE jobs.id = next.id
+                RETURNING jobs.id, next.payload
+                "#;
+
 pub struct PostgresJobQueue {
     pool: PgPool,
 }
@@ -43,6 +84,7 @@ impl JobQueue for PostgresJobQueue {
                     .ok_or_else(|| anyhow::anyhow!("job expiry out of range: {t}"))
             })
             .transpose()?;
+        let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             r#"INSERT INTO jobs (payload, kind, seal_id, expires_at)
                VALUES ($1, $2, $3, $4) RETURNING id"#,
@@ -51,46 +93,46 @@ impl JobQueue for PostgresJobQueue {
         .bind(payload.kind())
         .bind(payload.seal_id().as_slice())
         .bind(expires_at)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
-        Ok(row.try_get("id")?)
+        let id: JobId = row.try_get("id")?;
+        if payload.kind() == "sandbox_stop" {
+            sqlx::query(
+                r#"UPDATE jobs
+                   SET status='failed', error='superseded by a later stop',
+                       payload=NULL, completed_at=now()
+                 WHERE seal_id=$1 AND status='pending'
+                   AND kind IN ('sandbox_start', 'sandbox_recreate')"#,
+            )
+            .bind(payload.seal_id().as_slice())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(id)
     }
 
     async fn claim_next(
         &self,
         worker_id: &str,
-        _lane: crate::traits::Lane,
+        lane: crate::traits::Lane,
     ) -> anyhow::Result<Option<(JobId, JobPayload)>> {
+        let lane = match lane {
+            crate::traits::Lane::Stops => "stops",
+            crate::traits::Lane::Others => "others",
+        };
         loop {
-            // Atomically grab the oldest runnable pending job, mark it
+            // Atomically grab the oldest runnable job of the lane, mark it
             // running and clear its payload; `next.payload` is the value
-            // read before the update.
-            let row = sqlx::query(
-                r#"
-                WITH next AS (
-                    SELECT id, payload FROM jobs
-                     WHERE status = 'pending'
-                       AND (expires_at IS NULL
-                            OR expires_at > now() + ($2::bigint * interval '1 second'))
-                     ORDER BY created_at
-                     LIMIT 1
-                     FOR UPDATE SKIP LOCKED
-                )
-                UPDATE jobs
-                   SET status       = 'running',
-                       picked_by    = $1,
-                       picked_at    = now(),
-                       heartbeat_at = now(),
-                       payload      = NULL
-                  FROM next
-                 WHERE jobs.id = next.id
-                RETURNING jobs.id, next.payload
-                "#,
-            )
-            .bind(worker_id)
-            .bind(EXPIRY_MARGIN_SECS)
-            .fetch_optional(&self.pool)
-            .await?;
+            // read before the update. A job is skipped whose older job of
+            // the same agent is still waiting and runnable, or running
+            // with a sign of life in the last minute.
+            let row = sqlx::query(CLAIM_SQL)
+                .bind(worker_id)
+                .bind(EXPIRY_MARGIN_SECS)
+                .bind(lane)
+                .fetch_optional(&self.pool)
+                .await?;
 
             let Some(row) = row else {
                 return Ok(None);
@@ -247,7 +289,10 @@ mod tests {
     async fn queue() -> (Arc<PostgresJobQueue>, PgPool) {
         let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated test DB URL");
         let pool = crate::repo::connect(&url).await.unwrap();
-        sqlx::query("DELETE FROM jobs").execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM jobs")
+            .execute(&pool)
+            .await
+            .unwrap();
         (PostgresJobQueue::new(pool.clone()), pool)
     }
 
@@ -298,23 +343,14 @@ mod tests {
     }
 
     async fn age(pool: &PgPool, id: JobId, seconds: i64) {
-        sqlx::query("UPDATE jobs SET created_at = now() - ($1::bigint * interval '1 second') WHERE id=$2")
-            .bind(seconds)
-            .bind(id)
-            .execute(pool)
-            .await
-            .unwrap();
-    }
-
-    async fn status(pool: &PgPool, id: JobId) -> (String, Option<serde_json::Value>, Option<String>) {
-        let r = sqlx::query(
-            "SELECT status, payload, error FROM jobs WHERE id=$1",
+        sqlx::query(
+            "UPDATE jobs SET created_at = now() - ($1::bigint * interval '1 second') WHERE id=$2",
         )
+        .bind(seconds)
         .bind(id)
-        .fetch_one(pool)
+        .execute(pool)
         .await
         .unwrap();
-        (r.get("status"), r.get("payload"), r.get("error"))
     }
 
 
@@ -355,7 +391,7 @@ mod tests {
         // An undecodable payload ahead of it is failed, never run, and the
         // claim moves on to the next job.
         let junk: JobId = sqlx::query_scalar(
-            "INSERT INTO jobs (payload, created_at) VALUES ($1, now() - interval '1 hour') RETURNING id",
+            "INSERT INTO jobs (payload, kind, created_at) VALUES ($1, 'sandbox_stop', now() - interval '1 hour') RETURNING id",
         )
         .bind(serde_json::json!({"v": 1, "ct": "AAAA"}))
         .fetch_one(&pool)
@@ -369,7 +405,11 @@ mod tests {
             .await
             .unwrap();
 
-        let (claimed, payload) = queue.claim_next("worker-test", Lane::Stops).await.unwrap().unwrap();
+        let (claimed, payload) = queue
+            .claim_next("worker-test", Lane::Stops)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(claimed, job);
         assert_eq!(payload.kind(), "sandbox_stop");
         let (status, payload, _) = row(&pool, job).await;
@@ -459,7 +499,12 @@ mod tests {
         // not requeued.
         let live = queue.submit(stop(seal, now + 180)).await.unwrap();
         assert_eq!(
-            queue.claim_next("worker-test", Lane::Stops).await.unwrap().unwrap().0,
+            queue
+                .claim_next("worker-test", Lane::Stops)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
             live
         );
         sqlx::query("UPDATE jobs SET heartbeat_at = now() - interval '10 minutes' WHERE id=$1")
@@ -471,7 +516,11 @@ mod tests {
         assert!(queue.reap(300).await.unwrap().iter().all(|r| r.id != live));
         assert_eq!(row(&pool, live).await.0, "running");
         queue.complete(live).await.unwrap();
-        assert!(queue.claim_next("worker-test", Lane::Stops).await.unwrap().is_none());
+        assert!(queue
+            .claim_next("worker-test", Lane::Stops)
+            .await
+            .unwrap()
+            .is_none());
 
         sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
             .bind(vec![job, junk, expired, live])
@@ -532,8 +581,16 @@ mod tests {
         ]
         .to_vec();
         assert_eq!(others, vec![teardown, start, recreate]);
-        assert!(queue.claim_next("worker-test", Lane::Stops).await.unwrap().is_none());
-        assert!(queue.claim_next("worker-test", Lane::Others).await.unwrap().is_none());
+        assert!(queue
+            .claim_next("worker-test", Lane::Stops)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(queue
+            .claim_next("worker-test", Lane::Others)
+            .await
+            .unwrap()
+            .is_none());
 
         sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
             .bind(vec![teardown, stop, start, recreate])
@@ -595,13 +652,14 @@ mod tests {
         let resume = queue.submit(recreate(a, now + 180)).await.unwrap();
         age(&pool, start_a, 30).await;
         age(&pool, resume, 20).await;
-        let deploy = queue.submit(JobPayload::ResumeDeploy {
-            seal_id: a,
-            artifacts: vec![],
-            sandbox_envelope: None,
-        })
-        .await
-        .unwrap();
+        let deploy = queue
+            .submit(JobPayload::ResumeDeploy {
+                seal_id: a,
+                artifacts: vec![],
+                sandbox_envelope: None,
+            })
+            .await
+            .unwrap();
         let teardown = queue
             .submit(JobPayload::SandboxTeardown {
                 seal_id: a,
@@ -636,13 +694,19 @@ mod tests {
             .await
             .unwrap();
         let stop_a = queue.submit(stop(a, now + 180)).await.unwrap();
-        for (i, id) in [deploy, teardown, clone, deploy_kind, stop_a].iter().enumerate() {
+        for (i, id) in [deploy, teardown, clone, deploy_kind, stop_a]
+            .iter()
+            .enumerate()
+        {
             age(&pool, *id, 10 - i as i64).await;
         }
 
         for voided in [start_a, resume] {
             let (state, payload, error) = row(&pool, voided).await;
-            assert_eq!(state, "failed", "a later stop keeps the older request from running");
+            assert_eq!(
+                state, "failed",
+                "a later stop keeps the older request from running"
+            );
             assert_eq!(payload, None, "the payload leaves with it");
             assert_eq!(error.as_deref(), Some("superseded by a later stop"));
             let cause: Option<String> =
@@ -656,6 +720,21 @@ mod tests {
         for kept in [deploy, teardown, clone, deploy_kind] {
             assert_eq!(row(&pool, kept).await.0, "pending");
         }
+        for _ in 0..4 {
+            let (id, _) = queue
+                .claim_next("worker-test", Lane::Others)
+                .await
+                .unwrap()
+                .unwrap();
+            queue.complete(id).await.unwrap();
+        }
+        let (id, _) = queue
+            .claim_next("worker-test", Lane::Stops)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(id, stop_a);
+        queue.complete(id).await.unwrap();
 
         // A start waits behind the stop of the same agent: the stop runs
         // first with a fresh heartbeat, then the start goes.
@@ -751,10 +830,27 @@ mod tests {
             stop_e
         );
 
-        let all: Vec<JobId> = [start_a, resume, deploy, teardown, clone, deploy_kind, stop_a, start_b]
-            .into_iter()
-            .chain([claimed_stop, start_c, claimed_c, start_d, claimed_d, spent_start, stop_e])
-            .collect();
+        let all: Vec<JobId> = [
+            start_a,
+            resume,
+            deploy,
+            teardown,
+            clone,
+            deploy_kind,
+            stop_a,
+            start_b,
+        ]
+        .into_iter()
+        .chain([
+            claimed_stop,
+            start_c,
+            claimed_c,
+            start_d,
+            claimed_d,
+            spent_start,
+            stop_e,
+        ])
+        .collect();
         sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
             .bind(all)
             .execute(&pool)
@@ -800,7 +896,12 @@ mod tests {
         );
 
         sqlx::query("DELETE FROM jobs WHERE seal_id = ANY($1)")
-            .bind(submitted.iter().map(|(seal, _, _)| seal.as_slice().to_vec()).collect::<Vec<_>>())
+            .bind(
+                submitted
+                    .iter()
+                    .map(|(seal, _, _)| seal.as_slice().to_vec())
+                    .collect::<Vec<_>>(),
+            )
             .execute(&pool)
             .await
             .unwrap();
@@ -825,11 +926,13 @@ mod tests {
         }
         for i in 0..200 {
             let id = queue.submit(stop(minty_seal(0), now + 180)).await.unwrap();
-            sqlx::query("UPDATE jobs SET status='done', completed_at=now(), payload=NULL WHERE id=$1")
-                .bind(id)
-                .execute(&pool)
-                .await
-                .unwrap();
+            sqlx::query(
+                "UPDATE jobs SET status='done', completed_at=now(), payload=NULL WHERE id=$1",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
             ids.push(id);
         }
 
@@ -841,6 +944,22 @@ mod tests {
             assert!(
                 took < std::time::Duration::from_millis(20),
                 "a claim took {took:?} over an open queue"
+            );
+            let lane = match lane {
+                Lane::Stops => "stops",
+                Lane::Others => "others",
+            };
+            let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN (COSTS OFF) {CLAIM_SQL}"))
+                .bind("worker-speed")
+                .bind(EXPIRY_MARGIN_SECS)
+                .bind(lane)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            let plan = plan.join("\n");
+            assert!(
+                plan.contains("idx_jobs_open_agents"),
+                "the claim must probe one agent's open jobs, not the queue: {plan}"
             );
         }
 

@@ -422,55 +422,122 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // polling loop
+    // Stops run beside every other job, eight at a time: a stop only ends a
+    // cost, while every other lane job can hold its agent behind provider
+    // calls that are not the stop's business. Every other lane runs one job
+    // at a time, as the worker always did.
+    let stop_lane = {
+        let ctx = ctx.clone();
+        let stop_queue = queue.clone();
+        let stop_worker = worker_id.clone();
+        let serve = serve_lane(
+            stop_queue,
+            stop_worker,
+            attestor_shared::Lane::Stops,
+            MAX_STOPS_AT_ONCE,
+            move |payload| {
+                let ctx = ctx.clone();
+                async move { jobs::run(&ctx, payload).await }
+            },
+        );
+        tokio::spawn(serve)
+    };
+    let others = serve_lane(
+        queue,
+        worker_id,
+        attestor_shared::Lane::Others,
+        1,
+        move |payload| {
+            let ctx = ctx.clone();
+            async move { jobs::run(&ctx, payload).await }
+        },
+    );
+    let _ = stop_lane;
+    others.await;
+    Ok(())
+}
+
+/// How many stops this worker runs at once: each ends a cost on its own, and
+/// a provider that hangs on eight of them must not hold up the ninth.
+const MAX_STOPS_AT_ONCE: usize = 8;
+
+async fn finish_claimed(
+    queue: &Arc<dyn attestor_shared::JobQueue>,
+    job_id: attestor_shared::JobId,
+    kind: &'static str,
+    seal_id: attestor_shared::SealId,
+    res: Option<anyhow::Result<()>>,
+) {
+    match res {
+        // Reaped while running (logged by run_heartbeating): the reaper
+        // owns the row.
+        None => {}
+        Some(Ok(())) => {
+            if let Err(e) = queue.complete(job_id).await {
+                tracing::error!(error = %e, %job_id, "failed to mark complete");
+            }
+            tracing::info!(%job_id, kind, ?seal_id, "job done");
+        }
+        Some(Err(e)) if jobs::is_unsettled(&e) => {
+            tracing::error!(error = ?e, %job_id, kind, ?seal_id, "job failed and its stages are still open; left to the reaper");
+        }
+        Some(Err(e)) if jobs::is_revoked_during_create(&e) => {
+            tracing::warn!(
+                %job_id,
+                kind,
+                ?seal_id,
+                "job stopped: the agent was stopped, reset or its grant changed while a sandbox was being created, so the new sandbox was discarded"
+            );
+            let _ = queue.fail(job_id, &e.to_string()).await;
+        }
+        Some(Err(e)) => {
+            tracing::error!(error = %e, %job_id, kind, ?seal_id, "job failed");
+            let _ = queue.fail(job_id, &e.to_string()).await;
+        }
+    }
+}
+
+/// Claim and run the jobs of one lane, up to `permits` at a time, each with
+/// its own heartbeat. Every claimed job ends with a `job done`, `job failed`
+/// or reaped line, so the worker log alone shows whether the queue is
+/// drained.
+async fn serve_lane<Run, Fut>(
+    queue: Arc<dyn attestor_shared::JobQueue>,
+    worker_id: String,
+    lane: attestor_shared::Lane,
+    permits: usize,
+    mut run: Run,
+) where
+    Run: Fn(attestor_shared::JobPayload) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    let free = Arc::new(tokio::sync::Semaphore::new(permits));
     loop {
-        match queue.claim_next(&worker_id, attestor_shared::Lane::Others).await {
+        let permit = free
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the lane's permits are never closed");
+        match queue.claim_next(&worker_id, lane).await {
             Ok(Some((job_id, payload))) => {
-                // Every claimed job ends with a `job done`, `job failed` or
-                // reaped line, so the worker log alone shows whether the
-                // queue is drained.
                 let kind = payload.kind();
                 let seal_id = payload.seal_id();
                 tracing::info!(%job_id, kind, ?seal_id, "claimed job");
-                let res = jobs::run_heartbeating(
-                    queue.clone(),
-                    job_id,
-                    JOB_HEARTBEAT,
-                    jobs::run(&ctx, payload),
-                )
-                .await;
-                match res {
-                    // Reaped while running (logged by run_heartbeating): the
-                    // reaper owns the row.
-                    None => {}
-                    Some(Ok(())) => {
-                        if let Err(e) = queue.complete(job_id).await {
-                            tracing::error!(error = %e, %job_id, "failed to mark complete");
-                        }
-                        tracing::info!(%job_id, kind, ?seal_id, "job done");
-                    }
-                    Some(Err(e)) if jobs::is_unsettled(&e) => {
-                        tracing::error!(error = ?e, %job_id, kind, ?seal_id, "job failed and its stages are still open; left to the reaper");
-                    }
-                    Some(Err(e)) if jobs::is_revoked_during_create(&e) => {
-                        tracing::warn!(
-                            %job_id,
-                            kind,
-                            ?seal_id,
-                            "job stopped: the agent was stopped, reset or its grant changed while a sandbox was being created, so the new sandbox was discarded"
-                        );
-                        let _ = queue.fail(job_id, &e.to_string()).await;
-                    }
-                    Some(Err(e)) => {
-                        tracing::error!(error = ?e, %job_id, kind, ?seal_id, "job failed");
-                        let _ = queue.fail(job_id, &e.to_string()).await;
-                    }
-                }
+                let queue = queue.clone();
+                let job = run(payload);
+                tokio::spawn(async move {
+                    let res =
+                        jobs::run_heartbeating(queue.clone(), job_id, JOB_HEARTBEAT, job).await;
+                    finish_claimed(&queue, job_id, kind, seal_id, res).await;
+                    drop(permit);
+                });
             }
             Ok(None) => {
+                drop(permit);
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             Err(e) => {
+                drop(permit);
                 tracing::warn!(error = %e, "claim error; retry in 2s");
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
@@ -630,5 +697,205 @@ mod tests {
             "0x00000000000000000000000000000000000000b7"
         );
         assert_eq!(env.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod lane_tests {
+    use attestor_shared::traits::{JobQueue, Lane};
+    use attestor_shared::types::{JobPayload, SandboxEnvelope};
+    use attestor_shared::{JobId, SealId};
+    use alloy::primitives::{Address, Bytes};
+    use async_trait::async_trait;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct LaneQueue {
+        pending: Mutex<VecDeque<(JobId, JobPayload)>>,
+        done: Mutex<Vec<JobId>>,
+    }
+
+    impl LaneQueue {
+        fn new(jobs: Vec<JobPayload>) -> Arc<Self> {
+            Arc::new(Self {
+                pending: Mutex::new(jobs.into_iter().map(|p| (JobId::new_v4(), p)).collect()),
+                done: Mutex::new(Vec::new()),
+            })
+        }
+
+        async fn done_within_a_second(&self, until: impl Fn(&[JobId]) -> bool) -> bool {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while !until(&self.done.lock().unwrap()) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+    }
+
+    #[async_trait]
+    impl JobQueue for LaneQueue {
+        async fn submit(&self, payload: JobPayload) -> anyhow::Result<JobId> {
+            let id = JobId::new_v4();
+            self.pending.lock().unwrap().push_back((id, payload));
+            Ok(id)
+        }
+
+        async fn claim_next(
+            &self,
+            _worker_id: &str,
+            lane: Lane,
+        ) -> anyhow::Result<Option<(JobId, JobPayload)>> {
+            let mut pending = self.pending.lock().unwrap();
+            let wanted = |kind: &str| match lane {
+                Lane::Stops => kind == "sandbox_stop",
+                Lane::Others => kind != "sandbox_stop",
+            };
+            let at = pending
+                .iter()
+                .position(|(_, payload)| wanted(payload.kind()));
+            Ok(at.map(|at| pending.remove(at).unwrap()))
+        }
+
+        async fn complete(&self, job_id: JobId) -> anyhow::Result<()> {
+            self.done.lock().unwrap().push(job_id);
+            Ok(())
+        }
+
+        async fn fail(&self, _job_id: JobId, _error: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn sweep_expired(&self, _older_than_secs: i64) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+
+        async fn heartbeat(&self, _job_id: JobId) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        async fn reap(
+            &self,
+            _abandoned_after_secs: i64,
+        ) -> anyhow::Result<Vec<attestor_shared::ReapedJob>> {
+            Ok(Vec::new())
+        }
+
+        async fn mark_reap_settled(&self, _job_id: JobId) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn stop(seal: [u8; 32]) -> JobPayload {
+        JobPayload::SandboxStop {
+            seal_id: SealId::from(seal),
+            sandbox_envelope: SandboxEnvelope {
+                wallet_address: Address::ZERO,
+                signed_message_b64: String::new(),
+                wallet_signature: Bytes::new(),
+            },
+            delegation: None,
+        }
+    }
+
+    fn create(seal: [u8; 32]) -> JobPayload {
+        JobPayload::SandboxRecreate {
+            seal_id: SealId::from(seal),
+            sandbox_envelope: SandboxEnvelope {
+                wallet_address: Address::ZERO,
+                signed_message_b64: String::new(),
+                wallet_signature: Bytes::new(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hanging_create_does_not_hold_up_another_agents_stop() {
+        let queue = LaneQueue::new(vec![create([1; 32]), stop([2; 32])]);
+        let others = tokio::spawn(super::serve_lane(
+            queue.clone(),
+            "worker-others-test".into(),
+            Lane::Others,
+            1,
+            |_payload| async { std::future::pending::<anyhow::Result<()>>().await },
+        ));
+        let stops = tokio::spawn(super::serve_lane(
+            queue.clone(),
+            "worker-stops-test".into(),
+            Lane::Stops,
+            8,
+            |_payload| async { Ok(()) },
+        ));
+        let stop_done = queue.done_within_a_second(|done| !done.is_empty()).await;
+        stops.abort();
+        others.abort();
+        assert!(
+            stop_done,
+            "the stop did not finish within a second behind a hanging create"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_ninth_hanging_stop_starts_when_one_ends() {
+        let queue = LaneQueue::new(Vec::new());
+        let gates = Arc::new(tokio::sync::Mutex::new(
+            Vec::<tokio::sync::oneshot::Sender<bool>>::new(),
+        ));
+        for i in 0..9u8 {
+            queue.submit(stop([i; 32])).await.unwrap();
+        }
+        let started = Arc::new(AtomicUsize::new(0));
+        let stops = tokio::spawn(super::serve_lane(
+            queue.clone(),
+            "worker-stops-test".into(),
+            Lane::Stops,
+            8,
+            {
+                let started = started.clone();
+                let gates = gates.clone();
+                move |_payload| {
+                    let started = started.clone();
+                    let gates = gates.clone();
+                    async move {
+                        started.fetch_add(1, Ordering::SeqCst);
+                        let (release, answered) = tokio::sync::oneshot::channel::<bool>();
+                        gates.lock().await.push(release);
+                        answered.await.map_err(anyhow::Error::from)?;
+                        Ok(())
+                    }
+                }
+            },
+        ));
+
+        let eight_at_once = tokio::time::timeout(Duration::from_secs(1), async {
+            while started.load(Ordering::SeqCst) < 8 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(eight_at_once, "eight stops must run at once");
+        assert_eq!(started.load(Ordering::SeqCst), 8);
+
+        gates.lock().await.pop().unwrap().send(true).unwrap();
+        let ninth_taken = tokio::time::timeout(Duration::from_secs(1), async {
+            while started.load(Ordering::SeqCst) != 9 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .is_ok();
+        stops.abort();
+        assert!(
+            ninth_taken,
+            "the ninth stop must start when one of the eight ends"
+        );
+        assert!(
+            queue.done_within_a_second(|done| !done.is_empty()).await,
+            "the released stop must be marked done"
+        );
     }
 }
