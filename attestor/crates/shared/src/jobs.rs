@@ -320,6 +320,8 @@ mod tests {
     use alloy::primitives::{Address, Bytes};
     use base64::Engine as _;
 
+    mod last_word;
+
     async fn queue() -> (Arc<PostgresJobQueue>, PgPool) {
         let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated test DB URL");
         let pool = crate::repo::connect(&url).await.unwrap();
