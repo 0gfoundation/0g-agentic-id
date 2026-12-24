@@ -3823,10 +3823,7 @@ impl JobQueue for InMemoryJobQueue {
                         earlier,
                         JobPayload::SandboxStart { .. }
                             | JobPayload::SandboxRecreate { .. }
-                            | JobPayload::ResumeDeploy {
-                                sandbox_envelope: Some(_),
-                                ..
-                            }
+                            | JobPayload::ResumeDeploy { .. }
                     )
             });
         }
@@ -4022,7 +4019,7 @@ mod job_queue_tests {
             .collect();
         assert_eq!(
             left,
-            vec!["resume_deploy", "resume_deploy", "sandbox_stop"],
+            vec!["resume_deploy", "sandbox_stop"],
             "the stop voids the waiting start, reset and retry of its agent"
         );
     }

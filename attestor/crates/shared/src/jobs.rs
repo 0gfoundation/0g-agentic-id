@@ -99,18 +99,13 @@ impl JobQueue for PostgresJobQueue {
         let id: JobId = row.try_get("id")?;
         if payload.kind() == "sandbox_stop" {
             // Only what was asked for before it: a start that arrived while
-            // this transaction was open is later than the stop. A retry is a
-            // resume_deploy that carries an owner envelope: it buys a
-            // sandbox. A resume without one only deploys, still pending as
-            // before.
+            // this transaction was open is later than the stop.
             sqlx::query(
                 r#"UPDATE jobs
                    SET status='failed', error='superseded by a later stop',
                        payload=NULL, completed_at=now()
                  WHERE seal_id=$1 AND status='pending'
-                   AND (kind IN ('sandbox_start', 'sandbox_recreate')
-                        OR (kind = 'resume_deploy'
-                            AND payload ? 'sandbox_envelope'))
+                   AND kind IN ('sandbox_start', 'sandbox_recreate', 'resume_deploy')
                    AND created_at <= $2"#,
             )
             .bind(payload.seal_id().as_slice())
@@ -686,8 +681,8 @@ mod tests {
         let (queue, pool) = queue().await;
         let now = chrono::Utc::now().timestamp();
 
-        // A stop voids the waiting start and recreate of the same agent, and
-        // touches no other kind.
+        // A stop voids the waiting start, reset and retry of the same
+        // agent, and touches no other kind.
         let a = minty_seal(21);
         let start_a = queue.submit(start(a, now + 180)).await.unwrap();
         let resume = queue.submit(recreate(a, now + 180)).await.unwrap();
@@ -742,7 +737,7 @@ mod tests {
             age(&pool, *id, 10 - i as i64).await;
         }
 
-        for voided in [start_a, resume] {
+        for voided in [start_a, resume, deploy] {
             let (state, payload, error) = row(&pool, voided).await;
             assert_eq!(
                 state, "failed",
@@ -758,10 +753,10 @@ mod tests {
                     .unwrap();
             assert_eq!(cause, None);
         }
-        for kept in [deploy, teardown, clone, deploy_kind] {
+        for kept in [teardown, clone, deploy_kind] {
             assert_eq!(row(&pool, kept).await.0, "pending");
         }
-        for _ in 0..4 {
+        for _ in 0..3 {
             let (id, _) = queue
                 .claim_next("worker-test", Lane::Others)
                 .await
