@@ -186,11 +186,38 @@ test('an address from an agent stands in a line to paste only when no shell read
 test('the lines offered for a request hold nothing of the agent that a shell could read', () => {
   const ask = (more) => ({ auth_req_id: '0x1234567890', facts: {}, reason: '', status: 'pending', expires_at: 0, ...more });
   const login = (url, facts = {}) => ask({ op: 'login', name: 'linear', params: { url }, facts });
-  const answers = (requests) => renderPending(requests).filter((l) => l.includes('answer:')).map((l) => l.replace(/^ *answer: 0g-agentdna cred \S+ /, '').replace(/ +\(or deny\)$/, ''));
+  const answers = (requests, stored = new Map()) => renderPending(requests, stored).filter((l) => l.includes('answer:')).map((l) => l.replace(/^ *answer: 0g-agentdna cred \S+ /, '').replace(/ +\(or deny\)$/, ''));
   assert.deepEqual(answers([
     login('https://mcp.linear.app/mcp'), login('https://m.example/$(id)'), login('https://mcp.linear.app/mcp', { source: 'sealed' }),
     ask({ op: 'add', name: 'x', params: { preset: '$(id)' } }), ask({ op: 'add', name: 'y', params: { preset: 'github' } }),
   ]), ['connect linear "https://mcp.linear.app/mcp"', 'connect linear <mcp-url>', 'connect linear', 'set x …', 'set y preset=github']);
+});
+
+test('a line offers the address of the agent only for a name nothing is stored under: connecting replaces what is there', async () => {
+  const url = 'https://mcp.linear.app/mcp';
+  const request = { auth_req_id: '0x1234567890', op: 'login', name: 'linear', params: { url }, facts: {}, reason: '', status: 'pending', expires_at: 0 };
+  const said = (stored) => { const lines = renderPending([request], stored); return [lines.at(-1).replace(/^ *answer: 0g-agentdna cred \S+ /, '').replace(/ +\(or deny\)$/, ''), lines.at(-2).trim()]; };
+  assert.deepEqual([new Map(), new Map([['linear', url]]), new Map([['linear', 'https://MCP.linear.app/mcp']]), undefined].map((stored) => said(stored)[0]), [`connect linear "${url}"`, 'connect linear', 'connect linear', 'connect linear <mcp-url>']);
+  assert.deepEqual(said(new Map([['linear', 'https://mine.example/mcp']])), ['connect linear <mcp-url>', 'linear is connected to https://mine.example/mcp; connecting it to another address replaces that']);
+  assert.deepEqual(said(new Map([['linear', '']])), ['connect linear <mcp-url>', 'linear is a credential already, not a connection; the request does not change it']);
+
+  const entry = { name: 'linear', hosts: ['mine.example'], positions: [], mcp: { url: 'https://mine.example/mcp' } };
+  const run = async (args, { get, pending = [request] }) => {
+    const out = [], reads = [];
+    const ag = { credentials: { pending: async () => pending, agentUrl: async () => 'https://agent.example', get: async () => { reads.push(1); return get(); } } };
+    await credOp(ag, SEAL_ID, args, { json: false, out: (l) => out.push(l), secret: async () => '' }).catch((e) => out.push(e.remedy));
+    return [out.join('\n'), reads.length];
+  };
+  const holds = async () => ({ version: 1, definitions: [entry] });
+  for (const args of [['pending'], ['approve', '0x12345678']]) {
+    const [text, reads] = await run(args, { get: holds });
+    assert.match(text, /connect linear <mcp-url>/);
+    assert.equal(text.includes(`connect linear "${url}"`), false);
+    assert.equal(reads, 1);
+    assert.match((await run(args, { get: async () => { throw new Error('HTTP 503'); } }))[0], /connect linear <mcp-url>/);
+    assert.match((await run(args, { get: async () => ({ version: 0, definitions: [] }) }))[0], /connect linear "https:\/\/mcp\.linear\.app\/mcp"/);
+  }
+  assert.equal((await run(['pending'], { get: holds, pending: [{ ...request, facts: { source: 'sealed' } }] }))[1], 0);
 });
 
 test('a connection is one however its address is written, and keeps its client and scopes', async () => {

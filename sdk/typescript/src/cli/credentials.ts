@@ -778,7 +778,7 @@ function derivedName(entry: string, t: TokenRequestTemplate['take'][number]): st
 }
 
 /** Pending requests, the agent's own words kept apart from what sealed knows. */
-export function renderPending(list: PendingCredentialRequest[]): string[] {
+export function renderPending(list: PendingCredentialRequest[], stored?: StoredAddresses): string[] {
   const open = list.filter((p) => p.status === 'pending');
   if (!open.length) return ['nothing waiting'];
   const lines: string[] = [];
@@ -786,7 +786,11 @@ export function renderPending(list: PendingCredentialRequest[]): string[] {
     lines.push(`${printable(p.auth_req_id.slice(0, 10))}  ${printable(p.op)} ${printable(p.name)}   (the request lapses ${dateText(p.expires_at)})`);
     lines.push(...factLines(p));
     if (p.reason) lines.push(`  the agent says: ${printable(JSON.stringify(p.reason))}`);
-    lines.push(`  answer: ${answerHint(p)}`);
+    if (isElsewhere(p, stored)) {
+      const now = stored!.get(p.name);
+      lines.push(now ? `  ${p.name} is connected to ${printable(now)}; connecting it to another address replaces that` : `  ${p.name} is a credential already, not a connection; the request does not change it`);
+    }
+    lines.push(`  answer: ${answerHint(p, stored)}`);
   }
   return lines;
 }
@@ -843,14 +847,34 @@ function hrefOf(raw: unknown): string | undefined {
 /** Whether two addresses are one, however they are written (a missing slash, a capital in the host). */
 export const isSameUrl = (a: unknown, b: unknown): boolean => a === b || (hrefOf(a) !== undefined && hrefOf(a) === hrefOf(b));
 
-/** The line that answers a login request. A login sealed asks to renew is connected as the owner defined it: by its name alone. */
-function connectHint(p: PendingCredentialRequest): string {
-  return `connect ${p.name}${p.facts?.source === 'sealed' ? '' : ` ${urlWord(p.params?.url)}`}`;
+/** What the set holds under each name: the address of a connection, or '' for another kind of credential. */
+export type StoredAddresses = ReadonlyMap<string, string>;
+
+const isRenewal = (p: PendingCredentialRequest): boolean => p.facts?.source === 'sealed';
+
+const isElsewhere = (p: PendingCredentialRequest, stored?: StoredAddresses): boolean =>
+  p.op === 'login' && !isRenewal(p) && stored?.get(p.name) !== undefined && !isSameUrl(stored.get(p.name), p.params?.url);
+
+/** Read only when a request names an address: undefined when the set could not be read. */
+async function storedAddresses(cred: AgenticID['credentials'], sealId: Hash, list: PendingCredentialRequest[]): Promise<StoredAddresses | undefined> {
+  if (!list.some((p) => p.op === 'login' && !isRenewal(p))) return undefined;
+  return cred.get(sealId).then(({ definitions }) => new Map(definitions.map((d) => [d.name, d.mcp?.url ?? ''])), () => undefined);
 }
 
-function answerHint(p: PendingCredentialRequest): string {
+/**
+ * The line that answers a login request. A login sealed asks to renew, and one
+ * the agent asks for at the address it is connected to, is connected as the
+ * owner defined it: by its name alone. The agent's address is offered only
+ * when nothing is stored under that name, because connecting replaces it.
+ */
+function connectHint(p: PendingCredentialRequest, stored?: StoredAddresses): string {
+  if (isRenewal(p) || (stored?.has(p.name) && !isElsewhere(p, stored))) return `connect ${p.name}`;
+  return `connect ${p.name} ${stored === undefined || stored.has(p.name) ? '<mcp-url>' : urlWord(p.params?.url)}`;
+}
+
+function answerHint(p: PendingCredentialRequest, stored?: StoredAddresses): string {
   const preset = p.params?.preset;
-  if (p.op === 'login') return `${agentCmd('cred', connectHint(p))}   (or deny)`;
+  if (p.op === 'login') return `${agentCmd('cred', connectHint(p, stored))}   (or deny)`;
   // A web login the agent asks for is added by approving it (the agent then saves its own login into it).
   if (p.op === 'add' && p.params?.site) return `${agentCmd('cred', `approve ${printable(p.auth_req_id.slice(0, 10))}`)}   (or deny)`;
   if (p.op === 'add') return `${agentCmd('cred', `set ${p.name}${Object.keys(CRED_PRESETS).includes(preset ?? '') ? ` preset=${preset}` : ' …'}`)}   (or deny)`;
@@ -1333,7 +1357,7 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
     case 'pending': {
       const list = await cred.pending(sealId, at);
       if (io.json) return emitOk({ sealId, pending: list.filter((p) => p.status === 'pending') });
-      for (const l of renderPending(list)) io.out(l);
+      for (const l of renderPending(list, await storedAddresses(cred, sealId, list))) io.out(l);
       return;
     }
     case 'approve':
@@ -1354,7 +1378,7 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       if (sub === 'approve' && item.op !== 'reveal') {
         // Adding a credential or connecting is done, not approved.
         throw new CliError('BAD_FLAG', `a request to ${item.op} ${item.name} is answered by doing it`, {
-          remedy: item.op === 'login' ? `cred <agent> ${connectHint(item)}` : `cred <agent> set ${item.name} …`,
+          remedy: item.op === 'login' ? `cred <agent> ${connectHint(item, await storedAddresses(cred, sealId, [item]))}` : `cred <agent> set ${item.name} …`,
         });
       }
       if (sub === 'approve') await cred.approveOnce(sealId, item.auth_req_id, { agentUrl: base });
