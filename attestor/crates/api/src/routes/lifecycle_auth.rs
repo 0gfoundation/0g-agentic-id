@@ -406,6 +406,7 @@ pub(super) async fn authorize_runtime_lifecycle(
         record_owner_since,
         presented.as_ref(),
         true,
+        false,
     )
     .await
     .map_err(runtime_authorization_error)

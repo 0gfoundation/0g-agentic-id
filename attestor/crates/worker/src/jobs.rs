@@ -95,6 +95,7 @@ async fn authorize_lifecycle_job(
         alloy::primitives::Address,
         alloy::primitives::B256,
     )>,
+    for_the_rows_sandbox: bool,
 ) -> anyhow::Result<(RuntimePrincipal, Option<PresentedDelegation>)> {
     let d = ctx
         .deployments
@@ -129,6 +130,7 @@ async fn authorize_lifecycle_job(
         0,
         None,
         false,
+        for_the_rows_sandbox,
     )
     .await;
     let (principal, presented) = match grant_attempt {
@@ -162,6 +164,7 @@ async fn authorize_lifecycle_job(
                         .await?,
                         Some(&presented),
                         false,
+                        for_the_rows_sandbox,
                     )
                     .await
                     {
@@ -192,7 +195,7 @@ async fn authorize_job(
     envelope: &SandboxEnvelope,
     permission: LifecyclePermission,
 ) -> anyhow::Result<RuntimePrincipal> {
-    let (principal, _) = authorize_lifecycle_job(ctx, seal, envelope, permission, None).await?;
+    let (principal, _) = authorize_lifecycle_job(ctx, seal, envelope, permission, None, false).await?;
     Ok(principal)
 }
 
@@ -1328,6 +1331,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 &sandbox_envelope,
                 LifecyclePermission::Resume,
                 delegation,
+                false,
             )
             .await?;
             let deployment = ctx.deployments.get(seal_id).await?;
@@ -1597,17 +1601,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             sandbox_envelope,
             delegation,
         } => {
-            let (principal, presented) = authorize_lifecycle_job(
-                ctx,
-                seal_id,
-                &sandbox_envelope,
-                LifecyclePermission::Stop,
-                delegation,
-            )
-            .await?;
             let deployment = ctx.deployments.get(seal_id).await?;
-            // A stop at the broker always counts, so the account way sends it
-            // at once: no look at the state before it, only after a refusal.
             let placement = match deployment
                 .as_ref()
                 .and_then(|d| d.sandbox_id.as_deref())
@@ -1616,6 +1610,22 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 None => None,
                 Some(sb) => ctx.placements.get(sb).await?,
             };
+            let rows_sandbox = deployment
+                .as_ref()
+                .and_then(|d| d.sandbox_id.as_deref())
+                .filter(|sb| !sb.is_empty());
+            let for_the_rows_sandbox = placement.is_some()
+                && rows_sandbox.is_some()
+                && !envelope_names_sandbox(&sandbox_envelope, rows_sandbox);
+            let (principal, presented) = authorize_lifecycle_job(
+                ctx,
+                seal_id,
+                &sandbox_envelope,
+                LifecyclePermission::Stop,
+                delegation,
+                for_the_rows_sandbox,
+            )
+            .await?;
             if placement.is_none() {
                 if let Some(d) = &deployment {
                     let view = provider_view(ctx, seal_id, d.sandbox_id.as_deref()).await;
@@ -1637,14 +1647,16 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             // The provider stops the sandbox the envelope names; the stage
             // written below is the deployment's. Same check as /stop, repeated
             // because the row can change while the job waits.
-            refuse_other_sandbox(
-                ctx,
-                seal_id,
-                "stop",
-                &sandbox_envelope,
-                deployment.as_ref().and_then(|d| d.sandbox_id.as_deref()),
-            )
-            .await?;
+            if !for_the_rows_sandbox {
+                refuse_other_sandbox(
+                    ctx,
+                    seal_id,
+                    "stop",
+                    &sandbox_envelope,
+                    deployment.as_ref().and_then(|d| d.sandbox_id.as_deref()),
+                )
+                .await?;
+            }
             let sandbox_id = deployment.as_ref().and_then(|d| d.sandbox_id.clone());
             // A stop can finish a disabled or pre-ticket boot too. Capture
             // its actual row revision so the completion cannot affect a newer
@@ -1749,13 +1761,19 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                     Err(_) => {}
                 }
             }
-            let stopped = match &presented {
-                Some(_) => {
-                    ctx.sandbox
-                        .stop_as_app(seal_id, sandbox_id.as_deref().unwrap_or_default())
-                        .await
+            let stopped = if for_the_rows_sandbox {
+                ctx.ways
+                    .stop_the_row_sandbox(seal_id, rows_sandbox.unwrap_or_default(), &sandbox_envelope)
+                    .await
+            } else {
+                match &presented {
+                    Some(_) => {
+                        ctx.sandbox
+                            .stop_as_app(seal_id, sandbox_id.as_deref().unwrap_or_default())
+                            .await
+                    }
+                    None => ctx.sandbox.stop(seal_id, &sandbox_envelope).await,
                 }
-                None => ctx.sandbox.stop(seal_id, &sandbox_envelope).await,
             };
             if let Err(e) = stopped {
                 let reason = e.to_string();
