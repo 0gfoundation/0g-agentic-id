@@ -855,8 +855,39 @@ async fn a_stop_behind_a_reset_tells_no_raw_error_of_the_broker() {
         .await
         .unwrap_err();
     let row = w.deployments.get(AGENT).await.unwrap().unwrap();
-    let told = row.last_provision_error.expect("told");
-    assert!(!told.contains("sandbox broker stop: no answer"), "{told}");
+    assert_eq!(
+        row.last_provision_error.as_deref(),
+        Some("stop refused: the sandbox broker is not available right now; try again")
+    );
+}
+
+/// The identity is still known when the broker goes away: the stop itself
+/// gets no connection.
+#[tokio::test]
+async fn a_stop_while_the_broker_cannot_be_had_says_so() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    let broker = w.broker.clone();
+    w.broker
+        .meanwhile
+        .lock()
+        .unwrap()
+        .replace(Box::new(move |call| {
+            if matches!(call, BrokerCall::Stop(_)) {
+                broker.down.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }));
+    crate::jobs::run(&w.ctx, w.stop_job("sb-old", "stop-silent"))
+        .await
+        .unwrap_err();
+    let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(d.sandbox_id.as_deref(), Some("sb-old"));
+    assert!(matches!(d.container_stage, StageStatus::Confirmed { .. }));
+    assert_eq!(
+        d.last_provision_error.as_deref(),
+        Some("stop refused: the sandbox broker is not available right now; try again")
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -844,7 +844,7 @@ fn fits(
         })
 }
 
-const BROKER_UNAVAILABLE: &str = "the sandbox broker is not available right now; try again";
+pub const BROKER_UNAVAILABLE: &str = "the sandbox broker is not available right now; try again";
 const SILENT_PROVIDER_SECS: i64 = 60;
 const PROVIDER_SILENT: &str = "the sandbox's provider did not answer a moment ago";
 /// The one sentence of a request that arrived twice, on the wire and in the

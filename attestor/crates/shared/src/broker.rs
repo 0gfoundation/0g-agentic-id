@@ -295,6 +295,23 @@ pub(crate) fn never_left(error: anyhow::Error) -> anyhow::Error {
     error.context(NeverLeft(words))
 }
 
+/// On an error of a call, or of a look at the list: the broker itself cannot
+/// be had now. It reads as the error it stands for, which can still be asked
+/// for by its type.
+#[derive(Debug)]
+pub struct BrokerAway(String);
+
+impl std::fmt::Display for BrokerAway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub(crate) fn away(error: anyhow::Error) -> anyhow::Error {
+    let words = error.to_string();
+    error.context(BrokerAway(words))
+}
+
 /// The sandbox broker's routes that this attestor uses, each signed by its app
 /// signer. A refusal is a [`BrokerError`]; every other failure (no answer, an
 /// unreadable one, the broker cannot be authenticated now) is a plain error.

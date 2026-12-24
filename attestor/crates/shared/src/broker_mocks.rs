@@ -2,7 +2,7 @@
 
 use crate::attestor_tls::RelayError;
 use crate::broker::{
-    AccountWay, BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered, PayerAccount, Placed,
+    away, AccountWay, BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered, PayerAccount, Placed,
     ProviderDirectory, SnapshotOffer,
 };
 use crate::identity::SandboxServiceIdentity;
@@ -163,10 +163,9 @@ impl MockBroker {
         if let Some(takes) = takes {
             tokio::time::sleep(takes).await;
         }
-        anyhow::ensure!(
-            !self.down.load(Ordering::SeqCst),
-            "sandbox broker {op}: no answer"
-        );
+        if self.down.load(Ordering::SeqCst) {
+            return Err(away(anyhow::anyhow!("sandbox broker {op}: no answer")));
+        }
         match self.refusals.lock().unwrap().get(op) {
             Some(refusal) => Err(refusal.clone().into()),
             None => Ok(()),
@@ -444,10 +443,9 @@ impl ProviderDirectory for MockProviders {
     }
 
     async fn ready(&self) -> anyhow::Result<Vec<String>> {
-        anyhow::ensure!(
-            !self.down.load(Ordering::SeqCst),
-            "provider discovery unavailable"
-        );
+        if self.down.load(Ordering::SeqCst) {
+            return Err(away(anyhow::anyhow!("provider discovery unavailable")));
+        }
         let silent = self.no_reports.lock().unwrap();
         let mut apps: Vec<String> = self.issuers.lock().unwrap().keys().cloned().collect();
         apps.retain(|app| !silent.contains(app));
