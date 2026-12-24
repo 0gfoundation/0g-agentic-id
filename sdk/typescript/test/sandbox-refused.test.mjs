@@ -105,7 +105,7 @@ test('a row carries lastRefused for any phase, fresh against the container stage
     assert.deepEqual(rows[0].lastRefused, { request: 'reset', reason: RISEN, at: at(30) });
     assert.deepEqual(rows[1].lastRefused, { request: 'start', reason: 'the 0G account has no money left', at: at(30) });
     assert.equal(rows[2].lastRefused, null, 'a refusal older than the container stage does not count');
-    assert.equal(rows[0].lastProvisionError, `reset refused: ${RISEN}`, 'lastProvisionError stays as it is');
+    assert.equal(rows[0].lastProvisionError, null, 'lastProvisionError stays as it is: gated on phase failed');
   } finally { await h.close(); }
 });
 
@@ -166,8 +166,8 @@ test('waitForRunning: an old refusal does not count; the same words with a new t
   };
   const h = await harness({
     stageRows: [
-      { container_stage: { state: 'confirmed', at: at(5) }, last_provision_error: `reset refused: ${RISEN}`, last_provision_error_at: at(30) },
-      { container_stage: { state: 'confirmed', at: at(60) }, last_provision_error: `reset refused: ${RISEN}`, last_provision_error_at: at(30) },
+      { sandbox_id: 'sb-old', container_stage: { state: 'confirmed', at: at(5) }, last_provision_error: `reset refused: ${RISEN}`, last_provision_error_at: at(30) },
+      { sandbox_id: 'sb-new', container_stage: { state: 'confirmed', at: at(60) }, last_provision_error: `reset refused: ${RISEN}`, last_provision_error_at: at(30) },
     ],
     listRows: [running],
   });
@@ -314,10 +314,11 @@ const prow = (phase, sandbox, stage, extra = {}) => ({ phase, sandbox_id: sandbo
 const pfast = (baseline, request) => ({ baseline, intervalMs: 5, ...(request ? { request } : {}) });
 
 test('pollRunning: a refused reset that changed nothing says what was not done and what holds', async () => {
+  const running = prow('running', 'sb-old', { state: 'confirmed', at: at2(5) });
   const refused = prow('running', 'sb-old', { state: 'confirmed', at: at2(5) }, {
     last_provision_error: `reset refused: ${RISEN}`, last_provision_error_at: at2(30),
   });
-  const a = await pollAttestor([refused]);
+  const a = await pollAttestor([running, refused]);
   try {
     const baseline = await lifecycleBaseline(a.url, SEAL2);
     await assert.rejects(
@@ -329,10 +330,11 @@ test('pollRunning: a refused reset that changed nothing says what was not done a
 });
 
 test('pollRunning: a refused start of a sandbox given back says the way to bring it back', async () => {
+  const stopped = prow('stopped', 'sb-1', { state: 'stopped', at: at2(40) });
   const refused = prow('stopped', 'sb-1', { state: 'stopped', at: at2(40) }, {
     last_provision_error: 'start refused: the 0G account has no money left', last_provision_error_at: at2(70),
   });
-  const a = await pollAttestor([refused]);
+  const a = await pollAttestor([stopped, refused]);
   try {
     const baseline = await lifecycleBaseline(a.url, SEAL2);
     await assert.rejects(

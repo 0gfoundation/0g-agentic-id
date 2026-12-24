@@ -32,7 +32,8 @@ export type { ContainerStatus, DeployAccepted, WaitLevel, ModelKeyLifecycleOpts 
 export { SandboxSellerError, AccountRefusedError } from './SandboxSeller';
 export { sandboxOffer, SandboxOfferError } from './SandboxOffer';
 export type { SandboxOffer } from './SandboxOffer';
-export { StopRefusedError } from './AgenticID';
+export { StopRefusedError, RequestRefusedError } from './AgenticID';
+export type { LastRefused } from './AgenticID';
 export type { SandboxPayFrom, SandboxBrokerConfig, AttestorPublicConfig } from './context';
 export { fetchReleases, releaseNoticeOf, agentMigrationOf } from './Releases';
 export type { ReleaseNotice, ReleaseMigration, AgentMigration, MigrationState } from './Releases';

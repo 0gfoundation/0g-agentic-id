@@ -188,7 +188,40 @@ function containerStatusOf(raw: unknown): ContainerStatus | null {
 }
 
 export type DeploymentStageRead = { state: string; at?: string; reason?: string };
-export type DeploymentStages = Partial<Record<'storage' | 'mint' | 'container', DeploymentStageRead>>;
+export type DeploymentStages = Partial<Record<'storage' | 'mint' | 'container', DeploymentStageRead>> & {
+  sandboxId?: string;
+  lastProvisionError?: string | null;
+  lastProvisionErrorAt?: string | null;
+};
+
+export type LastRefused = { request: 'start' | 'stop' | 'reset'; reason: string; at: string };
+
+function lastRefusedOf(raw: Record<string, unknown>): LastRefused | null {
+  const text = raw.last_provision_error;
+  const errAt = raw.last_provision_error_at;
+  if (typeof text !== 'string' || typeof errAt !== 'string' || !errAt) return null;
+  for (const request of ['start', 'stop', 'reset'] as const) {
+    const tag = `${request} refused: `;
+    if (!text.startsWith(tag)) continue;
+    const stageAt = Date.parse((raw.container_stage as { at?: string } | undefined)?.at ?? '');
+    const refusedAt = Date.parse(errAt);
+    if (Number.isFinite(stageAt) && Number.isFinite(refusedAt) && refusedAt < stageAt) return null;
+    return { request, reason: text.slice(tag.length), at: errAt };
+  }
+  return null;
+}
+
+function freshRefusalOf(stages: DeploymentStages, before: DeploymentStages | undefined, kinds: readonly ('start' | 'reset')[]): { request: 'start' | 'reset'; reason: string } | null {
+  const text = stages.lastProvisionError;
+  const at = stages.lastProvisionErrorAt;
+  if (typeof text !== 'string' || typeof at !== 'string' || !at) return null;
+  if (at === before?.lastProvisionErrorAt) return null;
+  for (const request of kinds) {
+    const tag = `${request} refused: `;
+    if (text.startsWith(tag)) return { request, reason: text.slice(tag.length) };
+  }
+  return null;
+}
 
 /** The placement of a sandbox bought on the account way, as an owner-tier
  *  row carries it: the paying wallet, the provider app the broker placed it
@@ -216,12 +249,21 @@ function freshFailedStage(stages: DeploymentStages, before: DeploymentStages): s
   return null;
 }
 
-export class StopRefusedError extends Error {
+export class RequestRefusedError extends Error {
+  readonly request: 'start' | 'stop' | 'reset';
   readonly reason: string;
-  constructor(reason: string) {
-    super(`stop refused: ${reason}`);
-    this.name = 'StopRefusedError';
+  constructor(request: 'start' | 'stop' | 'reset', reason: string) {
+    super(`${request} refused: ${reason}`);
+    this.name = 'RequestRefusedError';
+    this.request = request;
     this.reason = reason;
+  }
+}
+
+export class StopRefusedError extends RequestRefusedError {
+  constructor(reason: string) {
+    super('stop', reason);
+    this.name = 'StopRefusedError';
   }
 }
 
@@ -1429,6 +1471,7 @@ export class AgentApi {
     migrate: AgentMigration | null;
     payFrom: import('./context').SandboxPayFrom | null;
     placement: SandboxPlacement | null;
+    lastRefused: LastRefused | null;
   }>> {
     // slim=1 drops the embedded avatar data-URIs (~95% of the payload); servers
     // predating the param ignore it.
@@ -1491,6 +1534,7 @@ export class AgentApi {
     migrate: AgentMigration | null;
     payFrom: import('./context').SandboxPayFrom | null;
     placement: SandboxPlacement | null;
+    lastRefused: LastRefused | null;
   } {
     const card = (r.agent_card as Record<string, unknown>) ?? {};
     // The card's url points at the /hello card endpoint; the base (origin)
@@ -1539,6 +1583,7 @@ export class AgentApi {
       name: (card.name as string) ?? null,
       createdAt: (r.created_at as string) ?? null,
       lastProvisionError: failureReason,
+      lastRefused: lastRefusedOf(r),
       containerStatus: containerStatusOf(r.container_status),
       // Owner tier only: the release that asks this agent to move to a
       // newer image, and by when (GET /releases has the notes).
@@ -1575,7 +1620,7 @@ export class AgentApi {
   }
 
   async stop(sealId: Hash, sandboxId?: string, opts: { payFrom?: import('./context').SandboxPayFrom; wait?: 'stopped'; timeoutMs?: number; pollIntervalMs?: number; signal?: AbortSignal } = {}): Promise<{ phase: string } | void> {
-    const before = opts.wait === 'stopped' ? await this.attestor.stopMarkRow(sealId) : null;
+    let baseline = opts.wait === 'stopped' ? await this.attestor.stopMarkRow(sealId) : null;
     await this.attestor.lifecycle('stop', { sealId, sandboxId, resolveSandbox: !sandboxId, payFrom: opts.payFrom });
     if (opts.wait !== 'stopped') return;
     const interval = opts.pollIntervalMs ?? 2_000;
@@ -1586,11 +1631,12 @@ export class AgentApi {
       if (opts.signal?.aborted) throw new StopWaitCancelledError();
       const row = await this.attestor.stopMarkRow(sealId);
       if (row) {
+        if (baseline === null) baseline = row;
         if (row.phase !== null && row.phase !== 'running') return { phase: row.phase };
         if (row.lastProvisionError !== null
           && row.lastProvisionError.startsWith('stop refused: ')
           && row.lastProvisionErrorAt !== null
-          && row.lastProvisionErrorAt !== before?.lastProvisionErrorAt) {
+          && row.lastProvisionErrorAt !== baseline?.lastProvisionErrorAt) {
           throw new StopRefusedError(row.lastProvisionError.slice('stop refused: '.length));
         }
       }
@@ -1777,11 +1823,17 @@ export class AgentApi {
         storage_stage?: DeploymentStageRead;
         mint_stage?: DeploymentStageRead;
         container_stage?: DeploymentStageRead;
+        sandbox_id?: string;
+        last_provision_error?: string | null;
+        last_provision_error_at?: string | null;
       };
       return {
         storage: d.storage_stage,
         mint: d.mint_stage,
         container: d.container_stage,
+        sandboxId: typeof d.sandbox_id === 'string' ? d.sandbox_id : undefined,
+        lastProvisionError: typeof d.last_provision_error === 'string' ? d.last_provision_error : null,
+        lastProvisionErrorAt: typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null,
       };
     } catch {
       return null;
@@ -1842,6 +1894,10 @@ export class AgentApi {
       if (fresh !== null) {
         throw new Error(`waitForMint: seal ${sealId} failed — ${fresh ?? 'unknown'}`);
       }
+      const refusal = freshRefusalOf(stages, before, ['start', 'reset']);
+      if (refusal) {
+        throw new RequestRefusedError(refusal.request, refusal.reason);
+      }
       if (Date.now() >= deadline) {
         throw new Error(`waitForMint: seal ${sealId} not minted within ${timeoutMs}ms`);
       }
@@ -1879,6 +1935,8 @@ export class AgentApi {
     const pollIntervalMs = opts.pollIntervalMs ?? 5_000;
     const deadline = Date.now() + timeoutMs;
     const before = opts.before ?? await this.readStages(sealId);
+    const beforeContainer = opts.before?.container;
+    let progressed = !opts.before || !beforeContainer || beforeContainer.at === undefined;
     for (;;) {
       let row: Awaited<ReturnType<AgentApi['listDeployments']>>[number] | undefined;
       try {
@@ -1886,10 +1944,21 @@ export class AgentApi {
       } catch {
         // transient attestor hiccup — treat as "not ready yet" and keep polling
       }
-      if (row?.phase === 'running' && row.url && row.agentId != null) {
+      const stages = await this.deploymentStages(sealId);
+      if (!progressed && stages.container) {
+        const fresh = stages.container.at !== undefined
+          && beforeContainer?.at !== undefined
+          && stages.container.at > beforeContainer.at;
+        progressed = (fresh && !(stages.container.state === 'confirmed' && beforeContainer.state === 'confirmed'))
+          || (stages.sandboxId !== undefined && opts.before?.sandboxId !== undefined && stages.sandboxId !== opts.before.sandboxId);
+      }
+      if (progressed && row?.phase === 'running' && row.url && row.agentId != null) {
         return { agentId: row.agentId, url: row.url };
       }
-      const stages = await this.deploymentStages(sealId);
+      const refusal = freshRefusalOf(stages, before, ['start', 'reset']);
+      if (refusal) {
+        throw new RequestRefusedError(refusal.request, refusal.reason);
+      }
       const fresh = freshFailedStage(stages, before);
       if (fresh !== null) {
         throw new Error(`waitForRunning: seal ${sealId} failed — ${fresh ?? 'unknown'}`);

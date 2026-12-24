@@ -816,6 +816,8 @@ export interface AgentCardData {
   /** The container's last warning report, and when it was made. */
   warning?: string | null;
   warningAt?: string;
+  /** The last start or reset that did nothing, as the row carries it. */
+  lastRefused?: import('../../AgenticID').LastRefused | null;
 }
 
 /** An amount of OG as short as the card shows it: `0 OG`, `0.042 OG`, `18.6 OG`. Exported for the tests. */
@@ -864,6 +866,7 @@ export function agentCardView(c: { agentId: string; phase: string; failure?: str
         : d.prepaidWei != null ? `prepaid ${cardOg(d.prepaidWei)}${d.availableWei != null && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${d.runwayMin != null ? ` ≈ ${runwayText(d.runwayMin)}` : ''}` : '',
   ].filter(Boolean).join(' · ');
   const alerts: string[] = [];
+  if (d.lastRefused) alerts.push(`the last ${d.lastRefused.request} was refused: ${d.lastRefused.reason}`);
   if (!c.operator && !account && d.availableWei != null && d.availableWei < SPENDABLE_MIN_WEI) alerts.push(spentAlert(d.prepaidWei ?? undefined, d.availableWei));
   if (c.stale) alerts.push('attestor unreachable');
   if (!running && c.failure && c.phase !== 'failed') alerts.push(`last error: ${c.failure}`);
@@ -2194,6 +2197,7 @@ async function readCard(s: Session): Promise<void> {
   const avail = rc ? await availableBalance(s.ag) : null;
   if (rc) { card.gasWei = rc.sealGasWei; card.prepaidWei = rc.prepaidBalanceWei; card.availableWei = avail; card.runwayMin = accountRunway(rc, undefined, avail); }
   if (mine !== undefined) { card.warning = mine ? warningOf(mine.containerStatus) : null; card.warningAt = mine?.containerStatus?.at; }
+  if (mine !== undefined && mine) { card.lastRefused = mine.lastRefused; }
   if (mine !== undefined && mine) { s.payFrom = mine.payFrom ?? null; s.payer = mine.placement?.payer ?? null; }
 }
 
@@ -3217,6 +3221,8 @@ export interface LifecycleBaseline {
   at?: number;
   state?: string;
   sandboxId?: string;
+  /** The row's `last_provision_error_at` when the request was sent, or null when it had none. */
+  refusedAt?: string | null;
 }
 
 /**
@@ -3241,9 +3247,15 @@ function readLifecycleRow(attestorUrl: string, sealId: `0x${string}`): Promise<L
       if (!res.ok) return null;
       const d = (await res.json()) as {
         sandbox_id?: string; container_stage?: { state?: string; at?: string };
+        last_provision_error?: string | null; last_provision_error_at?: string | null;
       };
       const at = Date.parse(d.container_stage?.at ?? '');
-      return { at: Number.isFinite(at) ? at : undefined, state: d.container_stage?.state, sandboxId: d.sandbox_id };
+      return {
+        at: Number.isFinite(at) ? at : undefined,
+        state: d.container_stage?.state,
+        sandboxId: d.sandbox_id,
+        refusedAt: typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null,
+      };
     })
     .catch(() => null);
 }
@@ -3268,9 +3280,9 @@ export async function pollRunning(
   agentId: string,
   timeoutMs = 360000,
   signal?: AbortSignal,
-  opts: { baseline?: LifecycleBaseline; intervalMs?: number } = {},
+  opts: { baseline?: LifecycleBaseline; intervalMs?: number; request?: 'start' | 'reset' } = {},
 ): Promise<{ url: string }> {
-  const { baseline, intervalMs = 4000 } = opts;
+  const { baseline, intervalMs = 4000, request } = opts;
   const deadline = Date.now() + timeoutMs;
   const t0 = Date.now();
   let lastPhase = 'contacting attestor';
@@ -3315,6 +3327,7 @@ export async function pollRunning(
         container_stage?: { state?: string; reason?: string; at?: string };
         preview_urls?: Record<string, unknown> | null;
         placement?: { preview_urls?: Record<string, unknown> } | null;
+        last_provision_error?: string | null; last_provision_error_at?: string | null;
       };
       if (!progressed && baseline) {
         const at = Date.parse(d.container_stage?.at ?? '');
@@ -3325,6 +3338,20 @@ export async function pollRunning(
       }
       lastPhase = progressed ? (d.phase ?? lastPhase) : 'queued';
       if (lastPhase !== lastShown) { clearSpinner(); out(`  … ${lastPhase}\n`); lastShown = lastPhase; }
+      const refusedAt = typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null;
+      if (request && baseline && typeof d.last_provision_error === 'string'
+        && d.last_provision_error.startsWith(`${request} refused: `)
+        && refusedAt !== null && refusedAt !== baseline.refusedAt) {
+        const reason = d.last_provision_error.slice(`${request} refused: `.length);
+        const holds = d.phase === 'running'
+          ? 'it still runs in its old sandbox'
+          : d.phase === 'stopped'
+            ? `it is stopped; start ${agentId} brings it back`
+            : `it is ${d.phase ?? 'as it was'}`;
+        throw new CliError('UNKNOWN', `agent ${agentId} was not ${request === 'reset' ? 'reset' : 'started'}: ${reason} — ${holds}`, {
+          remedy: request === 'reset' ? `run \`reset ${agentId}\` again once the cause is fixed` : `run \`start ${agentId}\` again once the cause is fixed`,
+        });
+      }
       const url = agentUrlOf(d, cfg.sandbox_proxy_addr ?? null) ?? undefined;
       if (progressed && d.phase === 'running' && url) return { url };
       const reason = d.container_stage?.state === 'failed' ? d.container_stage?.reason : undefined;
@@ -3365,12 +3392,12 @@ export async function retryMintRecovery(agent: AgentApi, sealId: `0x${string}`, 
 
 /** pollRunning wired to the Esc/Ctrl-C interrupt: cancelling abandons the
  *  WAIT only — the lifecycle operation keeps going server-side. */
-async function waitRunningInterruptible(irq: Interrupt, attestorUrl: string, sealId: `0x${string}`, agentId: string, baseline?: LifecycleBaseline): Promise<{ url: string } | null> {
+async function waitRunningInterruptible(irq: Interrupt, attestorUrl: string, sealId: `0x${string}`, agentId: string, baseline?: LifecycleBaseline, request?: 'start' | 'reset'): Promise<{ url: string } | null> {
   const ac = new AbortController();
   irq.streaming = ac;
   const restore = historyAside(activeRl);
   try {
-    return await duringWait(() => pollRunning(attestorUrl, sealId, agentId, 360000, ac.signal, { baseline }));
+    return await duringWait(() => pollRunning(attestorUrl, sealId, agentId, 360000, ac.signal, { baseline, ...(request ? { request } : {}) }));
   } catch (e) {
     if (e instanceof WaitCancelled || ac.signal.aborted) {
       out('\n(wait cancelled — the operation continues server-side; check with `list` or re-enter with `use`)\n');
@@ -3383,7 +3410,7 @@ async function waitRunningInterruptible(irq: Interrupt, attestorUrl: string, sea
   }
 }
 
-async function waitStopInterruptible(irq: Interrupt, run: (signal: AbortSignal) => Promise<{ phase: string } | void>): Promise<{ phase: string } | void | null> {
+export async function waitStopInterruptible(irq: Interrupt, run: (signal: AbortSignal) => Promise<{ phase: string } | void>): Promise<{ phase: string } | void | null> {
   const ac = new AbortController();
   irq.streaming = ac;
   const restore = historyAside(activeRl);
@@ -3403,6 +3430,10 @@ async function waitStopInterruptible(irq: Interrupt, run: (signal: AbortSignal) 
 
 function stopRefusedText(agentId: string, reason: string | null, again: string): string {
   return `agent ${agentId} still runs and is still paid for${reason ? `: ${reason}` : ''} — ${again}\n`;
+}
+
+export function stopEndedText(agentId: string, phase: string | null | undefined): string {
+  return phase === 'stopped' ? `agent ${agentId} stopped` : `agent ${agentId} is now ${phase ?? 'unknown'}`;
 }
 
 type KeyFn = (s: string | undefined, key: InkKey | undefined) => void | false;
@@ -5202,6 +5233,10 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         const layout = listLayout(termWidth(), 2, ownerColumnWidth(merged.map((m) => m.owner), sealToAgent));
         out(renderListHeader(layout));
         for (const m of merged) out(renderListRow(m.row, m.owner, m.mark, sealToAgent, layout));
+        for (const m of merged) {
+          const lr = m.row.lastRefused;
+          if (lr) say(`⚠ agent ${m.row.agentId ?? '…'}: the last ${lr.request} was refused: ${lr.reason}\n`);
+        }
         if (mine && !mineOnly) say(`(* = owned by your wallet · \`${runningOnly ? 'list --running' : 'list'}\` alone lists only them)\n`);
         else if (others > 0) say(`(${others} more ${otherNote.replace(/^\d+ /, '')})\n`);
         continue;
@@ -5228,14 +5263,15 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           if (row.phase !== 'running' || !row.sandboxId) { say(`agent ${row.agentId} is ${row.phase} — nothing to stop\n`); continue; }
           say(`stopping agent ${row.agentId}…\n`);
           try {
-            await waitStopInterruptible(irq, (signal) => ag.agent.stop(row.sealId, row.sandboxId, { wait: 'stopped', signal }));
+            const r = await waitStopInterruptible(irq, (signal) => ag.agent.stop(row.sealId, row.sandboxId, { wait: 'stopped', signal }));
+            if (r == null) continue;
+            say(`${stopEndedText(row.agentId, r.phase)}\n`);
+            continue;
           } catch (e) {
             if (e instanceof StopRefusedError) { say(stopRefusedText(row.agentId, e.reason, `run \`stop ${row.agentId}\` again`)); continue; }
             if (e instanceof StopTimedOutError) { say(stopRefusedText(row.agentId, null, '`list` shows when it is through')); continue; }
             throw e;
           }
-          say(`agent ${row.agentId} stopped\n`);
-          continue;
         }
         if (cmd === 'start') {
           if (row.phase === 'running') { say(`agent ${row.agentId} is already running\n`); continue; }
@@ -5251,7 +5287,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
             say(`starting agent ${row.agentId}…\n`);
             const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
             await ag.agent.start(row.sealId, row.sandboxId);
-            const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline);
+            const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'start');
             if (r) out(`running — enter with: use ${row.agentId}\n`);
             continue;
           }
@@ -5261,7 +5297,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           say(`starting agent ${row.agentId}…\n`);
           const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
           await ag.agent.start(row.sealId, { payFrom: way });
-          const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline);
+          const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'start');
           if (r) out(`running — enter with: use ${row.agentId}\n`);
           continue;
         }
@@ -5281,7 +5317,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         forgetAgentConversations(String(row.agentId));
         const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
         await ag.agent.reset(row.sealId, { provider, ...key, payFrom: way, onWarn: (w) => say(`⚠ ${w}\n`) });
-        const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline);
+        const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'reset');
         if (r) {
           await ag.credentials.resyncModelKey(row.sealId, { agentUrl: r.url }).catch(() => undefined);
           out(`running — enter with: use ${row.agentId}\n`);
@@ -7677,17 +7713,16 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         out(`stopping agent ${s.agentId}…\n`);
         try {
           const r = await waitStopInterruptible(irq, (signal) => s.ag.agent.stop(s.sealId, s.sandboxId, { wait: 'stopped', signal }));
-          if (r) {
-            s.phase = r.phase || 'stopped';
-            s.url = undefined;
-            s.client = undefined;
-          }
+          if (r == null) continue;
+          s.phase = r.phase || 'stopped';
+          s.url = undefined;
+          s.client = undefined;
+          out(r.phase === 'stopped' ? `agent ${s.agentId} stopped. /start brings it back.\n` : `${stopEndedText(s.agentId, r.phase)}\n`);
         } catch (e) {
           if (e instanceof StopRefusedError) { out(stopRefusedText(s.agentId, e.reason, 'run `/stop` again')); continue; }
           if (e instanceof StopTimedOutError) { out(stopRefusedText(s.agentId, null, '`list` in the manager shows when it is through')); continue; }
           throw e;
         }
-        out(`agent ${s.agentId} stopped. /start brings it back.\n`);
         continue;
       }
       if (line === '/start') {
@@ -7700,7 +7735,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         out('starting…\n');
         const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
         await s.ag.agent.start(s.sealId, s.sandboxId);
-        const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline);
+        const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'start');
         if (!r) continue;
         await connectSession(s, r.url);
         out('running — type to chat\n'); continue;
@@ -7731,7 +7766,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
         await s.ag.agent.reset(s.sealId, { provider, ...key, payFrom: way, onWarn: (w) => out(`⚠ ${w}\n`) });
         s.framework = AGENT_FRAMEWORK;
-        const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline);
+        const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'reset');
         if (!r) continue;
         await s.ag.credentials.resyncModelKey(s.sealId, { agentUrl: r.url }).catch(() => undefined);
         await connectSession(s, r.url);

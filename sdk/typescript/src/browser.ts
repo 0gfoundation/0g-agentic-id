@@ -13,5 +13,6 @@ export {
 } from './context';
 export { makeAgentClient } from './AgentClient';
 export { AgenticID as AgentDNA } from './AgenticID';
-export { StopRefusedError } from './AgenticID';
+export { StopRefusedError, RequestRefusedError } from './AgenticID';
+export type { LastRefused } from './AgenticID';
 export type { DelegationsApi } from './AgenticID';

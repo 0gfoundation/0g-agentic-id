@@ -40,6 +40,7 @@ interface StatusData {
   /** Present only when phase=failed: the recommended recovery action. */
   hint?: string;
   payFrom: '0g-account' | 'deposit' | null;
+  refused: { request: string; reason: string } | null;
 }
 
 type Row = Awaited<ReturnType<AgenticID['agent']['listDeployments']>>[number];
@@ -156,6 +157,7 @@ export async function run(ctx: CommandContext): Promise<void> {
     createdAt: row?.createdAt ?? null,
     failureReason: row?.lastProvisionError ?? null,
     payFrom,
+    refused: row?.lastRefused ? { request: row.lastRefused.request, reason: row.lastRefused.reason } : null,
   };
   if (data.phase === 'failed') {
     // retry preserves the minted identity; a redeploy would orphan it.
@@ -177,5 +179,6 @@ export async function run(ctx: CommandContext): Promise<void> {
   print(`name:      ${show(data.name)}`);
   print(`createdAt: ${show(data.createdAt)}`);
   print(`failure:   ${show(data.failureReason)}`);
+  if (data.refused) print(`refused:   the last ${data.refused.request} was refused: ${data.refused.reason}`);
   if (data.hint) print(`hint:      ${data.hint}`);
 }
