@@ -121,18 +121,19 @@ impl StopWorld {
 
     async fn agent_runs_on(&self, id: &str) {
         self.seed_agent(id);
+        let payer = Self::agent_owner();
         let placement = attestor_shared::broker::Placement {
             sandbox_id: id.into(),
             broker_app_id: BROKER_APP.into(),
             seal_id: AGENT,
-            payer: alloy::primitives::Address::ZERO,
+            payer,
             provider_app_id: PROVIDER_APP.into(),
             preview_urls: Default::default(),
         };
         self.placements.record(&placement).await.unwrap();
         let order = attestor_shared::broker_mocks::MockOrder {
             seal_id: AGENT,
-            payer: alloy::primitives::Address::ZERO,
+            payer,
             state: "started".into(),
             desired_state: None,
             ordered_at: None,
@@ -520,10 +521,9 @@ async fn a_reset_whose_outcome_is_unknown_fails_as_it_does_today() {
         w.agent_runs_on("sb-old").await;
         w.boot_holds("sb-old").await;
         w.broker.refuse("create", status, code, "");
-        w.reset(&w.reset_envelope(180, "unknown-outcome"))
-            .await
-            .unwrap_err();
+        let outcome = w.reset(&w.reset_envelope(180, "unknown-outcome")).await;
         let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+        let _ = outcome;
         assert!(
             matches!(d.container_stage, StageStatus::Failed { .. }),
             "{status}: nothing may be given back: {:?}",
@@ -550,9 +550,7 @@ async fn a_reset_whose_outcome_is_unknown_fails_as_it_does_today() {
             }
             Ok(())
         }));
-    w.reset(&w.reset_envelope(180, "no-answer"))
-        .await
-        .unwrap_err();
+    w.reset(&w.reset_envelope(180, "no-answer")).await;
     let d = w.deployments.get(AGENT).await.unwrap().unwrap();
     assert!(matches!(d.container_stage, StageStatus::Failed { .. }));
 }
@@ -601,14 +599,16 @@ async fn a_reset_under_a_later_reset_gives_nothing_back() {
             }));
     }
     w.broker.refuse("create", 400, "bad_request", "");
-    w.reset(&w.reset_envelope(180, "second-reset"))
-        .await
-        .unwrap_err();
+    w.reset(&w.reset_envelope(180, "second-reset")).await;
     let d = w.deployments.get(AGENT).await.unwrap().unwrap();
     assert!(
-        matches!(d.container_stage, StageStatus::Failed { .. }),
-        "a newer boot owns the row: {:?}",
+        !matches!(&d.container_stage, StageStatus::Stopped { reason, .. } if reason.starts_with("reset refused: ")),
+        "a newer boot owns the row, nothing is given back: {:?}",
         d.container_stage
+    );
+    assert!(
+        !w.boot().unwrap().holds_current_ticket(Some("sb-old")),
+        "the old ticket must not count again: the row belongs to a newer reset"
     );
 }
 

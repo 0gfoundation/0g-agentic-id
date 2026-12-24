@@ -1081,6 +1081,63 @@ pub(crate) fn stop_failure_words(error: &anyhow::Error) -> String {
 /// A reset that cannot stop the old sandbox fails rather than discard it
 /// online, and a sandbox bought through the broker also tells its owner
 /// why, as a container warning.
+
+/// Whether a reset's create certainly made nothing (§6): the broker
+/// answered below 500, said so itself with 503 `create_failed`, or the
+/// request was never sent.
+pub(crate) fn nothing_was_created(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<attestor_shared::broker::BrokerError>() {
+        Some(broker) => {
+            broker.status < 500 || (broker.status == 503 && broker.code == "create_failed")
+        }
+        None => error
+            .downcast_ref::<SandboxError>()
+            .is_some_and(|se| se.status.is_none()),
+    }
+}
+
+/// §6: a reset that nobody took gives the old sandbox its boot back — when
+/// the old boot held its ticket for the row's old sandbox, belongs to the
+/// owner and operator revision of this reset, and the old sandbox is not
+/// gone or broken. `Some(reason)`: given back, the row says so.
+async fn give_back_the_boot(
+    ctx: &Ctx,
+    seal_id: SealId,
+    failed_generation: i64,
+    old_boot: Option<&attestor_shared::auth::status::BootAuthorization>,
+    old_sandbox: Option<&str>,
+    principal: &attestor_shared::auth::operator::RuntimePrincipal,
+    reason: &str,
+) -> anyhow::Result<Option<String>> {
+    let Some(boot) = old_boot else {
+        return Ok(None);
+    };
+    let Some(old) = old_sandbox.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !boot.holds_current_ticket(Some(old))
+        || boot.owner != Some(principal.owner)
+        || match principal.operator_version {
+            Some(version) => {
+                boot.operator != Some(principal.actor) || boot.operator_version != Some(version)
+            }
+            None => boot.operator.is_some() || boot.operator_version.is_some(),
+        }
+    {
+        return Ok(None);
+    }
+    let view = provider_view(ctx, seal_id, Some(old)).await;
+    if matches!(view, ProviderView::Missing | ProviderView::Broken) {
+        return Ok(None);
+    }
+    let refused = format!("reset refused: {reason}");
+    let given = ctx
+        .deployments
+        .give_back_boot(seal_id, failed_generation, boot, &refused)
+        .await?;
+    Ok(given.then_some(refused))
+}
+
 async fn refuse_recreate_without_stopping(
     ctx: &Ctx,
     seal_id: SealId,
@@ -2379,7 +2436,10 @@ async fn handle_sandbox_recreate(
     }
     let deployment = complete_identity(ctx, seal_id, Vec::new()).await?;
     let old_sandbox_id = deployment.sandbox_id.clone();
-    if let Some(boot) = ctx.deployments.boot_authorization(seal_id).await? {
+    // The boot as it stands before this reset mints its own ticket: §6 gives
+    // it back when the create certainly made nothing.
+    let old_boot = ctx.deployments.boot_authorization(seal_id).await?;
+    if let Some(boot) = &old_boot {
         if boot.enabled
             && boot.sandbox_id.is_none()
             && ctx
@@ -2474,6 +2534,34 @@ async fn handle_sandbox_recreate(
     {
         Ok(r) => r,
         Err(e) => {
+            let (transient, reason) =
+                create_failure_reason(&e, "bring back online", "sandbox recreate");
+            if nothing_was_created(&e) {
+                if let Some(refused) = give_back_the_boot(
+                    ctx,
+                    seal_id,
+                    generation,
+                    old_boot.as_ref(),
+                    old_sandbox_id.as_deref(),
+                    &principal,
+                    &reason,
+                )
+                .await?
+                {
+                    tracing::warn!(
+                        ?seal_id,
+                        error = %e,
+                        "sandbox recreate: no sandbox was made; the old sandbox keeps its boot"
+                    );
+                    ctx.events
+                        .publish(WsEvent::ContainerStopped {
+                            seal_id,
+                            reason: refused.clone(),
+                        })
+                        .await?;
+                    anyhow::bail!(refused);
+                }
+            }
             let now = Utc::now();
             // No sandbox was created either way; the agent stays recoverable
             // (Failed → Offline for a minted agent, offering "bring online").
@@ -2481,8 +2569,6 @@ async fn handle_sandbox_recreate(
             // rate limit, upstream hiccup) is owner-recoverable — warn + no
             // bail (so we don't hammer create in a retry loop). A FATAL error
             // surfaces as ContainerFailed + bails.
-            let (transient, reason) =
-                create_failure_reason(&e, "bring back online", "sandbox recreate");
             if !ctx
                 .deployments
                 .transition_runtime(
