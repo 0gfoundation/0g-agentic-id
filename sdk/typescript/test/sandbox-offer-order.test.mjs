@@ -40,6 +40,7 @@ async function withAttestor({ config, deployments = {}, offer = OFFER, deploySta
         return json(200, config.operator);
       }
       if (req.method === 'GET' && url.pathname === '/sandbox-offer') {
+        if (offer === 'missing') return json(404, { error: 'not found' });
         return offer === null
           ? json(503, { error: { code: 'sandbox_broker_unavailable', message: 'the sandbox broker cannot be reached' } })
           : json(200, typeof offer === 'function' ? offer(url.searchParams.get('snapshot')) : offer);
@@ -85,7 +86,7 @@ test('sandboxOffer reads both prices and the provider count, snapshot named', as
   await withAttestor({ config: { sandbox_broker: BROKER } }, async ({ url }) => {
     const offer = await sandboxOffer(url, { snapshot: '0g-sealed' });
     assert.deepEqual(offer, { snapshot: '0g-sealed', hourlyMicros: 10800, stoppedHourlyMicros: 200, providers: 2 });
-    const ag = new AgentDNA({ attestorUrl: url, account: { address: OWNER } });
+    const ag = new AgentDNA({ attestorUrl: url, addresses: { agenticID: '0x' + 'cc'.repeat(20) } });
     assert.deepEqual(await ag.sandboxOffer({ snapshot: '0g-sealed' }), offer);
   });
 });
@@ -254,5 +255,15 @@ test('the attestor refusal of a create without a limit reaches the caller with i
       c.deploy({ name: 'a', description: 'b', sandbox: { payFrom: '0g-account', maxHourlyMicros: 1000 } }),
       (e) => /the signed request names no highest price per hour \(max_hourly_micros\); look at the price and sign again/.test(e.message),
     );
+  });
+});
+
+test('an account-way create on an attestor whose offer cannot be read signs as today', async () => {
+  await withAttestor({ config: { sandbox_broker: BROKER }, offer: 'missing' }, async ({ ctx, signed, log }) => {
+    const c = new AttestorClient(ctx);
+    await c.deploy({ name: 'a', description: 'b', sandbox: { payFrom: '0g-account' } });
+    assert.equal('max_hourly_micros' in lastEnvelope(signed).payload, false, 'an unreadable offer adds no limit');
+    assert.deepEqual(lastEnvelope(signed).payload, { snapshot: '0g-sealed', sealed: true, env: {} });
+    assert.ok(log.some((r) => r.method === 'POST' && r.path === '/deploy'));
   });
 });

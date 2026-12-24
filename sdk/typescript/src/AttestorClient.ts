@@ -25,6 +25,13 @@ import {
 } from './context';
 import { SandboxSellerError, accountAnswerOf, wayOfDepositOrAccount } from './SandboxSeller';
 import {
+  assertMaxHourlyMicros,
+  defaultMaxHourlyMicros,
+  sandboxOffer as fetchSandboxOffer,
+  SandboxOfferError,
+  type SandboxOffer,
+} from './SandboxOffer';
+import {
   grantCoversAction,
   sandboxCanonical,
   sandboxGrantMissingRefusal,
@@ -249,6 +256,7 @@ export interface DeployParams {
     secretEnv?: SecretEnvMode;
     sealed?: boolean;
     resourceId?: string;
+    maxHourlyMicros?: number;
     /** Who pays for this sandbox: `'0g-account'` (the attestor's sandbox
      *  broker places it, paid from a 0G account) or `'deposit'` (today's
      *  way). Defaults to the client's `payFrom`, else `'deposit'`. */
@@ -533,6 +541,39 @@ export class AttestorClient {
   async sandboxGrantStatus(owner: Address, opts: { payFrom?: SandboxPayFrom } = {}): Promise<SandboxGrantStatus> {
     if (!isAddress(owner)) throw new Error('sandboxGrantStatus: owner must be an address');
     return readSandboxGrantStatus(this.baseUrl(), owner, opts.payFrom);
+  }
+
+  async sandboxOffer(opts: { snapshot?: string } = {}): Promise<SandboxOffer> {
+    return fetchSandboxOffer(this.baseUrl(), { snapshot: opts.snapshot });
+  }
+
+  private async createPayload(parts: {
+    snapshot: string;
+    sealed?: boolean;
+    env?: Record<string, string>;
+    way: SandboxPayFrom;
+    maxHourlyMicros?: number;
+  }): Promise<Record<string, unknown>> {
+    const payload: Record<string, unknown> = {
+      snapshot: parts.snapshot,
+      sealed: parts.sealed ?? true,
+      ...(parts.env !== undefined ? { env: parts.env } : {}),
+    };
+    if (parts.way === '0g-account') {
+      const limit = await this.createMaxHourly(parts.snapshot, parts.maxHourlyMicros);
+      if (limit !== undefined) payload.max_hourly_micros = limit;
+    }
+    return payload;
+  }
+
+  private async createMaxHourly(snapshot: string, given?: number): Promise<number | undefined> {
+    if (given !== undefined) return given;
+    try {
+      return defaultMaxHourlyMicros(await fetchSandboxOffer(this.baseUrl(), { snapshot }));
+    } catch (e) {
+      if (e instanceof SandboxOfferError) throw e;
+      return undefined;
+    }
   }
 
   async allowSandboxGrant(opts: { actions?: ('start' | 'stop' | 'create' | 'delete')[]; validUntil?: number; payFrom?: SandboxPayFrom } = {}): Promise<void> {
@@ -1328,16 +1369,19 @@ export class AttestorClient {
 
   /** Sandbox "create" envelope for deploy (relayed to the provider). */
   private async sandboxEnvelope(sandbox: NonNullable<DeployParams['sandbox']>, ttlSec: number, payFrom?: SandboxPayFrom) {
+    assertMaxHourlyMicros(sandbox.maxHourlyMicros, 'deploy');
     const snapshot = await this.resolveSealedImage(sandbox.sealedImage);
     return this.signEnvelope(
       'create',
       sandbox.resourceId ?? '',
-      {
+      await this.createPayload({
         snapshot,
         sealed: sandbox.sealed ?? true,
         // No sealId: the agent does not exist until /deploy answers.
         env: await this.sandboxEnv(deployRequestKey(sandbox)),
-      },
+        way: payFrom ?? 'deposit',
+        maxHourlyMicros: sandbox.maxHourlyMicros,
+      }),
       ttlSec,
       undefined,
       payFrom,
@@ -1404,8 +1448,10 @@ export class AttestorClient {
        *  here, else that of the sandbox it replaces, else the client's
        *  `payFrom`, else `'deposit'`. */
       payFrom?: SandboxPayFrom;
+      maxHourlyMicros?: number;
     },
   ): Promise<void> {
+    assertMaxHourlyMicros(params.maxHourlyMicros, op);
     if (holderSigns(this.ctx)) {
       requireDelegatedAgent(this.ctx, params.sealId, op);
       if (op === 'reset') throw new OwnerWalletRequiredError(SANDBOX_CREATE_WALLET_MESSAGE);
@@ -1498,9 +1544,8 @@ export class AttestorClient {
       framework = target.framework;
       action = 'create';
       resourceId = '';
-      payload = {
+      payload = await this.createPayload({
         snapshot,
-        sealed: true,
         // LEGACY(model-key): the request copy; a key in the set reaches the
         // container through /provision.
         ...(requestKey
@@ -1515,7 +1560,9 @@ export class AttestorClient {
               }),
             }
           : {}),
-      };
+        way: way ?? 'deposit',
+        maxHourlyMicros: params.maxHourlyMicros,
+      });
     }
     if (!operator) {
       await params.beforeWrite?.();
@@ -1748,7 +1795,9 @@ export class AttestorClient {
     envelopeTtlSec?: number;
     /** As for {@link lifecycle}: who pays for the sandbox this retry creates. */
     payFrom?: SandboxPayFrom;
+    maxHourlyMicros?: number;
   }): Promise<void> {
+    assertMaxHourlyMicros(params.maxHourlyMicros, 'retry');
     if (this.ctx.delegation && !this.ctx.walletClient) {
       throw new OwnerWalletRequiredError('retry is owner-only: it re-runs the owner-signed deployment stages');
     }
@@ -1775,7 +1824,14 @@ export class AttestorClient {
         })
       : undefined;
     await params.beforeWrite?.();
-    body.sandbox_envelope = await this.signEnvelope('create', '', { snapshot, sealed: true, ...(env ? { env } : {}) }, params.envelopeTtlSec ?? 180, undefined, way);
+    body.sandbox_envelope = await this.signEnvelope(
+      'create',
+      '',
+      await this.createPayload({ snapshot, ...(env ? { env } : {}), way, maxHourlyMicros: params.maxHourlyMicros }),
+      params.envelopeTtlSec ?? 180,
+      undefined,
+      way,
+    );
     const res = await fetch(`${this.baseUrl()}/retry`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -1797,6 +1853,7 @@ export class AttestorClient {
    * sandbox envelope) brings a container online.
    */
   async deploy(params: DeployParams): Promise<DeployCloneResponse> {
+    assertMaxHourlyMicros(params.sandbox?.maxHourlyMicros, 'deploy');
     const { walletClient, account } = requireWallet(this.ctx);
     // Fail before the first signature: a one-shot deploy signs its create
     // envelope before the agent exists, so it can never seal the key.
@@ -1808,12 +1865,18 @@ export class AttestorClient {
       throw new SecretEnvRefusedError('sealed_needs_agent', SEALED_NEEDS_AGENT);
     }
     const deployWay = params.sandbox?.payFrom ?? this.ctx.payFrom ?? 'deposit';
+    let sandbox = params.sandbox;
     if (params.sandbox && deployWay === '0g-account') {
       const ttl = params.envelopeTtlSec ?? 180;
       if (ttl > 300) {
         throw new Error(`envelopeTtlSec above 300 is refused when the 0G account pays: the attestor takes no longer one (got ${ttl})`);
       }
       await this.accountSeller();
+      const limit = await this.createMaxHourly(
+        await this.resolveSealedImage(params.sandbox.sealedImage),
+        params.sandbox.maxHourlyMicros,
+      );
+      if (limit !== undefined) sandbox = { ...params.sandbox, maxHourlyMicros: limit };
     }
     const owner = account.address;
     const idempotencyKey = params.idempotencyKey ?? `sdk-${randHex(16)}`;
@@ -1850,8 +1913,8 @@ export class AttestorClient {
     const ownerSig = await walletClient.signMessage({ account, message: canonical });
     // Provision only when a sandbox is given; omit it → mint-only deploy
     // (attestor mints, no container — the agent lands Offline).
-    const sandbox_envelope = params.sandbox
-      ? await this.sandboxEnvelope(params.sandbox, params.envelopeTtlSec ?? 180, params.sandbox.payFrom ?? this.ctx.payFrom ?? 'deposit')
+    const sandbox_envelope = sandbox
+      ? await this.sandboxEnvelope(sandbox, params.envelopeTtlSec ?? 180, sandbox.payFrom ?? this.ctx.payFrom ?? 'deposit')
       : undefined;
 
     return this.post('/deploy', {

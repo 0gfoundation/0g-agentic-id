@@ -134,6 +134,7 @@ export interface ModelKeyLifecycleOpts {
    *  `'0g-account'` or `'deposit'`. See
    *  {@link import("./context").AgenticIDConfig.payFrom}. */
   payFrom?: import('./context').SandboxPayFrom;
+  maxHourlyMicros?: number;
 }
 
 /**
@@ -1627,7 +1628,7 @@ export class AgentApi {
     return this.attestor.lifecycle('start', { sealId, resolveSandbox: true,
       provider: arg?.provider ?? arg?.sealedModelKey?.provider, sealedImage: arg?.sealedImage,
       ...requestKey(arg ?? {}), operatorOptions: arg ?? {},
-      payFrom: arg?.payFrom,
+      payFrom: arg?.payFrom, maxHourlyMicros: arg?.maxHourlyMicros,
       prepareModelKey: () => this.modelKeyPlan(sealId, arg ?? {}, true) });
   }
   /**
@@ -1657,7 +1658,7 @@ export class AgentApi {
     return this.attestor.lifecycle('reset', { sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider,
       sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}),
       operatorOptions: opts ?? {},
-      payFrom: opts?.payFrom,
+      payFrom: opts?.payFrom, maxHourlyMicros: opts?.maxHourlyMicros,
       prepareModelKey: () => this.modelKeyPlan(sealId, opts ?? {}, true) });
   }
 
@@ -1761,7 +1762,7 @@ export class AgentApi {
    */
   async retry(sealId: Hash, opts?: ModelKeyLifecycleOpts): Promise<void> {
     const key = await this.modelKeyPlan(sealId, opts ?? {});
-    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key, payFrom: opts?.payFrom });
+    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key, payFrom: opts?.payFrom, maxHourlyMicros: opts?.maxHourlyMicros });
   }
 
   async deploymentStages(sealId: Hash): Promise<DeploymentStages> {
@@ -2133,6 +2134,10 @@ export class AgenticID {
   }
   attestorConfig(): Promise<import('./context').AttestorPublicConfig> {
     return this.attestor.readableAttestorConfig();
+  }
+
+  sandboxOffer(opts: { snapshot?: string } = {}): Promise<import('./SandboxOffer').SandboxOffer> {
+    return this.attestor.sandboxOffer(opts);
   }
 
   /** The caller wallet's NATIVE gas balance (wei) — the funds that pay tx
