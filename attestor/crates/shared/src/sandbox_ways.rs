@@ -172,16 +172,19 @@ impl std::error::Error for Refused {}
 
 /// A refusal as the deposit way reports it to the worker: what is wrong with
 /// the signed request is a [`SandboxError`] that "was not sent", so its owner
-/// signs again; anything else is a plain error.
+/// signs again; anything else is a plain error. The [`Refused`] travels
+/// beneath it, so a reader of the chain can have its words.
 fn not_sent(op: &str, error: anyhow::Error) -> anyhow::Error {
     match error.downcast::<Refused>() {
-        Ok(Refused::Unavailable(why)) => anyhow::anyhow!(why),
-        Ok(refused) => SandboxError {
-            op: op.into(),
-            status: None,
-            message: refused.to_string(),
+        Ok(Refused::Unavailable(why)) => anyhow::Error::new(Refused::Unavailable(why)),
+        Ok(refused) => {
+            let message = refused.to_string();
+            anyhow::Error::new(refused).context(SandboxError {
+                op: op.into(),
+                status: None,
+                message,
+            })
         }
-        .into(),
         Err(other) => other,
     }
 }

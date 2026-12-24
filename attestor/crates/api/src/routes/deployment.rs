@@ -52,8 +52,70 @@ pub async fn handle(
         None => (None, None),
     };
     Ok(Json(DeploymentView {
-        deployment: d,
+        deployment: d.for_everybody(),
         sandbox_way,
         preview_urls,
     }))
+}
+
+#[cfg(test)]
+mod everybody_tests {
+    use super::*;
+    use crate::state::state_for_tests;
+    use attestor_shared::mocks::InMemoryDeploymentRepo;
+    use attestor_shared::{DeploymentPhase, StageStatus};
+    use chrono::Utc;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn the_deployment_route_carries_no_address_of_the_attestor() {
+        let raw = "mint submit: error sending request for url (https://rpc.example/)";
+        let repo = Arc::new(InMemoryDeploymentRepo::new());
+        let now = Utc::now();
+        repo.seed(Deployment {
+            seal_id: alloy::primitives::B256::from([7u8; 32]),
+            agent_seal_addr: Default::default(),
+            owner: Default::default(),
+            agent_id: None,
+            agent_uri: String::new(),
+            agent_card: serde_json::Value::Object(Default::default()),
+            i_data: Vec::new(),
+            framework: None,
+            clone_params: None,
+            phase: DeploymentPhase::Deploying,
+            storage_stage: StageStatus::NotStarted,
+            mint_stage: StageStatus::Failed {
+                at: now,
+                reason: raw.into(),
+            },
+            container_stage: StageStatus::NotStarted,
+            sandbox_id: None,
+            provisioned_at: None,
+            container_record: None,
+            provision_deadline: None,
+            provision_timeout_reason: None,
+            start_seen_at: None,
+            last_provision_error: None,
+            last_provision_refusal: None,
+            last_provision_error_at: None,
+            container_status: None,
+            settings: None,
+            settings_last_good: None,
+            settings_version: 0,
+            settings_confirmed_version: 0,
+            settings_attempts: 0,
+            created_at: now,
+            updated_at: now,
+        });
+        let state = AppState {
+            deployments: repo.clone(),
+            ..state_for_tests()
+        };
+        let answer = handle(State(state), Path(format!("{:#x}", alloy::primitives::B256::from([7u8; 32]))))
+            .await
+            .unwrap();
+        let text = serde_json::to_string(&answer.0).unwrap();
+        assert!(text.contains("mint submit: error sending request for url (…)"), "{text}");
+        assert!(!text.contains("rpc.example"), "{text}");
+    }
 }

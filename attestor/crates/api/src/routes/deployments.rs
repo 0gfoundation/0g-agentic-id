@@ -221,7 +221,7 @@ pub async fn handle(
             let slim = matches!(p.slim.as_deref(), Some("1" | "true"));
             let dtos: Vec<PublicDeployment> = rows
                 .into_iter()
-                .map(PublicDeployment::from)
+                .map(|row| PublicDeployment::from(row.for_everybody()))
                 .map(|mut d| {
                     d.agent_card = slim_card(d.agent_card, slim);
                     d
@@ -265,7 +265,7 @@ async fn owner_view(
             OwnerDeployment {
                 migrate,
                 placement,
-                ..OwnerDeployment::from(d)
+                ..OwnerDeployment::from(d.for_everybody())
             }
         })
         .map(|mut d| {
@@ -1440,5 +1440,101 @@ mod tests {
         assert!(public_tier.get("last_provision_error_at").is_none());
         let none = serde_json::to_value(OwnerDeployment::from(row(true))).unwrap();
         assert!(none.get("last_provision_error_at").is_none());
+    }
+}
+
+mod everybody_tests {
+    use super::*;
+    use crate::state::state_for_tests;
+    use alloy::signers::local::PrivateKeySigner;
+    use alloy::signers::SignerSync;
+    use attestor_shared::mocks::InMemoryDeploymentRepo;
+    use std::sync::Arc;
+
+    fn seeded_row(raw: &str) -> Deployment {
+        let now = Utc::now();
+        let mut d = Deployment {
+            seal_id: alloy::primitives::B256::from([7u8; 32]),
+            agent_seal_addr: Address::from([1u8; 20]),
+            owner: Address::from([2u8; 20]),
+            agent_id: Some(alloy::primitives::U256::from(42u64)),
+            agent_uri: String::new(),
+            agent_card: serde_json::json!({}),
+            i_data: Vec::new(),
+            framework: Some("0g-harness".into()),
+            clone_params: None,
+            phase: DeploymentPhase::Deploying,
+            storage_stage: StageStatus::NotStarted,
+            mint_stage: StageStatus::NotStarted,
+            container_stage: StageStatus::NotStarted,
+            sandbox_id: None,
+            provisioned_at: None,
+            container_record: None,
+            provision_deadline: None,
+            provision_timeout_reason: None,
+            start_seen_at: None,
+            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error_at: None,
+            container_status: None,
+            settings: None,
+            settings_last_good: None,
+            settings_version: 0,
+            settings_confirmed_version: 0,
+            settings_attempts: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        d.mint_stage = StageStatus::Failed {
+            at: Utc::now(),
+            reason: raw.into(),
+        };
+        d
+    }
+
+    fn owner_headers(state: &AppState, key: [u8; 32]) -> HeaderMap {
+        let signer = PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(key)).unwrap();
+        let msg = format!("0GDeployments:{}:{}", signer.address(), Utc::now().timestamp());
+        let digest = attestor_shared::sandbox::eip191_digest(msg.as_bytes());
+        let sig: Vec<u8> = signer
+            .sign_hash_sync(&alloy::primitives::B256::from(digest))
+            .unwrap()
+            .into();
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Auth-Message", msg.parse().unwrap());
+        headers.insert(
+            "X-Auth-Signature",
+            format!("0x{}", hex::encode(sig)).parse().unwrap(),
+        );
+        let _ = state;
+        headers
+    }
+
+    #[tokio::test]
+    async fn the_owners_rows_carry_no_address_of_the_attestor() {
+        let raw = "mint submit: error sending request for url (https://rpc.example/)";
+        let repo = Arc::new(InMemoryDeploymentRepo::new());
+        let mut d = seeded_row(raw);
+        let signer = PrivateKeySigner::from_bytes(&alloy::primitives::B256::from([0x02u8; 32])).unwrap();
+        d.owner = signer.address();
+        repo.seed(d);
+        let base = state_for_tests();
+        let state = AppState {
+            deployments: repo,
+            ..base
+        };
+        let owner = signer.address();
+        let answer = handle(
+            State(state.clone()),
+            Query(Params {
+                owner: Some(format!("{owner:#x}")),
+                slim: None,
+            }),
+            owner_headers(&state, [0x02u8; 32]),
+        )
+        .await
+        .unwrap();
+        let text = serde_json::to_string(&answer.0).unwrap();
+        assert!(text.contains("mint submit: error sending request for url (…)"), "{text}");
+        assert!(!text.contains("rpc.example"), "{text}");
     }
 }

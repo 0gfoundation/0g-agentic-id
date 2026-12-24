@@ -1004,7 +1004,8 @@ async fn refuse_other_sandbox(
 }
 
 /// The row's text of a request that did nothing, and the same words for
-/// whoever listens to the agent's events.
+/// whoever listens to the agent's events. A row that cannot be written is
+/// the caller's error to carry: the refusal is not lost.
 pub(crate) async fn tell_refused_by(
     deployments: &dyn attestor_shared::DeploymentRepo,
     events: &dyn EventBus,
@@ -1013,12 +1014,9 @@ pub(crate) async fn tell_refused_by(
     reason: &str,
 ) -> anyhow::Result<()> {
     let words = format!("{verb} refused: {reason}");
-    if let Err(e) = deployments
+    let written = deployments
         .record_provision_error(seal_id, words.clone(), false, None)
-        .await
-    {
-        tracing::warn!(?seal_id, error = %e, "writing a refusal to the row failed");
-    }
+        .await;
     if let Err(e) = events
         .publish(WsEvent::ContainerWarning {
             seal_id,
@@ -1028,7 +1026,7 @@ pub(crate) async fn tell_refused_by(
     {
         tracing::warn!(?seal_id, error = %e, "publishing a refusal failed");
     }
-    Ok(())
+    written.map(drop)
 }
 
 /// Whether a request arrived twice: its first copy tells, this one stays
@@ -1138,10 +1136,24 @@ pub(crate) fn create_failure_reason(
 /// this attestor, and everybody can read the row, so it reads
 /// [`NOT_FINISHED`] and the whole error stays in the log.
 pub(crate) fn row_words(error: &anyhow::Error) -> String {
-    if let Some(refusal) = error.downcast_ref::<attestor_shared::sandbox_ways::Refused>() {
+    let words = row_words_of(error);
+    if words != format!("{error:#}") {
+        tracing::warn!(error = ?format!("{error:#}"), words = %words, "the row carries only the sentence; the whole error is here");
+    }
+    words
+}
+
+fn row_words_of(error: &anyhow::Error) -> String {
+    if let Some(refusal) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<attestor_shared::sandbox_ways::Refused>())
+    {
         return refusal.to_string();
     }
-    if let Some(auth) = error.downcast_ref::<RuntimeAuthorizationError>() {
+    if let Some(auth) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<RuntimeAuthorizationError>())
+    {
         return match auth {
             RuntimeAuthorizationError::Refused(words) => (*words).to_string(),
             RuntimeAuthorizationError::ChainUnavailable(_) => CHAIN_SILENT.into(),
@@ -1152,16 +1164,22 @@ pub(crate) fn row_words(error: &anyhow::Error) -> String {
             }
         };
     }
-    if let Some(answer) = error.downcast_ref::<attestor_shared::broker::BrokerError>() {
+    if let Some(answer) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<attestor_shared::broker::BrokerError>())
+    {
         return answer.sentence();
     }
     if error
-        .downcast_ref::<attestor_shared::broker::NoAnswer>()
-        .is_some()
+        .chain()
+        .any(|cause| cause.downcast_ref::<attestor_shared::broker::NoAnswer>().is_some())
     {
         return attestor_shared::broker::NO_ANSWER.into();
     }
-    if error.downcast_ref::<ChainSilent>().is_some() {
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<ChainSilent>().is_some())
+    {
         return CHAIN_SILENT.into();
     }
     if attestor_shared::chain::is_execution_revert_answer(error) {
@@ -1175,14 +1193,13 @@ pub(crate) fn row_words(error: &anyhow::Error) -> String {
             _ => NOT_FINISHED.into(),
         };
     }
-    let words = match error.downcast_ref::<SandboxError>() {
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<SandboxError>())
+    {
         Some(answer) if answer.status.is_some() => error.to_string(),
         _ => NOT_FINISHED.into(),
-    };
-    if words != format!("{error:#}") {
-        tracing::warn!(error = ?format!("{error:#}"), words = %words, "the row carries only the sentence; the whole error is here");
     }
-    words
 }
 
 /// Whether the broker did not send a start because a stop had been asked for
@@ -1304,10 +1321,18 @@ fn classify_resume_failure(e: &anyhow::Error, view: &ProviderView) -> ResumeFail
         return ResumeFailure::of(UNAVAILABLE, true);
     };
     match se.status {
-        None => ResumeFailure::of(
-            "the signed resume request was rejected before it was sent — refresh, then resume again with a fresh signature",
-            false,
-        ),
+        None => {
+            if let Some(refusal) = e
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<attestor_shared::sandbox_ways::Refused>())
+            {
+                return ResumeFailure::of(refusal.to_string(), false);
+            }
+            ResumeFailure::of(
+                "the signed resume request was rejected before it was sent — refresh, then resume again with a fresh signature",
+                false,
+            )
+        }
         Some(402) if se.message.to_lowercase().contains("acknowledg") => ResumeFailure::of(
             "sandbox provider not acknowledged — acknowledge it again (SDK `ack()`), then resume",
             false,
@@ -1378,15 +1403,31 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
         _ => None,
     };
     let before = match verb {
-        Some(_) => last_word(ctx, seal_id).await,
+        Some(_) => match read_last_word(ctx, seal_id).await {
+            Ok(word) => word,
+            Err(read) => {
+                return Err(Unsettled {
+                    job: "the row could not be read before the request ran".into(),
+                    settle: format!("{read:#}"),
+                }
+                .into())
+            }
+        },
         None => None,
     };
     let done = run_job(ctx, payload).await;
     match (done, verb) {
         (Err(e), _) if begins_identity => Err(settled_failure(ctx, seal_id, e).await),
         (Err(e), Some(verb)) => {
-            if last_word(ctx, seal_id).await == before {
-                tell_what_was_not_told(ctx, seal_id, verb, &e).await;
+            let after = read_last_word(ctx, seal_id).await?;
+            if after == before {
+                if let Err(write) = tell_what_was_not_told(ctx, seal_id, verb, &e).await {
+                    return Err(Unsettled {
+                        job: format!("{e:#}"),
+                        settle: format!("{write:#}"),
+                    }
+                    .into());
+                }
             }
             Err(e)
         }
@@ -1395,29 +1436,48 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
 }
 
 /// What the agent's row says about its last request. A request that fails
-/// and leaves this as it was has told its owner nothing.
-async fn last_word(ctx: &Ctx, seal_id: SealId) -> Option<impl PartialEq> {
-    let d = ctx.deployments.get(seal_id).await.ok()??;
-    Some((
-        serde_json::to_value(&d.container_stage).ok(),
+/// and leaves this as it was has told its owner nothing. The stage counts
+/// only where it settled: a running report that refreshes `container_stage`
+/// must not swallow a refusal.
+async fn read_last_word(
+    ctx: &Ctx,
+    seal_id: SealId,
+) -> anyhow::Result<
+    Option<(
+        Option<serde_json::Value>,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    )>,
+> {
+    let Some(d) = ctx.deployments.get(seal_id).await? else {
+        return Ok(None);
+    };
+    let stage = match &d.container_stage {
+        StageStatus::Failed { .. } | StageStatus::Stopped { .. } => {
+            serde_json::to_value(&d.container_stage).ok()
+        }
+        _ => None,
+    };
+    Ok(Some((
+        stage,
         d.last_provision_error,
         d.last_provision_error_at,
-    ))
+    )))
 }
 
-async fn tell_what_was_not_told(ctx: &Ctx, seal_id: SealId, verb: &str, e: &anyhow::Error) {
+async fn tell_what_was_not_told(ctx: &Ctx, seal_id: SealId, verb: &str, e: &anyhow::Error) -> anyhow::Result<()> {
     let Some(words) = words_of(e) else {
         tracing::warn!(?seal_id, verb, error = %e, "refused, and only logged");
-        return;
+        return Ok(());
     };
-    let _ = tell_refused_by(
+    tell_refused_by(
         ctx.deployments.as_ref(),
         ctx.events.as_ref(),
         seal_id,
         verb,
         &words,
     )
-    .await;
+    .await
 }
 
 /// The words for a failure that nobody has told yet. `None`: the first copy

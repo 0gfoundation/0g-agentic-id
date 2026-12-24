@@ -15,6 +15,7 @@ fn patterns() -> &'static Vec<Regex> {
             Regex::new(r"\b::[0-9A-Fa-f:]*[0-9A-Fa-f]\b").unwrap(),
             Regex::new(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b").unwrap(),
             Regex::new(r"\b(?:[a-zA-Z0-9][a-zA-Z0-9-]*\.)+[a-zA-Z]{2,}:\d{1,5}\b").unwrap(),
+            Regex::new(r"\b[a-zA-Z][a-zA-Z0-9-]*:\d{4,5}\b").unwrap(),
             Regex::new(r"\[…\]:\d{1,5}").unwrap(),
         ]
     })
@@ -80,6 +81,84 @@ mod tests {
             ),
         ] {
             assert_eq!(without_addresses(before), after, "{before}");
+        }
+    }
+}
+
+fn stage_reason_of(stage: &crate::types::StageStatus) -> Option<String> {
+    match stage {
+        crate::types::StageStatus::Failed { reason, .. }
+        | crate::types::StageStatus::Stopped { reason, .. } => {
+            Some(without_addresses(reason))
+        }
+        _ => None,
+    }
+}
+
+impl crate::types::Deployment {
+    /// The copy everybody may read: the same row with the reason of each
+    /// stage and the last refusal cleaned of hosts and addresses. What the
+    /// container itself reported stays its own words.
+    pub fn for_everybody(self) -> Self {
+        let mut d = self;
+        if let Some(reason) = stage_reason_of(&d.storage_stage) {
+            if let crate::types::StageStatus::Failed { at, .. } = d.storage_stage {
+                d.storage_stage = crate::types::StageStatus::Failed {
+                    at,
+                    reason,
+                };
+            }
+        }
+        if let Some(reason) = stage_reason_of(&d.mint_stage) {
+            if let crate::types::StageStatus::Failed { at, .. } = d.mint_stage {
+                d.mint_stage = crate::types::StageStatus::Failed { at, reason };
+            }
+        }
+        if let Some(reason) = stage_reason_of(&d.container_stage) {
+            match d.container_stage {
+                crate::types::StageStatus::Failed { at, .. } => {
+                    d.container_stage = crate::types::StageStatus::Failed { at, reason };
+                }
+                crate::types::StageStatus::Stopped { at, .. } => {
+                    d.container_stage = crate::types::StageStatus::Stopped { at, reason };
+                }
+                _ => {}
+            }
+        }
+        if let Some(text) = d.last_provision_error.clone() {
+            d.last_provision_error = Some(without_addresses(&text));
+        }
+        d
+    }
+}
+
+impl crate::events::WsEvent {
+    /// The copy everybody may read: a warning or a failure of a track with
+    /// its reason cleaned of hosts and addresses.
+    pub fn for_everybody(self) -> Self {
+        use crate::events::WsEvent;
+        match self {
+            WsEvent::StorageFailed { seal_id, reason } => WsEvent::StorageFailed {
+                seal_id,
+                reason: without_addresses(&reason),
+            },
+            WsEvent::MintFailed { seal_id, reason } => WsEvent::MintFailed {
+                seal_id,
+                reason: without_addresses(&reason),
+            },
+            WsEvent::ContainerStopped { seal_id, reason } => WsEvent::ContainerStopped {
+                seal_id,
+                reason: without_addresses(&reason),
+            },
+            WsEvent::ContainerFailed { seal_id, reason } => WsEvent::ContainerFailed {
+                seal_id,
+                reason: without_addresses(&reason),
+            },
+            WsEvent::ContainerWarning { seal_id, reason } => WsEvent::ContainerWarning {
+                seal_id,
+                reason: without_addresses(&reason),
+            },
+            other => other,
         }
     }
 }
