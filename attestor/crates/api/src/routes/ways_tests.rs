@@ -561,7 +561,6 @@ async fn a_sandbox_of_a_broker_no_longer_in_use_is_nobodys_to_start() {
 
 #[tokio::test]
 async fn a_signed_request_outside_the_rules_is_refused_before_a_job() {
-    let now = Utc::now().timestamp();
     let edits: [(&str, fn(&mut Value, i64), &str); 5] = [
         (
             "expired",
@@ -606,7 +605,7 @@ async fn a_signed_request_outside_the_rules_is_refused_before_a_job() {
             w.allow(wallet(&OWNER));
             w.bought_by(wallet(&OWNER)).await;
             let mut message = request(route.action(), Some(BROKER_SIGNER));
-            edit(&mut message, now);
+            edit(&mut message, Utc::now().timestamp());
             let envelope = signed_request(&OWNER, message);
             let (status, answer) = w.post(route.path(), route.body(&OWNER, &envelope)).await;
             assert_eq!(
