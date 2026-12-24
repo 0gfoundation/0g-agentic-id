@@ -20,6 +20,8 @@ struct PlacementRow {
     payer: String,
     provider_app_id: String,
     preview_urls: serde_json::Value,
+    hourly_micros: Option<i64>,
+    stopped_hourly_micros: Option<i64>,
 }
 
 impl TryInto<Placement> for PlacementRow {
@@ -254,6 +256,8 @@ impl PlacementRepo for PostgresPlacementRepo {
         .bind(format!("{:#x}", placement.payer))
         .bind(&placement.provider_app_id)
         .bind(&urls)
+        .bind(placement.hourly_micros)
+        .bind(placement.stopped_hourly_micros)
         .execute(&self.pool)
         .await?
         .rows_affected();
@@ -269,7 +273,7 @@ impl PlacementRepo for PostgresPlacementRepo {
 
     async fn get(&self, sandbox_id: &str) -> anyhow::Result<Option<Placement>> {
         Ok(sqlx::query_as::<_, PlacementRow>(
-            "SELECT sandbox_id,broker_app_id,seal_id,payer,provider_app_id,preview_urls \
+            "SELECT sandbox_id,broker_app_id,seal_id,payer,provider_app_id,preview_urls,hourly_micros,stopped_hourly_micros \
              FROM sandbox_placements WHERE sandbox_id=$1",
         )
         .bind(sandbox_id)
@@ -284,7 +288,7 @@ impl PlacementRepo for PostgresPlacementRepo {
         sandbox_ids: &[String],
     ) -> anyhow::Result<std::collections::HashMap<String, Placement>> {
         let rows = sqlx::query_as::<_, PlacementRow>(
-            "SELECT sandbox_id,broker_app_id,seal_id,payer,provider_app_id,preview_urls \
+            "SELECT sandbox_id,broker_app_id,seal_id,payer,provider_app_id,preview_urls,hourly_micros,stopped_hourly_micros \
              FROM sandbox_placements WHERE sandbox_id = ANY($1)",
         )
         .bind(sandbox_ids)

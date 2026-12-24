@@ -471,7 +471,11 @@ impl ProviderDirectory for MockProviders {
             .unwrap()
             .clone()
             .into_iter()
-            .filter(|offer| offer.listed && issuers.contains_key(&offer.app_id) && !silent.contains(&offer.app_id))
+            .filter(|offer| {
+                offer.listed
+                    && issuers.contains_key(&offer.app_id)
+                    && !silent.contains(&offer.app_id)
+            })
             .collect();
         Ok(offers)
     }

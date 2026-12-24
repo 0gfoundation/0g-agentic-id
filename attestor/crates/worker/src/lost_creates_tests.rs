@@ -739,7 +739,7 @@ fn signed_create(nonce: &str, expires_in: i64) -> SandboxEnvelope {
             "action": "create",
             "expires_at": chrono::Utc::now().timestamp() + expires_in,
             "nonce": nonce,
-            "payload": {"snapshot": "0g-test-sealed"},
+            "payload": {"snapshot": "0g-test-sealed", "max_hourly_micros": 40000},
             "provider": format!("{BROKER_SIGNER:#x}"),
             "resource_id": "",
         }),

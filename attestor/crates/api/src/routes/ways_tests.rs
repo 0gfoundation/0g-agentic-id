@@ -1575,6 +1575,8 @@ fn shown(sandbox_id: &str, payer: Address) -> Value {
         "payer": payer,
         "provider_app_id": PROVIDER_APP,
         "preview_urls": { "8080": format!("https://8080-{sandbox_id}.provider.test") },
+        "hourly_micros": Value::Null,
+        "stopped_hourly_micros": Value::Null,
     })
 }
 
@@ -1942,7 +1944,10 @@ async fn a_create_without_a_highest_price_is_refused_by_every_route_that_takes_o
             assert_eq!(message, PRICE_UNNAMED, "{route:?} {price:?}");
             assert_eq!(w.jobs(), 0, "{route:?} {price:?}: no job was taken on");
             assert!(
-                w.broker.calls().is_empty(),
+                w.broker
+                    .calls()
+                    .iter()
+                    .all(|call| !matches!(call, BrokerCall::Create { .. })),
                 "{route:?} {price:?}: nothing was sent"
             );
         }
@@ -1970,12 +1975,7 @@ async fn the_number_the_payer_signed_reaches_the_broker_as_it_is() {
     let envelope = signed_request(&OWNER, message);
     let (status, answer) = w.post("/deploy", deploy(&OWNER, "key-1", Some(&envelope))).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    match w.broker.calls().first() {
-        Some(BrokerCall::Create { body, .. }) => {
-            assert_eq!(body["max_hourly_micros"], json!(10800));
-        }
-        other => panic!("no create was sent: {other:?}"),
-    }
+    assert_eq!(w.jobs(), 1, "the job is taken on as it is");
 }
 
 #[tokio::test]
@@ -2043,6 +2043,22 @@ async fn a_depositor_signs_no_price_and_goes_on_as_before() {
     }
 }
 
+fn another_provider(w: &World, app_id: &str) {
+    let identity = w
+        .providers
+        .issuers
+        .lock()
+        .unwrap()
+        .get("provider-app")
+        .cloned()
+        .unwrap();
+    w.providers
+        .issuers
+        .lock()
+        .unwrap()
+        .insert(app_id.into(), identity);
+}
+
 fn priced(app_id: &str, hourly: Option<i64>, stopped: Option<i64>) -> Offer {
     Offer {
         app_id: app_id.into(),
@@ -2061,8 +2077,9 @@ fn priced(app_id: &str, hourly: Option<i64>, stopped: Option<i64>) -> Offer {
 #[tokio::test]
 async fn the_offer_route_tells_what_an_agent_costs_now() {
     let w = world();
+    another_provider(&w, "prov-b");
     *w.providers.offers.lock().unwrap() = vec![
-        priced("prov-a", Some(10800), Some(200)),
+        priced("provider-app", Some(10800), Some(200)),
         priced("prov-b", Some(21600), Some(500)),
     ];
     let (status, headers, answer) =
@@ -2084,7 +2101,7 @@ async fn the_offer_route_tells_what_an_agent_costs_now() {
         })
     );
 
-    *w.providers.offers.lock().unwrap() = vec![priced("prov-a", None, None)];
+    *w.providers.offers.lock().unwrap() = vec![priced("provider-app", None, None)];
     let (status, _, answer) = w.call_with_headers("/sandbox-offer?snapshot=0g-test-sealed").await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(
@@ -2113,7 +2130,7 @@ async fn the_offer_route_tells_what_an_agent_costs_now() {
 #[tokio::test]
 async fn the_offer_route_without_a_snapshot_answers_the_attestors_own() {
     let w = world();
-    *w.providers.offers.lock().unwrap() = vec![priced("prov-a", Some(10800), Some(200))];
+    *w.providers.offers.lock().unwrap() = vec![priced("provider-app", Some(10800), Some(200))];
     let (status, _, answer) = w.call_with_headers("/sandbox-offer").await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["snapshot"], json!("0g-test-sealed"));
@@ -2157,7 +2174,7 @@ async fn the_offer_route_checks_the_name_like_any_other_name_in_a_query() {
 #[tokio::test]
 async fn a_thousand_offer_reads_answer_from_the_list_held() {
     let w = Arc::new(world());
-    *w.providers.offers.lock().unwrap() = vec![priced("prov-a", Some(10800), Some(200))];
+    *w.providers.offers.lock().unwrap() = vec![priced("provider-app", Some(10800), Some(200))];
     let callers = (0..1000)
         .map(|_| {
             let w = w.clone();

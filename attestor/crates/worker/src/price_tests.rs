@@ -4,7 +4,10 @@ use attestor_shared::broker_mocks::{
 };
 use attestor_shared::config::SandboxBroker;
 use attestor_shared::crypto::RealCrypto;
-use attestor_shared::mocks::{signed_request, ConfigurableChain, ConfigurableSandbox, ConfigurableStorage, InMemoryDeploymentRepo, InMemoryEventBus};
+use attestor_shared::mocks::{
+    signed_request, ConfigurableChain, ConfigurableSandbox, ConfigurableStorage,
+    InMemoryDeploymentRepo, InMemoryEventBus,
+};
 use attestor_shared::placements::PlacementsMirror;
 use attestor_shared::sandbox_ways::{InMemorySpentEnvelopes, SandboxWays};
 use attestor_shared::SandboxEnvelope;
@@ -42,15 +45,18 @@ fn world() -> World {
         url: "https://broker.test".into(),
         image_hashes: Default::default(),
     });
-    let ways = Arc::new(SandboxWays::new(
-        Arc::new(ConfigurableSandbox::new()),
-        Some((
-            BROKER_APP.into(),
-            account_way(broker.clone(), MockProviders::new()),
-        )),
-        placements.clone(),
-        InMemorySpentEnvelopes::new(),
-    ));
+    let ways = Arc::new(
+        SandboxWays::new(
+            Arc::new(ConfigurableSandbox::new()),
+            Some((
+                BROKER_APP.into(),
+                account_way(broker.clone(), MockProviders::new()),
+            )),
+            placements.clone(),
+            InMemorySpentEnvelopes::new(),
+        )
+        .with_crypto(Arc::new(RealCrypto::new_for_test([0; 32]))),
+    );
     let ctx = crate::jobs::Ctx {
         cfg,
         crypto: Arc::new(RealCrypto::new_for_test([0; 32])),

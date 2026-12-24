@@ -195,9 +195,7 @@ impl HttpBroker {
             return anyhow::Error::new(crate::broker::NoAnswer { op });
         }
         self.auth.note_no_answer(cached.generation).await;
-        error
-            .context(op)
-            .context(anyhow::anyhow!(BROKER_SILENT))
+        error.context(op).context(anyhow::anyhow!(BROKER_SILENT))
     }
 
     fn refusal(op: &'static str, status: reqwest::StatusCode, body: &[u8]) -> anyhow::Error {
@@ -264,8 +262,8 @@ impl BrokerApi for HttpBroker {
             },
             provider_app_id,
             preview_urls,
-            hourly_micros: None,
-            stopped_hourly_micros: None,
+            hourly_micros: answer["hourly_micros"].as_i64(),
+            stopped_hourly_micros: answer["stopped_hourly_micros"].as_i64(),
         })
     }
 
@@ -516,9 +514,33 @@ impl BrokerApi for HttpBroker {
                     url,
                     listed: entry["state"].as_str() == Some("listed"),
                     signer: entry["signer"].as_str().and_then(|s| s.parse().ok()),
-                
-        snapshots: Vec::new(),
-    })
+                    snapshots: entry["snapshots"]
+                        .as_array()
+                        .map(|snapshots| {
+                            snapshots
+                                .iter()
+                                .filter_map(|snapshot| {
+                                    if snapshot["image_hash"].as_str().is_none() {
+                                        return None;
+                                    }
+                                    Some(crate::broker::SnapshotOffer {
+                                        name: snapshot["name"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        image_hash: snapshot["image_hash"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        hourly_micros: snapshot["hourly_micros"].as_i64(),
+                                        stopped_hourly_micros: snapshot["stopped_hourly_micros"]
+                                            .as_i64(),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
             })
             .collect())
     }
@@ -1048,7 +1070,12 @@ mod broker_call_tests {
                     url: RECORDED_PROVIDER_URL.into(),
                     listed: true,
                     signer: Some(crate::broker_http::wire::RECORDED_PROVIDER_SIGNER),
-                    snapshots: vec![],
+                    snapshots: vec![crate::broker::SnapshotOffer {
+                        name: "agentdna-base".into(),
+                        image_hash: "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932".into(),
+                        hourly_micros: Some(37800),
+                        stopped_hourly_micros: None,
+                    }],
                 },
                 crate::broker::Offer {
                     app_id: "prov-3".into(),
@@ -1258,10 +1285,7 @@ mod broker_call_tests {
         let (broker, server) = broker_fixture(inner).await;
         let error = broker.delete("sb-1").await.unwrap_err();
         let requests = server.requests.lock().unwrap();
-        assert!(
-            error.downcast_ref::<BrokerError>().is_some(),
-            "{error:#}"
-        );
+        assert!(error.downcast_ref::<BrokerError>().is_some(), "{error:#}");
         assert_eq!(
             requests.len(),
             2,
@@ -1348,7 +1372,8 @@ mod broker_call_tests {
     }
 
     #[tokio::test]
-    async fn a_hanging_read_with_a_broker_that_answers_healthz_is_no_answer_and_the_gate_stays_open() {
+    async fn a_hanging_read_with_a_broker_that_answers_healthz_is_no_answer_and_the_gate_stays_open(
+    ) {
         let handler = routes(vec![
             ("/api/sandbox/sbx-1".to_string(), Reaction::Hang),
             ("/healthz".to_string(), answer(200, serde_json::json!("ok"))),
@@ -1396,7 +1421,10 @@ mod broker_call_tests {
             error.to_string().contains(crate::identity::BROKER_SILENT),
             "{error:#}"
         );
-        assert!(started.elapsed() < Duration::from_millis(200), "{started:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "{started:?}"
+        );
         server.stop();
     }
 
@@ -1422,7 +1450,10 @@ mod broker_call_tests {
             error.to_string().contains(crate::identity::BROKER_SILENT),
             "{error:#}"
         );
-        assert!(started.elapsed() < Duration::from_millis(200), "{started:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "{started:?}"
+        );
         assert_eq!(server.count(), 0, "no healthz, nothing was sent");
         server.stop();
     }
@@ -1470,7 +1501,10 @@ mod broker_call_tests {
             "{error:#}"
         );
         assert_eq!(
-            hits(&server, &format!("/api/sandbox?on_behalf_of={:#x}", payer())),
+            hits(
+                &server,
+                &format!("/api/sandbox?on_behalf_of={:#x}", payer())
+            ),
             1
         );
         assert_eq!(hits(&server, "/api/info"), 1);
@@ -1653,7 +1687,10 @@ mod broker_call_tests {
             .await
             .unwrap();
         assert_eq!(placed.hourly_micros, None, "a string is not a price");
-        assert_eq!(placed.stopped_hourly_micros, None, "a fraction is not a price");
+        assert_eq!(
+            placed.stopped_hourly_micros, None,
+            "a fraction is not a price"
+        );
         server.stop();
     }
 
@@ -1699,19 +1736,25 @@ mod broker_call_tests {
             vec![
                 crate::broker::SnapshotOffer {
                     name: "agentdna-base".into(),
-                    image_hash: "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932".into(),
+                    image_hash:
+                        "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932"
+                            .into(),
                     hourly_micros: Some(15000),
                     stopped_hourly_micros: Some(600),
                 },
                 crate::broker::SnapshotOffer {
                     name: "unpriced".into(),
-                    image_hash: "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c933".into(),
+                    image_hash:
+                        "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c933"
+                            .into(),
                     hourly_micros: None,
                     stopped_hourly_micros: None,
                 },
                 crate::broker::SnapshotOffer {
                     name: String::new(),
-                    image_hash: "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c934".into(),
+                    image_hash:
+                        "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c934"
+                            .into(),
                     hourly_micros: None,
                     stopped_hourly_micros: None,
                 },

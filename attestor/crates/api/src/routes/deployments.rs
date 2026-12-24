@@ -159,8 +159,8 @@ impl From<Placement> for PlacementView {
             payer: p.payer,
             provider_app_id: p.provider_app_id,
             preview_urls: p.preview_urls,
-            hourly_micros: None,
-            stopped_hourly_micros: None,
+            hourly_micros: p.hourly_micros,
+            stopped_hourly_micros: p.stopped_hourly_micros,
         }
     }
 }

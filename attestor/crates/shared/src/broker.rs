@@ -37,6 +37,17 @@ pub struct BrokerIdentity {
     pub expires_at: i64,
 }
 
+/// What an agent costs on the account way now, as the offer route answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoursPriced {
+    /// The lowest hourly price among the providers a create could go to. None
+    /// when none of them names one that can be read.
+    pub hourly_micros: Option<i64>,
+    pub stopped_hourly_micros: Option<i64>,
+    /// How many providers a create could go to.
+    pub providers: usize,
+}
+
 /// A sandbox the broker placed with a provider.
 #[derive(Clone, Debug)]
 pub struct Placed {
@@ -123,7 +134,7 @@ impl BrokerError {
                 .as_str()
                 .map(|s| s.chars().take(200).collect::<String>())
         };
-        let excluded_max_hourly = 0;
+        let excluded_max_hourly = answer["excluded"]["max_hourly"].as_u64().unwrap_or(0);
         Self {
             op,
             status,

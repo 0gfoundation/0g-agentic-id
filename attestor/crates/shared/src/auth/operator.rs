@@ -141,8 +141,8 @@ pub fn validate_operator_payload(payload: &serde_json::Value) -> anyhow::Result<
     anyhow::ensure!(
         object
             .keys()
-            .all(|key| matches!(key.as_str(), "snapshot" | "sealed" | "env")),
-        "operator create only accepts snapshot, sealed and inference credentials"
+            .all(|key| matches!(key.as_str(), "snapshot" | "sealed" | "env" | "max_hourly_micros")),
+        "operator create only accepts snapshot, sealed, inference credentials and the signed price"
     );
     anyhow::ensure!(
         object.get("sealed").and_then(|v| v.as_bool()) == Some(true),

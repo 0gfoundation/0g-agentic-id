@@ -1060,7 +1060,37 @@ impl ProviderDirectory for Providers {
     }
 
     async fn offers_now(&self) -> anyhow::Result<Vec<Offer>> {
-        Ok(Vec::new())
+        let inner = self.inner.clone();
+        let offers = Self::newest_list(&inner)
+            .await
+            .map_err(|OffersMissing::Unavailable| {
+                anyhow::anyhow!("the broker's list cannot be had")
+            })?;
+        let current = now(&inner);
+        let mut checked_any = false;
+        let mut held: Vec<(Offer, Option<i64>)> = Vec::new();
+        for offer in offers.into_iter().filter(|offer| offer.listed) {
+            let state = state_of(&inner, &offer.app_id);
+            set_url(&state, &offer.url);
+            let checks = state.checks.lock().unwrap();
+            if checks.last_ok.is_some() || checks.last_fail.is_some() {
+                checked_any = true;
+            }
+            held.push((offer, checks.last_ok));
+        }
+        let mut said = Vec::new();
+        for (mut offer, last_ok) in held {
+            if let Some(checked) = last_ok {
+                if current - checked >= inner.settings.ready_stale_secs {
+                    continue;
+                }
+            } else if checked_any {
+                continue;
+            }
+            offer.snapshots.sort_by(|a, b| a.name.cmp(&b.name));
+            said.push(offer);
+        }
+        Ok(said)
     }
 
     async fn check_listed(&self) {
@@ -1331,7 +1361,8 @@ mod providers_tests {
             signer: Some(prov_signer()),
             snapshots: vec![crate::broker::SnapshotOffer {
                 name: "agentdna-base".into(),
-                image_hash: "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932".into(),
+                image_hash:
+                    "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932".into(),
                 hourly_micros: Some(hourly),
                 stopped_hourly_micros: Some(stopped),
             }],
@@ -1492,7 +1523,6 @@ mod providers_tests {
         }
     }
 
-
     #[tokio::test]
     async fn offers_now_keeps_the_ready_listed_providers_only() {
         let key_a = provider_key(0x61);
@@ -1504,7 +1534,8 @@ mod providers_tests {
             signer: Some(key_a.address()),
             snapshots: vec![crate::broker::SnapshotOffer {
                 name: "agentdna-base".into(),
-                image_hash: "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932".into(),
+                image_hash:
+                    "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932".into(),
                 hourly_micros: Some(15000),
                 stopped_hourly_micros: Some(600),
             }],
@@ -1516,7 +1547,11 @@ mod providers_tests {
         let said = f.providers.offers_now().await.unwrap();
         assert_eq!(said, vec![from_a], "only the one that answered its check");
         assert!(said.iter().all(|offer| offer.listed));
-        assert_eq!(f.log.info_reads.load(Ordering::SeqCst), 0, "no provider is asked");
+        assert_eq!(
+            f.log.info_reads.load(Ordering::SeqCst),
+            0,
+            "no provider is asked"
+        );
         server_a.stop();
     }
 
@@ -1530,7 +1565,9 @@ mod providers_tests {
         .await;
         let said = f.providers.offers_now().await.unwrap();
         assert_eq!(
-            said.iter().map(|offer| offer.app_id.as_str()).collect::<Vec<_>>(),
+            said.iter()
+                .map(|offer| offer.app_id.as_str())
+                .collect::<Vec<_>>(),
             ["prov-a", "prov-b"],
             "no check has happened, so every listed one counts"
         );
@@ -2023,7 +2060,8 @@ mod restart_tests {
             url,
             listed: true,
             signer: Some(prov_signer()),
-                    snapshots: Vec::new(),}]));
+            snapshots: Vec::new(),
+        }]));
         let providers = Arc::new(Providers::new(
             broker,
             CHAIN_ID,
@@ -2358,7 +2396,8 @@ mod ready_tests {
             url: server.url.clone(),
             listed: app_id == "good",
             signer: Some(key(byte).address()),
-                    snapshots: Vec::new(),};
+            snapshots: Vec::new(),
+        };
         let offers = vec![offer("good", &good, 0x55), offer("stopped", &stopped, 0x56)];
         let f = ready_fixture(offers).await;
         assert_eq!(f.providers.ready().await.unwrap(), ["good"]);
@@ -2376,7 +2415,8 @@ mod ready_tests {
             url: server.url.clone(),
             listed: true,
             signer: Some(key(byte).address()),
-                    snapshots: Vec::new(),};
+            snapshots: Vec::new(),
+        };
         let offers = vec![offer("good", &good, 0x55), offer("hangs", &hangs, 0x56)];
         let limits = ProvidersSettings {
             ready_budget: Duration::from_millis(500),
@@ -2455,7 +2495,8 @@ mod ready_tests {
             Offer {
                 listed: false,
                 snapshots: Vec::new(),
-                ..listed("stopped", &stopped, 0x56)},
+                ..listed("stopped", &stopped, 0x56)
+            },
         ];
         let f = ready_fixture(offers).await;
         f.providers.check_listed().await;
@@ -2511,19 +2552,22 @@ mod ready_tests {
                 url: good_1.url.clone(),
                 listed: true,
                 signer: Some(key(0x55).address()),
-                            snapshots: Vec::new(),},
+                snapshots: Vec::new(),
+            },
             Offer {
                 app_id: "good-2".into(),
                 url: good_2.url.clone(),
                 listed: true,
                 signer: Some(key(0x56).address()),
-                            snapshots: Vec::new(),},
+                snapshots: Vec::new(),
+            },
             Offer {
                 app_id: "hangs".into(),
                 url: hangs.url.clone(),
                 listed: true,
                 signer: Some(key(0x57).address()),
-                            snapshots: Vec::new(),},
+                snapshots: Vec::new(),
+            },
         ])
         .await;
 
@@ -2859,7 +2903,8 @@ mod unknown_tests {
             url: server.url.clone(),
             listed: true,
             signer: Some(key.address()),
-                    snapshots: Vec::new(),}];
+            snapshots: Vec::new(),
+        }];
         let broker = Arc::new(ListBroker::new(offers));
         let (clock, now) = movable_clock();
         let hooks = ProvidersHooks {
@@ -2913,7 +2958,8 @@ mod unknown_tests {
             url: f.server.url.clone(),
             listed: true,
             signer: None,
-                    snapshots: Vec::new(),}]);
+            snapshots: Vec::new(),
+        }]);
         f.providers.ready().await.unwrap();
         let statement = f.providers.attestor_tls_statement(signer).await;
         let statement = statement.unwrap();
@@ -2975,7 +3021,8 @@ mod unknown_tests {
         let named = Offer {
             signer: Some(signer),
             snapshots: Vec::new(),
-            ..unnamed(&f)};
+            ..unnamed(&f)
+        };
         f.broker.set_offers(vec![]);
         assert_eq!(
             f.providers.attestor_tls_statement(signer).await,
@@ -3019,7 +3066,8 @@ mod unknown_tests {
             f.broker.set_offers(vec![Offer {
                 signer: signer_known.then_some(signer),
                 snapshots: Vec::new(),
-                ..unnamed(&f)}]);
+                ..unnamed(&f)
+            }]);
             f.server.stop();
             tokio::time::sleep(Duration::from_millis(50)).await;
             assert_eq!(
@@ -3123,7 +3171,8 @@ mod cause_tests {
             url: server.url.clone(),
             listed: true,
             signer: Some(info_signer),
-                    snapshots: Vec::new(),}]));
+            snapshots: Vec::new(),
+        }]));
         let time = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
         let now: NowFn = {
             let time = time.clone();
