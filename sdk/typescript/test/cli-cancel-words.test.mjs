@@ -253,3 +253,14 @@ test('start, reset and retry: Enter at who pays — one line, nothing was signed
     assert.deepEqual(attFailed.posts().filter((p) => p !== '/stop' && p !== '/start' && p !== '/reset' && p !== '/deploy'), []);
   } finally { att.close(); attFailed.close(); }
 });
+
+test('retry: Enter at the days, after the pay way was chosen — nothing was signed', async () => {
+  const failed = { seal_id: SEAL, agent_id: null, phase: 'failed', framework: '0g-harness', agent_card: { name: 'stuck' }, owner: ME, created_at: '2026-12-01T00:00:00Z' };
+  const att = await attestor({ rows: [failed] });
+  try {
+    const r = await run(att, 'retry 0x42424242\n1\n\nquit\n');
+    assert.match(r.stdout, /for how many days\? \(1–366\) \[Enter cancels\]: /);
+    assert.match(r.stdout, /retry cancelled — nothing was signed\n/);
+    assert.deepEqual(att.posts().filter((p) => p === '/sandbox-grant' || p === '/retry'), [], 'no grant, no retry request');
+  } finally { att.close(); }
+});
