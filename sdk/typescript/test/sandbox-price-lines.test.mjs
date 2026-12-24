@@ -153,7 +153,7 @@ const run = (att, input) => new Promise((resolve, reject) => {
   child.on('close', (code) => { clearTimeout(t); resolve({ code, stdout }); });
 });
 
-function attestor({ rows = [], phase = 'stopped', way = 'account', placement } = {}) {
+function attestor({ rows = [], phase = 'stopped', way = 'account', placement, offer = OFFER } = {}) {
   const log = [];
   let stopped = false;
   const base = (seal, id, over = {}) => ({
@@ -181,7 +181,7 @@ function attestor({ rows = [], phase = 'stopped', way = 'account', placement } =
           sandbox_endpoint: `http://127.0.0.1:${server.address().port}`,
         });
       }
-      if (req.method === 'GET' && url.pathname === '/sandbox-offer') return json(200, OFFER);
+      if (req.method === 'GET' && url.pathname === '/sandbox-offer') return json(200, offer);
       if (req.method === 'GET' && url.pathname === '/agentcard/42') return json(200, { url: `${CONTAINER}/hello` });
       if (req.method === 'GET' && url.pathname.startsWith('/deployments')) {
         return json(200, rows.length ? rows : [base(SEAL, 42)]);
@@ -352,4 +352,46 @@ test('a deposit customer sees no price line anywhere: balance, status, /balance,
     assert.doesNotMatch(r.stdout, /\$0\.|You sign for at most|price:/, r.stdout);
     assert.equal(att.offers(), 0, 'no offer read for a deposit customer');
   } finally { att.close(); }
+});
+
+test('zero is a price: an offer of 0 and 0 reads $0.00/h and signs a limit of 1', async () => {
+  const att = await attestor({
+    phase: 'stopped',
+    placement: { payer: PAYER, provider_app_id: 'p', preview_urls: {}, hourly_micros: 0, stopped_hourly_micros: 0 },
+    offer: { snapshot: '0g-sealed', hourly_micros: 0, stopped_hourly_micros: 0, providers: 1 },
+  });
+  try {
+    const r = await run(att, 'reset 42\n\nquit\n');
+    assert.match(r.stdout, /0G account: \$0\.00\/h while it runs, \$0\.00\/h while it is stopped\. You sign for at most \$0\.00\/h\./, r.stdout);
+    assert.equal(att.offers(), 1, 'the offer was read once');
+    assert.equal(limitOf(att.resets()), 1, 'the signed limit is 1, never less');
+  } finally { att.close(); }
+});
+
+test('a placement that says 0 is a price on the row; -1, 1.5 and "5" are not prices', async () => {
+  const raw = (v) => ({ payer: PAYER, provider_app_id: 'p', preview_urls: {}, hourly_micros: v, stopped_hourly_micros: v });
+  const rows = [0, -1, 1.5, '5'].map((v, i) => ({
+    seal_id: `0x${String(i + 1).padStart(64, '0')}`, agent_id: 40 + i, phase: 'running', framework: '0g-harness', owner: ME,
+    agent_card: { name: 'r', url: `${CONTAINER}/hello` }, sandbox_id: `sb-${i}`, sandbox_way: 'account',
+    placement: raw(v), created_at: '2026-12-01T00:00:00Z',
+  }));
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://x');
+    const json = (b) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(b)); };
+    if (req.method === 'GET' && url.pathname.startsWith('/deployments')) return json(rows);
+    if (req.method === 'GET' && url.pathname === '/config') return json({ sandbox_provider_addr: `0x${'77'.repeat(20)}`, sandbox_snapshot: '0g-sealed' });
+    json(404, {});
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const ag = new AgentDNA({ attestorUrl: `http://127.0.0.1:${server.address().port}`, addresses: { agenticID: '0x' + 'cc'.repeat(20) } });
+  try {
+    const listed = await ag.agent.listDeployments();
+    assert.equal(listed[0].placement?.hourlyMicros, 0, '0 is a price');
+    assert.equal(listed[0].placement?.stoppedHourlyMicros, 0, '0 is a price while stopped too');
+    assert.equal(listed[1].placement?.hourlyMicros, null, '-1 is no price');
+    assert.equal(listed[2].placement?.hourlyMicros, null, '1.5 is no price');
+    assert.equal(listed[3].placement?.hourlyMicros, null, '"5" is no price');
+    const line = accountAgentsPriceLine(listed.map((r0) => ({ phase: r0.phase, payFrom: '0g-account', placement: r0.placement })));
+    assert.equal(line, 'from a 0G account 4 agents, 4 running — $0.00/h together, 3 at a price not known, paid there, not here', line);
+  } finally { await new Promise((r) => server.close(r)); }
 });
