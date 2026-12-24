@@ -566,7 +566,7 @@ pub async fn reconcile_stale_runners<H, F>(
                     deployments,
                     events,
                     seal_id,
-                    format!("stop failed: {}", crate::jobs::stop_failure_words(&e)),
+                    format!("stop failed: {}", crate::jobs::owner_words(&e)),
                     now,
                 )
                 .await;

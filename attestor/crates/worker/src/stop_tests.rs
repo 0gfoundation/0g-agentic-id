@@ -300,13 +300,36 @@ async fn a_reset_with_time_enough_stops_before_it_creates() {
 async fn a_reset_with_no_ready_provider_stops_nothing() {
     let w = stop_world();
     w.agent_runs_on("sb-old").await;
-    w.providers.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    w.providers
+        .no_reports
+        .lock()
+        .unwrap()
+        .insert(PROVIDER_APP.into());
     w.reset(&w.reset_envelope(180, "reset-nobody"))
         .await
         .unwrap_err();
     assert!(!w.stopped_the_old_sandbox());
     let d = w.deployments.get(AGENT).await.unwrap().unwrap();
     assert_eq!(d.sandbox_id.as_deref(), Some("sb-old"));
+    assert_eq!(
+        d.last_provision_error.as_deref(),
+        Some("reset refused: no sandbox provider offers what this agent needs at the moment; try again later")
+    );
+    assert!(matches!(d.container_stage, StageStatus::Confirmed { .. }));
+}
+
+#[tokio::test]
+async fn a_reset_while_nobody_knows_the_providers_stops_nothing() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.providers.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    w.reset(&w.reset_envelope(180, "reset-unknown"))
+        .await
+        .unwrap_err();
+    assert!(!w.stopped_the_old_sandbox());
+    let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(d.sandbox_id.as_deref(), Some("sb-old"));
+    assert!(matches!(d.container_stage, StageStatus::Confirmed { .. }));
 }
 
 #[tokio::test]

@@ -1071,8 +1071,9 @@ pub(crate) fn create_failure_reason(
     (transient, reason)
 }
 
-/// What a failure to stop a sandbox tells its owner.
-pub(crate) fn stop_failure_words(error: &anyhow::Error) -> String {
+/// What a call that failed tells the owner: the broker's words for a
+/// broker's refusal.
+pub(crate) fn owner_words(error: &anyhow::Error) -> String {
     error
         .downcast_ref::<attestor_shared::broker::BrokerError>()
         .map_or_else(|| error.to_string(), |broker| broker.sentence())
@@ -1149,12 +1150,12 @@ async fn refuse_recreate_without_stopping(
         ctx.events.as_ref(),
         seal_id,
         "reset",
-        &stop_failure_words(error),
+        &owner_words(error),
     )
     .await;
     anyhow::anyhow!(
         "sandbox recreate could not stop the old sandbox: {}",
-        stop_failure_words(error)
+        owner_words(error)
     )
 }
 
@@ -2384,7 +2385,7 @@ async fn handle_sandbox_recreate(
             ctx.events.as_ref(),
             seal_id,
             "reset",
-            &error.to_string(),
+            &owner_words(&error),
         )
         .await?;
         anyhow::bail!(format!("the agent was not reset: {error}"));
@@ -12465,7 +12466,7 @@ mod sandbox_grant_tests {
             assert_eq!(reason, expected, "{code} {detail}");
             assert_eq!(transient, expected_transient, "{code} {detail}");
             assert!(!reason.to_lowercase().contains("deposit"), "{reason}");
-            assert_eq!(stop_failure_words(&error), expected, "{code} {detail}");
+            assert_eq!(owner_words(&error), expected, "{code} {detail}");
         }
     }
 
