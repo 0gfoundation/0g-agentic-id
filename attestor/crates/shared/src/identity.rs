@@ -1535,6 +1535,7 @@ struct AuthInner {
     cached: std::sync::Mutex<Option<CachedAuth>>,
     failure: std::sync::Mutex<Option<FailedAuth>>,
     flight: SingleFlight<CachedAuth>,
+    healthz: SingleFlight<bool>,
     generation: std::sync::atomic::AtomicU64,
 }
 
@@ -1562,6 +1563,7 @@ impl BrokerAuthenticator {
                 cached: std::sync::Mutex::new(None),
                 failure: std::sync::Mutex::new(None),
                 flight: SingleFlight::default(),
+                healthz: SingleFlight::default(),
                 generation: std::sync::atomic::AtomicU64::new(1),
             }),
         }
@@ -1648,6 +1650,33 @@ impl BrokerAuthenticator {
             *cached = None;
         }
         self.inner.gate.no_answer();
+    }
+
+    /// Whether the broker itself can still be had: `GET /healthz` at the same
+    /// address, on the same pinned client, any status counting as an answer.
+    /// One look at a time; callers that wait for it use its outcome. False
+    /// when the look got no answer within its limit.
+    pub async fn broker_still_answered(&self, cached: &CachedAuth) -> bool {
+        let url = format!("{}/healthz", cached.identity.base_url.trim_end_matches('/'));
+        let client = cached.client.clone();
+        let limit = self.inner.settings.healthz_limit;
+        matches!(
+            self.inner
+                .healthz
+                .run_once(limit, limit, move || {
+                    Box::pin(async move {
+                        Ok(client
+                            .get(&url)
+                            .timeout(limit)
+                            .send()
+                            .await
+                            .map(|_| ())
+                            .is_ok())
+                    })
+                })
+                .await,
+            Some(Ok(true))
+        )
     }
 }
 

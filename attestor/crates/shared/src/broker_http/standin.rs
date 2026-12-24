@@ -15,8 +15,13 @@ pub(crate) struct Recorded {
 
 #[derive(Clone)]
 pub(crate) enum Reaction {
-    Answer { status: u16, body: Vec<u8> },
-    Redirect { to: String },
+    Answer {
+        status: u16,
+        body: Vec<u8>,
+    },
+    Redirect {
+        to: String,
+    },
     /// 200 with this body after this time.
     Late {
         after: std::time::Duration,
@@ -262,9 +267,7 @@ where
             );
             let _ = stream.write_all(head.as_bytes()).await;
         }
-        Reaction::Hang
-        | Reaction::LateStatus { .. }
-        | Reaction::Late { .. } => {
+        Reaction::Hang | Reaction::LateStatus { .. } | Reaction::Late { .. } => {
             std::future::pending::<()>().await;
         }
     }
