@@ -1305,6 +1305,7 @@ mod tests {
             0,
             None,
             true,
+            false,
         )
         .await
         .unwrap();

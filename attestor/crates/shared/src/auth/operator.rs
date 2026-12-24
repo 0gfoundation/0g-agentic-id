@@ -339,10 +339,11 @@ pub async fn authorize_runtime(
     owner_since: i64,
     presented: Option<&PresentedDelegation>,
     fresh_envelope: bool,
+    for_the_rows_sandbox: bool,
 ) -> Result<RuntimePrincipal, RuntimeAuthorizationError> {
     authorize_runtime_inner(
         chain, crypto, repo, delegations, chain_id, contract, d, live, envelope, permission,
-        owner_since, presented, fresh_envelope,
+        owner_since, presented, fresh_envelope, for_the_rows_sandbox,
     )
     .await
     .map_err(RuntimeAuthorizationError::classify)
@@ -362,6 +363,7 @@ async fn authorize_runtime_inner(
     owner_since: i64,
     presented: Option<&PresentedDelegation>,
     fresh_envelope: bool,
+    for_the_rows_sandbox: bool,
 ) -> anyhow::Result<RuntimePrincipal> {
     let message = verify_envelope(envelope, crypto)?;
     let owner = live;
@@ -538,7 +540,7 @@ async fn authorize_runtime_inner(
             // Existing owner envelopes with an empty resource remain compatible
             // at the API edge; the provider remains the authoritative verifier.
             let authority = if record_authorized { owner } else { actor };
-            if authority != owner || !message.resource_id.is_empty() {
+            if !for_the_rows_sandbox && (authority != owner || !message.resource_id.is_empty()) {
                 anyhow::ensure!(
                     d.sandbox_id.as_deref() == Some(message.resource_id.as_str())
                         && !message.resource_id.is_empty(),
@@ -551,10 +553,10 @@ async fn authorize_runtime_inner(
                 .map_err(RuntimeAuthorizationError::StoreUnavailable)?
             {
                 anyhow::ensure!(
-                    boot.owner == Some(owner),
+                    for_the_rows_sandbox || boot.owner == Some(owner),
                     "sandbox belongs to a previous agent owner"
                 );
-                anyhow::ensure!(boot.operator.unwrap_or(owner) == authority,
+                anyhow::ensure!(for_the_rows_sandbox || boot.operator.unwrap_or(owner) == authority,
                     "sandbox is controlled and funded by another wallet; recreate with the intended operator");
             } else if authority != owner {
                 anyhow::bail!("legacy sandbox must be recreated by its operator before delegated lifecycle calls");

@@ -1241,6 +1241,8 @@ mod providers_tests {
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+    mod what_a_create_gets;
+
 
     const CHAIN_ID: u64 = 16602;
     const REGISTRY: Address = Address::repeat_byte(0x79);

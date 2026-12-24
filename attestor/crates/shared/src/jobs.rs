@@ -105,7 +105,7 @@ impl JobQueue for PostgresJobQueue {
                    SET status='failed', error='superseded by a later stop',
                        payload=NULL, completed_at=now()
                  WHERE seal_id=$1 AND status='pending'
-                   AND kind IN ('sandbox_start', 'sandbox_recreate')
+                   AND kind IN ('sandbox_start', 'sandbox_recreate', 'resume_deploy')
                    AND created_at <= $2"#,
             )
             .bind(payload.seal_id().as_slice())
@@ -319,6 +319,8 @@ mod tests {
     use crate::types::SandboxEnvelope;
     use alloy::primitives::{Address, Bytes};
     use base64::Engine as _;
+
+    mod last_word;
 
     async fn queue() -> (Arc<PostgresJobQueue>, PgPool) {
         let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated test DB URL");
@@ -679,8 +681,8 @@ mod tests {
         let (queue, pool) = queue().await;
         let now = chrono::Utc::now().timestamp();
 
-        // A stop voids the waiting start and recreate of the same agent, and
-        // touches no other kind.
+        // A stop voids the waiting start, reset and retry of the same
+        // agent, and touches no other kind.
         let a = minty_seal(21);
         let start_a = queue.submit(start(a, now + 180)).await.unwrap();
         let resume = queue.submit(recreate(a, now + 180)).await.unwrap();
@@ -735,7 +737,7 @@ mod tests {
             age(&pool, *id, 10 - i as i64).await;
         }
 
-        for voided in [start_a, resume] {
+        for voided in [start_a, resume, deploy] {
             let (state, payload, error) = row(&pool, voided).await;
             assert_eq!(
                 state, "failed",
@@ -751,10 +753,10 @@ mod tests {
                     .unwrap();
             assert_eq!(cause, None);
         }
-        for kept in [deploy, teardown, clone, deploy_kind] {
+        for kept in [teardown, clone, deploy_kind] {
             assert_eq!(row(&pool, kept).await.0, "pending");
         }
-        for _ in 0..4 {
+        for _ in 0..3 {
             let (id, _) = queue
                 .claim_next("worker-test", Lane::Others)
                 .await

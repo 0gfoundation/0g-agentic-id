@@ -13,6 +13,8 @@ use attestor_shared::types::{SandboxEnvelope, StageStatus};
 use attestor_shared::{JobPayload, SealId, WsEvent};
 use std::sync::Arc;
 
+mod last_word;
+
 const AGENT: SealId = SealId::repeat_byte(0x55);
 
 struct StopWorld {

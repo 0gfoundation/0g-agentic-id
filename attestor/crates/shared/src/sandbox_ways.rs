@@ -814,23 +814,7 @@ fn check_request(
     signed: &CanonicalSignedMessage,
     call: Signed<'_>,
 ) -> Result<(), Refused> {
-    let now = chrono::Utc::now().timestamp();
-    if signed.expires_at <= now {
-        return Err(Refused::Request(
-            "the signed request has expired; sign again",
-        ));
-    }
-    if signed.expires_at > now + LONGEST_REQUEST_SECS {
-        return Err(Refused::Request(
-            "the signed request may be valid for 5 minutes at most; sign again",
-        ));
-    }
-    if has_type(envelope) {
-        return Err(Refused::Request("the signed message is not a request"));
-    }
-    if signed.action != call.action() {
-        return Err(Refused::Request("the signed request is for something else"));
-    }
+    check_request_envelope(envelope, signed, call.action())?;
     if signed.resource_id != call.sandbox_id() {
         return Err(Refused::Request(match call {
             Signed::Create => "a signed create names no sandbox",
@@ -845,6 +829,31 @@ fn check_request(
     if let Signed::Create = call {
         named_providers(&signed.payload)?;
         max_hourly_of(&signed.payload)?;
+    }
+    Ok(())
+}
+
+fn check_request_envelope(
+    envelope: &SandboxEnvelope,
+    signed: &CanonicalSignedMessage,
+    action: &str,
+) -> Result<(), Refused> {
+    let now = chrono::Utc::now().timestamp();
+    if signed.expires_at <= now {
+        return Err(Refused::Request(
+            "the signed request has expired; sign again",
+        ));
+    }
+    if signed.expires_at > now + LONGEST_REQUEST_SECS {
+        return Err(Refused::Request(
+            "the signed request may be valid for 5 minutes at most; sign again",
+        ));
+    }
+    if has_type(envelope) {
+        return Err(Refused::Request("the signed message is not a request"));
+    }
+    if signed.action != action {
+        return Err(Refused::Request("the signed request is for something else"));
     }
     if signed.nonce.is_empty() || signed.nonce.len() > 128 {
         return Err(Refused::Request(
@@ -2270,6 +2279,41 @@ impl SandboxWays {
         self.crypto
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("the sandbox router has no crypto module"))
+    }
+
+    /// The stop of a row whose envelope names another sandbox than the one
+    /// the row names. Everything of a stop is checked and the envelope spent,
+    /// only the named sandbox and the named seller are not compared, and then
+    /// this attestor stops the row's sandbox by its own call.
+    pub async fn stop_the_row_sandbox(
+        self: &Arc<Self>,
+        seal_id: SealId,
+        sandbox_id: &str,
+        envelope: &SandboxEnvelope,
+    ) -> anyhow::Result<()> {
+        let Some(placement) = self.placements.get(sandbox_id).await? else {
+            return Err(not_sent(
+                "stop",
+                Refused::Request(crate::sandbox::NOT_CURRENT_SANDBOX).into(),
+            ));
+        };
+        same_agent(&placement, seal_id)?;
+        let account = self.account_of(&placement)?;
+        let signed = verify_envelope(envelope, self.crypto()?).map_err(|error| SandboxError {
+            op: "stop".into(),
+            status: None,
+            message: error.to_string(),
+        })?;
+        check_request_envelope(envelope, &signed, "stop")
+            .map_err(|refused| not_sent("stop", refused.into()))?;
+        if !self
+            .spent
+            .spend(envelope.wallet_address, &signed.nonce, signed.expires_at)
+            .await?
+        {
+            return Err(not_sent("stop", ALREADY_USED.into()));
+        }
+        account.broker.stop(&placement.sandbox_id).await
     }
 
     async fn as_app(&self, seal_id: SealId, sandbox_id: &str, verb: &str) -> anyhow::Result<()> {

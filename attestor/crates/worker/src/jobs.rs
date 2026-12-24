@@ -83,6 +83,81 @@ pub struct Ctx {
     pub placement_queries: Arc<dyn attestor_shared::placements::PlacementsQuery>,
 }
 
+
+pub(crate) struct ChainSilent;
+
+impl std::fmt::Debug for ChainSilent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChainSilent")
+    }
+}
+
+impl std::fmt::Display for ChainSilent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the chain did not answer; sign it again")
+    }
+}
+
+impl std::error::Error for ChainSilent {}
+
+async fn chain_kept_trying<T, F, Fut>(mut read: F) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    for pause in [
+        std::time::Duration::ZERO,
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(3),
+    ] {
+        if !pause.is_zero() {
+            tokio::time::sleep(pause).await;
+        }
+        match read().await {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if attestor_shared::chain::is_execution_revert_answer(&error) {
+                    return Err(error);
+                }
+                tracing::warn!(%error, "a chain read got no answer; it is made again");
+            }
+        }
+    }
+    Err(anyhow::Error::new(ChainSilent))
+}
+
+async fn owner_of_kept_trying(
+    ctx: &Ctx,
+    agent: AgentId,
+) -> anyhow::Result<alloy::primitives::Address> {
+    chain_kept_trying(|| ctx.chain.owner_of(agent)).await
+}
+
+async fn told_if_the_chain_was_silent(
+    ctx: &Ctx,
+    seal: SealId,
+    permission: LifecyclePermission,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if error.downcast_ref::<ChainSilent>().is_some() {
+        let verb = match permission {
+            LifecyclePermission::Resume => "start",
+            LifecyclePermission::Stop => "stop",
+            LifecyclePermission::Provision | LifecyclePermission::Recreate => "reset",
+        };
+        let reason = error.to_string();
+        let _ = tell_refused_by(
+            ctx.deployments.as_ref(),
+            ctx.events.as_ref(),
+            seal,
+            verb,
+            &reason,
+        )
+        .await;
+    }
+    error
+}
+
 /// Owner jobs arrive through the authenticated, encrypted queue. Delegated
 /// work additionally binds its original signature to an agent and grant
 /// revision, rechecked here so revoke/regrant cannot revive queued work.
@@ -95,6 +170,7 @@ async fn authorize_lifecycle_job(
         alloy::primitives::Address,
         alloy::primitives::B256,
     )>,
+    for_the_rows_sandbox: bool,
 ) -> anyhow::Result<(RuntimePrincipal, Option<PresentedDelegation>)> {
     let d = ctx
         .deployments
@@ -102,7 +178,10 @@ async fn authorize_lifecycle_job(
         .await?
         .ok_or_else(|| anyhow::anyhow!("unknown runtime deployment"))?;
     let owner = match d.agent_id {
-        Some(agent) => ctx.chain.owner_of(agent).await?,
+        Some(agent) => match owner_of_kept_trying(ctx, agent).await {
+            Ok(owner) => owner,
+            Err(e) => return Err(told_if_the_chain_was_silent(ctx, seal, permission, e).await),
+        },
         None => d.owner,
     };
     if owner == envelope.wallet_address {
@@ -129,6 +208,7 @@ async fn authorize_lifecycle_job(
         0,
         None,
         false,
+        for_the_rows_sandbox,
     )
     .await;
     let (principal, presented) = match grant_attempt {
@@ -162,6 +242,7 @@ async fn authorize_lifecycle_job(
                         .await?,
                         Some(&presented),
                         false,
+                        for_the_rows_sandbox,
                     )
                     .await
                     {
@@ -192,7 +273,7 @@ async fn authorize_job(
     envelope: &SandboxEnvelope,
     permission: LifecyclePermission,
 ) -> anyhow::Result<RuntimePrincipal> {
-    let (principal, _) = authorize_lifecycle_job(ctx, seal, envelope, permission, None).await?;
+    let (principal, _) = authorize_lifecycle_job(ctx, seal, envelope, permission, None, false).await?;
     Ok(principal)
 }
 
@@ -1328,6 +1409,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 &sandbox_envelope,
                 LifecyclePermission::Resume,
                 delegation,
+                false,
             )
             .await?;
             let deployment = ctx.deployments.get(seal_id).await?;
@@ -1597,17 +1679,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             sandbox_envelope,
             delegation,
         } => {
-            let (principal, presented) = authorize_lifecycle_job(
-                ctx,
-                seal_id,
-                &sandbox_envelope,
-                LifecyclePermission::Stop,
-                delegation,
-            )
-            .await?;
             let deployment = ctx.deployments.get(seal_id).await?;
-            // A stop at the broker always counts, so the account way sends it
-            // at once: no look at the state before it, only after a refusal.
             let placement = match deployment
                 .as_ref()
                 .and_then(|d| d.sandbox_id.as_deref())
@@ -1616,6 +1688,22 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 None => None,
                 Some(sb) => ctx.placements.get(sb).await?,
             };
+            let rows_sandbox = deployment
+                .as_ref()
+                .and_then(|d| d.sandbox_id.as_deref())
+                .filter(|sb| !sb.is_empty());
+            let for_the_rows_sandbox = placement.is_some()
+                && rows_sandbox.is_some()
+                && !envelope_names_sandbox(&sandbox_envelope, rows_sandbox);
+            let (principal, presented) = authorize_lifecycle_job(
+                ctx,
+                seal_id,
+                &sandbox_envelope,
+                LifecyclePermission::Stop,
+                delegation,
+                for_the_rows_sandbox,
+            )
+            .await?;
             if placement.is_none() {
                 if let Some(d) = &deployment {
                     let view = provider_view(ctx, seal_id, d.sandbox_id.as_deref()).await;
@@ -1637,14 +1725,16 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             // The provider stops the sandbox the envelope names; the stage
             // written below is the deployment's. Same check as /stop, repeated
             // because the row can change while the job waits.
-            refuse_other_sandbox(
-                ctx,
-                seal_id,
-                "stop",
-                &sandbox_envelope,
-                deployment.as_ref().and_then(|d| d.sandbox_id.as_deref()),
-            )
-            .await?;
+            if !for_the_rows_sandbox {
+                refuse_other_sandbox(
+                    ctx,
+                    seal_id,
+                    "stop",
+                    &sandbox_envelope,
+                    deployment.as_ref().and_then(|d| d.sandbox_id.as_deref()),
+                )
+                .await?;
+            }
             let sandbox_id = deployment.as_ref().and_then(|d| d.sandbox_id.clone());
             // A stop can finish a disabled or pre-ticket boot too. Capture
             // its actual row revision so the completion cannot affect a newer
@@ -1749,13 +1839,19 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                     Err(_) => {}
                 }
             }
-            let stopped = match &presented {
-                Some(_) => {
-                    ctx.sandbox
-                        .stop_as_app(seal_id, sandbox_id.as_deref().unwrap_or_default())
-                        .await
+            let stopped = if for_the_rows_sandbox {
+                ctx.ways
+                    .stop_the_row_sandbox(seal_id, rows_sandbox.unwrap_or_default(), &sandbox_envelope)
+                    .await
+            } else {
+                match &presented {
+                    Some(_) => {
+                        ctx.sandbox
+                            .stop_as_app(seal_id, sandbox_id.as_deref().unwrap_or_default())
+                            .await
+                    }
+                    None => ctx.sandbox.stop(seal_id, &sandbox_envelope).await,
                 }
-                None => ctx.sandbox.stop(seal_id, &sandbox_envelope).await,
             };
             if let Err(e) = stopped {
                 let reason = e.to_string();
@@ -3878,6 +3974,13 @@ where
             }
         }
     });
+    struct EndsWithTheJob(tokio::task::JoinHandle<()>);
+    impl Drop for EndsWithTheJob {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _ends_with_the_job = EndsWithTheJob(heartbeat);
     let out = tokio::select! {
         res = job => Some(res),
         Ok(()) = lost_rx => {
@@ -3885,7 +3988,6 @@ where
             None
         }
     };
-    heartbeat.abort();
     out
 }
 
@@ -4003,7 +4105,38 @@ pub async fn settle_reaped_job(
             let reason = "interrupted: the worker stopped before the job finished — retry";
             match settle_open_stages(deployments, events, seal_id, completes, reason.into()).await {
                 Ok(settled) => {
-                    tracing::info!(?seal_id, ?settled, "abandoned job's stages settled")
+                    tracing::info!(?seal_id, ?settled, "abandoned job's stages settled");
+                    let settled_anything = settled.storage_failed
+                        || settled.mint_failed
+                        || settled.container_deadline_set;
+                    if !settled_anything && matches!(verb, Some("start") | Some("reset")) {
+                        if job.followed {
+                            return true;
+                        }
+                        let told = match verb {
+                            Some("start") => {
+                                tell_reaped_row(
+                                    deployments,
+                                    events,
+                                    seal_id,
+                                    "start",
+                                    "the attestor was restarted while it was at it; sign it again",
+                                )
+                                .await
+                            }
+                            _ => {
+                                tell_reaped_row(
+                                    deployments,
+                                    events,
+                                    seal_id,
+                                    "reset",
+                                    "the attestor was restarted while it was at it; look at the agent and reset it again",
+                                )
+                                .await
+                            }
+                        };
+                        return told;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(?seal_id, error = %e, "settling an abandoned job's stages failed; retried next sweep");
@@ -10787,7 +10920,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_abandoned_stop_tells_and_other_lifecycle_kinds_settle_as_before() {
-        for (kind, tells) in [("sandbox_stop", true), ("sandbox_start", false), ("sandbox_recreate", false)] {
+        for (kind, tells) in [("sandbox_stop", true), ("sandbox_start", true), ("sandbox_recreate", false)] {
             let repo = InMemoryDeploymentRepo::new();
             let events = InMemoryEventBus::new();
             let seal = B256::repeat_byte(0x43);
@@ -10807,14 +10940,15 @@ pub(crate) mod tests {
             );
             let d = repo.get(seal).await.unwrap().unwrap();
             if tells {
-                assert_eq!(
-                    d.last_provision_error.as_deref(),
-                    Some("stop refused: the attestor was restarted while it was at it; sign it again")
-                );
+                let words = match kind {
+                    "sandbox_start" => "start refused: the attestor was restarted while it was at it; sign it again",
+                    _ => "stop refused: the attestor was restarted while it was at it; sign it again",
+                };
+                assert_eq!(d.last_provision_error.as_deref(), Some(words));
             } else {
                 assert_eq!(
                     d.last_provision_error, None,
-                    "starts and resets keep what settle_open_stages does: {kind}"
+                    "a reset with an open stage settles it as before: {kind}"
                 );
             }
         }
