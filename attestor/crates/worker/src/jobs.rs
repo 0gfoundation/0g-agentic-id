@@ -407,6 +407,9 @@ async fn try_bind_created_runtime(
     .await
     .map_err(|error| match error {
         RuntimeAuthorizationError::Denied(error) => CreateBindError::Denied(error),
+        RuntimeAuthorizationError::Refused(words) => {
+            CreateBindError::Denied(anyhow::anyhow!(words))
+        }
         error => CreateBindError::Unavailable(error.into()),
     })?;
     if result.operator_version.is_some() && result.container_pubkey.is_none() {
@@ -1383,6 +1386,7 @@ pub(crate) fn words_of(e: &anyhow::Error) -> Option<String> {
     if let Some(refusal) = e.downcast_ref::<RuntimeAuthorizationError>() {
         return match refusal {
             RuntimeAuthorizationError::Denied(_) => None,
+            RuntimeAuthorizationError::Refused(words) => Some((*words).to_string()),
             RuntimeAuthorizationError::ChainUnavailable(_) => Some(CHAIN_SILENT.into()),
             RuntimeAuthorizationError::StoreUnavailable(_) => Some(NOT_FINISHED.into()),
             RuntimeAuthorizationError::TooManyRecords

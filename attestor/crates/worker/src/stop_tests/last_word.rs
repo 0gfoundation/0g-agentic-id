@@ -955,3 +955,230 @@ async fn a_stop_overtaken_by_the_recovery_of_a_create_is_not_lost() {
         "sb-new runs on and the row says nothing"
     );
 }
+
+fn session_stop_envelope(
+    nonce: &str,
+    resource: &str,
+    expires_in: i64,
+) -> attestor_shared::types::SandboxEnvelope {
+    signed_request(
+        &[0x33; 32],
+        serde_json::json!({
+            "action": "stop",
+            "expires_at": chrono::Utc::now().timestamp() + expires_in,
+            "nonce": nonce,
+            "payload": {},
+            "provider": format!("{:#x}", attestor_shared::broker_mocks::BROKER_SIGNER),
+            "resource_id": resource,
+        }),
+    )
+}
+
+fn signed_session_record(
+    w: &StopWorld,
+) -> attestor_shared::auth::delegation::PresentedDelegation {
+    use attestor_shared::auth::delegation::DelegationWire;
+    let owner = StopWorld::agent_owner();
+    let holder = session_stop_envelope("holder", "sb-old", 180).wallet_address;
+    let record = DelegationWire {
+        owner,
+        holder,
+        kind: "session".into(),
+        agents: vec![format!("{AGENT:#x}")],
+        permissions: vec!["start".into(), "stop".into()],
+        issued_at: chrono::Utc::now().timestamp() - 10,
+        expires_at: chrono::Utc::now().timestamp() + 3600,
+        id: alloy::primitives::B256::repeat_byte(9),
+    };
+    let digest = record
+        .signing_hash(w.ctx.cfg.chain_id, w.ctx.cfg.agentic_id_addr)
+        .unwrap();
+    let signature = sign_hash([7; 32], *digest);
+    attestor_shared::auth::delegation::PresentedDelegation {
+        record,
+        signature,
+    }
+}
+
+fn sign_hash(key: [u8; 32], digest: [u8; 32]) -> Vec<u8> {
+    use alloy::signers::{local::PrivateKeySigner, SignerSync};
+    let signer = PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(key)).unwrap();
+    signer
+        .sign_hash_sync(&alloy::primitives::B256::from(digest))
+        .unwrap()
+        .into()
+}
+
+async fn remember_session(
+    w: &StopWorld,
+    presented: &attestor_shared::auth::delegation::PresentedDelegation,
+) {
+    w.ctx
+        .delegations
+        .record_seen(&presented.record, &presented.signature, chrono::Utc::now())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_session_stop_of_a_reset_deposit_sandbox_is_told_as_refused() {
+    let mut w = stop_world();
+    w.deposit_agent_runs_on("sb-new").await;
+    w.boot_holds("sb-new").await;
+    let presented = signed_session_record(&w);
+    remember_session(&w, &presented).await;
+    let done = crate::jobs::run(
+        &w.ctx,
+        JobPayload::SandboxStop {
+            seal_id: AGENT,
+            sandbox_envelope: session_stop_envelope("session-other-sandbox", "sb-old", 180),
+            delegation: None,
+        },
+    )
+    .await;
+    assert!(done.is_err());
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert!(
+        row.last_provision_error
+            .is_some_and(|it| it.starts_with("stop refused: ")),
+        "sb-new runs on, and the session's stop has left no trace"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_session_stop_is_told_as_refused() {
+    let mut w = stop_world();
+    w.deposit_agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    let presented = signed_session_record(&w);
+    remember_session(&w, &presented).await;
+    let done = crate::jobs::run(
+        &w.ctx,
+        JobPayload::SandboxStop {
+            seal_id: AGENT,
+            sandbox_envelope: session_stop_envelope("session-late", "sb-old", -1),
+            delegation: None,
+        },
+    )
+    .await;
+    assert!(done.is_err());
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(
+        row.last_provision_error.as_deref(),
+        Some("stop refused: the request ran out before its turn came; sign it again"),
+        "sb-old runs on, and the expired stop has left no trace"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_operator_stop_is_told_as_refused() {
+    use attestor_shared::auth::operator::OperatorGrant;
+    let mut w = stop_world();
+    w.deposit_agent_runs_on("sb-new").await;
+    w.boot_holds("sb-new").await;
+    let owner = attestor_shared::mocks::signed_request(
+        &[0x11; 32],
+        serde_json::json!({"action": "stop", "resource_id": "sb-new"}),
+    )
+    .wallet_address;
+    let operator = attestor_shared::mocks::signed_request(
+        &[0x22; 32],
+        serde_json::json!({"action": "stop", "resource_id": "sb-new"}),
+    )
+    .wallet_address;
+    w.deployments
+        .by_seal
+        .lock()
+        .unwrap()
+        .get_mut(&AGENT)
+        .unwrap()
+        .owner = owner;
+    let chain = Arc::new(attestor_shared::mocks::MockChain::new());
+    chain.set_owner_of(owner);
+    w.ctx.chain = chain.clone();
+    let checkpoint = chain.operator_checkpoint().await.ok();
+    let proof = sign_raw(
+        [0x11; 32],
+        serde_json::json!({
+            "domain": "AgenticID.Operator.v1", "chain_id": w.ctx.cfg.chain_id,
+            "contract": w.ctx.cfg.agentic_id_addr, "seal_id": AGENT,
+            "owner": owner, "base_version": 0, "operator": operator,
+            "allow_recreate": false, "expires_at": chrono::Utc::now().timestamp() + 3600,
+            "issued_at": chrono::Utc::now().timestamp(),
+            "checkpoint": checkpoint,
+        }),
+    );
+    let mut grant = OperatorGrant {
+        version: 1,
+        owner,
+        signed_message_b64: proof.signed_message_b64.clone(),
+        signature: proof.wallet_signature,
+        checkpoint_acceptance: None,
+    };
+    grant.checkpoint_acceptance =
+        Some(attestor_shared::auth::operator::checkpoint_acceptance_digest(&grant).unwrap());
+    w.deployments
+        .compare_and_swap_operator(AGENT, 0, grant)
+        .await
+        .unwrap()
+        .unwrap();
+    let envelope = attestor_shared::mocks::signed_request(
+        &[0x22; 32],
+        serde_json::json!({
+            "action": "stop",
+            "agentic_id": {"chain_id": w.ctx.cfg.chain_id,
+                "contract": w.ctx.cfg.agentic_id_addr, "seal_id": AGENT,
+                "operator_version": 1},
+            "expires_at": chrono::Utc::now().timestamp() - 1,
+            "nonce": "operator-late",
+            "payload": {},
+            "provider": format!("{:#x}", attestor_shared::broker_mocks::BROKER_SIGNER),
+            "resource_id": "sb-new",
+        }),
+    );
+    let done = crate::jobs::run(
+        &w.ctx,
+        JobPayload::SandboxStop {
+            seal_id: AGENT,
+            sandbox_envelope: envelope,
+            delegation: None,
+        },
+    )
+    .await;
+    assert!(done.is_err());
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(
+        row.last_provision_error.as_deref(),
+        Some("stop refused: the request ran out before its turn came; sign it again"),
+        "sb-new runs on, and the expired operator stop has left no trace"
+    );
+}
+
+#[tokio::test]
+async fn a_revoked_session_stop_tells_nobody() {
+    let mut w = stop_world();
+    w.deposit_agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    let presented = signed_session_record(&w);
+    remember_session(&w, &presented).await;
+    w.ctx
+        .delegations
+        .revoke(presented.record.id, presented.record.owner, chrono::Utc::now())
+        .await
+        .unwrap();
+    let done = crate::jobs::run(
+        &w.ctx,
+        JobPayload::SandboxStop {
+            seal_id: AGENT,
+            sandbox_envelope: session_stop_envelope("session-revoked", "sb-old", 180),
+            delegation: None,
+        },
+    )
+    .await;
+    assert!(done.is_err());
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(
+        row.last_provision_error, None,
+        "a revoked session is not told"
+    );
+}
