@@ -34,9 +34,6 @@ export function accountDaysToValidUntil(days: number, nowSec: number): number {
   return nowSec + days * 86400;
 }
 
-/** The one question a create asks when the attestor has a broker. Returns
- *  null when the user cancels (a bare Enter with no remembered answer); the
- *  caller says the cancelled line. */
 export async function pickPayFrom(
   io: { ask: (q: string) => Promise<string>; say: (text: string) => void },
   lastAnswer: SandboxPayFrom | null,
@@ -67,10 +64,6 @@ export interface AccountPermissionIo {
   nowSec?: number;
 }
 
-/** Ask the days and grant them. A cancelled question returns false and says
- *  nothing: the caller says the one cancelled line, and with the question
- *  asked before the acknowledgement is sent, nothing was signed by then
- *  either. */
 export async function ensureAccountPermission(io: AccountPermissionIo, action: 'create' | 'start' = 'create'): Promise<boolean> {
   const status = await io.ag.sandboxGrant.status(io.ownerAddress ?? undefined, { payFrom: '0g-account' });
   const nowSec = io.nowSec ?? Math.floor(Date.now() / 1000);

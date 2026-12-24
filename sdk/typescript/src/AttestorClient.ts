@@ -820,8 +820,6 @@ export class AttestorClient {
     };
   }
 
-  /** The public /deployment row's stop-relevant fields — the phase, last_provision_error
-   *  and its at — or null when the row cannot be read. No signature is asked for. */
   async stopMarkRow(sealId: `0x${string}`): Promise<{ phase: string | null; lastProvisionError: string | null; lastProvisionErrorAt: string | null } | null> {
     try {
       const r = await fetch(`${this.baseUrl()}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) });

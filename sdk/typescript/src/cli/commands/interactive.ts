@@ -1072,20 +1072,10 @@ const rememberAgentIds = (rows: Array<{ agentId?: unknown; sealId?: string }>): 
   if (ids.length) knownAgentIds = [...new Set(ids)];
   for (const r of rows) if (r.sealId && r.agentId !== undefined && r.agentId !== null) knownSeals.set(String(r.agentId), r.sealId);
 };
-/** How many of the owner's deposit-paid agents run, as their listing last
- *  read says (noteRunning): the cards' runway. The count comes from
- *  burnAndRunway, the one place that counts — an agent the 0G account pays
- *  for burns no deposit. */
 let runningNow: number | null = null;
-/** The owner's own listing read (not the public one): how many deposit-paid agents run. */
 function noteRunning(rows: ReadonlyArray<{ phase: string; payFrom?: '0g-account' | 'deposit' | null }>): void {
   runningNow = burnAndRunway(rows as Array<{ phase: string; payFrom: '0g-account' | 'deposit' | null }>, 1n, null).depositRunning;
 }
-/**
- * About how long the prepaid balance lasts the owner's deposit-paid agents
- * running now (one, when none runs): the same on the manager's card and an
- * agent's. Exported for the tests.
- */
 export function accountRunway(rc: { prepaidBalanceWei: bigint | null; costPerMinWei: bigint; estimatedRunwayMinutes: number | null }, running: number | null = runningNow, availableWei: bigint | null = null): number | null {
   // What can be spent (the provider's available balance: the prepaid less
   // what is owed or queued) when known, else the prepaid balance.
@@ -2290,8 +2280,6 @@ interface Session {
   agentId: string;
   agentSeal?: `0x${string}`; // for /topup; from deploy//hello, else read from chain on demand
   operator?: string | null;
-  /** How the agent's sandbox is paid for, from the owner's row: '0g-account'
-   *  (with `payer`, who pays for it), 'deposit', or null when no row said. */
   payFrom?: '0g-account' | 'deposit' | null;
   payer?: `0x${string}` | null;
   /** Needed by /reset (which image) and the chat model selector. Not exposed
@@ -3395,10 +3383,6 @@ async function waitRunningInterruptible(irq: Interrupt, attestorUrl: string, sea
   }
 }
 
-/** A stop's wait, wired to the Esc/Ctrl-C interrupt like waitRunningInterruptible:
- *  cancelling ends the WAIT only — the stop request was sent and keeps going
- *  server-side. A refused or timed-out stop is the caller's to say; null is a
- *  cancelled wait. */
 async function waitStopInterruptible(irq: Interrupt, run: (signal: AbortSignal) => Promise<{ phase: string } | void>): Promise<{ phase: string } | void | null> {
   const ac = new AbortController();
   irq.streaming = ac;
@@ -3417,7 +3401,6 @@ async function waitStopInterruptible(irq: Interrupt, run: (signal: AbortSignal) 
   }
 }
 
-/** What a stop that did not land says at this prompt, with what to do next. */
 function stopRefusedText(agentId: string, reason: string | null, again: string): string {
   return `agent ${agentId} still runs and is still paid for${reason ? `: ${reason}` : ''} — ${again}\n`;
 }
@@ -4544,18 +4527,8 @@ export function homeRows(rows: readonly HomeAgent[] | null, o: { width: number; 
   return out;
 }
 
-/** What the wallet's card shows besides who: read on start, after each command, every minute (managerRepl readMine). The rate and the runway come from burnAndRunway: only the deposit-paid running agents burn the prepaid balance. */
 export interface WalletCardData { nativeWei?: bigint; prepaidWei?: bigint; availableWei?: bigint; burnPerMinWei?: bigint; runwayMin?: number | null; depositRunning?: number; accountRunning?: number; total?: number }
 
-/**
- * The wallet's card, pinned at the manager's foot: the wallet and the
- * attestor, whether the trust root is acknowledged, the wallet's balance and
- * the prepaid sandbox balance with about how long it lasts the deposit-paid
- * agents running now, and what needs the owner (a prepaid balance that runs
- * out within 2 h, no model key, the notices). Where the attestor takes a 0G
- * account, the alert about stopping sandboxes shows only while a running
- * agent is paid from the deposit. Exported for the tests.
- */
 export function walletCardView(o: { host: string; wallet: string | null; ack: string; modelKey: boolean; notices: readonly string[]; data: WalletCardData; stale?: boolean; broker?: boolean }): InkCard {
   const d = o.data;
   const title = `${o.wallet ? `wallet ${o.wallet.slice(0, 6)}…${o.wallet.slice(-4)}` : 'no wallet'} · ${o.host || 'no attestor'}`;
@@ -5094,12 +5067,6 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         const dflt = loadConfig().inferenceProvider ?? '0g-compute';
         for (const row of labelled('providers', 12, providerKeyRows(dflt, knownProviders.map((p) => p.id), (id) => !!configuredInferenceKey(id)))) out(`${row}\n`);
         if (key && ctx.env.attestorUrl) {
-          // The status reads are independent — fetch them in parallel
-          // (they were serial: 2.9s measured; parallel is bounded by the
-          // slowest, ~1.5s). Where the attestor takes a 0G account, the trust
-          // root line is about the roots that way needs (the deposit-only
-          // ones follow in brackets), and one more line says what this
-          // wallet lets AgentDNA pay for from its 0G account.
           const ag2 = await withWallet(ctx);
           const brokered = await ag2.attestorConfig().then((c) => !!c.sandbox_broker).catch(() => false);
           const [ackRes, dRes, eff, accAckRes, grantRes] = await Promise.all([
@@ -6392,12 +6359,6 @@ function keyPrompt(ask: (q: string) => Promise<string>) {
 }
 
 
-/** Trust-root ack (once per owner) + a prepaid-balance gate that ASKS before
- *  spending: under 0.1 OG, report the shortfall and offer to deposit now.
- *  Gates every balance-spending action (deploy/start/reset). Returns false
- *  when the user declines (caller should abort the action). On the 0G account
- *  the days are asked FIRST, so a cancelled question leaves nothing signed
- *  and nothing sent; the one cancelled line is said here, from `cmd`. */
 async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<string>, payFrom?: '0g-account' | 'deposit', action: 'create' | 'start' = 'create', cmd?: 'deploy' | 'start' | 'reset' | 'retry'): Promise<boolean> {
   if (payFrom === '0g-account') {
     if (!(await ensureAccountPermission({ ag, ask, say }, action))) {
@@ -6678,8 +6639,6 @@ async function attach(ag: AgenticID, attestorUrl: string, refInput: string, ask:
     warning: mine ? warningOf(mine.containerStatus) : null,
     warningAt: mine ? mine.containerStatus?.at : undefined,
   };
-  // The owner's row says who pays for the sandbox: the card and /balance
-  // speak of that purse, never of a deposit that is not being spent.
   s.payFrom = mine ? mine.payFrom ?? null : null;
   s.payer = mine ? mine.placement?.payer ?? null : null;
   s.avatar = art;
@@ -7717,10 +7676,6 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         if (!(await confirmImpact([`stop agent ${s.agentId}'s sandbox: ${runningText(await workRunning())}; /start brings it back with its data`]))) { out('not stopped\n'); continue; }
         out(`stopping agent ${s.agentId}…\n`);
         try {
-          // The stop is async server-side: until the attestor row flips, the
-          // session keeps its phase, address and client (the loop-top
-          // auto-refresh would happily reconnect to the dying container, and
-          // a bare-Enter refresh would contradict the stop we just asked for).
           const r = await waitStopInterruptible(irq, (signal) => s.ag.agent.stop(s.sealId, s.sandboxId, { wait: 'stopped', signal }));
           if (r) {
             s.phase = r.phase || 'stopped';

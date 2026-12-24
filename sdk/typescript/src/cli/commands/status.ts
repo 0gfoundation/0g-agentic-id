@@ -39,8 +39,6 @@ interface StatusData {
   failureReason: string | null;
   /** Present only when phase=failed: the recommended recovery action. */
   hint?: string;
-  /** Who pays for the agent's sandbox, from the public row's `sandbox_way`:
-   *  '0g-account', 'deposit', or null (no sandbox, or the row would not say). */
   payFrom: '0g-account' | 'deposit' | null;
 }
 
@@ -142,7 +140,6 @@ export async function run(ctx: CommandContext): Promise<void> {
     } catch { /* stays null */ }
   }
 
-  // — who pays for its sandbox, from the public row's sandbox_way —
   let payFrom: StatusData['payFrom'] = null;
   if (sealId) {
     try { payFrom = (await ag.agent.deployment(sealId)).payFrom; } catch { payFrom = null; }

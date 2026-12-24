@@ -171,11 +171,6 @@ export async function run(ctx: CommandContext): Promise<void> {
       agErr = (e as Error).message;
     }
 
-    // Where the attestor takes a 0G account, one more check: the grant that
-    // pays from it covers create now, and the roots that way needs are
-    // acknowledged. Passing it makes a deposit-only ack or balance failure
-    // irrelevant: the wallet can deploy at once from its 0G account. The
-    // money on the 0G account itself is never looked at here.
     const brokered = !!cfg.sandbox_broker;
     const nowSec = Math.floor(Date.now() / 1000);
     let accountOk = false;
