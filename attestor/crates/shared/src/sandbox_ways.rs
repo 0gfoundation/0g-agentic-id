@@ -3672,12 +3672,53 @@ mod route_tests {
             r.ways.stop(another, &stop).await,
             r.ways.start_as_app(another, "sb-1").await,
             r.ways.stop_as_app(another, "sb-1").await,
+            r.ways.stop_the_row_sandbox(another, "sb-1", &stop).await,
         ] {
             bad(&refused.unwrap_err(), "was bought for another agent");
         }
         assert_eq!(r.broker.calls().len(), 1, "only the create was sent");
         let own = SealId::repeat_byte(1);
         r.ways.start(own, &start).await.expect("it was not spent");
+    }
+
+    #[tokio::test]
+    async fn the_rows_sandbox_is_stopped_by_a_living_stop_only() {
+        let r = world();
+        placed(&r, "sb-1").await;
+        let own = SealId::repeat_byte(1);
+        for action in ["start", "delete", "reset"] {
+            let signed = call_envelope(action, "sb-0", "n-1");
+            let refused = r.ways.stop_the_row_sandbox(own, "sb-1", &signed).await;
+            bad(&refused.unwrap_err(), "is for something else");
+        }
+        assert_eq!(r.broker.calls().len(), 1, "only the create was sent");
+        let stop = call_envelope("stop", "sb-0", "n-1");
+        let stopped = r.ways.stop_the_row_sandbox(own, "sb-1", &stop).await;
+        stopped.expect("nothing was spent on the refused ones");
+        assert_eq!(r.broker.calls().len(), 2);
+    }
+
+    #[test]
+    fn an_offer_has_to_have_everything_that_is_asked_for() {
+        let offer = crate::broker::SnapshotOffer {
+            name: "base".into(),
+            image_hash: "sha256:aa".into(),
+            hourly_micros: Some(1),
+            stopped_hourly_micros: Some(1),
+        };
+        for (asked, takes) in [
+            (json!({}), true),
+            (json!({"snapshot": "base"}), true),
+            (json!({"image_hash": "sha256:aa"}), true),
+            (json!({"snapshot": "base", "image_hash": "sha256:aa"}), true),
+            (json!({"snapshot": null, "image_hash": "sha256:aa"}), true),
+            (json!({"snapshot": "", "image_hash": null}), true),
+            (json!({"snapshot": "base", "image_hash": "sha256:bb"}), false),
+            (json!({"snapshot": "other", "image_hash": "sha256:aa"}), false),
+            (json!({"snapshot": 5}), false),
+        ] {
+            assert_eq!(fits(asked.as_object().unwrap(), &offer), takes, "{asked}");
+        }
     }
 
     #[tokio::test]
