@@ -170,6 +170,29 @@ async fn a_cut_off_request_keeps_the_refusal_of_a_newer_one() {
     let text = "reset refused: the price has risen above the highest you signed for; look at it again and sign";
     assert_eq!(reaped_after(text).await.as_deref(), Some(text));
 }
+#[tokio::test]
+async fn a_cut_off_request_replaces_a_text_from_before_it_was_taken() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    {
+        let mut rows = w.deployments.by_seal.lock().unwrap();
+        let row = rows.get_mut(&AGENT).unwrap();
+        row.last_provision_error = Some("stop refused: an older refusal".into());
+        row.last_provision_error_at =
+            Some(chrono::Utc::now() - chrono::Duration::seconds(400));
+    }
+    crate::jobs::settle_reaped_job(
+        w.deployments.as_ref(),
+        w.events.as_ref(),
+        reaped("sandbox_stop", 300),
+    )
+    .await;
+    assert_eq!(
+        told_text(&w).await.as_deref(),
+        Some("stop refused: the attestor was restarted while it was at it; sign it again")
+    );
+}
 #[tokio::test(start_paused = true)]
 async fn a_refused_provision_does_not_swallow_a_refused_stop() {
     let mut w = stop_world();

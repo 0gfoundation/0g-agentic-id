@@ -4286,6 +4286,16 @@ async fn the_row_went_on(
     let Some(d) = deployments.get(seal_id).await? else {
         return Ok(false);
     };
+    the_row_went_on_of(deployments, &d, seal_id, verb, taken_at).await
+}
+
+async fn the_row_went_on_of(
+    deployments: &dyn DeploymentRepo,
+    d: &Deployment,
+    seal_id: SealId,
+    verb: &str,
+    taken_at: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<bool> {
     let written_at = match d.container_stage {
         StageStatus::NotStarted => return Ok(false),
         StageStatus::Submitted { at, .. }
@@ -4326,12 +4336,28 @@ async fn tell_cut_off(
         return true;
     }
     if let Some(taken_at) = job.taken_at {
-        match the_row_went_on(deployments, seal_id, verb, taken_at).await {
-            Ok(true) => return true,
-            Ok(false) => {}
+        let row = match deployments.get(seal_id).await {
+            Ok(row) => row,
             Err(e) => {
                 tracing::warn!(?seal_id, error = %e, "reading a reaped job's row failed; retried next sweep");
                 return false;
+            }
+        };
+        if let Some(row) = &row {
+            match the_row_went_on_of(deployments, row, seal_id, verb, taken_at).await {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(?seal_id, error = %e, "reading a reaped job's row failed; retried next sweep");
+                    return false;
+                }
+            }
+            let told_already = row
+                .last_provision_error_at
+                .is_some_and(|at| at > taken_at)
+                && row.last_provision_error != row.last_provision_refusal;
+            if told_already {
+                return true;
             }
         }
     }
