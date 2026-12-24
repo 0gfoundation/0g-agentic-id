@@ -336,7 +336,7 @@ pub const OPERATOR_AUTHORIZATION_RENEWED: &str =
 /// waited in the queue: the envelope still names the version it was signed
 /// under. Its answer stays as it is; only what the row tells changes.
 #[derive(Debug, thiserror::Error)]
-#[error("operator envelope authorization version mismatch")]
+#[error("operator envelope agent or authorization version mismatch")]
 pub struct OperatorVersionMismatch;
 
 pub async fn authorize_runtime(
