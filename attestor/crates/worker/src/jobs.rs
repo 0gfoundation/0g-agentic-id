@@ -1494,10 +1494,11 @@ async fn read_last_word(
         }
         _ => None,
     };
+    let said_by_a_provision = d.last_provision_error == d.last_provision_refusal;
     Ok(Some((
         stage,
-        d.last_provision_error,
-        d.last_provision_error_at,
+        d.last_provision_error.filter(|_| !said_by_a_provision),
+        d.last_provision_error_at.filter(|_| !said_by_a_provision),
     )))
 }
 

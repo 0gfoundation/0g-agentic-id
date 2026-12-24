@@ -175,6 +175,37 @@ async fn a_refused_provision_does_not_swallow_a_refused_stop() {
         w.told()
     );
 }
+#[tokio::test(start_paused = true)]
+async fn a_refused_provision_does_not_swallow_a_refused_start() {
+    let mut w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    let chain = attestor_shared::mocks::MockChain::new();
+    chain.set_owner_of(StopWorld::agent_owner());
+    chain.set_owner_of_failure(true);
+    w.ctx.chain = Arc::new(chain);
+    let refused = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        w.deployments
+            .record_provision_refusal(AGENT, "certificate signature: wrong signer".into(), None)
+            .await
+            .unwrap();
+    };
+    let start = JobPayload::SandboxStart {
+        seal_id: AGENT,
+        sandbox_envelope: owner_envelope("start", "sb-old", "swallowed-start"),
+        delegation: None,
+    };
+    let (done, ()) = tokio::join!(crate::jobs::run(&w.ctx, start), refused);
+    assert!(done.is_err());
+    assert!(w.calls().is_empty(), "nothing was started");
+    let told = told_text(&w).await;
+    assert!(
+        told.as_deref().is_some_and(|it| it.starts_with("start refused: ")),
+        "the container runs on; the row says {told:?}, the events {:?}",
+        w.told()
+    );
+}
 #[tokio::test]
 #[ignore = "needs AGENTDNA_TEST_DATABASE_URL"]
 async fn a_second_copy_of_a_waiting_stop_leaves_a_later_start_alone() {
