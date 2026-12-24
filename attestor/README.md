@@ -194,10 +194,14 @@ on dev would first meet the live provider with every agent already offline.
    resume (`/start` with `start`) of a sandbox created before 0.4 is refused
    with 409, because that runtime cannot provision. Owners
    acknowledge the provider again (SDK `ack()`) if the preflight asks. Ask
-   owners to spread their resets: the worker runs one job at a time, and a
-   reset not started within about 150 s of being signed is dropped and leaves
-   the agent as it was. The console shows
-   `request expired before it ran — sign it again`; the 0.2.2 CLI keeps
+   owners to spread their resets: a reset not started within about 150 s of
+   being signed is dropped and leaves the agent as it was, and the console
+   shows `reset refused: the request ran out before its turn came; sign it
+   again`. The worker still runs creates, starts and resets one at a time, so a
+   reset can wait behind other people's; only stops have a lane of their own
+   (eight at a time, one agent's requests still in order). Attestor releases
+   before this one show `request expired before it ran — sign it again`
+   instead. The 0.2.2 CLI keeps
    waiting for the new container until its limit, then says the agent did not
    come online and to run the reset again.
 
@@ -421,7 +425,7 @@ The NFT owner can appoint one runtime operator over a minted agent with one sign
 
 | Path | Purpose |
 |---|---|
-| `GET /deployments` | List current deployments. With `?owner=` and the owner's signature, your own rows also carry the stages, `sandbox_id`, `last_provision_error`, `container_status`, and `migrate` when a published release replaces the agent's image (`version`, `framework`, `until`, `urgent`, `state`: `recommended`, `soon` within 7 days, `overdue`). The record headers (`X-Delegation-Record`/`-Signature`) let a record's holder read the owner's rows within the record's `agents` and `status` permission, records of `operator` kind included |
+| `GET /deployments` | List current deployments. With `?owner=` and the owner's signature, your own rows also carry the stages, `sandbox_id`, `last_provision_error` with its time (`last_provision_error_at`), `container_status`, and `migrate` when a published release replaces the agent's image (`version`, `framework`, `until`, `urgent`, `state`: `recommended`, `soon` within 7 days, `overdue`). The record headers (`X-Delegation-Record`/`-Signature`) let a record's holder read the owner's rows within the record's `agents` and `status` permission, records of `operator` kind included |
 | `GET /deployment/:seal_id` | Single deployment detail (unauthenticated; never carries the settings document, the container record, or iData retry material). `container_status` (`{level, reason, at}`) is the current container's last `/status` report: `phase` shows a `warning` as `running`, so this is where a running agent that cannot answer (for example, its settings give it no model) shows. It is cleared when a new boot is authorized or accepted, and absent until that boot reports |
 | `GET /agent-seal-pubkey?seal_id=` | The agent's agentSeal public key. The SDK (and this console's Restore/Reset) seal the inference key to it (`SEAL_SECRET_ENV`) so the owner's wallet prompt never shows the key (issue #166). Known seal_ids only; cached per seal, with a small bound on concurrent KMS derivations |
 | `GET /ws/subscribe` | WebSocket event stream (indexer and worker push through the EventBus) |

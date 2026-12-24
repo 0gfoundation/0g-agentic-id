@@ -676,10 +676,15 @@ fn check_envelope_provider(
             .as_deref()
             .and_then(|s| s.parse::<Address>().ok())
             == Some(provider),
-        "owner envelope targets another provider; refresh config and sign again"
+        ENVELOPE_TARGETS_ANOTHER_PROVIDER
     );
     Ok(())
 }
+
+/// Why an owner envelope is refused at the attestor itself: it names the
+/// provider the owner signed for before, and that one moved.
+pub const ENVELOPE_TARGETS_ANOTHER_PROVIDER: &str =
+    "owner envelope targets another provider; refresh config and sign again";
 
 /// The container key the provider certified for `seal_id` in a create
 /// response: the provider returns the new sandbox with its env, which holds

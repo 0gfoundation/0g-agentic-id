@@ -281,6 +281,8 @@ pub struct MockChain {
     /// set via `set_owner_of` to exercise the lifecycle owner gate in tests.
     owner: Mutex<Address>,
     owner_of_failure: AtomicBool,
+    owner_of_reverts: AtomicBool,
+    owner_of_fails_first: AtomicUsize,
     owner_of_calls: AtomicUsize,
     block_timestamp_calls: AtomicUsize,
     /// On-chain iData + sealed keys returned by `intelligent_datas_of` /
@@ -398,6 +400,8 @@ impl MockChain {
             tx_counter: AtomicU64::new(1),
             owner: Mutex::new(Address::ZERO),
             owner_of_failure: AtomicBool::new(false),
+            owner_of_reverts: AtomicBool::new(false),
+            owner_of_fails_first: AtomicUsize::new(0),
             owner_of_calls: AtomicUsize::new(0),
             block_timestamp_calls: AtomicUsize::new(0),
             idata: Mutex::new(Vec::new()),
@@ -447,6 +451,16 @@ impl MockChain {
     /// Set the address `owner_of` returns (test-only).
     pub fn set_owner_of_failure(&self, failing: bool) {
         self.owner_of_failure.store(failing, Ordering::SeqCst);
+    }
+
+    /// Make `owner_of` answer with an execution revert (test-only).
+    pub fn set_owner_of_reverts(&self, reverting: bool) {
+        self.owner_of_reverts.store(reverting, Ordering::SeqCst);
+    }
+
+    /// Make `owner_of` fail this many times before it answers (test-only).
+    pub fn set_owner_of_fails_first(&self, times: usize) {
+        self.owner_of_fails_first.store(times, Ordering::SeqCst);
     }
 
     pub fn owner_of_calls(&self) -> usize {
@@ -565,10 +579,29 @@ impl ChainClient for MockChain {
 
     async fn owner_of(&self, _agent_id: AgentId) -> anyhow::Result<Address> {
         self.owner_of_calls.fetch_add(1, Ordering::SeqCst);
+        if self.owner_of_reverts.load(Ordering::SeqCst) {
+            return Err(alloy::contract::Error::TransportError(
+                alloy::transports::TransportError::ErrorResp(
+                    alloy::rpc::json_rpc::ErrorPayload::<Box<serde_json::value::RawValue>> {
+                        code: 3,
+                        message: "execution reverted".into(),
+                        data: None,
+                    },
+                ),
+            )
+            .into());
+        }
         anyhow::ensure!(
             !self.owner_of_failure.load(Ordering::SeqCst),
             "owner_of unavailable"
         );
+        if self
+            .owner_of_fails_first
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+        {
+            anyhow::bail!("owner_of unavailable");
+        }
         Ok(*self.owner.lock().unwrap())
     }
 
@@ -997,6 +1030,7 @@ impl SandboxClient for MockSandbox {
             id: sandbox_id.to_string(),
             state: "started".into(),
             desired_state: Some("started".into()),
+                    stop_reason: None,
         }))
     }
 
@@ -1300,6 +1334,7 @@ impl SandboxClient for ConfigurableSandbox {
                 id: sandbox_id.to_string(),
                 state,
                 desired_state,
+                            stop_reason: None,
             }))
     }
 
@@ -1937,6 +1972,7 @@ pub struct InMemoryDeploymentRepo {
     pub fail_get: AtomicBool,
     /// `resolve_abandoned_stages` errors while set.
     pub fail_resolve_abandoned_stages: AtomicBool,
+    pub fail_record_provision_error: AtomicBool,
     pub set_i_data_artifacts_calls: AtomicU64,
     pub update_i_data_artifacts_calls: AtomicU64,
     pub set_agent_uri_and_card_calls: AtomicU64,
@@ -2244,6 +2280,7 @@ impl InMemoryDeploymentRepo {
             fail_set_sandbox_id: AtomicBool::new(false),
             fail_get: AtomicBool::new(false),
             fail_resolve_abandoned_stages: AtomicBool::new(false),
+            fail_record_provision_error: AtomicBool::new(false),
             set_i_data_artifacts_calls: AtomicU64::new(0),
             update_i_data_artifacts_calls: AtomicU64::new(0),
             set_agent_uri_and_card_calls: AtomicU64::new(0),
@@ -3095,6 +3132,10 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     ) -> anyhow::Result<bool> {
         self.record_provision_error_calls
             .fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(
+            !self.fail_record_provision_error.load(Ordering::SeqCst),
+            "row write unavailable"
+        );
         if let Some(generation) = generation {
             let current = self
                 .boot_authorizations
@@ -3424,6 +3465,52 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         self.prepare_runtime_boot(seal, ticket, owner, None, None)
     }
 
+    async fn give_back_boot(
+        &self,
+        seal: SealId,
+        failed_generation: i64,
+        old: &crate::auth::status::BootAuthorization,
+        reason: &str,
+    ) -> anyhow::Result<bool> {
+        let mut rows = self.by_seal.lock().unwrap();
+        let mut auths = self.boot_authorizations.lock().unwrap();
+        let Some(boot) = auths.get_mut(&seal) else {
+            return Ok(false);
+        };
+        if boot.generation != failed_generation {
+            return Ok(false);
+        }
+        *boot = crate::auth::status::BootAuthorization {
+            generation: boot.generation + 1,
+            ticket_hash: old.ticket_hash,
+            ticket_issued_at: old.ticket_issued_at,
+            enabled: false,
+            started_at: 0,
+            owner: old.owner,
+            sandbox_id: old.sandbox_id.clone(),
+            container_pubkey: old.container_pubkey.clone(),
+            operator: old.operator,
+            operator_version: old.operator_version,
+        };
+        let now = chrono::Utc::now();
+        if let Some(d) = rows.get_mut(&seal) {
+            let stopped = StageStatus::Stopped {
+                at: now,
+                reason: reason.to_string(),
+            };
+            d.container_stage = stopped.clone();
+            d.last_provision_error = Some(reason.to_string());
+            d.last_provision_error_at = Some(now);
+            d.last_provision_refusal = None;
+            d.provision_deadline = None;
+            d.provision_timeout_reason = None;
+            d.start_seen_at = None;
+            d.container_status = None;
+            d.updated_at = now;
+        }
+        Ok(true)
+    }
+
     async fn boot_authorization(
         &self,
         seal: SealId,
@@ -3477,8 +3564,25 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         }
         d.last_provision_refusal = None;
         d.start_seen_at = None;
-        d.last_provision_error = None;
-        d.last_provision_error_at = None;
+        let keeps_told_refusal = |d: &Deployment| {
+            let at = match d.container_stage {
+                StageStatus::Submitted { at, .. }
+                | StageStatus::Confirmed { at }
+                | StageStatus::Failed { at, .. }
+                | StageStatus::Stopped { at, .. } => at,
+                StageStatus::NotStarted => return false,
+            };
+            d.last_provision_error.as_deref().is_some_and(|text| {
+                (text.starts_with("start refused: ")
+                    || text.starts_with("stop refused: ")
+                    || text.starts_with("reset refused: "))
+                    && d.last_provision_error_at.is_some_and(|told| told >= at)
+            })
+        };
+        if !keeps_told_refusal(&*d) {
+            d.last_provision_error = None;
+            d.last_provision_error_at = None;
+        }
         d.container_status = None;
         self.status_bindings
             .lock()
@@ -3760,11 +3864,41 @@ impl Default for InMemoryJobQueue {
 #[async_trait]
 impl JobQueue for InMemoryJobQueue {
     async fn submit(&self, payload: JobPayload) -> anyhow::Result<JobId> {
-        self.submitted.lock().unwrap().push(payload);
+        let seal = payload.seal_id();
+        let mut submitted = self.submitted.lock().unwrap();
+        if payload.kind() == "sandbox_stop" {
+            if let JobPayload::SandboxStop { sandbox_envelope, .. } = &payload {
+                let same = submitted.iter().any(|earlier| {
+                    matches!(
+                        earlier,
+                        JobPayload::SandboxStop { sandbox_envelope: waiting, .. }
+                            if waiting.signed_message_b64 == sandbox_envelope.signed_message_b64
+                                && waiting.wallet_address == sandbox_envelope.wallet_address
+                    )
+                });
+                if same {
+                    return Ok(uuid::Uuid::new_v4());
+                }
+            }
+            submitted.retain(|earlier| {
+                earlier.seal_id() != seal
+                    || !matches!(
+                        earlier,
+                        JobPayload::SandboxStart { .. }
+                            | JobPayload::SandboxRecreate { .. }
+                            | JobPayload::ResumeDeploy { .. }
+                    )
+            });
+        }
+        submitted.push(payload);
         Ok(uuid::Uuid::new_v4())
     }
 
-    async fn claim_next(&self, _worker_id: &str) -> anyhow::Result<Option<(JobId, JobPayload)>> {
+    async fn claim_next(
+        &self,
+        _worker_id: &str,
+        _lane: crate::traits::Lane,
+    ) -> anyhow::Result<Option<(JobId, JobPayload)>> {
         Ok(None)
     }
 
@@ -3881,5 +4015,75 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             m.insert(key.to_string(), seal_id);
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod job_queue_tests {
+    use super::*;
+    use crate::traits::JobQueue as _;
+
+    fn blank_envelope() -> SandboxEnvelope {
+        SandboxEnvelope {
+            wallet_address: alloy::primitives::Address::ZERO,
+            signed_message_b64: String::new(),
+            wallet_signature: alloy::primitives::Bytes::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_voids_the_waiting_start_reset_and_retry_of_its_agent() {
+        let queue = InMemoryJobQueue::new();
+        let seal = SealId::repeat_byte(0x21);
+        let other = SealId::repeat_byte(0x22);
+        let envelope = blank_envelope();
+        for payload in [
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: envelope.clone(),
+                delegation: None,
+            },
+            JobPayload::SandboxRecreate {
+                seal_id: seal,
+                sandbox_envelope: envelope.clone(),
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: vec![],
+                sandbox_envelope: Some(envelope.clone()),
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: vec![],
+                sandbox_envelope: None,
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: other,
+                artifacts: vec![],
+                sandbox_envelope: Some(envelope),
+            },
+        ] {
+            queue.submit(payload).await.unwrap();
+        }
+        queue
+            .submit(JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: blank_envelope(),
+                delegation: None,
+            })
+            .await
+            .unwrap();
+        let left: Vec<&'static str> = queue
+            .submitted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|job| job.kind())
+            .collect();
+        assert_eq!(
+            left,
+            vec!["resume_deploy", "sandbox_stop"],
+            "the stop voids the waiting start, reset and retry of its agent"
+        );
     }
 }

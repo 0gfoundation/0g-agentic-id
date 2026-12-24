@@ -33,6 +33,7 @@ bytes = "1"
 # chain
 alloy = { version = "0.3", features = [
     "full",
+    "json-rpc",
     "signer-local",
     "sol-types",
     "rpc-types-eth",

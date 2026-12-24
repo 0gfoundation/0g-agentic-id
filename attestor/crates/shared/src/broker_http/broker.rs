@@ -1,5 +1,7 @@
-use crate::broker::{BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered, PayerAccount, Placed};
-use crate::identity::{BrokerAuthenticator, BROKER_SILENT};
+use crate::broker::{
+    never_left, BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered, PayerAccount, Placed,
+};
+use crate::identity::{BrokerAuthenticator, CachedAuth, BROKER_SILENT};
 use crate::retry::RetryPolicy;
 use crate::sandbox::{created_container_pubkey, AdminSigner, SandboxGrant};
 use crate::types::{SandboxCreateResponse, SandboxEnvelope, SandboxInfo, SealId};
@@ -58,7 +60,6 @@ fn backoff(attempt: u32) -> Duration {
 /// Up to three attempts within one `limit`. Another one starts only when it
 /// has a second left after its pause; until then the last answer stands.
 async fn send_with_retry(
-    op: &'static str,
     policy: RetryPolicy,
     limit: Duration,
     mut attempt: impl FnMut(
@@ -71,15 +72,13 @@ async fn send_with_retry(
     loop {
         let result = attempt(limit.saturating_sub(started.elapsed())).await;
         let worth_another = match &result {
-            Ok(response) => {
-                response.status().is_server_error() && policy == RetryPolicy::Idempotent
-            }
+            Ok(_) => false,
             Err(error) => retryable(error, policy),
         };
         let pause = backoff(n);
         let left = limit.saturating_sub(started.elapsed());
         if !worth_another || n == 3 || left < pause + Duration::from_secs(1) {
-            return result.map_err(|error| error.context(op));
+            return result;
         }
         tokio::time::sleep(pause).await;
         n += 1;
@@ -125,8 +124,8 @@ impl HttpBroker {
         resource_id: &str,
         body: Option<Vec<u8>>,
     ) -> anyhow::Result<(reqwest::StatusCode, Vec<u8>)> {
-        self.auth.gate().check()?;
-        let cached = self.auth.authenticated().await?;
+        self.auth.gate().check().map_err(never_left)?;
+        let cached = self.auth.authenticated().await.map_err(never_left)?;
         let url = format!(
             "{}{}",
             cached.identity.base_url.trim_end_matches('/'),
@@ -142,7 +141,7 @@ impl HttpBroker {
         let path_owned = path_and_query.to_string();
         let resource_owned = resource_id.to_string();
         let body = body.unwrap_or_default();
-        let response = send_with_retry(op, policy, timeout, move |remaining| {
+        let response = send_with_retry(policy, timeout, move |remaining| {
             let signed = match signer.sign_request(
                 receiver,
                 &method_owned,
@@ -176,13 +175,35 @@ impl HttpBroker {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                self.auth.note_no_answer(cached.generation).await;
-                return Err(error.context(anyhow::anyhow!(BROKER_SILENT)));
+                return Err(self.no_answer(op, policy, error, &cached).await);
             }
         };
         let status = response.status();
         let body = self.read_body(response, self.limits.body_limit).await?;
         Ok((status, body))
+    }
+
+    async fn no_answer(
+        &self,
+        op: &'static str,
+        policy: RetryPolicy,
+        error: anyhow::Error,
+        cached: &CachedAuth,
+    ) -> anyhow::Error {
+        let connection_failed = error
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|reqwest_error| reqwest_error.is_connect());
+        if !connection_failed && self.auth.broker_still_answered(cached).await {
+            return anyhow::Error::new(crate::broker::NoAnswer { op });
+        }
+        self.auth.note_no_answer(cached.generation).await;
+        let error = error.context(op).context(anyhow::anyhow!(BROKER_SILENT));
+        // A strict call is repeated only while no connection could be made.
+        if connection_failed && policy == RetryPolicy::Strict {
+            never_left(error)
+        } else {
+            error
+        }
     }
 
     fn refusal(op: &'static str, status: reqwest::StatusCode, body: &[u8]) -> anyhow::Error {
@@ -249,6 +270,8 @@ impl BrokerApi for HttpBroker {
             },
             provider_app_id,
             preview_urls,
+            hourly_micros: answer["hourly_micros"].as_i64(),
+            stopped_hourly_micros: answer["stopped_hourly_micros"].as_i64(),
         })
     }
 
@@ -314,6 +337,14 @@ impl BrokerApi for HttpBroker {
             id,
             state: answer["state"].as_str().unwrap_or_default().to_string(),
             desired_state: answer["desiredState"].as_str().map(str::to_string),
+            stop_reason: answer["stop_reason"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    answer["stop_asked_at"]
+                        .is_i64()
+                        .then(|| "stop_asked".to_string())
+                }),
         }))
     }
 
@@ -433,7 +464,6 @@ impl BrokerApi for HttpBroker {
         let client = cached.client.clone();
         let timeout = self.limits.other;
         let response = send_with_retry(
-            "relay_grant",
             RetryPolicy::Strict,
             timeout,
             move |remaining| {
@@ -456,8 +486,9 @@ impl BrokerApi for HttpBroker {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                self.auth.note_no_answer(cached.generation).await;
-                return Err(error.context(anyhow::anyhow!(BROKER_SILENT)));
+                return Err(self
+                    .no_answer("relay_grant", RetryPolicy::Strict, error, &cached)
+                    .await);
             }
         };
         let status = response.status();
@@ -500,6 +531,32 @@ impl BrokerApi for HttpBroker {
                     url,
                     listed: entry["state"].as_str() == Some("listed"),
                     signer: entry["signer"].as_str().and_then(|s| s.parse().ok()),
+                    snapshots: entry["snapshots"]
+                        .as_array()
+                        .map(|snapshots| {
+                            snapshots
+                                .iter()
+                                .filter_map(|snapshot| {
+                                    if snapshot["image_hash"].as_str().is_none() {
+                                        return None;
+                                    }
+                                    Some(crate::broker::SnapshotOffer {
+                                        name: snapshot["name"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        image_hash: snapshot["image_hash"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                        hourly_micros: snapshot["hourly_micros"].as_i64(),
+                                        stopped_hourly_micros: snapshot["stopped_hourly_micros"]
+                                            .as_i64(),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                 })
             })
             .collect())
@@ -560,6 +617,7 @@ mod broker_call_tests {
             crate::identity::unix_now_fn(),
             BrokerAuthSettings {
                 info_timeout: Duration::from_millis(400),
+                healthz_limit: Duration::from_millis(300),
                 ..BrokerAuthSettings::default()
             },
         );
@@ -1029,18 +1087,26 @@ mod broker_call_tests {
                     url: RECORDED_PROVIDER_URL.into(),
                     listed: true,
                     signer: Some(crate::broker_http::wire::RECORDED_PROVIDER_SIGNER),
+                    snapshots: vec![crate::broker::SnapshotOffer {
+                        name: "agentdna-base".into(),
+                        image_hash: "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932".into(),
+                        hourly_micros: Some(37800),
+                        stopped_hourly_micros: None,
+                    }],
                 },
                 crate::broker::Offer {
                     app_id: "prov-3".into(),
                     url: "https://prov-3.test".into(),
                     listed: false,
                     signer: None,
+                    snapshots: vec![],
                 },
                 crate::broker::Offer {
                     app_id: "prov-4".into(),
                     url: "https://prov-4.test".into(),
                     listed: false,
                     signer: Some(Address::repeat_byte(0x9c)),
+                    snapshots: vec![],
                 },
             ]
         );
@@ -1171,7 +1237,7 @@ mod broker_call_tests {
         let given = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (log, url) = (given.clone(), url.to_string());
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let sent = send_with_retry("create", policy, limit, move |left| {
+        let sent = send_with_retry(policy, limit, move |left| {
             log.lock().unwrap().push(left);
             let request = client.get(&url).timeout(Duration::from_millis(100));
             Box::pin(async move {
@@ -1220,40 +1286,338 @@ mod broker_call_tests {
     }
 
     #[tokio::test]
-    async fn an_idempotent_delete_retries_an_answered_five_hundred_with_a_new_signature() {
+    async fn an_answered_five_hundred_is_not_resent_for_a_delete() {
         let inner = info_handler(Arc::new(|_: &Recorded| {
             answer(500, serde_json::json!({"error": "internal"}))
         }));
         let (broker, server) = broker_fixture(inner).await;
         let error = broker.delete("sb-1").await.unwrap_err();
-        assert!(error.downcast_ref::<BrokerError>().is_some(), "{error:#}");
+        let refused = error.downcast_ref::<BrokerError>().expect("BrokerError");
+        assert_eq!(refused.status, 500);
+        server.stop();
+
+        let inner = info_handler(Arc::new(|_: &Recorded| {
+            answer(500, serde_json::json!({"error": "internal"}))
+        }));
+        let (broker, server) = broker_fixture(inner).await;
+        let error = broker.delete("sb-1").await.unwrap_err();
         let requests = server.requests.lock().unwrap();
+        assert!(error.downcast_ref::<BrokerError>().is_some(), "{error:#}");
         assert_eq!(
             requests.len(),
-            1 + 3,
-            "one /api/info and three delete attempts"
+            2,
+            "/api/info and one delete: the broker answered, that is the answer"
         );
-        let nonces: Vec<String> = requests[1..]
+        server.stop();
+    }
+
+    fn hits(server: &Standin, path: &str) -> usize {
+        server
+            .requests
+            .lock()
+            .unwrap()
             .iter()
-            .map(|recorded| {
-                check_signature(
-                    recorded,
-                    admin().address(),
-                    "DELETE:/api/sandbox/sb-1",
-                    &[],
-                    BROKER_SIGNER,
-                )
-            })
-            .collect();
-        assert_eq!(nonces.len(), 3);
-        assert_eq!(
-            nonces
-                .iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len(),
-            3,
-            "every attempt signs anew"
+            .filter(|recorded| recorded.path == path)
+            .count()
+    }
+
+    async fn fixture_with_limits(
+        handler: crate::broker_http::standin::Handler,
+        other: std::time::Duration,
+    ) -> (HttpBroker, Standin) {
+        let server = Standin::start(handler).await;
+        let auth = BrokerAuthenticator::new(
+            BROKER_APP.into(),
+            server.url.clone(),
+            None,
+            BrokerGate::production(crate::identity::unix_now_fn()),
+            crate::identity::unix_now_fn(),
+            BrokerAuthSettings {
+                info_timeout: Duration::from_millis(400),
+                healthz_limit: Duration::from_millis(700),
+                ..BrokerAuthSettings::default()
+            },
         );
+        let mut limits = fast_limits();
+        limits.other = other;
+        let broker = HttpBroker::new(Arc::new(auth), admin(), limits, true);
+        (broker, server)
+    }
+
+    fn routes(answers: Vec<(String, Reaction)>) -> crate::broker_http::standin::Handler {
+        Arc::new(move |recorded: &Recorded| {
+            for (path, reaction) in &answers {
+                if &recorded.path == path {
+                    return reaction.clone();
+                }
+            }
+            if info_route(recorded) {
+                return answer_from("broker info");
+            }
+            answer(404, serde_json::json!({"error": "unmatched"}))
+        })
+    }
+
+    #[tokio::test]
+    async fn a_read_answered_five_hundred_after_a_second_is_not_sent_again() {
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_for_handler = seen.clone();
+        let inner = info_handler(Arc::new(move |_: &Recorded| {
+            if seen_for_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Reaction::LateStatus {
+                    after: Duration::from_secs(1),
+                    status: 502,
+                    body: br#"{"error":"provider_unreachable"}"#.to_vec(),
+                }
+            } else {
+                answer_from("sandbox that is stopped")
+            }
+        }));
+        let (broker, server) = broker_fixture(inner).await;
+        let error = broker.get("sbx-1").await.unwrap_err();
+        let refused = error.downcast_ref::<BrokerError>().expect("BrokerError");
+        assert_eq!((refused.op, refused.status), ("get", 502));
+        let read_again = broker.get("sbx-1").await.unwrap().expect("a sandbox");
+        assert_eq!(read_again.state, "stopped");
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one refused read, then one that goes through"
+        );
+        assert_eq!(hits(&server, "/api/info"), 1);
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_hanging_read_with_a_broker_that_answers_healthz_is_no_answer_and_the_gate_stays_open(
+    ) {
+        let handler = routes(vec![
+            ("/api/sandbox/sbx-1".to_string(), Reaction::Hang),
+            ("/healthz".to_string(), answer(200, serde_json::json!("ok"))),
+        ]);
+        let (broker, server) = fixture_with_limits(handler, Duration::from_millis(400)).await;
+        let error = broker.get("sbx-1").await.unwrap_err();
+        let refused = error
+            .downcast_ref::<crate::broker::NoAnswer>()
+            .expect("NoAnswer");
+        assert_eq!(refused.op, "get");
+        assert_eq!(
+            error.to_string(),
+            crate::broker::NO_ANSWER,
+            "it may have been placed: nothing says nothing happened"
+        );
+        let error = broker.get("sbx-1").await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::broker::NoAnswer>()
+                .is_some_and(|no_answer| no_answer.op == "get"),
+            "{error:#}"
+        );
+        assert_eq!(hits(&server, "/api/info"), 1, "no new identity lookup");
+        assert_eq!(hits(&server, "/healthz"), 2, "one look per call");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_hanging_read_with_a_broker_that_hangs_closes_the_way_as_today() {
+        let handler = routes(vec![
+            ("/api/sandbox/sbx-1".to_string(), Reaction::Hang),
+            ("/healthz".to_string(), Reaction::Hang),
+        ]);
+        let (broker, server) = fixture_with_limits(handler, Duration::from_millis(400)).await;
+        let started = Instant::now();
+        let error = broker.get("sbx-1").await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "{started:?}");
+        assert!(
+            error.to_string().contains(crate::identity::BROKER_SILENT),
+            "{error:#}"
+        );
+        let started = Instant::now();
+        let error = broker.identity().await.unwrap_err();
+        assert!(
+            error.to_string().contains(crate::identity::BROKER_SILENT),
+            "{error:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "{started:?}"
+        );
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_tells_whether_it_left() {
+        let left = |error: &anyhow::Error| {
+            assert!(
+                error.to_string().contains(crate::identity::BROKER_SILENT),
+                "{error:#}"
+            );
+            error.downcast_ref::<crate::broker::NeverLeft>().is_none()
+        };
+        let create = |broker: HttpBroker| async move {
+            let order = serde_json::json!({});
+            let first = broker.create(RECORDED_SEAL, payer(), &order).await;
+            let second = broker.create(RECORDED_SEAL, payer(), &order).await;
+            (first.unwrap_err(), second.unwrap_err())
+        };
+
+        let silent = info_handler(Arc::new(|_: &Recorded| Reaction::Hang));
+        let (broker, server) = broker_fixture(silent).await;
+        let (unanswered, closed) = create(broker).await;
+        assert!(left(&unanswered), "it may have been taken on");
+        assert!(!left(&closed), "the way was closed before it was sent");
+        server.stop();
+
+        let known = info_handler(Arc::new(|_: &Recorded| answer_from("create")));
+        let (broker, server) = broker_fixture(known).await;
+        broker.identity().await.unwrap();
+        server.stop();
+        let (unreachable, _) = create(broker).await;
+        assert!(!left(&unreachable), "no connection could be made");
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_closes_the_way_at_once_without_a_healthz() {
+        let inner = info_handler(Arc::new(|_: &Recorded| answer_from("broker info")));
+        let (broker, server) = broker_fixture(inner).await;
+        broker.identity().await.unwrap();
+        let addr = server.addr;
+        server.stop();
+        let error = broker.get("sbx-1").await.unwrap_err();
+        assert!(
+            error.to_string().contains(crate::identity::BROKER_SILENT),
+            "{error:#}"
+        );
+        let answering: crate::broker_http::standin::Handler = Arc::new(|_: &Recorded| {
+            answer(200, serde_json::json!({"app_id": BROKER_APP, "signer": ""}))
+        });
+        let server = Standin::start_at(answering, addr).await;
+        let started = Instant::now();
+        let error = broker.identity().await.unwrap_err();
+        assert!(
+            error.to_string().contains(crate::identity::BROKER_SILENT),
+            "{error:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "{started:?}"
+        );
+        assert_eq!(server.count(), 0, "no healthz, nothing was sent");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn forty_hanging_reads_look_at_the_brokers_healthz_once() {
+        let handler = routes(vec![
+            ("/api/sandbox/sbx-1".to_string(), Reaction::Hang),
+            ("/healthz".to_string(), Reaction::Hang),
+        ]);
+        let (broker, server) = fixture_with_limits(handler, Duration::from_millis(400)).await;
+        let broker = Arc::new(broker);
+        let mut calls = Vec::new();
+        for _ in 0..40 {
+            let broker = broker.clone();
+            calls.push(tokio::spawn(async move {
+                broker.get("sbx-1").await.map_err(|e| e.to_string())
+            }));
+        }
+        for call in calls {
+            assert!(call.await.unwrap().is_err());
+        }
+        assert_eq!(hits(&server, "/healthz"), 1);
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_hanging_create_is_never_sent_twice() {
+        let handler = routes(vec![
+            (
+                format!("/api/sandbox?on_behalf_of={:#x}", payer()),
+                Reaction::Hang,
+            ),
+            ("/healthz".to_string(), answer(200, serde_json::json!("ok"))),
+        ]);
+        let (broker, server) = broker_fixture(handler).await;
+        let error = broker
+            .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::broker::NoAnswer>()
+                .is_some_and(|no_answer| no_answer.op == "create"),
+            "{error:#}"
+        );
+        assert_eq!(
+            hits(
+                &server,
+                &format!("/api/sandbox?on_behalf_of={:#x}", payer())
+            ),
+            1
+        );
+        assert_eq!(hits(&server, "/api/info"), 1);
+        server.stop();
+    }
+
+
+    #[tokio::test]
+    async fn a_get_reads_the_brokers_stop_reason_and_a_stop_asked_at() {
+        let mut stopped = placed_body();
+        stopped["state"] = serde_json::json!("stopped");
+        stopped["stop_reason"] = serde_json::json!("no_funds");
+        let inner = info_handler(Arc::new(move |_: &Recorded| answer(200, stopped.clone())));
+        let (broker, server) = broker_fixture(inner).await;
+        let read = broker.get("sbx-1-2").await.unwrap().unwrap();
+        assert_eq!(read.stop_reason.as_deref(), Some("no_funds"));
+        server.stop();
+
+        let mut asked = placed_body();
+        asked["state"] = serde_json::json!("stopped");
+        asked["stop_asked_at"] = serde_json::json!(1_800_000_000);
+        let inner = info_handler(Arc::new(move |_: &Recorded| answer(200, asked.clone())));
+        let (broker, server) = broker_fixture(inner).await;
+        let read = broker.get("sbx-1-2").await.unwrap().unwrap();
+        assert_eq!(
+            read.stop_reason.as_deref(),
+            Some("stop_asked"),
+            "no stop_reason and a stop_asked_at: the payer had it stopped"
+        );
+        server.stop();
+
+        let mut both = placed_body();
+        both["state"] = serde_json::json!("stopped");
+        both["stop_reason"] = serde_json::json!("no_funds");
+        both["stop_asked_at"] = serde_json::json!(1_800_000_000);
+        let inner = info_handler(Arc::new(move |_: &Recorded| answer(200, both.clone())));
+        let (broker, server) = broker_fixture(inner).await;
+        let read = broker.get("sbx-1-2").await.unwrap().unwrap();
+        assert_eq!(
+            read.stop_reason.as_deref(),
+            Some("no_funds"),
+            "the money is the reason"
+        );
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_hanging_relay_grant_with_a_broker_that_answers_healthz_is_no_answer() {
+        let envelope = owner_envelope("POST:/api/grants");
+        let handler = routes(vec![
+            ("/api/grants".to_string(), Reaction::Hang),
+            ("/healthz".to_string(), answer(200, serde_json::json!("ok"))),
+        ]);
+        let (broker, server) = broker_fixture(handler).await;
+        let error = broker
+            .relay_grant(&envelope, Some("{}"), false)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::broker::NoAnswer>()
+                .is_some_and(|no_answer| no_answer.op == "relay_grant"),
+            "{error:#}"
+        );
+        assert_eq!(hits(&server, "/healthz"), 1);
         server.stop();
     }
 
@@ -1382,6 +1746,111 @@ mod broker_call_tests {
         assert_eq!(identity.base_url, server.url);
         server.stop();
     }
+
+    #[tokio::test]
+    async fn the_locked_prices_of_a_create_answer_reach_the_placement() {
+        let inner = info_handler(Arc::new(move |_: &Recorded| {
+            let mut body = placed_body();
+            body["hourly_micros"] = serde_json::json!(37800);
+            answer(200, body)
+        }));
+        let (broker, server) = broker_fixture(inner).await;
+        let placed = broker
+            .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(placed.hourly_micros, Some(37800));
+        assert_eq!(placed.stopped_hourly_micros, None, "the answer names none");
+        server.stop();
+
+        let inner = info_handler(Arc::new(|_: &Recorded| {
+            let mut body = placed_body();
+            body["hourly_micros"] = serde_json::json!("10800");
+            body["stopped_hourly_micros"] = serde_json::json!(1.5);
+            answer(200, body)
+        }));
+        let (broker, server) = broker_fixture(inner).await;
+        let placed = broker
+            .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(placed.hourly_micros, None, "a string is not a price");
+        assert_eq!(
+            placed.stopped_hourly_micros, None,
+            "a fraction is not a price"
+        );
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn the_list_keeps_each_entries_snapshots_with_their_prices() {
+        let listings = serde_json::json!({
+            "listings": [
+                {
+                    "app_id": "prov-app",
+                    "url": RECORDED_PROVIDER_URL,
+                    "signer": format!("{:#x}", crate::broker_http::wire::RECORDED_PROVIDER_SIGNER),
+                    "state": "listed",
+                    "snapshots": [
+                        {
+                            "name": "agentdna-base",
+                            "image_hash": "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932",
+                            "hourly_micros": 15000,
+                            "stopped_hourly_micros": 600
+                        },
+                        {
+                            "name": "unpriced",
+                            "image_hash": "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c933",
+                            "hourly_micros": "15000"
+                        },
+                        {
+                            "image_hash": "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c934"
+                        }
+                    ]
+                },
+                {
+                    "app_id": "prov-2",
+                    "url": "https://prov-2.test",
+                    "state": "stopped"
+                }
+            ]
+        });
+        let inner = info_handler(Arc::new(move |_: &Recorded| answer(200, listings.clone())));
+        let (broker, server) = broker_fixture(inner).await;
+        let offers = broker.offers().await.unwrap();
+        assert_eq!(offers.len(), 2);
+        assert_eq!(
+            offers[0].snapshots,
+            vec![
+                crate::broker::SnapshotOffer {
+                    name: "agentdna-base".into(),
+                    image_hash:
+                        "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932"
+                            .into(),
+                    hourly_micros: Some(15000),
+                    stopped_hourly_micros: Some(600),
+                },
+                crate::broker::SnapshotOffer {
+                    name: "unpriced".into(),
+                    image_hash:
+                        "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c933"
+                            .into(),
+                    hourly_micros: None,
+                    stopped_hourly_micros: None,
+                },
+                crate::broker::SnapshotOffer {
+                    name: String::new(),
+                    image_hash:
+                        "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c934"
+                            .into(),
+                    hourly_micros: None,
+                    stopped_hourly_micros: None,
+                },
+            ]
+        );
+        assert!(offers[1].snapshots.is_empty());
+        server.stop();
+    }
 }
 
 #[cfg(test)]
@@ -1403,6 +1872,7 @@ mod deadline_tests {
             crate::identity::unix_now_fn(),
             BrokerAuthSettings {
                 info_timeout: Duration::from_millis(400),
+                healthz_limit: Duration::from_millis(300),
                 ..BrokerAuthSettings::default()
             },
         ))

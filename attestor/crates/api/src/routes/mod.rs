@@ -21,6 +21,7 @@ mod deployment;
 mod deployments;
 mod lifecycle_auth;
 mod merge;
+mod offers;
 mod operator;
 mod preflight;
 mod probe;
@@ -128,6 +129,7 @@ pub fn router(state: AppState) -> Router {
                 .delete(sandbox_grant::revoke),
         )
         .route("/config", get(config::handle))
+        .route("/sandbox-offer", get(offers::handle))
         .route("/releases", get(releases::handle))
         .route("/inference/providers", get(providers::read))
         .route(

@@ -19,8 +19,7 @@
 //!
 //! Neither shape ever serializes the container record (key, image and
 //! provider instance recorded at provision), nor `i_data` /
-//! `provision_deadline` / `last_provision_error_at` / `updated_at` (unused by
-//! any client).
+//! `provision_deadline` / `updated_at` (unused by any client).
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -127,6 +126,9 @@ struct OwnerDeployment {
     provisioned_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_provision_error: Option<String>,
+    /// When that was: how a client tells a new refusal from an older one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_provision_error_at: Option<DateTime<Utc>>,
     /// The current container's last `/status` report (`level`, `reason`,
     /// `at`): `phase` shows a `warning` as running, so this is where a
     /// running agent that cannot do its work shows.
@@ -149,6 +151,8 @@ struct PlacementView {
     provider_app_id: String,
     /// The sandbox's public addresses by port, without a path.
     preview_urls: BTreeMap<u16, String>,
+    hourly_micros: Option<i64>,
+    stopped_hourly_micros: Option<i64>,
 }
 
 impl From<Placement> for PlacementView {
@@ -157,6 +161,8 @@ impl From<Placement> for PlacementView {
             payer: p.payer,
             provider_app_id: p.provider_app_id,
             preview_urls: p.preview_urls,
+            hourly_micros: p.hourly_micros,
+            stopped_hourly_micros: p.stopped_hourly_micros,
         }
     }
 }
@@ -180,6 +186,7 @@ impl From<Deployment> for OwnerDeployment {
             container_stage: d.container_stage,
             provisioned_at: d.provisioned_at,
             last_provision_error: d.last_provision_error,
+            last_provision_error_at: d.last_provision_error_at,
             container_status: d.container_status,
             migrate: None,
         }
@@ -258,7 +265,7 @@ async fn owner_view(
             OwnerDeployment {
                 migrate,
                 placement,
-                ..OwnerDeployment::from(d)
+                ..OwnerDeployment::from(d.for_everybody())
             }
         })
         .map(|mut d| {
@@ -1409,5 +1416,125 @@ mod tests {
         assert!(public_tier.get("container_status").is_none());
         let none = serde_json::to_value(OwnerDeployment::from(row(true))).unwrap();
         assert!(none.get("container_status").is_none());
+    }
+
+    #[test]
+    fn the_owner_tier_says_why_a_request_was_refused_and_when() {
+        // Without its time a client cannot tell a new refusal from the one
+        // it has already shown, nor from one older than the last boot.
+        let at = Utc::now();
+        let mut d = row(true);
+        d.last_provision_error = Some("reset refused: no provider has room".into());
+        d.last_provision_error_at = Some(at);
+        let owner_tier = serde_json::to_value(OwnerDeployment::from(d.clone())).unwrap();
+        assert_eq!(
+            owner_tier["last_provision_error"],
+            "reset refused: no provider has room"
+        );
+        assert_eq!(
+            owner_tier["last_provision_error_at"],
+            serde_json::to_value(at).unwrap()
+        );
+        let public_tier = serde_json::to_value(PublicDeployment::from(d)).unwrap();
+        assert!(public_tier.get("last_provision_error").is_none());
+        assert!(public_tier.get("last_provision_error_at").is_none());
+        let none = serde_json::to_value(OwnerDeployment::from(row(true))).unwrap();
+        assert!(none.get("last_provision_error_at").is_none());
+    }
+}
+
+#[cfg(test)]
+mod everybody_tests {
+    use super::*;
+    use crate::state::state_for_tests;
+    use alloy::signers::local::PrivateKeySigner;
+    use alloy::signers::SignerSync;
+    use attestor_shared::mocks::InMemoryDeploymentRepo;
+    use std::sync::Arc;
+
+    fn seeded_row(raw: &str) -> Deployment {
+        let now = Utc::now();
+        let mut d = Deployment {
+            seal_id: alloy::primitives::B256::from([7u8; 32]),
+            agent_seal_addr: Address::from([1u8; 20]),
+            owner: Address::from([2u8; 20]),
+            agent_id: Some(alloy::primitives::U256::from(42u64)),
+            agent_uri: String::new(),
+            agent_card: serde_json::json!({}),
+            i_data: Vec::new(),
+            framework: Some("0g-harness".into()),
+            clone_params: None,
+            phase: DeploymentPhase::Deploying,
+            storage_stage: StageStatus::NotStarted,
+            mint_stage: StageStatus::NotStarted,
+            container_stage: StageStatus::NotStarted,
+            sandbox_id: None,
+            provisioned_at: None,
+            container_record: None,
+            provision_deadline: None,
+            provision_timeout_reason: None,
+            start_seen_at: None,
+            last_provision_error: None, last_provision_refusal: None,
+            last_provision_error_at: None,
+            container_status: None,
+            settings: None,
+            settings_last_good: None,
+            settings_version: 0,
+            settings_confirmed_version: 0,
+            settings_attempts: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        d.mint_stage = StageStatus::Failed {
+            at: Utc::now(),
+            reason: raw.into(),
+        };
+        d
+    }
+
+    fn owner_headers(key: [u8; 32]) -> HeaderMap {
+        let signer = PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(key)).unwrap();
+        let msg = format!("0GDeployments:{}:{}", signer.address(), Utc::now().timestamp());
+        let digest = attestor_shared::sandbox::eip191_digest(msg.as_bytes());
+        let sig: Vec<u8> = signer
+            .sign_hash_sync(&alloy::primitives::B256::from(digest))
+            .unwrap()
+            .into();
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Auth-Message", msg.parse().unwrap());
+        headers.insert(
+            "X-Auth-Signature",
+            format!("0x{}", hex::encode(sig)).parse().unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn the_owners_rows_carry_no_address_of_the_attestor() {
+        let raw = "mint submit: error sending request for url (https://rpc.example/)";
+        let repo = Arc::new(InMemoryDeploymentRepo::new());
+        let mut d = seeded_row(raw);
+        let signer = PrivateKeySigner::from_bytes(&alloy::primitives::B256::from([0x02u8; 32])).unwrap();
+        d.owner = signer.address();
+        repo.seed(d);
+        let base = state_for_tests();
+        let state = AppState {
+            deployments: repo,
+            ..base
+        };
+        let owner = signer.address();
+        let answer = handle(
+            State(state.clone()),
+            Query(Params {
+                owner: Some(format!("{owner:#x}")),
+                slim: None,
+            }),
+            owner_headers([0x02u8; 32]),
+        )
+        .await
+        .unwrap();
+        let text = serde_json::to_string(&answer.0).unwrap();
+        assert!(text.contains("mint submit: error sending request for url (…)"), "{text}");
+        assert!(!text.contains("rpc.example"), "{text}");
     }
 }

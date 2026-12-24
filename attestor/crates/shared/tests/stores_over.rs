@@ -86,7 +86,7 @@ fn message(action: &str, resource_id: &str, nonce: &str) -> serde_json::Value {
         "action": action,
         "expires_at": chrono::Utc::now().timestamp() + 180,
         "nonce": nonce,
-        "payload": {"snapshot": "s"},
+        "payload": {"snapshot": "s", "max_hourly_micros": 20000},
         "provider": format!("{BROKER_SIGNER:#x}"),
         "resource_id": resource_id,
     })

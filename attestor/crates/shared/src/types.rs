@@ -743,12 +743,25 @@ pub struct SandboxInfo {
     pub state: String,
     #[serde(default, rename = "desiredState")]
     pub desired_state: Option<String>,
+    /// Why the broker stopped the sandbox, in its own word (`no_funds`,
+    /// `stop_asked`, …). The deposit provider never names one.
+    #[serde(default)]
+    pub stop_reason: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy::primitives::{Address, B256, U256};
+
+    #[test]
+    fn the_deposit_providers_answer_names_no_stop_reason() {
+        let deposit: SandboxInfo = serde_json::from_str(
+            r#"{"id":"sb-1","state":"stopped","desiredState":"stopped"}"#,
+        )
+        .unwrap();
+        assert_eq!(deposit.stop_reason, None);
+    }
 
     fn envelope(secret: &str) -> SandboxEnvelope {
         SandboxEnvelope {
@@ -1962,6 +1975,12 @@ pub struct ReapedJob {
     pub kind: Option<String>,
     pub seal_id: Option<SealId>,
     pub cause: ReapCause,
+    /// When a worker took the job; None when none did. What the row says since
+    /// then can tell by itself how the request went on.
+    pub taken_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// A later job of the same agent is waiting, running or done: it tells
+    /// the owner, so the reaped one stays silent.
+    pub followed: bool,
 }
 
 /// What `DeploymentRepo::resolve_abandoned_stages` changed.

@@ -6,8 +6,8 @@
 //! broker never sees one, so what the provider would check is checked here.
 
 use crate::attestor_tls::RelayError;
-use crate::broker::{AccountWay, InMemoryPlacementRepo, Placement, PlacementRepo};
-use crate::identity::SandboxServiceIdentity;
+use crate::broker::{never_left, AccountWay, InMemoryPlacementRepo, Placement, PlacementRepo};
+use crate::identity::{NowFn, SandboxServiceIdentity};
 use crate::sandbox::{verify_envelope, CanonicalSignedMessage, SandboxError, SandboxGrant};
 use crate::traits::{CryptoModule, SandboxClient};
 use crate::types::{SandboxCreateResponse, SandboxEnvelope, SandboxInfo, SealId};
@@ -135,6 +135,8 @@ pub enum Refused {
     Unavailable(String),
     /// The signed request itself does not pass.
     Request(&'static str),
+    /// The request bought its one call already, and arrived a second time.
+    UsedAlready,
 }
 
 impl Refused {
@@ -144,7 +146,7 @@ impl Refused {
             Self::WrongSeller => "wrong_seller",
             Self::NotThePayer(_) => "not_the_payer",
             Self::Unavailable(_) => "sandbox_broker_unavailable",
-            Self::Request(_) => "bad_request",
+            Self::Request(_) | Self::UsedAlready => "bad_request",
         }
     }
 }
@@ -161,6 +163,7 @@ impl std::fmt::Display for Refused {
             ),
             Self::Unavailable(why) => f.write_str(why),
             Self::Request(why) => f.write_str(why),
+            Self::UsedAlready => f.write_str(USED_ALREADY),
         }
     }
 }
@@ -169,16 +172,19 @@ impl std::error::Error for Refused {}
 
 /// A refusal as the deposit way reports it to the worker: what is wrong with
 /// the signed request is a [`SandboxError`] that "was not sent", so its owner
-/// signs again; anything else is a plain error.
+/// signs again; anything else is a plain error. The [`Refused`] travels
+/// beneath it, so a reader of the chain can have its words.
 fn not_sent(op: &str, error: anyhow::Error) -> anyhow::Error {
     match error.downcast::<Refused>() {
-        Ok(Refused::Unavailable(why)) => anyhow::anyhow!(why),
-        Ok(refused) => SandboxError {
-            op: op.into(),
-            status: None,
-            message: refused.to_string(),
+        Ok(Refused::Unavailable(why)) => anyhow::Error::new(Refused::Unavailable(why)),
+        Ok(refused) => {
+            let message = refused.to_string();
+            anyhow::Error::new(refused).context(SandboxError {
+                op: op.into(),
+                status: None,
+                message,
+            })
         }
-        .into(),
         Err(other) => other,
     }
 }
@@ -208,11 +214,33 @@ impl Signed<'_> {
     }
 }
 
+#[derive(Clone)]
 struct Account {
     app_id: String,
     way: AccountWay,
     /// The answer of [`SandboxWays::signer_shown`] and how long it stands.
     shown: Arc<tokio::sync::Mutex<Option<(Instant, Option<Address>)>>>,
+}
+
+impl Clone for SandboxWays {
+    fn clone(&self) -> Self {
+        Self {
+            deposit_provider: Mutex::new(*self.deposit_provider.lock().unwrap()),
+            deposit: self.deposit.clone(),
+            account: self.account.clone(),
+            placements: self.placements.clone(),
+            spent: self.spent.clone(),
+            crypto: self.crypto.clone(),
+            notes: self.notes.clone(),
+            guard: self.guard.clone(),
+            public_ports: self.public_ports.clone(),
+            attestor_public_url: self.attestor_public_url.clone(),
+            extra_env: self.extra_env.clone(),
+            image_hashes: self.image_hashes.clone(),
+            silent: self.silent.clone(),
+            clock: self.clock.clone(),
+        }
+    }
 }
 
 pub struct SandboxWays {
@@ -228,6 +256,8 @@ pub struct SandboxWays {
     extra_env: Vec<(String, String)>,
     image_hashes: BTreeMap<String, String>,
     deposit_provider: Mutex<Option<Address>>,
+    silent: Arc<Mutex<BTreeMap<String, i64>>>,
+    clock: NowFn,
 }
 
 impl SandboxWays {
@@ -257,7 +287,16 @@ impl SandboxWays {
             extra_env: Vec::new(),
             image_hashes: BTreeMap::new(),
             deposit_provider: Mutex::new(None),
+            silent: Arc::new(Mutex::new(BTreeMap::new())),
+            clock: crate::identity::unix_now_fn(),
         }
+    }
+
+    /// A clock of its own for the memory of silent providers, so a test can
+    /// shorten the minute.
+    pub fn with_clock(mut self, clock: NowFn) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The address the deposit provider had at its last successful
@@ -446,6 +485,132 @@ impl SandboxWays {
         Ok(way)
     }
 
+    /// Whether a create as this payer signed it would find a provider: one of
+    /// the offers the directory holds now carries the image for no more than
+    /// the signed price, among the providers the payer named. A price or a
+    /// list that is not known counts as yes: the broker decides.
+    pub async fn offered(&self, signed: &CanonicalSignedMessage) -> anyhow::Result<bool> {
+        let Some(account) = &self.account else {
+            return Ok(false);
+        };
+        let Some(max) = signed
+            .payload
+            .get("max_hourly_micros")
+            .and_then(serde_json::Value::as_i64)
+        else {
+            return Ok(true);
+        };
+        let offers = match account.way.providers.offers_now().await {
+            Ok(offers) => offers,
+            Err(_) => return Ok(true),
+        };
+        let named = named_providers(&signed.payload).ok().flatten();
+        let asked = self.asked_for(&signed.payload);
+        for offer in offers {
+            if named
+                .as_ref()
+                .is_some_and(|named| !named.contains(&offer.app_id))
+            {
+                continue;
+            }
+            for snapshot_offer in offer.snapshots.iter().filter(|entry| fits(&asked, entry)) {
+                match snapshot_offer.hourly_micros {
+                    None => return Ok(true),
+                    Some(hourly) if hourly <= max => return Ok(true),
+                    Some(_) => {}
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// What an agent costs on the account way now, from the list the
+    /// directory holds: the lowest hourly price among all the snapshots a
+    /// create could get, the stopped price of the same one, and how many
+    /// providers have one. Nobody offers it: both prices None, zero
+    /// providers.
+    pub async fn what_an_hour_costs(
+        &self,
+        snapshot: &str,
+    ) -> anyhow::Result<crate::broker::HoursPriced> {
+        let Some(account) = &self.account else {
+            anyhow::bail!("this attestor has no sandbox broker");
+        };
+        let offers = account.way.providers.offers_now().await?;
+        let asked = self.asked_for(&serde_json::json!({ "snapshot": snapshot }));
+        let mut fitting: Vec<&crate::broker::SnapshotOffer> = Vec::new();
+        let mut providers = 0usize;
+        for offer in &offers {
+            let before = fitting.len();
+            fitting.extend(offer.snapshots.iter().filter(|entry| fits(&asked, entry)));
+            providers += usize::from(fitting.len() > before);
+        }
+        let cheapest = fitting
+            .into_iter()
+            .min_by_key(|found| found.hourly_micros.unwrap_or(i64::MAX));
+        Ok(crate::broker::HoursPriced {
+            hourly_micros: cheapest.and_then(|found| found.hourly_micros),
+            stopped_hourly_micros: cheapest.and_then(|found| found.stopped_hourly_micros),
+            providers,
+        })
+    }
+
+    /// The client the worker's passes use: the same as [`SandboxWays`], except
+    /// that `get_sandbox` about a sandbox of a provider app that did not
+    /// answer a moment ago fails at once, so one silent provider delays only
+    /// its own agents.
+    pub fn for_passes(self: &Arc<Self>) -> Arc<dyn SandboxClient> {
+        Arc::new(ForPasses { ways: self.clone() })
+    }
+
+    fn silence_of(&self, provider_app: &str) -> Option<i64> {
+        let now = (self.clock)();
+        let silent = self.silent.lock().unwrap();
+        match silent.get(provider_app) {
+            Some(until) if now < *until => Some(*until),
+            _ => None,
+        }
+    }
+
+    /// An answer of the broker about a sandbox of `provider_app`: a silent
+    /// provider (502 provider_unreachable, 504, no answer) is remembered for
+    /// a minute; any other answer ends the memory.
+    fn note_provider_answer(&self, provider_app: &str, answer: &anyhow::Result<Option<SandboxInfo>>) {
+        let mut silent = self.silent.lock().unwrap();
+        let now = (self.clock)();
+        let remembered = match answer {
+            Ok(_) => false,
+            Err(error) => {
+                if let Some(refused) = error.downcast_ref::<crate::broker::BrokerError>() {
+                    (refused.status == 502 && refused.code == "provider_unreachable")
+                        || refused.status == 504
+                } else {
+                    error.downcast_ref::<crate::broker::NoAnswer>().is_some()
+                }
+            }
+        };
+        if remembered {
+            silent.insert(provider_app.into(), now + SILENT_PROVIDER_SECS);
+        } else {
+            silent.remove(provider_app);
+        }
+    }
+
+    /// A create's payload as the broker gets it: a snapshot that
+    /// `ATTESTOR_SANDBOX_IMAGE_HASHES` names is asked for by its image.
+    fn asked_for(&self, payload: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        let mut asked = payload.as_object().cloned().unwrap_or_default();
+        let known = asked
+            .get("snapshot")
+            .and_then(|name| name.as_str())
+            .and_then(|name| self.image_hashes.get(name));
+        if let Some(hash) = known {
+            asked.remove("snapshot");
+            asked.insert("image_hash".into(), serde_json::Value::String(hash.clone()));
+        }
+        asked
+    }
+
     /// For whoever gives something up for a create before sending it: whether
     /// the request can still buy anything. It was checked when it was taken
     /// on, but may have run out or been used since.
@@ -455,6 +620,48 @@ impl SandboxWays {
         }
         let signed = read_signed(envelope)?;
         self.check_create(envelope, &signed).await.map(drop)
+    }
+
+    /// How much of its validity a reset still needs when it starts: the
+    /// stop of the old sandbox and the create of the new one both run under
+    /// the one signature.
+    pub const RESET_NEEDS_SECS: i64 = 45;
+
+    /// Whether a reset may go ahead before anything is given up for it
+    /// (§6): the request still fits and is unspent, it is valid for
+    /// [`Self::RESET_NEEDS_SECS`] more seconds, and a ready provider, among
+    /// those the payer named, offers the image for no more than the signed
+    /// price. An envelope of the deposit way needs nothing of this.
+    pub async fn look_before_reset(&self, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+        let Some(account) = &self.account else {
+            return Ok(());
+        };
+        let signed = read_signed(envelope)?;
+        if self.way_of_create(&signed).await? == Way::Deposit {
+            return Ok(());
+        }
+        self.check_create(envelope, &signed).await.map(drop)?;
+        anyhow::ensure!(
+            signed.expires_at > chrono::Utc::now().timestamp() + Self::RESET_NEEDS_SECS,
+            Refused::Request(
+                "the signed request is nearly used up; a reset needs it valid for 45 more seconds; sign again"
+            )
+        );
+        // Waits for the first provider to answer, so that `offered` below
+        // counts the ready ones only; an error while the list cannot be had.
+        account.way.providers.ready().await?;
+        if self.offered(&signed).await? {
+            return Ok(());
+        }
+        let mut at_any_price = signed;
+        at_any_price.payload["max_hourly_micros"] = i64::MAX.into();
+        anyhow::bail!(crate::broker::BrokerError {
+            op: "create",
+            status: 409,
+            code: "no_provider".into(),
+            detail: String::new(),
+            excluded_max_hourly: self.offered(&at_any_price).await?.into(),
+        })
     }
 
     /// For a route, before it takes on a start or stop whose signature it
@@ -481,6 +688,12 @@ impl SandboxWays {
         start: bool,
     ) -> anyhow::Result<Option<Placement>> {
         let Some(placement) = self.placements.get(sandbox_id).await? else {
+            if signed.expires_at <= chrono::Utc::now().timestamp() {
+                return Err(Refused::Request(
+                    "the signed request has expired; sign again",
+                )
+                .into());
+            }
             if let (Some(account), Some(named)) = (&self.account, named_seller(signed)) {
                 let seller = self.seller(&account.way, named);
                 if let Ok(Ok(Way::Account)) = tokio::time::timeout(DEPOSIT_WAY_WAITS, seller).await
@@ -498,7 +711,9 @@ impl SandboxWays {
         self.check_seller(self.account_of(&placement)?, signed)
             .await?;
         check_request(envelope, wallet, signed, call)?;
-        self.check_unspent(envelope, signed).await?;
+        if start {
+            self.check_unspent(envelope, signed).await?;
+        }
         Ok(Some(placement))
     }
 
@@ -531,14 +746,51 @@ impl SandboxWays {
             .map_err(not_sent)?;
         check_request(envelope, envelope.wallet_address, &signed, call)
             .map_err(|error| not_sent(error.into()))?;
+        if matches!(call, Signed::Create | Signed::Start(_))
+            && !self
+                .spent
+                .spend(envelope.wallet_address, &signed.nonce, signed.expires_at)
+                .await?
+        {
+            return Err(not_sent(ALREADY_USED.into()));
+        }
+        Ok(signed)
+    }
+
+    /// The worker spends a stop envelope right after its signer was
+    /// authorized and before anything else is done with it: one signature
+    /// buys one stop, on either way, also when the agent turns out to be
+    /// stopped already.
+    pub async fn spend_stop(
+        &self,
+        envelope: &SandboxEnvelope,
+    ) -> anyhow::Result<CanonicalSignedMessage> {
+        let signed = read_signed(envelope)?;
         if !self
             .spent
             .spend(envelope.wallet_address, &signed.nonce, signed.expires_at)
             .await?
         {
-            return Err(not_sent(ALREADY_USED.into()));
+            return Err(not_sent("stop", ALREADY_USED.into()));
         }
         Ok(signed)
+    }
+
+    /// The api's own question about a stop, after its checks: whether the
+    /// signature bought its call already, on either way.
+    pub async fn stop_is_spent(
+        &self,
+        envelope: &SandboxEnvelope,
+        signed: &CanonicalSignedMessage,
+    ) -> anyhow::Result<()> {
+        if self
+            .spent
+            .is_spent(envelope.wallet_address, &signed.nonce)
+            .await?
+        {
+            return Err(Refused::UsedAlready.into());
+        }
+        Ok(())
     }
 
     async fn check_seller(
@@ -565,19 +817,40 @@ impl SandboxWays {
         envelope: &SandboxEnvelope,
         signed: &CanonicalSignedMessage,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self
-                .spent
-                .is_spent(envelope.wallet_address, &signed.nonce)
-                .await?,
-            ALREADY_USED
-        );
+        if self
+            .spent
+            .is_spent(envelope.wallet_address, &signed.nonce)
+            .await?
+        {
+            return Err(ALREADY_USED.into());
+        }
         Ok(())
     }
 }
 
+/// Whether an offer has everything a create asks for: the snapshot's name, the
+/// image's hash, or both. One that names neither leaves it to the broker.
+fn fits(
+    asked: &serde_json::Map<String, serde_json::Value>,
+    offer: &crate::broker::SnapshotOffer,
+) -> bool {
+    [("snapshot", &offer.name), ("image_hash", &offer.image_hash)]
+        .into_iter()
+        .all(|(field, has)| match asked.get(field) {
+            None | Some(serde_json::Value::Null) => true,
+            Some(value) => value
+                .as_str()
+                .is_some_and(|value| value.is_empty() || value == has),
+        })
+}
+
 const BROKER_UNAVAILABLE: &str = "the sandbox broker is not available right now; try again";
-const ALREADY_USED: Refused = Refused::Request("the signed request was used already; sign again");
+const SILENT_PROVIDER_SECS: i64 = 60;
+const PROVIDER_SILENT: &str = "the sandbox's provider did not answer a moment ago";
+/// The one sentence of a request that arrived twice, on the wire and in the
+/// worker's log.
+pub const USED_ALREADY: &str = "the signed request was used already; sign again";
+const ALREADY_USED: Refused = Refused::UsedAlready;
 
 fn named_seller(signed: &CanonicalSignedMessage) -> Option<Address> {
     signed.provider.as_deref().and_then(|s| s.parse().ok())
@@ -593,6 +866,30 @@ fn check_request(
     signed: &CanonicalSignedMessage,
     call: Signed<'_>,
 ) -> Result<(), Refused> {
+    check_request_envelope(envelope, signed, call.action())?;
+    if signed.resource_id != call.sandbox_id() {
+        return Err(Refused::Request(match call {
+            Signed::Create => "a signed create names no sandbox",
+            _ => crate::sandbox::NOT_CURRENT_SANDBOX,
+        }));
+    }
+    if let Signed::Start(placement) = call {
+        if wallet != placement.payer {
+            return Err(Refused::NotThePayer(placement.payer));
+        }
+    }
+    if let Signed::Create = call {
+        named_providers(&signed.payload)?;
+        max_hourly_of(&signed.payload)?;
+    }
+    Ok(())
+}
+
+fn check_request_envelope(
+    envelope: &SandboxEnvelope,
+    signed: &CanonicalSignedMessage,
+    action: &str,
+) -> Result<(), Refused> {
     let now = chrono::Utc::now().timestamp();
     if signed.expires_at <= now {
         return Err(Refused::Request(
@@ -607,22 +904,8 @@ fn check_request(
     if has_type(envelope) {
         return Err(Refused::Request("the signed message is not a request"));
     }
-    if signed.action != call.action() {
+    if signed.action != action {
         return Err(Refused::Request("the signed request is for something else"));
-    }
-    if signed.resource_id != call.sandbox_id() {
-        return Err(Refused::Request(match call {
-            Signed::Create => "a signed create names no sandbox",
-            _ => crate::sandbox::NOT_CURRENT_SANDBOX,
-        }));
-    }
-    if let Signed::Start(placement) = call {
-        if wallet != placement.payer {
-            return Err(Refused::NotThePayer(placement.payer));
-        }
-    }
-    if let Signed::Create = call {
-        named_providers(&signed.payload)?;
     }
     if signed.nonce.is_empty() || signed.nonce.len() > 128 {
         return Err(Refused::Request(
@@ -655,8 +938,12 @@ mod tests {
     const OWNER: [u8; 32] = [7; 32];
     const OTHER: [u8; 32] = [8; 32];
 
-    /// The deposit provider: `Some` answers at once, `None` never.
-    struct Deposit(Option<anyhow::Result<Address, String>>);
+    /// The deposit provider: `Some` answers at once, `None` never. Counts the
+    /// looks at a sandbox.
+    struct Deposit(
+        Option<anyhow::Result<Address, String>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    );
 
     #[async_trait]
     impl SandboxClient for Deposit {
@@ -684,8 +971,14 @@ mod tests {
         async fn admin_delete(&self, _: &str) -> anyhow::Result<()> {
             unreachable!()
         }
-        async fn get_sandbox(&self, _: &str) -> anyhow::Result<Option<SandboxInfo>> {
-            unreachable!()
+        async fn get_sandbox(&self, id: &str) -> anyhow::Result<Option<SandboxInfo>> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok((id == "deposit-sbx").then(|| SandboxInfo {
+                id: id.into(),
+                state: "started".into(),
+                desired_state: None,
+                stop_reason: None,
+            }))
         }
         async fn grant_lookup(
             &self,
@@ -711,27 +1004,48 @@ mod tests {
     }
 
     struct World {
-        ways: SandboxWays,
+        ways: Arc<SandboxWays>,
         broker: Arc<MockBroker>,
+        providers: Arc<MockProviders>,
         placements: Arc<InMemoryPlacementRepo>,
+        clock: Arc<std::sync::atomic::AtomicI64>,
+        deposit_looks: Arc<std::sync::atomic::AtomicUsize>,
         crypto: crate::crypto::RealCrypto,
     }
 
+    fn movable_clock() -> (Arc<std::sync::atomic::AtomicI64>, crate::identity::NowFn) {
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(
+            chrono::Utc::now().timestamp(),
+        ));
+        let now: crate::identity::NowFn = {
+            let clock = clock.clone();
+            Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        (clock, now)
+    }
+
     fn world_with(deposit: Option<anyhow::Result<Address, String>>) -> World {
+        let (clock, now) = movable_clock();
         let broker = MockBroker::new();
+        let providers = MockProviders::new();
         let placements = Arc::new(InMemoryPlacementRepo::default());
+        let deposit_looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         World {
-            ways: SandboxWays::new(
-                Arc::new(Deposit(deposit)),
-                Some((
-                    BROKER_APP.into(),
-                    account_way(broker.clone(), MockProviders::new()),
-                )),
-                placements.clone(),
-                InMemorySpentEnvelopes::new(),
+            ways: Arc::new(
+                SandboxWays::new(
+                    Arc::new(Deposit(deposit, deposit_looks.clone())),
+                    Some((BROKER_APP.into(), account_way(broker.clone(), providers.clone()))),
+                    placements.clone(),
+                    InMemorySpentEnvelopes::new(),
+                )
+                .with_crypto(Arc::new(crate::crypto::RealCrypto::new_for_test([0; 32])))
+                .with_clock(now),
             ),
             broker,
+            providers,
             placements,
+            clock,
+            deposit_looks,
             crypto: crate::crypto::RealCrypto::new_for_test([0; 32]),
         }
     }
@@ -748,6 +1062,8 @@ mod tests {
             payer: signed_request(&payer, json!({})).wallet_address,
             provider_app_id: "provider-app".into(),
             preview_urls: Default::default(),
+            hourly_micros: None,
+            stopped_hourly_micros: None,
         }
     }
 
@@ -762,7 +1078,7 @@ mod tests {
             "action": action,
             "expires_at": chrono::Utc::now().timestamp() + 180,
             "nonce": "n-1",
-            "payload": {"snapshot": "s"},
+            "payload": {"snapshot": "s", "max_hourly_micros": 20000},
             "provider": format!("{BROKER_SIGNER:#x}"),
             "resource_id": id,
         });
@@ -786,6 +1102,379 @@ mod tests {
             .downcast_ref::<Refused>()
             .unwrap_or_else(|| panic!("not a refusal: {error}"))
             .clone()
+    }
+
+    fn priced_offer(
+        app_id: &str,
+        name: &str,
+        image: &str,
+        hourly: Option<i64>,
+    ) -> crate::broker::Offer {
+        crate::broker::Offer {
+            app_id: app_id.into(),
+            url: format!("https://{app_id}.test"),
+            listed: true,
+            signer: None,
+            snapshots: vec![crate::broker::SnapshotOffer {
+                name: name.into(),
+                image_hash: image.into(),
+                hourly_micros: hourly,
+                stopped_hourly_micros: Some(200),
+            }],
+        }
+    }
+
+    fn create_payload(payload: serde_json::Value) -> SandboxEnvelope {
+        signed_request(
+            &OWNER,
+            json!({
+                "action": "create",
+                "expires_at": chrono::Utc::now().timestamp() + 180,
+                "nonce": "n-price",
+                "payload": payload,
+                "provider": format!("{BROKER_SIGNER:#x}"),
+                "resource_id": "",
+            }),
+        )
+    }
+
+    const PRICE_UNNAMED: &str =
+        "the signed request names no highest price per hour (max_hourly_micros); look at the price and sign again";
+
+    #[tokio::test]
+    async fn a_create_without_a_highest_price_the_payer_signed_is_refused() {
+        let w = world();
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"snapshot": "s"}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": 0}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": -1}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": 1.5}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": "100"}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": 9007199254740992u64}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": true}),
+        ] {
+            let envelope = create_payload(bad.clone());
+            let got = w
+                .ways
+                .check_create(&envelope, &read(&envelope))
+                .await
+                .unwrap_err();
+            let got = got.downcast_ref::<Refused>().expect("Refused").clone();
+            assert_eq!(got, Refused::Request(PRICE_UNNAMED), "{bad}: {got:?}");
+            assert!(w.broker.calls().is_empty(), "{bad}: nothing was sent");
+        }
+        for good in [
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": 1}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": 9007199254740991i64}),
+        ] {
+            let envelope = create_payload(good.clone());
+            assert_eq!(
+                w.ways
+                    .check_create(&envelope, &read(&envelope))
+                    .await
+                    .unwrap(),
+                Way::Account,
+                "{good}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_signed_highest_price_reaches_the_broker_as_signed() {
+        let w = world();
+        let envelope = create_payload(json!({"snapshot": "s", "max_hourly_micros": 20000}));
+        w.ways
+            .create(SealId::repeat_byte(2), &envelope, Some("ticket"))
+            .await
+            .unwrap();
+        match w.broker.calls().first() {
+            Some(crate::broker_mocks::BrokerCall::Create { body, .. }) => {
+                assert_eq!(body["max_hourly_micros"], json!(20000));
+            }
+            other => panic!("no create was sent: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_that_names_prices_keeps_them_in_the_placement() {
+        let w = world();
+        *w.broker.hourly_micros.lock().unwrap() = Some(10800);
+        *w.broker.stopped_hourly_micros.lock().unwrap() = Some(200);
+        let envelope = create_payload(json!({"snapshot": "s", "max_hourly_micros": 20000}));
+        let made = w
+            .ways
+            .create(SealId::repeat_byte(2), &envelope, Some("ticket"))
+            .await
+            .unwrap();
+        let placement = w.placements.get(&made.id).await.unwrap().unwrap();
+        assert_eq!(placement.hourly_micros, Some(10800));
+        assert_eq!(placement.stopped_hourly_micros, Some(200));
+
+        let w = world();
+        let envelope = create_payload(json!({"snapshot": "s", "max_hourly_micros": 20000}));
+        let made = w
+            .ways
+            .create(SealId::repeat_byte(2), &envelope, Some("ticket"))
+            .await
+            .unwrap();
+        let placement = w.placements.get(&made.id).await.unwrap().unwrap();
+        assert_eq!(placement.hourly_micros, None);
+        assert_eq!(placement.stopped_hourly_micros, None);
+    }
+
+    fn world_with_hashes(map: std::collections::BTreeMap<String, String>) -> World {
+        let (clock, now) = movable_clock();
+        let broker = MockBroker::new();
+        let providers = MockProviders::new();
+        let placements = Arc::new(InMemoryPlacementRepo::default());
+        World {
+            ways: Arc::new(
+                SandboxWays::new(
+                    Arc::new(Deposit(Some(Ok(DEPOSIT)), Default::default())),
+                    Some((
+                        BROKER_APP.into(),
+                        account_way(broker.clone(), providers.clone()),
+                    )),
+                    placements.clone(),
+                    InMemorySpentEnvelopes::new(),
+                )
+                .with_image_hashes(map)
+                .with_clock(now),
+            ),
+            broker,
+            providers,
+            placements,
+            clock,
+            deposit_looks: Default::default(),
+            crypto: crate::crypto::RealCrypto::new_for_test([0; 32]),
+        }
+    }
+
+    #[tokio::test]
+    async fn offered_says_whether_somebody_takes_the_image_at_the_signed_price() {
+        let w = world();
+        *w.providers.offers.lock().unwrap() = vec![
+            priced_offer("provider-app", "s", "sha256:b160", Some(15000)),
+            priced_offer("other-app", "s", "sha256:b160", Some(90000)),
+        ];
+        let signed = read(&create_payload(json!({
+            "snapshot": "s", "max_hourly_micros": 20000
+        })));
+        assert!(
+            w.ways.offered(&signed).await.unwrap(),
+            "one takes it at 15000"
+        );
+
+        let w = world();
+        *w.providers.offers.lock().unwrap() = vec![
+            priced_offer("provider-app", "s", "sha256:b160", Some(15000)),
+            priced_offer("other-app", "s", "sha256:b160", Some(90000)),
+        ];
+        let signed = read(&create_payload(json!({
+            "snapshot": "s", "max_hourly_micros": 10000
+        })));
+        assert!(!w.ways.offered(&signed).await.unwrap(), "both ask more");
+
+        let w = world();
+        *w.providers.offers.lock().unwrap() =
+            vec![priced_offer("provider-app", "s", "sha256:b160", None)];
+        assert!(
+            w.ways.offered(&signed).await.unwrap(),
+            "a price that is not known counts as yes: the broker decides"
+        );
+
+        let w = world();
+        *w.providers.offers.lock().unwrap() = vec![priced_offer(
+            "provider-app",
+            "s",
+            "sha256:b160",
+            Some(15000),
+        )];
+        w.providers
+            .down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            w.ways.offered(&signed).await.unwrap(),
+            "a list that is not known counts as yes"
+        );
+
+        let w = world();
+        *w.providers.offers.lock().unwrap() = vec![priced_offer(
+            "provider-app",
+            "s",
+            "sha256:b160",
+            Some(15000),
+        )];
+        let signed = read(&create_payload(json!({
+            "snapshot": "s", "max_hourly_micros": 20000, "providers": ["another-app"]
+        })));
+        assert!(
+            !w.ways.offered(&signed).await.unwrap(),
+            "the payer named another one"
+        );
+
+        let w = world();
+        *w.providers.offers.lock().unwrap() = vec![priced_offer(
+            "provider-app",
+            "s",
+            "sha256:b160",
+            Some(15000),
+        )];
+        let signed = read(&create_payload(json!({
+            "snapshot": "s", "max_hourly_micros": 20000, "providers": ["other-app", "provider-app"]
+        })));
+        assert!(w.ways.offered(&signed).await.unwrap());
+
+        let w = world_with_hashes(std::collections::BTreeMap::from([(
+            "s".to_string(),
+            "sha256:b160".to_string(),
+        )]));
+        *w.providers.offers.lock().unwrap() = vec![priced_offer(
+            "provider-app",
+            "renamed-snapshot",
+            "sha256:b160",
+            Some(15000),
+        )];
+        let signed = read(&create_payload(json!({
+            "snapshot": "s", "max_hourly_micros": 20000
+        })));
+        assert!(
+            w.ways.offered(&signed).await.unwrap(),
+            "the image is the one a create asks for"
+        );
+    }
+
+
+    #[tokio::test]
+    async fn a_provider_that_did_not_answer_is_left_alone_by_the_passes_for_a_minute() {
+        let w = world();
+        w.placements.record(&placed("sb-silent", OWNER)).await.unwrap();
+        w.placements.record(&placed("sb-silent-2", OWNER)).await.unwrap();
+        w.broker.refuse("get", 502, "provider_unreachable", "");
+        let error = w.ways.get_sandbox("sb-silent").await.unwrap_err();
+        let refused = error
+            .downcast_ref::<crate::broker::BrokerError>()
+            .expect("BrokerError");
+        assert_eq!(refused.status, 502);
+
+        let passes = w.ways.for_passes();
+        let error = passes.get_sandbox("sb-silent-2").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the sandbox's provider did not answer a moment ago"
+        );
+        assert_eq!(
+            w.broker.calls().iter().filter(|call| matches!(call, crate::broker_mocks::BrokerCall::Get(_))).count(),
+            1,
+            "the second agent of the silent app costs no look"
+        );
+
+        w.broker.accept("get");
+        assert!(w.ways.get_sandbox("sb-silent").await.is_ok());
+        assert!(
+            passes.get_sandbox("sb-silent-2").await.is_ok(),
+            "an answer opens the app again"
+        );
+
+        w.broker.refuse("get", 502, "provider_unreachable", "");
+        assert!(w.ways.get_sandbox("sb-silent").await.is_err());
+        assert!(passes.get_sandbox("sb-silent-2").await.is_err());
+        w.clock
+            .fetch_add(61, std::sync::atomic::Ordering::SeqCst);
+        let error = passes.get_sandbox("sb-silent-2").await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::broker::BrokerError>()
+                .is_some_and(|refused| refused.status == 502),
+            "after the minute the pass looks again: {error:#}"
+        );
+
+        let stop_before = w
+            .broker
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, crate::broker_mocks::BrokerCall::Stop(_)))
+            .count();
+        w.ways.stop_as_app(SealId::repeat_byte(1), "sb-silent").await.ok();
+        assert_eq!(
+            w.broker
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, crate::broker_mocks::BrokerCall::Stop(_)))
+                .count(),
+            stop_before + 1,
+            "what a person asks for is always sent"
+        );
+
+        let deposit_before = w.deposit_looks.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            passes.get_sandbox("deposit-sbx").await.unwrap().is_some(),
+            "a deposit sandbox is always looked at"
+        );
+        assert_eq!(
+            w.deposit_looks.load(std::sync::atomic::Ordering::SeqCst),
+            deposit_before + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_without_an_answer_also_marks_the_provider_silent_for_the_passes() {
+        let w = world();
+        w.placements.record(&placed("sb-silent", OWNER)).await.unwrap();
+        *w.broker.meanwhile.lock().unwrap() = Some(Box::new(|call| match call {
+            crate::broker_mocks::BrokerCall::Get(_) => Err(anyhow::Error::new(
+                crate::broker::NoAnswer { op: "get" },
+            )),
+            _ => Ok(()),
+        }));
+        let error = w.ways.get_sandbox("sb-silent").await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::broker::NoAnswer>()
+                .is_some_and(|no_answer| no_answer.op == "get"),
+            "{error:#}"
+        );
+        let passes = w.ways.for_passes();
+        let error = passes.get_sandbox("sb-silent").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the sandbox's provider did not answer a moment ago"
+        );
+        assert_eq!(
+            w.broker
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, crate::broker_mocks::BrokerCall::Get(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gateway_timeout_is_remembered_and_a_real_answer_ends_the_memory() {
+        let w = world();
+        w.placements.record(&placed("sb-silent", OWNER)).await.unwrap();
+        w.broker.refuse("get", 504, "", "");
+        assert!(w.ways.get_sandbox("sb-silent").await.is_err());
+        let passes = w.ways.for_passes();
+        assert!(
+            passes.get_sandbox("sb-silent").await.is_err(),
+            "a 504 is remembered like a provider that cannot be reached"
+        );
+
+        w.broker.accept("get");
+        assert!(w.ways.get_sandbox("sb-silent").await.is_ok());
+        w.broker.refuse("get", 404, "not_found", "");
+        assert!(w.ways.get_sandbox("sb-silent").await.is_err());
+        let passes = w.ways.for_passes();
+        assert!(
+            passes
+                .get_sandbox("sb-silent")
+                .await
+                .is_err_and(|error| !error.to_string().contains("moment ago")),
+            "an answer, whatever it says, ends the memory: looked at again"
+        );
     }
 
     #[tokio::test]
@@ -841,7 +1530,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_broker_every_create_is_the_deposit_providers() {
-        let ways = SandboxWays::deposit_only(Arc::new(Deposit(None)));
+        let ways = SandboxWays::deposit_only(Arc::new(Deposit(None, Default::default())));
         let signed = read(&request(&OWNER, "create", "", json!({})));
         assert_eq!(ways.way_of_create(&signed).await.unwrap(), Way::Deposit);
     }
@@ -1039,7 +1728,10 @@ mod tests {
 
         let good = request(&OWNER, "create", "", json!({}));
         let signed = w.ways.admit(&good, Signed::Create, &w.crypto).await;
-        assert_eq!(signed.unwrap().payload, json!({"snapshot": "s"}));
+        assert_eq!(
+            signed.unwrap().payload,
+            json!({"snapshot": "s", "max_hourly_micros": 20000})
+        );
     }
 
     #[tokio::test]
@@ -1125,7 +1817,7 @@ mod tests {
     async fn whoever_names_the_known_deposit_provider_waits_for_nobody() {
         let moved = Address::repeat_byte(0xd1);
         let mut w = world_with(Some(Ok(moved)));
-        w.ways = w.ways.with_deposit_provider(DEPOSIT);
+        w.ways = Arc::new((*w.ways).clone().with_deposit_provider(DEPOSIT));
         let asked = Instant::now();
         w.broker.silent.store(true, Ordering::SeqCst);
         let way = |seller| {
@@ -1314,8 +2006,9 @@ mod tests {
 /// each of them already has, and — when a broker is configured and its
 /// client could be built — the account way over it, with the crypto, the
 /// notes, the provision check and the create body every call of the router
-/// needs. Without a broker the router is the deposit client's own ways, and
-/// everything of it works as today.
+/// needs. From here on the broker's providers are kept checked. Without a
+/// broker the router is the deposit client's own ways, and everything of it
+/// works as today.
 pub fn build_router(
     cfg: &crate::Config,
     deposit: Arc<dyn SandboxClient>,
@@ -1329,6 +2022,9 @@ pub fn build_router(
     let account = broker
         .zip(cfg.sandbox_broker.as_ref())
         .map(|(way, cfg)| (cfg.app_id.clone(), way));
+    if let Some((_, way)) = &account {
+        tokio::spawn(crate::broker::keep_checked(way.providers.clone()));
+    }
     let mut ways = SandboxWays::new(deposit, account, placements, spent)
         .with_crypto(crypto)
         .with_notes(notes)
@@ -1425,71 +2121,14 @@ impl SandboxClient for SandboxWays {
         envelope: &SandboxEnvelope,
         boot_ticket: Option<&str>,
     ) -> anyhow::Result<SandboxCreateResponse> {
-        let signed = read_signed(envelope)?;
-        if self.way_of_create(&signed).await? == Way::Deposit {
+        let signed = read_signed(envelope).map_err(never_left)?;
+        if self.way_of_create(&signed).await.map_err(never_left)? == Way::Deposit {
             return self.deposit.create(seal_id, envelope, boot_ticket).await;
         }
-        let account = self
-            .account
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("this attestor has no sandbox broker"))?;
-        let named = named_providers(&signed.payload)
-            .map_err(|refused| not_sent("create", refused.into()))?;
-        let ready = account.way.providers.ready().await?;
-        let providers: Vec<String> = match named {
-            Some(named) => ready
-                .into_iter()
-                .filter(|app| named.contains(app))
-                .collect(),
-            None => ready,
-        };
-        if providers.is_empty() {
-            return Err(crate::broker::BrokerError {
-                op: "create",
-                status: 409,
-                code: "no_provider".into(),
-                detail: String::new(),
-            }
-            .into());
-        }
-        if let Some(guard) = &self.guard {
-            guard.still_trusted().await?;
-        }
-        let mut obj = crate::sandbox::shared_create_body(
-            &signed.payload,
-            seal_id,
-            &self.public_ports,
-            &self.attestor_public_url,
-            &self.extra_env,
-            boot_ticket,
-        )?;
-        obj.insert("sealed".into(), serde_json::Value::Bool(true));
-        obj.insert("sealed_only".into(), serde_json::Value::Bool(true));
-        if let Some(snapshot) = obj.get("snapshot").and_then(|s| s.as_str()) {
-            if let Some(hash) = self.image_hashes.get(snapshot) {
-                obj.remove("snapshot");
-                obj.insert("image_hash".into(), serde_json::Value::String(hash.clone()));
-            }
-        }
-        obj.insert(
-            "providers".into(),
-            serde_json::Value::Array(
-                providers
-                    .into_iter()
-                    .map(serde_json::Value::String)
-                    .collect(),
-            ),
-        );
-        let body = serde_json::Value::Object(obj);
-        self.admit(envelope, Signed::Create, self.crypto()?).await?;
-        let note = match &self.notes {
-            Some(notes) => Some(
-                notes
-                    .note(&account.app_id, seal_id, envelope.wallet_address)
-                    .await?,
-            ),
-            None => None,
-        };
+        let (account, body, note) = self
+            .ready_to_send(seal_id, envelope, &signed, boot_ticket)
+            .await
+            .map_err(never_left)?;
         let placed = match account
             .way
             .broker
@@ -1518,6 +2157,8 @@ impl SandboxClient for SandboxWays {
             payer: envelope.wallet_address,
             provider_app_id: placed.provider_app_id.clone(),
             preview_urls: public_addresses(placed.preview_urls),
+            hourly_micros: placed.hourly_micros,
+            stopped_hourly_micros: placed.stopped_hourly_micros,
         };
         if let Err(error) = self.placements.record(&placement).await {
             if let Err(delete) = account.way.broker.delete(&placed.sandbox.id).await {
@@ -1576,7 +2217,9 @@ impl SandboxClient for SandboxWays {
     async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
         if let Some(placement) = self.placements.get(sandbox_id).await? {
             let account = self.account_of(&placement)?;
-            return account.broker.get(&placement.sandbox_id).await;
+            let answer = account.broker.get(&placement.sandbox_id).await;
+            self.note_provider_answer(&placement.provider_app_id, &answer);
+            return answer;
         }
         self.deposit.get_sandbox(sandbox_id).await
     }
@@ -1614,10 +2257,106 @@ impl SandboxClient for SandboxWays {
 }
 
 impl SandboxWays {
+    /// What comes before a create leaves for the broker. The request is spent
+    /// and the create noted when this returns, so the call has to follow.
+    async fn ready_to_send(
+        &self,
+        seal_id: SealId,
+        envelope: &SandboxEnvelope,
+        signed: &CanonicalSignedMessage,
+        boot_ticket: Option<&str>,
+    ) -> anyhow::Result<(&Account, serde_json::Value, Option<i64>)> {
+        let account = self
+            .account
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("this attestor has no sandbox broker"))?;
+        let named = named_providers(&signed.payload)
+            .map_err(|refused| not_sent("create", refused.into()))?;
+        let ready = account.way.providers.ready().await?;
+        let providers: Vec<String> = match named {
+            Some(named) => ready
+                .into_iter()
+                .filter(|app| named.contains(app))
+                .collect(),
+            None => ready,
+        };
+        if providers.is_empty() {
+            return Err(crate::broker::BrokerError {
+                op: "create",
+                status: 409,
+                code: "no_provider".into(),
+                detail: String::new(),
+                excluded_max_hourly: 0,
+            }
+            .into());
+        }
+        if let Some(guard) = &self.guard {
+            guard.still_trusted().await?;
+        }
+        let mut obj = crate::sandbox::shared_create_body(
+            &serde_json::Value::Object(self.asked_for(&signed.payload)),
+            seal_id,
+            &self.public_ports,
+            &self.attestor_public_url,
+            &self.extra_env,
+            boot_ticket,
+        )?;
+        obj.insert("sealed".into(), serde_json::Value::Bool(true));
+        obj.insert("sealed_only".into(), serde_json::Value::Bool(true));
+        obj.insert(
+            "providers".into(),
+            serde_json::Value::Array(
+                providers
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+        let body = serde_json::Value::Object(obj);
+        self.admit(envelope, Signed::Create, self.crypto()?).await?;
+        let note = match &self.notes {
+            Some(notes) => Some(
+                notes
+                    .note(&account.app_id, seal_id, envelope.wallet_address)
+                    .await?,
+            ),
+            None => None,
+        };
+        Ok((account, body, note))
+    }
+
     fn crypto(&self) -> anyhow::Result<&dyn CryptoModule> {
         self.crypto
             .as_deref()
             .ok_or_else(|| anyhow::anyhow!("the sandbox router has no crypto module"))
+    }
+
+    /// The stop of a row whose envelope names another sandbox than the one
+    /// the row names. Everything of a stop is checked and the envelope spent,
+    /// only the named sandbox and the named seller are not compared, and then
+    /// this attestor stops the row's sandbox by its own call.
+    pub async fn stop_the_row_sandbox(
+        self: &Arc<Self>,
+        seal_id: SealId,
+        sandbox_id: &str,
+        envelope: &SandboxEnvelope,
+    ) -> anyhow::Result<()> {
+        let Some(placement) = self.placements.get(sandbox_id).await? else {
+            return Err(not_sent(
+                "stop",
+                Refused::Request(crate::sandbox::NOT_CURRENT_SANDBOX).into(),
+            ));
+        };
+        same_agent(&placement, seal_id)?;
+        let account = self.account_of(&placement)?;
+        let signed = verify_envelope(envelope, self.crypto()?).map_err(|error| SandboxError {
+            op: "stop".into(),
+            status: None,
+            message: error.to_string(),
+        })?;
+        check_request_envelope(envelope, &signed, "stop")
+            .map_err(|refused| not_sent("stop", refused.into()))?;
+        account.broker.stop(&placement.sandbox_id).await
     }
 
     async fn as_app(&self, seal_id: SealId, sandbox_id: &str, verb: &str) -> anyhow::Result<()> {
@@ -1692,6 +2431,24 @@ fn is_public_address(address: &str) -> bool {
 
 /// The providers the payer named, None when any will do. The broker takes the
 /// one and the list as two conditions, and so does this.
+/// What a create of the account way tells its payer to sign again.
+pub const PRICE_UNNAMED: &str =
+    "the signed request names no highest price per hour (max_hourly_micros); look at the price and sign again";
+
+/// The highest price a payer signed, in millionths of a US dollar per hour.
+/// Missing or anything but a whole number from 1 to 2^53-1 is a mistake of
+/// the request; this attestor sets none of its own.
+fn max_hourly_of(payload: &serde_json::Value) -> Result<i64, Refused> {
+    let Some(max) = payload.get("max_hourly_micros") else {
+        return Err(Refused::Request(PRICE_UNNAMED));
+    };
+    let max = max
+        .as_i64()
+        .filter(|max| (1..=9_007_199_254_740_991).contains(max))
+        .ok_or(Refused::Request(PRICE_UNNAMED))?;
+    Ok(max)
+}
+
 fn named_providers(payload: &serde_json::Value) -> Result<Option<Vec<String>>, Refused> {
     let given = |name: &str| payload.get(name).filter(|value| !value.is_null());
     let list = given("providers")
@@ -1730,6 +2487,92 @@ fn read_signed(envelope: &SandboxEnvelope) -> anyhow::Result<CanonicalSignedMess
         .decode(envelope.signed_message_b64.as_bytes())
         .map_err(|e| anyhow::anyhow!("envelope: base64 decode failed: {e}"))?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// The client of the worker's passes: [`SandboxWays`] in every call, except
+/// that a sandbox of a provider app that did not answer a moment ago is not
+/// looked at again until the minute is over. Everything a person asks for is
+/// always sent.
+struct ForPasses {
+    ways: Arc<SandboxWays>,
+}
+
+#[async_trait]
+impl SandboxClient for ForPasses {
+    async fn attestor_tls_statement(
+        &self,
+        provider: Address,
+    ) -> Result<alloy::primitives::Bytes, RelayError> {
+        self.ways.attestor_tls_statement(provider).await
+    }
+
+    async fn service_identity(&self) -> anyhow::Result<Option<(Address, String)>> {
+        self.ways.service_identity().await
+    }
+
+    async fn authenticated_service_identity(
+        &self,
+        sandbox_id: &str,
+    ) -> anyhow::Result<Option<SandboxServiceIdentity>> {
+        self.ways
+            .authenticated_service_identity(sandbox_id)
+            .await
+    }
+
+    async fn create(
+        &self,
+        seal_id: SealId,
+        envelope: &SandboxEnvelope,
+        boot_ticket: Option<&str>,
+    ) -> anyhow::Result<SandboxCreateResponse> {
+        self.ways.create(seal_id, envelope, boot_ticket).await
+    }
+
+    async fn start(&self, seal_id: SealId, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+        self.ways.start(seal_id, envelope).await
+    }
+
+    async fn stop(&self, seal_id: SealId, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+        self.ways.stop(seal_id, envelope).await
+    }
+
+    async fn admin_delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
+        self.ways.admin_delete(sandbox_id).await
+    }
+
+    async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
+        if let Some(placement) = self.ways.placements.get(sandbox_id).await? {
+            if self.ways.silence_of(&placement.provider_app_id).is_some() {
+                anyhow::bail!(PROVIDER_SILENT);
+            }
+        }
+        self.ways.get_sandbox(sandbox_id).await
+    }
+
+    async fn grant_lookup(
+        &self,
+        owner: Address,
+        grantee: Address,
+    ) -> anyhow::Result<Option<SandboxGrant>> {
+        self.ways.grant_lookup(owner, grantee).await
+    }
+
+    async fn relay_grant(
+        &self,
+        envelope: &SandboxEnvelope,
+        body: Option<&str>,
+        revoke: bool,
+    ) -> anyhow::Result<(u16, String)> {
+        self.ways.relay_grant(envelope, body, revoke).await
+    }
+
+    async fn start_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        self.ways.start_as_app(seal_id, sandbox_id).await
+    }
+
+    async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        self.ways.stop_as_app(seal_id, sandbox_id).await
+    }
 }
 
 #[cfg(test)]
@@ -1868,6 +2711,7 @@ mod route_tests {
                 id: "deposit-1".into(),
                 state: "started".into(),
                 desired_state: Some("started".into()),
+                stop_reason: None,
             }))
         }
 
@@ -2022,7 +2866,8 @@ mod route_tests {
 
     async fn placed(r: &Routed, id: &str) -> Placement {
         r.broker.next_id.lock().unwrap().replace(id.to_string());
-        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let envelope =
+            create_envelope(json!({"snapshot": "hashed-snapshot", "max_hourly_micros": 20000}));
         r.ways
             .create(SealId::repeat_byte(1), &envelope, Some("boot"))
             .await
@@ -2033,6 +2878,7 @@ mod route_tests {
     async fn create_body_of(r: &Routed) -> serde_json::Value {
         let envelope = create_envelope(json!({
             "snapshot": "hashed-snapshot",
+            "max_hourly_micros": 20000,
             "env": {"API_KEY": "k"},
             "sealed": false,
             "sealed_only": false,
@@ -2097,7 +2943,8 @@ mod route_tests {
     #[tokio::test]
     async fn the_placement_is_written_before_the_caller_learns_the_id() {
         let r = world();
-        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let envelope =
+            create_envelope(json!({"snapshot": "hashed-snapshot", "max_hourly_micros": 20000}));
         let seal = SealId::repeat_byte(1);
         let placed = r.ways.create(seal, &envelope, None).await.unwrap();
         assert_eq!(placed.id, "placed-1");
@@ -2120,7 +2967,8 @@ mod route_tests {
         let failing = Arc::new(FailingPlacements(
             refusing.placements.clone() as Arc<dyn PlacementRepo>
         ));
-        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let envelope =
+            create_envelope(json!({"snapshot": "hashed-snapshot", "max_hourly_micros": 20000}));
         let w2 = SandboxWays::new(
             refusing.deposit.clone(),
             Some((
@@ -2155,7 +3003,8 @@ mod route_tests {
     async fn a_refusal_below_500_settles_the_note_and_one_above_keeps_it() {
         let r = world();
         r.broker.refuse("create", 403, "no_grant", "create");
-        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let envelope =
+            create_envelope(json!({"snapshot": "hashed-snapshot", "max_hourly_micros": 20000}));
         let error = r
             .ways
             .create(SealId::repeat_byte(1), &envelope, None)
@@ -2169,7 +3018,8 @@ mod route_tests {
 
         let r = world();
         r.broker.refuse("create", 502, "", "");
-        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let envelope =
+            create_envelope(json!({"snapshot": "hashed-snapshot", "max_hourly_micros": 20000}));
         assert!(r
             .ways
             .create(SealId::repeat_byte(1), &envelope, None)
@@ -2186,7 +3036,8 @@ mod route_tests {
     async fn a_lost_create_answer_keeps_its_note_and_its_order() {
         let r = world();
         r.broker.loses_create_answers.store(true, Ordering::SeqCst);
-        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let envelope =
+            create_envelope(json!({"snapshot": "hashed-snapshot", "max_hourly_micros": 20000}));
         let error = r
             .ways
             .create(SealId::repeat_byte(1), &envelope, None)
@@ -2208,7 +3059,8 @@ mod route_tests {
             .lock()
             .unwrap()
             .insert(PROVIDER_APP.into());
-        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let envelope =
+            create_envelope(json!({"snapshot": "hashed-snapshot", "max_hourly_micros": 20000}));
         let error = r
             .ways
             .create(SealId::repeat_byte(1), &envelope, None)
@@ -2221,7 +3073,8 @@ mod route_tests {
             "nothing was noted"
         );
         r.providers.no_reports.lock().unwrap().clear();
-        let again = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let again =
+            create_envelope(json!({"snapshot": "hashed-snapshot", "max_hourly_micros": 20000}));
         r.ways
             .create(SealId::repeat_byte(1), &again, None)
             .await
@@ -2233,6 +3086,7 @@ mod route_tests {
         let r = world();
         let envelope = create_envelope(json!({
             "snapshot": "hashed-snapshot",
+            "max_hourly_micros": 20000,
             "providers": ["provider-app", "somewhere-else"],
         }));
         r.ways
@@ -2263,7 +3117,7 @@ mod route_tests {
     #[tokio::test]
     async fn a_snapshot_without_an_image_hash_stays_by_name() {
         let r = world();
-        let envelope = create_envelope(json!({"snapshot": "by-name"}));
+        let envelope = create_envelope(json!({"snapshot": "by-name", "max_hourly_micros": 20000}));
         r.ways
             .create(SealId::repeat_byte(1), &envelope, None)
             .await
@@ -2286,7 +3140,7 @@ mod route_tests {
                 "action": "create",
                 "expires_at": chrono::Utc::now().timestamp() + 180,
                 "nonce": "n",
-                "payload": {"snapshot": "s"},
+                "payload": {"snapshot": "s", "max_hourly_micros": 20000},
                 "provider": format!("{DEPOSIT:#x}"),
                 "resource_id": "",
             }),
@@ -2319,7 +3173,7 @@ mod route_tests {
                 "action": "create",
                 "expires_at": chrono::Utc::now().timestamp() + 180,
                 "nonce": format!("n-create-{n}"),
-                "payload": {"snapshot": "hashed-snapshot"},
+                "payload": {"snapshot": "hashed-snapshot", "max_hourly_micros": 20000},
                 "provider": format!("{BROKER_SIGNER:#x}"),
                 "resource_id": "",
             }),
@@ -2333,7 +3187,7 @@ mod route_tests {
                 "action": "create",
                 "expires_at": chrono::Utc::now().timestamp() + 180,
                 "nonce": nonce,
-                "payload": {"snapshot": "s"},
+                "payload": {"snapshot": "s", "max_hourly_micros": 20000},
                 "provider": provider,
                 "resource_id": "",
             }),
@@ -2365,7 +3219,8 @@ mod route_tests {
                 .with_provision_guard(Arc::new(RefusingGuard)),
             ),
         };
-        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let envelope =
+            create_envelope(json!({"snapshot": "hashed-snapshot", "max_hourly_micros": 20000}));
         let error = r2
             .ways
             .create(SealId::repeat_byte(1), &envelope, None)
@@ -2378,7 +3233,8 @@ mod route_tests {
     #[tokio::test]
     async fn one_envelope_buys_one_broker_call_even_of_two_workers() {
         let r = world();
-        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let envelope =
+            create_envelope(json!({"snapshot": "hashed-snapshot", "max_hourly_micros": 20000}));
         let seal = SealId::repeat_byte(1);
         let (one, two) = tokio::join!(
             r.ways.create(seal, &envelope, None),
@@ -2699,7 +3555,8 @@ mod route_tests {
             InMemoryCreateNotes::new(),
         );
         assert!(ways.account().is_some());
-        let envelope = create_envelope(json!({"snapshot": "hashed-snapshot"}));
+        let envelope =
+            create_envelope(json!({"snapshot": "hashed-snapshot", "max_hourly_micros": 20000}));
         let placed = ways
             .create(SealId::repeat_byte(1), &envelope, None)
             .await
@@ -2727,6 +3584,30 @@ mod route_tests {
             .await
             .unwrap();
         assert_eq!(placed.id, "deposit-1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_builds_the_router_has_the_providers_checked_at_once_and_every_minute() {
+        let providers = MockProviders::new();
+        let _ways = build_router(
+            &router_cfg(Some(crate::config::SandboxBroker {
+                app_id: BROKER_APP.into(),
+                url: "https://broker.test".into(),
+                image_hashes: Default::default(),
+            })),
+            Deposit::up(),
+            Arc::new(crate::crypto::RealCrypto::new_for_test([0; 32])),
+            None,
+            Some(account_way(MockBroker::new(), providers.clone())),
+            crate::broker::in_memory_placements(),
+            InMemorySpentEnvelopes::new(),
+            InMemoryCreateNotes::new(),
+        );
+        let looked = || providers.looked.load(Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(looked(), 1, "before the first create or price");
+        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        assert_eq!(looked(), 11);
     }
 
     #[tokio::test]
@@ -2832,12 +3713,53 @@ mod route_tests {
             r.ways.stop(another, &stop).await,
             r.ways.start_as_app(another, "sb-1").await,
             r.ways.stop_as_app(another, "sb-1").await,
+            r.ways.stop_the_row_sandbox(another, "sb-1", &stop).await,
         ] {
             bad(&refused.unwrap_err(), "was bought for another agent");
         }
         assert_eq!(r.broker.calls().len(), 1, "only the create was sent");
         let own = SealId::repeat_byte(1);
         r.ways.start(own, &start).await.expect("it was not spent");
+    }
+
+    #[tokio::test]
+    async fn the_rows_sandbox_is_stopped_by_a_living_stop_only() {
+        let r = world();
+        placed(&r, "sb-1").await;
+        let own = SealId::repeat_byte(1);
+        for action in ["start", "delete", "reset"] {
+            let signed = call_envelope(action, "sb-0", "n-1");
+            let refused = r.ways.stop_the_row_sandbox(own, "sb-1", &signed).await;
+            bad(&refused.unwrap_err(), "is for something else");
+        }
+        assert_eq!(r.broker.calls().len(), 1, "only the create was sent");
+        let stop = call_envelope("stop", "sb-0", "n-1");
+        let stopped = r.ways.stop_the_row_sandbox(own, "sb-1", &stop).await;
+        stopped.expect("nothing was spent on the refused ones");
+        assert_eq!(r.broker.calls().len(), 2);
+    }
+
+    #[test]
+    fn an_offer_has_to_have_everything_that_is_asked_for() {
+        let offer = crate::broker::SnapshotOffer {
+            name: "base".into(),
+            image_hash: "sha256:aa".into(),
+            hourly_micros: Some(1),
+            stopped_hourly_micros: Some(1),
+        };
+        for (asked, takes) in [
+            (json!({}), true),
+            (json!({"snapshot": "base"}), true),
+            (json!({"image_hash": "sha256:aa"}), true),
+            (json!({"snapshot": "base", "image_hash": "sha256:aa"}), true),
+            (json!({"snapshot": null, "image_hash": "sha256:aa"}), true),
+            (json!({"snapshot": "", "image_hash": null}), true),
+            (json!({"snapshot": "base", "image_hash": "sha256:bb"}), false),
+            (json!({"snapshot": "other", "image_hash": "sha256:aa"}), false),
+            (json!({"snapshot": 5}), false),
+        ] {
+            assert_eq!(fits(asked.as_object().unwrap(), &offer), takes, "{asked}");
+        }
     }
 
     #[tokio::test]

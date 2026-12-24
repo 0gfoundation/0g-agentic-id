@@ -1059,6 +1059,40 @@ impl ProviderDirectory for Providers {
         Ok(ready)
     }
 
+    async fn offers_now(&self) -> anyhow::Result<Vec<Offer>> {
+        let inner = self.inner.clone();
+        let offers = Self::newest_list(&inner)
+            .await
+            .map_err(|OffersMissing::Unavailable| {
+                anyhow::anyhow!("the broker's list cannot be had")
+            })?;
+        let current = now(&inner);
+        let mut checked_any = false;
+        let mut held: Vec<(Offer, Option<i64>)> = Vec::new();
+        for offer in offers.into_iter().filter(|offer| offer.listed) {
+            let state = state_of(&inner, &offer.app_id);
+            set_url(&state, &offer.url);
+            let checks = state.checks.lock().unwrap();
+            if checks.last_ok.is_some() || checks.last_fail.is_some() {
+                checked_any = true;
+            }
+            held.push((offer, checks.last_ok));
+        }
+        let mut said = Vec::new();
+        for (mut offer, last_ok) in held {
+            if let Some(checked) = last_ok {
+                if current - checked >= inner.settings.ready_stale_secs {
+                    continue;
+                }
+            } else if checked_any {
+                continue;
+            }
+            offer.snapshots.sort_by(|a, b| a.name.cmp(&b.name));
+            said.push(offer);
+        }
+        Ok(said)
+    }
+
     async fn check_listed(&self) {
         let inner = self.inner.clone();
         // Without a list there is nobody to check; the directory logs why.
@@ -1207,6 +1241,8 @@ mod providers_tests {
     use std::sync::atomic::{AtomicI64, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+    mod what_a_create_gets;
+
 
     const CHAIN_ID: u64 = 16602;
     const REGISTRY: Address = Address::repeat_byte(0x79);
@@ -1315,6 +1351,23 @@ mod providers_tests {
             url,
             listed,
             signer: Some(signer),
+            snapshots: Vec::new(),
+        }
+    }
+
+    fn priced(app_id: &str, hourly: i64, stopped: i64) -> Offer {
+        Offer {
+            app_id: app_id.into(),
+            url: format!("https://{app_id}.test"),
+            listed: true,
+            signer: Some(prov_signer()),
+            snapshots: vec![crate::broker::SnapshotOffer {
+                name: "agentdna-base".into(),
+                image_hash:
+                    "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932".into(),
+                hourly_micros: Some(hourly),
+                stopped_hourly_micros: Some(stopped),
+            }],
         }
     }
 
@@ -1470,6 +1523,85 @@ mod providers_tests {
             assert_eq!(fetched.is_ok(), taken, "{size}");
             server.stop();
         }
+    }
+
+    #[tokio::test]
+    async fn offers_now_keeps_the_ready_listed_providers_only() {
+        let key_a = provider_key(0x61);
+        let server_a = provider_server("prov-a", key_a.clone(), Serve::Statement(300)).await;
+        let from_a = crate::broker::Offer {
+            app_id: "prov-a".into(),
+            url: server_a.url.clone(),
+            listed: true,
+            signer: Some(key_a.address()),
+            snapshots: vec![crate::broker::SnapshotOffer {
+                name: "agentdna-base".into(),
+                image_hash:
+                    "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932".into(),
+                hourly_micros: Some(15000),
+                stopped_hourly_micros: Some(600),
+            }],
+        };
+        let never_checked = priced("prov-b", 30000, 1200);
+        let unlisted = offer("prov-c", prov_signer(), "https://prov-c.test".into(), false);
+        let f = fixture(vec![from_a.clone(), never_checked, unlisted]).await;
+        f.providers.check_listed().await;
+        let said = f.providers.offers_now().await.unwrap();
+        assert_eq!(said, vec![from_a], "only the one that answered its check");
+        assert!(said.iter().all(|offer| offer.listed));
+        assert_eq!(
+            f.log.info_reads.load(Ordering::SeqCst),
+            0,
+            "no provider is asked"
+        );
+        server_a.stop();
+    }
+
+    #[tokio::test]
+    async fn while_nobody_was_checked_all_listed_providers_count() {
+        let f = fixture(vec![
+            priced("prov-a", 15000, 600),
+            priced("prov-b", 30000, 1200),
+            offer("prov-c", prov_signer(), "https://prov-c.test".into(), false),
+        ])
+        .await;
+        let said = f.providers.offers_now().await.unwrap();
+        assert_eq!(
+            said.iter()
+                .map(|offer| offer.app_id.as_str())
+                .collect::<Vec<_>>(),
+            ["prov-a", "prov-b"],
+            "no check has happened, so every listed one counts"
+        );
+        assert_eq!(f.log.info_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_thousand_readers_at_once_read_the_brokers_list_once() {
+        let f = fixture(vec![priced("prov-a", 15000, 600)]).await;
+        let providers = f.providers.clone();
+        let readers = (0..1000)
+            .map(|_| {
+                let providers = providers.clone();
+                tokio::spawn(async move { providers.offers_now().await })
+            })
+            .collect::<Vec<_>>();
+        let mut answered = 0usize;
+        for reader in readers {
+            let said = reader.await.unwrap().unwrap();
+            if said.len() == 1 {
+                answered += 1;
+            }
+        }
+        assert_eq!(answered, 1000);
+        assert_eq!(f.broker.asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_list_the_broker_does_not_give_is_an_error() {
+        let f = fixture(vec![]).await;
+        f.broker.down.store(true, Ordering::SeqCst);
+        assert!(f.providers.offers_now().await.is_err());
     }
 
     #[tokio::test]
@@ -1930,6 +2062,7 @@ mod restart_tests {
             url,
             listed: true,
             signer: Some(prov_signer()),
+            snapshots: Vec::new(),
         }]));
         let providers = Arc::new(Providers::new(
             broker,
@@ -2238,6 +2371,7 @@ mod ready_tests {
             url: server.url.clone(),
             listed: true,
             signer: Some(key(byte).address()),
+            snapshots: Vec::new(),
         }
     }
 
@@ -2264,6 +2398,7 @@ mod ready_tests {
             url: server.url.clone(),
             listed: app_id == "good",
             signer: Some(key(byte).address()),
+            snapshots: Vec::new(),
         };
         let offers = vec![offer("good", &good, 0x55), offer("stopped", &stopped, 0x56)];
         let f = ready_fixture(offers).await;
@@ -2282,6 +2417,7 @@ mod ready_tests {
             url: server.url.clone(),
             listed: true,
             signer: Some(key(byte).address()),
+            snapshots: Vec::new(),
         };
         let offers = vec![offer("good", &good, 0x55), offer("hangs", &hangs, 0x56)];
         let limits = ProvidersSettings {
@@ -2360,6 +2496,7 @@ mod ready_tests {
             listed("good", &good, 0x55),
             Offer {
                 listed: false,
+                snapshots: Vec::new(),
                 ..listed("stopped", &stopped, 0x56)
             },
         ];
@@ -2417,18 +2554,21 @@ mod ready_tests {
                 url: good_1.url.clone(),
                 listed: true,
                 signer: Some(key(0x55).address()),
+                snapshots: Vec::new(),
             },
             Offer {
                 app_id: "good-2".into(),
                 url: good_2.url.clone(),
                 listed: true,
                 signer: Some(key(0x56).address()),
+                snapshots: Vec::new(),
             },
             Offer {
                 app_id: "hangs".into(),
                 url: hangs.url.clone(),
                 listed: true,
                 signer: Some(key(0x57).address()),
+                snapshots: Vec::new(),
             },
         ])
         .await;
@@ -2596,6 +2736,7 @@ mod kept_statement_tests {
             url,
             listed: true,
             signer: Some(signer()),
+            snapshots: Vec::new(),
         }
     }
 
@@ -2764,6 +2905,7 @@ mod unknown_tests {
             url: server.url.clone(),
             listed: true,
             signer: Some(key.address()),
+            snapshots: Vec::new(),
         }];
         let broker = Arc::new(ListBroker::new(offers));
         let (clock, now) = movable_clock();
@@ -2818,6 +2960,7 @@ mod unknown_tests {
             url: f.server.url.clone(),
             listed: true,
             signer: None,
+            snapshots: Vec::new(),
         }]);
         f.providers.ready().await.unwrap();
         let statement = f.providers.attestor_tls_statement(signer).await;
@@ -2869,6 +3012,7 @@ mod unknown_tests {
             url: f.server.url.clone(),
             listed: true,
             signer: None,
+            snapshots: Vec::new(),
         }
     }
 
@@ -2878,6 +3022,7 @@ mod unknown_tests {
         let signer = *f.server_signer.lock().unwrap();
         let named = Offer {
             signer: Some(signer),
+            snapshots: Vec::new(),
             ..unnamed(&f)
         };
         f.broker.set_offers(vec![]);
@@ -2922,6 +3067,7 @@ mod unknown_tests {
             let signer = *f.server_signer.lock().unwrap();
             f.broker.set_offers(vec![Offer {
                 signer: signer_known.then_some(signer),
+                snapshots: Vec::new(),
                 ..unnamed(&f)
             }]);
             f.server.stop();
@@ -3027,6 +3173,7 @@ mod cause_tests {
             url: server.url.clone(),
             listed: true,
             signer: Some(info_signer),
+            snapshots: Vec::new(),
         }]));
         let time = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
         let now: NowFn = {

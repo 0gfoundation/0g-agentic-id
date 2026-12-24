@@ -39,6 +39,7 @@ pub mod tapp_grpc;
 pub mod tee;
 pub mod traits;
 pub mod types;
+pub mod words;
 
 #[cfg(test)]
 mod chain_i_data_tests;
@@ -46,9 +47,10 @@ mod chain_i_data_tests;
 pub use config::{Config, Framework, SandboxBroker};
 pub use error::{AttestorError, Result};
 pub use events::WsEvent;
+pub use words::without_addresses;
 pub use traits::{
     ChainClient, CryptoModule, DeploymentRepo, EventBus, EventSubscription, IdempotencyStore,
-    JobQueue, SandboxClient, StaleRunner, StorageClient,
+    JobQueue, Lane, SandboxClient, StaleRunner, StorageClient,
 };
 pub use types::*;
 

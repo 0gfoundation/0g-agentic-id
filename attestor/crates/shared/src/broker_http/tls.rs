@@ -135,6 +135,7 @@ fn pinned_providers(
         url: url.to_string(),
         listed: true,
         signer: Some(signer),
+        snapshots: Vec::new(),
     }]));
     let log = Arc::new(HookLog::default());
     let log_resolve = log.clone();

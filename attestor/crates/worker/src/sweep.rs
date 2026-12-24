@@ -276,17 +276,6 @@ impl AccountReportPaths {
     }
 }
 
-/// Has the broker's providers checked from the worker's start on, so that no
-/// create is the first to ask for them.
-pub async fn keep_checked(
-    providers: std::sync::Arc<dyn attestor_shared::broker::ProviderDirectory>,
-) {
-    loop {
-        providers.check_listed().await;
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-    }
-}
-
 fn asking_window() -> std::time::Duration {
     std::time::Duration::from_secs(10)
 }
@@ -401,9 +390,11 @@ pub async fn reconcile_stale_runners<H, F>(
                         false,
                     ),
                     crate::jobs::ProviderView::Draining
-                    | crate::jobs::ProviderView::Down => {
-                        Act::Stop("stopped by the provider".to_string(), false)
-                    }
+                    | crate::jobs::ProviderView::Down => Act::Stop(
+                        attestor_shared::broker::stop_reason_in_words(i.stop_reason.as_deref())
+                            .unwrap_or_else(|| "stopped by the provider".to_string()),
+                        false,
+                    ),
                     crate::jobs::ProviderView::StartPending => {
                         publish_warning(
                             deployments,
@@ -566,7 +557,7 @@ pub async fn reconcile_stale_runners<H, F>(
                     deployments,
                     events,
                     seal_id,
-                    format!("stop failed: {}", crate::jobs::stop_failure_words(&e)),
+                    format!("stop failed: {}", crate::jobs::row_words(&e)),
                     now,
                 )
                 .await;
@@ -846,9 +837,134 @@ mod tests {
                 payer: alloy::primitives::Address::ZERO,
                 provider_app_id: provider_app.into(),
                 preview_urls: Default::default(),
+                hourly_micros: None,
+                stopped_hourly_micros: None,
             })
             .await
             .unwrap();
+    }
+
+    /// A running row for `seal_byte` in the sandbox `sb`, silent for 20 min.
+    async fn running_in(
+        repo: &InMemoryDeploymentRepo,
+        placements: &std::sync::Arc<attestor_shared::placements::PlacementsMirror>,
+        seal_byte: u8,
+        sb: &str,
+        provider_app: &str,
+        at: DateTime<Utc>,
+    ) {
+        let confirmed = serde_json::json!({"state": "confirmed", "at": at});
+        let mut d: attestor_shared::Deployment = serde_json::from_value(serde_json::json!({
+            "seal_id": B256::repeat_byte(seal_byte),
+            "agent_seal_addr": "0x2222222222222222222222222222222222222222",
+            "owner": "0x1111111111111111111111111111111111111111",
+            "agent_id": null,
+            "agent_uri": "",
+            "agent_card": {},
+            "phase": "running",
+            "storage_stage": confirmed,
+            "mint_stage": confirmed,
+            "container_stage": confirmed,
+            "sandbox_id": sb,
+            "created_at": at,
+            "updated_at": at,
+        }))
+        .expect("deployment fixture");
+        d.container_record = Some(attestor_shared::ContainerRecord {
+            pubkey: alloy::primitives::Bytes::from_static(&[2u8; 33]),
+            image_hash: B256::repeat_byte(0x11),
+            provider: attestor_shared::ProviderInstance {
+                chain_id: CHAIN,
+                registry_address: Address::from(REGISTRY),
+                app_id: "sandbox".into(),
+                registered_at: 100,
+                signer: provider_key().address(),
+            },
+        });
+        repo.seed(d);
+        repo.heartbeats
+            .lock()
+            .unwrap()
+            .insert(B256::repeat_byte(seal_byte), at);
+        place(placements, sb, provider_app).await;
+    }
+
+
+    /// A sandbox whose answer also names why the broker stopped it.
+    struct StoppedFor {
+        inner: ConfigurableSandbox,
+        stop_reason: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::SandboxClient for StoppedFor {
+        async fn create(
+            &self,
+            _seal_id: attestor_shared::SealId,
+            _envelope: &attestor_shared::SandboxEnvelope,
+            _boot_ticket: Option<&str>,
+        ) -> anyhow::Result<attestor_shared::SandboxCreateResponse> {
+            unreachable!("the sweep never creates")
+        }
+        async fn start(
+            &self,
+            _seal_id: attestor_shared::SealId,
+            _envelope: &attestor_shared::SandboxEnvelope,
+        ) -> anyhow::Result<()> {
+            unreachable!("the sweep never starts by envelope")
+        }
+        async fn stop(
+            &self,
+            _seal_id: attestor_shared::SealId,
+            _envelope: &attestor_shared::SandboxEnvelope,
+        ) -> anyhow::Result<()> {
+            unreachable!("the sweep never stops by envelope")
+        }
+        async fn admin_delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
+            self.inner.admin_delete(sandbox_id).await
+        }
+        async fn get_sandbox(
+            &self,
+            sandbox_id: &str,
+        ) -> anyhow::Result<Option<attestor_shared::SandboxInfo>> {
+            Ok(self
+                .inner
+                .get_sandbox(sandbox_id)
+                .await?
+                .map(|mut info| {
+                    info.stop_reason = Some(self.stop_reason.into());
+                    info
+                }))
+        }
+        async fn grant_lookup(
+            &self,
+            _owner: alloy::primitives::Address,
+            _grantee: alloy::primitives::Address,
+        ) -> anyhow::Result<Option<attestor_shared::sandbox::SandboxGrant>> {
+            unreachable!("the sweep never looks up grants")
+        }
+        async fn relay_grant(
+            &self,
+            _envelope: &attestor_shared::SandboxEnvelope,
+            _body: Option<&str>,
+            _revoke: bool,
+        ) -> anyhow::Result<(u16, String)> {
+            unreachable!("the sweep never relays a grant")
+        }
+        async fn start_as_app(
+            &self,
+            _seal_id: attestor_shared::SealId,
+            _sandbox_id: &str,
+        ) -> anyhow::Result<()> {
+            unreachable!("the sweep never starts as app")
+        }
+        async fn stop_as_app(
+            &self,
+            seal_id: attestor_shared::SealId,
+            sandbox_id: &str,
+        ) -> anyhow::Result<()> {
+            self.inner.stop_as_app(seal_id, sandbox_id).await
+        }
     }
 
     fn stage_of(repo: &InMemoryDeploymentRepo) -> StageStatus {
@@ -859,6 +975,192 @@ mod tests {
             .unwrap()
             .container_stage
             .clone()
+    }
+
+
+    #[tokio::test]
+    async fn forty_agents_of_a_silent_provider_delay_only_their_own() {
+        let now = Utc::now();
+        let repo = InMemoryDeploymentRepo::new();
+        let placements = attestor_shared::placements::PlacementsMirror::new();
+        let silent_ids: std::collections::HashSet<String> = (0..40u8)
+            .map(|n| format!("silent-{n}"))
+            .collect();
+        for n in 0..40u8 {
+            running_in(
+                &repo,
+                &placements,
+                n,
+                &format!("silent-{n}"),
+                "silent-app",
+                now - Duration::minutes(20),
+            )
+            .await;
+        }
+        for n in 40..45u8 {
+            running_in(
+                &repo,
+                &placements,
+                n,
+                &format!("healthy-{n}"),
+                "healthy-app",
+                now - Duration::minutes(20),
+            )
+            .await;
+        }
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(
+            now.timestamp(),
+        ));
+        let clock_now: attestor_shared::identity::NowFn = {
+            let clock = clock.clone();
+            std::sync::Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let broker = attestor_shared::broker_mocks::MockBroker::new();
+        let silent_for_broker = silent_ids.clone();
+        *broker.meanwhile.lock().unwrap() = Some(Box::new(move |call| match call {
+            attestor_shared::broker_mocks::BrokerCall::Get(id)
+                if silent_for_broker.contains(id) =>
+            {
+                Err(attestor_shared::broker::BrokerError {
+                    op: "get",
+                    status: 502,
+                    code: "provider_unreachable".into(),
+                    detail: String::new(),
+                    excluded_max_hourly: 0,
+                }
+                .into())
+            }
+            _ => Ok(()),
+        }));
+        for n in 40..45u8 {
+            broker.orders.lock().unwrap().insert(
+                format!("healthy-{n}"),
+                attestor_shared::broker_mocks::MockOrder {
+                    seal_id: B256::repeat_byte(n),
+                    payer: alloy::primitives::Address::ZERO,
+                    state: "started".into(),
+                    desired_state: None,
+                    ordered_at: None,
+                },
+            );
+        }
+        let ways = std::sync::Arc::new(
+            attestor_shared::sandbox_ways::SandboxWays::new(
+                std::sync::Arc::new(ConfigurableSandbox::new()),
+                Some((
+                    attestor_shared::broker_mocks::BROKER_APP.into(),
+                    attestor_shared::broker_mocks::account_way(
+                        broker.clone(),
+                        attestor_shared::broker_mocks::MockProviders::new(),
+                    ),
+                )),
+                placements.clone(),
+                attestor_shared::sandbox_ways::InMemorySpentEnvelopes::new(),
+            )
+            .with_clock(clock_now),
+        );
+        let passes = ways.for_passes();
+        let events = InMemoryEventBus::new();
+        let mut deposits = ReportPath::unpinned();
+        let mut account =
+            AccountReportPaths::new(Some(attestor_shared::broker_mocks::MockProviders::new()));
+        let healthy = |_| async { true };
+        let gets = |silent: bool| {
+            broker
+                .calls()
+                .iter()
+                .filter(|call| match call {
+                    attestor_shared::broker_mocks::BrokerCall::Get(id) => {
+                        (silent && silent_ids.contains(id)) || (!silent && !silent_ids.contains(id))
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+        let started = std::time::Instant::now();
+        reconcile_stale_runners(
+            &repo,
+            placements.as_ref(),
+            passes.as_ref(),
+            &events,
+            &mut deposits,
+            &mut account,
+            healthy,
+            now,
+        )
+        .await;
+        assert_eq!(gets(true), 1, "one look at the silent provider");
+        assert_eq!(gets(false), 5, "the healthy provider's agents all looked at");
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "{started:?}");
+        for n in 0..45u8 {
+            let stage = repo
+                .by_seal
+                .lock()
+                .unwrap()
+                .get(&B256::repeat_byte(n))
+                .map(|row| row.container_stage.clone())
+                .unwrap();
+            assert!(
+                matches!(stage, StageStatus::Confirmed { .. }),
+                "an unknown outcome keeps the row: {n}"
+            );
+        }
+
+        clock.fetch_add(61, std::sync::atomic::Ordering::SeqCst);
+        reconcile_stale_runners(
+            &repo,
+            placements.as_ref(),
+            passes.as_ref(),
+            &events,
+            &mut deposits,
+            &mut account,
+            healthy,
+            now + Duration::minutes(1),
+        )
+        .await;
+        assert_eq!(gets(true), 2, "after the minute the pass looks again");
+        assert_eq!(gets(false), 10, "the healthy ones are looked at again");
+    }
+
+
+    #[tokio::test]
+    async fn a_stopped_sandbox_says_why_the_broker_stopped_it() {
+        let now = Utc::now();
+        let repo = InMemoryDeploymentRepo::new();
+        running(&repo, now - Duration::minutes(20), true);
+        let placements = attestor_shared::placements::PlacementsMirror::new();
+        place(&placements, "sb-1", "provider-app").await;
+        let sandbox = StoppedFor {
+            inner: {
+                let inner = ConfigurableSandbox::new();
+                *inner.sandbox_state.lock().unwrap() = Some("stopped".into());
+                inner
+            },
+            stop_reason: "no_funds",
+        };
+        let events = InMemoryEventBus::new();
+        let mut deposits = ReportPath::unpinned();
+        let mut account =
+            AccountReportPaths::new(Some(attestor_shared::broker_mocks::MockProviders::new()));
+        let healthy = |_| async { true };
+        reconcile_stale_runners(
+            &repo,
+            placements.as_ref(),
+            &sandbox,
+            &events,
+            &mut deposits,
+            &mut account,
+            healthy,
+            now + Duration::minutes(21),
+        )
+        .await;
+        match stage_of(&repo) {
+            StageStatus::Stopped { reason, .. } => assert_eq!(
+                reason,
+                "stopped by the provider: the 0G account has no money left"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -2138,6 +2440,8 @@ mod tests {
             payer: alloy::primitives::Address::ZERO,
             provider_app_id: "provider-app".into(),
             preview_urls: urls.unwrap_or_default(),
+            hourly_micros: None,
+            stopped_hourly_micros: None,
         })
         .await
         .unwrap();
@@ -2222,15 +2526,4 @@ mod tests {
     }
 
 
-    #[tokio::test(start_paused = true)]
-    async fn the_providers_are_checked_at_the_start_and_every_minute() {
-        let providers = attestor_shared::broker_mocks::MockProviders::new();
-        let looked = || providers.looked.load(std::sync::atomic::Ordering::SeqCst);
-        let task = tokio::spawn(super::keep_checked(providers.clone()));
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        assert_eq!(looked(), 1, "before the first create");
-        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
-        assert_eq!(looked(), 11);
-        task.abort();
-    }
 }

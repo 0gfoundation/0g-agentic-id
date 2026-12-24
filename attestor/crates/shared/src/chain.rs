@@ -405,6 +405,20 @@ fn is_execution_revert(e: &alloy::transports::TransportError) -> bool {
     })
 }
 
+/// The same for an error of a chain read, in either shape the reads come back
+/// in: a bare transport error, or the same wrapped in `alloy::contract::Error`,
+/// which the Solidity call builders use and which does not keep the inner
+/// error in the chain of causes.
+pub fn is_execution_revert_answer(error: &anyhow::Error) -> bool {
+    if let Some(transport) = error.downcast_ref::<alloy::transports::TransportError>() {
+        return is_execution_revert(transport);
+    }
+    match error.downcast_ref::<alloy::contract::Error>() {
+        Some(alloy::contract::Error::TransportError(transport)) => is_execution_revert(transport),
+        _ => false,
+    }
+}
+
 impl<T, P> AlloyChain<T, P>
 where
     T: Transport + Clone + Send + Sync + 'static,

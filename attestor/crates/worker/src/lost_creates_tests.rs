@@ -3,7 +3,7 @@ use crate::jobs::tests::test_config;
 use async_trait::async_trait;
 use attestor_shared::broker::{Placement, PlacementRepo as _};
 use attestor_shared::broker_mocks::{
-    account_way, BrokerCall, MockBroker, MockOrder, MockProviders, BROKER_APP, BROKER_SIGNER,
+    account_way, offer, BrokerCall, MockBroker, MockOrder, MockProviders, BROKER_APP, BROKER_SIGNER,
     PROVIDER_APP,
 };
 use attestor_shared::config::SandboxBroker;
@@ -122,6 +122,8 @@ impl World {
             payer,
             provider_app_id: PROVIDER_APP.into(),
             preview_urls: Default::default(),
+            hourly_micros: None,
+            stopped_hourly_micros: None,
         };
         self.placements.record(&placement).await.unwrap();
     }
@@ -698,11 +700,13 @@ async fn without_a_broker_there_is_nothing_to_look_for() {
 /// whoever signs with [`signed_create`].
 fn signing_world(sandbox: Option<&str>) -> World {
     let mut w = world();
+    let providers = MockProviders::new();
+    *providers.offers.lock().unwrap() = offer("0g-test-sealed", 15000);
     let ways = SandboxWays::new(
         Arc::new(ConfigurableSandbox::new()),
         Some((
             BROKER_APP.into(),
-            account_way(w.broker.clone(), MockProviders::new()),
+            account_way(w.broker.clone(), providers),
         )),
         w.placements.clone(),
         InMemorySpentEnvelopes::new(),
@@ -737,7 +741,7 @@ fn signed_create(nonce: &str, expires_in: i64) -> SandboxEnvelope {
             "action": "create",
             "expires_at": chrono::Utc::now().timestamp() + expires_in,
             "nonce": nonce,
-            "payload": {"snapshot": "0g-test-sealed"},
+            "payload": {"snapshot": "0g-test-sealed", "max_hourly_micros": 40000},
             "provider": format!("{BROKER_SIGNER:#x}"),
             "resource_id": "",
         }),
@@ -794,7 +798,10 @@ async fn one_signed_reset_that_arrives_twice_leaves_its_agent_running() {
     assert!(error.to_string().contains("used already"), "{error}");
     assert!(!w.stopped(), "{:?}", w.broker.calls());
     assert_eq!(w.agent().await, running);
-    assert!(w.warned_of("used already"));
+    assert!(
+        !w.warned_of("used already"),
+        "the first copy tells; the second one is only logged"
+    );
 
     w.reset(&signed_create("another", 180)).await.unwrap();
     assert!(w.stopped());
@@ -819,8 +826,19 @@ async fn a_first_start_that_ran_out_in_the_queue_has_failed() {
     let w = signing_world(None);
     w.reset(&signed_create("late", 0)).await.unwrap_err();
     let agent = w.deployments.get(AGENT).await.unwrap().unwrap();
-    let StageStatus::Failed { reason, .. } = agent.container_stage else {
-        panic!("{:?}", agent.container_stage);
-    };
-    assert!(reason.contains("expired"), "{reason}");
+    // §6 draft 5: a reset that runs out before its turn changes no stage,
+    // mints no ticket; the row only says why.
+    assert!(
+        matches!(agent.container_stage, StageStatus::NotStarted),
+        "{:?}",
+        agent.container_stage
+    );
+    assert_eq!(agent.sandbox_id, None);
+    let refused = agent
+        .last_provision_error
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+    assert!(refused.contains("reset refused"), "{refused}");
+    assert!(refused.contains("expired"), "{refused}");
 }
