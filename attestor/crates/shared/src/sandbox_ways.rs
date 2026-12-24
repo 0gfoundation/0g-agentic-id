@@ -7,7 +7,7 @@
 
 use crate::attestor_tls::RelayError;
 use crate::broker::{AccountWay, InMemoryPlacementRepo, Placement, PlacementRepo};
-use crate::identity::SandboxServiceIdentity;
+use crate::identity::{NowFn, SandboxServiceIdentity};
 use crate::sandbox::{verify_envelope, CanonicalSignedMessage, SandboxError, SandboxGrant};
 use crate::traits::{CryptoModule, SandboxClient};
 use crate::types::{SandboxCreateResponse, SandboxEnvelope, SandboxInfo, SealId};
@@ -208,11 +208,33 @@ impl Signed<'_> {
     }
 }
 
+#[derive(Clone)]
 struct Account {
     app_id: String,
     way: AccountWay,
     /// The answer of [`SandboxWays::signer_shown`] and how long it stands.
     shown: Arc<tokio::sync::Mutex<Option<(Instant, Option<Address>)>>>,
+}
+
+impl Clone for SandboxWays {
+    fn clone(&self) -> Self {
+        Self {
+            deposit_provider: Mutex::new(*self.deposit_provider.lock().unwrap()),
+            deposit: self.deposit.clone(),
+            account: self.account.clone(),
+            placements: self.placements.clone(),
+            spent: self.spent.clone(),
+            crypto: self.crypto.clone(),
+            notes: self.notes.clone(),
+            guard: self.guard.clone(),
+            public_ports: self.public_ports.clone(),
+            attestor_public_url: self.attestor_public_url.clone(),
+            extra_env: self.extra_env.clone(),
+            image_hashes: self.image_hashes.clone(),
+            silent: self.silent.clone(),
+            clock: self.clock.clone(),
+        }
+    }
 }
 
 pub struct SandboxWays {
@@ -228,6 +250,8 @@ pub struct SandboxWays {
     extra_env: Vec<(String, String)>,
     image_hashes: BTreeMap<String, String>,
     deposit_provider: Mutex<Option<Address>>,
+    silent: Arc<Mutex<BTreeMap<String, i64>>>,
+    clock: NowFn,
 }
 
 impl SandboxWays {
@@ -257,7 +281,16 @@ impl SandboxWays {
             extra_env: Vec::new(),
             image_hashes: BTreeMap::new(),
             deposit_provider: Mutex::new(None),
+            silent: Arc::new(Mutex::new(BTreeMap::new())),
+            clock: crate::identity::unix_now_fn(),
         }
+    }
+
+    /// A clock of its own for the memory of silent providers, so a test can
+    /// shorten the minute.
+    pub fn with_clock(mut self, clock: NowFn) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// The address the deposit provider had at its last successful
@@ -529,6 +562,14 @@ impl SandboxWays {
         })
     }
 
+    /// The client the worker's passes use: the same as [`SandboxWays`], except
+    /// that `get_sandbox` about a sandbox of a provider app that did not
+    /// answer a moment ago fails at once, so one silent provider delays only
+    /// its own agents.
+    pub fn for_passes(self: &Arc<Self>) -> Arc<dyn SandboxClient> {
+        self.clone()
+    }
+
     fn snapshot_matches(
         &self,
         snapshot: Option<&str>,
@@ -753,8 +794,12 @@ mod tests {
     const OWNER: [u8; 32] = [7; 32];
     const OTHER: [u8; 32] = [8; 32];
 
-    /// The deposit provider: `Some` answers at once, `None` never.
-    struct Deposit(Option<anyhow::Result<Address, String>>);
+    /// The deposit provider: `Some` answers at once, `None` never. Counts the
+    /// looks at a sandbox.
+    struct Deposit(
+        Option<anyhow::Result<Address, String>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    );
 
     #[async_trait]
     impl SandboxClient for Deposit {
@@ -782,8 +827,13 @@ mod tests {
         async fn admin_delete(&self, _: &str) -> anyhow::Result<()> {
             unreachable!()
         }
-        async fn get_sandbox(&self, _: &str) -> anyhow::Result<Option<SandboxInfo>> {
-            unreachable!()
+        async fn get_sandbox(&self, id: &str) -> anyhow::Result<Option<SandboxInfo>> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok((id == "deposit-sbx").then(|| SandboxInfo {
+                id: id.into(),
+                state: "started".into(),
+                desired_state: None,
+            }))
         }
         async fn grant_lookup(
             &self,
@@ -809,31 +859,48 @@ mod tests {
     }
 
     struct World {
-        ways: SandboxWays,
+        ways: Arc<SandboxWays>,
         broker: Arc<MockBroker>,
         providers: Arc<MockProviders>,
         placements: Arc<InMemoryPlacementRepo>,
+        clock: Arc<std::sync::atomic::AtomicI64>,
+        deposit_looks: Arc<std::sync::atomic::AtomicUsize>,
         crypto: crate::crypto::RealCrypto,
     }
 
+    fn movable_clock() -> (Arc<std::sync::atomic::AtomicI64>, crate::identity::NowFn) {
+        let clock = Arc::new(std::sync::atomic::AtomicI64::new(
+            chrono::Utc::now().timestamp(),
+        ));
+        let now: crate::identity::NowFn = {
+            let clock = clock.clone();
+            Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        (clock, now)
+    }
+
     fn world_with(deposit: Option<anyhow::Result<Address, String>>) -> World {
+        let (clock, now) = movable_clock();
         let broker = MockBroker::new();
         let providers = MockProviders::new();
         let placements = Arc::new(InMemoryPlacementRepo::default());
+        let deposit_looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         World {
-            ways: SandboxWays::new(
-                Arc::new(Deposit(deposit)),
-                Some((
-                    BROKER_APP.into(),
-                    account_way(broker.clone(), providers.clone()),
-                )),
-                placements.clone(),
-                InMemorySpentEnvelopes::new(),
-            )
-            .with_crypto(Arc::new(crate::crypto::RealCrypto::new_for_test([0; 32]))),
+            ways: Arc::new(
+                SandboxWays::new(
+                    Arc::new(Deposit(deposit, deposit_looks.clone())),
+                    Some((BROKER_APP.into(), account_way(broker.clone(), providers.clone()))),
+                    placements.clone(),
+                    InMemorySpentEnvelopes::new(),
+                )
+                .with_crypto(Arc::new(crate::crypto::RealCrypto::new_for_test([0; 32])))
+                .with_clock(now),
+            ),
             broker,
             providers,
             placements,
+            clock,
+            deposit_looks,
             crypto: crate::crypto::RealCrypto::new_for_test([0; 32]),
         }
     }
@@ -1012,23 +1079,29 @@ mod tests {
     }
 
     fn world_with_hashes(map: std::collections::BTreeMap<String, String>) -> World {
+        let (clock, now) = movable_clock();
         let broker = MockBroker::new();
         let providers = MockProviders::new();
         let placements = Arc::new(InMemoryPlacementRepo::default());
         World {
-            ways: SandboxWays::new(
-                Arc::new(Deposit(Some(Ok(DEPOSIT)))),
-                Some((
-                    BROKER_APP.into(),
-                    account_way(broker.clone(), providers.clone()),
-                )),
-                placements.clone(),
-                InMemorySpentEnvelopes::new(),
-            )
-            .with_image_hashes(map),
+            ways: Arc::new(
+                SandboxWays::new(
+                    Arc::new(Deposit(Some(Ok(DEPOSIT)), Default::default())),
+                    Some((
+                        BROKER_APP.into(),
+                        account_way(broker.clone(), providers.clone()),
+                    )),
+                    placements.clone(),
+                    InMemorySpentEnvelopes::new(),
+                )
+                .with_image_hashes(map)
+                .with_clock(now),
+            ),
             broker,
             providers,
             placements,
+            clock,
+            deposit_looks: Default::default(),
             crypto: crate::crypto::RealCrypto::new_for_test([0; 32]),
         }
     }
@@ -1127,6 +1200,136 @@ mod tests {
         );
     }
 
+
+    #[tokio::test]
+    async fn a_provider_that_did_not_answer_is_left_alone_by_the_passes_for_a_minute() {
+        let w = world();
+        w.placements.record(&placed("sb-silent", OWNER)).await.unwrap();
+        w.placements.record(&placed("sb-silent-2", OWNER)).await.unwrap();
+        w.broker.refuse("get", 502, "provider_unreachable", "");
+        let error = w.ways.get_sandbox("sb-silent").await.unwrap_err();
+        let refused = error
+            .downcast_ref::<crate::broker::BrokerError>()
+            .expect("BrokerError");
+        assert_eq!(refused.status, 502);
+
+        let passes = w.ways.for_passes();
+        let error = passes.get_sandbox("sb-silent-2").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the sandbox's provider did not answer a moment ago"
+        );
+        assert_eq!(
+            w.broker.calls().iter().filter(|call| matches!(call, crate::broker_mocks::BrokerCall::Get(_))).count(),
+            1,
+            "the second agent of the silent app costs no look"
+        );
+
+        w.broker.accept("get");
+        assert!(w.ways.get_sandbox("sb-silent").await.unwrap().is_some());
+        let got = passes.get_sandbox("sb-silent-2").await.unwrap();
+        assert!(got.is_some(), "an answer opens the app again");
+
+        w.broker.refuse("get", 502, "provider_unreachable", "");
+        assert!(w.ways.get_sandbox("sb-silent").await.is_err());
+        assert!(passes.get_sandbox("sb-silent-2").await.is_err());
+        w.clock
+            .fetch_add(61, std::sync::atomic::Ordering::SeqCst);
+        let error = passes.get_sandbox("sb-silent-2").await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::broker::BrokerError>()
+                .is_some_and(|refused| refused.status == 502),
+            "after the minute the pass looks again: {error:#}"
+        );
+
+        let stop_before = w
+            .broker
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, crate::broker_mocks::BrokerCall::Stop(_)))
+            .count();
+        w.ways.stop_as_app(SealId::repeat_byte(1), "sb-silent").await.ok();
+        assert_eq!(
+            w.broker
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, crate::broker_mocks::BrokerCall::Stop(_)))
+                .count(),
+            stop_before + 1,
+            "what a person asks for is always sent"
+        );
+
+        let deposit_before = w.deposit_looks.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            passes.get_sandbox("deposit-sbx").await.unwrap().is_some(),
+            "a deposit sandbox is always looked at"
+        );
+        assert_eq!(
+            w.deposit_looks.load(std::sync::atomic::Ordering::SeqCst),
+            deposit_before + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_without_an_answer_also_marks_the_provider_silent_for_the_passes() {
+        let w = world();
+        w.placements.record(&placed("sb-silent", OWNER)).await.unwrap();
+        *w.broker.meanwhile.lock().unwrap() = Some(Box::new(|call| match call {
+            crate::broker_mocks::BrokerCall::Get(_) => Err(anyhow::Error::new(
+                crate::broker::NoAnswer { op: "get" },
+            )),
+            _ => Ok(()),
+        }));
+        let error = w.ways.get_sandbox("sb-silent").await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::broker::NoAnswer>()
+                .is_some_and(|no_answer| no_answer.op == "get"),
+            "{error:#}"
+        );
+        let passes = w.ways.for_passes();
+        let error = passes.get_sandbox("sb-silent").await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the sandbox's provider did not answer a moment ago"
+        );
+        assert_eq!(
+            w.broker
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, crate::broker_mocks::BrokerCall::Get(_)))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gateway_timeout_is_remembered_and_a_real_answer_ends_the_memory() {
+        let w = world();
+        w.placements.record(&placed("sb-silent", OWNER)).await.unwrap();
+        w.broker.refuse("get", 504, "", "");
+        assert!(w.ways.get_sandbox("sb-silent").await.is_err());
+        let passes = w.ways.for_passes();
+        assert!(
+            passes.get_sandbox("sb-silent").await.is_err(),
+            "a 504 is remembered like a provider that cannot be reached"
+        );
+
+        w.broker.accept("get");
+        assert!(w.ways.get_sandbox("sb-silent").await.unwrap().is_some());
+        w.broker.refuse("get", 404, "not_found", "");
+        assert!(w.ways.get_sandbox("sb-silent").await.is_err());
+        let passes = w.ways.for_passes();
+        assert!(
+            passes
+                .get_sandbox("sb-silent")
+                .await
+                .is_err_and(|error| !error.to_string().contains("moment ago")),
+            "an answer, whatever it says, ends the memory: looked at again"
+        );
+    }
+
     #[tokio::test]
     async fn a_create_goes_to_the_broker_exactly_when_it_names_it() {
         let w = world();
@@ -1180,7 +1383,7 @@ mod tests {
 
     #[tokio::test]
     async fn without_a_broker_every_create_is_the_deposit_providers() {
-        let ways = SandboxWays::deposit_only(Arc::new(Deposit(None)));
+        let ways = SandboxWays::deposit_only(Arc::new(Deposit(None, Default::default())));
         let signed = read(&request(&OWNER, "create", "", json!({})));
         assert_eq!(ways.way_of_create(&signed).await.unwrap(), Way::Deposit);
     }
@@ -1467,7 +1670,7 @@ mod tests {
     async fn whoever_names_the_known_deposit_provider_waits_for_nobody() {
         let moved = Address::repeat_byte(0xd1);
         let mut w = world_with(Some(Ok(moved)));
-        w.ways = w.ways.with_deposit_provider(DEPOSIT);
+        w.ways = Arc::new((*w.ways).clone().with_deposit_provider(DEPOSIT));
         let asked = Instant::now();
         w.broker.silent.store(true, Ordering::SeqCst);
         let way = |seller| {

@@ -853,6 +853,51 @@ mod tests {
             .unwrap();
     }
 
+    /// A running row for `seal_byte` in the sandbox `sb`, silent for 20 min.
+    async fn running_in(
+        repo: &InMemoryDeploymentRepo,
+        placements: &std::sync::Arc<attestor_shared::placements::PlacementsMirror>,
+        seal_byte: u8,
+        sb: &str,
+        provider_app: &str,
+        at: DateTime<Utc>,
+    ) {
+        let confirmed = serde_json::json!({"state": "confirmed", "at": at});
+        let mut d: attestor_shared::Deployment = serde_json::from_value(serde_json::json!({
+            "seal_id": B256::repeat_byte(seal_byte),
+            "agent_seal_addr": "0x2222222222222222222222222222222222222222",
+            "owner": "0x1111111111111111111111111111111111111111",
+            "agent_id": null,
+            "agent_uri": "",
+            "agent_card": {},
+            "phase": "running",
+            "storage_stage": confirmed,
+            "mint_stage": confirmed,
+            "container_stage": confirmed,
+            "sandbox_id": sb,
+            "created_at": at,
+            "updated_at": at,
+        }))
+        .expect("deployment fixture");
+        d.container_record = Some(attestor_shared::ContainerRecord {
+            pubkey: alloy::primitives::Bytes::from_static(&[2u8; 33]),
+            image_hash: B256::repeat_byte(0x11),
+            provider: attestor_shared::ProviderInstance {
+                chain_id: CHAIN,
+                registry_address: Address::from(REGISTRY),
+                app_id: "sandbox".into(),
+                registered_at: 100,
+                signer: provider_key().address(),
+            },
+        });
+        repo.seed(d);
+        repo.heartbeats
+            .lock()
+            .unwrap()
+            .insert(B256::repeat_byte(seal_byte), at);
+        place(placements, sb, provider_app).await;
+    }
+
     fn stage_of(repo: &InMemoryDeploymentRepo) -> StageStatus {
         repo.by_seal
             .lock()
@@ -861,6 +906,139 @@ mod tests {
             .unwrap()
             .container_stage
             .clone()
+    }
+
+
+    #[tokio::test]
+    async fn forty_agents_of_a_silent_provider_delay_only_their_own() {
+        let now = Utc::now();
+        let repo = InMemoryDeploymentRepo::new();
+        let placements = attestor_shared::placements::PlacementsMirror::new();
+        let silent_ids: std::collections::HashSet<String> = (0..40u8)
+            .map(|n| format!("silent-{n}"))
+            .collect();
+        for n in 0..40u8 {
+            running_in(
+                &repo,
+                &placements,
+                n,
+                &format!("silent-{n}"),
+                "silent-app",
+                now - Duration::minutes(20),
+            )
+            .await;
+        }
+        for n in 40..45u8 {
+            running_in(
+                &repo,
+                &placements,
+                n,
+                &format!("healthy-{n}"),
+                "healthy-app",
+                now - Duration::minutes(20),
+            )
+            .await;
+        }
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(
+            now.timestamp(),
+        ));
+        let clock_now: attestor_shared::identity::NowFn = {
+            let clock = clock.clone();
+            std::sync::Arc::new(move || clock.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let broker = attestor_shared::broker_mocks::MockBroker::new();
+        let silent_for_broker = silent_ids.clone();
+        *broker.meanwhile.lock().unwrap() = Some(Box::new(move |call| match call {
+            attestor_shared::broker_mocks::BrokerCall::Get(id)
+                if silent_for_broker.contains(id) =>
+            {
+                Err(attestor_shared::broker::BrokerError {
+                    op: "get",
+                    status: 502,
+                    code: "provider_unreachable".into(),
+                    detail: String::new(),
+                    excluded_max_hourly: 0,
+                }
+                .into())
+            }
+            _ => Ok(()),
+        }));
+        let ways = std::sync::Arc::new(
+            attestor_shared::sandbox_ways::SandboxWays::new(
+                std::sync::Arc::new(ConfigurableSandbox::new()),
+                Some((
+                    attestor_shared::broker_mocks::BROKER_APP.into(),
+                    attestor_shared::broker_mocks::account_way(
+                        broker.clone(),
+                        attestor_shared::broker_mocks::MockProviders::new(),
+                    ),
+                )),
+                placements.clone(),
+                attestor_shared::sandbox_ways::InMemorySpentEnvelopes::new(),
+            )
+            .with_clock(clock_now),
+        );
+        let passes = ways.for_passes();
+        let events = InMemoryEventBus::new();
+        let mut deposits = ReportPath::unpinned();
+        let mut account =
+            AccountReportPaths::new(Some(attestor_shared::broker_mocks::MockProviders::new()));
+        let healthy = |_| async { true };
+        let gets = |silent: bool| {
+            broker
+                .calls()
+                .iter()
+                .filter(|call| match call {
+                    attestor_shared::broker_mocks::BrokerCall::Get(id) => {
+                        (silent && silent_ids.contains(id)) || (!silent && !silent_ids.contains(id))
+                    }
+                    _ => false,
+                })
+                .count()
+        };
+        let started = std::time::Instant::now();
+        reconcile_stale_runners(
+            &repo,
+            placements.as_ref(),
+            passes.as_ref(),
+            &events,
+            &mut deposits,
+            &mut account,
+            healthy,
+            now,
+        )
+        .await;
+        assert_eq!(gets(true), 1, "one look at the silent provider");
+        assert_eq!(gets(false), 5, "the healthy provider's agents all looked at");
+        assert!(started.elapsed() < std::time::Duration::from_secs(30), "{started:?}");
+        for n in 0..45u8 {
+            let stage = repo
+                .by_seal
+                .lock()
+                .unwrap()
+                .get(&B256::repeat_byte(n))
+                .map(|row| row.container_stage.clone())
+                .unwrap();
+            assert!(
+                matches!(stage, StageStatus::Confirmed { .. }),
+                "an unknown outcome keeps the row: {n}"
+            );
+        }
+
+        clock.fetch_add(61, std::sync::atomic::Ordering::SeqCst);
+        reconcile_stale_runners(
+            &repo,
+            placements.as_ref(),
+            passes.as_ref(),
+            &events,
+            &mut deposits,
+            &mut account,
+            healthy,
+            now + Duration::minutes(1),
+        )
+        .await;
+        assert_eq!(gets(true), 2, "after the minute the pass looks again");
+        assert_eq!(gets(false), 10, "the healthy ones are looked at again");
     }
 
     #[tokio::test]
