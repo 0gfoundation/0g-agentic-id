@@ -220,3 +220,7 @@ pub async fn elsewhere(ctx: &Ctx) -> anyhow::Result<Elsewhere> {
 #[cfg(test)]
 #[path = "lost_creates_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "price_tests.rs"]
+mod price_tests;

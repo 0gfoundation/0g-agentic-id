@@ -1513,6 +1513,8 @@ pub(crate) mod tests {
                 payer: Address::repeat_byte(0x77),
                 provider_app_id: "prov-a".into(),
                 preview_urls: Default::default(),
+                hourly_micros: None,
+                stopped_hourly_micros: None,
             })
             .await
             .unwrap();

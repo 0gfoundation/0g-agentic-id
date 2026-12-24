@@ -149,6 +149,8 @@ struct PlacementView {
     provider_app_id: String,
     /// The sandbox's public addresses by port, without a path.
     preview_urls: BTreeMap<u16, String>,
+    hourly_micros: Option<i64>,
+    stopped_hourly_micros: Option<i64>,
 }
 
 impl From<Placement> for PlacementView {
@@ -157,6 +159,8 @@ impl From<Placement> for PlacementView {
             payer: p.payer,
             provider_app_id: p.provider_app_id,
             preview_urls: p.preview_urls,
+            hourly_micros: p.hourly_micros,
+            stopped_hourly_micros: p.stopped_hourly_micros,
         }
     }
 }

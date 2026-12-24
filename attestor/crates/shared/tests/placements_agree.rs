@@ -29,6 +29,8 @@ fn placement(sandbox_id: &str, p: Address) -> Placement {
         payer: p,
         provider_app_id: "provider-app".into(),
         preview_urls: BTreeMap::from([(8080, format!("https://8080-{sandbox_id}.provider.test"))]),
+        hourly_micros: None,
+        stopped_hourly_micros: None,
     }
 }
 
@@ -42,6 +44,24 @@ async fn placements_agree(repo: &dyn PlacementRepo, query: &dyn PlacementsQuery)
     repo.record(&one).await.unwrap();
     repo.record(&one).await.unwrap();
     repo.record(&two).await.unwrap();
+    let priced = {
+        let mut placement = placement("sb-priced", payer(0x33));
+        placement.hourly_micros = Some(10800);
+        placement.stopped_hourly_micros = Some(200);
+        placement
+    };
+    repo.record(&priced).await.unwrap();
+    assert_eq!(repo.get("sb-priced").await.unwrap(), Some(priced.clone()));
+    let repriced = {
+        let mut placement = placement("sb-priced", payer(0x33));
+        placement.hourly_micros = Some(40000);
+        placement.stopped_hourly_micros = Some(200);
+        placement
+    };
+    assert!(
+        repo.record(&repriced).await.is_err(),
+        "a locked price cannot change"
+    );
     assert!(
         repo.record(&moved).await.is_err(),
         "a sandbox cannot change its placement"
@@ -57,11 +77,14 @@ async fn placements_agree(repo: &dyn PlacementRepo, query: &dyn PlacementsQuery)
     assert_eq!(many["sb-2"], two);
     assert_eq!(
         query.payers_of_broker(BROKER).await.unwrap(),
-        vec![payer(0x11), payer(0x22)]
+        vec![payer(0x11), payer(0x22), payer(0x33)]
     );
     assert!(query.payers_of_broker("none").await.unwrap().is_empty());
     assert!(query.at_other_brokers(BROKER).await.unwrap().is_empty());
-    assert_eq!(query.at_other_brokers("").await.unwrap(), ["sb-1", "sb-2"]);
+    assert_eq!(
+        query.at_other_brokers("").await.unwrap(),
+        ["sb-1", "sb-2", "sb-priced"]
+    );
 }
 
 async fn spent_agree(spent: &dyn SpentEnvelopes) {
@@ -201,6 +224,26 @@ async fn the_mock_stores_agree_with_themselves() {
 async fn postgres_and_the_mock_agree() {
     let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
     let pool = attestor_shared::repo::connect(&url).await.unwrap();
+    sqlx::query(
+        "INSERT INTO sandbox_placements(sandbox_id,broker_app_id,seal_id,payer,provider_app_id,preview_urls,created_at) \
+         VALUES('sb-written-before','broker-app',decode(repeat('9',64),'hex'),'0x'||repeat('aa',20),'provider-app','{}',now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let written_before = PostgresPlacementRepo::new(pool.clone());
+    let read_back = written_before
+        .get("sb-written-before")
+        .await
+        .unwrap()
+        .expect("a row written before the prices were kept");
+    assert_eq!(read_back.hourly_micros, None);
+    assert_eq!(read_back.stopped_hourly_micros, None);
+    assert_eq!(read_back.provider_app_id, "provider-app");
+    sqlx::query("DELETE FROM sandbox_placements WHERE sandbox_id='sb-written-before'")
+        .execute(&pool)
+        .await
+        .unwrap();
     let rows = PostgresPlacementRepo::new(pool.clone());
     let spent = PostgresSpentEnvelopes::new(pool.clone());
     let notes: Arc<dyn CreateNotes> = PostgresCreateNotes::new(pool.clone());

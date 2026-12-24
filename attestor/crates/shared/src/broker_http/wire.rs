@@ -186,6 +186,12 @@ pub(crate) mod tests {
                 url: RECORDED_PROVIDER_URL.into(),
                 listed: true,
                 signer: Some(RECORDED_PROVIDER_SIGNER),
+                snapshots: vec![crate::broker::SnapshotOffer {
+                    name: "agentdna-base".into(),
+                    image_hash: "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932".into(),
+                    hourly_micros: Some(37800),
+                    stopped_hourly_micros: None,
+                }],
             }]
         );
         server.stop();

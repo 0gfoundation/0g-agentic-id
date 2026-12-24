@@ -526,8 +526,12 @@ CREATE TABLE IF NOT EXISTS sandbox_placements (
     payer text not null,
     provider_app_id text not null,
     preview_urls jsonb not null,
+    hourly_micros bigint,
+    stopped_hourly_micros bigint,
     created_at timestamptz not null default now()
 );
+ALTER TABLE sandbox_placements ADD COLUMN IF NOT EXISTS hourly_micros bigint;
+ALTER TABLE sandbox_placements ADD COLUMN IF NOT EXISTS stopped_hourly_micros bigint;
 
 CREATE TABLE IF NOT EXISTS spent_envelopes (
     wallet text,

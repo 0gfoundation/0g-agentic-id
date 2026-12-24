@@ -3,7 +3,7 @@ use crate::jobs::tests::test_config;
 use async_trait::async_trait;
 use attestor_shared::broker::{Placement, PlacementRepo as _};
 use attestor_shared::broker_mocks::{
-    account_way, BrokerCall, MockBroker, MockOrder, MockProviders, BROKER_APP, BROKER_SIGNER,
+    account_way, offer, BrokerCall, MockBroker, MockOrder, MockProviders, BROKER_APP, BROKER_SIGNER,
     PROVIDER_APP,
 };
 use attestor_shared::config::SandboxBroker;
@@ -122,6 +122,8 @@ impl World {
             payer,
             provider_app_id: PROVIDER_APP.into(),
             preview_urls: Default::default(),
+            hourly_micros: None,
+            stopped_hourly_micros: None,
         };
         self.placements.record(&placement).await.unwrap();
     }
@@ -698,11 +700,13 @@ async fn without_a_broker_there_is_nothing_to_look_for() {
 /// whoever signs with [`signed_create`].
 fn signing_world(sandbox: Option<&str>) -> World {
     let mut w = world();
+    let providers = MockProviders::new();
+    *providers.offers.lock().unwrap() = offer("0g-test-sealed", 15000);
     let ways = SandboxWays::new(
         Arc::new(ConfigurableSandbox::new()),
         Some((
             BROKER_APP.into(),
-            account_way(w.broker.clone(), MockProviders::new()),
+            account_way(w.broker.clone(), providers),
         )),
         w.placements.clone(),
         InMemorySpentEnvelopes::new(),
@@ -737,7 +741,7 @@ fn signed_create(nonce: &str, expires_in: i64) -> SandboxEnvelope {
             "action": "create",
             "expires_at": chrono::Utc::now().timestamp() + expires_in,
             "nonce": nonce,
-            "payload": {"snapshot": "0g-test-sealed"},
+            "payload": {"snapshot": "0g-test-sealed", "max_hourly_micros": 40000},
             "provider": format!("{BROKER_SIGNER:#x}"),
             "resource_id": "",
         }),

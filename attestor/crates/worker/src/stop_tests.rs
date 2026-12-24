@@ -4,7 +4,7 @@ use attestor_shared::broker::PlacementRepo as _;
 use attestor_shared::broker::Placement;
 use attestor_shared::traits::DeploymentRepo as _;
 use attestor_shared::broker_mocks::{
-    account_way, BrokerCall, MockBroker, MockOrder, MockProviders, BROKER_APP, PROVIDER_APP,
+    account_way, offer, BrokerCall, MockBroker, MockOrder, MockProviders, BROKER_APP, PROVIDER_APP,
 };
 use attestor_shared::crypto::RealCrypto;
 use attestor_shared::mocks::{
@@ -49,6 +49,7 @@ fn stop_world() -> StopWorld {
     let sandbox = Arc::new(ConfigurableSandbox::new());
     let placements = PlacementsMirror::new();
     let providers = MockProviders::new();
+    *providers.offers.lock().unwrap() = offer("stub", 15000);
     let spent = InMemorySpentEnvelopes::new();
     let ways = Arc::new(
         SandboxWays::new(
@@ -129,6 +130,8 @@ impl StopWorld {
             payer,
             provider_app_id: PROVIDER_APP.into(),
             preview_urls: Default::default(),
+            hourly_micros: None,
+            stopped_hourly_micros: None,
         };
         self.placements.record(&placement).await.unwrap();
         let order = attestor_shared::broker_mocks::MockOrder {
@@ -193,7 +196,7 @@ impl StopWorld {
                 "action": "create",
                 "expires_at": chrono::Utc::now().timestamp() + expires_in,
                 "nonce": nonce,
-                "payload": {"snapshot": "stub"},
+                "payload": {"snapshot": "stub", "max_hourly_micros": 20000},
                 "provider": format!("{:#x}", attestor_shared::broker_mocks::BROKER_SIGNER),
                 "resource_id": "",
             }),
@@ -297,6 +300,33 @@ async fn a_reset_with_time_enough_stops_before_it_creates() {
 }
 
 #[tokio::test]
+async fn a_reset_that_nobody_would_take_at_the_signed_price_stops_nothing() {
+    const DEARER: &str =
+        "the price has risen above the highest you signed for; look at it again and sign";
+    const NOBODY: &str =
+        "no sandbox provider offers what this agent needs at the moment; try again later";
+    for (offers, refused) in [
+        (offer("stub", 20000), None),
+        (offer("stub", 20001), Some(DEARER)),
+        (offer("another-image", 15000), Some(NOBODY)),
+        (vec![], Some(NOBODY)),
+    ] {
+        let w = stop_world();
+        w.agent_runs_on("sb-old").await;
+        *w.providers.offers.lock().unwrap() = offers;
+        let done = w.reset(&w.reset_envelope(180, "reset-price")).await;
+        assert_eq!(done.is_err(), refused.is_some(), "{refused:?}: {done:?}");
+        assert_eq!(w.stopped_the_old_sandbox(), refused.is_none(), "{refused:?}");
+        let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+        assert_eq!(
+            d.last_provision_error,
+            refused.map(|words| format!("reset refused: {words}"))
+        );
+        assert_eq!(d.sandbox_id.as_deref() == Some("sb-old"), refused.is_some());
+    }
+}
+
+#[tokio::test]
 async fn a_reset_with_no_ready_provider_stops_nothing() {
     let w = stop_world();
     w.agent_runs_on("sb-old").await;
@@ -342,7 +372,7 @@ async fn a_reset_whose_only_named_provider_is_not_ready_stops_nothing() {
             "action": "create",
             "expires_at": chrono::Utc::now().timestamp() + 180,
             "nonce": "reset-named",
-            "payload": {"snapshot": "stub", "provider_app_id": "somewhere-else"},
+            "payload": {"snapshot": "stub", "provider_app_id": "somewhere-else", "max_hourly_micros": 20000},
             "provider": format!("{:#x}", attestor_shared::broker_mocks::BROKER_SIGNER),
             "resource_id": "",
         }),
@@ -702,6 +732,7 @@ async fn a_reset_whose_old_sandbox_is_gone_fails_as_it_does_today() {
                 if matches!(call, BrokerCall::Create { .. }) {
                     orders.orders.lock().unwrap().remove("sb-old");
                     return Err(attestor_shared::broker::BrokerError {
+                        excluded_max_hourly: 0,
                     op: "create",
                     status: 400,
                     code: "bad_request".into(),

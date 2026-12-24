@@ -10,7 +10,9 @@ use alloy::signers::local::PrivateKeySigner;
 use alloy::signers::SignerSync;
 use attestor_shared::auth::delegation::{DelegationWire, SESSION_PRESET};
 use attestor_shared::auth::status::{self, BootAuthorization};
-use attestor_shared::broker::{InMemoryPlacementRepo, PayerAccount, Placement, PlacementRepo};
+use attestor_shared::broker::{
+    InMemoryPlacementRepo, Offer, PayerAccount, Placement, PlacementRepo,
+};
 use attestor_shared::broker_mocks::{
     account_way, BrokerCall, MockBroker, MockOrder, MockProviders, BROKER_APP, BROKER_SIGNER,
     PROVIDER_APP,
@@ -84,6 +86,7 @@ impl PlacementRepo for CountedPlacements {
 struct World {
     state: AppState,
     broker: Arc<MockBroker>,
+    providers: Arc<MockProviders>,
     deposit: Arc<ConfigurableSandbox>,
     chain: Arc<MockChain>,
     repo: Arc<InMemoryDeploymentRepo>,
@@ -94,7 +97,8 @@ struct World {
 
 fn world() -> World {
     let world = world_without_a_broker();
-    let way = account_way(world.broker.clone(), MockProviders::new());
+    let providers = MockProviders::new();
+    let way = account_way(world.broker.clone(), providers.clone());
     let mut state = world.state;
     state.cfg.sandbox_broker = Some(SandboxBroker {
         app_id: BROKER_APP.into(),
@@ -109,7 +113,11 @@ fn world() -> World {
     );
     state.ways = Arc::new(ways.with_deposit_provider(DEPOSIT));
     state.sandbox = state.ways.clone();
-    World { state, ..world }
+    World {
+        state,
+        providers,
+        ..world
+    }
 }
 
 fn world_without_a_broker() -> World {
@@ -133,9 +141,11 @@ fn world_without_a_broker() -> World {
         placements.clone(),
         spent.clone(),
     ));
+    let broker = MockBroker::new();
     let world = World {
         state,
-        broker: MockBroker::new(),
+        providers: MockProviders::new(),
+        broker: broker.clone(),
         deposit,
         chain,
         repo,
@@ -212,6 +222,24 @@ impl World {
         self.call("GET", uri, HeaderMap::new(), None).await
     }
 
+    async fn call_with_headers(
+        &self,
+        uri: &str,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut request = Request::builder().method("GET").uri(uri);
+        request.headers_mut().unwrap().extend(HeaderMap::new());
+        let request = request.body(Body::empty()).unwrap();
+        let response = router(self.state.clone()).oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, headers, value)
+    }
+
     async fn call(
         &self,
         method: &str,
@@ -244,6 +272,8 @@ fn placement(sandbox_id: &str, payer: Address) -> Placement {
         payer,
         provider_app_id: PROVIDER_APP.into(),
         preview_urls: BTreeMap::from([(8080, format!("https://8080-{sandbox_id}.provider.test"))]),
+        hourly_micros: None,
+        stopped_hourly_micros: None,
     }
 }
 
@@ -268,7 +298,11 @@ fn request(action: &str, provider: Option<Address>) -> Value {
         "action": action,
         "expires_at": Utc::now().timestamp() + 120,
         "nonce": format!("ways-{}", NONCE.fetch_add(1, Ordering::SeqCst)),
-        "payload": if create { json!({ "snapshot": "0g-test-sealed", "sealed": true }) } else { json!({}) },
+        "payload": if create {
+            json!({ "snapshot": "0g-test-sealed", "sealed": true, "max_hourly_micros": 40000 })
+        } else {
+            json!({})
+        },
         "resource_id": if create { "" } else { SANDBOX },
     });
     if let Some(provider) = provider {
@@ -1541,6 +1575,8 @@ fn shown(sandbox_id: &str, payer: Address) -> Value {
         "payer": payer,
         "provider_app_id": PROVIDER_APP,
         "preview_urls": { "8080": format!("https://8080-{sandbox_id}.provider.test") },
+        "hourly_micros": Value::Null,
+        "stopped_hourly_micros": Value::Null,
     })
 }
 
@@ -1862,6 +1898,294 @@ async fn no_log_line_carries_a_signature_or_what_was_signed() {
     assert!(log.contains("not authenticated"), "the broker's too");
     for secret in secrets {
         assert!(!log.contains(&secret), "{secret}");
+    }
+}
+
+
+const PRICE_UNNAMED: &str =
+    "the signed request names no highest price per hour (max_hourly_micros); look at the price and sign again";
+
+#[tokio::test]
+async fn a_create_without_a_highest_price_is_refused_by_every_route_that_takes_one() {
+    for route in creates() {
+        let bad_prices = [
+            None,
+            Some(json!(0)),
+            Some(json!(-1)),
+            Some(json!(1.5)),
+            Some(json!("100")),
+            Some(json!(9007199254740992u64)),
+        ];
+        for price in bad_prices {
+            let w = world();
+            w.allow(wallet(&OWNER));
+            w.bought_by(wallet(&OWNER)).await;
+            if route == Route::Retry {
+                lost_its_sandbox(&w);
+            }
+            let mut message = request("create", Some(BROKER_SIGNER));
+            match price.clone() {
+                Some(value) => message["payload"]["max_hourly_micros"] = value,
+                None => {
+                    message["payload"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("max_hourly_micros");
+                }
+            }
+            let envelope = signed_request(&OWNER, message);
+            let (status, answer) = w.post(route.path(), route.body(&OWNER, &envelope)).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{route:?} {price:?}: {answer}"
+            );
+            let message = answer["error"]["message"].as_str().unwrap();
+            assert_eq!(message, PRICE_UNNAMED, "{route:?} {price:?}");
+            assert_eq!(w.jobs(), 0, "{route:?} {price:?}: no job was taken on");
+            assert!(
+                w.broker
+                    .calls()
+                    .iter()
+                    .all(|call| !matches!(call, BrokerCall::Create { .. })),
+                "{route:?} {price:?}: nothing was sent"
+            );
+        }
+        let w = world();
+        w.allow(wallet(&OWNER));
+        w.bought_by(wallet(&OWNER)).await;
+        if route == Route::Retry {
+            lost_its_sandbox(&w);
+        }
+        let mut message = request("create", Some(BROKER_SIGNER));
+        message["payload"]["max_hourly_micros"] = json!(1);
+        let envelope = signed_request(&OWNER, message);
+        let (status, answer) = w.post(route.path(), route.body(&OWNER, &envelope)).await;
+        assert_eq!(status, route.done(), "{route:?}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn the_number_the_payer_signed_reaches_the_broker_as_it_is() {
+    let w = world();
+    w.allow(wallet(&OWNER));
+    w.bought_by(wallet(&OWNER)).await;
+    let mut message = request("create", Some(BROKER_SIGNER));
+    message["payload"]["max_hourly_micros"] = json!(10800);
+    let envelope = signed_request(&OWNER, message);
+    let (status, answer) = w.post("/deploy", deploy(&OWNER, "key-1", Some(&envelope))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(w.jobs(), 1, "the job is taken on as it is");
+}
+
+#[tokio::test]
+async fn the_placement_shows_the_price_the_answer_locked_and_null_where_none_is_known() {
+    let me = wallet(&OWNER);
+    let w = world();
+    let priced = {
+        let mut placement = placement(SANDBOX, me);
+        placement.hourly_micros = Some(10800);
+        placement.stopped_hourly_micros = Some(200);
+        placement
+    };
+    w.placements.record(&priced).await.unwrap();
+    let uri = format!("/deployments?owner={me:#x}");
+    let (status, answer) = w.call("GET", &uri, owner_headers(&OWNER), None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let agent = answer
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["sandbox_id"] == json!(SANDBOX))
+        .expect("the agent");
+    assert_eq!(agent["placement"]["hourly_micros"], json!(10800));
+    assert_eq!(agent["placement"]["stopped_hourly_micros"], json!(200));
+
+    let w = world();
+    let before = {
+        let mut placement = placement(SANDBOX, me);
+        placement.hourly_micros = None;
+        placement.stopped_hourly_micros = None;
+        placement
+    };
+    w.placements.record(&before).await.unwrap();
+    let (status, answer) = w.call("GET", &uri, owner_headers(&OWNER), None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let agent = answer
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["sandbox_id"] == json!(SANDBOX))
+        .expect("the agent");
+    assert_eq!(agent["placement"]["hourly_micros"], Value::Null);
+    assert_eq!(agent["placement"]["stopped_hourly_micros"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_depositor_signs_no_price_and_goes_on_as_before() {
+    for price in [None, Some(json!(10800))] {
+        let w = world_without_a_broker();
+        let mut message = request("create", Some(DEPOSIT));
+        match price.clone() {
+            Some(value) => message["payload"]["max_hourly_micros"] = value,
+            None => {
+                message["payload"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("max_hourly_micros");
+            }
+        }
+        let envelope = signed_request(&OWNER, message);
+        let (status, answer) = w.post("/deploy", deploy(&OWNER, "key-1", Some(&envelope))).await;
+        assert_eq!(status, StatusCode::OK, "{price:?}: {answer}");
+        assert_eq!(w.jobs(), 1, "{price:?}: the deposit provider judges it");
+        assert_eq!(w.broker.calls().len(), 0);
+    }
+}
+
+fn another_provider(w: &World, app_id: &str) {
+    let identity = w
+        .providers
+        .issuers
+        .lock()
+        .unwrap()
+        .get("provider-app")
+        .cloned()
+        .unwrap();
+    w.providers
+        .issuers
+        .lock()
+        .unwrap()
+        .insert(app_id.into(), identity);
+}
+
+fn priced(app_id: &str, hourly: Option<i64>, stopped: Option<i64>) -> Offer {
+    Offer {
+        app_id: app_id.into(),
+        url: format!("https://{app_id}.test"),
+        listed: true,
+        signer: None,
+        snapshots: vec![attestor_shared::broker::SnapshotOffer {
+            name: "0g-test-sealed".into(),
+            image_hash: "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932".into(),
+            hourly_micros: hourly,
+            stopped_hourly_micros: stopped,
+        }],
+    }
+}
+
+#[tokio::test]
+async fn the_offer_route_tells_what_an_agent_costs_now() {
+    let w = world();
+    another_provider(&w, "prov-b");
+    *w.providers.offers.lock().unwrap() = vec![
+        priced("provider-app", Some(10800), Some(200)),
+        priced("prov-b", Some(21600), Some(500)),
+    ];
+    let (status, headers, answer) =
+        w.call_with_headers("/sandbox-offer?snapshot=0g-test-sealed").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        headers.get("cache-control").unwrap(),
+        "max-age=10",
+        "{:?}",
+        headers
+    );
+    assert_eq!(
+        answer,
+        json!({
+            "snapshot": "0g-test-sealed",
+            "hourly_micros": 10800,
+            "stopped_hourly_micros": 200,
+            "providers": 2,
+        })
+    );
+
+    *w.providers.offers.lock().unwrap() = vec![priced("provider-app", None, None)];
+    let (status, _, answer) = w.call_with_headers("/sandbox-offer?snapshot=0g-test-sealed").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer,
+        json!({
+            "snapshot": "0g-test-sealed",
+            "hourly_micros": Value::Null,
+            "stopped_hourly_micros": Value::Null,
+            "providers": 1,
+        })
+    );
+
+    let (status, _, answer) = w.call_with_headers("/sandbox-offer?snapshot=nobody-has-it").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer,
+        json!({
+            "snapshot": "nobody-has-it",
+            "hourly_micros": Value::Null,
+            "stopped_hourly_micros": Value::Null,
+            "providers": 0,
+        })
+    );
+}
+
+#[tokio::test]
+async fn the_offer_route_without_a_snapshot_answers_the_attestors_own() {
+    let w = world();
+    *w.providers.offers.lock().unwrap() = vec![priced("provider-app", Some(10800), Some(200))];
+    let (status, _, answer) = w.call_with_headers("/sandbox-offer").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["snapshot"], json!("0g-test-sealed"));
+    assert_eq!(answer["hourly_micros"], json!(10800));
+}
+
+#[tokio::test]
+async fn the_offer_route_without_a_broker_or_a_list_is_said_so() {
+    let w = world_without_a_broker();
+    let (status, answer) = w.get("/sandbox-offer?snapshot=whatever").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+
+    let w = world();
+    w.providers.down.store(true, Ordering::SeqCst);
+    let (status, answer) = w.get("/sandbox-offer?snapshot=whatever").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer["error"]["code"], "sandbox_broker_unavailable");
+}
+
+#[tokio::test]
+async fn the_offer_route_takes_every_name_a_snapshot_may_have() {
+    let w = world();
+    let longest = "a".repeat(128);
+    let too_long = "a".repeat(129);
+    for (name, status) in [
+        ("Agent_Base.v2", StatusCode::OK),
+        ("team/agent:1.0-rc", StatusCode::OK),
+        (&longest, StatusCode::OK),
+        (&too_long, StatusCode::BAD_REQUEST),
+        ("", StatusCode::BAD_REQUEST),
+        ("has space", StatusCode::BAD_REQUEST),
+        ("inject'; --", StatusCode::BAD_REQUEST),
+        ("名", StatusCode::BAD_REQUEST),
+    ] {
+        let encoded: String = name.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        let (got, answer) = w.get(&format!("/sandbox-offer?snapshot={encoded}")).await;
+        assert_eq!(got, status, "{name:?}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn a_thousand_offer_reads_answer_from_the_list_held() {
+    let w = Arc::new(world());
+    *w.providers.offers.lock().unwrap() = vec![priced("provider-app", Some(10800), Some(200))];
+    let callers = (0..1000)
+        .map(|_| {
+            let w = w.clone();
+            tokio::spawn(async move {
+                w.call_with_headers("/sandbox-offer?snapshot=0g-test-sealed").await
+            })
+        })
+        .collect::<Vec<_>>();
+    for caller in callers {
+        let (status, _, answer) = caller.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{answer}");
     }
 }
 

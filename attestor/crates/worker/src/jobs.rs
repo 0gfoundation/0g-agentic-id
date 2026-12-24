@@ -9337,6 +9337,7 @@ pub(crate) mod tests {
                 status,
                 code: code.into(),
                 detail: String::new(),
+                excluded_max_hourly: 0,
             };
             let error: anyhow::Error = broker.clone().into();
             for view in &views {
@@ -10043,6 +10044,8 @@ pub(crate) mod tests {
                 payer: Address::ZERO,
                 provider_app_id: "provider-app".into(),
                 preview_urls: preview,
+                hourly_micros: None,
+                stopped_hourly_micros: None,
             },
         )
         .await
@@ -10109,6 +10112,8 @@ pub(crate) mod tests {
                 payer: Address::ZERO,
                 provider_app_id: "provider-app".into(),
                 preview_urls: preview,
+                hourly_micros: None,
+                stopped_hourly_micros: None,
             },
         )
         .await
@@ -11041,7 +11046,7 @@ pub(crate) mod tests {
             "action": "create",
             "expires_at": now + 180,
             "nonce": "42",
-            "payload": {"snapshot": "stub"},
+            "payload": {"snapshot": "stub", "max_hourly_micros": 20000},
             "provider": format!("{:#x}", attestor_shared::broker_mocks::BROKER_SIGNER),
             "resource_id": "",
         });
@@ -11727,6 +11732,8 @@ pub(crate) mod tests {
                 payer: Address::ZERO,
                 provider_app_id: "provider-app".into(),
                 preview_urls: preview.clone(),
+                hourly_micros: None,
+                stopped_hourly_micros: None,
             },
         )
         .await
@@ -12429,6 +12436,7 @@ mod sandbox_grant_tests {
             status,
             code: code.into(),
             detail: detail.into(),
+            excluded_max_hourly: 0,
         }
         .into()
     }
@@ -12516,6 +12524,8 @@ mod sandbox_grant_tests {
                 payer: alloy::primitives::Address::ZERO,
                 provider_app_id: "provider-app".into(),
                 preview_urls: Default::default(),
+                hourly_micros: None,
+                stopped_hourly_micros: None,
             })
             .await
             .unwrap();

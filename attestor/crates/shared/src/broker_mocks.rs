@@ -3,7 +3,7 @@
 use crate::attestor_tls::RelayError;
 use crate::broker::{
     AccountWay, BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered, PayerAccount, Placed,
-    ProviderDirectory,
+    ProviderDirectory, SnapshotOffer,
 };
 use crate::identity::SandboxServiceIdentity;
 use crate::sandbox::SandboxGrant;
@@ -79,6 +79,10 @@ pub struct MockBroker {
     pub loses_create_answers: AtomicBool,
     /// Sandboxes the list knows no label of: their provider does not answer.
     pub unlabelled: Mutex<HashSet<String>>,
+    /// What a create's answer names as the locked price, when not the usual
+    /// "no price named".
+    pub hourly_micros: Mutex<Option<i64>>,
+    pub stopped_hourly_micros: Mutex<Option<i64>>,
     /// Runs with every call before it is answered; its error is the answer.
     pub meanwhile: Mutex<Option<Box<dyn Fn(&BrokerCall) -> anyhow::Result<()> + Send>>>,
     placed: Mutex<u32>,
@@ -104,6 +108,8 @@ impl MockBroker {
             signer: Mutex::new(BROKER_SIGNER),
             loses_create_answers: AtomicBool::new(false),
             unlabelled: Default::default(),
+            hourly_micros: Default::default(),
+            stopped_hourly_micros: Default::default(),
             meanwhile: Default::default(),
             placed: Mutex::new(0),
         })
@@ -116,6 +122,7 @@ impl MockBroker {
             status,
             code: code.into(),
             detail: detail.into(),
+            excluded_max_hourly: 0,
         };
         self.refusals.lock().unwrap().insert(op, refusal);
     }
@@ -174,6 +181,7 @@ impl MockBroker {
                 Ok(())
             }
             None => Err(BrokerError {
+                excluded_max_hourly: 0,
                 op,
                 status: 404,
                 code: "not_found".into(),
@@ -253,6 +261,8 @@ impl BrokerApi for MockBroker {
                 container_pubkey: self.container_pubkey.lock().unwrap().clone(),
             },
             provider_app_id: self.provider_app_id.lock().unwrap().clone(),
+            hourly_micros: *self.hourly_micros.lock().unwrap(),
+            stopped_hourly_micros: *self.stopped_hourly_micros.lock().unwrap(),
         })
     }
 
@@ -367,6 +377,8 @@ pub struct MockProviders {
     pub asked: Mutex<Vec<Address>>,
     /// Providers whose containers cannot report now.
     pub no_reports: Mutex<HashSet<String>>,
+    /// The listed offers [`ProviderDirectory::offers_now`] answers.
+    pub offers: Mutex<Vec<Offer>>,
     /// How often [`ProviderDirectory::check_listed`] was asked for.
     pub looked: AtomicUsize,
     pub down: AtomicBool,
@@ -385,6 +397,7 @@ impl MockProviders {
         Arc::new(Self {
             issuers: Mutex::new(HashMap::from([(PROVIDER_APP.to_string(), provider)])),
             statements: Default::default(),
+            offers: Default::default(),
             asked: Default::default(),
             no_reports: Default::default(),
             looked: Default::default(),
@@ -444,6 +457,44 @@ impl ProviderDirectory for MockProviders {
     async fn check_listed(&self) {
         self.looked.fetch_add(1, Ordering::SeqCst);
     }
+
+    async fn offers_now(&self) -> anyhow::Result<Vec<Offer>> {
+        anyhow::ensure!(
+            !self.down.load(Ordering::SeqCst),
+            "provider discovery unavailable"
+        );
+        let silent = self.no_reports.lock().unwrap();
+        let issuers = self.issuers.lock().unwrap();
+        let offers = self
+            .offers
+            .lock()
+            .unwrap()
+            .clone()
+            .into_iter()
+            .filter(|offer| {
+                offer.listed
+                    && issuers.contains_key(&offer.app_id)
+                    && !silent.contains(&offer.app_id)
+            })
+            .collect();
+        Ok(offers)
+    }
+}
+
+/// [`PROVIDER_APP`]'s entry in the broker's list: this image at this price.
+pub fn offer(snapshot: &str, hourly_micros: i64) -> Vec<Offer> {
+    vec![Offer {
+        app_id: PROVIDER_APP.into(),
+        url: "https://provider.test".into(),
+        listed: true,
+        signer: None,
+        snapshots: vec![SnapshotOffer {
+            name: snapshot.into(),
+            image_hash: "sha256:b160".into(),
+            hourly_micros: Some(hourly_micros),
+            stopped_hourly_micros: Some(200),
+        }],
+    }]
 }
 
 pub fn account_way(broker: Arc<MockBroker>, providers: Arc<MockProviders>) -> AccountWay {
