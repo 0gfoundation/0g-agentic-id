@@ -153,8 +153,9 @@ const run = (att, input) => new Promise((resolve, reject) => {
   child.on('close', (code) => { clearTimeout(t); resolve({ code, stdout }); });
 });
 
-function attestor({ rows = [], phase = 'stopped', way = 'account', placement, offer = OFFER } = {}) {
+function attestor({ rows = [], phase = 'stopped', way = 'account', placement, offer = OFFER, images } = {}) {
   const log = [];
+  let image = images?.first;
   let stopped = false;
   const base = (seal, id, over = {}) => ({
     seal_id: seal, agent_id: id, phase, framework: '0g-harness', owner: ME,
@@ -176,12 +177,15 @@ function attestor({ rows = [], phase = 'stopped', way = 'account', placement, of
       if (req.method === 'GET' && url.pathname === '/config') {
         return json(200, {
           chain_id: 31337, chain_rpc: `http://127.0.0.1:${server.address().port}/rpc`,
-          frameworks: [{ name: '0g-harness' }], sandbox_provider_addr: `0x${'77'.repeat(20)}`,
+          frameworks: [{ name: '0g-harness', ...(image ? { image } : {}) }], sandbox_provider_addr: `0x${'77'.repeat(20)}`,
           sandbox_grantee: `0x${'ee'.repeat(20)}`, sandbox_broker: BROKER,
           sandbox_endpoint: `http://127.0.0.1:${server.address().port}`,
         });
       }
-      if (req.method === 'GET' && url.pathname === '/sandbox-offer') return json(200, offer);
+      if (req.method === 'GET' && url.pathname === '/sandbox-offer') {
+        if (images) image = images.then;
+        return json(200, offer);
+      }
       if (req.method === 'GET' && url.pathname === '/agentcard/42') return json(200, { url: `${CONTAINER}/hello` });
       if (req.method === 'GET' && url.pathname.startsWith('/deployments')) {
         return json(200, rows.length ? rows : [base(SEAL, 42)]);
@@ -394,4 +398,20 @@ test('a placement that says 0 is a price on the row; -1, 1.5 and "5" are not pri
     const line = accountAgentsPriceLine(listed.map((r0) => ({ phase: r0.phase, payFrom: '0g-account', placement: r0.placement })));
     assert.equal(line, 'from a 0G account 4 agents, 4 running — $0.00/h together, 3 at a price not known, paid there, not here', line);
   } finally { await new Promise((r) => server.close(r)); }
+});
+
+test('probe: what the reset signs when the release lands between the config read and the offer read', async () => {
+  const att = await attestor({
+    phase: 'stopped',
+    placement: { payer: PAYER, provider_app_id: 'p', preview_urls: {}, hourly_micros: 10800, stopped_hourly_micros: 200 },
+    images: { first: 'img-old', then: 'img-new' },
+    offer: { snapshot: 'img-new', hourly_micros: 90000, stopped_hourly_micros: 200, providers: 1 },
+  });
+  try {
+    const r = await run(att, 'reset 42\n\nquit\n');
+    const payload = JSON.parse(Buffer.from(att.resets()[0].body.sandbox_envelope.signed_message_b64, 'base64').toString('utf8')).payload;
+    console.log('SIGNED:', JSON.stringify(payload));
+    assert.equal(payload.snapshot, 'img-new', `the signed snapshot is the image the offer was read for (screen said: ${r.stdout.match(/0G account:.*\n/)?.[0]})`);
+    assert.equal(payload.max_hourly_micros, 135000);
+  } finally { att.close(); }
 });

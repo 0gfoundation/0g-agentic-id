@@ -34,7 +34,7 @@ async function withAttestor({ config, deployments = {}, offer = OFFER, deploySta
       const json = (status, b) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(b)); };
       if (req.method === 'GET' && url.pathname === '/config') {
         const { operator, ...rest } = config ?? {};
-        return json(200, { sandbox_snapshot: '0g-sealed', sandbox_provider_addr: PROVIDER, ...rest });
+        return json(200, { sandbox_snapshot: '0g-sealed', sandbox_provider_addr: PROVIDER, ...(typeof rest === 'function' ? rest() : rest) });
       }
       if (req.method === 'GET' && url.pathname === '/operator' && config?.operator) {
         return json(200, config.operator);
@@ -302,4 +302,22 @@ test('an account-way create whose offer cannot be read signs nothing, posts noth
   } finally {
     delete process.env.AGENTIC_SANDBOX_OFFER_TIMEOUT_MS;
   }
+});
+
+test('deploy: the image is resolved once, and the snapshot signed is the one the offer was read for', async () => {
+  let configReads = 0;
+  const seen = [];
+  await withAttestor({
+    config: () => {
+      configReads += 1;
+      return { sandbox_broker: BROKER, frameworks: [{ name: '0g-harness', image: configReads === 1 ? 'img-a' : 'img-b' }] };
+    },
+    offer: (snap) => { seen.push(snap); return { snapshot: snap ?? '', hourly_micros: 500, stopped_hourly_micros: 10, providers: 1 }; },
+  }, async ({ ctx, signed }) => {
+    const c = new AttestorClient(ctx);
+    await c.deploy({ name: 'a', description: 'b', sandbox: { payFrom: '0g-account' } });
+    const payload = lastEnvelope(signed).payload;
+    assert.equal(payload.snapshot, seen[seen.length - 1], `the signed snapshot is the image the offer was read for: ${JSON.stringify(payload)} vs ${JSON.stringify(seen)}`);
+    assert.equal(payload.max_hourly_micros, 750, `the limit is the one the offer gave: ${JSON.stringify(payload)}`);
+  });
 });
