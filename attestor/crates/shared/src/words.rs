@@ -57,14 +57,21 @@ fn stage_for_everybody(stage: crate::types::StageStatus) -> crate::types::StageS
 
 impl crate::types::Deployment {
     /// The copy everybody may read: the same row with the reason of each
-    /// stage and the last refusal cleaned of hosts and addresses. What the
-    /// container itself reported stays its own words.
+    /// stage, the last refusals and the container's report cleaned of hosts
+    /// and addresses.
     pub fn for_everybody(self) -> Self {
         let mut d = self;
         d.storage_stage = stage_for_everybody(d.storage_stage);
         d.mint_stage = stage_for_everybody(d.mint_stage);
         d.container_stage = stage_for_everybody(d.container_stage);
         d.last_provision_error = d.last_provision_error.map(|text| without_addresses(&text));
+        d.last_provision_refusal = d
+            .last_provision_refusal
+            .map(|text| without_addresses(&text));
+        d.container_status = d.container_status.map(|mut report| {
+            report.reason = report.reason.map(|text| without_addresses(&text));
+            report
+        });
         d
     }
 }
