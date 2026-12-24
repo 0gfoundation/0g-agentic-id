@@ -197,6 +197,13 @@ func (d *Definition) Binding() string {
 	return "value:" + strings.ToLower(d.ValueHash)
 }
 
+func (d *Definition) grants() string {
+	given := *d
+	given.Description, given.AllowReveal = "", false
+	b, _ := json.Marshal(given)
+	return string(b)
+}
+
 // Document is a signed set with its definitions, values and writebacks, as
 // the owner posts it and the attestor hands it over at boot.
 type Document struct {

@@ -351,6 +351,44 @@ func TestAddRequestForWhatIsStoredAlreadyWaitsUntilTheOwnerReplacesIt(t *testing
 	}
 }
 
+func TestAddRequestIsNotAnsweredByWhoMayReadTheStoredValue(t *testing.T) {
+	for _, def := range []Definition{modelDef("0g-compute"), githubDef()} {
+		f := newFixture(t)
+		s, _, _ := f.store(t, nil, nil)
+		doc := f.defsDoc(t, 1, []Definition{def}, []string{"stored"})
+		if _, err := s.Load(context.Background(), doc, 0); err != nil {
+			t.Fatal(err)
+		}
+		p, cerr := s.Request("add", def.Name, nil, "it is refused")
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		after := func(edit func(*Definition)) string {
+			t.Helper()
+			doc.Set.Version++
+			f.editDefs(t, &doc, edit)
+			if _, err := s.Load(context.Background(), doc, 0); err != nil {
+				t.Fatal(err)
+			}
+			for _, q := range s.PendingList() {
+				if q.AuthReqID == p.AuthReqID {
+					return q.Status
+				}
+			}
+			return "gone"
+		}
+		if got := after(func(d *Definition) { d.Description = "mine"; d.AllowReveal = def.Inference == nil }); got != "pending" {
+			t.Fatalf("%s: only its description and who may read it changed: %s, want pending", def.Name, got)
+		}
+		if def.Inference != nil {
+			continue
+		}
+		if got := after(func(d *Definition) { d.Hosts = append(d.Hosts, "more.example") }); got != "approved" {
+			t.Fatalf("%s: it may go to one more host: %s, want approved", def.Name, got)
+		}
+	}
+}
+
 func TestClearDropsEverything(t *testing.T) {
 	f := newFixture(t)
 	s, reg, _ := f.store(t, nil, nil)

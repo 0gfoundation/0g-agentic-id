@@ -205,6 +205,7 @@ type Store struct {
 	mark          Mark
 	defs          map[string]*Definition
 	defHashes     map[string]string // the signed hash of each definition
+	granted       map[string]string
 	values        map[string][]byte
 	derived       map[string]derived
 	system        map[string]*credproxy.Entry // values sealed supplies to the framework
@@ -625,7 +626,7 @@ func (s *Store) Load(ctx context.Context, doc Document, ownerEpoch uint64) (*Ope
 	if s.gen != gen || s.owner != owner {
 		return nil, errors.New("the agent's owner changed while the set loaded")
 	}
-	before, beforeValues, beforeHashes := s.defs, s.values, s.defHashes
+	before, beforeValues, beforeGranted := s.defs, s.values, s.granted
 	hashes := map[string]string{}
 	for _, e := range o.Set.Entries {
 		hashes[e.Name] = strings.ToLower(e.DefHash)
@@ -638,6 +639,10 @@ func (s *Store) Load(ctx context.Context, doc Document, ownerEpoch uint64) (*Ope
 	}
 	first := s.mark == (Mark{})
 	s.version, s.mark, s.defs, s.defHashes, s.values = o.Set.Version, o.Mark, defs, hashes, values
+	s.granted = map[string]string{}
+	for name, d := range o.Defs {
+		s.granted[name] = d.grants()
+	}
 	if s.swapModelsLocked(models, first) && s.onModels != nil {
 		refresh = append(refresh, func() { go s.onModels() })
 	}
@@ -669,7 +674,7 @@ func (s *Store) Load(ctx context.Context, doc Document, ownerEpoch uint64) (*Ope
 	}
 	for id, p := range s.pending {
 		if p.Op == "add" && p.Status == "pending" {
-			if s.heldLocked(p.Name) && s.defHashes[p.Name] != beforeHashes[p.Name] {
+			if s.heldLocked(p.Name) && s.granted[p.Name] != beforeGranted[p.Name] {
 				p.Status = "approved"
 				s.events.add(Event{Type: "pending_decided", Name: p.Name, AuthReqID: id, Status: p.Status})
 			}
@@ -693,6 +698,7 @@ func (s *Store) clearLocked() {
 	s.retired = true
 	s.version, s.mark = 0, Mark{}
 	s.defs, s.defHashes, s.values, s.derived = map[string]*Definition{}, map[string]string{}, map[string][]byte{}, map[string]derived{}
+	s.granted = nil
 	s.pending, s.approvals = map[string]*Pending{}, map[string]Approval{}
 	s.logins = map[string]*loginAttempt{}
 	s.browserLogins, s.loginEnds = map[string]*browserLogin{}, map[string]string{}
