@@ -1182,3 +1182,24 @@ async fn a_revoked_session_stop_tells_nobody() {
         "a revoked session is not told"
     );
 }
+
+#[tokio::test]
+async fn a_stop_valid_longer_than_five_minutes_stays_a_rejected_envelope() {
+    let mut w = stop_world();
+    w.deposit_agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    let presented = signed_session_record(&w);
+    remember_session(&w, &presented).await;
+    let done = crate::jobs::run(
+        &w.ctx,
+        JobPayload::SandboxStop {
+            seal_id: AGENT,
+            sandbox_envelope: session_stop_envelope("session-too-long", "sb-old", 400),
+            delegation: None,
+        },
+    )
+    .await;
+    assert!(done.is_err(), "sign the same thing again and again");
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(row.last_provision_error, None, "too long is a bad request, not a refusal that ran out");
+}

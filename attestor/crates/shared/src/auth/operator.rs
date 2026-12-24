@@ -442,12 +442,16 @@ async fn authorize_runtime_inner(
             )
             .map_err(|r| anyhow::anyhow!("delegation: {r}"))?;
             let now = chrono::Utc::now().timestamp();
-            if !(message.expires_at > now && message.expires_at <= now + 300) {
+            if message.expires_at <= now {
                 return Err(RuntimeAuthorizationError::Refused(
                     "the request ran out before its turn came; sign it again",
                 )
                 .into());
             }
+            anyhow::ensure!(
+                message.expires_at <= now + 300,
+                "record envelope expired or validity exceeds five minutes"
+            );
             anyhow::ensure!(!message.nonce.is_empty(), "record envelope nonce is required");
             if message.nonce.len() > super::delegation_store::MAX_ENVELOPE_NONCE_CHARS {
                 return Err(RuntimeAuthorizationError::BadEnvelopeRequest(
@@ -522,12 +526,16 @@ async fn authorize_runtime_inner(
                 "operator envelope agent or authorization version mismatch"
             );
             let now = chrono::Utc::now().timestamp();
-            if !(message.expires_at > now && message.expires_at <= now + 300) {
+            if message.expires_at <= now {
                 return Err(RuntimeAuthorizationError::Refused(
                     "the request ran out before its turn came; sign it again",
                 )
                 .into());
             }
+            anyhow::ensure!(
+                message.expires_at <= now + 300,
+                "operator envelope expired or validity exceeds five minutes"
+            );
             let provider = message.provider.as_deref().unwrap_or("");
             anyhow::ensure!(
                 provider
