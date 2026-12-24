@@ -59,6 +59,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **A dropped request does not vanish.** A start, stop or reset that ran out before its turn is written into the agent's row and published as `start|stop|reset refused: the request ran out before its turn came; sign it again`, unless a later request of the same agent already tells — the teardown a sale enqueues is such a later job, so a stop dropped behind a sale says nothing. The reaper runs every 15 seconds, so the words come within 15 seconds. A request that arrived twice is only logged, its first copy tells; so is one signed by somebody who is no longer the agent's owner or operator.
 - **A request that fails says why.** Whatever ends a start, stop or reset without a change in the agent's row is written there in the same form, `start|stop|reset refused: <reason>`:
   - The chain did not answer. It is asked again after 1 second and after 3 more, then: `the chain did not answer; sign it again`. A call that reverts is an answer and is not repeated.
+  - The sandbox broker, through which the agent's sandbox is paid from a 0G account, could not be reached: `the sandbox broker is not available right now; try again`.
   - The attestor was restarted in the middle of it, or the job crashed. Five minutes later: `the attestor was restarted while it was at it; sign it again`, for a reset `the attestor was restarted while it was at it; look at the agent and reset it again`. A refusal of the same kind of request that the row has told since then stays instead.
   - The owner renewed the operator's authorization while the operator's request waited: `the operator's authorization was renewed since; sign it again`.
   - The deposit way has another provider now than the one the request was signed for: `owner envelope targets another provider; refresh config and sign again`.
@@ -233,6 +234,8 @@ An agent's identity is complete when its data is stored and its mint is confirme
   - 链没有应答：1 秒后再问一次，再过 3 秒又问一次，仍无应答就写 `the
     chain did not answer; sign it again`。调用被 revert 也是应答，不再
     重问。
+  - 沙盒由 0G 账户经 sandbox broker 付费，而连不上这个 broker：写 `the
+    sandbox broker is not available right now; try again`。
   - 处理到一半认证器重启了，或者作业崩溃了：5 分钟后写 `the attestor
     was restarted while it was at it; sign it again`；重置则写 `the
     attestor was restarted while it was at it; look at the agent and
