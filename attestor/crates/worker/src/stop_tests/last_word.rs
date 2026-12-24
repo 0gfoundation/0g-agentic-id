@@ -959,6 +959,45 @@ async fn a_stop_overtaken_by_the_recovery_of_a_create_is_not_lost() {
     );
 }
 
+#[tokio::test]
+async fn a_stop_whose_write_came_too_late_is_told_only_when_another_sandbox_runs_on() {
+    for (names, told) in [
+        (Some("sb-new"), true),
+        (Some("sb-old"), false),
+        (None, false),
+    ] {
+        let w = stop_world();
+        w.agent_runs_on("sb-old").await;
+        w.boot_holds("sb-old").await;
+        let rows = w.deployments.clone();
+        w.broker
+            .meanwhile
+            .lock()
+            .unwrap()
+            .replace(Box::new(move |call| {
+                if matches!(call, BrokerCall::Stop(_)) {
+                    let now_on = names.map(String::from);
+                    rows.by_seal.lock().unwrap().get_mut(&AGENT).unwrap().sandbox_id =
+                        now_on.clone();
+                    let mut boots = rows.boot_authorizations.lock().unwrap();
+                    let boot = boots.get_mut(&AGENT).unwrap();
+                    boot.sandbox_id = now_on;
+                    boot.generation += 1;
+                }
+                Ok(())
+            }));
+        let ran = crate::jobs::run(&w.ctx, w.stop_job("sb-old", "too-late")).await;
+        assert_eq!(ran.is_err(), told, "{names:?}: {ran:?}");
+        let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+        assert!(!matches!(row.container_stage, StageStatus::Stopped { .. }));
+        assert_eq!(
+            row.last_provision_error,
+            told.then(|| format!("stop refused: {}", crate::jobs::CHANGED_MEANWHILE)),
+            "{names:?}"
+        );
+    }
+}
+
 fn session_stop_envelope(
     nonce: &str,
     resource: &str,
@@ -1783,6 +1822,7 @@ async fn a_cut_off_request_is_told_unless_the_row_went_on() {
         ("a start that runs since", "sandbox_start", runs(ago(30)), 3600, false),
         ("a start by a clock three seconds behind", "sandbox_start", runs(ago(63)), 3600, false),
         ("a start that did nothing", "sandbox_start", stopped(ago(600)), 3600, true),
+        ("a start of what never ran", "sandbox_start", StageStatus::NotStarted, 3600, true),
         ("a reset while the old container reports on", "sandbox_recreate", runs(ago(1)), 3600, true),
         ("a reset whose old container said goodbye", "sandbox_recreate", stopped(ago(50)), 3600, true),
         ("a reset right after its new boot was made", "sandbox_recreate", runs(ago(70)), 50, true),
@@ -1791,6 +1831,7 @@ async fn a_cut_off_request_is_told_unless_the_row_went_on() {
         ("a reset whose new sandbox was stopped", "sandbox_recreate", stopped(ago(10)), 50, false),
         ("a stop that was carried out", "sandbox_stop", stopped(ago(50)), 3600, false),
         ("a stop of what still runs", "sandbox_stop", runs(ago(10)), 3600, true),
+        ("a stop of what had stopped long before", "sandbox_stop", stopped(ago(600)), 3600, true),
     ] {
         let w = stop_world();
         w.agent_runs_on("sb-old").await;
@@ -1835,6 +1876,34 @@ async fn a_cut_off_request_is_told_unless_the_row_went_on() {
         let row = w.deployments.get(AGENT).await.unwrap().unwrap();
         assert_eq!(row.last_provision_error.is_some(), told, "{what}: {:?}", row.last_provision_error);
     }
+}
+
+#[tokio::test]
+async fn a_cut_off_stop_is_told_once_its_row_can_be_read_again() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    for reads in [false, true] {
+        w.deployments
+            .fail_get
+            .store(!reads, std::sync::atomic::Ordering::SeqCst);
+        let settled = crate::jobs::settle_reaped_job(
+            w.deployments.as_ref(),
+            w.events.as_ref(),
+            ReapedJob {
+                id: Default::default(),
+                kind: Some("sandbox_stop".into()),
+                seal_id: Some(AGENT),
+                cause: ReapCause::Abandoned,
+                taken_at: Some(chrono::Utc::now()),
+                followed: false,
+            },
+        )
+        .await;
+        assert_eq!(settled, reads);
+    }
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    let told = row.last_provision_error.expect("the stop is told");
+    assert!(told.starts_with("stop refused: "), "{told}");
 }
 
 #[tokio::test]

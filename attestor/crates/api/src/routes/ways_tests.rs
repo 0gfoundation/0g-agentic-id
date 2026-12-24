@@ -654,6 +654,26 @@ async fn a_used_signature_buys_nothing_more_but_a_repeated_deploy_gets_its_first
 }
 
 #[tokio::test]
+async fn a_used_stop_is_refused_at_once_on_the_deposit_way_too() {
+    let w = world();
+    let envelope = envelope(&OWNER, "stop", Some(DEPOSIT));
+    let (status, first) = w.post("/stop", lifecycle(&envelope)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    let signed: Value =
+        serde_json::from_slice(&B64.decode(&envelope.signed_message_b64).unwrap()).unwrap();
+    let (nonce, until) = (signed["nonce"].as_str(), signed["expires_at"].as_i64());
+    w.spent
+        .spend(envelope.wallet_address, nonce.unwrap(), until.unwrap())
+        .await
+        .unwrap();
+    let (status, again) = w.post("/stop", lifecycle(&envelope)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{again}");
+    let message = again["error"]["message"].as_str().unwrap();
+    assert!(message.contains("used already"), "{message}");
+    assert_eq!(w.jobs(), 1);
+}
+
+#[tokio::test]
 async fn a_repeated_deploy_gets_its_first_answer_whatever_has_changed_since() {
     let me = wallet(&OWNER);
     let changes: [(&str, fn(&mut World, Address)); 4] = [
