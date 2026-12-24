@@ -321,3 +321,16 @@ test('deploy: the image is resolved once, and the snapshot signed is the one the
     assert.equal(payload.max_hourly_micros, 750, `the limit is the one the offer gave: ${JSON.stringify(payload)}`);
   });
 });
+
+test('the price is read without a process: a browser has none', async () => {
+  await withAttestor({ config: { sandbox_broker: BROKER } }, async ({ url }) => {
+    const saved = globalThis.process;
+    delete (globalThis as { process?: unknown }).process;
+    try {
+      const offer = await sandboxOffer(url);
+      assert.equal(offer.hourlyMicros, 10800);
+    } finally {
+      (globalThis as { process?: unknown }).process = saved;
+    }
+  });
+});

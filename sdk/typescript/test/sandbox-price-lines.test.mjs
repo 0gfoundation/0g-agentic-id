@@ -400,7 +400,7 @@ test('a placement that says 0 is a price on the row; -1, 1.5 and "5" are not pri
   } finally { await new Promise((r) => server.close(r)); }
 });
 
-test('probe: what the reset signs when the release lands between the config read and the offer read', async () => {
+test('a release between the config read and the price read: what the price was read for is what is signed', async () => {
   const att = await attestor({
     phase: 'stopped',
     placement: { payer: PAYER, provider_app_id: 'p', preview_urls: {}, hourly_micros: 10800, stopped_hourly_micros: 200 },
@@ -413,5 +413,6 @@ test('probe: what the reset signs when the release lands between the config read
     console.log('SIGNED:', JSON.stringify(payload));
     assert.equal(payload.snapshot, 'img-new', `the signed snapshot is the image the offer was read for (screen said: ${r.stdout.match(/0G account:.*\n/)?.[0]})`);
     assert.equal(payload.max_hourly_micros, 135000);
+    assert.equal(att.offers(), 1, 'the offer was asked for once');
   } finally { att.close(); }
 });
