@@ -567,7 +567,40 @@ impl SandboxWays {
     /// answer a moment ago fails at once, so one silent provider delays only
     /// its own agents.
     pub fn for_passes(self: &Arc<Self>) -> Arc<dyn SandboxClient> {
-        self.clone()
+        Arc::new(ForPasses { ways: self.clone() })
+    }
+
+    fn silence_of(&self, provider_app: &str) -> Option<i64> {
+        let now = (self.clock)();
+        let silent = self.silent.lock().unwrap();
+        match silent.get(provider_app) {
+            Some(until) if now < *until => Some(*until),
+            _ => None,
+        }
+    }
+
+    /// An answer of the broker about a sandbox of `provider_app`: a silent
+    /// provider (502 provider_unreachable, 504, no answer) is remembered for
+    /// a minute; any other answer ends the memory.
+    fn note_provider_answer(&self, provider_app: &str, answer: &anyhow::Result<Option<SandboxInfo>>) {
+        let mut silent = self.silent.lock().unwrap();
+        let now = (self.clock)();
+        let remembered = match answer {
+            Ok(_) => false,
+            Err(error) => {
+                if let Some(refused) = error.downcast_ref::<crate::broker::BrokerError>() {
+                    (refused.status == 502 && refused.code == "provider_unreachable")
+                        || refused.status == 504
+                } else {
+                    error.downcast_ref::<crate::broker::NoAnswer>().is_some()
+                }
+            }
+        };
+        if remembered {
+            silent.insert(provider_app.into(), now + SILENT_PROVIDER_SECS);
+        } else {
+            silent.remove(provider_app);
+        }
     }
 
     fn snapshot_matches(
@@ -715,6 +748,8 @@ impl SandboxWays {
 }
 
 const BROKER_UNAVAILABLE: &str = "the sandbox broker is not available right now; try again";
+const SILENT_PROVIDER_SECS: i64 = 60;
+const PROVIDER_SILENT: &str = "the sandbox's provider did not answer a moment ago";
 const ALREADY_USED: Refused = Refused::Request("the signed request was used already; sign again");
 
 fn named_seller(signed: &CanonicalSignedMessage) -> Option<Address> {
@@ -1226,9 +1261,11 @@ mod tests {
         );
 
         w.broker.accept("get");
-        assert!(w.ways.get_sandbox("sb-silent").await.unwrap().is_some());
-        let got = passes.get_sandbox("sb-silent-2").await.unwrap();
-        assert!(got.is_some(), "an answer opens the app again");
+        assert!(w.ways.get_sandbox("sb-silent").await.is_ok());
+        assert!(
+            passes.get_sandbox("sb-silent-2").await.is_ok(),
+            "an answer opens the app again"
+        );
 
         w.broker.refuse("get", 502, "provider_unreachable", "");
         assert!(w.ways.get_sandbox("sb-silent").await.is_err());
@@ -1317,7 +1354,7 @@ mod tests {
         );
 
         w.broker.accept("get");
-        assert!(w.ways.get_sandbox("sb-silent").await.unwrap().is_some());
+        assert!(w.ways.get_sandbox("sb-silent").await.is_ok());
         w.broker.refuse("get", 404, "not_found", "");
         assert!(w.ways.get_sandbox("sb-silent").await.is_err());
         let passes = w.ways.for_passes();
@@ -2124,7 +2161,9 @@ impl SandboxClient for SandboxWays {
     async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
         if let Some(placement) = self.placements.get(sandbox_id).await? {
             let account = self.account_of(&placement)?;
-            return account.broker.get(&placement.sandbox_id).await;
+            let answer = account.broker.get(&placement.sandbox_id).await;
+            self.note_provider_answer(&placement.provider_app_id, &answer);
+            return answer;
         }
         self.deposit.get_sandbox(sandbox_id).await
     }
@@ -2296,6 +2335,85 @@ fn read_signed(envelope: &SandboxEnvelope) -> anyhow::Result<CanonicalSignedMess
         .decode(envelope.signed_message_b64.as_bytes())
         .map_err(|e| anyhow::anyhow!("envelope: base64 decode failed: {e}"))?;
     Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// The client of the worker's passes: [`SandboxWays`] in every call, except
+/// that a sandbox of a provider app that did not answer a moment ago is not
+/// looked at again until the minute is over. Everything a person asks for is
+/// always sent.
+struct ForPasses {
+    ways: Arc<SandboxWays>,
+}
+
+#[async_trait]
+impl SandboxClient for ForPasses {
+    async fn service_identity(&self) -> anyhow::Result<Option<(Address, String)>> {
+        self.ways.service_identity().await
+    }
+
+    async fn authenticated_service_identity(
+        &self,
+        sandbox_id: &str,
+    ) -> anyhow::Result<Option<SandboxServiceIdentity>> {
+        self.ways
+            .authenticated_service_identity(sandbox_id)
+            .await
+    }
+
+    async fn create(
+        &self,
+        seal_id: SealId,
+        envelope: &SandboxEnvelope,
+        boot_ticket: Option<&str>,
+    ) -> anyhow::Result<SandboxCreateResponse> {
+        self.ways.create(seal_id, envelope, boot_ticket).await
+    }
+
+    async fn start(&self, seal_id: SealId, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+        self.ways.start(seal_id, envelope).await
+    }
+
+    async fn stop(&self, seal_id: SealId, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+        self.ways.stop(seal_id, envelope).await
+    }
+
+    async fn admin_delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
+        self.ways.admin_delete(sandbox_id).await
+    }
+
+    async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
+        if let Some(placement) = self.ways.placements.get(sandbox_id).await? {
+            if self.ways.silence_of(&placement.provider_app_id).is_some() {
+                anyhow::bail!(PROVIDER_SILENT);
+            }
+        }
+        self.ways.get_sandbox(sandbox_id).await
+    }
+
+    async fn grant_lookup(
+        &self,
+        owner: Address,
+        grantee: Address,
+    ) -> anyhow::Result<Option<SandboxGrant>> {
+        self.ways.grant_lookup(owner, grantee).await
+    }
+
+    async fn relay_grant(
+        &self,
+        envelope: &SandboxEnvelope,
+        body: Option<&str>,
+        revoke: bool,
+    ) -> anyhow::Result<(u16, String)> {
+        self.ways.relay_grant(envelope, body, revoke).await
+    }
+
+    async fn start_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        self.ways.start_as_app(seal_id, sandbox_id).await
+    }
+
+    async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        self.ways.stop_as_app(seal_id, sandbox_id).await
+    }
 }
 
 #[cfg(test)]

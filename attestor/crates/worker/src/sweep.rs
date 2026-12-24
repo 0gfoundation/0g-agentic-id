@@ -963,6 +963,18 @@ mod tests {
             }
             _ => Ok(()),
         }));
+        for n in 40..45u8 {
+            broker.orders.lock().unwrap().insert(
+                format!("healthy-{n}"),
+                attestor_shared::broker_mocks::MockOrder {
+                    seal_id: B256::repeat_byte(n),
+                    payer: alloy::primitives::Address::ZERO,
+                    state: "started".into(),
+                    desired_state: None,
+                    ordered_at: None,
+                },
+            );
+        }
         let ways = std::sync::Arc::new(
             attestor_shared::sandbox_ways::SandboxWays::new(
                 std::sync::Arc::new(ConfigurableSandbox::new()),

@@ -283,7 +283,6 @@ async fn main() -> anyhow::Result<()> {
         let retention = cfg.job_retention_seconds;
         let deployments = ctx.deployments.clone();
         let events = ctx.events.clone();
-        let sandbox = ctx.sandbox.clone();
         let reaper_ctx = ctx.clone();
         // sealed reports through the provider-signed attestor TLS statement;
         // the sweep checks that the provider serves one, as the api relay
@@ -349,7 +348,7 @@ async fn main() -> anyhow::Result<()> {
                 provision_deadline::reconcile_provision_timeouts(
                     deployments.as_ref(),
                     reaper_ctx.runtime_creates.as_ref(),
-                    sandbox.as_ref(),
+                    &*reaper_ctx.ways.for_passes(),
                     events.as_ref(),
                     now,
                 )
@@ -376,7 +375,7 @@ async fn main() -> anyhow::Result<()> {
                 sweep::reconcile_stale_runners(
                     deployments.as_ref(),
                     placements.as_ref(),
-                    sandbox.as_ref(),
+                    &*reaper_ctx.ways.for_passes(),
                     events.as_ref(),
                     &mut reports,
                     &mut account_paths,
