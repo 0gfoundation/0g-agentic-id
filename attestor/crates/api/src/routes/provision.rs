@@ -1375,6 +1375,54 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_sandbox_given_back_after_a_refused_reset_provisions_again() {
+        let (state, repo, seal) = setup(None).await;
+        call(&state, first(&repo, seal).await).await.unwrap();
+        let old = repo.boot_authorization(seal).await.unwrap().unwrap();
+        let owner = old.owner.unwrap();
+        // A reset that nobody took: its ticket, then the old one again.
+        let failed = repo
+            .prepare_status_boot(seal, Some([8; 32]), owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(repo
+            .give_back_boot(seal, failed, &old, "reset refused: no taker")
+            .await
+            .unwrap());
+        let refused = call(&state, first(&repo, seal).await).await.unwrap_err();
+        assert_eq!(
+            refused.status,
+            StatusCode::FORBIDDEN,
+            "nobody has started it yet"
+        );
+
+        repo.prepare_status_boot(seal, None, owner)
+            .await
+            .unwrap()
+            .unwrap();
+        repo.set_container_stage(
+            seal,
+            StageStatus::Submitted {
+                tx_hash: None,
+                at: Utc::now(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(certificate_required(&state, seal).await);
+        let first = first(&repo, seal).await;
+        call(&state, first).await.unwrap();
+        assert!(repo
+            .get(seal)
+            .await
+            .unwrap()
+            .unwrap()
+            .container_record
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn another_container_key_is_rejected_once_a_record_exists() {
         let (state, repo, seal) = setup(None).await;
         call(&state, first(&repo, seal).await).await.unwrap();

@@ -876,6 +876,17 @@ impl DeploymentRepo for PostgresDeploymentRepo {
     ) -> anyhow::Result<bool> {
         let now = Utc::now();
         let mut tx = deployment_tx(&self.pool).await?;
+        // The agent's row first, its boot second: the order of every writer
+        // of both.
+        let stages = sqlx::query(
+            "SELECT storage_stage,mint_stage FROM deployments WHERE seal_id=$1 FOR UPDATE",
+        )
+        .bind(seal.as_slice())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(stages) = stages else {
+            return Ok(false);
+        };
         let restored = sqlx::query(
             r#"UPDATE container_status_bindings
                   SET ticket_hash            = $3,
@@ -907,12 +918,6 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         if restored == 0 {
             return Ok(false);
         }
-        let stages = sqlx::query(
-            "SELECT storage_stage, mint_stage FROM deployments WHERE seal_id=$1",
-        )
-        .bind(seal.as_slice())
-        .fetch_one(&mut *tx)
-        .await?;
         let storage: StageStatus = serde_json::from_value(stages.try_get("storage_stage")?)?;
         let mint: StageStatus = serde_json::from_value(stages.try_get("mint_stage")?)?;
         let stopped = serde_json::to_value(StageStatus::Stopped {
@@ -3383,6 +3388,83 @@ mod settings_retry_tests {
         assert_eq!(boot.sandbox_id.as_deref(), Some("sb-old"));
         assert_eq!(boot.owner, old.owner);
 
+        sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_giving_a_boot_back_waits_for_whoever_holds_the_agent() {
+        let pool = connect(&test_database_url()).await.unwrap();
+        let repo = PostgresDeploymentRepo::new(pool.clone());
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,sandbox_id) VALUES($1,$2,$2,'sb-old')")
+            .bind(seal.as_slice())
+            .bind(Address::ZERO.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        repo.prepare_status_boot(seal, Some([1; 32]), Address::ZERO)
+            .await
+            .unwrap();
+        repo.set_sandbox_id(seal, "sb-old".into(), None)
+            .await
+            .unwrap();
+        let old = repo.boot_authorization(seal).await.unwrap().unwrap();
+        let failed_generation = repo
+            .prepare_status_boot(seal, Some([2; 32]), Address::ZERO)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Somebody else is at work on this agent: the row of the agent first,
+        // its boot second, as every writer of the two does.
+        let mut sale = deployment_tx(&pool).await.unwrap();
+        sqlx::query("SELECT seal_id FROM deployments WHERE seal_id=$1 FOR UPDATE")
+            .bind(seal.as_slice())
+            .fetch_one(&mut *sale)
+            .await
+            .unwrap();
+        let giver = repo.clone();
+        let giving = tokio::spawn(async move {
+            giver
+                .give_back_boot(seal, failed_generation, &old, "reset refused: no taker")
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                      WHERE application_name=current_setting('application_name')
+                        AND wait_event_type='Lock' AND query LIKE '%deployments%')",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                if waiting {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the boot is given back only after the other writer");
+        sqlx::query(
+            "UPDATE container_status_bindings SET enabled=FALSE,generation=generation+1 WHERE seal_id=$1",
+        )
+        .bind(seal.as_slice())
+        .execute(&mut *sale)
+        .await
+        .expect("nobody may hold the boot while it waits for the agent's row");
+        sale.commit().await.unwrap();
+
+        let given = giving.await.unwrap().unwrap();
+        assert!(!given, "the other writer was first and owns the boot now");
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert!(d.last_provision_error.is_none(), "{:?}", d.last_provision_error);
         sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
             .bind(seal.as_slice())
             .execute(&pool)

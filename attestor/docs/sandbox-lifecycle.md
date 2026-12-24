@@ -54,7 +54,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 ## The queue
 - **Stops have a lane of their own.** The worker takes up to eight stops at once beside the one job it runs of every other kind, so a provider slow at someone's create holds up nobody's stop. Eight stops that hang hold up neither a create nor the ninth stop for longer than one of them takes to its limit.
 - **One agent's requests keep their order.** A job is taken only when no older job of the same agent is waiting and still able to run, or running with a sign of life in the last 60 seconds; a running job without one counts as dead and is left to the reaper. A stop that is taken on voids the waiting starts and resets of the same agent (error `superseded by a later stop`): the stop was the last word of the ones before it.
-- **A dropped request does not vanish.** A start, stop or reset that ran out before its turn is written into the agent's row and published as `start|stop|reset refused: the request ran out before its turn came; sign it again`, unless a later request of the same agent already tells — the teardown a sale enqueues is such a later job, so a stop dropped behind a sale says nothing. The reaper runs every 15 seconds, so the words come within the quarter minute. A request that arrived twice is only logged, its first copy tells; so is one signed by somebody who is no longer the agent's owner or operator.
+- **A dropped request does not vanish.** A start, stop or reset that ran out before its turn is written into the agent's row and published as `start|stop|reset refused: the request ran out before its turn came; sign it again`, unless a later request of the same agent already tells — the teardown a sale enqueues is such a later job, so a stop dropped behind a sale says nothing. The reaper runs every 15 seconds, so the words come within 15 seconds. A request that arrived twice is only logged, its first copy tells; so is one signed by somebody who is no longer the agent's owner or operator.
 
 ## The table
 "Stop, then X" means: stop first, and record X only after the stop succeeded. If the stop fails, the row is kept, with a warning, and the path retries on its next pass.
@@ -66,13 +66,6 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **Settling an abandoned stage** keeps `provision_timeout_reason`, `start_seen_at` and the refusal, unless it records a failed identity, which ends the boot. It is not a new boot attempt.
 
 | View | Heartbeat sweep (Confirmed, heartbeat stale) | Provision deadline (Submitted, past the deadline) | Owner's stop (any stage) |
-
-The owner's stop column is the deposit way's. Onto the account way, the
-broker takes every stop on (200 and 202 both count), so the stop is sent
-at once, whatever the view is; nobody reads the sandbox's state before
-it, only after a refusal — and when the broker then cannot say the
-state, the stop still counts and the row is Stopped. A 404 still gives
-Failed "the sandbox is gone".
 |---|---|---|---|
 | Running | Probe `/healthz`. If it answers, keep, with a warning. If not: stop, then Stopped "the agent stopped answering". | Stop, then: for a start of an existing sandbox, Stopped `resume_not_started`; for a new deploy, Failed "provision timeout", or "the agent never reported that it runs" once its container has provisioned. | Stop, then Stopped. |
 | StartPending | Keep, with a warning "the provider is restarting it". | Keep Submitted; set the deadline 5 minutes ahead. | Stop, then Stopped. |
@@ -83,6 +76,7 @@ Failed "the sandbox is gone".
 | Broken | Failed; delete it if `error` or `build_failed`. | Failed; delete it if `error` or `build_failed`. | Failed, no call. |
 | Unknown | Keep, with a warning. | Keep Submitted; set the deadline 5 minutes ahead, with a warning. | Call stop. If the call succeeds, Stopped. If it fails, the job fails with its reason. |
 
+- **An owner's stop on the account way is sent at once**, whatever the view is: the last column is the deposit way's. The broker takes every stop on (200 and 202 both count), and the row is Stopped. Only after a refusal is the state read, and the outcome is then as for a failed call below: a stop that nobody took on is not recorded as Stopped. A 404 gives Failed "the sandbox is gone".
 - **An owner's stop never ends silently.**
   - The no-call views write their outcome on every stage, a Stopped row included: Draining and Down give Stopped, Missing and Broken give Failed.
   - When the stop call fails, the provider is read again:
@@ -220,7 +214,7 @@ An agent's identity is complete when its data is stored and its mint is confirme
   request ran out before its turn came; sign it again`；但同一 agent
   已有更晚的请求在等、在跑或已完成的除外——出售时排入的拆卸就是这样
   一个更晚的作业，因此被丢弃在出售之后的停止什么都不说。回收器每
-  15 秒运行一次，这句话一刻钟内就会到。到达两次的请求只留日志，由它的
+  15 秒运行一次，这句话 15 秒内就会到。到达两次的请求只留日志，由它的
   第一份开口；已不再是该 agent 所有者或运营者的签名也一样。
 
 ## 表
@@ -245,11 +239,6 @@ An agent's identity is complete when its data is stored and its mint is confirme
 
 | 视图 | 心跳清扫（Confirmed，心跳过期） | 供应截止期（Submitted，超过截止期） | 所有者的停止（任意阶段） |
 |---|---|---|---|
-
-"所有者的停止"一列是押金路径的。在账户路径上，broker 对每个停止都
-接下（200 和 202 都算），所以停止立即发出，无论视图是什么；除拒绝之外
-没人读取沙箱的状态——而拒绝之后 broker 说不清状态时，这个停止仍然算
-数，行记录为 Stopped。404 仍然记录 "the sandbox is gone" 的 Failed。
 | Running | 探测 `/healthz`。有应答则保留，并给出警告。无应答：先停止，再记录 Stopped "the agent stopped answering"。 | 先停止，再：对已有沙箱的启动，记录 Stopped `resume_not_started`；对新部署，记录 Failed "provision timeout"，容器已经 `/provision` 过的则记录 "the agent never reported that it runs"。 | 先停止，再记录 Stopped。 |
 | StartPending | 保留，并给出警告 "the provider is restarting it"。 | 保持 Submitted；截止时间顺延 5 分钟。 | 先停止，再记录 Stopped。 |
 | StartStuck | 30 分钟以内：保留。满 30 分钟：先停止，再记录 Stopped "the provider never finished starting it"。 | 30 分钟以内：保持 Submitted，截止时间顺延 5 分钟。满 30 分钟：按 Running 处理。 | 先停止，再记录 Stopped。 |
@@ -259,6 +248,10 @@ An agent's identity is complete when its data is stored and its mint is confirme
 | Broken | 记录 Failed；若为 `error` 或 `build_failed` 则删除。 | 记录 Failed；若为 `error` 或 `build_failed` 则删除。 | 记录 Failed，不调用。 |
 | Unknown | 保留，并给出警告。 | 保持 Submitted；截止时间顺延 5 分钟，并给出警告。 | 调用停止。成功则记录 Stopped；失败则该作业以其原因失败。 |
 
+- **账户路径上，所有者的停止立即发出**，无论视图是什么：表的最后一列只适用于
+  押金路径。broker 会接下每个停止（200 和 202 都算），该行记录为 Stopped。只有
+  被拒绝之后才读取沙箱的状态，结果与下面"停止调用失败"相同：没有人接下的停止
+  不会被记录为 Stopped。404 记录 Failed "the sandbox is gone"。
 - **所有者的停止从不无声结束。**
   - 不做调用的视图在任何阶段都写下它们的结果，Stopped 的行也不例外：
     Draining 和 Down 给出 Stopped，Missing 和 Broken 给出 Failed。

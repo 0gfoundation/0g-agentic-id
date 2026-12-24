@@ -197,12 +197,11 @@ on dev would first meet the live provider with every agent already offline.
    owners to spread their resets: a reset not started within about 150 s of
    being signed is dropped and leaves the agent as it was, and the console
    shows `reset refused: the request ran out before its turn came; sign it
-   again`. With this attestor the worker takes stops beside its other jobs
-   (eight at a time, one agent's requests still in order), so a reset
-   stopped waiting behind other people's jobs; attestor releases before it
-   ran one job at a time, and a reset could then also wait behind somebody
-   else's create — they show
-   `request expired before it ran — sign it again`. The 0.2.2 CLI keeps
+   again`. The worker still runs creates, starts and resets one at a time, so a
+   reset can wait behind other people's; only stops have a lane of their own
+   (eight at a time, one agent's requests still in order). Attestor releases
+   before this one show `request expired before it ran — sign it again`
+   instead. The 0.2.2 CLI keeps
    waiting for the new container until its limit, then says the agent did not
    come online and to run the reset again.
 

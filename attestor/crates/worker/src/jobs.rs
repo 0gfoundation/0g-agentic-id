@@ -1079,22 +1079,20 @@ pub(crate) fn owner_words(error: &anyhow::Error) -> String {
         .map_or_else(|| error.to_string(), |broker| broker.sentence())
 }
 
-/// A reset that cannot stop the old sandbox fails rather than discard it
-/// online, and a sandbox bought through the broker also tells its owner
-/// why, as a container warning.
-
-/// Whether a reset's create certainly made nothing (§6): the broker
-/// answered below 500, said so itself with 503 `create_failed`, or the
-/// request was never sent.
-pub(crate) fn nothing_was_created(error: &anyhow::Error) -> bool {
-    match error.downcast_ref::<attestor_shared::broker::BrokerError>() {
-        Some(broker) => {
-            broker.status < 500 || (broker.status == 503 && broker.code == "create_failed")
-        }
-        None => error
-            .downcast_ref::<SandboxError>()
-            .is_some_and(|se| se.status.is_none()),
+/// Whether a reset's create certainly made nothing: the broker answered
+/// below 500 or said so itself with 503 `create_failed`, or the request
+/// never left.
+fn nothing_was_created(error: &anyhow::Error) -> bool {
+    use attestor_shared::{broker::BrokerError, sandbox_ways::NeverLeft};
+    if error.downcast_ref::<NeverLeft>().is_some() {
+        return true;
     }
+    if let Some(broker) = error.downcast_ref::<BrokerError>() {
+        return broker.status < 500 || broker.status == 503 && broker.code == "create_failed";
+    }
+    error
+        .downcast_ref::<SandboxError>()
+        .is_some_and(|unsent| unsent.status.is_none())
 }
 
 /// §6: a reset that nobody took gives the old sandbox its boot back — when
@@ -1139,6 +1137,9 @@ async fn give_back_the_boot(
     Ok(given.then_some(refused))
 }
 
+/// A reset that cannot stop the old sandbox fails rather than discard it
+/// online, and a sandbox bought through the broker also tells its owner
+/// why, as a container warning.
 async fn refuse_recreate_without_stopping(
     ctx: &Ctx,
     seal_id: SealId,
@@ -2490,9 +2491,11 @@ async fn handle_sandbox_recreate(
     {
         Ok(r) => r,
         Err(e) => {
-            let (transient, reason) =
-                create_failure_reason(&e, "bring back online", "sandbox recreate");
             if nothing_was_created(&e) {
+                let why = match e.downcast_ref::<SandboxError>() {
+                    Some(unsent) if unsent.status.is_none() => unsent.message.clone(),
+                    _ => owner_words(&e),
+                };
                 if let Some(refused) = give_back_the_boot(
                     ctx,
                     seal_id,
@@ -2500,7 +2503,7 @@ async fn handle_sandbox_recreate(
                     old_boot.as_ref(),
                     old_sandbox_id.as_deref(),
                     &principal,
-                    &reason,
+                    &why,
                 )
                 .await?
                 {
@@ -2525,6 +2528,8 @@ async fn handle_sandbox_recreate(
             // rate limit, upstream hiccup) is owner-recoverable — warn + no
             // bail (so we don't hammer create in a retry loop). A FATAL error
             // surfaces as ContainerFailed + bails.
+            let (transient, reason) =
+                create_failure_reason(&e, "bring back online", "sandbox recreate");
             if !ctx
                 .deployments
                 .transition_runtime(

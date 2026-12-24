@@ -186,6 +186,22 @@ fn not_sent(op: &str, error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// On an error of a create: the request never left, so nothing was made. It
+/// reads as the error it stands for, which can still be asked for by its type.
+#[derive(Debug)]
+pub struct NeverLeft(String);
+
+impl std::fmt::Display for NeverLeft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn never_left(error: anyhow::Error) -> anyhow::Error {
+    let words = error.to_string();
+    error.context(NeverLeft(words))
+}
+
 /// One call an owner signed for.
 #[derive(Clone, Copy, Debug)]
 pub enum Signed<'a> {
@@ -1477,71 +1493,14 @@ impl SandboxClient for SandboxWays {
         envelope: &SandboxEnvelope,
         boot_ticket: Option<&str>,
     ) -> anyhow::Result<SandboxCreateResponse> {
-        let signed = read_signed(envelope)?;
-        if self.way_of_create(&signed).await? == Way::Deposit {
+        let signed = read_signed(envelope).map_err(never_left)?;
+        if self.way_of_create(&signed).await.map_err(never_left)? == Way::Deposit {
             return self.deposit.create(seal_id, envelope, boot_ticket).await;
         }
-        let account = self
-            .account
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("this attestor has no sandbox broker"))?;
-        let named = named_providers(&signed.payload)
-            .map_err(|refused| not_sent("create", refused.into()))?;
-        let ready = account.way.providers.ready().await?;
-        let providers: Vec<String> = match named {
-            Some(named) => ready
-                .into_iter()
-                .filter(|app| named.contains(app))
-                .collect(),
-            None => ready,
-        };
-        if providers.is_empty() {
-            return Err(crate::broker::BrokerError {
-                op: "create",
-                status: 409,
-                code: "no_provider".into(),
-                detail: String::new(),
-            }
-            .into());
-        }
-        if let Some(guard) = &self.guard {
-            guard.still_trusted().await?;
-        }
-        let mut obj = crate::sandbox::shared_create_body(
-            &signed.payload,
-            seal_id,
-            &self.public_ports,
-            &self.attestor_public_url,
-            &self.extra_env,
-            boot_ticket,
-        )?;
-        obj.insert("sealed".into(), serde_json::Value::Bool(true));
-        obj.insert("sealed_only".into(), serde_json::Value::Bool(true));
-        if let Some(snapshot) = obj.get("snapshot").and_then(|s| s.as_str()) {
-            if let Some(hash) = self.image_hashes.get(snapshot) {
-                obj.remove("snapshot");
-                obj.insert("image_hash".into(), serde_json::Value::String(hash.clone()));
-            }
-        }
-        obj.insert(
-            "providers".into(),
-            serde_json::Value::Array(
-                providers
-                    .into_iter()
-                    .map(serde_json::Value::String)
-                    .collect(),
-            ),
-        );
-        let body = serde_json::Value::Object(obj);
-        self.admit(envelope, Signed::Create, self.crypto()?).await?;
-        let note = match &self.notes {
-            Some(notes) => Some(
-                notes
-                    .note(&account.app_id, seal_id, envelope.wallet_address)
-                    .await?,
-            ),
-            None => None,
-        };
+        let (account, body, note) = self
+            .ready_to_send(seal_id, envelope, &signed, boot_ticket)
+            .await
+            .map_err(never_left)?;
         let placed = match account
             .way
             .broker
@@ -1666,6 +1625,79 @@ impl SandboxClient for SandboxWays {
 }
 
 impl SandboxWays {
+    /// What comes before a create leaves for the broker. The request is spent
+    /// and the create noted when this returns, so the call has to follow.
+    async fn ready_to_send(
+        &self,
+        seal_id: SealId,
+        envelope: &SandboxEnvelope,
+        signed: &CanonicalSignedMessage,
+        boot_ticket: Option<&str>,
+    ) -> anyhow::Result<(&Account, serde_json::Value, Option<i64>)> {
+        let account = self
+            .account
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("this attestor has no sandbox broker"))?;
+        let named = named_providers(&signed.payload)
+            .map_err(|refused| not_sent("create", refused.into()))?;
+        let ready = account.way.providers.ready().await?;
+        let providers: Vec<String> = match named {
+            Some(named) => ready
+                .into_iter()
+                .filter(|app| named.contains(app))
+                .collect(),
+            None => ready,
+        };
+        if providers.is_empty() {
+            return Err(crate::broker::BrokerError {
+                op: "create",
+                status: 409,
+                code: "no_provider".into(),
+                detail: String::new(),
+            }
+            .into());
+        }
+        if let Some(guard) = &self.guard {
+            guard.still_trusted().await?;
+        }
+        let mut obj = crate::sandbox::shared_create_body(
+            &signed.payload,
+            seal_id,
+            &self.public_ports,
+            &self.attestor_public_url,
+            &self.extra_env,
+            boot_ticket,
+        )?;
+        obj.insert("sealed".into(), serde_json::Value::Bool(true));
+        obj.insert("sealed_only".into(), serde_json::Value::Bool(true));
+        if let Some(snapshot) = obj.get("snapshot").and_then(|s| s.as_str()) {
+            if let Some(hash) = self.image_hashes.get(snapshot) {
+                obj.remove("snapshot");
+                obj.insert("image_hash".into(), serde_json::Value::String(hash.clone()));
+            }
+        }
+        obj.insert(
+            "providers".into(),
+            serde_json::Value::Array(
+                providers
+                    .into_iter()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+        let body = serde_json::Value::Object(obj);
+        self.admit(envelope, Signed::Create, self.crypto()?).await?;
+        let note = match &self.notes {
+            Some(notes) => Some(
+                notes
+                    .note(&account.app_id, seal_id, envelope.wallet_address)
+                    .await?,
+            ),
+            None => None,
+        };
+        Ok((account, body, note))
+    }
+
     fn crypto(&self) -> anyhow::Result<&dyn CryptoModule> {
         self.crypto
             .as_deref()

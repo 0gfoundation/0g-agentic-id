@@ -585,6 +585,51 @@ async fn a_reset_whose_outcome_is_unknown_fails_as_it_does_today() {
     assert!(matches!(d.container_stage, StageStatus::Failed { .. }));
 }
 
+/// Between the look before a reset and its create lie the stops, some
+/// seconds. What goes wrong then before the request leaves has made no
+/// sandbox either.
+#[tokio::test]
+async fn a_reset_that_could_not_be_sent_gives_the_old_sandbox_back() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    let providers = w.providers.clone();
+    w.broker
+        .meanwhile
+        .lock()
+        .unwrap()
+        .replace(Box::new(move |call| {
+            if matches!(call, BrokerCall::Stop(_)) {
+                providers
+                    .down
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(())
+        }));
+    w.reset(&w.reset_envelope(180, "never-left"))
+        .await
+        .unwrap_err();
+    assert!(w.stopped_the_old_sandbox());
+    assert!(
+        !w.calls()
+            .iter()
+            .any(|call| matches!(call, BrokerCall::Create { .. })),
+        "nothing was asked for: {:?}",
+        w.calls()
+    );
+    let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert!(
+        matches!(&d.container_stage, StageStatus::Stopped { reason, .. }
+            if reason == "reset refused: provider discovery unavailable"),
+        "{:?}",
+        d.container_stage
+    );
+    w.providers
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    w.start_the_old_sandbox("start-after").await.unwrap();
+}
+
 #[tokio::test]
 async fn a_reset_of_a_sold_agent_gives_nothing_back() {
     let w = stop_world();

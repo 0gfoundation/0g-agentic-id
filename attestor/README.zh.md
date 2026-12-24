@@ -146,9 +146,9 @@ dev 上通过发布测试计划的那几个：记下它们的 digest，并且只
    那个运行时无法 provision。preflight 要求时，owner 需重新确认 provider（SDK `ack()`）。
    请 owner 错开 reset：签名后约 150 s 内没开始执行的 reset 会被丢弃，agent 保持
    原样，控制台显示 `reset refused: the request ran out before its turn came;
-   sign it again`。本版 attestor 的 worker 在其余作业之外同时取停止（一次八个，
-   同一 agent 的请求仍保持先后），reset 不会再等在别人的作业后面；早于本版的
-   attestor 一次只跑一个 job，那时的 reset 还可能等在别人的 create 之后，显示的是
+   sign it again`。worker 仍然一次只执行一个创建、启动或 reset，所以 reset
+   可能要等在别人的作业后面；只有停止有自己的车道（一次八个，同一 agent 的请求仍
+   保持先后）。早于本版的 attestor 显示的是
    `request expired before it ran — sign it again`。0.2.2 的 CLI 会一直等新容器
    直到超时，然后提示 agent 没有上线、请重新 reset。
 
