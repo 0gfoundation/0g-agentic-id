@@ -35,8 +35,8 @@ impl TryInto<Placement> for PlacementRow {
             payer: self.payer.parse()?,
             provider_app_id: self.provider_app_id,
             preview_urls: serde_json::from_value(self.preview_urls)?,
-            hourly_micros: None,
-            stopped_hourly_micros: None,
+            hourly_micros: self.hourly_micros,
+            stopped_hourly_micros: self.stopped_hourly_micros,
         })
     }
 }
@@ -247,8 +247,8 @@ impl PlacementRepo for PostgresPlacementRepo {
         );
         let urls = serde_json::to_value(&placement.preview_urls)?;
         let n = sqlx::query(
-            "INSERT INTO sandbox_placements(sandbox_id,broker_app_id,seal_id,payer,provider_app_id,preview_urls) \
-             VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT (sandbox_id) DO NOTHING",
+            "INSERT INTO sandbox_placements(sandbox_id,broker_app_id,seal_id,payer,provider_app_id,preview_urls,hourly_micros,stopped_hourly_micros) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (sandbox_id) DO NOTHING",
         )
         .bind(&placement.sandbox_id)
         .bind(&placement.broker_app_id)

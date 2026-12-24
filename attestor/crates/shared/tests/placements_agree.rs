@@ -75,10 +75,11 @@ async fn placements_agree(repo: &dyn PlacementRepo, query: &dyn PlacementsQuery)
     assert_eq!(many.len(), 2, "{many:?}");
     assert_eq!(many["sb-1"], one);
     assert_eq!(many["sb-2"], two);
-    assert_eq!(
-        query.payers_of_broker(BROKER).await.unwrap(),
-        vec![payer(0x11), payer(0x22), payer(0x33)]
-    );
+    let mut expected = vec![payer(0x11), payer(0x22), payer(0x33)];
+    expected.sort();
+    let mut payers = query.payers_of_broker(BROKER).await.unwrap();
+    payers.sort();
+    assert_eq!(payers, expected);
     assert!(query.payers_of_broker("none").await.unwrap().is_empty());
     assert!(query.at_other_brokers(BROKER).await.unwrap().is_empty());
     assert_eq!(
@@ -226,7 +227,8 @@ async fn postgres_and_the_mock_agree() {
     let pool = attestor_shared::repo::connect(&url).await.unwrap();
     sqlx::query(
         "INSERT INTO sandbox_placements(sandbox_id,broker_app_id,seal_id,payer,provider_app_id,preview_urls,created_at) \
-         VALUES('sb-written-before','broker-app',decode(repeat('9',64),'hex'),'0x'||repeat('aa',20),'provider-app','{}',now())",
+         VALUES('sb-written-before','broker-app',decode(repeat('9',64),'hex'),'0x'||repeat('aa',20),'provider-app','{}',now()) \
+         ON CONFLICT (sandbox_id) DO NOTHING",
     )
     .execute(&pool)
     .await
@@ -240,6 +242,10 @@ async fn postgres_and_the_mock_agree() {
     assert_eq!(read_back.hourly_micros, None);
     assert_eq!(read_back.stopped_hourly_micros, None);
     assert_eq!(read_back.provider_app_id, "provider-app");
+    sqlx::query("DELETE FROM sandbox_placements WHERE sandbox_id='sb-written-before'")
+        .execute(&pool)
+        .await
+        .unwrap();
     let rows = PostgresPlacementRepo::new(pool.clone());
     let spent = PostgresSpentEnvelopes::new(pool.clone());
     let notes: Arc<dyn CreateNotes> = PostgresCreateNotes::new(pool.clone());
