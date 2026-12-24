@@ -4270,6 +4270,32 @@ pub async fn reap_and_settle(
     }
 }
 
+/// Whether the container's stage says a reaped request's work was done after
+/// the worker took it on: a stage that settled since, or any written stage
+/// at all for a start or a reset (the stage is open for those at the least).
+async fn the_row_was_done_since(
+    deployments: &dyn DeploymentRepo,
+    seal_id: SealId,
+    taken_at: chrono::DateTime<chrono::Utc>,
+    only_stopped: bool,
+) -> anyhow::Result<bool> {
+    let Some(d) = deployments.get(seal_id).await? else {
+        return Ok(false);
+    };
+    let at = match d.container_stage {
+        StageStatus::Stopped { at, .. } => Some(at),
+        StageStatus::Confirmed { at }
+        | StageStatus::Failed { at, .. }
+        | StageStatus::Submitted { at, .. }
+            if !only_stopped =>
+        {
+            Some(at)
+        }
+        _ => None,
+    };
+    Ok(at.is_some_and(|at| at >= taken_at))
+}
+
 pub async fn settle_reaped_job(
     deployments: &dyn DeploymentRepo,
     events: &dyn EventBus,
@@ -4313,6 +4339,16 @@ pub async fn settle_reaped_job(
                 if job.followed {
                     return true;
                 }
+                if let Some(taken_at) = job.taken_at {
+                    match the_row_was_done_since(deployments, seal_id, taken_at, true).await {
+                        Ok(true) => return true,
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(?seal_id, error = %e, "reading a reaped stop's row failed; retried next sweep");
+                            return false;
+                        }
+                    }
+                }
                 return tell_reaped_row(
                     deployments,
                     events,
@@ -4336,6 +4372,18 @@ pub async fn settle_reaped_job(
                     if let (false, Some(verb)) = (settled_anything, verb) {
                         if job.followed {
                             return true;
+                        }
+                        if let Some(taken_at) = job.taken_at {
+                            match the_row_was_done_since(deployments, seal_id, taken_at, false)
+                                .await
+                            {
+                                Ok(true) => return true,
+                                Ok(false) => {}
+                                Err(e) => {
+                                    tracing::warn!(?seal_id, error = %e, "reading a reaped job's row failed; retried next sweep");
+                                    return false;
+                                }
+                            }
                         }
                         let words = if verb == "reset" {
                             "the attestor was restarted while it was at it; look at the agent and reset it again"
@@ -10949,6 +10997,7 @@ pub(crate) mod tests {
     fn reaped(kind: &str, seal_id: SealId, cause: ReapCause) -> ReapedJob {
         ReapedJob {
             id: attestor_shared::JobId::new_v4(),
+            taken_at: None,
             kind: Some(kind.into()),
             seal_id: Some(seal_id),
             cause,
@@ -10959,6 +11008,7 @@ pub(crate) mod tests {
     fn reaped_followed(kind: &str, seal_id: SealId) -> ReapedJob {
         ReapedJob {
             followed: true,
+            taken_at: None,
             ..reaped(kind, seal_id, ReapCause::Expired)
         }
     }

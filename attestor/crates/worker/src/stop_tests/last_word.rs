@@ -213,6 +213,7 @@ async fn a_reset_cut_off_after_its_stop_is_told_in_the_row() {
         w.events.as_ref(),
         ReapedJob {
             id: Default::default(),
+            taken_at: None,
             kind: Some("sandbox_recreate".into()),
             seal_id: Some(AGENT),
             cause: ReapCause::Abandoned,
@@ -660,6 +661,7 @@ async fn an_abandoned_start_with_no_open_stage_is_told_in_the_row() {
             w.events.as_ref(),
             ReapedJob {
                 id: Default::default(),
+                taken_at: None,
                 kind: Some("sandbox_start".into()),
                 seal_id: Some(AGENT),
                 cause: ReapCause::Abandoned,
@@ -703,6 +705,7 @@ async fn an_abandoned_start_with_an_open_stage_is_settled_as_today() {
         w.events.as_ref(),
         ReapedJob {
             id: Default::default(),
+            taken_at: None,
             kind: Some("sandbox_start".into()),
             seal_id: Some(AGENT),
             cause: ReapCause::Abandoned,
@@ -1295,6 +1298,7 @@ async fn a_refusal_the_row_cannot_hold_keeps_the_job_open_for_the_reaper() {
         w.events.as_ref(),
         attestor_shared::types::ReapedJob {
             id: Default::default(),
+            taken_at: None,
             kind: Some("sandbox_stop".into()),
             seal_id: Some(AGENT),
             cause: attestor_shared::types::ReapCause::Abandoned,
@@ -1681,4 +1685,88 @@ async fn an_operators_stop_behind_an_owners_reset_stops_the_new_sandbox_once() {
         w.broker.calls()
     );
     assert_eq!(w.running(), Vec::<String>::new(), "nothing runs on");
+}
+
+#[tokio::test]
+async fn a_reaped_start_whose_row_was_written_since_it_was_taken_is_not_told() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    let settled = crate::jobs::settle_reaped_job(
+        w.deployments.as_ref(),
+        w.events.as_ref(),
+        attestor_shared::types::ReapedJob {
+            id: Default::default(),
+            kind: Some("sandbox_start".into()),
+            seal_id: Some(AGENT),
+            cause: attestor_shared::types::ReapCause::Abandoned,
+            taken_at: Some(chrono::Utc::now() - chrono::Duration::minutes(1)),
+            followed: false,
+        },
+    )
+    .await;
+    assert!(settled);
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(
+        row.last_provision_error, None,
+        "the worker died after the start; the row shows it ran"
+    );
+}
+
+#[tokio::test]
+async fn a_reaped_stop_whose_sandbox_stopped_since_it_was_taken_is_not_told() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    {
+        let mut rows = w.deployments.by_seal.lock().unwrap();
+        let row = rows.get_mut(&AGENT).unwrap();
+        row.container_stage = StageStatus::Stopped {
+            at: chrono::Utc::now(),
+            reason: "user_stop".into(),
+        };
+    }
+    let settled = crate::jobs::settle_reaped_job(
+        w.deployments.as_ref(),
+        w.events.as_ref(),
+        attestor_shared::types::ReapedJob {
+            id: Default::default(),
+            kind: Some("sandbox_stop".into()),
+            seal_id: Some(AGENT),
+            cause: attestor_shared::types::ReapCause::Abandoned,
+            taken_at: Some(chrono::Utc::now() - chrono::Duration::minutes(1)),
+            followed: false,
+        },
+    )
+    .await;
+    assert!(settled);
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(
+        row.last_provision_error, None,
+        "the worker died after the stop was carried out"
+    );
+}
+
+#[tokio::test]
+async fn a_reaped_start_whose_call_never_reached_the_row_is_told() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    let settled = crate::jobs::settle_reaped_job(
+        w.deployments.as_ref(),
+        w.events.as_ref(),
+        attestor_shared::types::ReapedJob {
+            id: Default::default(),
+            kind: Some("sandbox_start".into()),
+            seal_id: Some(AGENT),
+            cause: attestor_shared::types::ReapCause::Abandoned,
+            taken_at: Some(chrono::Utc::now() + chrono::Duration::minutes(1)),
+            followed: false,
+        },
+    )
+    .await;
+    assert!(settled);
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(
+        row.last_provision_error.as_deref(),
+        Some("start refused: the attestor was restarted while it was at it; sign it again"),
+        "the worker died before the call; whoever follows the row must not pay twice"
+    );
 }

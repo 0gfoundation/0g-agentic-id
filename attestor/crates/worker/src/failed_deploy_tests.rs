@@ -391,6 +391,7 @@ async fn all_passes(w: &World, now: DateTime<Utc>) {
 fn abandoned(kind: &str) -> ReapedJob {
     ReapedJob {
         id: JobId::new_v4(),
+        taken_at: None,
         kind: Some(kind.into()),
         seal_id: Some(seal()),
         cause: ReapCause::Abandoned,
