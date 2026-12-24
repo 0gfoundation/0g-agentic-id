@@ -116,10 +116,8 @@ where
         match read().await {
             Ok(value) => return Ok(value),
             Err(error) => {
-                if let Some(transport) = error.downcast_ref::<alloy::transports::TransportError>() {
-                    if attestor_shared::chain::is_execution_revert(transport) {
-                        return Err(error);
-                    }
+                if attestor_shared::chain::is_execution_revert_answer(&error) {
+                    return Err(error);
                 }
                 tracing::warn!(%error, "a chain read got no answer; it is made again");
             }
@@ -3976,6 +3974,13 @@ where
             }
         }
     });
+    struct EndsWithTheJob(tokio::task::JoinHandle<()>);
+    impl Drop for EndsWithTheJob {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _ends_with_the_job = EndsWithTheJob(heartbeat);
     let out = tokio::select! {
         res = job => Some(res),
         Ok(()) = lost_rx => {
@@ -3983,7 +3988,6 @@ where
             None
         }
     };
-    heartbeat.abort();
     out
 }
 

@@ -395,6 +395,20 @@ impl<V: Clone> AnswerCache<V> {
 /// or an error whose message says "execution reverted" (nodes that use
 /// another code for it). Any other error object the node returns — a missing
 /// header, an internal error, a rate limit — says nothing about the contract.
+/// Whether an error of a chain read is the node's answer that the call
+/// reverted, in either shape the reads come back in: a bare transport error,
+/// or the same wrapped in `alloy::contract::Error`, which the Solidity call
+/// builders use and which does not keep the inner error in the chain.
+pub fn is_execution_revert_answer(error: &anyhow::Error) -> bool {
+    if let Some(transport) = error.downcast_ref::<alloy::transports::TransportError>() {
+        return is_execution_revert(transport);
+    }
+    match error.downcast_ref::<alloy::contract::Error>() {
+        Some(alloy::contract::Error::TransportError(transport)) => is_execution_revert(transport),
+        _ => false,
+    }
+}
+
 pub fn is_execution_revert(e: &alloy::transports::TransportError) -> bool {
     e.as_error_resp().is_some_and(|resp| {
         resp.code == 3

@@ -580,12 +580,14 @@ impl ChainClient for MockChain {
     async fn owner_of(&self, _agent_id: AgentId) -> anyhow::Result<Address> {
         self.owner_of_calls.fetch_add(1, Ordering::SeqCst);
         if self.owner_of_reverts.load(Ordering::SeqCst) {
-            return Err(alloy::transports::TransportError::ErrorResp(
-                alloy::rpc::json_rpc::ErrorPayload::<Box<serde_json::value::RawValue>> {
-                    code: 3,
-                    message: "execution reverted".into(),
-                    data: None,
-                },
+            return Err(alloy::contract::Error::TransportError(
+                alloy::transports::TransportError::ErrorResp(
+                    alloy::rpc::json_rpc::ErrorPayload::<Box<serde_json::value::RawValue>> {
+                        code: 3,
+                        message: "execution reverted".into(),
+                        data: None,
+                    },
+                ),
             )
             .into());
         }
