@@ -57,7 +57,7 @@ test('the relay of a grant waits 25 s for the attestor', () => {
   assert.equal(GRANT_STATUS_ATTEMPTS, 3);
 });
 
-test('the broker\'s answer after 12 s is taken: the allow holds', async () => {
+test('the broker answer after 12 s is taken: the allow holds', async () => {
   const real = globalThis.fetch;
   globalThis.fetch = async (input, init = {}) => {
     const u = String(input);

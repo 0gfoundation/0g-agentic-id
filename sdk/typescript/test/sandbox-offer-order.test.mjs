@@ -170,7 +170,7 @@ test('reset: a named limit overrides the offer on the account way', async () => 
   });
 });
 
-test('start without a sandbox is a create and carries the limit from the client\'s own payFrom', async () => {
+test('start without a sandbox is a create and carries the limit of the client payFrom', async () => {
   await withAttestor({ config: { sandbox_broker: BROKER }, ctxPayFrom: '0g-account' }, async ({ ctx, signed, log }) => {
     const c = new AttestorClient(ctx);
     await c.lifecycle('start', { sealId: SEAL, resolveSandbox: true });

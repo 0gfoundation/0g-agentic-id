@@ -284,17 +284,21 @@ async function relayGrant(attestorUrl: string, envelope: SandboxEnvelope, body: 
   retryDelayMs?: number;
 }): Promise<void> {
   const base = attestorUrl.replace(/\/$/, '');
+  const relayAbort = new AbortController();
+  const relayTimer = setTimeout(() => relayAbort.abort(), GRANT_RELAY_TIMEOUT_MS);
   let res: Response;
   try {
     res = await fetch(`${base}/sandbox-grant`, {
       method: opts.revoke ? 'DELETE' : 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(opts.revoke ? { sandbox_envelope: envelope } : { sandbox_envelope: envelope, body }),
-      signal: AbortSignal.timeout(GRANT_RELAY_TIMEOUT_MS),
+      signal: relayAbort.signal,
     });
   } catch (e) {
     if (opts.payFrom !== '0g-account' || !opts.owner) throw e;
     return grantChangeHolds(base, { owner: opts.owner, revoke: opts.revoke, actions: opts.actions, validUntil: opts.validUntil, retryDelayMs: opts.retryDelayMs });
+  } finally {
+    clearTimeout(relayTimer);
   }
   const text = await res.text().catch(() => '');
   if (!res.ok) {

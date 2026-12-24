@@ -118,7 +118,7 @@ test('a placement carries both prices, null when the row has none', async () => 
   } finally { await new Promise((r) => server2.close(r)); }
 });
 
-test('the card\'s money line, framed and plain: the price that runs up now', () => {
+test('the card money line, framed and plain: the price that runs up now', () => {
   const card = { gasWei: 500000000000000000n, hourlyMicros: 15000, stoppedHourlyMicros: 600, payer: PAYER };
   assert.equal(
     cardFromCli({ agentId: '636', phase: 'running', card: { ...card }, payFrom: '0g-account' }).money,

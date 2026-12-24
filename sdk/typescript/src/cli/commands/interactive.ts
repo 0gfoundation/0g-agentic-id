@@ -817,7 +817,6 @@ export interface AgentCardData {
   /** The container's last warning report, and when it was made. */
   warning?: string | null;
   warningAt?: string;
-  /** The last start or reset that did nothing, as the row carries it. */
   lastRefused?: import('../../AgenticID').LastRefused | null;
   hourlyMicros?: number | null;
   stoppedHourlyMicros?: number | null;
@@ -3231,7 +3230,6 @@ export interface LifecycleBaseline {
   at?: number;
   state?: string;
   sandboxId?: string;
-  /** The row's `last_provision_error_at` when the request was sent, or null when it had none. */
   refusedAt?: string | null;
 }
 

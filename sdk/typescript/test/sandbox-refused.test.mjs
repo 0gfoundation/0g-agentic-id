@@ -194,7 +194,7 @@ test('waitForRunning: an old refusal does not count; the same words with a new t
   } finally { await h2.close(); }
 });
 
-test('waitForMint: a fresh refusal of a start or reset ends the wait with the attestor\'s sentence', async () => {
+test('waitForMint: a fresh refusal of a start or reset ends the wait with the attestor sentence', async () => {
   const h = await harness({
     stageRows: [
       { storage_stage: { state: 'confirmed', at: at(1) }, mint_stage: { state: 'confirmed', at: at(1) }, container_stage: { state: 'confirmed', at: at(5) } },
@@ -211,7 +211,7 @@ test('waitForMint: a fresh refusal of a start or reset ends the wait with the at
   } finally { await h.close(); }
 });
 
-test('a deploy\'s own failure reads as before, in waitForMint', async () => {
+test('a deploy failure reads as before, in waitForMint', async () => {
   const h = await harness({
     stageRows: [
       {},
@@ -360,7 +360,7 @@ test('pollRunning: a refusal that already sat in the row does not count', async 
   } finally { a.close(); }
 });
 
-test('pollRunning without a request keeps a deploy\'s failure as before', async () => {
+test('pollRunning without a request keeps a deploy failure as before', async () => {
   const a = await pollAttestor([prow('offline', 'sb-1', { state: 'failed', at: at2(0), reason: 'sandbox error' })]);
   try {
     await assert.rejects(quiet(() => pollRunning(a.url, SEAL2, '7', 4000, undefined, pfast(undefined))), /did not start: sandbox error/);
