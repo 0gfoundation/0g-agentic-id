@@ -144,9 +144,13 @@ dev 上通过发布测试计划的那几个：记下它们的 digest，并且只
    agent。容器创建于 0.4 之前的 agent 自第 4 步起都已下线，显示为 `stopped`，只有 reset
    才能恢复：0.4 之前创建的 sandbox 不能 resume（`/start` 带 `start`），会得到 409，因为
    那个运行时无法 provision。preflight 要求时，owner 需重新确认 provider（SDK `ack()`）。
-   请 owner 错开 reset：worker 一次只跑一个 job，签名后约 150 s 内没开始执行的 reset
-   会被丢弃，agent 保持原样。控制台显示 `request expired before it ran — sign it again`；
-   0.2.2 的 CLI 会一直等新容器直到超时，然后提示 agent 没有上线、请重新 reset。
+   请 owner 错开 reset：签名后约 150 s 内没开始执行的 reset 会被丢弃，agent 保持
+   原样，控制台显示 `reset refused: the request ran out before its turn came;
+   sign it again`。本版 attestor 的 worker 在其余作业之外同时取停止（一次八个，
+   同一 agent 的请求仍保持先后），reset 不会再等在别人的作业后面；早于本版的
+   attestor 一次只跑一个 job，那时的 reset 还可能等在别人的 create 之后，显示的是
+   `request expired before it ran — sign it again`。0.2.2 的 CLI 会一直等新容器
+   直到超时，然后提示 agent 没有上线、请重新 reset。
 
    第 4 步 provider 升级时会 archive 所有运行中的 sandbox，所以容器创建于 0.4 之前的
    agent 从那时起都已停止。心跳过期 15 min 后，sweep 发现它的 sandbox 已 archive，把它

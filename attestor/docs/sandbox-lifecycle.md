@@ -51,6 +51,11 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
   - after the stop that ends the limit succeeded and the row was recorded.
 - StartPending has no limit: the provider is working on the start, and the owner can stop it.
 
+## The queue
+- **Stops have a lane of their own.** The worker takes up to eight stops at once beside the one job it runs of every other kind, so a provider slow at someone's create holds up nobody's stop. Eight stops that hang hold up neither a create nor the ninth stop for longer than one of them takes to its limit.
+- **One agent's requests keep their order.** A job is taken only when no older job of the same agent is waiting and still able to run, or running with a sign of life in the last 60 seconds; a running job without one counts as dead and is left to the reaper. A stop that is taken on voids the waiting starts and resets of the same agent (error `superseded by a later stop`): the stop was the last word of the ones before it.
+- **A dropped request does not vanish.** A start, stop or reset that ran out before its turn is written into the agent's row and published as `start|stop|reset refused: the request ran out before its turn came; sign it again`, unless a later request of the same agent already tells — the teardown a sale enqueues is such a later job, so a stop dropped behind a sale says nothing. The reaper runs every 15 seconds, so the words come within the quarter minute. A request that arrived twice is only logged, its first copy tells; so is one signed by somebody who is no longer the agent's owner or operator.
+
 ## The table
 "Stop, then X" means: stop first, and record X only after the stop succeeded. If the stop fails, the row is kept, with a warning, and the path retries on its next pass.
 
@@ -61,6 +66,13 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **Settling an abandoned stage** keeps `provision_timeout_reason`, `start_seen_at` and the refusal, unless it records a failed identity, which ends the boot. It is not a new boot attempt.
 
 | View | Heartbeat sweep (Confirmed, heartbeat stale) | Provision deadline (Submitted, past the deadline) | Owner's stop (any stage) |
+
+The owner's stop column is the deposit way's. Onto the account way, the
+broker takes every stop on (200 and 202 both count), so the stop is sent
+at once, whatever the view is; nobody reads the sandbox's state before
+it, only after a refusal — and when the broker then cannot say the
+state, the stop still counts and the row is Stopped. A 404 still gives
+Failed "the sandbox is gone".
 |---|---|---|---|
 | Running | Probe `/healthz`. If it answers, keep, with a warning. If not: stop, then Stopped "the agent stopped answering". | Stop, then: for a start of an existing sandbox, Stopped `resume_not_started`; for a new deploy, Failed "provision timeout", or "the agent never reported that it runs" once its container has provisioned. | Stop, then Stopped. |
 | StartPending | Keep, with a warning "the provider is restarting it". | Keep Submitted; set the deadline 5 minutes ahead. | Stop, then Stopped. |
@@ -87,7 +99,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **A stopped row whose container reports later** is accepted only through an owner start. A Submitted row accepts a container that reports, as today.
 - **A row whose container cannot report** (no `container_pubkey`, a boot from before tickets) is not judged by the heartbeat sweep. The deadline and the owner's stop apply to it as to any row.
 - **The re-read leaves a short window** between the re-read and the stop call. A heartbeat that lands in it still has its sandbox stopped. The write after the stop then misses, and the next pass sees Down and records Stopped "stopped by the provider".
-- **A reset or retry that replaces the sandbox** reads the provider first. It stops the old sandbox only when the view is Running, StartPending, StartStuck or Unknown. If that stop fails, the reset fails with the reason and keeps the row. For Draining, Down, Missing and Broken it goes on without a stop call.
+- **A reset or retry that replaces the sandbox** reads the provider first. It stops the old sandbox only when the view is Running, StartPending, StartStuck or Unknown. If that stop fails, the reset fails with the reason and keeps the row. For Draining, Down, Missing and Broken it goes on without a stop call. Onto the account way, the reset looks before it stops: the request must still fit and be unspent, be valid for at least 45 more seconds, and a ready provider must be able to host the agent among those the payer named — otherwise nothing is stopped, no new ticket is minted, and the row keeps its stage and sandbox besides the reason (`reset refused: …` in the row's warning), and a start still works. After the stop, when the create certainly made nothing (a broker refusal below 500, 503 `create_failed`, or a request that was not sent), and the old sandbox itself held the agent's boot ticket and is still at its provider, that ticket counts again: the row becomes Stopped `reset refused: <the refusal>` and an owner start brings the old sandbox back to Submitted. When the outcome is not known (504, another 5xx, no answer), everything stays as before: failed, and only a new reset helps.
 
 ## The other paths
 - **A container's `error` report.** sealed sends it when the agent cannot run (bootstrap, harness choice, the supervisor out of retries); a failed data commit is a `warning`, never an `error`. The report starts the sweep's stop: stop, then Stopped "the agent reported an error: <detail>", so a plain start can try again with its data. If the stop fails, the row keeps its stage with the detail as its warning, and the next report or sweep pass tries again.
@@ -192,6 +204,25 @@ An agent's identity is complete when its data is stored and its mint is confirme
   - 结束时限的停止成功且行被记录之后。
 - StartPending 没有时限：provider 正在处理启动，所有者可以停止它。
 
+## 队列
+
+- **停止有自己的一条车道。** worker 在其余每类作业一次一条之外，
+  同时最多取走八个停止，因此 provider 在别人的创建上慢，挡不住任何人
+  的停止。挂起的八个停止既挡不住创建，也挡不住第九个停止超过其中一个
+  到达自身上限所用的时间。
+- **同一 agent 的请求保持先后。** 一个作业只有在同一 agent 没有更早
+  的作业仍在等待且尚可运行、或正带着最近 60 秒内的存活信号运行时才会
+  被取走；运行中却没有存活信号的作业视为已死，交给回收器。被取走的
+  停止会作废同一 agent 等待中的启动与重置（错误 `superseded by a
+  later stop`）：停止是它之前那些请求的最后一句话。
+- **被丢弃的请求不会无声消失。** 轮到之前就已过期的启动、停止或重置
+  会写入该 agent 的行并对外发布 `start|stop|reset refused: the
+  request ran out before its turn came; sign it again`；但同一 agent
+  已有更晚的请求在等、在跑或已完成的除外——出售时排入的拆卸就是这样
+  一个更晚的作业，因此被丢弃在出售之后的停止什么都不说。回收器每
+  15 秒运行一次，这句话一刻钟内就会到。到达两次的请求只留日志，由它的
+  第一份开口；已不再是该 agent 所有者或运营者的签名也一样。
+
 ## 表
 
 "先停止，再 X" 的意思是：先停止，只有停止成功后才记录 X。停止失败时
@@ -214,6 +245,11 @@ An agent's identity is complete when its data is stored and its mint is confirme
 
 | 视图 | 心跳清扫（Confirmed，心跳过期） | 供应截止期（Submitted，超过截止期） | 所有者的停止（任意阶段） |
 |---|---|---|---|
+
+"所有者的停止"一列是押金路径的。在账户路径上，broker 对每个停止都
+接下（200 和 202 都算），所以停止立即发出，无论视图是什么；除拒绝之外
+没人读取沙箱的状态——而拒绝之后 broker 说不清状态时，这个停止仍然算
+数，行记录为 Stopped。404 仍然记录 "the sandbox is gone" 的 Failed。
 | Running | 探测 `/healthz`。有应答则保留，并给出警告。无应答：先停止，再记录 Stopped "the agent stopped answering"。 | 先停止，再：对已有沙箱的启动，记录 Stopped `resume_not_started`；对新部署，记录 Failed "provision timeout"，容器已经 `/provision` 过的则记录 "the agent never reported that it runs"。 | 先停止，再记录 Stopped。 |
 | StartPending | 保留，并给出警告 "the provider is restarting it"。 | 保持 Submitted；截止时间顺延 5 分钟。 | 先停止，再记录 Stopped。 |
 | StartStuck | 30 分钟以内：保留。满 30 分钟：先停止，再记录 Stopped "the provider never finished starting it"。 | 30 分钟以内：保持 Submitted，截止时间顺延 5 分钟。满 30 分钟：按 Running 处理。 | 先停止，再记录 Stopped。 |
@@ -259,7 +295,16 @@ An agent's identity is complete when its data is stored and its mint is confirme
 - **替换沙箱的重置或重试**先读取 provider。只有视图为 Running、
   StartPending、StartStuck 或 Unknown 时才停止旧沙箱。该停止失败时，重置
   以其原因失败并保留该行。对 Draining、Down、Missing 和 Broken，不做停
-  止调用直接继续。
+  止调用直接继续。在账户路径上，重置在停止之前先看：请求仍须完好且未
+  用过、还剩至少 45 秒有效期，且在付款人点名的 provider 里有一个就绪的
+  能托管该 agent——否则什么也不停止，不铸造新票据，该行除了原因
+  （行警告里的 `reset refused: …`）之外保持原阶段与原沙箱，启动仍然有
+  效。停止之后，若创建确实什么都没做成（broker 回了 500 以下的拒绝、
+  503 `create_failed`，或请求根本没发出），而旧沙箱自己持有该 agent 的
+  启动票据、也仍在它的 provider 那里，那张票据重新算数：行变为
+  Stopped `reset refused: <拒绝原因>`，所有者的一次启动把旧沙箱带回
+  Submitted。结果未知时（504、其他 5xx、没有应答），一切照旧：失败，
+  只有一条新重置能解决。
 
 ## 其他路径
 
