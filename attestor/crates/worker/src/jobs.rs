@@ -1080,15 +1080,20 @@ pub(crate) fn owner_words(error: &anyhow::Error) -> String {
 }
 
 /// Whether a reset's create certainly made nothing: the broker answered
-/// below 500 or said so itself with 503 `create_failed`, or the request
-/// never left.
+/// below 500 or refused in its own words with 503, or the request never
+/// left. A 503 without such a word may come from a gateway on the way.
 fn nothing_was_created(error: &anyhow::Error) -> bool {
     use attestor_shared::broker::{BrokerError, NeverLeft};
     if error.downcast_ref::<NeverLeft>().is_some() {
         return true;
     }
     if let Some(broker) = error.downcast_ref::<BrokerError>() {
-        return broker.status < 500 || broker.status == 503 && broker.code == "create_failed";
+        return broker.status < 500
+            || broker.status == 503
+                && matches!(
+                    broker.code.as_str(),
+                    "create_failed" | "account_unavailable" | "registry_unavailable"
+                );
     }
     error
         .downcast_ref::<SandboxError>()
@@ -1099,7 +1104,7 @@ fn nothing_was_created(error: &anyhow::Error) -> bool {
 /// the old boot held its ticket for the row's old sandbox, belongs to the
 /// owner and operator revision of this reset, and the old sandbox is not
 /// gone or broken. `Some(reason)`: given back, the row says so.
-async fn give_back_the_boot(
+pub(crate) async fn give_back_the_boot(
     ctx: &Ctx,
     seal_id: SealId,
     failed_generation: i64,
@@ -1143,7 +1148,6 @@ async fn give_back_the_boot(
 async fn refuse_recreate_without_stopping(
     ctx: &Ctx,
     seal_id: SealId,
-    old_sandbox: &str,
     error: &anyhow::Error,
 ) -> anyhow::Error {
     let _ = tell_refused_by(
@@ -2443,7 +2447,7 @@ async fn handle_sandbox_recreate(
                 anyhow::bail!(reason);
             }
             if let Err(e) = ctx.sandbox.stop_as_app(seal_id, old).await {
-                anyhow::bail!(refuse_recreate_without_stopping(ctx, seal_id, old, &e).await);
+                anyhow::bail!(refuse_recreate_without_stopping(ctx, seal_id, &e).await);
             }
         }
     }
@@ -12529,7 +12533,7 @@ mod sandbox_grant_tests {
             })
             .await
             .unwrap();
-        let error = refuse_recreate_without_stopping(&t.ctx, seal, "sb-old", &refused).await;
+        let error = refuse_recreate_without_stopping(&t.ctx, seal, &refused).await;
         assert!(
             error.to_string().contains(&sentence),
             "the owner reads why: {error}"

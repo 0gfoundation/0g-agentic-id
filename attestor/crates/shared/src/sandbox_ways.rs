@@ -582,29 +582,21 @@ impl SandboxWays {
                 "the signed request is nearly used up; a reset needs it valid for 45 more seconds; sign again"
             )
         );
-        let named = named_providers(&signed.payload)?;
-        let ready = account.way.providers.ready().await?;
-        let providers: Vec<String> = match named {
-            Some(named) => ready
-                .into_iter()
-                .filter(|app| named.contains(app))
-                .collect(),
-            None => ready,
-        };
-        let nobody = |dearer: bool| crate::broker::BrokerError {
+        // Waits for the first provider to answer, so that `offered` below
+        // counts the ready ones only; an error while the list cannot be had.
+        account.way.providers.ready().await?;
+        if self.offered(&signed).await? {
+            return Ok(());
+        }
+        let mut at_any_price = signed;
+        at_any_price.payload["max_hourly_micros"] = i64::MAX.into();
+        anyhow::bail!(crate::broker::BrokerError {
             op: "create",
             status: 409,
             code: "no_provider".into(),
             detail: String::new(),
-            excluded_max_hourly: dearer.into(),
-        };
-        anyhow::ensure!(!providers.is_empty(), nobody(false));
-        if !self.offered(&signed).await? {
-            let mut at_any_price = signed;
-            at_any_price.payload["max_hourly_micros"] = i64::MAX.into();
-            anyhow::bail!(nobody(self.offered(&at_any_price).await?));
-        }
-        Ok(())
+            excluded_max_hourly: self.offered(&at_any_price).await?.into(),
+        })
     }
 
     /// For a route, before it takes on a start or stop whose signature it

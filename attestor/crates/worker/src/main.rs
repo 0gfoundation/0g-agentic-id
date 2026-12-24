@@ -515,7 +515,7 @@ async fn serve_lane<Run, Fut>(
     worker_id: String,
     lane: attestor_shared::Lane,
     permits: usize,
-    mut run: Run,
+    run: Run,
 ) where
     Run: Fn(attestor_shared::JobPayload) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
