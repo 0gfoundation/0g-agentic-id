@@ -122,6 +122,8 @@ impl World {
             payer,
             provider_app_id: PROVIDER_APP.into(),
             preview_urls: Default::default(),
+            hourly_micros: None,
+            stopped_hourly_micros: None,
         };
         self.placements.record(&placement).await.unwrap();
     }

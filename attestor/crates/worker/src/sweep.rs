@@ -846,6 +846,8 @@ mod tests {
                 payer: alloy::primitives::Address::ZERO,
                 provider_app_id: provider_app.into(),
                 preview_urls: Default::default(),
+                hourly_micros: None,
+                stopped_hourly_micros: None,
             })
             .await
             .unwrap();
@@ -2138,6 +2140,8 @@ mod tests {
             payer: alloy::primitives::Address::ZERO,
             provider_app_id: "provider-app".into(),
             preview_urls: urls.unwrap_or_default(),
+            hourly_micros: None,
+            stopped_hourly_micros: None,
         })
         .await
         .unwrap();

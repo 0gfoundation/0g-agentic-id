@@ -264,6 +264,8 @@ impl BrokerApi for HttpBroker {
             },
             provider_app_id,
             preview_urls,
+            hourly_micros: None,
+            stopped_hourly_micros: None,
         })
     }
 
@@ -514,7 +516,9 @@ impl BrokerApi for HttpBroker {
                     url,
                     listed: entry["state"].as_str() == Some("listed"),
                     signer: entry["signer"].as_str().and_then(|s| s.parse().ok()),
-                })
+                
+        snapshots: Vec::new(),
+    })
             })
             .collect())
     }
@@ -1044,18 +1048,21 @@ mod broker_call_tests {
                     url: RECORDED_PROVIDER_URL.into(),
                     listed: true,
                     signer: Some(crate::broker_http::wire::RECORDED_PROVIDER_SIGNER),
+                    snapshots: vec![],
                 },
                 crate::broker::Offer {
                     app_id: "prov-3".into(),
                     url: "https://prov-3.test".into(),
                     listed: false,
                     signer: None,
+                    snapshots: vec![],
                 },
                 crate::broker::Offer {
                     app_id: "prov-4".into(),
                     url: "https://prov-4.test".into(),
                     listed: false,
                     signer: Some(Address::repeat_byte(0x9c)),
+                    snapshots: vec![],
                 },
             ]
         );
@@ -1615,6 +1622,102 @@ mod broker_call_tests {
         assert_eq!(identity.app_id, BROKER_APP);
         assert_eq!(identity.signer, BROKER_SIGNER);
         assert_eq!(identity.base_url, server.url);
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn the_locked_prices_of_a_create_answer_reach_the_placement() {
+        let inner = info_handler(Arc::new(move |_: &Recorded| {
+            let mut body = placed_body();
+            body["hourly_micros"] = serde_json::json!(37800);
+            answer(200, body)
+        }));
+        let (broker, server) = broker_fixture(inner).await;
+        let placed = broker
+            .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(placed.hourly_micros, Some(37800));
+        assert_eq!(placed.stopped_hourly_micros, None, "the answer names none");
+        server.stop();
+
+        let inner = info_handler(Arc::new(|_: &Recorded| {
+            let mut body = placed_body();
+            body["hourly_micros"] = serde_json::json!("10800");
+            body["stopped_hourly_micros"] = serde_json::json!(1.5);
+            answer(200, body)
+        }));
+        let (broker, server) = broker_fixture(inner).await;
+        let placed = broker
+            .create(RECORDED_SEAL, payer(), &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(placed.hourly_micros, None, "a string is not a price");
+        assert_eq!(placed.stopped_hourly_micros, None, "a fraction is not a price");
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn the_list_keeps_each_entries_snapshots_with_their_prices() {
+        let listings = serde_json::json!({
+            "listings": [
+                {
+                    "app_id": "prov-app",
+                    "url": RECORDED_PROVIDER_URL,
+                    "signer": format!("{:#x}", crate::broker_http::wire::RECORDED_PROVIDER_SIGNER),
+                    "state": "listed",
+                    "snapshots": [
+                        {
+                            "name": "agentdna-base",
+                            "image_hash": "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932",
+                            "hourly_micros": 15000,
+                            "stopped_hourly_micros": 600
+                        },
+                        {
+                            "name": "unpriced",
+                            "image_hash": "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c933",
+                            "hourly_micros": "15000"
+                        },
+                        {
+                            "image_hash": "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c934"
+                        }
+                    ]
+                },
+                {
+                    "app_id": "prov-2",
+                    "url": "https://prov-2.test",
+                    "state": "stopped"
+                }
+            ]
+        });
+        let inner = info_handler(Arc::new(move |_: &Recorded| answer(200, listings.clone())));
+        let (broker, server) = broker_fixture(inner).await;
+        let offers = broker.offers().await.unwrap();
+        assert_eq!(offers.len(), 2);
+        assert_eq!(
+            offers[0].snapshots,
+            vec![
+                crate::broker::SnapshotOffer {
+                    name: "agentdna-base".into(),
+                    image_hash: "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c932".into(),
+                    hourly_micros: Some(15000),
+                    stopped_hourly_micros: Some(600),
+                },
+                crate::broker::SnapshotOffer {
+                    name: "unpriced".into(),
+                    image_hash: "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c933".into(),
+                    hourly_micros: None,
+                    stopped_hourly_micros: None,
+                },
+                crate::broker::SnapshotOffer {
+                    name: String::new(),
+                    image_hash: "sha256:b8962527eba2514f05f4b768cdf34953d2595ef515084563f956fa600357c934".into(),
+                    hourly_micros: None,
+                    stopped_hourly_micros: None,
+                },
+            ]
+        );
+        assert!(offers[1].snapshots.is_empty());
         server.stop();
     }
 }

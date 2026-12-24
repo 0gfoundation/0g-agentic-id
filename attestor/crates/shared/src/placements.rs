@@ -33,6 +33,8 @@ impl TryInto<Placement> for PlacementRow {
             payer: self.payer.parse()?,
             provider_app_id: self.provider_app_id,
             preview_urls: serde_json::from_value(self.preview_urls)?,
+            hourly_micros: None,
+            stopped_hourly_micros: None,
         })
     }
 }
@@ -543,6 +545,8 @@ mod tests {
                 8080,
                 format!("https://8080-{sandbox_id}.provider.test"),
             )]),
+            hourly_micros: None,
+            stopped_hourly_micros: None,
         }
     }
 

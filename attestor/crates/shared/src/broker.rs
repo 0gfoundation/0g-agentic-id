@@ -46,6 +46,22 @@ pub struct Placed {
     /// The public address of each public port as the provider names it, for
     /// example `https://8080-<id>.<domain>`, without a path.
     pub preview_urls: BTreeMap<u16, String>,
+    /// The price locked for this sandbox for good, in millionths of a US
+    /// dollar per hour. None when the answer names none or none that can be
+    /// read.
+    pub hourly_micros: Option<i64>,
+    pub stopped_hourly_micros: Option<i64>,
+}
+
+/// One snapshot of a provider's entry in the broker's list. The prices are
+/// None when the entry names none that can be read; such a snapshot stays in
+/// the list, it just does not count as one with a price.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotOffer {
+    pub name: String,
+    pub image_hash: String,
+    pub hourly_micros: Option<i64>,
+    pub stopped_hourly_micros: Option<i64>,
 }
 
 /// An entry of the broker's public list, reduced to what this attestor reads.
@@ -60,6 +76,7 @@ pub struct Offer {
     /// which app to look up for a signer: [`ProviderDirectory`] resolves that
     /// app itself.
     pub signer: Option<Address>,
+    pub snapshots: Vec<SnapshotOffer>,
 }
 
 /// An open order this attestor placed for a payer.
@@ -93,6 +110,9 @@ pub struct BrokerError {
     pub code: String,
     /// What the answer adds to its code: its `reason`, `action` or `field`.
     pub detail: String,
+    /// Of a `no_provider`: how many providers its rules left out because the
+    /// price they ask is higher than the one the payer signed.
+    pub excluded_max_hourly: u64,
 }
 
 impl BrokerError {
@@ -103,6 +123,7 @@ impl BrokerError {
                 .as_str()
                 .map(|s| s.chars().take(200).collect::<String>())
         };
+        let excluded_max_hourly = 0;
         Self {
             op,
             status,
@@ -111,12 +132,21 @@ impl BrokerError {
                 .into_iter()
                 .find_map(text)
                 .unwrap_or_default(),
+            excluded_max_hourly,
         }
+    }
+
+    /// True when nothing more can come of this order at this price.
+    pub fn price_has_risen(&self) -> bool {
+        self.code == "no_provider" && self.excluded_max_hourly > 0
     }
 
     /// True when the same order can go through later: by itself, or once the
     /// owner has put money in, raised a limit or allowed this attestor again.
     pub fn is_transient(&self) -> bool {
+        if self.price_has_risen() {
+            return false;
+        }
         match self.code.as_str() {
             "bad_request" | "provider_code_not_approved" => false,
             "verdict"
@@ -152,7 +182,13 @@ impl BrokerError {
             "payer_moved" => "the wallet that pays for this sandbox belongs to another 0G account now; reset the agent to run it on that one".into(),
             "unknown_key" => "this wallet is not a key of a 0G account; add it to the account, then bring the agent back online".into(),
             "key_not_usable" | "key_unusable" => "this wallet may not use sandboxes in its 0G account: the key has expired, is suspended or lacks the product".into(),
-            "no_provider" => "no sandbox provider offers what this agent needs at the moment; try again later".into(),
+            "no_provider" => {
+                if self.price_has_risen() {
+                    "the price has risen above the highest you signed for; look at it again and sign".into()
+                } else {
+                    "no sandbox provider offers what this agent needs at the moment; try again later".into()
+                }
+            }
             "image_mismatch" | "size_mismatch" | "rate_mismatch" => "the sandbox provider changed its offer while the sandbox was created; try again".into(),
             "create_unanswered" => "the sandbox provider did not answer in time; a sandbox that still comes up is deleted; try again in a few minutes".into(),
             "provider_code_not_approved" => "the provider of this sandbox runs a version that is not approved, so the sandbox cannot be started there; reset the agent to move it to another provider".into(),
@@ -281,6 +317,12 @@ pub trait ProviderDirectory: Send + Sync {
     /// Checks the listed providers ahead, so that [`Self::ready`] has nobody
     /// to wait for. The worker asks for it at its start and once a minute.
     async fn check_listed(&self);
+
+    /// The listed offers of the list this attestor holds (at most ten seconds
+    /// old), reduced to the apps that are known to be ready. It asks no
+    /// provider and never waits for one; while no listed provider has been
+    /// checked at all, all listed ones count.
+    async fn offers_now(&self) -> anyhow::Result<Vec<Offer>>;
 }
 
 /// The 0G account way of a deployment, shared by api and worker.
@@ -302,6 +344,10 @@ pub struct Placement {
     pub payer: Address,
     pub provider_app_id: String,
     pub preview_urls: BTreeMap<u16, String>,
+    /// The price locked for this sandbox for good, in millionths of a US
+    /// dollar per hour. A row written before this was known is null, never 0.
+    pub hourly_micros: Option<i64>,
+    pub stopped_hourly_micros: Option<i64>,
 }
 
 #[async_trait]
@@ -487,6 +533,8 @@ mod tests {
             payer: Address::repeat_byte(1),
             provider_app_id: "provider-app".into(),
             preview_urls: BTreeMap::from([(8080, "https://8080-sb-1.provider.test".into())]),
+            hourly_micros: Some(10800),
+            stopped_hourly_micros: Some(200),
         };
         repo.record(&placement).await.unwrap();
         repo.record(&placement).await.unwrap();
@@ -500,6 +548,11 @@ mod tests {
             ..placement.clone()
         };
         assert!(repo.record(&nameless).await.is_err());
+        let repriced = Placement {
+            hourly_micros: Some(40000),
+            ..placement.clone()
+        };
+        assert!(repo.record(&repriced).await.is_err());
         assert_eq!(repo.get("sb-1").await.unwrap(), Some(placement.clone()));
         assert_eq!(repo.get("sb-2").await.unwrap(), None);
         let many = repo
@@ -507,5 +560,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(many, HashMap::from([("sb-1".to_string(), placement)]));
+    }
+
+    #[tokio::test]
+    async fn a_row_written_before_the_price_was_kept_reads_back_never_0() {
+        let repo = in_memory_placements();
+        let written_before = Placement {
+            sandbox_id: "sb-1".into(),
+            broker_app_id: "broker-app".into(),
+            seal_id: SealId::from([7; 32]),
+            payer: Address::repeat_byte(1),
+            provider_app_id: "provider-app".into(),
+            preview_urls: BTreeMap::new(),
+            hourly_micros: None,
+            stopped_hourly_micros: None,
+        };
+        repo.record(&written_before).await.unwrap();
+        let read_again = repo.get("sb-1").await.unwrap().unwrap();
+        assert_eq!(read_again, written_before);
+        repo.record(&read_again).await.unwrap();
+        assert_eq!(
+            repo.get("sb-1").await.unwrap(),
+            Some(written_before),
+            "its row does not change: never a 0 where it was null"
+        );
+    }
+
+    #[test]
+    fn a_no_provider_that_left_providers_out_over_the_signed_price_is_not_transient() {
+        let risen = refused(
+            409,
+            r#"{"error":"no_provider","excluded":{"not_listed":0,"sealed":0,"sealed_only":0,"regions":0,"providers":1,"max_rate":0,"snapshot":0,"max_hourly":2}}"#,
+        );
+        assert_eq!(risen.excluded_max_hourly, 2);
+        assert!(risen.price_has_risen());
+        assert!(!risen.is_transient());
+        assert_eq!(
+            risen.sentence(),
+            "the price has risen above the highest you signed for; look at it again and sign"
+        );
+        let not_the_price = refused(
+            409,
+            r#"{"error":"no_provider","excluded":{"max_hourly":0,"snapshot":1}}"#,
+        );
+        assert!(!not_the_price.price_has_risen());
+        assert!(not_the_price.is_transient());
+        assert_eq!(
+            not_the_price.sentence(),
+            "no sandbox provider offers what this agent needs at the moment; try again later"
+        );
     }
 }

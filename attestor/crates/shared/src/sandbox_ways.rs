@@ -446,6 +446,14 @@ impl SandboxWays {
         Ok(way)
     }
 
+    /// Whether a create as this payer signed it would find a provider: one of
+    /// the offers the directory holds now carries the image for no more than
+    /// the signed price, among the providers the payer named. A price or a
+    /// list that is not known counts as yes: the broker decides.
+    pub async fn offered(&self, _signed: &CanonicalSignedMessage) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// For whoever gives something up for a create before sending it: whether
     /// the request can still buy anything. It was checked when it was taken
     /// on, but may have run out or been used since.
@@ -713,24 +721,24 @@ mod tests {
     struct World {
         ways: SandboxWays,
         broker: Arc<MockBroker>,
+        providers: Arc<MockProviders>,
         placements: Arc<InMemoryPlacementRepo>,
         crypto: crate::crypto::RealCrypto,
     }
 
     fn world_with(deposit: Option<anyhow::Result<Address, String>>) -> World {
         let broker = MockBroker::new();
+        let providers = MockProviders::new();
         let placements = Arc::new(InMemoryPlacementRepo::default());
         World {
             ways: SandboxWays::new(
                 Arc::new(Deposit(deposit)),
-                Some((
-                    BROKER_APP.into(),
-                    account_way(broker.clone(), MockProviders::new()),
-                )),
+                Some((BROKER_APP.into(), account_way(broker.clone(), providers.clone()))),
                 placements.clone(),
                 InMemorySpentEnvelopes::new(),
             ),
             broker,
+            providers,
             placements,
             crypto: crate::crypto::RealCrypto::new_for_test([0; 32]),
         }
@@ -748,6 +756,8 @@ mod tests {
             payer: signed_request(&payer, json!({})).wallet_address,
             provider_app_id: "provider-app".into(),
             preview_urls: Default::default(),
+            hourly_micros: None,
+            stopped_hourly_micros: None,
         }
     }
 
@@ -762,7 +772,7 @@ mod tests {
             "action": action,
             "expires_at": chrono::Utc::now().timestamp() + 180,
             "nonce": "n-1",
-            "payload": {"snapshot": "s"},
+            "payload": {"snapshot": "s", "max_hourly_micros": 20000},
             "provider": format!("{BROKER_SIGNER:#x}"),
             "resource_id": id,
         });
@@ -786,6 +796,216 @@ mod tests {
             .downcast_ref::<Refused>()
             .unwrap_or_else(|| panic!("not a refusal: {error}"))
             .clone()
+    }
+
+
+    fn priced_offer(app_id: &str, name: &str, image: &str, hourly: Option<i64>) -> crate::broker::Offer {
+        crate::broker::Offer {
+            app_id: app_id.into(),
+            url: format!("https://{app_id}.test"),
+            listed: true,
+            signer: None,
+            snapshots: vec![crate::broker::SnapshotOffer {
+                name: name.into(),
+                image_hash: image.into(),
+                hourly_micros: hourly,
+                stopped_hourly_micros: Some(200),
+            }],
+        }
+    }
+
+    fn create_payload(payload: serde_json::Value) -> SandboxEnvelope {
+        signed_request(
+            &OWNER,
+            json!({
+                "action": "create",
+                "expires_at": chrono::Utc::now().timestamp() + 180,
+                "nonce": "n-price",
+                "payload": payload,
+                "provider": format!("{BROKER_SIGNER:#x}"),
+                "resource_id": "",
+            }),
+        )
+    }
+
+    const PRICE_UNNAMED: &str =
+        "the signed request names no highest price per hour (max_hourly_micros); look at the price and sign again";
+
+
+    #[tokio::test]
+    async fn a_create_without_a_highest_price_the_payer_signed_is_refused() {
+        let w = world();
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({"snapshot": "s"}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": 0}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": -1}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": 1.5}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": "100"}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": 9007199254740992u64}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": true}),
+        ] {
+            let envelope = create_payload(bad.clone());
+            let got = w
+                .ways
+                .check_create(&envelope, &read(&envelope))
+                .await
+                .unwrap_err();
+            let got = got.downcast_ref::<Refused>().expect("Refused").clone();
+            assert_eq!(got, Refused::Request(PRICE_UNNAMED), "{bad}: {got:?}");
+            assert!(w.broker.calls().is_empty(), "{bad}: nothing was sent");
+        }
+        for good in [
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": 1}),
+            serde_json::json!({"snapshot": "s", "max_hourly_micros": 9007199254740991i64}),
+        ] {
+            let envelope = create_payload(good.clone());
+            assert_eq!(
+                w.ways
+                    .check_create(&envelope, &read(&envelope))
+                    .await
+                    .unwrap(),
+                Way::Account,
+                "{good}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_signed_highest_price_reaches_the_broker_as_signed() {
+        let w = world();
+        let envelope = create_payload(json!({"snapshot": "s", "max_hourly_micros": 20000}));
+        w.ways
+            .create(SealId::repeat_byte(2), &envelope, Some("ticket"))
+            .await
+            .unwrap();
+        match w.broker.calls().first() {
+            Some(crate::broker_mocks::BrokerCall::Create { body, .. }) => {
+                assert_eq!(body["max_hourly_micros"], json!(20000));
+            }
+            other => panic!("no create was sent: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_that_names_prices_keeps_them_in_the_placement() {
+        let w = world();
+        *w.broker.hourly_micros.lock().unwrap() = Some(10800);
+        *w.broker.stopped_hourly_micros.lock().unwrap() = Some(200);
+        let envelope = create_payload(json!({"snapshot": "s", "max_hourly_micros": 20000}));
+        let made = w
+            .ways
+            .create(SealId::repeat_byte(2), &envelope, Some("ticket"))
+            .await
+            .unwrap();
+        let placement = w.placements.get(&made.id).await.unwrap().unwrap();
+        assert_eq!(placement.hourly_micros, Some(10800));
+        assert_eq!(placement.stopped_hourly_micros, Some(200));
+
+        let w = world();
+        let envelope = create_payload(json!({"snapshot": "s", "max_hourly_micros": 20000}));
+        let made = w
+            .ways
+            .create(SealId::repeat_byte(2), &envelope, Some("ticket"))
+            .await
+            .unwrap();
+        let placement = w.placements.get(&made.id).await.unwrap().unwrap();
+        assert_eq!(placement.hourly_micros, None);
+        assert_eq!(placement.stopped_hourly_micros, None);
+    }
+
+    fn world_with_hashes(map: std::collections::BTreeMap<String, String>) -> World {
+        let broker = MockBroker::new();
+        let providers = MockProviders::new();
+        let placements = Arc::new(InMemoryPlacementRepo::default());
+        World {
+            ways: SandboxWays::new(
+                Arc::new(Deposit(Some(Ok(DEPOSIT)))),
+                Some((BROKER_APP.into(), account_way(broker.clone(), providers.clone()))),
+                placements.clone(),
+                InMemorySpentEnvelopes::new(),
+            )
+            .with_image_hashes(map),
+            broker,
+            providers,
+            placements,
+            crypto: crate::crypto::RealCrypto::new_for_test([0; 32]),
+        }
+    }
+
+    #[tokio::test]
+    async fn offered_says_whether_somebody_takes_the_image_at_the_signed_price() {
+        let w = world();
+        *w.providers.offers.lock().unwrap() = vec![
+            priced_offer("provider-app", "s", "sha256:b160", Some(15000)),
+            priced_offer("other-app", "s", "sha256:b160", Some(90000)),
+        ];
+        let signed = read(&create_payload(json!({
+            "snapshot": "s", "max_hourly_micros": 20000
+        })));
+        assert!(w.ways.offered(&signed).await.unwrap(), "one takes it at 15000");
+
+        let w = world();
+        *w.providers.offers.lock().unwrap() = vec![
+            priced_offer("provider-app", "s", "sha256:b160", Some(15000)),
+            priced_offer("other-app", "s", "sha256:b160", Some(90000)),
+        ];
+        let signed = read(&create_payload(json!({
+            "snapshot": "s", "max_hourly_micros": 10000
+        })));
+        assert!(!w.ways.offered(&signed).await.unwrap(), "both ask more");
+
+        let w = world();
+        *w.providers.offers.lock().unwrap() =
+            vec![priced_offer("provider-app", "s", "sha256:b160", None)];
+        assert!(
+            w.ways.offered(&signed).await.unwrap(),
+            "a price that is not known counts as yes: the broker decides"
+        );
+
+        let w = world();
+        *w.providers.offers.lock().unwrap() = vec![priced_offer("provider-app", "s", "sha256:b160", Some(15000))];
+        w.providers
+            .down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            w.ways.offered(&signed).await.unwrap(),
+            "a list that is not known counts as yes"
+        );
+
+        let w = world();
+        *w.providers.offers.lock().unwrap() =
+            vec![priced_offer("provider-app", "s", "sha256:b160", Some(15000))];
+        let signed = read(&create_payload(json!({
+            "snapshot": "s", "max_hourly_micros": 20000, "providers": ["another-app"]
+        })));
+        assert!(!w.ways.offered(&signed).await.unwrap(), "the payer named another one");
+
+        let w = world();
+        *w.providers.offers.lock().unwrap() =
+            vec![priced_offer("provider-app", "s", "sha256:b160", Some(15000))];
+        let signed = read(&create_payload(json!({
+            "snapshot": "s", "max_hourly_micros": 20000, "providers": ["other-app", "provider-app"]
+        })));
+        assert!(w.ways.offered(&signed).await.unwrap());
+
+        let w = world_with_hashes(std::collections::BTreeMap::from([(
+            "s".to_string(),
+            "sha256:b160".to_string(),
+        )]));
+        *w.providers.offers.lock().unwrap() = vec![priced_offer(
+            "provider-app",
+            "renamed-snapshot",
+            "sha256:b160",
+            Some(15000),
+        )];
+        let signed = read(&create_payload(json!({
+            "snapshot": "s", "max_hourly_micros": 20000
+        })));
+        assert!(
+            w.ways.offered(&signed).await.unwrap(),
+            "the image is the one a create asks for"
+        );
     }
 
     #[tokio::test]
@@ -1449,6 +1669,7 @@ impl SandboxClient for SandboxWays {
                 status: 409,
                 code: "no_provider".into(),
                 detail: String::new(),
+                excluded_max_hourly: 0,
             }
             .into());
         }
@@ -1518,6 +1739,8 @@ impl SandboxClient for SandboxWays {
             payer: envelope.wallet_address,
             provider_app_id: placed.provider_app_id.clone(),
             preview_urls: public_addresses(placed.preview_urls),
+            hourly_micros: None,
+            stopped_hourly_micros: None,
         };
         if let Err(error) = self.placements.record(&placement).await {
             if let Err(delete) = account.way.broker.delete(&placed.sandbox.id).await {

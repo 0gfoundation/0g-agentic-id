@@ -29,6 +29,8 @@ fn placement(sandbox_id: &str, p: Address) -> Placement {
         payer: p,
         provider_app_id: "provider-app".into(),
         preview_urls: BTreeMap::from([(8080, format!("https://8080-{sandbox_id}.provider.test"))]),
+        hourly_micros: None,
+        stopped_hourly_micros: None,
     }
 }
 

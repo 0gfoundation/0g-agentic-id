@@ -186,6 +186,7 @@ pub(crate) mod tests {
                 url: RECORDED_PROVIDER_URL.into(),
                 listed: true,
                 signer: Some(RECORDED_PROVIDER_SIGNER),
+                snapshots: Vec::new(),
             }]
         );
         server.stop();
