@@ -127,10 +127,19 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let message = if self.status.is_server_error() {
+            let cleaned = attestor_shared::without_addresses(&self.message);
+            if cleaned != self.message {
+                tracing::warn!(status = %self.status, message = %self.message, "an answer carried an address");
+            }
+            cleaned
+        } else {
+            self.message
+        };
         let mut body = json!({
             "error": {
                 "code": self.code,
-                "message": self.message,
+                "message": message,
             }
         });
         if let (Some(serde_json::Value::Object(extra)), Some(obj)) =
