@@ -657,3 +657,72 @@ async fn a_reverted_owner_read_is_an_answer_not_repeated() {
     assert_eq!(chain.owner_of_calls(), 1);
     assert!(w.calls().is_empty());
 }
+
+#[tokio::test]
+async fn an_abandoned_start_with_no_open_stage_is_told_in_the_row() {
+    for followed in [false, true] {
+        let w = stop_world();
+        w.agent_runs_on("sb-old").await;
+        let settled = crate::jobs::settle_reaped_job(
+            w.deployments.as_ref(),
+            w.events.as_ref(),
+            ReapedJob {
+                id: Default::default(),
+                kind: Some("sandbox_start".into()),
+                seal_id: Some(AGENT),
+                cause: ReapCause::Abandoned,
+                followed,
+            },
+        )
+        .await;
+        let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+        if followed {
+            assert!(settled);
+            assert_eq!(
+                row.last_provision_error, None,
+                "a later request of the agent tells"
+            );
+        } else {
+            assert_eq!(
+                row.last_provision_error.as_deref(),
+                Some("start refused: the attestor was restarted while it was at it; sign it again"),
+                "the row has to say that the start did not happen"
+            );
+            assert!(w.told().iter().any(|words| words.contains("restarted")));
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_abandoned_start_with_an_open_stage_is_settled_as_today() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    {
+        let mut rows = w.deployments.by_seal.lock().unwrap();
+        let row = rows.get_mut(&AGENT).unwrap();
+        row.container_stage = StageStatus::Submitted {
+            tx_hash: None,
+            at: chrono::Utc::now(),
+        };
+        row.provision_deadline = None;
+    }
+    let settled = crate::jobs::settle_reaped_job(
+        w.deployments.as_ref(),
+        w.events.as_ref(),
+        ReapedJob {
+            id: Default::default(),
+            kind: Some("sandbox_start".into()),
+            seal_id: Some(AGENT),
+            cause: ReapCause::Abandoned,
+            followed: false,
+        },
+    )
+    .await;
+    assert!(settled);
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(
+        row.last_provision_error, None,
+        "an open stage is settled as today, not told"
+    );
+    assert!(row.provision_deadline.is_some());
+}

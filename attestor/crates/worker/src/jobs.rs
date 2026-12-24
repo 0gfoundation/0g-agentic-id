@@ -4101,7 +4101,38 @@ pub async fn settle_reaped_job(
             let reason = "interrupted: the worker stopped before the job finished — retry";
             match settle_open_stages(deployments, events, seal_id, completes, reason.into()).await {
                 Ok(settled) => {
-                    tracing::info!(?seal_id, ?settled, "abandoned job's stages settled")
+                    tracing::info!(?seal_id, ?settled, "abandoned job's stages settled");
+                    let settled_anything = settled.storage_failed
+                        || settled.mint_failed
+                        || settled.container_deadline_set;
+                    if !settled_anything && matches!(verb, Some("start") | Some("reset")) {
+                        if job.followed {
+                            return true;
+                        }
+                        let told = match verb {
+                            Some("start") => {
+                                tell_reaped_row(
+                                    deployments,
+                                    events,
+                                    seal_id,
+                                    "start",
+                                    "the attestor was restarted while it was at it; sign it again",
+                                )
+                                .await
+                            }
+                            _ => {
+                                tell_reaped_row(
+                                    deployments,
+                                    events,
+                                    seal_id,
+                                    "reset",
+                                    "the attestor was restarted while it was at it; look at the agent and reset it again",
+                                )
+                                .await
+                            }
+                        };
+                        return told;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(?seal_id, error = %e, "settling an abandoned job's stages failed; retried next sweep");
@@ -10885,7 +10916,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_abandoned_stop_tells_and_other_lifecycle_kinds_settle_as_before() {
-        for (kind, tells) in [("sandbox_stop", true), ("sandbox_start", false), ("sandbox_recreate", false)] {
+        for (kind, tells) in [("sandbox_stop", true), ("sandbox_start", true), ("sandbox_recreate", false)] {
             let repo = InMemoryDeploymentRepo::new();
             let events = InMemoryEventBus::new();
             let seal = B256::repeat_byte(0x43);
@@ -10905,14 +10936,15 @@ pub(crate) mod tests {
             );
             let d = repo.get(seal).await.unwrap().unwrap();
             if tells {
-                assert_eq!(
-                    d.last_provision_error.as_deref(),
-                    Some("stop refused: the attestor was restarted while it was at it; sign it again")
-                );
+                let words = match kind {
+                    "sandbox_start" => "start refused: the attestor was restarted while it was at it; sign it again",
+                    _ => "stop refused: the attestor was restarted while it was at it; sign it again",
+                };
+                assert_eq!(d.last_provision_error.as_deref(), Some(words));
             } else {
                 assert_eq!(
                     d.last_provision_error, None,
-                    "starts and resets keep what settle_open_stages does: {kind}"
+                    "a reset with an open stage settles it as before: {kind}"
                 );
             }
         }
