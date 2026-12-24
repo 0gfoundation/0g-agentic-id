@@ -245,7 +245,10 @@ async fn a_reset_refused_right_before_its_stop_is_told_in_the_row() {
             }
             Ok(())
         }));
-    assert!(w.reset(&w.reset_envelope(180, "second-look")).await.is_err());
+    assert!(w
+        .reset(&w.reset_envelope(180, "second-look"))
+        .await
+        .is_err());
     assert!(!w.stopped_the_old_sandbox());
     let row = w.deployments.get(AGENT).await.unwrap().unwrap();
     assert!(
@@ -269,7 +272,10 @@ async fn a_refused_reset_gives_the_boot_back_to_whoever_started_it() {
             boot.operator_version = Some(1);
         }
         w.broker.refuse("create", 409, "rate_mismatch", "");
-        assert!(w.reset(&w.reset_envelope(180, "owner-reset")).await.is_err());
+        assert!(w
+            .reset(&w.reset_envelope(180, "owner-reset"))
+            .await
+            .is_err());
         let row = w.deployments.get(AGENT).await.unwrap().unwrap();
         stages.push((started_by_operator, row.container_stage.state_tag()));
     }
@@ -584,11 +590,7 @@ async fn a_chain_read_that_fails_once_costs_one_read_more() {
 
 #[tokio::test(start_paused = true)]
 async fn a_chain_that_stays_silent_is_refused_told_and_sends_nothing() {
-    for (verb, job) in [
-        ("start", "start"),
-        ("stop", "stop"),
-        ("reset", "reset"),
-    ] {
+    for (verb, job) in [("start", "start"), ("stop", "stop"), ("reset", "reset")] {
         let mut w = stop_world();
         w.agent_runs_on("sb-old").await;
         w.boot_holds("sb-old").await;
@@ -627,12 +629,7 @@ async fn a_chain_that_stays_silent_is_refused_told_and_sends_nothing() {
         let row = w.deployments.get(AGENT).await.unwrap().unwrap();
         assert_eq!(
             row.last_provision_error.as_deref(),
-            Some(
-                format!(
-                    "{verb} refused: the chain did not answer; sign it again"
-                )
-                .as_str()
-            ),
+            Some(format!("{verb} refused: the chain did not answer; sign it again").as_str()),
             "{verb}: the row says why"
         );
     }
@@ -720,4 +717,241 @@ async fn an_abandoned_start_with_an_open_stage_is_settled_as_today() {
         "an open stage is settled as today, not told"
     );
     assert!(row.provision_deadline.is_some());
+}
+
+#[tokio::test]
+async fn an_operators_stop_of_a_reset_deposit_sandbox_is_told_as_refused() {
+    use attestor_shared::auth::operator::OperatorGrant;
+    let mut w = stop_world();
+    w.deposit_agent_runs_on("sb-new").await;
+    w.boot_holds("sb-new").await;
+    let owner = attestor_shared::mocks::signed_request(
+        &[0x11; 32],
+        serde_json::json!({"action": "stop", "resource_id": "sb-new"}),
+    )
+    .wallet_address;
+    let operator = attestor_shared::mocks::signed_request(
+        &[0x22; 32],
+        serde_json::json!({"action": "stop", "resource_id": "sb-new"}),
+    )
+    .wallet_address;
+    w.deployments
+        .by_seal
+        .lock()
+        .unwrap()
+        .get_mut(&AGENT)
+        .unwrap()
+        .owner = owner;
+    let chain = Arc::new(attestor_shared::mocks::MockChain::new());
+    chain.set_owner_of(owner);
+    w.ctx.chain = chain.clone();
+    let checkpoint = chain.operator_checkpoint().await.ok();
+    let proof = sign_raw(
+        [0x11; 32],
+        serde_json::json!({
+            "domain": "AgenticID.Operator.v1", "chain_id": w.ctx.cfg.chain_id,
+            "contract": w.ctx.cfg.agentic_id_addr, "seal_id": AGENT,
+            "owner": owner, "base_version": 0, "operator": operator,
+            "allow_recreate": false, "expires_at": chrono::Utc::now().timestamp() + 3600,
+            "issued_at": chrono::Utc::now().timestamp(),
+            "checkpoint": checkpoint,
+        }),
+    );
+    let mut grant = OperatorGrant {
+        version: 1,
+        owner,
+        signed_message_b64: proof.signed_message_b64.clone(),
+        signature: proof.wallet_signature,
+        checkpoint_acceptance: None,
+    };
+    grant.checkpoint_acceptance =
+        Some(attestor_shared::auth::operator::checkpoint_acceptance_digest(&grant).unwrap());
+    w.deployments
+        .compare_and_swap_operator(AGENT, 0, grant)
+        .await
+        .unwrap()
+        .unwrap();
+    let envelope = attestor_shared::mocks::signed_request(
+        &[0x22; 32],
+        serde_json::json!({
+            "action": "stop",
+            "agentic_id": {"chain_id": w.ctx.cfg.chain_id,
+                "contract": w.ctx.cfg.agentic_id_addr, "seal_id": AGENT,
+                "operator_version": 1},
+            "expires_at": chrono::Utc::now().timestamp() + 180,
+            "nonce": "operator-deposit-refused",
+            "payload": {},
+            "provider": format!("{:#x}", attestor_shared::broker_mocks::BROKER_SIGNER),
+            "resource_id": "sb-old",
+        }),
+    );
+    let done = crate::jobs::run(
+        &w.ctx,
+        JobPayload::SandboxStop {
+            seal_id: AGENT,
+            sandbox_envelope: envelope,
+            delegation: None,
+        },
+    )
+    .await;
+    assert!(done.is_err());
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert!(
+        row.last_provision_error
+            .is_some_and(|it| it.starts_with("stop refused: ")),
+        "sb-new runs on, and the operator's stop has left no trace"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_stop_is_still_told_after_the_new_container_booted() {
+    let w = stop_world();
+    w.deposit_agent_runs_on("sb-new").await;
+    let generation = w.boot_holds("sb-new").await;
+    crate::jobs::run(&w.ctx, w.stop_job("sb-old", "during-reset"))
+        .await
+        .unwrap_err();
+    let record = attestor_shared::ContainerRecord {
+        pubkey: alloy::primitives::Bytes::from_static(&[2u8; 33]),
+        image_hash: alloy::primitives::B256::repeat_byte(0x11),
+        provider: attestor_shared::ProviderInstance {
+            chain_id: 1,
+            registry_address: alloy::primitives::Address::ZERO,
+            app_id: "p".into(),
+            registered_at: 1,
+            signer: alloy::primitives::Address::ZERO,
+        },
+    };
+    let claim = attestor_shared::auth::status::BootClaim {
+        generation,
+        ticket_hash: [9u8; 32],
+        boot_id: alloy::primitives::B256::repeat_byte(1),
+        started_at: 1,
+    };
+    let bound = w
+        .deployments
+        .bind_status_boot(AGENT, &record, [1u8; 32], None, &claim)
+        .await;
+    assert!(bound.unwrap());
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert!(
+        row.last_provision_error
+            .is_some_and(|it| it.starts_with("stop refused: ")),
+        "sb-new runs on, and the owner's stop has left no trace"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_behind_a_reset_tells_no_raw_error_of_the_broker() {
+    let w = stop_world();
+    w.runs_after_a_reset_on("sb-new").await;
+    w.broker
+        .down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    crate::jobs::run(&w.ctx, w.stop_job("sb-old", "down"))
+        .await
+        .unwrap_err();
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    let told = row.last_provision_error.expect("told");
+    assert!(!told.contains("sandbox broker stop: no answer"), "{told}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_report_during_the_chain_retries_does_not_swallow_the_refusal() {
+    let mut w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    let chain = attestor_shared::mocks::MockChain::new();
+    chain.set_owner_of(StopWorld::agent_owner());
+    chain.set_owner_of_failure(true);
+    w.ctx.chain = Arc::new(chain);
+    let report = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        w.deployments
+            .by_seal
+            .lock()
+            .unwrap()
+            .get_mut(&AGENT)
+            .unwrap()
+            .container_stage = StageStatus::Confirmed {
+            at: chrono::Utc::now(),
+        };
+    };
+    let (done, ()) = tokio::join!(
+        crate::jobs::run(&w.ctx, w.stop_job("sb-old", "report")),
+        report
+    );
+    assert!(done.is_err());
+    assert!(w.calls().is_empty(), "nothing was stopped");
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(
+        row.last_provision_error.as_deref(),
+        Some("stop refused: the chain did not answer; sign it again")
+    );
+}
+
+#[tokio::test]
+async fn a_stop_used_on_the_deposit_way_cannot_stop_the_account_sandbox() {
+    let w = stop_world();
+    w.deposit_agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    let envelope = signed_request(
+        &[7; 32],
+        serde_json::json!({
+            "action": "stop", "expires_at": chrono::Utc::now().timestamp() + 180,
+            "nonce": "one-signature", "payload": {}, "resource_id": "sb-old",
+        }),
+    );
+    let job = || JobPayload::SandboxStop {
+        seal_id: AGENT,
+        sandbox_envelope: envelope.clone(),
+        delegation: None,
+    };
+    crate::jobs::run(&w.ctx, job()).await.unwrap();
+    w.runs_after_a_reset_on("sb-new").await;
+    let again = crate::jobs::run(&w.ctx, job()).await;
+    assert_eq!(
+        w.stopped_at_the_broker("sb-new"),
+        0,
+        "one signature buys one stop"
+    );
+    assert!(again.is_err());
+}
+
+#[tokio::test]
+async fn a_stop_overtaken_by_the_recovery_of_a_create_is_not_lost() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    let rows = w.deployments.clone();
+    w.broker
+        .meanwhile
+        .lock()
+        .unwrap()
+        .replace(Box::new(move |call| {
+            if matches!(call, BrokerCall::Stop(_)) {
+                rows.by_seal
+                    .lock()
+                    .unwrap()
+                    .get_mut(&AGENT)
+                    .unwrap()
+                    .sandbox_id = Some("sb-new".into());
+                rows.boot_authorizations
+                    .lock()
+                    .unwrap()
+                    .get_mut(&AGENT)
+                    .unwrap()
+                    .sandbox_id = Some("sb-new".into());
+            }
+            Ok(())
+        }));
+    let _ = crate::jobs::run(&w.ctx, w.stop_job("sb-old", "overtaken")).await;
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert!(
+        matches!(row.container_stage, StageStatus::Stopped { .. })
+            || row
+                .last_provision_error
+                .is_some_and(|it| it.starts_with("stop refused: ")),
+        "sb-new runs on and the row says nothing"
+    );
 }
