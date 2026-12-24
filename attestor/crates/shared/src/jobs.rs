@@ -56,7 +56,11 @@ impl JobQueue for PostgresJobQueue {
         Ok(row.try_get("id")?)
     }
 
-    async fn claim_next(&self, worker_id: &str) -> anyhow::Result<Option<(JobId, JobPayload)>> {
+    async fn claim_next(
+        &self,
+        worker_id: &str,
+        _lane: crate::traits::Lane,
+    ) -> anyhow::Result<Option<(JobId, JobPayload)>> {
         loop {
             // Atomically grab the oldest runnable pending job, mark it
             // running and clear its payload; `next.payload` is the value
@@ -235,6 +239,7 @@ impl JobQueue for PostgresJobQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::traits::Lane;
     use crate::types::SandboxEnvelope;
     use alloy::primitives::{Address, Bytes};
     use base64::Engine as _;
@@ -242,7 +247,16 @@ mod tests {
     async fn queue() -> (Arc<PostgresJobQueue>, PgPool) {
         let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated test DB URL");
         let pool = crate::repo::connect(&url).await.unwrap();
+        sqlx::query("DELETE FROM jobs").execute(&pool).await.unwrap();
         (PostgresJobQueue::new(pool.clone()), pool)
+    }
+
+    fn envelope(signed: &str) -> SandboxEnvelope {
+        SandboxEnvelope {
+            wallet_address: Address::ZERO,
+            signed_message_b64: base64::engine::general_purpose::STANDARD.encode(signed),
+            wallet_signature: Bytes::new(),
+        }
     }
 
     fn stop(seal: B256, expires_at: i64) -> JobPayload {
@@ -251,14 +265,58 @@ mod tests {
         );
         JobPayload::SandboxStop {
             seal_id: seal,
-            sandbox_envelope: SandboxEnvelope {
-                wallet_address: Address::ZERO,
-                signed_message_b64: base64::engine::general_purpose::STANDARD.encode(signed),
-                wallet_signature: Bytes::new(),
-            },
+            sandbox_envelope: envelope(&signed),
             delegation: None,
         }
     }
+
+    fn start(seal: B256, expires_at: i64) -> JobPayload {
+        let signed = format!(
+            r#"{{"action":"start","expires_at":{expires_at},"nonce":"01","payload":{{}},"resource_id":"sb"}}"#
+        );
+        JobPayload::SandboxStart {
+            seal_id: seal,
+            sandbox_envelope: envelope(&signed),
+            delegation: None,
+        }
+    }
+
+    fn recreate(seal: B256, expires_at: i64) -> JobPayload {
+        let signed = format!(
+            r#"{{"action":"create","expires_at":{expires_at},"nonce":"02","payload":{{}},"resource_id":""}}"#
+        );
+        JobPayload::SandboxRecreate {
+            seal_id: seal,
+            sandbox_envelope: envelope(&signed),
+        }
+    }
+
+    fn minty_seal(n: u8) -> B256 {
+        let mut bytes = [0u8; 32];
+        bytes[0] = n;
+        B256::from(bytes)
+    }
+
+    async fn age(pool: &PgPool, id: JobId, seconds: i64) {
+        sqlx::query("UPDATE jobs SET created_at = now() - ($1::bigint * interval '1 second') WHERE id=$2")
+            .bind(seconds)
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn status(pool: &PgPool, id: JobId) -> (String, Option<serde_json::Value>, Option<String>) {
+        let r = sqlx::query(
+            "SELECT status, payload, error FROM jobs WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        (r.get("status"), r.get("payload"), r.get("error"))
+    }
+
 
     async fn row(pool: &PgPool, id: JobId) -> (String, Option<serde_json::Value>, Option<String>) {
         let r = sqlx::query("SELECT status, payload, error FROM jobs WHERE id=$1")
@@ -311,7 +369,7 @@ mod tests {
             .await
             .unwrap();
 
-        let (claimed, payload) = queue.claim_next("worker-test").await.unwrap().unwrap();
+        let (claimed, payload) = queue.claim_next("worker-test", Lane::Stops).await.unwrap().unwrap();
         assert_eq!(claimed, job);
         assert_eq!(payload.kind(), "sandbox_stop");
         let (status, payload, _) = row(&pool, job).await;
@@ -401,7 +459,7 @@ mod tests {
         // not requeued.
         let live = queue.submit(stop(seal, now + 180)).await.unwrap();
         assert_eq!(
-            queue.claim_next("worker-test").await.unwrap().unwrap().0,
+            queue.claim_next("worker-test", Lane::Stops).await.unwrap().unwrap().0,
             live
         );
         sqlx::query("UPDATE jobs SET heartbeat_at = now() - interval '10 minutes' WHERE id=$1")
@@ -413,10 +471,381 @@ mod tests {
         assert!(queue.reap(300).await.unwrap().iter().all(|r| r.id != live));
         assert_eq!(row(&pool, live).await.0, "running");
         queue.complete(live).await.unwrap();
-        assert!(queue.claim_next("worker-test").await.unwrap().is_none());
+        assert!(queue.claim_next("worker-test", Lane::Stops).await.unwrap().is_none());
 
         sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
             .bind(vec![job, junk, expired, live])
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_job_queue_each_lane_sees_only_its_kinds() {
+        let (queue, pool) = queue().await;
+        let now = chrono::Utc::now().timestamp();
+        let seals: Vec<_> = (1u8..=4).map(minty_seal).collect();
+
+        let teardown = queue
+            .submit(JobPayload::SandboxTeardown {
+                seal_id: seals[0],
+                expected_sandbox_id: None,
+            })
+            .await
+            .unwrap();
+        let stop = queue.submit(stop(seals[1], now + 180)).await.unwrap();
+        let start = queue.submit(start(seals[2], now + 180)).await.unwrap();
+        let recreate = queue.submit(recreate(seals[3], now + 180)).await.unwrap();
+        for (i, id) in [teardown, stop, start, recreate].iter().enumerate() {
+            age(&pool, *id, 40 - i as i64).await;
+        }
+
+        assert_eq!(
+            queue
+                .claim_next("worker-test", Lane::Stops)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            stop
+        );
+        let others: Vec<_> = [
+            queue
+                .claim_next("worker-test", Lane::Others)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            queue
+                .claim_next("worker-test", Lane::Others)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            queue
+                .claim_next("worker-test", Lane::Others)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+        ]
+        .to_vec();
+        assert_eq!(others, vec![teardown, start, recreate]);
+        assert!(queue.claim_next("worker-test", Lane::Stops).await.unwrap().is_none());
+        assert!(queue.claim_next("worker-test", Lane::Others).await.unwrap().is_none());
+
+        sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
+            .bind(vec![teardown, stop, start, recreate])
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_job_queue_a_stop_passes_a_running_create_of_another_agent() {
+        let (queue, pool) = queue().await;
+        let now = chrono::Utc::now().timestamp();
+        let craig = minty_seal(11);
+        let steve = minty_seal(12);
+
+        let create = queue.submit(recreate(craig, now + 180)).await.unwrap();
+        age(&pool, create, 60).await;
+        assert_eq!(
+            queue
+                .claim_next("worker-test", Lane::Others)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            create
+        );
+        let stop = queue.submit(stop(steve, now + 180)).await.unwrap();
+        let (claimed, payload) = queue
+            .claim_next("worker-test", Lane::Stops)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed, stop);
+        assert_eq!(payload.kind(), "sandbox_stop");
+        assert_eq!(
+            row(&pool, create).await.0,
+            "running",
+            "the stop must not touch another agent's running job"
+        );
+
+        sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
+            .bind(vec![create, stop])
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_job_queue_one_agent_order_and_superseded_starts() {
+        let (queue, pool) = queue().await;
+        let now = chrono::Utc::now().timestamp();
+
+        // A stop voids the waiting start and recreate of the same agent, and
+        // touches no other kind.
+        let a = minty_seal(21);
+        let start_a = queue.submit(start(a, now + 180)).await.unwrap();
+        let resume = queue.submit(recreate(a, now + 180)).await.unwrap();
+        age(&pool, start_a, 30).await;
+        age(&pool, resume, 20).await;
+        let deploy = queue.submit(JobPayload::ResumeDeploy {
+            seal_id: a,
+            artifacts: vec![],
+            sandbox_envelope: None,
+        })
+        .await
+        .unwrap();
+        let teardown = queue
+            .submit(JobPayload::SandboxTeardown {
+                seal_id: a,
+                expected_sandbox_id: None,
+            })
+            .await
+            .unwrap();
+        let clone = queue
+            .submit(JobPayload::Clone {
+                new_seal_id: a,
+                source_seal_id: a,
+                target_owner: Address::ZERO,
+                name: "n".into(),
+                description: "d".into(),
+                image: None,
+                authorization: crate::types::JobCloneAuth::Owner,
+                owner_signer: None,
+            })
+            .await
+            .unwrap();
+        let deploy_kind = queue
+            .submit(JobPayload::Deploy {
+                seal_id: a,
+                owner: Address::ZERO,
+                i_data: vec![],
+                name: "n".into(),
+                description: "d".into(),
+                image: None,
+                sandbox_envelope: None,
+                await_credentials: false,
+            })
+            .await
+            .unwrap();
+        let stop_a = queue.submit(stop(a, now + 180)).await.unwrap();
+        for (i, id) in [deploy, teardown, clone, deploy_kind, stop_a].iter().enumerate() {
+            age(&pool, *id, 10 - i as i64).await;
+        }
+
+        for voided in [start_a, resume] {
+            let (state, payload, error) = row(&pool, voided).await;
+            assert_eq!(state, "failed", "a later stop keeps the older request from running");
+            assert_eq!(payload, None, "the payload leaves with it");
+            assert_eq!(error.as_deref(), Some("superseded by a later stop"));
+            let cause: Option<String> =
+                sqlx::query_scalar("SELECT reap_cause FROM jobs WHERE id=$1")
+                    .bind(voided)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(cause, None);
+        }
+        for kept in [deploy, teardown, clone, deploy_kind] {
+            assert_eq!(row(&pool, kept).await.0, "pending");
+        }
+
+        // A start waits behind the stop of the same agent: the stop runs
+        // first with a fresh heartbeat, then the start goes.
+        let b = minty_seal(22);
+        let stop_b = queue.submit(stop(b, now + 180)).await.unwrap();
+        age(&pool, stop_b, 10).await;
+        let claimed_stop = queue
+            .claim_next("worker-test", Lane::Stops)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        let start_b = queue.submit(start(b, now + 180)).await.unwrap();
+        assert!(
+            queue
+                .claim_next("worker-test", Lane::Others)
+                .await
+                .unwrap()
+                .is_none(),
+            "a start of the same agent waits until the stop is done"
+        );
+        queue.complete(claimed_stop).await.unwrap();
+        assert_eq!(
+            queue
+                .claim_next("worker-test", Lane::Others)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            start_b
+        );
+
+        // A running job without a sign of life for 61 s no longer blocks;
+        // 59 s still does.
+        let c = minty_seal(23);
+        let stop_c = queue.submit(stop(c, now + 180)).await.unwrap();
+        age(&pool, stop_c, 10).await;
+        let claimed_c = queue
+            .claim_next("worker-test", Lane::Stops)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        sqlx::query("UPDATE jobs SET heartbeat_at = now() - interval '61 seconds' WHERE id=$1")
+            .bind(claimed_c)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let start_c = queue.submit(start(c, now + 180)).await.unwrap();
+        assert_eq!(
+            queue
+                .claim_next("worker-test", Lane::Others)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            start_c
+        );
+        let d = minty_seal(24);
+        let stop_d = queue.submit(stop(d, now + 180)).await.unwrap();
+        age(&pool, stop_d, 10).await;
+        let claimed_d = queue
+            .claim_next("worker-test", Lane::Stops)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        sqlx::query("UPDATE jobs SET heartbeat_at = now() - interval '59 seconds' WHERE id=$1")
+            .bind(claimed_d)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let start_d = queue.submit(start(d, now + 180)).await.unwrap();
+        assert!(queue
+            .claim_next("worker-test", Lane::Others)
+            .await
+            .unwrap()
+            .is_none());
+
+        // A waiting job that has run out blocks nothing.
+        let e = minty_seal(25);
+        let spent_start = queue.submit(start(e, now + 10)).await.unwrap();
+        age(&pool, spent_start, 50).await;
+        let stop_e = queue.submit(stop(e, now + 180)).await.unwrap();
+        age(&pool, stop_e, 5).await;
+        assert_eq!(
+            queue
+                .claim_next("worker-test", Lane::Stops)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            stop_e
+        );
+
+        let all: Vec<JobId> = [start_a, resume, deploy, teardown, clone, deploy_kind, stop_a, start_b]
+            .into_iter()
+            .chain([claimed_stop, start_c, claimed_c, start_d, claimed_d, spent_start, stop_e])
+            .collect();
+        sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
+            .bind(all)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_job_queue_concurrent_claims_never_take_two_jobs_of_one_agent() {
+        let (queue, pool) = queue().await;
+        let now = chrono::Utc::now().timestamp();
+        let mut submitted = Vec::new();
+        for i in 0..10u8 {
+            let seal = minty_seal(40 + i);
+            let older = queue.submit(start(seal, now + 180)).await.unwrap();
+            let newer = queue.submit(stop(seal, now + 180)).await.unwrap();
+            age(&pool, older, 20).await;
+            age(&pool, newer, 10).await;
+            submitted.push((seal, older, newer));
+        }
+
+        let mut claims = Vec::new();
+        for _ in 0..10 {
+            let stops = queue.clone();
+            claims.push(tokio::spawn(async move {
+                stops.claim_next("worker-bust", Lane::Stops).await
+            }));
+            let others = queue.clone();
+            claims.push(tokio::spawn(async move {
+                others.claim_next("worker-bust", Lane::Others).await
+            }));
+        }
+        let mut seen: std::collections::HashMap<B256, usize> = std::collections::HashMap::new();
+        for claimed in claims {
+            if let Some((_, payload)) = claimed.await.unwrap().unwrap() {
+                *seen.entry(payload.seal_id()).or_insert(0) += 1;
+            }
+        }
+        assert!(
+            seen.values().all(|n| *n == 1),
+            "one agent must never be run twice at once: {seen:?}"
+        );
+
+        sqlx::query("DELETE FROM jobs WHERE seal_id = ANY($1)")
+            .bind(submitted.iter().map(|(seal, _, _)| seal.as_slice().to_vec()).collect::<Vec<_>>())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_job_queue_claims_a_thousand_open_jobs_quickly() {
+        let (queue, pool) = queue().await;
+        let now = chrono::Utc::now().timestamp();
+
+        let mut ids = Vec::new();
+        for i in 0..1000 {
+            let seal = minty_seal(1 + (i % 40) as u8);
+            let payload = if i % 2 == 0 {
+                stop(seal, now + 180)
+            } else {
+                start(seal, now + 180)
+            };
+            ids.push(queue.submit(payload).await.unwrap());
+            age(&pool, ids[i], 1000 - (i as i64) / 2).await;
+        }
+        for i in 0..200 {
+            let id = queue.submit(stop(minty_seal(0), now + 180)).await.unwrap();
+            sqlx::query("UPDATE jobs SET status='done', completed_at=now(), payload=NULL WHERE id=$1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+
+        for lane in [Lane::Stops, Lane::Others] {
+            let before = std::time::Instant::now();
+            let claimed = queue.claim_next("worker-speed", lane).await.unwrap();
+            let took = before.elapsed();
+            assert!(claimed.is_some());
+            assert!(
+                took < std::time::Duration::from_millis(20),
+                "a claim took {took:?} over an open queue"
+            );
+        }
+
+        sqlx::query("DELETE FROM jobs WHERE id = ANY($1)")
+            .bind(ids)
             .execute(&pool)
             .await
             .unwrap();

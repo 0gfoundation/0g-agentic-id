@@ -3764,7 +3764,11 @@ impl JobQueue for InMemoryJobQueue {
         Ok(uuid::Uuid::new_v4())
     }
 
-    async fn claim_next(&self, _worker_id: &str) -> anyhow::Result<Option<(JobId, JobPayload)>> {
+    async fn claim_next(
+        &self,
+        _worker_id: &str,
+        _lane: crate::traits::Lane,
+    ) -> anyhow::Result<Option<(JobId, JobPayload)>> {
         Ok(None)
     }
 

@@ -1059,10 +1059,26 @@ pub trait IdempotencyStore: Send + Sync {
 }
 
 // ── Job queue ───────────────────────────────────────────────────────────
+/// Which jobs a worker asks for: stops have a lane of their own, so a stop
+/// never waits behind another agent's create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    Stops,
+    Others,
+}
+
 #[async_trait]
 pub trait JobQueue: Send + Sync {
     async fn submit(&self, payload: JobPayload) -> anyhow::Result<JobId>;
-    async fn claim_next(&self, worker_id: &str) -> anyhow::Result<Option<(JobId, JobPayload)>>;
+    /// Claim the oldest runnable job of `lane`. `sandbox_stop` is the one
+    /// kind of [`Lane::Stops`]. A job is claimable only when no older job of
+    /// the same agent is waiting and still runnable, or running with a sign
+    /// of life in the last 60 s.
+    async fn claim_next(
+        &self,
+        worker_id: &str,
+        lane: Lane,
+    ) -> anyhow::Result<Option<(JobId, JobPayload)>>;
     /// Mark a running job done. A job that is no longer running (the reaper
     /// failed it) keeps its status.
     async fn complete(&self, job_id: JobId) -> anyhow::Result<()>;

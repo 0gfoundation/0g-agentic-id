@@ -48,7 +48,7 @@ pub use error::{AttestorError, Result};
 pub use events::WsEvent;
 pub use traits::{
     ChainClient, CryptoModule, DeploymentRepo, EventBus, EventSubscription, IdempotencyStore,
-    JobQueue, SandboxClient, StaleRunner, StorageClient,
+    JobQueue, Lane, SandboxClient, StaleRunner, StorageClient,
 };
 pub use types::*;
 

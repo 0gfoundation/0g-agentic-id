@@ -424,7 +424,7 @@ async fn main() -> anyhow::Result<()> {
 
     // polling loop
     loop {
-        match queue.claim_next(&worker_id).await {
+        match queue.claim_next(&worker_id, attestor_shared::Lane::Others).await {
             Ok(Some((job_id, payload))) => {
                 // Every claimed job ends with a `job done`, `job failed` or
                 // reaped line, so the worker log alone shows whether the
