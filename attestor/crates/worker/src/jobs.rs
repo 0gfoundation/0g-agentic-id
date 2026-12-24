@@ -1773,43 +1773,14 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 );
                 let (reread_info, view) = match sandbox_id.as_deref().filter(|s| !s.is_empty()) {
                     None => (None, ProviderView::Unknown),
-                    Some(sb) => {
-                        if placement.is_some() {
-                            // The broker counts the stop from the moment it
-                            // took it on; when it cannot say the sandbox's
-                            // state afterwards, the stop still stands.
-                            let broker_says_gone = e
-                                .downcast_ref::<attestor_shared::broker::BrokerError>()
-                                .is_some_and(|b| b.status == 404 && b.code == "not_found");
-                            if broker_says_gone {
-                                (None, ProviderView::Missing)
-                            } else {
-                                match ctx.sandbox.get_sandbox(sb).await {
-                                    Ok(None) => (None, ProviderView::Missing),
-                                    Ok(Some(info)) => {
-                                        let view = ProviderView::of(
-                                            &info.state,
-                                            info.desired_state.as_deref(),
-                                        );
-                                        (Some(info), view)
-                                    }
-                                    Err(_) => (None, ProviderView::Down),
-                                }
-                            }
-                        } else {
-                            match ctx.sandbox.get_sandbox(sb).await {
-                                Ok(None) => (None, ProviderView::Missing),
-                                Ok(Some(info)) => {
-                                    let view = ProviderView::of(
-                                        &info.state,
-                                        info.desired_state.as_deref(),
-                                    );
-                                    (Some(info), view)
-                                }
-                                Err(_) => (None, ProviderView::Unknown),
-                            }
+                    Some(sb) => match ctx.sandbox.get_sandbox(sb).await {
+                        Ok(None) => (None, ProviderView::Missing),
+                        Ok(Some(info)) => {
+                            let view = ProviderView::of(&info.state, info.desired_state.as_deref());
+                            (Some(info), view)
                         }
-                    }
+                        Err(_) => (None, ProviderView::Unknown),
+                    },
                 };
                 let sb = sandbox_id.clone();
                 if matches!(
@@ -10831,6 +10802,28 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_stop_behind_a_later_job_of_its_agent_stays_silent() {
+        let repo = InMemoryDeploymentRepo::new();
+        let events = InMemoryEventBus::new();
+        let seal = B256::repeat_byte(0x43);
+        seed_deployment(
+            &repo,
+            seal,
+            vec![],
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(18u64)),
+            Some("sb".into()),
+        );
+        let mut job = reaped("sandbox_stop", seal, ReapCause::Abandoned);
+        job.followed = true;
+        assert!(settle_reaped_job(&repo, &events, job).await);
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert_eq!(d.last_provision_error, None);
+        assert!(events.events.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

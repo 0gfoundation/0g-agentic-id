@@ -679,24 +679,45 @@ async fn an_account_way_stop_is_sent_without_a_look_first() {
 }
 
 #[tokio::test]
-async fn an_account_way_stop_counts_even_when_the_broker_cannot_say_its_state() {
+async fn an_account_way_stop_the_broker_took_on_counts_without_a_look_at_the_state() {
     let w = stop_world();
     w.agent_runs_on("placed-1").await;
-    w.broker.refuse("stop", 403, "no_grant", "");
     w.broker.refuse("get", 503, "broker_away", "");
     w.stop("nonce-2").await.unwrap();
     let d = w.deployments.get(AGENT).await.unwrap().unwrap();
     assert!(
         matches!(&d.container_stage, StageStatus::Stopped { reason, .. } if reason == "user_stop"),
-        "a stop at the broker always counts: {:?}",
+        "{:?}",
         d.container_stage
     );
+}
+
+#[tokio::test]
+async fn an_account_way_stop_nobody_took_on_is_not_told_as_done() {
+    for (status, code) in [(403, "payer_moved"), (503, "account_unavailable")] {
+        let w = stop_world();
+        w.agent_runs_on("placed-1").await;
+        w.broker.refuse("stop", status, code, "");
+        w.broker.refuse("get", 503, "broker_away", "");
+
+        assert!(w.stop("nonce-5").await.is_err(), "{code}");
+
+        let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+        assert!(
+            matches!(&d.container_stage, StageStatus::Confirmed { .. }),
+            "{code}: it may run on and cost money, and the row says {:?}",
+            d.container_stage
+        );
+        let words = d.last_provision_error.unwrap_or_default();
+        assert!(words.starts_with("stop refused: "), "{code}: {words:?}");
+    }
 }
 
 #[tokio::test]
 async fn an_account_way_stop_of_a_gone_sandbox_says_so() {
     let w = stop_world();
     w.agent_runs_on("placed-1").await;
+    w.broker.orders.lock().unwrap().clear();
     w.broker.refuse("stop", 404, "not_found", "");
     w.stop("nonce-3").await.unwrap();
     let d = w.deployments.get(AGENT).await.unwrap().unwrap();
