@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
 
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
+const MODEL_LIST = new URL('./model-list.mjs', import.meta.url).href;
 const KEY = `0x${'11'.repeat(32)}`;
 const ME = privateKeyToAccount(KEY).address;
 const SEAL = `0x${'42'.repeat(32)}`;
@@ -20,7 +21,7 @@ const UNREADABLE = /could not be read[^\n]*try again/;
 function run(att, input, env = {}) {
   return new Promise((resolve, reject) => {
     const home = mkdtempSync(join(tmpdir(), 'pay-way-unreadable-'));
-    const child = spawn(process.execPath, [MAIN], {
+    const child = spawn(process.execPath, ['--import', MODEL_LIST, MAIN], {
       env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: att.url, AGENTIC_PRIVATE_KEY: KEY, ...env },
     });
     child.stdin.on('error', () => {});
@@ -220,7 +221,7 @@ test('five questions: Ctrl+C at the permission question cancels, nothing signed 
   let killed = false;
   const r = await new Promise((resolve, reject) => {
     const home = mkdtempSync(join(tmpdir(), 'pay-way-ctrlc-'));
-    const child = spawn(process.execPath, [MAIN], {
+    const child = spawn(process.execPath, ['--import', MODEL_LIST, MAIN], {
       env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: att.url, AGENTIC_PRIVATE_KEY: KEY },
     });
     let stdout = '';

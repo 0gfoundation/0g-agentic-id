@@ -13,6 +13,7 @@ import { toFunctionSelector } from 'viem';
 process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'cancel-words-xdg'));
 
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
+const MODEL_LIST = new URL('./model-list.mjs', import.meta.url).href;
 const KEY = `0x${'11'.repeat(32)}`;
 const ME = privateKeyToAccount(KEY).address;
 const SEAL = `0x${'42'.repeat(32)}`;
@@ -136,7 +137,7 @@ test('an envelope ttl above 300 speaks of the 0G account, never of an account wa
 
 const run = (att, input) => new Promise((resolve, reject) => {
   const home = mkdtempSync(join(tmpdir(), 'cancel-words-'));
-  const child = spawn(process.execPath, [MAIN], {
+  const child = spawn(process.execPath, ['--import', MODEL_LIST, MAIN], {
     env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: att.url, AGENTIC_PRIVATE_KEY: KEY },
   });
   child.stdin.on('error', () => {});
