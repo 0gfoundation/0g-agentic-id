@@ -145,6 +145,31 @@ async fn the_cheapest_snapshot_of_a_provider_counts() {
 }
 
 #[tokio::test]
+async fn an_offer_without_a_price_is_not_the_cheapest() {
+    let key = provider_key(0x65);
+    let server = provider_server("mixed", key.clone(), Serve::Statement(300)).await;
+    let mut offer = sells(
+        "mixed",
+        &key,
+        &server.url,
+        &[("agentdna-base", 1), ("agentdna-base-8g", 40_000)],
+    );
+    offer.snapshots[0].hourly_micros = None;
+    offer.snapshots[0].stopped_hourly_micros = None;
+    let f = fixture(vec![offer]).await;
+    f.providers.check_listed().await;
+    let shown = router(f.providers.clone())
+        .what_an_hour_costs("agentdna-base")
+        .await
+        .unwrap();
+    server.stop();
+    assert_eq!(
+        (shown.hourly_micros, shown.stopped_hourly_micros),
+        (Some(40_000), Some(800))
+    );
+}
+
+#[tokio::test]
 async fn a_create_that_names_its_image_can_be_reset() {
     let key = provider_key(0x64);
     let server = provider_server("one", key.clone(), Serve::Statement(300)).await;
