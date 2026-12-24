@@ -625,7 +625,7 @@ func (s *Store) Load(ctx context.Context, doc Document, ownerEpoch uint64) (*Ope
 	if s.gen != gen || s.owner != owner {
 		return nil, errors.New("the agent's owner changed while the set loaded")
 	}
-	before, beforeValues := s.defs, s.values
+	before, beforeValues, beforeHashes := s.defs, s.values, s.defHashes
 	hashes := map[string]string{}
 	for _, e := range o.Set.Entries {
 		hashes[e.Name] = strings.ToLower(e.DefHash)
@@ -669,7 +669,7 @@ func (s *Store) Load(ctx context.Context, doc Document, ownerEpoch uint64) (*Ope
 	}
 	for id, p := range s.pending {
 		if p.Op == "add" && p.Status == "pending" {
-			if s.heldLocked(p.Name) {
+			if s.heldLocked(p.Name) && s.defHashes[p.Name] != beforeHashes[p.Name] {
 				p.Status = "approved"
 				s.events.add(Event{Type: "pending_decided", Name: p.Name, AuthReqID: id, Status: p.Status})
 			}

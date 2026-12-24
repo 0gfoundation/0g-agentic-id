@@ -300,6 +300,57 @@ func TestAddRequestForAModelKeyClosesWhenTheOwnerSetsThatKey(t *testing.T) {
 	}
 }
 
+func TestAddRequestForWhatIsStoredAlreadyWaitsUntilTheOwnerReplacesIt(t *testing.T) {
+	for _, def := range []Definition{modelDef("0g-compute"), githubDef()} {
+		f := newFixture(t)
+		s, _, _ := f.store(t, nil, nil)
+		load := func(version uint64, defs []Definition, values []string, keep *Document) Document {
+			t.Helper()
+			doc := f.defsDoc(t, version, defs, values)
+			if keep != nil {
+				doc.Defs[def.Name], doc.Values[def.Name] = keep.Defs[def.Name], keep.Values[def.Name]
+				for i, e := range doc.Set.Entries {
+					for _, k := range keep.Set.Entries {
+						if e.Name == k.Name && e.Name == def.Name {
+							doc.Set.Entries[i] = k
+						}
+					}
+				}
+				digest, err := doc.Set.Digest(f.domain)
+				if err != nil {
+					t.Fatal(err)
+				}
+				doc.Signature = f.sign(t, digest, f.owner)
+			}
+			if _, err := s.Load(context.Background(), doc, 0); err != nil {
+				t.Fatal(err)
+			}
+			return doc
+		}
+		stored := load(1, []Definition{def}, []string{"sk-old"}, nil)
+		p, cerr := s.Request("add", def.Name, nil, "it is refused")
+		if cerr != nil {
+			t.Fatal(cerr)
+		}
+		status := func() string {
+			for _, q := range s.PendingList() {
+				if q.AuthReqID == p.AuthReqID {
+					return q.Status
+				}
+			}
+			return "gone"
+		}
+		load(2, []Definition{def, modelDef("openai")}, []string{"sk-old", "sk-other"}, &stored)
+		if got := status(); got != "pending" {
+			t.Fatalf("%s: another credential was added: %s, want pending", def.Name, got)
+		}
+		load(3, []Definition{def, modelDef("openai")}, []string{"sk-new", "sk-other"}, nil)
+		if got := status(); got != "approved" {
+			t.Fatalf("%s: it was replaced: %s, want approved", def.Name, got)
+		}
+	}
+}
+
 func TestClearDropsEverything(t *testing.T) {
 	f := newFixture(t)
 	s, reg, _ := f.store(t, nil, nil)
