@@ -19,8 +19,7 @@
 //!
 //! Neither shape ever serializes the container record (key, image and
 //! provider instance recorded at provision), nor `i_data` /
-//! `provision_deadline` / `last_provision_error_at` / `updated_at` (unused by
-//! any client).
+//! `provision_deadline` / `updated_at` (unused by any client).
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -127,6 +126,9 @@ struct OwnerDeployment {
     provisioned_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_provision_error: Option<String>,
+    /// When that was: how a client tells a new refusal from an older one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_provision_error_at: Option<DateTime<Utc>>,
     /// The current container's last `/status` report (`level`, `reason`,
     /// `at`): `phase` shows a `warning` as running, so this is where a
     /// running agent that cannot do its work shows.
@@ -184,6 +186,7 @@ impl From<Deployment> for OwnerDeployment {
             container_stage: d.container_stage,
             provisioned_at: d.provisioned_at,
             last_provision_error: d.last_provision_error,
+            last_provision_error_at: d.last_provision_error_at,
             container_status: d.container_status,
             migrate: None,
         }
@@ -1413,5 +1416,29 @@ mod tests {
         assert!(public_tier.get("container_status").is_none());
         let none = serde_json::to_value(OwnerDeployment::from(row(true))).unwrap();
         assert!(none.get("container_status").is_none());
+    }
+
+    #[test]
+    fn the_owner_tier_says_why_a_request_was_refused_and_when() {
+        // Without its time a client cannot tell a new refusal from the one
+        // it has already shown, nor from one older than the last boot.
+        let at = Utc::now();
+        let mut d = row(true);
+        d.last_provision_error = Some("reset refused: no provider has room".into());
+        d.last_provision_error_at = Some(at);
+        let owner_tier = serde_json::to_value(OwnerDeployment::from(d.clone())).unwrap();
+        assert_eq!(
+            owner_tier["last_provision_error"],
+            "reset refused: no provider has room"
+        );
+        assert_eq!(
+            owner_tier["last_provision_error_at"],
+            serde_json::to_value(at).unwrap()
+        );
+        let public_tier = serde_json::to_value(PublicDeployment::from(d)).unwrap();
+        assert!(public_tier.get("last_provision_error").is_none());
+        assert!(public_tier.get("last_provision_error_at").is_none());
+        let none = serde_json::to_value(OwnerDeployment::from(row(true))).unwrap();
+        assert!(none.get("last_provision_error_at").is_none());
     }
 }
