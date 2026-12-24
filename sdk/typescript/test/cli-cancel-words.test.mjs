@@ -234,8 +234,8 @@ test('start, reset and retry: Enter at who pays — one line, nothing was signed
     assert.match(r.stdout, /reset cancelled — nothing was signed\n/);
     const y = await run(attFailed, 'retry 0x42424242\n\nquit\n');
     assert.match(y.stdout, /retry cancelled — nothing was signed\n/);
-    assert.deepEqual(att.posts().filter((p) => p !== '/stop' && p !== '/start' && p !== '/reset' && p !== '/deploy'), []);
-    assert.deepEqual(attFailed.posts().filter((p) => p !== '/stop' && p !== '/start' && p !== '/reset' && p !== '/deploy'), []);
+    assert.deepEqual(att.posts(), [], 'no POST at all, a stop or start or reset or deploy included');
+    assert.deepEqual(attFailed.posts(), [], 'no POST at all, a stop or start or reset or deploy included');
   } finally { att.close(); attFailed.close(); }
 });
 
