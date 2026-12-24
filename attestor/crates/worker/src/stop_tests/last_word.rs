@@ -1489,3 +1489,27 @@ async fn a_start_by_a_wallet_that_is_not_the_payer_names_the_payer() {
         "{told}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_refusal_whose_second_read_fails_leaves_the_job_open() {
+    let mut w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    let chain = attestor_shared::mocks::MockChain::new();
+    chain.set_owner_of(StopWorld::agent_owner());
+    chain.set_owner_of_failure(true);
+    w.ctx.chain = Arc::new(chain);
+    let rows = w.deployments.clone();
+    let set_failure = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        rows.fail_get.store(true, std::sync::atomic::Ordering::SeqCst);
+    };
+    let (done, ()) = tokio::join!(
+        crate::jobs::run(&w.ctx, w.stop_job("sb-old", "late-read")),
+        set_failure
+    );
+    assert!(
+        done.as_ref().is_err_and(crate::jobs::is_unsettled),
+        "{done:?}"
+    );
+}

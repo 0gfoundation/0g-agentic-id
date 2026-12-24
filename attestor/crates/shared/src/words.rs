@@ -85,13 +85,20 @@ mod tests {
     }
 }
 
-fn stage_reason_of(stage: &crate::types::StageStatus) -> Option<String> {
+/// The stage as everybody reads it: a failure or a stop that settled
+/// carries its reason cleaned of hosts and addresses; everything else goes
+/// through as it is.
+fn stage_for_everybody(stage: crate::types::StageStatus) -> crate::types::StageStatus {
     match stage {
-        crate::types::StageStatus::Failed { reason, .. }
-        | crate::types::StageStatus::Stopped { reason, .. } => {
-            Some(without_addresses(reason))
-        }
-        _ => None,
+        crate::types::StageStatus::Failed { at, reason } => crate::types::StageStatus::Failed {
+            at,
+            reason: without_addresses(&reason),
+        },
+        crate::types::StageStatus::Stopped { at, reason } => crate::types::StageStatus::Stopped {
+            at,
+            reason: without_addresses(&reason),
+        },
+        other => other,
     }
 }
 
@@ -101,30 +108,18 @@ impl crate::types::Deployment {
     /// container itself reported stays its own words.
     pub fn for_everybody(self) -> Self {
         let mut d = self;
-        if let Some(reason) = stage_reason_of(&d.storage_stage) {
-            if let crate::types::StageStatus::Failed { at, .. } = d.storage_stage {
-                d.storage_stage = crate::types::StageStatus::Failed {
-                    at,
-                    reason,
-                };
-            }
-        }
-        if let Some(reason) = stage_reason_of(&d.mint_stage) {
-            if let crate::types::StageStatus::Failed { at, .. } = d.mint_stage {
-                d.mint_stage = crate::types::StageStatus::Failed { at, reason };
-            }
-        }
-        if let Some(reason) = stage_reason_of(&d.container_stage) {
-            match d.container_stage {
-                crate::types::StageStatus::Failed { at, .. } => {
-                    d.container_stage = crate::types::StageStatus::Failed { at, reason };
-                }
-                crate::types::StageStatus::Stopped { at, .. } => {
-                    d.container_stage = crate::types::StageStatus::Stopped { at, reason };
-                }
-                _ => {}
-            }
-        }
+        d.storage_stage = stage_for_everybody(std::mem::replace(
+            &mut d.storage_stage,
+            crate::types::StageStatus::NotStarted,
+        ));
+        d.mint_stage = stage_for_everybody(std::mem::replace(
+            &mut d.mint_stage,
+            crate::types::StageStatus::NotStarted,
+        ));
+        d.container_stage = stage_for_everybody(std::mem::replace(
+            &mut d.container_stage,
+            crate::types::StageStatus::NotStarted,
+        ));
         if let Some(text) = d.last_provision_error.clone() {
             d.last_provision_error = Some(without_addresses(&text));
         }

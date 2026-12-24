@@ -1419,7 +1419,16 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
     match (done, verb) {
         (Err(e), _) if begins_identity => Err(settled_failure(ctx, seal_id, e).await),
         (Err(e), Some(verb)) => {
-            let after = read_last_word(ctx, seal_id).await?;
+            let after = match read_last_word(ctx, seal_id).await {
+                Ok(word) => word,
+                Err(read) => {
+                    return Err(Unsettled {
+                        job: format!("{e:#}"),
+                        settle: format!("{read:#}"),
+                    }
+                    .into())
+                }
+            };
             if after == before {
                 if let Err(write) = tell_what_was_not_told(ctx, seal_id, verb, &e).await {
                     return Err(Unsettled {

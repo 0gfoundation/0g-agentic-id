@@ -221,7 +221,7 @@ pub async fn handle(
             let slim = matches!(p.slim.as_deref(), Some("1" | "true"));
             let dtos: Vec<PublicDeployment> = rows
                 .into_iter()
-                .map(|row| PublicDeployment::from(row.for_everybody()))
+                .map(PublicDeployment::from)
                 .map(|mut d| {
                     d.agent_card = slim_card(d.agent_card, slim);
                     d
@@ -1443,6 +1443,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 mod everybody_tests {
     use super::*;
     use crate::state::state_for_tests;
@@ -1491,7 +1492,7 @@ mod everybody_tests {
         d
     }
 
-    fn owner_headers(state: &AppState, key: [u8; 32]) -> HeaderMap {
+    fn owner_headers(key: [u8; 32]) -> HeaderMap {
         let signer = PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(key)).unwrap();
         let msg = format!("0GDeployments:{}:{}", signer.address(), Utc::now().timestamp());
         let digest = attestor_shared::sandbox::eip191_digest(msg.as_bytes());
@@ -1505,7 +1506,6 @@ mod everybody_tests {
             "X-Auth-Signature",
             format!("0x{}", hex::encode(sig)).parse().unwrap(),
         );
-        let _ = state;
         headers
     }
 
@@ -1529,7 +1529,7 @@ mod everybody_tests {
                 owner: Some(format!("{owner:#x}")),
                 slim: None,
             }),
-            owner_headers(&state, [0x02u8; 32]),
+            owner_headers([0x02u8; 32]),
         )
         .await
         .unwrap();

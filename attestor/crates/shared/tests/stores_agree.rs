@@ -841,7 +841,4 @@ async fn a_rejection_of_the_provision_itself_goes() {
     for (store, told) in [("pg", pg), ("mem", mem)] {
         assert_eq!(told, None, "{store}: only a told refusal stays");
     }
-    for store in ["pg", "mem"] {
-        let _ = store;
-    }
 }
