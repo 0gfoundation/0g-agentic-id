@@ -423,7 +423,7 @@ test('every phase with a placement is priced; only a price that is null is not k
   const line = (rows) => accountAgentsPriceLine(rows);
   assert.equal(
     line([row('running', price), row('starting', price), row('offline', price)]),
-    'from a 0G account 3 agents, 1 running — $0.0456/h together, paid there, not here',
+    'from a 0G account 3 agents, 1 running — $0.045/h together, paid there, not here',
   );
   assert.equal(
     line([row('stopped', price)]),
@@ -431,7 +431,7 @@ test('every phase with a placement is priced; only a price that is null is not k
   );
   assert.equal(
     line([row('starting', { hourlyMicros: 15000, stoppedHourlyMicros: null })]),
-    'from a 0G account 1 agent, 0 running — $0.015/h together, 1 at a price not known, paid there, not here',
+    'from a 0G account 1 agent, 0 running — $0.015/h together, paid there, not here',
   );
   assert.equal(
     line([row('stopped', { hourlyMicros: null, stoppedHourlyMicros: null })]),

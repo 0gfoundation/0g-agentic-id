@@ -167,7 +167,7 @@ export function accountAgentsPriceLine(
   let sum = 0;
   let unknown = 0;
   for (const r of mine) {
-    const price = r.phase === 'running' ? r.placement!.hourlyMicros : r.phase === 'stopped' ? r.placement!.stoppedHourlyMicros : null;
+    const price = r.phase === 'stopped' ? r.placement!.stoppedHourlyMicros : r.placement!.hourlyMicros;
     if (price == null) unknown += 1;
     else sum += price;
   }
