@@ -407,6 +407,9 @@ async fn try_bind_created_runtime(
     .await
     .map_err(|error| match error {
         RuntimeAuthorizationError::Denied(error) => CreateBindError::Denied(error),
+        RuntimeAuthorizationError::Refused(words) => {
+            CreateBindError::Denied(anyhow::anyhow!(words))
+        }
         error => CreateBindError::Unavailable(error.into()),
     })?;
     if result.operator_version.is_some() && result.container_pubkey.is_none() {
@@ -1001,7 +1004,8 @@ async fn refuse_other_sandbox(
 }
 
 /// The row's text of a request that did nothing, and the same words for
-/// whoever listens to the agent's events.
+/// whoever listens to the agent's events. A row that cannot be written is
+/// the caller's error to carry: the refusal is not lost.
 pub(crate) async fn tell_refused_by(
     deployments: &dyn attestor_shared::DeploymentRepo,
     events: &dyn EventBus,
@@ -1010,12 +1014,9 @@ pub(crate) async fn tell_refused_by(
     reason: &str,
 ) -> anyhow::Result<()> {
     let words = format!("{verb} refused: {reason}");
-    if let Err(e) = deployments
+    let written = deployments
         .record_provision_error(seal_id, words.clone(), false, None)
-        .await
-    {
-        tracing::warn!(?seal_id, error = %e, "writing a refusal to the row failed");
-    }
+        .await;
     if let Err(e) = events
         .publish(WsEvent::ContainerWarning {
             seal_id,
@@ -1025,7 +1026,7 @@ pub(crate) async fn tell_refused_by(
     {
         tracing::warn!(?seal_id, error = %e, "publishing a refusal failed");
     }
-    Ok(())
+    written.map(drop)
 }
 
 /// Whether a request arrived twice: its first copy tells, this one stays
@@ -1048,6 +1049,38 @@ fn warn_uncertified_create(seal_id: SealId, resp: &attestor_shared::SandboxCreat
             "sandbox create response carries no container certificate for this seal; its first provision will be refused"
         );
     }
+}
+
+/// A stop of `acted_on` whose write into the row missed. The row is read
+/// again: another sandbox may own it meanwhile, and the stop that acted on
+/// the old one has told nobody while the new one runs on — so it says so
+/// and fails. As today otherwise.
+async fn stop_missed_the_row(
+    ctx: &Ctx,
+    seal_id: SealId,
+    acted_on: Option<&str>,
+) -> anyhow::Result<()> {
+    let moved = match ctx.deployments.get(seal_id).await? {
+        Some(d) => d.sandbox_id.as_deref().is_some_and(|sb| {
+            !sb.is_empty() && Some(sb) != acted_on
+        }),
+        None => false,
+    };
+    if !moved {
+        publish_row_state(ctx, seal_id).await?;
+        return Ok(());
+    }
+    let words = format!("stop refused: {CHANGED_MEANWHILE}");
+    ctx.deployments
+        .record_provision_error(seal_id, words.clone(), false, None)
+        .await?;
+    ctx.events
+        .publish(WsEvent::ContainerWarning {
+            seal_id,
+            reason: words.clone(),
+        })
+        .await?;
+    anyhow::bail!(words)
 }
 
 pub(crate) use attestor_shared::sandbox::ProviderView;
@@ -1124,15 +1157,81 @@ pub(crate) fn create_failure_reason(
     } else {
         format!("{fail_prefix}: {error}")
     };
-    (transient, reason)
+    (
+        transient,
+        attestor_shared::without_addresses(&reason),
+    )
 }
 
-/// What a call that failed tells the owner: the broker's words for a
-/// broker's refusal.
-pub(crate) fn owner_words(error: &anyhow::Error) -> String {
-    error
-        .downcast_ref::<attestor_shared::broker::BrokerError>()
-        .map_or_else(|| error.to_string(), |broker| broker.sentence())
+/// What a failed start, stop or reset may carry into the row: only
+/// sentences that were written for people. Everything else names hosts of
+/// this attestor, and everybody can read the row, so it reads
+/// [`NOT_FINISHED`] and the whole error stays in the log.
+pub(crate) fn row_words(error: &anyhow::Error) -> String {
+    let words = row_words_of(error);
+    if words != format!("{error:#}") {
+        tracing::warn!(error = ?format!("{error:#}"), words = %words, "the row carries only the sentence; the whole error is here");
+    }
+    words
+}
+
+fn row_words_of(error: &anyhow::Error) -> String {
+    if let Some(refusal) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<attestor_shared::sandbox_ways::Refused>())
+    {
+        return refusal.to_string();
+    }
+    if let Some(auth) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<RuntimeAuthorizationError>())
+    {
+        return match auth {
+            RuntimeAuthorizationError::Refused(words) => (*words).to_string(),
+            RuntimeAuthorizationError::ChainUnavailable(_) => CHAIN_SILENT.into(),
+            RuntimeAuthorizationError::TooManyRecords
+            | RuntimeAuthorizationError::BadEnvelopeRequest(_) => auth.to_string(),
+            RuntimeAuthorizationError::Denied(_) | RuntimeAuthorizationError::StoreUnavailable(_) => {
+                NOT_FINISHED.into()
+            }
+        };
+    }
+    if let Some(answer) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<attestor_shared::broker::BrokerError>())
+    {
+        return answer.sentence();
+    }
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<attestor_shared::broker::NoAnswer>().is_some())
+    {
+        return attestor_shared::broker::NO_ANSWER.into();
+    }
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<ChainSilent>().is_some())
+    {
+        return CHAIN_SILENT.into();
+    }
+    if attestor_shared::chain::is_execution_revert_answer(error) {
+        return error.to_string();
+    }
+    if let Some(&words) = error.downcast_ref::<&'static str>() {
+        return match words {
+            attestor_shared::sandbox::NOT_CURRENT_SANDBOX | CHANGED_MEANWHILE | OWNER_FINISHES => {
+                words.to_string()
+            }
+            _ => NOT_FINISHED.into(),
+        };
+    }
+    match error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<SandboxError>())
+    {
+        Some(answer) if answer.status.is_some() => error.to_string(),
+        _ => NOT_FINISHED.into(),
+    }
 }
 
 /// Whether the broker did not send a start because a stop had been asked for
@@ -1207,18 +1306,16 @@ async fn refuse_recreate_without_stopping(
     seal_id: SealId,
     error: &anyhow::Error,
 ) -> anyhow::Error {
+    let words = row_words(error);
     let _ = tell_refused_by(
         ctx.deployments.as_ref(),
         ctx.events.as_ref(),
         seal_id,
         "reset",
-        &owner_words(error),
+        &words,
     )
     .await;
-    anyhow::anyhow!(
-        "sandbox recreate could not stop the old sandbox: {}",
-        owner_words(error)
-    )
+    anyhow::anyhow!("sandbox recreate could not stop the old sandbox: {words}")
 }
 
 /// Owner-facing remediation for a resume that did not start.
@@ -1256,10 +1353,18 @@ fn classify_resume_failure(e: &anyhow::Error, view: &ProviderView) -> ResumeFail
         return ResumeFailure::of(UNAVAILABLE, true);
     };
     match se.status {
-        None => ResumeFailure::of(
-            "the signed resume request was rejected before it was sent — refresh, then resume again with a fresh signature",
-            false,
-        ),
+        None => {
+            if let Some(refusal) = e
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<attestor_shared::sandbox_ways::Refused>())
+            {
+                return ResumeFailure::of(refusal.to_string(), false);
+            }
+            ResumeFailure::of(
+                "the signed resume request was rejected before it was sent — refresh, then resume again with a fresh signature",
+                false,
+            )
+        }
         Some(402) if se.message.to_lowercase().contains("acknowledg") => ResumeFailure::of(
             "sandbox provider not acknowledged — acknowledge it again (SDK `ack()`), then resume",
             false,
@@ -1330,15 +1435,40 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
         _ => None,
     };
     let before = match verb {
-        Some(_) => last_word(ctx, seal_id).await,
+        Some(_) => match read_last_word(ctx, seal_id).await {
+            Ok(word) => word,
+            Err(read) => {
+                return Err(Unsettled {
+                    job: "the row could not be read before the request ran".into(),
+                    settle: format!("{read:#}"),
+                }
+                .into())
+            }
+        },
         None => None,
     };
     let done = run_job(ctx, payload).await;
     match (done, verb) {
         (Err(e), _) if begins_identity => Err(settled_failure(ctx, seal_id, e).await),
         (Err(e), Some(verb)) => {
-            if last_word(ctx, seal_id).await == before {
-                tell_what_was_not_told(ctx, seal_id, verb, &e).await;
+            let after = match read_last_word(ctx, seal_id).await {
+                Ok(word) => word,
+                Err(read) => {
+                    return Err(Unsettled {
+                        job: format!("{e:#}"),
+                        settle: format!("{read:#}"),
+                    }
+                    .into())
+                }
+            };
+            if after == before {
+                if let Err(write) = tell_what_was_not_told(ctx, seal_id, verb, &e).await {
+                    return Err(Unsettled {
+                        job: format!("{e:#}"),
+                        settle: format!("{write:#}"),
+                    }
+                    .into());
+                }
             }
             Err(e)
         }
@@ -1347,29 +1477,48 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
 }
 
 /// What the agent's row says about its last request. A request that fails
-/// and leaves this as it was has told its owner nothing.
-async fn last_word(ctx: &Ctx, seal_id: SealId) -> Option<impl PartialEq> {
-    let d = ctx.deployments.get(seal_id).await.ok()??;
-    Some((
-        serde_json::to_value(&d.container_stage).ok(),
+/// and leaves this as it was has told its owner nothing. The stage counts
+/// only where it settled: a running report that refreshes `container_stage`
+/// must not swallow a refusal.
+async fn read_last_word(
+    ctx: &Ctx,
+    seal_id: SealId,
+) -> anyhow::Result<
+    Option<(
+        Option<serde_json::Value>,
+        Option<String>,
+        Option<chrono::DateTime<chrono::Utc>>,
+    )>,
+> {
+    let Some(d) = ctx.deployments.get(seal_id).await? else {
+        return Ok(None);
+    };
+    let stage = match &d.container_stage {
+        StageStatus::Failed { .. } | StageStatus::Stopped { .. } => {
+            serde_json::to_value(&d.container_stage).ok()
+        }
+        _ => None,
+    };
+    Ok(Some((
+        stage,
         d.last_provision_error,
         d.last_provision_error_at,
-    ))
+    )))
 }
 
-async fn tell_what_was_not_told(ctx: &Ctx, seal_id: SealId, verb: &str, e: &anyhow::Error) {
+async fn tell_what_was_not_told(ctx: &Ctx, seal_id: SealId, verb: &str, e: &anyhow::Error) -> anyhow::Result<()> {
     let Some(words) = words_of(e) else {
         tracing::warn!(?seal_id, verb, error = %e, "refused, and only logged");
-        return;
+        return Ok(());
     };
-    let _ = tell_refused_by(
+    tell_refused_by(
         ctx.deployments.as_ref(),
         ctx.events.as_ref(),
         seal_id,
         verb,
         &words,
     )
-    .await;
+    .await
 }
 
 /// The words for a failure that nobody has told yet. `None`: the first copy
@@ -1380,25 +1529,12 @@ pub(crate) fn words_of(e: &anyhow::Error) -> Option<String> {
     if is_used_already(e) {
         return None;
     }
-    if let Some(refusal) = e.downcast_ref::<RuntimeAuthorizationError>() {
-        return match refusal {
-            RuntimeAuthorizationError::Denied(_) => None,
-            RuntimeAuthorizationError::ChainUnavailable(_) => Some(CHAIN_SILENT.into()),
-            RuntimeAuthorizationError::StoreUnavailable(_) => Some(NOT_FINISHED.into()),
-            RuntimeAuthorizationError::TooManyRecords
-            | RuntimeAuthorizationError::BadEnvelopeRequest(_) => Some(refusal.to_string()),
-        };
+    if e.downcast_ref::<RuntimeAuthorizationError>()
+        .is_some_and(|refusal| matches!(refusal, RuntimeAuthorizationError::Denied(_)))
+    {
+        return None;
     }
-    if let Some(broker) = e.downcast_ref::<attestor_shared::broker::BrokerError>() {
-        return Some(broker.sentence());
-    }
-    if e.downcast_ref::<ChainSilent>().is_some() {
-        return Some(CHAIN_SILENT.into());
-    }
-    Some(match e.downcast_ref::<&'static str>() {
-        Some(&CHANGED_MEANWHILE) => CHANGED_MEANWHILE.into(),
-        _ => NOT_FINISHED.into(),
-    })
+    Some(attestor_shared::without_addresses(&row_words(e)))
 }
 
 async fn settled_failure(ctx: &Ctx, seal_id: SealId, e: anyhow::Error) -> anyhow::Error {
@@ -1407,7 +1543,7 @@ async fn settled_failure(ctx: &Ctx, seal_id: SealId, e: anyhow::Error) -> anyhow
         ctx.events.as_ref(),
         seal_id,
         true,
-        format!("{e:#}"),
+        attestor_shared::without_addresses(&format!("{e:#}")),
     )
     .await
     {
@@ -1766,6 +1902,14 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 for_the_rows_sandbox,
             )
             .await?;
+            if let Err(e) = ctx.ways.spend_stop(&sandbox_envelope).await {
+                tracing::warn!(
+                    ?seal_id,
+                    error = %e,
+                    "sandbox stop: the request arrived twice; the first copy tells"
+                );
+                return Err(e);
+            }
             if placement.is_none() {
                 if let Some(d) = &deployment {
                     let view = provider_view(ctx, seal_id, d.sandbox_id.as_deref()).await;
@@ -1826,7 +1970,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                             )
                             .await?
                         {
-                            publish_row_state(ctx, seal_id).await?;
+                            stop_missed_the_row(ctx, seal_id, Some(sb)).await?;
                             return Ok(());
                         }
                         ctx.events
@@ -1856,7 +2000,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                     )
                                     .await?
                                 {
-                                    publish_row_state(ctx, seal_id).await?;
+                                    stop_missed_the_row(ctx, seal_id, Some(sb)).await?;
                                     return Ok(());
                                 }
                                 ctx.events
@@ -1887,7 +2031,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                     )
                                     .await?
                                 {
-                                    publish_row_state(ctx, seal_id).await?;
+                                    stop_missed_the_row(ctx, seal_id, Some(sb)).await?;
                                     return Ok(());
                                 }
                                 ctx.events
@@ -1916,14 +2060,14 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 }
             };
             if let Err(e) = stopped {
-                let reason = e.to_string();
+                let reason = attestor_shared::without_addresses(&row_words(&e));
                 if is_used_already(&e) {
                     tracing::warn!(
                         ?seal_id,
                         error = %e,
                         "sandbox stop: the request arrived twice; the first copy tells"
                     );
-                    anyhow::bail!(format!("stop refused: {reason}"));
+                    anyhow::bail!(format!("stop refused: {e}"));
                 }
                 let sandbox_id = deployment.as_ref().and_then(|d| d.sandbox_id.clone());
                 let (expected_tag, _row_was_failed) = deployment.as_ref().map_or_else(
@@ -1977,7 +2121,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                 )
                                 .await?
                             {
-                                publish_row_state(ctx, seal_id).await?;
+                                stop_missed_the_row(ctx, seal_id, sandbox_id.as_deref()).await?;
                                 return Ok(());
                             }
                             ctx.events
@@ -2009,7 +2153,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                     )
                                     .await?
                                 {
-                                    publish_row_state(ctx, seal_id).await?;
+                                    stop_missed_the_row(ctx, seal_id, Some(sb)).await?;
                                     return Ok(());
                                 }
                             }
@@ -2049,7 +2193,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                     )
                                     .await?
                                 {
-                                    publish_row_state(ctx, seal_id).await?;
+                                    stop_missed_the_row(ctx, seal_id, Some(sb)).await?;
                                     return Ok(());
                                 }
                             }
@@ -2072,7 +2216,10 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                     error = %e,
                     "sandbox.stop refused and the provider does not report the sandbox down; the job fails with its reason"
                 );
-                let warning = format!("stop refused: {reason}");
+                let warning = format!(
+                    "stop refused: {}",
+                    attestor_shared::without_addresses(&reason)
+                );
                 ctx.deployments
                     .record_provision_error(seal_id, warning.clone(), false, None)
                     .await?;
@@ -2104,7 +2251,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 )
                 .await?
             {
-                publish_row_state(ctx, seal_id).await?;
+                stop_missed_the_row(ctx, seal_id, sandbox_id.as_deref()).await?;
                 return Ok(());
             }
             ctx.events
@@ -2249,7 +2396,7 @@ async fn complete_identity(
 }
 
 async fn say_why(ctx: &Ctx, seal_id: SealId, e: anyhow::Error) -> anyhow::Error {
-    let reason = format!("{e:#}");
+    let reason = attestor_shared::without_addresses(&format!("{e:#}"));
     let _ = ctx
         .events
         .publish(WsEvent::ContainerWarning { seal_id, reason })
@@ -2548,7 +2695,7 @@ async fn handle_sandbox_recreate(
             ctx.events.as_ref(),
             seal_id,
             "reset",
-            &owner_words(&error),
+            &row_words(&error),
         )
         .await?;
         anyhow::bail!(format!("the agent was not reset: {error}"));
@@ -2614,7 +2761,7 @@ async fn handle_sandbox_recreate(
                     ctx.events.as_ref(),
                     seal_id,
                     "reset",
-                    &owner_words(&error),
+                    &row_words(&error),
                 )
                 .await?;
                 anyhow::bail!(format!("the agent was not reset: {error}"));
@@ -2671,7 +2818,7 @@ async fn handle_sandbox_recreate(
             if nothing_was_created(&e) {
                 let why = match e.downcast_ref::<SandboxError>() {
                     Some(unsent) if unsent.status.is_none() => unsent.message.clone(),
-                    _ => owner_words(&e),
+                    _ => row_words(&e),
                 };
                 if let Some(refused) = give_back_the_boot(
                     ctx,
@@ -4077,7 +4224,7 @@ async fn tell_reaped_row(
     verb: &str,
     reason: &str,
 ) -> bool {
-    let words = format!("{verb} refused: {reason}");
+    let words = format!("{verb} refused: {}", attestor_shared::without_addresses(reason));
     if let Err(e) = deployments
         .record_provision_error(seal_id, words.clone(), false, None)
         .await
@@ -4123,6 +4270,32 @@ pub async fn reap_and_settle(
     }
 }
 
+/// Whether the container's stage says a reaped request's work was done after
+/// the worker took it on: a stage that settled since, or any written stage
+/// at all for a start or a reset (the stage is open for those at the least).
+async fn the_row_was_done_since(
+    deployments: &dyn DeploymentRepo,
+    seal_id: SealId,
+    taken_at: chrono::DateTime<chrono::Utc>,
+    only_stopped: bool,
+) -> anyhow::Result<bool> {
+    let Some(d) = deployments.get(seal_id).await? else {
+        return Ok(false);
+    };
+    let at = match d.container_stage {
+        StageStatus::Stopped { at, .. } => Some(at),
+        StageStatus::Confirmed { at }
+        | StageStatus::Failed { at, .. }
+        | StageStatus::Submitted { at, .. }
+            if !only_stopped =>
+        {
+            Some(at)
+        }
+        _ => None,
+    };
+    Ok(at.is_some_and(|at| at >= taken_at))
+}
+
 pub async fn settle_reaped_job(
     deployments: &dyn DeploymentRepo,
     events: &dyn EventBus,
@@ -4166,6 +4339,16 @@ pub async fn settle_reaped_job(
                 if job.followed {
                     return true;
                 }
+                if let Some(taken_at) = job.taken_at {
+                    match the_row_was_done_since(deployments, seal_id, taken_at, true).await {
+                        Ok(true) => return true,
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(?seal_id, error = %e, "reading a reaped stop's row failed; retried next sweep");
+                            return false;
+                        }
+                    }
+                }
                 return tell_reaped_row(
                     deployments,
                     events,
@@ -4189,6 +4372,18 @@ pub async fn settle_reaped_job(
                     if let (false, Some(verb)) = (settled_anything, verb) {
                         if job.followed {
                             return true;
+                        }
+                        if let Some(taken_at) = job.taken_at {
+                            match the_row_was_done_since(deployments, seal_id, taken_at, false)
+                                .await
+                            {
+                                Ok(true) => return true,
+                                Ok(false) => {}
+                                Err(e) => {
+                                    tracing::warn!(?seal_id, error = %e, "reading a reaped job's row failed; retried next sweep");
+                                    return false;
+                                }
+                            }
                         }
                         let words = if verb == "reset" {
                             "the attestor was restarted while it was at it; look at the agent and reset it again"
@@ -10802,6 +10997,7 @@ pub(crate) mod tests {
     fn reaped(kind: &str, seal_id: SealId, cause: ReapCause) -> ReapedJob {
         ReapedJob {
             id: attestor_shared::JobId::new_v4(),
+            taken_at: None,
             kind: Some(kind.into()),
             seal_id: Some(seal_id),
             cause,
@@ -10812,6 +11008,7 @@ pub(crate) mod tests {
     fn reaped_followed(kind: &str, seal_id: SealId) -> ReapedJob {
         ReapedJob {
             followed: true,
+            taken_at: None,
             ..reaped(kind, seal_id, ReapCause::Expired)
         }
     }
@@ -12678,7 +12875,7 @@ mod sandbox_grant_tests {
             assert_eq!(reason, expected, "{code} {detail}");
             assert_eq!(transient, expected_transient, "{code} {detail}");
             assert!(!reason.to_lowercase().contains("deposit"), "{reason}");
-            assert_eq!(owner_words(&error), expected, "{code} {detail}");
+            assert_eq!(row_words(&error), expected, "{code} {detail}");
         }
     }
 

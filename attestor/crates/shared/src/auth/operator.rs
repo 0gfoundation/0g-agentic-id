@@ -123,6 +123,8 @@ pub enum RuntimeAuthorizationError {
     TooManyRecords,
     #[error("{0}")]
     BadEnvelopeRequest(anyhow::Error),
+    #[error("{0}")]
+    Refused(&'static str),
 }
 
 impl RuntimeAuthorizationError {
@@ -440,8 +442,14 @@ async fn authorize_runtime_inner(
             )
             .map_err(|r| anyhow::anyhow!("delegation: {r}"))?;
             let now = chrono::Utc::now().timestamp();
+            if message.expires_at <= now {
+                return Err(RuntimeAuthorizationError::Refused(
+                    "the request ran out before its turn came; sign it again",
+                )
+                .into());
+            }
             anyhow::ensure!(
-                message.expires_at > now && message.expires_at <= now + 300,
+                message.expires_at <= now + 300,
                 "record envelope expired or validity exceeds five minutes"
             );
             anyhow::ensure!(!message.nonce.is_empty(), "record envelope nonce is required");
@@ -493,11 +501,13 @@ async fn authorize_runtime_inner(
                 directive.operator == Some(actor),
                 "signer is not the authorized operator"
             );
-            if permission == LifecyclePermission::Recreate {
-                anyhow::ensure!(
-                    directive.allow_recreate,
-                    "operator is not authorized to recreate the sandbox"
-                );
+            if permission == LifecyclePermission::Recreate
+                && !directive.allow_recreate
+            {
+                return Err(RuntimeAuthorizationError::Refused(
+                    "operator is not authorized to recreate the sandbox",
+                )
+                .into());
             }
             if permission == LifecyclePermission::Provision {
                 anyhow::ensure!(
@@ -516,8 +526,14 @@ async fn authorize_runtime_inner(
                 "operator envelope agent or authorization version mismatch"
             );
             let now = chrono::Utc::now().timestamp();
+            if message.expires_at <= now {
+                return Err(RuntimeAuthorizationError::Refused(
+                    "the request ran out before its turn came; sign it again",
+                )
+                .into());
+            }
             anyhow::ensure!(
-                message.expires_at > now && message.expires_at <= now + 300,
+                message.expires_at <= now + 300,
                 "operator envelope expired or validity exceeds five minutes"
             );
             let provider = message.provider.as_deref().unwrap_or("");
@@ -541,25 +557,37 @@ async fn authorize_runtime_inner(
             // at the API edge; the provider remains the authoritative verifier.
             let authority = if record_authorized { owner } else { actor };
             if !for_the_rows_sandbox && (authority != owner || !message.resource_id.is_empty()) {
-                anyhow::ensure!(
-                    d.sandbox_id.as_deref() == Some(message.resource_id.as_str())
-                        && !message.resource_id.is_empty(),
-                    "runtime envelope addresses a different sandbox"
-                );
+                if !(d.sandbox_id.as_deref() == Some(message.resource_id.as_str())
+                    && !message.resource_id.is_empty())
+                {
+                    return Err(RuntimeAuthorizationError::Refused(
+                        crate::sandbox::NOT_CURRENT_SANDBOX,
+                    )
+                    .into());
+                }
             }
             if let Some(boot) = repo
                 .boot_authorization(d.seal_id)
                 .await
                 .map_err(RuntimeAuthorizationError::StoreUnavailable)?
             {
-                anyhow::ensure!(
-                    for_the_rows_sandbox || boot.owner == Some(owner),
-                    "sandbox belongs to a previous agent owner"
-                );
-                anyhow::ensure!(for_the_rows_sandbox || boot.operator.unwrap_or(owner) == authority,
-                    "sandbox is controlled and funded by another wallet; recreate with the intended operator");
+                if !(for_the_rows_sandbox || boot.owner == Some(owner)) {
+                    return Err(RuntimeAuthorizationError::Refused(
+                        "sandbox belongs to a previous agent owner",
+                    )
+                    .into());
+                }
+                if !(for_the_rows_sandbox || boot.operator.unwrap_or(owner) == authority) {
+                    return Err(RuntimeAuthorizationError::Refused(
+                        "sandbox is controlled and funded by another wallet; recreate with the intended operator",
+                    )
+                    .into());
+                }
             } else if authority != owner {
-                anyhow::bail!("legacy sandbox must be recreated by its operator before delegated lifecycle calls");
+                return Err(RuntimeAuthorizationError::Refused(
+                    "legacy sandbox must be recreated by its operator before delegated lifecycle calls",
+                )
+                .into());
             }
         }
         LifecyclePermission::Provision | LifecyclePermission::Recreate => {

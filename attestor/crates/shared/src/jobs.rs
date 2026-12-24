@@ -253,7 +253,7 @@ impl JobQueue for PostgresJobQueue {
                        payload      = NULL
                   FROM stale
                  WHERE jobs.id = stale.id
-                RETURNING jobs.id, jobs.kind, jobs.seal_id, jobs.reap_cause,
+                RETURNING jobs.id, jobs.kind, jobs.seal_id, jobs.reap_cause, jobs.picked_at,
                           EXISTS (
                               SELECT 1 FROM jobs later
                                WHERE later.seal_id IS NOT NULL
@@ -262,9 +262,9 @@ impl JobQueue for PostgresJobQueue {
                                  AND later.status IN ('pending', 'running', 'done')
                           ) AS followed
             )
-            SELECT id, kind, seal_id, reap_cause, followed FROM reaped
+            SELECT id, kind, seal_id, reap_cause, followed, picked_at FROM reaped
             UNION ALL
-            SELECT id, kind, seal_id, reap_cause,
+            SELECT id, kind, seal_id, reap_cause, picked_at,
                    EXISTS (
                        SELECT 1 FROM jobs later
                         WHERE later.seal_id IS NOT NULL
@@ -290,6 +290,7 @@ impl JobQueue for PostgresJobQueue {
                     id: row.try_get("id")?,
                     kind: row.try_get("kind")?,
                     followed: row.try_get("followed")?,
+                    taken_at: row.try_get("picked_at")?,
                     seal_id,
                     cause: match row.try_get::<String, _>("reap_cause")?.as_str() {
                         "abandoned" => ReapCause::Abandoned,

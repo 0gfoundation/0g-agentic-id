@@ -172,16 +172,19 @@ impl std::error::Error for Refused {}
 
 /// A refusal as the deposit way reports it to the worker: what is wrong with
 /// the signed request is a [`SandboxError`] that "was not sent", so its owner
-/// signs again; anything else is a plain error.
+/// signs again; anything else is a plain error. The [`Refused`] travels
+/// beneath it, so a reader of the chain can have its words.
 fn not_sent(op: &str, error: anyhow::Error) -> anyhow::Error {
     match error.downcast::<Refused>() {
-        Ok(Refused::Unavailable(why)) => anyhow::anyhow!(why),
-        Ok(refused) => SandboxError {
-            op: op.into(),
-            status: None,
-            message: refused.to_string(),
+        Ok(Refused::Unavailable(why)) => anyhow::Error::new(Refused::Unavailable(why)),
+        Ok(refused) => {
+            let message = refused.to_string();
+            anyhow::Error::new(refused).context(SandboxError {
+                op: op.into(),
+                status: None,
+                message,
+            })
         }
-        .into(),
         Err(other) => other,
     }
 }
@@ -702,7 +705,9 @@ impl SandboxWays {
         self.check_seller(self.account_of(&placement)?, signed)
             .await?;
         check_request(envelope, wallet, signed, call)?;
-        self.check_unspent(envelope, signed).await?;
+        if start {
+            self.check_unspent(envelope, signed).await?;
+        }
         Ok(Some(placement))
     }
 
@@ -735,14 +740,51 @@ impl SandboxWays {
             .map_err(not_sent)?;
         check_request(envelope, envelope.wallet_address, &signed, call)
             .map_err(|error| not_sent(error.into()))?;
+        if matches!(call, Signed::Create | Signed::Start(_))
+            && !self
+                .spent
+                .spend(envelope.wallet_address, &signed.nonce, signed.expires_at)
+                .await?
+        {
+            return Err(not_sent(ALREADY_USED.into()));
+        }
+        Ok(signed)
+    }
+
+    /// The worker spends a stop envelope right after its signer was
+    /// authorized and before anything else is done with it: one signature
+    /// buys one stop, on either way, also when the agent turns out to be
+    /// stopped already.
+    pub async fn spend_stop(
+        &self,
+        envelope: &SandboxEnvelope,
+    ) -> anyhow::Result<CanonicalSignedMessage> {
+        let signed = read_signed(envelope)?;
         if !self
             .spent
             .spend(envelope.wallet_address, &signed.nonce, signed.expires_at)
             .await?
         {
-            return Err(not_sent(ALREADY_USED.into()));
+            return Err(not_sent("stop", ALREADY_USED.into()));
         }
         Ok(signed)
+    }
+
+    /// The api's own question about a stop, after its checks: whether the
+    /// signature bought its call already, on either way.
+    pub async fn stop_is_spent(
+        &self,
+        envelope: &SandboxEnvelope,
+        signed: &CanonicalSignedMessage,
+    ) -> anyhow::Result<()> {
+        if self
+            .spent
+            .is_spent(envelope.wallet_address, &signed.nonce)
+            .await?
+        {
+            return Err(Refused::UsedAlready.into());
+        }
+        Ok(())
     }
 
     async fn check_seller(
@@ -2308,13 +2350,6 @@ impl SandboxWays {
         })?;
         check_request_envelope(envelope, &signed, "stop")
             .map_err(|refused| not_sent("stop", refused.into()))?;
-        if !self
-            .spent
-            .spend(envelope.wallet_address, &signed.nonce, signed.expires_at)
-            .await?
-        {
-            return Err(not_sent("stop", ALREADY_USED.into()));
-        }
         account.broker.stop(&placement.sandbox_id).await
     }
 

@@ -71,6 +71,11 @@ pub async fn handle(
         )
         .await
         .map_err(super::ways::refused)?;
+    state
+        .ways
+        .stop_is_spent(&req.sandbox_envelope, &canonical)
+        .await
+        .map_err(super::ways::refused)?;
     if placement.is_none()
         && principal.actor != principal.owner
         && super::lifecycle_auth::presented_delegation(&headers)?.is_some()

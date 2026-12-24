@@ -351,6 +351,15 @@ pub(crate) async fn authorize_operator(
                 message,
             )
         }
+        RuntimeAuthorizationError::Refused(words) => {
+            let message =
+                format!("signer is not the current owner of this agent, nor its operator holding {permission}: {words}");
+            ApiError::with_code(
+                axum::http::StatusCode::UNAUTHORIZED,
+                delegated_refusal_code(&message),
+                message,
+            )
+        }
         error => runtime_authorization_error(error),
     })
 }
@@ -461,6 +470,11 @@ pub(super) fn runtime_authorization_error(error: RuntimeAuthorizationError) -> A
         RuntimeAuthorizationError::ChainUnavailable(error) => {
             ApiError::unavailable(format!("runtime owner verification unavailable: {error}"))
         }
+        RuntimeAuthorizationError::Refused(words) => ApiError::with_code(
+            axum::http::StatusCode::UNAUTHORIZED,
+            delegated_refusal_code(&format!("runtime authorization: {words}")),
+            format!("runtime authorization: {words}"),
+        ),
         RuntimeAuthorizationError::StoreUnavailable(error) => {
             ApiError::internal(format!("runtime authorization storage: {error}"))
         }
@@ -487,6 +501,9 @@ pub(super) fn boot_authorization_error(error: RuntimeAuthorizationError) -> ApiE
     match error {
         RuntimeAuthorizationError::Denied(error) => {
             ApiError::forbidden(format!("boot authorization: {error}"))
+        }
+        RuntimeAuthorizationError::Refused(words) => {
+            ApiError::forbidden(format!("boot authorization: {words}"))
         }
         error => runtime_authorization_error(error),
     }
