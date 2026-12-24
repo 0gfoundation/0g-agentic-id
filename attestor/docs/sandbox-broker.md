@@ -20,10 +20,12 @@ Without a broker in the settings only the deposit way exists. Which way a sandbo
 
 The wallet that signed the create is the *payer*. Only the payer starts the sandbox again. Whoever may stop the agent may stop its sandbox.
 
+**A highest price, signed with the create.** Every provider sets its own and may change it at any time, so the payer signs the most the sandbox may cost: `max_hourly_micros`, a whole number in millionths of a US dollar per hour. A create without it is refused before anything is sent. What an agent costs now is shown by `GET /sandbox-offer?snapshot=<name>`: the lowest hourly price among the providers a create could go to, the stopped price of the same one, and how many there are; without `snapshot` it answers this attestor's own. How much a running sandbox costs is in its owner's deployment view, in `placement.hourly_micros` and `placement.stopped_hourly_micros` — the price that its create locked for good, `null` when it is not known.
+
 ## Tables
 | Table | Holds | When its rows are lost |
 |---|---|---|
-| `sandbox_placements` | which sandbox was bought where, who pays, its public addresses | the attestor takes the sandbox for one of the deposit way |
+| `sandbox_placements` | which sandbox was bought where, who pays, its public addresses, the price it locked (`hourly_micros`, `stopped_hourly_micros`; both null for a row written before this was known) | the attestor takes the sandbox for one of the deposit way |
 | `spent_envelopes` | nonces of the owners' signed messages until they expire (5 minutes) | a message could be used once more |
 | `placed_creates` | one note per order, written before the order goes out | a sandbox whose create got no answer is found by nobody |
 
@@ -48,7 +50,10 @@ A sandbox without a placement is deleted only when it can be the lost answer of 
 | `a placement write failed and its sandbox could not be deleted at the broker` | database and broker failed one after the other | nothing: the next pass deletes it. When it stays, look at the database |
 | `deleted a sandbox that somebody paid for and no agent used` (warning) | the pass did its work | nothing. Often: creates end without an answer, look at the broker |
 | `lost sandboxes could not be looked for or not be deleted` (warning) | the broker or the database did not answer | nothing, it is tried every minute |
-| `sandbox broker not authenticated` (warning) | the broker is down, or its app has no node the scan verifies | look at the broker and the scan; the deposit way is not affected |
+| `sandbox broker not authenticated` (warning) | the broker is down, or its app has no node the scan verifies; the way is closed for 30 seconds after a call without an answer whose `GET /healthz` got none either | look at the broker and the scan; the deposit way is not affected |
+| `the sandbox state is unknown` (warning) | this agent's provider did not answer in time (`502 provider_unreachable`, a 504, or no answer from a broker that is well). For a minute the pass then leaves the other sandboxes of that provider app alone — one silent provider delays only its own agents; everything a person asks for is still sent | nothing while the provider is down. The row stays; after the minute the pass looks again |
+
+**The price has risen before anybody looked.** A provider may change its price at any time; a create whose answer is `no_provider` with providers left out over `max_hourly` is not the payer's permission's fault. The client shows the price again and the payer signs a new one.
 
 ## Codes a client sees
 | Status and code | Meaning |
@@ -57,6 +62,8 @@ A sandbox without a placement is deleted only when it can be the lost answer of 
 | 402 `account_refused` with `"reason"` | the 0G account pays for nothing now: `no_funds`, a budget, a closed account, a key that is not usable |
 | 409 `not_the_payer` | somebody else pays for this sandbox. A reset onto the own account runs the agent there |
 | 409 `wrong_seller` | the message was signed for the other way |
+| 400 `bad_request`: "the signed request names no highest price per hour (max_hourly_micros); look at the price and sign again" | the payer signed no highest price. Look at `GET /sandbox-offer` and sign again with `max_hourly_micros` |
+| 409 `no_provider`: "the price has risen above the highest you signed for; look at it again and sign" | every provider that offers the image asks more than the signed price. Look at the price again and sign again |
 | 503 `sandbox_broker_unavailable` | the broker cannot be reached or takes no requests from this attestor; nothing was changed |
 
 ---
@@ -83,10 +90,12 @@ A sandbox without a placement is deleted only when it can be the lost answer of 
 
 签创建请求的钱包是*付款人*。只有付款人能再次启动这个沙盒；凡是有权停止智能体的人，都能停止它的沙盒。
 
+**签一个最高价。** 每家 provider 自己定价，随时可能改，所以付款人要把沙盒最多花多少钱签在请求里：`max_hourly_micros`，整数，单位是百万分之一美元每小时。缺了它，请求在发出之前就被拒绝。智能体现在多少钱，看 `GET /sandbox-offer?snapshot=<名字>`：给出能接单的 provider 里最低的每小时价格、同一家的停用价格、一共有几家；不带 `snapshot` 时看本认证器自己的那一个快照。正在运行的沙盒多少钱，在主人的部署详情里：`placement.hourly_micros` 和 `placement.stopped_hourly_micros`，是创建时锁定的价格，查不到时是 `null`。
+
 ## 数据表
 | 表 | 存什么 | 行丢了会怎样 |
 |---|---|---|
-| `sandbox_placements` | 沙盒在哪里买的、谁付款、公开地址 | 认证器会把它当成押金方式的沙盒 |
+| `sandbox_placements` | 沙盒在哪里买的、谁付款、公开地址，以及创建时锁定的价格（`hourly_micros`、`stopped_hourly_micros`；更早写入的行都是空） | 认证器会把它当成押金方式的沙盒 |
 | `spent_envelopes` | 已用过的签名消息编号，保留到消息过期（5 分钟） | 同一条消息可能被再用一次 |
 | `placed_creates` | 每次下单前先写的一条记录 | 创建没有回音的沙盒就没人找得到 |
 
@@ -111,7 +120,10 @@ A sandbox without a placement is deleted only when it can be the lost answer of 
 | `a placement write failed and its sandbox could not be deleted at the broker` | 数据库和 broker 先后出错 | 不用管，下一轮会删掉；一直出现就查数据库 |
 | `deleted a sandbox that somebody paid for and no agent used`（warning） | 清理起了作用 | 不用管；经常出现说明创建常常没有回音，去看 broker |
 | `lost sandboxes could not be looked for or not be deleted`（warning） | broker 或数据库没回应 | 不用管，每分钟重试 |
-| `sandbox broker not authenticated`（warning） | broker 没在运行，或者它的 app 没有通过 scan 验证的节点 | 查 broker 和 scan；押金方式不受影响 |
+| `sandbox broker not authenticated`（warning） | broker 没在运行，或者它的 app 没有通过 scan 验证的节点。一次没有回音的调用、且它的 `GET /healthz` 也没有回音之后，这条路关闭 30 秒 | 查 broker 和 scan；押金方式不受影响 |
+| `the sandbox state is unknown`（warning） | 这个智能体所在的 provider 没有及时回应（`502 provider_unreachable`、504，或者 broker 本身还活着时它没回音）。接下来一分钟，清理任务不再去看这家的其他沙盒——一家 provider 罢工，只会耽误它自己家的智能体；主人主动发起的请求照发 | provider 恢复前不用管。这一行保持原样，一分钟后再看 |
+
+**价钱涨了，谁都没来得及看。** provider 随时可以改价；创建被拒、错误里 `max_hourly` 排除了 provider 时，不是授权的问题，而是签好的价钱已经不够了。客户端把价钱再看一遍，付款人重新签一个。
 
 ## 客户端会看到的错误
 | 状态码和错误码 | 含义 |
@@ -120,4 +132,6 @@ A sandbox without a placement is deleted only when it can be the lost answer of 
 | 402 `account_refused`，带 `"reason"` | 0G 账户现在付不了款：余额不足、预算用完、账户已关闭、钥匙不可用 |
 | 409 `not_the_payer` | 这个沙盒是别人付款的；重置到自己的账户后可以运行 |
 | 409 `wrong_seller` | 消息是为另一种付款方式签的 |
+| 400 `bad_request`："the signed request names no highest price per hour (max_hourly_micros); look at the price and sign again" | 付款人没有签最高价。先看 `GET /sandbox-offer`，再带上 `max_hourly_micros` 重签 |
+| 409 `no_provider`："the price has risen above the highest you signed for; look at it again and sign" | 提供这个镜像的 provider 都比签好的价钱贵。把价钱再看一遍，重新签 |
 | 503 `sandbox_broker_unavailable` | broker 连不上，或者不接受本认证器的请求；什么都没有改变 |

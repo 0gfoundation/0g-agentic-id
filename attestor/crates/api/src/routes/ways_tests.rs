@@ -799,7 +799,7 @@ async fn an_account_that_does_not_serve_says_why() {
     };
     for route in creates() {
         for (account, reason, words) in [
-            (refuses("no_funds"), "no_funds", "it has no money left"),
+            (refuses("no_funds"), "no_funds", "the 0G account has no money left"),
             (
                 refuses("key_budget"),
                 "key_budget",

@@ -152,6 +152,7 @@ impl SandboxClient for Prov {
                 id: id.into(),
                 state: b.state.into(),
                 desired_state: Some(b.state.into()),
+                            stop_reason: None,
             }))
     }
     async fn grant_lookup(

@@ -743,12 +743,25 @@ pub struct SandboxInfo {
     pub state: String,
     #[serde(default, rename = "desiredState")]
     pub desired_state: Option<String>,
+    /// Why the broker stopped the sandbox, in its own word (`no_funds`,
+    /// `stop_asked`, …). The deposit provider never names one.
+    #[serde(default)]
+    pub stop_reason: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy::primitives::{Address, B256, U256};
+
+    #[test]
+    fn the_deposit_providers_answer_names_no_stop_reason() {
+        let deposit: SandboxInfo = serde_json::from_str(
+            r#"{"id":"sb-1","state":"stopped","desiredState":"stopped"}"#,
+        )
+        .unwrap();
+        assert_eq!(deposit.stop_reason, None);
+    }
 
     fn envelope(secret: &str) -> SandboxEnvelope {
         SandboxEnvelope {
