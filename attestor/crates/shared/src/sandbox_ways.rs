@@ -460,6 +460,52 @@ impl SandboxWays {
         self.check_create(envelope, &signed).await.map(drop)
     }
 
+    /// How much of its validity a reset still needs when it starts: the
+    /// stop of the old sandbox and the create of the new one both run under
+    /// the one signature.
+    pub const RESET_NEEDS_SECS: i64 = 45;
+
+    /// Whether a reset may go ahead before anything is given up for it
+    /// (§6): the request still fits and is unspent, it is valid for
+    /// [`Self::RESET_NEEDS_SECS`] more seconds, and a provider could host
+    /// the agent now, among those the payer named. An envelope of the
+    /// deposit way needs nothing of this.
+    pub async fn look_before_reset(&self, envelope: &SandboxEnvelope) -> anyhow::Result<()> {
+        let Some(account) = &self.account else {
+            return Ok(());
+        };
+        let signed = read_signed(envelope)?;
+        if self.way_of_create(&signed).await? == Way::Deposit {
+            return Ok(());
+        }
+        self.check_create(envelope, &signed).await.map(drop)?;
+        anyhow::ensure!(
+            signed.expires_at > chrono::Utc::now().timestamp() + Self::RESET_NEEDS_SECS,
+            Refused::Request(
+                "the signed request is nearly used up; a reset needs it valid for 45 more seconds; sign again"
+            )
+        );
+        let named = named_providers(&signed.payload)?;
+        let ready = account.way.providers.ready().await?;
+        let providers: Vec<String> = match named {
+            Some(named) => ready
+                .into_iter()
+                .filter(|app| named.contains(app))
+                .collect(),
+            None => ready,
+        };
+        anyhow::ensure!(
+            !providers.is_empty(),
+            crate::broker::BrokerError {
+                op: "create",
+                status: 409,
+                code: "no_provider".into(),
+                detail: String::new(),
+            }
+        );
+        Ok(())
+    }
+
     /// For a route, before it takes on a start or stop whose signature it
     /// verified. `Some` = a sandbox of the account way, and the envelope fits.
     pub async fn check_start_stop(

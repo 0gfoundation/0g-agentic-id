@@ -822,8 +822,19 @@ async fn a_first_start_that_ran_out_in_the_queue_has_failed() {
     let w = signing_world(None);
     w.reset(&signed_create("late", 0)).await.unwrap_err();
     let agent = w.deployments.get(AGENT).await.unwrap().unwrap();
-    let StageStatus::Failed { reason, .. } = agent.container_stage else {
-        panic!("{:?}", agent.container_stage);
-    };
-    assert!(reason.contains("expired"), "{reason}");
+    // §6 draft 5: a reset that runs out before its turn changes no stage,
+    // mints no ticket; the row only says why.
+    assert!(
+        matches!(agent.container_stage, StageStatus::NotStarted),
+        "{:?}",
+        agent.container_stage
+    );
+    assert_eq!(agent.sandbox_id, None);
+    let refused = agent
+        .last_provision_error
+        .as_deref()
+        .unwrap_or_default()
+        .to_lowercase();
+    assert!(refused.contains("reset refused"), "{refused}");
+    assert!(refused.contains("expired"), "{refused}");
 }

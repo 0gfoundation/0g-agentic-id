@@ -2355,6 +2355,28 @@ async fn handle_sandbox_recreate(
     // best-effort orphan cleanup at the end of this handler.
     let permission = create_permission(&load(ctx, seal_id).await?);
     let principal = authorize_job(ctx, seal_id, &envelope, permission).await?;
+    // §6: a reset looks before it stops. The old sandbox is looked at or
+    // stopped and a new ticket minted only when the request can still buy
+    // its call, lasts long enough, and a provider could host the agent.
+    if let Err(error) = ctx.ways.look_before_reset(&envelope).await {
+        if is_used_already(&error) {
+            tracing::warn!(
+                ?seal_id,
+                error = %error,
+                "sandbox recreate: the request arrived twice; the first copy tells"
+            );
+            anyhow::bail!(format!("the agent was not reset: {error}"));
+        }
+        tell_refused_by(
+            ctx.deployments.as_ref(),
+            ctx.events.as_ref(),
+            seal_id,
+            "reset",
+            &error.to_string(),
+        )
+        .await?;
+        anyhow::bail!(format!("the agent was not reset: {error}"));
+    }
     let deployment = complete_identity(ctx, seal_id, Vec::new()).await?;
     let old_sandbox_id = deployment.sandbox_id.clone();
     if let Some(boot) = ctx.deployments.boot_authorization(seal_id).await? {
