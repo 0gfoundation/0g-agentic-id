@@ -86,6 +86,52 @@ impl JobQueue for PostgresJobQueue {
             })
             .transpose()?;
         let mut tx = self.pool.begin().await?;
+        if payload.kind() == "sandbox_stop" {
+            let (seal_id, late_copy) = match &payload {
+                JobPayload::SandboxStop {
+                    seal_id,
+                    sandbox_envelope,
+                    ..
+                } => (seal_id, sandbox_envelope),
+                _ => unreachable!("checked the kind above"),
+            };
+            sqlx::query(
+                "SELECT pg_advisory_xact_lock(hashtextextended(encode($1,'hex') || '/stop', 0))",
+            )
+            .bind(seal_id.as_slice())
+            .execute(&mut *tx)
+            .await?;
+            let waiting = sqlx::query(
+                r#"SELECT id, payload FROM jobs
+                   WHERE seal_id=$1 AND kind='sandbox_stop' AND status='pending'
+                   ORDER BY created_at"#,
+            )
+            .bind(seal_id.as_slice())
+            .fetch_all(&mut *tx)
+            .await?;
+            for row in waiting {
+                let same_message = serde_json::from_value::<JobPayload>(
+                    row.try_get::<serde_json::Value, _>("payload")?,
+                )
+                .ok()
+                .and_then(|waiting| match waiting {
+                    JobPayload::SandboxStop {
+                        sandbox_envelope: waiting,
+                        ..
+                    } => Some(waiting),
+                    _ => None,
+                })
+                .is_some_and(|waiting| {
+                    waiting.signed_message_b64 == late_copy.signed_message_b64
+                        && waiting.wallet_address == late_copy.wallet_address
+                });
+                if same_message {
+                    let id: JobId = row.try_get("id")?;
+                    tx.commit().await?;
+                    return Ok(id);
+                }
+            }
+        }
         let row = sqlx::query(
             r#"INSERT INTO jobs (payload, kind, seal_id, expires_at)
                VALUES ($1, $2, $3, $4) RETURNING id, created_at"#,

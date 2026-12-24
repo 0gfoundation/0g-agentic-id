@@ -127,10 +127,19 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        let message = if self.status.is_server_error() {
+            let cleaned = attestor_shared::without_addresses(&self.message);
+            if cleaned != self.message {
+                tracing::warn!(status = %self.status, message = %self.message, "an answer carried an address");
+            }
+            cleaned
+        } else {
+            self.message
+        };
         let mut body = json!({
             "error": {
                 "code": self.code,
-                "message": self.message,
+                "message": message,
             }
         });
         if let (Some(serde_json::Value::Object(extra)), Some(obj)) =
@@ -166,3 +175,39 @@ pub(crate) fn signed_canonical_or(
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn answered(error: ApiError) -> serde_json::Value {
+        let body = axum::body::to_bytes(error.into_response().into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_error_of_the_attestor_names_no_address() {
+        let raw = "owner_of: error sending request for url (http://10.1.2.3:8545/v1/SECRET-KEY)";
+        for error in [
+            ApiError::unavailable(raw),
+            ApiError::internal(raw),
+            ApiError::from(anyhow::anyhow!(raw)),
+            ApiError::with_code(StatusCode::BAD_GATEWAY, "unavailable", raw),
+        ] {
+            let body = answered(error).await;
+            assert_eq!(
+                body["error"]["message"],
+                "owner_of: error sending request for url (…)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_of_the_caller_stays_word_for_word() {
+        let raw = "endpoint https://agent.example.com:8443/a2a is not reachable";
+        let body = answered(ApiError::bad_request(raw)).await;
+        assert_eq!(body["error"]["message"], raw);
+    }
+}

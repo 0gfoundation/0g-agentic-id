@@ -2009,3 +2009,5 @@ async fn a_stop_of_an_operator_whose_authorization_ended_tells_nobody() {
         "an operator whose authorization has ended is not told"
     );
 }
+
+mod nothing_done;

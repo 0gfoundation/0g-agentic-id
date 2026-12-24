@@ -3,7 +3,7 @@
 use alloy::primitives::{Address, Bytes, B256};
 use attestor_shared::auth::operator::{
     authorize_runtime, create_permission, revalidate_runtime_principal, validate_operator_snapshot,
-    LifecyclePermission, RuntimeAuthorizationError, RuntimePrincipal,
+    LifecyclePermission, OperatorVersionMismatch, RuntimeAuthorizationError, RuntimePrincipal,
 };
 use attestor_shared::{
     agent_card::{build_agent_card, AgentCardInputs},
@@ -1186,6 +1186,13 @@ fn row_words_of(error: &anyhow::Error) -> String {
             RuntimeAuthorizationError::ChainUnavailable(_) => CHAIN_SILENT.into(),
             RuntimeAuthorizationError::TooManyRecords
             | RuntimeAuthorizationError::BadEnvelopeRequest(_) => auth.to_string(),
+            RuntimeAuthorizationError::Denied(inner)
+                if inner
+                    .chain()
+                    .any(|cause| cause.is::<OperatorVersionMismatch>()) =>
+            {
+                attestor_shared::auth::operator::OPERATOR_AUTHORIZATION_RENEWED.into()
+            }
             RuntimeAuthorizationError::Denied(_) | RuntimeAuthorizationError::StoreUnavailable(_) => {
                 NOT_FINISHED.into()
             }
@@ -1225,6 +1232,12 @@ fn row_words_of(error: &anyhow::Error) -> String {
         .find_map(|cause| cause.downcast_ref::<SandboxError>())
     {
         Some(answer) if answer.status.is_some() => error.to_string(),
+        Some(answer)
+            if answer.message
+                == attestor_shared::sandbox::ENVELOPE_TARGETS_ANOTHER_PROVIDER =>
+        {
+            attestor_shared::sandbox::ENVELOPE_TARGETS_ANOTHER_PROVIDER.into()
+        }
         _ => NOT_FINISHED.into(),
     }
 }
@@ -1494,10 +1507,11 @@ async fn read_last_word(
         }
         _ => None,
     };
+    let said_by_a_provision = d.last_provision_error == d.last_provision_refusal;
     Ok(Some((
         stage,
-        d.last_provision_error,
-        d.last_provision_error_at,
+        d.last_provision_error.filter(|_| !said_by_a_provision),
+        d.last_provision_error_at.filter(|_| !said_by_a_provision),
     )))
 }
 
@@ -1524,8 +1538,14 @@ pub(crate) fn words_of(e: &anyhow::Error) -> Option<String> {
     if is_used_already(e) {
         return None;
     }
+    let authorization_was_renewed = |refusal: &RuntimeAuthorizationError| {
+        matches!(refusal, RuntimeAuthorizationError::Denied(inner)
+            if inner.chain().any(|cause| cause.is::<OperatorVersionMismatch>()))
+    };
     if e.downcast_ref::<RuntimeAuthorizationError>()
-        .is_some_and(|refusal| matches!(refusal, RuntimeAuthorizationError::Denied(_)))
+        .is_some_and(|refusal| {
+            matches!(refusal, RuntimeAuthorizationError::Denied(_)) && !authorization_was_renewed(refusal)
+        })
     {
         return None;
     }
@@ -4276,15 +4296,13 @@ const CLOCKS_APART: chrono::Duration = chrono::Duration::seconds(5);
 /// or was written since. A stop: the container stopped since. A reset: its new
 /// boot was made since and the stage was written after that; until then the
 /// old container goes on writing the stage, its goodbye included.
-async fn the_row_went_on(
+async fn the_row_went_on_of(
     deployments: &dyn DeploymentRepo,
+    d: &Deployment,
     seal_id: SealId,
     verb: &str,
     taken_at: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<bool> {
-    let Some(d) = deployments.get(seal_id).await? else {
-        return Ok(false);
-    };
     let written_at = match d.container_stage {
         StageStatus::NotStarted => return Ok(false),
         StageStatus::Submitted { at, .. }
@@ -4297,9 +4315,11 @@ async fn the_row_went_on(
         "stop" => {
             matches!(d.container_stage, StageStatus::Stopped { .. }) && written_since(taken_at)
         }
-        "start" => {
-            matches!(d.container_stage, StageStatus::Submitted { .. }) || written_since(taken_at)
-        }
+        "start" => match d.container_stage {
+            StageStatus::Submitted { .. } => true,
+            StageStatus::Stopped { at, .. } => at > taken_at,
+            _ => written_since(taken_at),
+        },
         _ => deployments
             .boot_authorization(seal_id)
             .await?
@@ -4323,12 +4343,31 @@ async fn tell_cut_off(
         return true;
     }
     if let Some(taken_at) = job.taken_at {
-        match the_row_went_on(deployments, seal_id, verb, taken_at).await {
-            Ok(true) => return true,
-            Ok(false) => {}
+        let row = match deployments.get(seal_id).await {
+            Ok(row) => row,
             Err(e) => {
                 tracing::warn!(?seal_id, error = %e, "reading a reaped job's row failed; retried next sweep");
                 return false;
+            }
+        };
+        if let Some(row) = &row {
+            match the_row_went_on_of(deployments, row, seal_id, verb, taken_at).await {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(?seal_id, error = %e, "reading a reaped job's row failed; retried next sweep");
+                    return false;
+                }
+            }
+            let told_already = row
+                .last_provision_error_at
+                .is_some_and(|at| at > taken_at)
+                && row
+                    .last_provision_error
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with(&format!("{verb} refused: ")));
+            if told_already {
+                return true;
             }
         }
     }

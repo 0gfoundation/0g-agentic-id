@@ -1592,3 +1592,67 @@ mod start_grant_tests {
         s.owner
     }
 }
+
+#[cfg(test)]
+mod nothing_done {
+    use super::tests::*;
+    use super::*;
+
+    #[tokio::test]
+    async fn an_owners_start_that_ran_out_is_not_taken_on() {
+        let s = make_setup();
+        let env = attestor_shared::mocks::signed_envelope_full(
+            &OWNER_PRIV,
+            "start",
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            chrono::Utc::now().timestamp() - 86_400,
+            "yesterday",
+        );
+        let answer = handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(attestor_shared::LifecycleRequest {
+                seal_id: s.seal_id,
+                owner: env.wallet_address,
+                sandbox_envelope: env,
+                framework: None,
+            }),
+        )
+        .await;
+        let error = answer.expect_err("it ran out yesterday");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.message, "the signed request has expired; sign again");
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_start_that_is_still_valid_is_taken_on_as_today() {
+        let s = make_setup();
+        seed_boot_authorization(&s, Some(chrono::Utc::now().timestamp()));
+        let env = attestor_shared::mocks::signed_envelope_full(
+            &OWNER_PRIV,
+            "start",
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            chrono::Utc::now().timestamp() + 120,
+            "start-holder-nonce",
+        );
+        let (status, _) = handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(attestor_shared::LifecycleRequest {
+                seal_id: s.seal_id,
+                owner: env.wallet_address,
+                sandbox_envelope: env,
+                framework: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let submitted = s.jobs.submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 1);
+        assert!(matches!(submitted[0], JobPayload::SandboxStart { .. }));
+    }
+}

@@ -959,3 +959,121 @@ mod stop_grant_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod nothing_done {
+    use super::tests::*;
+    use super::*;
+
+    #[tokio::test]
+    async fn an_owners_stop_that_ran_out_is_not_taken_on() {
+        let s = make_setup();
+        let env = attestor_shared::mocks::signed_envelope_full(
+            &OWNER_PRIV,
+            "stop",
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            chrono::Utc::now().timestamp() - 86_400,
+            "yesterday",
+        );
+        let answer = handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(attestor_shared::LifecycleRequest {
+                seal_id: s.seal_id,
+                owner: env.wallet_address,
+                sandbox_envelope: env,
+                framework: None,
+            }),
+        )
+        .await;
+        let error = answer.expect_err("it ran out yesterday");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.message, "the signed request has expired; sign again");
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_second_copy_of_a_waiting_stop_is_queued_once() {
+        let s = make_setup();
+        let request = || timed_req(s.seal_id, &OWNER_PRIV, "stop");
+        let env = request().sandbox_envelope;
+        for _ in 0..2 {
+            let mut copy = request();
+            copy.sandbox_envelope = env.clone();
+            let (status, _) = handle(
+                State(s.state.clone()),
+                axum::http::HeaderMap::new(),
+                Json(copy),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED);
+        }
+        assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stop_signed_anew_still_voids_a_start_in_between() {
+        use attestor_shared::traits::JobQueue as _;
+        let s = make_setup();
+        let queue = attestor_shared::mocks::InMemoryJobQueue::new();
+        let stop = |nonce: &str| attestor_shared::JobPayload::SandboxStop {
+            seal_id: s.seal_id,
+            sandbox_envelope: attestor_shared::mocks::signed_envelope_full(
+                &OWNER_PRIV,
+                "stop",
+                "sb-old",
+                serde_json::Value::Object(Default::default()),
+                chrono::Utc::now().timestamp() + 120,
+                nonce,
+            ),
+            delegation: None,
+        };
+        let start = attestor_shared::JobPayload::SandboxStart {
+            seal_id: s.seal_id,
+            sandbox_envelope: attestor_shared::mocks::signed_envelope_full(
+                &OWNER_PRIV,
+                "start",
+                "sb-old",
+                serde_json::Value::Object(Default::default()),
+                chrono::Utc::now().timestamp() + 120,
+                "start-between",
+            ),
+            delegation: None,
+        };
+        queue.submit(stop("first-stop")).await.unwrap();
+        queue.submit(start).await.unwrap();
+        queue.submit(stop("second-stop")).await.unwrap();
+        let submitted = queue.submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 2, "{submitted:?}");
+        assert!(
+            submitted
+                .iter()
+                .all(|job| matches!(job, attestor_shared::JobPayload::SandboxStop { .. })),
+            "the start between the two stops was voided, not dropped silently: {submitted:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod nothing_done_valid {
+    use super::tests::*;
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stop_that_is_still_valid_is_taken_on_as_today() {
+        let s = make_setup();
+        let (status, _) = handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(timed_req(s.seal_id, &OWNER_PRIV, "stop")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let submitted = s.jobs.submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 1);
+        assert!(matches!(submitted[0], JobPayload::SandboxStop { .. }));
+    }
+}

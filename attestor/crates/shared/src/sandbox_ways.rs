@@ -688,6 +688,12 @@ impl SandboxWays {
         start: bool,
     ) -> anyhow::Result<Option<Placement>> {
         let Some(placement) = self.placements.get(sandbox_id).await? else {
+            if signed.expires_at <= chrono::Utc::now().timestamp() {
+                return Err(Refused::Request(
+                    "the signed request has expired; sign again",
+                )
+                .into());
+            }
             if let (Some(account), Some(named)) = (&self.account, named_seller(signed)) {
                 let seller = self.seller(&account.way, named);
                 if let Ok(Ok(Way::Account)) = tokio::time::timeout(DEPOSIT_WAY_WAITS, seller).await
