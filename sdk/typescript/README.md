@@ -457,6 +457,32 @@ asks once who pays, `reset <id> [pay=0g-account|deposit]` moves an agent
 between the ways (only a reset moves it), and `account [allow <days>|revoke]`
 manages the permission.
 
+### The price and the highest one signed for
+
+`ag.sandboxOffer({ snapshot? })` (or the standalone `sandboxOffer(attestorUrl, { snapshot? })`)
+reads what an agent costs on this way now: both prices in millionths of a
+dollar per hour and how many providers carry the image; `null` prices mean
+nobody does at the moment. Every create that this way pays names the highest
+price it signs for, `maxHourlyMicros` in `deploy({ sandbox: { … } })`, `start`,
+`reset` and `retry`: given a whole number from 1 to 2^53-1 it is signed;
+otherwise the offer for the very snapshot is read and the lowest price and a
+half more, rounded up, is signed. Nobody offers the image: `SandboxOfferError`,
+nothing signed. Rows also carry what the placement locked: `rows[0].placement.hourlyMicros`
+and `stoppedHourlyMicros`, when the broker named them.
+
+### What the last request refused
+
+A start, stop or reset the attestor refused without changing anything is on
+the row as `rows[0].lastRefused` — `{ request, reason, at } | null`, for any
+phase, until the row moves on — and the waits (`waitForRunning`, `waitForMint`
+with a `before`) end with `RequestRefusedError` (`request`, `reason`) for a
+fresh one. `StopRefusedError` is one of these: its request is `stop`. A grant
+request that timed out or lost its answer is never guessed: the permission is
+read back up to three times, and what does not hold is
+`SandboxGrantUnknownError`. `SandboxOfferError`, `RequestRefusedError` and
+`SandboxGrantUnknownError` are exported from the package root and the browser
+entry.
+
 ---
 
 ## Interacting with a running agent
