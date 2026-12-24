@@ -37,9 +37,10 @@ const CLAIM_SQL: &str = r#"
                            SELECT 1 FROM jobs o
                             WHERE o.seal_id IS NOT NULL
                               AND o.seal_id = j.seal_id
-                              AND (o.created_at, o.id) < (j.created_at, j.id)
+                              AND o.id <> j.id
                               AND (
                                   (o.status = 'pending'
+                                   AND (o.created_at, o.id) < (j.created_at, j.id)
                                    AND (o.expires_at IS NULL
                                         OR o.expires_at > now()
                                             + ($2::bigint * interval '1 second')))
@@ -87,7 +88,7 @@ impl JobQueue for PostgresJobQueue {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
             r#"INSERT INTO jobs (payload, kind, seal_id, expires_at)
-               VALUES ($1, $2, $3, $4) RETURNING id"#,
+               VALUES ($1, $2, $3, $4) RETURNING id, created_at"#,
         )
         .bind(serde_json::to_value(&payload)?)
         .bind(payload.kind())
@@ -97,14 +98,18 @@ impl JobQueue for PostgresJobQueue {
         .await?;
         let id: JobId = row.try_get("id")?;
         if payload.kind() == "sandbox_stop" {
+            // Only what was asked for before it: a start that arrived while
+            // this transaction was open is later than the stop.
             sqlx::query(
                 r#"UPDATE jobs
                    SET status='failed', error='superseded by a later stop',
                        payload=NULL, completed_at=now()
                  WHERE seal_id=$1 AND status='pending'
-                   AND kind IN ('sandbox_start', 'sandbox_recreate')"#,
+                   AND kind IN ('sandbox_start', 'sandbox_recreate')
+                   AND created_at <= $2"#,
             )
             .bind(payload.seal_id().as_slice())
+            .bind(row.try_get::<chrono::DateTime<chrono::Utc>, _>("created_at")?)
             .execute(&mut *tx)
             .await?;
         }
@@ -124,15 +129,28 @@ impl JobQueue for PostgresJobQueue {
         loop {
             // Atomically grab the oldest runnable job of the lane, mark it
             // running and clear its payload; `next.payload` is the value
-            // read before the update. A job is skipped whose older job of
-            // the same agent is still waiting and runnable, or running
-            // with a sign of life in the last minute.
+            // read before the update. A job is skipped while an older one of
+            // the same agent is still waiting and runnable, or while any
+            // other of that agent runs with a sign of life in the last
+            // minute. "Any", because the younger of two requests sent in the
+            // same instant can become visible first and be running already.
+            //
+            // One claim at a time, over all lanes and workers: the statement
+            // sees the queue as it was at its start, so two in the same moment
+            // could take two jobs of one agent. The server ends the
+            // transaction, and with it the lock, should the machine of a
+            // claiming worker vanish.
+            let mut tx = self.pool.begin().await?;
+            sqlx::query("SELECT set_config('idle_in_transaction_session_timeout', '10s', true), pg_advisory_xact_lock(hashtextextended('jobs/claim', 0))")
+                .execute(&mut *tx)
+                .await?;
             let row = sqlx::query(CLAIM_SQL)
                 .bind(worker_id)
                 .bind(EXPIRY_MARGIN_SECS)
                 .bind(lane)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *tx)
                 .await?;
+            tx.commit().await?;
 
             let Some(row) = row else {
                 return Ok(None);
@@ -872,6 +890,128 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_job_queue_a_claim_sees_what_the_claim_before_it_took() {
+        let (queue, pool) = queue().await;
+        let now = chrono::Utc::now().timestamp();
+        let seal = minty_seal(80);
+        let older = queue.submit(start(seal, now + 180)).await.unwrap();
+        age(&pool, older, 5).await;
+        let younger = queue.submit(recreate(seal, now + 180)).await.unwrap();
+        // Another worker is in the middle of taking the younger one, which it
+        // saw first.
+        let mut other = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('jobs/claim', 0))")
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE jobs SET status='running', picked_at=now(), heartbeat_at=now() WHERE id=$1")
+            .bind(younger)
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        let mine = tokio::spawn({
+            let queue = queue.clone();
+            async move { queue.claim_next("worker-b", Lane::Others).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!mine.is_finished(), "a claim did not wait for the one before it");
+        other.commit().await.unwrap();
+        assert!(mine.await.unwrap().unwrap().is_none(), "two jobs of one agent at once");
+        sqlx::query("DELETE FROM jobs").execute(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_job_queue_a_stop_leaves_a_start_that_was_asked_for_after_it() {
+        let (queue, pool) = queue().await;
+        let now = chrono::Utc::now().timestamp();
+        let seal = minty_seal(81);
+        let before = queue.submit(start(seal, now + 180)).await.unwrap();
+        let after = queue.submit(recreate(seal, now + 180)).await.unwrap();
+        // It became visible while the stop's transaction was open already.
+        age(&pool, after, -5).await;
+        let stopping = queue.submit(stop(seal, now + 180)).await.unwrap();
+        assert_eq!(row(&pool, before).await.0, "failed");
+        assert_eq!(row(&pool, after).await.0, "pending");
+        assert_eq!(
+            queue.claim_next("worker-a", Lane::Stops).await.unwrap().unwrap().0,
+            stopping
+        );
+        sqlx::query("DELETE FROM jobs").execute(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_job_queue_a_stop_leaves_what_runs_and_is_taken_by_its_lane_alone() {
+        let (queue, pool) = queue().await;
+        let now = chrono::Utc::now().timestamp();
+        let seal = minty_seal(78);
+        let running = queue.submit(start(seal, now + 180)).await.unwrap();
+        assert_eq!(
+            queue.claim_next("worker-a", Lane::Others).await.unwrap().unwrap().0,
+            running
+        );
+        let waiting = queue.submit(stop(seal, now + 180)).await.unwrap();
+        assert_eq!(row(&pool, running).await.0, "running", "a stop voids what waits, not what runs");
+        queue.complete(running).await.unwrap();
+        assert!(queue.claim_next("worker-a", Lane::Others).await.unwrap().is_none());
+        assert_eq!(
+            queue.claim_next("worker-a", Lane::Stops).await.unwrap().unwrap().0,
+            waiting
+        );
+        // A row written before the column `kind` existed is not lost.
+        let old = queue.submit(start(minty_seal(79), now + 180)).await.unwrap();
+        sqlx::query("UPDATE jobs SET kind = NULL, seal_id = NULL WHERE id=$1")
+            .bind(old)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(queue.claim_next("worker-a", Lane::Stops).await.unwrap().is_none());
+        assert_eq!(
+            queue.claim_next("worker-a", Lane::Others).await.unwrap().unwrap().0,
+            old
+        );
+        sqlx::query("DELETE FROM jobs").execute(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_job_queue_an_older_job_waits_for_a_younger_one_that_runs() {
+        let (queue, pool) = queue().await;
+        let now = chrono::Utc::now().timestamp();
+        let seal = minty_seal(77);
+        for (older, lane, younger, its_lane) in [
+            (start(seal, now + 180), Lane::Others, stop(seal, now + 180), Lane::Stops),
+            (stop(seal, now + 180), Lane::Stops, start(seal, now + 180), Lane::Others),
+            (recreate(seal, now + 180), Lane::Others, start(seal, now + 180), Lane::Others),
+        ] {
+            sqlx::query("DELETE FROM jobs").execute(&pool).await.unwrap();
+            // The younger one is visible first and taken.
+            let running = queue.submit(younger).await.unwrap();
+            let (taken, _) = queue.claim_next("worker-a", its_lane).await.unwrap().unwrap();
+            assert_eq!(taken, running);
+            let waiting = queue.submit(older).await.unwrap();
+            age(&pool, waiting, 5).await;
+            assert!(
+                queue.claim_next("worker-b", lane).await.unwrap().is_none(),
+                "two jobs of one agent at once"
+            );
+            // Without a sign of life for a minute it no longer holds anybody up.
+            sqlx::query("UPDATE jobs SET heartbeat_at = now() - interval '61 seconds', picked_at = now() - interval '61 seconds' WHERE id=$1")
+                .bind(running)
+                .execute(&pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                queue.claim_next("worker-b", lane).await.unwrap().unwrap().0,
+                waiting
+            );
+        }
+        sqlx::query("DELETE FROM jobs").execute(&pool).await.unwrap();
     }
 
     #[tokio::test]

@@ -500,7 +500,7 @@ async fn finish_claimed(
             let _ = queue.fail(job_id, &e.to_string()).await;
         }
         Some(Err(e)) => {
-            tracing::error!(error = %e, %job_id, kind, ?seal_id, "job failed");
+            tracing::error!(error = ?e, %job_id, kind, ?seal_id, "job failed");
             let _ = queue.fail(job_id, &e.to_string()).await;
         }
     }
@@ -724,6 +724,7 @@ mod lane_tests {
     struct LaneQueue {
         pending: Mutex<VecDeque<(JobId, JobPayload)>>,
         done: Mutex<Vec<JobId>>,
+        failed: Mutex<Vec<String>>,
     }
 
     impl LaneQueue {
@@ -731,6 +732,7 @@ mod lane_tests {
             Arc::new(Self {
                 pending: Mutex::new(jobs.into_iter().map(|p| (JobId::new_v4(), p)).collect()),
                 done: Mutex::new(Vec::new()),
+                failed: Mutex::new(Vec::new()),
             })
         }
 
@@ -774,7 +776,8 @@ mod lane_tests {
             Ok(())
         }
 
-        async fn fail(&self, _job_id: JobId, _error: &str) -> anyhow::Result<()> {
+        async fn fail(&self, _job_id: JobId, error: &str) -> anyhow::Result<()> {
+            self.failed.lock().unwrap().push(error.to_string());
             Ok(())
         }
 
@@ -848,6 +851,25 @@ mod lane_tests {
     }
 
     #[tokio::test]
+    async fn a_stop_that_fails_is_marked_failed_and_the_next_one_runs() {
+        let queue = LaneQueue::new(vec![stop([1; 32]), stop([2; 32])]);
+        let stops = tokio::spawn(super::serve_lane(
+            queue.clone(),
+            "worker-stops-test".into(),
+            Lane::Stops,
+            1,
+            |payload: JobPayload| async move {
+                anyhow::ensure!(payload.seal_id() != SealId::from([1; 32]), "no answer");
+                Ok(())
+            },
+        ));
+        let next_done = queue.done_within_a_second(|done| !done.is_empty()).await;
+        stops.abort();
+        assert!(next_done, "a failed stop holds up the next one");
+        assert_eq!(*queue.failed.lock().unwrap(), ["no answer"]);
+    }
+
+    #[tokio::test]
     async fn the_ninth_hanging_stop_starts_when_one_ends() {
         let queue = LaneQueue::new(Vec::new());
         let gates = Arc::new(tokio::sync::Mutex::new(
@@ -861,7 +883,7 @@ mod lane_tests {
             queue.clone(),
             "worker-stops-test".into(),
             Lane::Stops,
-            8,
+            super::MAX_STOPS_AT_ONCE,
             {
                 let started = started.clone();
                 let gates = gates.clone();
