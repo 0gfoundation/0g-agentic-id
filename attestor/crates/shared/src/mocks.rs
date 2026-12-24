@@ -3867,6 +3867,19 @@ impl JobQueue for InMemoryJobQueue {
         let seal = payload.seal_id();
         let mut submitted = self.submitted.lock().unwrap();
         if payload.kind() == "sandbox_stop" {
+            if let JobPayload::SandboxStop { sandbox_envelope, .. } = &payload {
+                let same = submitted.iter().any(|earlier| {
+                    matches!(
+                        earlier,
+                        JobPayload::SandboxStop { sandbox_envelope: waiting, .. }
+                            if waiting.signed_message_b64 == sandbox_envelope.signed_message_b64
+                                && waiting.wallet_address == sandbox_envelope.wallet_address
+                    )
+                });
+                if same {
+                    return Ok(uuid::Uuid::new_v4());
+                }
+            }
             submitted.retain(|earlier| {
                 earlier.seal_id() != seal
                     || !matches!(

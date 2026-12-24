@@ -1018,6 +1018,48 @@ mod nothing_done {
         }
         assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
     }
+
+    #[tokio::test]
+    async fn a_stop_signed_anew_still_voids_a_start_in_between() {
+        use attestor_shared::traits::JobQueue as _;
+        let s = make_setup();
+        let queue = attestor_shared::mocks::InMemoryJobQueue::new();
+        let stop = |nonce: &str| attestor_shared::JobPayload::SandboxStop {
+            seal_id: s.seal_id,
+            sandbox_envelope: attestor_shared::mocks::signed_envelope_full(
+                &OWNER_PRIV,
+                "stop",
+                "sb-old",
+                serde_json::Value::Object(Default::default()),
+                chrono::Utc::now().timestamp() + 120,
+                nonce,
+            ),
+            delegation: None,
+        };
+        let start = attestor_shared::JobPayload::SandboxStart {
+            seal_id: s.seal_id,
+            sandbox_envelope: attestor_shared::mocks::signed_envelope_full(
+                &OWNER_PRIV,
+                "start",
+                "sb-old",
+                serde_json::Value::Object(Default::default()),
+                chrono::Utc::now().timestamp() + 120,
+                "start-between",
+            ),
+            delegation: None,
+        };
+        queue.submit(stop("first-stop")).await.unwrap();
+        queue.submit(start).await.unwrap();
+        queue.submit(stop("second-stop")).await.unwrap();
+        let submitted = queue.submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 2, "{submitted:?}");
+        assert!(
+            submitted
+                .iter()
+                .all(|job| matches!(job, attestor_shared::JobPayload::SandboxStop { .. })),
+            "the start between the two stops was voided, not dropped silently: {submitted:?}"
+        );
+    }
 }
 
 #[cfg(test)]
