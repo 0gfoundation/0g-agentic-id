@@ -1,5 +1,5 @@
 use crate::broker::{
-    never_left, BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered, PayerAccount, Placed,
+    away, never_left, BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered, PayerAccount, Placed,
 };
 use crate::identity::{BrokerAuthenticator, CachedAuth, BROKER_SILENT};
 use crate::retry::RetryPolicy;
@@ -124,8 +124,9 @@ impl HttpBroker {
         resource_id: &str,
         body: Option<Vec<u8>>,
     ) -> anyhow::Result<(reqwest::StatusCode, Vec<u8>)> {
-        self.auth.gate().check().map_err(never_left)?;
-        let cached = self.auth.authenticated().await.map_err(never_left)?;
+        let unsent = |error| never_left(away(error));
+        self.auth.gate().check().map_err(unsent)?;
+        let cached = self.auth.authenticated().await.map_err(unsent)?;
         let url = format!(
             "{}{}",
             cached.identity.base_url.trim_end_matches('/'),
@@ -197,7 +198,7 @@ impl HttpBroker {
             return anyhow::Error::new(crate::broker::NoAnswer { op });
         }
         self.auth.note_no_answer(cached.generation).await;
-        let error = error.context(op).context(anyhow::anyhow!(BROKER_SILENT));
+        let error = away(error.context(op).context(anyhow::anyhow!(BROKER_SILENT)));
         // A strict call is repeated only while no connection could be made.
         if connection_failed && policy == RetryPolicy::Strict {
             never_left(error)
@@ -1358,6 +1359,10 @@ mod broker_call_tests {
         })
     }
 
+    fn is_away(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<crate::broker::BrokerAway>().is_some()
+    }
+
     #[tokio::test]
     async fn a_read_answered_five_hundred_after_a_second_is_not_sent_again() {
         let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1377,6 +1382,7 @@ mod broker_call_tests {
         let error = broker.get("sbx-1").await.unwrap_err();
         let refused = error.downcast_ref::<BrokerError>().expect("BrokerError");
         assert_eq!((refused.op, refused.status), ("get", 502));
+        assert!(!is_away(&error), "the broker answered: {error:?}");
         let read_again = broker.get("sbx-1").await.unwrap().expect("a sandbox");
         assert_eq!(read_again.state, "stopped");
         assert_eq!(
@@ -1401,6 +1407,7 @@ mod broker_call_tests {
             .downcast_ref::<crate::broker::NoAnswer>()
             .expect("NoAnswer");
         assert_eq!(refused.op, "get");
+        assert!(!is_away(&error), "the broker is there: {error:?}");
         assert_eq!(
             error.to_string(),
             crate::broker::NO_ANSWER,
@@ -1452,6 +1459,7 @@ mod broker_call_tests {
                 error.to_string().contains(crate::identity::BROKER_SILENT),
                 "{error:#}"
             );
+            assert!(is_away(error), "{error:?}");
             error.downcast_ref::<crate::broker::NeverLeft>().is_none()
         };
         let create = |broker: HttpBroker| async move {
@@ -1483,11 +1491,14 @@ mod broker_call_tests {
         broker.identity().await.unwrap();
         let addr = server.addr;
         server.stop();
-        let error = broker.get("sbx-1").await.unwrap_err();
-        assert!(
-            error.to_string().contains(crate::identity::BROKER_SILENT),
-            "{error:#}"
-        );
+        for call in ["no connection", "the way is closed"] {
+            let error = broker.stop("sbx-1").await.unwrap_err();
+            assert!(
+                error.to_string().contains(crate::identity::BROKER_SILENT),
+                "{call}: {error:#}"
+            );
+            assert!(is_away(&error), "{call}: {error:?}");
+        }
         let answering: crate::broker_http::standin::Handler = Arc::new(|_: &Recorded| {
             answer(200, serde_json::json!({"app_id": BROKER_APP, "signer": ""}))
         });

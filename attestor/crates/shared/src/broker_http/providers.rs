@@ -1,5 +1,5 @@
 use crate::attestor_tls::{check_source, AttestorTlsRelay, RelayError, StatementSource};
-use crate::broker::{BrokerApi, Offer, ProviderDirectory};
+use crate::broker::{away, BrokerApi, Offer, ProviderDirectory};
 use crate::identity::{broker_client, AttestorDiscovery, NowFn, SandboxServiceIdentity};
 use alloy::primitives::{Address, Bytes, B256};
 use async_trait::async_trait;
@@ -1010,7 +1010,9 @@ impl ProviderDirectory for Providers {
             Ok(offers) => offers,
             Err(OffersMissing::Unavailable) => {
                 let cause = inner.list_error.lock().unwrap().clone().unwrap_or_default();
-                anyhow::bail!("the broker's list cannot be had: {cause}")
+                return Err(away(anyhow::anyhow!(
+                    "the broker's list cannot be had: {cause}"
+                )));
             }
         };
         let current = now(&inner);
@@ -3210,6 +3212,10 @@ mod cause_tests {
         f.broker.down.store(true, Ordering::SeqCst);
         let error = f.providers.ready().await.err().expect("ready fails");
         assert!(error.to_string().contains("no list"), "{error:#}");
+        assert!(
+            error.downcast_ref::<crate::broker::BrokerAway>().is_some(),
+            "{error:?}"
+        );
         f.server.stop();
     }
 

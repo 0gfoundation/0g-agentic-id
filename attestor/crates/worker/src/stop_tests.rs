@@ -340,6 +340,10 @@ async fn a_reset_while_nobody_knows_the_providers_stops_nothing() {
     let d = w.deployments.get(AGENT).await.unwrap().unwrap();
     assert_eq!(d.sandbox_id.as_deref(), Some("sb-old"));
     assert!(matches!(d.container_stage, StageStatus::Confirmed { .. }));
+    assert_eq!(
+        d.last_provision_error.as_deref(),
+        Some("reset refused: the sandbox broker is not available right now; try again")
+    );
 }
 
 #[tokio::test]
@@ -378,12 +382,9 @@ async fn a_reset_while_the_broker_cannot_be_had_stops_nothing() {
         Some("sb-old"),
         "the row's sandbox is what it was"
     );
-    assert!(
-        d.last_provision_error
-            .as_deref()
-            .is_some_and(|it| it.starts_with("reset refused: ")),
-        "the row carries the sentence: {:?}",
-        d.last_provision_error
+    assert_eq!(
+        d.last_provision_error.as_deref(),
+        Some("reset refused: the sandbox broker is not available right now; try again")
     );
 }
 
@@ -636,7 +637,7 @@ async fn a_reset_that_could_not_be_sent_gives_the_old_sandbox_back() {
     let d = w.deployments.get(AGENT).await.unwrap().unwrap();
     assert!(
         matches!(&d.container_stage, StageStatus::Stopped { reason, .. }
-            if reason == "reset refused: the attestor could not finish it; sign it again"),
+            if reason == "reset refused: the sandbox broker is not available right now; try again"),
         "{:?}",
         d.container_stage
     );

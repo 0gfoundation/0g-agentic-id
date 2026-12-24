@@ -1211,6 +1211,12 @@ fn row_words_of(error: &anyhow::Error) -> String {
         return attestor_shared::broker::NO_ANSWER.into();
     }
     if error
+        .downcast_ref::<attestor_shared::broker::BrokerAway>()
+        .is_some()
+    {
+        return attestor_shared::sandbox_ways::BROKER_UNAVAILABLE.into();
+    }
+    if error
         .chain()
         .any(|cause| cause.downcast_ref::<ChainSilent>().is_some())
     {
