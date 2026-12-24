@@ -133,6 +133,7 @@ export interface GrantSigner {
   owner?: Address;
   now?: number;
   nonce?: string;
+  retryDelayMs?: number;
 }
 
 export interface SandboxGrantTarget {
@@ -200,7 +201,7 @@ async function signGrant(
   actions: readonly AnyGrantAction[] = [],
   validUntil = 0,
   payFrom?: SandboxPayWay,
-): Promise<{ envelope: SandboxEnvelope; body: string | undefined }> {
+): Promise<{ envelope: SandboxEnvelope; body: string | undefined; owner: Address }> {
   const now = signer.now ?? Math.floor(Date.now() / 1000);
   if (action === 'grant') checkGrantActions(actions, validUntil, now, payFrom);
   let owner = (signer.owner ?? signer.walletClient?.account?.address) as Address | undefined;
@@ -228,22 +229,82 @@ async function signGrant(
   const signature = signer.walletClient
     ? await signer.walletClient.signMessage({ account: signer.walletClient.account ?? owner, message })
     : (await (signer.provider as EIP1193Provider).request({ method: 'personal_sign', params: [toHex(message), owner] })) as Hex;
-  return { envelope: { wallet_address: owner, signed_message_b64: b64encode(message), wallet_signature: signature }, body };
+  return { envelope: { wallet_address: owner, signed_message_b64: b64encode(message), wallet_signature: signature }, body, owner };
 }
 
-async function relayGrant(attestorUrl: string, envelope: SandboxEnvelope, body: string | undefined, revoke: boolean): Promise<void> {
-  const res = await fetch(`${attestorUrl.replace(/\/$/, '')}/sandbox-grant`, {
-    method: revoke ? 'DELETE' : 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(revoke ? { sandbox_envelope: envelope } : { sandbox_envelope: envelope, body }),
-    signal: AbortSignal.timeout(10_000),
-  });
+export const GRANT_RELAY_TIMEOUT_MS = 25_000;
+export const GRANT_STATUS_RETRY_DELAY_MS = 2_000;
+export const GRANT_STATUS_ATTEMPTS = 3;
+
+export class SandboxGrantUnknownError extends Error {
+  constructor(readonly detail: string) {
+    super(`the 0G account's permission could not be changed for certain; ${detail}`);
+    this.name = 'SandboxGrantUnknownError';
+  }
+}
+
+async function grantChangeHolds(attestorUrl: string, opts: {
+  owner: Address;
+  revoke: boolean;
+  actions?: readonly AnyGrantAction[];
+  validUntil?: number;
+  retryDelayMs?: number;
+}): Promise<void> {
+  let status: SandboxGrantStatus | null = null;
+  for (let attempt = 0; attempt < GRANT_STATUS_ATTEMPTS; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, opts.retryDelayMs ?? GRANT_STATUS_RETRY_DELAY_MS));
+    try {
+      status = await sandboxGrantStatusValue(attestorUrl, opts.owner, '0g-account');
+      break;
+    } catch {
+      status = null;
+    }
+  }
+  if (status === null) {
+    throw new SandboxGrantUnknownError('it could not be read — look at it again before you sign');
+  }
+  const grant = status.grant;
+  const holds = opts.revoke
+    ? !grant
+    : !!grant
+      && grant.valid_until === (opts.validUntil ?? 0)
+      && (opts.actions ?? []).every((a) => grant.actions?.includes(a));
+  if (holds) return;
+  throw new SandboxGrantUnknownError(
+    grant ? `it is now: allowed until ${new Date(grant.valid_until * 1000).toISOString()}` : 'it is now: none',
+  );
+}
+
+async function relayGrant(attestorUrl: string, envelope: SandboxEnvelope, body: string | undefined, opts: {
+  revoke: boolean;
+  payFrom?: SandboxPayWay;
+  owner?: Address;
+  actions?: readonly AnyGrantAction[];
+  validUntil?: number;
+  retryDelayMs?: number;
+}): Promise<void> {
+  const base = attestorUrl.replace(/\/$/, '');
+  let res: Response;
+  try {
+    res = await fetch(`${base}/sandbox-grant`, {
+      method: opts.revoke ? 'DELETE' : 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(opts.revoke ? { sandbox_envelope: envelope } : { sandbox_envelope: envelope, body }),
+      signal: AbortSignal.timeout(GRANT_RELAY_TIMEOUT_MS),
+    });
+  } catch (e) {
+    if (opts.payFrom !== '0g-account' || !opts.owner) throw e;
+    return grantChangeHolds(base, { owner: opts.owner, revoke: opts.revoke, actions: opts.actions, validUntil: opts.validUntil, retryDelayMs: opts.retryDelayMs });
+  }
   const text = await res.text().catch(() => '');
   if (!res.ok) {
     let code: unknown;
     try { code = (JSON.parse(text) as { error?: { code?: unknown } })?.error?.code; } catch { /* a plain body keeps its raw refusal */ }
     if (res.status === 409 && code === 'superseded') {
       throw new SandboxGrantSupersededError();
+    }
+    if (res.status === 503 && opts.payFrom === '0g-account' && opts.owner) {
+      return grantChangeHolds(base, { owner: opts.owner, revoke: opts.revoke, actions: opts.actions, validUntil: opts.validUntil, retryDelayMs: opts.retryDelayMs });
     }
     throw Object.assign(new Error(`/sandbox-grant failed: HTTP ${res.status} ${text}`), { httpStatus: res.status, httpWhat: '/sandbox-grant', httpBody: text });
   }
@@ -279,7 +340,14 @@ export async function sandboxGrantRequest(
 ): Promise<void> {
   const target = await grantConfig(signer.attestorUrl, payFrom);
   const signed = await signGrant(signer, target, action, actions, validUntil, payFrom);
-  await relayGrant(signer.attestorUrl, signed.envelope, signed.body, action === 'revoke');
+  await relayGrant(signer.attestorUrl, signed.envelope, signed.body, {
+    revoke: action === 'revoke',
+    payFrom,
+    owner: signed.owner,
+    actions,
+    validUntil,
+    retryDelayMs: signer.retryDelayMs,
+  });
 }
 
 export async function sandboxGrantStatus(
@@ -320,6 +388,7 @@ export interface EnsureSandboxGrantOptions {
   now?: number;
   /** `'0g-account'` to ensure the grant at the sandbox broker. */
   payFrom?: SandboxPayWay;
+  retryDelayMs?: number;
 }
 
 export interface EnsureSandboxGrantResult {
@@ -373,6 +442,6 @@ export async function ensureSandboxGrant(opts: EnsureSandboxGrantOptions): Promi
     opts.validUntil ?? 0,
     opts.payFrom,
   );
-  await relayGrant(base, signed.envelope, signed.body, false);
+  await relayGrant(base, signed.envelope, signed.body, { revoke: false, payFrom: opts.payFrom, owner, actions: grantedActions, validUntil: opts.validUntil ?? 0, retryDelayMs: opts.retryDelayMs });
   return { grantee: target.grantee, prompted: true };
 }

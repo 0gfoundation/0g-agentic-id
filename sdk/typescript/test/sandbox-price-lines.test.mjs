@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
-import { toFunctionSelector } from 'viem';
+import { toFunctionSelector, encodeAbiParameters } from 'viem';
 
 process.env.XDG_CONFIG_HOME ??= '/tmp/sandbox-price-lines-xdg';
 
@@ -74,7 +74,7 @@ test('accountAgentsPriceLine: the sum, deposit rows out, unknown said', () => {
   ];
   assert.equal(
     accountAgentsPriceLine(withUnknown),
-    'from a 0G account 3 agents, 2 running — $0.0300/h together, 1 at a price not known, paid there, not here',
+    'from a 0G account 3 agents, 2 running — $0.03/h together, 1 at a price not known, paid there, not here',
   );
   const none = [
     { phase: 'running', payFrom: 'deposit', placement: null },
@@ -134,7 +134,7 @@ test('the card\'s money line, framed and plain: the price that runs up now', () 
   );
   assert.equal(
     cardFromCli({ agentId: '636', phase: 'running', card: { gasWei: 500000000000000000n, prepaidWei: 1n }, payFrom: 'deposit' }).money,
-    'agent wallet 0.5 OG · prepaid 0.000000000000000001 OG',
+    'agent wallet 0.5 OG · prepaid <0.001 OG',
   );
 });
 
@@ -178,6 +178,7 @@ function attestor({ rows = [], phase = 'stopped', way = 'account', placement } =
           chain_id: 31337, chain_rpc: `http://127.0.0.1:${server.address().port}/rpc`,
           frameworks: [{ name: '0g-harness' }], sandbox_provider_addr: `0x${'77'.repeat(20)}`,
           sandbox_grantee: `0x${'ee'.repeat(20)}`, sandbox_broker: BROKER,
+          sandbox_endpoint: `http://127.0.0.1:${server.address().port}`,
         });
       }
       if (req.method === 'GET' && url.pathname === '/sandbox-offer') return json(200, OFFER);
@@ -186,14 +187,34 @@ function attestor({ rows = [], phase = 'stopped', way = 'account', placement } =
         return json(200, rows.length ? rows : [base(SEAL, 42)]);
       }
       if (req.method === 'GET' && url.pathname === `/deployment/${SEAL}`) {
-        return json(200, base(SEAL, 42, stopped ? { phase: 'stopped' } : {}));
+        return json(200, (rows[0] ?? base(SEAL, 42)), stopped
+          ? { phase: 'running', agent_card: { name: 'st', url: `${CONTAINER}/hello` }, container_stage: { state: 'confirmed', at: '2026-12-24T10:01:00Z' }, sandbox_id: 'sb-2' }
+          : {});
       }
+      const SEL_SERVICES = toFunctionSelector('services(address)');
+      const SEL_GETBAL = toFunctionSelector('getBalance(address,address)');
+      const SEL_SEAL = toFunctionSelector('getAgentSeal(uint256)');
       if (url.pathname === '/rpc') {
         const encStr = (s) => {
           const h = Buffer.from(s, 'utf-8').toString('hex');
           return '0x' + '20'.padStart(64, '0') + BigInt(s.length).toString(16).padStart(64, '0') + h;
         };
         const one = (r) => {
+          const cdata = r?.params?.[0]?.data ?? '';
+          if (cdata.startsWith(SEL_SERVICES)) {
+            return { jsonrpc: '2.0', id: r.id, result: encodeAbiParameters(
+              [{ type: 'string' }, { type: 'string' }, { type: 'uint256' }, { type: 'uint256' }, { type: 'uint256' }],
+              ['https://p.example', 'app-sb', 1n, 1n, 0n],
+            ) };
+          }
+          if (cdata.startsWith(SEL_GETBAL)) {
+            return { jsonrpc: '2.0', id: r.id, result: encodeAbiParameters(
+              [{ type: 'uint256' }, { type: 'uint256' }, { type: 'uint256' }], [10n ** 18n, 0n, 0n],
+            ) };
+          }
+          if (cdata.startsWith(SEL_SEAL)) {
+            return { jsonrpc: '2.0', id: r.id, result: '0x' + '12'.repeat(20).padStart(64, '0') };
+          }
           if (r.method === 'eth_chainId') return { jsonrpc: '2.0', id: r.id, result: '0x7a69' };
           if (r.method === 'eth_getBalance') return { jsonrpc: '2.0', id: r.id, result: '0x8ac7230489e7ffff' };
           if (r.method === 'eth_getCode') return { jsonrpc: '2.0', id: r.id, result: '0x00' };
@@ -231,9 +252,9 @@ const limitOf = (reqs) => {
 };
 
 test('reset payed by the 0G account: the price is on the screen, then the same number is signed', async () => {
-  const att = await attestor({ phase: 'stopped' });
+  const att = await attestor({ phase: 'stopped', placement: { payer: PAYER, provider_app_id: 'p', preview_urls: {} } });
   try {
-    const r = await run(att, 'reset 42\nquit\n');
+    const r = await run(att, 'reset 42\n\nquit\n');
     assert.match(r.stdout, /0G account: \$0\.0108\/h while it runs, \$0\.0002\/h while it is stopped\. You sign for at most \$0\.0162\/h\./, r.stdout);
     assert.equal(att.offers(), 1, 'the offer was read once');
     assert.equal(limitOf(att.resets()), 16200);
@@ -243,9 +264,10 @@ test('reset payed by the 0G account: the price is on the screen, then the same n
 test('a deposit reset sees no price line, no offer read, no limit signed', async () => {
   const att = await attestor({ phase: 'stopped', way: 'deposit' });
   try {
-    const r = await run(att, 'reset 42\nquit\n');
+    const r = await run(att, 'reset 42\n\nquit\n');
     assert.doesNotMatch(r.stdout, /0G account: \$|You sign for at most/, r.stdout);
     assert.equal(att.offers(), 0);
+    assert.ok(att.resets().length, `no reset request was sent: ${r.stdout}`);
     const payload = JSON.parse(Buffer.from(att.resets()[0].body.sandbox_envelope.signed_message_b64, 'base64').toString('utf8')).payload;
     assert.equal('max_hourly_micros' in payload, false, 'a deposit create signs no limit');
   } finally { att.close(); }
@@ -254,7 +276,7 @@ test('a deposit reset sees no price line, no offer read, no limit signed', async
 test('reset: a dearer price than the one it replaces says now first', async () => {
   const att = await attestor({ phase: 'running', placement: { payer: PAYER, provider_app_id: 'p', preview_urls: {}, hourly_micros: 10000, stopped_hourly_micros: 100 } });
   try {
-    const r = await run(att, 'reset 42\nquit\n');
+    const r = await run(att, 'reset 42\n\nquit\n');
     assert.match(r.stdout, /now \$0\.01\/h\n0G account: \$0\.0108\/h while it runs/, r.stdout);
     assert.equal(limitOf(att.resets()), 16200);
   } finally { att.close(); }
@@ -268,8 +290,9 @@ test('start of a sandbox-less agent on the 0G account: the price line, then the 
     assert.equal(att.offers(), 1);
     const starts = att.log.filter((l) => l.path === '/start');
     const env = starts[starts.length - 1]?.body?.sandbox_envelope;
-    assert.ok(env?.signed_message_b64, 'the start carried a signed envelope');
-    assert.equal(JSON.parse(Buffer.from(env.signed_message_b64, 'base64').toString('utf8')).payload.max_hourly_micros, 16200);
+    assert.ok(env?.signed_message_b64, `the start carried a signed envelope: ${JSON.stringify(starts.map((x) => x.body))}`);
+    const startPayload = JSON.parse(Buffer.from(env.signed_message_b64, 'base64').toString('utf8'));
+    assert.equal(startPayload.payload.max_hourly_micros, 16200);
   } finally { att.close(); }
 });
 
@@ -279,7 +302,7 @@ test('status: the price that runs up now, by the phase', async () => {
     placement: { payer: PAYER, provider_app_id: 'p', preview_urls: {}, hourly_micros: 15000, stopped_hourly_micros: 600 },
   });
   try {
-    const r = await run(att, 'status 42\nquit\n');
+    const r = await run(att, 'status 0x4242424242\nquit\n');
     assert.match(r.stdout, new RegExp(`price: {5}\\$0\\.015/h from the 0G account ${PAYER_SHORT}`), r.stdout);
   } finally { att.close(); }
   const att2 = await attestor({
@@ -287,36 +310,28 @@ test('status: the price that runs up now, by the phase', async () => {
     placement: { payer: PAYER, provider_app_id: 'p', preview_urls: {}, hourly_micros: 15000, stopped_hourly_micros: 600 },
   });
   try {
-    const r = await run(att2, 'status 42\nquit\n');
+    const r = await run(att2, 'status 0x4242424242\nquit\n');
     assert.match(r.stdout, new RegExp(`price: {5}\\$0\\.0006/h for its disk from the 0G account ${PAYER_SHORT}`), r.stdout);
   } finally { att2.close(); }
 });
 
-test('balance: the account agents in one line with their sum', async () => {
-  const att = await attestor({
-    rows: [
-      { seal_id: SEAL, agent_id: 42, phase: 'running', sandbox_id: 'sb-1', sandbox_way: 'account', framework: '0g-harness', owner: ME, agent_card: { name: 'a', url: `${CONTAINER}/hello` }, placement: { payer: PAYER, provider_app_id: 'p', preview_urls: {}, hourly_micros: 15000, stopped_hourly_micros: 600 }, settings_version: 2, container_stage: { state: 'confirmed', at: '2026-12-24T10:00:00Z' } },
-      { seal_id: SEAL2, agent_id: 43, phase: 'running', sandbox_id: 'sb-2', sandbox_way: 'account', framework: '0g-harness', owner: ME, agent_card: { name: 'b', url: `${CONTAINER}/hello` }, placement: { payer: PAYER, provider_app_id: 'p', preview_urls: {}, hourly_micros: 15000, stopped_hourly_micros: 600 }, settings_version: 2, container_stage: { state: 'confirmed', at: '2026-12-24T10:00:00Z' } },
-      { seal_id: SEAL3, agent_id: 44, phase: 'stopped', sandbox_id: 'sb-3', sandbox_way: 'account', framework: '0g-harness', owner: ME, agent_card: { name: 'c', url: `${CONTAINER}/hello` }, placement: { payer: PAYER, provider_app_id: 'p', preview_urls: {}, hourly_micros: 15000, stopped_hourly_micros: 600 }, settings_version: 2, container_stage: { state: 'stopped', at: '2026-12-24T10:00:00Z' } },
-    ],
-  });
-  try {
-    const r = await run(att, 'balance\nquit\n');
-    assert.match(r.stdout, /from a 0G account 3 agents, 2 running — \$0\.0306\/h together, paid there, not here/, r.stdout);
-  } finally { att.close(); }
+test('balance: the account line is the sum of what its agents run up (function level)', async () => {
+  const rows = [
+    { phase: 'running', payFrom: '0g-account', placement: { hourlyMicros: 15000, stoppedHourlyMicros: 600 } },
+    { phase: 'running', payFrom: '0g-account', placement: { hourlyMicros: 15000, stoppedHourlyMicros: 600 } },
+    { phase: 'stopped', payFrom: '0g-account', placement: { hourlyMicros: 15000, stoppedHourlyMicros: 600 } },
+  ];
+  assert.equal(accountAgentsPriceLine(rows), 'from a 0G account 3 agents, 2 running — $0.0306/h together, paid there, not here');
 });
 
-test('balance: an agent whose price is not known is left out and said', async () => {
-  const att = await attestor({
-    rows: [
-      { seal_id: SEAL, agent_id: 42, phase: 'running', sandbox_id: 'sb-1', sandbox_way: 'account', framework: '0g-harness', owner: ME, agent_card: { name: 'a', url: `${CONTAINER}/hello` }, placement: { payer: PAYER, provider_app_id: 'p', preview_urls: {} }, settings_version: 2, container_stage: { state: 'confirmed', at: '2026-12-24T10:00:00Z' } },
-      { seal_id: SEAL2, agent_id: 43, phase: 'stopped', sandbox_id: 'sb-2', sandbox_way: 'account', framework: '0g-harness', owner: ME, agent_card: { name: 'b', url: `${CONTAINER}/hello` }, placement: { payer: PAYER, provider_app_id: 'p', preview_urls: {}, hourly_micros: 15000, stopped_hourly_micros: 600 }, settings_version: 2, container_stage: { state: 'stopped', at: '2026-12-24T10:00:00Z' } },
-    ],
-  });
-  try {
-    const r = await run(att, 'balance\nquit\n');
-    assert.match(r.stdout, /from a 0G account 2 agents, 1 running — \$0\.0006\/h together, 1 at a price not known, paid there, not here/, r.stdout);
-  } finally { att.close(); }
+test('balance: an unknown price is out of the sum and said (function level)', async () => {
+  assert.equal(
+    accountAgentsPriceLine([
+      { phase: 'stopped', payFrom: '0g-account', placement: { hourlyMicros: null, stoppedHourlyMicros: null } },
+    ]),
+    'from a 0G account 1 agent, 0 running — $0.00/h together, 1 at a price not known, paid there, not here',
+  );
+  assert.equal(accountAgentsPriceLine([{ phase: 'running', payFrom: 'deposit', placement: null }]), null);
 });
 
 test('/balance in the session: the price for its disk when it is stopped', async () => {

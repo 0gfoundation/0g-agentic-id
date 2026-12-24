@@ -231,6 +231,8 @@ export interface SandboxPlacement {
   payer: Address;
   providerAppId: string;
   previewUrls: Record<string, string>;
+  hourlyMicros: number | null;
+  stoppedHourlyMicros: number | null;
 }
 
 export class StagesUnreadableError extends Error {
@@ -1556,11 +1558,14 @@ export class AgentApi {
       return s?.state === 'failed' && s.reason ? s.reason : null;
     };
     const phase = (r.phase as string) ?? 'unknown';
-    const rawPlacement = (r.placement ?? null) as { payer?: unknown; provider_app_id?: unknown; preview_urls?: unknown } | null;
+    const placementPriceOf = (v: unknown): number | null => (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : null);
+    const rawPlacement = (r.placement ?? null) as { payer?: unknown; provider_app_id?: unknown; preview_urls?: unknown; hourly_micros?: unknown; stopped_hourly_micros?: unknown } | null;
     const placement: SandboxPlacement | null = rawPlacement ? {
       payer: (rawPlacement.payer as Address) ?? '',
       providerAppId: (rawPlacement.provider_app_id as string) ?? '',
       previewUrls: (rawPlacement.preview_urls as Record<string, string>) ?? {},
+      hourlyMicros: placementPriceOf(rawPlacement.hourly_micros),
+      stoppedHourlyMicros: placementPriceOf(rawPlacement.stopped_hourly_micros),
     } : null;
     const failureReason =
       phase === 'failed'

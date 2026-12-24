@@ -47,6 +47,10 @@ export {
   SandboxGrantUnavailableError,
   SandboxGrantMissingError,
   SandboxGrantSupersededError,
+  SandboxGrantUnknownError,
+  GRANT_RELAY_TIMEOUT_MS,
+  GRANT_STATUS_RETRY_DELAY_MS,
+  GRANT_STATUS_ATTEMPTS,
 } from './SandboxGrant';
 export type {
   SandboxGrantInfo, SandboxGrantStatus, SandboxCanonicalInput, SandboxEnvelope,

@@ -125,3 +125,52 @@ export function agentUrlOf(
     : null;
   return d.url ?? cardBase ?? preview ?? assembly ?? null;
 }
+
+export function usdPerHour(micros: number): string {
+  const m = Math.max(0, Math.floor(micros));
+  if (m === 0) return '$0.00/h';
+  if (m >= 1_000_000) return `$${(Math.ceil(m / 10_000) / 100).toFixed(2)}/h`;
+  const decimals = Math.max(2, 6 - ((/0*$/.exec(String(m)) ?? [''])[0].length));
+  return `$${(m / 1_000_000).toFixed(decimals)}/h`;
+}
+
+export function accountPriceLine(offer: { hourlyMicros: number | null; stoppedHourlyMicros: number | null }, limitMicros: number): string {
+  const parts = [`${usdPerHour(offer.hourlyMicros ?? 0)} while it runs`];
+  if (offer.stoppedHourlyMicros !== null) parts.push(`${usdPerHour(offer.stoppedHourlyMicros)} while it is stopped`);
+  return `0G account: ${parts.join(', ')}. You sign for at most ${usdPerHour(limitMicros)}.`;
+}
+
+const shortAccount = (a: string): string => (a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
+
+export function accountPhasePrice(
+  phase: string,
+  hourlyMicros: number | null | undefined,
+  stoppedHourlyMicros: number | null | undefined,
+  payer: string | null | undefined,
+): string | null {
+  if (!payer) return null;
+  if (phase === 'running' && hourlyMicros != null) {
+    return `${usdPerHour(hourlyMicros)} from the 0G account ${shortAccount(payer)}`;
+  }
+  if (phase === 'stopped' && stoppedHourlyMicros != null) {
+    return `${usdPerHour(stoppedHourlyMicros)} for its disk from the 0G account ${shortAccount(payer)}`;
+  }
+  return null;
+}
+
+export function accountAgentsPriceLine(
+  rows: Array<{ phase: string; payFrom: import('../context').SandboxPayFrom | null; placement: { hourlyMicros: number | null; stoppedHourlyMicros: number | null } | null }>,
+): string | null {
+  const mine = rows.filter((r) => r.payFrom === '0g-account' && r.placement);
+  if (!mine.length) return null;
+  const running = mine.filter((r) => r.phase === 'running').length;
+  let sum = 0;
+  let unknown = 0;
+  for (const r of mine) {
+    const price = r.phase === 'running' ? r.placement!.hourlyMicros : r.phase === 'stopped' ? r.placement!.stoppedHourlyMicros : null;
+    if (price == null) unknown += 1;
+    else sum += price;
+  }
+  const together = `from a 0G account ${mine.length} ${mine.length === 1 ? 'agent' : 'agents'}, ${running} running — ${usdPerHour(sum)} together`;
+  return `${together}${unknown ? `, ${unknown} at a price not known` : ''}, paid there, not here`;
+}
