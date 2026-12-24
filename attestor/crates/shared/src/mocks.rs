@@ -281,6 +281,8 @@ pub struct MockChain {
     /// set via `set_owner_of` to exercise the lifecycle owner gate in tests.
     owner: Mutex<Address>,
     owner_of_failure: AtomicBool,
+    owner_of_reverts: AtomicBool,
+    owner_of_fails_first: AtomicUsize,
     owner_of_calls: AtomicUsize,
     block_timestamp_calls: AtomicUsize,
     /// On-chain iData + sealed keys returned by `intelligent_datas_of` /
@@ -398,6 +400,8 @@ impl MockChain {
             tx_counter: AtomicU64::new(1),
             owner: Mutex::new(Address::ZERO),
             owner_of_failure: AtomicBool::new(false),
+            owner_of_reverts: AtomicBool::new(false),
+            owner_of_fails_first: AtomicUsize::new(0),
             owner_of_calls: AtomicUsize::new(0),
             block_timestamp_calls: AtomicUsize::new(0),
             idata: Mutex::new(Vec::new()),
@@ -447,6 +451,16 @@ impl MockChain {
     /// Set the address `owner_of` returns (test-only).
     pub fn set_owner_of_failure(&self, failing: bool) {
         self.owner_of_failure.store(failing, Ordering::SeqCst);
+    }
+
+    /// Make `owner_of` answer with an execution revert (test-only).
+    pub fn set_owner_of_reverts(&self, reverting: bool) {
+        self.owner_of_reverts.store(reverting, Ordering::SeqCst);
+    }
+
+    /// Make `owner_of` fail this many times before it answers (test-only).
+    pub fn set_owner_of_fails_first(&self, times: usize) {
+        self.owner_of_fails_first.store(times, Ordering::SeqCst);
     }
 
     pub fn owner_of_calls(&self) -> usize {
@@ -565,10 +579,27 @@ impl ChainClient for MockChain {
 
     async fn owner_of(&self, _agent_id: AgentId) -> anyhow::Result<Address> {
         self.owner_of_calls.fetch_add(1, Ordering::SeqCst);
+        if self.owner_of_reverts.load(Ordering::SeqCst) {
+            return Err(alloy::transports::TransportError::ErrorResp(
+                alloy::rpc::json_rpc::ErrorPayload::<Box<serde_json::value::RawValue>> {
+                    code: 3,
+                    message: "execution reverted".into(),
+                    data: None,
+                },
+            )
+            .into());
+        }
         anyhow::ensure!(
             !self.owner_of_failure.load(Ordering::SeqCst),
             "owner_of unavailable"
         );
+        if self
+            .owner_of_fails_first
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+        {
+            anyhow::bail!("owner_of unavailable");
+        }
         Ok(*self.owner.lock().unwrap())
     }
 

@@ -160,7 +160,7 @@ async fn a_stop_pressed_during_a_reset_stops_the_agent() {
     assert_eq!(w.running(), Vec::<String>::new(), "after reset, then stop");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_silent_chain_is_told_as_a_refusal() {
     let mut silent = Vec::new();
     for verb in ["stop", "start", "reset"] {
@@ -563,4 +563,97 @@ async fn a_stranger_envelope_sends_nothing_and_tells_nobody() {
     assert!(w.calls().is_empty());
     let row = w.deployments.get(AGENT).await.unwrap().unwrap();
     assert_eq!(row.last_provision_error, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chain_read_that_fails_once_costs_one_read_more() {
+    let mut w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    let chain = Arc::new(attestor_shared::mocks::MockChain::new());
+    chain.set_owner_of(StopWorld::agent_owner());
+    chain.set_owner_of_fails_first(1);
+    w.ctx.chain = chain.clone();
+    let done = crate::jobs::run(
+        &w.ctx,
+        JobPayload::SandboxStart {
+            seal_id: AGENT,
+            sandbox_envelope: owner_envelope("start", "sb-old", "second-read"),
+            delegation: None,
+        },
+    )
+    .await;
+    assert!(done.is_ok(), "{done:?}");
+    assert_eq!(chain.owner_of_calls(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chain_that_stays_silent_is_refused_told_and_sends_nothing() {
+    for (verb, job) in [
+        ("start", "start"),
+        ("stop", "stop"),
+        ("reset", "reset"),
+    ] {
+        let mut w = stop_world();
+        w.agent_runs_on("sb-old").await;
+        w.boot_holds("sb-old").await;
+        let chain = Arc::new(attestor_shared::mocks::MockChain::new());
+        chain.set_owner_of(StopWorld::agent_owner());
+        chain.set_owner_of_failure(true);
+        w.ctx.chain = chain.clone();
+        let payload = match job {
+            "reset" => w.reset_job("silent"),
+            "stop" => w.stop_job("sb-old", "silent"),
+            _ => JobPayload::SandboxStart {
+                seal_id: AGENT,
+                sandbox_envelope: owner_envelope("start", "sb-old", "silent"),
+                delegation: None,
+            },
+        };
+        let done = crate::jobs::run(&w.ctx, payload).await;
+        assert!(done.is_err(), "{verb}: nothing was done");
+        assert_eq!(chain.owner_of_calls(), 3, "{verb}: three reads");
+        assert!(w.calls().is_empty(), "{verb}: nothing was sent");
+        let envelope = match job {
+            "reset" => w.reset_envelope(180, "silent"),
+            "stop" => owner_envelope("stop", "sb-old", "silent"),
+            _ => owner_envelope("start", "sb-old", "silent"),
+        };
+        assert!(
+            !<InMemorySpentEnvelopes as attestor_shared::sandbox_ways::SpentEnvelopes>::is_spent(
+                &*w.spent,
+                envelope.wallet_address,
+                "silent"
+            )
+            .await
+            .unwrap(),
+            "{verb}: the envelope was not used"
+        );
+        let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+        assert_eq!(
+            row.last_provision_error.as_deref(),
+            Some(
+                format!(
+                    "{verb} refused: the chain did not answer; sign it again"
+                )
+                .as_str()
+            ),
+            "{verb}: the row says why"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reverted_owner_read_is_an_answer_not_repeated() {
+    let mut w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    let chain = Arc::new(attestor_shared::mocks::MockChain::new());
+    chain.set_owner_of(StopWorld::agent_owner());
+    chain.set_owner_of_reverts(true);
+    w.ctx.chain = chain.clone();
+    let done = crate::jobs::run(&w.ctx, w.stop_job("sb-old", "reverted")).await;
+    assert!(done.is_err(), "an answer that says no fails the request");
+    assert_eq!(chain.owner_of_calls(), 1);
+    assert!(w.calls().is_empty());
 }

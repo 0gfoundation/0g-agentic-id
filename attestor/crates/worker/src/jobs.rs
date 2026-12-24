@@ -83,6 +83,83 @@ pub struct Ctx {
     pub placement_queries: Arc<dyn attestor_shared::placements::PlacementsQuery>,
 }
 
+
+pub(crate) struct ChainSilent;
+
+impl std::fmt::Debug for ChainSilent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChainSilent")
+    }
+}
+
+impl std::fmt::Display for ChainSilent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the chain did not answer; sign it again")
+    }
+}
+
+impl std::error::Error for ChainSilent {}
+
+async fn chain_kept_trying<T, F, Fut>(mut read: F) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<T>>,
+{
+    for pause in [
+        std::time::Duration::ZERO,
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_secs(3),
+    ] {
+        if !pause.is_zero() {
+            tokio::time::sleep(pause).await;
+        }
+        match read().await {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                if let Some(transport) = error.downcast_ref::<alloy::transports::TransportError>() {
+                    if attestor_shared::chain::is_execution_revert(transport) {
+                        return Err(error);
+                    }
+                }
+                tracing::warn!(%error, "a chain read got no answer; it is made again");
+            }
+        }
+    }
+    Err(anyhow::Error::new(ChainSilent))
+}
+
+async fn owner_of_kept_trying(
+    ctx: &Ctx,
+    agent: AgentId,
+) -> anyhow::Result<alloy::primitives::Address> {
+    chain_kept_trying(|| ctx.chain.owner_of(agent)).await
+}
+
+async fn told_if_the_chain_was_silent(
+    ctx: &Ctx,
+    seal: SealId,
+    permission: LifecyclePermission,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if error.downcast_ref::<ChainSilent>().is_some() {
+        let verb = match permission {
+            LifecyclePermission::Resume => "start",
+            LifecyclePermission::Stop => "stop",
+            LifecyclePermission::Provision | LifecyclePermission::Recreate => "reset",
+        };
+        let reason = error.to_string();
+        let _ = tell_refused_by(
+            ctx.deployments.as_ref(),
+            ctx.events.as_ref(),
+            seal,
+            verb,
+            &reason,
+        )
+        .await;
+    }
+    error
+}
+
 /// Owner jobs arrive through the authenticated, encrypted queue. Delegated
 /// work additionally binds its original signature to an agent and grant
 /// revision, rechecked here so revoke/regrant cannot revive queued work.
@@ -103,7 +180,10 @@ async fn authorize_lifecycle_job(
         .await?
         .ok_or_else(|| anyhow::anyhow!("unknown runtime deployment"))?;
     let owner = match d.agent_id {
-        Some(agent) => ctx.chain.owner_of(agent).await?,
+        Some(agent) => match owner_of_kept_trying(ctx, agent).await {
+            Ok(owner) => owner,
+            Err(e) => return Err(told_if_the_chain_was_silent(ctx, seal, permission, e).await),
+        },
         None => d.owner,
     };
     if owner == envelope.wallet_address {

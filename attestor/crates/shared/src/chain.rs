@@ -395,7 +395,7 @@ impl<V: Clone> AnswerCache<V> {
 /// or an error whose message says "execution reverted" (nodes that use
 /// another code for it). Any other error object the node returns — a missing
 /// header, an internal error, a rate limit — says nothing about the contract.
-fn is_execution_revert(e: &alloy::transports::TransportError) -> bool {
+pub fn is_execution_revert(e: &alloy::transports::TransportError) -> bool {
     e.as_error_resp().is_some_and(|resp| {
         resp.code == 3
             || resp
