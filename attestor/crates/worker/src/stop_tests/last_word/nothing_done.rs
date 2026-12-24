@@ -160,15 +160,50 @@ async fn reaped_after(text: &str) -> Option<String> {
 }
 
 #[tokio::test]
+async fn a_start_dying_under_a_refused_stop_of_the_meantime_is_told() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    {
+        let mut rows = w.deployments.by_seal.lock().unwrap();
+        rows.get_mut(&AGENT).unwrap().container_stage = StageStatus::Stopped {
+            at: chrono::Utc::now() - chrono::Duration::seconds(600),
+            reason: "user_stop".into(),
+        };
+    }
+    w.deployments
+        .record_provision_error(
+            AGENT,
+            "stop refused: the chain did not answer; sign it again".into(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    crate::jobs::settle_reaped_job(
+        w.deployments.as_ref(),
+        w.events.as_ref(),
+        reaped("sandbox_start", 300),
+    )
+    .await;
+    assert_eq!(
+        told_text(&w).await.as_deref(),
+        Some("start refused: the attestor was restarted while it was at it; sign it again")
+    );
+}
+#[tokio::test]
 async fn a_cut_off_request_keeps_the_refusal_it_told() {
     let text = "stop refused: the chain did not answer; sign it again";
     assert_eq!(reaped_after(text).await.as_deref(), Some(text));
 }
 
 #[tokio::test]
-async fn a_cut_off_request_keeps_the_refusal_of_a_newer_one() {
+async fn a_cut_off_request_is_told_over_the_refusal_of_another_kind() {
     let text = "reset refused: the price has risen above the highest you signed for; look at it again and sign";
-    assert_eq!(reaped_after(text).await.as_deref(), Some(text));
+    assert_eq!(
+        reaped_after(text).await.as_deref(),
+        Some("stop refused: the attestor was restarted while it was at it; sign it again")
+    );
 }
 #[tokio::test]
 async fn a_cut_off_request_replaces_a_text_from_before_it_was_taken() {

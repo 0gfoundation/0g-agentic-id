@@ -4296,18 +4296,6 @@ const CLOCKS_APART: chrono::Duration = chrono::Duration::seconds(5);
 /// or was written since. A stop: the container stopped since. A reset: its new
 /// boot was made since and the stage was written after that; until then the
 /// old container goes on writing the stage, its goodbye included.
-async fn the_row_went_on(
-    deployments: &dyn DeploymentRepo,
-    seal_id: SealId,
-    verb: &str,
-    taken_at: chrono::DateTime<chrono::Utc>,
-) -> anyhow::Result<bool> {
-    let Some(d) = deployments.get(seal_id).await? else {
-        return Ok(false);
-    };
-    the_row_went_on_of(deployments, &d, seal_id, verb, taken_at).await
-}
-
 async fn the_row_went_on_of(
     deployments: &dyn DeploymentRepo,
     d: &Deployment,
@@ -4374,7 +4362,10 @@ async fn tell_cut_off(
             let told_already = row
                 .last_provision_error_at
                 .is_some_and(|at| at > taken_at)
-                && row.last_provision_error != row.last_provision_refusal;
+                && row
+                    .last_provision_error
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with(&format!("{verb} refused: ")));
             if told_already {
                 return true;
             }
