@@ -142,6 +142,10 @@ mod tests {
             ),
             ("10.1.2.3:8545/v1/SECRET said 500", "… said 500"),
             (
+                "rpc.somewhere.tech:8545/v1/SECRET said 500",
+                "… said 500",
+            ),
+            (
                 "dns error: no record found for broker.example.com",
                 "dns error: no record found for …",
             ),

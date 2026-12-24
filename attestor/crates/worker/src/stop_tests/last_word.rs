@@ -252,9 +252,9 @@ async fn a_reset_refused_right_before_its_stop_is_told_in_the_row() {
         .is_err());
     assert!(!w.stopped_the_old_sandbox());
     let row = w.deployments.get(AGENT).await.unwrap().unwrap();
-    assert!(
-        row.last_provision_error
-            .is_some_and(|words| words.starts_with("reset refused: ")),
+    assert_eq!(
+        row.last_provision_error.as_deref(),
+        Some("reset refused: the sandbox broker is not available right now; try again"),
         "the row has to say why nothing happened"
     );
 }
