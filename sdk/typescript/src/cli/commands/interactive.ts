@@ -3752,7 +3752,7 @@ async function enterSession(s: Session, ask: (q: string) => Promise<string>, irq
     } catch (e) {
       if ((e as { code?: string }).code === 'ERR_USE_AFTER_CLOSE') throw e;
       if (isCancelled(e)) out('cancelled\n');
-      else { const p = explainError(e); out(`[stack] ${String((e as Error).stack)}\n`); out(`error: ${p.message}${p.remedy ? `\n  → ${p.remedy}` : ''}\n`); }
+      else { const p = explainError(e); out(`error: ${p.message}${p.remedy ? `\n  → ${p.remedy}` : ''}\n`); }
     }
   }
 }
