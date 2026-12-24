@@ -1551,3 +1551,134 @@ async fn a_stop_of_an_agent_stopped_already_spends_its_envelope() {
         "the second copy is only logged"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+async fn an_operators_stop_behind_an_owners_reset_stops_the_new_sandbox_once() {
+    use attestor_shared::auth::operator::OperatorGrant;
+    let mut w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    let owner = attestor_shared::mocks::signed_request(
+        &[0x11; 32],
+        serde_json::json!({"action": "stop", "resource_id": "sb-old"}),
+    )
+    .wallet_address;
+    let operator = attestor_shared::mocks::signed_request(
+        &[0x22; 32],
+        serde_json::json!({"action": "stop", "resource_id": "sb-old"}),
+    )
+    .wallet_address;
+    w.deployments
+        .by_seal
+        .lock()
+        .unwrap()
+        .get_mut(&AGENT)
+        .unwrap()
+        .owner = owner;
+    let chain = Arc::new(attestor_shared::mocks::MockChain::new());
+    chain.set_owner_of(owner);
+    w.ctx.chain = chain.clone();
+    let checkpoint = chain.operator_checkpoint().await.ok();
+    let proof = sign_raw(
+        [0x11; 32],
+        serde_json::json!({
+            "domain": "AgenticID.Operator.v1", "chain_id": w.ctx.cfg.chain_id,
+            "contract": w.ctx.cfg.agentic_id_addr, "seal_id": AGENT,
+            "owner": owner, "base_version": 0, "operator": operator,
+            "allow_recreate": false, "expires_at": chrono::Utc::now().timestamp() + 3600,
+            "issued_at": chrono::Utc::now().timestamp(),
+            "checkpoint": checkpoint,
+        }),
+    );
+    let mut grant = OperatorGrant {
+        version: 1,
+        owner,
+        signed_message_b64: proof.signed_message_b64.clone(),
+        signature: proof.wallet_signature,
+        checkpoint_acceptance: None,
+    };
+    grant.checkpoint_acceptance =
+        Some(attestor_shared::auth::operator::checkpoint_acceptance_digest(&grant).unwrap());
+    w.deployments
+        .compare_and_swap_operator(AGENT, 0, grant)
+        .await
+        .unwrap()
+        .unwrap();
+    {
+        let mut rows = w.deployments.by_seal.lock().unwrap();
+        let row = rows.get_mut(&AGENT).unwrap();
+        row.sandbox_id = Some("sb-old".into());
+        row.container_stage = StageStatus::Confirmed {
+            at: chrono::Utc::now(),
+        };
+    }
+    {
+        let mut boots = w.deployments.boot_authorizations.lock().unwrap();
+        let boot = boots.get_mut(&AGENT).unwrap();
+        boot.sandbox_id = Some("sb-old".into());
+        boot.enabled = true;
+        boot.owner = Some(owner);
+    }
+    let (queue, _pool) = queue().await;
+    w.broker
+        .takes
+        .lock()
+        .unwrap()
+        .insert("create", Duration::from_millis(600));
+    let owner_reset = signed_request(
+        &[0x11; 32],
+        serde_json::json!({
+            "action": "create",
+            "expires_at": chrono::Utc::now().timestamp() + 180,
+            "nonce": "owner-reset",
+            "payload": {"snapshot": "stub", "max_hourly_micros": 20000},
+            "provider": format!("{:#x}", attestor_shared::broker_mocks::BROKER_SIGNER),
+            "resource_id": "",
+        }),
+    );
+    queue
+        .submit(JobPayload::SandboxRecreate {
+            seal_id: AGENT,
+            sandbox_envelope: owner_reset,
+        })
+        .await
+        .unwrap();
+    let envelope = attestor_shared::mocks::signed_request(
+        &[0x22; 32],
+        serde_json::json!({
+            "action": "stop",
+            "agentic_id": {"chain_id": w.ctx.cfg.chain_id,
+                "contract": w.ctx.cfg.agentic_id_addr, "seal_id": AGENT,
+                "operator_version": 1},
+            "expires_at": chrono::Utc::now().timestamp() + 180,
+            "nonce": "operator-behind-reset",
+            "payload": {},
+            "provider": format!("{:#x}", attestor_shared::broker_mocks::BROKER_SIGNER),
+            "resource_id": "sb-old",
+        }),
+    );
+    let press_stop = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        queue
+            .submit(JobPayload::SandboxStop {
+                seal_id: AGENT,
+                sandbox_envelope: envelope,
+                delegation: None,
+            })
+            .await
+            .unwrap();
+    };
+    tokio::join!(serve(&w, &queue), press_stop);
+    assert_eq!(
+        w.broker
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, BrokerCall::Stop(sb) if sb != "sb-old"))
+            .count(),
+        1,
+        "the new sandbox is stopped at the broker, once: {:?}",
+        w.broker.calls()
+    );
+    assert_eq!(w.running(), Vec::<String>::new(), "nothing runs on");
+}
