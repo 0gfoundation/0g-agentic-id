@@ -1559,20 +1559,32 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             )
             .await?;
             let deployment = ctx.deployments.get(seal_id).await?;
-            if let Some(d) = &deployment {
-                let view = provider_view(ctx, seal_id, d.sandbox_id.as_deref()).await;
-                if matches!(d.container_stage, StageStatus::Stopped { .. })
-                    && matches!(view, ProviderView::Draining | ProviderView::Down)
-                {
-                    tracing::info!(
-                        ?seal_id,
-                        stage = ?d.container_stage,
-                        ?view,
-                        "sandbox stop: container already stopped, noop"
-                    );
-                    let _ = ctx.deployments.clear_start_seen_at(seal_id).await;
-                    publish_row_state(ctx, seal_id).await?;
-                    return Ok(());
+            // A stop at the broker always counts, so the account way sends it
+            // at once: no look at the state before it, only after a refusal.
+            let placement = match deployment
+                .as_ref()
+                .and_then(|d| d.sandbox_id.as_deref())
+                .filter(|s| !s.is_empty())
+            {
+                None => None,
+                Some(sb) => ctx.placements.get(sb).await?,
+            };
+            if placement.is_none() {
+                if let Some(d) = &deployment {
+                    let view = provider_view(ctx, seal_id, d.sandbox_id.as_deref()).await;
+                    if matches!(d.container_stage, StageStatus::Stopped { .. })
+                        && matches!(view, ProviderView::Draining | ProviderView::Down)
+                    {
+                        tracing::info!(
+                            ?seal_id,
+                            stage = ?d.container_stage,
+                            ?view,
+                            "sandbox stop: container already stopped, noop"
+                        );
+                        let _ = ctx.deployments.clear_start_seen_at(seal_id).await;
+                        publish_row_state(ctx, seal_id).await?;
+                        return Ok(());
+                    }
                 }
             }
             // The provider stops the sandbox the envelope names; the stage
@@ -1594,7 +1606,11 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             let expected_tag = deployment.as_ref().map_or("confirmed", |d| {
                 d.container_stage.state_tag()
             });
-            if let Some(sb) = sandbox_id.as_deref().filter(|s| !s.is_empty()) {
+            let pre_look_sb = placement
+                .is_none()
+                .then(|| sandbox_id.as_deref().filter(|s| !s.is_empty()))
+                .flatten();
+            if let Some(sb) = pre_look_sb {
                 match ctx.sandbox.get_sandbox(sb).await {
                     Ok(None) => {
                         if !ctx
@@ -1716,14 +1732,43 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 );
                 let (reread_info, view) = match sandbox_id.as_deref().filter(|s| !s.is_empty()) {
                     None => (None, ProviderView::Unknown),
-                    Some(sb) => match ctx.sandbox.get_sandbox(sb).await {
-                        Ok(None) => (None, ProviderView::Missing),
-                        Ok(Some(info)) => {
-                            let view = ProviderView::of(&info.state, info.desired_state.as_deref());
-                            (Some(info), view)
+                    Some(sb) => {
+                        if placement.is_some() {
+                            // The broker counts the stop from the moment it
+                            // took it on; when it cannot say the sandbox's
+                            // state afterwards, the stop still stands.
+                            let broker_says_gone = e
+                                .downcast_ref::<attestor_shared::broker::BrokerError>()
+                                .is_some_and(|b| b.status == 404 && b.code == "not_found");
+                            if broker_says_gone {
+                                (None, ProviderView::Missing)
+                            } else {
+                                match ctx.sandbox.get_sandbox(sb).await {
+                                    Ok(None) => (None, ProviderView::Missing),
+                                    Ok(Some(info)) => {
+                                        let view = ProviderView::of(
+                                            &info.state,
+                                            info.desired_state.as_deref(),
+                                        );
+                                        (Some(info), view)
+                                    }
+                                    Err(_) => (None, ProviderView::Down),
+                                }
+                            }
+                        } else {
+                            match ctx.sandbox.get_sandbox(sb).await {
+                                Ok(None) => (None, ProviderView::Missing),
+                                Ok(Some(info)) => {
+                                    let view = ProviderView::of(
+                                        &info.state,
+                                        info.desired_state.as_deref(),
+                                    );
+                                    (Some(info), view)
+                                }
+                                Err(_) => (None, ProviderView::Unknown),
+                            }
                         }
-                        Err(_) => (None, ProviderView::Unknown),
-                    },
+                    }
                 };
                 let sb = sandbox_id.clone();
                 if matches!(
