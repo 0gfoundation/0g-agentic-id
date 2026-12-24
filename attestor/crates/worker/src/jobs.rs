@@ -1083,7 +1083,7 @@ pub(crate) fn owner_words(error: &anyhow::Error) -> String {
 /// below 500 or said so itself with 503 `create_failed`, or the request
 /// never left.
 fn nothing_was_created(error: &anyhow::Error) -> bool {
-    use attestor_shared::{broker::BrokerError, sandbox_ways::NeverLeft};
+    use attestor_shared::broker::{BrokerError, NeverLeft};
     if error.downcast_ref::<NeverLeft>().is_some() {
         return true;
     }

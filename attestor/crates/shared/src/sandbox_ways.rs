@@ -6,7 +6,7 @@
 //! broker never sees one, so what the provider would check is checked here.
 
 use crate::attestor_tls::RelayError;
-use crate::broker::{AccountWay, InMemoryPlacementRepo, Placement, PlacementRepo};
+use crate::broker::{never_left, AccountWay, InMemoryPlacementRepo, Placement, PlacementRepo};
 use crate::identity::SandboxServiceIdentity;
 use crate::sandbox::{verify_envelope, CanonicalSignedMessage, SandboxError, SandboxGrant};
 use crate::traits::{CryptoModule, SandboxClient};
@@ -184,22 +184,6 @@ fn not_sent(op: &str, error: anyhow::Error) -> anyhow::Error {
         .into(),
         Err(other) => other,
     }
-}
-
-/// On an error of a create: the request never left, so nothing was made. It
-/// reads as the error it stands for, which can still be asked for by its type.
-#[derive(Debug)]
-pub struct NeverLeft(String);
-
-impl std::fmt::Display for NeverLeft {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-fn never_left(error: anyhow::Error) -> anyhow::Error {
-    let words = error.to_string();
-    error.context(NeverLeft(words))
 }
 
 /// One call an owner signed for.

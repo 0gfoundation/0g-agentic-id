@@ -1,4 +1,6 @@
-use crate::broker::{BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered, PayerAccount, Placed};
+use crate::broker::{
+    never_left, BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered, PayerAccount, Placed,
+};
 use crate::identity::{BrokerAuthenticator, CachedAuth, BROKER_SILENT};
 use crate::retry::RetryPolicy;
 use crate::sandbox::{created_container_pubkey, AdminSigner, SandboxGrant};
@@ -58,7 +60,6 @@ fn backoff(attempt: u32) -> Duration {
 /// Up to three attempts within one `limit`. Another one starts only when it
 /// has a second left after its pause; until then the last answer stands.
 async fn send_with_retry(
-    _op: &'static str,
     policy: RetryPolicy,
     limit: Duration,
     mut attempt: impl FnMut(
@@ -123,8 +124,8 @@ impl HttpBroker {
         resource_id: &str,
         body: Option<Vec<u8>>,
     ) -> anyhow::Result<(reqwest::StatusCode, Vec<u8>)> {
-        self.auth.gate().check()?;
-        let cached = self.auth.authenticated().await?;
+        self.auth.gate().check().map_err(never_left)?;
+        let cached = self.auth.authenticated().await.map_err(never_left)?;
         let url = format!(
             "{}{}",
             cached.identity.base_url.trim_end_matches('/'),
@@ -140,7 +141,7 @@ impl HttpBroker {
         let path_owned = path_and_query.to_string();
         let resource_owned = resource_id.to_string();
         let body = body.unwrap_or_default();
-        let response = send_with_retry(op, policy, timeout, move |remaining| {
+        let response = send_with_retry(policy, timeout, move |remaining| {
             let signed = match signer.sign_request(
                 receiver,
                 &method_owned,
@@ -174,7 +175,7 @@ impl HttpBroker {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                return Err(self.no_answer(op, error, &cached).await);
+                return Err(self.no_answer(op, policy, error, &cached).await);
             }
         };
         let status = response.status();
@@ -185,6 +186,7 @@ impl HttpBroker {
     async fn no_answer(
         &self,
         op: &'static str,
+        policy: RetryPolicy,
         error: anyhow::Error,
         cached: &CachedAuth,
     ) -> anyhow::Error {
@@ -195,7 +197,13 @@ impl HttpBroker {
             return anyhow::Error::new(crate::broker::NoAnswer { op });
         }
         self.auth.note_no_answer(cached.generation).await;
-        error.context(op).context(anyhow::anyhow!(BROKER_SILENT))
+        let error = error.context(op).context(anyhow::anyhow!(BROKER_SILENT));
+        // A strict call is repeated only while no connection could be made.
+        if connection_failed && policy == RetryPolicy::Strict {
+            never_left(error)
+        } else {
+            error
+        }
     }
 
     fn refusal(op: &'static str, status: reqwest::StatusCode, body: &[u8]) -> anyhow::Error {
@@ -448,7 +456,6 @@ impl BrokerApi for HttpBroker {
         let client = cached.client.clone();
         let timeout = self.limits.other;
         let response = send_with_retry(
-            "relay_grant",
             RetryPolicy::Strict,
             timeout,
             move |remaining| {
@@ -471,7 +478,9 @@ impl BrokerApi for HttpBroker {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                return Err(self.no_answer("relay_grant", error, &cached).await);
+                return Err(self
+                    .no_answer("relay_grant", RetryPolicy::Strict, error, &cached)
+                    .await);
             }
         };
         let status = response.status();
@@ -1220,7 +1229,7 @@ mod broker_call_tests {
         let given = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (log, url) = (given.clone(), url.to_string());
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let sent = send_with_retry("create", policy, limit, move |left| {
+        let sent = send_with_retry(policy, limit, move |left| {
             log.lock().unwrap().push(left);
             let request = client.get(&url).timeout(Duration::from_millis(100));
             Box::pin(async move {
@@ -1426,6 +1435,37 @@ mod broker_call_tests {
             "{started:?}"
         );
         server.stop();
+    }
+
+    #[tokio::test]
+    async fn a_failed_create_tells_whether_it_left() {
+        let left = |error: &anyhow::Error| {
+            assert!(
+                error.to_string().contains(crate::identity::BROKER_SILENT),
+                "{error:#}"
+            );
+            error.downcast_ref::<crate::broker::NeverLeft>().is_none()
+        };
+        let create = |broker: HttpBroker| async move {
+            let order = serde_json::json!({});
+            let first = broker.create(RECORDED_SEAL, payer(), &order).await;
+            let second = broker.create(RECORDED_SEAL, payer(), &order).await;
+            (first.unwrap_err(), second.unwrap_err())
+        };
+
+        let silent = info_handler(Arc::new(|_: &Recorded| Reaction::Hang));
+        let (broker, server) = broker_fixture(silent).await;
+        let (unanswered, closed) = create(broker).await;
+        assert!(left(&unanswered), "it may have been taken on");
+        assert!(!left(&closed), "the way was closed before it was sent");
+        server.stop();
+
+        let known = info_handler(Arc::new(|_: &Recorded| answer_from("create")));
+        let (broker, server) = broker_fixture(known).await;
+        broker.identity().await.unwrap();
+        server.stop();
+        let (unreachable, _) = create(broker).await;
+        assert!(!left(&unreachable), "no connection could be made");
     }
 
     #[tokio::test]
