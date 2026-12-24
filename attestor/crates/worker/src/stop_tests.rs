@@ -402,11 +402,13 @@ async fn a_refused_reset_leaves_a_start_working() {
 async fn a_deposit_way_reset_drops_the_extra_looks() {
     let w = stop_world();
     w.deposit_agent_runs_on("sb-old").await;
+    // A deposit envelope that would be too short for the account way's look:
+    // the deposit way asks nothing of it.
     let envelope = signed_request(
         &[7; 32],
         serde_json::json!({
             "action": "create",
-            "expires_at": chrono::Utc::now().timestamp() + 180,
+            "expires_at": chrono::Utc::now().timestamp() + 44,
             "nonce": "reset-deposit",
             "payload": {"snapshot": "stub"},
             "resource_id": "",
@@ -421,6 +423,11 @@ async fn a_deposit_way_reset_drops_the_extra_looks() {
     assert_eq!(
         w.sandbox.create_calls.load(std::sync::atomic::Ordering::SeqCst),
         1
+    );
+    assert!(
+        w.broker.calls().is_empty(),
+        "a deposit reset asks the broker nothing: {:?}",
+        w.broker.calls()
     );
 }
 
