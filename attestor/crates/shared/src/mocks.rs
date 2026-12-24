@@ -3564,8 +3564,25 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         }
         d.last_provision_refusal = None;
         d.start_seen_at = None;
-        d.last_provision_error = None;
-        d.last_provision_error_at = None;
+        let keeps_told_refusal = |d: &Deployment| {
+            let at = match d.container_stage {
+                StageStatus::Submitted { at, .. }
+                | StageStatus::Confirmed { at }
+                | StageStatus::Failed { at, .. }
+                | StageStatus::Stopped { at, .. } => at,
+                StageStatus::NotStarted => return false,
+            };
+            d.last_provision_error.as_deref().is_some_and(|text| {
+                (text.starts_with("start refused: ")
+                    || text.starts_with("stop refused: ")
+                    || text.starts_with("reset refused: "))
+                    && d.last_provision_error_at.is_some_and(|told| told >= at)
+            })
+        };
+        if !keeps_told_refusal(&*d) {
+            d.last_provision_error = None;
+            d.last_provision_error_at = None;
+        }
         d.container_status = None;
         self.status_bindings
             .lock()
