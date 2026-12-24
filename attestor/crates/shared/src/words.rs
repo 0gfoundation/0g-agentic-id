@@ -122,6 +122,27 @@ mod tests {
             ),
             ("2001:db8::1 is silent", "… is silent"),
             (
+                "broker.example.com:8443/v1/keys?api_key=SECRET said 500",
+                "… said 500",
+            ),
+            ("10.1.2.3:8545/v1/SECRET said 500", "… said 500"),
+            (
+                "dns error: no record found for broker.example.com",
+                "dns error: no record found for …",
+            ),
+            (
+                "certificate not valid for name \"rpc.internal.example\"",
+                "certificate not valid for name \"…\"",
+            ),
+            ("tcp connect to localhost:80 failed", "tcp connect to … failed"),
+            ("tcp connect to localhost failed", "tcp connect to … failed"),
+            ("tcp connect to [::1]:8080 failed", "tcp connect to … failed"),
+            ("tcp connect to ::1 failed", "tcp connect to … failed"),
+            (
+                "std::io::Error in jobs.rs of v0.7.0: e.g. a settings.json without a model",
+                "std::io::Error in jobs.rs of v0.7.0: e.g. a settings.json without a model",
+            ),
+            (
                 "execution reverted: NotThePayer()",
                 "execution reverted: NotThePayer()",
             ),
@@ -156,8 +177,21 @@ mod tests {
         row.mint_stage = StageStatus::Failed { at, reason: words("mint") };
         row.container_stage = StageStatus::Stopped { at, reason: words("container") };
         row.last_provision_error = Some(words("stop refused"));
+        row.last_provision_refusal = Some(words("provision refused"));
+        row.container_status = Some(crate::types::ContainerStatus {
+            level: crate::types::ContainerReportStatus::Warning,
+            reason: Some(words("stop failed")),
+            at,
+        });
         let row = serde_json::to_string(&row.for_everybody()).unwrap();
-        for what in ["storage", "mint", "container", "stop refused"] {
+        for what in [
+            "storage",
+            "mint",
+            "container",
+            "stop refused",
+            "provision refused",
+            "stop failed",
+        ] {
             assert!(row.contains(&format!("{what}: no answer from …")), "{row}");
         }
         assert!(!row.contains("10.1.2.3"), "{row}");

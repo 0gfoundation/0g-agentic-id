@@ -959,3 +959,57 @@ mod stop_grant_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod nothing_done {
+    use super::tests::*;
+    use super::*;
+
+    #[tokio::test]
+    async fn an_owners_stop_that_ran_out_is_not_taken_on() {
+        let s = make_setup();
+        let env = attestor_shared::mocks::signed_envelope_full(
+            &OWNER_PRIV,
+            "stop",
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            chrono::Utc::now().timestamp() - 86_400,
+            "yesterday",
+        );
+        let answer = handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(attestor_shared::LifecycleRequest {
+                seal_id: s.seal_id,
+                owner: env.wallet_address,
+                sandbox_envelope: env,
+                framework: None,
+            }),
+        )
+        .await;
+        let error = answer.expect_err("it ran out yesterday");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.message, "the signed request has expired; sign again");
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_second_copy_of_a_waiting_stop_is_queued_once() {
+        let s = make_setup();
+        let request = || timed_req(s.seal_id, &OWNER_PRIV, "stop");
+        let env = request().sandbox_envelope;
+        for _ in 0..2 {
+            let mut copy = request();
+            copy.sandbox_envelope = env.clone();
+            let (status, _) = handle(
+                State(s.state.clone()),
+                axum::http::HeaderMap::new(),
+                Json(copy),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED);
+        }
+        assert_eq!(s.jobs.submitted.lock().unwrap().len(), 1);
+    }
+}
