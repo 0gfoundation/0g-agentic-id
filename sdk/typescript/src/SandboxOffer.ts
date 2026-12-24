@@ -25,7 +25,7 @@ export function assertMaxHourlyMicros(value: number | undefined, what: string): 
 export async function sandboxOffer(attestorUrl: string, opts: { snapshot?: string; timeoutMs?: number } = {}): Promise<SandboxOffer> {
   const base = attestorUrl.replace(/\/$/, '');
   const q = opts.snapshot ? `?snapshot=${encodeURIComponent(opts.snapshot)}` : '';
-  const fromEnv = Number(process.env.AGENTIC_SANDBOX_OFFER_TIMEOUT_MS);
+  const fromEnv = Number((globalThis.process?.env as Record<string, string | undefined> | undefined)?.AGENTIC_SANDBOX_OFFER_TIMEOUT_MS);
   const timeoutMs = opts.timeoutMs ?? (Number.isSafeInteger(fromEnv) && fromEnv > 0 ? fromEnv : 10_000);
   const res = await fetch(`${base}/sandbox-offer${q}`, { signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) {

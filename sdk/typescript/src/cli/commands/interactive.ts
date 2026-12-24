@@ -5303,14 +5303,14 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           const way = await resetPayFrom({ ag, ask, given: pay, row: { sandboxId: undefined, payFrom: row.payFrom ?? null } });
           if (!way) { say('start cancelled — nothing was signed\n'); continue; }
           if (!(await ensureOwnerReady(ag, ask, way, undefined, 'start'))) { if (way !== '0g-account') say('start cancelled\n'); continue; }
-          let startMax: number | 'none' | undefined;
+          let startMax: { limit: number; image: string } | 'none' | undefined;
           if (way === '0g-account') {
             startMax = await sayAccountPrice(ag, say, row.placement?.hourlyMicros ?? null);
             if (startMax === 'none') { say('start cancelled — nothing was signed\n'); continue; }
           }
           say(`starting agent ${row.agentId}…\n`);
           const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
-          await ag.agent.start(row.sealId, { payFrom: way, ...(typeof startMax === 'number' ? { maxHourlyMicros: startMax } : {}) });
+          await ag.agent.start(row.sealId, { payFrom: way, ...(typeof startMax === 'object' ? { maxHourlyMicros: startMax.limit, sealedImage: startMax.image } : {}) });
           const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'start');
           if (r) out(`running — enter with: use ${row.agentId}\n`);
           continue;
@@ -5326,7 +5326,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         await ag.agent.assertProviderSupported(provider, { sealId: row.sealId });
         const key = await resetModelKey(ag.credentials, row.sealId, provider, keyPrompt(ask));
         if (!(await ensureOwnerReady(ag, ask, way, undefined, 'reset'))) { if (way !== '0g-account') say('reset cancelled\n'); continue; }
-        let resetMax: number | 'none' | undefined;
+        let resetMax: { limit: number; image: string } | 'none' | undefined;
         if (way === '0g-account') {
           resetMax = await sayAccountPrice(ag, say, row.placement?.hourlyMicros ?? null);
           if (resetMax === 'none') { say('reset cancelled — nothing was signed\n'); continue; }
@@ -5335,7 +5335,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         say(`resetting agent ${row.agentId}…\n`);
         forgetAgentConversations(String(row.agentId));
         const baseline = await lifecycleBaseline(attestorUrl, row.sealId);
-        await ag.agent.reset(row.sealId, { provider, ...key, payFrom: way, ...(typeof resetMax === 'number' ? { maxHourlyMicros: resetMax } : {}), onWarn: (w) => say(`⚠ ${w}\n`) });
+        await ag.agent.reset(row.sealId, { provider, ...key, payFrom: way, ...(typeof resetMax === 'object' ? { maxHourlyMicros: resetMax.limit, sealedImage: resetMax.image } : {}), onWarn: (w) => say(`⚠ ${w}\n`) });
         const r = await waitRunningInterruptible(irq, attestorUrl, row.sealId, row.agentId, baseline, 'reset');
         if (r) {
           await ag.credentials.resyncModelKey(row.sealId, { agentUrl: r.url }).catch(() => undefined);
@@ -5366,14 +5366,14 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row: { sandboxId: row.sandboxId ?? undefined, payFrom: row.payFrom } });
         if (!way) { say('retry cancelled — nothing was signed\n'); continue; }
         if (way === '0g-account' && !(await ensureAccountPermission({ ag, ask, say }))) { say('retry cancelled — nothing was signed\n'); continue; }
-        let retryMax: number | 'none' | undefined;
+        let retryMax: { limit: number; image: string } | 'none' | undefined;
         if (way === '0g-account') {
           retryMax = await sayAccountPrice(ag, say, row.placement?.hourlyMicros ?? null);
           if (retryMax === 'none') { say('retry cancelled — nothing was signed\n'); continue; }
         }
         say(`retrying agent ${label}: running its failed steps again (Esc does not stop this; it can take a minute)…\n`);
         try {
-          const agentId = await retryMintRecovery(ag.agent, row.sealId, { payFrom: way, ...(typeof retryMax === 'number' ? { maxHourlyMicros: retryMax } : {}) });
+          const agentId = await retryMintRecovery(ag.agent, row.sealId, { payFrom: way, ...(typeof retryMax === 'object' ? { maxHourlyMicros: retryMax.limit, sealedImage: retryMax.image } : {}) });
           say(`recovered: agent ${agentId} minted under the same identity\n`);
           say(`it lands offline — bring it up with: reset ${agentId}\n`);
         } catch (e) {
@@ -6419,7 +6419,7 @@ function keyPrompt(ask: (q: string) => Promise<string>) {
 }
 
 
-async function sayAccountPrice(ag: AgenticID, sayLine: (t: string) => void, oldHourlyMicros?: number | null): Promise<number | 'none'> {
+async function sayAccountPrice(ag: AgenticID, sayLine: (t: string) => void, oldHourlyMicros?: number | null): Promise<{ limit: number; image: string } | 'none'> {
   let offer;
   try {
     offer = await ag.sandboxOffer();
@@ -6436,7 +6436,7 @@ async function sayAccountPrice(ag: AgenticID, sayLine: (t: string) => void, oldH
   const limit = defaultMaxHourlyMicros(offer);
   if (oldHourlyMicros != null && offer.hourlyMicros > oldHourlyMicros) sayLine(`now ${usdPerHour(oldHourlyMicros)}\n`);
   sayLine(`${accountPriceLine(offer, limit)}\n`);
-  return limit;
+  return { limit, image: offer.snapshot };
 }
 
 async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<string>, payFrom?: '0g-account' | 'deposit', action: 'create' | 'start' = 'create', cmd?: 'deploy' | 'start' | 'reset' | 'retry'): Promise<boolean> {
@@ -6581,13 +6581,13 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
     if (payFrom === '0g-account') return null;
     throw new CliError('WALLET_REQUIRED', 'deploy cancelled — prepaid balance too low', { remedy: 'run `deposit`, then `deploy` again' });
   }
-  let deployMax: number | 'none' | undefined;
+  let deployMax: { limit: number; image: string } | 'none' | undefined;
   if (provision && payFrom === '0g-account') {
     deployMax = await sayAccountPrice(ag, say);
     if (deployMax === 'none') { say('deploy cancelled — nothing was created\n'); return null; }
   }
   say(`\ndeploying ${name} (${framework} · ${model})${provision ? ` — paid from the ${payFrom === '0g-account' ? '0G account' : 'sandbox deposit'}` : ' — mint only'}…\n`);
-  const { deployment: dep, agentId } = await deployWithInference(ag, { name, provider, model, provision, apiKey, payFrom: payFrom ?? undefined, ...(typeof deployMax === 'number' ? { maxHourlyMicros: deployMax } : {}) });
+  const { deployment: dep, agentId } = await deployWithInference(ag, { name, provider, model, provision, apiKey, payFrom: payFrom ?? undefined, ...(typeof deployMax === 'object' ? { maxHourlyMicros: deployMax.limit, sealedImage: deployMax.image } : {}) });
   if (!provision) {
     say(`minted agentId ${agentId} — offline (no container). Bring it online with: reset ${agentId}\n`);
     return null;
@@ -7814,7 +7814,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const way = await resetPayFrom({ ag: s.ag, ask, given: null, row: { sandboxId: s.sandboxId ?? undefined, payFrom: (await payWayRowOf(s.ag, s.sealId)).payFrom } });
         if (!way) { out('reset cancelled — nothing was signed\n'); continue; }
         if (!(await ensureOwnerReady(s.ag, ask, way, undefined, 'reset'))) { if (way !== '0g-account') out('reset cancelled\n'); continue; }
-        let sessionResetMax: number | 'none' | undefined;
+        let sessionResetMax: { limit: number; image: string } | 'none' | undefined;
         if (way === '0g-account') {
           sessionResetMax = await sayAccountPrice(s.ag, out, s.card?.hourlyMicros ?? null);
           if (sessionResetMax === 'none') { out('reset cancelled — nothing was signed\n'); continue; }
@@ -7822,7 +7822,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         await applyResetInference(s.ag, s.sealId, plan, out);
         out('resetting…\n');
         const baseline = await lifecycleBaseline(s.attestorUrl, s.sealId);
-        await s.ag.agent.reset(s.sealId, { provider, ...key, payFrom: way, ...(typeof sessionResetMax === 'number' ? { maxHourlyMicros: sessionResetMax } : {}), onWarn: (w) => out(`⚠ ${w}\n`) });
+        await s.ag.agent.reset(s.sealId, { provider, ...key, payFrom: way, ...(typeof sessionResetMax === 'object' ? { maxHourlyMicros: sessionResetMax.limit, sealedImage: sessionResetMax.image } : {}), onWarn: (w) => out(`⚠ ${w}\n`) });
         s.framework = AGENT_FRAMEWORK;
         const r = await waitRunningInterruptible(irq, s.attestorUrl, s.sealId, s.agentId, baseline, 'reset');
         if (!r) continue;

@@ -1865,11 +1865,9 @@ export class AttestorClient {
         throw new Error(`envelopeTtlSec above 300 is refused when the 0G account pays: the attestor takes no longer one (got ${ttl})`);
       }
       await this.accountSeller();
-      const limit = await this.createMaxHourly(
-        await this.resolveSealedImage(params.sandbox.sealedImage),
-        params.sandbox.maxHourlyMicros,
-      );
-      if (limit !== undefined) sandbox = { ...params.sandbox, maxHourlyMicros: limit };
+      const snapshot = await this.resolveSealedImage(params.sandbox.sealedImage);
+      const limit = await this.createMaxHourly(snapshot, params.sandbox.maxHourlyMicros);
+      sandbox = { ...params.sandbox, sealedImage: snapshot, maxHourlyMicros: limit };
     }
     const owner = account.address;
     const idempotencyKey = params.idempotencyKey ?? `sdk-${randHex(16)}`;
