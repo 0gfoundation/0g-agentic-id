@@ -134,6 +134,7 @@ export interface GrantSigner {
   now?: number;
   nonce?: string;
   retryDelayMs?: number;
+  relayTimeoutMs?: number;
 }
 
 export interface SandboxGrantTarget {
@@ -282,11 +283,13 @@ async function relayGrant(attestorUrl: string, envelope: SandboxEnvelope, body: 
   actions?: readonly AnyGrantAction[];
   validUntil?: number;
   retryDelayMs?: number;
+  relayTimeoutMs?: number;
 }): Promise<void> {
   const base = attestorUrl.replace(/\/$/, '');
   const relayAbort = new AbortController();
-  const relayTimer = setTimeout(() => relayAbort.abort(), GRANT_RELAY_TIMEOUT_MS);
+  const relayTimer = setTimeout(() => relayAbort.abort(), opts.relayTimeoutMs ?? GRANT_RELAY_TIMEOUT_MS);
   let res: Response;
+  let bodyRead = true;
   try {
     res = await fetch(`${base}/sandbox-grant`, {
       method: opts.revoke ? 'DELETE' : 'POST',
@@ -295,12 +298,15 @@ async function relayGrant(attestorUrl: string, envelope: SandboxEnvelope, body: 
       signal: relayAbort.signal,
     });
   } catch (e) {
+    clearTimeout(relayTimer);
     if (opts.payFrom !== '0g-account' || !opts.owner) throw e;
     return grantChangeHolds(base, { owner: opts.owner, revoke: opts.revoke, actions: opts.actions, validUntil: opts.validUntil, retryDelayMs: opts.retryDelayMs });
-  } finally {
-    clearTimeout(relayTimer);
   }
-  const text = await res.text().catch(() => '');
+  const text = await res.text().catch(() => { bodyRead = false; return ''; });
+  clearTimeout(relayTimer);
+  if (!bodyRead && res.ok && opts.payFrom === '0g-account' && opts.owner) {
+    return grantChangeHolds(base, { owner: opts.owner, revoke: opts.revoke, actions: opts.actions, validUntil: opts.validUntil, retryDelayMs: opts.retryDelayMs });
+  }
   if (!res.ok) {
     let code: unknown;
     try { code = (JSON.parse(text) as { error?: { code?: unknown } })?.error?.code; } catch { /* a plain body keeps its raw refusal */ }
@@ -351,6 +357,7 @@ export async function sandboxGrantRequest(
     actions,
     validUntil,
     retryDelayMs: signer.retryDelayMs,
+    relayTimeoutMs: signer.relayTimeoutMs,
   });
 }
 
