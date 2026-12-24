@@ -30,6 +30,68 @@ pub fn without_addresses(text: &str) -> String {
     out
 }
 
+/// The stage as everybody reads it: a failure or a stop that settled
+/// carries its reason cleaned of hosts and addresses; everything else goes
+/// through as it is.
+fn stage_for_everybody(stage: crate::types::StageStatus) -> crate::types::StageStatus {
+    match stage {
+        crate::types::StageStatus::Failed { at, reason } => crate::types::StageStatus::Failed {
+            at,
+            reason: without_addresses(&reason),
+        },
+        crate::types::StageStatus::Stopped { at, reason } => crate::types::StageStatus::Stopped {
+            at,
+            reason: without_addresses(&reason),
+        },
+        other => other,
+    }
+}
+
+impl crate::types::Deployment {
+    /// The copy everybody may read: the same row with the reason of each
+    /// stage and the last refusal cleaned of hosts and addresses. What the
+    /// container itself reported stays its own words.
+    pub fn for_everybody(self) -> Self {
+        let mut d = self;
+        d.storage_stage = stage_for_everybody(d.storage_stage);
+        d.mint_stage = stage_for_everybody(d.mint_stage);
+        d.container_stage = stage_for_everybody(d.container_stage);
+        d.last_provision_error = d.last_provision_error.map(|text| without_addresses(&text));
+        d
+    }
+}
+
+impl crate::events::WsEvent {
+    /// The copy everybody may read: a warning or a failure of a track with
+    /// its reason cleaned of hosts and addresses.
+    pub fn for_everybody(self) -> Self {
+        use crate::events::WsEvent;
+        match self {
+            WsEvent::StorageFailed { seal_id, reason } => WsEvent::StorageFailed {
+                seal_id,
+                reason: without_addresses(&reason),
+            },
+            WsEvent::MintFailed { seal_id, reason } => WsEvent::MintFailed {
+                seal_id,
+                reason: without_addresses(&reason),
+            },
+            WsEvent::ContainerStopped { seal_id, reason } => WsEvent::ContainerStopped {
+                seal_id,
+                reason: without_addresses(&reason),
+            },
+            WsEvent::ContainerFailed { seal_id, reason } => WsEvent::ContainerFailed {
+                seal_id,
+                reason: without_addresses(&reason),
+            },
+            WsEvent::ContainerWarning { seal_id, reason } => WsEvent::ContainerWarning {
+                seal_id,
+                reason: without_addresses(&reason),
+            },
+            other => other,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::without_addresses;
@@ -81,79 +143,6 @@ mod tests {
             ),
         ] {
             assert_eq!(without_addresses(before), after, "{before}");
-        }
-    }
-}
-
-/// The stage as everybody reads it: a failure or a stop that settled
-/// carries its reason cleaned of hosts and addresses; everything else goes
-/// through as it is.
-fn stage_for_everybody(stage: crate::types::StageStatus) -> crate::types::StageStatus {
-    match stage {
-        crate::types::StageStatus::Failed { at, reason } => crate::types::StageStatus::Failed {
-            at,
-            reason: without_addresses(&reason),
-        },
-        crate::types::StageStatus::Stopped { at, reason } => crate::types::StageStatus::Stopped {
-            at,
-            reason: without_addresses(&reason),
-        },
-        other => other,
-    }
-}
-
-impl crate::types::Deployment {
-    /// The copy everybody may read: the same row with the reason of each
-    /// stage and the last refusal cleaned of hosts and addresses. What the
-    /// container itself reported stays its own words.
-    pub fn for_everybody(self) -> Self {
-        let mut d = self;
-        d.storage_stage = stage_for_everybody(std::mem::replace(
-            &mut d.storage_stage,
-            crate::types::StageStatus::NotStarted,
-        ));
-        d.mint_stage = stage_for_everybody(std::mem::replace(
-            &mut d.mint_stage,
-            crate::types::StageStatus::NotStarted,
-        ));
-        d.container_stage = stage_for_everybody(std::mem::replace(
-            &mut d.container_stage,
-            crate::types::StageStatus::NotStarted,
-        ));
-        if let Some(text) = d.last_provision_error.clone() {
-            d.last_provision_error = Some(without_addresses(&text));
-        }
-        d
-    }
-}
-
-impl crate::events::WsEvent {
-    /// The copy everybody may read: a warning or a failure of a track with
-    /// its reason cleaned of hosts and addresses.
-    pub fn for_everybody(self) -> Self {
-        use crate::events::WsEvent;
-        match self {
-            WsEvent::StorageFailed { seal_id, reason } => WsEvent::StorageFailed {
-                seal_id,
-                reason: without_addresses(&reason),
-            },
-            WsEvent::MintFailed { seal_id, reason } => WsEvent::MintFailed {
-                seal_id,
-                reason: without_addresses(&reason),
-            },
-            WsEvent::ContainerStopped { seal_id, reason } => WsEvent::ContainerStopped {
-                seal_id,
-                reason: without_addresses(&reason),
-            },
-            WsEvent::ContainerFailed { seal_id, reason } => WsEvent::ContainerFailed {
-                seal_id,
-                reason: without_addresses(&reason),
-            },
-            WsEvent::ContainerWarning { seal_id, reason } => WsEvent::ContainerWarning {
-                seal_id,
-                reason: without_addresses(&reason),
-            },
-            other => other,
         }
     }
 }

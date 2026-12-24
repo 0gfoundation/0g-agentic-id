@@ -262,7 +262,7 @@ impl JobQueue for PostgresJobQueue {
                                  AND later.status IN ('pending', 'running', 'done')
                           ) AS followed
             )
-            SELECT id, kind, seal_id, reap_cause, followed, picked_at FROM reaped
+            SELECT id, kind, seal_id, reap_cause, picked_at, followed FROM reaped
             UNION ALL
             SELECT id, kind, seal_id, reap_cause, picked_at,
                    EXISTS (
@@ -477,6 +477,7 @@ mod tests {
                 ReapCause::Expired
             };
             assert_eq!(r.cause, cause);
+            assert_eq!(r.taken_at.is_some(), r.id == job, "only a job that was taken has a time");
         }
         for id in [job, expired] {
             let (status, payload, _) = row(&pool, id).await;
@@ -508,6 +509,7 @@ mod tests {
             let mine: Vec<_> = again.iter().filter(|r| r.id == id).collect();
             assert_eq!(mine.len(), 1, "{again:?}");
             assert_eq!((mine[0].cause, mine[0].seal_id), (cause, Some(seal)));
+            assert_eq!(mine[0].taken_at.is_some(), id == job, "a later sweep knows it too");
         }
         sqlx::query("UPDATE jobs SET completed_at = now() - interval '2 days' WHERE id = ANY($1)")
             .bind(vec![job, expired])

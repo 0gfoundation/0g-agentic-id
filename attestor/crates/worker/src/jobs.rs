@@ -1051,36 +1051,31 @@ fn warn_uncertified_create(seal_id: SealId, resp: &attestor_shared::SandboxCreat
     }
 }
 
-/// A stop of `acted_on` whose write into the row missed. The row is read
-/// again: another sandbox may own it meanwhile, and the stop that acted on
-/// the old one has told nobody while the new one runs on — so it says so
-/// and fails. As today otherwise.
+/// A stop of `acted_on` whose write into the row missed. When the row names
+/// another sandbox by now, that one runs on and nobody would be told: so the
+/// stop says it and fails. Otherwise whoever wrote the row told already.
 async fn stop_missed_the_row(
     ctx: &Ctx,
     seal_id: SealId,
     acted_on: Option<&str>,
 ) -> anyhow::Result<()> {
-    let moved = match ctx.deployments.get(seal_id).await? {
-        Some(d) => d.sandbox_id.as_deref().is_some_and(|sb| {
-            !sb.is_empty() && Some(sb) != acted_on
-        }),
-        None => false,
-    };
-    if !moved {
-        publish_row_state(ctx, seal_id).await?;
-        return Ok(());
+    let row = ctx.deployments.get(seal_id).await?;
+    let now_on = row
+        .as_ref()
+        .and_then(|d| d.sandbox_id.as_deref())
+        .filter(|id| !id.is_empty());
+    if now_on.is_none() || now_on == acted_on {
+        return publish_row_state(ctx, seal_id).await;
     }
-    let words = format!("stop refused: {CHANGED_MEANWHILE}");
-    ctx.deployments
-        .record_provision_error(seal_id, words.clone(), false, None)
-        .await?;
-    ctx.events
-        .publish(WsEvent::ContainerWarning {
-            seal_id,
-            reason: words.clone(),
-        })
-        .await?;
-    anyhow::bail!(words)
+    tell_refused_by(
+        ctx.deployments.as_ref(),
+        ctx.events.as_ref(),
+        seal_id,
+        "stop",
+        CHANGED_MEANWHILE,
+    )
+    .await?;
+    anyhow::bail!(CHANGED_MEANWHILE)
 }
 
 pub(crate) use attestor_shared::sandbox::ProviderView;
@@ -1903,11 +1898,13 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             )
             .await?;
             if let Err(e) = ctx.ways.spend_stop(&sandbox_envelope).await {
-                tracing::warn!(
-                    ?seal_id,
-                    error = %e,
-                    "sandbox stop: the request arrived twice; the first copy tells"
-                );
+                if is_used_already(&e) {
+                    tracing::warn!(
+                        ?seal_id,
+                        error = %e,
+                        "sandbox stop: the request arrived twice; the first copy tells"
+                    );
+                }
                 return Err(e);
             }
             if placement.is_none() {
@@ -4270,30 +4267,72 @@ pub async fn reap_and_settle(
     }
 }
 
-/// Whether the container's stage says a reaped request's work was done after
-/// the worker took it on: a stage that settled since, or any written stage
-/// at all for a start or a reset (the stage is open for those at the least).
-async fn the_row_was_done_since(
+/// The queue's times are the database's, the row's are its writers': this far
+/// apart they count as the same.
+const CLOCKS_APART: chrono::Duration = chrono::Duration::seconds(5);
+
+/// Whether the row tells by itself what became of a request that the worker
+/// took at `taken_at` and died over. A start: the container's stage is open,
+/// or was written since. A stop: the container stopped since. A reset: its new
+/// boot was made since and the stage was written after that; until then the
+/// old container goes on writing the stage, its goodbye included.
+async fn the_row_went_on(
     deployments: &dyn DeploymentRepo,
     seal_id: SealId,
+    verb: &str,
     taken_at: chrono::DateTime<chrono::Utc>,
-    only_stopped: bool,
 ) -> anyhow::Result<bool> {
     let Some(d) = deployments.get(seal_id).await? else {
         return Ok(false);
     };
-    let at = match d.container_stage {
-        StageStatus::Stopped { at, .. } => Some(at),
-        StageStatus::Confirmed { at }
+    let written_at = match d.container_stage {
+        StageStatus::NotStarted => return Ok(false),
+        StageStatus::Submitted { at, .. }
+        | StageStatus::Confirmed { at }
         | StageStatus::Failed { at, .. }
-        | StageStatus::Submitted { at, .. }
-            if !only_stopped =>
-        {
-            Some(at)
-        }
-        _ => None,
+        | StageStatus::Stopped { at, .. } => at,
     };
-    Ok(at.is_some_and(|at| at >= taken_at))
+    let written_since = |then| written_at + CLOCKS_APART >= then;
+    Ok(match verb {
+        "stop" => {
+            matches!(d.container_stage, StageStatus::Stopped { .. }) && written_since(taken_at)
+        }
+        "start" => {
+            matches!(d.container_stage, StageStatus::Submitted { .. }) || written_since(taken_at)
+        }
+        _ => deployments
+            .boot_authorization(seal_id)
+            .await?
+            .and_then(|boot| boot.ticket_issued_at)
+            .and_then(|made| chrono::DateTime::from_timestamp(made, 0))
+            .is_some_and(|made| made + CLOCKS_APART >= taken_at && written_since(made)),
+    })
+}
+
+/// Says in the row that the worker died over a request, unless a later request
+/// or the row itself tells what became of the agent.
+async fn tell_cut_off(
+    deployments: &dyn DeploymentRepo,
+    events: &dyn EventBus,
+    job: &ReapedJob,
+    seal_id: SealId,
+    verb: &str,
+    words: &str,
+) -> bool {
+    if job.followed {
+        return true;
+    }
+    if let Some(taken_at) = job.taken_at {
+        match the_row_went_on(deployments, seal_id, verb, taken_at).await {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(?seal_id, error = %e, "reading a reaped job's row failed; retried next sweep");
+                return false;
+            }
+        }
+    }
+    tell_reaped_row(deployments, events, seal_id, verb, words).await
 }
 
 pub async fn settle_reaped_job(
@@ -4336,22 +4375,10 @@ pub async fn settle_reaped_job(
         }
         ReapCause::Abandoned => {
             if verb == Some("stop") {
-                if job.followed {
-                    return true;
-                }
-                if let Some(taken_at) = job.taken_at {
-                    match the_row_was_done_since(deployments, seal_id, taken_at, true).await {
-                        Ok(true) => return true,
-                        Ok(false) => {}
-                        Err(e) => {
-                            tracing::warn!(?seal_id, error = %e, "reading a reaped stop's row failed; retried next sweep");
-                            return false;
-                        }
-                    }
-                }
-                return tell_reaped_row(
+                return tell_cut_off(
                     deployments,
                     events,
+                    &job,
                     seal_id,
                     "stop",
                     "the attestor was restarted while it was at it; sign it again",
@@ -4370,27 +4397,12 @@ pub async fn settle_reaped_job(
                         || settled.mint_failed
                         || settled.container_deadline_set;
                     if let (false, Some(verb)) = (settled_anything, verb) {
-                        if job.followed {
-                            return true;
-                        }
-                        if let Some(taken_at) = job.taken_at {
-                            match the_row_was_done_since(deployments, seal_id, taken_at, false)
-                                .await
-                            {
-                                Ok(true) => return true,
-                                Ok(false) => {}
-                                Err(e) => {
-                                    tracing::warn!(?seal_id, error = %e, "reading a reaped job's row failed; retried next sweep");
-                                    return false;
-                                }
-                            }
-                        }
                         let words = if verb == "reset" {
                             "the attestor was restarted while it was at it; look at the agent and reset it again"
                         } else {
                             "the attestor was restarted while it was at it; sign it again"
                         };
-                        return tell_reaped_row(deployments, events, seal_id, verb, words).await;
+                        return tell_cut_off(deployments, events, &job, seal_id, verb, words).await;
                     }
                 }
                 Err(e) => {

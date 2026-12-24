@@ -1770,3 +1770,69 @@ async fn a_reaped_start_whose_call_never_reached_the_row_is_told() {
         "the worker died before the call; whoever follows the row must not pay twice"
     );
 }
+
+#[tokio::test]
+async fn a_cut_off_request_is_told_unless_the_row_went_on() {
+    let ago = |seconds: i64| chrono::Utc::now() - chrono::Duration::seconds(seconds);
+    let open = |at| StageStatus::Submitted { tx_hash: None, at };
+    let runs = |at| StageStatus::Confirmed { at };
+    let stopped = |at| StageStatus::Stopped { at, reason: "user_stop".into() };
+    // The worker took each of them a minute ago.
+    for (what, kind, stage, boot_made, told) in [
+        ("a start whose stage an earlier start opened", "sandbox_start", open(ago(120)), 3600, false),
+        ("a start that runs since", "sandbox_start", runs(ago(30)), 3600, false),
+        ("a start by a clock three seconds behind", "sandbox_start", runs(ago(63)), 3600, false),
+        ("a start that did nothing", "sandbox_start", stopped(ago(600)), 3600, true),
+        ("a reset while the old container reports on", "sandbox_recreate", runs(ago(1)), 3600, true),
+        ("a reset whose old container said goodbye", "sandbox_recreate", stopped(ago(50)), 3600, true),
+        ("a reset right after its new boot was made", "sandbox_recreate", runs(ago(70)), 50, true),
+        ("a reset whose new sandbox comes up", "sandbox_recreate", open(ago(50)), 50, false),
+        ("a reset whose new sandbox runs", "sandbox_recreate", runs(ago(10)), 50, false),
+        ("a reset whose new sandbox was stopped", "sandbox_recreate", stopped(ago(10)), 50, false),
+        ("a stop that was carried out", "sandbox_stop", stopped(ago(50)), 3600, false),
+        ("a stop of what still runs", "sandbox_stop", runs(ago(10)), 3600, true),
+    ] {
+        let w = stop_world();
+        w.agent_runs_on("sb-old").await;
+        w.boot_holds("sb-old").await;
+        w.deployments
+            .by_seal
+            .lock()
+            .unwrap()
+            .get_mut(&AGENT)
+            .unwrap()
+            .container_stage = stage.clone();
+        if matches!(stage, StageStatus::Submitted { .. }) {
+            w.deployments
+                .by_seal
+                .lock()
+                .unwrap()
+                .get_mut(&AGENT)
+                .unwrap()
+                .provision_deadline = Some(ago(-60));
+        }
+        w.deployments
+            .boot_authorizations
+            .lock()
+            .unwrap()
+            .get_mut(&AGENT)
+            .unwrap()
+            .ticket_issued_at = Some(ago(boot_made).timestamp());
+        let settled = crate::jobs::settle_reaped_job(
+            w.deployments.as_ref(),
+            w.events.as_ref(),
+            ReapedJob {
+                id: Default::default(),
+                kind: Some(kind.into()),
+                seal_id: Some(AGENT),
+                cause: ReapCause::Abandoned,
+                taken_at: Some(ago(60)),
+                followed: false,
+            },
+        )
+        .await;
+        assert!(settled, "{what}");
+        let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+        assert_eq!(row.last_provision_error.is_some(), told, "{what}: {:?}", row.last_provision_error);
+    }
+}

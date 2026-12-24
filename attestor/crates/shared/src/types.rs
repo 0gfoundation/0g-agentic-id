@@ -1975,8 +1975,8 @@ pub struct ReapedJob {
     pub kind: Option<String>,
     pub seal_id: Option<SealId>,
     pub cause: ReapCause,
-    /// When the worker took the job on, when the queue still has it: the
-    /// reaper tells nothing of a request whose work the row shows done since.
+    /// When a worker took the job; None when none did. What the row says since
+    /// then can tell by itself how the request went on.
     pub taken_at: Option<chrono::DateTime<chrono::Utc>>,
     /// A later job of the same agent is waiting, running or done: it tells
     /// the owner, so the reaped one stays silent.
