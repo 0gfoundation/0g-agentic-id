@@ -3814,7 +3814,23 @@ impl Default for InMemoryJobQueue {
 #[async_trait]
 impl JobQueue for InMemoryJobQueue {
     async fn submit(&self, payload: JobPayload) -> anyhow::Result<JobId> {
-        self.submitted.lock().unwrap().push(payload);
+        let seal = payload.seal_id();
+        let mut submitted = self.submitted.lock().unwrap();
+        if payload.kind() == "sandbox_stop" {
+            submitted.retain(|earlier| {
+                earlier.seal_id() != seal
+                    || !matches!(
+                        earlier,
+                        JobPayload::SandboxStart { .. }
+                            | JobPayload::SandboxRecreate { .. }
+                            | JobPayload::ResumeDeploy {
+                                sandbox_envelope: Some(_),
+                                ..
+                            }
+                    )
+            });
+        }
+        submitted.push(payload);
         Ok(uuid::Uuid::new_v4())
     }
 
@@ -3939,5 +3955,75 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             m.insert(key.to_string(), seal_id);
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod job_queue_tests {
+    use super::*;
+    use crate::traits::JobQueue as _;
+
+    fn blank_envelope() -> SandboxEnvelope {
+        SandboxEnvelope {
+            wallet_address: alloy::primitives::Address::ZERO,
+            signed_message_b64: String::new(),
+            wallet_signature: alloy::primitives::Bytes::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_voids_the_waiting_start_reset_and_retry_of_its_agent() {
+        let queue = InMemoryJobQueue::new();
+        let seal = SealId::repeat_byte(0x21);
+        let other = SealId::repeat_byte(0x22);
+        let envelope = blank_envelope();
+        for payload in [
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: envelope.clone(),
+                delegation: None,
+            },
+            JobPayload::SandboxRecreate {
+                seal_id: seal,
+                sandbox_envelope: envelope.clone(),
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: vec![],
+                sandbox_envelope: Some(envelope.clone()),
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: vec![],
+                sandbox_envelope: None,
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: other,
+                artifacts: vec![],
+                sandbox_envelope: Some(envelope),
+            },
+        ] {
+            queue.submit(payload).await.unwrap();
+        }
+        queue
+            .submit(JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: blank_envelope(),
+                delegation: None,
+            })
+            .await
+            .unwrap();
+        let left: Vec<&'static str> = queue
+            .submitted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|job| job.kind())
+            .collect();
+        assert_eq!(
+            left,
+            vec!["resume_deploy", "resume_deploy", "sandbox_stop"],
+            "the stop voids the waiting start, reset and retry of its agent"
+        );
     }
 }

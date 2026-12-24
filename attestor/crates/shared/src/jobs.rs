@@ -99,13 +99,18 @@ impl JobQueue for PostgresJobQueue {
         let id: JobId = row.try_get("id")?;
         if payload.kind() == "sandbox_stop" {
             // Only what was asked for before it: a start that arrived while
-            // this transaction was open is later than the stop.
+            // this transaction was open is later than the stop. A retry is a
+            // resume_deploy that carries an owner envelope: it buys a
+            // sandbox. A resume without one only deploys, still pending as
+            // before.
             sqlx::query(
                 r#"UPDATE jobs
                    SET status='failed', error='superseded by a later stop',
                        payload=NULL, completed_at=now()
                  WHERE seal_id=$1 AND status='pending'
-                   AND kind IN ('sandbox_start', 'sandbox_recreate')
+                   AND (kind IN ('sandbox_start', 'sandbox_recreate')
+                        OR (kind = 'resume_deploy'
+                            AND payload ? 'sandbox_envelope'))
                    AND created_at <= $2"#,
             )
             .bind(payload.seal_id().as_slice())
