@@ -346,8 +346,7 @@ mod tests {
             provision_deadline: None,
             provision_timeout_reason: None,
             start_seen_at: None,
-            last_provision_error: None,
-            last_provision_refusal: None,
+            last_provision_error: None, last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -584,6 +583,7 @@ mod tests {
         }
     }
 
+
     #[tokio::test]
     async fn an_owner_start_reads_the_live_owner_once() {
         let s = make_setup();
@@ -591,7 +591,11 @@ mod tests {
         let now = Utc::now();
         s.deployments.seed(Deployment {
             agent_id: Some(alloy::primitives::U256::from(42u64)),
-            ..s.deployments.get(s.seal_id).await.unwrap().unwrap()
+            ..s.deployments
+                .get(s.seal_id)
+                .await
+                .unwrap()
+                .unwrap()
         });
         let _ = handle(
             axum::extract::State(s.state.clone()),
@@ -829,10 +833,7 @@ mod start_grant_tests {
         PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(*priv_bytes)).unwrap()
     }
 
-    fn record(
-        owner: alloy::primitives::Address,
-        holder: alloy::primitives::Address,
-    ) -> DelegationWire {
+    fn record(owner: alloy::primitives::Address, holder: alloy::primitives::Address) -> DelegationWire {
         let now = Utc::now().timestamp();
         DelegationWire {
             owner,
@@ -847,9 +848,7 @@ mod start_grant_tests {
     }
 
     fn delegation_headers(record: &DelegationWire, owner: &PrivateKeySigner) -> HeaderMap {
-        let digest = record
-            .signing_hash(1, alloy::primitives::Address::ZERO)
-            .unwrap();
+        let digest = record.signing_hash(1, alloy::primitives::Address::ZERO).unwrap();
         let sig: Vec<u8> = owner.sign_hash_sync(&digest).unwrap().into();
         let raw = serde_json::to_vec(record).unwrap();
         let mut h = HeaderMap::new();
@@ -862,10 +861,7 @@ mod start_grant_tests {
     }
 
     fn admin_hex() -> String {
-        format!(
-            "{:#x}",
-            AdminSigner::from_priv([0x77; 32]).unwrap().address()
-        )
+        format!("{:#x}", AdminSigner::from_priv([0x77; 32]).unwrap().address())
     }
 
     fn swap_sandbox(
@@ -883,10 +879,7 @@ mod start_grant_tests {
         s
     }
 
-    fn grant_for(
-        owner: alloy::primitives::Address,
-        grantee: alloy::primitives::Address,
-    ) -> SandboxGrant {
+    fn grant_for(owner: alloy::primitives::Address, grantee: alloy::primitives::Address) -> SandboxGrant {
         SandboxGrant {
             owner: format!("{owner:#x}"),
             grantee: format!("{grantee:#x}"),
@@ -915,10 +908,14 @@ mod start_grant_tests {
             "order-nonce",
         );
         req.owner = previous.address();
-        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
-            .await
-            .err()
-            .expect("a previous owner's expired record is refused");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a previous owner's expired record is refused");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert!(
             err.message.contains("owner_not_live_owner"),
@@ -938,9 +935,13 @@ mod start_grant_tests {
         let rec = record(owner.address(), holder.address());
         let headers = delegation_headers(&rec, &owner);
         let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
-        let (status, _) = handle(axum::extract::State(s.state.clone()), headers, Json(req))
-            .await
-            .expect("the owner's own envelope ignores the record headers");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .expect("the owner's own envelope ignores the record headers");
         assert_eq!(status, StatusCode::ACCEPTED);
         let calls = double.calls.lock().unwrap();
         assert!(
@@ -953,11 +954,7 @@ mod start_grant_tests {
     async fn a_session_record_start_without_the_grant_is_409_and_queues_nothing() {
         let base = make_setup();
         seed_boot_authorization(&base, Some(Utc::now().timestamp()));
-        let s = swap_sandbox(
-            base,
-            Arc::new(ConfigurableSandbox::new()),
-            Some(admin_hex()),
-        );
+        let s = swap_sandbox(base, Arc::new(ConfigurableSandbox::new()), Some(admin_hex()));
         let owner = key(&OWNER_PRIV);
         let holder = key(&HOLDER_PRIV);
         let rec = record(owner.address(), holder.address());
@@ -969,10 +966,14 @@ mod start_grant_tests {
             "grant-test-nonce",
         );
         req.owner = owner.address();
-        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
-            .await
-            .err()
-            .expect("no grant, no start");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("no grant, no start");
         assert_eq!(err.status, StatusCode::CONFLICT);
         assert_eq!(err.code, "sandbox_grant_missing", "{}", err.message);
         assert!(
@@ -1012,10 +1013,11 @@ mod start_grant_tests {
         seed_boot_authorization(&base, Some(Utc::now().timestamp()));
         let double = Arc::new(ConfigurableSandbox::new());
         let grantee = AdminSigner::from_priv([0x77; 32]).unwrap().address();
-        double.grants.lock().unwrap().insert(
-            (s_owner(&base), grantee),
-            grant_for(s_owner(&base), grantee),
-        );
+        double
+            .grants
+            .lock()
+            .unwrap()
+            .insert((s_owner(&base), grantee), grant_for(s_owner(&base), grantee));
         swap_sandbox(base, double, Some(admin_hex()))
     }
 
@@ -1079,10 +1081,14 @@ mod start_grant_tests {
             &long_nonce,
         );
         req.owner = owner.address();
-        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
-            .await
-            .err()
-            .expect("an envelope nonce longer than 128 characters is refused");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("an envelope nonce longer than 128 characters is refused");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
@@ -1093,12 +1099,21 @@ mod start_grant_tests {
         let holder = key(&HOLDER_PRIV);
         let rec = record(owner.address(), holder.address());
         let headers = delegation_headers(&rec, &owner);
-        let mut req = timed_record_req(s.seal_id, "start", Utc::now().timestamp() + 600, "nonce-1");
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 600,
+            "nonce-1",
+        );
         req.owner = owner.address();
-        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
-            .await
-            .err()
-            .expect("a record-signed envelope is refused beyond five minutes");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a record-signed envelope is refused beyond five minutes");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 
@@ -1111,10 +1126,14 @@ mod start_grant_tests {
         let headers = delegation_headers(&rec, &owner);
         let mut req = timed_record_req(s.seal_id, "start", Utc::now().timestamp() + 100, "");
         req.owner = owner.address();
-        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
-            .await
-            .err()
-            .expect("a record-signed envelope carries a nonce like the v1 operator path");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a record-signed envelope carries a nonce like the v1 operator path");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 
@@ -1147,11 +1166,7 @@ mod start_grant_tests {
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 
-    async fn fill_row_cap(
-        state: &crate::state::AppState,
-        owner: alloy::primitives::Address,
-        rows: u32,
-    ) {
+    async fn fill_row_cap(state: &crate::state::AppState, owner: alloy::primitives::Address, rows: u32) {
         let now = Utc::now().timestamp();
         for n in 0..rows {
             let mut id = [0u8; 32];
@@ -1191,10 +1206,14 @@ mod start_grant_tests {
             "cap-unstored-nonce",
         );
         req.owner = owner.address();
-        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
-            .await
-            .err()
-            .expect("a record that cannot be stored must not authorize a start");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a record that cannot be stored must not authorize a start");
         assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(err.code, "too_many_records");
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
@@ -1231,9 +1250,13 @@ mod start_grant_tests {
             "cap-stored-nonce",
         );
         req.owner = owner.address();
-        let (status, _) = handle(axum::extract::State(s.state.clone()), headers, Json(req))
-            .await
-            .expect("a record already stored honors its authority at the cap");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .expect("a record already stored honors its authority at the cap");
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
@@ -1269,7 +1292,10 @@ mod start_grant_tests {
         let mut malformed = delegation_headers(&rec, &owner);
         let mut unsigned = malformed.clone();
         unsigned.remove("X-Delegation-Signature");
-        malformed.insert("X-Delegation-Record", "not-base64!!!".parse().unwrap());
+        malformed.insert(
+            "X-Delegation-Record",
+            "not-base64!!!".parse().unwrap(),
+        );
         for (headers, nonce) in [
             (malformed, "grant-test-nonce"),
             (unsigned, "grant-test-nonce"),
@@ -1301,10 +1327,11 @@ mod start_grant_tests {
         seed_boot_authorization(&base, Some(Utc::now().timestamp()));
         let double = Arc::new(ConfigurableSandbox::new());
         let grantee = AdminSigner::from_priv([0x77; 32]).unwrap().address();
-        double.grants.lock().unwrap().insert(
-            (s_owner(&base), grantee),
-            grant_for(s_owner(&base), grantee),
-        );
+        double
+            .grants
+            .lock()
+            .unwrap()
+            .insert((s_owner(&base), grantee), grant_for(s_owner(&base), grantee));
         let s = swap_sandbox(base, double, Some(admin_hex()));
         let owner = key(&OWNER_PRIV);
         let holder = key(&HOLDER_PRIV);
@@ -1317,9 +1344,13 @@ mod start_grant_tests {
             "grant-test-nonce",
         );
         req.owner = owner.address();
-        let (status, _) = handle(axum::extract::State(s.state.clone()), headers, Json(req))
-            .await
-            .expect("the grant covers the start");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .expect("the grant covers the start");
         assert_eq!(status, StatusCode::ACCEPTED);
         let submitted = s.jobs.submitted.lock().unwrap();
         assert_eq!(submitted.len(), 1);
@@ -1338,9 +1369,7 @@ mod start_grant_tests {
         let base = make_setup();
         seed_boot_authorization(&base, Some(Utc::now().timestamp()));
         let double = Arc::new(ConfigurableSandbox::new());
-        double
-            .grant_lookup_fails
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        double.grant_lookup_fails.store(true, std::sync::atomic::Ordering::SeqCst);
         let s = swap_sandbox(base, double, Some(admin_hex()));
         let owner = key(&OWNER_PRIV);
         let holder = key(&HOLDER_PRIV);
@@ -1353,16 +1382,16 @@ mod start_grant_tests {
             "grant-test-nonce",
         );
         req.owner = owner.address();
-        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
-            .await
-            .err()
-            .expect("the check must fail closed");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("the check must fail closed");
         assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert!(
-            err.message.contains("sandbox grant check unavailable"),
-            "{}",
-            err.message
-        );
+        assert!(err.message.contains("sandbox grant check unavailable"), "{}", err.message);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 
@@ -1388,14 +1417,7 @@ mod start_grant_tests {
             writebacks: serde_json::Value,
         ) -> anyhow::Result<Option<i64>> {
             self.inner
-                .put(
-                    seal_id,
-                    owner,
-                    owner_epoch,
-                    base_version,
-                    document,
-                    writebacks,
-                )
+                .put(seal_id, owner, owner_epoch, base_version, document, writebacks)
                 .await
         }
         async fn put_writeback(
@@ -1444,12 +1466,10 @@ mod start_grant_tests {
         }
         async fn all_sets(
             &self,
-        ) -> anyhow::Result<
-            Vec<(
-                attestor_shared::SealId,
-                attestor_shared::credentials_repo::StoredCredentials,
-            )>,
-        > {
+        ) -> anyhow::Result<Vec<(
+            attestor_shared::SealId,
+            attestor_shared::credentials_repo::StoredCredentials,
+        )>> {
             self.inner.all_sets().await
         }
         async fn claim_reminder(
@@ -1477,9 +1497,7 @@ mod start_grant_tests {
             version: &str,
             kind: &str,
         ) -> anyhow::Result<()> {
-            self.inner
-                .unclaim_release_notice(owner, version, kind)
-                .await
+            self.inner.unclaim_release_notice(owner, version, kind).await
         }
         async fn clear(&self, seal_id: attestor_shared::SealId) -> anyhow::Result<()> {
             self.inner.clear(seal_id).await
@@ -1533,11 +1551,7 @@ mod start_grant_tests {
     async fn a_v1_owner_start_reads_no_owner_since() {
         let base = make_setup();
         seed_boot_authorization(&base, Some(Utc::now().timestamp()));
-        let s = swap_sandbox(
-            base,
-            Arc::new(ConfigurableSandbox::new()),
-            Some(admin_hex()),
-        );
+        let s = swap_sandbox(base, Arc::new(ConfigurableSandbox::new()), Some(admin_hex()));
         let mut state = s.state.clone();
         state.credentials = std::sync::Arc::new(EpochlessCreds {
             inner: s.state.credentials.clone(),
