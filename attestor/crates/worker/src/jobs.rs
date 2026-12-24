@@ -4298,9 +4298,11 @@ async fn the_row_went_on(
         "stop" => {
             matches!(d.container_stage, StageStatus::Stopped { .. }) && written_since(taken_at)
         }
-        "start" => {
-            matches!(d.container_stage, StageStatus::Submitted { .. }) || written_since(taken_at)
-        }
+        "start" => match d.container_stage {
+            StageStatus::Submitted { .. } => true,
+            StageStatus::Stopped { at, .. } => at > taken_at,
+            _ => written_since(taken_at),
+        },
         _ => deployments
             .boot_authorization(seal_id)
             .await?

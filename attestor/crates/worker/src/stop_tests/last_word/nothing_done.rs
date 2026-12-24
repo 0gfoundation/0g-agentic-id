@@ -117,6 +117,31 @@ async fn a_start_cut_off_right_after_a_stop_is_told() {
         "the agent stays stopped, the start is gone, and the row says nothing"
     );
 }
+#[tokio::test]
+async fn a_start_whose_container_stopped_after_it_was_taken_is_not_told_again() {
+    let mut w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    w.deployments
+        .by_seal
+        .lock()
+        .unwrap()
+        .get_mut(&AGENT)
+        .unwrap()
+        .container_stage = StageStatus::Stopped {
+        at: chrono::Utc::now() - chrono::Duration::seconds(10),
+        reason: "user_stop".into(),
+    };
+    assert!(
+        crate::jobs::settle_reaped_job(
+            w.deployments.as_ref(),
+            w.events.as_ref(),
+            reaped("sandbox_start", 301),
+        )
+        .await
+    );
+    assert_eq!(told_text(&w).await, None, "the row tells it by itself");
+}
 async fn reaped_after(text: &str) -> Option<String> {
     let w = stop_world();
     w.agent_runs_on("sb-old").await;
