@@ -74,10 +74,11 @@ test('the broker\'s answer after 12 s is taken: the allow holds', async () => {
   mock.timers.enable({ apis: ['setTimeout'] });
   try {
     const p = sandboxGrantRequest(signer(), 'grant', ACTIONS, VALID_UNTIL, '0g-account');
-    await mock.timers.tickAsync(12_000);
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    mock.timers.tick(12_000);
     await p;
   } finally {
-    mock.timers.disable();
+    mock.timers.reset();
     globalThis.fetch = real;
   }
 });
@@ -184,11 +185,16 @@ test('on the deposit way a relay that times out fails as before, no permission r
 });
 
 test('ensureSandboxGrant: a grant that timed out is confirmed by the permission', async () => {
+  let reads = 0;
   const s = stubFetch({
     relay: () => Promise.reject(timeoutError()),
-    status: () => Promise.resolve(new Response(JSON.stringify({
-      grantee: GRANTEE, grant: { owner: OWNER, grantee: GRANTEE, actions: ACTIONS, valid_until: VALID_UNTIL, created_at: 1 },
-    }), { status: 200 })),
+    status: () => {
+      reads += 1;
+      return Promise.resolve(new Response(JSON.stringify({
+        grantee: GRANTEE,
+        grant: reads > 1 ? { owner: OWNER, grantee: GRANTEE, actions: ACTIONS, valid_until: VALID_UNTIL, created_at: 1 } : null,
+      }), { status: 200 }));
+    },
   });
   try {
     const r = await ensureSandboxGrant({
