@@ -1937,6 +1937,7 @@ pub struct InMemoryDeploymentRepo {
     pub fail_get: AtomicBool,
     /// `resolve_abandoned_stages` errors while set.
     pub fail_resolve_abandoned_stages: AtomicBool,
+    pub fail_record_provision_error: AtomicBool,
     pub set_i_data_artifacts_calls: AtomicU64,
     pub update_i_data_artifacts_calls: AtomicU64,
     pub set_agent_uri_and_card_calls: AtomicU64,
@@ -2244,6 +2245,7 @@ impl InMemoryDeploymentRepo {
             fail_set_sandbox_id: AtomicBool::new(false),
             fail_get: AtomicBool::new(false),
             fail_resolve_abandoned_stages: AtomicBool::new(false),
+            fail_record_provision_error: AtomicBool::new(false),
             set_i_data_artifacts_calls: AtomicU64::new(0),
             update_i_data_artifacts_calls: AtomicU64::new(0),
             set_agent_uri_and_card_calls: AtomicU64::new(0),
@@ -3095,6 +3097,10 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     ) -> anyhow::Result<bool> {
         self.record_provision_error_calls
             .fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(
+            !self.fail_record_provision_error.load(Ordering::SeqCst),
+            "row write unavailable"
+        );
         if let Some(generation) = generation {
             let current = self
                 .boot_authorizations

@@ -1962,6 +1962,9 @@ pub struct ReapedJob {
     pub kind: Option<String>,
     pub seal_id: Option<SealId>,
     pub cause: ReapCause,
+    /// A later job of the same agent is waiting, running or done: it tells
+    /// the owner, so the reaped one stays silent.
+    pub followed: bool,
 }
 
 /// What `DeploymentRepo::resolve_abandoned_stages` changed.

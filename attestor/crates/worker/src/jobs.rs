@@ -10292,6 +10292,14 @@ pub(crate) mod tests {
             kind: Some(kind.into()),
             seal_id: Some(seal_id),
             cause,
+            followed: false,
+        }
+    }
+
+    fn reaped_followed(kind: &str, seal_id: SealId) -> ReapedJob {
+        ReapedJob {
+            followed: true,
+            ..reaped(kind, seal_id, ReapCause::Expired)
         }
     }
 
@@ -10390,6 +10398,305 @@ pub(crate) mod tests {
             events.events.lock().unwrap().as_slice(),
             [WsEvent::ContainerWarning { .. }]
         ));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_lifecycle_request_writes_the_row_and_publishes() {
+        for (kind, verb) in [
+            ("sandbox_start", "start"),
+            ("sandbox_stop", "stop"),
+            ("sandbox_recreate", "reset"),
+        ] {
+            let repo = InMemoryDeploymentRepo::new();
+            let events = InMemoryEventBus::new();
+            let seal = B256::repeat_byte(0x41);
+            seed_deployment(
+                &repo,
+                seal,
+                vec![],
+                StageStatus::Confirmed { at: Utc::now() },
+                StageStatus::NotStarted,
+                Some(U256::from(18u64)),
+                Some("sb".into()),
+            );
+            assert!(
+                settle_reaped_job(&repo, &events, reaped(kind, seal, ReapCause::Expired))
+                    .await,
+                "{kind}"
+            );
+            let d = repo.get(seal).await.unwrap().unwrap();
+            let words =
+                format!("{verb} refused: the request ran out before its turn came; sign again");
+            assert_eq!(
+                d.last_provision_error.as_deref(),
+                Some(words.as_str()),
+                "{kind}"
+            );
+            assert!(
+                matches!(
+                    events.events.lock().unwrap().as_slice(),
+                    [WsEvent::ContainerWarning { reason, .. }] if *reason == words
+                ),
+                "{kind}: {:?}",
+                events.events.lock().unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_request_behind_a_later_job_of_its_agent_stays_silent() {
+        let repo = InMemoryDeploymentRepo::new();
+        let events = InMemoryEventBus::new();
+        let seal = B256::repeat_byte(0x42);
+        seed_deployment(
+            &repo,
+            seal,
+            vec![],
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::NotStarted,
+            Some(U256::from(18u64)),
+            Some("sb".into()),
+        );
+        assert!(
+            settle_reaped_job(&repo, &events, reaped_followed("sandbox_stop", seal)).await
+        );
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert_eq!(d.last_provision_error, None);
+        assert!(events.events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_stop_tells_and_other_lifecycle_kinds_settle_as_before() {
+        for (kind, tells) in [("sandbox_stop", true), ("sandbox_start", false), ("sandbox_recreate", false)] {
+            let repo = InMemoryDeploymentRepo::new();
+            let events = InMemoryEventBus::new();
+            let seal = B256::repeat_byte(0x43);
+            seed_deployment(
+                &repo,
+                seal,
+                vec![],
+                StageStatus::NotStarted,
+                StageStatus::NotStarted,
+                Some(U256::from(18u64)),
+                Some("sb".into()),
+            );
+            assert!(
+                settle_reaped_job(&repo, &events, reaped(kind, seal, ReapCause::Abandoned))
+                    .await,
+                "{kind}"
+            );
+            let d = repo.get(seal).await.unwrap().unwrap();
+            if tells {
+                assert_eq!(
+                    d.last_provision_error.as_deref(),
+                    Some("stop refused: the attestor was restarted while it was at it; sign it again")
+                );
+            } else {
+                assert_eq!(
+                    d.last_provision_error, None,
+                    "starts and resets keep what settle_open_stages does: {kind}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_request_whose_row_cannot_be_written_is_settled_again() {
+        let queue = attestor_shared::mocks::InMemoryJobQueue::new();
+        let repo = InMemoryDeploymentRepo::new();
+        let events = InMemoryEventBus::new();
+        let seal = B256::repeat_byte(0x44);
+        seed_deployment(
+            &repo,
+            seal,
+            vec![],
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::NotStarted,
+            Some(U256::from(18u64)),
+            Some("sb".into()),
+        );
+        let job = reaped("sandbox_stop", seal, ReapCause::Expired);
+        queue.reapable.lock().unwrap().push(job.clone());
+        repo.fail_record_provision_error
+            .store(true, Ordering::SeqCst);
+        reap_and_settle(&queue, &repo, &events, 300).await;
+        assert!(
+            queue.reap_settled.lock().unwrap().is_empty(),
+            "a failed row write must not be recorded as settled"
+        );
+        repo.fail_record_provision_error
+            .store(false, Ordering::SeqCst);
+        reap_and_settle(&queue, &repo, &events, 300).await;
+        assert_eq!(queue.reap_settled.lock().unwrap().as_slice(), &[job.id]);
+    }
+
+    #[tokio::test]
+    async fn a_stop_of_another_sandbox_tells_the_row() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            vec![],
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(18u64)),
+            Some("sb".into()),
+        );
+        let err = run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: dummy_envelope_for("stop", "sb-other"),
+                delegation: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("current sandbox"), "{err}");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert_eq!(
+            d.last_provision_error.as_deref(),
+            Some(
+                format!(
+                    "stop refused: {}",
+                    attestor_shared::sandbox::NOT_CURRENT_SANDBOX
+                )
+                .as_str()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_of_another_sandbox_tells_the_row() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            vec![],
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(18u64)),
+            Some("sb".into()),
+        );
+        set_provider_state(&t, Some("stopped"), Some("stopped"));
+        let err = run(
+            &t.ctx,
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: dummy_envelope_for("start", "sb-other"),
+                delegation: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("current sandbox"), "{err}");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert_eq!(
+            d.last_provision_error.as_deref(),
+            Some(
+                format!(
+                    "start refused: {}",
+                    attestor_shared::sandbox::NOT_CURRENT_SANDBOX
+                )
+                .as_str()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_recreate_that_cannot_stop_the_old_sandbox_writes_the_row() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            Vec::new(),
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(18u64)),
+            Some("sb-old".into()),
+        );
+        t.sandbox.app_stop_fails.store(true, Ordering::SeqCst);
+        handle_sandbox_recreate(&t.ctx, seal, dummy_envelope("create"))
+            .await
+            .unwrap_err();
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            d.last_provision_error
+                .as_deref()
+                .is_some_and(|it| it.starts_with("reset refused: ")),
+            "the row must say why the reset did nothing: {:?}",
+            d.last_provision_error
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_that_arrived_twice_writes_nothing_in_the_row() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            vec![],
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::NotStarted,
+            Some(U256::from(18u64)),
+            Some("sb".into()),
+        );
+        *t.sandbox.fail_msg.lock().unwrap() =
+            Some("the signed request was used already; sign again".into());
+        *t.sandbox.fail_status.lock().unwrap() = Some(400);
+        let err = run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: dummy_envelope_for("stop", "sb"),
+                delegation: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("used already"),
+            "{err}"
+        );
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert_eq!(
+            d.last_provision_error, None,
+            "the first of the two copies tells; this one says nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stop_signed_by_a_former_signer_writes_nothing_in_the_row() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            vec![],
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::NotStarted,
+            None,
+            Some("sb".into()),
+        );
+        run(
+            &t.ctx,
+            JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: dummy_envelope_for("stop", "sb"),
+                delegation: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert_eq!(
+            d.last_provision_error, None,
+            "the row belongs to somebody else now; nothing of this stop"
+        );
     }
 
     #[tokio::test]

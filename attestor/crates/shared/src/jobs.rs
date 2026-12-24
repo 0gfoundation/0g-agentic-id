@@ -256,6 +256,7 @@ impl JobQueue for PostgresJobQueue {
                 Ok(ReapedJob {
                     id: row.try_get("id")?,
                     kind: row.try_get("kind")?,
+                    followed: false,
                     seal_id,
                     cause: match row.try_get::<String, _>("reap_cause")?.as_str() {
                         "abandoned" => ReapCause::Abandoned,
@@ -900,6 +901,87 @@ mod tests {
                 submitted
                     .iter()
                     .map(|(seal, _, _)| seal.as_slice().to_vec())
+                    .collect::<Vec<_>>(),
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_job_queue_reap_knows_when_a_later_job_of_the_agent_takes_over() {
+        let (queue, pool) = queue().await;
+        let now = chrono::Utc::now().timestamp();
+
+        let a = minty_seal(70);
+        let spent = queue.submit(stop(a, now + 10)).await.unwrap();
+        age(&pool, spent, 100).await;
+        let later_pending = queue
+            .submit(JobPayload::SandboxTeardown {
+                seal_id: a,
+                expected_sandbox_id: None,
+            })
+            .await
+            .unwrap();
+        let reaped = queue.reap(300).await.unwrap();
+        let mine: Vec<_> = reaped.iter().filter(|r| r.id == spent).collect();
+        assert_eq!(mine.len(), 1);
+        assert!(
+            mine[0].followed,
+            "a later waiting job of the same agent tells, so the dropped one stays silent"
+        );
+
+        let b = minty_seal(71);
+        let spent_b = queue.submit(stop(b, now + 10)).await.unwrap();
+        age(&pool, spent_b, 100).await;
+        let later_done = queue
+            .submit(JobPayload::SandboxTeardown {
+                seal_id: b,
+                expected_sandbox_id: None,
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE jobs SET status='done', completed_at=now(), payload=NULL WHERE id=$1")
+            .bind(later_done)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let reaped = queue.reap(300).await.unwrap();
+        let mine: Vec<_> = reaped.iter().filter(|r| r.id == spent_b).collect();
+        assert_eq!(mine.len(), 1);
+        assert!(mine[0].followed, "a later done job tells as well");
+
+        let c = minty_seal(72);
+        let spent_c = queue.submit(stop(c, now + 10)).await.unwrap();
+        age(&pool, spent_c, 100).await;
+        let later_failed = queue
+            .submit(JobPayload::SandboxTeardown {
+                seal_id: c,
+                expected_sandbox_id: None,
+            })
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE jobs SET status='failed', completed_at=now(), payload=NULL WHERE id=$1",
+        )
+        .bind(later_failed)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let reaped = queue.reap(300).await.unwrap();
+        let mine: Vec<_> = reaped.iter().filter(|r| r.id == spent_c).collect();
+        assert_eq!(mine.len(), 1);
+        assert!(
+            !mine[0].followed,
+            "a later failed job told nobody; the dropped one must speak"
+        );
+
+        sqlx::query("DELETE FROM jobs WHERE seal_id = ANY($1)")
+            .bind(
+                [a, b, c]
+                    .iter()
+                    .map(|seal| seal.as_slice().to_vec())
                     .collect::<Vec<_>>(),
             )
             .execute(&pool)

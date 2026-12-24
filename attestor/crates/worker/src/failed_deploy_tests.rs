@@ -394,6 +394,7 @@ fn abandoned(kind: &str) -> ReapedJob {
         kind: Some(kind.into()),
         seal_id: Some(seal()),
         cause: ReapCause::Abandoned,
+        followed: false,
     }
 }
 
