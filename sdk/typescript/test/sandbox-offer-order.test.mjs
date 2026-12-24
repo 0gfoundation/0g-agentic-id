@@ -41,9 +41,11 @@ async function withAttestor({ config, deployments = {}, offer = OFFER, deploySta
       }
       if (req.method === 'GET' && url.pathname === '/sandbox-offer') {
         if (offer === 'missing') return json(404, { error: 'not found' });
-        return offer === null
-          ? json(503, { error: { code: 'sandbox_broker_unavailable', message: 'the sandbox broker cannot be reached' } })
-          : json(200, typeof offer === 'function' ? offer(url.searchParams.get('snapshot')) : offer);
+        if (offer === 'hang') return;
+        if (offer === null)
+          return json(503, { error: { code: 'sandbox_broker_unavailable', message: 'the sandbox broker cannot be reached' } });
+        if (offer === 'garbage') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end('not json at all'); }
+        return json(200, typeof offer === 'function' ? offer(url.searchParams.get('snapshot')) : offer);
       }
       if (req.method === 'GET' && url.pathname === `/deployment/${sealId}`) {
         return json(200, { seal_id: sealId, settings_version: 2, ...(deployments[sealId] ?? {}) });
@@ -258,12 +260,41 @@ test('the attestor refusal of a create without a limit reaches the caller with i
   });
 });
 
-test('an account-way create on an attestor whose offer cannot be read signs as today', async () => {
-  await withAttestor({ config: { sandbox_broker: BROKER }, offer: 'missing' }, async ({ ctx, signed, log }) => {
-    const c = new AttestorClient(ctx);
-    await c.deploy({ name: 'a', description: 'b', sandbox: { payFrom: '0g-account' } });
-    assert.equal('max_hourly_micros' in lastEnvelope(signed).payload, false, 'an unreadable offer adds no limit');
-    assert.deepEqual(lastEnvelope(signed).payload, { snapshot: '0g-sealed', sealed: true, env: {} });
-    assert.ok(log.some((r) => r.method === 'POST' && r.path === '/deploy'));
-  });
+const unreadableReasons = {
+  null: (e) => e instanceof SandboxSellerError && e.code === 'sandbox_broker_unavailable',
+  hang: (e) => /timeout|aborted/i.test(e.message),
+  missing: (e) => /\/sandbox-offer: HTTP 404/.test(e.message),
+  garbage: (e) => /\/sandbox-offer answered no JSON/.test(e.message),
+};
+
+test('an account-way create whose offer cannot be read signs nothing, posts nothing, and the reason reaches the caller', async () => {
+  process.env.AGENTIC_SANDBOX_OFFER_TIMEOUT_MS = '150';
+  try {
+    for (const [mode, reason] of Object.entries(unreadableReasons)) {
+      await withAttestor({
+        config: { sandbox_broker: BROKER },
+        offer: mode,
+        deployments: { [SEAL]: { sandbox_id: 'sb-1', sandbox_way: 'account', settings_version: 2 } },
+        ctxPayFrom: '0g-account',
+      }, async ({ ctx, signed, log }) => {
+        const c = new AttestorClient(ctx);
+        const calls = {
+          deploy: () => c.deploy({ name: 'a', description: 'b', sandbox: { payFrom: '0g-account' } }),
+          start: () => c.lifecycle('start', { sealId: SEAL, resolveSandbox: true }),
+          reset: () => c.lifecycle('reset', { sealId: SEAL }),
+          retry: () => c.retry({ sealId: SEAL, payFrom: '0g-account' }),
+        };
+        for (const [op, call] of Object.entries(calls)) {
+          signed.length = 0;
+          log.length = 0;
+          await assert.rejects(call(), (e) => reason(e), `${op} on a ${mode} offer was not refused with its reason`);
+          assert.equal(signed.length, 0, `${op}/${mode}: nothing was signed`);
+          assert.equal(log.filter((r) => r.method === 'POST').length, 0, `${op}/${mode}: nothing was posted`);
+          assert.equal(log.filter((r) => r.method === 'GET' && r.path === '/sandbox-offer').length, 1, `${op}/${mode}: the offer was asked for once`);
+        }
+      });
+    }
+  } finally {
+    delete process.env.AGENTIC_SANDBOX_OFFER_TIMEOUT_MS;
+  }
 });

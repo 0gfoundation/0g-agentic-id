@@ -14,10 +14,10 @@ const KEY = `0x${'11'.repeat(32)}`;
 const ME = privateKeyToAccount(KEY).address;
 const SEAL = `0x${'42'.repeat(32)}`;
 
-const run = (att, input) => new Promise((resolve, reject) => {
+const run = (att, input, env = {}) => new Promise((resolve, reject) => {
   const home = mkdtempSync(join(tmpdir(), 'start-pay-way-'));
   const child = spawn(process.execPath, [MAIN], {
-    env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: att.url, AGENTIC_PRIVATE_KEY: KEY },
+    env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: join(home, '.config'), NO_COLOR: '1', AGENTIC_ATTESTOR_URL: att.url, AGENTIC_PRIVATE_KEY: KEY, ...env },
   });
   child.stdin.on('error', () => {});
   child.stdin.end(input);
@@ -29,7 +29,7 @@ const run = (att, input) => new Promise((resolve, reject) => {
   child.on('close', (code) => { clearTimeout(t); resolve({ code, stdout }); });
 });
 
-function attestor({ rows, grant } = {}) {
+function attestor({ rows, grant, offer } = {}) {
   const log = [];
   let allowedGrant = 0;
   const IS_ACKED = toFunctionSelector('isAcknowledged(address,string)');
@@ -54,6 +54,13 @@ function attestor({ rows, grant } = {}) {
           sandbox_endpoint: `http://127.0.0.1:${server.address().port}`,
           sandbox_broker: { app_id: 'b', url: 'https://broker.example', signer: `0x${'3c'.repeat(20)}` },
         });
+      }
+      if (req.method === 'GET' && url.pathname === '/sandbox-offer') {
+        if (offer === 'hang') return;
+        if (offer === 'garbage') { res.writeHead(200, { 'content-type': 'application/json' }); return res.end('not json at all'); }
+        if (offer === '503') return json(503, { error: { code: 'sandbox_broker_unavailable', message: 'the sandbox broker cannot be reached' } });
+        if (offer === '404') return json(404, { error: 'not found' });
+        return json(200, { snapshot: 'snap', hourly_micros: 36000, stopped_hourly_micros: 1000, providers: 1 });
       }
       if (req.method === 'GET' && url.pathname === '/deployments') return json(200, rows);
       if (req.method === 'GET' && url.pathname === `/deployment/${SEAL}`) return json(200, rows[0]);
@@ -153,4 +160,25 @@ test('five questions: Enter at the pay question of a sandbox-less start cancels,
     assert.match(r.stdout, /start cancelled/, r.stdout);
     assert.equal(att.posts().length, 0, `nothing was sent: ${JSON.stringify(att.posts())}`);
   } finally { att.close(); }
+});
+
+test('start: an offer that cannot be read cancels the command, nothing signed or sent, the reason shown', async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const grant = { owner: ME, grantee: 'g', actions: ['create', 'start', 'stop', 'delete'], valid_until: nowSec + 86400, created_at: 1 };
+  const reasons = {
+    '503': /the sandbox broker cannot be reached/,
+    hang: /timeout|aborted|no answer/i,
+    '404': /sandbox-offer/,
+    garbage: /no JSON/,
+  };
+  for (const [mode, why] of Object.entries(reasons)) {
+    const att = await attestor({ rows: [accountRow()], grant, offer: mode });
+    try {
+      const r = await run(att, 'start 42\nquit\n', { AGENTIC_SANDBOX_OFFER_TIMEOUT_MS: '150' });
+      assert.match(r.stdout, /start cancelled — nothing was signed/, `${mode}: ${r.stdout}`);
+      assert.match(r.stdout, /error: /, `${mode}: ${r.stdout}`);
+      assert.match(r.stdout, why, `${mode}: the reason is missing from ${r.stdout}`);
+      assert.equal(att.posts().filter((l) => l.path === '/start').length, 0, `${mode}: nothing was sent: ${JSON.stringify(att.posts())}`);
+    } finally { att.close(); }
+  }
 });
