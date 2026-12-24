@@ -1470,14 +1470,6 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 None => ctx.sandbox.start(seal_id, &sandbox_envelope).await,
             };
             if let Err(e) = started {
-                if is_used_already(&e) {
-                    tracing::warn!(
-                        ?seal_id,
-                        error = %e,
-                        "sandbox start: the request arrived twice; the first copy tells"
-                    );
-                    anyhow::bail!("{e}");
-                }
                 if presented.is_some()
                     && e.downcast_ref::<SandboxError>()
                         .is_some_and(|se| matches!(se.status, Some(401 | 403)))
@@ -1575,26 +1567,18 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                     return Ok(());
                 }
                 tracing::warn!(?seal_id, error = %e, transient = failure.transient, "sandbox.start did not take effect; staying Stopped");
-                let not_sent = e
-                    .downcast_ref::<SandboxError>()
-                    .is_some_and(|se| se.status.is_none());
-                if not_sent {
-                    tell_refused_by(
-                        ctx.deployments.as_ref(),
-                        ctx.events.as_ref(),
-                        seal_id,
-                        "start",
-                        &failure.hint,
-                    )
-                    .await?;
-                } else {
-                    ctx.events
-                        .publish(WsEvent::ContainerWarning {
-                            seal_id,
-                            reason: failure.hint.to_string(),
-                        })
-                        .await?;
+                if is_used_already(&e) {
+                    tracing::warn!(?seal_id, "sandbox start: the request arrived twice; its first copy tells");
+                    anyhow::bail!("{e}");
                 }
+                tell_refused_by(
+                    ctx.deployments.as_ref(),
+                    ctx.events.as_ref(),
+                    seal_id,
+                    "start",
+                    &failure.hint,
+                )
+                .await?;
                 if failure.transient {
                     return Ok(());
                 }
@@ -8411,6 +8395,59 @@ pub(crate) mod tests {
             );
             assert!(d.provision_deadline.is_some(), "{state}/{desired:?}");
             assert!(warning_reasons(&t).is_empty(), "{state}/{desired:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_that_arrived_twice_leaves_the_agent_stopped_and_says_nothing() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_stopped_deployment(&t, seal, 14, "sb-stopped").await;
+        t.sandbox.start_fails.store(true, Ordering::SeqCst);
+        *t.sandbox.fail_status.lock().unwrap() = Some(400);
+        *t.sandbox.fail_msg.lock().unwrap() =
+            Some("the signed request was used already; sign again".into());
+        set_provider_state(&t, Some("stopped"), Some("stopped"));
+
+        let err = run_start(&t, seal).await.unwrap_err();
+
+        assert!(err.to_string().contains("used already"), "{err}");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::Stopped { .. }),
+            "the agent looks as if it were starting: {:?}",
+            d.container_stage
+        );
+        assert!(d.provision_deadline.is_none());
+        assert_eq!(d.last_provision_error, None);
+        assert_eq!(warning_reasons(&t), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_start_that_did_nothing_says_why_in_the_row() {
+        for (status, message, says) in [
+            (402, "insufficient balance", "insufficient sandbox balance"),
+            (409, "conflict", "temporarily unavailable"),
+            (403, "forbidden", "the sandbox provider refused the request"),
+        ] {
+            let t = make_test_ctx();
+            let seal = dummy_seal();
+            seed_stopped_deployment(&t, seal, 14, "sb-stopped").await;
+            t.sandbox.start_fails.store(true, Ordering::SeqCst);
+            *t.sandbox.fail_status.lock().unwrap() = Some(status);
+            *t.sandbox.fail_msg.lock().unwrap() = Some(message.into());
+            set_provider_state(&t, Some("stopped"), Some("stopped"));
+
+            let _ = run_start(&t, seal).await;
+
+            let d = t.deployments.get(seal).await.unwrap().unwrap();
+            let words = d.last_provision_error.unwrap_or_default();
+            assert!(
+                words.starts_with("start refused: ") && words.contains(says),
+                "{status} {message}: {words:?}"
+            );
+            assert!(d.last_provision_error_at.is_some(), "{status}");
+            assert_eq!(warning_reasons(&t), [words], "{status}");
         }
     }
 
