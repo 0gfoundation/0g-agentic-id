@@ -122,8 +122,8 @@ test('a revoke that timed out but still stands says it could not be changed for 
     await assert.rejects(
       sandboxGrantRequest(signer(), 'revoke', [], 0, '0g-account'),
       (e) => e instanceof SandboxGrantUnknownError
-        && /the 0G account's permission could not be changed for certain/.test(e.message)
-        && /it is now: allowed until/.test(e.message),
+        && /no answer came to the change of the 0G account's permission/.test(e.message)
+        && /it now holds one until \d{4}-\d{2}-\d{2}T/.test(e.message),
     );
   } finally { s.restore(); }
 });
@@ -135,7 +135,7 @@ test('an allow that timed out and did not take says what the permission is now',
   try {
     await assert.rejects(
       sandboxGrantRequest(signer(), 'grant', ACTIONS, VALID_UNTIL, '0g-account'),
-      (e) => e instanceof SandboxGrantUnknownError && /it is now: allowed until/.test(e.message),
+      (e) => e instanceof SandboxGrantUnknownError && /it now holds one until \d{4}-\d{2}-\d{2}T/.test(e.message),
     );
   } finally { s.restore(); }
 });
@@ -214,6 +214,17 @@ test('ensureSandboxGrant: an allow that timed out and did not take is unknown', 
         actions: ACTIONS, validUntil: VALID_UNTIL, payFrom: '0g-account', now: NOW,
       }),
       (e) => e instanceof SandboxGrantUnknownError,
+    );
+  } finally { s.restore(); }
+});
+
+test('a permission that was taken away by the unknown change says it now holds none', async () => {
+  const s = stubFetch({ status: () => Promise.resolve(new Response(JSON.stringify({ grantee: GRANTEE, grant: null }), { status: 200 })) });
+  try {
+    await assert.rejects(
+      sandboxGrantRequest(signer(), 'grant', ACTIONS, VALID_UNTIL, '0g-account'),
+      (e) => e instanceof SandboxGrantUnknownError
+        && /no answer came to the change of the 0G account's permission; it now holds none/.test(e.message),
     );
   } finally { s.restore(); }
 });
