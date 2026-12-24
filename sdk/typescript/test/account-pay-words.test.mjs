@@ -9,13 +9,6 @@ import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
 import { toFunctionSelector } from 'viem';
 
-/**
- * words that belong to the deposit way must not appear on the account
- * way. A declined permission on the account way reads "the permission was
- * not given" with `account allow` as the remedy; retry's cancel reads "no
- * way to pay chosen". The deposit way's texts are unchanged.
- */
-
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
 const KEY = `0x${'11'.repeat(32)}`;
 const ME = privateKeyToAccount(KEY).address;

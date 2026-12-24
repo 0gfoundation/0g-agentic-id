@@ -1,14 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-/**
- * The help knows the new words: `account` has an entry and stands in the
- * money group before `balance`; `reset` and `retry` name pay= and the
- * running-sandbox purse rule; `deploy` says it asks who pays where the
- * attestor takes a 0G account; every word the shell completes has an entry
- * and a group, or is a named exception.
- */
-
 const { managerHelp, managerHelpFor, managerHelpShort, L1_WORDS } = await import('../dist/cli/commands/interactive.js');
 const HELP_LEN = 200;
 

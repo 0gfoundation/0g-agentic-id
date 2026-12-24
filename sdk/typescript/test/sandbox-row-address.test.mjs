@@ -6,13 +6,6 @@ import { join } from 'node:path';
 
 process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'sandbox-row-address-xdg'));
 
-/**
- * the address of a sandbox at another provider comes from the public
- * row's own preview_urls — the row GET /deployment/:seal_id now carries for
- * an account-way agent — before the owner's placement; only http: and https:
- * addresses count; both ways, with and without a card.
- */
-
 const { agentUrlOf } = await import('../dist/cli/payFrom.js');
 
 const CARD = { agent_card: { url: 'https://card.example/hello' } };

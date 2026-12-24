@@ -10,14 +10,6 @@ import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
 import { toFunctionSelector } from 'viem';
 
-/**
- * status, whoami and doctor know the 0G account: status says who pays and
- * carries payFrom, whoami adds the 0G account line and speaks of the roots
- * the account way needs, and doctor checks the grant and the account roots,
- * skipping what fails only for the sandbox deposit. Without a broker, all
- * three are as today — JSON included.
- */
-
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
 const KEY = `0x${'11'.repeat(32)}`;
 const ME = privateKeyToAccount(KEY).address;
@@ -109,8 +101,6 @@ function attestor({ broker = false, way = 'deposit', grant = null, grantFails = 
 const fullGrant = { actions: ['create', 'start', 'stop', 'delete'], valid_until: UNTIL };
 const untilText = new Date(UNTIL * 1000).toLocaleString();
 
-// — status —
-
 test('status: the text names the purse only an agent the 0G account pays for', async () => {
   const att = await attestor({ broker: true, way: 'account' });
   try {
@@ -139,8 +129,6 @@ test('status: --json carries payFrom from the row', async () => {
     assert.equal(d.data ? d.data.payFrom : d.payFrom, 'deposit');
   } finally { acc.close(); dep.close(); }
 });
-
-// — whoami —
 
 test('whoami: with a broker and a grant, the 0G account line says until when and what', async () => {
   const att = await attestor({ broker: true, grant: fullGrant });
@@ -187,8 +175,6 @@ test('whoami: without a broker, not one changed word', async () => {
     assert.match(r.stdout, /trust root  acknowledged\n|trust root  missing .*— run `ack`\n/);
   } finally { att.close(); }
 });
-
-// — doctor —
 
 test('doctor: a grant that covers create and acked account roots pass, the deposit-only failures skip, exit 0', async () => {
   const att = await attestor({ broker: true, grant: fullGrant, depositAcked: false, balanceLow: true });

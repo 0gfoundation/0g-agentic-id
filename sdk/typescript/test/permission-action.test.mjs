@@ -6,13 +6,6 @@ import { join } from 'node:path';
 
 process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'permission-action-xdg'));
 
-/**
- * the permission is asked for the action that is about to happen —
- * `create` for deploy, reset and retry, `start` for the start of an
- * existing sandbox. A grant that names only the other action does not
- * pass. The question and the signature stay the same (all four actions).
- */
-
 const askOf = (replies) => {
   const asked = [];
   return { asked, ask: async (q) => { asked.push(q); return replies.length ? replies.shift() : ''; } };

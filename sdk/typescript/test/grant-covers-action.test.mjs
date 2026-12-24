@@ -6,13 +6,6 @@ import { join } from 'node:path';
 
 process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'grant-covers-xdg'));
 
-/**
- * one check, one place — grantCoversAction says whether a grant covers
- * an action now, for every caller (the SDK's preflights and the CLI's
- * permission question). A grant that has ended, has no end, names another
- * action, carries no list of actions, or is null, covers nothing.
- */
-
 const { grantCoversAction } = await import('../dist/SandboxGrant.js');
 
 const now = Math.floor(Date.now() / 1000);

@@ -9,14 +9,6 @@ import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
 import { toFunctionSelector } from 'viem';
 
-/**
- * the way of an existing sandbox is fixed. start and /start call the
- * form that starts the stored sandbox; a pay= that differs from the
- * sandbox's own way is refused before anything is signed; an agent without
- * a sandbox starts as reset does (the way asked or named, create needed);
- * the usage text names pay= for reset and retry only.
- */
-
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
 const KEY = `0x${'11'.repeat(32)}`;
 const ME = privateKeyToAccount(KEY).address;

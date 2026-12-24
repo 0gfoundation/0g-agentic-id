@@ -6,11 +6,6 @@ import { join } from 'node:path';
 
 process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'pay-question-xdg'));
 
-/**
- * the pay question says what Enter will do — the remembered answer, or
- * that it cancels — instead of taking the remembered one silently.
- */
-
 const askOf = (replies) => {
   const asked = [];
   return { asked, ask: async (q) => { asked.push(q); return replies.length ? replies.shift() : ''; } };

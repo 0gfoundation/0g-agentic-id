@@ -7,14 +7,6 @@ process.env.XDG_CONFIG_HOME ??= '/tmp/last-answer-error-xdg';
 
 const { AttestorClient, SandboxSellerError } = await import('../dist/index.js');
 
-/**
- * the transient-retry POSTs (/deploy, /clone) keep trying as today, but
- * what is thrown at the end is the mapped error of the last answer when
- * there is one — a 503 sandbox_broker_unavailable reaches the caller as a
- * SandboxSellerError carrying the attestor's own sentence, not a plain
- * HTTP error.
- */
-
 const OWNER = '0x' + 'aa'.repeat(20);
 const SEAL = `0x${'5e'.repeat(32)}`;
 const BROKER = {

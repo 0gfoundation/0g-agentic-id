@@ -5,11 +5,6 @@ process.env.XDG_CONFIG_HOME ??= '/tmp/grant-answers-xdg';
 
 const { SandboxSellerError, AccountRefusedError, accountAnswerOf } = await import('../dist/SandboxSeller.js');
 
-/**
- * an answer that is JSON but no object is "none of them" — the plain
- * error of before — never a TypeError out of the error path.
- */
-
 const grantMissing = () => new Error('no grant');
 
 test('a body that is JSON but no object is none of them', () => {

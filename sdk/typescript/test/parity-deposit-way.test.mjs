@@ -9,13 +9,6 @@ import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
 import { toFunctionSelector } from 'viem';
 
-/**
- * A deposit customer, and an attestor without a broker, sees not one
- * changed word, question, request or signature: one parity test per
- * command this round touches, against an attestor whose /config names no
- * broker and whose rows say the deposit way.
- */
-
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
 const KEY = `0x${'11'.repeat(32)}`;
 const ME = privateKeyToAccount(KEY).address;

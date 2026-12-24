@@ -10,15 +10,6 @@ import { spawn } from 'node:child_process';
 import { privateKeyToAccount } from 'viem/accounts';
 import { toFunctionSelector } from 'viem';
 
-/**
- * The words of a cancelled question: the days are asked before the
- * acknowledgement is sent, so a cancelled question leaves nothing signed and
- * nothing sent; the command says one line — deploy that nothing was created,
- * start, reset and retry that nothing was signed — with no error behind it.
- * The SDK's own sentences say "when the 0G account pays", never "the account
- * way".
- */
-
 process.env.XDG_CONFIG_HOME ??= mkdtempSync(join(tmpdir(), 'cancel-words-xdg'));
 
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
@@ -29,8 +20,6 @@ const BROKER = { app_id: 'broker-app', url: 'https://broker.example', signer: '0
 const GRANTEE = `0x${'ee'.repeat(20)}`;
 
 const askRejecting = async () => { throw new Error('cancelled'); };
-
-// — the question helpers, in process —
 
 test('pickPayFrom: a bare Enter without a remembered answer cancels and says nothing', async () => {
   const { pickPayFrom } = await import('../dist/cli/payFrom.js');
@@ -84,8 +73,6 @@ test('ensureAccountPermission: a rejected days question (Ctrl+C) signs nothing a
   }), /cancelled/);
   assert.deepEqual(allowed, []);
 });
-
-// — the SDK's sentences say it in the customer's words —
 
 function grantMock(grant = null) {
   const seen = [];
@@ -146,8 +133,6 @@ test('an envelope ttl above 300 speaks of the 0G account, never of an account wa
     );
   } finally { server.close(); }
 });
-
-// — the commands, piped: one line, no error, nothing sent —
 
 const run = (att, input) => new Promise((resolve, reject) => {
   const home = mkdtempSync(join(tmpdir(), 'cancel-words-'));

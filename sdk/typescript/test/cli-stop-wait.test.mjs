@@ -9,13 +9,6 @@ import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
 import { toFunctionSelector } from 'viem';
 
-/**
- * Stop at both prompts: the request is taken on (202) and the attestor's
- * worker carries it out — the command says what is so: `stopping agent N…`,
- * then `agent N stopped` only once the row says it; a stop the worker
- * refused says that the agent still runs and is still paid for.
- */
-
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
 const KEY = `0x${'11'.repeat(32)}`;
 const ME = privateKeyToAccount(KEY).address;
@@ -45,9 +38,6 @@ const run = (att, input) => new Promise((resolve, reject) => {
   child.on('close', (code) => { clearTimeout(t); resolve({ code, stdout, stderr }); });
 });
 
-/** An attestor whose /deployment row for SEAL starts `running`; `reads`
- * scripts its GET answers (per read, falling back to the row a POST /stop
- * changed); POST /stop returns 202 and applies what `onStop` returns. */
 function attestor({ broker = false, before = {}, after = [], refuseAfter = false, onStop = undefined } = {}) {
   const log = [];
   let row = {
@@ -85,7 +75,6 @@ function attestor({ broker = false, before = {}, after = [], refuseAfter = false
       }
       if (req.method === 'GET' && url.pathname === '/deployments') return json(200, ownRows());
       if (req.method === 'GET' && url.pathname === `/deployment/${SEAL}`) {
-        // The row as it is until a stop is taken on; then the worker's writes, in order.
         if (!stopped) return json(200, { ...row, ...before });
         const scripted = after[Math.min(afterIdx, after.length - 1)];
         afterIdx += 1;

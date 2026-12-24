@@ -8,16 +8,6 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
 
-/**
- * Who pays is never guessed: when the CLI cannot read whether the
- * attestor has a broker, or a row that says how a sandbox is paid for, the
- * command stops with an error naming what could not be read, nothing is
- * signed and nothing is POSTed. "Could not be read" is never "deposit".
- *
- * One test per command: the read that decides who pays (the broker for
- * deploy/reset/retry/account, the row for start//start//reset) fails.
- */
-
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
 const KEY = `0x${'11'.repeat(32)}`;
 const ME = privateKeyToAccount(KEY).address;
@@ -45,11 +35,6 @@ function run(att, input, env = {}) {
   });
 }
 
-/**
- * A mock attestor. `configOk(n)` decides the n-th GET /config; `rowOk(n)` the
- * n-th GET /deployment/:seal. Rows: the public listing, the owner listing,
- * the detail row. Every request is logged.
- */
 function attestor({ configOk = () => true, configDelayMs = 0, rowOk = () => true, ownerOk = () => true, grantFails = false, publicRows = [], ownerRows = [], detail = {}, phase = 'stopped' } = {}) {
   const log = [];
   let configN = 0;

@@ -9,12 +9,6 @@ import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
 import { toFunctionSelector, getAddress } from 'viem';
 
-/**
- * a clone buys no sandbox. With a broker it acknowledges the attestor
- * and the kms and asks for nothing else — neither a deposit nor the
- * permission; without a broker it is as today (the prepaid balance gate).
- */
-
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
 const KEY = `0x${'11'.repeat(32)}`;
 const ME = privateKeyToAccount(KEY).address;

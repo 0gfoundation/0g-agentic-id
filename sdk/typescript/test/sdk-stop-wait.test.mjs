@@ -28,8 +28,6 @@ const runningRow = (way, errorAt) => ({
 const rowOf = (r) => (r && r.unreadable ? null : r);
 const last = (arr) => arr[arr.length - 1];
 
-/** An attestor double whose GET /deployment/:seal answers walk `reads`
- * (unreadable entries fail with 500); every request is logged. */
 async function stopAttestor({ config = {}, reads = [], onStops } = {}) {
   const log = [];
   const signed = [];

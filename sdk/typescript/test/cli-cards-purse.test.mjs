@@ -9,13 +9,6 @@ import { dirname, join } from 'node:path';
 import { privateKeyToAccount } from 'viem/accounts';
 import { toFunctionSelector } from 'viem';
 
-/**
- * The cards and /balance name the purse that really pays: an agent the 0G
- * account pays for shows no prepaid balance, no runway and no alert about the
- * deposit, /balance names the account, and only deposit-paid running agents
- * count for the rate and the runway.
- */
-
 const MAIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'cli', 'main.js');
 const KEY = `0x${'11'.repeat(32)}`;
 const ME = privateKeyToAccount(KEY).address;
@@ -75,8 +68,6 @@ test('the wallet card: the stop alert, where the attestor has a broker, only for
   assert.match(walletCardView({ ...common, data: withDeposit, broker: true }).alerts.join('\n'), /sandboxes can be stopped — deposit/);
   assert.match(walletCardView({ ...common, data: accountOnly, broker: false }).alerts.join('\n'), /sandboxes can be stopped — deposit/, 'without a broker, as today');
 });
-
-// — /balance in the session, piped against a mock attestor —
 
 const run = (att, input) => new Promise((resolve, reject) => {
   const home = mkdtempSync(join(tmpdir(), 'cli-cards-purse-'));

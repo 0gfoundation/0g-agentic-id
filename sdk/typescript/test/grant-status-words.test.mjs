@@ -8,12 +8,6 @@ process.env.XDG_CONFIG_HOME ??= '/tmp/grant-status-words-xdg';
 const { sandboxGrantStatus } = await import('../dist/SandboxGrant.js');
 const { SandboxSellerError } = await import('../dist/SandboxSeller.js');
 
-/**
- * sandboxGrantStatus carries the body's words on both ways again, and a
- * 503 sandbox_broker_unavailable is a SandboxSellerError. The deposit way's
- * plain error is byte for byte the one on e2e24754.
- */
-
 const OWNER = getAddress('0x' + 'aa'.repeat(20));
 const BROKER = { app_id: 'broker-app', url: 'https://broker.example', signer: '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC' };
 const BROKER_503 = JSON.stringify({ error: { code: 'sandbox_broker_unavailable', message: 'the sandbox broker cannot be reached' } });
