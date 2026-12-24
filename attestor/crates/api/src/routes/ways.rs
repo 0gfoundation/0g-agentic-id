@@ -25,7 +25,7 @@ pub(super) fn refused(error: anyhow::Error) -> ApiError {
             let status = match refused {
                 Refused::WrongSeller | Refused::NotThePayer(_) => StatusCode::CONFLICT,
                 Refused::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-                Refused::Request(_) => StatusCode::BAD_REQUEST,
+                Refused::Request(_) | Refused::UsedAlready => StatusCode::BAD_REQUEST,
             };
             ApiError::with_code(status, refused.code(), refused.to_string())
         }

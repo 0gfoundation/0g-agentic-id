@@ -271,13 +271,12 @@ async fn main() -> anyhow::Result<()> {
 
     // background sweep task — four responsibilities, same 60s tick:
     //  (a) job-queue retention (delete done/failed older than threshold)
-    //  (b) job reaper (fail, never requeue, running jobs whose worker
-    //      stopped heartbeating and pending relay jobs whose owner envelope
-    //      expired; settle the stages an abandoned job left in flight)
     //  (c) provision deadline (flip stuck container_stage=Submitted to
     //      Failed once `now > provision_deadline`, publish events)
     //  (d) heartbeat staleness (reconcile running rows whose sealed runtime
     //      has stopped reporting against their sandbox; see sweep.rs)
+    // (b) the job reaper runs as a task of its own, every 15 s: a request
+    //     that was dropped is told without waiting a minute for it.
     {
         let queue = queue.clone();
         let retention = cfg.job_retention_seconds;
@@ -305,6 +304,23 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(lost_creates::run(ctx.clone()));
         if let Some(way) = ctx.ways.account() {
             tokio::spawn(sweep::keep_checked(way.providers.clone()));
+        }
+        {
+            let queue = queue.clone();
+            let deployments = deployments.clone();
+            let events = events.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    jobs::reap_and_settle(
+                        queue.as_ref(),
+                        deployments.as_ref(),
+                        events.as_ref(),
+                        JOB_ABANDONED_AFTER_SECS,
+                    )
+                    .await;
+                }
+            });
         }
         tokio::spawn(async move {
             loop {
@@ -334,15 +350,6 @@ async fn main() -> anyhow::Result<()> {
                     Ok(_) => {}
                     Err(e) => tracing::warn!(error = %e, "job sweep failed"),
                 }
-
-                // (b) Job reaper.
-                jobs::reap_and_settle(
-                    queue.as_ref(),
-                    deployments.as_ref(),
-                    events.as_ref(),
-                    JOB_ABANDONED_AFTER_SECS,
-                )
-                .await;
 
                 // (c) Provision deadline.
                 let now = chrono::Utc::now();

@@ -794,7 +794,10 @@ async fn one_signed_reset_that_arrives_twice_leaves_its_agent_running() {
     assert!(error.to_string().contains("used already"), "{error}");
     assert!(!w.stopped(), "{:?}", w.broker.calls());
     assert_eq!(w.agent().await, running);
-    assert!(w.warned_of("used already"));
+    assert!(
+        !w.warned_of("used already"),
+        "the first copy tells; the second one is only logged"
+    );
 
     w.reset(&signed_create("another", 180)).await.unwrap();
     assert!(w.stopped());

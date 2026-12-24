@@ -235,11 +235,26 @@ impl JobQueue for PostgresJobQueue {
                        payload      = NULL
                   FROM stale
                  WHERE jobs.id = stale.id
-                RETURNING jobs.id, jobs.kind, jobs.seal_id, jobs.reap_cause
+                RETURNING jobs.id, jobs.kind, jobs.seal_id, jobs.reap_cause,
+                          EXISTS (
+                              SELECT 1 FROM jobs later
+                               WHERE later.seal_id IS NOT NULL
+                                 AND later.seal_id = jobs.seal_id
+                                 AND (later.created_at, later.id) > (jobs.created_at, jobs.id)
+                                 AND later.status IN ('pending', 'running', 'done')
+                          ) AS followed
             )
-            SELECT id, kind, seal_id, reap_cause FROM reaped
+            SELECT id, kind, seal_id, reap_cause, followed FROM reaped
             UNION ALL
-            SELECT id, kind, seal_id, reap_cause FROM jobs
+            SELECT id, kind, seal_id, reap_cause,
+                   EXISTS (
+                       SELECT 1 FROM jobs later
+                        WHERE later.seal_id IS NOT NULL
+                          AND later.seal_id = jobs.seal_id
+                          AND (later.created_at, later.id) > (jobs.created_at, jobs.id)
+                          AND later.status IN ('pending', 'running', 'done')
+                   ) AS followed
+              FROM jobs
              WHERE reap_cause IS NOT NULL AND reap_settled_at IS NULL
             "#,
         )
@@ -256,7 +271,7 @@ impl JobQueue for PostgresJobQueue {
                 Ok(ReapedJob {
                     id: row.try_get("id")?,
                     kind: row.try_get("kind")?,
-                    followed: false,
+                    followed: row.try_get("followed")?,
                     seal_id,
                     cause: match row.try_get::<String, _>("reap_cause")?.as_str() {
                         "abandoned" => ReapCause::Abandoned,

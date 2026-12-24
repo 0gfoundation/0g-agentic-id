@@ -918,6 +918,7 @@ async fn reap(ctx: &Ctx, pending: Vec<(SealId, String)>) -> anyhow::Result<usize
 async fn refuse_other_sandbox(
     ctx: &Ctx,
     seal_id: SealId,
+    verb: &str,
     envelope: &SandboxEnvelope,
     sandbox_id: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -929,13 +930,56 @@ async fn refuse_other_sandbox(
         ?sandbox_id,
         "lifecycle: the envelope names another sandbox than the deployment's; not relaying it"
     );
-    ctx.events
+    tell_refused_by(
+        ctx.deployments.as_ref(),
+        ctx.events.as_ref(),
+        seal_id,
+        verb,
+        NOT_CURRENT_SANDBOX,
+    )
+    .await?;
+    anyhow::bail!(NOT_CURRENT_SANDBOX)
+}
+
+/// The row's text of a request that did nothing, and the same words for
+/// whoever listens to the agent's events.
+pub(crate) async fn tell_refused_by(
+    deployments: &dyn attestor_shared::DeploymentRepo,
+    events: &dyn EventBus,
+    seal_id: SealId,
+    verb: &str,
+    reason: &str,
+) -> anyhow::Result<()> {
+    let words = format!("{verb} refused: {reason}");
+    if let Err(e) = deployments
+        .record_provision_error(seal_id, words.clone(), false, None)
+        .await
+    {
+        tracing::warn!(?seal_id, error = %e, "writing a refusal to the row failed");
+    }
+    if let Err(e) = events
         .publish(WsEvent::ContainerWarning {
             seal_id,
-            reason: NOT_CURRENT_SANDBOX.to_string(),
+            reason: words,
         })
-        .await?;
-    anyhow::bail!(NOT_CURRENT_SANDBOX)
+        .await
+    {
+        tracing::warn!(?seal_id, error = %e, "publishing a refusal failed");
+    }
+    Ok(())
+}
+
+/// Whether a request arrived twice: its first copy tells, this one stays
+/// silent.
+pub(crate) fn is_used_already(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<attestor_shared::sandbox_ways::Refused>(),
+            Some(attestor_shared::sandbox_ways::Refused::UsedAlready)
+        ) || cause
+            .downcast_ref::<SandboxError>()
+            .is_some_and(|se| se.message == attestor_shared::sandbox_ways::USED_ALREADY)
+    })
 }
 
 /// A create response without a certificate for this seal leaves nothing to
@@ -1043,22 +1087,14 @@ async fn refuse_recreate_without_stopping(
     old_sandbox: &str,
     error: &anyhow::Error,
 ) -> anyhow::Error {
-    let placed = ctx
-        .placements
-        .get(old_sandbox)
-        .await
-        .ok()
-        .flatten()
-        .is_some();
-    if placed {
-        let _ = ctx
-            .events
-            .publish(WsEvent::ContainerWarning {
-                seal_id,
-                reason: stop_failure_words(error),
-            })
-            .await;
-    }
+    let _ = tell_refused_by(
+        ctx.deployments.as_ref(),
+        ctx.events.as_ref(),
+        seal_id,
+        "reset",
+        &stop_failure_words(error),
+    )
+    .await;
     anyhow::anyhow!(
         "sandbox recreate could not stop the old sandbox: {}",
         stop_failure_words(error)
@@ -1276,7 +1312,14 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             // the bookkeeping below is for the deployment's sandbox. /start
             // refuses an envelope for another one; the row can change after
             // that check, so it is repeated before anything is written.
-            refuse_other_sandbox(ctx, seal_id, &sandbox_envelope, sandbox_id.as_deref()).await?;
+            refuse_other_sandbox(
+                ctx,
+                seal_id,
+                "start",
+                &sandbox_envelope,
+                sandbox_id.as_deref(),
+            )
+            .await?;
             // Only the sandbox created under the agent's current boot ticket
             // can provision against this attestor; /start refuses the others,
             // and this keeps a job that slipped past it (or a reset that
@@ -1370,6 +1413,14 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 None => ctx.sandbox.start(seal_id, &sandbox_envelope).await,
             };
             if let Err(e) = started {
+                if is_used_already(&e) {
+                    tracing::warn!(
+                        ?seal_id,
+                        error = %e,
+                        "sandbox start: the request arrived twice; the first copy tells"
+                    );
+                    anyhow::bail!("{e}");
+                }
                 if presented.is_some()
                     && e.downcast_ref::<SandboxError>()
                         .is_some_and(|se| matches!(se.status, Some(401 | 403)))
@@ -1467,12 +1518,26 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                     return Ok(());
                 }
                 tracing::warn!(?seal_id, error = %e, transient = failure.transient, "sandbox.start did not take effect; staying Stopped");
-                ctx.events
-                    .publish(WsEvent::ContainerWarning {
+                let not_sent = e
+                    .downcast_ref::<SandboxError>()
+                    .is_some_and(|se| se.status.is_none());
+                if not_sent {
+                    tell_refused_by(
+                        ctx.deployments.as_ref(),
+                        ctx.events.as_ref(),
                         seal_id,
-                        reason: failure.hint.to_string(),
-                    })
+                        "start",
+                        &failure.hint,
+                    )
                     .await?;
+                } else {
+                    ctx.events
+                        .publish(WsEvent::ContainerWarning {
+                            seal_id,
+                            reason: failure.hint.to_string(),
+                        })
+                        .await?;
+                }
                 if failure.transient {
                     return Ok(());
                 }
@@ -1516,6 +1581,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             refuse_other_sandbox(
                 ctx,
                 seal_id,
+                "stop",
                 &sandbox_envelope,
                 deployment.as_ref().and_then(|d| d.sandbox_id.as_deref()),
             )
@@ -1630,6 +1696,14 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
             };
             if let Err(e) = stopped {
                 let reason = e.to_string();
+                if is_used_already(&e) {
+                    tracing::warn!(
+                        ?seal_id,
+                        error = %e,
+                        "sandbox stop: the request arrived twice; the first copy tells"
+                    );
+                    anyhow::bail!(format!("stop refused: {reason}"));
+                }
                 let sandbox_id = deployment.as_ref().and_then(|d| d.sandbox_id.clone());
                 let (expected_tag, _row_was_failed) = deployment.as_ref().map_or_else(
                     || ("confirmed", false),
@@ -2267,6 +2341,14 @@ async fn handle_sandbox_recreate(
                 | ProviderView::Unknown
         ) {
             if let Err(error) = ctx.ways.check_create_again(&envelope).await {
+                if is_used_already(&error) {
+                    tracing::warn!(
+                        ?seal_id,
+                        error = %error,
+                        "sandbox recreate: the request arrived twice; the first copy tells"
+                    );
+                    anyhow::bail!(format!("the agent was not reset: {error}"));
+                }
                 let reason = format!("the agent was not reset: {error}");
                 ctx.events
                     .publish(WsEvent::ContainerWarning {
@@ -3689,6 +3771,35 @@ where
     out
 }
 
+/// The reaped request's sentence in its agent's row, published too. A row
+/// that cannot be written is tried again by the next reaping.
+async fn tell_reaped_row(
+    deployments: &dyn DeploymentRepo,
+    events: &dyn EventBus,
+    seal_id: SealId,
+    verb: &str,
+    reason: &str,
+) -> bool {
+    let words = format!("{verb} refused: {reason}");
+    if let Err(e) = deployments
+        .record_provision_error(seal_id, words.clone(), false, None)
+        .await
+    {
+        tracing::warn!(?seal_id, error = %e, "writing a dropped request's row failed; retried next reaping");
+        return false;
+    }
+    if let Err(e) = events
+        .publish(WsEvent::ContainerWarning {
+            seal_id,
+            reason: words,
+        })
+        .await
+    {
+        tracing::warn!(?seal_id, error = %e, "publishing a refusal failed");
+    }
+    true
+}
+
 /// Step (b) of the worker sweep: reap, then settle each reaped job and
 /// record it. A job whose settlement fails stays unrecorded, and `reap`
 /// returns it again on the next sweep.
@@ -3720,12 +3831,31 @@ pub async fn settle_reaped_job(
     events: &dyn EventBus,
     job: ReapedJob,
 ) -> bool {
-    tracing::warn!(job_id = %job.id, kind = ?job.kind, seal_id = ?job.seal_id, cause = ?job.cause, "job reaped");
+    tracing::warn!(job_id = %job.id, kind = ?job.kind, seal_id = ?job.seal_id, cause = ?job.cause, followed = job.followed, "job reaped");
     let Some(seal_id) = job.seal_id else {
         return true;
     };
+    let verb = match job.kind.as_deref() {
+        Some("sandbox_start") => Some("start"),
+        Some("sandbox_stop") => Some("stop"),
+        Some("sandbox_recreate") => Some("reset"),
+        _ => None,
+    };
     match job.cause {
         ReapCause::Expired => {
+            if let Some(verb) = verb {
+                if job.followed {
+                    return true;
+                }
+                return tell_reaped_row(
+                    deployments,
+                    events,
+                    seal_id,
+                    verb,
+                    "the request ran out before its turn came; sign it again",
+                )
+                .await;
+            }
             let reason = "request expired before it ran — sign it again".to_string();
             if let Err(e) = events
                 .publish(WsEvent::ContainerWarning { seal_id, reason })
@@ -3735,6 +3865,19 @@ pub async fn settle_reaped_job(
             }
         }
         ReapCause::Abandoned => {
+            if verb == Some("stop") {
+                if job.followed {
+                    return true;
+                }
+                return tell_reaped_row(
+                    deployments,
+                    events,
+                    seal_id,
+                    "stop",
+                    "the attestor was restarted while it was at it; sign it again",
+                )
+                .await;
+            }
             let completes = job
                 .kind
                 .as_deref()
@@ -10426,7 +10569,7 @@ pub(crate) mod tests {
             );
             let d = repo.get(seal).await.unwrap().unwrap();
             let words =
-                format!("{verb} refused: the request ran out before its turn came; sign again");
+                format!("{verb} refused: the request ran out before its turn came; sign it again");
             assert_eq!(
                 d.last_provision_error.as_deref(),
                 Some(words.as_str()),
@@ -10648,6 +10791,7 @@ pub(crate) mod tests {
         *t.sandbox.fail_msg.lock().unwrap() =
             Some("the signed request was used already; sign again".into());
         *t.sandbox.fail_status.lock().unwrap() = Some(400);
+        t.sandbox.stop_fails.store(true, Ordering::SeqCst);
         let err = run(
             &t.ctx,
             JobPayload::SandboxStop {
@@ -10667,6 +10811,81 @@ pub(crate) mod tests {
             d.last_provision_error, None,
             "the first of the two copies tells; this one says nothing"
         );
+    }
+
+    #[tokio::test]
+    async fn the_same_reset_twice_tells_once() {
+        let t = make_test_ctx();
+        let seal = dummy_seal();
+        seed_deployment(
+            &t.deployments,
+            seal,
+            vec![],
+            StageStatus::Confirmed { at: Utc::now() },
+            StageStatus::Confirmed { at: Utc::now() },
+            Some(U256::from(18u64)),
+            Some("sb-old".into()),
+        );
+        let broker = attestor_shared::broker_mocks::MockBroker::new();
+        let spent = attestor_shared::sandbox_ways::InMemorySpentEnvelopes::new();
+        let ways = Arc::new(
+            attestor_shared::sandbox_ways::SandboxWays::new(
+                t.sandbox.clone(),
+                Some((
+                    attestor_shared::broker_mocks::BROKER_APP.to_string(),
+                    attestor_shared::broker_mocks::account_way(
+                        broker.clone(),
+                        attestor_shared::broker_mocks::MockProviders::new(),
+                    ),
+                )),
+                t.ctx.placements.clone(),
+                spent.clone(),
+            ),
+        );
+        let now = chrono::Utc::now().timestamp();
+        <attestor_shared::sandbox_ways::InMemorySpentEnvelopes as attestor_shared::sandbox_ways::SpentEnvelopes>::spend(
+            &*spent, Address::ZERO, "42", now + 180,
+        )
+        .await
+        .unwrap();
+        let canonical = serde_json::json!({
+            "action": "create",
+            "expires_at": now + 180,
+            "nonce": "42",
+            "payload": {"snapshot": "stub"},
+            "provider": format!("{:#x}", attestor_shared::broker_mocks::BROKER_SIGNER),
+            "resource_id": "",
+        });
+        let envelope = SandboxEnvelope {
+            wallet_address: Address::ZERO,
+            signed_message_b64: B64.encode(serde_json::to_vec(&canonical).unwrap()),
+            wallet_signature: Bytes::new(),
+        };
+        let ctx = Ctx {
+            ways: ways.clone(),
+            sandbox: ways.clone(),
+            ..t.ctx.clone()
+        };
+        let err = handle_sandbox_recreate(&ctx, seal, envelope).await.unwrap_err();
+        assert!(err.to_string().contains("used already"), "{err}");
+        let d = t.deployments.get(seal).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::NotStarted),
+            "the second copy changes no stage: {:?}",
+            d.container_stage
+        );
+        assert_eq!(
+            d.last_provision_error, None,
+            "the first of the two tells; the second copy writes nothing"
+        );
+        assert_eq!(t.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
+        assert!(t
+            .events
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| !matches!(event, WsEvent::ContainerWarning { reason, .. } if reason.contains("was not reset"))));
     }
 
     #[tokio::test]

@@ -135,6 +135,8 @@ pub enum Refused {
     Unavailable(String),
     /// The signed request itself does not pass.
     Request(&'static str),
+    /// The request bought its one call already, and arrived a second time.
+    UsedAlready,
 }
 
 impl Refused {
@@ -144,7 +146,7 @@ impl Refused {
             Self::WrongSeller => "wrong_seller",
             Self::NotThePayer(_) => "not_the_payer",
             Self::Unavailable(_) => "sandbox_broker_unavailable",
-            Self::Request(_) => "bad_request",
+            Self::Request(_) | Self::UsedAlready => "bad_request",
         }
     }
 }
@@ -161,6 +163,7 @@ impl std::fmt::Display for Refused {
             ),
             Self::Unavailable(why) => f.write_str(why),
             Self::Request(why) => f.write_str(why),
+            Self::UsedAlready => f.write_str(USED_ALREADY),
         }
     }
 }
@@ -565,19 +568,22 @@ impl SandboxWays {
         envelope: &SandboxEnvelope,
         signed: &CanonicalSignedMessage,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self
-                .spent
-                .is_spent(envelope.wallet_address, &signed.nonce)
-                .await?,
-            ALREADY_USED
-        );
+        if self
+            .spent
+            .is_spent(envelope.wallet_address, &signed.nonce)
+            .await?
+        {
+            return Err(ALREADY_USED.into());
+        }
         Ok(())
     }
 }
 
 const BROKER_UNAVAILABLE: &str = "the sandbox broker is not available right now; try again";
-const ALREADY_USED: Refused = Refused::Request("the signed request was used already; sign again");
+/// The one sentence of a request that arrived twice, on the wire and in the
+/// worker's log.
+pub const USED_ALREADY: &str = "the signed request was used already; sign again";
+const ALREADY_USED: Refused = Refused::UsedAlready;
 
 fn named_seller(signed: &CanonicalSignedMessage) -> Option<Address> {
     signed.provider.as_deref().and_then(|s| s.parse().ok())
