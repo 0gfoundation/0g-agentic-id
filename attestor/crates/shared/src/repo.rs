@@ -867,6 +867,84 @@ impl DeploymentRepo for PostgresDeploymentRepo {
             .await
     }
 
+    async fn give_back_boot(
+        &self,
+        seal: SealId,
+        failed_generation: i64,
+        old: &crate::auth::status::BootAuthorization,
+        reason: &str,
+    ) -> anyhow::Result<bool> {
+        let now = Utc::now();
+        let mut tx = deployment_tx(&self.pool).await?;
+        let restored = sqlx::query(
+            r#"UPDATE container_status_bindings
+                  SET ticket_hash            = $3,
+                      ticket_issued_at      = $4,
+                      authorized_sandbox_id = $5,
+                      authorized_container_pubkey = $6,
+                      authorized_owner      = $7,
+                      authorized_operator   = $8,
+                      operator_version      = $9,
+                      generation            = generation + 1,
+                      enabled               = FALSE,
+                      binding_hash          = NULL,
+                      boot_started_at       = 0,
+                      boot_id               = NULL
+                WHERE seal_id = $1 AND generation = $2"#,
+        )
+        .bind(seal.as_slice())
+        .bind(failed_generation)
+        .bind(old.ticket_hash.as_slice())
+        .bind(old.ticket_issued_at)
+        .bind(old.sandbox_id.as_deref())
+        .bind(old.container_pubkey.as_deref())
+        .bind(old.owner.map(|owner| owner.as_slice().to_vec()))
+        .bind(old.operator.map(|operator| operator.as_slice().to_vec()))
+        .bind(old.operator_version)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if restored == 0 {
+            return Ok(false);
+        }
+        let stages = sqlx::query(
+            "SELECT storage_stage, mint_stage FROM deployments WHERE seal_id=$1",
+        )
+        .bind(seal.as_slice())
+        .fetch_one(&mut *tx)
+        .await?;
+        let storage: StageStatus = serde_json::from_value(stages.try_get("storage_stage")?)?;
+        let mint: StageStatus = serde_json::from_value(stages.try_get("mint_stage")?)?;
+        let stopped = serde_json::to_value(StageStatus::Stopped {
+            at: now,
+            reason: reason.to_string(),
+        })?;
+        let phase = derive_phase(&storage, &mint, &StageStatus::Stopped { at: now, reason: String::new() });
+        sqlx::query(
+            r#"UPDATE deployments
+                  SET container_stage         = $2,
+                      phase                   = $3,
+                      last_provision_error    = $4,
+                      last_provision_error_at = $5,
+                      last_provision_refusal  = NULL,
+                      provision_deadline      = NULL,
+                      provision_timeout_reason = NULL,
+                      start_seen_at           = NULL,
+                      container_status        = NULL,
+                      updated_at              = $5
+                WHERE seal_id = $1"#,
+        )
+        .bind(seal.as_slice())
+        .bind(stopped)
+        .bind(phase.serde_tag())
+        .bind(reason)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn insert(&self, d: &Deployment) -> anyhow::Result<()> {
         sqlx::query(
             r#"
@@ -3238,6 +3316,80 @@ mod settings_retry_tests {
             .await
             .unwrap();
     }
+    #[tokio::test]
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    async fn postgres_give_back_boot_restores_the_old_ticket_only_at_its_generation() {
+        let pool = connect(&test_database_url()).await.unwrap();
+        let repo = PostgresDeploymentRepo::new(pool.clone());
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        sqlx::query("INSERT INTO deployments(seal_id,agent_seal_addr,owner,sandbox_id) VALUES($1,$2,$2,'sb-old')")
+            .bind(seal.as_slice())
+            .bind(Address::ZERO.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let old_generation = repo
+            .prepare_status_boot(seal, Some([1; 32]), Address::ZERO)
+            .await
+            .unwrap()
+            .unwrap();
+        repo.set_sandbox_id(seal, "sb-old".into(), None)
+            .await
+            .unwrap();
+        let old = repo.boot_authorization(seal).await.unwrap().unwrap();
+        // The failed reset minted its own ticket.
+        let failed_generation = repo
+            .prepare_status_boot(seal, Some([2; 32]), Address::ZERO)
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query("UPDATE deployments SET provision_deadline=now() WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // A newer generation owns the row: nothing is written.
+        assert!(!repo
+            .give_back_boot(seal, failed_generation + 5, &old, "reset refused: late")
+            .await
+            .unwrap());
+        let d = repo.get(seal).await.unwrap().unwrap();
+        assert!(d.provision_deadline.is_some(), "nothing was written");
+        assert!(matches!(d.container_stage, StageStatus::NotStarted));
+
+        // At its generation the old ticket counts again, disabled, one
+        // generation later, like a boot its owner stopped.
+        assert!(repo
+            .give_back_boot(seal, failed_generation, &old, "reset refused: no taker")
+            .await
+            .unwrap());
+        let d = repo.get(seal).await.unwrap().unwrap();
+        let StageStatus::Stopped { reason, .. } = &d.container_stage else {
+            panic!("{:?}", d.container_stage);
+        };
+        assert_eq!(reason, "reset refused: no taker");
+        assert_eq!(
+            d.last_provision_error.as_deref(),
+            Some("reset refused: no taker")
+        );
+        assert!(d.last_provision_error_at.is_some());
+        assert!(d.provision_deadline.is_none());
+        let boot = repo.boot_authorization(seal).await.unwrap().unwrap();
+        assert_eq!(boot.generation, failed_generation + 1);
+        assert!(!boot.enabled);
+        assert!(boot.holds_current_ticket(Some("sb-old")));
+        assert_eq!(boot.ticket_hash, old.ticket_hash);
+        assert_eq!(boot.sandbox_id.as_deref(), Some("sb-old"));
+        assert_eq!(boot.owner, old.owner);
+
+        sqlx::query("DELETE FROM deployments WHERE seal_id=$1")
+            .bind(seal.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
     async fn postgres_an_accepted_boot_or_a_new_container_clears_the_provision_error() {

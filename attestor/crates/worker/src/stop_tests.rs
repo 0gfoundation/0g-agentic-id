@@ -422,6 +422,231 @@ async fn a_deposit_way_reset_drops_the_extra_looks() {
         1
     );
 }
+
+impl StopWorld {
+    /// The old sandbox holds the agent's boot ticket, as a 0.4 create left
+    /// it.
+    async fn boot_holds(&self, id: &str) -> i64 {
+        let owner = owner_envelope("stop", id, "whoever").wallet_address;
+        let generation = self
+            .deployments
+            .prepare_status_boot(AGENT, Some([9u8; 32]), owner)
+            .await
+            .unwrap()
+            .expect("generation");
+        self.deployments
+            .boot_authorizations
+            .lock()
+            .unwrap()
+            .get_mut(&AGENT)
+            .unwrap()
+            .sandbox_id = Some(id.into());
+        generation
+    }
+
+    fn boot(&self) -> Option<attestor_shared::auth::status::BootAuthorization> {
+        self.deployments
+            .boot_authorizations
+            .lock()
+            .unwrap()
+            .get(&AGENT)
+            .cloned()
+    }
+
+    async fn start_the_old_sandbox(&self, nonce: &str) -> anyhow::Result<()> {
+        crate::jobs::run(
+            &self.ctx,
+            JobPayload::SandboxStart {
+                seal_id: AGENT,
+                sandbox_envelope: owner_envelope("start", "sb-old", nonce),
+                delegation: None,
+            },
+        )
+        .await
+    }
+}
+
+fn given_back_reason(d: &attestor_shared::types::Deployment) -> Option<&str> {
+    d.last_provision_error.as_deref()
+}
+
+#[tokio::test]
+async fn a_reset_nobody_took_gives_the_old_sandbox_back() {
+    for (status, code) in [
+        (400u16, "bad_request"),
+        (409, "no_provider"),
+        (403, "verdict"),
+        (503, "create_failed"),
+    ] {
+        let w = stop_world();
+        w.agent_runs_on("sb-old").await;
+        w.boot_holds("sb-old").await;
+        w.broker.refuse("create", status, code, "whatever");
+        let error = w.reset(&w.reset_envelope(180, "give-back")).await;
+        assert!(error.is_err(), "{} {code}: the job fails", status);
+        let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+        assert!(
+            matches!(&d.container_stage, StageStatus::Stopped { reason, .. } if reason.starts_with("reset refused: ")),
+            "{} {code}: the old sandbox is given back: {:?}",
+            status,
+            d.container_stage
+        );
+        let reason = given_back_reason(&d).unwrap_or_default();
+        assert!(reason.starts_with("reset refused: "), "{} {code}: {reason}", status);
+        let boot = w.boot().unwrap();
+        assert!(
+            boot.holds_current_ticket(Some("sb-old")),
+            "{} {code}: the ticket counts for the old sandbox again",
+            status
+        );
+        assert!(!boot.enabled);
+        w.start_the_old_sandbox("start-after").await.unwrap();
+        let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::Submitted { .. }),
+            "{} {code}: the start brings the old sandbox back: {:?}",
+            status,
+            d.container_stage
+        );
+        assert!(w.boot().unwrap().enabled, "{} {code}", status);
+    }
+}
+
+#[tokio::test]
+async fn a_reset_whose_outcome_is_unknown_fails_as_it_does_today() {
+    for status in [504u16, 502] {
+        let code = if status == 504 { "create_unanswered" } else { "provider_unreachable" };
+        let w = stop_world();
+        w.agent_runs_on("sb-old").await;
+        w.boot_holds("sb-old").await;
+        w.broker.refuse("create", status, code, "");
+        w.reset(&w.reset_envelope(180, "unknown-outcome"))
+            .await
+            .unwrap_err();
+        let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+        assert!(
+            matches!(d.container_stage, StageStatus::Failed { .. }),
+            "{status}: nothing may be given back: {:?}",
+            d.container_stage
+        );
+        assert!(
+            !w.boot().unwrap().holds_current_ticket(Some("sb-old")),
+            "{status}: a start must not be able to resume the old sandbox"
+        );
+        let started = w.start_the_old_sandbox("start-refused").await;
+        assert!(started.is_err(), "{status}");
+    }
+    // No answer at all.
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    w.broker
+        .meanwhile
+        .lock()
+        .unwrap()
+        .replace(Box::new(|call| {
+            if matches!(call, BrokerCall::Create { .. }) {
+                anyhow::bail!("sandbox broker create: no answer")
+            }
+            Ok(())
+        }));
+    w.reset(&w.reset_envelope(180, "no-answer"))
+        .await
+        .unwrap_err();
+    let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert!(matches!(d.container_stage, StageStatus::Failed { .. }));
+}
+
+#[tokio::test]
+async fn a_reset_of_a_sold_agent_gives_nothing_back() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    let generation = w.boot_holds("sb-old").await;
+    w.deployments
+        .boot_authorizations
+        .lock()
+        .unwrap()
+        .get_mut(&AGENT)
+        .unwrap()
+        .owner = Some(alloy::primitives::Address::repeat_byte(0x77));
+    w.broker.refuse("create", 400, "bad_request", "");
+    let _ = generation;
+    w.reset(&w.reset_envelope(180, "sold")).await.unwrap_err();
+    let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert!(
+        matches!(d.container_stage, StageStatus::Failed { .. }),
+        "the row belongs to somebody else now: {:?}",
+        d.container_stage
+    );
+}
+
+#[tokio::test]
+async fn a_reset_under_a_later_reset_gives_nothing_back() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    {
+        let auths = w.deployments.clone();
+        w.broker
+            .meanwhile
+            .lock()
+            .unwrap()
+            .replace(Box::new(move |call| {
+                if matches!(call, BrokerCall::Create { .. }) {
+                    let mut auths = auths.boot_authorizations.lock().unwrap();
+                    let boot = auths.get_mut(&AGENT).unwrap();
+                    boot.generation += 1;
+                }
+                Ok(())
+            }));
+    }
+    w.broker.refuse("create", 400, "bad_request", "");
+    w.reset(&w.reset_envelope(180, "second-reset"))
+        .await
+        .unwrap_err();
+    let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert!(
+        matches!(d.container_stage, StageStatus::Failed { .. }),
+        "a newer boot owns the row: {:?}",
+        d.container_stage
+    );
+}
+
+#[tokio::test]
+async fn a_reset_whose_old_sandbox_is_gone_fails_as_it_does_today() {
+    let w = stop_world();
+    w.agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    {
+        let orders = w.broker.clone();
+        w.broker
+            .meanwhile
+            .lock()
+            .unwrap()
+            .replace(Box::new(move |call| {
+                if matches!(call, BrokerCall::Create { .. }) {
+                    orders.orders.lock().unwrap().remove("sb-old");
+                    return Err(attestor_shared::broker::BrokerError {
+                    op: "create",
+                    status: 400,
+                    code: "bad_request".into(),
+                    detail: String::new(),
+                    }
+                    .into());
+                }
+                Ok(())
+            }));
+    }
+    w.reset(&w.reset_envelope(180, "old-gone"))
+        .await
+        .unwrap_err();
+    let d = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert!(
+        matches!(d.container_stage, StageStatus::Failed { .. }),
+        "the old sandbox is gone, nothing to give back: {:?}",
+        d.container_stage
+    );
+}
 #[tokio::test]
 async fn an_account_way_stop_is_sent_without_a_look_first() {
     let w = stop_world();

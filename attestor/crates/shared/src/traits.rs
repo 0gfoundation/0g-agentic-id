@@ -854,6 +854,22 @@ pub trait DeploymentRepo: Send + Sync {
         &self,
         seal_id: SealId,
     ) -> anyhow::Result<Option<crate::auth::status::BootAuthorization>>;
+    /// §6: give an old sandbox its boot back after a reset whose create
+    /// certainly made nothing. In one transaction, only while
+    /// `failed_generation` is still the row's current generation, the
+    /// binding row returns to `old`'s ticket, sandbox, container key, owner,
+    /// operator and operator version, at `generation + 1`, `enabled = FALSE`
+    /// and no binding; the deployment's stage is `Stopped { reason }`, its
+    /// phase derived, `reason` with a new time in `last_provision_error`,
+    /// and no deadline. `false`: nothing was written, the row belongs to
+    /// somebody newer.
+    async fn give_back_boot(
+        &self,
+        seal_id: SealId,
+        failed_generation: i64,
+        old: &crate::auth::status::BootAuthorization,
+        reason: &str,
+    ) -> anyhow::Result<bool>;
     /// In one transaction: compare-and-set the boot claim (enabled,
     /// generation, ticket, strictly newer `started_at`, persisted sandbox),
     /// install the status token hash and the served settings, write

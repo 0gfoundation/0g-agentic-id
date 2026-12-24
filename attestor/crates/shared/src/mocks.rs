@@ -3430,6 +3430,52 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         self.prepare_runtime_boot(seal, ticket, owner, None, None)
     }
 
+    async fn give_back_boot(
+        &self,
+        seal: SealId,
+        failed_generation: i64,
+        old: &crate::auth::status::BootAuthorization,
+        reason: &str,
+    ) -> anyhow::Result<bool> {
+        let mut rows = self.by_seal.lock().unwrap();
+        let mut auths = self.boot_authorizations.lock().unwrap();
+        let Some(boot) = auths.get_mut(&seal) else {
+            return Ok(false);
+        };
+        if boot.generation != failed_generation {
+            return Ok(false);
+        }
+        *boot = crate::auth::status::BootAuthorization {
+            generation: boot.generation + 1,
+            ticket_hash: old.ticket_hash,
+            ticket_issued_at: old.ticket_issued_at,
+            enabled: false,
+            started_at: 0,
+            owner: old.owner,
+            sandbox_id: old.sandbox_id.clone(),
+            container_pubkey: old.container_pubkey.clone(),
+            operator: old.operator,
+            operator_version: old.operator_version,
+        };
+        let now = chrono::Utc::now();
+        if let Some(d) = rows.get_mut(&seal) {
+            let stopped = StageStatus::Stopped {
+                at: now,
+                reason: reason.to_string(),
+            };
+            d.container_stage = stopped.clone();
+            d.last_provision_error = Some(reason.to_string());
+            d.last_provision_error_at = Some(now);
+            d.last_provision_refusal = None;
+            d.provision_deadline = None;
+            d.provision_timeout_reason = None;
+            d.start_seen_at = None;
+            d.container_status = None;
+            d.updated_at = now;
+        }
+        Ok(true)
+    }
+
     async fn boot_authorization(
         &self,
         seal: SealId,
