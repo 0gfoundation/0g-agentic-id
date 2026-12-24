@@ -238,7 +238,7 @@ export const GRANT_STATUS_ATTEMPTS = 3;
 
 export class SandboxGrantUnknownError extends Error {
   constructor(readonly detail: string) {
-    super(`the 0G account's permission could not be changed for certain; ${detail}`);
+    super(`no answer came to the change of the 0G account's permission; ${detail}`);
     this.name = 'SandboxGrantUnknownError';
   }
 }
@@ -261,7 +261,7 @@ async function grantChangeHolds(attestorUrl: string, opts: {
     }
   }
   if (status === null) {
-    throw new SandboxGrantUnknownError('it could not be read — look at it again before you sign');
+    throw new SandboxGrantUnknownError('look at it again before you sign');
   }
   const grant = status.grant;
   const holds = opts.revoke
@@ -271,7 +271,7 @@ async function grantChangeHolds(attestorUrl: string, opts: {
       && (opts.actions ?? []).every((a) => grant.actions?.includes(a));
   if (holds) return;
   throw new SandboxGrantUnknownError(
-    grant ? `it is now: allowed until ${new Date(grant.valid_until * 1000).toISOString()}` : 'it is now: none',
+    grant ? `it now holds one until ${new Date(grant.valid_until * 1000).toISOString()}` : 'it now holds none',
   );
 }
 
