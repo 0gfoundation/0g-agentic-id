@@ -1,6 +1,3 @@
-// A command that fails inside a session prints `error: …` and its remedy —
-// never the program's stack. The path that had it: `/use` another agent whose
-// sandbox is unreachable; the re-attach inside enterSession failed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
