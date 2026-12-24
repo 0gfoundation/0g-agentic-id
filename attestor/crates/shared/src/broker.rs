@@ -200,10 +200,14 @@ impl BrokerError {
                     "no sandbox provider offers what this agent needs at the moment; try again later".into()
                 }
             }
+            "create_failed" => "no sandbox provider could take the agent just now, and nothing was bought; try again later".into(),
             "image_mismatch" | "size_mismatch" | "rate_mismatch" => "the sandbox provider changed its offer while the sandbox was created; try again".into(),
             "create_unanswered" => "the sandbox provider did not answer in time; a sandbox that still comes up is deleted; try again in a few minutes".into(),
             "provider_code_not_approved" => "the provider of this sandbox runs a version that is not approved, so the sandbox cannot be started there; reset the agent to move it to another provider".into(),
             "account_unavailable" => "the 0G account service does not answer at the moment; try again later".into(),
+            "registry_unavailable" => "the sandbox broker cannot look up its providers at the moment; try again later".into(),
+            "stopped_since" => "the sandbox was stopped while this start was on its way; start it again if it should run".into(),
+            "start_under_way" => "another start of this sandbox is still under way; try again in a moment".into(),
             "bad_request" => format!("the sandbox broker does not accept this request ({})", self.detail),
             _ if self.is_transient() => "the sandbox broker or its provider cannot do this at the moment; try again later".into(),
             _ => format!("the sandbox broker refused this ({} {})", self.status, self.code),
@@ -360,7 +364,7 @@ pub trait ProviderDirectory: Send + Sync {
     async fn ready(&self) -> anyhow::Result<Vec<String>>;
 
     /// Checks the listed providers ahead, so that [`Self::ready`] has nobody
-    /// to wait for. The worker asks for it at its start and once a minute.
+    /// to wait for. [`keep_checked`] asks for it.
     async fn check_listed(&self);
 
     /// The listed offers of the list this attestor holds (at most ten seconds
@@ -368,6 +372,15 @@ pub trait ProviderDirectory: Send + Sync {
     /// provider and never waits for one; while no listed provider has been
     /// checked at all, all listed ones count.
     async fn offers_now(&self) -> anyhow::Result<Vec<Offer>>;
+}
+
+/// Has the listed providers checked from a program's start on and once a
+/// minute, so that no create and no price is the first to ask for them.
+pub async fn keep_checked(providers: Arc<dyn ProviderDirectory>) {
+    loop {
+        providers.check_listed().await;
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
 }
 
 /// The 0G account way of a deployment, shared by api and worker.
@@ -516,6 +529,36 @@ mod tests {
         for code in ["grantee_not_allowed", "payer_moved"] {
             let refusal = refused(403, &format!(r#"{{"error":"{code}"}}"#));
             assert!(!refusal.is_transient(), "{code}: a repeat changes nothing");
+        }
+    }
+
+    #[test]
+    fn refusals_of_the_moment_have_words_of_their_own() {
+        for (status, code, words) in [
+            (
+                409,
+                "stopped_since",
+                "the sandbox was stopped while this start was on its way; start it again if it should run",
+            ),
+            (
+                409,
+                "start_under_way",
+                "another start of this sandbox is still under way; try again in a moment",
+            ),
+            (
+                503,
+                "registry_unavailable",
+                "the sandbox broker cannot look up its providers at the moment; try again later",
+            ),
+            (
+                503,
+                "create_failed",
+                "no sandbox provider could take the agent just now, and nothing was bought; try again later",
+            ),
+        ] {
+            let refusal = refused(status, &format!(r#"{{"error":"{code}"}}"#));
+            assert_eq!(refusal.sentence(), words);
+            assert!(refusal.is_transient(), "{code}");
         }
     }
 

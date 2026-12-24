@@ -502,7 +502,7 @@ impl SandboxWays {
             Err(_) => return Ok(true),
         };
         let named = named_providers(&signed.payload).ok().flatten();
-        let snapshot = signed.payload.get("snapshot").and_then(|s| s.as_str());
+        let asked = self.asked_for(&signed.payload);
         for offer in offers {
             if named
                 .as_ref()
@@ -510,10 +510,7 @@ impl SandboxWays {
             {
                 continue;
             }
-            for snapshot_offer in &offer.snapshots {
-                if !self.snapshot_matches(snapshot, snapshot_offer) {
-                    continue;
-                }
+            for snapshot_offer in offer.snapshots.iter().filter(|entry| fits(&asked, entry)) {
                 match snapshot_offer.hourly_micros {
                     None => return Ok(true),
                     Some(hourly) if hourly <= max => return Ok(true),
@@ -525,9 +522,10 @@ impl SandboxWays {
     }
 
     /// What an agent costs on the account way now, from the list the
-    /// directory holds: the lowest hourly price among the providers a create
-    /// could go to, the stopped price of the same one, and how many there
-    /// are. Nobody offers it: both prices None, zero providers.
+    /// directory holds: the lowest hourly price among all the snapshots a
+    /// create could get, the stopped price of the same one, and how many
+    /// providers have one. Nobody offers it: both prices None, zero
+    /// providers.
     pub async fn what_an_hour_costs(
         &self,
         snapshot: &str,
@@ -536,28 +534,17 @@ impl SandboxWays {
             anyhow::bail!("this attestor has no sandbox broker");
         };
         let offers = account.way.providers.offers_now().await?;
-        let mut cheapest: Option<&crate::broker::SnapshotOffer> = None;
+        let asked = self.asked_for(&serde_json::json!({ "snapshot": snapshot }));
+        let mut fitting: Vec<&crate::broker::SnapshotOffer> = Vec::new();
         let mut providers = 0usize;
         for offer in &offers {
-            if let Some(found) = offer
-                .snapshots
-                .iter()
-                .find(|entry| self.snapshot_matches(Some(snapshot), entry))
-            {
-                providers += 1;
-                let cheaper = match (
-                    cheapest.and_then(|current| current.hourly_micros),
-                    found.hourly_micros,
-                ) {
-                    (None, _) => true,
-                    (Some(_), None) => false,
-                    (Some(current), Some(hourly)) => hourly < current,
-                };
-                if cheaper {
-                    cheapest = Some(found);
-                }
-            }
+            let before = fitting.len();
+            fitting.extend(offer.snapshots.iter().filter(|entry| fits(&asked, entry)));
+            providers += usize::from(fitting.len() > before);
         }
+        let cheapest = fitting
+            .into_iter()
+            .min_by_key(|found| found.hourly_micros.unwrap_or(i64::MAX));
         Ok(crate::broker::HoursPriced {
             hourly_micros: cheapest.and_then(|found| found.hourly_micros),
             stopped_hourly_micros: cheapest.and_then(|found| found.stopped_hourly_micros),
@@ -606,18 +593,19 @@ impl SandboxWays {
         }
     }
 
-    fn snapshot_matches(
-        &self,
-        snapshot: Option<&str>,
-        offer: &crate::broker::SnapshotOffer,
-    ) -> bool {
-        let Some(snapshot) = snapshot else {
-            return false;
-        };
-        match self.image_hashes.get(snapshot) {
-            Some(hash) => &offer.image_hash == hash,
-            None => offer.name == snapshot,
+    /// A create's payload as the broker gets it: a snapshot that
+    /// `ATTESTOR_SANDBOX_IMAGE_HASHES` names is asked for by its image.
+    fn asked_for(&self, payload: &serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        let mut asked = payload.as_object().cloned().unwrap_or_default();
+        let known = asked
+            .get("snapshot")
+            .and_then(|name| name.as_str())
+            .and_then(|name| self.image_hashes.get(name));
+        if let Some(hash) = known {
+            asked.remove("snapshot");
+            asked.insert("image_hash".into(), serde_json::Value::String(hash.clone()));
         }
+        asked
     }
 
     /// For whoever gives something up for a create before sending it: whether
@@ -790,6 +778,22 @@ impl SandboxWays {
         }
         Ok(())
     }
+}
+
+/// Whether an offer has everything a create asks for: the snapshot's name, the
+/// image's hash, or both. One that names neither leaves it to the broker.
+fn fits(
+    asked: &serde_json::Map<String, serde_json::Value>,
+    offer: &crate::broker::SnapshotOffer,
+) -> bool {
+    [("snapshot", &offer.name), ("image_hash", &offer.image_hash)]
+        .into_iter()
+        .all(|(field, has)| match asked.get(field) {
+            None | Some(serde_json::Value::Null) => true,
+            Some(value) => value
+                .as_str()
+                .is_some_and(|value| value.is_empty() || value == has),
+        })
 }
 
 const BROKER_UNAVAILABLE: &str = "the sandbox broker is not available right now; try again";
@@ -1954,8 +1958,9 @@ mod tests {
 /// each of them already has, and — when a broker is configured and its
 /// client could be built — the account way over it, with the crypto, the
 /// notes, the provision check and the create body every call of the router
-/// needs. Without a broker the router is the deposit client's own ways, and
-/// everything of it works as today.
+/// needs. From here on the broker's providers are kept checked. Without a
+/// broker the router is the deposit client's own ways, and everything of it
+/// works as today.
 pub fn build_router(
     cfg: &crate::Config,
     deposit: Arc<dyn SandboxClient>,
@@ -1969,6 +1974,9 @@ pub fn build_router(
     let account = broker
         .zip(cfg.sandbox_broker.as_ref())
         .map(|(way, cfg)| (cfg.app_id.clone(), way));
+    if let Some((_, way)) = &account {
+        tokio::spawn(crate::broker::keep_checked(way.providers.clone()));
+    }
     let mut ways = SandboxWays::new(deposit, account, placements, spent)
         .with_crypto(crypto)
         .with_notes(notes)
@@ -2238,7 +2246,7 @@ impl SandboxWays {
             guard.still_trusted().await?;
         }
         let mut obj = crate::sandbox::shared_create_body(
-            &signed.payload,
+            &serde_json::Value::Object(self.asked_for(&signed.payload)),
             seal_id,
             &self.public_ports,
             &self.attestor_public_url,
@@ -2247,12 +2255,6 @@ impl SandboxWays {
         )?;
         obj.insert("sealed".into(), serde_json::Value::Bool(true));
         obj.insert("sealed_only".into(), serde_json::Value::Bool(true));
-        if let Some(snapshot) = obj.get("snapshot").and_then(|s| s.as_str()) {
-            if let Some(hash) = self.image_hashes.get(snapshot) {
-                obj.remove("snapshot");
-                obj.insert("image_hash".into(), serde_json::Value::String(hash.clone()));
-            }
-        }
         obj.insert(
             "providers".into(),
             serde_json::Value::Array(
@@ -3541,6 +3543,30 @@ mod route_tests {
             .await
             .unwrap();
         assert_eq!(placed.id, "deposit-1");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whoever_builds_the_router_has_the_providers_checked_at_once_and_every_minute() {
+        let providers = MockProviders::new();
+        let _ways = build_router(
+            &router_cfg(Some(crate::config::SandboxBroker {
+                app_id: BROKER_APP.into(),
+                url: "https://broker.test".into(),
+                image_hashes: Default::default(),
+            })),
+            Deposit::up(),
+            Arc::new(crate::crypto::RealCrypto::new_for_test([0; 32])),
+            None,
+            Some(account_way(MockBroker::new(), providers.clone())),
+            crate::broker::in_memory_placements(),
+            InMemorySpentEnvelopes::new(),
+            InMemoryCreateNotes::new(),
+        );
+        let looked = || providers.looked.load(Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(looked(), 1, "before the first create or price");
+        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+        assert_eq!(looked(), 11);
     }
 
     #[tokio::test]

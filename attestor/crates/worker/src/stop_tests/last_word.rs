@@ -23,13 +23,10 @@ async fn serve(w: &StopWorld, queue: &PostgresJobQueue) {
                 continue;
             };
             idle = false;
-            let kind = payload.kind();
-            let done = crate::jobs::run(&w.ctx, payload).await;
-            match done {
+            match crate::jobs::run(&w.ctx, payload).await {
                 Ok(()) => queue.complete(id).await.unwrap(),
                 Err(e) => queue.fail(id, &e.to_string()).await.unwrap(),
             }
-            let _ = kind;
         }
         if idle {
             return;
@@ -180,12 +177,11 @@ async fn a_silent_chain_is_told_as_a_refusal() {
                 delegation: None,
             },
         };
-        let done = crate::jobs::run(&w.ctx, job).await;
+        assert!(crate::jobs::run(&w.ctx, job).await.is_err(), "{verb}");
         let row = w.deployments.get(AGENT).await.unwrap().unwrap();
         if row.last_provision_error.is_none() && w.told().is_empty() {
             silent.push(verb);
         }
-        let _ = done;
     }
     assert_eq!(silent, Vec::<&str>::new(), "refused and told to nobody");
 }
@@ -224,12 +220,13 @@ async fn a_reset_cut_off_after_its_stop_is_told_in_the_row() {
         },
     )
     .await;
+    assert!(settled);
     let row = w.deployments.get(AGENT).await.unwrap().unwrap();
-    assert!(
-        row.last_provision_error.is_some() || !w.told().is_empty(),
+    assert_eq!(
+        row.last_provision_error.as_deref(),
+        Some("reset refused: the attestor was restarted while it was at it; look at the agent and reset it again"),
         "the agent is down, the row says it runs, and nobody is told"
     );
-    let _ = settled;
 }
 
 #[tokio::test]
@@ -248,7 +245,7 @@ async fn a_reset_refused_right_before_its_stop_is_told_in_the_row() {
             }
             Ok(())
         }));
-    let done = w.reset(&w.reset_envelope(180, "second-look")).await;
+    assert!(w.reset(&w.reset_envelope(180, "second-look")).await.is_err());
     assert!(!w.stopped_the_old_sandbox());
     let row = w.deployments.get(AGENT).await.unwrap().unwrap();
     assert!(
@@ -256,7 +253,6 @@ async fn a_reset_refused_right_before_its_stop_is_told_in_the_row() {
             .is_some_and(|words| words.starts_with("reset refused: ")),
         "the row has to say why nothing happened"
     );
-    let _ = done;
 }
 
 #[tokio::test]
@@ -273,10 +269,9 @@ async fn a_refused_reset_gives_the_boot_back_to_whoever_started_it() {
             boot.operator_version = Some(1);
         }
         w.broker.refuse("create", 409, "rate_mismatch", "");
-        let done = w.reset(&w.reset_envelope(180, "owner-reset")).await;
+        assert!(w.reset(&w.reset_envelope(180, "owner-reset")).await.is_err());
         let row = w.deployments.get(AGENT).await.unwrap().unwrap();
         stages.push((started_by_operator, row.container_stage.state_tag()));
-        let _ = done;
     }
     assert_eq!(stages, [(false, "stopped"), (true, "stopped")]);
 }

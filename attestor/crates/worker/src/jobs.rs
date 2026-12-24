@@ -52,6 +52,10 @@ const NOT_IN_STORAGE: &str = "its data is not in storage now and no copy is left
      try again later, or create the agent again";
 const NOTHING_TO_MINT: &str = "nothing is left to mint it from; create the agent again";
 const OWNER_FINISHES: &str = "its deploy did not finish, and only its owner's wallet can finish it";
+pub(crate) const CHAIN_SILENT: &str = "the chain did not answer; sign it again";
+pub(crate) const NOT_FINISHED: &str = "the attestor could not finish it; sign it again";
+pub(crate) const CHANGED_MEANWHILE: &str = "the agent's owner or operators changed while it was under way; \
+     look at the agent and try again";
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -83,7 +87,7 @@ pub struct Ctx {
     pub placement_queries: Arc<dyn attestor_shared::placements::PlacementsQuery>,
 }
 
-
+/// A chain read that got no answer in three attempts.
 pub(crate) struct ChainSilent;
 
 impl std::fmt::Debug for ChainSilent {
@@ -94,12 +98,14 @@ impl std::fmt::Debug for ChainSilent {
 
 impl std::fmt::Display for ChainSilent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the chain did not answer; sign it again")
+        f.write_str(CHAIN_SILENT)
     }
 }
 
 impl std::error::Error for ChainSilent {}
 
+/// Makes a chain read again after 1 s and after 3 s more. A revert is an
+/// answer and is not repeated.
 async fn chain_kept_trying<T, F, Fut>(mut read: F) -> anyhow::Result<T>
 where
     F: FnMut() -> Fut,
@@ -133,31 +139,6 @@ async fn owner_of_kept_trying(
     chain_kept_trying(|| ctx.chain.owner_of(agent)).await
 }
 
-async fn told_if_the_chain_was_silent(
-    ctx: &Ctx,
-    seal: SealId,
-    permission: LifecyclePermission,
-    error: anyhow::Error,
-) -> anyhow::Error {
-    if error.downcast_ref::<ChainSilent>().is_some() {
-        let verb = match permission {
-            LifecyclePermission::Resume => "start",
-            LifecyclePermission::Stop => "stop",
-            LifecyclePermission::Provision | LifecyclePermission::Recreate => "reset",
-        };
-        let reason = error.to_string();
-        let _ = tell_refused_by(
-            ctx.deployments.as_ref(),
-            ctx.events.as_ref(),
-            seal,
-            verb,
-            &reason,
-        )
-        .await;
-    }
-    error
-}
-
 /// Owner jobs arrive through the authenticated, encrypted queue. Delegated
 /// work additionally binds its original signature to an agent and grant
 /// revision, rechecked here so revoke/regrant cannot revive queued work.
@@ -178,10 +159,7 @@ async fn authorize_lifecycle_job(
         .await?
         .ok_or_else(|| anyhow::anyhow!("unknown runtime deployment"))?;
     let owner = match d.agent_id {
-        Some(agent) => match owner_of_kept_trying(ctx, agent).await {
-            Ok(owner) => owner,
-            Err(e) => return Err(told_if_the_chain_was_silent(ctx, seal, permission, e).await),
-        },
+        Some(agent) => owner_of_kept_trying(ctx, agent).await?,
         None => d.owner,
     };
     if owner == envelope.wallet_address {
@@ -1054,12 +1032,9 @@ pub(crate) async fn tell_refused_by(
 /// silent.
 pub(crate) fn is_used_already(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<attestor_shared::sandbox_ways::Refused>(),
-            Some(attestor_shared::sandbox_ways::Refused::UsedAlready)
-        ) || cause
-            .downcast_ref::<SandboxError>()
-            .is_some_and(|se| se.message == attestor_shared::sandbox_ways::USED_ALREADY)
+        cause
+            .to_string()
+            .contains(attestor_shared::sandbox_ways::USED_ALREADY)
     })
 }
 
@@ -1160,6 +1135,14 @@ pub(crate) fn owner_words(error: &anyhow::Error) -> String {
         .map_or_else(|| error.to_string(), |broker| broker.sentence())
 }
 
+/// Whether the broker did not send a start because a stop had been asked for
+/// after it.
+fn was_stopped_since(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<attestor_shared::broker::BrokerError>()
+        .is_some_and(|refused| refused.code == "stopped_since")
+}
+
 /// Whether a reset's create certainly made nothing: the broker answered
 /// below 500 or refused in its own words with 503, or the request never
 /// left. A 503 without such a word may come from a gateway on the way.
@@ -1182,16 +1165,17 @@ fn nothing_was_created(error: &anyhow::Error) -> bool {
 }
 
 /// §6: a reset that nobody took gives the old sandbox its boot back — when
-/// the old boot held its ticket for the row's old sandbox, belongs to the
-/// owner and operator revision of this reset, and the old sandbox is not
-/// gone or broken. `Some(reason)`: given back, the row says so.
+/// the old boot held its ticket for the row's old sandbox, for the same
+/// owner, and the old sandbox is not gone or broken. Whoever of owner and
+/// operators had started it, it comes back as theirs. `Some(reason)`: given
+/// back, the row says so.
 pub(crate) async fn give_back_the_boot(
     ctx: &Ctx,
     seal_id: SealId,
     failed_generation: i64,
     old_boot: Option<&attestor_shared::auth::status::BootAuthorization>,
     old_sandbox: Option<&str>,
-    principal: &attestor_shared::auth::operator::RuntimePrincipal,
+    owner: Address,
     reason: &str,
 ) -> anyhow::Result<Option<String>> {
     let Some(boot) = old_boot else {
@@ -1200,15 +1184,7 @@ pub(crate) async fn give_back_the_boot(
     let Some(old) = old_sandbox.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if !boot.holds_current_ticket(Some(old))
-        || boot.owner != Some(principal.owner)
-        || match principal.operator_version {
-            Some(version) => {
-                boot.operator != Some(principal.actor) || boot.operator_version != Some(version)
-            }
-            None => boot.operator.is_some() || boot.operator_version.is_some(),
-        }
-    {
+    if !boot.holds_current_ticket(Some(old)) || boot.owner != Some(owner) {
         return Ok(None);
     }
     let view = provider_view(ctx, seal_id, Some(old)).await;
@@ -1347,11 +1323,82 @@ pub async fn run(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
         payload,
         JobPayload::Deploy { .. } | JobPayload::Clone { .. }
     );
+    let verb = match payload {
+        JobPayload::SandboxStart { .. } => Some("start"),
+        JobPayload::SandboxStop { .. } => Some("stop"),
+        JobPayload::SandboxRecreate { .. } => Some("reset"),
+        _ => None,
+    };
+    let before = match verb {
+        Some(_) => last_word(ctx, seal_id).await,
+        None => None,
+    };
     let done = run_job(ctx, payload).await;
-    match done {
-        Err(e) if begins_identity => Err(settled_failure(ctx, seal_id, e).await),
-        done => done,
+    match (done, verb) {
+        (Err(e), _) if begins_identity => Err(settled_failure(ctx, seal_id, e).await),
+        (Err(e), Some(verb)) => {
+            if last_word(ctx, seal_id).await == before {
+                tell_what_was_not_told(ctx, seal_id, verb, &e).await;
+            }
+            Err(e)
+        }
+        (done, _) => done,
     }
+}
+
+/// What the agent's row says about its last request. A request that fails
+/// and leaves this as it was has told its owner nothing.
+async fn last_word(ctx: &Ctx, seal_id: SealId) -> Option<impl PartialEq> {
+    let d = ctx.deployments.get(seal_id).await.ok()??;
+    Some((
+        serde_json::to_value(&d.container_stage).ok(),
+        d.last_provision_error,
+        d.last_provision_error_at,
+    ))
+}
+
+async fn tell_what_was_not_told(ctx: &Ctx, seal_id: SealId, verb: &str, e: &anyhow::Error) {
+    let Some(words) = words_of(e) else {
+        tracing::warn!(?seal_id, verb, error = %e, "refused, and only logged");
+        return;
+    };
+    let _ = tell_refused_by(
+        ctx.deployments.as_ref(),
+        ctx.events.as_ref(),
+        seal_id,
+        verb,
+        &words,
+    )
+    .await;
+}
+
+/// The words for a failure that nobody has told yet. `None`: the first copy
+/// of the request tells, or its signer has nothing to do with the agent any
+/// more. Only texts written for people are handed on: the others can name
+/// hosts of this attestor, and everybody can read the row.
+pub(crate) fn words_of(e: &anyhow::Error) -> Option<String> {
+    if is_used_already(e) {
+        return None;
+    }
+    if let Some(refusal) = e.downcast_ref::<RuntimeAuthorizationError>() {
+        return match refusal {
+            RuntimeAuthorizationError::Denied(_) => None,
+            RuntimeAuthorizationError::ChainUnavailable(_) => Some(CHAIN_SILENT.into()),
+            RuntimeAuthorizationError::StoreUnavailable(_) => Some(NOT_FINISHED.into()),
+            RuntimeAuthorizationError::TooManyRecords
+            | RuntimeAuthorizationError::BadEnvelopeRequest(_) => Some(refusal.to_string()),
+        };
+    }
+    if let Some(broker) = e.downcast_ref::<attestor_shared::broker::BrokerError>() {
+        return Some(broker.sentence());
+    }
+    if e.downcast_ref::<ChainSilent>().is_some() {
+        return Some(CHAIN_SILENT.into());
+    }
+    Some(match e.downcast_ref::<&'static str>() {
+        Some(&CHANGED_MEANWHILE) => CHANGED_MEANWHILE.into(),
+        _ => NOT_FINISHED.into(),
+    })
 }
 
 async fn settled_failure(ctx: &Ctx, seal_id: SealId, e: anyhow::Error) -> anyhow::Error {
@@ -1482,7 +1529,15 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                     Err(anyhow::anyhow!(OWNER_FINISHES))
                 };
                 if let Err(e) = finished {
-                    return Err(say_why(ctx, seal_id, e).await);
+                    tell_refused_by(
+                        ctx.deployments.as_ref(),
+                        ctx.events.as_ref(),
+                        seal_id,
+                        "start",
+                        &format!("{e:#}"),
+                    )
+                    .await?;
+                    return Err(e);
                 }
             }
             let generation = match (sandbox_id.as_deref(), boot) {
@@ -1520,12 +1575,14 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                     "sandbox start: the sandbox does not hold the current boot ticket; not starting it"
                 );
                 let _ = ctx.deployments.clear_start_seen_at(seal_id).await;
-                ctx.events
-                    .publish(WsEvent::ContainerWarning {
-                        seal_id,
-                        reason: NOT_RESUMABLE.to_string(),
-                    })
-                    .await?;
+                tell_refused_by(
+                    ctx.deployments.as_ref(),
+                    ctx.events.as_ref(),
+                    seal_id,
+                    "start",
+                    NOT_RESUMABLE,
+                )
+                .await?;
                 anyhow::bail!(NOT_RESUMABLE);
             }
             // Publish the pending stage before start can invoke provisioning;
@@ -1544,7 +1601,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                         Some(RESUME_NOT_STARTED.into()),
                     )
                     .await?,
-                "runtime authorization changed before start"
+                CHANGED_MEANWHILE
             );
             ctx.events
                 .publish(WsEvent::ContainerStarting { seal_id })
@@ -1590,8 +1647,13 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 // A failed resume never deletes the sandbox: it holds the
                 // agent's only container. The provider's state decides whether
                 // the start took effect despite the error (e.g. a lost response
-                // or a start already under way).
-                let view = provider_view(ctx, seal_id, sandbox_id.as_deref()).await;
+                // or a start already under way). A start that a later stop
+                // overtook did not, also while the sandbox still runs.
+                let view = if was_stopped_since(&e) {
+                    ProviderView::Down
+                } else {
+                    provider_view(ctx, seal_id, sandbox_id.as_deref()).await
+                };
                 if matches!(
                     view,
                     ProviderView::Running
@@ -2491,7 +2553,20 @@ async fn handle_sandbox_recreate(
         .await?;
         anyhow::bail!(format!("the agent was not reset: {error}"));
     }
-    let deployment = complete_identity(ctx, seal_id, Vec::new()).await?;
+    let deployment = match try_complete_identity(ctx, seal_id, Vec::new()).await {
+        Ok(deployment) => deployment,
+        Err(e) => {
+            tell_refused_by(
+                ctx.deployments.as_ref(),
+                ctx.events.as_ref(),
+                seal_id,
+                "reset",
+                &format!("{e:#}"),
+            )
+            .await?;
+            return Err(settled_failure(ctx, seal_id, e).await);
+        }
+    };
     let old_sandbox_id = deployment.sandbox_id.clone();
     // The boot as it stands before this reset mints its own ticket: §6 gives
     // it back when the create certainly made nothing.
@@ -2504,13 +2579,14 @@ async fn handle_sandbox_recreate(
                 .has_pending(seal_id, boot.generation)
                 .await?
         {
-            ctx.events
-                .publish(WsEvent::ContainerWarning {
-                    seal_id,
-                    reason: "sandbox already created; authority verification recovery is pending"
-                        .into(),
-                })
-                .await?;
+            tell_refused_by(
+                ctx.deployments.as_ref(),
+                ctx.events.as_ref(),
+                seal_id,
+                "reset",
+                "the sandbox of the last start is still being set up; try again in a few minutes",
+            )
+            .await?;
             return Ok(());
         }
     }
@@ -2533,14 +2609,15 @@ async fn handle_sandbox_recreate(
                     );
                     anyhow::bail!(format!("the agent was not reset: {error}"));
                 }
-                let reason = format!("the agent was not reset: {error}");
-                ctx.events
-                    .publish(WsEvent::ContainerWarning {
-                        seal_id,
-                        reason: reason.clone(),
-                    })
-                    .await?;
-                anyhow::bail!(reason);
+                tell_refused_by(
+                    ctx.deployments.as_ref(),
+                    ctx.events.as_ref(),
+                    seal_id,
+                    "reset",
+                    &owner_words(&error),
+                )
+                .await?;
+                anyhow::bail!(format!("the agent was not reset: {error}"));
             }
             if let Err(e) = ctx.sandbox.stop_as_app(seal_id, old).await {
                 anyhow::bail!(refuse_recreate_without_stopping(ctx, seal_id, &e).await);
@@ -2560,7 +2637,7 @@ async fn handle_sandbox_recreate(
         principal,
     )
     .await?
-    .ok_or_else(|| anyhow::anyhow!("new sandbox requires a boot generation"))?;
+    .ok_or_else(|| anyhow::anyhow!(CHANGED_MEANWHILE))?;
     anyhow::ensure!(
         ctx.deployments
             .transition_runtime(
@@ -2575,7 +2652,7 @@ async fn handle_sandbox_recreate(
                 None,
             )
             .await?,
-        "runtime authorization changed before create"
+        CHANGED_MEANWHILE
     );
     ctx.events
         .publish(WsEvent::ContainerStarting { seal_id })
@@ -2602,7 +2679,7 @@ async fn handle_sandbox_recreate(
                     generation,
                     old_boot.as_ref(),
                     old_sandbox_id.as_deref(),
-                    &principal,
+                    principal.owner,
                     &why,
                 )
                 .await?
@@ -4109,33 +4186,16 @@ pub async fn settle_reaped_job(
                     let settled_anything = settled.storage_failed
                         || settled.mint_failed
                         || settled.container_deadline_set;
-                    if !settled_anything && matches!(verb, Some("start") | Some("reset")) {
+                    if let (false, Some(verb)) = (settled_anything, verb) {
                         if job.followed {
                             return true;
                         }
-                        let told = match verb {
-                            Some("start") => {
-                                tell_reaped_row(
-                                    deployments,
-                                    events,
-                                    seal_id,
-                                    "start",
-                                    "the attestor was restarted while it was at it; sign it again",
-                                )
-                                .await
-                            }
-                            _ => {
-                                tell_reaped_row(
-                                    deployments,
-                                    events,
-                                    seal_id,
-                                    "reset",
-                                    "the attestor was restarted while it was at it; look at the agent and reset it again",
-                                )
-                                .await
-                            }
+                        let words = if verb == "reset" {
+                            "the attestor was restarted while it was at it; look at the agent and reset it again"
+                        } else {
+                            "the attestor was restarted while it was at it; sign it again"
                         };
-                        return told;
+                        return tell_reaped_row(deployments, events, seal_id, verb, words).await;
                     }
                 }
                 Err(e) => {
