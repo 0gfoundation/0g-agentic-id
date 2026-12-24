@@ -19,8 +19,7 @@
 //!
 //! Neither shape ever serializes the container record (key, image and
 //! provider instance recorded at provision), nor `i_data` /
-//! `provision_deadline` / `last_provision_error_at` / `updated_at` (unused by
-//! any client).
+//! `provision_deadline` / `updated_at` (unused by any client).
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -127,6 +126,9 @@ struct OwnerDeployment {
     provisioned_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_provision_error: Option<String>,
+    /// When that was written: tells a new refusal from one seen before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_provision_error_at: Option<DateTime<Utc>>,
     /// The current container's last `/status` report (`level`, `reason`,
     /// `at`): `phase` shows a `warning` as running, so this is where a
     /// running agent that cannot do its work shows.
@@ -184,6 +186,7 @@ impl From<Deployment> for OwnerDeployment {
             container_stage: d.container_stage,
             provisioned_at: d.provisioned_at,
             last_provision_error: d.last_provision_error,
+            last_provision_error_at: d.last_provision_error_at,
             container_status: d.container_status,
             migrate: None,
         }
@@ -659,6 +662,45 @@ mod tests {
             .await
             .expect("the owner's own signature ignores the record headers");
             assert_eq!(out.as_array().unwrap().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn the_owners_list_says_what_was_refused_and_when() {
+            let (state, owner) = state();
+            let list = || async {
+                list_with(
+                    &state,
+                    &owner,
+                    auth_headers(
+                        &owner,
+                        &owner,
+                        Utc::now().timestamp(),
+                        &record(&owner, &key(&HOLDER_PRIV), "session"),
+                    ),
+                )
+                .await
+                .unwrap()[0]
+                    .clone()
+            };
+            assert_eq!(list().await.get("last_provision_error_at"), None);
+            state
+                .deployments
+                .record_provision_error(
+                    SealId::repeat_byte(9),
+                    "stop refused: the chain did not answer; sign it again".into(),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+            let row = list().await;
+            assert_eq!(
+                row["last_provision_error"],
+                "stop refused: the chain did not answer; sign it again"
+            );
+            let at: chrono::DateTime<Utc> =
+                serde_json::from_value(row["last_provision_error_at"].clone()).unwrap();
+            assert!((Utc::now() - at).num_seconds() < 60);
         }
 
         #[tokio::test]

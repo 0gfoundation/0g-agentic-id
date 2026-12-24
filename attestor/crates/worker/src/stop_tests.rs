@@ -14,6 +14,7 @@ use attestor_shared::{JobPayload, SealId, WsEvent};
 use std::sync::Arc;
 
 mod last_word;
+mod told;
 
 const AGENT: SealId = SealId::repeat_byte(0x55);
 
@@ -757,24 +758,20 @@ async fn a_second_reset_gives_nothing_back_after_an_unknown_first_one() {
     assert!(!w.boot().unwrap().holds_current_ticket(Some("sb-old")));
 }
 
-/// A reset by the owner gives back a boot of the owner's, a reset by an
-/// operator one of the same operator in the same revision: any other
-/// sandbox was started under rights that no longer hold.
+/// Whoever of owner and operators had started the old sandbox, it comes back
+/// as theirs, but only as long as the agent has the same owner.
 #[tokio::test]
-async fn a_boot_goes_back_only_to_whom_it_belonged() {
+async fn a_boot_goes_back_as_it_was_and_only_for_the_same_owner() {
     use alloy::primitives::Address;
-    use attestor_shared::auth::operator::RuntimePrincipal;
     let owner = StopWorld::agent_owner();
-    let (one, another) = (Address::repeat_byte(0x66), Address::repeat_byte(0x67));
-    for (booted_by, reset_by, given) in [
-        (None, None, true),
-        (Some((one, 3)), Some((one, 3)), true),
-        (Some((one, 3)), None, false),
-        (None, Some((one, 3)), false),
-        (Some((one, 2)), Some((one, 3)), false),
-        (Some((another, 3)), Some((one, 3)), false),
+    let operator = Some((Address::repeat_byte(0x66), 3));
+    for (booted_by, owner_now, given) in [
+        (None, owner, true),
+        (operator, owner, true),
+        (None, Address::repeat_byte(0x67), false),
+        (operator, Address::repeat_byte(0x67), false),
     ] {
-        let case = format!("booted by {booted_by:?}, reset by {reset_by:?}");
+        let case = format!("booted by {booted_by:?}, owner now {owner_now}");
         let w = stop_world();
         w.agent_runs_on("sb-old").await;
         w.boot_holds("sb-old").await;
@@ -787,26 +784,23 @@ async fn a_boot_goes_back_only_to_whom_it_belonged() {
             .await
             .unwrap()
             .expect("generation");
-        let principal = RuntimePrincipal {
-            owner,
-            actor: reset_by.map_or(owner, |(who, _)| who),
-            operator_version: reset_by.map(|(_, version)| version),
-        };
         let said = crate::jobs::give_back_the_boot(
             &w.ctx,
             AGENT,
             failed,
             Some(&old),
             Some("sb-old"),
-            &principal,
+            owner_now,
             "nobody took it",
         )
         .await
         .unwrap();
         assert_eq!(said.is_some(), given, "{case}");
+        let boot = w.boot().unwrap();
+        assert_eq!(boot.holds_current_ticket(Some("sb-old")), given, "{case}");
         assert_eq!(
-            w.boot().unwrap().holds_current_ticket(Some("sb-old")),
-            given,
+            boot.operator.zip(boot.operator_version) == booted_by,
+            given || booted_by.is_none(),
             "{case}"
         );
     }

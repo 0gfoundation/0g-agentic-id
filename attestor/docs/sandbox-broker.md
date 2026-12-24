@@ -20,7 +20,7 @@ Without a broker in the settings only the deposit way exists. Which way a sandbo
 
 The wallet that signed the create is the *payer*. Only the payer starts the sandbox again. Whoever may stop the agent may stop its sandbox.
 
-**A highest price, signed with the create.** Every provider sets its own and may change it at any time, so the payer signs the most the sandbox may cost: `max_hourly_micros`, a whole number in millionths of a US dollar per hour. A create without it is refused before anything is sent. What an agent costs now is shown by `GET /sandbox-offer?snapshot=<name>`: the lowest hourly price among the providers a create could go to, the stopped price of the same one, and how many there are; without `snapshot` it answers this attestor's own. How much a running sandbox costs is in its owner's deployment view, in `placement.hourly_micros` and `placement.stopped_hourly_micros` — the price that its create locked for good, `null` when it is not known.
+**A highest price, signed with the create.** Every provider sets its own and may change it at any time, so the payer signs the most the sandbox may cost: `max_hourly_micros`, a whole number in millionths of a US dollar per hour. A create without it is refused before anything is sent. What an agent costs now is shown by `GET /sandbox-offer?snapshot=<name>`: the lowest hourly price among the providers a create could go to, the stopped price of the same one, and how many there are; without `snapshot` it answers this attestor's own. The api checks the listed providers itself, at its start and once a minute, so the first question after a restart does not have to wait for them. How much a running sandbox costs is in its owner's deployment view, in `placement.hourly_micros` and `placement.stopped_hourly_micros` — the price that its create locked for good, `null` when it is not known.
 
 ## Tables
 | Table | Holds | When its rows are lost |
@@ -66,6 +66,16 @@ A sandbox without a placement is deleted only when it can be the lost answer of 
 | 409 `no_provider`: "the price has risen above the highest you signed for; look at it again and sign" | every provider that offers the image asks more than the signed price. Look at the price again and sign again |
 | 503 `sandbox_broker_unavailable` | the broker cannot be reached or takes no requests from this attestor; nothing was changed |
 
+What the broker refuses later, while the worker is at it, stands in the agent's row (`last_provision_error`, see [sandbox-lifecycle.md](sandbox-lifecycle.md)):
+
+| The broker's code | The words in the row |
+|---|---|
+| 409 `start_under_way` | "another start of this sandbox is still under way; try again in a moment" |
+| 409 `stopped_since` | "the sandbox was stopped while this start was on its way; start it again if it should run" |
+| 503 `registry_unavailable` | "the sandbox broker cannot look up its providers at the moment; try again later" |
+| 503 `account_unavailable` | "the 0G account service does not answer at the moment; try again later" |
+| 503 `create_failed` | "no sandbox provider could take the agent just now, and nothing was bought; try again later" |
+
 ---
 
 # 认证器：用 0G 账户付款的沙盒
@@ -90,7 +100,7 @@ A sandbox without a placement is deleted only when it can be the lost answer of 
 
 签创建请求的钱包是*付款人*。只有付款人能再次启动这个沙盒；凡是有权停止智能体的人，都能停止它的沙盒。
 
-**签一个最高价。** 每家 provider 自己定价，随时可能改，所以付款人要把沙盒最多花多少钱签在请求里：`max_hourly_micros`，整数，单位是百万分之一美元每小时。缺了它，请求在发出之前就被拒绝。智能体现在多少钱，看 `GET /sandbox-offer?snapshot=<名字>`：给出能接单的 provider 里最低的每小时价格、同一家的停用价格、一共有几家；不带 `snapshot` 时看本认证器自己的那一个快照。正在运行的沙盒多少钱，在主人的部署详情里：`placement.hourly_micros` 和 `placement.stopped_hourly_micros`，是创建时锁定的价格，查不到时是 `null`。
+**签一个最高价。** 每家 provider 自己定价，随时可能改，所以付款人要把沙盒最多花多少钱签在请求里：`max_hourly_micros`，整数，单位是百万分之一美元每小时。缺了它，请求在发出之前就被拒绝。智能体现在多少钱，看 `GET /sandbox-offer?snapshot=<名字>`：给出能接单的 provider 里最低的每小时价格、同一家的停用价格、一共有几家；不带 `snapshot` 时看本认证器自己的那一个快照。api 启动时和之后每分钟都会自己把清单上的 provider 查一遍，所以重启后第一个来问价的人不用等。正在运行的沙盒多少钱，在主人的部署详情里：`placement.hourly_micros` 和 `placement.stopped_hourly_micros`，是创建时锁定的价格，查不到时是 `null`。
 
 ## 数据表
 | 表 | 存什么 | 行丢了会怎样 |
@@ -135,3 +145,13 @@ A sandbox without a placement is deleted only when it can be the lost answer of 
 | 400 `bad_request`："the signed request names no highest price per hour (max_hourly_micros); look at the price and sign again" | 付款人没有签最高价。先看 `GET /sandbox-offer`，再带上 `max_hourly_micros` 重签 |
 | 409 `no_provider`："the price has risen above the highest you signed for; look at it again and sign" | 提供这个镜像的 provider 都比签好的价钱贵。把价钱再看一遍，重新签 |
 | 503 `sandbox_broker_unavailable` | broker 连不上，或者不接受本认证器的请求；什么都没有改变 |
+
+有些拒绝是 worker 办到一半时 broker 才给出的，会写在智能体那一行里（`last_provision_error`，见 [sandbox-lifecycle.md](sandbox-lifecycle.md)）：
+
+| broker 的错误码 | 行里写的话 |
+|---|---|
+| 409 `start_under_way` | "another start of this sandbox is still under way; try again in a moment"（同一个沙盒的另一次启动还没办完，过一会儿再试） |
+| 409 `stopped_since` | "the sandbox was stopped while this start was on its way; start it again if it should run"（启动还在路上时沙盒被停了，需要的话再启动一次） |
+| 503 `registry_unavailable` | "the sandbox broker cannot look up its providers at the moment; try again later"（broker 暂时查不到 provider 的身份，稍后再试） |
+| 503 `account_unavailable` | "the 0G account service does not answer at the moment; try again later"（0G 账户服务暂时没有应答，稍后再试） |
+| 503 `create_failed` | "no sandbox provider could take the agent just now, and nothing was bought; try again later"（这会儿没有 provider 接单，什么都没买，稍后再试） |

@@ -53,8 +53,13 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 
 ## The queue
 - **Stops have a lane of their own.** The worker takes up to eight stops at once beside the one job it runs of every other kind, so a provider slow at someone's create holds up nobody's stop. Eight stops that hang hold up neither a create nor the ninth stop for longer than one of them takes to its limit.
-- **One agent's requests keep their order.** A job is taken only when no older job of the same agent is waiting and still able to run, or running with a sign of life in the last 60 seconds; a running job without one counts as dead and is left to the reaper. A stop that is taken on voids the waiting starts and resets of the same agent (error `superseded by a later stop`): the stop was the last word of the ones before it.
+- **One agent's requests keep their order.** A job is taken only when no older job of the same agent is waiting and still able to run, or running with a sign of life in the last 60 seconds; a running job without one counts as dead and is left to the reaper. A stop that is taken on voids the waiting starts, resets and retries of the same agent (error `superseded by a later stop`): the stop was the last word of the ones before it.
 - **A dropped request does not vanish.** A start, stop or reset that ran out before its turn is written into the agent's row and published as `start|stop|reset refused: the request ran out before its turn came; sign it again`, unless a later request of the same agent already tells — the teardown a sale enqueues is such a later job, so a stop dropped behind a sale says nothing. The reaper runs every 15 seconds, so the words come within 15 seconds. A request that arrived twice is only logged, its first copy tells; so is one signed by somebody who is no longer the agent's owner or operator.
+- **A request that fails says why.** Whatever ends a start, stop or reset without a change in the agent's row is written there in the same form, `start|stop|reset refused: <reason>`:
+  - The chain did not answer. It is asked again after 1 second and after 3 more, then: `the chain did not answer; sign it again`. A call that reverts is an answer and is not repeated.
+  - The attestor was restarted in the middle of it, or the job crashed. Five minutes later: `the attestor was restarted while it was at it; sign it again`, for a reset `the attestor was restarted while it was at it; look at the agent and reset it again`.
+  - Anything else that went wrong in the attestor itself: `the attestor could not finish it; sign it again`. Everybody can read the row, so the cause is in the log only.
+- **Where to read it.** `last_provision_error` has the words and `last_provision_error_at` their time, in the owner's list (`GET /deployments?owner=`) and in `GET /deployment/{seal_id}`.
 
 ## The table
 "Stop, then X" means: stop first, and record X only after the stop succeeded. If the stop fails, the row is kept, with a warning, and the path retries on its next pass.
@@ -85,6 +90,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
     - Broken: Failed;
     - anything else: the job fails with the call's reason, and the console shows "Couldn't stop".
   - When the conditional write misses because the row changed, the job publishes the row's current state, never `Ok` with nothing.
+- **A stop pressed during a reset** waits for the reset and was signed for the old sandbox. On the account way it stops the one the reset made, because it means the agent. On the deposit way the provider takes a signature for the sandbox it names only: the stop is refused, the row says so, and the owner signs a new one.
 - **The deadline runs until the agent reports that it runs.** A start, reset or deploy arms it 5 minutes ahead. The first accepted `/provision` of a boot moves it to 30 minutes ahead; a container that restarts and provisions again under the same boot does not move it. A `starting` report keeps it; every other report clears it.
 - **A Submitted row always has a deadline.** One without (earlier releases cleared it at the first `/provision`) gets one at the next pass: 30 minutes ahead when its container has provisioned, else 5. When its agent has reported before, the outcome is Stopped `resume_not_started`. A container from before AgentDNA 0.4 cannot report, so its row gets none.
 - **A Submitted row past its deadline without a sandbox** means that its worker stopped during the create. While a created sandbox is still waiting to be recorded, the deadline moves 5 minutes ahead. Otherwise the row becomes Failed "no sandbox was created for it" and its boot ends, so a sandbox that turns up later is deleted.
@@ -93,7 +99,7 @@ The start states are `starting`, `restoring`, `creating`, `pulling_snapshot`, `p
 - **A stopped row whose container reports later** is accepted only through an owner start. A Submitted row accepts a container that reports, as today.
 - **A row whose container cannot report** (no `container_pubkey`, a boot from before tickets) is not judged by the heartbeat sweep. The deadline and the owner's stop apply to it as to any row.
 - **The re-read leaves a short window** between the re-read and the stop call. A heartbeat that lands in it still has its sandbox stopped. The write after the stop then misses, and the next pass sees Down and records Stopped "stopped by the provider".
-- **A reset or retry that replaces the sandbox** reads the provider first. It stops the old sandbox only when the view is Running, StartPending, StartStuck or Unknown. If that stop fails, the reset fails with the reason and keeps the row. For Draining, Down, Missing and Broken it goes on without a stop call. Onto the account way, the reset looks before it stops: the request must still fit and be unspent, be valid for at least 45 more seconds, and a ready provider must be able to host the agent among those the payer named — otherwise nothing is stopped, no new ticket is minted, and the row keeps its stage and sandbox besides the reason (`reset refused: …` in the row's warning), and a start still works. After the stop, when the create certainly made nothing (a broker refusal below 500, 503 `create_failed`, or a request that was not sent), and the old sandbox itself held the agent's boot ticket and is still at its provider, that ticket counts again: the row becomes Stopped `reset refused: <the refusal>` and an owner start brings the old sandbox back to Submitted. When the outcome is not known (504, another 5xx, no answer), everything stays as before: failed, and only a new reset helps.
+- **A reset or retry that replaces the sandbox** reads the provider first. It stops the old sandbox only when the view is Running, StartPending, StartStuck or Unknown. If that stop fails, the reset fails with the reason and keeps the row. For Draining, Down, Missing and Broken it goes on without a stop call. Onto the account way, the reset looks before it stops: the request must still fit and be unspent, be valid for at least 45 more seconds, and a ready provider must be able to host the agent among those the payer named — otherwise nothing is stopped, no new ticket is minted, and the row keeps its stage and sandbox besides the reason (`reset refused: …` in the row's warning), and a start still works. After the stop, when the create certainly made nothing (a broker refusal below 500; 503 `create_failed`, `account_unavailable` or `registry_unavailable`; or a request that was not sent), and the old sandbox itself held the agent's boot ticket, for the same owner, and is still at its provider, that ticket counts again, whoever of owner and operators had started it: the row becomes Stopped `reset refused: <the refusal>` and an owner start brings the old sandbox back to Submitted. When the outcome is not known (504, another 5xx, no answer), everything stays as before: failed, and only a new reset helps.
 
 ## The other paths
 - **A container's `error` report.** sealed sends it when the agent cannot run (bootstrap, harness choice, the supervisor out of retries); a failed data commit is a `warning`, never an `error`. The report starts the sweep's stop: stop, then Stopped "the agent reported an error: <detail>", so a plain start can try again with its data. If the stop fails, the row keeps its stage with the detail as its warning, and the next report or sweep pass tries again.
@@ -207,8 +213,8 @@ An agent's identity is complete when its data is stored and its mint is confirme
 - **同一 agent 的请求保持先后。** 一个作业只有在同一 agent 没有更早
   的作业仍在等待且尚可运行、或正带着最近 60 秒内的存活信号运行时才会
   被取走；运行中却没有存活信号的作业视为已死，交给回收器。被取走的
-  停止会作废同一 agent 等待中的启动与重置（错误 `superseded by a
-  later stop`）：停止是它之前那些请求的最后一句话。
+  停止会作废同一 agent 等待中的启动、重置与重试（错误 `superseded by
+  a later stop`）：停止是它之前那些请求的最后一句话。
 - **被丢弃的请求不会无声消失。** 轮到之前就已过期的启动、停止或重置
   会写入该 agent 的行并对外发布 `start|stop|reset refused: the
   request ran out before its turn came; sign it again`；但同一 agent
@@ -216,6 +222,21 @@ An agent's identity is complete when its data is stored and its mint is confirme
   一个更晚的作业，因此被丢弃在出售之后的停止什么都不说。回收器每
   15 秒运行一次，这句话 15 秒内就会到。到达两次的请求只留日志，由它的
   第一份开口；已不再是该 agent 所有者或运营者的签名也一样。
+- **失败的请求会说明原因。** 启动、停止或重置结束了、却没有改变该
+  agent 的行，原因就以同样的形式写进去：
+  `start|stop|reset refused: <原因>`。
+  - 链没有应答：1 秒后再问一次，再过 3 秒又问一次，仍无应答就写 `the
+    chain did not answer; sign it again`。调用被 revert 也是应答，不再
+    重问。
+  - 处理到一半认证器重启了，或者作业崩溃了：5 分钟后写 `the attestor
+    was restarted while it was at it; sign it again`；重置则写 `the
+    attestor was restarted while it was at it; look at the agent and
+    reset it again`。
+  - 认证器自己出了别的错：`the attestor could not finish it; sign it
+    again`。这一行谁都能读，所以真正的原因只写在日志里。
+- **在哪里看。** `last_provision_error` 是这句话，
+  `last_provision_error_at` 是写下它的时间；所有者的列表
+  （`GET /deployments?owner=`）和 `GET /deployment/{seal_id}` 里都有。
 
 ## 表
 
@@ -262,6 +283,9 @@ An agent's identity is complete when its data is stored and its mint is confirme
     - 其他情况：作业以调用的原因失败，控制台显示 "Couldn't stop"。
   - 条件写入因该行已变化而落空时，作业发布该行的当前状态，绝不以 `Ok`
     无声结束。
+- **重置进行中按下的停止**要等重置结束，而它签的是旧沙箱。在账户路径上，它
+  停止重置新建的那个沙箱，因为它要停的是这个 agent。在押金路径上，provider
+  只认签名里写明的那个沙箱：这次停止被拒绝，原因写进该行，由所有者重新签名。
 - **截止期一直计到 agent 上报它在运行。** 启动、重置或部署把它设在 5 分钟之
   后；一次启动里第一个被接受的 `/provision` 把它移到 30 分钟之后，容器在同一次
   启动里重启并再次 `/provision` 不会再移动它。`starting` 上报保留它，其他上报
@@ -292,9 +316,11 @@ An agent's identity is complete when its data is stored and its mint is confirme
   用过、还剩至少 45 秒有效期，且在付款人点名的 provider 里有一个就绪的
   能托管该 agent——否则什么也不停止，不铸造新票据，该行除了原因
   （行警告里的 `reset refused: …`）之外保持原阶段与原沙箱，启动仍然有
-  效。停止之后，若创建确实什么都没做成（broker 回了 500 以下的拒绝、
-  503 `create_failed`，或请求根本没发出），而旧沙箱自己持有该 agent 的
-  启动票据、也仍在它的 provider 那里，那张票据重新算数：行变为
+  效。停止之后，若创建确实什么都没做成（broker 回了 500 以下的拒绝，
+  503 `create_failed`、`account_unavailable`、`registry_unavailable`，
+  或请求根本没发出），而旧沙箱自己持有该 agent 的启动票据、所有者没
+  变、也仍在它的 provider 那里，那么不管当初是所有者还是运营者启动的，
+  那张票据都重新算数：行变为
   Stopped `reset refused: <拒绝原因>`，所有者的一次启动把旧沙箱带回
   Submitted。结果未知时（504、其他 5xx、没有应答），一切照旧：失败，
   只有一条新重置能解决。

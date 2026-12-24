@@ -85,36 +85,33 @@ async fn the_price_shown_is_one_a_create_can_go_to() {
         ),
     ];
     let (api, worker) = (fixture(list.clone()).await, fixture(list).await);
-    worker.providers.check_listed().await;
     let (api_ways, worker_ways) = (
         router(api.providers.clone()),
         router(worker.providers.clone()),
     );
-
-    let shown = api_ways.what_an_hour_costs("agentdna-base").await.unwrap();
-    let real = worker_ways
-        .what_an_hour_costs("agentdna-base")
-        .await
-        .unwrap();
     for round in 1..=3 {
+        for f in [&api, &worker] {
+            f.providers.check_listed().await;
+        }
         let shown = api_ways.what_an_hour_costs("agentdna-base").await.unwrap();
+        assert_eq!(
+            (shown.hourly_micros, shown.providers),
+            (Some(16_000), 1),
+            "round {round}: only a provider that a create can go to"
+        );
         let most = (shown.hourly_micros.unwrap() * 3 + 1) / 2;
         let envelope = create_with(
             serde_json::json!({"snapshot": "agentdna-base", "max_hourly_micros": most}),
             &format!("round-{round}"),
         );
-        let refused = worker_ways.look_before_reset(&envelope).await.unwrap_err();
+        let looked = worker_ways.look_before_reset(&envelope).await;
+        assert!(looked.is_ok(), "{:?}", looked.map_err(|e| words(&e)));
         for f in [&api, &worker] {
             f.clock.fetch_add(60, Ordering::SeqCst);
         }
-        worker.providers.check_listed().await;
     }
     cheap.stop();
     usable.stop();
-    assert_eq!(
-        shown, real,
-        "the price shown has to be one that a create can get"
-    );
 }
 
 #[tokio::test]
@@ -137,7 +134,14 @@ async fn the_cheapest_snapshot_of_a_provider_counts() {
         .await
         .unwrap();
     server.stop();
-    assert_eq!(shown.hourly_micros, Some(10_000));
+    assert_eq!(
+        (
+            shown.hourly_micros,
+            shown.stopped_hourly_micros,
+            shown.providers
+        ),
+        (Some(10_000), Some(200), 1)
+    );
 }
 
 #[tokio::test]

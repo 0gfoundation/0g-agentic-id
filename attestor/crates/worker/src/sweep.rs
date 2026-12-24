@@ -276,17 +276,6 @@ impl AccountReportPaths {
     }
 }
 
-/// Has the broker's providers checked from the worker's start on, so that no
-/// create is the first to ask for them.
-pub async fn keep_checked(
-    providers: std::sync::Arc<dyn attestor_shared::broker::ProviderDirectory>,
-) {
-    loop {
-        providers.check_listed().await;
-        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-    }
-}
-
 fn asking_window() -> std::time::Duration {
     std::time::Duration::from_secs(10)
 }
@@ -2537,15 +2526,4 @@ mod tests {
     }
 
 
-    #[tokio::test(start_paused = true)]
-    async fn the_providers_are_checked_at_the_start_and_every_minute() {
-        let providers = attestor_shared::broker_mocks::MockProviders::new();
-        let looked = || providers.looked.load(std::sync::atomic::Ordering::SeqCst);
-        let task = tokio::spawn(super::keep_checked(providers.clone()));
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        assert_eq!(looked(), 1, "before the first create");
-        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
-        assert_eq!(looked(), 11);
-        task.abort();
-    }
 }
