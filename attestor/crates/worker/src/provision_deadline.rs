@@ -722,6 +722,102 @@ mod tests {
         assert_eq!(w.sandbox.app_stop_calls.load(Ordering::SeqCst), 0);
     }
 
+
+    /// A sandbox whose answer also names why the broker stopped it.
+    struct StoppedFor {
+        inner: ConfigurableSandbox,
+        stop_reason: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::SandboxClient for StoppedFor {
+        async fn create(
+            &self,
+            _seal_id: SealId,
+            _envelope: &SandboxEnvelope,
+            _boot_ticket: Option<&str>,
+        ) -> anyhow::Result<attestor_shared::SandboxCreateResponse> {
+            unreachable!("the deadline pass never creates")
+        }
+        async fn start(
+            &self,
+            _seal_id: SealId,
+            _envelope: &SandboxEnvelope,
+        ) -> anyhow::Result<()> {
+            unreachable!("the deadline pass never starts")
+        }
+        async fn stop(
+            &self,
+            _seal_id: SealId,
+            _envelope: &SandboxEnvelope,
+        ) -> anyhow::Result<()> {
+            unreachable!("the deadline pass never stops by envelope")
+        }
+        async fn admin_delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
+            self.inner.admin_delete(sandbox_id).await
+        }
+        async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<Info>> {
+            Ok(self
+                .inner
+                .get_sandbox(sandbox_id)
+                .await?
+                .map(|mut info| {
+                    info.stop_reason = Some(self.stop_reason.into());
+                    info
+                }))
+        }
+        async fn start_as_app(&self, _seal_id: SealId, _sandbox_id: &str) -> anyhow::Result<()> {
+            unreachable!("the deadline pass never starts as app")
+        }
+        async fn grant_lookup(
+            &self,
+            _owner: alloy::primitives::Address,
+            _grantee: alloy::primitives::Address,
+        ) -> anyhow::Result<Option<attestor_shared::sandbox::SandboxGrant>> {
+            unreachable!("the deadline pass never looks up grants")
+        }
+        async fn relay_grant(
+            &self,
+            _envelope: &SandboxEnvelope,
+            _body: Option<&str>,
+            _revoke: bool,
+        ) -> anyhow::Result<(u16, String)> {
+            unreachable!("the deadline pass never relays a grant")
+        }
+        async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+            self.inner.stop_as_app(seal_id, sandbox_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_sandbox_says_why_the_broker_stopped_it() {
+        let now = Utc::now();
+        let w = World::new(None, None);
+        w.set_state(Some("stopped"), None);
+        let state = w.sandbox.sandbox_state.lock().unwrap().clone();
+        let inner = ConfigurableSandbox::new();
+        *inner.sandbox_state.lock().unwrap() = state;
+        let sandbox = StoppedFor {
+            inner,
+            stop_reason: "no_funds",
+        };
+        reconcile_provision_timeouts(
+            &w.repo,
+            attestor_shared::runtime_creates::in_memory().as_ref(),
+            &sandbox,
+            &w.events,
+            now,
+        )
+        .await;
+        match w.stage() {
+            StageStatus::Failed { reason, .. } => assert_eq!(
+                reason,
+                "stopped by the provider: the 0G account has no money left"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
     struct RowChanging {
         inner: ConfigurableSandbox,
         repo: Arc<InMemoryDeploymentRepo>,

@@ -329,6 +329,7 @@ impl BrokerApi for HttpBroker {
             id,
             state: answer["state"].as_str().unwrap_or_default().to_string(),
             desired_state: answer["desiredState"].as_str().map(str::to_string),
+                    stop_reason: None,
         }))
     }
 
@@ -1508,6 +1509,46 @@ mod broker_call_tests {
             1
         );
         assert_eq!(hits(&server, "/api/info"), 1);
+        server.stop();
+    }
+
+
+    #[tokio::test]
+    async fn a_get_reads_the_brokers_stop_reason_and_a_stop_asked_at() {
+        let mut stopped = placed_body();
+        stopped["state"] = serde_json::json!("stopped");
+        stopped["stop_reason"] = serde_json::json!("no_funds");
+        let inner = info_handler(Arc::new(move |_: &Recorded| answer(200, stopped.clone())));
+        let (broker, server) = broker_fixture(inner).await;
+        let read = broker.get("sbx-1-2").await.unwrap().unwrap();
+        assert_eq!(read.stop_reason.as_deref(), Some("no_funds"));
+        server.stop();
+
+        let mut asked = placed_body();
+        asked["state"] = serde_json::json!("stopped");
+        asked["stop_asked_at"] = serde_json::json!(1_800_000_000);
+        let inner = info_handler(Arc::new(move |_: &Recorded| answer(200, asked.clone())));
+        let (broker, server) = broker_fixture(inner).await;
+        let read = broker.get("sbx-1-2").await.unwrap().unwrap();
+        assert_eq!(
+            read.stop_reason.as_deref(),
+            Some("stop_asked"),
+            "no stop_reason and a stop_asked_at: the payer had it stopped"
+        );
+        server.stop();
+
+        let mut both = placed_body();
+        both["state"] = serde_json::json!("stopped");
+        both["stop_reason"] = serde_json::json!("no_funds");
+        both["stop_asked_at"] = serde_json::json!(1_800_000_000);
+        let inner = info_handler(Arc::new(move |_: &Recorded| answer(200, both.clone())));
+        let (broker, server) = broker_fixture(inner).await;
+        let read = broker.get("sbx-1-2").await.unwrap().unwrap();
+        assert_eq!(
+            read.stop_reason.as_deref(),
+            Some("no_funds"),
+            "the money is the reason"
+        );
         server.stop();
     }
 

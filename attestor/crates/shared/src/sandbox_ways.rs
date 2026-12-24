@@ -868,6 +868,7 @@ mod tests {
                 id: id.into(),
                 state: "started".into(),
                 desired_state: None,
+                stop_reason: None,
             }))
         }
         async fn grant_lookup(
@@ -2552,6 +2553,7 @@ mod route_tests {
                 id: "deposit-1".into(),
                 state: "started".into(),
                 desired_state: Some("started".into()),
+                stop_reason: None,
             }))
         }
 

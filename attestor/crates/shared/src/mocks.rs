@@ -997,6 +997,7 @@ impl SandboxClient for MockSandbox {
             id: sandbox_id.to_string(),
             state: "started".into(),
             desired_state: Some("started".into()),
+                    stop_reason: None,
         }))
     }
 
@@ -1300,6 +1301,7 @@ impl SandboxClient for ConfigurableSandbox {
                 id: sandbox_id.to_string(),
                 state,
                 desired_state,
+                            stop_reason: None,
             }))
     }
 

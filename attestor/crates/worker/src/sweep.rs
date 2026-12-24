@@ -898,6 +898,84 @@ mod tests {
         place(placements, sb, provider_app).await;
     }
 
+
+    /// A sandbox whose answer also names why the broker stopped it.
+    struct StoppedFor {
+        inner: ConfigurableSandbox,
+        stop_reason: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::SandboxClient for StoppedFor {
+        async fn create(
+            &self,
+            _seal_id: attestor_shared::SealId,
+            _envelope: &attestor_shared::SandboxEnvelope,
+            _boot_ticket: Option<&str>,
+        ) -> anyhow::Result<attestor_shared::SandboxCreateResponse> {
+            unreachable!("the sweep never creates")
+        }
+        async fn start(
+            &self,
+            _seal_id: attestor_shared::SealId,
+            _envelope: &attestor_shared::SandboxEnvelope,
+        ) -> anyhow::Result<()> {
+            unreachable!("the sweep never starts by envelope")
+        }
+        async fn stop(
+            &self,
+            _seal_id: attestor_shared::SealId,
+            _envelope: &attestor_shared::SandboxEnvelope,
+        ) -> anyhow::Result<()> {
+            unreachable!("the sweep never stops by envelope")
+        }
+        async fn admin_delete(&self, sandbox_id: &str) -> anyhow::Result<()> {
+            self.inner.admin_delete(sandbox_id).await
+        }
+        async fn get_sandbox(
+            &self,
+            sandbox_id: &str,
+        ) -> anyhow::Result<Option<attestor_shared::SandboxInfo>> {
+            Ok(self
+                .inner
+                .get_sandbox(sandbox_id)
+                .await?
+                .map(|mut info| {
+                    info.stop_reason = Some(self.stop_reason.into());
+                    info
+                }))
+        }
+        async fn grant_lookup(
+            &self,
+            _owner: alloy::primitives::Address,
+            _grantee: alloy::primitives::Address,
+        ) -> anyhow::Result<Option<attestor_shared::sandbox::SandboxGrant>> {
+            unreachable!("the sweep never looks up grants")
+        }
+        async fn relay_grant(
+            &self,
+            _envelope: &attestor_shared::SandboxEnvelope,
+            _body: Option<&str>,
+            _revoke: bool,
+        ) -> anyhow::Result<(u16, String)> {
+            unreachable!("the sweep never relays a grant")
+        }
+        async fn start_as_app(
+            &self,
+            _seal_id: attestor_shared::SealId,
+            _sandbox_id: &str,
+        ) -> anyhow::Result<()> {
+            unreachable!("the sweep never starts as app")
+        }
+        async fn stop_as_app(
+            &self,
+            seal_id: attestor_shared::SealId,
+            sandbox_id: &str,
+        ) -> anyhow::Result<()> {
+            self.inner.stop_as_app(seal_id, sandbox_id).await
+        }
+    }
+
     fn stage_of(repo: &InMemoryDeploymentRepo) -> StageStatus {
         repo.by_seal
             .lock()
@@ -1051,6 +1129,47 @@ mod tests {
         .await;
         assert_eq!(gets(true), 2, "after the minute the pass looks again");
         assert_eq!(gets(false), 10, "the healthy ones are looked at again");
+    }
+
+
+    #[tokio::test]
+    async fn a_stopped_sandbox_says_why_the_broker_stopped_it() {
+        let now = Utc::now();
+        let repo = InMemoryDeploymentRepo::new();
+        running(&repo, now - Duration::minutes(20), true);
+        let placements = attestor_shared::placements::PlacementsMirror::new();
+        place(&placements, "sb-1", "provider-app").await;
+        let sandbox = StoppedFor {
+            inner: {
+                let inner = ConfigurableSandbox::new();
+                *inner.sandbox_state.lock().unwrap() = Some("stopped".into());
+                inner
+            },
+            stop_reason: "no_funds",
+        };
+        let events = InMemoryEventBus::new();
+        let mut deposits = ReportPath::unpinned();
+        let mut account =
+            AccountReportPaths::new(Some(attestor_shared::broker_mocks::MockProviders::new()));
+        let healthy = |_| async { true };
+        reconcile_stale_runners(
+            &repo,
+            placements.as_ref(),
+            &sandbox,
+            &events,
+            &mut deposits,
+            &mut account,
+            healthy,
+            now + Duration::minutes(21),
+        )
+        .await;
+        match stage_of(&repo) {
+            StageStatus::Stopped { reason, .. } => assert_eq!(
+                reason,
+                "stopped by the provider: the 0G account has no money left"
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

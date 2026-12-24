@@ -7762,6 +7762,7 @@ pub(crate) mod tests {
                 id: "sb-rr".into(),
                 state: state.into(),
                 desired_state: desired.map(Into::into),
+                            stop_reason: None,
             })
         }
     }

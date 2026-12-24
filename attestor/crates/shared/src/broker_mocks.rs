@@ -296,6 +296,7 @@ impl BrokerApi for MockBroker {
                 id: sandbox_id.into(),
                 state: order.state.clone(),
                 desired_state: order.desired_state.clone(),
+                            stop_reason: None,
             }))
     }
 

@@ -211,6 +211,15 @@ impl BrokerError {
     }
 }
 
+/// What a pass writes as the reason of a sandbox the broker stopped: None
+/// when the answer names nothing (then "stopped by the provider" stays). The
+/// words are the same as those of a verdict; `stop_asked` — the payer pressed
+/// Stop on the broker's own page — has its own; an unknown word stands as it
+/// read, at most 60 characters.
+pub fn stop_reason_in_words(_stop_reason: Option<&str>) -> Option<String> {
+    None
+}
+
 fn reason_in_words(reason: &str) -> &str {
     match reason {
         "closed" => "the account is closed",
@@ -594,6 +603,56 @@ mod tests {
             repo.get("sb-1").await.unwrap(),
             Some(written_before),
             "its row does not change: never a 0 where it was null"
+        );
+    }
+
+
+    #[test]
+    fn the_stopped_reason_names_its_words_in_both_sentences() {
+        for (reason, said) in [
+            ("no_funds", "stopped by the provider: the 0G account has no money left"),
+            (
+                "account_budget",
+                "stopped by the provider: the account's limit is reached",
+            ),
+            (
+                "key_budget",
+                "stopped by the provider: the limit set for this wallet is reached",
+            ),
+            (
+                "principal_budget",
+                "stopped by the provider: this member's limit is reached",
+            ),
+            (
+                "sponsor_cap",
+                "stopped by the provider: its sponsor's limit is reached",
+            ),
+            (
+                "sponsor_ending",
+                "stopped by the provider: its sponsor has ended the sponsorship",
+            ),
+            (
+                "pay_conflict",
+                "stopped by the provider: its payment has to be sorted out in the 0G account",
+            ),
+            ("closed", "stopped by the provider: the account is closed"),
+            ("strange_word", "stopped by the provider: strange_word"),
+        ] {
+            assert_eq!(
+                stop_reason_in_words(Some(reason)).as_deref(),
+                Some(said),
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            stop_reason_in_words(Some("stop_asked")).as_deref(),
+            Some("stopped at the request of the 0G account that pays")
+        );
+        assert_eq!(stop_reason_in_words(None), None);
+        let long = "x".repeat(100);
+        assert_eq!(
+            stop_reason_in_words(Some(&long)),
+            Some(format!("stopped by the provider: {}", "x".repeat(52)))
         );
     }
 
