@@ -145,4 +145,21 @@ mod tests {
             assert_eq!(without_addresses(before), after, "{before}");
         }
     }
+
+    #[test]
+    fn no_field_of_a_public_row_names_a_host() {
+        use crate::types::StageStatus;
+        let at = chrono::Utc::now();
+        let words = |what: &str| format!("{what}: no answer from https://10.1.2.3:8545/");
+        let mut row = crate::mocks::deployment_fixture(Default::default());
+        row.storage_stage = StageStatus::Failed { at, reason: words("storage") };
+        row.mint_stage = StageStatus::Failed { at, reason: words("mint") };
+        row.container_stage = StageStatus::Stopped { at, reason: words("container") };
+        row.last_provision_error = Some(words("stop refused"));
+        let row = serde_json::to_string(&row.for_everybody()).unwrap();
+        for what in ["storage", "mint", "container", "stop refused"] {
+            assert!(row.contains(&format!("{what}: no answer from …")), "{row}");
+        }
+        assert!(!row.contains("10.1.2.3"), "{row}");
+    }
 }
