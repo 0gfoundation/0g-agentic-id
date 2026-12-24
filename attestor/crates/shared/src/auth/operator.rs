@@ -327,6 +327,18 @@ pub async fn validate_operator_checkpoint(
     Ok(())
 }
 
+/// Why an operator's request is refused although the operator still holds the
+/// office: the owner renewed the authorization while the request waited.
+pub const OPERATOR_AUTHORIZATION_RENEWED: &str =
+    "the operator's authorization was renewed since; sign it again";
+
+/// The owner renewed an operator's authorization while one of its requests
+/// waited in the queue: the envelope still names the version it was signed
+/// under. Its answer stays as it is; only what the row tells changes.
+#[derive(Debug, thiserror::Error)]
+#[error("operator envelope authorization version mismatch")]
+pub struct OperatorVersionMismatch;
+
 pub async fn authorize_runtime(
     chain: &dyn ChainClient,
     crypto: &dyn CryptoModule,
@@ -521,10 +533,15 @@ async fn authorize_runtime_inner(
             anyhow::ensure!(
                 binding.chain_id == chain_id
                     && binding.contract == contract
-                    && binding.seal_id == d.seal_id
-                    && binding.operator_version == grant.version,
+                    && binding.seal_id == d.seal_id,
                 "operator envelope agent or authorization version mismatch"
             );
+            if binding.operator_version != grant.version {
+                if binding.operator_version < grant.version {
+                    return Err(anyhow::Error::new(OperatorVersionMismatch));
+                }
+                anyhow::bail!("operator envelope agent or authorization version mismatch");
+            }
             let now = chrono::Utc::now().timestamp();
             if message.expires_at <= now {
                 return Err(RuntimeAuthorizationError::Refused(

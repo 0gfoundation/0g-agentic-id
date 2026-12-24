@@ -3,7 +3,7 @@
 use alloy::primitives::{Address, Bytes, B256};
 use attestor_shared::auth::operator::{
     authorize_runtime, create_permission, revalidate_runtime_principal, validate_operator_snapshot,
-    LifecyclePermission, RuntimeAuthorizationError, RuntimePrincipal,
+    LifecyclePermission, OperatorVersionMismatch, RuntimeAuthorizationError, RuntimePrincipal,
 };
 use attestor_shared::{
     agent_card::{build_agent_card, AgentCardInputs},
@@ -1186,6 +1186,13 @@ fn row_words_of(error: &anyhow::Error) -> String {
             RuntimeAuthorizationError::ChainUnavailable(_) => CHAIN_SILENT.into(),
             RuntimeAuthorizationError::TooManyRecords
             | RuntimeAuthorizationError::BadEnvelopeRequest(_) => auth.to_string(),
+            RuntimeAuthorizationError::Denied(inner)
+                if inner
+                    .chain()
+                    .any(|cause| cause.is::<OperatorVersionMismatch>()) =>
+            {
+                attestor_shared::auth::operator::OPERATOR_AUTHORIZATION_RENEWED.into()
+            }
             RuntimeAuthorizationError::Denied(_) | RuntimeAuthorizationError::StoreUnavailable(_) => {
                 NOT_FINISHED.into()
             }
@@ -1225,6 +1232,12 @@ fn row_words_of(error: &anyhow::Error) -> String {
         .find_map(|cause| cause.downcast_ref::<SandboxError>())
     {
         Some(answer) if answer.status.is_some() => error.to_string(),
+        Some(answer)
+            if answer.message
+                == attestor_shared::sandbox::ENVELOPE_TARGETS_ANOTHER_PROVIDER =>
+        {
+            attestor_shared::sandbox::ENVELOPE_TARGETS_ANOTHER_PROVIDER.into()
+        }
         _ => NOT_FINISHED.into(),
     }
 }
@@ -1525,8 +1538,14 @@ pub(crate) fn words_of(e: &anyhow::Error) -> Option<String> {
     if is_used_already(e) {
         return None;
     }
+    let authorization_was_renewed = |refusal: &RuntimeAuthorizationError| {
+        matches!(refusal, RuntimeAuthorizationError::Denied(inner)
+            if inner.chain().any(|cause| cause.is::<OperatorVersionMismatch>()))
+    };
     if e.downcast_ref::<RuntimeAuthorizationError>()
-        .is_some_and(|refusal| matches!(refusal, RuntimeAuthorizationError::Denied(_)))
+        .is_some_and(|refusal| {
+            matches!(refusal, RuntimeAuthorizationError::Denied(_)) && !authorization_was_renewed(refusal)
+        })
     {
         return None;
     }
