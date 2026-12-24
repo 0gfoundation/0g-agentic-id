@@ -228,3 +228,35 @@ test('a permission that was taken away by the unknown change says it now holds n
     );
   } finally { s.restore(); }
 });
+
+const halfBody = (status) => new Response(
+  new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode('{"ok":true,')); },
+  }),
+  { status, headers: { 'content-type': 'application/json' } },
+);
+
+test('a relay that sends its headers and then half a body cannot hold the caller forever', async () => {
+  const s = stubFetch({
+    relay: () => Promise.resolve(halfBody(200)),
+    status: () => Promise.resolve(new Response(JSON.stringify({
+      grantee: GRANTEE, grant: { owner: OWNER, grantee: GRANTEE, actions: ACTIONS, valid_until: VALID_UNTIL, created_at: 1 },
+    }), { status: 200 })),
+  });
+  try {
+    const bounded = sandboxGrantRequest({ ...signer(), relayTimeoutMs: 100 }, 'grant', ACTIONS, VALID_UNTIL, '0g-account');
+    const done = await Promise.race([bounded.then(() => 'done', (e) => `threw: ${e.message}`), new Promise((r) => setTimeout(() => r('held'), 1500))]);
+    assert.notEqual(done, 'held', 'the caller was held forever by a body that never ends');
+    assert.equal(done, 'done', `the grant holds; instead: ${done}`);
+  } finally { s.restore(); }
+});
+
+test('half a body after a refusal is the refusal it says', async () => {
+  const s = stubFetch({ relay: () => Promise.resolve(halfBody(409)), status: () => Promise.resolve(new Response('down', { status: 500 })) });
+  try {
+    const bounded = sandboxGrantRequest({ ...signer(), relayTimeoutMs: 100 }, 'grant', ACTIONS, VALID_UNTIL, '0g-account');
+    const done = await Promise.race([bounded.then(() => 'done', (e) => `threw: ${e.name}: ${e.message}`), new Promise((r) => setTimeout(() => r('held'), 1500))]);
+    assert.notEqual(done, 'held', 'the caller was held forever by a body that never ends');
+    assert.match(done, /threw: .*\/sandbox-grant failed: HTTP 409/, `the refusal it says: ${done}`);
+  } finally { s.restore(); }
+});
