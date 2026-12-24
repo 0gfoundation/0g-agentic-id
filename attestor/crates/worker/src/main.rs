@@ -3,6 +3,8 @@
 
 #[cfg(test)]
 mod failed_deploy_tests;
+#[cfg(test)]
+mod stop_tests;
 mod jobs;
 mod lineage;
 mod lost_creates;
