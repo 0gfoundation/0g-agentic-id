@@ -436,6 +436,7 @@ mod tests {
         .unwrap();
     }
 
+
     async fn row(pool: &PgPool, id: JobId) -> (String, Option<serde_json::Value>, Option<String>) {
         let r = sqlx::query("SELECT status, payload, error FROM jobs WHERE id=$1")
             .bind(id)
@@ -522,11 +523,7 @@ mod tests {
                 ReapCause::Expired
             };
             assert_eq!(r.cause, cause);
-            assert_eq!(
-                r.taken_at.is_some(),
-                r.id == job,
-                "only a job that was taken has a time"
-            );
+            assert_eq!(r.taken_at.is_some(), r.id == job, "only a job that was taken has a time");
         }
         for id in [job, expired] {
             let (status, payload, _) = row(&pool, id).await;
@@ -558,11 +555,7 @@ mod tests {
             let mine: Vec<_> = again.iter().filter(|r| r.id == id).collect();
             assert_eq!(mine.len(), 1, "{again:?}");
             assert_eq!((mine[0].cause, mine[0].seal_id), (cause, Some(seal)));
-            assert_eq!(
-                mine[0].taken_at.is_some(),
-                id == job,
-                "a later sweep knows it too"
-            );
+            assert_eq!(mine[0].taken_at.is_some(), id == job, "a later sweep knows it too");
         }
         sqlx::query("UPDATE jobs SET completed_at = now() - interval '2 days' WHERE id = ANY($1)")
             .bind(vec![job, expired])
@@ -966,31 +959,20 @@ mod tests {
             .execute(&mut *other)
             .await
             .unwrap();
-        sqlx::query(
-            "UPDATE jobs SET status='running', picked_at=now(), heartbeat_at=now() WHERE id=$1",
-        )
-        .bind(younger)
-        .execute(&mut *other)
-        .await
-        .unwrap();
+        sqlx::query("UPDATE jobs SET status='running', picked_at=now(), heartbeat_at=now() WHERE id=$1")
+            .bind(younger)
+            .execute(&mut *other)
+            .await
+            .unwrap();
         let mine = tokio::spawn({
             let queue = queue.clone();
             async move { queue.claim_next("worker-b", Lane::Others).await }
         });
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        assert!(
-            !mine.is_finished(),
-            "a claim did not wait for the one before it"
-        );
+        assert!(!mine.is_finished(), "a claim did not wait for the one before it");
         other.commit().await.unwrap();
-        assert!(
-            mine.await.unwrap().unwrap().is_none(),
-            "two jobs of one agent at once"
-        );
-        sqlx::query("DELETE FROM jobs")
-            .execute(&pool)
-            .await
-            .unwrap();
+        assert!(mine.await.unwrap().unwrap().is_none(), "two jobs of one agent at once");
+        sqlx::query("DELETE FROM jobs").execute(&pool).await.unwrap();
     }
 
     #[tokio::test]
@@ -1007,18 +989,10 @@ mod tests {
         assert_eq!(row(&pool, before).await.0, "failed");
         assert_eq!(row(&pool, after).await.0, "pending");
         assert_eq!(
-            queue
-                .claim_next("worker-a", Lane::Stops)
-                .await
-                .unwrap()
-                .unwrap()
-                .0,
+            queue.claim_next("worker-a", Lane::Stops).await.unwrap().unwrap().0,
             stopping
         );
-        sqlx::query("DELETE FROM jobs")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query("DELETE FROM jobs").execute(&pool).await.unwrap();
     }
 
     #[tokio::test]
@@ -1029,63 +1003,30 @@ mod tests {
         let seal = minty_seal(78);
         let running = queue.submit(start(seal, now + 180)).await.unwrap();
         assert_eq!(
-            queue
-                .claim_next("worker-a", Lane::Others)
-                .await
-                .unwrap()
-                .unwrap()
-                .0,
+            queue.claim_next("worker-a", Lane::Others).await.unwrap().unwrap().0,
             running
         );
         let waiting = queue.submit(stop(seal, now + 180)).await.unwrap();
-        assert_eq!(
-            row(&pool, running).await.0,
-            "running",
-            "a stop voids what waits, not what runs"
-        );
+        assert_eq!(row(&pool, running).await.0, "running", "a stop voids what waits, not what runs");
         queue.complete(running).await.unwrap();
-        assert!(queue
-            .claim_next("worker-a", Lane::Others)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(queue.claim_next("worker-a", Lane::Others).await.unwrap().is_none());
         assert_eq!(
-            queue
-                .claim_next("worker-a", Lane::Stops)
-                .await
-                .unwrap()
-                .unwrap()
-                .0,
+            queue.claim_next("worker-a", Lane::Stops).await.unwrap().unwrap().0,
             waiting
         );
         // A row written before the column `kind` existed is not lost.
-        let old = queue
-            .submit(start(minty_seal(79), now + 180))
-            .await
-            .unwrap();
+        let old = queue.submit(start(minty_seal(79), now + 180)).await.unwrap();
         sqlx::query("UPDATE jobs SET kind = NULL, seal_id = NULL WHERE id=$1")
             .bind(old)
             .execute(&pool)
             .await
             .unwrap();
-        assert!(queue
-            .claim_next("worker-a", Lane::Stops)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(queue.claim_next("worker-a", Lane::Stops).await.unwrap().is_none());
         assert_eq!(
-            queue
-                .claim_next("worker-a", Lane::Others)
-                .await
-                .unwrap()
-                .unwrap()
-                .0,
+            queue.claim_next("worker-a", Lane::Others).await.unwrap().unwrap().0,
             old
         );
-        sqlx::query("DELETE FROM jobs")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query("DELETE FROM jobs").execute(&pool).await.unwrap();
     }
 
     #[tokio::test]
@@ -1095,36 +1036,14 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         let seal = minty_seal(77);
         for (older, lane, younger, its_lane) in [
-            (
-                start(seal, now + 180),
-                Lane::Others,
-                stop(seal, now + 180),
-                Lane::Stops,
-            ),
-            (
-                stop(seal, now + 180),
-                Lane::Stops,
-                start(seal, now + 180),
-                Lane::Others,
-            ),
-            (
-                recreate(seal, now + 180),
-                Lane::Others,
-                start(seal, now + 180),
-                Lane::Others,
-            ),
+            (start(seal, now + 180), Lane::Others, stop(seal, now + 180), Lane::Stops),
+            (stop(seal, now + 180), Lane::Stops, start(seal, now + 180), Lane::Others),
+            (recreate(seal, now + 180), Lane::Others, start(seal, now + 180), Lane::Others),
         ] {
-            sqlx::query("DELETE FROM jobs")
-                .execute(&pool)
-                .await
-                .unwrap();
+            sqlx::query("DELETE FROM jobs").execute(&pool).await.unwrap();
             // The younger one is visible first and taken.
             let running = queue.submit(younger).await.unwrap();
-            let (taken, _) = queue
-                .claim_next("worker-a", its_lane)
-                .await
-                .unwrap()
-                .unwrap();
+            let (taken, _) = queue.claim_next("worker-a", its_lane).await.unwrap().unwrap();
             assert_eq!(taken, running);
             let waiting = queue.submit(older).await.unwrap();
             age(&pool, waiting, 5).await;
@@ -1143,10 +1062,7 @@ mod tests {
                 waiting
             );
         }
-        sqlx::query("DELETE FROM jobs")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query("DELETE FROM jobs").execute(&pool).await.unwrap();
     }
 
     #[tokio::test]
