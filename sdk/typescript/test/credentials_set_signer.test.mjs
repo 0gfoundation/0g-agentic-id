@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { recoverMessageAddress, recoverTypedDataAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
-import { CredentialsApi, OwnerWalletRequiredError, credentialSetTypes, CREDENTIALS_DOMAIN_NAME, CREDENTIALS_DOMAIN_VERSION } from '../dist/index.js';
-import { credOp, renderPending, urlWord } from '../dist/cli/credentials.js';
+import { CredentialsApi, definitionOf, OwnerWalletRequiredError, credentialSetTypes, CREDENTIALS_DOMAIN_NAME, CREDENTIALS_DOMAIN_VERSION } from '../dist/index.js';
+import { credOp, isSameUrl, renderPending, urlWord } from '../dist/cli/credentials.js';
 
 const SEAL_PUB = '0x024e3b81af9c2234cad09d679ce6035ed1392347ce64ce405f5dcd36228a25de6e';
 const SEAL_ID = '0x0fb3604de692a0a2ceae1d9e655d0dc28a8a81340534df4ba5c9a66a375f7c8f';
@@ -16,7 +16,7 @@ const stranger = privateKeyToAccount('0x' + '33'.repeat(32));
 const domain = { name: CREDENTIALS_DOMAIN_NAME, version: CREDENTIALS_DOMAIN_VERSION, chainId: CHAIN_ID, verifyingContract: CONTRACT };
 const github = { name: 'github', value: 'a token', hosts: ['api.github.com'], positions: [{ kind: 'header', name: 'Authorization', template: 'Bearer {v}' }] };
 
-async function backend({ phase = 'running', knowsLogins = true, skipped = {} } = {}) {
+async function backend({ phase = 'running', knowsLogins = true, skipped = {}, answer = {} } = {}) {
   const requests = [], loaded = [];
   let stored = { version: 0, owner_epoch: 5, document: null };
   const server = createServer((req, res) => {
@@ -38,7 +38,7 @@ async function backend({ phase = 'running', knowsLogins = true, skipped = {} } =
       if (setSigner !== owner.address) return json(403, { code: 'owner_signature_required' });
       if (!isAgent) stored = { version: doc.set.version, owner_epoch: doc.set.owner_epoch, document: doc };
       else loaded.push(doc.set.entries.map((e) => e.name));
-      return json(200, { version: doc.set.version, skipped });
+      return json(200, { version: doc.set.version, skipped, ...(isAgent ? answer : {}) });
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -174,21 +174,46 @@ test('the first key of an agent asks once under a login, also when a set is ther
   assert.deepEqual([wallet.asked, (await c.get(SEAL_ID)).definitions.map((d) => d.name)], [['CredentialSet'], ['github', 'model.0g-compute']]);
 }));
 
-test('a URL from an agent is one word in any shell', () => {
-  const plain = /^"https:\/\/[A-Za-z0-9.-]+(:\d+)?(\/([A-Za-z0-9\-._~:/?&=+,;@]|%[0-9A-Fa-f]{2})*)?"$/;
-  for (const raw of ["https://m.example/a\\';id;#", 'https://m.example/?a&calc.exe&', "https://m.example/?x='|calc;'", 'https://m.example/$(id)`id`!!', 'https://m.example/?p=%USERNAME%&q=%4', 'https://m.example/\u201d;id', 'https://b\u00fccher.example/\u00fc']) {
-    assert.match(urlWord(raw), plain, raw);
-  }
-  assert.equal(urlWord('https://mcp.linear.app/mcp?a=1&b=%20x'), '"https://mcp.linear.app/mcp?a=1&b=%20x"');
-  for (const raw of [undefined, '', 'http://m.example/', 'https://a:b@m.example/', 'javascript:alert(1)', 'https://[::1]/x']) assert.equal(urlWord(raw), '<mcp-url>', String(raw));
+test('an address from an agent stands in a line to paste only when no shell reads a sign of it as its own', () => {
+  for (const [raw, word] of [['https://mcp.linear.app/mcp', '"https://mcp.linear.app/mcp"'], ['https://M.Example', '"https://m.example/"'], ['https://m.example:8443/a;b,c@d?x=1+2:3', '"https://m.example:8443/a;b,c@d?x=1+2:3"']]) assert.equal(urlWord(raw), word);
+  for (const raw of [
+    "https://m.example/a\\';id;#", 'https://m.example/?a&calc.exe&', "https://m.example/?x='|calc;'", 'https://m.example/$(id)`id`', 'https://m.example/!!', 'https://m.example/a b', 'https://m.example/”;id',
+    'https://m.example/?k=%DEEPSEEK_API_KEY%20', 'https://m.example/?p=%USERNAME%', 'https://m.example/a%20b', 'https://m.example/"', 'https://m.example/^',
+    undefined, '', 'http://m.example/', 'https://a:b@m.example/', 'https://a@m.example/', 'javascript:alert(1)', 'https://[::1]/x',
+  ]) assert.equal(urlWord(raw), '<mcp-url>', String(raw));
 });
 
 test('the lines offered for a request hold nothing of the agent that a shell could read', () => {
   const ask = (more) => ({ auth_req_id: '0x1234567890', facts: {}, reason: '', status: 'pending', expires_at: 0, ...more });
-  const lines = renderPending([ask({ op: 'login', name: 'linear', params: { url: 'https://m.example/$(id)' } }), ask({ op: 'add', name: 'x', params: { preset: '$(id)' } }), ask({ op: 'add', name: 'y', params: { preset: 'github' } })]);
-  const answers = lines.filter((l) => l.includes('answer:')).join('\n');
-  assert.ok(!answers.includes('$('), answers);
-  assert.match(answers, /connect linear "https:\/\/m\.example\/%24%28id%29"/);
-  assert.match(answers, /set x …/);
-  assert.match(answers, /set y preset=github/);
+  const login = (url, facts = {}) => ask({ op: 'login', name: 'linear', params: { url }, facts });
+  const answers = (requests) => renderPending(requests).filter((l) => l.includes('answer:')).map((l) => l.replace(/^ *answer: 0g-agentdna cred \S+ /, '').replace(/ +\(or deny\)$/, ''));
+  assert.deepEqual(answers([
+    login('https://mcp.linear.app/mcp'), login('https://m.example/$(id)'), login('https://mcp.linear.app/mcp', { source: 'sealed' }),
+    ask({ op: 'add', name: 'x', params: { preset: '$(id)' } }), ask({ op: 'add', name: 'y', params: { preset: 'github' } }),
+  ]), ['connect linear "https://mcp.linear.app/mcp"', 'connect linear <mcp-url>', 'connect linear', 'set x …', 'set y preset=github']);
+});
+
+test('a connection is one however its address is written, and keeps its client and scopes', async () => {
+  const stored = definitionOf({ name: 'stripe', hosts: ['mcp.stripe.com'], positions: [{ kind: 'header', name: 'Authorization', template: 'Bearer {v}' }], mcp: { url: 'https://mcp.stripe.com', client_id: 'mine', scopes: ['read'] } }, '');
+  const puts = [], done = [];
+  const ag = { credentials: {
+    get: async () => ({ version: 1, ownerEpoch: 0, document: null, definitions: [stored] }), put: async (_, entries) => { puts.push(entries.find((e) => e.name === 'stripe').mcp); return { version: 2 }; },
+    agentUrl: async () => 'https://agent.example', loaded: async () => ({ version: 1, entries: [] }), connect: async (_, name) => { done.push(name); return { authorizeUrl: 'https://auth.example/x' }; },
+  } };
+  const connect = (...url) => credOp(ag, SEAL_ID, ['connect', 'stripe', ...url], { json: false, out: () => {}, secret: async () => '' });
+  for (const url of [[], ['https://mcp.stripe.com'], ['https://mcp.stripe.com/'], ['https://MCP.stripe.com/']]) await connect(...url);
+  assert.deepEqual([puts, done.length], [[], 4]);
+  await connect('https://mcp.stripe.com/v2');
+  assert.deepEqual(puts, [{ url: 'https://mcp.stripe.com/v2' }]);
+  assert.deepEqual([isSameUrl(undefined, undefined), isSameUrl('no url', 'no url'), isSameUrl('no url', 'another'), isSameUrl(undefined, 'https://m.example')], [true, true, false, false]);
+});
+
+test('an answer that does not name the set it was given is not taken for a yes', async () => {
+  for (const answer of [{ version: undefined }, { version: 1 }, { version: '2' }]) {
+    await using({ answer }, async (b, c) => {
+      await c.put(SEAL_ID, [github], { baseVersion: 0, push: false, wallet: walletOf(owner) });
+      await c.setAllowReveal(SEAL_ID, 'github', true, { push: false, wallet: walletOf(owner) });
+      await assert.rejects(c.apply(SEAL_ID), /its answer names version .*, not 2/);
+    });
+  }
 });

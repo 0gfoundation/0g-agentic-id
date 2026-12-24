@@ -1037,7 +1037,9 @@ export class CredentialsApi {
     const base = agentUrl ?? this.deploymentUrl(row!);
     const r = await this.sealRequest(sealId, base, '0GSealCredentials', '/_seal/credentials', JSON.stringify(doc), wallet);
     if (!r.ok) throw Object.assign(new Error(`push to the running agent failed: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`), { status: r.status });
-    const { skipped } = (await r.json().catch(() => ({}))) as { skipped?: Record<string, string> | null };
+    const { version, skipped } = (await r.json().catch(() => ({}))) as { version?: number; skipped?: Record<string, string> | null };
+    // sealed names the version it loaded; an answer that does not is not sealed's.
+    if (version !== doc.set.version) throw new Error(`push to the running agent failed: its answer names version ${plainText(String(version))}, not ${doc.set.version}`);
     return { applied: true, skipped: Object.fromEntries(Object.entries(skipped ?? {}).map(([name, why]) => [plainText(name), plainText(String(why))])) };
   }
 

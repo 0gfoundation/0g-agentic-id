@@ -823,24 +823,34 @@ function factLines(p: PendingCredentialRequest): string[] {
 
 /**
  * A URL that came from the agent, as one word of a line the owner may paste
- * into any shell: characters a shell could read as its own are
- * percent-encoded. `<mcp-url>` when it is not a plain https URL.
+ * into any shell: only letters, digits and signs that no shell reads as its
+ * own (cmd fills in %NAME% and PowerShell hands & to a .cmd file, both also
+ * between quotes). `<mcp-url>` for every other address.
  */
 export function urlWord(raw: unknown): string {
+  const href = hrefOf(raw);
+  return href !== undefined && /^https:\/\/[a-z0-9.-]+(:\d+)?\/[a-z0-9\-._~:/?=+,;@]*$/i.test(href) ? `"${href}"` : '<mcp-url>';
+}
+
+function hrefOf(raw: unknown): string | undefined {
   try {
-    const url = new URL(String(raw));
-    if (url.protocol === 'https:' && !url.username && !url.password && /^[a-z0-9.-]+(:\d+)?$/.test(url.host)) {
-      return `"${url.href.replace(/%(?![0-9a-f]{2})|[^a-z0-9\-._~:/?&=+,;@%]/gi, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`)}"`;
-    }
+    return new URL(String(raw)).href;
   } catch {
-    return '<mcp-url>';
+    return undefined;
   }
-  return '<mcp-url>';
+}
+
+/** Whether two addresses are one, however they are written (a missing slash, a capital in the host). */
+export const isSameUrl = (a: unknown, b: unknown): boolean => a === b || (hrefOf(a) !== undefined && hrefOf(a) === hrefOf(b));
+
+/** The line that answers a login request. A login sealed asks to renew is connected as the owner defined it: by its name alone. */
+function connectHint(p: PendingCredentialRequest): string {
+  return `connect ${p.name}${p.facts?.source === 'sealed' ? '' : ` ${urlWord(p.params?.url)}`}`;
 }
 
 function answerHint(p: PendingCredentialRequest): string {
   const preset = p.params?.preset;
-  if (p.op === 'login') return `${agentCmd('cred', `connect ${p.name} ${urlWord(p.params?.url)}`)}   (or deny)`;
+  if (p.op === 'login') return `${agentCmd('cred', connectHint(p))}   (or deny)`;
   // A web login the agent asks for is added by approving it (the agent then saves its own login into it).
   if (p.op === 'add' && p.params?.site) return `${agentCmd('cred', `approve ${printable(p.auth_req_id.slice(0, 10))}`)}   (or deny)`;
   if (p.op === 'add') return `${agentCmd('cred', `set ${p.name}${Object.keys(CRED_PRESETS).includes(preset ?? '') ? ` preset=${preset}` : ' …'}`)}   (or deny)`;
@@ -1344,7 +1354,7 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       if (sub === 'approve' && item.op !== 'reveal') {
         // Adding a credential or connecting is done, not approved.
         throw new CliError('BAD_FLAG', `a request to ${item.op} ${item.name} is answered by doing it`, {
-          remedy: item.op === 'login' ? `cred <agent> connect ${item.name} ${urlWord(item.params?.url)}` : `cred <agent> set ${item.name} …`,
+          remedy: item.op === 'login' ? `cred <agent> ${connectHint(item)}` : `cred <agent> set ${item.name} …`,
         });
       }
       if (sub === 'approve') await cred.approveOnce(sealId, item.auth_req_id, { agentUrl: base });
@@ -1365,7 +1375,7 @@ export async function credOp(ag: AgenticID, sealId: Hash, args: string[], io: Cr
       // An existing connection is connected again as it is defined: with no
       // url, or its own url and no options, its client and scopes are kept.
       const mcpUrl = rest[1] ?? stored?.mcp?.url;
-      const reconnect = !!stored?.mcp && stored.mcp.url === mcpUrl && rest.length <= 2;
+      const reconnect = !!stored?.mcp && isSameUrl(stored.mcp.url, mcpUrl) && rest.length <= 2;
       let parsed: URL | undefined;
       try {
         parsed = mcpUrl ? new URL(mcpUrl) : undefined;
@@ -1588,7 +1598,7 @@ export async function answerPending(
         // An existing connection is the owner's to point elsewhere, with
         // `connect` itself: the agent's request does not change its server.
         const existing = defs.find((d) => d.name === p.name)?.mcp?.url;
-        if (url && existing && existing !== url) {
+        if (url && existing && !isSameUrl(existing, url)) {
           io.out(`  ${p.name} is connected to ${printable(existing)}; the agent asks for ${printable(url)}.`);
           io.out(`  To change it, run: ${agentCmd('cred', `connect ${p.name} <url>`)}`);
           const a = (await io.ask(`  [n] refuse  [Enter] later: `)).trim().toLowerCase();
@@ -1606,7 +1616,7 @@ export async function answerPending(
         const a = host ? (await io.ask(`  connect ${p.name} to ${printable(host)}? [c] connect now  [n] refuse  [Enter] later: `)).trim().toLowerCase() : '';
         const moved = async (): Promise<boolean> => {
           const now = (await cred.get(sealId)).definitions.find((d) => d.name === p.name)?.mcp?.url;
-          return !!now && now !== url;
+          return !!now && !isSameUrl(now, url);
         };
         if (a === 'c' && url && (await moved())) {
           io.out(`  ${p.name} was connected elsewhere meanwhile; to change it, run: ${agentCmd('cred', `connect ${p.name} <url>`)}`);
