@@ -16,6 +16,7 @@ serde.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
+regex = "1.12"
 
 alloy.workspace = true
 

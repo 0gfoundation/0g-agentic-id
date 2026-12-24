@@ -1203,3 +1203,69 @@ async fn a_stop_valid_longer_than_five_minutes_stays_a_rejected_envelope() {
     let row = w.deployments.get(AGENT).await.unwrap().unwrap();
     assert_eq!(row.last_provision_error, None, "too long is a bad request, not a refusal that ran out");
 }
+
+#[test]
+fn the_row_carries_only_sentences_written_for_people() {
+    use attestor_shared::sandbox_ways::Refused;
+    let cases: Vec<(anyhow::Error, String)> = vec![
+        (
+            attestor_shared::broker::BrokerError {
+                op: "stop",
+                status: 403,
+                code: "no_grant".into(),
+                detail: String::new(),
+                excluded_max_hourly: 0,
+            }
+            .into(),
+            "this wallet has not allowed AgentDNA to order sandboxes from its 0G account, or that permission has ended; allow it again, then bring the agent back online".into(),
+        ),
+        (
+            attestor_shared::broker::NoAnswer { op: "stop" }.into(),
+            attestor_shared::broker::NO_ANSWER.into(),
+        ),
+        (
+            attestor_shared::auth::operator::RuntimeAuthorizationError::Refused(
+                attestor_shared::sandbox::NOT_CURRENT_SANDBOX,
+            )
+            .into(),
+            attestor_shared::sandbox::NOT_CURRENT_SANDBOX.into(),
+        ),
+        (
+            attestor_shared::auth::operator::RuntimeAuthorizationError::ChainUnavailable(
+                anyhow::anyhow!("error sending request for url (https://rpc.0g.ai/)"),
+            )
+            .into(),
+            "the chain did not answer; sign it again".into(),
+        ),
+        ( crate::jobs::ChainSilent.into(), "the chain did not answer; sign it again".into()),
+        ( anyhow::Error::new(Refused::WrongSeller).into(), Refused::WrongSeller.to_string() ),
+        ( anyhow::anyhow!(crate::jobs::CHANGED_MEANWHILE), crate::jobs::CHANGED_MEANWHILE.into() ),
+        ( anyhow::anyhow!("error sending request for url (https://evmrpc-testnet.0g.ai/)"), "the attestor could not finish it; sign it again".into() ),
+        ( anyhow::anyhow!("a bug of mine, plain and internal"), "the attestor could not finish it; sign it again".into() ),
+        (
+            attestor_shared::sandbox::SandboxError {
+                op: "stop".into(),
+                status: Some(409),
+                message: "the deposit provider refused this stop".into(),
+            }
+            .into(),
+            "sandbox stop: 409 — the deposit provider refused this stop".into(),
+        ),
+        (
+            attestor_shared::sandbox::SandboxError {
+                op: "stop".into(),
+                status: None,
+                message: "error sending request for url (https://rpc.0g.ai/)".into(),
+            }
+            .into(),
+            "the attestor could not finish it; sign it again".into(),
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(
+            crate::jobs::row_words(&error),
+            expected,
+            "{error:#}",
+        );
+    }
+}

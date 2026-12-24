@@ -636,7 +636,7 @@ async fn a_reset_that_could_not_be_sent_gives_the_old_sandbox_back() {
     let d = w.deployments.get(AGENT).await.unwrap().unwrap();
     assert!(
         matches!(&d.container_stage, StageStatus::Stopped { reason, .. }
-            if reason == "reset refused: provider discovery unavailable"),
+            if reason == "reset refused: the attestor could not finish it; sign it again"),
         "{:?}",
         d.container_stage
     );
