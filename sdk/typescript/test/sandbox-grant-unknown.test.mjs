@@ -114,7 +114,7 @@ test('a revoke that times out is confirmed when the permission is none', async (
   } finally { s.restore(); }
 });
 
-test('a revoke that timed out but still stands says it could not be changed for certain', async () => {
+test('a revoke that timed out but still stands says no answer came and what holds now', async () => {
   const s = stubFetch({ status: () => Promise.resolve(new Response(JSON.stringify({
     grantee: GRANTEE, grant: { owner: OWNER, grantee: GRANTEE, actions: ACTIONS, valid_until: VALID_UNTIL, created_at: 1 },
   }), { status: 200 })) });
