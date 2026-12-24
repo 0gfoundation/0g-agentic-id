@@ -37,6 +37,9 @@ test('an answer that cannot be had lets the request through, as today', async ()
     if (req.method === 'GET' && url.pathname === '/config') {
       return json(200, { sandbox_provider_addr: '0x' + '77'.repeat(20), sandbox_grantee: '0x' + 'ee'.repeat(20), sandbox_broker: { app_id: 'b', url: 'https://b', signer: '0x' + '3c'.repeat(20) } });
     }
+    if (req.method === 'GET' && url.pathname === '/sandbox-offer') {
+      return json(200, { snapshot: '0g-sealed', hourly_micros: 10800, stopped_hourly_micros: 200, providers: 2 });
+    }
     if (req.method === 'GET' && url.pathname === '/sandbox-grant') return json(503, { error: { code: 'down', message: 'grant read down' } });
     if (req.method === 'GET' && url.pathname === '/operator') return json(404, { error: 'not found' });
     if (req.method === 'GET' && url.pathname === `/deployment/${SEAL}`) {

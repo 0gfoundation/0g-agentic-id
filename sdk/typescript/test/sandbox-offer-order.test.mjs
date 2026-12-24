@@ -261,20 +261,20 @@ test('the attestor refusal of a create without a limit reaches the caller with i
 });
 
 const unreadableReasons = {
-  null: (e) => e instanceof SandboxSellerError && e.code === 'sandbox_broker_unavailable',
-  hang: (e) => /timeout|aborted/i.test(e.message),
-  missing: (e) => /\/sandbox-offer: HTTP 404/.test(e.message),
-  garbage: (e) => /\/sandbox-offer answered no JSON/.test(e.message),
+  broker503: { offer: null, why: (e) => e instanceof SandboxSellerError && e.code === 'sandbox_broker_unavailable' },
+  timeout: { offer: 'hang', why: (e) => /timeout|aborted/i.test(e.message) },
+  notFound: { offer: 'missing', why: (e) => /\/sandbox-offer failed: HTTP 404/.test(e.message) },
+  noJson: { offer: 'garbage', why: (e) => /\/sandbox-offer answered no JSON/.test(e.message) },
 };
 
 test('an account-way create whose offer cannot be read signs nothing, posts nothing, and the reason reaches the caller', async () => {
   process.env.AGENTIC_SANDBOX_OFFER_TIMEOUT_MS = '150';
   try {
-    for (const [mode, reason] of Object.entries(unreadableReasons)) {
+    for (const [name, mode] of Object.entries(unreadableReasons)) {
       await withAttestor({
         config: { sandbox_broker: BROKER },
-        offer: mode,
-        deployments: { [SEAL]: { sandbox_id: 'sb-1', sandbox_way: 'account', settings_version: 2 } },
+        offer: mode.offer,
+        deployments: {},
         ctxPayFrom: '0g-account',
       }, async ({ ctx, signed, log }) => {
         const c = new AttestorClient(ctx);
@@ -287,10 +287,10 @@ test('an account-way create whose offer cannot be read signs nothing, posts noth
         for (const [op, call] of Object.entries(calls)) {
           signed.length = 0;
           log.length = 0;
-          await assert.rejects(call(), (e) => reason(e), `${op} on a ${mode} offer was not refused with its reason`);
-          assert.equal(signed.length, 0, `${op}/${mode}: nothing was signed`);
-          assert.equal(log.filter((r) => r.method === 'POST').length, 0, `${op}/${mode}: nothing was posted`);
-          assert.equal(log.filter((r) => r.method === 'GET' && r.path === '/sandbox-offer').length, 1, `${op}/${mode}: the offer was asked for once`);
+          await assert.rejects(call(), (e) => mode.why(e), `${op} on a ${name} offer was not refused with its reason`);
+          assert.equal(signed.length, 0, `${op}/${name}: nothing was signed`);
+          assert.equal(log.filter((r) => r.method === 'POST').length, 0, `${op}/${name}: nothing was posted`);
+          assert.equal(log.filter((r) => r.method === 'GET' && r.path === '/sandbox-offer').length, 1, `${op}/${name}: the offer was asked for once`);
         }
       });
     }

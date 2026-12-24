@@ -22,10 +22,12 @@ export function assertMaxHourlyMicros(value: number | undefined, what: string): 
   }
 }
 
-export async function sandboxOffer(attestorUrl: string, opts: { snapshot?: string } = {}): Promise<SandboxOffer> {
+export async function sandboxOffer(attestorUrl: string, opts: { snapshot?: string; timeoutMs?: number } = {}): Promise<SandboxOffer> {
   const base = attestorUrl.replace(/\/$/, '');
   const q = opts.snapshot ? `?snapshot=${encodeURIComponent(opts.snapshot)}` : '';
-  const res = await fetch(`${base}/sandbox-offer${q}`, { signal: AbortSignal.timeout(10_000) });
+  const fromEnv = Number(process.env.AGENTIC_SANDBOX_OFFER_TIMEOUT_MS);
+  const timeoutMs = opts.timeoutMs ?? (Number.isSafeInteger(fromEnv) && fromEnv > 0 ? fromEnv : 10_000);
+  const res = await fetch(`${base}/sandbox-offer${q}`, { signal: AbortSignal.timeout(timeoutMs) });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     const mapped = accountAnswerOf(res.status, text, (action, way, message) =>
@@ -33,7 +35,7 @@ export async function sandboxOffer(attestorUrl: string, opts: { snapshot?: strin
     if (mapped) throw mapped;
     throw httpRefusal('/sandbox-offer', res.status, text);
   }
-  const d = (await res.json()) as { snapshot?: unknown; hourly_micros?: unknown; stopped_hourly_micros?: unknown; providers?: unknown };
+  const d = await res.json().catch(() => { throw new Error('/sandbox-offer answered no JSON'); }) as { snapshot?: unknown; hourly_micros?: unknown; stopped_hourly_micros?: unknown; providers?: unknown };
   const whole = (v: unknown): number | null => (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : null);
   return {
     snapshot: typeof d.snapshot === 'string' ? d.snapshot : '',

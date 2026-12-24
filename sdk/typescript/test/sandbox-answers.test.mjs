@@ -35,6 +35,9 @@ async function withRefusals({ refusals = [], config = { sandbox_broker: BROKER }
       if (req.method === 'GET' && url.pathname === '/config') {
         return json(200, { sandbox_snapshot: '0g-sealed', sandbox_provider_addr: PROVIDER, ...config });
       }
+      if (req.method === 'GET' && url.pathname === '/sandbox-offer') {
+        return json(200, { snapshot: '0g-sealed', hourly_micros: 10800, stopped_hourly_micros: 200, providers: 2 });
+      }
       if (req.method === 'GET' && url.pathname === `/deployment/${SEAL}`) {
         return json(200, { seal_id: SEAL, settings_version: 2, sandbox_id: 'sb-1', sandbox_way: 'account' });
       }
@@ -149,6 +152,9 @@ test('a repeated deploy with the same idempotency key and bytes gets the first a
       const json = (status, b) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(b)); };
       if (req.method === 'GET' && url.pathname === '/config') {
         return json(200, { sandbox_snapshot: '0g-sealed', sandbox_provider_addr: PROVIDER, sandbox_broker: BROKER });
+      }
+      if (req.method === 'GET' && url.pathname === '/sandbox-offer') {
+        return json(200, { snapshot: '0g-sealed', hourly_micros: 10800, stopped_hourly_micros: 200, providers: 2 });
       }
       if (req.method === 'POST' && url.pathname === '/deploy') {
         answers.push(body);

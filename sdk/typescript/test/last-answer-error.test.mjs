@@ -36,6 +36,9 @@ async function withAttestor(statusFor, fn) {
           sandbox_grantee: '0x' + 'ee'.repeat(20),
         });
       }
+    if (req.method === 'GET' && url.pathname === '/sandbox-offer') {
+      return json(200, { snapshot: '0g-sealed', hourly_micros: 10800, stopped_hourly_micros: 200, providers: 2 });
+    }
       if (req.method === 'POST' && url.pathname === '/deploy') {
         posts.push(body);
         const status = statusFor(posts.length);

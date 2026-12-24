@@ -172,9 +172,9 @@ test('start: an offer that cannot be read cancels the command, nothing signed or
     garbage: /no JSON/,
   };
   for (const [mode, why] of Object.entries(reasons)) {
-    const att = await attestor({ rows: [accountRow()], grant, offer: mode });
+    const att = await attestor({ rows: [offlineRow()], grant, offer: mode });
     try {
-      const r = await run(att, 'start 42\nquit\n', { AGENTIC_SANDBOX_OFFER_TIMEOUT_MS: '150' });
+      const r = await run(att, 'start 42\n1\nquit\n', { AGENTIC_SANDBOX_OFFER_TIMEOUT_MS: '150' });
       assert.match(r.stdout, /start cancelled — nothing was signed/, `${mode}: ${r.stdout}`);
       assert.match(r.stdout, /error: /, `${mode}: ${r.stdout}`);
       assert.match(r.stdout, why, `${mode}: the reason is missing from ${r.stdout}`);

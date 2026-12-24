@@ -22,7 +22,7 @@ import { SDK_VERSION } from '../../constants';
 import { parseEther, keccak256, isAddress, type Address } from 'viem';
 import type { AgenticID, AgentApi, ModelKeyLifecycleOpts } from '../../AgenticID';
 import { StopRefusedError, StopWaitCancelledError, StopTimedOutError } from '../../AgenticID';
-import { SandboxOfferError } from '../../SandboxOffer';
+import { defaultMaxHourlyMicros, SandboxOfferError } from '../../SandboxOffer';
 import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, AgentSession, AgentSessionMessage, AgentSessionMessages, AgentSchedule, AgentActivityInfo, AgentActivityStop, HarnessTask, HarnessTaskPlan, HarnessTaskRecord, HarnessTaskSummary, SkillProposal, SkillProposalSummary, ChatImage, ChatMessage, ChatNotice, SteerState } from '../../AgentClient';
 import type { ServeProof, SignatureRecord, TaskReveal } from '../../types';
 import { taskHashOf, requestUriCandidates } from '../../taskHash';
@@ -5303,7 +5303,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
           const way = await resetPayFrom({ ag, ask, given: pay, row: { sandboxId: undefined, payFrom: row.payFrom ?? null } });
           if (!way) { say('start cancelled — nothing was signed\n'); continue; }
           if (!(await ensureOwnerReady(ag, ask, way, undefined, 'start'))) { if (way !== '0g-account') say('start cancelled\n'); continue; }
-          let startMax: number | 'none' | 'unreadable' | undefined;
+          let startMax: number | 'none' | undefined;
           if (way === '0g-account') {
             startMax = await sayAccountPrice(ag, say, row.placement?.hourlyMicros ?? null);
             if (startMax === 'none') { say('start cancelled — nothing was signed\n'); continue; }
@@ -5326,7 +5326,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         await ag.agent.assertProviderSupported(provider, { sealId: row.sealId });
         const key = await resetModelKey(ag.credentials, row.sealId, provider, keyPrompt(ask));
         if (!(await ensureOwnerReady(ag, ask, way, undefined, 'reset'))) { if (way !== '0g-account') say('reset cancelled\n'); continue; }
-        let resetMax: number | 'none' | 'unreadable' | undefined;
+        let resetMax: number | 'none' | undefined;
         if (way === '0g-account') {
           resetMax = await sayAccountPrice(ag, say, row.placement?.hourlyMicros ?? null);
           if (resetMax === 'none') { say('reset cancelled — nothing was signed\n'); continue; }
@@ -5366,7 +5366,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         const way = await resetPayFrom({ ag, ask, given: parsePayArg(args[1]), row: { sandboxId: row.sandboxId ?? undefined, payFrom: row.payFrom } });
         if (!way) { say('retry cancelled — nothing was signed\n'); continue; }
         if (way === '0g-account' && !(await ensureAccountPermission({ ag, ask, say }))) { say('retry cancelled — nothing was signed\n'); continue; }
-        let retryMax: number | 'none' | 'unreadable' | undefined;
+        let retryMax: number | 'none' | undefined;
         if (way === '0g-account') {
           retryMax = await sayAccountPrice(ag, say, row.placement?.hourlyMicros ?? null);
           if (retryMax === 'none') { say('retry cancelled — nothing was signed\n'); continue; }
@@ -6419,16 +6419,21 @@ function keyPrompt(ask: (q: string) => Promise<string>) {
 }
 
 
-async function sayAccountPrice(ag: AgenticID, sayLine: (t: string) => void, oldHourlyMicros?: number | null): Promise<number | 'none' | 'unreadable'> {
+async function sayAccountPrice(ag: AgenticID, sayLine: (t: string) => void, oldHourlyMicros?: number | null): Promise<number | 'none'> {
   let offer;
   try {
     offer = await ag.sandboxOffer();
   } catch (e) {
-    if (e instanceof SandboxOfferError) { sayLine(`${e.message}\n`); return 'none'; }
-    return 'unreadable';
+    const p = explainError(e);
+    sayLine(`error: ${p.message}${p.remedy ? `\n  → ${p.remedy}` : ''}\n`);
+    return 'none';
   }
-  if (offer.hourlyMicros === null) { sayLine(`${new SandboxOfferError().message}\n`); return 'none'; }
-  const limit = Math.ceil(offer.hourlyMicros * 1.5);
+  if (offer.hourlyMicros === null) {
+    const p = explainError(new SandboxOfferError());
+    sayLine(`error: ${p.message}${p.remedy ? `\n  → ${p.remedy}` : ''}\n`);
+    return 'none';
+  }
+  const limit = defaultMaxHourlyMicros(offer);
   if (oldHourlyMicros != null && offer.hourlyMicros > oldHourlyMicros) sayLine(`now ${usdPerHour(oldHourlyMicros)}\n`);
   sayLine(`${accountPriceLine(offer, limit)}\n`);
   return limit;
@@ -6576,7 +6581,7 @@ async function deployWizard(ag: AgenticID, attestorUrl: string, ask: (q: string)
     if (payFrom === '0g-account') return null;
     throw new CliError('WALLET_REQUIRED', 'deploy cancelled — prepaid balance too low', { remedy: 'run `deposit`, then `deploy` again' });
   }
-  let deployMax: number | 'none' | 'unreadable' | undefined;
+  let deployMax: number | 'none' | undefined;
   if (provision && payFrom === '0g-account') {
     deployMax = await sayAccountPrice(ag, say);
     if (deployMax === 'none') { say('deploy cancelled — nothing was created\n'); return null; }
@@ -7809,7 +7814,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const way = await resetPayFrom({ ag: s.ag, ask, given: null, row: { sandboxId: s.sandboxId ?? undefined, payFrom: (await payWayRowOf(s.ag, s.sealId)).payFrom } });
         if (!way) { out('reset cancelled — nothing was signed\n'); continue; }
         if (!(await ensureOwnerReady(s.ag, ask, way, undefined, 'reset'))) { if (way !== '0g-account') out('reset cancelled\n'); continue; }
-        let sessionResetMax: number | 'none' | 'unreadable' | undefined;
+        let sessionResetMax: number | 'none' | undefined;
         if (way === '0g-account') {
           sessionResetMax = await sayAccountPrice(s.ag, out, s.card?.hourlyMicros ?? null);
           if (sessionResetMax === 'none') { out('reset cancelled — nothing was signed\n'); continue; }

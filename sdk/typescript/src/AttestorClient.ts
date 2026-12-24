@@ -28,7 +28,6 @@ import {
   assertMaxHourlyMicros,
   defaultMaxHourlyMicros,
   sandboxOffer as fetchSandboxOffer,
-  SandboxOfferError,
   type SandboxOffer,
 } from './SandboxOffer';
 import {
@@ -560,20 +559,14 @@ export class AttestorClient {
       ...(parts.env !== undefined ? { env: parts.env } : {}),
     };
     if (parts.way === '0g-account') {
-      const limit = await this.createMaxHourly(parts.snapshot, parts.maxHourlyMicros);
-      if (limit !== undefined) payload.max_hourly_micros = limit;
+      payload.max_hourly_micros = await this.createMaxHourly(parts.snapshot, parts.maxHourlyMicros);
     }
     return payload;
   }
 
-  private async createMaxHourly(snapshot: string, given?: number): Promise<number | undefined> {
+  private async createMaxHourly(snapshot: string, given?: number): Promise<number> {
     if (given !== undefined) return given;
-    try {
-      return defaultMaxHourlyMicros(await fetchSandboxOffer(this.baseUrl(), { snapshot }));
-    } catch (e) {
-      if (e instanceof SandboxOfferError) throw e;
-      return undefined;
-    }
+    return defaultMaxHourlyMicros(await fetchSandboxOffer(this.baseUrl(), { snapshot }));
   }
 
   async allowSandboxGrant(opts: { actions?: ('start' | 'stop' | 'create' | 'delete')[]; validUntil?: number; payFrom?: SandboxPayFrom } = {}): Promise<void> {

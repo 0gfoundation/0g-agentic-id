@@ -41,6 +41,9 @@ async function withAttestor({ config, deployments = {}, sealId = SEAL } = {}, fn
         const { operator, ...rest } = config ?? {};
         return json(200, { sandbox_snapshot: '0g-sealed', sandbox_provider_addr: PROVIDER, ...rest });
       }
+      if (req.method === 'GET' && url.pathname === '/sandbox-offer') {
+        return json(200, { snapshot: '0g-sealed', hourly_micros: 10800, stopped_hourly_micros: 200, providers: 2 });
+      }
       if (req.method === 'GET' && url.pathname === '/operator' && config?.operator) {
         return json(200, config.operator);
       }
