@@ -855,6 +855,8 @@ const isRenewal = (p: PendingCredentialRequest): boolean => p.facts?.source === 
 const isElsewhere = (p: PendingCredentialRequest, stored?: StoredAddresses): boolean =>
   p.op === 'login' && !isRenewal(p) && stored?.get(p.name) !== undefined && !isSameUrl(stored.get(p.name), p.params?.url);
 
+const isTaken = (p: PendingCredentialRequest, stored?: StoredAddresses): boolean => !isRenewal(p) && stored?.get(p.name) === '';
+
 /** Read only when a request names an address: undefined when the set could not be read. */
 async function storedAddresses(cred: AgenticID['credentials'], sealId: Hash, list: PendingCredentialRequest[]): Promise<StoredAddresses | undefined> {
   if (!list.some((p) => p.op === 'login' && !isRenewal(p))) return undefined;
@@ -868,13 +870,14 @@ async function storedAddresses(cred: AgenticID['credentials'], sealId: Hash, lis
  * when nothing is stored under that name, because connecting replaces it.
  */
 function connectHint(p: PendingCredentialRequest, stored?: StoredAddresses): string {
+  if (isTaken(p, stored)) return `deny ${printable(p.auth_req_id.slice(0, 10))}`;
   if (isRenewal(p) || (stored?.has(p.name) && !isElsewhere(p, stored))) return `connect ${p.name}`;
   return `connect ${p.name} ${stored === undefined || stored.has(p.name) ? '<mcp-url>' : urlWord(p.params?.url)}`;
 }
 
 function answerHint(p: PendingCredentialRequest, stored?: StoredAddresses): string {
   const preset = p.params?.preset;
-  if (p.op === 'login') return `${agentCmd('cred', connectHint(p, stored))}   (or deny)`;
+  if (p.op === 'login') return `${agentCmd('cred', connectHint(p, stored))}   (${isTaken(p, stored) ? `or rm ${p.name} first, then connect it` : 'or deny'})`;
   // A web login the agent asks for is added by approving it (the agent then saves its own login into it).
   if (p.op === 'add' && p.params?.site) return `${agentCmd('cred', `approve ${printable(p.auth_req_id.slice(0, 10))}`)}   (or deny)`;
   if (p.op === 'add') return `${agentCmd('cred', `set ${p.name}${Object.keys(CRED_PRESETS).includes(preset ?? '') ? ` preset=${preset}` : ' …'}`)}   (or deny)`;

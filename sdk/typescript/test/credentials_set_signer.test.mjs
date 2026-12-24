@@ -199,7 +199,7 @@ test('a line offers the address of the agent only for a name nothing is stored u
   const said = (stored) => { const lines = renderPending([request], stored); return [lines.at(-1).replace(/^ *answer: 0g-agentdna cred \S+ /, '').replace(/ +\(or deny\)$/, ''), lines.at(-2).trim()]; };
   assert.deepEqual([new Map(), new Map([['linear', url]]), new Map([['linear', 'https://MCP.linear.app/mcp']]), undefined].map((stored) => said(stored)[0]), [`connect linear "${url}"`, 'connect linear', 'connect linear', 'connect linear <mcp-url>']);
   assert.deepEqual(said(new Map([['linear', 'https://mine.example/mcp']])), ['connect linear <mcp-url>', 'linear is connected to https://mine.example/mcp; connecting it to another address replaces that']);
-  assert.deepEqual(said(new Map([['linear', '']])), ['connect linear <mcp-url>', 'linear is a credential already, not a connection; the request does not change it']);
+  assert.deepEqual(said(new Map([['linear', '']])), ['deny 0x12345678   (or rm linear first, then connect it)', 'linear is a credential already, not a connection; the request does not change it']);
 
   const entry = { name: 'linear', hosts: ['mine.example'], positions: [], mcp: { url: 'https://mine.example/mcp' } };
   const run = async (args, { get, pending = [request] }) => {
@@ -218,6 +218,10 @@ test('a line offers the address of the agent only for a name nothing is stored u
     assert.match((await run(args, { get: async () => ({ version: 0, definitions: [] }) }))[0], /connect linear "https:\/\/mcp\.linear\.app\/mcp"/);
   }
   assert.equal((await run(['pending'], { get: holds, pending: [{ ...request, facts: { source: 'sealed' } }] }))[1], 0);
+  const plain = { name: 'linear', hosts: ['mine.example'], positions: [] };
+  const [text] = await run(['approve', '0x12345678'], { get: async () => ({ version: 1, definitions: [plain] }) });
+  assert.match(text, /deny 0x12345678/);
+  assert.doesNotMatch(text, /connect linear/);
 });
 
 test('a connection is one however its address is written, and keeps its client and scopes', async () => {
