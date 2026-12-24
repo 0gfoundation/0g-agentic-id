@@ -1870,6 +1870,14 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 for_the_rows_sandbox,
             )
             .await?;
+            if let Err(e) = ctx.ways.spend_stop(&sandbox_envelope).await {
+                tracing::warn!(
+                    ?seal_id,
+                    error = %e,
+                    "sandbox stop: the request arrived twice; the first copy tells"
+                );
+                return Err(e);
+            }
             if placement.is_none() {
                 if let Some(d) = &deployment {
                     let view = provider_view(ctx, seal_id, d.sandbox_id.as_deref()).await;

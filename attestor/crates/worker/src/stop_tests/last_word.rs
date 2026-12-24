@@ -1513,3 +1513,41 @@ async fn a_refusal_whose_second_read_fails_leaves_the_job_open() {
         "{done:?}"
     );
 }
+
+#[tokio::test]
+async fn a_stop_of_an_agent_stopped_already_spends_its_envelope() {
+    let w = stop_world();
+    w.deposit_agent_runs_on("sb-old").await;
+    w.boot_holds("sb-old").await;
+    {
+        let mut rows = w.deployments.by_seal.lock().unwrap();
+        let row = rows.get_mut(&AGENT).unwrap();
+        row.container_stage = StageStatus::Stopped {
+            at: chrono::Utc::now(),
+            reason: "user_stop".into(),
+        };
+    }
+    *w.sandbox.sandbox_state.lock().unwrap() = Some("stopped".into());
+    let envelope = signed_request(
+        &[7; 32],
+        serde_json::json!({
+            "action": "stop", "expires_at": chrono::Utc::now().timestamp() + 180,
+            "nonce": "already-stopped", "payload": {}, "resource_id": "sb-old",
+        }),
+    );
+    let job = || JobPayload::SandboxStop {
+        seal_id: AGENT,
+        sandbox_envelope: envelope.clone(),
+        delegation: None,
+    };
+    crate::jobs::run(&w.ctx, job()).await.unwrap();
+    w.runs_after_a_reset_on("sb-new").await;
+    let again = crate::jobs::run(&w.ctx, job()).await;
+    assert_eq!(w.stopped_at_the_broker("sb-new"), 0, "one signature buys one stop");
+    assert!(again.is_err());
+    let row = w.deployments.get(AGENT).await.unwrap().unwrap();
+    assert_eq!(
+        row.last_provision_error, None,
+        "the second copy is only logged"
+    );
+}
