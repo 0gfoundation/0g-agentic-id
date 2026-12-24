@@ -1051,6 +1051,38 @@ fn warn_uncertified_create(seal_id: SealId, resp: &attestor_shared::SandboxCreat
     }
 }
 
+/// A stop of `acted_on` whose write into the row missed. The row is read
+/// again: another sandbox may own it meanwhile, and the stop that acted on
+/// the old one has told nobody while the new one runs on — so it says so
+/// and fails. As today otherwise.
+async fn stop_missed_the_row(
+    ctx: &Ctx,
+    seal_id: SealId,
+    acted_on: Option<&str>,
+) -> anyhow::Result<()> {
+    let moved = match ctx.deployments.get(seal_id).await? {
+        Some(d) => d.sandbox_id.as_deref().is_some_and(|sb| {
+            !sb.is_empty() && Some(sb) != acted_on
+        }),
+        None => false,
+    };
+    if !moved {
+        publish_row_state(ctx, seal_id).await?;
+        return Ok(());
+    }
+    let words = format!("stop refused: {CHANGED_MEANWHILE}");
+    ctx.deployments
+        .record_provision_error(seal_id, words.clone(), false, None)
+        .await?;
+    ctx.events
+        .publish(WsEvent::ContainerWarning {
+            seal_id,
+            reason: words.clone(),
+        })
+        .await?;
+    anyhow::bail!(words)
+}
+
 pub(crate) use attestor_shared::sandbox::ProviderView;
 
 async fn publish_row_state(ctx: &Ctx, seal_id: SealId) -> anyhow::Result<()> {
@@ -1938,7 +1970,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                             )
                             .await?
                         {
-                            publish_row_state(ctx, seal_id).await?;
+                            stop_missed_the_row(ctx, seal_id, Some(sb)).await?;
                             return Ok(());
                         }
                         ctx.events
@@ -1968,7 +2000,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                     )
                                     .await?
                                 {
-                                    publish_row_state(ctx, seal_id).await?;
+                                    stop_missed_the_row(ctx, seal_id, Some(sb)).await?;
                                     return Ok(());
                                 }
                                 ctx.events
@@ -1999,7 +2031,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                     )
                                     .await?
                                 {
-                                    publish_row_state(ctx, seal_id).await?;
+                                    stop_missed_the_row(ctx, seal_id, Some(sb)).await?;
                                     return Ok(());
                                 }
                                 ctx.events
@@ -2089,7 +2121,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                 )
                                 .await?
                             {
-                                publish_row_state(ctx, seal_id).await?;
+                                stop_missed_the_row(ctx, seal_id, sandbox_id.as_deref()).await?;
                                 return Ok(());
                             }
                             ctx.events
@@ -2121,7 +2153,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                     )
                                     .await?
                                 {
-                                    publish_row_state(ctx, seal_id).await?;
+                                    stop_missed_the_row(ctx, seal_id, Some(sb)).await?;
                                     return Ok(());
                                 }
                             }
@@ -2161,7 +2193,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                                     )
                                     .await?
                                 {
-                                    publish_row_state(ctx, seal_id).await?;
+                                    stop_missed_the_row(ctx, seal_id, Some(sb)).await?;
                                     return Ok(());
                                 }
                             }
@@ -2219,7 +2251,7 @@ async fn run_job(ctx: &Ctx, payload: JobPayload) -> anyhow::Result<()> {
                 )
                 .await?
             {
-                publish_row_state(ctx, seal_id).await?;
+                stop_missed_the_row(ctx, seal_id, sandbox_id.as_deref()).await?;
                 return Ok(());
             }
             ctx.events
