@@ -669,7 +669,7 @@ func (s *Store) Load(ctx context.Context, doc Document, ownerEpoch uint64) (*Ope
 	}
 	for id, p := range s.pending {
 		if p.Op == "add" && p.Status == "pending" {
-			if s.values[p.Name] != nil || s.defs[p.Name] != nil && s.defs[p.Name].Browser != nil {
+			if s.heldLocked(p.Name) {
 				p.Status = "approved"
 				s.events.add(Event{Type: "pending_decided", Name: p.Name, AuthReqID: id, Status: p.Status})
 			}

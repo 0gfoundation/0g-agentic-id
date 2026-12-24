@@ -272,6 +272,34 @@ func TestAddRequestClosesWhenOwnerAddsEntry(t *testing.T) {
 	}
 }
 
+func TestAddRequestForAModelKeyClosesWhenTheOwnerSetsThatKey(t *testing.T) {
+	f := newFixture(t)
+	s, _, _ := f.store(t, nil, nil)
+	p, cerr := s.Request("add", ModelKeyPrefix+"0g-compute", nil, "my key ran out")
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
+	status := func() string {
+		for _, q := range s.PendingList() {
+			if q.AuthReqID == p.AuthReqID {
+				return q.Status
+			}
+		}
+		return "gone"
+	}
+	for version, load := range []struct{ provider, want string }{{"openai", "pending"}, {"0g-compute", "approved"}} {
+		if _, err := s.Load(context.Background(), f.defsDoc(t, uint64(version+1), []Definition{modelDef(load.provider)}, []string{"sk-1"}), 0); err != nil {
+			t.Fatal(err)
+		}
+		if got := status(); got != load.want {
+			t.Fatalf("after the key for %s: %s, want %s", load.provider, got, load.want)
+		}
+	}
+	if n := s.PendingCount(); n != 0 {
+		t.Fatalf("%d requests still wait", n)
+	}
+}
+
 func TestClearDropsEverything(t *testing.T) {
 	f := newFixture(t)
 	s, reg, _ := f.store(t, nil, nil)
