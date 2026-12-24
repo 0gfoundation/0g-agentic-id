@@ -191,6 +191,25 @@ impl std::fmt::Display for BrokerError {
 
 impl std::error::Error for BrokerError {}
 
+/// A call of this attestor to the broker that got no answer, while the
+/// broker itself answered `GET /healthz`: its provider was slow or gone.
+/// The order may have been taken on all the same, so nothing may say that
+/// nothing happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoAnswer {
+    pub op: &'static str,
+}
+
+pub const NO_ANSWER: &str = "the sandbox broker or its provider did not answer in time";
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{NO_ANSWER}")
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
 /// The sandbox broker's routes that this attestor uses, each signed by its app
 /// signer. A refusal is a [`BrokerError`]; every other failure (no answer, an
 /// unreadable one, the broker cannot be authenticated now) is a plain error.

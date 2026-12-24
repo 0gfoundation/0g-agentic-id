@@ -22,6 +22,12 @@ pub(crate) enum Reaction {
         after: std::time::Duration,
         body: Vec<u8>,
     },
+    /// This status and body after this time.
+    LateStatus {
+        after: std::time::Duration,
+        status: u16,
+        body: Vec<u8>,
+    },
     Hang,
     Cut,
 }
@@ -224,6 +230,14 @@ where
             tokio::time::sleep(after).await;
             Reaction::Answer { status: 200, body }
         }
+        Reaction::LateStatus {
+            after,
+            status,
+            body,
+        } => {
+            tokio::time::sleep(after).await;
+            Reaction::Answer { status, body }
+        }
         now => now,
     };
     match reaction {
@@ -248,7 +262,9 @@ where
             );
             let _ = stream.write_all(head.as_bytes()).await;
         }
-        Reaction::Hang | Reaction::Late { .. } => {
+        Reaction::Hang
+        | Reaction::LateStatus { .. }
+        | Reaction::Late { .. } => {
             std::future::pending::<()>().await;
         }
     }

@@ -1371,6 +1371,7 @@ pub struct BrokerAuthSettings {
     pub background_margin_secs: i64,
     pub mock_lease_secs: i64,
     pub info_timeout: Duration,
+    pub healthz_limit: Duration,
     pub lookup_cap: Duration,
     pub body_limit: usize,
 }
@@ -1384,6 +1385,7 @@ impl Default for BrokerAuthSettings {
             background_margin_secs: 30,
             mock_lease_secs: 240,
             info_timeout: Duration::from_secs(20),
+            healthz_limit: Duration::from_secs(2),
             lookup_cap: Duration::from_secs(20),
             body_limit: 4 * 1024 * 1024,
         }
