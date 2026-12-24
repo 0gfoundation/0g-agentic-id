@@ -93,11 +93,16 @@ test('sandboxOffer reads both prices and the provider count, snapshot named', as
   });
 });
 
-test('a price that is not a whole number above 0 is no price', async () => {
-  await withAttestor({ offer: { snapshot: '0g-sealed', hourly_micros: 10800.5, stopped_hourly_micros: 0, providers: 1 } }, async ({ url }) => {
+test('a price that is not a whole number is no price; 0 is a price', async () => {
+  await withAttestor({ offer: { snapshot: '0g-sealed', hourly_micros: -1, stopped_hourly_micros: 1.5, providers: 1 } }, async ({ url }) => {
     const offer = await sandboxOffer(url);
-    assert.equal(offer.hourlyMicros, null);
-    assert.equal(offer.stoppedHourlyMicros, null);
+    assert.equal(offer.hourlyMicros, null, '-1 is no price');
+    assert.equal(offer.stoppedHourlyMicros, null, '1.5 is no price');
+  });
+  await withAttestor({ offer: { snapshot: '0g-sealed', hourly_micros: 0, stopped_hourly_micros: 0, providers: 1 } }, async ({ url }) => {
+    const offer = await sandboxOffer(url);
+    assert.equal(offer.hourlyMicros, 0, '0 is a price');
+    assert.equal(offer.stoppedHourlyMicros, 0, '0 is a price while stopped too');
   });
 });
 

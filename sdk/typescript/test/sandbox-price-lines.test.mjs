@@ -362,7 +362,7 @@ test('zero is a price: an offer of 0 and 0 reads $0.00/h and signs a limit of 1'
   });
   try {
     const r = await run(att, 'reset 42\n\nquit\n');
-    assert.match(r.stdout, /0G account: \$0\.00\/h while it runs, \$0\.00\/h while it is stopped\. You sign for at most \$0\.00\/h\./, r.stdout);
+    assert.match(r.stdout, /0G account: \$0\.00\/h while it runs, \$0\.00\/h while it is stopped\. You sign for at most \$0\.000001\/h\./, r.stdout);
     assert.equal(att.offers(), 1, 'the offer was read once');
     assert.equal(limitOf(att.resets()), 1, 'the signed limit is 1, never less');
   } finally { att.close(); }

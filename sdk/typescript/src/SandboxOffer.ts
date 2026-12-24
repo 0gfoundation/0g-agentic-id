@@ -36,7 +36,7 @@ export async function sandboxOffer(attestorUrl: string, opts: { snapshot?: strin
     throw httpRefusal('/sandbox-offer', res.status, text);
   }
   const d = await res.json().catch(() => { throw new Error('/sandbox-offer answered no JSON'); }) as { snapshot?: unknown; hourly_micros?: unknown; stopped_hourly_micros?: unknown; providers?: unknown };
-  const whole = (v: unknown): number | null => (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : null);
+  const whole = (v: unknown): number | null => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null);
   return {
     snapshot: typeof d.snapshot === 'string' ? d.snapshot : '',
     hourlyMicros: whole(d.hourly_micros),
@@ -47,5 +47,5 @@ export async function sandboxOffer(attestorUrl: string, opts: { snapshot?: strin
 
 export function defaultMaxHourlyMicros(offer: SandboxOffer): number {
   if (offer.hourlyMicros === null) throw new SandboxOfferError();
-  return Math.ceil(offer.hourlyMicros * 1.5);
+  return Math.max(1, Math.ceil(offer.hourlyMicros * 1.5));
 }

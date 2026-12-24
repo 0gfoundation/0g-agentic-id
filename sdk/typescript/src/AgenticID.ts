@@ -1558,7 +1558,7 @@ export class AgentApi {
       return s?.state === 'failed' && s.reason ? s.reason : null;
     };
     const phase = (r.phase as string) ?? 'unknown';
-    const placementPriceOf = (v: unknown): number | null => (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : null);
+    const placementPriceOf = (v: unknown): number | null => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null);
     const rawPlacement = (r.placement ?? null) as { payer?: unknown; provider_app_id?: unknown; preview_urls?: unknown; hourly_micros?: unknown; stopped_hourly_micros?: unknown } | null;
     const placement: SandboxPlacement | null = rawPlacement ? {
       payer: (rawPlacement.payer as Address) ?? '',
