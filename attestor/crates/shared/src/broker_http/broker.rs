@@ -329,7 +329,14 @@ impl BrokerApi for HttpBroker {
             id,
             state: answer["state"].as_str().unwrap_or_default().to_string(),
             desired_state: answer["desiredState"].as_str().map(str::to_string),
-                    stop_reason: None,
+            stop_reason: answer["stop_reason"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    answer["stop_asked_at"]
+                        .is_i64()
+                        .then(|| "stop_asked".to_string())
+                }),
         }))
     }
 

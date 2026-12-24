@@ -127,7 +127,12 @@ async fn probe(
             ) {
                 attestor_shared::sandbox::ProviderView::Draining
                 | attestor_shared::sandbox::ProviderView::Down => {
-                    Outcome::Stopped("stopped by the provider".to_string())
+                    Outcome::Stopped(
+                        attestor_shared::broker::stop_reason_in_words(
+                            i.stop_reason.as_deref(),
+                        )
+                        .unwrap_or_else(|| "stopped by the provider".to_string()),
+                    )
                 }
                 attestor_shared::sandbox::ProviderView::Broken => {
                     Outcome::Failed(format!("sandbox {}", i.state))
@@ -430,7 +435,10 @@ mod tests {
         let out = probe(repo.as_ref(), &sandbox, &deposit_only(), &events, request())
             .await
             .unwrap();
-        assert_eq!(out.flipped_to.as_deref(), Some("Stopped"));
+        assert_eq!(
+            out.flipped_to.as_deref(),
+            Some("stopped by the provider: the account's limit is reached")
+        );
         let d = repo.get(B256::from(SEAL)).await.unwrap().unwrap();
         match &d.container_stage {
             StageStatus::Stopped { reason, .. } => assert_eq!(

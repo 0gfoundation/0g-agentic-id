@@ -401,9 +401,11 @@ pub async fn reconcile_stale_runners<H, F>(
                         false,
                     ),
                     crate::jobs::ProviderView::Draining
-                    | crate::jobs::ProviderView::Down => {
-                        Act::Stop("stopped by the provider".to_string(), false)
-                    }
+                    | crate::jobs::ProviderView::Down => Act::Stop(
+                        attestor_shared::broker::stop_reason_in_words(i.stop_reason.as_deref())
+                            .unwrap_or_else(|| "stopped by the provider".to_string()),
+                        false,
+                    ),
                     crate::jobs::ProviderView::StartPending => {
                         publish_warning(
                             deployments,

@@ -216,8 +216,17 @@ impl BrokerError {
 /// words are the same as those of a verdict; `stop_asked` — the payer pressed
 /// Stop on the broker's own page — has its own; an unknown word stands as it
 /// read, at most 60 characters.
-pub fn stop_reason_in_words(_stop_reason: Option<&str>) -> Option<String> {
-    None
+pub fn stop_reason_in_words(stop_reason: Option<&str>) -> Option<String> {
+    stop_reason.map(|reason| match reason {
+        "stop_asked" => "stopped at the request of the 0G account that pays".to_string(),
+        other => format!(
+            "stopped by the provider: {}",
+            reason_in_words(other)
+                .chars()
+                .take(60)
+                .collect::<String>()
+        ),
+    })
 }
 
 fn reason_in_words(reason: &str) -> &str {
@@ -226,7 +235,7 @@ fn reason_in_words(reason: &str) -> &str {
         "sponsor_ending" => "its sponsor has ended the sponsorship",
         "sponsor_cap" => "its sponsor's limit is reached",
         "pay_conflict" => "its payment has to be sorted out in the 0G account",
-        "no_funds" => "it has no money left",
+        "no_funds" => "the 0G account has no money left",
         "account_budget" => "the account's limit is reached",
         "principal_budget" => "this member's limit is reached",
         "key_budget" => "the limit set for this wallet is reached",
@@ -652,7 +661,7 @@ mod tests {
         let long = "x".repeat(100);
         assert_eq!(
             stop_reason_in_words(Some(&long)),
-            Some(format!("stopped by the provider: {}", "x".repeat(52)))
+            Some(format!("stopped by the provider: {}", "x".repeat(60)))
         );
     }
 

@@ -74,20 +74,31 @@ async fn end_without_sandbox(
     }
 }
 
-fn spent_stage(e: &ExpiredProvision, now: DateTime<Utc>) -> StageStatus {
+fn spent_stage(
+    e: &ExpiredProvision,
+    now: DateTime<Utc>,
+    stopped_for: Option<&attestor_shared::SandboxInfo>,
+) -> StageStatus {
     match &e.timeout_reason {
         Some(reason) => StageStatus::Stopped {
             at: now,
             reason: reason.clone(),
         },
-        None => StageStatus::Failed {
-            at: now,
-            reason: if e.provisioned {
-                NEVER_REPORTED.to_string()
-            } else {
-                "provision timeout".to_string()
-            },
-        },
+        None => {
+            let said = stopped_for
+                .and_then(|info| info.stop_reason.as_deref())
+                .and_then(|reason| attestor_shared::broker::stop_reason_in_words(Some(reason)));
+            StageStatus::Failed {
+                at: now,
+                reason: said.unwrap_or_else(|| {
+                    if e.provisioned {
+                        NEVER_REPORTED.to_string()
+                    } else {
+                        "provision timeout".to_string()
+                    }
+                }),
+            }
+        }
     }
 }
 
@@ -119,6 +130,7 @@ async fn reconcile_one(
     now: DateTime<Utc>,
 ) {
     let mut provider_state: Option<String> = None;
+    let mut stopped_for: Option<attestor_shared::SandboxInfo> = None;
     let view = match e.sandbox_id.as_deref().filter(|s| !s.is_empty()) {
         None => ProviderView::Unknown,
         Some(sb) => match sandbox.get_sandbox(sb).await {
@@ -127,6 +139,8 @@ async fn reconcile_one(
                 let view = ProviderView::of(&info.state, info.desired_state.as_deref());
                 if matches!(view, ProviderView::Broken) {
                     provider_state = Some(info.state.clone());
+                } else if matches!(view, ProviderView::Draining | ProviderView::Down) {
+                    stopped_for = Some(info);
                 }
                 view
             }
@@ -211,7 +225,7 @@ async fn reconcile_one(
                     .map(|state| format!("sandbox {state}"))
                     .unwrap_or_else(|| "the sandbox is broken".to_string()),
             },
-            _ => spent_stage(&e, now),
+            _ => spent_stage(&e, now, stopped_for.as_ref()),
         },
     };
     if matches!(view, ProviderView::Running | ProviderView::StartStuck) {
