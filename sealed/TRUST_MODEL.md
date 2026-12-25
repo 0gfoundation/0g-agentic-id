@@ -161,26 +161,27 @@ applications. Each registers in **TappRegistry** with:
   identity** (each TDX instance's attestation-bound signing key)
 - `appAckVersion`: bumps on every `updateApp`, `updateNode`, or
   authorized-invalidator call, giving users a single integer to track
-  whether their previously-acked version is still current
+  whether the version they looked at is still current
 
 Tapp's design philosophy trades strong code-binding pre-checks for
 **strong audit**. App owners are allowed to deploy new versions, but
-every version that runs is measured and recorded on chain. Users
-acknowledge specific versions by calling
-`TappRegistry.acknowledgeApps(appIds[])` from their wallet before
-relying on the apps. AgenticID wires this into its deploy flow:
-**before each new agent deploy**, the current wallet must hold a live
-ack for all three apps' current versions. Versions without an ack
-block deployment until the ack is filled in.
+every version that runs is measured and recorded on chain. A wallet can
+record which version of an app it accepts with
+`TappRegistry.acknowledgeApps(appIds[])`. **AgenticID asks for one such
+ack only:** a wallet that pays for sandboxes from its on-chain deposit
+acknowledges the sandbox provider's app, because SandboxServing settles
+nothing without it. The attestor and the KMS are not acknowledged, and a
+sandbox paid from a 0G account needs no ack at all. So a new version of
+the attestor or of the KMS stops nobody's deploy: whoever wants to know
+what runs has to look, as described below.
 
 This is the trust ground. Everything below assumes that an entity
 identifying as `0g-attestor`, `0g-kms`, or `0g-sandbox-provider` on
 TappRegistry is in fact running the code its current registration
 describes.
 
-That assumption is not something Tapp unilaterally guarantees. **The
-trust is produced by the user themselves.** What Tapp provides is two
-structural properties:
+That assumption is not something Tapp unilaterally guarantees. **It has
+to be checked.** What Tapp provides is two structural properties:
 
 - **Verifiable**: every registration carries `composeHash`,
   `imageHashes`, and node attestation signatures that anyone can
@@ -189,15 +190,17 @@ structural properties:
   Tapp's measure-and-record flow first. Sneaking a different version
   online without leaving an on-chain trail is not possible.
 
-The user (or a delegated tool or third-party auditor) walks through RA
-verification themselves: compare the on-chain code hashes and TEE
-measurements against the code they expect to run. Only when those
-match do they call `TappRegistry.acknowledgeApps(appIds[])` from their
-wallet, declaring "I've reviewed this, I accept it." Tapp forces the
-question into the open; **the final decision rests with the user**.
+Anyone (the user, a tool they use, a third-party auditor) can walk
+through RA verification: compare the on-chain code hashes and TEE
+measurements against the code they expect to run. The 0G scan does this
+for every registered node and publishes the result. The attestor's app
+ids are in its `GET /config`. AgenticID itself trusts the attestor
+signers its owner has entered in the TrustRegistry; **it does not ask
+the user to confirm a version, and it does not tell them when one
+changes.**
 
-Everything below in this doc assumes you've already done that step:
-the apps you've ack'd are in fact the code you reviewed.
+Everything below in this doc assumes that somebody has done that step:
+the apps in the registry run the code that was reviewed.
 
 ### Layer 1: KMS to Attestor — authenticated derivation, no resident master
 
@@ -219,24 +222,22 @@ registration — KMS never accepts a self-declared code identity from
 the Attestor. The mapping is read back from TappRegistry, not asserted
 by the caller.
 
-This also makes plain why the user must ack **both** KMS **and**
-Attestor separately:
+This also makes plain why **both** KMS **and** Attestor have to be
+reviewed, separately:
 
-- **The ack of KMS** backstops **the derivation logic itself**. The
-  user has to be convinced KMS's code really runs the "signer must be
-  on-chain registered" check and derives strictly off the on-chain
-  `app_id` — that it cannot be bypassed by a caller-supplied code
-  identity. Without this ack, nobody has reviewed the verification
-  program at all.
-- **The ack of Attestor** backstops **the code that receives the
+- **The review of KMS** backstops **the derivation logic itself**: that
+  its code really runs the "signer must be on-chain registered" check
+  and derives strictly off the on-chain `app_id`, and that it cannot be
+  bypassed by a caller-supplied code identity.
+- **The review of Attestor** backstops **the code that receives the
   derived keys**. KMS does **not** verify what code the Attestor
   actually runs — it only sees which code that `app_id` points to in
-  TappRegistry. KMS's confidence that "this code deserves the derived
-  keys" comes **entirely** from the user having ack'd that `app_id`.
+  TappRegistry. That this code deserves the derived keys is not
+  something KMS can know.
 
-Neither ack substitutes for the other. Without the KMS ack the
-derivation logic is unreviewed; without the Attestor ack the derived
-keys are handed to unreviewed code.
+Neither substitutes for the other. With KMS unreviewed, the derivation
+logic is; with Attestor unreviewed, the derived keys are handed to
+unreviewed code.
 
 What the Attestor actually receives from KMS: **individual
 `agent_seal_priv` keys**, derived per seal on demand (Layer 2).
@@ -340,29 +341,24 @@ Attestor's validation has three independent gates:
 
 **The first gate** checks the provider signer and complete app-instance
 scope, never current or historical node-list membership as an alternative.
-User ack remains the upstream approval of that sandbox app. A per-boot node
+With a deposit the payer's ack is the upstream approval of that sandbox app;
+with a 0G account the sandbox broker admits the provider. A per-boot node
 rotation keeps the same certificate and container key; a new registration
 epoch or provider key fails every later boot of a container certified under
 the old one (`provider instance no longer trusted; reset required`). Older
 certificate versions are not migrated: every agent is recreated under v3.
 
 **The second gate**, the image list, follows the same spirit as
-Tapp's "code identity on chain, reviewed by the user before use." The
-sealed runtime's image hash is registered on-chain too (the
-TrustRegistry's image list, read through AgenticID), and users should
-manually check that the on-chain hash matches a reproducible build
-from the open-source sealed runtime repository.
+Tapp's "code identity on chain, open to review." The sealed runtime's
+image hash is registered on-chain too (the TrustRegistry's image list,
+read through AgenticID), and users should manually check that the
+on-chain hash matches a reproducible build from the open-source sealed
+runtime repository.
 
 sealed itself is **not** registered as a standalone Tapp app. It is
 a container spawned by 0g-Sandbox, not a top-level app, so it
 deliberately **does not** route through TappRegistry, and
-`acknowledgeApps` does not apply to it. **The one piece missing today
-is the wallet-side ack**: after a user audits the image, there is no
-on-chain place to record "I've reviewed this hash." Closing the gap
-is a matter of adding a per-wallet ack of the current image list on
-the TrustRegistry (mirroring `TappRegistry.acknowledgeApps` in
-shape). sealed neither needs nor
-will be migrated into TappRegistry.
+`acknowledgeApps` does not apply to it.
 
 All three must pass. On success, Attestor **ECIES-encrypts**
 `agent_seal_priv` to `container_pubkey` and returns the ciphertext, which
@@ -377,7 +373,7 @@ overclaim. `container_privkey` never leaves *this* container, but it did
 not originate here either: it is injected by the sandbox layer (step 1),
 so the party that minted it is trusted not to keep a copy. That trust is
 not established by any check sealed performs — it comes from the first
-gate above, i.e. from the sandbox `app_id` the user already ack'd. The
+gate above, i.e. from the sandbox `app_id` the payer ack'd or the broker admitted. The
 same delivery path also carries the owner's settings document, encrypted
 to the same pubkey, so it inherits exactly this hop's assumptions.
 

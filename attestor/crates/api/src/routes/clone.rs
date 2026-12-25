@@ -157,8 +157,8 @@ pub async fn handle(
         }
     }
 
-    // Same deploy-edge preflight as /deploy, against the signing party: their
-    // ack + balance must hold NOW — not minutes later in a worker 402.
+    // Same deploy-edge preflight as /deploy, against the signing party: what
+    // they need must hold NOW — not minutes later in a worker 402.
     super::preflight::check_cloner_ready(&state, billing_party).await?;
 
     // The clone copies the source card verbatim — no caller overrides. A name

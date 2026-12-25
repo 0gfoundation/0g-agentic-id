@@ -1643,12 +1643,10 @@ mod tests {
                 .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(*chain.balance_queries.lock().unwrap(), vec![s.operator]);
-        assert!(chain
-            .acknowledgement_queries
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|user| *user == s.operator));
+        assert_eq!(
+            *chain.acknowledgement_queries.lock().unwrap(),
+            vec![s.operator]
+        );
 
         let mut s = setup();
         appoint(&s, 0, false).await;
@@ -1710,10 +1708,7 @@ mod tests {
             s.owner
         );
         assert!(chain.balance_queries.lock().unwrap().is_empty());
-        assert_eq!(
-            *chain.acknowledgement_queries.lock().unwrap(),
-            vec![s.owner; 3]
-        );
+        assert!(chain.acknowledgement_queries.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
