@@ -371,12 +371,16 @@ fn what_a_list_of_cards_says() {
                 cap_micros: None,
             },
         ),
-        (vec![], None, Sight {
-            state: SeenState::None,
-            ends_at: None,
-            live: None,
-            cap_micros: None,
-        }),
+        (
+            vec![],
+            None,
+            Sight {
+                state: SeenState::None,
+                ends_at: None,
+                live: None,
+                cap_micros: None,
+            },
+        ),
     ];
     for (cards, money, want) in cases {
         assert_eq!(sight(&row, &cards, money), want, "for {cards:?}");
@@ -460,7 +464,12 @@ fn the_month_and_its_midnights() {
         .unwrap()
         .timestamp();
     let (from, to) = month_window(noon);
-    let midnight = |y, m, d| chrono::Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap().timestamp();
+    let midnight = |y, m, d| {
+        chrono::Utc
+            .with_ymd_and_hms(y, m, d, 0, 0, 0)
+            .unwrap()
+            .timestamp()
+    };
     assert_eq!(from, midnight(2026, 12, 1));
     assert_eq!(to, midnight(2026, 12, 26));
     let (from, to) = month_window(midnight(2026, 1, 1));
