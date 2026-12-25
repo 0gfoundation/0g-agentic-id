@@ -848,7 +848,8 @@ agent 进程的 spawn 之外设工作目录（root 命令的工作目录经 `Roo
 （`internal/dataplane/upload.go`；见上表），上传期间密钥隔离结论同样成立。
 v1 下载仍运行这个 CLI，经由 `privsep.RootCommand`，且不涉及密钥。在 0G Storage v2 下，
 上传和读都在进程内进行，用 `/provision` 加密给容器的存储账户钥匙签名。这些钥匙不是
-agentSeal：只能写进、读出这一个账户，不能公开文件，也不能删除。sealed 只放在内存里，
+agentSeal：一把写进、读出这一个账户，其他的只能读（克隆读它的源的账户，合并时也一样），都
+不能公开文件，也不能删除。sealed 只放在内存里，
 不写盘，不交给任何子进程；agentSeal 不为存储账户签名（`internal/proxy/signrules.go`），
 所以 agent 没法用它的名义开存储账户。
 

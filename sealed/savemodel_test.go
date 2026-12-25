@@ -269,11 +269,11 @@ type modelAttestor struct {
 	pace   int
 
 	lastAsks int
-	said   int
-	lists  map[string][]uploader.File
-	told   map[string]int64
-	max    int64
-	fault  string
+	said     int
+	lists    map[string][]uploader.File
+	told     map[string]int64
+	max      int64
+	fault    string
 }
 
 func (a *modelAttestor) held(more ...[]uploader.File) int64 {
@@ -384,6 +384,9 @@ func (a *modelAttestor) take(raw []byte) (int, string, int) {
 	if p.Ask {
 		if p.Last {
 			a.lastAsks++
+		}
+		if open != nil {
+			return 409, `{"error":{"code":"commit_running","message":"m"}}`, 10
 		}
 		wait := 0
 		if a.pace > 0 && !p.Last {

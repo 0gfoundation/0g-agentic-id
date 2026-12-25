@@ -1033,8 +1033,9 @@ above), and the key-isolation claim holds during uploads too. v1 downloads
 still run the CLI, through `privsep.RootCommand`, and carry no key. Under 0G
 Storage v2 uploads and reads run in-process as well, signed with the keys of
 the agent's storage account that `/provision` seals to the container. These are
-not agentSeal: they write into and read from that one account, and can neither
-publish nor delete. sealed holds them in memory, writes them nowhere and hands
+not agentSeal: one writes into and reads from that account, others only read (a
+clone's from its source's account, a merge's likewise), and none can publish or
+delete. sealed holds them in memory, writes them nowhere and hands
 them to no child process; agentSeal signs nothing for a storage account
 (`internal/proxy/signrules.go`), so the agent cannot open one in its name.
 

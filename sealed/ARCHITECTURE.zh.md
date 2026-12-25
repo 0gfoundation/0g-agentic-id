@@ -76,7 +76,8 @@ Phase 1  provision        GET /provision（generation、certificate_required）�
                               agent 就没有，解密失败只记日志丢弃、不致命）
                             · 存储账户的钥匙              （没有就用 0G Storage v1；
                               解不开是致命的）
-                          另有明文的 `commits`（`"attestor"`：update 由它发）和 `owner_since`（现任 owner 取得该 agent 的 unix 时间；
+                          另有明文的 `commits`（`"attestor"`：update 由它发）、`commit_block`
+                          （上一笔提交所在的区块：不向落后于它的节点读链）和 `owner_since`（现任 owner 取得该 agent 的 unix 时间；
                           从未转移过则为 0；§7）
                           然后 scrub SEAL_BOOT_TICKET / SANDBOX_SEAL_KEY / SANDBOX_SEAL_ATTESTATION / API_KEY
                           ↓
@@ -164,12 +165,12 @@ root、不可 dump、设置 `no_new_privs`，只链接标准库和 `golang.org/x
 申请；否则什么都不申请，以 69 退出（`internal/provision` 的 `LayeredRequired`）。
 
 不是 PID 1 的 sealed 会处理 SIGTERM 和 SIGINT（`shutdown.go`）：停下监视器，停掉框架
-（之后不再重启它），等监视器手上那一轮跑完，提交由 attestor 发的再交最后一次提交（§5，
-提交），然后以 0 退出，总共不超过 90 秒。其他情况不另起提交：平台发出停止信号约 10 秒后就
-杀掉容器，一次 0G 存储 v1 的上传就可能用掉大半。最后一次提交之后的改动留在磁盘上：sealed 在
-`/var/lib/sealed/synced.json`（只有 root 能读写）记着这个容器每个角色最后和链上一致、或已经
-交出去的版本，下次启动时链上没变而磁盘变了，就保留磁盘上的，由
-监视器提交，不拿链上版本覆盖（`synced.go`；只对 adapter 经 `framework.UncommittedKeeper`
+（之后不再重启它），等监视器手上那一轮跑完。提交由 attestor 发、并且 agent 已在 0G Storage
+v2 上或者上一次提交被要求等一等的，再交最后一次提交（§5，提交）。然后以 0 退出，总共不超过
+90 秒。其他情况不另起提交：平台发出停止信号约 10 秒后就杀掉容器，一次 0G 存储 v1 的上传就可能
+用掉大半。最后一次提交之后的改动留在磁盘上：sealed 在 `/var/lib/sealed/synced.json`（只有 root
+能读写）记着这个容器每个角色最后和链上一致的版本，以及之后交出去的各个版本。下次启动时，链上是
+其中之一而磁盘不是，就保留磁盘上的，由监视器提交，不拿链上版本覆盖（`synced.go`；只对 adapter 经 `framework.UncommittedKeeper`
 指明的 role）。重建容器只留下链上的 iData。作为 PID 1 运行时 sealed 不处理这些信号。
 
 harness 只从官方版本包运行：sealed 按哈希从制品发布处下载，解开到
@@ -229,7 +230,8 @@ sealed/
 ├── defaultmux.go                 init 时替换 http.DefaultServeMux，丢掉被链接进来的库
 │                                 在上面注册的 /debug 路由
 ├── legacy_migration.go           LEGACY(framework-migration)：转换绑定在退役框架上的 agent（§1）
-├── storage.go                    按 /provision 给的用 0G Storage v2 或 v1；每 30 分钟核对一次
+├── saves.go                      按 /provision 给的用 0G Storage v2 或 v1；每 30 分钟核对一次，
+│                                 有提交没了结时每分钟一次；
 │                                 链上是不是这个容器的内容；停止时交最后一次提交（§5）
 ├── cmd/loader/                   加载器，镜像的 PID 1（§1）
 ├── internal/
@@ -425,7 +427,7 @@ iData chain: dim=X hash=H placeholder (no on-chain entry) ← 链上没有，H �
 - **wholesale replace**：合约的 `update(tokenID, newDatas, sealedKeys)` 替换整个 iData 数组，不是 patch。要"删"一条 role 就让 newDatas 里不包含它（uploader.Apply 把 isDefault 的 role 自然剔除，所以"恢复默认 → 链上消失"）。
 - **三种 outcome**：unchanged 复用、isDefault 不带、diverged 真的上传。
 - **single tx coalescing**：30s 内连续 N 个 drift 在同一 tick 里被打包成一笔 tx，gas 只花一次。
-- **已同步**：一个 role 只有在明文就是上次提交的那份、而且链上的条目正是这个容器自己写的或读过的那一条时，才算已同步。别人写上去的条目（这个 agent 的另一个容器写的，或节点落后）会在下一次提交时换成这个容器的；`storage.go` 每 30 分钟核对一次。
+- **已同步**：一个 role 只有在明文就是上次提交的那份、而且链上的条目正是这个容器自己写的或读过的那一条时，才算已同步。别人写上去的条目（这个 agent 的另一个容器写的）会在下一次提交时换成这个容器的；这个容器自己以前交过的条目，说明那次提交晚到了，就从它接着往下做。还没看到上一笔提交的节点不会被用来读链（`chain.NotBefore`）。`saves.go` 每 30 分钟核对一次。
 - **duplicate-role hard-fail**：链上若出现两条相同 `dataDescription` 的 iData，bootstrap 立刻拒绝启动并上报 error。同一 role 配两个不同 `storage_root` 时 agent 身份不确定，fail loud 比静默挑一条更安全。
 - **`upstream` 记录**：克隆的 `upstream` role（见下文 *Upstream 合并*）归 sealed 自己所有：没有 adapter 声明它，bootstrap 既不下载也不 restore 它，`uploader.Apply` 在每次 update 里把链上条目和它的 sealed key 原样带上；它是唯一不会被丢掉的未声明 role。只有 upstream 合并会写一条新的（`uploader.ApplyWith`）。
 
@@ -502,19 +504,23 @@ agent 写哪种存储由 `/provision` 决定，每次启动都给一遍。答复
   就是这个哈希。manifest 的条目只写 `root_hash` 和 `size`，blob 和所属 manifest 在同一处。
 - **读**（`dataplane.Download`）。去哪里读看指针。v1 的 blob 经 CLI 从指针里的 indexer
   下载（没写就用 `INDEXER_URL`）。v2 的 blob 先用 `write.key` 问，再依次用每把 `read`
-  钥匙问，只有答"没有这个文件"时才问下一把。最多 10 次，间隔从 2 秒起翻倍到 60 秒；因为
-  账户被拒（`no_funds`、`sponsor_cap` 等）时两次就停，报 `storage refused: <原因>`。启动时
-  因此读不出数据，上报的也是这一句。
+  钥匙问，只有答"没有这个文件"时才问下一把。最多 10 次，间隔从 2 秒起翻倍到 60 秒，提交时要读
+  的最多 3 次；因为账户被拒（`no_funds`、`sponsor_cap` 等）时两次就停，报
+  `storage refused: <原因>`。启动时因此读不出数据，上报的也是这一句。被拒的是克隆的源的账户时，
+  末尾有 `(the source's account)`。
 - **上传**（`dataplane.UploadV2`）写进 agent 自己的账户，不发交易。错误是一行
   `0g-storage upload: <原因>`。
 - **从 v1 搬过来**。还指着 v1 的条目算没有同步：这个 role 连同它的文件重新写进存储账户
   （超过大小上限的条目搬已提交的那份），克隆的 `upstream` 记录也一起搬。
-- **从别的账户搬过来**（克隆的源）：blob 原样复制（`uploader.bringHome`）。v2 里内容相同
-  哈希就相同，所以链上条目不变，交给 attestor 的只是新的文件清单。启动时拿到 `read` 钥匙
+- **从别的账户搬过来**（克隆的源）：blob 原样复制（`internal/uploader/home.go`）。v2 里内容
+  相同哈希就相同，所以链上条目不变，交给 attestor 的只是新的文件清单。启动时拿到 `read` 钥匙
   的，要一直交到清单被收下为止。谁都读不到的 `upstream` 记录不再带上。
+- **账户里没了的文件**（没人付钱之后被清掉的）：读的时候，或者每 6 小时查一次时，得到"没有这个
+  文件"就会发现，那个 role 会从磁盘重新写一遍。
 - **容量**。`held_bytes` 是账户现在存了多少，`max_bytes` 是存储卡最多付多少。上传或复制
-  之前，sealed 先算出这次提交会多出多少字节（`uploader.plan`）；超过上限就什么都不上传，报
-  `storage refused: full`。attestor 对每次提交的答复都会带上这两个数的最新值。
+  之前，sealed 先向 attestor 问这两个数，再算出这次提交会多出多少字节
+  （`internal/uploader/decide.go`）；超过上限就什么都不上传，报 `storage refused: full`。
+  为没成功的提交传上去的文件也算在内，会在下一次提交里报给 attestor（`loose`）。
 - **不能回头**。0.7.0 之前的 sealed 读不了 v2 指针：已经在 v2 上的 agent 用它启动不了，用它的
   克隆也没法从这样的源合并。所以要先把这些旧版本全部下架，再在 attestor 上打开存储账户。
 
@@ -527,23 +533,42 @@ attestor 发 update）时，sealed 把提交交给 attestor（`POST /agent/commi
 请求带着提交的文本、本次启动的 status 凭据，以及 agentSeal 对
 `AgentCommit.v1:<seal>:<凭据的 sha256>:<文本的 sha256>` 的签名。提交里写明它基于哪个
 版本（sealed 从链上读到的各 dataHash 按顺序拼起来的 keccak256）、新的条目和对应的
-sealed key，以及这些条目在 v2 上用到的每个文件。
+sealed key、这些条目在 v2 上用到的每个文件，以及传上去了但没有哪个版本用到的文件。同样的信封里
+也可以是一个问句（`"ask": true`）：现在提交收不收。问句不改变任何东西。
+
+一次提交是这样做的（`internal/uploader/apply.go`）：
+
+1. 上一次提交的结果还不知道时，把同一份文本再交一遍。没弄清之前，别的什么都不做。
+2. 读链：同一个区块的条目和 sealed key，来自已经看到上一笔提交的节点。
+3. 决定每个 role 怎么办：保持原样、复制、重新写，还是去掉。没有要发的，就到此为止。
+4. 问 attestor：要等多久（次数限制），账户存了多少。不会被收下的、放不下的提交，不为它上传任何
+   东西。
+5. 复制和上传文件，先子文件，后 manifest。
+6. 先把要交的内容记下来（`synced.json` 里的 `handed`），再交出去。
 
 | 答复 | sealed 怎么做 |
 |---|---|
-| 200 | 完成 |
+| 200 | 完成；以后读链至少要到它所在的区块 |
 | 202 | 已收下：在 2 分钟内看着链上出现新条目 |
 | 409 `stale_commit` | 链上已不是它基于的版本：重新读，重新做 |
 | 409 `commit_running`、429 `commit_pace` | 到 `Retry-After` 之前不再提交 |
+| 409 `commit_failed` | 停一会儿，重新做 |
 | 413 `storage_full` | `storage refused: full` |
-| 没有答复、5xx，或 202 之后没按时上链 | attestor 可能还会发：把同一份提交再交一遍，得到的是第一次的答复 |
+| 409 `commits_off`、403 `not_the_current_boot` | 这次启动存不了东西：改动留在磁盘上，停一会儿再问 |
+| 没有答复、5xx，或 202 之后没按时上链 | 不知道它会不会上链：回到第 1 步 |
+
+失败后停 30 秒，之后每次翻倍，最多 5 分钟，其间 agent 改了什么都不提前（agentSeal 自己付钱时，
+最多 30 分钟，内容变了就重新算）；owner 会看到带原因的 `warning`，存储拒绝时马上就有
+（`commitretry.go`）。
 
 attestor 收下的提交，不管交它的容器后来怎样都会执行；有提交没了结时，`/provision` 不给新的
-启动发钥匙。所以 sealed 在交出之前先把内容记下来（`synced.json` 里的 `handed`），同一个容器
-重启时，就能留住那次提交之后 agent 又改的东西，哪怕没看到它上链。
+启动发钥匙。因为有第 6 步，同一个容器重启时，能留住那次提交之后 agent 又改的东西，哪怕没看到它
+上链。
 
 **收到停止信号时**，提交由 attestor 发的 sealed 会再交最后一次，带上还没提交的改动
-（`handInLast`）：只要被收下就行，不用等上链。attestor 不把它算进次数限制，每次启动一次。
+（`handInLast`）；前提是 agent 已经在 v2 上（v1 的上传可能比容器活得还久），或者之前被要求等一等。
+框架先有 4 秒停下来。只要被收下就行，不用等上链；attestor 不把它算进次数限制，每次启动一次，自己
+结束那次启动之后 60 秒内仍然收。重置之后，新容器会等它。
 
 ### Upstream 合并
 

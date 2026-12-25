@@ -94,8 +94,10 @@ Phase 1  provision        GET /provision (generation, certificate_required) →
                             · the keys of the storage account (absent: 0G Storage v1;
                               fatal if they do not decrypt)
                           and, in the clear, `commits` (`"attestor"`: it sends the
-                          updates) and `owner_since` (the unix time the live owner
-                          got the agent; 0 when it was never transferred; §7)
+                          updates), `commit_block` (the block of the last one: the
+                          chain is not read from a node behind it) and `owner_since`
+                          (the unix time the live owner got the agent; 0 when it was
+                          never transferred; §7)
                           then scrub SEAL_BOOT_TICKET / SANDBOX_SEAL_KEY / SANDBOX_SEAL_ATTESTATION / API_KEY
                           ↓
 Phase 2  chain bootstrap  WaitForMint(sealId) → agentId
@@ -211,14 +213,15 @@ exits 69 (`internal/provision` `LayeredRequired`).
 A sealed that is not PID 1 handles SIGTERM and SIGINT (`shutdown.go`): it
 stops the watcher, stops the framework (which nothing restarts afterwards),
 waits for the watcher's tick in progress, hands in a last commit when the
-attestor sends them (§5, Commits), and exits 0, all within 90 s. Otherwise it
+attestor sends them and the agent is on 0G Storage v2 or was told to wait with
+its last one (§5, Commits), and exits 0, all within 90 s. Otherwise it
 starts no commit of its own: the platform kills the container about 10 s
 after the stop signal, and one upload to 0G storage v1 can take most of that.
 Changes made after the last commit stay on disk: sealed keeps, in
-`/var/lib/sealed/synced.json` (root-only), the version of each role this
-container last had in sync with the chain or handed in, and when on the next boot the
-chain has not moved but the disk has, it keeps the disk and lets the watcher
-commit it, instead of restoring the chain version over it (`synced.go`; for
+`/var/lib/sealed/synced.json` (root-only), the versions of each role this
+container last had in sync with the chain or handed in since, and when on the next
+boot the chain is at one of them but the disk is not, it keeps the disk and lets the
+watcher commit it, instead of restoring the chain version over it (`synced.go`; for
 the roles the adapter names through `framework.UncommittedKeeper`). A
 recreate keeps only the iData on chain. Run as PID 1, sealed does not handle
 these signals.
@@ -295,9 +298,9 @@ sealed/
 │                                 linked libraries register on it
 ├── legacy_migration.go           LEGACY(framework-migration): converts an agent bound to a retired
 │                                 framework (§1)
-├── storage.go                    0G Storage v2 or v1, as /provision says; looks every 30 min
-│                                 whether the chain holds what this container has; the last save
-│                                 on a stop (§5)
+├── saves.go                      0G Storage v2 or v1, as /provision says; looks every 30 min
+│                                 whether the chain and the storage hold what this container has,
+│                                 every minute while a commit is open; the last save on a stop (§5)
 ├── cmd/loader/                   the loader, PID 1 of the image (§1)
 ├── internal/
 │   ├── config/                   env parsing, runtime parameters
@@ -505,7 +508,7 @@ Key semantics:
 - **wholesale replace**: the contract's `update(tokenID, newDatas, sealedKeys)` replaces the entire iData array; it doesn't patch. To "remove" a role, omit it from newDatas (uploader.Apply naturally drops isDefault roles, so "restore default → disappears on chain").
 - **three outcomes**: unchanged → reuse; isDefault → omit; diverged → actually upload.
 - **single tx coalescing**: N drifts within a 30s window pack into one tx, gas spent once.
-- **in sync**: a role is in sync only when its plaintext is the one last committed **and** the entry on chain is the very one this container wrote or read. An entry somebody else wrote (another container of the agent, a node that lags) is replaced by this container's at the next commit; `storage.go` looks for that every 30 minutes.
+- **in sync**: a role is in sync only when its plaintext is the one last committed **and** the entry on chain is the very one this container wrote or read. An entry somebody else wrote (another container of the agent) is replaced by this container's at the next commit; one this container handed in earlier is a commit that landed late, and it goes on from there. `saves.go` looks for both every 30 minutes. The chain is not read from a node that has not seen the last commit (`chain.NotBefore`).
 - **duplicate-role hard-fail**: if two iData entries with the same `dataDescription` appear on chain, bootstrap immediately refuses to start and reports an error. With the same role bound to two different `storage_root`s the agent's identity is undefined, and failing loud is safer than silently picking one.
 - **the `upstream` record**: a clone's role `upstream` (below, *Upstream merge*) is sealed's own: no adapter declares it, bootstrap neither downloads nor restores it, and `uploader.Apply` carries the chain entry and its sealed key into every update as they are; it is the one undeclared role not dropped. Only an upstream merge writes a new one (`uploader.ApplyWith`).
 
@@ -594,24 +597,29 @@ account; the sign socket refuses to (`internal/proxy/signrules.go`).
   the CLI from the pointer's indexer (`INDEXER_URL` when it names none). A v2
   blob is asked for under `write.key`, then under each `read` key, the next one
   only at "no such file". Up to 10 attempts, 2 s apart at first, doubling to
-  60 s; a refusal for the account's sake (`no_funds`, `sponsor_cap`, …) ends it
-  after two: `storage refused: <reason>`, which is also what a start that cannot
-  load its data reports.
+  60 s, and 3 for what a commit reads; a refusal for the account's sake (`no_funds`,
+  `sponsor_cap`, …) ends it after two: `storage refused: <reason>`, which is also
+  what a start that cannot load its data reports. One for the sake of a clone's
+  source ends in `(the source's account)`.
 - **Uploads** (`dataplane.UploadV2`) go to the agent's own account and send no
   transaction. Errors read `0g-storage upload: <cause>` on one line.
 - **From v1.** An entry that still points at v1 counts as out of sync: its role
   is written anew into the storage account, its files too (an entry over the
   size limit as the committed blob), and the clone's `upstream` record with it.
 - **From another account** (a clone's source): the blobs are copied as they are
-  (`uploader.bringHome`). Equal bytes have equal v2 hashes, so the entries on
+  (`internal/uploader/home.go`). Equal bytes have equal v2 hashes, so the entries on
   chain stay; what the attestor gets is the new list of files. A boot that was
   given `read` keys hands that list in until one is taken. An `upstream` record
   that nobody can read is left out.
+- **What is gone from the account** (its files were erased after nobody had paid for
+  them) is noticed when a read or the look every 6 hours says "no such file": the
+  role is written anew from the disk.
 - **Room.** `held_bytes` is what the account holds, `max_bytes` the most the
-  storage card pays for. Before anything is uploaded or copied sealed works out
-  how many bytes the commit adds (`uploader.plan`); above the limit it uploads
-  nothing and reports `storage refused: full`. Every answer of the attestor to a
-  commit says both numbers anew.
+  storage card pays for. Before anything is uploaded or copied sealed asks the
+  attestor for both and works out how many bytes the commit adds
+  (`internal/uploader/decide.go`); above the limit it uploads nothing and reports
+  `storage refused: full`. What it has uploaded for a commit that came to nothing
+  counts too: it is said in the next one (`loose`).
 - **One way.** A sealed from before 0.7.0 cannot read a v2 pointer, so an agent on
   v2 no longer starts on one, and a clone on one cannot merge from it. The
   storage accounts are switched on at the attestor only once every such version
@@ -628,26 +636,49 @@ The request carries the commit as text, the boot's status token, and
 agentSeal's signature over `AgentCommit.v1:<seal>:<sha256 of the
 token>:<sha256 of the text>`. The commit names the version it is made from
 (keccak256 over the dataHashes sealed read from chain, in order), the new
-entries with their sealed keys, and every file on v2 they consist of.
+entries with their sealed keys, every file on v2 they consist of, and those it has
+uploaded that no version names. A question in the same envelope (`"ask": true`) asks
+whether a commit would be taken now, and changes nothing.
+
+One commit goes like this (`internal/uploader/apply.go`):
+
+1. If it is not known what became of the former one, the same text is handed in
+   again. Nothing else happens before that is settled.
+2. The chain is read, entries and sealed keys of one block, from a node that has seen
+   the last commit.
+3. What each role needs is decided: stays as it is, copied, written anew, dropped. When
+   nothing is to be sent, that is the end.
+4. The attestor is asked: how long to wait (the pace), and what the account holds.
+   Nothing is uploaded for a commit that would not be taken, or not fit.
+5. The files are copied and uploaded, children before their manifest.
+6. What is handed in is written down (`handed` in `synced.json`), then handed in.
 
 | answer | what sealed does |
 |---|---|
-| 200 | done |
+| 200 | done; from then on the chain is read at its block or a later one |
 | 202 | taken: it watches the chain for the new entries for 2 minutes |
 | 409 `stale_commit` | the chain is not at the version it was made from: reads again, makes it anew |
 | 409 `commit_running`, 429 `commit_pace` | holds every commit back until `Retry-After` |
+| 409 `commit_failed` | makes it anew after a pause |
 | 413 `storage_full` | `storage refused: full` |
-| no answer, 5xx, or a 202 that did not land in time | the attestor may still send it: the same commit is handed in again, which gets the first one's answer |
+| 409 `commits_off`, 403 `not_the_current_boot` | nothing of this boot can be saved: the changes stay on the disk, and it asks again after a pause |
+| no answer, 5xx, or a 202 that did not land in time | it is not known whether it goes through: step 1 |
+
+The pause after a failure is 30 s, doubling to 5 min, whatever the agent changes
+meanwhile (30 min and per content when agentSeal pays); the owner sees a `warning`
+with the reason, for a refusal of the storage at once (`commitretry.go`).
 
 A commit the attestor has taken is carried out whatever becomes of the
-container; `/provision` answers a new boot only when none is open. So sealed
-writes down what it hands in (`handed` in `synced.json`) before it does, and a
+container; `/provision` answers a new boot only when none is open. Because of step 6 a
 restart of the same container keeps what the agent changed after a commit that
 landed unseen.
 
-**Told to stop**, a sealed whose commits go through the attestor hands in one
-last commit with what changed since (`handInLast`): it only has to be taken, not
-mined. The attestor counts it outside its pace, once per boot.
+**Told to stop**, a sealed whose commits go through the attestor hands in one last
+commit with what changed since (`handInLast`), if the agent is on v2 (a v1 upload can
+outlast the container) or had been told to wait. The framework gets 4 s to stop first.
+The commit only has to be taken, not mined; the attestor takes it outside its pace,
+once per boot, and for 60 s after it has ended the boot itself. After a reset the new
+container waits for it.
 
 ### Upstream merge
 
