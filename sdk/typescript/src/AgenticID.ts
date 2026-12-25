@@ -31,6 +31,7 @@ import { RECEIPT_WAIT, ZERO_G_TESTNET, ZERO_G_MAINNET } from './constants';
 import { AgenticIDClient, type IntelligentDataResult } from './AgenticIDClient';
 import { ReputationClient } from './ReputationClient';
 import { SandboxClient } from './SandboxClient';
+import { SandboxGrantMissingError, grantCoversAction } from './SandboxGrant';
 import { AttestorClient, deployProvider, type CloneParams, type DeployParams, type DeployCloneResponse } from './AttestorClient';
 import { CredentialsApi, CREDENTIAL_SETS_WALLET_MESSAGE, checkModelKeyInput, type SealedModelKey } from './Credentials';
 import { requestKey, requestOnly, storeAfterMint } from './legacy/modelKey';
@@ -129,6 +130,11 @@ export interface ModelKeyLifecycleOpts {
   keepStoredModelKey?: boolean;
   /** Told when the key could not be stored in the credential set (it still goes with the request). */
   onWarn?: (warning: string) => void;
+  /** Who pays for the sandbox this call creates or touches:
+   *  `'0g-account'` or `'deposit'`. See
+   *  {@link import("./context").AgenticIDConfig.payFrom}. */
+  payFrom?: import('./context').SandboxPayFrom;
+  maxHourlyMicros?: number;
 }
 
 /**
@@ -182,7 +188,52 @@ function containerStatusOf(raw: unknown): ContainerStatus | null {
 }
 
 export type DeploymentStageRead = { state: string; at?: string; reason?: string };
-export type DeploymentStages = Partial<Record<'storage' | 'mint' | 'container', DeploymentStageRead>>;
+export type DeploymentStages = Partial<Record<'storage' | 'mint' | 'container', DeploymentStageRead>> & {
+  sandboxId?: string;
+  lastProvisionError?: string | null;
+  lastProvisionErrorAt?: string | null;
+};
+
+export type LastRefused = { request: 'start' | 'stop' | 'reset'; reason: string; at: string };
+
+function lastRefusedOf(raw: Record<string, unknown>): LastRefused | null {
+  const text = raw.last_provision_error;
+  const errAt = raw.last_provision_error_at;
+  if (typeof text !== 'string' || typeof errAt !== 'string' || !errAt) return null;
+  for (const request of ['start', 'stop', 'reset'] as const) {
+    const tag = `${request} refused: `;
+    if (!text.startsWith(tag)) continue;
+    const stageAt = Date.parse((raw.container_stage as { at?: string } | undefined)?.at ?? '');
+    const refusedAt = Date.parse(errAt);
+    if (Number.isFinite(stageAt) && Number.isFinite(refusedAt) && refusedAt < stageAt) return null;
+    return { request, reason: text.slice(tag.length), at: errAt };
+  }
+  return null;
+}
+
+function freshRefusalOf(stages: DeploymentStages, before: DeploymentStages | undefined, kinds: readonly ('start' | 'reset')[]): { request: 'start' | 'reset'; reason: string } | null {
+  const text = stages.lastProvisionError;
+  const at = stages.lastProvisionErrorAt;
+  if (typeof text !== 'string' || typeof at !== 'string' || !at) return null;
+  if (at === before?.lastProvisionErrorAt) return null;
+  for (const request of kinds) {
+    const tag = `${request} refused: `;
+    if (text.startsWith(tag)) return { request, reason: text.slice(tag.length) };
+  }
+  return null;
+}
+
+/** The placement of a sandbox bought on the account way, as an owner-tier
+ *  row carries it: the paying wallet, the provider app the broker placed it
+ *  with, and the public address of each exposed port. null on the deposit
+ *  way. */
+export interface SandboxPlacement {
+  payer: Address;
+  providerAppId: string;
+  previewUrls: Record<string, string>;
+  hourlyMicros: number | null;
+  stoppedHourlyMicros: number | null;
+}
 
 export class StagesUnreadableError extends Error {
   readonly code = 'stages_unreadable';
@@ -198,6 +249,38 @@ function freshFailedStage(stages: DeploymentStages, before: DeploymentStages): s
     if (s.at !== before[name]?.at) return s.reason ?? null;
   }
   return null;
+}
+
+export class RequestRefusedError extends Error {
+  readonly request: 'start' | 'stop' | 'reset';
+  readonly reason: string;
+  constructor(request: 'start' | 'stop' | 'reset', reason: string) {
+    super(`${request} refused: ${reason}`);
+    this.name = 'RequestRefusedError';
+    this.request = request;
+    this.reason = reason;
+  }
+}
+
+export class StopRefusedError extends RequestRefusedError {
+  constructor(reason: string) {
+    super('stop', reason);
+    this.name = 'StopRefusedError';
+  }
+}
+
+export class StopWaitCancelledError extends Error {
+  constructor() {
+    super('the wait for the stop was ended; the stop itself continues server-side');
+    this.name = 'StopWaitCancelledError';
+  }
+}
+
+export class StopTimedOutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`the agent has not stopped yet: it still runs and is still paid for after ${Math.round(timeoutMs / 1000)}s`);
+    this.name = 'StopTimedOutError';
+  }
 }
 
 export class AgentApi {
@@ -305,23 +388,30 @@ export class AgentApi {
    * read errors fail open — the attestor re-checks at accept anyway.
    * Opt out per call with `{ preflight: false }`.
    */
-  private async preflightOwnerReady(checkSandboxBalance = true): Promise<void> {
+  private async preflightOwnerReady(opts: { createsSandbox: boolean; checksBalance: boolean; payFrom?: import('./context').SandboxPayFrom; isClone?: boolean }): Promise<void> {
     const who = this.ctx.account?.address;
     if (!who) return; // browser-wallet flows preflight in their own UI
+    const cfg = (await this.ctx.attestorConfig()) ?? {};
+    const withBroker = !!cfg.sandbox_broker;
     if (this.ctx.addresses.tappRegistry !== ZERO) {
       try {
-        const { allAcked, missing } = await this.infra.ackStatus(who);
-        if (!allAcked) {
-          throw new Error(
-            `trust roots not acknowledged for ${who}: ${missing.join(', ')} — call ack() once, then retry`,
-          );
+        const required = await this.infra.requiredApps({ payFrom: opts.payFrom, createsSandbox: opts.createsSandbox, isClone: opts.isClone, withBroker });
+        if (required.length > 0) {
+          const { allAcked, missing } = await this.infra.ackStatusOf(who, required);
+          if (!allAcked) {
+            throw new Error((await this.infra.depositAckAppIds()) !== null
+              ? `the sandbox provider's version is not acknowledged by ${who}: ${missing.join(', ')} — call ack() once, then retry`
+              : `trust roots not acknowledged for ${who}: ${missing.join(', ')} — call ack() once, then retry`,
+            );
+          }
         }
       } catch (e) {
-        if (e instanceof Error && e.message.includes('trust roots')) throw e;
+        if (e instanceof Error && e.message.includes('call ack() once')) throw e;
         // chain read failed — fail open, attestor re-checks at accept
       }
     }
-    if (checkSandboxBalance && this.ctx.addresses.sandboxServing !== ZERO) {
+    const skipBalance = opts.payFrom === '0g-account' || (withBroker && !opts.createsSandbox);
+    if (opts.checksBalance && !skipBalance && this.ctx.addresses.sandboxServing !== ZERO) {
       try {
         // Prefer the provider's EFFECTIVE balance (on-chain minus reservations
         // minus outstanding off-chain debt) — the number its create/start
@@ -347,7 +437,30 @@ export class AgentApi {
         // provider unknown or read failed — fail open (same backstop)
       }
     }
+    if (opts.createsSandbox && opts.payFrom === '0g-account') {
+      await this.requireAccountCreateGrant(who);
+    }
     await this.preflightCanReceiveNfts(who);
+  }
+
+  /** The payer's grant at the broker must name `create` and live, or the
+   *  request is refused here instead of dying in the attestor's worker. An
+   *  answer that cannot be had lets the request through, as today. */
+  private async requireAccountCreateGrant(who: Address): Promise<void> {
+    let status: import('./SandboxGrant').SandboxGrantStatus;
+    try {
+      status = await this.attestor.sandboxGrantStatus(who, { payFrom: '0g-account' });
+    } catch {
+      return;
+    }
+    if (!grantCoversAction(status, 'create', Math.floor(Date.now() / 1000))) {
+      throw new SandboxGrantMissingError(
+        status.grantee ?? '',
+        'create',
+        "this wallet's grant on its 0G account names no create, or has ended — allow it again with ag.sandboxGrant.allow({ payFrom: '0g-account', actions, validUntil })",
+        '0g-account',
+      );
+    }
   }
 
   /**
@@ -424,7 +537,7 @@ export class AgentApi {
         "deploy: wait:'running' needs a sandbox to provision — a mint-only deploy (no sandbox) has no container to wait on; use wait:'minted'",
       );
     }
-    if (opts?.preflight !== false) await this.preflightOwnerReady(!!params.sandbox);
+    if (opts?.preflight !== false) await this.preflightOwnerReady({ createsSandbox: !!params.sandbox, checksBalance: !!params.sandbox, payFrom: params.sandbox?.payFrom ?? this.ctx.payFrom });
     // The key goes into the credential set as the agent is created: the
     // attestor takes the deploying owner's set before the mint, and holds
     // the container until it is stored (`awaitCredentials`), so the first
@@ -478,7 +591,7 @@ export class AgentApi {
   clone(params: CloneParams, opts: { wait: 'minted' } & WaitMintOpts): Promise<MintedResponse>;
   clone(params: CloneParams, opts?: { wait?: undefined } & WaitMintOpts): Promise<DeployAccepted>;
   async clone(params: CloneParams, opts?: { wait?: WaitLevel } & WaitMintOpts): Promise<DeployAccepted | MintedResponse | RunningResponse> {
-    if (opts?.preflight !== false) await this.preflightOwnerReady();
+    if (opts?.preflight !== false) await this.preflightOwnerReady({ createsSandbox: false, checksBalance: true, isClone: true });
     assertSealBound(await this.id.getAgentSeal(params.sourceAgentId), 'clone');
     const stagesBefore: DeploymentStages = {};
     const accepted = { ...acceptedOf(await this.attestor.clone(params)), stagesBefore };
@@ -1357,6 +1470,9 @@ export class AgentApi {
     createdAt: string | null; lastProvisionError: string | null;
     containerStatus: ContainerStatus | null;
     migrate: AgentMigration | null;
+    payFrom: import('./context').SandboxPayFrom | null;
+    placement: SandboxPlacement | null;
+    lastRefused: LastRefused | null;
   }>> {
     // slim=1 drops the embedded avatar data-URIs (~95% of the payload); servers
     // predating the param ignore it.
@@ -1417,6 +1533,9 @@ export class AgentApi {
     createdAt: string | null; lastProvisionError: string | null;
     containerStatus: ContainerStatus | null;
     migrate: AgentMigration | null;
+    payFrom: import('./context').SandboxPayFrom | null;
+    placement: SandboxPlacement | null;
+    lastRefused: LastRefused | null;
   } {
     const card = (r.agent_card as Record<string, unknown>) ?? {};
     // The card's url points at the /hello card endpoint; the base (origin)
@@ -1438,6 +1557,15 @@ export class AgentApi {
       return s?.state === 'failed' && s.reason ? s.reason : null;
     };
     const phase = (r.phase as string) ?? 'unknown';
+    const placementPriceOf = (v: unknown): number | null => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null);
+    const rawPlacement = (r.placement ?? null) as { payer?: unknown; provider_app_id?: unknown; preview_urls?: unknown; hourly_micros?: unknown; stopped_hourly_micros?: unknown } | null;
+    const placement: SandboxPlacement | null = rawPlacement ? {
+      payer: (rawPlacement.payer as Address) ?? '',
+      providerAppId: (rawPlacement.provider_app_id as string) ?? '',
+      previewUrls: (rawPlacement.preview_urls as Record<string, string>) ?? {},
+      hourlyMicros: placementPriceOf(rawPlacement.hourly_micros),
+      stoppedHourlyMicros: placementPriceOf(rawPlacement.stopped_hourly_micros),
+    } : null;
     const failureReason =
       phase === 'failed'
         ? stageReason(r.storage_stage) ??
@@ -1459,6 +1587,7 @@ export class AgentApi {
       name: (card.name as string) ?? null,
       createdAt: (r.created_at as string) ?? null,
       lastProvisionError: failureReason,
+      lastRefused: lastRefusedOf(r),
       containerStatus: containerStatusOf(r.container_status),
       // Owner tier only: the release that asks this agent to move to a
       // newer image, and by when (GET /releases has the notes).
@@ -1467,7 +1596,18 @@ export class AgentApi {
       // READ as well as write and is served only by {@link getSettings}. No
       // listing tier carries it, so advertising it here would have meant a
       // field that is null even for a configured agent.
+      // A row with a placement was bought on the account way; one with a
+      // sandbox but no placement is the deposit way; no sandbox, no way.
+      payFrom: placement ? '0g-account' : ((r.sandbox_id as string) ? 'deposit' : null),
+      placement,
     };
+  }
+
+  /** The placement an owner-tier row carries for a sandbox bought on the
+   *  account way: who pays for it, the provider app the broker placed it
+   *  with, and the public address of each port. null on the deposit way. */
+  async deployment(sealId: Hash): Promise<{ sealId: Hash; sandboxId: string | null; payFrom: import('./context').SandboxPayFrom | null }> {
+    return this.attestor.deploymentInfo(sealId);
   }
 
   getOperator(sealId: Hash): Promise<OperatorState> {
@@ -1483,8 +1623,29 @@ export class AgentApi {
     return this.attestor.revokeOperator(sealId, opts);
   }
 
-  async stop(sealId: Hash, sandboxId?: string): Promise<void> {
-    await this.attestor.lifecycle('stop', { sealId, sandboxId, resolveSandbox: !sandboxId });
+  async stop(sealId: Hash, sandboxId?: string, opts: { payFrom?: import('./context').SandboxPayFrom; wait?: 'stopped'; timeoutMs?: number; pollIntervalMs?: number; signal?: AbortSignal } = {}): Promise<{ phase: string } | void> {
+    let baseline = opts.wait === 'stopped' ? await this.attestor.stopMarkRow(sealId) : null;
+    await this.attestor.lifecycle('stop', { sealId, sandboxId, resolveSandbox: !sandboxId, payFrom: opts.payFrom });
+    if (opts.wait !== 'stopped') return;
+    const interval = opts.pollIntervalMs ?? 2_000;
+    const deadline = Date.now() + (opts.timeoutMs ?? 90_000);
+    for (;;) {
+      if (opts.signal?.aborted) throw new StopWaitCancelledError();
+      await new Promise((r) => setTimeout(r, interval));
+      if (opts.signal?.aborted) throw new StopWaitCancelledError();
+      const row = await this.attestor.stopMarkRow(sealId);
+      if (row) {
+        if (baseline === null) baseline = row;
+        if (row.phase !== null && row.phase !== 'running') return { phase: row.phase };
+        if (row.lastProvisionError !== null
+          && row.lastProvisionError.startsWith('stop refused: ')
+          && row.lastProvisionErrorAt !== null
+          && row.lastProvisionErrorAt !== baseline?.lastProvisionErrorAt) {
+          throw new StopRefusedError(row.lastProvisionError.slice('stop refused: '.length));
+        }
+      }
+      if (Date.now() >= deadline) throw new StopTimedOutError(opts.timeoutMs ?? 90_000);
+    }
   }
   /**
    * Bring an agent online with its owner or appointed operator wallet.
@@ -1517,6 +1678,7 @@ export class AgentApi {
     return this.attestor.lifecycle('start', { sealId, resolveSandbox: true,
       provider: arg?.provider ?? arg?.sealedModelKey?.provider, sealedImage: arg?.sealedImage,
       ...requestKey(arg ?? {}), operatorOptions: arg ?? {},
+      payFrom: arg?.payFrom, maxHourlyMicros: arg?.maxHourlyMicros,
       prepareModelKey: () => this.modelKeyPlan(sealId, arg ?? {}, true) });
   }
   /**
@@ -1546,6 +1708,7 @@ export class AgentApi {
     return this.attestor.lifecycle('reset', { sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider,
       sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}),
       operatorOptions: opts ?? {},
+      payFrom: opts?.payFrom, maxHourlyMicros: opts?.maxHourlyMicros,
       prepareModelKey: () => this.modelKeyPlan(sealId, opts ?? {}, true) });
   }
 
@@ -1649,7 +1812,7 @@ export class AgentApi {
    */
   async retry(sealId: Hash, opts?: ModelKeyLifecycleOpts): Promise<void> {
     const key = await this.modelKeyPlan(sealId, opts ?? {});
-    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key });
+    return this.attestor.retry({ sealId, provider: opts?.provider ?? opts?.sealedModelKey?.provider, sealedImage: opts?.sealedImage, ...requestKey(opts ?? {}), ...key, payFrom: opts?.payFrom, maxHourlyMicros: opts?.maxHourlyMicros });
   }
 
   async deploymentStages(sealId: Hash): Promise<DeploymentStages> {
@@ -1664,11 +1827,17 @@ export class AgentApi {
         storage_stage?: DeploymentStageRead;
         mint_stage?: DeploymentStageRead;
         container_stage?: DeploymentStageRead;
+        sandbox_id?: string;
+        last_provision_error?: string | null;
+        last_provision_error_at?: string | null;
       };
       return {
         storage: d.storage_stage,
         mint: d.mint_stage,
         container: d.container_stage,
+        sandboxId: typeof d.sandbox_id === 'string' ? d.sandbox_id : undefined,
+        lastProvisionError: typeof d.last_provision_error === 'string' ? d.last_provision_error : null,
+        lastProvisionErrorAt: typeof d.last_provision_error_at === 'string' ? d.last_provision_error_at : null,
       };
     } catch {
       return null;
@@ -1729,6 +1898,10 @@ export class AgentApi {
       if (fresh !== null) {
         throw new Error(`waitForMint: seal ${sealId} failed — ${fresh ?? 'unknown'}`);
       }
+      const refusal = freshRefusalOf(stages, before, ['start', 'reset']);
+      if (refusal) {
+        throw new RequestRefusedError(refusal.request, refusal.reason);
+      }
       if (Date.now() >= deadline) {
         throw new Error(`waitForMint: seal ${sealId} not minted within ${timeoutMs}ms`);
       }
@@ -1766,6 +1939,8 @@ export class AgentApi {
     const pollIntervalMs = opts.pollIntervalMs ?? 5_000;
     const deadline = Date.now() + timeoutMs;
     const before = opts.before ?? await this.readStages(sealId);
+    const beforeContainer = opts.before?.container;
+    let progressed = !opts.before || !beforeContainer || beforeContainer.at === undefined;
     for (;;) {
       let row: Awaited<ReturnType<AgentApi['listDeployments']>>[number] | undefined;
       try {
@@ -1773,10 +1948,21 @@ export class AgentApi {
       } catch {
         // transient attestor hiccup — treat as "not ready yet" and keep polling
       }
-      if (row?.phase === 'running' && row.url && row.agentId != null) {
+      const stages = await this.deploymentStages(sealId);
+      if (!progressed && stages.container) {
+        const fresh = stages.container.at !== undefined
+          && beforeContainer?.at !== undefined
+          && stages.container.at > beforeContainer.at;
+        progressed = (fresh && !(stages.container.state === 'confirmed' && beforeContainer.state === 'confirmed'))
+          || (stages.sandboxId !== undefined && opts.before?.sandboxId !== undefined && stages.sandboxId !== opts.before.sandboxId);
+      }
+      if (progressed && row?.phase === 'running' && row.url && row.agentId != null) {
         return { agentId: row.agentId, url: row.url };
       }
-      const stages = await this.deploymentStages(sealId);
+      const refusal = freshRefusalOf(stages, before, ['start', 'reset']);
+      if (refusal) {
+        throw new RequestRefusedError(refusal.request, refusal.reason);
+      }
       const fresh = freshFailedStage(stages, before);
       if (fresh !== null) {
         throw new Error(`waitForRunning: seal ${sealId} failed — ${fresh ?? 'unknown'}`);
@@ -1882,9 +2068,9 @@ export class AgenticID {
   readonly reputation: ReputationApi;
   readonly delegations: DelegationsApi;
   readonly sandboxGrant: {
-    status(owner?: Address): Promise<import('./SandboxGrant').SandboxGrantStatus>;
-    allow(opts?: { actions?: ('start' | 'stop')[]; validUntil?: number }): Promise<void>;
-    revoke(): Promise<void>;
+    status(owner?: Address, opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<import('./SandboxGrant').SandboxGrantStatus>;
+    allow(opts?: { actions?: ('start' | 'stop' | 'create' | 'delete')[]; validUntil?: number; payFrom?: import('./context').SandboxPayFrom }): Promise<void>;
+    revoke(opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<void>;
   };
   /** Owner credentials served by the agent's sealed credential proxy. */
   readonly credentials: CredentialsApi;
@@ -1912,13 +2098,13 @@ export class AgenticID {
       revokeAll: (opts) => this.attestor.revokeDelegationKind(opts.kind),
     };
     this.sandboxGrant = {
-      status: (owner) => {
+      status: (owner, opts) => {
         const who = owner ?? requestOwner(this.ctx);
         if (!who) throw new Error('sandboxGrant.status: pass the owner, or construct the client with a wallet or a login');
-        return this.attestor.sandboxGrantStatus(who);
+        return this.attestor.sandboxGrantStatus(who, opts);
       },
       allow: (opts) => this.attestor.allowSandboxGrant(opts),
-      revoke: () => this.attestor.revokeSandboxGrant(),
+      revoke: (opts) => this.attestor.revokeSandboxGrant(opts),
     };
   }
 
@@ -1986,13 +2172,11 @@ export class AgenticID {
     return client;
   }
 
-  // — trust-root acknowledgment (spans attestor + kms + sandbox-provider) —
-  /** Acknowledge the TEE trust-root component set in one batched tx; null if already done. */
-  ack(): Promise<WriteContractReturnType | null> { return this.infra.ack(); }
-  /** TappRegistry details for every trust-root component (code hashes, ackVersion, nodes) — the data ack() signs off on. */
+  requiredApps(request?: import('./SandboxClient').RequiredAppsRequest): Promise<string[]> { return this.infra.requiredApps(request); }
+  depositAckAppIds(): Promise<string[] | null> { return this.infra.depositAckAppIds(); }
+  ack(opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<WriteContractReturnType | null> { return this.infra.ack(opts); }
   components(user?: Address) { return this.infra.components(user); }
-  /** Which configured components `user` (or the connected account) still needs to acknowledge. */
-  ackStatus(user?: Address): Promise<{ allAcked: boolean; missing: string[] }> { return this.infra.ackStatus(user); }
+  ackStatus(user?: Address, opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<{ allAcked: boolean; missing: string[] }> { return this.infra.ackStatus(user, opts); }
 
   // — prepaid sandbox balance —
   /** Fund a prepaid sandbox balance (payable). Recipient defaults to the caller; provider to the attestor /config's. */
@@ -2019,6 +2203,14 @@ export class AgenticID {
   getBalanceDetail(opts?: { user?: Address; provider?: Address }): Promise<{ balance: bigint; pendingRefund: bigint; refundUnlockAt: bigint }> {
     return this.infra.getBalanceDetail(opts?.user, opts?.provider);
   }
+  attestorConfig(): Promise<import('./context').AttestorPublicConfig> {
+    return this.attestor.readableAttestorConfig();
+  }
+
+  sandboxOffer(opts: { snapshot?: string } = {}): Promise<import('./SandboxOffer').SandboxOffer> {
+    return this.attestor.sandboxOffer(opts);
+  }
+
   /** The caller wallet's NATIVE gas balance (wei) — the funds that pay tx
    *  fees AND back a deposit's principal. A prepaid top-up can't exceed it. */
   async nativeBalance(address?: Address): Promise<bigint> {

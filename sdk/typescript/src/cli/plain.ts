@@ -10,6 +10,9 @@
 
 import { formatEther, parseEther } from 'viem';
 import { findViemError } from '../viemErrors';
+import { AccountRefusedError, SandboxSellerError } from '../SandboxSeller';
+import { SandboxGrantSupersededError } from '../SandboxGrant';
+import { SandboxGrantMissingError } from '../SandboxGrant';
 import { CliError, cmdStep, lifecycleTo, shellStep, shellTo, type ErrorCode } from './errors';
 
 /** An error as the owner reads it. */
@@ -142,7 +145,7 @@ function httpPlain(status: number, what: string, body: string): Plain {
   if (code === 'trust_roots_not_acked') {
     return {
       code: 'PREFLIGHT_ACK',
-      message: "this wallet has not acknowledged the attestor's trust root",
+      message: 'the sandbox provider has a new version that this wallet has not acknowledged',
       remedy: `${shellStep('ack')}, then try again`,
     };
   }
@@ -175,6 +178,26 @@ function httpFields(e: unknown): { status: number; what: string; body: string } 
  * answer becomes what the server said, in one line.
  */
 export function explainError(e: unknown): Plain {
+  if (e instanceof AccountRefusedError) {
+    return { code: 'ACCOUNT_REFUSED', message: `${e.message}${e.reason ? ` (reason: ${e.reason})` : ''}`, remedy: 'check the 0G account — its service said what it can and cannot pay for' };
+  }
+  if (e instanceof SandboxSellerError) {
+    const remedy = e.code === 'wrong_seller'
+      ? 'a sandbox stays with the way it was bought on; only `reset <id>` moves it — `reset <id> pay=0g-account` or `reset <id> pay=deposit`'
+      : e.code === 'not_the_payer'
+        ? 'the signer is not the payer: only the wallet whose 0G account pays for the sandbox may start it; the owner can reset the agent onto their own account'
+        : 'the attestor cannot reach the sandbox broker right now; try again later';
+    return { code: (e.code === 'wrong_seller' ? 'SELLER_WRONG_SELLER' : e.code === 'not_the_payer' ? 'SELLER_NOT_THE_PAYER' : 'SELLER_SANDBOX_BROKER_UNAVAILABLE') as ErrorCode, message: e.message, remedy };
+  }
+  if (e instanceof SandboxGrantSupersededError) {
+    return { code: 'GRANT_SUPERSEDED', message: 'this wallet has granted or revoked something later; that stays', remedy: 'this wallet has granted or revoked something later; that stays — read `account` for what holds now' };
+  }
+  if (e instanceof SandboxGrantMissingError) {
+    const remedy = (e as { payFrom?: string | null }).payFrom === '0g-account'
+      ? 'allow it again: `account allow <days>`'
+      : 'allow the attestor to act for you: `grant`';
+    return { code: 'SANDBOX_GRANT_MISSING', message: e.message, remedy };
+  }
   if (e instanceof CliError) return { message: e.message, remedy: e.remedy, code: e.code };
   // viem's errors, found by name along the cause chain (viemErrors.ts: not by
   // instanceof — viem ships separate ESM and CommonJS builds).

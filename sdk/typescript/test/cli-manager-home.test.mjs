@@ -33,13 +33,13 @@ test('the home: how many and how many run, a row each (mark, id, name, phase), t
 
 test('the wallet card: who and where, the trust root, the balances and runway, what needs the owner', () => {
   const W = '0x2AB7F05bA6560ef2B21Aa1b52FCc96DB51Cfa0B3';
-  const data = { nativeWei: 686n * OG / 10n, prepaidWei: 102n * OG / 10n, costPerMinWei: 4n * OG / 1000n, running: 3, total: 16 };
+  const data = { nativeWei: 686n * OG / 10n, prepaidWei: 102n * OG / 10n, burnPerMinWei: 12n * OG / 1000n, runwayMin: 14 * 60, depositRunning: 3, accountRunning: 0, total: 16 };
   let c = walletCardView({ host: 'dev.example', wallet: W, ack: 'ok', modelKey: true, notices: [], data });
   assert.deepEqual(c, { title: 'wallet 0x2AB7…a0B3 · dev.example', status: 'ack ok', tone: 'ok', money: 'wallet 68.6 OG · prepaid 10.2 OG ≈ 14 h', alerts: [] });
   // What can be spent read: the runway on it; nothing left, said, with the way out.
-  c = walletCardView({ host: 'dev.example', wallet: W, ack: 'ok', modelKey: true, notices: [], data: { ...data, availableWei: 3n * OG } });
+  c = walletCardView({ host: 'dev.example', wallet: W, ack: 'ok', modelKey: true, notices: [], data: { ...data, availableWei: 3n * OG, runwayMin: 4 * 60 } });
   assert.equal(c.money, 'wallet 68.6 OG · prepaid 10.2 OG (available 3 OG) ≈ 4 h');
-  c = walletCardView({ host: 'dev.example', wallet: W, ack: 'ok', modelKey: true, notices: [], data: { ...data, availableWei: 0n } });
+  c = walletCardView({ host: 'dev.example', wallet: W, ack: 'ok', modelKey: true, notices: [], data: { ...data, availableWei: 0n, runwayMin: 0 } });
   assert.equal(c.money, 'wallet 68.6 OG · prepaid 10.2 OG (available 0 OG) ≈ 0 min');
   assert.deepEqual(c.alerts, ['the sandbox balance is spent (all of the 10.2 OG prepaid owed or queued): sandboxes can be stopped — deposit']);
   // Part owed, a little left; nothing owed but low: each said as it is.
@@ -48,8 +48,8 @@ test('the wallet card: who and where, the trust root, the balances and runway, w
   assert.equal(spentAlert(undefined, 0n), 'the sandbox balance is under 0.1 OG (0 OG): sandboxes can be stopped — deposit');
   assert.equal(spentAlert(OG / 20n, -OG / 50n), 'the sandbox balance is spent (all of the 0.05 OG prepaid owed or queued): sandboxes can be stopped — deposit', 'owed beyond the prepaid');
   // Nothing running: no runway; a short one: said, with the way out.
-  assert.equal(walletCardView({ host: 'h', wallet: W, ack: 'ok', modelKey: true, notices: [], data: { ...data, running: 0 } }).money, 'wallet 68.6 OG · prepaid 10.2 OG');
-  c = walletCardView({ host: 'h', wallet: W, ack: 'MISSING — run `ack`', modelKey: false, notices: ['0.6.0 is out'], data: { ...data, prepaidWei: OG / 10n }, stale: true });
+  assert.equal(walletCardView({ host: 'h', wallet: W, ack: 'ok', modelKey: true, notices: [], data: { ...data, burnPerMinWei: 0n, runwayMin: null, depositRunning: 0 } }).money, 'wallet 68.6 OG · prepaid 10.2 OG');
+  c = walletCardView({ host: 'h', wallet: W, ack: 'MISSING — run `ack`', modelKey: false, notices: ['0.6.0 is out'], data: { ...data, prepaidWei: OG / 10n, runwayMin: 8 }, stale: true });
   assert.equal(c.status, 'trust root not acknowledged — ack');
   assert.equal(c.tone, 'warn');
   assert.deepEqual(c.alerts, [
@@ -68,7 +68,7 @@ test('help: by group, wrapped under each group; one command\'s entry; none for a
   assert.ok(h.split('\n').every((l) => [...l].length <= 80), h);
   assert.match(h, /^ {2}agents {2}list \[--all\] \[--running\] · use \[id\]/m);
   assert.match(managerHelpFor('list', 80), /^ {2}list \[--all\] \[--running\]\n {26}your agents on this attestor[^]*with --running only the running ones/);
-  assert.match(h, /^ {2}money {3}balance · deposit · withdraw$/m);
+  assert.match(h, /^ {2}money {3}account \[allow <days> \| revoke\] · balance · deposit · withdraw$/m);
   assert.match(h, /help <command>: what one does · help all: every command/);
   assert.match(managerHelpFor('use', 80), /^ {2}use \[agentId\|sealId\] +enter YOUR agent's session/);
   assert.match(managerHelpFor('stop', 80), /stop a running agent/, 'start/stop/reset each its own');

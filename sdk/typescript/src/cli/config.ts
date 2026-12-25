@@ -29,6 +29,9 @@ export interface FileConfig {
   inferenceProvider?: string;
   /** `off`: new files from an agent are not saved by themselves (`/files auto off`). */
   filesAuto?: 'on' | 'off';
+  /** The last way a create was paid from ('0g-account' or 'deposit') — the
+   *  suggested answer of the deploy's pay question. */
+  payFrom?: '0g-account' | 'deposit';
 }
 
 /** Resolve on-disk locations and move an existing legacy directory once.
@@ -63,6 +66,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): FileConfig {
       rpcUrl: c.rpcUrl,
       inferenceProvider: c.inferenceProvider,
       filesAuto: c.filesAuto === 'on' ? 'on' : undefined,
+      payFrom: c.payFrom === '0g-account' || c.payFrom === 'deposit' ? c.payFrom : undefined,
     };
   } catch {
     return {};

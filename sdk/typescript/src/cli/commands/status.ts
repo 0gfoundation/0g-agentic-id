@@ -21,6 +21,7 @@ import { explainError } from '../plain';
 import { cleanCell } from './cells';
 import { emitOk, note, print } from '../envelope';
 import { parseAgentRef } from '../ref';
+import { accountPhasePrice } from '../payFrom';
 import type { CommandContext } from '../types';
 
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
@@ -39,6 +40,9 @@ interface StatusData {
   failureReason: string | null;
   /** Present only when phase=failed: the recommended recovery action. */
   hint?: string;
+  payFrom: '0g-account' | 'deposit' | null;
+  refused: { request: string; reason: string } | null;
+  price: string | null;
 }
 
 type Row = Awaited<ReturnType<AgenticID['agent']['listDeployments']>>[number];
@@ -139,6 +143,11 @@ export async function run(ctx: CommandContext): Promise<void> {
     } catch { /* stays null */ }
   }
 
+  let payFrom: StatusData['payFrom'] = null;
+  if (sealId) {
+    try { payFrom = (await ag.agent.deployment(sealId)).payFrom; } catch { payFrom = null; }
+  }
+
   const data: StatusData = {
     agentId: agentId ?? row?.agentId ?? null,
     sealId,
@@ -149,6 +158,9 @@ export async function run(ctx: CommandContext): Promise<void> {
     name: row?.name ?? null,
     createdAt: row?.createdAt ?? null,
     failureReason: row?.lastProvisionError ?? null,
+    payFrom,
+    refused: row?.lastRefused ? { request: row.lastRefused.request, reason: row.lastRefused.reason } : null,
+    price: accountPhasePrice(row?.phase ?? '', row?.placement?.hourlyMicros, row?.placement?.stoppedHourlyMicros, row?.placement?.payer),
   };
   if (data.phase === 'failed') {
     // retry preserves the minted identity; a redeploy would orphan it.
@@ -166,8 +178,11 @@ export async function run(ctx: CommandContext): Promise<void> {
   print(`agentSeal: ${show(data.agentSeal)}`);
   print(`owner:     ${show(data.owner)}`);
   print(`phase:     ${show(data.phase)}`);
+  if (data.payFrom === '0g-account') print(`paid by:   0G account`);
   print(`name:      ${show(data.name)}`);
   print(`createdAt: ${show(data.createdAt)}`);
   print(`failure:   ${show(data.failureReason)}`);
+  if (data.refused) print(`refused:   the last ${data.refused.request} was refused: ${data.refused.reason}`);
+  if (data.price) print(`price:     ${data.price}`);
   if (data.hint) print(`hint:      ${data.hint}`);
 }

@@ -18,6 +18,7 @@ import { RPC_URL } from '../../constants';
 import { attestorUnreachable, buildClient } from '../sdk';
 import { renamedAttestor } from '../config';
 import { attestorUrlRemedy } from '../env';
+import { grantCoversAction } from '../../SandboxGrant';
 import { CliError, currentSurface, shellStep, shellTo, type ErrorCode } from '../errors';
 import { explainError, ogShown } from '../plain';
 import { emitOk, print } from '../envelope';
@@ -170,13 +171,61 @@ export async function run(ctx: CommandContext): Promise<void> {
       agErr = (e as Error).message;
     }
 
+    const brokered = !!cfg.sandbox_broker;
+    const depositIds = ag ? await ag.depositAckAppIds().catch(() => null) : null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    let accountOk = false;
+    if (brokered && ag) {
+      let grantStatus: Awaited<ReturnType<AgenticID['sandboxGrant']['status']>> | null = null;
+      let why = '';
+      try {
+        grantStatus = await ag.sandboxGrant.status(owner, { payFrom: '0g-account' });
+      } catch (e) {
+        why = `the 0G account grant could not be read: ${explainError(e).message}`;
+      }
+      if (grantStatus) {
+        if (grantCoversAction(grantStatus, 'create', nowSec)) {
+          if (depositIds === null) {
+            try {
+              if (!(await ag.ackStatus(owner, { payFrom: '0g-account' })).allAcked) why = 'the roots the 0G account needs are not acknowledged: run `ack`';
+            } catch (e) {
+              why = `the roots the 0G account needs could not be read: ${explainError(e).message}`;
+            }
+          }
+          if (!why) {
+            accountOk = true;
+            const g = grantStatus.grant!;
+            checks.push({
+              name: '0gAccount', status: 'pass',
+              detail: `grant covers ${g.actions?.join(', ')} until ${new Date((g.valid_until ?? 0) * 1000).toLocaleString()}${depositIds === null ? '; account roots acknowledged' : ''} (the money on the 0G account is not looked at here)`,
+            });
+          }
+        } else {
+          why = "this wallet lets AgentDNA pay nothing from its 0G account right now: `account allow <days>` allows it (1 to 366 days)";
+        }
+      }
+      if (!accountOk) skip('0gAccount', why || 'the 0G account could not be checked');
+    } else if (brokered) {
+      skip('0gAccount', `needs the client (${agErr})`);
+    }
+
     // 5 — trust-root ack
     if (isZeroAddr(cfg.tapp_registry_addr)) skip('ack', 'TappRegistry not deployed in this environment');
     else if (!ag) checks.push({ name: 'ack', status: 'fail', code: 'PREFLIGHT_ACK', detail: agErr, remedy: 'verify the attestor environment, then retry' });
     else {
       try {
-        const { allAcked, missing } = await ag.ackStatus(owner);
-        if (allAcked) checks.push({ name: 'ack', status: 'pass', detail: 'all trust-root components acknowledged' });
+        const [required, { allAcked, missing }] = await Promise.all([
+          ag.requiredApps(),
+          ag.ackStatus(owner),
+        ]);
+        if (allAcked) {
+          checks.push({
+            name: 'ack', status: 'pass',
+            detail: depositIds === null
+              ? 'all trust-root components acknowledged'
+              : required.length === 0 ? 'nothing to acknowledge' : "the sandbox provider's version is acknowledged",
+          });
+        } else if (accountOk) skip('ack', `only for the sandbox deposit: not acknowledged: ${missing.join(', ')}`);
         else {
           checks.push({
             name: 'ack', status: 'fail', code: 'PREFLIGHT_ACK',
@@ -185,11 +234,15 @@ export async function run(ctx: CommandContext): Promise<void> {
           });
         }
       } catch (e) {
-        checks.push({
-          name: 'ack', status: 'fail', code: 'PREFLIGHT_ACK',
-          detail: `could not read ack status: ${explainError(e).message}`,
-          remedy: 'verify the attestor environment, then retry',
-        });
+        if (accountOk) {
+          skip('ack', `only for the sandbox deposit: could not read ack status: ${explainError(e).message}`);
+        } else {
+          checks.push({
+            name: 'ack', status: 'fail', code: 'PREFLIGHT_ACK',
+            detail: `could not read ack status: ${explainError(e).message}`,
+            remedy: 'verify the attestor environment, then retry',
+          });
+        }
       }
     }
 
@@ -201,6 +254,8 @@ export async function run(ctx: CommandContext): Promise<void> {
         const bal = await ag.getBalance({ user: owner });
         if (bal >= MIN_SANDBOX_BALANCE_WEI) {
           checks.push({ name: 'sandboxBalance', status: 'pass', detail: `${ogShown(bal)} (≥ 0.1 floor)` });
+        } else if (accountOk) {
+          skip('sandboxBalance', `only for the sandbox deposit: ${ogShown(bal)} — below the 0.1 OG deploy floor`);
         } else {
           checks.push({
             name: 'sandboxBalance', status: 'fail', code: 'PREFLIGHT_BALANCE',
@@ -209,11 +264,15 @@ export async function run(ctx: CommandContext): Promise<void> {
           });
         }
       } catch (e) {
-        checks.push({
-          name: 'sandboxBalance', status: 'fail', code: 'PREFLIGHT_BALANCE',
-          detail: `could not read sandbox balance: ${explainError(e).message}`,
-          remedy: 'verify the attestor environment, then retry',
-        });
+        if (accountOk) {
+          skip('sandboxBalance', `only for the sandbox deposit: could not read sandbox balance: ${explainError(e).message}`);
+        } else {
+          checks.push({
+            name: 'sandboxBalance', status: 'fail', code: 'PREFLIGHT_BALANCE',
+            detail: `could not read sandbox balance: ${explainError(e).message}`,
+            remedy: 'verify the attestor environment, then retry',
+          });
+        }
       }
     }
   }

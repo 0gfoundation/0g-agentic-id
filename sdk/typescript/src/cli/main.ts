@@ -68,11 +68,15 @@ INTERACTIVE SHELL (default — no command)
                          lifecycle without entering the session (reset
                          asks the key)
     settings <id> [k=v]  show/change the agent's configuration document
+    account [allow <days> | revoke]
+                         what this wallet lets AgentDNA pay for from its
+                         0G account, and until when
     balance              prepaid balance + burn rate
     deposit [og]         fund the prepaid balance
     withdraw [og]        refund prepaid funds (time-locked; bare claims)
-    ack                  acknowledge the TEE trust root (implicit in
-                         deploy/start/reset)
+    ack                  acknowledge the sandbox provider's version
+                         (only needed to pay from a deposit;
+                         deploy/start/reset do it when it is needed)
     login [provider]     guided setup: attestor URL, owner key, each
                          provider's model key (Enter keeps the current
                          value; keys echo *)
@@ -97,7 +101,8 @@ INTERACTIVE SHELL (default — no command)
 
 COMMANDS
   doctor           Check every deploy prerequisite (attestor reachable, RPC,
-                   wallet, gas, trust-root ack, sandbox balance). Each failing
+                   wallet, gas, the sandbox provider's version acknowledged —
+                   a deposit payer's, sandbox balance). Each failing
                    item prints a remedy. Exit 0 all green; exit 3 otherwise,
                    carrying the FIRST failing check's code. Diagnostics only:
                    its ack and deposit remedies are transactions you run in
