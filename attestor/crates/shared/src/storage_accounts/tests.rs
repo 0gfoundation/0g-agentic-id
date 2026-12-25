@@ -583,10 +583,12 @@ async fn settle_it(
     let turn = store.take_turn(agent, 60).await.unwrap().expect("the turn");
     let row = store.get(agent).await.unwrap().unwrap();
     let cards = service.cards(account).await.unwrap();
-    settle::settle(
+    let done = settle::settle(
         store, service, kms, &KEYS, &row, &turn.id, &cards, money, now,
     )
-    .await
+    .await;
+    store.end_turn(agent, &turn.id).await.unwrap();
+    done
 }
 
 /// Wang's card and key, Li's offer just taken at the service, the row as a
@@ -729,14 +731,14 @@ async fn a_wanted_offer_is_taken_once_the_live_card_is_left() {
     assert_eq!(row.card_id.as_deref(), Some(li.as_str()));
     assert_eq!(row.card_owner, Some(LI));
     let calls = service.calls();
-    let said = |what: &str| {
-        calls
-            .iter()
-            .filter(|call| format!("{call:?}").contains(what))
-            .count()
-    };
-    assert_eq!(said("LeaveCard"), 1, "{calls:?}");
-    assert_eq!(said("TakeCard"), 1, "{calls:?}");
+    assert_eq!(
+        calls[calls.len() - 2],
+        AccountCall::LeaveCard(account.clone(), wang.clone())
+    );
+    assert_eq!(
+        calls[calls.len() - 1],
+        AccountCall::TakeCard(account.clone(), li.clone())
+    );
 }
 
 #[tokio::test]
@@ -888,6 +890,7 @@ async fn the_old_key_is_dead_before_the_new_one_exists() {
     let store = MemoryStorageStore::new();
     let kms = Arc::new(MockKmsClient::dev());
     let account = sold_to_li(store.as_ref(), &service).await;
+    service.forget_calls();
     service.refuse(
         "revoke_key",
         AccountError::Unavailable {

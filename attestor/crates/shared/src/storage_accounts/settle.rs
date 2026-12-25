@@ -1,9 +1,13 @@
 //! What a settle of cards and keys does.
 
-use super::rows::{SeenState, StorageRow, StorageStore};
-use crate::account_service::{AccountService, Card, CardState, StorageMoney};
+use super::rows::{RowWrite, Seen, SeenState, StorageRow, StorageStore};
+use crate::account_service::{
+    storage_key_material, AccountError, AccountService, Card, CardState, KeyRole, NewKey,
+    StorageMoney,
+};
 use crate::agent_storage::CardStanding;
 use crate::kms::KmsClient;
+use crate::types::SealId;
 use alloy::primitives::Address;
 use chrono::Datelike as _;
 
@@ -166,20 +170,238 @@ pub(crate) struct KeySource {
     pub contract: Address,
 }
 
+/// How many numbers one request tries when the account service says a key is
+/// taken already.
+const KEY_TRIES: u32 = 20;
+
+async fn put_or_busy(
+    store: &dyn StorageStore,
+    agent: SealId,
+    turn: &str,
+    what: RowWrite,
+) -> Result<(), SettleError> {
+    match store.write(agent, turn, &what).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(SettleError::Busy),
+        Err(error) => Err(SettleError::Unavailable("store", format!("{error}"))),
+    }
+}
+
 /// Brings whatever is open to its end. Called with the turn held and the list
 /// of cards just read: a card that was wanted is taken (or the wish goes), a
 /// key that no longer fits its owner is made anew, and what was seen is
 /// written.
 pub(crate) async fn settle(
-    _store: &dyn StorageStore,
-    _service: &dyn AccountService,
-    _kms: &dyn KmsClient,
-    _keys: &KeySource,
-    _row: &StorageRow,
-    _turn: &str,
-    _cards: &[Card],
-    _money: Option<StorageMoney>,
-    _now: i64,
+    store: &dyn StorageStore,
+    service: &dyn AccountService,
+    kms: &dyn KmsClient,
+    keys: &KeySource,
+    row: &StorageRow,
+    turn: &str,
+    cards: &[Card],
+    money: Option<StorageMoney>,
+    now: i64,
 ) -> Result<(), SettleError> {
+    let Some(account) = row.account_id.clone() else {
+        return Ok(());
+    };
+    let agent = row.agent;
+    let mut current = row.clone();
+
+    if let (Some(wanted), Some(by)) = (row.wanted_card.clone(), row.wanted_owner) {
+        let found = cards.iter().find(|card| card.id == wanted).cloned();
+        match found.as_ref().map(|card| card.state) {
+            Some(CardState::Active | CardState::HandingBack) => {
+                let cap_micros = found.as_ref().expect("seen").cap_micros;
+                put_or_busy(
+                    store,
+                    agent,
+                    turn,
+                    RowWrite::Card {
+                        id: wanted.clone(),
+                        owner: by,
+                        cap_micros,
+                    },
+                )
+                .await?;
+                put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
+                current.card_id = Some(wanted);
+                current.card_owner = Some(by);
+                current.cap_micros = Some(cap_micros);
+                current.wanted_card = None;
+                current.wanted_owner = None;
+            }
+            Some(CardState::Offered) => {
+                for card in cards {
+                    if card.id != wanted
+                        && matches!(card.state, CardState::Active | CardState::HandingBack)
+                    {
+                        match service.leave_card(&account, &card.id).await {
+                            Ok(()) => {}
+                            Err(AccountError::Unavailable { op, why }) => {
+                                return Err(SettleError::Unavailable(op, why))
+                            }
+                            Err(AccountError::Refused { op, code }) => {
+                                tracing::warn!(op, code = %code, "storage: a card could not be left");
+                                return Err(SettleError::Refused(op, code));
+                            }
+                            Err(_) => {
+                                return Err(SettleError::Unavailable(
+                                    "leave_card",
+                                    "the account service said neither yes nor no".into(),
+                                ))
+                            }
+                        }
+                    }
+                }
+                match service.take_card(&account, &wanted).await {
+                    Ok(card) => {
+                        put_or_busy(
+                            store,
+                            agent,
+                            turn,
+                            RowWrite::Card {
+                                id: wanted.clone(),
+                                owner: by,
+                                cap_micros: card.cap_micros,
+                            },
+                        )
+                        .await?;
+                        put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
+                        current.card_id = Some(wanted);
+                        current.card_owner = Some(by);
+                        current.cap_micros = Some(card.cap_micros);
+                        current.wanted_card = None;
+                        current.wanted_owner = None;
+                    }
+                    Err(AccountError::Refused { op, code }) => {
+                        put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
+                        return Err(SettleError::Refused(op, code));
+                    }
+                    Err(AccountError::Unavailable { op, why }) => {
+                        return Err(SettleError::Unavailable(op, why))
+                    }
+                    Err(_) => {
+                        return Err(SettleError::Unavailable(
+                            "take_card",
+                            "the account service said neither yes nor no".into(),
+                        ))
+                    }
+                }
+            }
+            _ => {
+                put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
+                current.wanted_card = None;
+                current.wanted_owner = None;
+            }
+        }
+    }
+
+    let seen = sight(&current, cards, money.clone());
+    if seen.state == SeenState::Active {
+        if let Some(by) = brought_by(&current, seen.live.as_deref()) {
+            let stale = row.key_id.is_none() || row.key_owner != Some(by);
+            if stale {
+                if let Some(old) = row.key_id.clone() {
+                    match service.revoke_key(&old).await {
+                        Ok(()) => {}
+                        Err(AccountError::Unavailable { op, why }) => {
+                            return Err(SettleError::Unavailable(op, why))
+                        }
+                        Err(AccountError::Refused { op, code }) => {
+                            tracing::error!(op, code = %code, "storage: a key could not be revoked");
+                            return Err(SettleError::Refused(op, code));
+                        }
+                        Err(_) => {
+                            return Err(SettleError::Unavailable(
+                                "revoke_key",
+                                "the account service said neither yes nor no".into(),
+                            ))
+                        }
+                    }
+                }
+                let mut number = row.key_number + 1;
+                let mut taken = 0;
+                loop {
+                    let material =
+                        storage_key_material(keys.chain_id, keys.contract, &account, agent, number);
+                    let secret = kms.derive(&material).await.map_err(|error| {
+                        SettleError::Unavailable(
+                            "kms",
+                            format!("the key maker cannot be reached: {error}"),
+                        )
+                    })?;
+                    let asked = NewKey {
+                        account_id: account.clone(),
+                        holder: agent,
+                        role: KeyRole::Own,
+                        private_key: secret,
+                    };
+                    match service.add_key(&asked).await {
+                        Ok(added) => {
+                            put_or_busy(
+                                store,
+                                agent,
+                                turn,
+                                RowWrite::Key {
+                                    number,
+                                    id: added.key_id.clone(),
+                                    address: added.address,
+                                    principal: added.principal_id.clone(),
+                                    owner: by,
+                                },
+                            )
+                            .await?;
+                            current.key_number = number;
+                            current.key_id = Some(added.key_id);
+                            current.key_address = Some(added.address);
+                            current.key_principal = Some(added.principal_id);
+                            current.key_owner = Some(by);
+                            break;
+                        }
+                        Err(AccountError::KeyTaken) => {
+                            taken += 1;
+                            if taken >= KEY_TRIES {
+                                tracing::error!(number, "storage: every number is a key already");
+                                return Err(SettleError::Unavailable(
+                                    "add_key",
+                                    "every number is a key already".into(),
+                                ));
+                            }
+                            number += 1;
+                            put_or_busy(store, agent, turn, RowWrite::NumberReached(number))
+                                .await?;
+                            current.key_number = number;
+                        }
+                        Err(AccountError::Unavailable { op, why }) => {
+                            return Err(SettleError::Unavailable(op, why))
+                        }
+                        Err(AccountError::Refused { op, code }) => {
+                            tracing::error!(op, code = %code, "storage: a key could not be made");
+                            return Err(SettleError::Refused(op, code));
+                        }
+                        Err(_) => {
+                            return Err(SettleError::Unavailable(
+                                "add_key",
+                                "the account service said neither yes nor no".into(),
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let seen = sight(&current, cards, money.clone());
+    store
+        .seen(&Seen {
+            agent,
+            card_id: current.card_id.clone(),
+            state: seen.state,
+            ends_at: seen.ends_at,
+            read_at: now,
+        })
+        .await
+        .map_err(|error| SettleError::Unavailable("store", format!("{error}")))?;
     Ok(())
 }
