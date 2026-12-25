@@ -3,7 +3,7 @@ use super::rows::{
     StorageStore, Turn,
 };
 use super::settle;
-use super::settle::{max_bytes, month_window, sight, standing_for, Sight};
+use super::settle::{guest_month_micros, max_bytes, month_window, sight, standing_for, Sight};
 use super::{AccountStorage, Limits};
 use crate::account_service::mocks::{address_of, AccountCall, MockAccountService};
 use crate::account_service::{
@@ -1987,4 +1987,281 @@ async fn wherever_it_dies_the_next_accept_start_or_pass_finishes_it_the_same_way
             }
         }
     }
+}
+
+#[test]
+fn a_guest_pays_little_and_only_by_what_there_is_to_read() {
+    assert_eq!(guest_month_micros(0), 10_000);
+    assert_eq!(guest_month_micros(2_u64.pow(30)), 260_000);
+    assert_eq!(guest_month_micros(100), 10_005);
+}
+
+#[tokio::test]
+async fn a_guest_key_lasts_a_month_and_grows_with_the_list() {
+    let reader = SealId::repeat_byte(0x22);
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let world = a_world_where_li_buys(agent).await;
+    let account = world.account.clone();
+    drop(world);
+
+    let at = Arc::new(AtomicI64::new(0));
+    let now = at.load(Ordering::SeqCst);
+    let guest = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        kms_for_tests().as_ref(),
+        &KEYS,
+        reader,
+        &account,
+        5_000_000,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(guest.row.key_number, 1);
+    assert_eq!(guest.row.expires_at, now + 30 * 86_400);
+    assert_eq!(guest.row.month_micros, 10_000);
+
+    store.put_guest(&guest.row).await.unwrap();
+
+    let grown = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        kms_for_tests().as_ref(),
+        &KEYS,
+        reader,
+        &account,
+        5_000 * 2,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(grown.row.key_number, 1, "the same key serves a bigger list");
+    assert_eq!(
+        grown.secret, guest.secret,
+        "the same number derives the same key"
+    );
+
+    let two = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        kms_for_tests().as_ref(),
+        &KEYS,
+        reader,
+        &account,
+        5_000_000,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(two.secret, guest.secret, "with time left nothing is asked");
+    drop(two);
+}
+
+fn kms_for_tests() -> Arc<MockKmsClient> {
+    Arc::new(MockKmsClient::dev())
+}
+
+#[tokio::test]
+async fn a_guest_key_that_ends_its_number_starts_the_next_one() {
+    let reader = SealId::repeat_byte(0x22);
+    let service = MockAccountService::new();
+    let mut now = 1_798_190_000;
+    let agent = SealId::repeat_byte(0x11);
+    let world = a_world_where_li_buys(agent).await;
+    let account = world.account.clone();
+    let store = world.store.clone();
+    drop(world);
+
+    let first = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        kms_for_tests().as_ref(),
+        &KEYS,
+        reader,
+        &account,
+        5_000_000,
+        now,
+    )
+    .await
+    .unwrap();
+    store.put_guest(&first.row).await.unwrap();
+
+    now += 31 * 86_400;
+    let second = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        kms_for_tests().as_ref(),
+        &KEYS,
+        reader,
+        &account,
+        5_000_000,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.row.key_number, 2, "the first number is used up");
+    assert_ne!(second.secret, first.secret);
+}
+
+#[tokio::test]
+async fn a_guest_key_with_less_than_a_week_is_made_to_last_a_month_again() {
+    let reader = SealId::repeat_byte(0x22);
+    let service = MockAccountService::new();
+    let mut now = 1_798_190_000;
+    let agent = SealId::repeat_byte(0x11);
+    let world = a_world_where_li_buys(agent).await;
+    let account = world.account.clone();
+    let store = world.store.clone();
+    drop(world);
+
+    let first = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        kms_for_tests().as_ref(),
+        &KEYS,
+        reader,
+        &account,
+        5_000_000,
+        now,
+    )
+    .await
+    .unwrap();
+    store.put_guest(&first.row).await.unwrap();
+
+    now += 24 * 86_400;
+    let held = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        kms_for_tests().as_ref(),
+        &KEYS,
+        reader,
+        &account,
+        5_000_000,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(held.row.key_number, 1);
+    assert_eq!(held.row.expires_at, now + 30 * 86_400);
+    assert_eq!(held.secret, first.secret);
+}
+
+#[tokio::test]
+async fn two_guest_keys_at_once_are_one_and_the_same() {
+    let reader = SealId::repeat_byte(0x22);
+    let service = MockAccountService::new();
+    let now = 1_798_190_000;
+    let agent = SealId::repeat_byte(0x11);
+    let world = a_world_where_li_buys(agent).await;
+    let account = world.account.clone();
+    let store = world.store.clone();
+    drop(world);
+
+    let kms = kms_for_tests();
+    let (one, two) = tokio::join!(
+        settle::guest_key(
+            store.as_ref(),
+            service.as_ref(),
+            kms.as_ref(),
+            &KEYS,
+            reader,
+            &account,
+            5_000_000,
+            now
+        ),
+        settle::guest_key(
+            store.as_ref(),
+            service.as_ref(),
+            kms.as_ref(),
+            &KEYS,
+            reader,
+            &account,
+            5_000_000,
+            now
+        )
+    );
+    let (one, two) = (one.unwrap(), two.unwrap());
+    assert_eq!(one.secret, two.secret, "the same number derives the same key");
+    store.put_guest(&one.row).await.unwrap();
+    store.put_guest(&two.row).await.unwrap();
+    let kept = store.guest(&account, reader).await.unwrap().unwrap();
+    assert_eq!(kept.key_number, 1);
+}
+
+#[tokio::test]
+async fn a_guest_key_whose_answer_was_lost_is_made_the_same_again() {
+    let reader = SealId::repeat_byte(0x22);
+    let service = MockAccountService::new();
+    let now = 1_798_190_000;
+    let agent = SealId::repeat_byte(0x11);
+    let world = a_world_where_li_buys(agent).await;
+    let account = world.account.clone();
+    let store = world.store.clone();
+    drop(world);
+
+    let lost = Losing::wrap(service.clone(), 1);
+    let error = settle::guest_key(
+        store.as_ref(),
+        lost.as_ref(),
+        kms_for_tests().as_ref(),
+        &KEYS,
+        reader,
+        &account,
+        5_000_000,
+        now,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, settle::SettleError::Unavailable(_, _)));
+    assert_eq!(
+        service.keys().iter().filter(|key| key.holder == reader).count(),
+        1,
+        "the key was made even though the answer was lost"
+    );
+
+    let again = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        kms_for_tests().as_ref(),
+        &KEYS,
+        reader,
+        &account,
+        5_000_000,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        again.row.key_number, 1,
+        "the number was not used up by the loss"
+    );
+    let keys = service.keys();
+    let made = keys.iter().find(|key| key.holder == reader).unwrap();
+    assert_eq!(made.address, address_of(&again.secret), "the same key answers");
+}
+
+#[tokio::test]
+async fn a_guest_key_of_an_account_that_cannot_be_asked_is_unavailable() {
+    let reader = SealId::repeat_byte(0x22);
+    let service = MockAccountService::new();
+    service.down.store(true, Ordering::SeqCst);
+    let agent = SealId::repeat_byte(0x11);
+    let world = a_world_where_li_buys(agent).await;
+    let error = settle::guest_key(
+        world.store.as_ref(),
+        service.as_ref(),
+        kms_for_tests().as_ref(),
+        &KEYS,
+        reader,
+        &world.account,
+        5_000_000,
+        1_798_190_000,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, settle::SettleError::Unavailable(_, _)));
 }

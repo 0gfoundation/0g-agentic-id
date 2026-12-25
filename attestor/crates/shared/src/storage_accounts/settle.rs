@@ -1,6 +1,6 @@
 //! What a settle of cards and keys does.
 
-use super::rows::{RowWrite, Seen, SeenState, StorageRow, StorageStore};
+use super::rows::{GuestRow, RowWrite, Seen, SeenState, StorageRow, StorageStore};
 use crate::account_service::{
     storage_key_material, AccountError, AccountService, Card, CardState, KeyRole, NewKey,
     StorageMoney,
@@ -434,4 +434,33 @@ pub(crate) async fn settle(
         .await
         .map_err(|error| SettleError::Unavailable("store", format!("{error}")))?;
     Ok(())
+}
+
+/// What a guest may cost its host a month: a little, and five times what one
+/// download of everything the list names costs.
+pub(crate) fn guest_month_micros(_bytes: u64) -> i64 {
+    0
+}
+
+/// A guest key that was made, or found there already.
+#[derive(Clone, Debug)]
+pub(crate) struct Guest {
+    pub row: GuestRow,
+    pub secret: [u8; 32],
+}
+
+/// The key that `reader` reads with in `account`: its number when there is
+/// one, a new one when there is not. It lasts thirty days; with seven of them
+/// left nothing is asked.
+pub(crate) async fn guest_key(
+    _store: &dyn StorageStore,
+    _service: &dyn AccountService,
+    _kms: &dyn KmsClient,
+    _keys: &KeySource,
+    _reader: SealId,
+    _account_id: &str,
+    _bytes: u64,
+    _now: i64,
+) -> Result<Guest, SettleError> {
+    Err(SettleError::Unavailable("guest_key", "not written yet".into()))
 }
