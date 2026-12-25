@@ -1929,6 +1929,14 @@ async fn wherever_it_dies_the_next_accept_start_or_pass_finishes_it_the_same_way
         "the accept calls more than it writes"
     );
 
+    let orders: [(&str, bool, bool); 6] = [
+        ("the owner's wallet", true, false),
+        ("the owner's wallet on a card that ends", true, true),
+        ("a login", false, false),
+        ("a login on a card that ends", false, true),
+        ("the owner's wallet again", true, false),
+        ("a login again", false, false),
+    ];
     for (mode, up_to) in [
         ("the call refuses", calls),
         ("the answer is lost", calls),
@@ -1937,53 +1945,67 @@ async fn wherever_it_dies_the_next_accept_start_or_pass_finishes_it_the_same_way
     ] {
         for n in 1..=up_to {
             for recover in [Recover::Accept, Recover::Ready, Recover::Tend] {
-                let world = a_world_where_li_buys(agent).await;
-                let interrupted = match mode {
-                    "the call refuses" => {
-                        let at = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                        world.service.meanwhile.lock().unwrap().replace(Box::new({
-                            let at = at.clone();
-                            move |_| {
-                                let one = at.fetch_add(1, Ordering::SeqCst) + 1;
-                                if one >= n {
-                                    Err(AccountError::Unavailable {
-                                        op: "meanwhile",
-                                        why: "no answer".into(),
-                                    })
-                                } else {
-                                    Ok(())
+                for (order, wallet, ending) in orders {
+                    let world = a_world_where_li_buys(agent).await;
+                    if ending {
+                        world.service.hand_back(&world.wang_card);
+                    }
+                    let interrupted = match mode {
+                        "the call refuses" => {
+                            let at = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                            world.service.meanwhile.lock().unwrap().replace(Box::new({
+                                let at = at.clone();
+                                move |_| {
+                                    let one = at.fetch_add(1, Ordering::SeqCst) + 1;
+                                    if one >= n {
+                                        Err(AccountError::Unavailable {
+                                            op: "meanwhile",
+                                            why: "no answer".into(),
+                                        })
+                                    } else {
+                                        Ok(())
+                                    }
                                 }
-                            }
-                        }));
-                        world.storage()
+                            }));
+                            world.storage()
+                        }
+                        "the answer is lost" => world.storage_over(
+                            world.store.clone(),
+                            Losing::wrap(world.service.clone(), n),
+                        ),
+                        "the write is not done" => {
+                            let at = n;
+                            let (store, _) = Flaky::wrap(world.store.clone(), at, false);
+                            world.storage_over(
+                                store,
+                                world.service.clone() as Arc<dyn AccountService>,
+                            )
+                        }
+                        _ => {
+                            let (store, _) = Flaky::wrap(world.store.clone(), n, true);
+                            world.storage_over(
+                                store,
+                                world.service.clone() as Arc<dyn AccountService>,
+                            )
+                        }
+                    };
+                    let who = if wallet { LI } else { WANG };
+                    let _ = interrupted.accept(agent, who, &world.offer, wallet).await;
+                    *world.service.meanwhile.lock().unwrap() = None;
+                    let storage = world.storage();
+                    match recover {
+                        Recover::Accept => {
+                            let _ = storage.accept(agent, LI, &world.offer, true).await.unwrap();
+                        }
+                        Recover::Ready => {
+                            storage.ready(agent, LI).await.unwrap();
+                        }
+                        Recover::Tend => {
+                            storage.tend().await.unwrap();
+                        }
                     }
-                    "the answer is lost" => world
-                        .storage_over(world.store.clone(), Losing::wrap(world.service.clone(), n)),
-                    "the write is not done" => {
-                        let at = n;
-                        let (store, _) = Flaky::wrap(world.store.clone(), at, false);
-                        world.storage_over(store, world.service.clone() as Arc<dyn AccountService>)
-                    }
-                    _ => {
-                        let (store, _) = Flaky::wrap(world.store.clone(), n, true);
-                        world.storage_over(store, world.service.clone() as Arc<dyn AccountService>)
-                    }
-                };
-                let _ = interrupted.accept(agent, LI, &world.offer, true).await;
-                *world.service.meanwhile.lock().unwrap() = None;
-                let storage = world.storage();
-                match recover {
-                    Recover::Accept => {
-                        let _ = storage.accept(agent, LI, &world.offer, true).await.unwrap();
-                    }
-                    Recover::Ready => {
-                        storage.ready(agent, LI).await.unwrap();
-                    }
-                    Recover::Tend => {
-                        storage.tend().await.unwrap();
-                    }
+                    world.the_end_is_whole(agent).await;
                 }
-                world.the_end_is_whole(agent).await;
             }
         }
     }
