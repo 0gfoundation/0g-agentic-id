@@ -140,22 +140,23 @@ AgenticID 依赖的三个 TEE 组件 —— **Attestor**、**0g-Sandbox**、
 - per-node 的 `signer` 地址和质押额 —— **硬件绑定的身份**（每个
   TDX 实例的、与 attestation 绑定的签名 key）
 - `appAckVersion` —— 每次 `updateApp` / `updateNode` / 授权的
-  invalidator 调用都会自增，用户用一个整数就能跟踪自己之前 ack 过
-  的版本是否还有效
+  invalidator 调用都会自增，用户用一个整数就能跟踪自己之前看过
+  的版本是否还是当前版本
 
 Tapp 的设计哲学是用**强审计**来换"前置强代码绑定"：app owner 被
-允许部署新版本，但每一个跑起来的版本都被测量并记录在链上。用户
-在依赖这些 app 之前，从自己的钱包调用
-`TappRegistry.acknowledgeApps(appIds[])` 来 ack 特定版本。
-AgenticID 把这件事接到部署流程里：**每次部署新 agent 之前**，
-当前钱包必须对三个 app 当前版本都有过 ack —— 没 ack 的版本部署
-流程不放行，先补齐 ack 才能继续。
+允许部署新版本，但每一个跑起来的版本都被测量并记录在链上。钱包
+可以调用 `TappRegistry.acknowledgeApps(appIds[])`，记下自己接受某个
+app 的哪个版本。**AgenticID 只要求其中一种 ack**：用链上预存付沙箱钱
+的钱包要 ack sandbox provider 的 app，因为没有它 SandboxServing 不
+结算。Attestor 和 KMS 不需要 ack；用 0G 账户付钱的沙箱什么 ack 都
+不需要。所以 Attestor 或 KMS 换了新版本，不会拦下任何人的部署：想知道
+现在跑的是什么，要自己去看，做法见下。
 
 这是整套信任的地基。下面所有推理都建立在一个前提上：**TappRegistry
 上自称 `0g-attestor` / `0g-kms` / `0g-sandbox-provider` 的实体，跑的
 就是它当前链上注册条目描述的那段代码。**
 
-这个前提不是 Tapp 单方面"保证"出来的，**信任由用户自己产生**。Tapp 给
+这个前提不是 Tapp 单方面"保证"出来的，**它需要有人去核对**。Tapp 给
 你的是两条结构性属性：
 
 - **可验证**：每条注册都带 composeHash / imageHashes / 节点 attestation
@@ -163,13 +164,15 @@ AgenticID 把这件事接到部署流程里：**每次部署新 agent 之前**�
 - **不可隐藏**：任何代码改动 / 节点轮换都先过 Tapp 流程、被度量、写到
   链上；想偷偷换一份代码上线、不留痕迹，做不到。
 
-用户要做的事是自己（或委托工具 / 第三方审计）走一遍 RA 验证：把链上
-登记的代码哈希、TEE 度量值，跟"我希望它跑的代码"对一遍。对得上才调
-`TappRegistry.acknowledgeApps(appIds[])` 给这个版本签字，意思是"我看
-过、我接受"。Tapp 强制把这件事摆到台面上，**拍板权在用户手里**。
+谁都可以（用户自己、他用的工具、第三方审计）走一遍 RA 验证：把链上
+登记的代码哈希、TEE 度量值，跟"我希望它跑的代码"对一遍。0G 的 scan
+对每个注册的节点都做这件事，并公布结果；Attestor 用到的 app id 在它的
+`GET /config` 里。AgenticID 自己信任的，是合约 owner 写进 TrustRegistry
+的 attestor 签名者；**它不要求用户确认某个版本，版本变了也不会通知
+用户。**
 
-下面所有推理都假设你这边已经走完这一步 —— 那些 ack 过的 app 真就是
-你审过的代码。
+下面所有推理都假设已经有人走完这一步 —— 注册表里的那些 app，跑的真就是
+审过的代码。
 
 ### Layer 1 —— KMS → Attestor：认证派生，没有常驻主密钥
 
@@ -188,19 +191,18 @@ KMS 从 `(app_id, 调用方提供的 material)` 派生**一把下级 key**，
 注册** —— KMS 不接受 Attestor 自己声明的代码身份，对应关系由
 TappRegistry 反推出来。
 
-这里也顺带说清"为什么用户对 KMS 和 Attestor 都要 ack"：
+这里也顺带说清为什么 KMS 和 Attestor 的代码**都**要审，而且要分开审：
 
-- **KMS 的 ack** 兜底**派生逻辑本身**。用户需要确信 KMS 的代码真的
-  会严格走"signer 必须链上注册"这套校验、并且只按链上 `app_id`
-  派生 —— 不会被请求里夹带的"代码身份声明"绕过。这一层不 ack，
-  等于 KMS 的整个验证程序根本没人审过。
-- **Attestor 的 ack** 兜底**拿到派生 key 的那段代码**。KMS 自己**不**
+- **审 KMS** 兜底**派生逻辑本身**：它的代码真的会严格走"signer 必须
+  链上注册"这套校验、并且只按链上 `app_id` 派生，不会被请求里夹带的
+  "代码身份声明"绕过。
+- **审 Attestor** 兜底**拿到派生 key 的那段代码**。KMS 自己**不**
   校验 Attestor 跑的是什么代码 —— 它只看 TappRegistry 里那条
-  `app_id` 注册条目指着哪段代码。"那段代码值得拿派生 key"这件事，
-  KMS 的信心**完全来自用户对那个 `app_id` 的 ack**。
+  `app_id` 注册条目指着哪段代码。那段代码值不值得拿派生 key，KMS
+  无从知道。
 
-两条不能互相替代：缺 KMS 的 ack，派生逻辑没人审；缺 Attestor 的
-ack，等于把派生 key 下发给一段没人审过的代码。
+两条不能互相替代：没审 KMS，派生逻辑就没人审过；没审 Attestor，等于
+把派生 key 下发给一段没人审过的代码。
 
 Attestor 实际从 KMS 拿到的是**一把把独立的 `agent_seal_priv`**，
 per seal 按需派生（Layer 2）。派生在 KMS 集群内部完成且单向：拿到一把
@@ -291,24 +293,21 @@ Attestor 的校验有三道独立闸门：
 | **新鲜度 OR 记录** | 首次 provision：`ticket_issued_at − 300 ≤ ts ≤ now + 300`。后续启动：boot claim 恢复出的地址等于记录的 `container_pubkey` 的地址 | 部署的容器记录（`container_pubkey`、image hash 和 provider 实例），与首次 provision 的 binding 在同一事务中写入 |
 
 **第一道闸门**认证 provider 签名者与完整 app 实例 scope，当前或历史 node list
-成员身份都不能替代它。用户 ack 仍是对上游 sandbox app 的批准。每次启动的
+成员身份都不能替代它。用链上预存付钱时，付款人的 ack 是对上游 sandbox app
+的批准；用 0G 账户付钱时，由 sandbox broker 准入 provider。每次启动的
 node 轮换保留同一张证书和同一把容器 key；新的注册 epoch 或新的 provider key
 会让旧实例下签发的容器的每次后续启动都失败（`provider instance no longer
 trusted; reset required`）。旧版本证书不做迁移：所有 agent 都在 v3 下重建。
 
 **第二道闸门** —— 镜像名单 —— 思想上跟 Tapp
-那套"代码身份上链、用户审过再用"一致：sealed runtime image hash
+那套"代码身份上链、谁都能审"一致：sealed runtime image hash
 也是注册在链上的（TrustRegistry 的镜像名单，经 AgenticID 读取），用户
 也应当自己对一遍：链上 hash 与开源 sealed runtime 仓库里
 reproducible build 出的 hash 一致。
 
 但 sealed 本身**不**作为独立 Tapp app 注册 —— 它是 0g-Sandbox
 spawn 出来的容器、不是顶层 app，所以**不走 TappRegistry**，那条
-`acknowledgeApps` 流程对它不适用。**当前唯一缺的是 wallet 端 ack
-这一步**：用户做完 image 审计之后，目前没有地方在链上把"我审过这版
-hash"这件事落下来。补法是给 TrustRegistry 上镜像名单的
-当前快照加一个 per-wallet ack（结构跟 `TappRegistry.acknowledgeApps`
-对齐就行）—— 不需要、也不会把 sealed 迁进 TappRegistry。
+`acknowledgeApps` 流程对它不适用。
 
 三道闸门必须全过。成功后，Attestor 用 **ECIES** 把
 `agent_seal_priv` 加密到 `container_pubkey`，返回密文；只有
@@ -321,8 +320,8 @@ unset 掉环境变量（`config.ScrubProvisioningSecrets`）。
 这里要说准确，因为原先的措辞说过了头。`container_privkey` 确实不离开
 **这个**容器，但它也不是在这里诞生的：它由 sandbox 封装层注入（第 1
 步），所以造出它的那一方被假定没有留副本。这份信任不是 sealed 做的任何
-检查建立起来的 —— 它来自上面第一道闸门，也就是用户已经 ack 过的那个
-sandbox `app_id`。owner 的 settings document 走的是同一条下发路径、加密
+检查建立起来的 —— 它来自上面第一道闸门，也就是由付款人 ack 或由 broker
+准入的那个 sandbox `app_id`。owner 的 settings document 走的是同一条下发路径、加密
 到同一个 pubkey，因此原封不动地继承这一跳的全部假设。
 
 容器记录让重启可以跳过 5 分钟新鲜度窗口：后续启动不发送证书，用 boot claim

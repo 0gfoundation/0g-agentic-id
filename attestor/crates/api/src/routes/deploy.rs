@@ -50,16 +50,13 @@ pub async fn handle(
         return already_deployed(&state, &req.idempotency_key, existing).await;
     }
 
-    // Preflight the owner's two prerequisites (trust-roots ack + prepaid
-    // sandbox balance) HERE, with request context — otherwise the failure
-    // surfaces minutes later as an async worker 402 nobody can attribute.
+    // Preflight what the owner needs to pay for the sandbox HERE, with request
+    // context — otherwise the failure surfaces minutes later as an async
+    // worker 402 nobody can attribute. A mint without a sandbox needs nothing:
+    // whoever brings the agent online later is asked then.
     if let Some(env) = &req.sandbox_envelope {
         let way = super::ways::way_named(&state, env).await?;
         super::preflight::check_payer_ready(&state, req.owner, way).await?;
-    } else {
-        // Mint-only owners may delegate compute to an operator later. They
-        // acknowledge trust roots without funding a sandbox account.
-        super::preflight::check_owner_trust_ready(&state, req.owner).await?;
     }
 
     tracing::info!(owner = %req.owner, key = %req.idempotency_key, n_idata = req.i_data.len(), framework = %framework, "deploy request");

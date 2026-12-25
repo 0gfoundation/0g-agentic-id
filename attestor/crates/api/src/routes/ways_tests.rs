@@ -987,8 +987,8 @@ async fn a_broker_that_never_answers_holds_up_a_preflight_for_ten_seconds() {
 }
 
 #[tokio::test]
-async fn the_deposit_provider_is_a_trust_root_only_for_a_deposit() {
-    let roots = |state: &mut AppState| {
+async fn only_who_pays_from_a_deposit_acknowledges_and_only_the_provider() {
+    let nothing_acked = |state: &mut AppState| {
         state.cfg.tapp_registry_addr = Address::repeat_byte(9);
         state.cfg.app_id = Some("attestor-app".into());
         state.cfg.kms_app_id = Some("kms-app".into());
@@ -998,48 +998,42 @@ async fn the_deposit_provider_is_a_trust_root_only_for_a_deposit() {
         state.chain = Arc::new(chain);
     };
     let me = wallet(&OWNER);
-    use super::preflight::{check_cloner_ready, check_owner_trust_ready, check_payer_ready};
+    use super::preflight::{check_cloner_ready, check_payer_ready};
     use attestor_shared::sandbox_ways::Way;
 
     let mut both = world();
-    roots(&mut both.state);
+    both.allow(me);
+    nothing_acked(&mut both.state);
     let mut deposit_only = world_without_a_broker();
-    roots(&mut deposit_only.state);
+    nothing_acked(&mut deposit_only.state);
+    for w in [&both, &deposit_only] {
+        let (_, config) = w.get("/config").await;
+        assert_eq!(config["deposit_ack_app_ids"], json!(["deposit-app"]));
+    }
     let (both, deposit_only) = (&both.state, &deposit_only.state);
-    for (name, missing, with_deposit) in [
+    check_payer_ready(both, me, Way::Account)
+        .await
+        .expect("a 0G account pays");
+    check_cloner_ready(both, me)
+        .await
+        .expect("whoever brings the clone online is asked then");
+    for (name, answer) in [
+        ("deposit", check_payer_ready(both, me, Way::Deposit).await),
         (
-            "account",
-            check_payer_ready(both, me, Way::Account).await,
-            false,
-        ),
-        (
-            "deposit",
-            check_payer_ready(both, me, Way::Deposit).await,
-            true,
-        ),
-        ("mint", check_owner_trust_ready(both, me).await, false),
-        ("clone", check_cloner_ready(both, me).await, false),
-        (
-            "mint, no broker",
-            check_owner_trust_ready(deposit_only, me).await,
-            true,
+            "deposit, no broker",
+            check_payer_ready(deposit_only, me, Way::Deposit).await,
         ),
         (
             "clone, no broker",
             check_cloner_ready(deposit_only, me).await,
-            true,
         ),
     ] {
-        let missing = missing.expect_err(name);
+        let missing = answer.expect_err(name);
         assert_eq!(missing.code, "trust_roots_not_acked", "{name}");
-        assert!(missing.message.contains("attestor-app"), "{name}");
-        assert!(missing.message.contains("kms-app"), "{name}");
-        assert_eq!(
-            missing.message.contains("deposit-app"),
-            with_deposit,
-            "{name}: {}",
-            missing.message
-        );
+        assert!(missing.message.contains("deposit-app"), "{name}");
+        for other in ["attestor-app", "kms-app"] {
+            assert!(!missing.message.contains(other), "{name} names {other}");
+        }
     }
 }
 

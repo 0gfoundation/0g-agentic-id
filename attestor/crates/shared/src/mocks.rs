@@ -1508,7 +1508,7 @@ pub struct ConfigurableChain {
     /// Last `registerWithSeal` params (to, agent_seal, sealed_keys) so tests
     /// can assert who a mint/clone was minted to.
     pub last_register: Mutex<Option<(Address, Address, Vec<Bytes>)>>,
-    /// Preflight gate knobs: trust-roots ack + prepaid sandbox balance
+    /// Preflight gate knobs: the provider's ack + prepaid sandbox balance
     /// returned by `is_acknowledged` / `sandbox_balance`. Default permissive.
     pub acked: AtomicBool,
     pub balance_wei: Mutex<U256>,

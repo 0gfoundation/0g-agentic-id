@@ -346,7 +346,7 @@ NFT owner 可以给已铸造的 agent 指定一名运行时 operator（一份签
 | env | 含义 |
 |---|---|
 | `ATTESTOR_APP_ID` | attestor 自己在 TappRegistry 注册的 appId |
-| `ATTESTOR_KMS_APP_ID` / `ATTESTOR_SANDBOX_APP_ID` | 信任的另外两个 Tapp app（trust-roots ack 用）|
+| `ATTESTOR_KMS_APP_ID` / `ATTESTOR_SANDBOX_APP_ID` | attestor 派生密钥所用的 KMS，以及用链上预存付款时的 sandbox provider。用预存付款的钱包需要 ack 这个 provider 的 app |
 | `ATTESTOR_TAPP_IP` / `ATTESTOR_TAPP_PORT` | tapp-server 本地 gRPC 端点（稳定 app signer 与按 `material` 逐 seal 派生的 KMS key；生产签名与身份发现要求本地 socket）；docker 里通过 `host.docker.internal` 解到宿主 |
 | `MOCK_TEE` / `MOCK_KMS` | dev mock 开关 |
 | `MOCK_APP_PRIVATE_KEY` / `MOCK_APP_ETH_ADDRESS` | `MOCK_TEE=true` 时必填；私钥需推得出地址（启动校验）|
