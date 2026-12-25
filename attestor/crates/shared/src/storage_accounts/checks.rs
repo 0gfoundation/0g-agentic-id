@@ -825,7 +825,9 @@ impl AccountStorage {
         .await
     }
 
-    /// The whole start check for an agent whose data is on the new storage.
+    /// The whole start check for an agent whose data is on the new storage. A
+    /// service that says nothing about the cards is not asked again: what it
+    /// cannot tell stops nobody, and nobody waits for it twice.
     async fn ready_on_files(
         &self,
         agent: SealId,
@@ -847,10 +849,15 @@ impl AccountStorage {
             .iter()
             .map(|other| self.guest_for(agent, other, account_bytes(files, other)))
             .collect();
-        let cards = self.asked_cards(&account).await;
+        let heard = self.heard_cards(&account).await;
+        let away = matches!(heard, Heard::Nothing);
+        let cards = match heard {
+            Heard::Yes(cards) => Some(cards),
+            Heard::Refused | Heard::Nothing => None,
+        };
         let (guests, (_, fresh)) = tokio::join!(
             futures::future::join_all(guest_futures),
-            self.look_after_inner(agent, false, Some(cards.clone())),
+            self.look_after_inner(agent, false, Some(cards)),
         );
         let row = self.store.get(agent).await.map_err(records)?;
         let Some(row) = row else {
@@ -890,13 +897,13 @@ impl AccountStorage {
         let Some(secret) = secret else {
             return Err(StorageError::Unavailable(AWAY.into()));
         };
-        let own_standing = self.asked_standing(&secret).await;
-        let guest_standings = guests
-            .iter()
-            .map(|guest| self.asked_standing(&guest.secret))
-            .collect::<Vec<_>>();
-        let guest_standings: Vec<Option<Standing>> =
-            futures::future::join_all(guest_standings).await;
+        if away {
+            return Ok(());
+        }
+        let (own_standing, guest_standings) = tokio::join!(
+            self.asked_standing(&secret),
+            futures::future::join_all(guests.iter().map(|guest| self.asked_standing(&guest.secret))),
+        );
         let whose = self
             .store
             .agents_of_accounts(&others)
@@ -940,13 +947,6 @@ impl AccountStorage {
             });
         }
         Ok(())
-    }
-
-    async fn asked_cards(&self, account: &str) -> Option<Vec<Card>> {
-        let Some(service) = self.service.as_deref() else {
-            return None;
-        };
-        asked(service.cards(account), self.limits.page).await
     }
 
     async fn asked_standing(&self, secret: &[u8; 32]) -> Option<Standing> {

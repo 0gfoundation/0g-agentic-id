@@ -67,7 +67,7 @@ pub async fn from_config(
 ) -> anyhow::Result<Arc<dyn AgentStorage>> {
     let service = match crate::account_service_http::from_config(cfg, kms.as_ref()).await {
         Ok(service) => service,
-        Err(error) if cfg.storage_accounts.is_none() => None,
+        Err(_) if cfg.storage_accounts.is_none() => None,
         Err(error) => return Err(error),
     };
     build(

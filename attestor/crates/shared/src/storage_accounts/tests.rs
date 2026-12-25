@@ -3480,12 +3480,10 @@ async fn without_settings_an_empty_table_gives_no_storage_and_a_row_a_start() {
     let agent = SealId::repeat_byte(0x11);
     let files = MockAgentFiles::new();
     files.stores_in(agent, &["00000000-0000-7000-8000-000000000099"]);
-    {
-        let old = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM storage_accounts")
-            .fetch_one(&pool)
-            .await;
-        assert!(matches!(old, Ok(0)), "this test needs an empty table");
-    }
+    sqlx::query("DELETE FROM storage_accounts")
+        .execute(&pool)
+        .await
+        .unwrap();
     let built = super::build(
         None,
         16602,
@@ -3560,7 +3558,7 @@ async fn the_standings_are_asked_at_the_same_time() {
     storage.ready(agent, LI).await.unwrap();
     let took = began.elapsed();
     assert!(
-        took < std::time::Duration::from_millis(700),
+        took < std::time::Duration::from_millis(550),
         "four keys, 300 ms each: {took:?}"
     );
 }
@@ -3802,4 +3800,70 @@ async fn a_guest_key_the_service_no_longer_knows_starts_the_next_number() {
     assert_eq!(again.row.key_number, 2, "the first number is used up");
     assert_ne!(again.secret, first.secret);
     assert_eq!(again.row.month_micros, 10_015);
+}
+
+#[tokio::test]
+async fn a_start_waits_once_for_a_service_that_says_nothing() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    let theirs = service.open(SealId::repeat_byte(0x22)).await.unwrap();
+    files.stores_in(agent, &[account.as_str(), theirs.as_str()]);
+    put_row(
+        store.as_ref(),
+        SealId::repeat_byte(0x22),
+        Some(&theirs),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let storage = world(store.clone(), service.clone(), files).with_limits(Limits {
+        page: std::time::Duration::from_millis(400),
+        ..Limits::default()
+    });
+    let card = service.offer(&theirs, "host", 1_000_000);
+    service.take_card(&theirs, &card).await.unwrap();
+    storage.ready(agent, LI).await.unwrap();
+    service.slow_down("cards", std::time::Duration::from_secs(30));
+    service.slow_down("standing", std::time::Duration::from_secs(30));
+    service.forget_calls();
+    let began = std::time::Instant::now();
+    storage.ready(agent, LI).await.unwrap();
+    let took = began.elapsed();
+    assert!(
+        took < std::time::Duration::from_millis(700),
+        "one wait of 400 ms: {took:?} {:?}",
+        service.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_start_asks_for_the_standing_although_the_cards_were_refused() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
+    let storage = world(store.clone(), service.clone(), files);
+    storage.ready(agent, LI).await.unwrap();
+    service.refuse(
+        "cards",
+        AccountError::Refused {
+            op: "cards",
+            code: "forbidden".into(),
+        },
+    );
+    service.forget_calls();
+    storage.ready(agent, LI).await.unwrap();
+    assert!(
+        service
+            .calls()
+            .iter()
+            .any(|call| matches!(call, AccountCall::Standing(_))),
+        "a no is an answer: {:?}",
+        service.calls()
+    );
 }
