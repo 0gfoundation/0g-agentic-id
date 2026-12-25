@@ -33,6 +33,24 @@ async fn authenticate(state: &AppState, update: &SignedUpdate) -> ApiResult<(Doc
             "provider update must expire within the next 300 seconds",
         ));
     }
+    let owner = check_tapp_owner_signature(
+        state,
+        &registry::signing_message(&update.document),
+        &update.signature,
+    )
+    .await?;
+    Ok((doc, owner))
+}
+
+/// The signature half of a document signed by the attestor tapp app's owner
+/// over `message`: an EOA signature recovered against the live app owner, or
+/// that owner's EIP-1271 verdict. One function for
+/// `/admin/inference/providers` and `/storage/notices`.
+pub(super) async fn check_tapp_owner_signature(
+    state: &AppState,
+    message: &str,
+    signature: &str,
+) -> ApiResult<Address> {
     let app_id = state
         .cfg
         .app_id
@@ -50,17 +68,12 @@ async fn authenticate(state: &AppState, update: &SignedUpdate) -> ApiResult<(Doc
     if owner == Address::ZERO {
         return Err(ApiError::forbidden("attestor Tapp has no owner"));
     }
-    if update.signature.len() > 16386 {
-        return Err(ApiError::bad_request("provider signature too large"));
+    if signature.len() > 16386 {
+        return Err(ApiError::bad_request("signature too large"));
     }
-    let signature = hex::decode(
-        update
-            .signature
-            .strip_prefix("0x")
-            .unwrap_or(&update.signature),
-    )
-    .map_err(|_| ApiError::unauthorized("invalid provider signature"))?;
-    let digest = eip191_digest(registry::signing_message(&update.document).as_bytes());
+    let signature = hex::decode(signature.strip_prefix("0x").unwrap_or(signature))
+        .map_err(|_| ApiError::unauthorized("invalid signature"))?;
+    let digest = eip191_digest(message.as_bytes());
     let eoa_valid = state
         .crypto
         .recover_signer(&digest, &signature)
@@ -76,7 +89,7 @@ async fn authenticate(state: &AppState, update: &SignedUpdate) -> ApiResult<(Doc
             "signature is not authorized by the current attestor Tapp owner",
         ));
     }
-    Ok((doc, owner))
+    Ok(owner)
 }
 
 /// Accepted revisions stay valid after a Tapp ownership transfer or wallet

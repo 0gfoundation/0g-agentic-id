@@ -1,9 +1,13 @@
 //! The routes of storage paid from a 0G account (`docs/storage-accounts.md`).
 //!
-//! These are the owner's: they read, open and take the card that pays for an
-//! agent's storage, with the owner-signature headers of `/settings` — the
-//! message is `AgenticID.Storage.v1:…` (`auth::storage`), so a captured
-//! request does what it did and nothing else.
+//! Three of them are the owner's: they read, open and take the card that
+//! pays for an agent's storage, with the owner-signature headers of
+//! `/settings` — the message is `AgenticID.Storage.v1:…` (`auth::storage`),
+//! so a captured request does what it did and nothing else. The fourth is the
+//! operator's: it binds the e-mail address the storage service takes no
+//! upload without, with a document signed by the tapp app's owner as
+//! `/admin/inference/providers` takes one. The address is never stored,
+//! logged or answered.
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -19,10 +23,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 /// Freshness window for the owner-signed message (seconds, ±). Matches
 /// `/settings`.
 const AUTH_WINDOW_SECS: i64 = 300;
+
+/// What the tapp app's owner signs over the notices document.
+const NOTICES_DOMAIN: &str = "AgentDNA.StorageNotices.v1";
+const NOTICES_MAX_BYTES: usize = 2 * 1024;
 
 
 /// The one answer every route gives a [`StorageError`]: its own `Display` is
@@ -232,14 +241,109 @@ pub async fn handle_accept(
 
 #[derive(Deserialize)]
 pub struct NoticesRequest {
+    /// Exact UTF-8 JSON bytes covered by the signature. Never re-serialize.
     pub document: String,
     pub signature: String,
 }
 
-/// POST /storage/notices — the operator's two steps, red until written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoticesDocument {
+    schema: u8,
+    chain_id: u64,
+    agentic_id_addr: Address,
+    tapp_registry_addr: Address,
+    attestor_app_id: String,
+    expires_at: i64,
+    address: String,
+    code: Option<String>,
+}
+
+/// What the tapp app's owner signs over the notices document: the hex sha256
+/// of its exact bytes.
+fn notices_signing_message(document: &str) -> String {
+    format!(
+        "{NOTICES_DOMAIN}:{}",
+        hex::encode(Sha256::digest(document.as_bytes()))
+    )
+}
+
+/// An address has one `@`, no space or control character, and at most 254
+/// characters; a code is 4 to 12 digits. The address itself is never in an
+/// error message.
+fn notices_parts_ok(doc: &NoticesDocument) -> bool {
+    let address = doc.address.as_str();
+    let code_ok = doc.code.as_deref().is_none_or(|code| {
+        code.len() >= 4
+            && code.len() <= 12
+            && code.bytes().all(|b| b.is_ascii_digit())
+    });
+    address.len() <= 254
+        && address.matches('@').count() == 1
+        && !address
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        && code_ok
+}
+
+/// POST /storage/notices — the operator's own two steps, once for a network:
+/// the e-mail address without which the storage service takes no upload.
+/// Without `code` it has a sign-in code mailed (202), with it the address is
+/// bound (204). The address is neither stored nor logged.
 pub async fn handle_notices(
-    State(_state): State<AppState>,
-    Json(_req): Json<NoticesRequest>,
+    State(state): State<AppState>,
+    Json(req): Json<NoticesRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
-    Err(ApiError::internal("the notices route is not written yet"))
+    if req.document.len() > NOTICES_MAX_BYTES {
+        return Err(ApiError::bad_request("the notices document is at most 2 KiB"));
+    }
+    let doc: NoticesDocument = serde_json::from_str(&req.document).map_err(|_| {
+        ApiError::bad_request("the notices document is not the schema this route takes")
+    })?;
+    if doc.chain_id != state.cfg.chain_id
+        || doc.agentic_id_addr != state.cfg.agentic_id_addr
+        || doc.tapp_registry_addr != state.cfg.tapp_registry_addr
+        || state.cfg.app_id.as_deref() != Some(doc.attestor_app_id.as_str())
+    {
+        return Err(ApiError::bad_request(
+            "notices document belongs to another chain/contract",
+        ));
+    }
+    let now = super::lifecycle_auth::delegation_now();
+    if doc.expires_at <= now || doc.expires_at > now + AUTH_WINDOW_SECS {
+        return Err(ApiError::unauthorized(
+            "notices document must expire within the next 300 seconds",
+        ));
+    }
+    if !notices_parts_ok(&doc) {
+        return Err(ApiError::bad_request(
+            "the address or the code is not formed",
+        ));
+    }
+    super::providers::check_tapp_owner_signature(
+        &state,
+        &notices_signing_message(&req.document),
+        &req.signature,
+    )
+    .await?;
+    match &doc.code {
+        None => {
+            state
+                .storage
+                .send_notices_code(&doc.address)
+                .await
+                .map_err(refused)?;
+            tracing::info!("storage notices: a sign-in code was asked for");
+            Ok((StatusCode::ACCEPTED, Json(json!({"ok": true}))))
+        }
+        Some(code) => {
+            state
+                .storage
+                .bind_notices(&doc.address, code)
+                .await
+                .map_err(refused)?;
+            tracing::info!("storage notices: the address was bound");
+            Ok((StatusCode::NO_CONTENT, Json(json!({}))))
+        }
+    }
 }
