@@ -319,6 +319,13 @@ pub(crate) fn away(error: anyhow::Error) -> anyhow::Error {
 pub trait BrokerApi: Send + Sync {
     async fn identity(&self) -> anyhow::Result<BrokerIdentity>;
 
+    /// For what only ends or reads something: the identity, or the one that
+    /// was verified last while nobody can verify the broker. That one is past
+    /// its `expires_at`. `stop`, `delete`, `get` and `ordered_for` go by it.
+    async fn known_identity(&self) -> anyhow::Result<BrokerIdentity> {
+        self.identity().await
+    }
+
     /// `POST /api/sandbox?on_behalf_of=<payer>` with `body` as it stands. A
     /// create whose answer was lost may still have placed an order.
     async fn create(
