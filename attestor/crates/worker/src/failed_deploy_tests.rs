@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex};
 
 fn cfg() -> Config {
     Config {
+        pq_keys_enabled: false,
+        pq_data_keys_enabled: false,
         chain_rpc: "http://localhost:0".into(),
         chain_id: 1,
         agentic_id_addr: Address::ZERO,

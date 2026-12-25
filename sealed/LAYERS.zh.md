@@ -291,7 +291,7 @@ salt(root) = HMAC-SHA256(数据密钥, "AgentDNA.Commitment.v1" ‖ 0x00 ‖ 角
 ### 兼容现有 0g-harness 镜像
 
 - 现有镜像照常运行：镜像名单整体搬进信任合约，它们的哈希照常有效；不报 sealed 哈希的容器，attestor 走原来的 provision 流程；它们照旧签 ServeProof v1。
-- 老流程的代码在 attestor、SDK、控制台和 `verify-agent.sh` 里各集中在一处，按数据分流：带 sealed 哈希的开机请求、带 `version` 的证明走新流程，其余走老流程。老镜像全部下线后，这几处整块删掉；合约里 v1 的入口保留。sealed 里 v1 证明和 v1 开机声明放在 `legacy_v1.go`（proxy 和 provision 两个包），其余为它们保留的分支都标了 `LEGACY(v1)`。sealed 以外，为 AgenticID 没有指向信任合约的链保留的分支标了 `LEGACY(pre-1.4.0)`；sealed 里没有这类分支，它的加载器镜像只在有信任合约的链上运行。sealed 为早先的加载器镜像写的 `layered` 标记，标了 `LEGACY(builtin-sealed)`（3.2）。
+- 老流程的代码在 attestor、SDK、控制台和 `verify-agent.sh` 里各集中在一处，按数据分流：带 sealed 哈希的开机请求、带 `version` 的证明走新流程，其余走老流程。老镜像全部下线后，这几处整块删掉；合约里 v1 的入口保留。sealed 里 v1 证明和 v1 开机声明放在 `legacy_v1.go`（proxy 和 provision 两个包），其余为它们保留的分支都标了 `LEGACY(v1)`。sealed 为早先的加载器镜像写的 `layered` 标记，标了 `LEGACY(builtin-sealed)`（3.2）。
 - 发布顺序：先合约（信任合约，以及同一批升级的 AgenticID 和注册合约），再 SDK、控制台和 `verify-agent.sh`，然后 attestor，再发布并登记 sealed 和 harness 包，最后是加载器镜像。新版 attestor 一运行就声明 `layered`，带加载器的镜像随即开始签 v2，验证方要先能验。
 - iData 两个方向都能读：新 sealed 读旧条目，没有明文承诺的在下次上传时补上；旧 sealed 解析条目描述时忽略多出来的字段，agent 退回旧镜像也能恢复。
 - SDK、attestor 控制台和 `verify-agent.sh` 按证明自己的版本选 v1 或 v2 来验，不按框架判断：迁移期间，同是 0g-harness 的 agent，两种证明都会有。
@@ -355,6 +355,18 @@ ProvisionBoot.v2:0x<seal_id>:<generation>:<sha256(ticket) 十六进制>:<boot_id
 ```
 
 即 v1 的原文后面加一段 sealed 哈希。共享样例见 `sealed/internal/inference/testdata/boot-v2.json`。sealed 哈希不在名单里时回 403：sealed 拿不到私钥，换到名单里最新登记的版本（3.1）。
+
+**混合加密的回答**（抗量子）：开机询问的回答还有 `hybrid_kem`，没有这个字段就当 `false`。为 `true` 时，带 sealed 哈希的开机请求加 `kem_public_key`，即容器为这次启动生成的一次性 ML-KEM-768 公钥（`0x` 加 1184 字节的十六进制），容器签名的原文改为
+
+```
+ProvisionBoot.v3:<v2 的各字段>:<sha256(kem_public_key) 十六进制>
+```
+
+共享样例是 v2 样例旁边的 `boot-v3.json`。回答里的每份密文都同时加密给容器公钥和这把公钥（`sealed/internal/hybridkem`），每份各有自己的用途标识；sealed 不接受只用 ECIES 加密的。attestor 打开 `ATTESTOR_PQ_KEYS_ENABLED` 时还会加 `encrypted_pq_root`：来自 KMS 第 2 版密钥的 32 字节，sealed 由它算出 agent 自己的 ML-KEM 密钥。有了这把密钥，链上的 `sealedKey` 不管是 ECIES 还是混合格式，sealed 都能解开。
+
+**混合格式的 datakey**（`ATTESTOR_PQ_DATA_KEYS_ENABLED`，要先打开上面那个开关）：mint 时把 datakey 同时封给 agentSeal 和 agent 的 ML-KEM 公钥；回答里加 `hybrid_data_keys: true`，sealed 看到后，新的 datakey 也都这样封。还在用 ECIES 格式的 agent 会换掉它们（`LEGACY(ecies-data-key)`，`internal/uploader/rekey.go`）：启动确认成功一分钟后，sealed 给每个这样的条目换一把新 datakey，重新加密并上传内容，用一笔更新全部提交。只把旧 datakey 换个格式重新封没有用，因为它已经以 ECIES 格式公开在链上；所以克隆和合并时每把 datakey 都保持原来的格式，克隆在自己首次启动时再换。钱包付不起整个过程，或者中途失败，agent 就继续用旧 datakey，照常运行；sealed 每次启动后约七小时内最多试四次，之后等下次启动。用旧 datakey 公开过的内容，将来仍可能被解开。源 agent 换过之后，克隆上次合并的那一版还是用旧 datakey 加密的：克隆在 `POST /merge/keys` 里带上那次合并的区块，attestor 读出源在那个区块的钥匙给它，前提是克隆那时已经存在并且可以合并。节点没有那个区块的状态时，这一次合并没有基准，有差异的单元由 agent 判断。源换过之后，它的克隆也要用能解开混合格式的 sealed。
+
+打开后不能退回：解不开混合格式的 sealed 再也启动不了这样的 agent。所以要等这些版本全部移出名单，并且不再提供没有加载器的镜像，才能打开。一把混合格式的 sealedKey 约 1.2 KB，而每次更新都会重写全部 sealedKey：按 6 个条目算，每次提交多约 110 万 gas，换 datakey 那一次多约 450 万。
 
 **设置文档**：owner 的设置文档加 `versions`：`{"sealed": "0x<sha256>", "harness": "0x<sha256>"}`，是 owner 选的版本，没选的层不写。attestor 照旧不解析设置文档。sealed 收到推送时和开机时按它换版本（3.1、5.3）；选的版本不在名单里就不换，记日志。
 

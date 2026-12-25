@@ -10,7 +10,7 @@ members = [
 [workspace.package]
 version = "0.7.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/0gfoundation/0g-agentic-id"
 
@@ -40,7 +40,10 @@ alloy = { version = "0.3", features = [
 ] }
 
 # Crypto
-k256 = { version = "0.13", features = ["ecdsa", "std"] }
+k256 = { version = "0.13", features = ["ecdsa", "ecdh", "std"] }
+# hybrid_kem (0gHK): the post-quantum half; same version as 0g-tapp and 0g-kms
+ml-kem = { version = "=0.3.4", features = ["getrandom", "zeroize"] }
+zeroize = "1"
 elliptic-curve = { version = "0.13", features = ["ff"] }
 generic-array = "0.14"
 typenum = "1"

@@ -10,6 +10,7 @@ use attestor_shared::{
     auth::delegation::PresentedDelegation,
     auth::status::NOT_RESUMABLE,
     credentials_repo::CredentialRepo,
+    data_key,
     oss::OssClient,
     runtime_creates::{PendingRuntimeCreate, RuntimeCreateRepo},
     sandbox::{envelope_names_sandbox, SandboxError, NOT_CURRENT_SANDBOX},
@@ -2566,7 +2567,12 @@ async fn prepare_deploy(
         let data_key = ctx.crypto.random_key_32();
         let ciphertext = ctx.crypto.aes_gcm_encrypt(&plaintext, &data_key)?;
         let root = ctx.storage.compute_root(&ciphertext).await?;
-        let sealed = ctx.crypto.ecies_encrypt(&data_key, &seal.pub_key)?;
+        let sealed = if ctx.cfg.pq_data_keys_enabled {
+            data_key::seal(ctx.crypto.as_ref(), seal_id, &seal, &data_key).await?
+        } else {
+            // LEGACY(ecies-data-key)
+            Bytes::from(ctx.crypto.ecies_encrypt(&data_key, &seal.pub_key)?)
+        };
         let size = ciphertext.len();
         let on_chain_description = serde_json::json!({
             "role":        input.role,
@@ -2587,7 +2593,7 @@ async fn prepare_deploy(
                 indexer: ctx.cfg.storage_indexer.clone(),
                 size: size as u64,
             },
-            sealed_key: Bytes::from(sealed),
+            sealed_key: sealed,
             data_hash: root,
             ciphertext: Bytes::from(ciphertext),
         });
@@ -2917,19 +2923,18 @@ async fn read_and_reseal(
     // dataHashes in `idatas` are reused verbatim — same ciphertext on chain,
     // nothing re-uploaded. Pre-mint: on failure mark mint Failed + bail.
     // The source-seal KMS derive is async, so it's folded into the same
-    // Result as the (sync) ecies loop — any failure lands in the match below.
+    // Result as the re-seal — any failure lands in the match below.
     let resealed: anyhow::Result<Vec<Bytes>> =
         match ctx.crypto.derive_agent_seal(source_seal_id).await {
-            Ok(source_kp) => (|| {
-                let mut out = Vec::with_capacity(sealed.len());
-                for sk in &sealed {
-                    let data_key = ctx.crypto.ecies_decrypt(sk, &source_kp.priv_key)?;
-                    out.push(Bytes::from(
-                        ctx.crypto.ecies_encrypt(&data_key, &new_kp.pub_key)?,
-                    ));
-                }
-                Ok(out)
-            })(),
+            Ok(source_kp) => {
+                data_key::reseal(
+                    ctx.crypto.as_ref(),
+                    (source_seal_id, &source_kp),
+                    (new_seal_id, new_kp),
+                    &sealed,
+                )
+                .await
+            }
             Err(e) => Err(e),
         };
     let sealed_keys = match resealed {
@@ -3713,6 +3718,7 @@ async fn settle_open_stages(
 
 #[cfg(test)]
 mod tests {
+    use attestor_shared::hybrid_kem;
     use super::*;
     use alloy::primitives::{Address, B256, U256};
     use attestor_shared::crypto::RealCrypto;
@@ -3769,6 +3775,8 @@ mod tests {
             console_enabled: true,
             console_origins: vec![],
             secret_env_enabled: false,
+            pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
 
             cli_latest: String::new(),
             cli_notes: String::new(),
@@ -5212,6 +5220,56 @@ mod tests {
             1,
             "the container is created"
         );
+    }
+
+    /// ATTESTOR_PQ_DATA_KEYS_ENABLED: a mint seals its data keys hybrid, and the
+    /// agent's own keys open them and the data.
+    #[tokio::test]
+    async fn deploy_seals_data_keys_hybrid_when_on() {
+        for on in [false, true] {
+            let mut t = make_test_ctx();
+            t.ctx.cfg.pq_data_keys_enabled = on;
+            let seal = dummy_seal();
+            seed_deployment(
+                &t.deployments,
+                seal,
+                Vec::new(),
+                StageStatus::NotStarted,
+                StageStatus::NotStarted,
+                None,
+                None,
+            );
+            handle_deploy(
+                &t.ctx,
+                seal,
+                Address::from([0x66; 20]),
+                default_test_i_data(),
+                "Sage".to_string(),
+                "DeFi helper".to_string(),
+                None,
+                None,
+                false,
+            )
+            .await
+            .expect("deploy");
+            let (_, _, keys) = t.chain.last_register.lock().unwrap().clone().unwrap();
+            assert!(!keys.is_empty());
+            let kp = t.ctx.crypto.derive_agent_seal(seal).await.unwrap();
+            let kem = hybrid_kem::agent_kem_key(&t.ctx.crypto.derive_pq_root(seal).await.unwrap());
+            for key in keys {
+                assert_eq!(hybrid_kem::is_hybrid(&key), on);
+                if on {
+                    let data_key = hybrid_kem::open(
+                        &kp.priv_key,
+                        &kem,
+                        hybrid_kem::CONTEXT_DATA_KEY,
+                        &key,
+                    )
+                    .unwrap();
+                    assert_eq!(data_key.len(), 32);
+                }
+            }
+        }
     }
 
     // ── handle_clone ──────────────────────────────────────────────────

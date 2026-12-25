@@ -44,6 +44,12 @@ async fn main() -> anyhow::Result<()> {
     // goes over local gRPC to tapp-server's GetSecretResource.
     let kms = build_kms_client(&cfg).await?;
     attestor_shared::kms::verify_material_honored(kms.as_ref()).await?;
+    attestor_shared::kms::verify_pq_switches(
+        kms.as_ref(),
+        cfg.pq_keys_enabled,
+        cfg.pq_data_keys_enabled,
+    )
+    .await?;
 
     let crypto = Arc::new(RealCrypto::new(
         kms.clone(),

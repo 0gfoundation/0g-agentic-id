@@ -25,7 +25,9 @@ type Attestor interface {
 	CloneGate(ctx context.Context) (common.Address, error)
 	// MergeKeys is POST /merge/keys: the source's current iData entries
 	// with their data keys sealed to this clone's agentSeal.
-	MergeKeys(ctx context.Context) (*KeysAnswer, error)
+	// LEGACY(ecies-data-key): block is 0 for the current ones, or the block
+	// to read them at (an attestor from before it answers the current ones).
+	MergeKeys(ctx context.Context, block uint64) (*KeysAnswer, error)
 }
 
 // KeysAnswer is the attestor's POST /merge/keys answer.
@@ -80,7 +82,7 @@ func mergeKeysMessage(sealID string, ts int64) string {
 }
 
 // MergeKeys calls POST /merge/keys.
-func (a HTTPAttestor) MergeKeys(ctx context.Context) (*KeysAnswer, error) {
+func (a HTTPAttestor) MergeKeys(ctx context.Context, block uint64) (*KeysAnswer, error) {
 	now := time.Now
 	if a.Now != nil {
 		now = a.Now
@@ -90,11 +92,15 @@ func (a HTTPAttestor) MergeKeys(ctx context.Context) (*KeysAnswer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("merge keys: %w", err)
 	}
-	body, _ := json.Marshal(map[string]any{
+	req := map[string]any{
 		"seal_id":              "0x" + strings.ToLower(strings.TrimPrefix(a.SealID, "0x")),
 		"timestamp":            ts,
 		"agent_seal_signature": sig,
-	})
+	}
+	if block > 0 {
+		req["block"] = block
+	}
+	body, _ := json.Marshal(req)
 	raw, err := a.call(ctx, http.MethodPost, "/merge/keys", body)
 	if err != nil {
 		return nil, err

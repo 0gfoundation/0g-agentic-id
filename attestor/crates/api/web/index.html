@@ -4863,26 +4863,11 @@ function serveProofSignedDigest(chainId, identityRegistry, validator, envelope) 
 // now (sealed/LAYERS.md §7) — the SDK's verifyProof `layersListed`: one row
 // per layer, the image (framework_hash), the sealed program and the official
 // harness, passed when its kind's list holds it. Throws when the lists
-// cannot be read, and says so when the chain has no trust registry.
+// cannot be read.
 // Pinned by sdk/typescript/test/serveproof-copies.test.mjs.
 async function servedVersionsListed(provider, agenticID, envelope) {
   const agentic = new ethers.Contract(agenticID, ['function trustRegistry() view returns (address)'], provider);
-  let registry;
-  try {
-    registry = await agentic.trustRegistry();
-  } catch (e) {
-    // ethers reports every failed eth_call as CALL_EXCEPTION. A revert
-    // carries revert data (0G sends "0x"), or the node's own error says so
-    // (code 3, "execution reverted"); anything else is a read that failed.
-    const rpc = e?.info?.error;
-    const reverted = (e?.code === 'CALL_EXCEPTION' && typeof e.data === 'string')
-      || (rpc && (rpc.code === 3 || /execution reverted/i.test(String(rpc.message))));
-    // LEGACY(pre-1.4.0): an AgenticID before 1.4.0 has no trustRegistry().
-    if (reverted) {
-      throw new Error('this chain has no trust registry (AgenticID before 1.4.0): the versions a v2 proof names cannot be checked');
-    }
-    throw e;
-  }
+  const registry = await agentic.trustRegistry();
   const lists = new ethers.Contract(registry, ['function isListed(bytes32 kind, bytes32 hash) view returns (bool)'], provider);
   const named = [['image', envelope.framework_hash], ['sealed', envelope.sealed_hash], ['harness', envelope.harness_hash]];
   const listed = await Promise.all(named.map(([kind, hash]) => lists.isListed(ethers.id(kind), hash)));

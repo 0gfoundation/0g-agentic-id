@@ -20,6 +20,13 @@
 // sealed_hash, signed into the claim (ProvisionBoot.v2); from an attestor
 // without the declaration it claims nothing (Result.LayeredRequired). Images
 // without the loader send the v1 claim, which has no such field.
+//
+// "hybrid_kem": true declares that the attestor answers in hybrid encryption
+// (internal/hybridkem). A layered claim then carries a one-time ML-KEM key,
+// made for this boot and signed into the claim (ProvisionBoot.v3), and every
+// ciphertext of the answer must be sealed to that key and the container key
+// together: an ECIES one is refused. Such an answer may also bring the agent's
+// post-quantum root (Result.AgentKEM).
 package provision
 
 import (
@@ -40,6 +47,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/attestorhttp"
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/logger"
 )
 
@@ -103,6 +111,14 @@ type Result struct {
 	// credentials.Document plus the owner epoch the attestor vouches for),
 	// or nil when there is none.
 	Credentials []byte
+	// AgentKEM is the agent's ML-KEM key, derived from the post-quantum root
+	// the attestor handed over; it opens hybrid data keys together with
+	// AgentSealPriv. Nil from an attestor that hands out no root.
+	AgentKEM *hybridkem.Key
+	// HybridDataKeys: seal data keys on chain to agentSeal and AgentKEM
+	// together, and move the agent off ECIES ones (uploader.Rekey). Only with
+	// AgentKEM.
+	HybridDataKeys bool
 	// Layered is true when this boot ran the layered flow: the attestor
 	// declared it and took the reported sealed hash. Set when provisioning
 	// failed too, when the attestor declared the flow to a sealed the loader
@@ -129,6 +145,7 @@ type authorization struct {
 	Generation          int64 `json:"generation"`
 	CertificateRequired bool  `json:"certificate_required"`
 	Layered             bool  `json:"layered"`
+	HybridKEM           bool  `json:"hybrid_kem"`
 }
 
 // provisionRequest is the POST /provision body.
@@ -140,6 +157,7 @@ type provisionRequest struct {
 	BootID             string          `json:"boot_id"`
 	BootStartedAt      int64           `json:"boot_started_at"`
 	SealedHash         string          `json:"sealed_hash,omitempty"`
+	KEMPublicKey       string          `json:"kem_public_key,omitempty"`
 	ContainerSignature string          `json:"container_signature"`
 }
 
@@ -149,6 +167,8 @@ type provisionResponse struct {
 	EncryptedStatusBinding string          `json:"encrypted_status_binding"`
 	EncryptedCredentials   string          `json:"encrypted_credentials,omitempty"`
 	OwnerSince             json.RawMessage `json:"owner_since,omitempty"`
+	EncryptedPQRoot        string          `json:"encrypted_pq_root,omitempty"`
+	HybridDataKeys         bool            `json:"hybrid_data_keys,omitempty"`
 }
 
 // action is what the retry loop does after an attestor answer.
@@ -185,6 +205,8 @@ type claim struct {
 	ctx        context.Context
 	bootID     [32]byte
 	ticketHash [32]byte
+	// kem is this boot's one-time key for hybrid answers.
+	kem *hybridkem.Key
 	// startedAt is the boot_started_at of the last signed POST.
 	startedAt int64
 	// declared is whether the last authorization declared the layered flow
@@ -236,6 +258,10 @@ func FromAttestor(boot Boot) Result {
 	c := &claim{boot: boot, key: key, client: client, ctx: ctx, ticketHash: sha256.Sum256([]byte(boot.Ticket))}
 	if _, err := rand.Read(c.bootID[:]); err != nil {
 		logger.Logf("FAIL provision: boot id: %v", err)
+		return Result{}
+	}
+	if c.kem, err = hybridkem.Generate(); err != nil {
+		logger.Logf("FAIL provision: one-time ML-KEM key: %v", err)
 		return Result{}
 	}
 	return c.run()
@@ -366,7 +392,7 @@ func (c *claim) provision(auth authorization) (Result, action) {
 	outcome := classify(status)
 	switch outcome {
 	case proceed:
-		result, outcome := c.open(body)
+		result, outcome := c.open(body, c.hybrid(auth))
 		if outcome == proceed && c.layered(auth) {
 			result.Layered = true
 		}
@@ -387,10 +413,17 @@ func (c *claim) layered(auth authorization) bool {
 	return auth.Layered && c.boot.SealedHash != ""
 }
 
+// hybrid reports whether a claim under auth asks for a hybrid answer.
+func (c *claim) hybrid(auth authorization) bool {
+	return auth.HybridKEM && c.layered(auth)
+}
+
 // request builds the POST body for auth, signed at c.startedAt.
 func (c *claim) request(auth authorization) (provisionRequest, error) {
 	var message string
-	if c.layered(auth) {
+	if c.hybrid(auth) {
+		message = bootMessageV3(c.boot.Certificate.SealID, auth.Generation, c.ticketHash, c.bootID[:], c.startedAt, c.boot.SealedHash, c.kem.Public())
+	} else if c.layered(auth) {
 		message = bootMessageV2(c.boot.Certificate.SealID, auth.Generation, c.ticketHash, c.bootID[:], c.startedAt, c.boot.SealedHash)
 	} else {
 		// LEGACY(v1)
@@ -411,6 +444,9 @@ func (c *claim) request(auth authorization) (provisionRequest, error) {
 	}
 	if c.layered(auth) {
 		request.SealedHash = "0x" + c.boot.SealedHash
+	}
+	if c.hybrid(auth) {
+		request.KEMPublicKey = "0x" + hex.EncodeToString(c.kem.Public())
 	}
 	if auth.CertificateRequired {
 		request.Certificate = c.boot.CertificateJSON
@@ -436,15 +472,26 @@ func (c *claim) do(req *http.Request) (int, []byte, error) {
 }
 
 // open decrypts a 200 answer. Any failure here ends provisioning: a
-// response this container cannot open will not change on a retry.
-func (c *claim) open(body []byte) (Result, action) {
+// response this container cannot open will not change on a retry. hybrid is
+// what the claim asked for: then nothing but hybrid ciphertexts is taken.
+func (c *claim) open(body []byte, hybrid bool) (Result, action) {
 	var out provisionResponse
 	if err := json.Unmarshal(body, &out); err != nil {
 		logger.Logf("FAIL provision: decode response: %v", err)
 		return Result{}, stop
 	}
 	priv := eciesgo.NewPrivateKeyFromBytes(c.boot.SealKey)
-	agentKey, err := decrypt(priv, out.EncryptedAgentSealPriv)
+	decrypt := func(ciphertext, context string) ([]byte, error) {
+		raw, err := hex.DecodeString(strings.TrimPrefix(ciphertext, "0x"))
+		if err != nil || len(raw) == 0 {
+			return nil, fmt.Errorf("not hex ciphertext")
+		}
+		if hybrid {
+			return hybridkem.Open(c.boot.SealKey, c.kem, context, raw)
+		}
+		return eciesgo.Decrypt(priv, raw)
+	}
+	agentKey, err := decrypt(out.EncryptedAgentSealPriv, hybridkem.ContextProvisionAgentSeal)
 	if err != nil || len(agentKey) == 0 {
 		logger.Logf("FAIL provision: encrypted_agent_seal_priv missing or does not decrypt")
 		return Result{}, stop
@@ -452,7 +499,7 @@ func (c *claim) open(body []byte) (Result, action) {
 	var binding struct {
 		Token string `json:"token"`
 	}
-	opened, err := decrypt(priv, out.EncryptedStatusBinding)
+	opened, err := decrypt(out.EncryptedStatusBinding, hybridkem.ContextProvisionStatus)
 	if err == nil {
 		err = json.Unmarshal(opened, &binding)
 	}
@@ -461,9 +508,25 @@ func (c *claim) open(body []byte) (Result, action) {
 		return Result{}, stop
 	}
 
+	// The root only ever comes hybrid. One that does not open ends the boot:
+	// the agent's data keys may be sealed to it.
+	var agentKEM *hybridkem.Key
+	if hybrid && out.EncryptedPQRoot != "" {
+		root, err := decrypt(out.EncryptedPQRoot, hybridkem.ContextProvisionPQRoot)
+		if err == nil {
+			agentKEM, err = hybridkem.AgentKey(root)
+			clear(root)
+		}
+		if err != nil {
+			logger.Logf("FAIL provision: encrypted_pq_root: %v", err)
+			return Result{}, stop
+		}
+		logger.Logf("OK   provisioned the agent's post-quantum root")
+	}
+
 	var settingsBlob []byte
 	if out.EncryptedSettings != "" {
-		if pt, err := decrypt(priv, out.EncryptedSettings); err != nil {
+		if pt, err := decrypt(out.EncryptedSettings, hybridkem.ContextProvisionSettings); err != nil {
 			logger.Logf("warn: provision: settings do not decrypt (booting without owner settings)")
 		} else {
 			settingsBlob = pt
@@ -472,7 +535,7 @@ func (c *claim) open(body []byte) (Result, action) {
 	}
 	var credentialsBlob []byte
 	if out.EncryptedCredentials != "" {
-		if pt, err := decrypt(priv, out.EncryptedCredentials); err != nil {
+		if pt, err := decrypt(out.EncryptedCredentials, hybridkem.ContextProvisionCredentials); err != nil {
 			logger.Logf("warn: provision: credentials do not decrypt (booting without owner credentials)")
 		} else {
 			credentialsBlob = pt
@@ -492,7 +555,8 @@ func (c *claim) open(body []byte) (Result, action) {
 	}
 	return Result{AgentSealPriv: agentKey, Settings: settingsBlob, StatusToken: binding.Token,
 		BootID: "0x" + hex.EncodeToString(c.bootID[:]), Credentials: credentialsBlob,
-		OwnerSince: ownerSince, OwnerSinceKnown: ownerSinceKnown}, proceed
+		OwnerSince: ownerSince, OwnerSinceKnown: ownerSinceKnown, AgentKEM: agentKEM,
+		HybridDataKeys: agentKEM != nil && out.HybridDataKeys}, proceed
 }
 
 func ownerSinceOf(raw json.RawMessage) (int64, bool) {
@@ -512,15 +576,6 @@ func unknownOwnerSince(shape string) {
 	logger.Once("provision:owner_since", "warn: provision: owner_since is %s, not a unix time; delegation records are refused until a provision brings one", shape)
 }
 
-// decrypt opens a "0x"-prefixed hex ECIES ciphertext.
-func decrypt(priv *eciesgo.PrivateKey, ciphertext string) ([]byte, error) {
-	raw, err := hex.DecodeString(strings.TrimPrefix(ciphertext, "0x"))
-	if err != nil || len(raw) == 0 {
-		return nil, fmt.Errorf("not hex ciphertext")
-	}
-	return eciesgo.Decrypt(priv, raw)
-}
-
 // lowerHex reports whether value is exactly size bytes as lowercase hex.
 func lowerHex(value string, size int) bool {
 	decoded, err := hex.DecodeString(value)
@@ -532,4 +587,10 @@ func lowerHex(value string, size int) bool {
 // (64 lowercase hex, no 0x).
 func bootMessageV2(seal string, generation int64, ticketHash [32]byte, bootID []byte, startedAt int64, sealedHash string) string {
 	return fmt.Sprintf("ProvisionBoot.v2:0x%s:%d:%x:%x:%d:%s", seal, generation, ticketHash, bootID, startedAt, sealedHash)
+}
+
+// bootMessageV3 is the hybrid claim: ProvisionBoot.v2's fields, then the
+// sha256 of the one-time ML-KEM public key.
+func bootMessageV3(seal string, generation int64, ticketHash [32]byte, bootID []byte, startedAt int64, sealedHash string, kemPublicKey []byte) string {
+	return fmt.Sprintf("ProvisionBoot.v3:0x%s:%d:%x:%x:%d:%s:%x", seal, generation, ticketHash, bootID, startedAt, sealedHash, sha256.Sum256(kemPublicKey))
 }

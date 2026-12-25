@@ -23,6 +23,7 @@ import (
 	"seal-verify/internal/chain"
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/manifest"
 	"seal-verify/internal/uploader"
 )
@@ -79,6 +80,11 @@ type world struct {
 	head, mint     uint64
 	historyErr     error
 	keysCalls      int
+	// past: the source as the attestor finds it at the record's block
+	// (LEGACY(ecies-data-key)); nil: it cannot read that block.
+	past *pastSource
+	// kem: the clone's ML-KEM key; with it the attestor's keys are hybrid.
+	kem *hybridkem.Key
 	// allRoleKeys: the attestor hands out every role's key, as one from
 	// before it handed out the tracked roles' only.
 	allRoleKeys bool
@@ -246,6 +252,7 @@ func (w *world) deps() Deps {
 		},
 		CloneID:         big.NewInt(cloneID),
 		SealPriv:        crypto.FromECDSA(w.clonePriv),
+		AgentKEM:        w.kem,
 		FallbackIndexer: testIdx,
 		Committed:       w.files,
 		Files:           w.files,
@@ -413,10 +420,13 @@ func (a fakeAttestor) CloneGate(context.Context) (common.Address, error) { retur
 
 // MergeKeys re-seals the source's keys to the clone, as the attestor does:
 // the tracked roles' only (every role's with allRoleKeys).
-func (a fakeAttestor) MergeKeys(context.Context) (*KeysAnswer, error) {
+func (a fakeAttestor) MergeKeys(_ context.Context, block uint64) (*KeysAnswer, error) {
 	w := a.w
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if block != 0 {
+		return w.past.answer(w, block)
+	}
 	w.keysCalls++
 	ans := &KeysAnswer{Source: big.NewInt(sourceID)}
 	for _, e := range w.source.entries {
@@ -424,7 +434,7 @@ func (a fakeAttestor) MergeKeys(context.Context) (*KeysAnswer, error) {
 		if !isTracked(role) && !w.allRoleKeys {
 			continue
 		}
-		sk, err := dataplane.SealDataKey(w.key(role), w.clonePub)
+		sk, err := w.toClone(w.key(role))
 		if err != nil {
 			return nil, err
 		}

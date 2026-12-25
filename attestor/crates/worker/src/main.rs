@@ -88,6 +88,12 @@ async fn main() -> anyhow::Result<()> {
     // KMS for per-seal agentSeal derivation (same source as api).
     let kms = build_kms_client(&cfg).await?;
     attestor_shared::kms::verify_material_honored(kms.as_ref()).await?;
+    attestor_shared::kms::verify_pq_switches(
+        kms.as_ref(),
+        cfg.pq_keys_enabled,
+        cfg.pq_data_keys_enabled,
+    )
+    .await?;
 
     let crypto = Arc::new(RealCrypto::new(
         kms.clone(),
@@ -527,6 +533,8 @@ mod tests {
             console_enabled: true,
             console_origins: vec![],
             secret_env_enabled: false,
+            pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
             cli_latest: String::new(),
             cli_notes: String::new(),
             releases_file: String::new(),

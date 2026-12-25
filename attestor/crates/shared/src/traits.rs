@@ -95,13 +95,10 @@ pub trait ChainClient: Send + Sync {
     async fn is_valid_framework_hash(&self, hash: ImageHash) -> anyhow::Result<bool>;
     async fn is_trusted_attestor(&self, addr: Address) -> anyhow::Result<bool>;
 
-    /// AgenticID `trustRegistry()` (1.4.0+): the contract holding the
-    /// deployer's trust lists (sealed/LAYERS.md §10). LEGACY(pre-1.4.0): None
-    /// when the chain has none — an AgenticID before 1.4.0 has no such
-    /// function and reverts. Only a revert means that; a read that fails for
-    /// any other reason is an error.
-    async fn trust_registry(&self) -> anyhow::Result<Option<Address>> {
-        Ok(None)
+    /// AgenticID `trustRegistry()`: the contract holding the deployer's trust
+    /// lists (sealed/LAYERS.md §10).
+    async fn trust_registry(&self) -> anyhow::Result<Address> {
+        anyhow::bail!("trust registry reads not implemented")
     }
 
     /// TrustRegistry `isListed(kind, hash)`; `kind` is `crate::chain::trust_kind`.
@@ -216,6 +213,24 @@ pub trait ChainClient: Send + Sync {
         anyhow::bail!("merge_allowed: not supported by this chain client")
     }
 
+    /// LEGACY(ecies-data-key): `merge_allowed` as of `block`.
+    async fn merge_allowed_at(
+        &self,
+        _clone_agent_id: AgentId,
+        _block: u64,
+    ) -> anyhow::Result<(AgentId, bool)> {
+        anyhow::bail!("merge_allowed_at: not supported by this chain client")
+    }
+
+    /// LEGACY(ecies-data-key): `intelligent_datas_of` and `sealed_keys_of` as of `block`.
+    async fn idata_and_keys_at(
+        &self,
+        _agent_id: AgentId,
+        _block: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, Vec<Bytes>)> {
+        anyhow::bail!("idata_and_keys_at: not supported by this chain client")
+    }
+
     /// CloneGate `recordCloneSource` — the trusted attestor records the
     /// source of a clone minted before CloneGate 1.2.0 (lineage backfill).
     async fn record_clone_source(
@@ -253,6 +268,11 @@ pub trait CryptoModule: Send + Sync {
     /// seal — the attestor holds no fleet-wide master. Same seal on the same
     /// chain/contract is deterministic (safe to call again on retry/recreate).
     async fn derive_agent_seal(&self, seal_id: SealId) -> anyhow::Result<AgentSealKeyPair>;
+
+    /// The agent's post-quantum root: a version-2 KMS key, from which its
+    /// ML-KEM key is derived (`hybrid_kem::agent_kem_key`). Deterministic per
+    /// seal, like agentSeal; fails where the KMS serves no version-2 keys.
+    async fn derive_pq_root(&self, seal_id: SealId) -> anyhow::Result<[u8; 32]>;
 
     fn aes_gcm_encrypt(&self, plaintext: &[u8], key: &[u8; 32]) -> anyhow::Result<Vec<u8>>;
     fn aes_gcm_decrypt(&self, ciphertext: &[u8], key: &[u8; 32]) -> anyhow::Result<Vec<u8>>;
