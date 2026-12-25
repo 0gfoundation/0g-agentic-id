@@ -4420,8 +4420,9 @@ const L1_HELP_FULL = `manager commands
   withdraw [og]           get prepaid funds back: shows balance + pending,
                           offers to claim matured refunds, then asks how
                           much (more) to withdraw (time-locked)
-  ack                     acknowledge the TEE trust root (deploy/start/reset
-                          do this implicitly; re-run after an attestor upgrade)
+  ack                     acknowledge the sandbox provider's version (only
+                          needed to pay from a deposit; deploy/start/reset
+                          do it when it is needed)
   status <id>             one agent's full picture: phase, agentId, sealId,
                           agentSeal, failure reason
   doctor                  check every deploy prerequisite, each failing one
@@ -4575,6 +4576,10 @@ export function walletCardView(o: { host: string; wallet: string | null; ack: st
   let tone: InkCard['tone'] = 'ok';
   if (!o.host || !o.wallet) { status = 'login'; tone = 'warn'; }
   else if (o.ack === 'ok') status = 'ack ok';
+  else if (o.ack === 'ready') status = 'ready';
+  else if (o.ack === 'sandbox provider not acknowledged — ack') {
+    if (!(o.broker && (d.depositRunning ?? 0) === 0)) { status = 'sandbox provider not acknowledged — ack'; tone = 'warn'; }
+  }
   else if (/MISSING/.test(o.ack)) { status = 'trust root not acknowledged — ack'; tone = 'warn'; }
   else if (o.ack) { status = `ack ${o.ack}`; tone = 'idle'; }
   const money: string[] = [];
@@ -4687,10 +4692,17 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
     // the chain read failed, or no answer within the banner's 4 s.
     const readAck = key && ctx.env.attestorUrl
       ? withWallet(ctx).then(
-          (ag) => ag.ackStatus().then(
-            ({ allAcked }) => (allAcked ? 'ok' : 'MISSING — run `ack`'),
-            () => '(could not read it from the chain)',
-          ),
+          async (ag) => {
+            const depositIds = await ag.depositAckAppIds().catch(() => null);
+            let allAcked: boolean;
+            try {
+              ({ allAcked } = await ag.ackStatus());
+            } catch {
+              return '(could not read it from the chain)';
+            }
+            if (depositIds !== null) return allAcked ? 'ready' : 'sandbox provider not acknowledged — ack';
+            return allAcked ? 'ok' : 'MISSING — run `ack`';
+          },
           (e: unknown) => ((e as CliError).code === 'WALLET_REQUIRED' ? '(needs a valid owner key — `login`)' : '(the attestor did not answer)'),
         )
       : Promise.resolve('');
@@ -5109,14 +5121,22 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         if (key && ctx.env.attestorUrl) {
           const ag2 = await withWallet(ctx);
           const brokered = await ag2.attestorConfig().then((c) => !!c.sandbox_broker).catch(() => false);
+          const depositIds = await ag2.depositAckAppIds().catch(() => null);
           const [ackRes, dRes, eff, accAckRes, grantRes] = await Promise.all([
             ag2.ackStatus().then((r) => ({ ok: true as const, r })).catch((e: Error) => ({ ok: false as const, e })),
             ag2.getBalanceDetail().then((r) => ({ ok: true as const, r })).catch((e: Error) => ({ ok: false as const, e })),
             ag2.getEffectiveBalance().catch(() => null),
-            brokered ? ag2.ackStatus(undefined, { payFrom: '0g-account' }).then((r) => ({ ok: true as const, r })).catch((e: Error) => ({ ok: false as const, e })) : Promise.resolve(null),
+            brokered && depositIds === null ? ag2.ackStatus(undefined, { payFrom: '0g-account' }).then((r) => ({ ok: true as const, r })).catch((e: Error) => ({ ok: false as const, e })) : Promise.resolve(null),
             brokered ? ag2.sandboxGrant.status(undefined, { payFrom: '0g-account' }).then((r) => ({ ok: true as const, r })).catch((e: Error) => ({ ok: false as const, e })) : Promise.resolve(null),
           ]);
-          if (!brokered) {
+          if (depositIds !== null) {
+            if (ackRes.ok) {
+              const { allAcked, missing } = ackRes.r;
+              if (!allAcked) out(`deposit way  the sandbox provider's version is not acknowledged (${missing.join(', ')}) — run \`ack\`\n`);
+            } else {
+              out(`deposit way  (could not be read: ${cleanCell(explainError(ackRes.e).message)})\n`);
+            }
+          } else if (!brokered) {
             if (ackRes.ok) {
               const { allAcked, missing } = ackRes.r;
               out(`trust root  ${allAcked ? 'acknowledged' : `missing ${missing.join(', ')} — run \`ack\``}\n`);
@@ -5159,12 +5179,18 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       }
 
       if (cmd === 'ack') {
-        // Manual trust-root acknowledgment. deploy/start/reset all run this
-        // implicitly, but the attestor's ackVersion can bump under you (e.g.
-        // a redeploy) — this is the explicit re-ack.
+        // The deposit payer's one-time signature on the sandbox provider's
+        // current version. deploy/start/reset run this when they need it,
+        // but the provider can publish a new version under you — this is
+        // the explicit re-ack.
         const ag = await withWallet(ctx);
+        const [depositIds, cfg] = await Promise.all([
+          ag.depositAckAppIds().catch(() => null),
+          ag.attestorConfig().catch(() => null),
+        ]);
         const { allAcked, missing } = await ag.ackStatus();
-        if (allAcked) { say('trust root already acknowledged — nothing to do\n'); continue; }
+        if (allAcked) { say(depositIds !== null ? 'nothing to acknowledge\n' : 'trust root already acknowledged — nothing to do\n'); continue; }
+        if (depositIds !== null && cfg?.sandbox_broker) say('only who pays from a deposit needs this\n');
         say(`acknowledging: ${missing.join(', ')}\n`);
         const tx = await ag.ack();
         if (tx) { say(`acknowledging the trust root (tx ${tx}, waiting…)\n`); await ag.waitForTransaction(tx); }
@@ -6453,7 +6479,13 @@ async function ensureOwnerReady(ag: AgenticID, ask: (q: string) => Promise<strin
   // overlap them; the balance gate below still waits for both.
   const effPromise = ag.getEffectiveBalance().catch(() => null);
   const ackTx = await ag.ack();
-  if (ackTx) { say(`acknowledging the trust root (tx ${ackTx}, waiting…)\n`); await ag.agent.waitForTransaction(ackTx); }
+  if (ackTx) {
+    const depositIds = await ag.depositAckAppIds().catch(() => null);
+    say(depositIds !== null
+      ? `acknowledging the sandbox provider's version (tx ${ackTx}, waiting…)\n`
+      : `acknowledging the trust root (tx ${ackTx}, waiting…)\n`);
+    await ag.agent.waitForTransaction(ackTx);
+  }
   // Gate on the provider's EFFECTIVE balance (on-chain minus outstanding
   // off-chain debt) when reachable — that's what its create gate enforces;
   // the raw chain read is the fallback.

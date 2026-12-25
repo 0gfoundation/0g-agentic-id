@@ -74,8 +74,9 @@ INTERACTIVE SHELL (default — no command)
     balance              prepaid balance + burn rate
     deposit [og]         fund the prepaid balance
     withdraw [og]        refund prepaid funds (time-locked; bare claims)
-    ack                  acknowledge the TEE trust root (implicit in
-                         deploy/start/reset)
+    ack                  acknowledge the sandbox provider's version
+                         (only needed to pay from a deposit;
+                         deploy/start/reset do it when it is needed)
     login [provider]     guided setup: attestor URL, owner key, each
                          provider's model key (Enter keeps the current
                          value; keys echo *)

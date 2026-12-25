@@ -99,7 +99,7 @@ function attestor({ field, broker = false, depositAcked = true, grant = null, ro
             return { jsonrpc: '2.0', id: r.id, result: SEAL };
           }
           if (r.method === 'eth_call' && (r.params?.[0]?.data ?? '').slice(0, 10) === toFunctionSelector('getBalance(address,address)')) {
-            return { jsonrpc: '2.0', id: r.id, result: `0x${'8ac7230489e7ffff'.slice(2).padStart(64, '0')}${'0'.repeat(128)}` };
+            return { jsonrpc: '2.0', id: r.id, result: `0x${'8ac7230489e7ffff'.padStart(64, '0')}${'0'.repeat(128)}` };
           }
           return { jsonrpc: '2.0', id: r.id, result: `0x${'0'.repeat(320)}` };
         };
@@ -251,7 +251,7 @@ test('a deposit-way start with the field says what it is acknowledging', async (
   try {
     const r = await run(att, [], 'start 42\nquit\n');
     assert.match(r.stdout, /acknowledging the sandbox provider's version \(tx 0x[0-9a-f]+, waiting…\)/);
-    assert.equal(att.ackReads(), 1);
+    assert.equal(att.ackReads(), 2, 'one read at the banner, one before the start — nothing else');
   } finally { att.close(); }
 });
 
@@ -267,7 +267,7 @@ test('an account-way start with the field reads no acknowledgement and prints no
   const att = await attestor({ field: FIELD, broker: true, grant: { actions: ['create', 'start', 'stop', 'delete'], valid_until: UNTIL }, rows: [row('stopped', 'account')] });
   try {
     const r = await run(att, [], 'start 42\nquit\n');
-    assert.equal(att.ackReads(), 0, 'the account way reads no acknowledgement');
+    assert.equal(att.ackReads(), 1, 'only the banner read the deposit app — the account way itself read none');
     assert.doesNotMatch(r.stdout, /acknowledging the/);
   } finally { att.close(); }
 });
@@ -276,7 +276,7 @@ test('an account-way start without the field still reads the account roots', asy
   const att = await attestor({ broker: true, grant: { actions: ['create', 'start', 'stop', 'delete'], valid_until: UNTIL }, rows: [row('stopped', 'account')] });
   try {
     const r = await run(att, [], 'start 42\nquit\n');
-    assert.equal(att.ackReads(), 2, 'attestor and kms, as today');
+    assert.equal(att.ackReads(), 5, 'the banner\'s three and the account\'s two, as today');
   } finally { att.close(); }
 });
 
@@ -291,7 +291,7 @@ test('trust_roots_not_acked reads as the sandbox provider, whatever attestor sen
 test("help says what ack is for now", () => {
   const e = managerHelpFor('ack', 200);
   assert.ok(e, 'ack has an entry');
-  assert.match(e, /acknowledge the sandbox provider's version \(only needed to pay from a deposit; deploy\/start\/reset do it when it is needed\)/);
+  assert.match(e.replace(/\s+/g, ' '), /acknowledge the sandbox provider's version \(only needed to pay from a deposit; deploy\/start\/reset do it when it is needed\)/);
 });
 
 test('the one-shot help says what ack is for now', async () => {
@@ -303,5 +303,5 @@ test('the one-shot help says what ack is for now', async () => {
     child.on('error', reject);
     child.on('close', () => resolve({ stdout }));
   });
-  assert.match(r.stdout, /acknowledge the sandbox provider's version \(only needed to pay from a deposit; deploy\/start\/reset do it when it is needed\)/);
+  assert.match(r.stdout.replace(/\s+/g, ' '), /acknowledge the sandbox provider's version \(only needed to pay from a deposit; deploy\/start\/reset do it when it is needed\)/);
 });

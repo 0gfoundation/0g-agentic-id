@@ -184,20 +184,12 @@ export async function run(ctx: CommandContext): Promise<void> {
       }
       if (grantStatus) {
         if (grantCoversAction(grantStatus, 'create', nowSec)) {
-          try {
-            if ((await ag.ackStatus(owner, { payFrom: '0g-account' })).allAcked) {
-              accountOk = true;
-              const g = grantStatus.grant!;
-              checks.push({
-                name: '0gAccount', status: 'pass',
-                detail: `grant covers ${g.actions?.join(', ')} until ${new Date((g.valid_until ?? 0) * 1000).toLocaleString()}; account roots acknowledged (the money on the 0G account is not looked at here)`,
-              });
-            } else {
-              why = 'the roots the 0G account needs are not acknowledged: run `ack`';
-            }
-          } catch (e) {
-            why = `the roots the 0G account needs could not be read: ${explainError(e).message}`;
-          }
+          accountOk = true;
+          const g = grantStatus.grant!;
+          checks.push({
+            name: '0gAccount', status: 'pass',
+            detail: `grant covers ${g.actions?.join(', ')} until ${new Date((g.valid_until ?? 0) * 1000).toLocaleString()} (the money on the 0G account is not looked at here)`,
+          });
         } else {
           why = "this wallet lets AgentDNA pay nothing from its 0G account right now: `account allow <days>` allows it (1 to 366 days)";
         }
@@ -211,10 +203,20 @@ export async function run(ctx: CommandContext): Promise<void> {
     if (isZeroAddr(cfg.tapp_registry_addr)) skip('ack', 'TappRegistry not deployed in this environment');
     else if (!ag) checks.push({ name: 'ack', status: 'fail', code: 'PREFLIGHT_ACK', detail: agErr, remedy: 'verify the attestor environment, then retry' });
     else {
+      const depositIds = await ag.depositAckAppIds().catch(() => null);
       try {
-        const { allAcked, missing } = await ag.ackStatus(owner);
-        if (allAcked) checks.push({ name: 'ack', status: 'pass', detail: 'all trust-root components acknowledged' });
-        else if (accountOk) skip('ack', `only for the sandbox deposit: not acknowledged: ${missing.join(', ')}`);
+        const [required, { allAcked, missing }] = await Promise.all([
+          ag.requiredApps(),
+          ag.ackStatus(owner),
+        ]);
+        if (allAcked) {
+          checks.push({
+            name: 'ack', status: 'pass',
+            detail: depositIds === null
+              ? 'all trust-root components acknowledged'
+              : required.length === 0 ? 'nothing to acknowledge' : "the sandbox provider's version is acknowledged",
+          });
+        } else if (accountOk) skip('ack', `only for the sandbox deposit: not acknowledged: ${missing.join(', ')}`);
         else {
           checks.push({
             name: 'ack', status: 'fail', code: 'PREFLIGHT_ACK',

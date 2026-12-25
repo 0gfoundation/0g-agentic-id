@@ -145,7 +145,7 @@ function httpPlain(status: number, what: string, body: string): Plain {
   if (code === 'trust_roots_not_acked') {
     return {
       code: 'PREFLIGHT_ACK',
-      message: "this wallet has not acknowledged the attestor's trust root",
+      message: 'the sandbox provider has a new version that this wallet has not acknowledged',
       remedy: `${shellStep('ack')}, then try again`,
     };
   }
