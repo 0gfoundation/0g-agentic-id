@@ -783,13 +783,41 @@ impl Inner {
         key_id: &str,
         expires_at: i64,
     ) -> Result<(), AccountError> {
-        let _ = (key_id, expires_at);
-        Err(unavailable("extend_key", "the client does not do this yet"))
+        const OP: &str = "extend_key";
+        if !id_is_uuid(key_id) {
+            return Err(refused(OP, "not_found"));
+        }
+        self.send(
+            AccountUser::Owner,
+            OP,
+            "PATCH",
+            &format!("/v1/keys/{key_id}"),
+            None,
+            Some(serde_json::json!({"expires_at": expires_at})),
+            200,
+            false,
+        )
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn revoke_key(&self, key_id: &str) -> Result<(), AccountError> {
-        let _ = key_id;
-        Err(unavailable("revoke_key", "the client does not do this yet"))
+        const OP: &str = "revoke_key";
+        if !id_is_uuid(key_id) {
+            return Err(refused(OP, "not_found"));
+        }
+        self.send(
+            AccountUser::Owner,
+            OP,
+            "DELETE",
+            &format!("/v1/keys/{key_id}"),
+            None,
+            None,
+            204,
+            false,
+        )
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn cards(

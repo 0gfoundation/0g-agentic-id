@@ -1143,6 +1143,66 @@ async fn add_key_refuses_a_bad_account_id_without_a_call() {
     assert_eq!(rig.server.requests.lock().unwrap().len(), 0);
 }
 
+
+#[tokio::test]
+async fn extend_key_patches_and_revoke_key_deletes() {
+    let rig = rig(&[
+        (("PATCH", "/v1/keys/*"), vec![(200, r#"{"id":"x","expires_at":1}"#.into())]),
+        (("DELETE", "/v1/keys/*"), vec![(204, String::new())]),
+    ]);
+    let service = service(&rig);
+    service.inner.extend_key(KEY_ID, 1803376714).await.unwrap();
+    let requests = rig.server.requests.lock().unwrap();
+    let patch = requests
+        .iter()
+        .find(|r| r.method == "PATCH")
+        .unwrap();
+    assert_eq!(patch.path, format!("/v1/keys/{KEY_ID}"));
+    let body: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
+    assert_eq!(body["expires_at"], 1803376714);
+    drop(requests);
+    service.inner.revoke_key(KEY_ID).await.unwrap();
+    let requests = rig.server.requests.lock().unwrap();
+    let delete = requests
+        .iter()
+        .find(|r| r.method == "DELETE")
+        .unwrap();
+    assert_eq!(delete.path, format!("/v1/keys/{KEY_ID}"));
+}
+
+#[tokio::test]
+async fn a_revoked_key_may_be_revoked_again() {
+    let rig = rig(&[
+        (("DELETE", "/v1/keys/*"), vec![(204, String::new()), (204, String::new())]),
+    ]);
+    let service = service(&rig);
+    service.inner.revoke_key(KEY_ID).await.unwrap();
+    service.inner.revoke_key(KEY_ID).await.unwrap();
+    assert_eq!(
+        count(&rig, "DELETE", &format!("/v1/keys/{KEY_ID}")),
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_bad_key_id_is_refused_without_a_call() {
+    let rig = rig(&[]);
+    let service = service(&rig);
+    for bad in ["../x", "a/b", ""] {
+        let result = service.inner.revoke_key(bad).await;
+        assert!(
+            matches!(result, Err(AccountError::Refused { code, .. }) if code == "not_found"),
+            "{bad}"
+        );
+        let result = service.inner.extend_key(bad, 1).await;
+        assert!(
+            matches!(result, Err(AccountError::Refused { code, .. }) if code == "not_found"),
+            "{bad}"
+        );
+    }
+    assert_eq!(rig.server.requests.lock().unwrap().len(), 0);
+}
+
 #[tokio::test]
 async fn from_config_is_none_without_the_settings() {
     let vars = [
