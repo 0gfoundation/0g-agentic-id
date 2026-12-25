@@ -2,8 +2,8 @@
 
 use crate::attestor_tls::RelayError;
 use crate::broker::{
-    away, AccountWay, BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered, PayerAccount, Placed,
-    ProviderDirectory, SnapshotOffer,
+    away, never_left, AccountWay, BrokerApi, BrokerError, BrokerIdentity, Offer, Ordered,
+    PayerAccount, Placed, ProviderDirectory, SnapshotOffer,
 };
 use crate::identity::SandboxServiceIdentity;
 use crate::sandbox::SandboxGrant;
@@ -72,6 +72,9 @@ pub struct MockBroker {
     pub down: AtomicBool,
     /// No call ever returns while set, `identity` included.
     pub silent: AtomicBool,
+    /// Nobody can verify the broker while set: only what goes by its last
+    /// identity gets an answer.
+    pub unverified: AtomicBool,
     /// How long calls of an operation (`grant`, `stop`, …) take.
     pub takes: Mutex<HashMap<&'static str, Duration>>,
     pub signer: Mutex<Address>,
@@ -104,6 +107,7 @@ impl MockBroker {
             refusals: Default::default(),
             down: AtomicBool::new(false),
             silent: AtomicBool::new(false),
+            unverified: AtomicBool::new(false),
             takes: Default::default(),
             signer: Mutex::new(BROKER_SIGNER),
             loses_create_answers: AtomicBool::new(false),
@@ -166,9 +170,24 @@ impl MockBroker {
         if self.down.load(Ordering::SeqCst) {
             return Err(away(anyhow::anyhow!("sandbox broker {op}: no answer")));
         }
+        let by_last_identity = ["known_identity", "stop", "delete", "get", "ordered_for"];
+        if self.unverified.load(Ordering::SeqCst) && !by_last_identity.contains(&op) {
+            return Err(never_left(away(anyhow::anyhow!(
+                "sandbox broker {op}: nobody can verify it"
+            ))));
+        }
         match self.refusals.lock().unwrap().get(op) {
             Some(refusal) => Err(refusal.clone().into()),
             None => Ok(()),
+        }
+    }
+
+    fn named(&self) -> BrokerIdentity {
+        BrokerIdentity {
+            app_id: BROKER_APP.into(),
+            signer: *self.signer.lock().unwrap(),
+            base_url: "https://broker.test".into(),
+            expires_at: chrono::Utc::now().timestamp() + 240,
         }
     }
 
@@ -195,12 +214,12 @@ impl MockBroker {
 impl BrokerApi for MockBroker {
     async fn identity(&self) -> anyhow::Result<BrokerIdentity> {
         self.answer("identity").await?;
-        Ok(BrokerIdentity {
-            app_id: BROKER_APP.into(),
-            signer: *self.signer.lock().unwrap(),
-            base_url: "https://broker.test".into(),
-            expires_at: chrono::Utc::now().timestamp() + 240,
-        })
+        Ok(self.named())
+    }
+
+    async fn known_identity(&self) -> anyhow::Result<BrokerIdentity> {
+        self.answer("known_identity").await?;
+        Ok(self.named())
     }
 
     async fn create(
