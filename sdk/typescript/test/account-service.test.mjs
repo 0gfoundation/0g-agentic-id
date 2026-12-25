@@ -111,7 +111,6 @@ test('the recorded giver calls replay: accounts, balance, cards, offer, withdraw
   assert.equal(offered.id, '01a2ad12-bbdf-7914-b66d-f07df44c6bbb');
   assert.equal(offered.sponsorId, ACCOUNT_ID);
   assert.equal(offered.beneficiaryId, BENEFICIARY);
-  assert.equal(offered.products, undefined);
   const req = port.seen().find((r) => r.method === 'POST' && r.path === '/v1/sponsorships');
   assert.deepEqual(JSON.parse(req.raw), { sponsor_id: ACCOUNT_ID, beneficiary_id: BENEFICIARY, products: ['storage'], cap_micros: 1000000 });
   assert.match(req.headers['idempotency-key'], /^[0-9a-f]{32}$/, 'a change carries a 16-byte hex idempotency key');

@@ -35,6 +35,8 @@ export {
   STORAGE_AUTH_DOMAIN, STORAGE_STATES, storageAuthMessage, storageOfRow, agentStorageOf,
 } from './AgentStorage';
 export type { AgentStorageStatus, StorageConfig, StorageOffer, CardState, StorageRowOfDeployment } from './AgentStorage';
+export { AccountServiceError, walletSigninMessage } from './AccountService';
+export type { AccountRow, Sponsorship, ProductBalance } from './AccountService';
 export { sandboxOffer, SandboxOfferError } from './SandboxOffer';
 export type { SandboxOffer } from './SandboxOffer';
 export { StopRefusedError, RequestRefusedError } from './AgenticID';
