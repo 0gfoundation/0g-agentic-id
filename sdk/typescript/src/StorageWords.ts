@@ -43,7 +43,7 @@ export function storageReasonWords(
   const lead = row ? row.text : `the storage service refuses this agent (${reason})`;
   const helps = row ? row.help({ id: o.id, resetsAt: o.resetsAt ?? null, dateOf }) : [];
   if (o.whose && o.whose !== 'own') {
-    return { lead: `the storage of agent ${o.whose} this one was cloned from: ${lead}`, helps };
+    return { lead: `the storage of agent ${o.whose} this one was cloned from: ${lead}`, helps: ['its owner has to help'] };
   }
   return { lead, helps };
 }

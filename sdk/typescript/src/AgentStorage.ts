@@ -205,10 +205,12 @@ function parseRefusal(routePath: string, what: string, status: number, text: str
 export class AgentStorage {
   private readonly busyRetryMs: number;
   private readonly busyLimitMs: number;
+  private readonly wholeLimitMs: number;
 
-  constructor(private readonly ctx: Ctx, timing: { busyRetryMs?: number; busyLimitMs?: number } = {}) {
+  constructor(private readonly ctx: Ctx, timing: { busyRetryMs?: number; busyLimitMs?: number; wholeLimitMs?: number } = {}) {
     this.busyRetryMs = timing.busyRetryMs ?? 2_000;
     this.busyLimitMs = timing.busyLimitMs ?? 30_000;
+    this.wholeLimitMs = timing.wholeLimitMs ?? WHOLE_LIMIT_MS;
   }
 
   private serviceInUse(user?: GiverAccountServiceOpts): GiverAccountServiceOpts | undefined {
@@ -226,6 +228,7 @@ export class AgentStorage {
     sealId: `0x${string}`,
     what: string,
     route: { method: 'GET' | 'POST'; path: string; body?: Record<string, unknown>; timeoutMs: number },
+    deadlineMs?: number,
   ): Promise<AgentStorageStatus> {
     requireDelegatedAgent(this.ctx, sealId, `storage ${what}`);
     requireDelegatedPermission(this.ctx, 'settings', `storage ${what}`);
@@ -236,7 +239,12 @@ export class AgentStorage {
     const ATTEMPTS = 3;
     let lastErr: unknown;
     for (let i = 0; i < ATTEMPTS; i++) {
-      if (i > 0) await new Promise((r) => setTimeout(r, 500 * 2 ** (i - 1)));
+      if (i > 0) {
+        if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
+        const waitMs = deadlineMs === undefined ? 500 * 2 ** (i - 1) : Math.min(500 * 2 ** (i - 1), Math.max(0, deadlineMs - Date.now()));
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
       let res: Response;
       try {
         res = await fetch(this.url(route.path), {
@@ -248,7 +256,7 @@ export class AgentStorage {
             ...recordHeaders(this.ctx),
           },
           ...(payload ? { body: payload } : {}),
-          signal: AbortSignal.timeout(route.timeoutMs),
+          signal: combinedSignal(route.timeoutMs, deadlineMs),
         });
       } catch (e) {
         lastErr = e;
@@ -280,14 +288,20 @@ export class AgentStorage {
     });
   }
 
-  private async acceptWithRetry(sealId: `0x${string}`, offerId: string): Promise<AgentStorageStatus> {
+  private async acceptWithRetry(sealId: `0x${string}`, offerId: string, deadlineMs?: number): Promise<AgentStorageStatus> {
     const deadline = Date.now() + this.busyLimitMs;
     for (;;) {
       try {
-        return await this.accept(sealId, offerId);
+        return await this.request(sealId, `accept-${offerId}`, {
+          method: 'POST',
+          path: '/storage/account/accept',
+          body: { seal_id: sealId.toLowerCase(), sponsorship: offerId },
+          timeoutMs: 40_000,
+        }, deadlineMs ?? deadline);
       } catch (e) {
         if (!(e instanceof AgentStorageError) || e.code !== 'storage_busy') throw e;
-        if (Date.now() + this.busyRetryMs >= deadline) throw e;
+        const wall = deadlineMs !== undefined ? Math.min(deadline, deadlineMs) : deadline;
+        if (Date.now() + this.busyRetryMs >= wall) throw e;
         await new Promise((r) => setTimeout(r, this.busyRetryMs));
       }
     }
@@ -326,21 +340,29 @@ export class AgentStorage {
       const walletClient = own.walletClient;
       wallet = { account, signMessage: (a) => walletClient.signMessage(a) };
     }
-    let s = await this.status(sealId);
+    const deadlineMs = Date.now() + this.wholeLimitMs;
+    const step = opts.onStep;
+    step?.('read');
+    let s = await this.request(sealId, 'read', { method: 'GET', path: `/storage/account?seal_id=${sealId.toLowerCase()}`, timeoutMs: 15_000 }, deadlineMs);
     if (!s.account) {
-      s = await this.open(sealId);
+      s = await this.request(sealId, 'open', { method: 'POST', path: '/storage/account', body: { seal_id: sealId.toLowerCase() }, timeoutMs: 40_000 }, deadlineMs);
       if (!s.account) throw new Error('the attestor answered no storage account');
     }
+    step?.('signin');
     const svc = new AccountService(service.url, { wallet: walletForGiver(wallet) });
-    const session = await svc.signIn(service.signinDomain, this.ctx.chain?.id ?? 16602);
-    const payer = await giverAccountsOf(svc, session, opts.from);
+    const session = await svc.signIn(service.signinDomain, this.ctx.chain?.id ?? 16602, deadlineMs);
+    const payer = await giverAccountsOf(svc, session, opts.from, deadlineMs);
     const beneficiary = s.account;
-    const [cards, balances] = await Promise.all([svc.sponsorships(session, payer.id), svc.balance(session, payer.id)]);
-    const mineLive = cards.find((c) => c.status === 'active' && c.beneficiaryId === beneficiary);
+    const [cards, balances] = await Promise.all([
+      svc.sponsorships(session, payer.id, deadlineMs),
+      svc.balance(session, payer.id, deadlineMs),
+    ]);
+    const mineLive = cards.find((c) => c.status === 'active' && forStorage(c, beneficiary));
     if (s.state === 'active' && mineLive) {
       if (mineLive.capMicros === cap) return s;
-      await svc.changeCap(session, mineLive.id, cap);
-      return s;
+      step?.('change', { fromMicros: mineLive.capMicros, toMicros: cap });
+      await svc.changeCap(session, mineLive.id, cap, deadlineMs);
+      return await this.request(sealId, 'read', { method: 'GET', path: `/storage/account?seal_id=${sealId.toLowerCase()}`, timeoutMs: 15_000 }, deadlineMs);
     }
     const payingBalance = balances.find((b) => b.product === 'storage');
     if (!payingBalance || payingBalance.spendableMicros <= 0) {
@@ -353,8 +375,10 @@ export class AgentStorage {
         `the old card is given up on the way, so the 0G account that pays has to last seven days; its runway is ${payingBalance.runwaySecs}s`,
       );
     }
-    const offerId = await offerTheCard(svc, session, payer, beneficiary, cap, cards);
-    return await this.acceptWithRetry(sealId, offerId);
+    step?.('offer');
+    const offerId = await offerTheCard(svc, session, payer, beneficiary, cap, deadlineMs, cards);
+    step?.('accept');
+    return await this.acceptWithRetry(sealId, offerId, deadlineMs);
   }
 }
 
@@ -379,6 +403,7 @@ export interface GiveCardOpts {
   from?: string;
   giver?: GiverWallet;
   accountService?: GiverAccountServiceOpts;
+  onStep?: (step: 'read' | 'signin' | 'change' | 'offer' | 'accept', detail?: { fromMicros: number; toMicros: number }) => void;
 }
 
 export interface OfferStorageCardOpts {
@@ -396,6 +421,20 @@ function inBrowser(): boolean {
   return (globalThis as { window?: unknown }).window !== undefined;
 }
 
+const WHOLE_LIMIT_MS = 60_000;
+
+function combinedSignal(timeoutMs: number, deadlineMs?: number): AbortSignal {
+  const own = AbortSignal.timeout(timeoutMs);
+  if (deadlineMs === undefined) return own;
+  const any = (AbortSignal as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
+  if (any) return any([own, AbortSignal.timeout(Math.max(0, deadlineMs - Date.now()))]);
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  own.addEventListener('abort', abort);
+  AbortSignal.timeout(Math.max(0, deadlineMs - Date.now())).addEventListener('abort', abort);
+  return controller.signal;
+}
+
 function sameService(a: string, b: string): boolean {
   const strip = (u: string) => u.trim().replace(/\/+$/, '').toLowerCase();
   return strip(a) === strip(b);
@@ -408,8 +447,8 @@ function walletForGiver(giver: GiverWallet | undefined): AccountServiceWallet {
   return giver;
 }
 
-async function giverAccountsOf(svc: AccountService, session: string, from: string | undefined): Promise<AccountRow> {
-  const rows = await svc.accounts(session);
+async function giverAccountsOf(svc: AccountService, session: string, from: string | undefined, deadlineMs?: number): Promise<AccountRow> {
+  const rows = await svc.accounts(session, deadlineMs);
   const chosen = from !== undefined
     ? rows.find((r) => r.id === from)
     : rows.find((r) => r.kind === 'personal' && r.role === 'owner');
@@ -424,9 +463,13 @@ async function giverAccountsOf(svc: AccountService, session: string, from: strin
   return chosen;
 }
 
-async function openOfferOf(svc: AccountService, session: string, payer: string, beneficiary: string): Promise<Sponsorship | undefined> {
-  const cards = await svc.sponsorships(session, payer);
-  return cards.find((c) => c.status === 'offered' && c.beneficiaryId === beneficiary);
+function forStorage(card: Sponsorship, beneficiary: string): boolean {
+  return card.beneficiaryId === beneficiary && card.products.includes('storage');
+}
+
+async function openOfferOf(svc: AccountService, session: string, payer: string, beneficiary: string, deadlineMs?: number): Promise<Sponsorship | undefined> {
+  const cards = await svc.sponsorships(session, payer, deadlineMs);
+  return cards.find((c) => c.status === 'offered' && forStorage(c, beneficiary));
 }
 
 async function offerTheCard(
@@ -435,24 +478,25 @@ async function offerTheCard(
   payer: AccountRow,
   beneficiary: string,
   capMicros: number,
+  deadlineMs?: number,
   cards?: Sponsorship[],
 ): Promise<string> {
   const open = cards
-    ? cards.find((c) => c.status === 'offered' && c.beneficiaryId === beneficiary)
-    : await openOfferOf(svc, session, payer.id, beneficiary);
+    ? cards.find((c) => c.status === 'offered' && forStorage(c, beneficiary))
+    : await openOfferOf(svc, session, payer.id, beneficiary, deadlineMs);
   if (open) {
     if (open.capMicros === capMicros) return open.id;
-    await svc.withdraw(session, open.id);
+    await svc.withdraw(session, open.id, deadlineMs);
   }
   try {
-    return (await svc.offer(session, { sponsorId: payer.id, beneficiaryId: beneficiary, capMicros })).id;
+    return (await svc.offer(session, { sponsorId: payer.id, beneficiaryId: beneficiary, capMicros }, deadlineMs)).id;
   } catch (e) {
     if ((e as { status?: number; code?: string }).status !== 409 || (e as { code?: string }).code !== 'offer_pending') throw e;
-    return await openOfferOf(svc, session, payer.id, beneficiary).then((again) => {
-      if (!again) throw e;
-      if (again.capMicros === capMicros) return again.id;
-      return svc.withdraw(session, again.id).then(() => svc.offer(session, { sponsorId: payer.id, beneficiaryId: beneficiary, capMicros })).then((o) => o.id);
-    });
+    const again = await openOfferOf(svc, session, payer.id, beneficiary, deadlineMs);
+    if (!again || !forStorage(again, beneficiary)) throw e;
+    if (again.capMicros === capMicros) return again.id;
+    await svc.withdraw(session, again.id, deadlineMs);
+    return (await svc.offer(session, { sponsorId: payer.id, beneficiaryId: beneficiary, capMicros }, deadlineMs)).id;
   }
 }
 
@@ -471,8 +515,9 @@ export async function offerStorageCard(p: OfferStorageCardOpts): Promise<{ offer
   if (!Number.isSafeInteger(p.capMicros) || p.capMicros <= 0) {
     throw new Error(`capMicros must be a whole number above 0, got ${String(p.capMicros)}`);
   }
+  const deadlineMs = Date.now() + WHOLE_LIMIT_MS;
   const svc = new AccountService(service.url, { wallet: walletForGiver(p.giver) });
-  const session = await svc.signIn(service.signinDomain, p.chainId);
-  const payer = await giverAccountsOf(svc, session, p.from);
-  return { offerId: await offerTheCard(svc, session, payer, p.account, p.capMicros) };
+  const session = await svc.signIn(service.signinDomain, p.chainId, deadlineMs);
+  const payer = await giverAccountsOf(svc, session, p.from, deadlineMs);
+  return { offerId: await offerTheCard(svc, session, payer, p.account, p.capMicros, deadlineMs) };
 }
