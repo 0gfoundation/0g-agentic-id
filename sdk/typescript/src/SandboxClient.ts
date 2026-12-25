@@ -5,9 +5,6 @@
  * top-level ops (`ack`/`ackStatus`/`deposit`/`getBalance`) — none is scoped to a
  * single agent. (Agent-seal gas top-up lives on the `agent` namespace.)
  *
- *  - ack:     acknowledge what the pay way needs (with the attestor's
- *             deposit_ack_app_ids: the sandbox provider's app on the
- *             deposit way, nothing on the account way) in one batched call.
  *  - deposit: prepaid sandbox balance (charged for create/CPU/mem before deploy).
  *
  * NOTE: acknowledgeApps is a TappRegistry (tapp-layer) primitive wrapped here
@@ -34,13 +31,6 @@ export class SandboxClient {
   private get tappRegistry(): Address { return this.ctx.addresses.tappRegistry; }
   private get sandboxServing(): Address { return this.ctx.addresses.sandboxServing; }
 
-  /**
-   * Which apps a way needs acknowledged. `payFrom` names the way (none named
-   * means the deposit way); `createsSandbox: false` is a mint-only deploy,
-   * `isClone` a clone, `withBroker` that /config has a sandbox broker. An
-   * explicit componentAppIds config wins; an attestor without
-   * deposit_ack_app_ids gets the set it always asked for.
-   */
   async requiredApps(request: RequiredAppsRequest = {}): Promise<string[]> {
     const cfg = await this.attestorConfig();
     const field = depositAckAppIds(cfg);
@@ -58,8 +48,6 @@ export class SandboxClient {
     return sandboxAppId ? base.filter((id) => id !== sandboxAppId) : base;
   }
 
-  /** Every component this environment runs — what `components()` describes,
-   *  not what a pay way acknowledges. */
   private async componentApps(): Promise<string[]> {
     if (this.ctx.componentAppIdsExplicit) return this.ctx.componentAppIds;
     const cfg = await this.attestorConfig();
@@ -70,8 +58,6 @@ export class SandboxClient {
     return fromCfg.length > 0 ? fromCfg : this.ctx.componentAppIds;
   }
 
-  /** The attestor's `deposit_ack_app_ids` as the SDK reads it (null when the
-   *  field is absent or malformed) — what a deposit payer acknowledges. */
   async depositAckAppIds(): Promise<string[] | null> {
     return depositAckAppIds(await this.attestorConfig());
   }
@@ -92,9 +78,6 @@ export class SandboxClient {
 
   // ── ack ──────────────────────────────────────────────────────────────────
 
-  /** Which of the apps `way` still needs `user` to acknowledge. Nothing to
-   *  acknowledge answers `{ allAcked: true, missing: [] }` without reading
-   *  the chain — and without needing an address. */
   async ackStatus(user?: Address, opts: { payFrom?: import('./context').SandboxPayFrom } = {}): Promise<{ allAcked: boolean; missing: string[] }> {
     const appIds = await this.requiredApps({ payFrom: opts.payFrom });
     if (appIds.length === 0) return { allAcked: true, missing: [] };
@@ -118,8 +101,6 @@ export class SandboxClient {
     return { allAcked: missing.length === 0, missing };
   }
 
-  /** Acknowledge the apps `way` still needs, in one tx. Returns null when
-   *  nothing is missing — no chain read, no transaction. */
   async ack(opts: { payFrom?: import('./context').SandboxPayFrom } = {}): Promise<WriteContractReturnType | null> {
     const { walletClient, account } = requireWallet(this.ctx);
     const { missing } = await this.ackStatus(account.address, opts);

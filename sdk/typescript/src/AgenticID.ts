@@ -2172,16 +2172,10 @@ export class AgenticID {
     return client;
   }
 
-  // — trust-root acknowledgment (what the pay way needs) —
-  /** The apps a pay way still needs acknowledged; an empty list means none. */
   requiredApps(request?: import('./SandboxClient').RequiredAppsRequest): Promise<string[]> { return this.infra.requiredApps(request); }
-  /** The attestor's `deposit_ack_app_ids` (null when the field is absent or malformed). */
   depositAckAppIds(): Promise<string[] | null> { return this.infra.depositAckAppIds(); }
-  /** Acknowledge what the pay way needs, in one batched tx; null if nothing is missing. */
   ack(opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<WriteContractReturnType | null> { return this.infra.ack(opts); }
-  /** TappRegistry details for every trust-root component (code hashes, ackVersion, nodes) — what runs, not what to acknowledge. */
   components(user?: Address) { return this.infra.components(user); }
-  /** Which apps the pay way still needs `user` (or the connected account) to acknowledge. */
   ackStatus(user?: Address, opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<{ allAcked: boolean; missing: string[] }> { return this.infra.ackStatus(user, opts); }
 
   // — prepaid sandbox balance —

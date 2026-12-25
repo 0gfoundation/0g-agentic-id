@@ -154,7 +154,6 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-
 /** Short environment marker for prompts/errors: the attestor's hostname.
  *  Exported for tests. */
 export function hostOf(url?: string): string {
@@ -2953,7 +2952,6 @@ export function workCounts(rows: readonly WorkRow[]): string {
 }
 
 
-
 export function taskSessionRow(t: HarnessTask): AgentSession {
   return { id: t.id, kind: 'task', title: `${t.title || t.id} · ${t.state}`, state: t.state === 'working' ? 'running' : 'idle', created_at: t.created_at, updated_at: t.updated_at ?? t.created_at };
 }
@@ -5101,7 +5099,6 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         continue;
       }
 
-
       if (cmd === 'whoami') {
         // The platform's provider list as of now: the startup refresh is
         // fire-and-forget and may not have landed. Unreachable → the cached
@@ -5179,10 +5176,7 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
       }
 
       if (cmd === 'ack') {
-        // The deposit payer's one-time signature on the sandbox provider's
-        // current version. deploy/start/reset run this when they need it,
-        // but the provider can publish a new version under you — this is
-        // the explicit re-ack.
+
         const ag = await withWallet(ctx);
         const [depositIds, cfg] = await Promise.all([
           ag.depositAckAppIds().catch(() => null),
@@ -5979,7 +5973,6 @@ async function fetchAvatarLines(attestorUrl: string, sealId: string): Promise<st
   }
 }
 
-
 /** Call one of an agent's endpoints, capturing the serve-proof AND its
  *  task-receipt materials. With `clientAddr` the request declares
  *  X-Client-Address, so the proof is redeemable by that wallet — and gets
@@ -6443,7 +6436,6 @@ async function pickInferenceProvider(ask: (q: string) => Promise<string>, prefer
 function keyPrompt(ask: (q: string) => Promise<string>) {
   return replKeyPrompt(ask, (p: string) => askSecret(ask, p), (l: string) => say(`${l}\n`));
 }
-
 
 async function sayAccountPrice(ag: AgenticID, sayLine: (t: string) => void, oldHourlyMicros?: number | null): Promise<{ limit: number; image: string } | 'none'> {
   let offer;

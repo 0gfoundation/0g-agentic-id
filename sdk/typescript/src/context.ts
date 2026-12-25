@@ -46,10 +46,6 @@ export interface AgenticIDConfig {
    * usually you just pass `account`. When set, its account is used for writes.
    */
   walletClient?: WalletClient;
-  /**
-   * Trust-root component appIds. An explicit list wins over what the
-   * attestor's /config says a pay way needs, on every way.
-   */
   componentAppIds?: string[];
   /**
    * LEGACY(model-key): only the request copy of a model key is sealed with
@@ -132,9 +128,6 @@ export interface AttestorPublicConfig {
   provider_registry_schema?: number;
   provider_registry_version?: number;
   provider_registry_digest?: string;
-  /** What a wallet that pays for a sandbox from a deposit acknowledges:
-   *  the sandbox provider's app. `[]` when there is nothing; absent when
-   *  this attestor predates the field and still wants the whole set. */
   deposit_ack_app_ids?: string[];
   /** Present when this attestor orders account-way sandboxes through a
    *  broker; absent when none is configured. `signer` is null while the
@@ -142,10 +135,6 @@ export interface AttestorPublicConfig {
   sandbox_broker?: SandboxBrokerConfig;
 }
 
-/** The attestor's `deposit_ack_app_ids` as the SDK reads it: the list when
- *  every entry is a string, null when the field is absent or malformed (a
- *  non-list, an entry that is no text) — an attestor that cannot say it
- *  right is answered like one that does not say it. */
 export function depositAckAppIds(cfg: AttestorPublicConfig | null): string[] | null {
   const raw = cfg?.deposit_ack_app_ids;
   if (!Array.isArray(raw)) return null;
