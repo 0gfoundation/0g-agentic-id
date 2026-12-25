@@ -28,7 +28,6 @@ export interface StorageIo {
   wallet?: GiverWallet;
   accountServiceFromEnv?: () => { url: string; signinDomain: string } | null;
   offerStorageCard?: typeof offerStorageCard;
-  readStorageConfig?: () => Promise<{ card_micros?: number; chain_id?: number } | null>;
 }
 
 export function parseCardDollars(input: string): number {
@@ -126,9 +125,7 @@ const STEP_WORDS: Record<string, string> = {
 };
 
 async function storageConfigOf(io: StorageIo): Promise<{ card_micros?: number; chain_id?: number } | null> {
-  if (io.readStorageConfig) return await io.readStorageConfig();
-  const cfg = await io.ag.attestorConfig().catch(() => null);
-  return cfg?.storage ?? null;
+  return (await io.ag.attestorConfig())?.storage ?? null;
 }
 
 export async function storageOp(io: StorageIo, args: string[]): Promise<void> {

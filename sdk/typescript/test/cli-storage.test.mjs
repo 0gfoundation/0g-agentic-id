@@ -355,30 +355,18 @@ test('storage offer takes its chain from the attestor, and a network with no acc
   assert.match(saidOf.join('\n'), /this attestor does not name its chain/);
 });
 
-test('storage reads the config once, in the strict way: down is not take-no-cards', async () => {
+test('an attestor that cannot be read is not an attestor without cards', async () => {
   const { storageOp } = await mod();
-  const runOf = (mode) => {
+  const sayingOf = async (attestorConfig, args = ['812']) => {
     const said = [];
-    const io = {
-      ag: { attestorConfig: async () => { throw new Error('x'); } },
-      say: (t) => said.push(t), ask: async () => { throw new Error('asked'); },
-      findRow: async () => null,
-      accountServiceFromEnv: () => null,
-      readStorageConfig: async () => {
-        if (mode === 'down' || mode === '503') throw new Error('GET /config could not be read');
-        return mode === 'none' ? null : CFG.storage;
-      },
-    };
-    return { io, said };
+    await storageOp({ ag: { attestorConfig }, say: (t) => said.push(t), ask: async () => { throw new Error('asked'); }, findRow: async () => null, accountServiceFromEnv: () => null }, args);
+    return said.join('\n');
   };
-  for (const mode of ['down', '503']) {
-    const out = runOf(mode);
-    await storageOp(out.io, ['812']);
-    assert.match(out.said.join('\n'), /the attestor could not be reached/, mode);
+  const down = async () => { throw new Error('GET /config could not be read'); };
+  for (const args of [[], ['812'], ['812', 'card'], ['812', 'accept', 'offer-1'], ['offer', STORAGE_ACCOUNT]]) {
+    assert.match(await sayingOf(down, args), /the attestor could not be reached/, JSON.stringify(args));
+    assert.match(await sayingOf(async () => ({}), args), /this attestor does not take cards for storage/, JSON.stringify(args));
   }
-  const none = runOf('none');
-  await storageOp(none.io, ['812']);
-  assert.match(none.said.join('\n'), /this attestor does not take cards for storage/);
 });
 
 test('the card line begins with the state in words, the amounts only when known', async () => {
@@ -391,7 +379,6 @@ test('the card line begins with the state in words, the amounts only when known'
       say: (t) => said.push(t), ask: async () => { throw new Error('asked'); },
       findRow: async () => ({ sealId: SEAL, agentId: 812n, name: 'x' }),
       accountServiceFromEnv: () => null,
-      readStorageConfig: async () => CFG.storage,
     };
     return storageOp(io, ['812']).then(() => said.join('\n'));
   };
@@ -412,7 +399,6 @@ test('one amount and one from=, in either order; anything else is the usage line
     ask: async () => 'y', say: () => {},
     findRow: async () => ({ sealId: SEAL, agentId: 812n, name: 'x' }),
     accountServiceFromEnv: () => null,
-    readStorageConfig: async () => CFG.storage,
   });
   const order1 = ioOf();
   await storageOp(order1, ['812', 'card', 'from=acc-1', '2.00']);
@@ -428,7 +414,6 @@ test('one amount and one from=, in either order; anything else is the usage line
     ask: async () => 'y', say: (t) => said2.push((t)),
     findRow: async () => ({ sealId: SEAL, agentId: 812n, name: 'x' }),
     accountServiceFromEnv: () => null,
-    readStorageConfig: async () => CFG.storage,
   };
   for (const args of [['2.00', '3.00'], ['from=a', 'from=b'], ['2.00', 'what'], ['what']]) {
     said2.length = 0;
@@ -449,7 +434,6 @@ test('storage offer looks for the wallet before asking anything', async () => {
     wallet: undefined,
     accountServiceFromEnv: () => null,
     offerStorageCard: async () => { throw new Error('offered'); },
-    readStorageConfig: async () => CFG.storage,
   };
   await storageOp(io, ['offer', STORAGE_ACCOUNT, '2.00']);
   assert.equal(askedQ.length, 0, 'the wallet is looked for before the question');

@@ -334,6 +334,15 @@ test('an attestor without storage takes no card', async () => {
   p.att.server.close(); p.acc.server.close();
 });
 
+test('an attestor whose settings cannot be read is not one that takes no card', async () => {
+  const p = await pair({}, {}, { extra: { attestorConfig: async () => null } });
+  const err = await p.ag.giveCard(SEAL, { accountService: p.accountService }).then(() => null, (e) => e);
+  assert.ok(err instanceof Error);
+  assert.match(err.message, /the attestor could not be reached/);
+  assert.equal(p.acc.seen().length, 0, 'nobody was asked to sign in');
+  p.att.server.close(); p.acc.server.close();
+});
+
 test('storage_busy on accept is tried again on a clock, for at most 30 s', async () => {
   const p = await pair({ acceptBusy: 2 }, {}, { timing: { busyRetryMs: 5, busyLimitMs: 500 } });
   const result = await p.ag.giveCard(SEAL, { accountService: p.accountService });

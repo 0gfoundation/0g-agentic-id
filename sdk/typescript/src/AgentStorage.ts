@@ -333,7 +333,9 @@ export class AgentStorage {
     if (holderSigns(this.ctx) && !opts.giver) {
       throw new Error('a login cannot sign in at the account service; name the giver, the wallet whose 0G account pays');
     }
-    const cfg = (await this.ctx.attestorConfig?.())?.storage ?? null;
+    const settings = await this.ctx.attestorConfig();
+    if (!settings) throw new Error('the attestor could not be reached; nothing was signed');
+    const cfg = settings.storage ?? null;
     if (!cfg) throw new Error('this attestor does not take cards for storage');
     const service = this.serviceInUse(opts.accountService);
     if (!service) {
