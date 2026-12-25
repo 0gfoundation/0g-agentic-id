@@ -1010,8 +1010,52 @@ impl Inner {
         from: i64,
         to: i64,
     ) -> Result<crate::account_service::StorageMoney, AccountError> {
-        let _ = (account_id, from, to);
-        Err(unavailable("money", "the client does not do this yet"))
+        const OP: &str = "money";
+        if !id_is_uuid(account_id) {
+            return Err(refused(OP, "not_found"));
+        }
+        let user = AccountUser::Owner;
+        let spend = self.send(
+            user,
+            OP,
+            "GET",
+            &format!("/v1/accounts/{account_id}/spend?from={from}&to={to}"),
+            None,
+            None,
+            200,
+            false,
+        );
+        let balance = self.send(
+            user,
+            OP,
+            "GET",
+            &format!("/v1/accounts/{account_id}/balance"),
+            None,
+            None,
+            200,
+            false,
+        );
+        let (spend, balance) = tokio::join!(spend, balance);
+        let spend: SpendAnswer = serde_json::from_slice(&spend?)
+            .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+        let balance: BalancesAnswer = serde_json::from_slice(&balance?)
+            .map_err(|_| unavailable(OP, "the answer cannot be read"))?;
+        let storage = balance
+            .balances
+            .iter()
+            .find(|entry| entry.product == "storage");
+        Ok(crate::account_service::StorageMoney {
+            used_micros: spend
+                .spend
+                .iter()
+                .filter(|entry| entry.product == "storage")
+                .map(|entry| entry.amount_micros)
+                .sum(),
+            unpaid_since: storage
+                .and_then(|entry| (entry.unpaid_since != 0).then_some(entry.unpaid_since)),
+            kept_until: storage
+                .and_then(|entry| (entry.reclaim_at != 0).then_some(entry.reclaim_at)),
+        })
     }
 
     pub(crate) async fn standing(

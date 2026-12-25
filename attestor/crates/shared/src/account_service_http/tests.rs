@@ -1407,6 +1407,81 @@ async fn an_answer_that_got_lost_is_finished_by_the_second_try() {
     assert_eq!(count_prefix(&rig, "GET", "/v1/accounts/"), 2);
 }
 
+
+#[tokio::test]
+async fn money_sums_the_storage_spend_and_reads_the_balance() {
+    let spend = r#"{"spend":[{"day":0,"product":"storage","sku":"bytes","principal_id":"p","key_id":"k","amount_micros":120000,"quantity_micros":1},{"day":0,"product":"storage","sku":"bytes","principal_id":"p","key_id":"k2","amount_micros":30000,"quantity_micros":1},{"day":0,"product":"sandbox","sku":"x","principal_id":"p","key_id":"k3","amount_micros":900000,"quantity_micros":1}]}"#;
+    let balance = r#"{"balances":[{"product":"sandbox","spendable_micros":0,"debt_micros":0,"live_micros":0,"recurring_micros":0,"runway_secs":0,"read_at":0,"linked":true},{"product":"storage","spendable_micros":0,"debt_micros":0,"live_micros":0,"recurring_micros":0,"runway_secs":0,"read_at":0,"linked":true,"unpaid_since":1798192713,"reclaim_at":1798192800}]}"#;
+    let rig = rig(&[
+        (("GET", "/v1/accounts/*/spend"), vec![(200, spend.to_string())]),
+        (("GET", "/v1/accounts/*/balance"), vec![(200, balance.to_string())]),
+    ]);
+    let service = service(&rig);
+    let money = service.inner.money(ORG_ID, 1796083200, 1798243200).await.unwrap();
+    assert_eq!(money.used_micros, 150000);
+    assert_eq!(money.unpaid_since, Some(1798192713));
+    assert_eq!(money.kept_until, Some(1798192800));
+    let spend_path = rig
+        .server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.path.contains("/spend"))
+        .map(|r| r.path.clone())
+        .unwrap();
+    assert_eq!(
+        spend_path,
+        format!("/v1/accounts/{ORG_ID}/spend?from=1796083200&to=1798243200")
+    );
+}
+
+#[tokio::test]
+async fn money_with_no_entries_is_zero_and_nothing() {
+    let rig = rig(&[
+        (("GET", "/v1/accounts/*/spend"), vec![(200, r#"{"spend":[]}"#.into())]),
+        (("GET", "/v1/accounts/*/balance"), vec![(200, r#"{"balances":[]}"#.into())]),
+    ]);
+    let service = service(&rig);
+    let money = service.inner.money(ORG_ID, 0, 0).await.unwrap();
+    assert_eq!(money.used_micros, 0);
+    assert_eq!(money.unpaid_since, None);
+    assert_eq!(money.kept_until, None);
+}
+
+#[tokio::test]
+async fn a_zero_balance_time_is_no_time() {
+    let balance = r#"{"balances":[{"product":"storage","spendable_micros":0,"debt_micros":0,"live_micros":0,"recurring_micros":0,"runway_secs":0,"read_at":0,"linked":true,"unpaid_since":0,"reclaim_at":0}]}"#;
+    let rig = rig(&[
+        (("GET", "/v1/accounts/*/spend"), vec![(200, r#"{"spend":[]}"#.into())]),
+        (("GET", "/v1/accounts/*/balance"), vec![(200, balance.to_string())]),
+    ]);
+    let service = service(&rig);
+    let money = service.inner.money(ORG_ID, 0, 0).await.unwrap();
+    assert_eq!(money.unpaid_since, None);
+    assert_eq!(money.kept_until, None);
+}
+
+#[tokio::test]
+async fn money_needs_both_answers() {
+    let other = rig(&[
+        (("GET", "/v1/accounts/*/spend"), vec![(500, String::new())].into()),
+        (("GET", "/v1/accounts/*/balance"), vec![(200, r#"{"balances":[]}"#.into())].into()),
+    ]);
+    let other_service = service(&other);
+    assert!(other_service.inner.money(ORG_ID, 0, 0).await.is_err());
+    let rig = rig(&[
+        (("GET", "/v1/accounts/*/spend"), vec![(200, r#"{"spend":[]}"#.into())]),
+        (("GET", "/v1/accounts/*/balance"), vec![(500, String::new())]),
+    ]);
+    let service = service(&rig);
+    assert!(service.inner.money(ORG_ID, 0, 0).await.is_err());
+    assert!(matches!(
+        service.inner.money("../x", 0, 0).await,
+        Err(AccountError::Refused { code, .. }) if code == "not_found"
+    ));
+}
+
 #[tokio::test]
 async fn from_config_is_none_without_the_settings() {
     let vars = [
