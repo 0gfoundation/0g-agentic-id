@@ -41,6 +41,14 @@ export interface StorageConfig {
   confirm_url?: string | null;
 }
 
+function safeJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 export function storageAuthMessage(sealId: string, unixSeconds: number, what: string): string {
   return `${STORAGE_AUTH_DOMAIN}:${sealId.toLowerCase()}:${unixSeconds}:${what}`;
 }
@@ -54,7 +62,10 @@ const num = (v: unknown): number | null => {
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
 
 export function agentStorageOf(body: unknown): AgentStorageStatus {
-  const b = (body ?? {}) as Record<string, unknown>;
+  if (!body || typeof body !== 'object' || Array.isArray(body) || typeof (body as Record<string, unknown>).state !== 'string') {
+    throw new AgentStorageError('bad_answer', 'the attestor answered no storage state');
+  }
+  const b = body as Record<string, unknown>;
   const offers = Array.isArray(b.offers)
     ? b.offers.map((o) => {
         const row = (o ?? {}) as Record<string, unknown>;
@@ -68,7 +79,7 @@ export function agentStorageOf(body: unknown): AgentStorageStatus {
     : null;
   return {
     account: str(b.account),
-    state: typeof b.state === 'string' ? b.state : 'none',
+    state: b.state as CardState,
     capMicros: num(b.cap_micros),
     usedMicros: num(b.used_micros),
     heldBytes: num(b.held_bytes),
@@ -81,13 +92,13 @@ export function agentStorageOf(body: unknown): AgentStorageStatus {
 }
 
 /** One row of a deployment listing: `storage` as /deployments carries it, or null. */
-export type StorageRowOfDeployment = { state: CardState; capMicros: number; endsAt: number };
+export type StorageRowOfDeployment = { state: CardState; capMicros: number | null; endsAt: number | null };
 
 export function storageOfRow(v: unknown): StorageRowOfDeployment | null {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
   const b = v as Record<string, unknown>;
   if (typeof b.state !== 'string') return null;
-  return { state: b.state, capMicros: num(b.cap_micros) ?? 0, endsAt: num(b.ends_at) ?? 0 };
+  return { state: b.state, capMicros: num(b.cap_micros), endsAt: num(b.ends_at) };
 }
 
 export class StorageCardMissingError extends Error {
@@ -115,7 +126,7 @@ export class AgentStorageError extends Error {
 
 export class StorageCardRefusedError extends Error {
   readonly code = 'card_refused';
-  constructor(readonly reason: string, readonly storage: AgentStorageStatus, message: string) {
+  constructor(readonly reason: string, readonly storage: AgentStorageStatus | null, message: string) {
     super(message);
     this.name = 'StorageCardRefusedError';
   }
@@ -160,7 +171,7 @@ export function storageAnswerOf(status: number, text: string): Error | null {
   if (parsed.code === 'card_refused' && status === 409) {
     return new StorageCardRefusedError(
       typeof row.reason === 'string' ? row.reason : '',
-      Object.prototype.hasOwnProperty.call(row, 'storage') ? agentStorageOf(row.storage) : agentStorageOf(null),
+      Object.prototype.hasOwnProperty.call(row, 'storage') && row.storage != null ? agentStorageOf(row.storage) : null,
       parsed.message,
     );
   }
@@ -181,10 +192,12 @@ export function storageAnswerOf(status: number, text: string): Error | null {
   return null;
 }
 
-function parseRefusal(status: number, text: string): Error {
+function parseRefusal(routePath: string, what: string, status: number, text: string): Error {
   const typed = storageAnswerOf(status, text);
   if (typed) return typed;
-  return new AgentStorageError('storage_off', `the attestor refused: HTTP ${status} ${text.slice(0, 300)}`);
+  const parsed = refusalBody(text);
+  const sentence = parsed?.code ? parsed.message : text.slice(0, 300);
+  return new Error(`storage ${what}: ${routePath} HTTP ${status} ${sentence}`);
 }
 
 export class AgentStorage {
@@ -199,7 +212,7 @@ export class AgentStorage {
   private async request(
     sealId: `0x${string}`,
     what: string,
-    route: { method: 'GET' | 'POST'; path: string; body?: Record<string, unknown> },
+    route: { method: 'GET' | 'POST'; path: string; body?: Record<string, unknown>; timeoutMs: number },
   ): Promise<AgentStorageStatus> {
     requireDelegatedAgent(this.ctx, sealId, `storage ${what}`);
     requireDelegatedPermission(this.ctx, 'settings', `storage ${what}`);
@@ -222,15 +235,15 @@ export class AgentStorage {
             ...recordHeaders(this.ctx),
           },
           ...(payload ? { body: payload } : {}),
-          signal: AbortSignal.timeout(10_000),
+          signal: AbortSignal.timeout(route.timeoutMs),
         });
       } catch (e) {
         lastErr = e;
         continue;
       }
       const text = await res.text().catch(() => '');
-      if (res.ok) return agentStorageOf(JSON.parse(text));
-      const refusal = parseRefusal(res.status, text);
+      if (res.ok) return agentStorageOf(safeJson(text));
+      const refusal = parseRefusal(route.path, what, res.status, text);
       if (res.status < 500) throw refusal;
       lastErr = refusal;
     }
@@ -238,11 +251,11 @@ export class AgentStorage {
   }
 
   async status(sealId: `0x${string}`): Promise<AgentStorageStatus> {
-    return this.request(sealId, 'read', { method: 'GET', path: `/storage/account?seal_id=${sealId.toLowerCase()}` });
+    return this.request(sealId, 'read', { method: 'GET', path: `/storage/account?seal_id=${sealId.toLowerCase()}`, timeoutMs: 15_000 });
   }
 
   async open(sealId: `0x${string}`): Promise<AgentStorageStatus> {
-    return this.request(sealId, 'open', { method: 'POST', path: '/storage/account', body: { seal_id: sealId.toLowerCase() } });
+    return this.request(sealId, 'open', { method: 'POST', path: '/storage/account', body: { seal_id: sealId.toLowerCase() }, timeoutMs: 40_000 });
   }
 
   async accept(sealId: `0x${string}`, offerId: string): Promise<AgentStorageStatus> {
@@ -250,6 +263,7 @@ export class AgentStorage {
       method: 'POST',
       path: '/storage/account/accept',
       body: { seal_id: sealId.toLowerCase(), sponsorship: offerId },
+      timeoutMs: 40_000,
     });
   }
 }
