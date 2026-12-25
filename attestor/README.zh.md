@@ -382,6 +382,7 @@ NFT owner 可以给已铸造的 agent 指定一名运行时 operator（一份签
 | `ATTESTOR_CANONICAL_8004_ADDR` | 官方 ERC-8004 IdentityRegistry（可选；按 chainId 自动选——主网 `0x8004A169…`、测试网 `0x8004A818…`）|
 | `ATTESTOR_TAPP_REGISTRY_ADDR` | TappRegistry 合约地址 |
 | `ATTESTOR_PRIORITY_FEE_GWEI` / `ATTESTOR_MAX_FEE_GWEI` | EIP-1559 小费和费用上限，单位 gwei（默认 2 / 10；Galileo 需要 1000 / 2000，见 `QUIRKS.md` 的 "Gas prices"）|
+| `ATTESTOR_SAVES_A_DAY` | 24 小时内这个钱包最多为所有 agent 付多少次提交（默认 2000），每 75 万 gas 算一次。超过后只收正在停止的容器的最后一笔（见上文“agent 的提交”）。按钱包一天付得起的数来设 |
 
 ### Tapp 身份 + KMS
 

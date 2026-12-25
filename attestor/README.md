@@ -523,6 +523,7 @@ load-bearing ones, grouped:
 | `ATTESTOR_CANONICAL_8004_ADDR` | Canonical ERC-8004 IdentityRegistry (optional; auto-derived from chainId — mainnet `0x8004A169…`, testnet `0x8004A818…`) |
 | `ATTESTOR_TAPP_REGISTRY_ADDR` | TappRegistry contract address |
 | `ATTESTOR_PRIORITY_FEE_GWEI` / `ATTESTOR_MAX_FEE_GWEI` | EIP-1559 tip and fee cap, in gwei (defaults 2 / 10; Galileo needs 1000 / 2000, see `QUIRKS.md` "Gas prices") |
+| `ATTESTOR_SAVES_A_DAY` | The most saves of all agents together that this wallet pays for in 24 hours (default 2000); one counts once for every 750,000 gas. Above it only containers that are told to stop may save (*Commits of agents*). Set it to what the wallet can pay in a day |
 
 ### Tapp identity + KMS
 
