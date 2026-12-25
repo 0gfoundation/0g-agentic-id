@@ -653,9 +653,15 @@ export interface AgentEvent {
  * any path and never need a token for the public `/api/*` surface. `token`
  * reflects the currently-cached credential, if any.
  */
+export interface AgentIdentity {
+  readonly sealId: `0x${string}`;
+  readonly agentSeal: `0x${string}`;
+}
+
 export interface AgentClient {
   readonly token?: string;
   readonly base: string;
+  readonly identity?: AgentIdentity;
   readonly services: AgentServiceEntry[];
   readonly routes: AgentRoute[];
   /**
@@ -1168,6 +1174,7 @@ export function makeAgentClient(params: {
   services: AgentServiceEntry[];
   routes: AgentRoute[];
   token?: string;
+  identity?: AgentIdentity;
   reauth?: () => Promise<string>;
   dropAuth?: () => void;
   logAuth?: () => Promise<{ message: string; signature: string; headers?: Record<string, string> }>;
@@ -1237,6 +1244,7 @@ export function makeAgentClient(params: {
   const client: AgentClient = {
     get token() { return cached; },
     base,
+    ...(params.identity ? { identity: params.identity } : {}),
     services,
     routes,
     fetch: doFetch,

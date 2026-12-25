@@ -169,15 +169,20 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
     walletClient = createWalletClient({ account, chain, transport: http(rpcUrl) });
   }
 
-  // One shared, memoized /config fetch per Ctx. Failure memoizes null —
-  // callers fall back to explicit config / built-in defaults.
+  // One shared, memoized /config fetch per Ctx. A failure answers null —
+  // callers fall back to explicit config / built-in defaults — and is not
+  // kept: the next caller asks again.
   let cfgPromise: Promise<AttestorPublicConfig | null> | undefined;
   const attestorUrl = config.attestorUrl?.replace(/\/$/, '');
   const attestorConfig = () => {
     if (!attestorUrl) return Promise.resolve(null);
     cfgPromise ??= fetch(`${attestorUrl}/config`)
       .then((r) => (r.ok ? (r.json() as Promise<AttestorPublicConfig>) : null))
-      .catch(() => null);
+      .catch(() => null)
+      .then((cfg) => {
+        if (cfg === null) cfgPromise = undefined;
+        return cfg;
+      });
     return cfgPromise;
   };
 

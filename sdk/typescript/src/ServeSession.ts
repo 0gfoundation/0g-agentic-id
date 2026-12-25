@@ -337,6 +337,16 @@ export class ServeSession {
     this.now = options.now ?? (() => Math.floor(Date.now() / 1000));
   }
 
+  async signedBy(proof: ServeProof, agentSeal: Address, chainId: bigint): Promise<boolean> {
+    const registry = this.verifiedFeedback;
+    const inTime = proof.deadline > BigInt(this.now() - this.clockSkew);
+    const readable = proof.version === undefined || (proof.version === SERVE_PROOF_VERSION && !!serveProofLayers(proof));
+    const ours = isAddress(registry, { strict: false }) && registry.toLowerCase() !== ZERO_ADDRESS
+      && (!proof.validator || proof.validator.toLowerCase() === registry.toLowerCase());
+    if (!inTime || !readable || !ours || agentSeal.toLowerCase() === ZERO_ADDRESS) return false;
+    return verifyServeProofSignature(proof, agentSeal, { chainId, verifyingContract: this.agenticID, validator: registry });
+  }
+
   /**
    * Verify a proof against chain state: signer == on-chain agentSeal (over the
    * digest bound to the configured VerifiedFeedbackRegistry), deadline not

@@ -37,7 +37,8 @@ import { requestKey, requestOnly, storeAfterMint } from './legacy/modelKey';
 import { sha256Hex, type SettingsDoc } from './Settings';
 import { SecretEnvRefusedError, type SecretEnvMode } from './secretEnv';
 import { assertOperatorComputeOptions, type OperatorOptions, type OperatorState } from './Operators';
-import { ServeSession, captureProof, proofFromResponse, parseServeProofHeader, type TaskExchange } from './ServeSession';
+import { ServeSession, captureProof, proofFromResponse, parseServeProofHeader, taskRevealOf, type TaskExchange } from './ServeSession';
+import { taskHashOf } from './taskHash';
 import { listedHashes, trustRegistryOf } from './TrustRegistry';
 import { mergeStatusOf, mergedRoleHashes, upstreamDigest, upstreamRecordOf, type MergeStatus, type UpstreamInfo } from './UpstreamMerge';
 import { SEALED_TAG_PERMISSIONS, type DelegationRecord, type ListedDelegation } from './Delegations';
@@ -47,7 +48,7 @@ import {
   buildCtx, OwnerWalletRequiredError, holderSigns, recordHeaders, requestOwner, requestSigner, requestSignerAddress, requireDelegatedAgent,
   requireDelegatedPermission, requireWallet, requireRequestSigner, type AgenticIDConfig, type Ctx,
 } from './context';
-import { makeAgentClient, type AgentClient, type AgentServiceEntry, type AgentRoute } from './AgentClient';
+import { makeAgentClient, type AgentClient, type AgentIdentity, type AgentServiceEntry, type AgentRoute } from './AgentClient';
 import type {
   ServeProof, GiveFeedbackParams, GiveFeedbackResult, AppendResponseParams,
   ReadAllFeedbackParams, GetSummaryParams, Feedback, FeedbackSummary, ServeData,
@@ -55,6 +56,20 @@ import type {
 } from './types';
 
 const ZERO = '0x0000000000000000000000000000000000000000';
+
+export interface KnownAgent {
+  url: string;
+  sealId?: Hash;
+  agentSeal?: Address;
+}
+
+class UnprovenHelloError extends Error {}
+
+interface AgentSurface {
+  services: AgentServiceEntry[];
+  routes: AgentRoute[];
+  agentId?: bigint;
+}
 
 /**
  * The agentId for a URL-form handle (`client` / `authenticate`): the one
@@ -666,9 +681,10 @@ export class AgentApi {
    * still ends up with no agentId gets a public handle and a console warning —
    * never a silent downgrade.
    */
-  async client(idOrUrl: bigint | string, opts?: { instanceId?: string; agentId?: bigint }): Promise<AgentClient> {
-    const base = await this.resolveBase(idOrUrl);
-    const disc = await this.discoverSurface(base);
+  async client(idOrUrl: bigint | string, opts?: { instanceId?: string; agentId?: bigint; known?: KnownAgent }): Promise<AgentClient> {
+    const known = typeof idOrUrl === 'bigint' && opts?.known ? await this.openKnown(idOrUrl, opts.known) : undefined;
+    const base = known?.base ?? await this.resolveBase(idOrUrl);
+    const disc: AgentSurface = known ?? await this.discoverSurface(base);
     const fromUrl = typeof idOrUrl === 'string';
     const agentId = fromUrl ? urlAgentId('client', base, disc.agentId, opts?.agentId) : idOrUrl;
     // #62: when the agentId came from the agent's (untrusted) /hello — or from
@@ -685,9 +701,10 @@ export class AgentApi {
       );
     }
     const owner = agentId !== undefined && this.hasAccount();
-    const auth = owner ? this.agentAuthSession(base, agentId!) : undefined;
-    const logAuth = owner ? async () => ({ ...(await this.signOwner('0GSealLog', base, agentId!, 'logs')), headers: recordHeaders(this.ctx) }) : undefined;
-    return makeAgentClient({ base, services: disc.services, routes: disc.routes, reauth: auth?.ensure, dropAuth: auth?.drop, logAuth, clientAddress: requestSignerAddress(this.ctx), instanceId: opts?.instanceId });
+    const sealId = known?.identity.sealId;
+    const auth = owner ? this.agentAuthSession(base, agentId!, sealId) : undefined;
+    const logAuth = owner ? async () => ({ ...(await this.signOwner('0GSealLog', base, agentId!, 'logs', sealId)), headers: recordHeaders(this.ctx) }) : undefined;
+    return makeAgentClient({ base, identity: known?.identity, services: disc.services, routes: disc.routes, reauth: auth?.ensure, dropAuth: auth?.drop, logAuth, clientAddress: requestSignerAddress(this.ctx), instanceId: opts?.instanceId });
   }
 
   /**
@@ -745,9 +762,9 @@ export class AgentApi {
    * happens to share the owner. Shared by {@link mintToken} (tag `0GSealAuth`)
    * and the `/log/agent` reader (tag `0GSealLog`).
    */
-  private async signOwner(tag: string, base: string, agentId: bigint, what: string): Promise<{ message: string; signature: string }> {
+  private async signOwner(tag: string, base: string, agentId: bigint, what: string, knownSealId?: Hash): Promise<{ message: string; signature: string }> {
     const { walletClient, account } = requireRequestSigner(this.ctx);
-    const sealId = await this.id.getSealId(agentId);
+    const sealId = knownSealId ?? await this.id.getSealId(agentId);
     requireDelegatedAgent(this.ctx, sealId, what);
     requireDelegatedPermission(this.ctx, SEALED_TAG_PERMISSIONS[tag] ?? 'session', what);
     // Audience is the origin (scheme://host[:port]) — that's what the runtime
@@ -1084,8 +1101,8 @@ export class AgentApi {
   }
 
   /** Sign `0GSealAuth` (audience-bound) and exchange it at `{base}/_seal/auth` for a token. */
-  private async mintToken(base: string, agentId: bigint): Promise<string> {
-    const { message, signature } = await this.signOwner('0GSealAuth', base, agentId, 'authenticate');
+  private async mintToken(base: string, agentId: bigint, sealId?: Hash): Promise<string> {
+    const { message, signature } = await this.signOwner('0GSealAuth', base, agentId, 'authenticate', sealId);
     const r = await fetch(`${base}/_seal/auth`, {
       method: 'POST',
       headers: { 'X-Auth-Message': message, 'X-Auth-Signature': signature, ...recordHeaders(this.ctx) },
@@ -1094,7 +1111,7 @@ export class AgentApi {
     return ((await r.json()) as { token: string }).token;
   }
 
-  private agentAuthSession(base: string, agentId: bigint): { ensure: () => Promise<string>; drop: () => void } {
+  private agentAuthSession(base: string, agentId: bigint, sealId?: Hash): { ensure: () => Promise<string>; drop: () => void } {
     const signer = requestSignerAddress(this.ctx)?.toLowerCase() ?? 'anon';
     const key = `${new URL(base).origin}|${signer}`;
     let entry = this.agentAuth.get(key);
@@ -1105,7 +1122,7 @@ export class AgentApi {
     const ensure = (): Promise<string> => {
       if (entry.token) return Promise.resolve(entry.token);
       if (!entry.mint) {
-        entry.mint = this.mintToken(base, agentId).then(
+        entry.mint = this.mintToken(base, agentId, sealId).then(
           (token) => { entry.token = token; entry.mint = undefined; return token; },
           (err) => { entry.mint = undefined; throw err; },
         );
@@ -1168,6 +1185,46 @@ export class AgentApi {
     return new URL(cardUrl).origin;
   }
 
+  private async signedHello(agentId: bigint, url: string): Promise<{ base: string; proof: ServeProof; surface: AgentSurface }> {
+    const base = new URL(url).origin;
+    const res = await fetch(`${base}/hello`, { signal: AbortSignal.timeout(10_000) })
+      .catch((e: unknown) => { throw new Error(`agent ${agentId}: ${base} did not answer: ${e instanceof Error ? e.message : String(e)}`); });
+    const proof = proofFromResponse(res);
+    if (!proof) throw new UnprovenHelloError(`${base}/hello carried no X-Agent-Proof`);
+    if (proof.agentId !== agentId) throw new UnprovenHelloError(`${base}/hello is signed as agent ${proof.agentId}, not ${agentId}`);
+    const responseBytes = new Uint8Array(await res.arrayBuffer());
+    const covered = taskRevealOf({ method: 'GET', url: `${base}/hello`, responseBytes, status: res.status })
+      .some((reveal) => taskHashOf(reveal).toLowerCase() === proof.taskHash.toLowerCase());
+    if (!covered) throw new UnprovenHelloError(`${base}/hello is not the answer its X-Agent-Proof signs`);
+    const hello = JSON.parse(new TextDecoder().decode(responseBytes)) as { public_url?: string; services?: AgentServiceEntry[]; routes?: AgentRoute[] };
+    if (!hello.public_url || new URL(hello.public_url).origin !== base) {
+      throw new UnprovenHelloError(`${base}/hello is signed for ${hello.public_url || 'no address'}, not for ${base}`);
+    }
+    return { base, proof, surface: { services: hello.services ?? [], routes: hello.routes ?? [] } };
+  }
+
+  private async openKnown(agentId: bigint, known: KnownAgent): Promise<(AgentSurface & { base: string; identity: AgentIdentity }) | undefined> {
+    const fromChain = async (): Promise<AgentIdentity> => {
+      const [sealId, agentSeal] = await Promise.all([this.id.getSealId(agentId), this.id.getAgentSeal(agentId)]);
+      return { sealId, agentSeal };
+    };
+    const kept = known.sealId && known.agentSeal ? { sealId: known.sealId, agentSeal: known.agentSeal } : undefined;
+    const [answer, first] = await Promise.all([
+      this.signedHello(agentId, known.url).catch((e: unknown) => { if (e instanceof UnprovenHelloError) return undefined; throw e; }),
+      kept ?? fromChain(),
+    ]);
+    if (!answer) return undefined;
+    const session = new ServeSession(this.ctx);
+    const isSigner = ({ agentSeal }: AgentIdentity) => session.signedBy(answer.proof, agentSeal, BigInt(this.ctx.chain.id));
+    let identity = first;
+    if (!(await isSigner(identity))) {
+      if (!kept) return undefined;
+      identity = await fromChain();
+      if (!(await isSigner(identity))) return undefined;
+    }
+    return { base: answer.base, ...answer.surface, identity };
+  }
+
   private async provenAttestorUrl(agentId: bigint): Promise<string> {
     if (!this.ctx.attestorUrl) throw new Error('no attestor configured');
     const sealId = await this.id.getSealId(agentId);
@@ -1176,16 +1233,12 @@ export class AgentApi {
     const row = (await r.json()) as { url?: string; agent_card?: { url?: string } };
     const raw = row.url ?? row.agent_card?.url;
     if (!raw) throw new Error('the attestor lists no serve url (not running)');
-    const origin = new URL(raw).origin;
-    const res = await fetch(`${origin}/hello`, { signal: AbortSignal.timeout(10_000) });
-    const proof = proofFromResponse(res);
-    if (!proof) throw new Error(`${origin}/hello carried no X-Agent-Proof`);
-    if (proof.agentId !== agentId) throw new Error(`${origin}/hello is signed as agent ${proof.agentId}, not ${agentId}`);
+    const { base, proof } = await this.signedHello(agentId, raw);
     const verdict = await new ServeSession(this.ctx).verifyProof(proof);
     if (!verdict.signerMatches || !verdict.notExpired) {
-      throw new Error(`${origin}/hello is not signed by agent ${agentId}'s on-chain agentSeal: ${verdict.reasons.join('; ')}`);
+      throw new Error(`${base}/hello is not signed by agent ${agentId}'s on-chain agentSeal: ${verdict.reasons.join('; ')}`);
     }
-    return origin;
+    return base;
   }
 
   /**
@@ -1195,7 +1248,7 @@ export class AgentApi {
    * Absent on pre-route / unprovisioned builds → empty surface + undefined id
    * (fetch/fetchWithProof still work; owner ops just aren't offered).
    */
-  private async discoverSurface(base: string): Promise<{ services: AgentServiceEntry[]; routes: AgentRoute[]; agentId?: bigint }> {
+  private async discoverSurface(base: string): Promise<AgentSurface> {
     try {
       const res = await fetch(`${base}/hello`);
       const hello = (await res.json()) as { services?: AgentServiceEntry[]; routes?: AgentRoute[] };
