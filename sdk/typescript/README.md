@@ -598,3 +598,47 @@ const pub  = await ag.agent.connect(agentId);        // explicit PUBLIC handle (
 - **Serve-proof binding** — attribution is `msg.sender` at submission; each proof also names a `submitter` (the redeemer) and is signed for exactly one VerifiedFeedbackRegistry. Treat proofs as sensitive regardless of transport.
 - **0G receipt timing** — `waitForTransaction` is tuned for 0G (120s + retries); if it times out the tx likely still landed — confirm by reading state.
 - **On-chain types** — `value`/`summaryValue` are `int128`, `feedbackIndex` is `uint64` (all bigint).
+
+## Storage paid from a 0G account
+
+When the attestor's `GET /config` names a `storage` block, an agent can keep
+its data on 0G Storage, paid by a **card**: a sponsorship of product
+`storage` to the agent's own storage account, given by any 0G account — the
+owner's or a company's. The attestor makes the storage account (`open`), the
+wallet that pays signs in at the 0G account service and offers the card, and
+the attestor takes the offer in the agent's name (`accept`). Money is whole
+millionths of a US dollar.
+
+What the card's amount does: it is the ceiling for a month at the storage
+service — `max_bytes` is what it pays for a whole month (20 GiB per 1 USD).
+What it does not do: once the amount is used up, nothing new is written or
+read, but what is stored already **goes on costing** beyond the amount, until
+30 days after the card has ended. The giver ends a card at 0G Account; after
+the end the data is kept 30 days and may then be erased.
+
+```ts
+// Li owns agent 812 and gives it a card of at most $1.00 a month
+const s = await ag.storage.status('0x<seal id>');
+const after = await ag.storage.giveCard('0x<seal id>', { capMicros: 1_000_000 });
+
+// whoever pays for somebody else's agent: the offer alone, its id back
+const { offerId } = await offerStorageCard({
+  account: after.account!, capMicros: 1_000_000,
+  giver: ownersWallet, chainId: 16602,
+});
+const now = await ag.storage.accept('0x<seal id>', offerId);
+```
+
+Each row of `listMyDeployments()` also carries `storage: { state, capMicros,
+endsAt } | null` — null while the attestor takes no cards. A sign-in at the
+account service opens the whole 0G account of the wallet that signs it, so
+the SDK signs one only for a service it knows itself (chain 16602's) or one
+you set (`accountService: { url, signinDomain }`; in the CLI
+`AGENTDNA_ACCOUNT_URL` and `AGENTDNA_ACCOUNT_DOMAIN`, both or neither), and
+`storage.status`, `open` and `accept` work everywhere — the browser has
+`giveCard` and `offerStorageCard` refuse before anything is signed, because
+the account service takes a sign-in only for its own console's page.
+Refusals are typed: `StorageCardMissingError` (the agent's data needs a card),
+`StorageRefusedError` (`reason`, `resetsAt`, `whose`) and
+`StorageCardRefusedError` (the giver's side), each with a sentence the words
+table maps to one line (`storageReasonWords`, `storageCardMissingWords`).
