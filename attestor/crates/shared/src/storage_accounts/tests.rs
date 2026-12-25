@@ -1270,3 +1270,223 @@ async fn an_account_the_service_will_not_open_is_told_its_own_word() {
         "a refusal no person can put right reads like no answer"
     );
 }
+
+#[tokio::test]
+async fn an_accept_takes_the_first_card_and_answers_with_the_look() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    files.stores_in(agent, &[&account]);
+    *files.held.lock().unwrap() = std::collections::HashMap::from([(account.clone(), 0)]);
+    let offer = service.offer(&account, "wang", 1_000_000);
+    put_row(store.as_ref(), agent, Some(&account), None, None, None).await;
+    let storage = world(store, service.clone(), files);
+
+    let told = storage.accept(agent, WANG, &offer, true).await.unwrap();
+    assert_eq!(told.account, Some(account.clone()));
+    assert_eq!(told.state, CardStanding::Active);
+    assert_eq!(told.cap_micros, Some(1_000_000));
+    assert_eq!(told.max_bytes, Some(21_474_836_480));
+    let row = storage_row_of(&storage, agent).await;
+    assert_eq!(row.card_id.as_deref(), Some(offer.as_str()));
+    assert_eq!(row.card_owner, Some(WANG));
+    assert_eq!(row.key_owner, Some(WANG), "the key is made for the taker");
+    assert_eq!(row.wanted_card, None);
+
+    let again = storage.accept(agent, WANG, &offer, true).await.unwrap();
+    assert_eq!(again.state, CardStanding::Active, "the same request again answers the same");
+    let row = storage_row_of(&storage, agent).await;
+    assert_eq!(row.key_number, 1, "no second key for the same owner");
+}
+
+#[tokio::test]
+async fn an_offer_that_is_not_there_or_not_for_this_agent_is_no_such_offer() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let elsewhere = service.open(SealId::repeat_byte(0x22)).await.unwrap();
+    let offer = service.offer(&account, "wang", 1_000_000);
+    let stray = service.offer(&elsewhere, "li", 1_000_000);
+    put_row(store.as_ref(), agent, Some(&account), None, None, None).await;
+    let storage = world(store, service.clone(), files);
+
+    for bad in ["card-999", stray.as_str()] {
+        assert_eq!(
+            storage.accept(agent, WANG, bad, true).await.unwrap_err(),
+            StorageError::NoSuchOffer,
+            "a card that is not offered to this agent"
+        );
+    }
+    let row = storage_row_of(&storage, agent).await;
+    assert_eq!(row.wanted_card, None, "nothing was asked for");
+}
+
+#[tokio::test]
+async fn a_live_card_of_the_owner_is_replaced_with_their_wallet_only() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let first = service.offer(&account, "wang", 1_000_000);
+    service.take_card(&account, &first).await.unwrap();
+    let second = service.offer(&account, "wang", 2_000_000);
+    let key = service
+        .add_key(&NewKey {
+            account_id: account.clone(),
+            holder: agent,
+            role: KeyRole::Own,
+            private_key: [9; 32],
+        })
+        .await
+        .unwrap();
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((&first, WANG, 1_000_000)),
+        Some((1, &key.key_id, key.address, &key.principal_id, WANG)),
+        None,
+    )
+    .await;
+    let storage = world(store, service.clone(), files);
+
+    assert_eq!(
+        storage.accept(agent, WANG, &second, false).await.unwrap_err(),
+        StorageError::WalletNeeded,
+        "a login may not replace a live card the owner brought"
+    );
+    let row = storage_row_of(&storage, agent).await;
+    assert_eq!(row.wanted_card, None, "nothing was asked for");
+
+    let told = storage.accept(agent, WANG, &second, true).await.unwrap();
+    assert_eq!(told.state, CardStanding::Active);
+    assert_eq!(told.cap_micros, Some(2_000_000));
+    let row = storage_row_of(&storage, agent).await;
+    assert_eq!(row.card_id.as_deref(), Some(second.as_str()));
+    assert_eq!(row.key_number, 2);
+    assert!(service
+        .cards(&account)
+        .await
+        .unwrap()
+        .iter()
+        .any(|card| card.id == first && card.state == CardState::Over),
+        "the old card is left");
+}
+
+#[tokio::test]
+async fn a_giver_without_money_leaves_the_old_card_gone_and_says_so() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let first = service.offer(&account, "wang", 1_000_000);
+    service.take_card(&account, &first).await.unwrap();
+    let second = service.offer(&account, "li", 2_000_000);
+    service.has_money("li", false);
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((&first, WANG, 1_000_000)),
+        None,
+        None,
+    )
+    .await;
+    let storage = world(store, service.clone(), files);
+
+    let refused = storage.accept(agent, LI, &second, true).await.unwrap_err();
+    let StorageError::CardRefused { reason, now } = refused else {
+        panic!("the refusal says the code: {refused:?}");
+    };
+    assert_eq!(reason, "sponsor_unfunded");
+    assert_eq!(
+        now.state,
+        CardStanding::Waiting,
+        "no card pays; the offer of the giver without money is still there"
+    );
+    assert_eq!(now.account, Some(account.clone()));
+    let row = storage_row_of(&storage, agent).await;
+    assert_eq!(row.wanted_card, None);
+    assert!(service
+        .cards(&account)
+        .await
+        .unwrap()
+        .iter()
+        .any(|card| card.id == first && card.state == CardState::Over),
+        "the old card was left before the new one was asked for");
+}
+
+#[tokio::test]
+async fn a_card_that_hands_back_or_a_card_of_the_same_owner_stays() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let first = service.offer(&account, "wang", 1_000_000);
+    service.take_card(&account, &first).await.unwrap();
+    let second = service.offer(&account, "li", 2_000_000);
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((&first, WANG, 1_000_000)),
+        None,
+        None,
+    )
+    .await;
+    let storage = world(store, service.clone(), files);
+
+    service.hand_back(&first);
+    let told = storage.accept(agent, LI, &second, true).await.unwrap();
+    assert_eq!(told.state, CardStanding::Active);
+    let row = storage_row_of(&storage, agent).await;
+    assert_eq!(row.card_id.as_deref(), Some(second.as_str()));
+    assert_eq!(
+        service
+            .cards(&account)
+            .await
+            .unwrap()
+            .iter()
+            .find(|card| card.id == second)
+            .unwrap()
+            .state,
+        CardState::Active,
+        "a card handing back is left, the offer is taken"
+    );
+}
+
+#[tokio::test]
+async fn two_owners_do_not_accept_at_the_same_time() {
+    let store = MemoryStorageStore::new();
+    let service = MockAccountService::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x11);
+    let account = service.open(agent).await.unwrap();
+    let wang = service.offer(&account, "wang", 1_000_000);
+    let li = service.offer(&account, "li", 1_000_000);
+    put_row(store.as_ref(), agent, Some(&account), None, None, None).await;
+    let storage = world(store.clone(), service.clone(), files);
+
+    let held = store.take_turn(agent, 60).await.unwrap().unwrap();
+    assert_eq!(
+        storage.accept(agent, LI, &li, true).await.unwrap_err(),
+        StorageError::Busy
+    );
+    store.end_turn(agent, &held.id).await.unwrap();
+    let done = storage.accept(agent, WANG, &wang, true).await.unwrap();
+    assert_eq!(done.state, CardStanding::Active);
+    let row = storage_row_of(&storage, agent).await;
+    assert_eq!(row.card_owner, Some(WANG), "the one who held the turn takes it");
+}
+
+async fn storage_row_of(storage: &AccountStorage, agent: SealId) -> StorageRow {
+    let store = &storage.store;
+    store.get(agent).await.unwrap().unwrap()
+}
