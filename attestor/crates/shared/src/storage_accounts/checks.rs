@@ -700,6 +700,20 @@ enum Looked {
     Away,
 }
 
+fn went(answer: &Result<bool, settle::SettleError>) -> Looked {
+    match answer {
+        Ok(_) => Looked::Done,
+        Err(settle::SettleError::Unavailable(op, why)) => {
+            tracing::warn!(op, why = %why, "storage: no answer");
+            Looked::Away
+        }
+        Err(one) => {
+            tracing::warn!(one = ?one, "storage: the settle said no");
+            Looked::Answered
+        }
+    }
+}
+
 fn other_accounts(files: &[AgentFile], except: Option<&str>) -> Vec<String> {
     let mut accounts = Vec::new();
     for file in files {
@@ -997,62 +1011,23 @@ impl AccountStorage {
             .store
             .take_turn(agent, self.limits.turn.as_secs() as i64)
             .await;
+        let mut back_at_once = None;
         if let Ok(Some(turn)) = turn {
-            if let Some(read) = cards.clone() {
-                match settle::settle(
-                    self.store.as_ref(),
-                    service,
-                    self.kms.as_ref(),
-                    &self.keys(),
-                    &row,
-                    &turn.id,
-                    &read,
-                    None,
-                    (self.now)(),
-                )
+            match self
+                .settled_again(service, &account, &row, &turn.id, &mut cards)
                 .await
-                {
-                    Ok(false) => {}
-                    answer => {
-                        match self.heard_cards(&account).await {
-                            Heard::Yes(fresh) => cards = Some(fresh),
-                            Heard::Refused => {
-                                return (Looked::Answered, None);
-                            }
-                            Heard::Nothing => {
-                                return match answer {
-                                    Err(settle::SettleError::Unavailable(op, why)) => {
-                                        tracing::warn!(op, why = %why, "storage: no answer");
-                                        (Looked::Away, None)
-                                    }
-                                    Err(one) => {
-                                        tracing::warn!(one = ?one, "storage: the settle said no");
-                                        (Looked::Answered, None)
-                                    }
-                                    Ok(_) => (Looked::Done, None),
-                                };
-                            }
-                        }
-                        if let Err(one) = answer {
-                            looked = match one {
-                                settle::SettleError::Unavailable(op, why) => {
-                                    tracing::warn!(op, why = %why, "storage: no answer");
-                                    Looked::Away
-                                }
-                                one => {
-                                    tracing::warn!(one = ?one, "storage: the settle said no");
-                                    Looked::Answered
-                                }
-                            };
-                        }
-                    }
-                }
+            {
+                Ok(after) => looked = after,
+                Err(one) => back_at_once = Some(one),
             }
             if let Err(error) = self.store.end_turn(agent, &turn.id).await {
                 tracing::warn!(error = %error, "storage: the turn stays until it runs out");
             }
         } else {
             looked = Looked::Skipped;
+        }
+        if let Some(back) = back_at_once {
+            return (back, None);
         }
         let row = self.store.get(agent).await.ok().flatten().unwrap_or(row);
         let Some(read) = cards.as_ref() else {
@@ -1082,6 +1057,42 @@ impl AccountStorage {
             tracing::warn!(error = %error, "storage: what was seen could not be noted");
         }
         (looked, cards)
+    }
+
+    async fn settled_again(
+        &self,
+        service: &dyn AccountService,
+        account: &str,
+        row: &StorageRow,
+        turn: &str,
+        cards: &mut Option<Vec<Card>>,
+    ) -> Result<Looked, Looked> {
+        let Some(read) = cards.clone() else {
+            return Ok(Looked::Done);
+        };
+        let answer = settle::settle(
+            self.store.as_ref(),
+            service,
+            self.kms.as_ref(),
+            &self.keys(),
+            row,
+            turn,
+            &read,
+            None,
+            (self.now)(),
+        )
+        .await;
+        match answer {
+            Ok(false) => return Ok(Looked::Done),
+            answer => {
+                match self.heard_cards(account).await {
+                    Heard::Yes(fresh) => *cards = Some(fresh),
+                    Heard::Refused => return Err(Looked::Answered),
+                    Heard::Nothing => return Err(went(&answer)),
+                }
+                Ok(went(&answer))
+            }
+        }
     }
 
     async fn heard_cards(&self, account: &str) -> Heard<Vec<Card>> {
