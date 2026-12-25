@@ -15,9 +15,11 @@ pub mod commits;
 pub mod config;
 pub mod credentials_repo;
 pub mod crypto;
+pub mod data_key;
 pub mod error;
 pub mod events;
 pub mod events_bus;
+pub mod hybrid_kem;
 pub mod i_data_validate;
 pub mod identity;
 pub mod image_attestation;
@@ -55,7 +57,7 @@ pub use events::WsEvent;
 pub use words::without_addresses;
 pub use traits::{
     ChainClient, CryptoModule, DeploymentRepo, EventBus, EventSubscription, IdempotencyStore,
-    JobQueue, Lane, SandboxClient, StaleRunner, StorageClient,
+    JobQueue, Lane, SandboxClient, SentUpdate, StaleRunner, StorageClient,
 };
 pub use types::*;
 

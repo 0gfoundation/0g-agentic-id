@@ -30,6 +30,10 @@ import (
 //
 // data_key is the role-level key (reused across all blobs under this role
 // so a manifest entry's storage_ptr from a prior push still decrypts).
+//
+// LEGACY(ecies-data-key): oldKey is set when the role moves to dataKey from it
+// (rekey.go): the committed manifest opens with oldKey, and no blob it names
+// is reused. A held entry's committed version is encrypted again.
 func (u *Uploader) pushManifest(
 	ctx context.Context,
 	role string,
@@ -37,6 +41,7 @@ func (u *Uploader) pushManifest(
 	dataKey []byte,
 	oldEntry *chain.IntelligentData,
 	basis string,
+	oldKey []byte,
 	away bool,
 ) (chain.IntelligentData, error) {
 	newManifest, err := manifest.Unmarshal(plaintext)
@@ -48,19 +53,25 @@ func (u *Uploader) pushManifest(
 	// on every subsequent push. Without it, every entry is treated as "new".
 	var oldManifest *manifest.Manifest
 	if oldEntry != nil {
-		oldManifest, err = u.fetchOldManifest(ctx, oldEntry, dataKey)
+		openWith := dataKey
+		if oldKey != nil {
+			openWith = oldKey
+		}
+		oldManifest, err = u.fetchOldManifest(ctx, oldEntry, openWith)
 		if err != nil {
 			return chain.IntelligentData{}, fmt.Errorf("fetch prior manifest for %s: %w", role, err)
 		}
 	}
 
 	held := resolveHeld(role, newManifest, oldManifest)
+	moves := oldKey != nil
+	anew := moves || away
 
 	// What the committed manifest references is encrypted with this key
 	// too: an entry whose content moved to another path, or a later commit
 	// that comes back to this one, reuses it (uploaded.go).
 	kid := keyID(dataKey)
-	if oldManifest != nil && !away {
+	if oldManifest != nil && !anew {
 		for _, e := range oldManifest.Entries {
 			if !e.IsHeld() {
 				u.uploaded.keepEntry(role, kid, e.ContentHash, e.StoragePtr)
@@ -74,7 +85,7 @@ func (u *Uploader) pushManifest(
 	reused, fresh := 0, 0
 	for i := range newManifest.Entries {
 		e := &newManifest.Entries[i]
-		if away && held[e.Path] {
+		if away && !moves && held[e.Path] {
 			ptr, ok := u.pending.blob(role, e.Path, basis, e.ContentHash)
 			if !ok {
 				if ptr, err = u.carryBlob(ctx, e.StoragePtr, u.locationOf(oldEntry)); err != nil {
@@ -86,7 +97,7 @@ func (u *Uploader) pushManifest(
 			fresh++
 			continue
 		}
-		if oldManifest != nil && !away {
+		if oldManifest != nil && !anew {
 			if oldE := oldManifest.EntryByPath(e.Path); oldE != nil && oldE.ContentHash == e.ContentHash {
 				e.StoragePtr = oldE.StoragePtr
 				reused++
@@ -105,7 +116,13 @@ func (u *Uploader) pushManifest(
 			reused++
 			continue
 		}
-		content, err := u.adapter.LoadEntry(ctx, role, e.Path)
+		var content []byte
+		var err error
+		if moves && held[e.Path] {
+			content, err = u.committedEntry(ctx, e.StoragePtr, u.locationOf(oldEntry), oldKey)
+		} else {
+			content, err = u.adapter.LoadEntry(ctx, role, e.Path)
+		}
 		if err != nil {
 			return chain.IntelligentData{}, fmt.Errorf("LoadEntry[%s] %s: %w", role, e.Path, err)
 		}
@@ -136,7 +153,7 @@ func (u *Uploader) pushManifest(
 	// Nothing changed on chain's side (the drift was only a held entry
 	// standing for its committed version): keep the committed manifest blob
 	// rather than upload an identical one and send a transaction for it.
-	if oldManifest != nil && fresh == 0 && !away {
+	if oldManifest != nil && fresh == 0 && !anew {
 		if prior, err := oldManifest.Marshal(); err == nil && bytes.Equal(prior, filled) {
 			return *oldEntry, nil
 		}

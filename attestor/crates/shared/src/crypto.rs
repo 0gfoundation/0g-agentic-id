@@ -35,6 +35,14 @@ pub fn seal_material(chain_id: u64, contract: Address, seal_id: SealId) -> Vec<u
     m
 }
 
+/// The KMS material of an agent's post-quantum root: the seal's material and a
+/// label. Frozen like `seal_material`: the agent's ML-KEM key comes from it.
+pub fn pq_root_material(chain_id: u64, contract: Address, seal_id: SealId) -> Vec<u8> {
+    let mut m = seal_material(chain_id, contract, seal_id);
+    m.extend_from_slice(b"0g-agentdna/pq-root/v1");
+    m
+}
+
 pub struct RealCrypto {
     /// KMS handle for per-seal agentSeal derivation.
     kms: Arc<dyn KmsClient>,
@@ -99,6 +107,12 @@ impl CryptoModule for RealCrypto {
             pub_key,
             priv_key: priv_bytes,
         })
+    }
+
+    async fn derive_pq_root(&self, seal_id: SealId) -> anyhow::Result<[u8; 32]> {
+        self.kms
+            .derive_v2(&pq_root_material(self.chain_id, self.contract, seal_id))
+            .await
     }
 
     fn aes_gcm_encrypt(&self, plaintext: &[u8], key: &[u8; 32]) -> anyhow::Result<Vec<u8>> {

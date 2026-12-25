@@ -271,6 +271,20 @@ func TestHolds(t *testing.T) {
 	}
 }
 
+func TestDownload_V2TakesNoFileLargerThanAnyBlob(t *testing.T) {
+	r, _ := v2World(t)
+	most := maxV2File
+	t.Cleanup(func() { maxV2File = most })
+	maxV2File = 10
+	for size, want := range map[int]bool{10: true, 11: false} {
+		h := r.put("mine", blob(t, size))
+		_, err := ActiveV2().read(context.Background(), ActiveV2().keys(), h)
+		if (err == nil) != want {
+			t.Fatalf("%d bytes: %v", size, err)
+		}
+	}
+}
+
 func TestUseV2_ForgetsWhatTheOldKeysFound(t *testing.T) {
 	_, v := v2World(t)
 	h, err := UploadV2(context.Background(), []byte("x"), v)
@@ -291,6 +305,7 @@ func TestPointer_Location(t *testing.T) {
 		{Pointer{Storage: StorageV2, Indexer: "https://relayer.example"}, "v2"},
 		{Pointer{Indexer: "https://own"}, "https://own"},
 		{Pointer{}, "https://fallback"},
+		{Pointer{Storage: "another-storage", Indexer: "https://own"}, "https://own"},
 	} {
 		got := c.p.Location("https://fallback")
 		if name := map[bool]string{true: "v2", false: got.Indexer}[got.V2]; name != c.want {

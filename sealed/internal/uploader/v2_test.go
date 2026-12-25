@@ -60,6 +60,20 @@ func commitBoth(t *testing.T, v2 bool) (*uploadHarness, map[string]string) {
 	return h, pointersOnChain(t, h)
 }
 
+func TestUseV2_TakesRoomAndOwesAListForKeysOfOthers(t *testing.T) {
+	v := dataplane.V2{Relayer: testRelayer, Write: dataplane.StorageKey{Account: "mine"}, HeldBytes: 3, MaxBytes: 9}
+	h := newHarness(t, twoRoles)
+	h.up.useV2(v)
+	if h.up.untold || h.up.room != (Room{Held: 3, Max: 9}) || h.up.home.Account() != "mine" || h.up.uploadsPayGas() {
+		t.Fatalf("%+v", h.up)
+	}
+	v.Read = []dataplane.StorageKey{{Account: "source"}}
+	h.up.useV2(v)
+	if !h.up.untold {
+		t.Fatal("a boot with a key of another account owes no list")
+	}
+}
+
 func TestApply_V1PointerKeepsItsShape(t *testing.T) {
 	h, ptrs := commitBoth(t, false)
 	for _, e := range h.chain.entries {

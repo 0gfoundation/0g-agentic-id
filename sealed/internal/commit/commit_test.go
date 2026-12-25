@@ -198,6 +198,17 @@ func TestCommit_LaterAndStale(t *testing.T) {
 	}
 }
 
+func TestCommit_OneThatWasGivenUpIsNotAStaleOne(t *testing.T) {
+	for _, code := range []string{"commit_failed", "commits_off"} {
+		a, _, c := world(t, &desk{status: 409, body: `{"error":{"code":"` + code + `","message":"m"}}`})
+		_, err := a.Commit(context.Background(), c)
+		var later *uploader.Later
+		if err == nil || errors.Is(err, ErrStale) || errors.Is(err, uploader.ErrUnsettled) || errors.As(err, &later) || !strings.Contains(err.Error(), code) {
+			t.Fatalf("%s: %v", code, err)
+		}
+	}
+}
+
 func TestCommit_AnUnknownOutcomeIsNotARefusal(t *testing.T) {
 	a, fc, c := world(t, &desk{hangUp: true})
 	if _, err := a.Commit(context.Background(), c); !errors.Is(err, uploader.ErrUnsettled) || fc.reads != 1 {

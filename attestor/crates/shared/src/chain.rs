@@ -16,8 +16,8 @@
 
 use crate::auth::operator::OperatorCheckpoint;
 use crate::traits::{
-    ChainClient, OperatorContinuity, OperatorContinuityRejection, MAX_OPERATOR_CHECKPOINT_SPAN,
-    OPERATOR_TRANSFER_LOG_CHUNK,
+    ChainClient, OperatorContinuity, OperatorContinuityRejection, SentUpdate,
+    MAX_OPERATOR_CHECKPOINT_SPAN, OPERATOR_TRANSFER_LOG_CHUNK,
 };
 use crate::types::*;
 use alloy::eips::{BlockId, BlockNumberOrTag, RpcBlockHash};
@@ -351,15 +351,14 @@ where
     submit_lock: tokio::sync::Mutex<()>,
     submit_pool: sqlx::PgPool,
     /// AgenticID's `trustRegistry()` answer (`TRUST_REGISTRY_TTL`).
-    trust_registry_answer: AnswerCache<Option<Address>>,
+    trust_registry_answer: AnswerCache<Address>,
     may_update_answer: AnswerCache<bool>,
     _t: PhantomData<T>,
 }
 
 /// How long `trust_registry` keeps the chain's answer. The address is fixed
 /// in the AgenticID implementation and changes only with a beacon upgrade,
-/// so `GET /provision`, which every boot calls, reads it from the chain at
-/// most once a minute.
+/// so the claims of the boots within a minute share one read.
 const TRUST_REGISTRY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// One chain answer, kept for `ttl` after it was read. A read that failed is
@@ -867,6 +866,51 @@ where
         Ok((r.sourceAgentId, r.allowed))
     }
 
+    async fn merge_allowed_at(
+        &self,
+        clone_agent_id: AgentId,
+        block: u64,
+    ) -> anyhow::Result<(AgentId, bool)> {
+        let gate = self.clone_gate.ok_or_else(|| {
+            anyhow::anyhow!("clone gate not configured (ATTESTOR_CLONE_GATE_ADDR unset)")
+        })?;
+        let c = ICloneGate::new(gate, self.provider.clone());
+        let r = c
+            .mergeAllowed(clone_agent_id)
+            .block(block.into())
+            .call()
+            .await?;
+        Ok((r.sourceAgentId, r.allowed))
+    }
+
+    async fn idata_and_keys_at(
+        &self,
+        agent_id: AgentId,
+        block: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, Vec<Bytes>)> {
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        let datas = c
+            .intelligentDatasOf(agent_id)
+            .block(block.into())
+            .call()
+            .await?
+            ._0;
+        let keys = c
+            .sealedKeysOf(agent_id)
+            .block(block.into())
+            .call()
+            .await?
+            ._0;
+        let datas = datas
+            .into_iter()
+            .map(|d| IntelligentData {
+                description: d.dataDescription,
+                data_hash: d.dataHash,
+            })
+            .collect();
+        Ok((datas, keys))
+    }
+
     async fn record_clone_source(
         &self,
         source_agent_id: AgentId,
@@ -977,20 +1021,12 @@ where
         Ok(c.isTrustedAttestor(addr).call().await?._0)
     }
 
-    async fn trust_registry(&self) -> anyhow::Result<Option<Address>> {
+    async fn trust_registry(&self) -> anyhow::Result<Address> {
         if let Some(answer) = self.trust_registry_answer.get(std::time::Instant::now()) {
             return Ok(answer);
         }
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
-        let answer = match c.trustRegistry().call().await {
-            Ok(r) => (r._0 != Address::ZERO).then_some(r._0),
-            // LEGACY(pre-1.4.0): the contract refused the call, as an
-            // AgenticID without the function does (0G answers JSON-RPC code
-            // 3, "execution reverted"). Every other error, one the node
-            // answered included, stays an error, never "no registry".
-            Err(alloy::contract::Error::TransportError(e)) if is_execution_revert(&e) => None,
-            Err(e) => return Err(e.into()),
-        };
+        let answer = c.trustRegistry().call().await?._0;
         self.trust_registry_answer
             .put(std::time::Instant::now(), answer);
         Ok(answer)
@@ -1143,7 +1179,7 @@ where
         agent_id: AgentId,
         entries: Vec<IntelligentData>,
         sealed_keys: Vec<Bytes>,
-    ) -> anyhow::Result<TxHash> {
+    ) -> anyhow::Result<SentUpdate> {
         let call_data = AgenticID::updateCall {
             tokenId: agent_id,
             newDatas: entries
@@ -1186,12 +1222,15 @@ where
         .await?;
         let tx_hash = *pending.tx_hash();
         tracing::info!(?tx_hash, %agent_id, gas, "alloy: update submitted");
-        Ok(tx_hash)
+        Ok(SentUpdate {
+            tx_hash,
+            gas: gas as u64,
+        })
     }
 
     async fn updates_left(&self) -> anyhow::Result<Option<u64>> {
         let balance = self.provider.get_balance(self.sender).await?;
-        let price = U256::from(self.max_fee_wei) * U256::from(TYPICAL_UPDATE_GAS);
+        let price = U256::from(self.max_fee_wei) * U256::from(crate::commits::GAS_OF_A_SAVE);
         if price.is_zero() {
             return Ok(None);
         }
@@ -1199,8 +1238,7 @@ where
     }
 }
 
-const MOST_UPDATE_GAS: u128 = 6_000_000;
-const TYPICAL_UPDATE_GAS: u64 = 600_000;
+const MOST_UPDATE_GAS: u128 = 12_000_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateRefused {
@@ -1560,31 +1598,10 @@ mod tests {
         );
     }
 
-    /// AgenticID before 1.4.0 has no `trustRegistry()`: 0G answers the call
-    /// with code 3 (measured on Galileo). A revert, and only a revert, is "no
-    /// registry"; an error the node answered for another reason, or no
-    /// answer at all, is an error, and is not kept.
+    /// A failed read is an error and is not kept; an answer is.
     #[tokio::test]
-    async fn trust_registry_is_none_only_when_the_call_reverts() {
+    async fn trust_registry_keeps_the_answer_and_never_a_failure() {
         use std::sync::atomic::Ordering::SeqCst;
-        let (url, served, server) = jsonrpc_peer(vec![serde_json::json!({
-            "error": {"code": 3, "message": "execution reverted", "data": "0x"}
-        })])
-        .await;
-        let chain = chain_at(url);
-        assert_eq!(chain.trust_registry().await.unwrap(), None);
-        assert_eq!(chain.trust_registry().await.unwrap(), None);
-        assert_eq!(served.load(SeqCst), 1, "the answer is kept");
-        server.await.unwrap();
-
-        // A node that reports the revert under another code.
-        let (url, _, server) = jsonrpc_peer(vec![serde_json::json!({
-            "error": {"code": -32000, "message": "execution reverted"}
-        })])
-        .await;
-        assert_eq!(chain_at(url).trust_registry().await.unwrap(), None);
-        server.await.unwrap();
-
         // No answer: nothing listens there.
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", closed.local_addr().unwrap())
@@ -1596,15 +1613,15 @@ mod tests {
         let registry = Address::repeat_byte(0x77);
         let (url, served, server) = jsonrpc_peer(vec![
             serde_json::json!({"error": {"code": -32000, "message": "header not found"}}),
-            serde_json::json!({"error": {"code": -32603, "message": "internal error"}}),
+            serde_json::json!({"error": {"code": 3, "message": "execution reverted", "data": "0x"}}),
             serde_json::json!({"result": format!("0x{}", hex::encode(registry.into_word()))}),
         ])
         .await;
         let chain = chain_at(url);
         assert!(chain.trust_registry().await.is_err());
         assert!(chain.trust_registry().await.is_err());
-        assert_eq!(chain.trust_registry().await.unwrap(), Some(registry));
-        assert_eq!(chain.trust_registry().await.unwrap(), Some(registry));
+        assert_eq!(chain.trust_registry().await.unwrap(), registry);
+        assert_eq!(chain.trust_registry().await.unwrap(), registry);
         assert_eq!(served.load(SeqCst), 3, "errors are not kept; the answer is");
         server.await.unwrap();
     }

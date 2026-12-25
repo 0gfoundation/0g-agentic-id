@@ -92,6 +92,7 @@ func (u *Uploader) upstreamEntry(
 	up *UpstreamCommit,
 	chainEntries []chain.IntelligentData,
 	chainSealedKeys map[[32]byte][]byte,
+	rekey bool,
 ) (*chain.IntelligentData, []byte, error) {
 	onChain := findChainEntry(chainEntries, UpstreamRole)
 	if up != nil {
@@ -99,6 +100,24 @@ func (u *Uploader) upstreamEntry(
 	} else if c := u.carried(onChain); c != nil {
 		logger.Logf("uploader.Apply: carrying the upstream record of merge %s, whose own commit has not been seen on chain", c.Merge)
 		up = c
+	}
+	// LEGACY(ecies-data-key): the record moves with the roles. One that does
+	// not open (its blob gone from storage, say) stays as it is: nothing in
+	// it is worth stopping the others for (merge starts over without it).
+	var moved pendingKey
+	basis := basisOf(onChain)
+	moves := rekey && movable(onChain, chainSealedKeys)
+	if moves {
+		k, oldKey, b, err := u.rekeyOf(onChain, chainSealedKeys)
+		if err == nil && up == nil {
+			up, err = u.upstreamOnChain(ctx, onChain, oldKey)
+		}
+		if err != nil {
+			logger.Logf("uploader.Rekey: the upstream record keeps its data key: %v", err)
+			moves = false
+		} else {
+			moved, basis = k, b
+		}
 	}
 	if up == nil {
 		if onChain == nil {
@@ -111,7 +130,7 @@ func (u *Uploader) upstreamEntry(
 		if !u.onV1(onChain) {
 			return onChain, sk, nil
 		}
-		dataKey, err := dataplane.UnsealDataKey(sk, u.agentSealPriv)
+		dataKey, err := dataplane.OpenDataKey(sk, u.agentSealPriv, u.agentKEM)
 		if err != nil {
 			return nil, nil, fmt.Errorf("uploader.Apply: unseal data_key: %w", err)
 		}
@@ -124,13 +143,15 @@ func (u *Uploader) upstreamEntry(
 	if len(up.Plaintext) == 0 || up.Source == "" || up.Digest == "" {
 		return nil, nil, fmt.Errorf("uploader.Apply: incomplete upstream record")
 	}
-	dataKey, sealedKey, err := u.resolveKey(UpstreamRole, onChain, chainSealedKeys)
-	if err != nil {
-		return nil, nil, err
+	dataKey, sealedKey := moved.dataKey, moved.sealedKey
+	if !moves {
+		var err error
+		if dataKey, sealedKey, err = u.resolveKey(UpstreamRole, onChain, chainSealedKeys); err != nil {
+			return nil, nil, err
+		}
 	}
 	sum := sha256.Sum256(up.Plaintext)
 	contentHash := hex.EncodeToString(sum[:])
-	basis := basisOf(onChain)
 	if e, ok := u.pending.leaf(UpstreamRole, basis, contentHash); ok {
 		logger.Logf("uploader.Apply: %s reuses the blob an earlier attempt uploaded (0x%x)", UpstreamRole, e.DataHash)
 		return &e, sealedKey, nil

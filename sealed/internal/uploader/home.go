@@ -143,7 +143,7 @@ func (u *Uploader) childrenOf(ctx context.Context, e *chain.IntelligentData, sea
 	}
 	m := u.manifests[e.DataHash]
 	if m == nil {
-		dataKey, err := dataplane.UnsealDataKey(sealedKey, u.agentSealPriv)
+		dataKey, err := dataplane.OpenDataKey(sealedKey, u.agentSealPriv, u.agentKEM)
 		if err != nil {
 			return nil, err
 		}
@@ -235,11 +235,11 @@ const Full = "full"
 
 type Room struct{ Held, Max int64 }
 
-func (u *Uploader) fits(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, entries []chain.IntelligentData, keys map[[32]byte][]byte) error {
+func (u *Uploader) fits(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, entries []chain.IntelligentData, keys map[[32]byte][]byte, rekey bool) error {
 	if u.home == nil || u.room.Max <= 0 {
 		return nil
 	}
-	p, err := u.plan(ctx, plaintexts, up, entries, keys)
+	p, err := u.plan(ctx, plaintexts, up, entries, keys, rekey)
 	if err != nil {
 		return err
 	}

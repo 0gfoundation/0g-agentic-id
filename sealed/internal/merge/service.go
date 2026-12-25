@@ -23,6 +23,7 @@ import (
 	"seal-verify/internal/chain"
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/manifest"
 	"seal-verify/internal/privsep"
@@ -65,6 +66,9 @@ type Deps struct {
 	// SealPriv is agent_seal_priv: it opens the data keys sealed to this
 	// clone. It never leaves sealed.
 	SealPriv []byte
+	// AgentKEM is the agent's ML-KEM key, which opens hybrid data keys
+	// together with SealPriv; nil without a post-quantum root.
+	AgentKEM *hybridkem.Key
 	// FallbackIndexer is used for a blob whose description names none.
 	FallbackIndexer string
 	// Committed is the clone's roles as the watcher commits them
@@ -651,18 +655,25 @@ func (s *Service) againBase(ctx context.Context, du DeferredUnit, tv *theirsVers
 		return UnitBase{Known: true, Hash: o.units[du.Path]}, o, ""
 	}
 	name := unitName(du.Role, du.Path)
-	var key []byte
+	var o *opened
+	var err error
+	tried := false
 	tRef := tv.refs[du.Role]
+	at := s.olderBlob(du.Storage, tv, tRef, bRef)
+	// theirs' key, or the one of the version last merged when the source
+	// has moved to a new one since (LEGACY(ecies-data-key): useOldKeys).
 	for _, r := range []*roleRef{tRef, bRef} {
-		if r != nil && r.Key != nil {
-			key = r.Key
+		if r == nil || r.Key == nil {
+			continue
+		}
+		tried = true
+		if o, err = s.open(ctx, &roleRef{Role: du.Role, DataHash: h, Key: r.Key, At: at}); err == nil {
 			break
 		}
 	}
-	if key == nil {
+	if !tried {
 		return UnitBase{}, nil, fmt.Sprintf("%s, left for the owner last time, has no base now (no key for its role), so it is for the agent as a unit without one.", name)
 	}
-	o, err := s.open(ctx, &roleRef{Role: du.Role, DataHash: h, Key: key, At: s.olderBlob(du.Storage, tv, tRef, bRef)})
 	if err != nil {
 		return UnitBase{}, nil, fmt.Sprintf("%s, left for the owner last time, has no base now (%v), so it is for the agent as a unit without one.", name, err)
 	}

@@ -14,6 +14,7 @@ import (
 
 	"seal-verify/internal/chain"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/manifest"
 )
 
@@ -25,6 +26,41 @@ type CommitPlan struct {
 	Entries int
 	Send    bool
 	Bytes   int64
+	// Hybrid and NewHybrid count the entries whose data key goes hybrid: as
+	// it is on chain already, and written there for the first time.
+	Hybrid, NewHybrid int
+}
+
+// Gas a hybrid sealed key (about 1.2 KB) adds to an update, rounded up from
+// the contract's storage code run on anvil (2026-12-22, 6 entries): 0.75M an
+// entry when first written, 0.19M in every update after it, since an update
+// clears and writes every sealed key again.
+const (
+	newHybridKeyGas  = 800_000
+	heldHybridKeyGas = 200_000
+)
+
+func (p CommitPlan) keyGas() int64 {
+	return heldHybridKeyGas*int64(p.Hybrid) + newHybridKeyGas*int64(p.NewHybrid)
+}
+
+// keyGasOf is keyGas of an update that writes sealedKeys over onChain's.
+func keyGasOf(sealedKeys [][]byte, onChain map[[32]byte][]byte) int64 {
+	held := map[string]bool{}
+	for _, k := range onChain {
+		held[string(k)] = true
+	}
+	var p CommitPlan
+	for _, k := range sealedKeys {
+		switch {
+		case !hybridkem.IsHybrid(k):
+		case held[string(k)]:
+			p.Hybrid++
+		default:
+			p.NewHybrid++
+		}
+	}
+	return p.keyGas()
 }
 
 // UpdateGasFor is the gas an AgenticID update carrying entries takes,
@@ -51,17 +87,26 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 	if err != nil {
 		return CommitPlan{}, fmt.Errorf("uploader.PlanCommit: read sealedKeysOf: %w", err)
 	}
-	return u.plan(ctx, plaintexts, up, chainEntries, chainSealedKeys)
+	return u.plan(ctx, plaintexts, up, chainEntries, chainSealedKeys, false)
 }
 
-func (u *Uploader) plan(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, chainEntries []chain.IntelligentData, chainSealedKeys map[[32]byte][]byte) (CommitPlan, error) {
+func (u *Uploader) plan(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, chainEntries []chain.IntelligentData, chainSealedKeys map[[32]byte][]byte, rekey bool) (CommitPlan, error) {
 	var p CommitPlan
+	countKey := func(onChain *chain.IntelligentData, moves bool) {
+		switch {
+		case moves, onChain == nil && u.sealsHybrid():
+			p.NewHybrid++
+		case onChain != nil && hybridkem.IsHybrid(chainSealedKeys[onChain.DataHash]):
+			p.Hybrid++
+		}
+	}
 	for _, r := range u.adapter.Roles() {
 		chainEntry := findChainEntry(chainEntries, r.Name)
 		plaintext, ok := plaintexts[r.Name]
 		if !ok {
 			if chainEntry != nil {
 				p.Entries++
+				countKey(chainEntry, false)
 			}
 			continue
 		}
@@ -70,20 +115,32 @@ func (u *Uploader) plan(ctx context.Context, plaintexts map[string][]byte, up *U
 		defaultSum := sha256.Sum256(u.adapter.Defaults(r.Name))
 		isDefault := contentSum == defaultSum
 		away := u.onV1(chainEntry)
+		moves := rekey && movable(chainEntry, chainSealedKeys)
 		switch {
 		case isDefault:
 			if chainEntry != nil {
 				p.Send = true
 			}
-		case u.known(r.Name, chainEntry) && u.agent.ChainEntry(r.Name).ContentHash == contentHashHex && !away:
+		case u.known(r.Name, chainEntry) && u.agent.ChainEntry(r.Name).ContentHash == contentHashHex && !away && !moves:
 			p.Entries++
+			countKey(chainEntry, false)
 		default:
 			p.Entries++
-			dataKey, _, err := u.resolveKey(r.Name, chainEntry, chainSealedKeys)
+			countKey(chainEntry, moves)
+			var dataKey, openKey []byte
+			var err error
+			basis := basisOf(chainEntry)
+			if moves {
+				var k pendingKey
+				k, openKey, basis, err = u.rekeyOf(chainEntry, chainSealedKeys)
+				dataKey = k.dataKey
+			} else {
+				dataKey, _, err = u.resolveKey(r.Name, chainEntry, chainSealedKeys)
+				openKey = dataKey
+			}
 			if err != nil {
 				return CommitPlan{}, err
 			}
-			basis := basisOf(chainEntry)
 			kid := keyID(dataKey)
 			leaf := u.shapeOf(r.Name) != framework.DirectoryManifest
 			if _, reused := u.pending.leaf(r.Name, basis, contentHashHex); reused {
@@ -98,7 +155,7 @@ func (u *Uploader) plan(ctx context.Context, plaintexts map[string][]byte, up *U
 				}
 				continue
 			}
-			n, bytes, same, err := u.planManifest(ctx, r.Name, plaintext, dataKey, chainEntry, basis, away)
+			n, bytes, same, err := u.planManifest(ctx, r.Name, plaintext, openKey, kid, chainEntry, basis, away || moves)
 			if err != nil {
 				return CommitPlan{}, err
 			}
@@ -113,6 +170,7 @@ func (u *Uploader) plan(ctx context.Context, plaintexts map[string][]byte, up *U
 	switch {
 	case up != nil:
 		p.Entries++
+		countKey(onChain, false)
 		p.Send = true
 		sum := sha256.Sum256(up.Plaintext)
 		if _, reused := u.pending.leaf(UpstreamRole, basisOf(onChain), hex.EncodeToString(sum[:])); !reused {
@@ -121,7 +179,9 @@ func (u *Uploader) plan(ctx context.Context, plaintexts map[string][]byte, up *U
 		}
 	case onChain != nil:
 		p.Entries++
-		if u.onV1(onChain) {
+		moves := rekey && movable(onChain, chainSealedKeys)
+		countKey(onChain, moves)
+		if moves || u.onV1(onChain) {
 			p.Send = true
 			p.Uploads++
 			p.Bytes += int64(pointerOf(onChain.DataDescription).Size)
@@ -137,10 +197,11 @@ func (u *Uploader) planManifest(
 	ctx context.Context,
 	role string,
 	plaintext []byte,
-	dataKey []byte,
+	openKey []byte,
+	kid [32]byte,
 	oldEntry *chain.IntelligentData,
 	basis string,
-	away bool,
+	anew bool,
 ) (uploads int, bytesUp int64, same bool, err error) {
 	newManifest, err := manifest.Unmarshal(plaintext)
 	if err != nil {
@@ -148,14 +209,13 @@ func (u *Uploader) planManifest(
 	}
 	var oldManifest *manifest.Manifest
 	if oldEntry != nil {
-		if oldManifest, err = u.fetchOldManifest(ctx, oldEntry, dataKey); err != nil {
+		if oldManifest, err = u.fetchOldManifest(ctx, oldEntry, openKey); err != nil {
 			return 0, 0, false, fmt.Errorf("fetch prior manifest for %s: %w", role, err)
 		}
 	}
 	held := resolveHeld(role, newManifest, oldManifest)
-	kid := keyID(dataKey)
 	committed := map[string]manifest.StoragePtr{}
-	if oldManifest != nil && !away {
+	if oldManifest != nil && !anew {
 		for _, e := range oldManifest.Entries {
 			if !e.IsHeld() {
 				committed[e.ContentHash] = e.StoragePtr
@@ -165,7 +225,7 @@ func (u *Uploader) planManifest(
 	fresh := 0
 	for i := range newManifest.Entries {
 		e := &newManifest.Entries[i]
-		if away && held[e.Path] {
+		if anew && held[e.Path] {
 			if ptr, ok := u.pending.blob(role, e.Path, basis, e.ContentHash); ok {
 				e.StoragePtr = ptr
 			} else {
@@ -174,7 +234,7 @@ func (u *Uploader) planManifest(
 			}
 			continue
 		}
-		if oldManifest != nil && !away {
+		if oldManifest != nil && !anew {
 			if oldE := oldManifest.EntryByPath(e.Path); oldE != nil && oldE.ContentHash == e.ContentHash {
 				e.StoragePtr = oldE.StoragePtr
 				continue
@@ -204,7 +264,7 @@ func (u *Uploader) planManifest(
 	if fresh > 0 {
 		return fresh + 1, bytesUp, false, nil
 	}
-	if oldManifest != nil && !away {
+	if oldManifest != nil && !anew {
 		if prior, err := oldManifest.Marshal(); err == nil && bytes.Equal(prior, filled) {
 			return 0, 0, true, nil
 		}
@@ -237,7 +297,7 @@ func (u *Uploader) CommitFunds(ctx context.Context, p CommitPlan) (WalletFunds, 
 		gas = int64(p.Uploads) * StorageSubmitGas
 	}
 	if p.Send && u.paysUpdate() {
-		gas += UpdateGasFor(p.Entries)
+		gas += UpdateGasFor(p.Entries) + p.keyGas()
 	}
 	return WalletFunds{Address: addr, Balance: balance, Need: new(big.Int).Mul(price, big.NewInt(gas))}, nil
 }

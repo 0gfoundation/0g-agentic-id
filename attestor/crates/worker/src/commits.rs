@@ -168,15 +168,15 @@ async fn drive(
             )
             .await
         {
-            Ok(tx_hash) => {
+            Ok(update) => {
                 let now = Utc::now();
                 if let Err(error) = commits
-                    .sent(commit.seal_id, open.number, worker, tx_hash, now)
+                    .sent(commit.seal_id, open.number, worker, update, now)
                     .await
                 {
-                    tracing::warn!(seal_id = ?commit.seal_id, ?tx_hash, %error, "commit: its transaction could not be written down");
+                    tracing::warn!(seal_id = ?commit.seal_id, tx_hash = ?update.tx_hash, %error, "commit: its transaction could not be written down");
                 }
-                sent = Some((tx_hash, now));
+                sent = Some((update.tx_hash, now));
                 pause = IDLE;
             }
             Err(error) => {

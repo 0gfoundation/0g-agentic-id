@@ -112,6 +112,13 @@ pub fn claimed_boot(req: &crate::ProvisionRequest) -> anyhow::Result<BootClaim> 
         req.boot_generation > 0 && req.boot_started_at > 0,
         "invalid boot generation/timestamp"
     );
+    if let Some(key) = &req.kem_public_key {
+        anyhow::ensure!(
+            req.sealed_hash.is_some(),
+            "kem_public_key needs a sealed_hash"
+        );
+        crate::hybrid_kem::check_kem_public_key(key)?;
+    }
     Ok(BootClaim {
         generation: req.boot_generation,
         ticket_hash: binding_hash(ticket),
@@ -135,6 +142,7 @@ pub fn verify_boot_claim(
         claim.boot_id,
         claim.started_at,
         req.sealed_hash,
+        req.kem_key(),
     );
     let signer = crypto.recover_signer(
         &keccak256(message.as_bytes()).0,
@@ -160,8 +168,9 @@ pub fn pubkey_address(pubkey: &[u8]) -> anyhow::Result<Address> {
 /// What the container signs for a boot. Under the layered flow it names the
 /// sealed program the loader started:
 /// `ProvisionBoot.v2:0x<seal>:<generation>:<sha256(ticket)>:<boot id>:<started at>:<sealed hash>`
-/// (sealed/LAYERS.md §10); without a sealed hash it is the old images'
-/// ProvisionBoot.v1 (`legacy`).
+/// (sealed/LAYERS.md §10). With a one-time ML-KEM key it is ProvisionBoot.v3,
+/// v2's fields and then `:<sha256(kem_public_key)>`; without a sealed hash it is
+/// the old images' ProvisionBoot.v1 (`legacy`), which has no ML-KEM key.
 pub fn boot_signing_message(
     seal: B256,
     generation: i64,
@@ -170,6 +179,7 @@ pub fn boot_signing_message(
     started_at: i64,
     // LEGACY(v1): None for an image without the loader.
     sealed_hash: Option<B256>,
+    kem_public_key: Option<&[u8]>,
 ) -> String {
     let Some(sealed) = sealed_hash else {
         return crate::legacy::boot_signing_message_v1(
@@ -180,8 +190,18 @@ pub fn boot_signing_message(
             started_at,
         );
     };
+    let (tag, kem) = match kem_public_key {
+        Some(key) => (
+            "ProvisionBoot.v3",
+            format!(
+                ":{}",
+                hex::encode(crate::hybrid_kem::kem_public_key_digest(key))
+            ),
+        ),
+        None => ("ProvisionBoot.v2", String::new()),
+    };
     format!(
-        "ProvisionBoot.v2:0x{}:{}:{}:{}:{}:{}",
+        "{tag}:0x{}:{}:{}:{}:{}:{}{kem}",
         hex::encode(seal),
         generation,
         hex::encode(ticket_hash),
@@ -448,6 +468,7 @@ mod tests {
                 &claim.ticket_hash,
                 claim.boot_id,
                 claim.started_at,
+                None,
                 None
             ),
             fixture["canonical"]
@@ -515,7 +536,8 @@ mod tests {
                 &claim.ticket_hash,
                 claim.boot_id,
                 claim.started_at,
-                req.sealed_hash
+                req.sealed_hash,
+                req.kem_key()
             ),
             fixture["canonical"]
         );
@@ -528,6 +550,51 @@ mod tests {
                 .parse::<Address>()
                 .unwrap()
         );
+    }
+
+    /// The hybrid claim (ProvisionBoot.v3), from the fixture sealed's own tests
+    /// sign: the one-time ML-KEM key is part of what is signed.
+    #[test]
+    fn hybrid_boot_fixture_signs_the_kem_key() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../sealed/internal/inference/testdata/boot-v3.json"
+        ))
+        .unwrap();
+        let req: crate::ProvisionRequest =
+            serde_json::from_value(fixture["request"].clone()).unwrap();
+        let pubkey: Bytes = fixture["recorded_container_pubkey"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let claim = claimed_boot(&req).unwrap();
+        assert_eq!(
+            boot_signing_message(
+                req.seal_id,
+                claim.generation,
+                &claim.ticket_hash,
+                claim.boot_id,
+                claim.started_at,
+                req.sealed_hash,
+                req.kem_key()
+            ),
+            fixture["canonical"]
+        );
+        verify_boot_claim(&req, &claim, &pubkey, crypto().as_ref()).unwrap();
+        // Someone else's key, or none, under the same signature.
+        let other = crate::hybrid_kem::KemKeyPair::generate();
+        for key in [Some(Bytes::copy_from_slice(other.public_key())), None] {
+            let mut bad = req.clone();
+            bad.kem_public_key = key;
+            let claim = claimed_boot(&bad).unwrap();
+            assert!(verify_boot_claim(&bad, &claim, &pubkey, crypto().as_ref()).is_err());
+        }
+        let mut bad = req.clone();
+        bad.kem_public_key = Some(vec![1; 12].into());
+        assert!(claimed_boot(&bad).is_err());
+        let mut bad = req;
+        bad.sealed_hash = None;
+        assert!(claimed_boot(&bad).is_err());
     }
 
     /// The layered claim (sealed/LAYERS.md §10), from the fixture sealed's
@@ -555,7 +622,8 @@ mod tests {
                 &claim.ticket_hash,
                 claim.boot_id,
                 claim.started_at,
-                req.sealed_hash
+                req.sealed_hash,
+                req.kem_key()
             ),
             fixture["canonical"]
         );

@@ -1,6 +1,6 @@
 /**
  * @file TrustRegistry.ts
- * @description Reads of the trust registry (AgenticID 1.4.0+): the images,
+ * @description Reads of the trust registry: the images,
  * sealed programs and official harness versions the deployer trusts. A v2
  * serve-proof's layers are checked against these lists, and an owner picks
  * the layered runtime's versions from them (sealed/LAYERS.md §7, §10).
@@ -8,7 +8,6 @@
 
 import { keccak256, stringToBytes, type Address, type Hash, type PublicClient } from 'viem';
 import { agenticIDAbi, trustRegistryAbi } from './abi';
-import { isContractRevert } from './viemErrors';
 
 /** The registry's list kinds, each keccak256 of its name (TrustRegistry.sol). */
 export const TRUST_KINDS = {
@@ -19,28 +18,13 @@ export const TRUST_KINDS = {
 
 export type TrustKind = keyof typeof TRUST_KINDS;
 
-const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
-
-/**
- * The trust registry AgenticID names, or null when the chain has none: an
- * AgenticID before 1.4.0 has no `trustRegistry()` and reverts. Any other
- * failure throws — an unreachable RPC, or an error the node answered that is
- * no revert (an internal error, a missing header): "no registry" is a fact
- * about the chain, never a guess from a failed read.
- */
-export async function trustRegistryOf(publicClient: PublicClient, agenticID: Address): Promise<Address | null> {
-  try {
-    const registry = (await publicClient.readContract({
-      address: agenticID,
-      abi: agenticIDAbi,
-      functionName: 'trustRegistry',
-    })) as Address;
-    return registry.toLowerCase() === ZERO_ADDRESS ? null : registry;
-  } catch (e) {
-    // LEGACY(pre-1.4.0): the null a chain before AgenticID 1.4.0 answers.
-    if (isContractRevert(e)) return null;
-    throw e;
-  }
+/** The trust registry AgenticID names. */
+export async function trustRegistryOf(publicClient: PublicClient, agenticID: Address): Promise<Address> {
+  return (await publicClient.readContract({
+    address: agenticID,
+    abi: agenticIDAbi,
+    functionName: 'trustRegistry',
+  })) as Address;
 }
 
 /** Whether `registry` lists `hash` under `kind`. */

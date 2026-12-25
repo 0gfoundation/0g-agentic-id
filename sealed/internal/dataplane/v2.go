@@ -20,12 +20,13 @@ import (
 )
 
 const (
-	maxV2File      = 1 << 30
 	refusedReads   = 2
 	readPurpose    = "read"
 	uploadPurpose  = "upload"
 	maxReadBackoff = 60 * time.Second
 )
+
+var maxV2File int64 = 1 << 30
 
 var purposes = map[string]relayclient.Options{
 	readPurpose:   {Timeout: time.Minute, Wait: 10 * time.Second, HotWait: 20 * time.Second},
@@ -66,7 +67,7 @@ func (v V2) readAs(ctx context.Context, key *ecdsa.PrivateKey, hash [32]byte) ([
 		return nil, err
 	}
 	if f.Size() > maxV2File {
-		return nil, fmt.Errorf("the file holds %d bytes, more than the %d taken", f.Size(), int64(maxV2File))
+		return nil, fmt.Errorf("the file holds %d bytes, more than the %d taken", f.Size(), maxV2File)
 	}
 	var buf bytes.Buffer
 	if err := f.ReadRange(ctx, 0, f.Size(), &buf); err != nil {

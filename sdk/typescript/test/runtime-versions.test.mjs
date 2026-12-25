@@ -20,7 +20,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { ExecutionRevertedError, recoverMessageAddress } from 'viem';
+import { recoverMessageAddress } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 
 import { AttestorClient, canonicalSettings, versionPicksProblem } from '../dist/index.js';
@@ -211,7 +211,7 @@ test('restartRuntime: signed over the body digest, audience last, instance sent'
 
 // ── listed versions ──
 
-test('listedVersions: the trust registry\'s sealed and harness lists; null without a registry', async () => {
+test('listedVersions: the trust registry\'s sealed and harness lists', async () => {
   const TRUST = '0x0000000000000000000000000000000000007777';
   const lists = { [TRUST_KINDS.sealed]: [S1, S2], [TRUST_KINDS.harness]: [H1] };
   const api = (registry) => ({
@@ -220,7 +220,6 @@ test('listedVersions: the trust registry\'s sealed and harness lists; null witho
       publicClient: {
         readContract: async ({ functionName, address, args }) => {
           if (functionName === 'trustRegistry') {
-            if (!registry) throw new ExecutionRevertedError({ message: 'execution reverted' });
             return registry;
           }
           if (functionName === 'listed' && address === TRUST) return lists[args[0]];
@@ -230,5 +229,4 @@ test('listedVersions: the trust registry\'s sealed and harness lists; null witho
     },
   });
   assert.deepEqual(await AgentApi.prototype.listedVersions.call(api(TRUST)), { registry: TRUST, sealed: [S1, S2], harness: [H1] });
-  assert.equal(await AgentApi.prototype.listedVersions.call(api(null)), null);
 });

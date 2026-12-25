@@ -1,10 +1,6 @@
 /**
  * trustRegistryOf over a real viem client and a local JSON-RPC endpoint (no
- * network): "no trust registry" (null) only when the node says the call
- * reverted — JSON-RPC code 3, as 0G answers for an AgenticID before 1.4.0,
- * or another code with "execution reverted". A node error that is no revert
- * (an internal error, a missing header, a rate limit) throws: viem wraps a
- * -32603 in a ContractFunctionRevertedError too, so that alone is no answer.
+ * network): the address the chain answers, and every failed read throws.
  */
 
 import { test } from 'node:test';
@@ -35,10 +31,10 @@ async function endpoint(answer) {
   return { client, close: () => { server.closeAllConnections?.(); server.close(); } };
 }
 
-test('trustRegistryOf: null only for a revert; a node error that is no revert throws', async () => {
+test('trustRegistryOf: the chain\'s answer; a revert or a node error throws', async () => {
   const cases = [
-    [{ error: { code: 3, message: 'execution reverted', data: '0x' } }, null],
-    [{ error: { code: -32000, message: 'execution reverted' } }, null],
+    [{ error: { code: 3, message: 'execution reverted', data: '0x' } }, Error],
+    [{ error: { code: -32000, message: 'execution reverted' } }, Error],
     [{ result: `0x${'0'.repeat(24)}${TRUST.slice(2)}` }, TRUST],
     [{ error: { code: -32603, message: 'internal error' } }, Error],
     [{ error: { code: -32000, message: 'header not found' } }, Error],
@@ -51,7 +47,7 @@ test('trustRegistryOf: null only for a revert; a node error that is no revert th
         await assert.rejects(trustRegistryOf(client, AGENTIC_ID), undefined, JSON.stringify(answer));
       } else {
         const got = await trustRegistryOf(client, AGENTIC_ID);
-        assert.equal(got && got.toLowerCase(), want && want.toLowerCase(), JSON.stringify(answer));
+        assert.equal(got.toLowerCase(), want.toLowerCase(), JSON.stringify(answer));
       }
     } finally {
       close();

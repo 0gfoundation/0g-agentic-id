@@ -54,6 +54,8 @@ fn router_cfg() -> Config {
             image_hashes: Default::default(),
         }),
         storage_accounts: None,
+        pq_keys_enabled: false,
+        pq_data_keys_enabled: false,
         reputation_registry_addr: None,
         verified_feedback_addr: None,
         feedback_batcher_addr: None,

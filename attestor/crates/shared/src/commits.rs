@@ -1,6 +1,6 @@
 use crate::agent_storage::{AgentFile, AgentFiles};
 use crate::repo::deployment_tx;
-use crate::traits::{ChainClient, DeploymentRepo};
+use crate::traits::{ChainClient, DeploymentRepo, SentUpdate};
 use crate::types::{AgentId, IntelligentData, SealId};
 use alloy::primitives::{keccak256, Bytes, B256, U256};
 use async_trait::async_trait;
@@ -13,10 +13,11 @@ use std::sync::{Arc, Mutex};
 
 pub const MAX_ENTRIES: usize = 32;
 pub const MAX_DESCRIPTION: usize = 4096;
-pub const MAX_SEALED_KEY: usize = 1024;
+pub const MAX_SEALED_KEY: usize = 2048;
 pub const MAX_FILES: usize = 20_000;
 pub const AT_ONCE: i32 = 10;
 pub const THEN_EVERY_SECS: i64 = 7 * 60;
+pub const GAS_OF_A_SAVE: u64 = 600_000;
 pub const CLAIM_LOST_AFTER_SECS: i64 = 60;
 pub const KEEP_UNDONE_DAYS: i64 = 7;
 pub const STORAGE_V2: &str = "0g-storage-v2";
@@ -228,7 +229,7 @@ pub trait CommitStore: Send + Sync {
         seal_id: SealId,
         number: i64,
         worker: &str,
-        tx_hash: B256,
+        update: SentUpdate,
         now: DateTime<Utc>,
     ) -> anyhow::Result<()>;
     async fn settle(
@@ -298,8 +299,9 @@ fn too_soon(paid_until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Option<Dat
     (retry_at > now).then_some(retry_at)
 }
 
-fn paid(paid_until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> DateTime<Utc> {
-    paid_until.map_or(now, |t| t.max(now)) + Duration::seconds(THEN_EVERY_SECS)
+fn paid(paid_until: Option<DateTime<Utc>>, now: DateTime<Utc>, gas: u64) -> DateTime<Utc> {
+    let saves = gas.div_ceil(GAS_OF_A_SAVE).clamp(1, 100) as i32;
+    paid_until.map_or(now, |t| t.max(now)) + Duration::seconds(THEN_EVERY_SECS) * saves
 }
 
 pub struct PostgresCommitStore {
@@ -527,7 +529,7 @@ impl CommitStore for PostgresCommitStore {
         seal_id: SealId,
         number: i64,
         worker: &str,
-        tx_hash: B256,
+        update: SentUpdate,
         now: DateTime<Utc>,
     ) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
@@ -545,9 +547,9 @@ impl CommitStore for PostgresCommitStore {
         .bind(seal_id.as_slice())
         .bind(number)
         .bind(worker)
-        .bind(tx_hash.as_slice())
+        .bind(update.tx_hash.as_slice())
         .bind(now)
-        .bind(paid(paid_until, now))
+        .bind(paid(paid_until, now, update.gas))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -849,15 +851,15 @@ impl CommitStore for InMemoryCommitStore {
         seal_id: SealId,
         number: i64,
         worker: &str,
-        tx_hash: B256,
+        update: SentUpdate,
         now: DateTime<Utc>,
     ) -> anyhow::Result<()> {
         let mut agents = self.agents.lock().unwrap();
         if let Some(r) = held(&mut agents, seal_id, number, worker) {
-            r.tx_hash = Some(tx_hash);
+            r.tx_hash = Some(update.tx_hash);
             r.sent_at = Some(now);
             r.kept_at = Some(now);
-            r.paid_until = Some(paid(r.paid_until, now));
+            r.paid_until = Some(paid(r.paid_until, now, update.gas));
         }
         Ok(())
     }

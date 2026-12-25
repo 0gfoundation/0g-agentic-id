@@ -4,18 +4,25 @@ use attestor_shared::agent_storage::{AgentFile, AgentFiles};
 use attestor_shared::commits::{
     version_of, AgentCommit, BadCommit, CommitStore, FilesOnChain, InMemoryCommitStore, Outcome,
     PostgresCommitStore, Submitted, Waiting, CLAIM_LOST_AFTER_SECS, KEEP_UNDONE_DAYS, MAX_ENTRIES,
-    MAX_FILES, THEN_EVERY_SECS,
+    GAS_OF_A_SAVE, MAX_FILES, MAX_SEALED_KEY, THEN_EVERY_SECS,
 };
 use attestor_shared::mocks::{deployment_fixture, InMemoryDeploymentRepo, MockChain};
 use attestor_shared::repo::PostgresDeploymentRepo;
 use attestor_shared::types::{CloneRetryParams, SealId};
-use attestor_shared::{DeploymentRepo, IntelligentData};
+use attestor_shared::{DeploymentRepo, IntelligentData, SentUpdate};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use sqlx::PgPool;
 use std::sync::Arc;
 
 const OWN: &str = "01a2aca3-507e-7766-93af-0bffe322d384";
+
+fn in_tx(tx_hash: B256) -> SentUpdate {
+    SentUpdate {
+        tx_hash,
+        gas: GAS_OF_A_SAVE,
+    }
+}
 
 fn hash(name: &str) -> B256 {
     keccak256(name.as_bytes())
@@ -165,8 +172,8 @@ async fn one_at_a_time(store: &dyn CommitStore, boots: &dyn Boots) {
     assert!(store.keep(seal, 1, "a", soon).await.unwrap());
     assert!(!store.keep(seal, 1, "b", soon).await.unwrap());
     let tx = B256::repeat_byte(7);
-    store.sent(seal, 1, "b", B256::repeat_byte(8), soon).await.unwrap();
-    store.sent(seal, 1, "a", tx, soon).await.unwrap();
+    store.sent(seal, 1, "b", in_tx(B256::repeat_byte(8)), soon).await.unwrap();
+    store.sent(seal, 1, "a", in_tx(tx), soon).await.unwrap();
     assert!(store
         .claim("b", soon + Duration::seconds(CLAIM_LOST_AFTER_SECS))
         .await
@@ -285,7 +292,7 @@ async fn the_pace(store: &dyn CommitStore, boots: &dyn Boots) {
         let c = nth(n);
         assert_eq!(store.submit(&c, ONE, at).await.unwrap(), Submitted::Open(n));
         store.claim("w", at).await.unwrap().unwrap();
-        store.sent(seal, n, "w", B256::ZERO, at).await.unwrap();
+        store.sent(seal, n, "w", in_tx(B256::ZERO), at).await.unwrap();
         store
             .settle(seal, n, "w", &Outcome::Done { tx_hash: None }, at)
             .await
@@ -332,6 +339,41 @@ async fn the_pace(store: &dyn CommitStore, boots: &dyn Boots) {
     refused(nth(24), ONE, rested).await;
 }
 
+async fn a_dear_save_counts_for_several(store: &dyn CommitStore, boots: &dyn Boots) {
+    for (gas, saves) in [(1, 1), (GAS_OF_A_SAVE, 1), (GAS_OF_A_SAVE + 1, 2), (12_000_000, 20)] {
+        let (seal, t) = (boots.agent().await, now());
+        boots.boot(seal, ONE).await;
+        let make = |n: i64| commit(seal, &[&format!("d{n}")], &[(&format!("d{n}"), 1)]);
+        let mut n = 1;
+        let mut gas = gas;
+        let retry_at = loop {
+            match store.submit(&make(n), ONE, t).await.unwrap() {
+                Submitted::Open(number) => assert_eq!(number, n),
+                Submitted::TooSoon { retry_at } => break retry_at,
+                other => panic!("{other:?}"),
+            }
+            store.claim("w", t).await.unwrap().unwrap();
+            let update = SentUpdate {
+                tx_hash: B256::ZERO,
+                gas,
+            };
+            store.sent(seal, n, "w", update, t).await.unwrap();
+            let outcome = Outcome::Done { tx_hash: None };
+            store.settle(seal, n, "w", &outcome, t).await.unwrap();
+            gas = 1;
+            n += 1;
+        };
+        let after_the_first = (10 - saves).max(0);
+        assert_eq!(n - 1, 1 + after_the_first, "after {saves}");
+        let paid_for = saves + after_the_first;
+        assert_eq!(
+            retry_at,
+            t + Duration::seconds(THEN_EVERY_SECS * (paid_for - 9)),
+            "after {saves}"
+        );
+    }
+}
+
 async fn agents_do_not_wait_for_each_other(store: &dyn CommitStore, boots: &dyn Boots) {
     let (a, b, t) = (boots.agent().await, boots.agent().await, now());
     boots.boot(a, ONE).await;
@@ -368,6 +410,7 @@ async fn all(store: &dyn CommitStore, boots: &dyn Boots) {
     one_at_a_time(store, boots).await;
     lists_belong_to_versions(store, boots).await;
     the_pace(store, boots).await;
+    a_dear_save_counts_for_several(store, boots).await;
     agents_do_not_wait_for_each_other(store, boots).await;
 }
 
@@ -518,7 +561,7 @@ fn what_a_commit_must_be() {
             v["sealed_keys"] = json!(vec!["0xaa"; MAX_ENTRIES + 1]);
         },
         &|v| v["entries"][0]["description"] = json!(long),
-        &|v| v["sealed_keys"] = json!([format!("0x{}", "ab".repeat(1025))]),
+        &|v| v["sealed_keys"] = json!([format!("0x{}", "ab".repeat(MAX_SEALED_KEY + 1))]),
         &|v| {
             v["files"] = (0..=MAX_FILES).map(|n| json!({"account": "a", "hash": hash(&n.to_string()), "size": 1})).collect()
         },
@@ -526,6 +569,10 @@ fn what_a_commit_must_be() {
     for (n, f) in large.iter().enumerate() {
         assert!(matches!(change(f), BadCommit::TooLarge(_)), "{n}");
     }
+    let mut hybrid: serde_json::Value = serde_json::from_str(&good).unwrap();
+    let key = attestor_shared::hybrid_kem::OVERHEAD + 32;
+    hybrid["sealed_keys"] = json!([format!("0x{}", "ab".repeat(key))]);
+    AgentCommit::parse(&hybrid.to_string()).unwrap();
     let v1 = json!({"v": 1, "seal_id": seal, "agent_id": "1", "base": B256::ZERO, "entries": [{"description": "{\"role\":\"p\",\"storage_ptr\":{\"indexer\":\"i\"}}", "hash": hash("p")}], "sealed_keys": ["0xaa"], "files": []});
     AgentCommit::parse(&v1.to_string()).unwrap();
 }

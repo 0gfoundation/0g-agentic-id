@@ -237,7 +237,7 @@ mod tests {
     use attestor_shared::auth::status::{new_status_token, BootAuthorization};
     use attestor_shared::commits::{CommitStore, InMemoryCommitStore};
     use attestor_shared::mocks::{deployment_fixture, InMemoryDeploymentRepo, MockChain};
-    use attestor_shared::{SealId, StageStatus};
+    use attestor_shared::{SealId, SentUpdate, StageStatus};
     use axum::body::Body;
     use axum::http::Request;
     use std::sync::atomic::Ordering;
@@ -425,7 +425,7 @@ mod tests {
             p["last"] = json!(true);
             w.hand_in(payload(&format!("n{n}"), &[])).await;
             let open = w.commits.claim("w", Utc::now()).await.unwrap().unwrap();
-            w.commits.sent(SEAL, open.number, "w", B256::ZERO, Utc::now()).await.unwrap();
+            w.commits.sent(SEAL, open.number, "w", SentUpdate { tx_hash: B256::ZERO, gas: 1 }, Utc::now()).await.unwrap();
             w.commits
                 .settle(SEAL, open.number, "w", &Outcome::Done { tx_hash: None }, Utc::now())
                 .await

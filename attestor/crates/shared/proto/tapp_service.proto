@@ -838,6 +838,13 @@ message GetSecretResourceRequest {
   // refused (INVALID_ARGUMENT) unless it is hex (digits in either case, with an
   // optional 0x) of at most 256 bytes: it is written into the app's evidence.
   string material = 2;
+  // Which key of the material (tapp-server >= 0.12.0). 0 or 1: version 1, the key the KMS
+  // derives from its BLS master alone, as before. 2: version 2, derived from the BLS master and
+  // the KMS's symmetric master K together, which a quantum computer cannot recompute from
+  // anything public. The two are different keys; version 2 needs a KMS cluster that has K
+  // (0g-kms with version-2 keys), else the call fails. An older tapp-server ignores the field
+  // and returns version 1: check key_version in the response.
+  uint32 key_version = 3;
 }
 
 message GetSecretResourceResponse {
@@ -851,7 +858,10 @@ message GetSecretResourceResponse {
   string commitment_scheme = 6;
   bytes commitment = 7; // canonical 32-byte big-endian BN254 scalar field element
   bool measured_in_evidence = 8; // true only after the measurement was written
-
+  // The version of the key in `secret` (1 or 2); 0 from a tapp-server that predates
+  // versions, whose keys are all version 1. commitment_scheme names it too:
+  // poseidon-bn254-4-v1 or poseidon-bn254-4-v2.
+  uint32 key_version = 9;
 }
 
 // ClaimConfig Messages

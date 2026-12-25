@@ -30,6 +30,8 @@ type houses struct {
 	refuse   error
 	gone     map[[32]byte]bool
 	reads    bool
+	mangle   bool
+	onRead   func(root [32]byte)
 }
 
 func newHouses(v1 *mockStorage, accounts ...string) *houses {
@@ -46,12 +48,18 @@ func (h *houses) Upload(_ context.Context, ct []byte) ([32]byte, error) {
 		return [32]byte{}, errors.New("0g-storage upload: connection reset")
 	}
 	root := sha256.Sum256(ct)
+	if h.mangle {
+		root[0]++
+	}
 	h.accounts[h.mine][root] = bytes.Clone(ct)
 	h.served[root] = h.mine
 	return root, nil
 }
 
 func (h *houses) Download(ctx context.Context, root [32]byte, at dataplane.Location) ([]byte, error) {
+	if h.onRead != nil {
+		h.onRead(root)
+	}
 	if h.gone[root] {
 		return nil, errors.New("attempt 10: no such file")
 	}
@@ -269,6 +277,35 @@ func TestMove_FromAnotherAccountCopiesAndLeavesTheChainAlone(t *testing.T) {
 	}
 }
 
+func TestMove_ACopyCutOffIsFinishedByTheNext(t *testing.T) {
+	for at := 1; at <= 4; at++ {
+		h, hs, c := ofAnotherAccount(t)
+		hs.failAt = at
+		if err := h.up.Apply(context.Background(), h.plaintexts()); err == nil || len(c.commits) != 0 {
+			t.Fatalf("cut off at upload %d: %v, %d commits", at, err, len(c.commits))
+		}
+		hs.served = map[[32]byte]string{}
+		h.nextBoot(t, hs, hs)
+		h.up.SetCommitter(c)
+		if !away(t, h) {
+			t.Fatalf("cut off at upload %d: nothing left to do", at)
+		}
+		apply(t, h)
+		h.skillsIn(t, hs, "mine")
+		if len(c.commits) != 1 || storedIn(hs, "mine") != storedIn(hs, "source") || away(t, h) {
+			t.Fatalf("cut off at upload %d: %d commits, %d of %d bytes", at, len(c.commits), storedIn(hs, "mine"), storedIn(hs, "source"))
+		}
+	}
+}
+
+func TestMove_ACopyUnderAnotherHashIsNone(t *testing.T) {
+	h, hs, c := ofAnotherAccount(t)
+	hs.mangle = true
+	if err := h.up.Apply(context.Background(), h.plaintexts()); err == nil || !strings.Contains(err.Error(), "is stored as") || len(c.commits) != 0 {
+		t.Fatalf("err = %v, %d commits", err, len(c.commits))
+	}
+}
+
 func TestMove_TheListIsHandedInUntilItIsTaken(t *testing.T) {
 	h, hs, c := ofAnotherAccount(t)
 	c.fail = errors.New("attestor down")
@@ -342,7 +379,14 @@ func TestMove_CarriesAnEntryOverItsSizeLimit(t *testing.T) {
 	h.stubLeafRole("skills/", held)
 	delete(h.adapter.entries["skills/"], "b.md")
 	h.nextBoot(t, hs, hs)
+	p, err := h.up.PlanCommit(context.Background(), h.plaintexts(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	apply(t, h)
+	if got := storedIn(hs, "mine"); got != p.Bytes {
+		t.Fatalf("stored %d bytes, planned %d", got, p.Bytes)
+	}
 	got := h.skillsIn(t, hs, "mine").EntryByPath("b.md")
 	if got == nil || got.ContentHash != manifest.HashHex([]byte("b1")) {
 		t.Fatalf("the committed version did not move along: %+v", got)
@@ -365,6 +409,20 @@ func TestMove_ARetryUploadsOnlyWhatIsMissing(t *testing.T) {
 		t.Fatalf("%d uploads, want four and the failed one", hs.uploads)
 	}
 	h.skillsIn(t, hs, "mine")
+}
+
+func TestMove_AnEmptyDirectoryMovesToo(t *testing.T) {
+	h := newHarness(t, twoRoles)
+	h.adapter.defaults["skills/"] = []byte("one skill to begin with")
+	h.stubLeafRole("APPEND_SYSTEM.md", []byte("persona"))
+	h.stubManifestRole(t, "skills/", map[string][]byte{})
+	apply(t, h)
+	hs := newHouses(h.storage, "mine")
+	h.nextBoot(t, hs, hs)
+	apply(t, h)
+	if m := h.skillsIn(t, hs, "mine"); len(m.Entries) != 0 || away(t, h) {
+		t.Fatalf("%d entries, still away: %v", len(m.Entries), away(t, h))
+	}
 }
 
 func TestMove_DefaultsAreDroppedNotMoved(t *testing.T) {
@@ -470,6 +528,14 @@ func TestApply_SaysWhatItHandsInBeforeItDoes(t *testing.T) {
 	}
 	if len(said) != 2 || said["APPEND_SYSTEM.md"] != sha256Hex([]byte("persona")) || said["skills/"] != sha256Hex(h.adapter.evo["skills/"]) {
 		t.Fatalf("said %v", said)
+	}
+	h.adapter.defaults["APPEND_SYSTEM.md"] = []byte("persona")
+	c.commits = nil
+	if err := h.up.Apply(context.Background(), h.plaintexts()); err == nil {
+		t.Fatal("no error")
+	}
+	if _, ok := said["APPEND_SYSTEM.md"]; ok || len(said) != 1 {
+		t.Fatalf("a role that leaves the chain is said too: %v", said)
 	}
 }
 
@@ -625,6 +691,47 @@ func TestMove_AnUpstreamRecordNobodyCanReadOnV2IsLeftOut(t *testing.T) {
 	}
 }
 
+func TestMove_AStopWhileTheUpstreamRecordIsReadDropsNothing(t *testing.T) {
+	h := upstreamOnV1(t)
+	hs := newHouses(h.storage, "source", "mine")
+	h.nextBoot(t, hs, hs)
+	apply(t, h)
+	record := h.findRoleOnChain(t, UpstreamRole)
+	hs.mine, hs.served, hs.reads = "mine", map[[32]byte]string{}, true
+	hs.gone[record.DataHash] = true
+	h.nextBoot(t, hs, hs)
+	c := &taken{chain: h.chain}
+	h.up.SetCommitter(c)
+	ctx, stop := context.WithCancel(context.Background())
+	hs.onRead = func(root [32]byte) {
+		if root == record.DataHash {
+			stop()
+		}
+	}
+	if err := h.up.Apply(ctx, h.plaintexts()); err == nil || len(c.commits) != 0 {
+		t.Fatalf("err = %v, %d commits", err, len(c.commits))
+	}
+	if h.findRoleOnChain(t, UpstreamRole) != record {
+		t.Fatal("the record changed")
+	}
+}
+
+func TestMove_ARetryDoesNotUploadTheUpstreamRecordAgain(t *testing.T) {
+	h := upstreamOnV1(t)
+	hs := newHouses(h.storage, "mine")
+	h.nextBoot(t, hs, hs)
+	c := &taken{chain: h.chain, fail: ErrUnsettled}
+	h.up.SetCommitter(c)
+	for range 2 {
+		if err := h.up.Apply(context.Background(), h.plaintexts()); !errors.Is(err, ErrUnsettled) {
+			t.Fatalf("err = %v", err)
+		}
+	}
+	if hs.uploads != 5 || !entriesEqual(c.commits[0].Entries, c.commits[1].Entries) {
+		t.Fatalf("%d uploads, want five", hs.uploads)
+	}
+}
+
 func fileSet(files []File) map[File]bool {
 	out := map[File]bool{}
 	for _, f := range files {
@@ -717,6 +824,49 @@ func TestCommit_ARoleThatCouldNotBeReadComesAlong(t *testing.T) {
 	delete(plaintexts, "skills/")
 	if err := h.up.Apply(context.Background(), plaintexts); err == nil || !strings.Contains(err.Error(), "copy skills/") || len(c.commits) != 1 {
 		t.Fatalf("err = %v, want the file nobody has", err)
+	}
+}
+
+func TestCommit_NamesAFileOnceThoughTwoEntriesHoldIt(t *testing.T) {
+	h := onV1(t)
+	hs := newHouses(h.storage, "mine")
+	h.stubManifestRole(t, "skills/", map[string][]byte{"a.md": []byte("same"), "b.md": []byte("same")})
+	h.nextBoot(t, hs, hs)
+	c := &taken{chain: h.chain}
+	h.up.SetCommitter(c)
+	apply(t, h)
+	h.stubManifestRole(t, "skills/", map[string][]byte{"a.md": []byte("same"), "b.md": []byte("same"), "c.md": []byte("same")})
+	apply(t, h)
+	files := c.commits[1].Files
+	if len(fileSet(files)) != len(files) {
+		t.Fatalf("a file twice in %+v", files)
+	}
+	m := h.skillsIn(t, hs, "mine")
+	if m.EntryByPath("c.md").StoragePtr != m.EntryByPath("a.md").StoragePtr {
+		t.Fatal("the test needs two entries in one file")
+	}
+}
+
+func TestCommit_NamesNoFileThatIsNowhere(t *testing.T) {
+	h := onV1(t)
+	hs := newHouses(h.storage, "mine")
+	h.nextBoot(t, hs, hs)
+	apply(t, h)
+	hs.accounts["mine"], hs.served = map[[32]byte][]byte{}, map[[32]byte]string{}
+	if files, err := h.up.filesOf(context.Background(), h.chain.entries, [][]byte{{1}, {2}}); err == nil {
+		t.Fatalf("files %+v", files)
+	}
+}
+
+func TestCommit_AnAnswerWithoutRoomChangesNone(t *testing.T) {
+	h := onV1(t)
+	hs := newHouses(h.storage, "mine")
+	h.nextBoot(t, hs, hs)
+	h.up.SetCommitter(&taken{chain: h.chain})
+	h.up.room = Room{Held: 1, Max: 100_000}
+	apply(t, h)
+	if h.up.room != (Room{Held: 1, Max: 100_000}) {
+		t.Fatalf("room %+v", h.up.room)
 	}
 }
 
