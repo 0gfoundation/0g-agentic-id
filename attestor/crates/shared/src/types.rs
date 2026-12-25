@@ -169,7 +169,10 @@ impl SandboxEnvelope {
         }
         let bytes =
             base64::engine::general_purpose::STANDARD.decode(self.signed_message_b64.as_bytes())?;
-        Ok(serde_json::from_slice::<Signed>(&bytes)?.expires_at)
+        Ok(
+            crate::sandbox::parse_signed_object::<Signed>(&bytes)?
+                .expires_at,
+        )
     }
 }
 
@@ -414,6 +417,42 @@ pub fn derive_phase(
     DeploymentPhase::Deploying
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdentityEvidence {
+    pub has_agent_id: bool,
+    pub has_reported: bool,
+}
+
+pub fn proven_identity(
+    storage: StageStatus,
+    mint: StageStatus,
+    container: &StageStatus,
+    evidence: IdentityEvidence,
+    now: chrono::DateTime<chrono::Utc>,
+) -> (StageStatus, StageStatus) {
+    let confirmed = |stage: &StageStatus| matches!(stage, StageStatus::Confirmed { .. });
+    let runs = confirmed(container);
+    let storage = if runs && !confirmed(&storage) {
+        StageStatus::Confirmed { at: now }
+    } else {
+        storage
+    };
+    let mint = match mint {
+        StageStatus::Confirmed { .. } => mint,
+        _ if evidence.has_agent_id => StageStatus::Confirmed { at: now },
+        StageStatus::NotStarted if runs || evidence.has_reported => StageStatus::Submitted {
+            tx_hash: None,
+            at: now,
+        },
+        StageStatus::Failed { .. } if runs => StageStatus::Submitted {
+            tx_hash: None,
+            at: now,
+        },
+        _ => mint,
+    };
+    (storage, mint)
+}
+
 /// The sandbox provider instance that signed a container certificate: its
 /// TappRegistry scope and the recovered provider signer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -526,6 +565,12 @@ pub struct Deployment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provision_deadline: Option<DateTime<Utc>>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provision_timeout_reason: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_seen_at: Option<DateTime<Utc>>,
+
     /// Last `/provision` validation error (image_hash rejected, signer
     /// mismatch, stale attestation, etc.) — surfaces in the UI so
     /// "still booting" is distinguishable from "broken". Cleared by the
@@ -536,6 +581,8 @@ pub struct Deployment {
     pub last_provision_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_provision_error_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_provision_refusal: Option<String>,
 
     /// The last status the container reported on `POST /status`, for the
     /// boot it describes. `phase` folds `warning` into `running` (the agent
@@ -779,10 +826,12 @@ mod tests {
             JobPayload::SandboxStart {
                 seal_id: seal,
                 sandbox_envelope: envelope("x"),
+            delegation: None,
             },
             JobPayload::SandboxStop {
                 seal_id: seal,
                 sandbox_envelope: envelope("x"),
+            delegation: None,
             },
             JobPayload::SandboxRecreate {
                 seal_id: seal,
@@ -972,6 +1021,7 @@ mod tests {
                 JobPayload::SandboxStart {
                     seal_id: seal,
                     sandbox_envelope: env.clone(),
+                delegation: None,
                 },
                 Some(1_800_000_000),
             ),
@@ -979,6 +1029,7 @@ mod tests {
                 JobPayload::SandboxStop {
                     seal_id: seal,
                     sandbox_envelope: env.clone(),
+                delegation: None,
                 },
                 Some(1_800_000_000),
             ),
@@ -1026,6 +1077,7 @@ mod tests {
         assert!(JobPayload::SandboxStop {
             seal_id: seal,
             sandbox_envelope: unreadable,
+        delegation: None,
         }
         .expires_at()
         .is_err());
@@ -1099,7 +1151,9 @@ mod tests {
             provisioned_at: None,
             container_record: None,
             provision_deadline: None,
-            last_provision_error: None,
+            provision_timeout_reason: None,
+            start_seen_at: None,
+            last_provision_error: None, last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -1420,8 +1474,7 @@ pub struct ProvisionResponse {
     /// ECIES-encrypted `{"token":"<64 lowercase hex>"}`: the opaque per-boot
     /// status token. The attestor stores only its SHA-256.
     pub encrypted_status_binding: Bytes,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operator_grant: Option<crate::auth::operator::SignedOperatorGrant>,
+    pub owner_since: Option<i64>,
 }
 
 // ── /status ─────────────────────────────────────────────────────────────
@@ -1658,6 +1711,13 @@ pub struct ReceiptSummary {
     pub agent_id: Option<AgentId>,
 }
 
+#[derive(Debug, Clone)]
+pub enum TransactionOutcome {
+    Unknown,
+    Pending,
+    Mined(ReceiptSummary),
+}
+
 // ── Jobs ────────────────────────────────────────────────────────────────
 //
 // `PostgresJobQueue` stores JobPayload as plain JSON in `jobs.payload`. The
@@ -1697,6 +1757,8 @@ pub enum JobPayload {
     SandboxStart {
         seal_id: SealId,
         sandbox_envelope: SandboxEnvelope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegation: Option<(Address, B256)>,
     },
     /// Stop a running sandbox. Worker calls
     /// `SandboxClient::stop(seal_id, envelope)` which relays to
@@ -1704,6 +1766,8 @@ pub enum JobPayload {
     SandboxStop {
         seal_id: SealId,
         sandbox_envelope: SandboxEnvelope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegation: Option<(Address, B256)>,
     },
     /// Recreate the sandbox from scratch — used to recover an
     /// `inactive` agent whose previous sandbox never completed
@@ -1804,11 +1868,11 @@ impl JobPayload {
         }
     }
 
-    /// Whether the job drives a new deployment's storage and mint tracks
-    /// from `NotStarted`. Nothing else starts them, so if such a job dies the
-    /// reaper fails the tracks it never started.
-    pub fn starts_identity(kind: &str) -> bool {
-        matches!(kind, "deploy" | "clone")
+    pub fn completes_identity(kind: &str) -> bool {
+        matches!(
+            kind,
+            "deploy" | "clone" | "resume_deploy" | "sandbox_recreate"
+        )
     }
 
     /// When the job stops being runnable (unix seconds): the owner envelope's

@@ -11,15 +11,8 @@
 //! prior tx actually landed and we just record it.
 //!
 //! Authorisation: the request must carry a create envelope signed by the
-//! current on-chain owner, or an operator create envelope from the operator
-//! whose grant lists `retry` (and, when the retry creates a sandbox, the
-//! create's permission: `start` or `recreate` for the first sandbox,
-//! `recreate` to replace one). The worker may escalate ResumeDeploy →
-//! SandboxRecreate (a fresh container) with that envelope, and every retry
-//! spends attestor gas or work, so a request without one is a `401`. The
-//! body's `owner` field is not used for authorisation.
 
-use super::lifecycle_auth::{authorize_retry_lifecycle, validate_operator_create};
+use super::lifecycle_auth::authorize_lifecycle;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use attestor_shared::sandbox::{check_owner_env, CanonicalSignedMessage};
@@ -32,7 +25,7 @@ use serde_json::json;
 
 pub async fn handle(
     State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
+    _headers: axum::http::HeaderMap,
     Json(req): Json<RetryRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     tracing::info!(seal_id = ?req.seal_id, owner = %req.owner, "retry request");
@@ -44,24 +37,19 @@ pub async fn handle(
         .ok_or_else(|| ApiError::not_found("unknown seal_id"))?;
     // The worker may escalate ResumeDeploy → SandboxRecreate (a fresh
     // container) with this envelope, so it must be signed by the current
-    // on-chain owner or the operator holding `retry` — see {lifecycle_auth}.
-    // The unsigned `owner` field is never trusted.
     let Some(env) = &req.sandbox_envelope else {
         return Err(ApiError::unauthorized(
-            "retry needs a create envelope signed by the agent's owner or its operator",
+            "retry needs a create envelope signed by the agent's owner",
         ));
     };
-    let principal = authorize_retry_lifecycle(&state, &d, env, &headers).await?;
-    // The worker may create a container from it: only the inference key may
-    // ride the owner's env, refused here rather than at the sandbox create.
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(env.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
-    let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
-        .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
+    let canonical: CanonicalSignedMessage = attestor_shared::sandbox::parse_signed_object(&msg_bytes)
+        .map_err(|e| ApiError::malformed_record(format!("envelope JSON: {e}")))?;
+    authorize_lifecycle(&state, &d, env).await?;
     check_owner_env(&canonical.payload)
         .map_err(|e| ApiError::bad_request(format!("sandbox envelope: {e}")))?;
-    validate_operator_create(&state, &d, &principal, None, &canonical.payload)?;
 
     // Carry the resume context (ciphertext/root/sealed_key) in the job. It's
     // derived from a random dataKey and can't be recomputed, so any track that
@@ -239,7 +227,9 @@ mod tests {
             provisioned_at: None,
             container_record: None,
             provision_deadline: None,
-            last_provision_error: None,
+            provision_timeout_reason: None,
+            start_seen_at: None,
+            last_provision_error: None, last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -288,6 +278,29 @@ mod tests {
                 "create",
             )),
         }
+    }
+
+    #[tokio::test]
+    async fn an_array_envelope_is_refused_as_malformed_record() {
+        let s = make_setup();
+        let raw = r#"["create",null,null,2000000000,"n1",null,null,"sb-old"]"#;
+        let env = attestor_shared::mocks::signed_envelope_raw_bytes(&OWNER_PRIV, raw.as_bytes());
+        let req = RetryRequest {
+            seal_id: s.seal_id,
+            owner: s.owner,
+            sandbox_envelope: Some(env),
+        };
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -523,6 +536,32 @@ mod tests {
         assert!(
             s.jobs.submitted.lock().unwrap().is_empty(),
             "an unsigned retry must not enqueue a job"
+        );
+    }
+
+
+    #[tokio::test]
+    async fn an_owner_retry_with_stray_record_headers_is_ignored_like_every_other_route() {
+        let s = make_setup();
+        let req = RetryRequest {
+            seal_id: s.seal_id,
+            owner: s.owner,
+            sandbox_envelope: None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Delegation-Record", "e30=".parse().unwrap());
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("the request still refuses for its own reasons");
+        assert!(
+            err.message.contains("signed by the agent's owner"),
+            "the record header is ignored, as on every other route: {}",
+            err.message
         );
     }
 

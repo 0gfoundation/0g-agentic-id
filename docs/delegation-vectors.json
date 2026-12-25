@@ -593,7 +593,7 @@
       "permission": "status",
       "now": 1765855000,
       "revoked": [],
-      "expect": "outside_session_preset",
+      "expect": "unknown_permission",
       "owner_since": 0
     },
     {
@@ -930,6 +930,54 @@
       "revoked": [],
       "expect": "owner_not_live_owner",
       "owner_since": 1765851401
+    },
+    {
+      "name": "permissions_with_brackets_in_strings",
+      "record": {"owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A", "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7", "kind": "session", "agents": [], "permissions": ["]", ":x", ":x"], "expires_at": 1766369800, "issued_at": 1765851400, "id": "0x111111111111111111111111111111111111111111111111111111111111112c"},
+      "signature": "0x9f55872dee6d8695e27f38558125560bbf3658999966569c5760a1f083ab9ecf37b066f989560b1e6e23053998c8c5e32856ecf1b892abaeeeed33bdead9d6b91b",
+      "digest": "0x51416b0f416fa664b41a53ce749e101a89606739256388a2d88ef050721b4a91",
+      "signer": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+      "agent_seal_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+      "agent_seal": "0xd1E4f5C537E18957AB4B49e440F57c79c60aF18A",
+      "live_owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+      "permission": "session",
+      "now": 1765855000,
+      "revoked": [],
+      "expect": "unknown_permission",
+      "owner_since": 0
+    },
+    {
+      "name": "allow_wrong_eip55_checksum_owner",
+      "record": {
+        "owner": "0xbD897102a8c2ae0D883F51648EeA5f17BbeF819A",
+        "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+        "kind": "session",
+        "agents": [],
+        "permissions": [
+          "status",
+          "session",
+          "logs",
+          "settings",
+          "credentials",
+          "merge",
+          "start",
+          "stop"
+        ],
+        "expires_at": 1766369800,
+        "issued_at": 1765851400,
+        "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
+      },
+      "signature": "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ad19cd7d6cc2ddca7c555bd4a712b4a9176c6af43b2490eedb1f02e3330e08e88c1b",
+      "digest": "0x64b172fac0a24c3aead46bbd29165e621fb2787fc65efac71203431e9632230a",
+      "signer": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+      "agent_seal_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+      "agent_seal": "0xd1E4f5C537E18957AB4B49e440F57c79c60aF18A",
+      "live_owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+      "permission": "session",
+      "now": 1765855000,
+      "revoked": [],
+      "expect": "allow",
+      "owner_since": 0
     }
   ],
   "malformed_records": [
@@ -1046,52 +1094,192 @@
         "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
       },
       "why": "issued_at near i64::MAX overflows issued_at + 7 days in the rules (a Rust debug build panics); every parser refuses a timestamp beyond 9007199254740991 (2^53-1, the JSON safe-integer bound), so no implementation ever adds to one and all three answer the same refusal"
+    },
+    {
+      "name": "sixty_five_agents",
+      "record": {
+        "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+        "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+        "kind": "session",
+        "agents": [
+          "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "0x0000000000000000000000000000000000000000000000000000000000000001",
+          "0x0000000000000000000000000000000000000000000000000000000000000002",
+          "0x0000000000000000000000000000000000000000000000000000000000000003",
+          "0x0000000000000000000000000000000000000000000000000000000000000004",
+          "0x0000000000000000000000000000000000000000000000000000000000000005",
+          "0x0000000000000000000000000000000000000000000000000000000000000006",
+          "0x0000000000000000000000000000000000000000000000000000000000000007",
+          "0x0000000000000000000000000000000000000000000000000000000000000008",
+          "0x0000000000000000000000000000000000000000000000000000000000000009",
+          "0x000000000000000000000000000000000000000000000000000000000000000a",
+          "0x000000000000000000000000000000000000000000000000000000000000000b",
+          "0x000000000000000000000000000000000000000000000000000000000000000c",
+          "0x000000000000000000000000000000000000000000000000000000000000000d",
+          "0x000000000000000000000000000000000000000000000000000000000000000e",
+          "0x000000000000000000000000000000000000000000000000000000000000000f",
+          "0x0000000000000000000000000000000000000000000000000000000000000010",
+          "0x0000000000000000000000000000000000000000000000000000000000000011",
+          "0x0000000000000000000000000000000000000000000000000000000000000012",
+          "0x0000000000000000000000000000000000000000000000000000000000000013",
+          "0x0000000000000000000000000000000000000000000000000000000000000014",
+          "0x0000000000000000000000000000000000000000000000000000000000000015",
+          "0x0000000000000000000000000000000000000000000000000000000000000016",
+          "0x0000000000000000000000000000000000000000000000000000000000000017",
+          "0x0000000000000000000000000000000000000000000000000000000000000018",
+          "0x0000000000000000000000000000000000000000000000000000000000000019",
+          "0x000000000000000000000000000000000000000000000000000000000000001a",
+          "0x000000000000000000000000000000000000000000000000000000000000001b",
+          "0x000000000000000000000000000000000000000000000000000000000000001c",
+          "0x000000000000000000000000000000000000000000000000000000000000001d",
+          "0x000000000000000000000000000000000000000000000000000000000000001e",
+          "0x000000000000000000000000000000000000000000000000000000000000001f",
+          "0x0000000000000000000000000000000000000000000000000000000000000020",
+          "0x0000000000000000000000000000000000000000000000000000000000000021",
+          "0x0000000000000000000000000000000000000000000000000000000000000022",
+          "0x0000000000000000000000000000000000000000000000000000000000000023",
+          "0x0000000000000000000000000000000000000000000000000000000000000024",
+          "0x0000000000000000000000000000000000000000000000000000000000000025",
+          "0x0000000000000000000000000000000000000000000000000000000000000026",
+          "0x0000000000000000000000000000000000000000000000000000000000000027",
+          "0x0000000000000000000000000000000000000000000000000000000000000028",
+          "0x0000000000000000000000000000000000000000000000000000000000000029",
+          "0x000000000000000000000000000000000000000000000000000000000000002a",
+          "0x000000000000000000000000000000000000000000000000000000000000002b",
+          "0x000000000000000000000000000000000000000000000000000000000000002c",
+          "0x000000000000000000000000000000000000000000000000000000000000002d",
+          "0x000000000000000000000000000000000000000000000000000000000000002e",
+          "0x000000000000000000000000000000000000000000000000000000000000002f",
+          "0x0000000000000000000000000000000000000000000000000000000000000030",
+          "0x0000000000000000000000000000000000000000000000000000000000000031",
+          "0x0000000000000000000000000000000000000000000000000000000000000032",
+          "0x0000000000000000000000000000000000000000000000000000000000000033",
+          "0x0000000000000000000000000000000000000000000000000000000000000034",
+          "0x0000000000000000000000000000000000000000000000000000000000000035",
+          "0x0000000000000000000000000000000000000000000000000000000000000036",
+          "0x0000000000000000000000000000000000000000000000000000000000000037",
+          "0x0000000000000000000000000000000000000000000000000000000000000038",
+          "0x0000000000000000000000000000000000000000000000000000000000000039",
+          "0x000000000000000000000000000000000000000000000000000000000000003a",
+          "0x000000000000000000000000000000000000000000000000000000000000003b",
+          "0x000000000000000000000000000000000000000000000000000000000000003c",
+          "0x000000000000000000000000000000000000000000000000000000000000003d",
+          "0x000000000000000000000000000000000000000000000000000000000000003e",
+          "0x000000000000000000000000000000000000000000000000000000000000003f",
+          "0x0000000000000000000000000000000000000000000000000000000000000040"
+        ],
+        "permissions": [
+          "status",
+          "session",
+          "logs",
+          "settings",
+          "credentials",
+          "merge",
+          "start",
+          "stop"
+        ],
+        "expires_at": 1766369800,
+        "issued_at": 1765851400,
+        "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
+      }
+    },
+    {
+      "name": "agent_listed_twice",
+      "record": {
+        "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+        "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+        "kind": "session",
+        "agents": [
+          "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "0x0000000000000000000000000000000000000000000000000000000000000000"
+        ],
+        "permissions": [
+          "status",
+          "session",
+          "logs",
+          "settings",
+          "credentials",
+          "merge",
+          "start",
+          "stop"
+        ],
+        "expires_at": 1766369800,
+        "issued_at": 1765851400,
+        "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
+      }
+    },
+    {
+      "name": "agents_key_missing",
+      "record": {
+        "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+        "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+        "kind": "session",
+        "permissions": [
+          "status",
+          "session",
+          "logs",
+          "settings",
+          "credentials",
+          "merge",
+          "start",
+          "stop"
+        ],
+        "expires_at": 1766369800,
+        "issued_at": 1765851400,
+        "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
+      }
+    },
+    {
+      "name": "agents_key_repeated",
+      "record": {
+        "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+        "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+        "kind": "session",
+        "agents": [],
+        "permissions": [
+          "status",
+          "session",
+          "logs",
+          "settings",
+          "credentials",
+          "merge",
+          "start",
+          "stop"
+        ],
+        "expires_at": 1766369800,
+        "issued_at": 1765851400,
+        "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
+      },
+      "raw": "{\"owner\":\"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A\",\"holder\":\"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7\",\"kind\":\"session\",\"agents\":[],\"permissions\":[\"status\",\"session\",\"logs\",\"settings\",\"credentials\",\"merge\",\"start\",\"stop\"],\"expires_at\":1766369800,\"issued_at\":1765851400,\"id\":\"0x1111111111111111111111111111111111111111111111111111111111111101\",\"agents\":[]}"
+    },
+    {
+      "name": "expires_at_decimal",
+      "raw": "{\"owner\":\"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A\",\"holder\":\"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7\",\"kind\":\"session\",\"agents\":[],\"permissions\":[\"status\",\"session\",\"logs\",\"settings\",\"credentials\",\"merge\",\"start\",\"stop\"],\"expires_at\":1766369800.0,\"issued_at\":1765851400,\"id\":\"0x1111111111111111111111111111111111111111111111111111111111111101\"}"
+    },
+    {
+      "name": "expires_at_exponent",
+      "raw": "{\"owner\":\"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A\",\"holder\":\"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7\",\"kind\":\"session\",\"agents\":[],\"permissions\":[\"status\",\"session\",\"logs\",\"settings\",\"credentials\",\"merge\",\"start\",\"stop\"],\"expires_at\":1.7663698e9,\"issued_at\":1765851400,\"id\":\"0x1111111111111111111111111111111111111111111111111111111111111101\"}"
+    },
+    {
+      "name": "expires_at_negative_zero",
+      "raw": "{\"owner\":\"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A\",\"holder\":\"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7\",\"kind\":\"session\",\"agents\":[],\"permissions\":[\"status\",\"session\",\"logs\",\"settings\",\"credentials\",\"merge\",\"start\",\"stop\"],\"expires_at\":-0,\"issued_at\":1765851400,\"id\":\"0x1111111111111111111111111111111111111111111111111111111111111101\"}"
+    },
+    {
+      "name": "issued_at_negative_zero",
+      "raw": "{\"owner\":\"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A\",\"holder\":\"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7\",\"kind\":\"session\",\"agents\":[],\"permissions\":[\"status\",\"session\",\"logs\",\"settings\",\"credentials\",\"merge\",\"start\",\"stop\"],\"expires_at\":1766369800,\"issued_at\":-0,\"id\":\"0x1111111111111111111111111111111111111111111111111111111111111101\"}"
     }
+    ,{"name": "permission_null", "record": {"owner":"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A","holder":"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7","kind":"session","agents":[],"permissions":[null,"status"],"expires_at":1766369800,"issued_at":1765851400,"id":"0x1111111111111111111111111111111111111111111111111111111111111101"}, "expect": "malformed_record"}
+    ,{"name": "kind_lone_surrogate", "raw": "{\"owner\":\"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A\",\"holder\":\"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7\",\"kind\":\"\\ud800\",\"agents\":[],\"permissions\":[\"status\",\"\\ud800\",\"logs\",\"settings\",\"credentials\",\"merge\",\"start\",\"stop\"],\"expires_at\":1766369800,\"issued_at\":1765851400,\"id\":\"0x1111111111111111111111111111111111111111111111111111111111111101\"}", "expect": "malformed_record"}
+    ,{"name": "kind_invalid_utf8", "raw_hex": "7b226f776e6572223a22307842643839373130326138433241453044383833463531363438654561354631374262656638313941222c22686f6c646572223a22307830454661343833396164464165333945333466393336373330323865664233334146304230436637222c226b696e64223a2273657373ff696f6e222c226167656e7473223a5b5d2c227065726d697373696f6e73223a5b22737461747573222c2273657373ff696f6e222c226c6f6773222c2273657474696e6773222c2263726564656e7469616c73222c226d65726765222c227374617274222c2273746f70225d2c22657870697265735f6174223a313736363336393830302c226973737565645f6174223a313736353835313430302c226964223a22307831313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313131313031227d", "expect": "malformed_record"}
+    ,{"name": "record_over_8kib", "record": {"owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A", "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7", "kind": "session", "agents": [], "permissions": ["status", "session", "logs", "settings", "credentials", "merge", "start", "stop"], "expires_at": 1766369800, "issued_at": 1765851400, "id": "0x1111111111111111111111111111111111111111111111111111111111111101"}, "pad_spaces": 9000, "expect": "malformed_record"}
+    ,{"name": "record_base64_trailing_bits", "header": "eyJvd25lciI6IjB4QmQ4OTcxMDJhOEMyQUUwRDg4M0Y1MTY0OGVFYTVGMTdCYmVmODE5QSIsImhvbGRlciI6IjB4MEVGYTQ4MzlhZEZBZTM5RTM0ZjkzNjczMDI4ZWZCMzNBRjBCMENmNyIsImtpbmQiOiJzZXNzaW9uIiwiYWdlbnRzIjpbXSwicGVybWlzc2lvbnMiOlsic3RhdHVzIiwic2Vzc2lvbiIsImxvZ3MiLCJzZXR0aW5ncyIsImNyZWRlbnRpYWxzIiwibWVyZ2UiLCJzdGFydCIsInN0b3AiXSwiZXhwaXJlc19hdCI6MTc2NjM2OTgwMCwiaXNzdWVkX2F0IjoxNzY1ODUxNDAwLCJpZCI6IjB4MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEwMSJ9Ch==", "expect": "malformed_record"}
+    ,{"name": "record_header_empty", "header": "", "expect": "malformed_record"},
+    {"name": "record_as_array", "raw": "[\"0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A\",\"0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7\",\"session\",[],[\"status\",\"session\",\"logs\",\"settings\",\"credentials\",\"merge\",\"start\",\"stop\"],1766369800,1765851400,\"0x1111111111111111111111111111111111111111111111111111111111111101\"]"}
   ],
-  "operator_v2_grant": {
-    "about": "A stored 0.6.3 AgenticID.Operator.v2 directive reads as a kind:operator delegation record for its one agent; id is keccak256 of the exact directive bytes. No signature needed to convert, but the EIP-191 owner signature over those bytes is pinned here. The grant path into the check is: verify the grant with the 0.6.3 grant code, convert, then apply the check rules (check_delegation verifies with the delegation signature only).",
-    "signed_message_b64": "eyJkb21haW4iOiJBZ2VudGljSUQuT3BlcmF0b3IudjIiLCJjaGFpbl9pZCI6MTY2MDIsImNvbnRyYWN0IjoiMHg1QkI1MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAxIiwic2VhbF9pZCI6IjB4YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhMSIsIm93bmVyIjoiMHhCZDg5NzEwMmE4QzJBRTBEODgzRjUxNjQ4ZUVhNUYxN0JiZWY4MTlBIiwiYmFzZV92ZXJzaW9uIjozLCJvcGVyYXRvciI6IjB4MEVGYTQ4MzlhZEZBZTM5RTM0ZjkzNjczMDI4ZWZCMzNBRjBCMENmNyIsInBlcm1pc3Npb25zIjpbInN0YXJ0Iiwic3RvcCIsInNlc3Npb24iXSwiZXhwaXJlc19hdCI6MCwiaXNzdWVkX2F0IjoxNzY1ODUxNDAwLCJjaGVja3BvaW50Ijp7Im51bWJlciI6MTIzLCJoYXNoIjoiMHhjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkY2RjZGNkIn19",
-    "signature": "0x4ac6a3066aa44434c37772a81f2d2b8e6ca86f54f49df7dec1b2b63ddf883dda56e5a226218194a4d68f56774055e2f711b68b9588b2d36b5d4c9a76b363519a1b",
-    "chain_id": 16602,
-    "contract": "0x5BB5000000000000000000000000000000000001",
-    "seal_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
-    "expected_record": {
-      "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
-      "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
-      "kind": "operator",
-      "agents": [
-        "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
-      ],
-      "permissions": [
-        "start",
-        "stop",
-        "session"
-      ],
-      "expires_at": 0,
-      "issued_at": 1765851400,
-      "id": "0xf889980d00237b358e07a2147bedc2b4298da29f3425273aabfa276ec01e23e1"
-    },
-    "check": {
-      "signer": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
-      "live_owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
-      "permission": "start",
-      "agent_seal_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
-      "agent_seal": "0xd1E4f5C537E18957AB4B49e440F57c79c60aF18A",
-      "now": 1765855000,
-      "revoked": [],
-      "expect": "allow"
-    },
-    "check_missing": {
-      "signer": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
-      "live_owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
-      "permission": "merge",
-      "agent_seal_id": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
-      "agent_seal": "0xd1E4f5C537E18957AB4B49e440F57c79c60aF18A",
-      "now": 1765855000,
-      "revoked": [],
-      "expect": "missing_permission"
-    }
-  },
+"signature_refusals": [
+    {"name": "signature_recovery_byte_37", "signature": "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ad19cd7d6cc2ddca7c555bd4a712b4a9176c6af43b2490eedb1f02e3330e08e88c25", "expect": "malformed_record"},
+    {"name": "signature_high_s", "signature": "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ade63282933d223583aaa42b58ed4b56e74e43e8ab8ab7b160a0cf7b59c22d58b51c", "expect": "not_owner_signed"}
+  ],
   "record_timestamp_max": 9007199254740991,
   "wire": {
     "about": "The attestor's delegation endpoints, pinned end to end. Each route carries its exact X-Auth-Message format, a request body, and one fixed signed request made with the vector keys, so sealed and the SDK cannot drift from the attestor's wire format. Signatures are EIP-191 personal signs over the exact message text.",
@@ -1110,11 +1298,11 @@
         "name": "list_owner",
         "method": "GET",
         "path": "/delegations?owner=0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
-        "auth_message_format": "0GDelegations:<owner>:<unix-seconds>",
+        "auth_message_format": "0GDelegations:<chainId>:<contract>:<owner>:<unix-seconds>",
         "body": null,
         "headers": {
-          "X-Auth-Message": "0GDelegations:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:1765855000",
-          "X-Auth-Signature": "0x511fe9ec7932dbb71d3c075a7e5f40ac29b63d5c3a5d7fd6b779244bcdaf389836b5077c1ad7ae70c1d088ed376ed05935b94439eb4c1111d4ac43610b424b811b"
+          "X-Auth-Message": "0GDelegations:16602:0x5bb5000000000000000000000000000000000001:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:1765855000",
+          "X-Auth-Signature": "0xb7bd2f4d236795e41a2bcc1503792497e72a91b937d1804b3f6ec0d8061f26d85f11e7417181a0792f83b5b817d6f1862d4897cfceecf56d6cc8342f191b597f1c"
         },
         "response": {
           "owner": "0xbd897102a8c2ae0d883f51648eea5f17bbef819a",
@@ -1147,17 +1335,82 @@
         }
       },
       {
+        "name": "register",
+        "method": "POST",
+        "path": "/delegations",
+        "auth_message_format": null,
+        "body": {
+          "record": {
+            "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+            "holder": "0x0EFa4839adFAe39E34f93673028efB33AF0B0Cf7",
+            "kind": "session",
+            "agents": [],
+            "permissions": [
+              "status",
+              "session",
+              "logs",
+              "settings",
+              "credentials",
+              "merge",
+              "start",
+              "stop"
+            ],
+            "expires_at": 1766369800,
+            "issued_at": 1765851400,
+            "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
+          },
+          "signature": "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ad19cd7d6cc2ddca7c555bd4a712b4a9176c6af43b2490eedb1f02e3330e08e88c1b"
+        },
+        "headers": {},
+        "response": {
+          "agents": [],
+          "expires_at": 1766369800,
+          "first_seen": "2025-12-16T03:16:40Z",
+          "holder": "0x0efa4839adfae39e34f93673028efb33af0b0cf7",
+          "id": "0x1111111111111111111111111111111111111111111111111111111111111101",
+          "issued_at": 1765851400,
+          "kind": "session",
+          "last_seen": "2025-12-16T03:16:40Z",
+          "owner": "0xbd897102a8c2ae0d883f51648eea5f17bbef819a",
+          "permissions": [
+            "status",
+            "session",
+            "logs",
+            "settings",
+            "credentials",
+            "merge",
+            "start",
+            "stop"
+          ],
+          "revoked": false,
+          "revoked_at": null,
+          "state": "active"
+        },
+        "refusals": [
+          {
+            "when": "the record lists no agents and its owner holds no deployment at this attestor",
+            "status": 403,
+            "body": {
+              "error": {
+                "code": "owner_has_no_deployment",
+                "message": "the owner of this record has no deployment"
+              }
+            }
+          }
+        ]
+      },
+      {
         "name": "revoke_owner",
         "method": "POST",
         "path": "/delegations/revoke",
-        "auth_message_format": "0GDelegationRevoke:<owner>:<id>:<unix-seconds>",
+        "auth_message_format": "0GDelegationRevoke:<chainId>:<contract>:<owner>:<id>:<unix-seconds>",
         "body": {
           "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
           "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
         },
         "headers": {
-          "X-Auth-Message": "0GDelegationRevoke:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:0x1111111111111111111111111111111111111111111111111111111111111101:1765855000",
-          "X-Auth-Signature": "0x656274a4a2bb7c4e8a2324b197adbab70dc0a239606625c885473cca05c4a5dc7b6b4f4bd1214d752ca6f9189adde35ae280468185de22d18cc34e4267e6cac11b"
+          "X-Auth-Message": "0GDelegationRevoke:16602:0x5bb5000000000000000000000000000000000001:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:0x1111111111111111111111111111111111111111111111111111111111111101:1765855000",
+          "X-Auth-Signature": "0xede7a1e882a8bcb7d8961a916bdcba99ab1f1e64d64a0dacac7386b4551b58fc1f4915a12046b5030352b0fc52702bb3141917ad5c130328ee9e8dd09aad16ed1c"
         },
         "response": {
           "ok": true,
@@ -1169,14 +1422,14 @@
         "name": "revoke_holder",
         "method": "POST",
         "path": "/delegations/revoke",
-        "auth_message_format": "0GDelegationRevoke:<owner>:<id>:<unix-seconds>",
+        "auth_message_format": "0GDelegationRevoke:<chainId>:<contract>:<owner>:<id>:<unix-seconds>",
         "body": {
           "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
           "id": "0x1111111111111111111111111111111111111111111111111111111111111101"
         },
         "headers": {
-          "X-Auth-Message": "0GDelegationRevoke:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:0x1111111111111111111111111111111111111111111111111111111111111101:1765855000",
-          "X-Auth-Signature": "0x0cd3ac1fde58db29ca3e820fdddf985de084920317f6a361b5ce31095a30c84c21f6c2fc112bb643967525dc47ce5b3237e0ffd56611b9ac1b2452436dd8259c1b",
+          "X-Auth-Message": "0GDelegationRevoke:16602:0x5bb5000000000000000000000000000000000001:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:0x1111111111111111111111111111111111111111111111111111111111111101:1765855000",
+          "X-Auth-Signature": "0xc44d1d7ef615af745daaef47f3b55cf816eb3e8a28e889d2f3ac3a749a5019ec2d9d1e875158e9bf2996f5043d0012a1caaf981ba58599e42fbe7828632bf8281c",
           "X-Delegation-Record": "eyJvd25lciI6IjB4YmQ4OTcxMDJhOGMyYWUwZDg4M2Y1MTY0OGVlYTVmMTdiYmVmODE5YSIsImhvbGRlciI6IjB4MGVmYTQ4MzlhZGZhZTM5ZTM0ZjkzNjczMDI4ZWZiMzNhZjBiMGNmNyIsImtpbmQiOiJzZXNzaW9uIiwiYWdlbnRzIjpbXSwicGVybWlzc2lvbnMiOlsic3RhdHVzIiwic2Vzc2lvbiIsImxvZ3MiLCJzZXR0aW5ncyIsImNyZWRlbnRpYWxzIiwibWVyZ2UiLCJzdGFydCIsInN0b3AiXSwiZXhwaXJlc19hdCI6MTc2NjM2OTgwMCwiaXNzdWVkX2F0IjoxNzY1ODUxNDAwLCJpZCI6IjB4MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEwMSJ9",
           "X-Delegation-Signature": "0x137d22d113326ae12f0773f5af009c91e981d051ce120d408bfe60bb883e84ad19cd7d6cc2ddca7c555bd4a712b4a9176c6af43b2490eedb1f02e3330e08e88c1b"
         },
@@ -1187,21 +1440,23 @@
         }
       },
       {
-        "name": "revoke_sessions",
+        "name": "revoke_all",
         "method": "POST",
-        "path": "/delegations/revoke-sessions",
-        "auth_message_format": "0GDelegationRevokeSessions:<owner>:<unix-seconds>",
+        "path": "/delegations/revoke-all",
+        "auth_message_format": "0GDelegationRevokeAll:<chainId>:<contract>:<owner>:<kind>:<unix-seconds>",
         "body": {
-          "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A"
+          "owner": "0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A",
+          "kind": "session"
         },
         "headers": {
-          "X-Auth-Message": "0GDelegationRevokeSessions:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:1765855000",
-          "X-Auth-Signature": "0x25c6760787bc447655dc08d3ebc8b24f18bb2040365989fdd3b09eb2bc78f5086ecd04e8d9138655b37ce6242b2a23970da315c584c98559142835228f43e1b41b"
+          "X-Auth-Message": "0GDelegationRevokeAll:16602:0x5bb5000000000000000000000000000000000001:0xBd897102a8C2AE0D883F51648eEa5F17Bbef819A:session:1765855000",
+          "X-Auth-Signature": "0xeb13785b179d2c03d7cfb9e06e693f6060bcba1e67f715d79fcf32f844e20e922a8b9b6e0f1d5b401751df92e1ad0da66528b47f857d0c2245bb94b7a44bf5641b"
         },
         "response": {
           "ok": true,
           "owner": "0xbd897102a8c2ae0d883f51648eea5f17bbef819a",
-          "session_cutoff": 1765855000
+          "kind": "session",
+          "cutoff": 1765855000
         }
       },
       {
@@ -1217,9 +1472,15 @@
             "0x1111111111111111111111111111111111111111111111111111111111111101"
           ],
           "session_cutoff": 1765855000,
+          "operator_cutoff": null,
           "as_of": 1765855000
         }
       }
     ]
-  }
+  },
+  "signed_objects": [
+    {"name": "envelope_as_array", "raw": "[\"stop\",null,null,2000000000,\"n1\",null,null,\"sb-old\"]", "expect": "malformed_record", "sign_socket": "reserved"}
+
+    ,{"name": "signed_object_formfeed", "raw": "\f{\"action\":\"stop\",\"ts\":1}", "expect": "malformed_record", "sign_socket": "reserved"}
+  ]
 }
