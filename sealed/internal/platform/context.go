@@ -357,7 +357,7 @@ func buildConstraints(rs RuntimeSnapshot) string {
 	if rs.SigningRules {
 		selfUpdate = "(the sign socket refuses it, and its tools with it)"
 	}
-	b.WriteString("**Drift auto-commit.** Your chain-persistent paths (listed in the injected persistent-state notes) are monitored by a 30s watcher tick. Changes are automatically encrypted, uploaded to 0G Storage, and anchored on the AgenticID contract via a signed `Update` transaction from agentSeal. You do not control when this happens — sealed does it for you. **Never sign an AgenticID update/updateAt transaction for your own token yourself** " + selfUpdate + ": iData writes are the watcher's reserved channel — it signs them from its own verified state, and a self-signed update would race the watcher and corrupt the chain snapshot. If the chain transaction fails (e.g. insufficient gas), sealed classifies it as `warning` severity and reports to attestor immediately.\n\n")
+	b.WriteString("**Drift auto-commit.** Your chain-persistent paths (listed in the injected persistent-state notes) are monitored by a 30s watcher tick. Changes are automatically encrypted, uploaded to 0G Storage, and anchored on the AgenticID contract in an `update` transaction, which the attestor or sealed sends. You do not control when this happens — sealed does it for you. **Never sign an AgenticID update/updateAt transaction for your own token yourself** " + selfUpdate + ": iData writes are the watcher's reserved channel — it makes them from its own verified state, and a self-signed update would race the watcher and corrupt the chain snapshot. A save that cannot be made is reported to the attestor as a `warning` with its reason.\n\n")
 
 	return b.String()
 }

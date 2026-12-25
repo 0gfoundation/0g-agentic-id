@@ -43,7 +43,7 @@ go test ./internal/proxy -run TestServeProof       # one test
 # account; SEALED_PRIVSEP_TESTS=1 turns any skip of a key branch into a failure.
 # Mount the repository root: the operator-permission tests read
 # docs/delegation-permissions.json (run from sealed/):
-docker run --rm -v "$PWD/..":/src -w /src/sealed golang:1.24 \
+docker run --rm -v "$PWD/..":/src -w /src/sealed golang:1.25 \
   sh -c 'SEALED_PRIVSEP_TESTS=1 go test ./... && useradd --system agent && SEALED_PRIVSEP_TESTS=1 go test -count=1 ./...'
 
 # sdk — `npm test` builds, then runs test/*.test.mjs (it also pins the console's and

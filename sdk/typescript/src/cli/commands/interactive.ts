@@ -20,12 +20,11 @@ import { basename, join } from 'node:path';
 import { containerUrl } from '../containerUrl';
 import { SDK_VERSION } from '../../constants';
 import { parseEther, keccak256, isAddress, type Address } from 'viem';
-import type { AgenticID } from '../../AgenticID';
+import type { AgenticID, AgentApi, ModelKeyLifecycleOpts } from '../../AgenticID';
 import type { AgentActivityDetail, AgentClient, AgentFile, AgentInboxMessage, AgentSession, AgentSessionMessage, AgentSessionMessages, AgentSchedule, AgentActivityInfo, AgentActivityStop, HarnessTask, HarnessTaskPlan, HarnessTaskRecord, HarnessTaskSummary, SkillProposal, SkillProposalSummary, ChatImage, ChatMessage, ChatNotice, SteerState } from '../../AgentClient';
 import type { ServeProof, SignatureRecord, TaskReveal } from '../../types';
 import { taskHashOf, requestUriCandidates } from '../../taskHash';
 import { AGENT_FRAMEWORK } from '../../AttestorClient';
-import { OPERATOR_PERMISSIONS } from '../../Operators';
 import { buildClient, probeAttestor } from '../sdk';
 import { saveProof, listProofs, removeProof, toServeProof, ticketDisposition, ticketRedeemable, type SavedProof } from '../proofs';
 import { CliError, cancelled, cmdStep, currentSurface, isCancelled, setAgentAtHand, setSurface, shellStep, shellTo } from '../errors';
@@ -849,19 +848,13 @@ export function commitAlert(warning: string, topped: boolean): string | null {
 
 export const shortAddress = (a: string): string => (a.length > 12 ? `${a.slice(0, 6)}…${a.slice(-4)}` : a);
 
-export function operatorGrantText(permissions: readonly string[]): string {
-  if (permissions.length === 0) return 'none';
-  if (OPERATOR_PERMISSIONS.every((p) => permissions.includes(p))) return 'all permissions';
-  return permissions.join(', ');
-}
-
-export function agentCardView(c: { agentId: string; phase: string; failure?: string; stale?: boolean; card?: AgentCardData; now?: number; operator?: string | null; operatorPermissions?: readonly string[] }): InkCard {
+export function agentCardView(c: { agentId: string; phase: string; failure?: string; stale?: boolean; card?: AgentCardData; now?: number; operator?: string | null }): InkCard {
   const d = c.card ?? {};
   const running = c.phase === 'running';
   const money = [
     d.gasWei != null ? `agent wallet ${cardOg(d.gasWei)}` : '',
     c.operator
-      ? `sandbox paid by operator ${shortAddress(c.operator)}${c.operatorPermissions ? ` (${operatorGrantText(c.operatorPermissions)})` : ''}`
+      ? `sandbox paid by operator ${shortAddress(c.operator)}`
       : d.prepaidWei != null ? `prepaid ${cardOg(d.prepaidWei)}${d.availableWei != null && d.availableWei < d.prepaidWei ? ` (available ${cardOg(d.availableWei)})` : ''}${d.runwayMin != null ? ` ≈ ${runwayText(d.runwayMin)}` : ''}` : '',
   ].filter(Boolean).join(' · ');
   const alerts: string[] = [];
@@ -2178,22 +2171,16 @@ async function operatorOf(s: Session): Promise<string | null> {
   try {
     const st = await s.ag.agent.getOperator(s.sealId);
     s.operator = st.operator && st.operator.toLowerCase() !== st.owner.toLowerCase() ? st.operator : null;
-    s.operatorPermissions = s.operator ? st.permissions : undefined;
   } catch {
     return null;
   }
   return s.operator;
 }
 
-export function operatorRunsText(agentId: string, operator: string, permissions?: readonly string[]): string {
-  const may = permissions ? `, who may: ${operatorGrantText(permissions)} (the permissions you granted)` : '';
-  return `agent ${agentId}'s sandbox is run and paid for by its operator ${operator}${may}. To run it yourself again, revoke the operator\n`;
-}
-
 async function operatorRuns(s: Session): Promise<boolean> {
   const op = await operatorOf(s);
   if (!op) return false;
-  out(operatorRunsText(s.agentId, op, s.operatorPermissions));
+  out(`agent ${s.agentId}'s sandbox is run and paid for by its operator ${op}: they start, stop and recreate it. Your settings and credentials stay yours; to run it yourself again, revoke the operator\n`);
   return true;
 }
 
@@ -2212,7 +2199,7 @@ async function readCard(s: Session): Promise<void> {
 
 /** The card in the transcript, where no view pins it (the plain prompt): one line, and what needs the owner. */
 function printCardPlain(s: Session): void {
-  const v = agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator, operatorPermissions: s.operatorPermissions });
+  const v = agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator });
   out(`● ${v.title} · ${v.status} · ${v.money}\n`);
   for (const a of v.alerts) out(`⚠ ${a}\n`);
 }
@@ -2293,7 +2280,6 @@ interface Session {
   agentId: string;
   agentSeal?: `0x${string}`; // for /topup; from deploy//hello, else read from chain on demand
   operator?: string | null;
-  operatorPermissions?: readonly string[];
   /** Needed by /reset (which image) and the chat model selector. Not exposed
    *  by the attestor post-mint, so it is PICKED by the user when first
    *  needed (deploy knows it; use/attach does not). */
@@ -3221,19 +3207,30 @@ export interface LifecycleBaseline {
 /**
  * Read the row a lifecycle request is about to change. The attestor answers
  * `/reset` and `/start` with 202 before its worker touches the row, so the
- * wait compares against this. undefined when the row cannot be read; the wait
- * then takes the row as it finds it.
+ * wait compares against this. The read is tried three times, one second
+ * apart: when all three fail no request is sent, so an unreadable row cannot
+ * end a wait as an old failure that looks new.
  */
-export async function lifecycleBaseline(attestorUrl: string, sealId: `0x${string}`): Promise<LifecycleBaseline | undefined> {
-  try {
-    const d = (await (await fetch(`${attestorUrl}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) })).json()) as {
-      sandbox_id?: string; container_stage?: { state?: string; at?: string };
-    };
-    const at = Date.parse(d.container_stage?.at ?? '');
-    return { at: Number.isFinite(at) ? at : undefined, state: d.container_stage?.state, sandboxId: d.sandbox_id };
-  } catch {
-    return undefined;
+export async function lifecycleBaseline(attestorUrl: string, sealId: `0x${string}`): Promise<LifecycleBaseline> {
+  for (let attempt = 0; ; attempt++) {
+    const row = await readLifecycleRow(attestorUrl, sealId);
+    if (row) return row;
+    if (attempt >= 2) throw new Error("Can't read the agent's state right now — try again.");
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
   }
+}
+
+function readLifecycleRow(attestorUrl: string, sealId: `0x${string}`): Promise<LifecycleBaseline | null> {
+  return fetch(`${attestorUrl}/deployment/${sealId}`, { signal: AbortSignal.timeout(10_000) })
+    .then(async (res) => {
+      if (!res.ok) return null;
+      const d = (await res.json()) as {
+        sandbox_id?: string; container_stage?: { state?: string; at?: string };
+      };
+      const at = Date.parse(d.container_stage?.at ?? '');
+      return { at: Number.isFinite(at) ? at : undefined, state: d.container_stage?.state, sandboxId: d.sandbox_id };
+    })
+    .catch(() => null);
 }
 
 /**
@@ -3342,6 +3339,12 @@ export async function pollRunning(
     if (ticker) clearInterval(ticker);
     clearSpinner();
   }
+}
+
+export async function retryMintRecovery(agent: AgentApi, sealId: `0x${string}`, opts?: ModelKeyLifecycleOpts): Promise<bigint> {
+  const before = await agent.readStages(sealId);
+  await agent.retry(sealId, opts);
+  return await agent.waitForMint(sealId, { before });
 }
 
 /** pollRunning wired to the Esc/Ctrl-C interrupt: cancelling abandons the
@@ -5153,12 +5156,15 @@ async function managerRepl(ctx: CommandContext, ask: (q: string) => Promise<stri
         const label = row.agentId != null ? String(row.agentId) : sealPrefixOf(row.sealId);
         if (row.phase !== 'failed') { say(`agent ${label} is ${row.phase} — retry only applies to a deploy that failed\n`); continue; }
         say(`retrying agent ${label}: running its failed steps again (Esc does not stop this; it can take a minute)…\n`);
-        await ag.agent.retry(row.sealId);
         try {
-          const agentId = await ag.agent.waitForMint(row.sealId);
+          const agentId = await retryMintRecovery(ag.agent, row.sealId);
           say(`recovered: agent ${agentId} minted under the same identity\n`);
           say(`it lands offline — bring it up with: reset ${agentId}\n`);
         } catch (e) {
+          if ((e as { code?: string }).code === 'stages_unreadable') {
+            say(`${(e as Error).message}\n`);
+            continue;
+          }
           const p = explainError(e);
           say(`error: still failing — ${p.message.replace(/^the deploy stopped before the mint: /, '')}\n`);
           say(`  → once the cause is fixed, \`retry ${label}\` again; \`status ${label}\` shows it in full\n`);
@@ -7108,7 +7114,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
         const note = phaseNote(s.phase, s.failure);
         return s.stale ? `${note ? `${note} · ` : ''}attestor unreachable` : note;
       },
-      card: () => ({ ...agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator, operatorPermissions: s.operatorPermissions }), asks: waitingNow.map(askLine) }),
+      card: () => ({ ...agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator }), asks: waitingNow.map(askLine) }),
       keys: () => (isTaskSession(s.sessionId) ? `typing goes to the task${s.sessionTitle ? ` "${cleanCell(s.sessionTitle)}"` : ''} · Esc stops its run · /answer · Tab completes` : ''),
       commands: () => L2_WORDS,
     };
@@ -7120,7 +7126,7 @@ async function sessionRepl(s: Session, ask: (q: string) => Promise<string>, irq:
   if (!activeInk) {
     printEntryCard(s);
     out(`${sessionHeader(s)}\n`);
-    for (const a of agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator, operatorPermissions: s.operatorPermissions }).alerts) out(`⚠ ${a}\n`);
+    for (const a of agentCardView({ agentId: s.agentId, phase: s.phase, failure: s.failure, stale: s.stale, card: s.card, operator: s.operator }).alerts) out(`⚠ ${a}\n`);
   }
   // What the prompt counts changed: the prompt on screen says so.
   const recount = (): void => {

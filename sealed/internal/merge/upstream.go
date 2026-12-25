@@ -44,6 +44,7 @@ const recordVersion = 1
 type MergedItem struct {
 	Role     string `json:"role"`
 	DataHash string `json:"data_hash"` // 0x + 64 hex
+	Storage  string `json:"storage,omitempty"`
 }
 
 // Record is the plaintext of the clone's `upstream` iData item
@@ -77,10 +78,11 @@ type Record struct {
 // that blob was absent at base), the role absent at base (Base empty), or
 // no base at all (NoBase).
 type DeferredUnit struct {
-	Role   string `json:"role"`
-	Path   string `json:"path"`
-	Base   string `json:"base,omitempty"` // 0x + 64 hex
-	NoBase bool   `json:"no_base,omitempty"`
+	Role    string `json:"role"`
+	Path    string `json:"path"`
+	Base    string `json:"base,omitempty"` // 0x + 64 hex
+	NoBase  bool   `json:"no_base,omitempty"`
+	Storage string `json:"storage,omitempty"`
 }
 
 // NewRecord is the record of merging source's version merged, read at block,

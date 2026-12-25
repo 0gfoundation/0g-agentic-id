@@ -42,7 +42,9 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/chain"
+	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/manifest"
 	"seal-verify/internal/state"
 )
 
@@ -63,11 +65,7 @@ type onChainDescription struct {
 	Upstream *upstreamRef `json:"upstream,omitempty"`
 }
 
-type storagePtr struct {
-	RootHash string `json:"root_hash"`
-	Indexer  string `json:"indexer"`
-	Size     int    `json:"size"`
-}
+type storagePtr = dataplane.Pointer
 
 // roleOf returns the role tag inside a JSON-wrapped dataDescription.
 // Falls back to the raw string if the description doesn't parse as JSON
@@ -121,6 +119,16 @@ type Uploader struct {
 	agentSealPub  []byte // 33-byte compressed secp256k1 pubkey
 
 	indexerURL string // recorded into dataDescription.storage_ptr.indexer
+	storageTag string
+
+	fallbackIndexer string
+	home            Home
+	committer       Committer
+	manifests       map[[32]byte]*manifest.Manifest
+	room            Room
+	stuck           map[[32]byte]bool
+	untold          bool
+	handingIn       func(map[string]string)
 
 	// roleLocks serializes Apply's per-role work in case any future code
 	// path invokes Apply outside the single watcher goroutine (today only
@@ -175,8 +183,24 @@ func New(
 		rpcURL:     rpcURL,
 		signer:     priv,
 	}
-	return newWith(adapter, agent, chainClient, storage, tokenID, agentSealPriv, pub, indexerURL), nil
+	u := newWith(adapter, agent, chainClient, storage, tokenID, agentSealPriv, pub, indexerURL)
+	if v2 := dataplane.ActiveV2(); v2 != nil {
+		u.useV2(*v2)
+	}
+	return u, nil
 }
+
+func (u *Uploader) useV2(v dataplane.V2) {
+	u.indexerURL = v.Relayer
+	u.storageTag = dataplane.StorageV2
+	u.home = v2Home{v2: v}
+	u.untold = len(v.Read) > 0
+	u.room = Room{Held: v.HeldBytes, Max: v.MaxBytes}
+}
+
+func (u *Uploader) uploadsPayGas() bool { return u.storageTag == "" }
+
+func (u *Uploader) paysUpdate() bool { return u.committer == nil }
 
 // newWith builds an Uploader from already-validated dependencies. Used by
 // New (production path) and by tests that inject mock chain / storage.
@@ -201,6 +225,10 @@ func newWith(
 		agentSealPub:  agentSealPub,
 		indexerURL:    indexerURL,
 		roleLocks:     make(map[string]*sync.Mutex),
+
+		fallbackIndexer: indexerURL,
+		manifests:       map[[32]byte]*manifest.Manifest{},
+		stuck:           map[[32]byte]bool{},
 	}
 }
 

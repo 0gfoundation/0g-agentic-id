@@ -1,0 +1,95 @@
+package commit
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"math/big"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"seal-verify/internal/chain"
+	"seal-verify/internal/uploader"
+)
+
+type vector struct {
+	PrivateKey  string          `json:"agent_seal_private_key"`
+	AgentSeal   string          `json:"agent_seal"`
+	SealID      string          `json:"seal_id"`
+	Token       string          `json:"status_binding"`
+	AgentID     string          `json:"agent_id"`
+	Base        []vectorEntry   `json:"base_entries"`
+	Entries     []vectorEntry   `json:"entries"`
+	Files       []uploader.File `json:"files"`
+	Last        bool            `json:"last"`
+	BaseVersion string          `json:"base_version"`
+	Version     string          `json:"version"`
+	Payload     string          `json:"payload"`
+	Message     string          `json:"message"`
+	Signature   string          `json:"signature"`
+}
+
+type vectorEntry struct {
+	Description string `json:"description"`
+	Hash        string `json:"hash"`
+	SealedKey   string `json:"sealed_key,omitempty"`
+}
+
+func TestTheSharedVector(t *testing.T) {
+	raw, err := os.ReadFile("testdata/agent-commit-v1.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v vector
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	bytesOf := func(s string) []byte {
+		b, err := hex.DecodeString(strings.TrimPrefix(s, "0x"))
+		if err != nil {
+			t.Fatalf("%q: %v", s, err)
+		}
+		return b
+	}
+	entries := func(list []vectorEntry) []chain.IntelligentData {
+		out := make([]chain.IntelligentData, 0, len(list))
+		for _, e := range list {
+			out = append(out, chain.IntelligentData{DataDescription: e.Description, DataHash: common.HexToHash(e.Hash)})
+		}
+		return out
+	}
+	id, ok := new(big.Int).SetString(v.AgentID, 10)
+	if !ok {
+		t.Fatal(v.AgentID)
+	}
+	c := uploader.Commit{AgentID: id, Base: entries(v.Base), Entries: entries(v.Entries), Files: v.Files, Last: v.Last}
+	for _, e := range v.Entries {
+		c.SealedKeys = append(c.SealedKeys, bytesOf(e.SealedKey))
+	}
+	key, err := crypto.ToECDSA(bytesOf(v.PrivateKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &Attestor{SealID: v.SealID, Priv: bytesOf(v.PrivateKey), Token: func() string { return v.Token }}
+	body, err := a.body(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sent map[string]string
+	if err := json.Unmarshal(body, &sent); err != nil {
+		t.Fatal(err)
+	}
+	got := v
+	got.AgentSeal = strings.ToLower(crypto.PubkeyToAddress(key.PublicKey).Hex())
+	got.BaseVersion, got.Version = Digest(c.Base), Digest(c.Entries)
+	got.Payload, got.Signature = sent["payload"], sent["agent_seal_signature"]
+	got.Message = Message(v.SealID, v.Token, []byte(sent["payload"]))
+	want, _ := json.MarshalIndent(v, "", "  ")
+	have, _ := json.MarshalIndent(got, "", "  ")
+	if string(want) != string(have) || sent["status_binding"] != v.Token {
+		t.Fatalf("the vector says\n%s\nsealed makes\n%s", want, have)
+	}
+}

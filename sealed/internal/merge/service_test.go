@@ -106,6 +106,10 @@ type world struct {
 	chainDown bool
 	// sourceOwner, cloneOwner: the agents' owners (OwnerOf).
 	sourceOwner, cloneOwner common.Address
+	v2                      bool
+	onV2                    map[[32]byte]bool
+	from                    *dataplane.V2
+	noneAt                  map[[32]byte]bool
 }
 
 func newWorld(t *testing.T, base, theirs, ours contents) *world {
@@ -127,6 +131,8 @@ func newWorld(t *testing.T, base, theirs, ours contents) *world {
 		t:              t,
 		blobs:          map[[32]byte][]byte{},
 		roleKeys:       map[string][]byte{},
+		onV2:           map[[32]byte]bool{},
+		noneAt:         map[[32]byte]bool{},
 		clonePriv:      cp,
 		clonePub:       crypto.CompressPubkey(&cp.PublicKey),
 		sourcePub:      crypto.CompressPubkey(&sp.PublicKey),
@@ -163,11 +169,19 @@ func (w *world) put(role string, pt []byte) [32]byte {
 		w.t.Fatal(err)
 	}
 	root := sha256.Sum256(ct)
-	w.blobs[root] = ct
+	w.blobs[root], w.onV2[root] = ct, w.v2
 	return root
 }
 
 func desc(role string, root [32]byte) string { return descRef(role, root, nil) }
+
+func (w *world) describe(role string, root [32]byte, up *uploader.UpstreamCommit) string {
+	s := descRef(role, root, up)
+	if w.onV2[root] {
+		s = strings.Replace(s, `"size":1`, `"size":1,"storage":"`+dataplane.StorageV2+`"`, 1)
+	}
+	return s
+}
 
 // descRef is desc with the upstream record's source and digest, as the
 // uploader writes it.
@@ -192,7 +206,7 @@ func descRef(role string, root [32]byte, up *uploader.UpstreamCommit) string {
 func (w *world) version(c contents, pub []byte) agentState {
 	var s agentState
 	add := func(role string, root [32]byte) {
-		s.entries = append(s.entries, chain.IntelligentData{DataDescription: desc(role, root), DataHash: root})
+		s.entries = append(s.entries, chain.IntelligentData{DataDescription: w.describe(role, root, nil), DataHash: root})
 		sk, err := dataplane.SealDataKey(w.key(role), pub)
 		if err != nil {
 			w.t.Fatal(err)
@@ -232,11 +246,17 @@ func (w *world) deps() Deps {
 	return Deps{
 		Chain:    fakeChain{w},
 		Attestor: fakeAttestor{w},
-		Blobs: func(_ context.Context, root [32]byte, indexer string) ([]byte, error) {
+		Blobs: func(_ context.Context, root [32]byte, at dataplane.Location) ([]byte, error) {
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			if indexer != testIdx {
-				return nil, fmt.Errorf("indexer %q", indexer)
+			if at.V2 != w.onV2[root] || !at.V2 && at.Indexer != testIdx || at.V2 && at.Indexer != "" {
+				return nil, fmt.Errorf("%s asked for at %+v", hashHex(root), at)
+			}
+			if at.V2 && !w.isOwnRecord(root) && at.From != w.from {
+				return nil, fmt.Errorf("%s asked for from %+v", hashHex(root), at.From)
+			}
+			if w.noneAt[root] {
+				return nil, fmt.Errorf("no such file %s", hashHex(root))
 			}
 			b, ok := w.blobs[root]
 			if !ok {
@@ -264,7 +284,7 @@ func (w *world) deps() Deps {
 			land := func() {
 				root := w.put(uploader.UpstreamRole, up.Plaintext)
 				sk, _ := dataplane.SealDataKey(w.key(uploader.UpstreamRole), w.clonePub)
-				w.clone = agentState{entries: []chain.IntelligentData{{DataDescription: descRef(uploader.UpstreamRole, root, up), DataHash: root}}, keys: [][]byte{sk}}
+				w.clone = agentState{entries: []chain.IntelligentData{{DataDescription: w.describe(uploader.UpstreamRole, root, up), DataHash: root}}, keys: [][]byte{sk}}
 			}
 			if w.commitErr != nil {
 				if w.landOnError {
@@ -281,6 +301,15 @@ func (w *world) deps() Deps {
 			return nil
 		},
 	}
+}
+
+func (w *world) isOwnRecord(root [32]byte) bool {
+	for _, e := range w.clone.entries {
+		if role, _ := descriptionOf(e.DataDescription, ""); role == uploader.UpstreamRole && e.DataHash == root {
+			return true
+		}
+	}
+	return false
 }
 
 // run starts a merge on a new service and waits for its end.
@@ -418,7 +447,7 @@ func (a fakeAttestor) MergeKeys(context.Context) (*KeysAnswer, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.keysCalls++
-	ans := &KeysAnswer{Source: big.NewInt(sourceID)}
+	ans := &KeysAnswer{Source: big.NewInt(sourceID), Storage: w.from}
 	for _, e := range w.source.entries {
 		role, _ := descriptionOf(e.DataDescription, "")
 		if !isTracked(role) && !w.allRoleKeys {
@@ -1498,7 +1527,7 @@ func TestRecordOnChain_TellsMergesApart(t *testing.T) {
 	svc := New(w.deps())
 	up := &uploader.UpstreamCommit{Plaintext: []byte("{}"), Source: "5", Digest: "0x01", Merge: "m1"}
 	root := w.put(uploader.UpstreamRole, up.Plaintext)
-	w.clone = agentState{entries: []chain.IntelligentData{{DataDescription: descRef(uploader.UpstreamRole, root, up), DataHash: root}}}
+	w.clone = agentState{entries: []chain.IntelligentData{{DataDescription: w.describe(uploader.UpstreamRole, root, up), DataHash: root}}}
 	for _, c := range []struct {
 		merge string
 		want  bool

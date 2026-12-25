@@ -5,10 +5,11 @@
 //  2. UnsealDataKey(sealedKey, agentSealPriv) -> data_key
 //  3. Decrypt(ciphertext, data_key) -> plaintext
 //
-// The uploader reuses SealDataKey, Encrypt and Upload for the symmetric
-// outbound flow. Download runs the `0g-storage-client` CLI (no key
-// involved); Upload runs in-process through the same client's Go SDK
-// (upload.go), so the signing key never leaves sealed.
+// The uploader reuses SealDataKey, Encrypt and Upload (UploadV2 under 0G
+// Storage v2) for the symmetric outbound flow. A v1 Download runs the
+// `0g-storage-client` CLI (no key involved); Upload runs in-process through
+// the same client's Go SDK (upload.go) and UploadV2 through the v2 SDK's
+// relayer client (v2.go), so the signing key never leaves sealed.
 package dataplane
 
 import (
@@ -111,21 +112,37 @@ func NewDataKey() ([]byte, error) {
 	return k, nil
 }
 
-// Download fetches a blob from 0g-storage by content root hash and returns
-// its bytes. The CLI writes to a path (and a "<path>.download" partial next
-// to it), so the blob is staged in a fresh root-only scratch directory
-// (privsep.TempDir) — no other uid can create, replace or read a name in it
-// while the CLI runs — read back without following links, and the directory
-// removed. Every root-side download (bootstrap and the uploader) goes
-// through here.
-func Download(ctx context.Context, root, indexer string) ([]byte, error) {
+func Download(ctx context.Context, root string, at Location) ([]byte, error) {
+	if !at.V2 {
+		return downloadV1(ctx, root, at.Indexer, downloadAttempts)
+	}
+	hash, err := parseRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	if at.From != nil {
+		return downloadV2(ctx, *at.From, at.From.Read, hash, backoff)
+	}
+	v2 := ActiveV2()
+	if v2 == nil {
+		return nil, fmt.Errorf("%s is on 0G Storage v2, and the attestor gave this boot no storage key", root)
+	}
+	return downloadV2(ctx, *v2, v2.keys(), hash, backoff)
+}
+
+// downloadV1 runs the CLI download. The CLI writes to a path (and a
+// "<path>.download" partial next to it), so the blob is staged in a fresh
+// root-only scratch directory (privsep.TempDir) — no other uid can create,
+// replace or read a name in it while the CLI runs — read back without
+// following links, and the directory removed.
+func downloadV1(ctx context.Context, root, indexer string, attempts int) ([]byte, error) {
 	dir, err := privsep.TempDir("download-")
 	if err != nil {
 		return nil, fmt.Errorf("download scratch dir: %w", err)
 	}
 	defer removeScratch(dir)
 	outPath := filepath.Join(dir, "blob.bin")
-	if err := downloadTo(ctx, root, indexer, outPath); err != nil {
+	if err := downloadTo(ctx, root, indexer, outPath, attempts); err != nil {
 		return nil, err
 	}
 	f, err := privsep.Open(outPath)
@@ -148,10 +165,11 @@ func removeScratch(dir string) {
 }
 
 // downloadTo runs the CLI download into outPath with exponential backoff
-// (1s, 2s, 4s, ..., capped 60s) for up to 10 attempts.
+// (1s, 2s, 4s, ..., capped 60s) for up to attempts attempts (10 for a v1
+// read; one per v2 read attempt, which has its own backoff).
 //
-// The 0g-storage-client CLI is what sealed runs for downloads only (no key
-// involved; uploads run in-process, upload.go). The image
+// The 0g-storage-client CLI is what sealed runs for v1 downloads only (no
+// key involved; uploads run in-process, upload.go and v2.go). The image
 // (images/harness) installs it at /usr/local/bin, root-owned, at the SDK
 // version pinned in sealed/go.mod. It runs through
 // privsep.RootCommand, which resolves it only in root-only PATH directories
@@ -159,9 +177,9 @@ func removeScratch(dir string) {
 //
 // The 0g-storage-client binary refuses to overwrite existing files, so any
 // leftover at outPath from a previous failed attempt is removed first.
-func downloadTo(ctx context.Context, root, indexer, outPath string) error {
+func downloadTo(ctx context.Context, root, indexer, outPath string, attempts int) error {
 	var lastErr error
-	for i := 0; i < downloadAttempts; i++ {
+	for i := 0; i < attempts; i++ {
 		if i > 0 {
 			delay := 1 << uint(i)
 			if delay > 60 {

@@ -25,8 +25,6 @@ type SignRequest struct {
 // WalletSign signs with a wallet entry's key and returns the signature; the
 // key never leaves. What is signed is not restricted: the owner chose to
 // give the agent this wallet. The owner's audit log says what was signed.
-// A wallet holding the owner's own key, or the boot's operator's, is
-// refused: the agent could sign as its owner or as the operator.
 func (s *Store) WalletSign(ctx context.Context, in SignRequest) (map[string]any, *credproxy.Error) {
 	if err := s.ensureOwner(ctx); err != nil {
 		return nil, err
@@ -46,9 +44,6 @@ func (s *Store) WalletSign(ctx context.Context, in SignRequest) (map[string]any,
 	if addr, err := WalletAddress(e.Value); err == nil && addr == owner {
 		s.addAudit(AuditRecord{Time: s.now(), Op: "sign", Names: []string{in.Name}, Result: "refused: the wallet is the owner's own key", repeat: true})
 		return nil, tokenErr(http.StatusForbidden, "not_allowed", "credential %q holds the owner's own key and does not sign", in.Name)
-	} else if err == nil && s.env.Grant != nil && addr == s.env.Grant.Operator {
-		s.addAudit(AuditRecord{Time: s.now(), Op: "sign", Names: []string{in.Name}, Result: "refused: the wallet is the operator's own key", repeat: true})
-		return nil, tokenErr(http.StatusForbidden, "not_allowed", "credential %q holds the operator's own key and does not sign", in.Name)
 	}
 	n := 0
 	for _, set := range []bool{in.PersonalSign != nil, in.TypedData != nil, in.Transaction != nil} {

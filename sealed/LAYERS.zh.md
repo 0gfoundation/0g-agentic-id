@@ -69,7 +69,7 @@
 内容：
 - Debian 和固定版本的 node；python3；给 owner 的 agent 用的浏览器（Chromium、Playwright MCP
   服务器和 TigerVNC 的 X 服务器，由 `sealed-browser-mcp` 运行，见 [images/harness/browser](images/harness/browser/README.zh.md)）；读 owner 上传的 PDF 用的 `pdftotext`（poppler-utils）；
-- sealed 要用的工具：git、procps、0g-storage-client（编镜像时 sealed 的 `go.mod` 固定的那个版本；要用别的版本的 sealed，就要新镜像）；
+- sealed 要用的工具：git、procps、0g-storage-client（编镜像时 Dockerfile 的 `STORAGE_CLIENT_VERSION` 那个版本，测试保证它等于 sealed 的 `go.mod` 固定的版本；要用别的版本的 sealed，就要新镜像）；
 - 加载器。
 
 base 不带 sealed，也不带 harness 包：两者都按信任合约的名单从制品发布处取（第 10 节）。新镜像的容器启动之前，能在它上面跑的 sealed 和 harness 包要先发布、登记（第 8 节）。托管程序的 launcher 也不在 base 里：它是 sealed 程序的一部分，随 sealed 版本一起换。
@@ -136,7 +136,7 @@ owner 可以直接重启 harness 或 sealed（`POST /_seal/restart`，第 10 节
 
 harness 一旦能被 agent 改，写在 harness 里的规则，agent 改几行代码、重启 harness 就去掉了。所以下面这些规则由 sealed 执行；harness 只跑官方版本时，它们可以单独上线（第 8 节）：
 1. 模型每次都看到平台说明和 doctrine：推理代理把它们放进每个模型请求。harness 没有模型 key，只能经 sealed 调模型。平台说明不写成文件交给 harness，所以任何角色里都没有平台文字，上链前不用剥离。
-2. 只有 owner 和 owner 授予 `session` 的 operator 能用 harness 的接口：入口验 owner 的令牌（`/_seal/auth` 交给两者中的任一方），令牌不交给 harness。
+2. 只有 owner 和列出了 `session` 的委托记录的持有者能用 harness 的接口：入口验 owner 的令牌（`/_seal/auth` 交给两者中的任一方），令牌不交给 harness。
 3. 外部能访问哪些接口：adapter 逐条列出路由和方法，sealed 只放行这些。harness 自己加的接口，外部访问不到。
 4. 能签什么：sealed 拒签 AgenticID `update` / `updateAt`，并记录每次签名和拒绝；其余由签名策略决定（第 9 节第 4 条）。
 

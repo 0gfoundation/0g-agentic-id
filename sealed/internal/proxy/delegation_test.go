@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,7 +19,6 @@ import (
 
 	"seal-verify/internal/delegation"
 	"seal-verify/internal/framework"
-	"seal-verify/internal/opgrant"
 	"seal-verify/internal/state"
 )
 
@@ -36,6 +36,7 @@ type delegationKeys struct {
 	issuedAt    int64
 	permissions []string
 	kind        string
+	agents      []string
 }
 
 func newDelegationKeys(t *testing.T) *delegationKeys {
@@ -59,6 +60,7 @@ func newDelegationKeys(t *testing.T) *delegationKeys {
 		issuedAt:    now,
 		permissions: []string{"status", "logs"},
 		kind:        delegation.KindSession,
+		agents:      []string{},
 	}
 }
 
@@ -113,12 +115,25 @@ func delegationServer(t *testing.T, owner string) (*Server, string) {
 	ag := state.New()
 	sealID := strings.Repeat("ab", 32)
 	ag.Set(crypto.FromECDSA(priv), "http://127.0.0.1:1", sealID, owner, "30", "0x"+strings.Repeat("11", 32), delegationChainID, delegationContract.Hex(), "")
-	return New(ag, ""), sealID
+	s := New(ag, "")
+	s.SetOwnerSince(0, true)
+	freshRevocations(t, s)
+	return s, sealID
 }
 
 func (k *delegationKeys) delegationRequest(tag, sealID string, sign func(msg string) string) *http.Request {
+	return k.requestStampedAt(tag, sealID, time.Now().Unix(), sign)
+}
+
+var authStamps atomic.Int64
+
+func (k *delegationKeys) authRequest(sealID string, sign func(msg string) string) *http.Request {
+	return k.requestStampedAt("0GSealAuth", sealID, time.Now().Unix()+authStamps.Add(1), sign)
+}
+
+func (k *delegationKeys) requestStampedAt(tag, sealID string, at int64, sign func(msg string) string) *http.Request {
 	r := httptest.NewRequest(http.MethodGet, "/log/agent", nil)
-	msg := fmt.Sprintf("%s:0x%s:%d:", tag, sealID, time.Now().Unix())
+	msg := fmt.Sprintf("%s:0x%s:%d:", tag, sealID, at)
 	r.Header.Set("X-Auth-Message", msg)
 	r.Header.Set("X-Auth-Signature", sign(msg))
 	r.Header.Set("X-Delegation-Record", base64.StdEncoding.EncodeToString(k.recordJSON()))
@@ -232,7 +247,7 @@ func (authBridgeAdapter) TranslateBearer(token string) (string, bool) {
 
 func delegationAuthRequest(t *testing.T, k *delegationKeys, s *Server, sealID string) (string, []byte) {
 	t.Helper()
-	r := k.delegationRequest("0GSealAuth", sealID, holderSigner(k.holderKey))
+	r := k.authRequest(sealID, holderSigner(k.holderKey))
 	r.Header.Set("X-Delegation-Signature", k.ownerSignature(s.delegationDomain()))
 	w := httptest.NewRecorder()
 	s.handleAuth(w, r)
@@ -293,31 +308,21 @@ func TestDelegationBearerDiesWithItsRecord(t *testing.T) {
 	}
 }
 
-func TestDelegationHeadersDecideNonOwnerRequestsBeforeTheGrant(t *testing.T) {
-	opSign, op := mustKey(t)
+func TestASignerTheOwnerDidNotDelegateToIsNotTheAgentOwner(t *testing.T) {
+	opSign, _ := mustKey(t)
 	_, owner := mustKey(t)
-	k := newDelegationKeys(t)
 	s, sealID := delegationServer(t, owner)
-	s.SetOperatorGrant(&opgrant.Grant{Owner: common.HexToAddress(owner), Operator: common.HexToAddress(op), Permissions: []string{opgrant.Logs}})
 
 	r := httptest.NewRequest(http.MethodGet, "/log/agent", nil)
 	msg := fmt.Sprintf("0GSealLog:0x%s:%d:", sealID, time.Now().Unix())
 	r.Header.Set("X-Auth-Message", msg)
 	r.Header.Set("X-Auth-Signature", opSign(msg))
-
 	w := httptest.NewRecorder()
-	if _, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, owner, ""); !ok {
-		t.Fatalf("the operator's own request keeps working: HTTP %d: %s", w.Code, w.Body.String())
-	}
-
-	r = k.delegationRequest("0GSealLog", sealID, opSign)
-	r.Header.Set("X-Delegation-Signature", "0x"+strings.Repeat("00", 65))
-	w = httptest.NewRecorder()
 	if _, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, owner, ""); ok {
-		t.Fatalf("a request presenting delegation headers is decided by the record, not by the grant")
+		t.Fatalf("a stored operator grant no longer authorizes anything: HTTP %d", w.Code)
 	}
-	if !strings.Contains(w.Body.String(), "not_owner_signed") {
-		t.Fatalf("want not_owner_signed, got %d: %s", w.Code, w.Body.String())
+	if w.Code != http.StatusUnauthorized || !strings.Contains(w.Body.String(), "signer is not the agent owner") {
+		t.Fatalf("want 401 signer is not the agent owner, got %d: %s", w.Code, w.Body.String())
 	}
 }
 
@@ -333,5 +338,86 @@ func TestDelegationRefusedOnRouteOutsideThePermissionTable(t *testing.T) {
 	}
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("want 403, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func (k *delegationKeys) operatorRecordListing(agents []string) (*delegation.Record, []byte) {
+	hashes := make([]common.Hash, 0, len(agents))
+	for _, a := range agents {
+		hashes = append(hashes, common.HexToHash(a))
+	}
+	record := &delegation.Record{
+		Owner:       common.HexToAddress(k.owner),
+		Holder:      common.HexToAddress(k.holder),
+		Kind:        delegation.KindOperator,
+		Agents:      hashes,
+		Permissions: k.permissions,
+		ExpiresAt:   k.expiresAt,
+		IssuedAt:    k.issuedAt,
+		ID:          common.HexToHash(k.recordID),
+	}
+	raw, err := json.Marshal(map[string]any{
+		"owner":       k.owner,
+		"holder":      k.holder,
+		"kind":        record.Kind,
+		"agents":      agents,
+		"permissions": record.Permissions,
+		"expires_at":  record.ExpiresAt,
+		"issued_at":   record.IssuedAt,
+		"id":          k.recordID,
+	})
+	if err != nil {
+		panic(err)
+	}
+	return record, raw
+}
+
+func (k *delegationKeys) ownerSignatureOver(d delegation.Domain, record *delegation.Record) string {
+	digest, err := record.Digest(d)
+	if err != nil {
+		panic(err)
+	}
+	sig, err := crypto.Sign(digest[:], k.ownerKey)
+	if err != nil {
+		panic(err)
+	}
+	return "0x" + hex.EncodeToString(sig)
+}
+
+func TestDelegationRecordListingTooManyAgentsOrOneAgentTwiceIsRefusedByTheParser(t *testing.T) {
+	k := newDelegationKeys(t)
+	s, sealID := delegationServer(t, k.owner)
+	inScope := "0x" + sealID
+	distinct := []string{inScope}
+	for i := 0; i < 64; i++ {
+		distinct = append(distinct, fmt.Sprintf("0x%s%02x", strings.Repeat("cd", 31), i+1))
+	}
+	for _, c := range []struct {
+		name   string
+		agents []string
+	}{
+		{"65 distinct agents", distinct},
+		{"one agent listed twice", []string{inScope, inScope}},
+	} {
+		record, raw := k.operatorRecordListing(c.agents)
+		header := base64.StdEncoding.EncodeToString(raw)
+		if len(header) > maxDelegationRecord {
+			t.Fatalf("%s: the header is %d long, past the %d a route reads, so the size limit would refuse it first", c.name, len(header), maxDelegationRecord)
+		}
+		r := k.delegationRequest("0GSealLog", sealID, holderSigner(k.holderKey))
+		r.Header.Set("X-Delegation-Record", header)
+		r.Header.Set("X-Delegation-Signature", k.ownerSignatureOver(s.delegationDomain(), record))
+
+		w := httptest.NewRecorder()
+		if _, ok := s.verifyOwnerSigAs(w, r, "0GSealLog", sealID, k.owner, ""); ok {
+			t.Fatalf("%s: the route served an owner-signed record listing %d agent entries", c.name, len(c.agents))
+		}
+		_, parseErr := delegation.Parse(raw)
+		if parseErr == nil {
+			t.Fatalf("%s: the parser accepted the record", c.name)
+		}
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), parseErr.Error()) || !strings.Contains(w.Body.String(), `"code":"malformed_record"`) {
+			t.Fatalf("%s: want the parser's refusal as malformed_record JSON (HTTP 400, %q), got %d: %s", c.name, parseErr.Error(), w.Code, w.Body.String())
+		}
 	}
 }

@@ -18,7 +18,6 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"seal-verify/internal/credproxy"
-	"seal-verify/internal/opgrant"
 	"sync/atomic"
 )
 
@@ -32,12 +31,9 @@ const (
 	CodeDenied  = "access_denied"
 )
 
-// Persist keeps the newest credential set of each holder this agent has
-// loaded, so a stop/start cannot roll a set back. main wires it to the state
-// directory through privsep.
 type Persist interface {
-	LoadHighest(holder string) (Mark, error)
-	SaveHighest(holder string, m Mark) error
+	LoadHighest() (Mark, error)
+	SaveHighest(Mark) error
 }
 
 // ownerFresh is how long a confirmed owner stands before a value leaves
@@ -64,13 +60,6 @@ const (
 // while it ran: nothing was forgotten.
 var ErrEntryChanged = errors.New("the entry changed while the disconnect ran; nothing was forgotten, disconnect again")
 
-type changedError string
-
-func (e changedError) Error() string        { return string(e) }
-func (e changedError) Is(target error) bool { return target == ErrEntryChanged }
-
-var errHolderChanged error = changedError("the entry changed meanwhile and is not the signer's now; nothing was done")
-
 // ErrOwnerLookup is a Load that could not look the owner up: worth trying
 // again, unlike a set that does not check out.
 var ErrOwnerLookup = errors.New("the agent's owner could not be looked up")
@@ -92,9 +81,8 @@ type AuditRecord struct {
 	// sealed supplies itself (a "sealed:" entry, the framework's inference
 	// key) is used on every model call, so its successful uses are counted,
 	// not listed. Time is then the latest use.
-	Count  int        `json:"count,omitempty"`
-	First  *time.Time `json:"first,omitempty"`
-	Holder string     `json:"holder,omitempty"`
+	Count int        `json:"count,omitempty"`
+	First *time.Time `json:"first,omitempty"`
 	// repeat: the harness can cause this record as often as it likes (a
 	// token request, a failed signature, a reveal allowed in advance), so
 	// it is counted by kind rather than listed, and never pushes the rest out.
@@ -115,10 +103,9 @@ type Env struct {
 	Logf      func(string, ...any)
 	// Writeback stores a value sealed obtained (rotation or login) at the
 	// attestor. Nil when there is no attestor to write to.
-	Writeback func(ctx context.Context, holder common.Address, name string, w Writeback) error
+	Writeback func(ctx context.Context, name string, w Writeback) error
 	// HTTPClient makes token requests; nil builds one on credproxy.SafeDial.
 	HTTPClient *http.Client
-	Grant      *opgrant.Grant
 }
 
 // Pending is a request waiting for the owner.
@@ -134,7 +121,6 @@ type Pending struct {
 	CreatedAt     int64             `json:"created_at"`
 	ExpiresAt     int64             `json:"expires_at"`
 	Status        string            `json:"status"` // pending | approved | denied
-	Holder        string            `json:"holder,omitempty"`
 }
 
 // EntryInfo is what the harness may know about an entry: never its value.
@@ -142,7 +128,6 @@ type EntryInfo struct {
 	Name        string               `json:"name"`
 	Description string               `json:"description,omitempty"`
 	Source      string               `json:"source"`
-	Holder      string               `json:"holder,omitempty"`
 	From        string               `json:"from,omitempty"`
 	Use         string               `json:"use"`
 	Hosts       []string             `json:"hosts"`
@@ -216,12 +201,11 @@ type Store struct {
 	// retired: the owner changed, and what sealed supplied the framework is
 	// not taken again until the new owner resets the agent.
 	retired       bool
-	sets          map[common.Address]*heldSet
-	holders       map[string]common.Address
-	shadowed      map[string]common.Address
-	holderNames   atomic.Pointer[map[string]string]
+	version       uint64
+	mark          Mark
 	defs          map[string]*Definition
 	defHashes     map[string]string // the signed hash of each definition
+	granted       map[string]string
 	values        map[string][]byte
 	derived       map[string]derived
 	system        map[string]*credproxy.Entry // values sealed supplies to the framework
@@ -245,15 +229,6 @@ type Store struct {
 	retryUnit time.Duration
 }
 
-type heldSet struct {
-	version uint64
-	mark    Mark
-	defs    map[string]*Definition
-	hashes  map[string]string
-	values  map[string][]byte
-	models  map[string]ModelKey
-}
-
 // auditKeep bounds each of the two lists: proxy uses, and everything else.
 const auditKeep = 1000
 
@@ -268,18 +243,6 @@ type AuditFile struct {
 // and proxy uses are kept apart from the rest, so neither pushes reveals,
 // signatures or decisions out of the log.
 func (s *Store) addAudit(rec AuditRecord) {
-	if rec.Holder == "" && len(rec.Names) > 0 {
-		if m := s.holderNames.Load(); m != nil {
-			h := (*m)[rec.Names[0]]
-			for _, n := range rec.Names[1:] {
-				if (*m)[n] != h {
-					h = ""
-					break
-				}
-			}
-			rec.Holder = h
-		}
-	}
 	s.auditMu.Lock()
 	s.keepLocked(rec, 1)
 	s.auditMu.Unlock()
@@ -334,7 +297,7 @@ func (s *Store) keepRingLocked(list []AuditRecord, rec AuditRecord) []AuditRecor
 			result = result[:i] // "signed: chain …" counts as "signed"
 		}
 		at := old.Time
-		s.countLocked(AuditRecord{Op: old.Op, Names: old.Names, Host: old.Host, Result: result, Time: old.Time, First: &at, Holder: old.Holder}, 1)
+		s.countLocked(AuditRecord{Op: old.Op, Names: old.Names, Host: old.Host, Result: result, Time: old.Time, First: &at}, 1)
 	}
 	if cap(list) > 2*auditKeep {
 		list = append([]AuditRecord(nil), list...)
@@ -366,7 +329,7 @@ func resultClass(r string) string {
 }
 
 func countKey(r AuditRecord) string {
-	return strings.Join([]string{r.Op, strings.Join(r.Names, ","), r.Method, r.Host, r.Result, r.Holder}, "\x00")
+	return strings.Join([]string{r.Op, strings.Join(r.Names, ","), r.Method, r.Host, r.Result}, "\x00")
 }
 
 // countLocked adds n uses ending at r.Time (from r.First when set). Each
@@ -394,7 +357,7 @@ func (s *Store) countLocked(r AuditRecord, n int) {
 	}
 	c := s.auditCounts[countKey(r)]
 	if c == nil {
-		c = &AuditRecord{Op: r.Op, Names: r.Names, Method: r.Method, Host: r.Host, Result: r.Result, Time: r.Time, First: &first, Holder: r.Holder}
+		c = &AuditRecord{Op: r.Op, Names: r.Names, Method: r.Method, Host: r.Host, Result: r.Result, Time: r.Time, First: &first}
 		s.auditCounts[countKey(r)] = c
 		s.auditOpKeys[r.Op+"\x00"+resultClass(r.Result)]++
 	} else {
@@ -471,26 +434,6 @@ func (s *Store) AuditSince(after int64) []AuditRecord {
 	return s.auditSinceLocked(after)
 }
 
-func (s *Store) AuditFor(viewer common.Address, after int64) []AuditRecord {
-	if s.ownerView(viewer) {
-		return s.AuditSince(after)
-	}
-	key := holderKey(viewer)
-	var out []AuditRecord
-	for _, r := range s.AuditSince(after) {
-		if r.Holder == key {
-			out = append(out, r)
-		}
-	}
-	return out
-}
-
-func (s *Store) ownerView(viewer common.Address) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return viewer == (common.Address{}) || viewer == s.owner
-}
-
 func (s *Store) auditSinceLocked(after int64) []AuditRecord {
 	var out []AuditRecord
 	for _, list := range [][]AuditRecord{s.auditLog, s.auditSign, s.auditInject} {
@@ -520,8 +463,8 @@ func NewStore(env Env, reg *credproxy.Registry) *Store {
 	if env.LiveOwner == nil {
 		env.LiveOwner = func(context.Context) (common.Address, error) { return common.Address{}, errors.New("no chain client") }
 	}
-	s := &Store{
-		env: env, reg: reg, sets: map[common.Address]*heldSet{}, holders: map[string]common.Address{}, shadowed: map[string]common.Address{},
+	return &Store{
+		env: env, reg: reg,
 		defs: map[string]*Definition{}, defHashes: map[string]string{}, values: map[string][]byte{}, derived: map[string]derived{},
 		pending: map[string]*Pending{}, approvals: map[string]Approval{}, tokenMu: map[string]*sync.Mutex{},
 		logins: map[string]*loginAttempt{}, refreshTimers: map[string]*time.Timer{}, system: map[string]*credproxy.Entry{},
@@ -530,27 +473,12 @@ func NewStore(env Env, reg *credproxy.Registry) *Store {
 		events: newEventLog(), now: time.Now, auditCounts: map[string]*AuditRecord{}, auditOpKeys: map[string]int{},
 		retryUnit: time.Second,
 	}
-	if g := env.Grant; g != nil && g.ExpiresAt > 0 {
-		time.AfterFunc(time.Until(time.Unix(g.ExpiresAt, 0))+time.Second, s.dropExpiredOperator)
-	}
-	return s
 }
 
-// Version is the owner's loaded set's version (0 = none).
 func (s *Store) Version() uint64 {
-	return s.VersionOf(common.Address{})
-}
-
-func (s *Store) VersionOf(holder common.Address) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if holder == (common.Address{}) {
-		holder = s.owner
-	}
-	if h := s.sets[holder]; h != nil {
-		return h.version
-	}
-	return 0
+	return s.version
 }
 
 // ObserveOwner records the live on-chain owner as of now. The first one
@@ -658,47 +586,32 @@ func (s *Store) ensureOwner(ctx context.Context) *credproxy.Error {
 	return nil
 }
 
-// Load verifies doc against the live owner and swaps it in as the set of
-// the holder that signed it. ownerEpoch, when non-zero, is the epoch the
-// attestor vouches for.
 func (s *Store) Load(ctx context.Context, doc Document, ownerEpoch uint64) (*Opened, error) {
-	return s.LoadAs(ctx, doc, ownerEpoch, common.Address{})
-}
-
-func (s *Store) LoadAs(ctx context.Context, doc Document, ownerEpoch uint64, pusher common.Address) (*Opened, error) {
 	s.loadMu.Lock()
 	defer s.loadMu.Unlock()
 	owner, _, err := s.lookupOwner(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrOwnerLookup, err)
 	}
-	signer, err := doc.Signer(s.env.Domain)
-	if err != nil {
-		return nil, err
-	}
-	if pusher != (common.Address{}) && signer != pusher {
-		return nil, ErrNotPusher
-	}
-	key := persistKey(signer, owner)
 	var highest Mark
 	if s.env.Persist != nil {
-		if highest, err = s.env.Persist.LoadHighest(key); err != nil {
+		if highest, err = s.env.Persist.LoadHighest(); err != nil {
 			return nil, err
 		}
 	}
 	s.mu.Lock()
-	if h := s.sets[signer]; h != nil && h.mark.Newer(highest) {
-		highest = h.mark
+	if s.mark.Newer(highest) {
+		highest = s.mark
 	}
 	gen := s.gen
 	s.mu.Unlock()
 	o, err := Open(doc, Check{Domain: s.env.Domain, SealID: s.env.SealID, Owner: owner, AgentSeal: s.env.AgentSeal,
-		AgentSealPriv: s.env.AgentSealPriv, Min: highest, OwnerEpoch: ownerEpoch, Grant: s.env.Grant, Now: s.now()})
+		AgentSealPriv: s.env.AgentSealPriv, Min: highest, OwnerEpoch: ownerEpoch})
 	if err != nil {
 		return nil, err
 	}
 	if s.env.Persist != nil && o.Mark.Newer(highest) {
-		if err := s.env.Persist.SaveHighest(key, o.Mark); err != nil {
+		if err := s.env.Persist.SaveHighest(o.Mark); err != nil {
 			return nil, err
 		}
 	}
@@ -713,112 +626,23 @@ func (s *Store) LoadAs(ctx context.Context, doc Document, ownerEpoch uint64, pus
 	if s.gen != gen || s.owner != owner {
 		return nil, errors.New("the agent's owner changed while the set loaded")
 	}
-	if o.Operator {
-		if err := s.env.Grant.Permits(o.Holder, owner, opgrant.CredentialSetPermission, s.now()); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrWrongSigner, err)
-		}
-	}
-	prev := s.sets[o.Holder]
-	defs, values, models := modelKeysOf(o.Defs, o.Values)
-	if prev != nil {
-		for name, d := range defs {
-			if b := prev.defs[name]; d.Writeback && b != nil && b.Writeback && b.Binding() == d.Binding() && prev.values[name] != nil {
-				values[name] = prev.values[name]
-			}
-		}
-	}
+	before, beforeValues, beforeGranted := s.defs, s.values, s.granted
 	hashes := map[string]string{}
 	for _, e := range o.Set.Entries {
-		hashes[e.Name] = holderKey(o.Holder) + "/" + strings.ToLower(e.DefHash)
+		hashes[e.Name] = strings.ToLower(e.DefHash)
 	}
-	s.sets[o.Holder] = &heldSet{version: o.Set.Version, mark: o.Mark, defs: defs, hashes: hashes, values: values, models: models}
-	shadowed, more := s.applySetsLocked(prev == nil)
-	refresh = more
-	if o.Operator {
-		s.auditAs(o.Holder, "load", "", "", fmt.Sprintf("the operator's set v%d loaded", o.Set.Version))
-	}
-	for name, why := range o.Skipped {
-		s.auditAs(o.Holder, "load", name, "", "skipped: "+why)
-	}
-	for name, h := range shadowed {
-		if h == o.Holder {
-			o.Skipped[name] = shadowReason
-			delete(o.Defs, name)
-			delete(o.Values, name)
+	defs, values, models := modelKeysOf(o.Defs, o.Values)
+	for name, d := range defs {
+		if b := before[name]; d.Writeback && b != nil && b.Writeback && b.Binding() == d.Binding() && beforeValues[name] != nil {
+			values[name] = beforeValues[name]
 		}
 	}
-	return o, nil
-}
-
-const shadowReason = "the owner's set has an entry of this name (or a signing key with this access key id)"
-
-func persistKey(holder, owner common.Address) string {
-	if holder == owner {
-		return ""
+	first := s.mark == (Mark{})
+	s.version, s.mark, s.defs, s.defHashes, s.values = o.Set.Version, o.Mark, defs, hashes, values
+	s.granted = map[string]string{}
+	for name, d := range o.Defs {
+		s.granted[name] = d.grants()
 	}
-	return strings.TrimPrefix(holderKey(holder), "0x")
-}
-
-func (s *Store) holderOrderLocked() []common.Address {
-	var others []common.Address
-	for h := range s.sets {
-		if h != s.owner {
-			others = append(others, h)
-		}
-	}
-	sort.Slice(others, func(i, j int) bool { return holderKey(others[i]) < holderKey(others[j]) })
-	if s.sets[s.owner] != nil {
-		return append([]common.Address{s.owner}, others...)
-	}
-	return others
-}
-
-func sigV4Taken(defs map[string]*Definition, d *Definition) bool {
-	if d.Signer == nil || d.Signer.Method != credproxy.SignSigV4 {
-		return false
-	}
-	for _, o := range defs {
-		if o.Signer != nil && o.Signer.Method == credproxy.SignSigV4 && o.Signer.AccessKeyID == d.Signer.AccessKeyID {
-			return true
-		}
-	}
-	return false
-}
-
-func (s *Store) applySetsLocked(first bool) (map[string]common.Address, []func()) {
-	var refresh []func()
-	before, beforeValues, beforeShadowed := s.defs, s.values, s.shadowed
-	defs, values, hashes, holders := map[string]*Definition{}, map[string][]byte{}, map[string]string{}, map[string]common.Address{}
-	models := map[string]ModelKey{}
-	shadowed := map[string]common.Address{}
-	for _, h := range s.holderOrderLocked() {
-		hs := s.sets[h]
-		names := make([]string, 0, len(hs.defs))
-		for name := range hs.defs {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			d := hs.defs[name]
-			if _, taken := holders[name]; taken || sigV4Taken(defs, d) {
-				shadowed[name] = h
-				continue
-			}
-			defs[name], hashes[name], holders[name] = d, hs.hashes[name], h
-			if v, ok := hs.values[name]; ok {
-				values[name] = v
-			}
-		}
-		for p, k := range hs.models {
-			if _, taken := holders[k.Name]; taken {
-				shadowed[k.Name] = h
-				continue
-			}
-			models[p], holders[k.Name] = k, h
-		}
-	}
-	s.defs, s.values, s.defHashes, s.holders, s.shadowed = defs, values, hashes, holders, shadowed
-	s.publishHoldersLocked()
 	if s.swapModelsLocked(models, first) && s.onModels != nil {
 		refresh = append(refresh, func() { go s.onModels() })
 	}
@@ -838,7 +662,6 @@ func (s *Store) applySetsLocked(first bool) (map[string]common.Address, []func()
 		}
 	}
 	s.syncRegistryLocked()
-	s.publishHoldersLocked()
 	for name := range s.defs {
 		if s.values[name] != nil && beforeValues[name] == nil {
 			s.events.add(Event{Type: "entry_added", Name: name})
@@ -851,100 +674,16 @@ func (s *Store) applySetsLocked(first bool) (map[string]common.Address, []func()
 	}
 	for id, p := range s.pending {
 		if p.Op == "add" && p.Status == "pending" {
-			if s.values[p.Name] != nil || s.defs[p.Name] != nil && s.defs[p.Name].Browser != nil {
+			if s.heldLocked(p.Name) && s.granted[p.Name] != beforeGranted[p.Name] {
 				p.Status = "approved"
 				s.events.add(Event{Type: "pending_decided", Name: p.Name, AuthReqID: id, Status: p.Status})
 			}
 		}
 	}
-	s.endStalePendingLocked()
-	for name, h := range shadowed {
-		if beforeShadowed[name] != h {
-			s.auditAs(h, "load", name, "", "skipped: "+shadowReason)
-		}
+	for name, why := range o.Skipped {
+		s.audit("load", name, "", "skipped: "+why)
 	}
-	return shadowed, refresh
-}
-
-func (s *Store) endStalePendingLocked() {
-	for id, p := range s.pending {
-		if p.Holder == "" || p.Status != "pending" {
-			continue
-		}
-		if h, ok := s.holderOfLocked(p.Name); ok && holderKey(h) == p.Holder {
-			continue
-		}
-		delete(s.pending, id)
-		s.events.add(Event{Type: "pending_decided", Name: p.Name, AuthReqID: id, Status: "denied"})
-	}
-}
-
-func (s *Store) publishHoldersLocked() {
-	m := make(map[string]string, len(s.holders)+len(s.derived))
-	for n, h := range s.holders {
-		m[n] = holderKey(h)
-	}
-	for n, d := range s.derived {
-		if h, ok := s.holders[d.from]; ok {
-			m[n] = holderKey(h)
-		}
-	}
-	s.holderNames.Store(&m)
-}
-
-func (s *Store) holderOfLocked(name string) (common.Address, bool) {
-	if h, ok := s.holders[name]; ok {
-		return h, true
-	}
-	if d, ok := s.derived[name]; ok {
-		h, ok := s.holders[d.from]
-		return h, ok
-	}
-	return common.Address{}, false
-}
-
-func (s *Store) heldByLocked(viewer common.Address, name string) bool {
-	if viewer == (common.Address{}) {
-		viewer = s.owner
-	}
-	h, ok := s.holderOfLocked(name)
-	if !ok {
-		return viewer == s.owner
-	}
-	return h == viewer
-}
-
-func (s *Store) setValueLocked(name string, value []byte) {
-	s.values[name] = value
-	if h, ok := s.holders[name]; ok {
-		if hs := s.sets[h]; hs != nil && hs.defs[name] == s.defs[name] {
-			hs.values[name] = value
-		}
-	}
-}
-
-func (s *Store) dropExpiredOperator() {
-	g := s.env.Grant
-	if g == nil {
-		return
-	}
-	var refresh []func()
-	defer func() {
-		for _, f := range refresh {
-			f()
-		}
-	}()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.sets[g.Operator] == nil || g.Operator == s.owner {
-		return
-	}
-	if err := g.Permits(g.Operator, s.owner, opgrant.CredentialSetPermission, s.now()); err == nil {
-		return
-	}
-	delete(s.sets, g.Operator)
-	_, refresh = s.applySetsLocked(false)
-	s.auditAs(g.Operator, "load", "", "", "the operator's grant expired: its credential set was unloaded")
+	return o, nil
 }
 
 // Clear drops every entry, request and approval: the owner changed.
@@ -957,9 +696,9 @@ func (s *Store) Clear() {
 func (s *Store) clearLocked() {
 	s.gen++
 	s.retired = true
-	s.sets, s.holders, s.shadowed = map[common.Address]*heldSet{}, map[string]common.Address{}, map[string]common.Address{}
+	s.version, s.mark = 0, Mark{}
 	s.defs, s.defHashes, s.values, s.derived = map[string]*Definition{}, map[string]string{}, map[string][]byte{}, map[string]derived{}
-	s.publishHoldersLocked()
+	s.granted = nil
 	s.pending, s.approvals = map[string]*Pending{}, map[string]Approval{}
 	s.logins = map[string]*loginAttempt{}
 	s.browserLogins, s.loginEnds = map[string]*browserLogin{}, map[string]string{}
@@ -1042,27 +781,6 @@ func (s *Store) HoldSystem(e *credproxy.Entry) error {
 func (s *Store) List() []EntryInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.listLocked()
-}
-
-func (s *Store) ListFor(viewer common.Address) []EntryInfo {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	all := viewer == (common.Address{}) || viewer == s.owner
-	var out []EntryInfo
-	for _, e := range s.listLocked() {
-		name := e.Name
-		h, ok := s.holderOfLocked(name)
-		if !ok || !all && h != viewer {
-			continue
-		}
-		e.Holder = holderKey(h)
-		out = append(out, e)
-	}
-	return out
-}
-
-func (s *Store) listLocked() []EntryInfo {
 	var out []EntryInfo
 	for name := range s.defs {
 		if info := s.infoLocked(name); info != nil {
@@ -1090,11 +808,7 @@ func (s *Store) infoLocked(name string) *EntryInfo {
 	if d == nil || !ok {
 		return nil
 	}
-	source := "owner"
-	if s.holders[name] != s.owner {
-		source = "operator"
-	}
-	info := &EntryInfo{Name: name, Description: d.Description, Source: source, Use: string(useOf(d)),
+	info := &EntryInfo{Name: name, Description: d.Description, Source: "owner", Use: string(useOf(d)),
 		Hosts: d.Hosts, Positions: d.Positions, Signer: d.Signer, ExpiresAt: d.ExpiresAt, AllowReveal: d.AllowReveal,
 		Placeholder: credproxy.Placeholder(name)}
 	if d.Browser != nil {
@@ -1132,7 +846,6 @@ func (s *Store) DeleteDerived(name string) error {
 	}
 	delete(s.derived, name)
 	s.reg.Delete(name)
-	s.publishHoldersLocked()
 	return nil
 }
 
@@ -1212,11 +925,7 @@ func (s *Store) Reveal(ctx context.Context, name, reason string) ([]byte, *credp
 	}
 	// What the owner is shown is about the value asked for: for a derived
 	// token, where it goes and what it was obtained with.
-	source := sourceOf(from)
-	if from == "" && s.holders[name] != s.owner {
-		source = "operator"
-	}
-	facts := map[string]any{"source": source, "from": from, "hosts": def.Hosts, "expires_at": def.ExpiresAt}
+	facts := map[string]any{"source": sourceOf(from), "from": from, "hosts": def.Hosts, "expires_at": def.ExpiresAt}
 	if d, ok := s.derived[name]; ok {
 		facts["hosts"], facts["expires_at"] = d.hosts, d.expiresAt
 		if len(d.params) > 0 {
@@ -1323,12 +1032,6 @@ func (s *Store) Request(op, name string, params map[string]string, reason string
 func (s *Store) pendingForLocked(op, name string, params map[string]string, bind, reason string, facts map[string]any) (*Pending, *credproxy.Error) {
 	now := s.now().Unix()
 	digest := requestDigest(op, name, params, bind)
-	holder := ""
-	if op != "add" {
-		if h, ok := s.holderOfLocked(name); ok {
-			holder = holderKey(h)
-		}
-	}
 	for d, a := range s.approvals {
 		if a.ExpiresAt < uint64(now) {
 			delete(s.approvals, d)
@@ -1339,13 +1042,6 @@ func (s *Store) pendingForLocked(op, name string, params map[string]string, bind
 	for id, p := range s.pending {
 		if p.ExpiresAt < now {
 			delete(s.pending, id)
-			continue
-		}
-		if p.RequestDigest == digest && p.Holder != holder {
-			delete(s.pending, id)
-			if p.Status == "pending" {
-				s.events.add(Event{Type: "pending_decided", Name: p.Name, AuthReqID: id, Status: "denied"})
-			}
 			continue
 		}
 		if p.RequestDigest == digest {
@@ -1379,7 +1075,7 @@ func (s *Store) pendingForLocked(op, name string, params map[string]string, bind
 		return r
 	}, reason)
 	p := &Pending{AuthReqID: newID(), Op: op, Name: name, Params: params, Facts: facts, Reason: reason,
-		RequestDigest: digest, BootID: BootIDHash(s.env.BootID), CreatedAt: now, ExpiresAt: now + int64(pendingTTL/time.Second), Status: "pending", Holder: holder}
+		RequestDigest: digest, BootID: BootIDHash(s.env.BootID), CreatedAt: now, ExpiresAt: now + int64(pendingTTL/time.Second), Status: "pending"}
 	s.pending[p.AuthReqID] = p
 	s.events.add(Event{Type: "pending_opened", Name: name, AuthReqID: p.AuthReqID})
 	return p, nil
@@ -1387,21 +1083,13 @@ func (s *Store) pendingForLocked(op, name string, params map[string]string, bind
 
 // PendingList returns the open requests, newest first.
 func (s *Store) PendingList() []Pending {
-	return s.PendingFor(common.Address{})
-}
-
-func (s *Store) PendingFor(viewer common.Address) []Pending {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	all := viewer == (common.Address{}) || viewer == s.owner
 	now := s.now().Unix()
 	var out []Pending
 	for id, p := range s.pending {
 		if p.ExpiresAt < now {
 			delete(s.pending, id)
-			continue
-		}
-		if !all && !s.decidesLocked(viewer, p) {
 			continue
 		}
 		out = append(out, *p)
@@ -1424,22 +1112,23 @@ func (s *Store) PendingCount() int {
 // ErrUnknownRequest is returned for a decision on a request that is not open.
 var ErrUnknownRequest = errors.New("no such pending request")
 
-// Decide records the owner's decision on a pending request.
-func (s *Store) Decide(ctx context.Context, authReqID, decision string, a *Approval, sig string) error {
-	return s.DecideAs(ctx, common.Address{}, authReqID, decision, a, sig)
+func (s *Store) OwnerSigned(ctx context.Context, doc Document) error {
+	owner, _, err := s.lookupOwner(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrOwnerLookup, err)
+	}
+	digest, err := doc.Set.Digest(s.env.Domain)
+	if err != nil {
+		return err
+	}
+	signer, err := Recover(digest, doc.Signature)
+	if err != nil || signer != owner {
+		return ErrWrongSigner
+	}
+	return nil
 }
 
-func (s *Store) decidesLocked(who common.Address, p *Pending) bool {
-	if p.Op == "add" {
-		return who == s.owner || s.env.Grant.Permits(who, s.owner, opgrant.CredentialSetPermission, s.now()) == nil
-	}
-	if p.Holder == "" {
-		return who == s.owner
-	}
-	return holderKey(who) == p.Holder
-}
-
-func (s *Store) DecideAs(ctx context.Context, viewer common.Address, authReqID, decision string, a *Approval, sig string) error {
+func (s *Store) Decide(ctx context.Context, requestSigner common.Address, authReqID, decision string, a *Approval, sig string) error {
 	s.mu.Lock()
 	p, ok := s.pending[authReqID]
 	open := ok && p.Status == "pending" && p.ExpiresAt >= s.now().Unix()
@@ -1456,17 +1145,8 @@ func (s *Store) DecideAs(ctx context.Context, viewer common.Address, authReqID, 
 		if !still() {
 			return ErrUnknownRequest
 		}
-		if viewer == (common.Address{}) {
-			viewer = s.owner
-		}
-		if !s.decidesLocked(viewer, p) {
-			return ErrNotHolder
-		}
 		p.Status = "denied"
 		s.events.add(Event{Type: "pending_decided", Name: p.Name, AuthReqID: authReqID, Status: p.Status})
-		if viewer != s.owner {
-			s.auditAs(viewer, "decide", p.Name, "", "refused by the operator")
-		}
 		return nil
 	case "once":
 	default:
@@ -1490,32 +1170,21 @@ func (s *Store) DecideAs(ctx context.Context, viewer common.Address, authReqID, 
 	if err != nil {
 		return err
 	}
+	if signer != requestSigner {
+		return ErrWrongSigner
+	}
 	owner, _, err := s.lookupOwner(ctx)
 	if err != nil {
 		return err
-	}
-	if signer != owner {
-		if err := s.env.Grant.Permits(signer, owner, opgrant.ApprovalPermission, s.now()); err != nil {
-			if errors.Is(err, opgrant.ErrNotOperator) || errors.Is(err, opgrant.ErrNoGrant) {
-				return ErrWrongSigner
-			}
-			return fmt.Errorf("%w: %v", ErrWrongSigner, err)
-		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !still() || s.owner != owner {
 		return ErrUnknownRequest
 	}
-	if !s.decidesLocked(signer, p) {
-		return ErrNotHolder
-	}
 	s.approvals[p.RequestDigest] = *a
 	p.Status = "approved"
 	s.events.add(Event{Type: "pending_decided", Name: p.Name, AuthReqID: authReqID, Status: p.Status})
-	if signer != owner {
-		s.auditAs(signer, "decide", p.Name, "", "approved once by the operator "+signer.Hex())
-	}
 	return nil
 }
 

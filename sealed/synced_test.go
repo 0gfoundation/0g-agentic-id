@@ -18,6 +18,7 @@ func TestKeepsUncommitted(t *testing.T) {
 		disk  = "d15c"
 	)
 	rec := syncedRecord{SealID: seal, Owner: owner, Roles: map[string]string{role: chain}}
+	handed := syncedRecord{SealID: seal, Owner: owner, Roles: map[string]string{role: "0ld"}, Handed: map[string]string{role: chain}}
 	cases := []struct {
 		name  string
 		rec   syncedRecord
@@ -37,6 +38,10 @@ func TestKeepsUncommitted(t *testing.T) {
 		{"owner unknown", rec, true, "", chain, disk, false},
 		{"role not in the record", syncedRecord{SealID: seal, Owner: owner, Roles: map[string]string{}}, true, owner, chain, disk, false},
 		{"disk unreadable", rec, true, owner, chain, "", false},
+		{"edited after a commit that landed unseen", handed, true, owner, chain, disk, true},
+		{"the commit handed in did not land", handed, true, owner, "0ld", disk, true},
+		{"handed in, and the chain is elsewhere", handed, true, owner, "beef", disk, false},
+		{"handed in before a transfer", handed, true, "0x00000000000000000000000000000000000000D2", chain, disk, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -68,6 +73,33 @@ func TestSyncedRecordRoundTrip(t *testing.T) {
 	}
 	if rec.Roles["framework"] != "f1" || rec.Roles["APPEND_SYSTEM.md"] != "p2" {
 		t.Fatalf("record roles %v, want framework=f1 APPEND_SYSTEM.md=p2", rec.Roles)
+	}
+}
+
+func TestSyncedRecordRemembersWhatWasHandedIn(t *testing.T) {
+	old := framework.StateDir
+	framework.StateDir = t.TempDir()
+	defer func() { framework.StateDir = old }()
+
+	s := newSyncedStore("0x5ea1", "0xC1")
+	s.setAll(map[string]string{"a": "a1", "b": "b1"})
+	s.handIn(map[string]string{"a": "a2", "b": "b2"})
+	rec, _ := loadSynced()
+	if rec.Roles["a"] != "a1" || rec.Handed["a"] != "a2" || rec.Handed["b"] != "b2" {
+		t.Fatalf("record %+v", rec)
+	}
+	s.set("a", "a2")
+	if rec, _ = loadSynced(); rec.Roles["a"] != "a2" || len(rec.Handed) != 1 {
+		t.Fatalf("record after its confirmation %+v", rec)
+	}
+	s.handIn(map[string]string{"a": "a3"})
+	rec, _ = loadSynced()
+	if rec.Handed["a"] != "a3" || len(rec.Handed) != 1 {
+		t.Fatalf("record %+v", rec)
+	}
+	forgetSynced(rec, []string{"a"})
+	if rec, _ = loadSynced(); len(rec.Handed) != 0 || len(rec.Roles) != 1 {
+		t.Fatalf("after a restore %+v", rec)
 	}
 }
 

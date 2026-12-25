@@ -21,7 +21,7 @@ type roleRef struct {
 	Role     string
 	DataHash [32]byte
 	Key      []byte
-	Indexer  string
+	At       dataplane.Location
 }
 
 // opened is a role's blob decrypted: the leaf's plaintext, or the manifest
@@ -39,6 +39,7 @@ type theirsVersion struct {
 	hashes [][32]byte          // the tracked roles' dataHashes, in order (Digest)
 	refs   map[string]*roleRef // tracked roles
 	block  uint64
+	from   *dataplane.V2
 }
 
 // baseVersion is the version the three-way compares against.
@@ -76,21 +77,36 @@ func isTracked(role string) bool {
 	return false
 }
 
-// descriptionOf reads the role and indexer of an iData dataDescription.
-func descriptionOf(desc, fallbackIndexer string) (role, indexer string) {
+// descriptionOf reads the role and storage location of an iData
+// dataDescription.
+func descriptionOf(desc, fallbackIndexer string) (role string, at dataplane.Location) {
 	var d struct {
-		Role       string `json:"role"`
-		StoragePtr struct {
-			Indexer string `json:"indexer"`
-		} `json:"storage_ptr"`
+		Role       string            `json:"role"`
+		StoragePtr dataplane.Pointer `json:"storage_ptr"`
 	}
 	if err := json.Unmarshal([]byte(desc), &d); err != nil || d.Role == "" {
-		return desc, fallbackIndexer
+		return desc, dataplane.Location{Indexer: fallbackIndexer}
 	}
-	if d.StoragePtr.Indexer == "" {
-		return d.Role, fallbackIndexer
+	return d.Role, d.StoragePtr.Location(fallbackIndexer)
+}
+
+func storageOf(at dataplane.Location) string {
+	if at.V2 {
+		return dataplane.StorageV2
 	}
-	return d.Role, d.StoragePtr.Indexer
+	return ""
+}
+
+func (s *Service) olderBlob(storage string, tv *theirsVersion, near ...*roleRef) dataplane.Location {
+	if storage == dataplane.StorageV2 {
+		return dataplane.Location{V2: true, From: tv.from}
+	}
+	for _, r := range near {
+		if r != nil && !r.At.V2 {
+			return r.At
+		}
+	}
+	return dataplane.Location{Indexer: s.deps.FallbackIndexer}
 }
 
 // fetchTheirs reads the source's current iData: the entries and keys the
@@ -131,19 +147,22 @@ func (s *Service) fetchTheirs(ctx context.Context, source *big.Int) (*theirsVers
 			}
 			continue
 		}
-		tv := &theirsVersion{refs: map[string]*roleRef{}, block: block}
+		tv := &theirsVersion{refs: map[string]*roleRef{}, block: block, from: ans.Storage}
 		for i, e := range live {
-			role, indexer := descriptionOf(e.DataDescription, d.FallbackIndexer)
-			tv.items = append(tv.items, MergedItem{Role: role, DataHash: hashHex(e.DataHash)})
+			role, at := descriptionOf(e.DataDescription, d.FallbackIndexer)
+			tv.items = append(tv.items, MergedItem{Role: role, DataHash: hashHex(e.DataHash), Storage: storageOf(at)})
 			if !isTracked(role) {
 				continue
 			}
 			tv.hashes = append(tv.hashes, e.DataHash)
+			if at.V2 {
+				at.From = ans.Storage
+			}
 			key, err := dataplane.UnsealDataKey(sealedKeys[i], d.SealPriv)
 			if err != nil {
 				return nil, fmt.Errorf("open the source's %s key: %w", role, err)
 			}
-			tv.refs[role] = &roleRef{Role: role, DataHash: e.DataHash, Key: key, Indexer: indexer}
+			tv.refs[role] = &roleRef{Role: role, DataHash: e.DataHash, Key: key, At: at}
 		}
 		return tv, nil
 	}
@@ -197,10 +216,10 @@ func (s *Service) readRecord(ctx context.Context) (rec *Record, at [32]byte, not
 		return nil, at, "", fmt.Errorf("read the clone's iData: %w", err)
 	}
 	var entry *chain.IntelligentData
-	var indexer string
+	var loc dataplane.Location
 	for i := range entries {
-		if role, idx := descriptionOf(entries[i].DataDescription, d.FallbackIndexer); role == uploader.UpstreamRole {
-			entry, indexer = &entries[i], idx
+		if role, l := descriptionOf(entries[i].DataDescription, d.FallbackIndexer); role == uploader.UpstreamRole {
+			entry, loc = &entries[i], l
 		}
 	}
 	if entry == nil {
@@ -226,7 +245,7 @@ func (s *Service) readRecord(ctx context.Context) (rec *Record, at [32]byte, not
 	if err != nil {
 		return unreadable(fmt.Errorf("open its key: %w", err))
 	}
-	pt, err := s.download(ctx, &roleRef{Role: uploader.UpstreamRole, DataHash: entry.DataHash, Key: key, Indexer: indexer})
+	pt, err := s.download(ctx, &roleRef{Role: uploader.UpstreamRole, DataHash: entry.DataHash, Key: key, At: loc})
 	if err != nil {
 		return unreadable(err)
 	}
@@ -244,7 +263,6 @@ func (s *Service) readRecord(ctx context.Context) (rec *Record, at [32]byte, not
 // whose keys are sealed to the clone. Historical reads that fail leave no
 // base, which note says.
 func (s *Service) baseOf(ctx context.Context, rec *Record, tv *theirsVersion, mint func() (*mintIData, error)) baseVersion {
-	d := s.deps
 	if rec != nil {
 		b := baseVersion{known: true, refs: map[string]*roleRef{}, again: map[string][]DeferredUnit{}}
 		for _, du := range rec.Deferred {
@@ -255,9 +273,10 @@ func (s *Service) baseOf(ctx context.Context, rec *Record, tv *theirsVersion, mi
 				continue
 			}
 			h, _ := parseHash(m.DataHash) // validated by DecodeRecord
-			ref := &roleRef{Role: m.Role, DataHash: h, Indexer: d.FallbackIndexer}
-			if t := tv.refs[m.Role]; t != nil {
-				ref.Key, ref.Indexer = t.Key, t.Indexer
+			t := tv.refs[m.Role]
+			ref := &roleRef{Role: m.Role, DataHash: h, At: s.olderBlob(m.Storage, tv, t)}
+			if t != nil {
+				ref.Key = t.Key
 			}
 			b.refs[m.Role] = ref
 		}
@@ -267,7 +286,7 @@ func (s *Service) baseOf(ctx context.Context, rec *Record, tv *theirsVersion, mi
 	if err != nil {
 		return baseVersion{note: fmt.Sprintf("The clone's data at its mint could not be read (%v), so there is no base: every unit where the clone and the upstream differ is for the agent.", err)}
 	}
-	return s.mintBase(m)
+	return s.mintBase(m, tv)
 }
 
 // mintIData is the clone's iData at its mint block, with the sealed keys.
@@ -321,7 +340,7 @@ func (s *Service) readMint(ctx context.Context) (*mintIData, error) {
 // base there: its 0g-harness files did not exist at its mint, and an empty
 // base would make the upstream's every file a take and every deletion of
 // the clone's own a restore.
-func (s *Service) mintBase(m *mintIData) baseVersion {
+func (s *Service) mintBase(m *mintIData, tv *theirsVersion) baseVersion {
 	d := s.deps
 	names := make([]string, 0, len(m.datas))
 	for _, e := range m.datas {
@@ -338,11 +357,14 @@ func (s *Service) mintBase(m *mintIData) baseVersion {
 	b := baseVersion{known: true, fromMint: true, refs: map[string]*roleRef{}}
 	keys := m.keys
 	for i, e := range m.datas {
-		role, indexer := descriptionOf(e.DataDescription, d.FallbackIndexer)
+		role, at := descriptionOf(e.DataDescription, d.FallbackIndexer)
 		if !isTracked(role) {
 			continue
 		}
-		ref := &roleRef{Role: role, DataHash: e.DataHash, Indexer: indexer}
+		if at.V2 {
+			at.From = tv.from
+		}
+		ref := &roleRef{Role: role, DataHash: e.DataHash, At: at}
 		if key, err := dataplane.UnsealDataKey(keys[i], d.SealPriv); err == nil {
 			ref.Key = key
 		}
@@ -356,7 +378,7 @@ func (s *Service) download(ctx context.Context, ref *roleRef) ([]byte, error) {
 	if ref.Key == nil {
 		return nil, fmt.Errorf("no key for %s", ref.Role)
 	}
-	ct, err := s.deps.Blobs(ctx, ref.DataHash, ref.Indexer)
+	ct, err := s.deps.Blobs(ctx, ref.DataHash, ref.At)
 	if err != nil {
 		return nil, fmt.Errorf("download %s %s: %w", ref.Role, hashHex(ref.DataHash), err)
 	}
@@ -408,7 +430,7 @@ func (s *Service) unitContent(ctx context.Context, o *opened, path string) ([]by
 	if err != nil {
 		return nil, fmt.Errorf("%s %s: %w", o.ref.Role, path, err)
 	}
-	pt, err := s.download(ctx, &roleRef{Role: o.ref.Role + path, DataHash: root, Key: o.ref.Key, Indexer: o.ref.Indexer})
+	pt, err := s.download(ctx, &roleRef{Role: o.ref.Role + path, DataHash: root, Key: o.ref.Key, At: o.ref.At})
 	if err != nil {
 		return nil, err
 	}

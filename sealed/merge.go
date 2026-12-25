@@ -62,8 +62,8 @@ func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed frame
 	deps := merge.Deps{
 		Chain:    res.client,
 		Attestor: merge.HTTPAttestor{URL: cfg.AttestorURL, SealID: cfg.Attestation.SealID, Priv: agentSealPriv},
-		Blobs: func(ctx context.Context, root [32]byte, indexer string) ([]byte, error) {
-			return dataplane.Download(ctx, "0x"+hex.EncodeToString(root[:]), indexer)
+		Blobs: func(ctx context.Context, root [32]byte, at dataplane.Location) ([]byte, error) {
+			return dataplane.Download(ctx, "0x"+hex.EncodeToString(root[:]), at)
 		},
 		CloneID:         res.agentID,
 		SealPriv:        agentSealPriv,

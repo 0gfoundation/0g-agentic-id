@@ -60,6 +60,16 @@ func (u *Uploader) Apply(ctx context.Context, plaintexts map[string][]byte) erro
 // merged content and the record of what it merged together). The caller
 // keeps it from running beside another Apply (watcher.Exclusive).
 func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit) error {
+	return u.apply(ctx, plaintexts, up, false)
+}
+
+func (u *Uploader) HandInLast(ctx context.Context, plaintexts map[string][]byte) error {
+	return u.apply(ctx, plaintexts, nil, true)
+}
+
+func (u *Uploader) OnHandIn(f func(contentHashes map[string]string)) { u.handingIn = f }
+
+func (u *Uploader) apply(ctx context.Context, plaintexts map[string][]byte, up *UpstreamCommit, last bool) error {
 	chainEntries, err := u.chain.IntelligentDatasOf(ctx, u.tokenID)
 	if err != nil {
 		return fmt.Errorf("uploader.Apply: read chain entries: %w", err)
@@ -75,6 +85,14 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 		lock := u.lockFor(r.Name)
 		lock.Lock()
 		defer lock.Unlock()
+	}
+
+	base := chainEntries
+	if err := u.fits(ctx, plaintexts, up, chainEntries, chainSealedKeys); err != nil {
+		return fmt.Errorf("uploader.Apply: %w", err)
+	}
+	if chainEntries, err = u.bringHome(ctx, chainEntries, chainSealedKeys); err != nil {
+		return fmt.Errorf("uploader.Apply: %w", err)
 	}
 
 	type outcome struct {
@@ -110,7 +128,7 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 		isDefault := contentSum == defaultSum
 
 		chainEntry := findChainEntry(chainEntries, r.Name)
-		cachedChainHash := u.agent.ChainEntry(r.Name).ContentHash
+		away := u.onV1(chainEntry)
 
 		switch {
 		case isDefault:
@@ -120,7 +138,7 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 				outcomes = append(outcomes, outcome{r.Name, contentHashHex, ""})
 			}
 
-		case chainEntry != nil && cachedChainHash == contentHashHex:
+		case u.known(r.Name, chainEntry) && u.agent.ChainEntry(r.Name).ContentHash == contentHashHex && !away:
 			// In sync with chain. Reuse the existing entry verbatim — no
 			// new encryption, no new storage upload, sealedKey unchanged.
 			sk, ok := chainSealedKeys[chainEntry.DataHash]
@@ -153,7 +171,7 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 				if leaf {
 					newEntry, err = u.pushLeaf(ctx, r.Name, plaintext, dataKey)
 				} else {
-					newEntry, err = u.pushManifest(ctx, r.Name, plaintext, dataKey, chainEntry, basis)
+					newEntry, err = u.pushManifest(ctx, r.Name, plaintext, dataKey, chainEntry, basis, away)
 				}
 				if err != nil {
 					return err
@@ -200,7 +218,7 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 	// what is committed: pushManifest then returns the chain entry itself)
 	// is still recorded, so its new plaintext hash counts as in sync and the
 	// next tick does not resolve it again.
-	if entriesEqual(newEntries, chainEntries) {
+	if entriesEqual(newEntries, base) && !(u.untold && u.committer != nil) {
 		for _, o := range outcomes {
 			u.agent.RecordChainUpload(o.role, o.contentHash, o.dataHash)
 		}
@@ -218,9 +236,20 @@ func (u *Uploader) ApplyWith(ctx context.Context, plaintexts map[string][]byte, 
 	}
 	logger.Logf("uploader.Apply: submitting wholesale update tx (%d entries, %d state changes)",
 		len(newEntries), len(outcomes))
-	if _, err = u.chain.Update(ctx, u.tokenID, newEntries, newSealedKeys, u.agentSealPriv); err != nil {
-		return fmt.Errorf("uploader.Apply: chain.Update: %w", err)
+	if u.handingIn != nil {
+		hashes := make(map[string]string, len(outcomes))
+		for _, o := range outcomes {
+			if o.dataHash != "" {
+				hashes[o.role] = o.contentHash
+			}
+		}
+		u.handingIn(hashes)
 	}
+	if err := u.commit(ctx, base, newEntries, newSealedKeys, last); err != nil {
+		return err
+	}
+	u.untold = false
+	u.keepManifestsOf(newEntries)
 	// Everything kept for a retry is on chain now.
 	u.pending.reset()
 

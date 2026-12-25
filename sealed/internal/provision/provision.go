@@ -41,7 +41,6 @@ import (
 
 	"seal-verify/internal/attestorhttp"
 	"seal-verify/internal/logger"
-	"seal-verify/internal/opgrant"
 )
 
 const (
@@ -103,8 +102,7 @@ type Result struct {
 	// Credentials is the owner's credential set for this agent (a JSON
 	// credentials.Document plus the owner epoch the attestor vouches for),
 	// or nil when there is none.
-	Credentials   []byte
-	OperatorGrant *opgrant.Wire
+	Credentials []byte
 	// Layered is true when this boot ran the layered flow: the attestor
 	// declared it and took the reported sealed hash. Set when provisioning
 	// failed too, when the attestor declared the flow to a sealed the loader
@@ -122,6 +120,10 @@ type Result struct {
 	// the image, would not name the sealed that serves. The cause is outside
 	// this sealed version.
 	LayeredRequired bool
+	OwnerSince      int64
+	OwnerSinceKnown bool
+	Storage         []byte
+	Commits         string
 }
 
 // authorization is the GET /provision answer.
@@ -144,11 +146,13 @@ type provisionRequest struct {
 }
 
 type provisionResponse struct {
-	EncryptedAgentSealPriv string        `json:"encrypted_agent_seal_priv"`
-	EncryptedSettings      string        `json:"encrypted_settings"`
-	EncryptedStatusBinding string        `json:"encrypted_status_binding"`
-	EncryptedCredentials   string        `json:"encrypted_credentials,omitempty"`
-	OperatorGrant          *opgrant.Wire `json:"operator_grant,omitempty"`
+	EncryptedAgentSealPriv string          `json:"encrypted_agent_seal_priv"`
+	EncryptedSettings      string          `json:"encrypted_settings"`
+	EncryptedStatusBinding string          `json:"encrypted_status_binding"`
+	EncryptedCredentials   string          `json:"encrypted_credentials,omitempty"`
+	OwnerSince             json.RawMessage `json:"owner_since,omitempty"`
+	EncryptedStorage       string          `json:"encrypted_storage,omitempty"`
+	Commits                string          `json:"commits,omitempty"`
 }
 
 // action is what the retry loop does after an attestor answer.
@@ -479,6 +483,14 @@ func (c *claim) open(body []byte) (Result, action) {
 			logger.Logf("OK   provisioned owner credentials (%d bytes)", len(pt))
 		}
 	}
+	var storageBlob []byte
+	if out.EncryptedStorage != "" {
+		if storageBlob, err = decrypt(priv, out.EncryptedStorage); err != nil {
+			logger.Logf("FAIL provision: encrypted_storage does not decrypt")
+			return Result{}, stop
+		}
+		logger.Logf("OK   provisioned the storage account's keys")
+	}
 	// Confirm size + derived address only — never log the priv bytes.
 	if pk, err := crypto.ToECDSA(agentKey); err == nil {
 		logger.Logf("OK   provisioned agent_seal_priv (%d bytes), addr=%s",
@@ -486,11 +498,30 @@ func (c *claim) open(body []byte) (Result, action) {
 	} else {
 		logger.Logf("OK   provisioned agent_seal_priv (%d bytes)", len(agentKey))
 	}
-	if out.OperatorGrant != nil {
-		logger.Logf("OK   provisioned the owner's operator grant v%d (checked once the chain is dialled)", out.OperatorGrant.Version)
+	ownerSince, ownerSinceKnown := ownerSinceOf(out.OwnerSince)
+	if ownerSinceKnown {
+		logger.Logf("OK   provisioned owner_since %d", ownerSince)
 	}
 	return Result{AgentSealPriv: agentKey, Settings: settingsBlob, StatusToken: binding.Token,
-		BootID: "0x" + hex.EncodeToString(c.bootID[:]), Credentials: credentialsBlob, OperatorGrant: out.OperatorGrant}, proceed
+		BootID: "0x" + hex.EncodeToString(c.bootID[:]), Credentials: credentialsBlob,
+		OwnerSince: ownerSince, OwnerSinceKnown: ownerSinceKnown, Storage: storageBlob, Commits: out.Commits}, proceed
+}
+
+func ownerSinceOf(raw json.RawMessage) (int64, bool) {
+	if len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" {
+		unknownOwnerSince("absent")
+		return 0, false
+	}
+	var at int64
+	if err := json.Unmarshal(raw, &at); err != nil || at < 0 {
+		unknownOwnerSince(attestorhttp.Excerpt(raw))
+		return 0, false
+	}
+	return at, true
+}
+
+func unknownOwnerSince(shape string) {
+	logger.Once("provision:owner_since", "warn: provision: owner_since is %s, not a unix time; delegation records are refused until a provision brings one", shape)
 }
 
 // decrypt opens a "0x"-prefixed hex ECIES ciphertext.

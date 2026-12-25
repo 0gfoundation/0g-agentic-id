@@ -247,9 +247,8 @@ await ag.agent.reset(sealId, { apiKey });   // recreate an EXISTING container on
 // signature, after every check that can refuse the call; an existing document is
 // never replaced. To start such an agent on another provider, write its settings
 // (setSettings) first. The CLI's reset applies the same rule (needsDefaultSettings).
-// An operator calls start(sealId)/stop(sealId)/reset(sealId)/retry(sealId) with the
-// matching permission; it seeds default settings only with `settings` and stores a
-// model key only with `credentials`. See OPERATORS.md.
+// Operators call start(sealId)/stop(sealId) after owner configuration; they cannot
+// supply model-key options or write settings/credentials. See OPERATORS.md.
 await ag.agent.listDeployments();
 // → [{ agentId, sealId, phase, sandboxId, url, owner, name, createdAt, lastProvisionError,
 //      containerStatus }, …]
@@ -803,6 +802,21 @@ const [latest] = await ag.agent.releases();   // newest first
   must match the envelope's id when it does, and is bound to the URL on chain
   like a discovered id. An `ag` with a key that still ends up with no agentId
   gets a public handle and a console warning, never a silent downgrade.
+
+  **Opening an agent you already know.** Resolving an agent from its id takes
+  several chain reads one after another. With its URL in hand (a
+  `listMyDeployments` row), pass it: `client(agentId, { known: { url } })`
+  reads the agent's `/hello` and its two on-chain facts at the same time and
+  accepts the URL when `/hello` is signed by the agent's on-chain agentSeal,
+  the signature covers this very answer, and the answer names this address as
+  the agent's `public_url`: a host that passes the agent's `/hello` on is not
+  taken for the agent.
+  The handle's `identity` holds the two facts (`sealId`, `agentSeal`). Pass
+  them back, `{ known: { url, ...identity } }`, and the agent opens and signs
+  the owner in without a chain read; when the `agentSeal` no longer matches,
+  both are read again. When the URL answers but is not signed by the agent, the handle
+  is resolved from the chain as without `known`; when it does not answer,
+  `client` rejects.
 
   **Multi-window clients: the single-driver seat.** The container admits ONE
   driving client at a time (WeChat login semantics — configuration is global,
