@@ -7,6 +7,7 @@ use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StorageCall {
+    OwnAccount(SealId),
     Look(SealId, Address),
     Open(SealId, Address),
     Accept {
@@ -27,11 +28,11 @@ pub enum StorageCall {
 }
 
 pub struct MockAgentStorage {
+    pub own: Mutex<Option<OwnAccount>>,
     pub view: Mutex<StorageView>,
     pub boot: Mutex<Option<StorageAccess>>,
     pub merge: Mutex<Option<StorageAccess>>,
     pub list: Mutex<HashMap<SealId, ListedStorage>>,
-    pub own: Mutex<Option<OwnAccount>>,
     refusals: Mutex<HashMap<&'static str, StorageError>>,
     takes: Mutex<HashMap<&'static str, Duration>>,
     calls: Mutex<Vec<StorageCall>>,
@@ -41,6 +42,7 @@ impl MockAgentStorage {
     /// Agents that store as before.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            own: Default::default(),
             view: Mutex::new(StorageView {
                 account: None,
                 state: CardStanding::None,
@@ -56,7 +58,6 @@ impl MockAgentStorage {
             boot: Default::default(),
             merge: Default::default(),
             list: Default::default(),
-            own: Default::default(),
             refusals: Default::default(),
             takes: Default::default(),
             calls: Default::default(),
@@ -91,6 +92,12 @@ impl MockAgentStorage {
 
 #[async_trait]
 impl AgentStorage for MockAgentStorage {
+    async fn own_account(&self, agent: SealId) -> Result<Option<OwnAccount>, StorageError> {
+        self.take("own_account", StorageCall::OwnAccount(agent))
+            .await?;
+        Ok(self.own.lock().unwrap().clone())
+    }
+
     async fn look(&self, agent: SealId, owner: Address) -> Result<StorageView, StorageError> {
         self.take("look", StorageCall::Look(agent, owner)).await?;
         Ok(self.view.lock().unwrap().clone())
@@ -140,13 +147,6 @@ impl AgentStorage for MockAgentStorage {
         self.take("for_merge", StorageCall::ForMerge { source, reader })
             .await?;
         Ok(self.merge.lock().unwrap().clone())
-    }
-
-    async fn own_account(&self, _agent: SealId) -> Result<Option<OwnAccount>, StorageError> {
-        if let Some(error) = self.refusals.lock().unwrap().get("own_account") {
-            return Err(error.clone());
-        }
-        Ok(self.own.lock().unwrap().clone())
     }
 
     async fn listed(

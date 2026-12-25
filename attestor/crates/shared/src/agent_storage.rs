@@ -81,12 +81,6 @@ pub struct OwnStorage {
     pub held_bytes: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OwnAccount {
-    pub account: String,
-    pub max_bytes: u64,
-}
-
 /// A key to read with in another agent's storage account.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct ReadKey {
@@ -198,9 +192,19 @@ impl std::fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
+/// The agent's own storage account and the most that may lie there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnAccount {
+    pub account: String,
+    pub max_bytes: u64,
+}
+
 /// `owner` is always who owns the agent now, read from the chain.
 #[async_trait]
 pub trait AgentStorage: Send + Sync {
+    /// From the table alone. None: it has none.
+    async fn own_account(&self, agent: SealId) -> Result<Option<OwnAccount>, StorageError>;
+
     async fn look(&self, agent: SealId, owner: Address) -> Result<StorageView, StorageError>;
 
     /// Makes the agent's storage account when there is none.
@@ -229,12 +233,6 @@ pub trait AgentStorage: Send + Sync {
         agent: SealId,
         owner: Address,
     ) -> Result<Option<StorageAccess>, StorageError>;
-
-    /// The agent's own storage account and the most it may hold, from the table
-    /// alone. None: it has none.
-    async fn own_account(&self, _agent: SealId) -> Result<Option<OwnAccount>, StorageError> {
-        Ok(None)
-    }
 
     /// What `reader` needs to read everything that `source` has stored. None
     /// when nothing of it is on the new storage.
@@ -300,6 +298,10 @@ pub struct NoStorage;
 
 #[async_trait]
 impl AgentStorage for NoStorage {
+    async fn own_account(&self, _: SealId) -> Result<Option<OwnAccount>, StorageError> {
+        Ok(None)
+    }
+
     async fn look(&self, _: SealId, _: Address) -> Result<StorageView, StorageError> {
         Err(StorageError::Off)
     }
