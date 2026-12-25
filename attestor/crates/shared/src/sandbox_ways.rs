@@ -374,7 +374,8 @@ impl SandboxWays {
     /// The signer that a client about to sign for the broker names, None while
     /// nobody can say. Whoever asks waits two seconds at most, however many
     /// ask at once and whoever of them leaves; a lookup that takes longer goes
-    /// on for the next one.
+    /// on for the next one. While nobody can verify the broker it is the last
+    /// one known: a stop signed for it still counts.
     pub async fn signer_shown(&self) -> Option<Address> {
         let account = self.account.as_ref()?;
         let (shown, broker) = (account.shown.clone(), account.way.broker.clone());
@@ -386,7 +387,7 @@ impl SandboxWays {
                     return signer;
                 }
             }
-            let lookup = tokio::spawn(async move { broker.identity().await });
+            let lookup = tokio::spawn(async move { broker.known_identity().await });
             let signer = match tokio::time::timeout(SIGNER_WAITS, lookup).await {
                 Ok(Ok(Ok(identity))) => Some(identity.signer).filter(|signer| !signer.is_zero()),
                 _ => None,
@@ -708,7 +709,7 @@ impl SandboxWays {
         } else {
             Signed::Stop(&placement)
         };
-        self.check_seller(self.account_of(&placement)?, signed)
+        self.check_seller(self.account_of(&placement)?, signed, call)
             .await?;
         check_request(envelope, wallet, signed, call)?;
         if start {
@@ -741,7 +742,7 @@ impl SandboxWays {
             status: None,
             message: error.to_string(),
         })?;
-        self.check_seller(account, &signed)
+        self.check_seller(account, &signed, call)
             .await
             .map_err(not_sent)?;
         check_request(envelope, envelope.wallet_address, &signed, call)
@@ -797,8 +798,13 @@ impl SandboxWays {
         &self,
         account: &AccountWay,
         signed: &CanonicalSignedMessage,
+        call: Signed<'_>,
     ) -> anyhow::Result<()> {
-        let broker = tokio::time::timeout(SELLER_WAITS, account.broker.identity())
+        let identity = match call {
+            Signed::Stop(_) => account.broker.known_identity(),
+            Signed::Create | Signed::Start(_) => account.broker.identity(),
+        };
+        let broker = tokio::time::timeout(SELLER_WAITS, identity)
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in time")))
             .map_err(|error| {
@@ -1630,6 +1636,49 @@ mod tests {
             .admit(&stop, Signed::Stop(&placement), &w.crypto)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn while_nobody_can_verify_the_broker_a_stop_goes_on_and_a_start_waits() {
+        let w = world();
+        let placement = placed("sb-a", OWNER);
+        w.placements.record(&placement).await.unwrap();
+        w.broker.unverified.store(true, Ordering::SeqCst);
+        assert_eq!(w.ways.signer_shown().await, Some(BROKER_SIGNER));
+
+        let stop = request(&OWNER, "stop", "sb-a", json!({}));
+        let got = w
+            .ways
+            .check_start_stop("sb-a", &stop, &read(&stop), false)
+            .await;
+        assert_eq!(got.unwrap().unwrap().sandbox_id, "sb-a");
+        w.ways
+            .admit(&stop, Signed::Stop(&placement), &w.crypto)
+            .await
+            .unwrap();
+        let to_deposit = json!({"provider": format!("{DEPOSIT:#x}")});
+        let stop = request(&OWNER, "stop", "sb-a", to_deposit);
+        let got = w
+            .ways
+            .check_start_stop("sb-a", &stop, &read(&stop), false)
+            .await;
+        assert_eq!(refusal(got), Refused::WrongSeller);
+
+        let waits = Refused::Unavailable(BROKER_UNAVAILABLE.into());
+        let start = request(&OWNER, "start", "sb-a", json!({"nonce": "n-2"}));
+        let got = w
+            .ways
+            .check_start_stop("sb-a", &start, &read(&start), true)
+            .await;
+        assert_eq!(refusal(got), waits);
+        let create = request(&OWNER, "create", "", json!({"nonce": "n-3"}));
+        for (envelope, call) in [
+            (&start, Signed::Start(&placement)),
+            (&create, Signed::Create),
+        ] {
+            let admitted = w.ways.admit(envelope, call, &w.crypto).await;
+            assert_eq!(refusal(admitted), waits, "{call:?}");
+        }
     }
 
     #[tokio::test]
