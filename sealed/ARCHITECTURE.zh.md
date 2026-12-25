@@ -74,8 +74,8 @@ Phase 1  provision        GET /provision（generation、certificate_required）�
                             · 本次启动的 status 凭据      （缺了是致命的）
                             · owner 的 settings document （不透明 blob；未配置过的
                               agent 就没有，解密失败只记日志丢弃、不致命）
-                          另有明文的 owner 的 operator 授权（`operator_grant`；没有指定
-                          operator 时没有；链连上后再校验，§7）
+                          另有明文的 `owner_since`（现任 owner 取得该 agent 的 unix 时间；
+                          从未转移过则为 0；§7）
                           然后 scrub SEAL_BOOT_TICKET / SANDBOX_SEAL_KEY / SANDBOX_SEAL_ATTESTATION / API_KEY
                           ↓
 Phase 2  chain bootstrap  WaitForMint(sealId) → agentId
@@ -236,7 +236,6 @@ sealed/
 │   ├── eip712/                   v3 证书与 attestor TLS 声明共用的 EIP-712 domain、摘要和
 │   │                             签名者恢复
 │   ├── provision/                v3 容器证书；/provision 的 boot claim、重试和响应解封装
-│   ├── opgrant/                  owner 的运行 operator 授权：校验它，以及它允许什么
 │   ├── report/                   /status 上报到 attestor
 │   ├── logger/                   结构化日志（公共写入 logger.Logf，被 proxy 暴露成 /log.html）
 │   ├── framework/                framework 适配器抽象 + 可选能力接口
@@ -666,57 +665,81 @@ mint 时的 `persona` seed 里恢复 pin，adapter 再经 `framework.LegacySetti
 |---|---|---|
 | `/healthz` | sandbox proxy / 运维 | 流动性探测，返回 200 + 一行 status |
 | `/hello` | verifier、attestor、运维 | 返回 agent 身份 + currentSnapshot 的 `data_hashes`（serve-proof envelope 走 `X-Agent-Proof` 头）|
-| `/_seal/auth` | **owner 钱包**；持有 `session` 的 operator | owner 用 EIP-191 签 `0GSealAuth:{sealId}:{ts}`，sealed 验签 == on-chain owner（或 operator，见下）后返回 owner 用于框架路由的 bearer `{token}`；proxy 在入口把它换成 harness 自己的（`framework.BearerTranslator`） |
-| `/_seal/settings` | **owner 钱包**；持有 `settings` 的 operator | `GET` 返回当前生效的 document；`POST` 换掉它、重渲染、重启 framework 进程。两者都要 owner 签名，且比对的是**链上实时** owner；`POST` 的签名还额外绑定 body 的 sha256 —— 否则签名只证明"谁在调用"，中途能改请求的人就能保着有效签名替换掉 document。这是热路径：换 model、换 thinking level 不用再重建容器。不持久：owner 的 document 仍在 attestor 手里，下次开机恢复回去（`internal/proxy/settings.go:40-53`）|
-| `/_seal/claim` | **owner 钱包**；持有 `session` 的 operator | 占单驾驶座（tag `0GSealClaim`，与设置推送一样绑定 body 摘要）；被挤下的客户端实例下一次驾驶请求得到 409。只在 proxy 内存里——重启即清空座位（`internal/proxy/occupancy.go`） |
-| `/_seal/clear` | **owner 钱包**；持有 `session` 的 operator | 清掉 agent 持久化的对话和它旁边的所有文件（其他会话、轮次记录、任务列表和收件箱），并重启 harness（tag `0GSealClear`，占座门控）（`CONVERSATION.zh.md`） |
-| `/_seal/credentials*`、`/_seal/oauth/callback` | **owner 钱包**；持有 `credentials` 的 operator，限它自己的凭据集和条目；回调来自发起登录一方的浏览器 | 各持有人（owner、operator）给 agent 的凭据：加载签名者自己的签名凭据集、列出条目、处理待办、读取使用记录、发起 MCP 登录；回调完成登录。与凭据代理、凭据 socket 和根证书一起提供（[CREDENTIALS.zh.md](CREDENTIALS.zh.md)） |
-| `/_seal/signatures` | **owner 钱包**；持有 `logs` 的 operator | 签名 socket 签过和拒绝过什么（`framework.SigningRules`）（tag `0GSealSignatures`，`?after=<seq>`），每个签名或拒绝一条记录，带能认出它的信息（消息的哈希和开头、typed data 的 digest 和 domain、交易的哈希、链、目标、金额、nonce 和方法选择器），保留最近 1000 条，sealed 重启后仍在（`internal/proxy/signlog.go`） |
-| `/_seal/compact` | **owner 钱包**；持有 `session` 的 operator | 立刻对默认对话运行 harness 自己的压缩，不重启（tag `0GSealCompact`，占座门控）：同一时间只跑一个、一条签名消息只接受一次——每种拒绝都答 409，harness 自己说"现在不行"时也是（`internal/proxy/compact.go`、`CONVERSATION.zh.md`） |
-| `/_seal/merge` | **owner 钱包**；持有 `merge` 的 operator | upstream 合并（§5，*Upstream 合并*）。`POST` 发起一次——tag `0GSealMerge`，绑定 body digest，占座门控，一条签名消息只接受一次（跨 sealed 重启也记得），body 为空或一个 JSON 对象：答 202 和状态，已有合并在跑时答 409。`GET` 返回当前或上一次合并的状态 `{merge_id, state, reason?, source_agent_id?, task_id?, started_at, updated_at, summary?, note?, units?, deferred?}`（`deferred`：已提交的合并留给 owner 的单元）——和 `GET /_seal/settings` 一样由 owner 签名（tag `0GSealMerge`，不带 body digest），还没合并过时答 404。`state` 取值 `checking`、`pulling`、`merging`、`applying`、`committed`、`nothing-new`、`failed`。合并作为 harness 任务运行（`framework.TaskRunner`；adapter 没有它时答 400 `unsupported_framework`）（`internal/proxy/merge.go`、`merge.go`） |
-| `/_seal/restart` | **owner 钱包**；持有 `session` 的 operator | 重启 harness（`{"layer":"harness"}`）或 sealed 本身（`{"layer":"sealed"}`，由加载器重新启动）——tag `0GSealRestart`，占座门控，一条签名消息只接受一次，先答 202 再重启。重启 sealed 要求分层流程，并且这次启动已经确认起来（启动中答 503；不在分层流程里答 501）（`internal/proxy/ownerrestart.go`、`ownerrestart.go`） |
+| `/_seal/auth` | **owner 钱包**；持有 `session` 的委托记录 | owner 用 EIP-191 签 `0GSealAuth:{sealId}:{ts}`，sealed 验签 == on-chain owner（或委托记录的持有者，§7）后返回 owner 用于框架路由的 bearer `{token}`；proxy 在入口把它换成 harness 自己的（`framework.BearerTranslator`） |
+| `/_seal/settings` | **owner 钱包**；持有 `settings` 的委托记录 | `GET` 返回当前生效的 document；`POST` 换掉它、重渲染、重启 framework 进程。两者都要 owner 签名，且比对的是**链上实时** owner；`POST` 的签名还额外绑定 body 的 sha256 —— 否则签名只证明"谁在调用"，中途能改请求的人就能保着有效签名替换掉 document。这是热路径：换 model、换 thinking level 不用再重建容器。不持久：owner 的 document 仍在 attestor 手里，下次开机恢复回去（`internal/proxy/settings.go:40-53`）|
+| `/_seal/claim` | **owner 钱包**；持有 `session` 的委托记录 | 占单驾驶座（tag `0GSealClaim`，与设置推送一样绑定 body 摘要）；被挤下的客户端实例下一次驾驶请求得到 409。只在 proxy 内存里——重启即清空座位（`internal/proxy/occupancy.go`） |
+| `/_seal/clear` | **owner 钱包**；持有 `session` 的委托记录 | 清掉 agent 持久化的对话和它旁边的所有文件（其他会话、轮次记录、任务列表和收件箱），并重启 harness（tag `0GSealClear`，占座门控）（`CONVERSATION.zh.md`） |
+| `/_seal/credentials*`、`/_seal/oauth/callback` | **owner 钱包**；持有 `credentials` 的 `session` 记录（`operator` 记录永远不能通过；凭据集只能由 owner 的钱包签名）；回调来自发起登录一方的浏览器 | owner 给 agent 的凭据：加载 owner 签名的凭据集、列出条目、处理待办、读取使用记录、发起 MCP 登录；回调完成登录。与凭据代理、凭据 socket 和根证书一起提供（[CREDENTIALS.zh.md](CREDENTIALS.zh.md)） |
+| `/_seal/signatures` | **owner 钱包**；持有 `logs` 的委托记录 | 签名 socket 签过和拒绝过什么（`framework.SigningRules`）（tag `0GSealSignatures`，`?after=<seq>`），每个签名或拒绝一条记录，带能认出它的信息（消息的哈希和开头、typed data 的 digest 和 domain、交易的哈希、链、目标、金额、nonce 和方法选择器），保留最近 1000 条，sealed 重启后仍在（`internal/proxy/signlog.go`） |
+| `/_seal/compact` | **owner 钱包**；持有 `session` 的委托记录 | 立刻对默认对话运行 harness 自己的压缩，不重启（tag `0GSealCompact`，占座门控）：同一时间只跑一个、一条签名消息只接受一次——每种拒绝都答 409，harness 自己说"现在不行"时也是（`internal/proxy/compact.go`、`CONVERSATION.zh.md`） |
+| `/_seal/merge` | **owner 钱包**；持有 `merge` 的委托记录 | upstream 合并（§5，*Upstream 合并*）。`POST` 发起一次——tag `0GSealMerge`，绑定 body digest，占座门控，一条签名消息只接受一次（跨 sealed 重启也记得），body 为空或一个 JSON 对象：答 202 和状态，已有合并在跑时答 409。`GET` 返回当前或上一次合并的状态 `{merge_id, state, reason?, source_agent_id?, task_id?, started_at, updated_at, summary?, note?, units?, deferred?}`（`deferred`：已提交的合并留给 owner 的单元）——和 `GET /_seal/settings` 一样由 owner 签名（tag `0GSealMerge`，不带 body digest），还没合并过时答 404。`state` 取值 `checking`、`pulling`、`merging`、`applying`、`committed`、`nothing-new`、`failed`。合并作为 harness 任务运行（`framework.TaskRunner`；adapter 没有它时答 400 `unsupported_framework`）（`internal/proxy/merge.go`、`merge.go`） |
+| `/_seal/restart` | **owner 钱包**；持有 `session` 的委托记录 | 重启 harness（`{"layer":"harness"}`）或 sealed 本身（`{"layer":"sealed"}`，由加载器重新启动）——tag `0GSealRestart`，占座门控，一条签名消息只接受一次，先答 202 再重启。重启 sealed 要求分层流程，并且这次启动已经确认起来（启动中答 503；不在分层流程里答 501）（`internal/proxy/ownerrestart.go`、`ownerrestart.go`） |
 | `/v1/*` | 用户、owner | harness 的 owner 接口，反代到 harness，只转发它的路由列出的 endpoint(`framework.Route.Endpoints`)(bearer 鉴权;响应一律不带 proof 签名——这是 owner↔agent 的操控通道);未声明的路径一律 404——没有 catch-all 转发 |
 | `/api/*` | 外部调用方 | agent 注册的服务(精确路径,经 sign socket 的 `/services` 注册),反代到 agent 的 loopback backend;响应先缓冲再带 proof 签名(`X-Agent-Proof`),backend 发 SSE 也一样。`/api/mcp/` 命名空间归 agent 的托管程序,用 `seal_service_publish` 发布([MCP_SERVICES.zh.md](MCP_SERVICES.zh.md));agent 不能在那里注册路径 |
 | `/v1/responses*` | owner | 长任务面(OpenAI Responses 子集):turn 归属服务端 id、断线不死、`starting_after` 续播、`POST /{id}/cancel` 停止。由 harness 自己提供,声明为 kind `responses`(`POST /v1/responses`、`GET /v1/responses/{id}`、`POST /v1/responses/{id}/cancel`;`internal/framework/harness/spawn.go` `FrameworkRoutes`) |
 | `/v1/inbox`、`/v1/events`、`/v1/activities`、`/v1/tasks`、`/v1/task-feed`、`/v1/proposals`、`/v1/schedules`、`/v1/files`、`/v1/memory`、`/v1/steer`、`/v1/sessions` | owner | 由 0g-harness 声明为 kind `inbox` / `events` / `activities` / `tasks` / `task-feed` / `proposals` / `schedules` / `files` / `memory` / `steer` / `sessions`:agent 根据雇主任务起草的技能提案，由 owner 审阅、应用、拒绝或撤回(`/v1/proposals`);agent 自己开的 turn 说的话(后台任务结束、提醒到点)、可续接的实时事件流(turn、活动、inbox、提醒的变化)、每个 turn / 后台命令 / subagent 及其执行者(`/v1/activities`)、owner 的任务(照 zgh 的任务模型:一件有自己会话和工作区、以结果记录收尾的工作)及其变化的事件流、owner 的其他会话、agent 设的提醒,以及把文件上传到 agent 的文件收件箱 `~/inbox`(不是消息收件箱 `/v1/inbox`)、下载或删除 agent 放进 `~/outbox` 的文件(或 `~/inbox` 里 owner 自己的文件),按需整理一次长期记忆(`POST /v1/memory/tidy`),以及 owner 给正在运行的那一轮的话(`POST /v1/steer`,在这一轮下一次调用模型之前读到;没有 owner 的轮次在运行时作为普通轮次排队)。SDK 只在声明了的 agent 上提供这些方法(`internal/framework/harness/spawn.go` `FrameworkRoutes`) |
 | `/log` + `/log.html` | 运维 | sealed bootstrap 实时日志（带 phase 着色） |
-| `/log/agent` + `/log/agent.html` | **owner 钱包**（tag `0GSealLog`）；持有 `logs` 的 operator | agent 子进程的 stdout/stderr（实时）；路径经 adapter 的 `SubprocessLogPath()` 解析。进程重启后，新日志开头是上一个进程的最后 40 行和它的日志最后写入的时间（崩溃时的堆栈不会被随后的重启抹掉）；一个进程什么都没写时，这段原样传给下一个日志，再重启也还看得到那次崩溃 |
+| `/log/agent` + `/log/agent.html` | **owner 钱包**（tag `0GSealLog`）；持有 `logs` 的委托记录 | agent 子进程的 stdout/stderr（实时）；路径经 adapter 的 `SubprocessLogPath()` 解析。进程重启后，新日志开头是上一个进程的最后 40 行和它的日志最后写入的时间（崩溃时的堆栈不会被随后的重启抹掉）；一个进程什么都没写时，这段原样传给下一个日志，再重启也还看得到那次崩溃 |
 | `unix:///run/seal-sign.sock` | **只允许容器内 agent 进程** | `/sign/personal_sign` / `/sign/typed_data` / `/sign/transaction`（用 `agent_seal_priv` 签名；永不签裸 hash，也永不签 EIP-191 version `0x00` —— serve-proof 所在的域，见下）+ `/services`（agent 注册 `/hello` 对外宣告的服务列表）+ `/settings`（agent 自己提配置变更 —— 见下）+ `/environment`（沙箱的资源上限和用量，以及 provider 的通知；由 sealed 替 agent 读取 0G runner 提供的只读文件：`internal/proxy/environment.go`）+ `/harness/restart`（重启 harness）+ `/mcp`（把上面这些端点和凭据 socket 的端点作为 MCP 工具提供；取值 socket 自己提供它的工具）+ `/service-host`（agent 的托管程序：[MCP_SERVICES.zh.md](MCP_SERVICES.zh.md)）+ `/skill-experiences`（在 agent 技能上运行的雇主任务的报告，Harness 取走后用于技能提案）|
-
-**owner 的运行 operator。** owner 路由也接受 owner 指定的 operator
-（`attestor/OPERATORS.zh.md`）的签名：同样的 `X-Auth-Message`，由 operator 的
-钱包签，前提是本次启动的授权列出了该路由 tag 所需的权限（见上表“谁用”一列；
-对照表是 `docs/delegation-permissions.json` 的 `sealed_tags`，与 attestor 和 SDK
-共用）。`/provision` 把 owner 当前的授权交给这次启动：owner 对
-`AgenticID.Operator.v1` 或 `.v2` 指令原始字节的 EIP-191 签名。链连上后 sealed
-校验它：指令针对本链、本 AgenticID 合约和本 seal，由指令里写的 owner 签名，且
-指定了 operator（`internal/opgrant`、`operatorgrant.go`）；校验不过的授权不生效，
-这次启动只由 owner 控制。授权在整次启动内不变，因为 attestor 上每次授权变更都会
-退役正在运行的启动。每个请求上，operator 的签名只在授权的签名者仍是链上实时
-owner、且授权未过期（`expires_at`）时有效；转移后容器对 operator 和对 owner 一样
-关闭。v1 授权（start、stop、recreate）在这里打不开任何路由；没有权限覆盖的 tag
-只属于 owner。sealed 的公开日志会记下 operator 的请求，每个 tag 每 5 分钟最多一条。
 
 **委托记录（delegation record）。** owner 路由也接受持有者签名的请求：
 `X-Delegation-Record`（记录 JSON 线格式的 base64）与 `X-Delegation-Signature`
 （owner 对该记录的 EIP-712 签名），持有者照 owner 的格式签同一个
-`X-Auth-Message`。每个请求（而非启动时一次性）用 `delegation.Check` 对照链上
-实时 owner、记录自身的规则（session 预设、有效期、覆盖的 agent）与撤销状态校验，
-且只对共享表 `sealed_tags` 列出的 tag 生效；表外的 tag 永不接受记录，资金与所有权
-只能由 owner 亲自签名。在记录之下通过 `/_seal/auth` 取得的 bearer 是为该持有者新铸
-的，绑定记录 id、随记录过期，并在每个框架路由上对照链上实时 owner 复查：转移后立即
-失效，撤销最迟在一次心跳（5 分钟）加一次抓取内生效，新铸 bearer 时会把表中过期与
-已撤销的条目清掉。状态心跳同时抓取 attestor 的
-`GET /delegations/revoked?owner=<owner>&since=<上次抓取>`（撤销的记录 id 与该 owner
-的 session 截止时间；`issued_at` 早于截止时间的 session 记录被拒），并保存在
-sealed 的状态目录里，重启不丢。attestor `GET /config` 里 `console_origins` 列出的
-浏览器源在 `/_seal/*`、`/hello` 与框架声明的路由上得到 CORS 应答——
-`Access-Control-Allow-Origin` 回该源、预检直接作答，方法覆盖
-`GET, POST, PUT, PATCH, DELETE, OPTIONS`，头覆盖控制台与 SDK 会发的全部
-（`Authorization`、`Content-Type`、`X-Auth-Message`、`X-Auth-Signature`、
-`X-Delegation-Record`、`X-Delegation-Signature`、`X-Client-Instance`、
-`X-Client-Address`、`x-agentic-client`）；永不
-`Allow-Credentials`、不经 cookie，空列表与未列出的源一样保持今天无 CORS 的行为。
+`X-Auth-Message`。记录是 `AgenticID.Delegation` v1，分为 `session`（owner 的浏览器，
+覆盖 owner 拥有的每个 agent，权限为固定的 session 预设）与 `operator`（代表 owner
+在列出的 agent 上行事的平台，权限只能来自 `delegations.operator_allowed`：
+`start`、`stop`、`status`、`session`、`logs`、`settings`、`merge`，永远没有
+`credentials`）。每个请求（而非启动时一次性）用 `delegation.Check` 对照链上
+实时 owner、记录自身的规则（类型、覆盖的 agent、权限、`issued_at`、有效期）与
+撤销状态校验，且只对共享表 `sealed_tags` 列出的 tag 生效；表外的 tag 永不接受
+记录，资金与所有权只能由 owner 亲自签名。规则来自共享表
+`docs/delegation-permissions.json`，顺序也是它的（`docs/delegations.zh.md`）：第一条
+不满足的规则给出拒绝名，其中有 `outside_operator_set`（operator 记录列出了
+`operator_allowed` 之外的权限）、`owner_not_live_owner` 与 `issued_before_owner`。
+sealed 在 `internal/delegation` 里保存这张表的各个列表，测试逐项对照文件钉住。
+
+`/provision` 应答 `owner_since`，即现任 owner 取得该 agent 的 unix 时间（从未转移
+过为 0）。sealed 在整次启动内保留它，每次记录校验都带上它：早于它签发的记录被拒
+（`issued_before_owner`），所以在 agent 最近一次易手之前签发的记录永远不再生效。
+字段缺失、为 null 或不是整数时取值为未知，而不是 0：此后每条记录都以
+`issued_before_owner` 拒绝，直到某次 provision 带来一个 unix 时间为止；sealed 对此
+只记一条日志。owner 自己的请求不受影响。在记录之下通过 `/_seal/auth` 铸出的 bearer
+同样带上它。记录之下的 `/_seal/auth` 对每个签名只受理一次：在签名有效期内重放返回
+409，与重放的持有人签名 POST 一样。一条记录至多保留 8 个 bearer，整张表至多 4096
+个（保留最新的）。该 bearer 绑定记录 id、随记录过期，并在每个框架路由上对照链上
+实时 owner 与撤销状态复查：转移后立即失效，撤销最迟在一次心跳（5 分钟）加一次抓取
+内生效，新铸 bearer 时会把表中过期与已撤销的条目清掉。在记录之下进行中的请求或
+流（包括 SSE 推送与 WebSocket 升级）在抓取判定该记录已撤销、session 截止时间覆盖
+它、或记录到期时被取消。owner 自己的 bearer 先行校验，从不等待这张表。公开的
+`/log` 对每条记录每小时只记一行，只写记录的类型与路由，不写持有人与记录 id，并只
+保留最近 5000 行。
+
+在记录之下推送的凭据集必须由 owner 的钱包签名（403
+`owner_signature_required`）；由 owner 自己签名推送的凭据集按本约定之前的顺序校验：
+由其他密钥签名或为其他 agent 制作的凭据集返回 400 `invalid_set`，过期的返回 409
+`stale_version`。
+
+**撤销（revocation）。** 启动时和之后的每次状态心跳抓取 attestor 的
+`GET /delegations/revoked?owner=<owner>&since=<下次起点>`（撤销的记录 id 与该
+owner 的 session 截止时间；`issued_at` 早于截止时间的 session 记录被拒），并保存在
+sealed 的状态目录里，重启不丢。应答里的 `as_of` 是 attestor 读取这些数据时的时钟；
+下次抓取从 `as_of` 减 60 秒开始，所以应答在路上时写入的撤销不会漏掉。没有
+`as_of`（较旧的 attestor）时，下次从本次请求开始的时间减 60 秒；这个值不会晚于
+请求开始的时间，也不会小于 0。同一时间至多运行一次抓取：已有抓取在运行时触发
+无效，心跳在一次抓取运行期间跳过自己的抓取，每次抓取 20 秒后放弃，所以不应答的
+attestor 既不会堆起抓取，也不会拖住心跳。抓取按 owner 路由所用的实时解析取得
+owner，解析失败时等下一次抓取再试。上一次成功抓取距今超过 10 分钟，或启动后还没有
+成功抓取过时，记录签名的请求与记录 bearer 返回 503
+`{"code":"revocations_stale"}`，而不是对照可能过期的撤销数据去校验。这样的请求
+同时立即发起一次抓取，每 30 秒至多一次（记录自身的签名验证通过后才计数），所以
+拒绝持续到这次抓取成功为止，而不是等到下一次心跳；成功抓取之后的下一个请求照常
+通过。owner 自己的签名和 bearer 不受影响。
+
+CORS 由沙箱的预览代理应答：它在 sealed 的 `:8080` 前面，对每个来源、每个预检
+都作答。sealed 只添加 `Access-Control-Expose-Headers: X-Agent-Proof`（代理不暴露
+这个头），不设置任何 `Access-Control-Allow-*` 头，不自行应答预检，也不转发上游的
+`Access-Control-Allow-Origin`，所以只有代理的那一份应答。attestor `GET /config`
+里的 `console_origins` 是 attestor 自己的允许清单，sealed 不读取该列表。
 
 带 proof 签名的只有三处:`/hello`、`/_seal/auth` 和 agent 注册的 `/api/*`
 服务——而且只在 `VERIFIED_FEEDBACK_ADDR` 可用且锚定(它的 `getIdentityRegistry()`

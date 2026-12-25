@@ -1,15 +1,3 @@
-// Package credentials loads the credential sets of the agent's holders
-// into sealed and serves them: entries go to the credential proxy
-// (internal/credproxy), the harness reaches them through two unix sockets,
-// and each holder manages its own through /_seal/credentials* on :8080.
-//
-// A holder is the live owner, or the operator the boot's grant names with
-// credentials. Each signs its own EIP-712 CredentialSet. It lists each
-// entry's definition hash; each definition carries the keccak of its value's
-// ciphertext; each ciphertext is sealed to this agent's agentSeal key and
-// names the holder, the seal and the chain inside. One signature therefore
-// covers every entry and value of a holder, and a value cannot be swapped,
-// moved to another agent or holder, or kept by a later owner.
 package credentials
 
 import (
@@ -28,7 +16,6 @@ import (
 
 	"seal-verify/internal/credproxy"
 	"seal-verify/internal/eip712"
-	"seal-verify/internal/opgrant"
 )
 
 // Domain constants of the owner's EIP-712 signatures.
@@ -162,17 +149,7 @@ type Definition struct {
 	MCP          *MCPSpec             `json:"mcp,omitempty"`
 	Inference    *InferenceSpec       `json:"inference,omitempty"`
 	Browser      *BrowserSpec         `json:"browser,omitempty"`
-
-	holder common.Address
 }
-
-func (d *Definition) Holder() common.Address { return d.holder }
-
-func sameEntry(cur, def *Definition) bool {
-	return cur != nil && def != nil && cur.holder == def.holder && cur.Binding() == def.Binding()
-}
-
-func holderKey(a common.Address) string { return strings.ToLower(a.Hex()) }
 
 // valuePlaintext is what a value's ciphertext holds.
 type valuePlaintext struct {
@@ -199,12 +176,7 @@ type Writeback struct {
 
 // WritebackMessage is what agentSeal signs (keccak256, no EIP-191 prefix).
 // The sign socket offers no raw-hash signing, so the harness cannot forge it.
-func WritebackMessage(sealID string, holder common.Address, name, binding, bootID string, ciphertext []byte) []byte {
-	return []byte(fmt.Sprintf("CredentialWriteback.v3:%s:%s:%s:%s:%s:%s",
-		strings.ToLower(sealID), holderKey(holder), name, binding, bootID, crypto.Keccak256Hash(ciphertext).Hex()))
-}
-
-func legacyWritebackMessage(sealID, name, binding, bootID string, ciphertext []byte) []byte {
+func WritebackMessage(sealID, name, binding, bootID string, ciphertext []byte) []byte {
 	return []byte(fmt.Sprintf("CredentialWriteback.v2:%s:%s:%s:%s:%s",
 		strings.ToLower(sealID), name, binding, bootID, crypto.Keccak256Hash(ciphertext).Hex()))
 }
@@ -225,6 +197,13 @@ func (d *Definition) Binding() string {
 	return "value:" + strings.ToLower(d.ValueHash)
 }
 
+func (d *Definition) grants() string {
+	given := *d
+	given.Description, given.AllowReveal = "", false
+	b, _ := json.Marshal(given)
+	return string(b)
+}
+
 // Document is a signed set with its definitions, values and writebacks, as
 // the owner posts it and the attestor hands it over at boot.
 type Document struct {
@@ -237,25 +216,11 @@ type Document struct {
 
 // Opened is a verified document.
 type Opened struct {
-	Set      CredentialSet
-	Mark     Mark // the set's place in order, with its digest
-	Defs     map[string]*Definition
-	Values   map[string][]byte
-	Skipped  map[string]string // name → why the entry was left out
-	Holder   common.Address
-	Operator bool
-}
-
-func (d Document) Signer(dom Domain) (common.Address, error) {
-	digest, err := d.Set.Digest(dom)
-	if err != nil {
-		return common.Address{}, err
-	}
-	signer, err := Recover(digest, d.Signature)
-	if err != nil {
-		return common.Address{}, fmt.Errorf("credential set signature: %w", err)
-	}
-	return signer, nil
+	Set     CredentialSet
+	Mark    Mark
+	Defs    map[string]*Definition
+	Values  map[string][]byte
+	Skipped map[string]string
 }
 
 // Check is what verifying a document needs from its environment.
@@ -271,8 +236,6 @@ type Check struct {
 	Min Mark
 	// OwnerEpoch, when non-zero, must equal the set's.
 	OwnerEpoch uint64
-	Grant      *opgrant.Grant
-	Now        time.Time
 }
 
 // Mark orders credential sets: by owner epoch, then by version.
@@ -302,9 +265,7 @@ func MarkOf(s CredentialSet) Mark { return Mark{Epoch: s.OwnerEpoch, Version: s.
 
 // Errors returned by Open.
 var (
-	ErrWrongSigner = errors.New("not signed by the agent's current owner, nor by its operator holding the permission")
-	ErrNotPusher   = errors.New("the credential set is not signed by who pushed it: each holder pushes only its own set")
-	ErrNotHolder   = errors.New("this entry is another holder's: only the holder of an entry decides on it")
+	ErrWrongSigner = errors.New("the credential set is not signed by the agent's current owner")
 	ErrWrongSeal   = errors.New("the credential set is for another agent")
 	ErrStale       = errors.New("the credential set is older than one this agent already loaded")
 	ErrForked      = fmt.Errorf("%w: another set of the same version was loaded", ErrStale)
@@ -332,22 +293,22 @@ func Open(doc Document, c Check) (*Opened, error) {
 	if err != nil {
 		return nil, fmt.Errorf("credential set signature: %w", err)
 	}
-	if err := c.holds(signer); err != nil {
-		return nil, err
+	if signer != c.Owner {
+		return nil, ErrWrongSigner
 	}
 	at := MarkOf(doc.Set)
 	at.Digest = digest.Hex()
 	if at.Same(c.Min) && c.Min.Digest != "" && !strings.EqualFold(at.Digest, c.Min.Digest) {
 		return nil, ErrForked
 	}
-	out := &Opened{Set: doc.Set, Mark: at, Holder: signer, Operator: signer != c.Owner, Defs: map[string]*Definition{}, Values: map[string][]byte{}, Skipped: map[string]string{}}
+	out := &Opened{Set: doc.Set, Mark: at, Defs: map[string]*Definition{}, Values: map[string][]byte{}, Skipped: map[string]string{}}
 	seen := map[string]bool{}
 	for _, e := range doc.Set.Entries {
 		if seen[e.Name] {
 			return nil, fmt.Errorf("credential %q listed twice", e.Name)
 		}
 		seen[e.Name] = true
-		def, value, why := openEntry(doc, e, signer, c)
+		def, value, why := openEntry(doc, e, c)
 		if why != "" {
 			out.Skipped[e.Name] = why
 			continue
@@ -358,27 +319,7 @@ func Open(doc Document, c Check) (*Opened, error) {
 	return out, nil
 }
 
-func (c Check) holds(signer common.Address) error {
-	if signer == c.Owner {
-		return nil
-	}
-	if c.AgentSeal != (common.Address{}) && signer == c.AgentSeal {
-		return ErrWrongSigner
-	}
-	now := c.Now
-	if now.IsZero() {
-		now = time.Now()
-	}
-	if err := c.Grant.Permits(signer, c.Owner, opgrant.CredentialSetPermission, now); err != nil {
-		if errors.Is(err, opgrant.ErrNotOperator) || errors.Is(err, opgrant.ErrNoGrant) {
-			return ErrWrongSigner
-		}
-		return fmt.Errorf("%w: %v", ErrWrongSigner, err)
-	}
-	return nil
-}
-
-func openEntry(doc Document, e SetEntry, holder common.Address, c Check) (*Definition, []byte, string) {
+func openEntry(doc Document, e SetEntry, c Check) (*Definition, []byte, string) {
 	raw, err := base64.StdEncoding.DecodeString(doc.Defs[e.Name])
 	if err != nil || len(raw) == 0 {
 		return nil, nil, "definition missing"
@@ -389,17 +330,6 @@ func openEntry(doc Document, e SetEntry, holder common.Address, c Check) (*Defin
 	var def Definition
 	if err := json.Unmarshal(raw, &def); err != nil || def.V != 1 || def.Name != e.Name {
 		return nil, nil, "definition is not valid"
-	}
-	def.holder = holder
-	if holder != c.Owner && def.Browser != nil {
-		return nil, nil, "a web login is the owner's: the agent has one browser"
-	}
-	if holder != c.Owner && def.TokenRequest != nil {
-		for _, t := range def.TokenRequest.Take {
-			if t.Name != "" {
-				return nil, nil, "a token request in an operator's set takes no custom names: its tokens are derived:<entry>.<field>"
-			}
-		}
 	}
 	if !credproxy.ValidName(def.Name) || strings.HasPrefix(def.Name, "derived:") || strings.HasPrefix(def.Name, "sealed:") {
 		return nil, nil, "name is not valid for an owner entry"
@@ -413,14 +343,14 @@ func openEntry(doc Document, e SetEntry, holder common.Address, c Check) (*Defin
 		if err := checkBrowserEntry(&def); err != nil {
 			return nil, nil, err.Error()
 		}
-		ct, err := chooseCiphertext(doc, &def, holder, c)
+		ct, err := chooseCiphertext(doc, &def, c)
 		if err != nil {
 			return nil, nil, err.Error()
 		}
 		if ct == nil { // not logged in yet
 			return &def, nil, ""
 		}
-		value, err := openValue(ct, def.Name, holder, c)
+		value, err := openValue(ct, def.Name, c)
 		if err != nil {
 			return nil, nil, err.Error()
 		}
@@ -433,11 +363,11 @@ func openEntry(doc Document, e SetEntry, holder common.Address, c Check) (*Defin
 	}
 	if def.Inference != nil {
 		// A model key: sealed's own for the framework, never the proxy's.
-		ct, err := chooseCiphertext(doc, &def, holder, c)
+		ct, err := chooseCiphertext(doc, &def, c)
 		if err != nil {
 			return nil, nil, err.Error()
 		}
-		value, err := openValue(ct, def.Name, holder, c)
+		value, err := openValue(ct, def.Name, c)
 		if err != nil {
 			return nil, nil, err.Error()
 		}
@@ -446,7 +376,7 @@ func openEntry(doc Document, e SetEntry, holder common.Address, c Check) (*Defin
 		}
 		return &def, value, ""
 	}
-	ct, err := chooseCiphertext(doc, &def, holder, c)
+	ct, err := chooseCiphertext(doc, &def, c)
 	if err != nil {
 		return nil, nil, err.Error()
 	}
@@ -458,7 +388,7 @@ func openEntry(doc Document, e SetEntry, holder common.Address, c Check) (*Defin
 		}
 		return &def, nil, ""
 	}
-	value, err := openValue(ct, def.Name, holder, c)
+	value, err := openValue(ct, def.Name, c)
 	if err != nil {
 		return nil, nil, err.Error()
 	}
@@ -476,13 +406,8 @@ func openEntry(doc Document, e SetEntry, holder common.Address, c Check) (*Defin
 		return nil, nil, err.Error()
 	}
 	if isWallet(&def) {
-		// The agent signing as its own owner could approve its own requests
-		// and push credential sets; signing as the operator, it could do
-		// whatever the operator's grant lists.
 		if addr, err := WalletAddress(value); err == nil && addr == c.Owner {
 			return nil, nil, "a wallet entry may not hold the owner's own key"
-		} else if err == nil && c.Grant != nil && addr == c.Grant.Operator {
-			return nil, nil, "a wallet entry may not hold the operator's own key"
 		}
 	}
 	return &def, value, ""
@@ -507,19 +432,14 @@ func WalletAddress(value []byte) (common.Address, error) {
 
 // chooseCiphertext prefers a valid writeback (a rotated or logged-in value
 // sealed stored for what this definition binds) over the owner's value.
-func chooseCiphertext(doc Document, def *Definition, holder common.Address, c Check) ([]byte, error) {
+func chooseCiphertext(doc Document, def *Definition, c Check) ([]byte, error) {
 	if wb, ok := doc.Writebacks[def.Name]; ok && def.Writeback && wb.Binding == def.Binding() {
 		ct, err := base64.StdEncoding.DecodeString(wb.Ciphertext)
 		if err == nil {
-			msgs := [][]byte{WritebackMessage(c.SealID, holder, def.Name, wb.Binding, wb.BootID, ct)}
-			if holder == c.Owner {
-				msgs = append(msgs, legacyWritebackMessage(c.SealID, def.Name, wb.Binding, wb.BootID, ct))
-			}
+			msg := WritebackMessage(c.SealID, def.Name, wb.Binding, wb.BootID, ct)
 			if sig, derr := hexSig(wb.Signature); derr == nil {
-				for _, msg := range msgs {
-					if pub, perr := crypto.SigToPub(crypto.Keccak256(msg), sig); perr == nil && crypto.PubkeyToAddress(*pub) == c.AgentSeal {
-						return ct, nil
-					}
+				if pub, perr := crypto.SigToPub(crypto.Keccak256(msg), sig); perr == nil && crypto.PubkeyToAddress(*pub) == c.AgentSeal {
+					return ct, nil
 				}
 			}
 		}
@@ -540,7 +460,7 @@ func chooseCiphertext(doc Document, def *Definition, holder common.Address, c Ch
 	return ct, nil
 }
 
-func openValue(ct []byte, name string, holder common.Address, c Check) ([]byte, error) {
+func openValue(ct []byte, name string, c Check) ([]byte, error) {
 	pt, err := eciesgo.Decrypt(eciesgo.NewPrivateKeyFromBytes(c.AgentSealPriv), ct)
 	if err != nil {
 		return nil, errors.New("value is not sealed to this agent")
@@ -552,8 +472,8 @@ func openValue(ct []byte, name string, holder common.Address, c Check) ([]byte, 
 	if !strings.EqualFold(p.SealID, c.SealID) || p.ChainID != c.Domain.ChainID || p.Name != name {
 		return nil, errors.New("value is bound to another agent or entry")
 	}
-	if !common.IsHexAddress(p.Owner) || common.HexToAddress(p.Owner) != holder {
-		return nil, errors.New("value was sealed for a different holder")
+	if !common.IsHexAddress(p.Owner) || common.HexToAddress(p.Owner) != c.Owner {
+		return nil, errors.New("value was sealed by a different owner")
 	}
 	return []byte(p.Value), nil
 }
@@ -603,7 +523,6 @@ func (d *Definition) Entry(value []byte) *credproxy.Entry {
 	}
 	e := &credproxy.Entry{
 		Name:      d.Name,
-		Group:     holderKey(d.holder),
 		Hosts:     append([]string(nil), d.Hosts...),
 		Positions: append([]credproxy.Position(nil), d.Positions...),
 		Use:       d.Use,

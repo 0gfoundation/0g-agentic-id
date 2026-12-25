@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"strings"
 	"testing"
 
 	eciesgo "github.com/ecies/go/v2"
@@ -57,15 +56,10 @@ func (f *fixture) sign(t *testing.T, digest common.Hash, key *ecdsa.PrivateKey) 
 // doc builds a signed document holding one entry per name → value.
 func (f *fixture) doc(t *testing.T, version uint64, values map[string]string) Document {
 	t.Helper()
-	return f.holderDoc(t, f.owner, version, values)
-}
-
-func (f *fixture) holderDoc(t *testing.T, key *ecdsa.PrivateKey, version uint64, values map[string]string) Document {
-	t.Helper()
 	d := Document{Defs: map[string]string{}, Values: map[string]string{}}
 	d.Set = CredentialSet{SealID: testSeal, OwnerEpoch: 7, Version: version}
 	for name, v := range values {
-		ct, err := SealValue(f.sealECIES.PublicKey, crypto.PubkeyToAddress(key.PublicKey), testSeal, f.domain.ChainID, name, []byte(v))
+		ct, err := SealValue(f.sealECIES.PublicKey, crypto.PubkeyToAddress(f.owner.PublicKey), testSeal, f.domain.ChainID, name, []byte(v))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -81,7 +75,7 @@ func (f *fixture) holderDoc(t *testing.T, key *ecdsa.PrivateKey, version uint64,
 	if err != nil {
 		t.Fatal(err)
 	}
-	d.Signature = f.sign(t, digest, key)
+	d.Signature = f.sign(t, digest, f.owner)
 	return d
 }
 
@@ -167,8 +161,7 @@ func TestWritebackPreferredWhenSignedBySeal(t *testing.T) {
 
 	ct, _ := SealValue(f.sealECIES.PublicKey, crypto.PubkeyToAddress(f.owner.PublicKey), testSeal, f.domain.ChainID, "rt", []byte("rotated_refresh_token"))
 	binding := def.Binding()
-	ownerAddr := crypto.PubkeyToAddress(f.owner.PublicKey)
-	msg := WritebackMessage(testSeal, ownerAddr, "rt", binding, "boot-1", ct)
+	msg := WritebackMessage(testSeal, "rt", binding, "boot-1", ct)
 	doc.Writebacks = map[string]Writeback{"rt": {Ciphertext: base64.StdEncoding.EncodeToString(ct), Binding: binding, BootID: "boot-1",
 		Signature: f.sign(t, crypto.Keccak256Hash(msg), f.seal)}}
 	o, err := Open(doc, f.check())
@@ -187,7 +180,7 @@ func TestWritebackPreferredWhenSignedBySeal(t *testing.T) {
 	}
 	// So is one made for another value of the entry: the owner replaced it.
 	other := "value:" + crypto.Keccak256Hash([]byte("another value")).Hex()
-	omsg := WritebackMessage(testSeal, ownerAddr, "rt", other, "boot-1", ct)
+	omsg := WritebackMessage(testSeal, "rt", other, "boot-1", ct)
 	doc.Writebacks["rt"] = Writeback{Ciphertext: good.Ciphertext, Binding: other, BootID: "boot-1", Signature: f.sign(t, crypto.Keccak256Hash(omsg), f.seal)}
 	o, _ = Open(doc, f.check())
 	if string(o.Values["rt"]) != "old_refresh_token" {
@@ -239,17 +232,8 @@ func TestDigestVectors(t *testing.T) {
 	}
 }
 
-func TestWritebackMessageV3Vector(t *testing.T) {
-	got := string(WritebackMessage("0x"+strings.Repeat("11", 32), common.HexToAddress("0x"+strings.Repeat("22", 20)), "gh",
-		"value:0x"+strings.Repeat("3", 64), "boot-1", []byte("ct")))
-	want := "CredentialWriteback.v3:0x1111111111111111111111111111111111111111111111111111111111111111:0x2222222222222222222222222222222222222222:gh:value:0x3333333333333333333333333333333333333333333333333333333333333333:boot-1:0xea3da6c374fc6ee4ae22a59b7da25425eab49381437d499a0fcfdcf643832546"
-	if got != want {
-		t.Fatalf("\ngot  %s\nwant %s", got, want)
-	}
-}
-
-func TestLegacyWritebackMessageMatchesAttestor(t *testing.T) {
-	got := string(legacyWritebackMessage(testSeal, "gcp", "value:0xab00000000000000000000000000000000000000000000000000000000000001", "0xboot", []byte("rotated")))
+func TestWritebackMessageMatchesAttestor(t *testing.T) {
+	got := string(WritebackMessage(testSeal, "gcp", "value:0xab00000000000000000000000000000000000000000000000000000000000001", "0xboot", []byte("rotated")))
 	want := "CredentialWriteback.v2:0x0fb3604de692a0a2ceae1d9e655d0dc28a8a81340534df4ba5c9a66a375f7c8f:gcp:value:0xab00000000000000000000000000000000000000000000000000000000000001:0xboot:0xeacb26800d47aea80d40d70980c9726defc50d7b4f14e3ad1d74ae435ef5948e"
 	if got != want {
 		t.Fatalf("\ngot  %s\nwant %s", got, want)

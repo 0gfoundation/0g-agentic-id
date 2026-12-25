@@ -15,9 +15,14 @@ package proxy
 // EIP-7702 authorization that would lend agentSeal's account to code.
 
 import (
+	"encoding/hex"
+	"strings"
+	"unicode"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/signer/core/apitypes"
 
 	"seal-verify/internal/evmsign"
 	"seal-verify/internal/framework"
@@ -32,6 +37,42 @@ var iDataWrites = map[[4]byte]string{
 func selector(signature string) (s [4]byte) {
 	copy(s[:], crypto.Keccak256([]byte(signature))[:4])
 	return s
+}
+
+var reservedMessagePrefixes = []string{
+	"0GSeal",
+	"0GDeployments",
+	"0GDelegation",
+	"AgenticID.",
+	"ProvisionBoot",
+	"AgentDNA.",
+}
+
+const reservedMessageReason = "this message form is reserved for request authentication"
+
+func reservedPersonalMessage(req evmsign.PersonalSignRequest) bool {
+	msg := []byte(req.Message)
+	if req.MessageHex != "" {
+		b, err := hex.DecodeString(strings.TrimPrefix(req.MessageHex, "0x"))
+		if err != nil {
+			return false
+		}
+		msg = b
+	}
+	for _, prefix := range reservedMessagePrefixes {
+		if strings.HasPrefix(string(msg), prefix) {
+			return true
+		}
+	}
+	trimmed := strings.TrimLeftFunc(string(msg), unicode.IsSpace)
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return true
+	}
+	return false
+}
+
+func reservedTypedData(td apitypes.TypedData) bool {
+	return strings.HasPrefix(td.Domain.Name, "AgenticID.") || td.Domain.Name == "AgentDNA Credentials"
 }
 
 // SetAgenticID names the AgenticID contract (the chain-configured address)

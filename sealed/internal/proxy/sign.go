@@ -200,6 +200,14 @@ func (s *Server) handleSignPersonalSign(w http.ResponseWriter, r *http.Request) 
 		writeSignError(w, http.StatusBadRequest, "decode body: "+err.Error())
 		return
 	}
+	if reservedPersonalMessage(req) {
+		refused := &evmsign.Refused{Reason: reservedMessageReason}
+		if s.appliesSigningRules() {
+			s.signLog.add(refusedPersonalRecord(req, refused.Reason))
+		}
+		writeSigned(w, nil, refused)
+		return
+	}
 	out, err := evmsign.PersonalSign(req, s.signKey)
 	if err == nil && s.appliesSigningRules() {
 		s.signLog.add(personalRecord(req, out))
@@ -218,6 +226,14 @@ func (s *Server) handleSignTypedData(w http.ResponseWriter, r *http.Request) {
 	var td apitypes.TypedData
 	if err := json.NewDecoder(r.Body).Decode(&td); err != nil {
 		writeSignError(w, http.StatusBadRequest, "decode body: "+err.Error())
+		return
+	}
+	if reservedTypedData(td) {
+		refused := &evmsign.Refused{Reason: reservedMessageReason}
+		if s.appliesSigningRules() {
+			s.signLog.add(refusedTypedRecord(td, refused.Reason))
+		}
+		writeSigned(w, nil, refused)
 		return
 	}
 	out, err := evmsign.TypedData(td, s.signKey)

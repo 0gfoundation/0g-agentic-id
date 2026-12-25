@@ -637,10 +637,23 @@ func TestRefusedLayeredClaimKeepsTheDeclaration(t *testing.T) {
 	}
 }
 
-func TestProvisionCarriesTheOperatorGrant(t *testing.T) {
+func TestProvisionReadsOwnerSince(t *testing.T) {
 	vector := loadCertificateVector(t)
-	grant := map[string]any{"version": 4, "signed_message_b64": "eyJkb21haW4iOiJ4In0=", "signature": "0x" + strings.Repeat("11", 65)}
-	for name, field := range map[string]any{"present": grant, "null": nil, "absent": "absent"} {
+	for name, c := range map[string]struct {
+		field any
+		want  int64
+		known bool
+	}{
+		"present":            {1765851400, 1765851400, true},
+		"zero":               {0, 0, true},
+		"absent":             {"absent", 0, false},
+		"null":               {nil, 0, false},
+		"negative":           {-5, 0, false},
+		"fraction":           {1.5, 0, false},
+		"a string":           {"1765851400", 0, false},
+		"beyond int64":       {1e19, 0, false},
+		"the json error tag": {"boom", 0, false},
+	} {
 		t.Run(name, func(t *testing.T) {
 			f := useFakeClock(t)
 			m, server := newMockAttestor(t, vector.containerKey(t), []answer{gen(1, true)}, []answer{{200, nil}})
@@ -648,24 +661,47 @@ func TestProvisionCarriesTheOperatorGrant(t *testing.T) {
 			for k, v := range m.payload {
 				body[k] = v
 			}
-			if field != "absent" {
-				body["operator_grant"] = field
+			if c.field != "absent" {
+				body["owner_since"] = c.field
 			}
 			m.posts = []answer{{200, body}}
 			result := FromAttestor(testBoot(t, server.URL, f.now))
 			if result.AgentSealPriv == nil {
 				t.Fatal("provision failed")
 			}
-			if name != "present" {
-				if result.OperatorGrant != nil {
-					t.Fatalf("grant %+v from an answer without one", result.OperatorGrant)
-				}
-				return
-			}
-			g := result.OperatorGrant
-			if g == nil || g.Version != 4 || g.SignedMessageB64 != grant["signed_message_b64"] || g.Signature != grant["signature"] {
-				t.Fatalf("grant = %+v", g)
+			if result.OwnerSince != c.want || result.OwnerSinceKnown != c.known {
+				t.Fatalf("owner_since %d known=%v from %v, want %d known=%v", result.OwnerSince, result.OwnerSinceKnown, c.field, c.want, c.known)
 			}
 		})
+	}
+}
+
+func TestUnknownOwnerSinceIsLoggedOnce(t *testing.T) {
+	vector := loadCertificateVector(t)
+	warned := func() int {
+		n := 0
+		for _, line := range logger.Lines() {
+			if strings.Contains(line, "owner_since is") && strings.Contains(line, "not a unix time") {
+				n++
+			}
+		}
+		return n
+	}
+	counts := []int{warned()}
+	for i := 0; i < 2; i++ {
+		f := useFakeClock(t)
+		m, server := newMockAttestor(t, vector.containerKey(t), []answer{gen(1, true)}, []answer{{200, nil}})
+		body := map[string]any{}
+		for k, v := range m.payload {
+			body[k] = v
+		}
+		m.posts = []answer{{200, body}}
+		if result := FromAttestor(testBoot(t, server.URL, f.now)); result.OwnerSinceKnown {
+			t.Fatalf("provision %d without owner_since reported it known", i)
+		}
+		counts = append(counts, warned())
+	}
+	if counts[2] < 1 || counts[1]-counts[0] > 1 || counts[2] > counts[1] {
+		t.Fatalf("warning lines about an unknown owner_since before, after one and after two provisions without it: %v; want one logged by this process at most once", counts)
 	}
 }

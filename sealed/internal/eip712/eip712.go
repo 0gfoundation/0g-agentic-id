@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -52,6 +53,11 @@ func DecodeSignature(value string) ([]byte, error) {
 		return nil, fmt.Errorf("signature recovery id %d not in {27,28,0,1}", signature[64])
 	}
 	return signature, nil
+}
+
+func HighS(signature []byte) bool {
+	s := new(big.Int).SetBytes(signature[32:64])
+	return s.Cmp(new(big.Int).Div(crypto.S256().Params().N, big.NewInt(2))) > 0
 }
 
 // Recover returns the address whose key signed digest. signature comes from
