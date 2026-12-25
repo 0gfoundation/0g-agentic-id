@@ -450,13 +450,13 @@ await ag.agent.start(rows[0].sealId, { payFrom: payFrom ?? 'deposit' });
 await ag.agent.stop(rows[0].sealId, sandboxId ?? rows[0].sandboxId!);
 ```
 
-A deploy on this way asks no acknowledgment at all (the broker places the sandbox) and a living grant naming `create`; a start
+A deploy on this way needs a living grant naming `create`, and no acknowledgment (the broker checks the providers); a start
 needs the grant that names `start`; a stop needs none. In the CLI `deploy`
 asks once who pays, `reset <id> [pay=0g-account|deposit]` moves an agent
 between the ways (only a reset moves it), and `account [allow <days>|revoke]`
 manages the permission. Only a wallet that pays from a deposit acknowledges
 an app — the sandbox provider's; nobody acknowledges the attestor or the KMS
-any more ([why](https://github.com/0gfoundation/0g-agentic-id/blob/feat/attestor-broker/sealed/TRUST_MODEL.md#L165-L200)).
+([what that means](https://github.com/0gfoundation/0g-agentic-id/blob/main/sealed/TRUST_MODEL.md#tapp-as-the-trust-ground)).
 
 ### The price and the highest one signed for
 
