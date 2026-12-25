@@ -267,6 +267,8 @@ type modelAttestor struct {
 	rows   []*modelRow
 	stuck  bool
 	pace   int
+
+	lastAsks int
 	said   int
 	lists  map[string][]uploader.File
 	told   map[string]int64
@@ -380,6 +382,9 @@ func (a *modelAttestor) take(raw []byte) (int, string, int) {
 	}
 	open := a.open()
 	if p.Ask {
+		if p.Last {
+			a.lastAsks++
+		}
 		wait := 0
 		if a.pace > 0 && !p.Last {
 			a.pace--
@@ -728,6 +733,7 @@ type modelWorld struct {
 	keys    map[string]dataplane.StorageKey
 	wallet  bool
 	clone   bool
+	patient bool
 	over    chan struct{}
 
 	box       int
@@ -763,8 +769,22 @@ func (w *modelWorld) fail(format string, args ...any) {
 	w.t.Errorf("world %d (wallet %v, clone %v): %s\n  %s", w.seed, w.wallet, w.clone, fmt.Sprintf(format, args...), strings.Join(w.log, "\n  "))
 }
 
-func newModelWorld(t *testing.T, seed int64) *modelWorld {
+func inAHurry(t *testing.T) {
+	t.Setenv(attestorhttp.DevEnv, "true")
+	oldDir, oldAgain, oldPause, oldBackoff := framework.StateDir, lastAgain, chain.ReadPause, dataplane.ReadBackoff
+	lastAgain, chain.ReadPause, dataplane.ReadBackoff = 2*time.Millisecond, time.Millisecond, time.Millisecond
+	t.Cleanup(func() {
+		framework.StateDir, lastAgain, chain.ReadPause, dataplane.ReadBackoff = oldDir, oldAgain, oldPause, oldBackoff
+		dataplane.UseV2(nil)
+	})
+}
+
+func anyModelWorld(t *testing.T, seed int64) *modelWorld {
 	rnd := rand.New(rand.NewSource(seed))
+	return newModelWorld(t, seed, rnd, rnd.Intn(4) == 0, rnd.Intn(3) == 0)
+}
+
+func newModelWorld(t *testing.T, seed int64, rnd *rand.Rand, wallet, clone bool) *modelWorld {
 	a, err := abi.JSON(strings.NewReader(chain.AgenticIDABI))
 	if err != nil {
 		t.Fatal(err)
@@ -774,7 +794,7 @@ func newModelWorld(t *testing.T, seed int64) *modelWorld {
 		keys: map[string]dataplane.StorageKey{}, over: make(chan struct{}), history: map[string][]string{}, confirmed: map[string]int{}}
 	w.last = time.Now()
 	w.ctx, w.end = context.WithCancel(context.Background())
-	w.wallet, w.clone = rnd.Intn(4) == 0, rnd.Intn(3) == 0
+	w.wallet, w.clone = wallet, clone
 	w.rel = &modelRelayer{w: w, domain: relayauth.Domain{ChainID: 16602, VerifyingContract: w.payouts}, accounts: map[common.Address]string{},
 		files: map[string]map[common.Hash][]byte{"mine": {}, "source": {}}, uploads: map[uint64]*modelUpload{}}
 	for _, name := range []string{"mine", "source"} {
@@ -962,7 +982,9 @@ func (w *modelWorld) boot(crash int, after bool) {
 		if p.saving, err = newSaves(cfg, disk, false, p.agent, res, w.seal, commits, record, func() bool { return false }); err != nil {
 			return
 		}
-		close(p.saving.hurry)
+		if !w.patient {
+			p.saving.once.Do(func() { close(p.saving.hurry) })
+		}
 		p.saving.watchFor(disk, p.agent, func(ctx context.Context, plaintexts map[string][]byte) {})
 	})
 	if !ended {
@@ -1438,20 +1460,14 @@ func (w *modelWorld) close() {
 }
 
 func TestSaveModel(t *testing.T) {
-	t.Setenv(attestorhttp.DevEnv, "true")
-	oldDir, oldAgain, oldPause, oldBackoff := framework.StateDir, lastAgain, chain.ReadPause, dataplane.ReadBackoff
-	lastAgain, chain.ReadPause, dataplane.ReadBackoff = 2*time.Millisecond, time.Millisecond, time.Millisecond
-	t.Cleanup(func() {
-		framework.StateDir, lastAgain, chain.ReadPause, dataplane.ReadBackoff = oldDir, oldAgain, oldPause, oldBackoff
-		dataplane.UseV2(nil)
-	})
+	inAHurry(t)
 	first, n := *modelFirst, int64(*modelWorlds)
 	if *modelSeed != 0 {
 		first, n = *modelSeed, 1
 	}
 	bad := 0
 	for seed := first; seed < first+n && bad < 5; seed++ {
-		w := newModelWorld(t, seed)
+		w := anyModelWorld(t, seed)
 		for i := 0; i < *modelSteps && !w.failed; i++ {
 			w.step()
 			if !w.failed {

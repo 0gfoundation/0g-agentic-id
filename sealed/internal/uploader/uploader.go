@@ -149,6 +149,7 @@ type Uploader struct {
 	onLanded        func(role, onChain string)
 	open            *handedIn
 	unsettled       atomic.Bool
+	heldBack        atomic.Bool
 
 	// roleLocks serializes Apply's per-role work in case any future code
 	// path invokes Apply outside the single watcher goroutine (today only

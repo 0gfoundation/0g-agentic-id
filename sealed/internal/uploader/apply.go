@@ -269,6 +269,7 @@ func (u *Uploader) prepare(ctx context.Context, plaintexts map[string][]byte, up
 // committed) is recorded too, so its new plaintext hash counts as in sync and
 // the next tick does not resolve it again.
 func (u *Uploader) nothingToSend(p *plan) {
+	u.heldBack.Store(false)
 	for _, w := range p.works {
 		for _, c := range w.copies {
 			if hash, err := hashOf(c.RootHash); err == nil {

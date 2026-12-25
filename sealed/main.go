@@ -1460,17 +1460,15 @@ func startAgent(
 		defer releaseWatcher()
 		startMerges(cfg, adapter, idata, res, agentSealPriv, upload, w, sealedProxy, restartHarness)
 	}()
-	go w.Run(watchCtx)
-	go saving.keep(watchCtx)
+	// A stop (shutdown.go) stops the agent before sealed exits. What the
+	// agent changed since its last commit stays on disk for the next boot
+	// (synced.go).
+	saving.run(watchCtx, mgr, &sealedStop)
 	if res.hybridDataKeys { // LEGACY(ecies-data-key)
 		go runRekey(watchCtx, upload, w, sealedProxy.OwnerLocked, func() {
 			commitSucceeded(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
 		})
 	}
-	// A stop (shutdown.go) stops the agent before sealed exits. What the
-	// agent changed since its last commit stays on disk for the next boot
-	// (synced.go).
-	sealedStop.add(func(ctx context.Context) { saving.stop(ctx, mgr) })
 
 	// Heartbeat: report.Status("running") on a slow ticker so the attestor
 	// can tell a healthy sandbox from one whose process is alive but stuck.

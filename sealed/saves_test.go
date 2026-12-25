@@ -5,14 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
+	"math/rand"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
+	"seal-verify/internal/config"
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/layers"
+	"seal-verify/internal/report"
 	"seal-verify/internal/state"
 	"seal-verify/internal/uploader"
 	"seal-verify/internal/watcher"
@@ -161,5 +168,173 @@ func TestHandInLast_TriesAgainAsLongAsItMayHelp(t *testing.T) {
 	handInLast(ctx, w, func(context.Context, map[string][]byte) error { tries++; return nil })
 	if tries != 0 {
 		t.Fatal("begins after the budget is spent")
+	}
+}
+
+type stopNoted struct {
+	graceful time.Duration
+	disk     func()
+}
+
+func (m *stopNoted) Stop(ctx context.Context) { m.StopWithin(ctx, 0) }
+
+func (m *stopNoted) StopWithin(_ context.Context, graceful time.Duration) {
+	m.graceful = graceful
+	if m.disk != nil {
+		m.disk()
+	}
+}
+
+func savedWorld(t *testing.T, wallet bool) *modelWorld {
+	t.Helper()
+	inAHurry(t)
+	w := newModelWorld(t, 7, rand.New(rand.NewSource(7)), wallet, false)
+	w.patient = true
+	w.boot(0, false)
+	if w.proc == nil {
+		t.Fatal("the world does not start")
+	}
+	t.Cleanup(w.close)
+	return w
+}
+
+func TestSaves_AStopHandsInWhatIsThere(t *testing.T) {
+	for _, c := range []struct {
+		name             string
+		wallet, sold, v1 bool
+		held             bool
+		last             bool
+	}{
+		{name: "through the attestor", last: true},
+		{name: "by the agent's own wallet", wallet: true},
+		{name: "sold", sold: true},
+		{name: "on v1 with nothing held back", v1: true},
+		{name: "on v1 with a change held back", v1: true, held: true, last: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := savedWorld(t, c.wallet)
+			s := w.proc.saving
+			s.sold = func() bool { return c.sold }
+			if c.held {
+				w.att.pace = 1
+				w.disk.write("APPEND_SYSTEM.md", "persona 1")
+				w.note("APPEND_SYSTEM.md", "persona 1")
+				if err := w.save(w.proc, false); err == nil || !s.upload.HeldBack() {
+					t.Fatalf("err = %v, held back %v", err, s.upload.HeldBack())
+				}
+			}
+			if c.v1 {
+				dataplane.UseV2(nil)
+			}
+			mgr := &stopNoted{disk: func() { w.disk.write("APPEND_SYSTEM.md", "written while it stops") }}
+			go s.watch.Run(w.ctx)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			s.stop(ctx, mgr)
+			asked := 0
+			for _, r := range w.att.rows {
+				if r.last {
+					asked++
+				}
+			}
+			tried := asked > 0 || w.att.lastAsks > 0
+			if tried != c.last || (mgr.graceful == stopBeforeSave) != (c.last || c.sold) {
+				t.Fatalf("a last save: %v, want %v; the framework had %s", tried, c.last, mgr.graceful)
+			}
+			if c.last && !c.v1 && !strings.Contains(w.onChain()["APPEND_SYSTEM.md"], "while it stops") {
+				t.Fatalf("on chain %q", w.onChain()["APPEND_SYSTEM.md"])
+			}
+			select {
+			case <-s.watch.Done():
+			default:
+				t.Fatal("the watcher still runs")
+			}
+			select {
+			case <-s.hurry:
+			default:
+				t.Fatal("a commit under way is waited for")
+			}
+		})
+	}
+}
+
+func TestSaves_RunWatchesKeepsAndStops(t *testing.T) {
+	first := checkFirst
+	checkFirst = 10 * time.Millisecond
+	t.Cleanup(func() { checkFirst = first })
+	for _, sold := range []bool{false, true} {
+		w := savedWorld(t, false)
+		s := w.proc.saving
+		commits := make(chan string, 8)
+		s.sold = func() bool { return sold }
+		s.watchFor(w.disk, w.proc.agent, func(ctx context.Context, plaintexts map[string][]byte) {
+			commits <- string(plaintexts["APPEND_SYSTEM.md"])
+		})
+		w.chain.mu.Lock()
+		w.chain.write(w.chain.tip().entries, w.chain.tip().keys)
+		w.chain.mu.Unlock()
+		w.rel.mu.Lock()
+		w.rel.files["mine"] = map[common.Hash][]byte{}
+		w.rel.mu.Unlock()
+		dataplane.ForgetOwn()
+		w.disk.write("APPEND_SYSTEM.md", "persona 1")
+		var stops stopHooks
+		s.run(w.ctx, &stopNoted{}, &stops)
+		select {
+		case got := <-commits:
+			if sold || got != "persona 1" {
+				t.Fatalf("sold %v: %q is committed", sold, got)
+			}
+		case <-time.After(2 * time.Second):
+			if !sold {
+				t.Fatal("what is behind is not committed")
+			}
+		}
+		if len(stops.hooks) != 1 {
+			t.Fatalf("%d hooks for a stop", len(stops.hooks))
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		stops.run(ctx)
+		cancel()
+		select {
+		case <-s.watch.Done():
+		default:
+			t.Fatal("the watcher was not running, or does not stop")
+		}
+	}
+}
+
+func TestSaves_WhoSendsIsWhatTheAttestorSaid(t *testing.T) {
+	for commits, through := range map[string]bool{"": false, "attestor": true, "something else": false} {
+		w := savedWorld(t, false)
+		cfg := &config.Bootstrap{AttestorURL: "http://127.0.0.1:1", StatusBinding: report.NewBinding("")}
+		res := &chainBootstrapResult{agentID: big.NewInt(1)}
+		s, err := newSaves(cfg, w.disk, false, state.New(), res, w.seal, commits, nil, func() bool { return true })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.upload.ThroughAttestor() != through {
+			t.Fatalf("commits %q: through the attestor %v", commits, s.upload.ThroughAttestor())
+		}
+	}
+}
+
+func TestUnanswered_AStartThatGotNoAnswerIsTriedAgain(t *testing.T) {
+	exit := exitSealedProcess
+	t.Cleanup(func() { exitSealedProcess = exit })
+	for _, c := range []struct {
+		cfg  config.Bootstrap
+		want []int
+	}{
+		{config.Bootstrap{SealedHash: strings.Repeat("aa", 32)}, []int{layers.TrialTransientExit}},
+		{config.Bootstrap{SealedHash: strings.Repeat("aa", 32), Trial: true}, []int{layers.TrialTransientExit}},
+		{config.Bootstrap{}, nil},
+	} {
+		var codes []int
+		exitSealedProcess = func(code int) { codes = append(codes, code) }
+		unanswered(&c.cfg)
+		if !slices.Equal(codes, c.want) {
+			t.Fatalf("trial %v, loader %v: exits %v, want %v", c.cfg.Trial, c.cfg.SealedHash != "", codes, c.want)
+		}
 	}
 }

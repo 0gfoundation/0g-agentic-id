@@ -74,13 +74,19 @@ func (s *saves) watchFor(idata framework.Framework, agent *state.Agent, commit f
 	return s.watch
 }
 
+func (s *saves) run(ctx context.Context, mgr stopManager, stops *stopHooks) {
+	go s.watch.Run(ctx)
+	go s.keep(ctx)
+	stops.add(func(ctx context.Context) { s.stop(ctx, mgr) })
+}
+
 func (s *saves) keep(ctx context.Context) {
 	keepChain(ctx, s.watch, s.upload.Behind, s.upload.Unsettled, s.commit)
 }
 
 func (s *saves) stop(ctx context.Context, mgr stopManager) {
 	s.once.Do(func() { close(s.hurry) })
-	last := s.upload.ThroughAttestor() && dataplane.ActiveV2() != nil
+	last := s.upload.ThroughAttestor() && (dataplane.ActiveV2() != nil || s.upload.HeldBack())
 	graceful := time.Duration(0)
 	if last {
 		graceful = stopBeforeSave

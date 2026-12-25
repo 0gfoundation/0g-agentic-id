@@ -77,6 +77,8 @@ func (u *Uploader) ThroughAttestor() bool { return u.committer != nil }
 
 func (u *Uploader) Unsettled() bool { return u.unsettled.Load() }
 
+func (u *Uploader) HeldBack() bool { return u.heldBack.Load() }
+
 func (u *Uploader) Doubts() int {
 	if u.home == nil {
 		return 0
@@ -97,6 +99,7 @@ func (u *Uploader) mayHandIn(ctx context.Context, last bool) error {
 		u.room = s.Room
 	}
 	if err == nil && s.Wait > 0 {
+		u.heldBack.Store(true)
 		err = &Later{After: s.Wait, Why: "commit_pace"}
 	}
 	if err != nil {
@@ -183,6 +186,7 @@ func (u *Uploader) settle(ctx context.Context) error {
 
 func (u *Uploader) landed(h *handedIn) {
 	u.setOpen(nil)
+	u.heldBack.Store(false)
 	u.untold = false
 	for _, f := range slices.Concat(h.commit.Files, h.commit.Loose) {
 		if hash, err := hashOf(f.Hash); err == nil {

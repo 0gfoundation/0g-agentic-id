@@ -9,6 +9,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-client/transfer"
 	"github.com/0gfoundation/0g-storage-v2-sdk/0g-storage-common/relayauth"
@@ -335,5 +336,88 @@ func TestPointer_JSON(t *testing.T) {
 		if got, err := json.Marshal(p); err != nil || string(got) != want {
 			t.Fatalf("Marshal = %s, %v; want %s", got, err, want)
 		}
+	}
+}
+
+func TestRefusal_SaysWhoseAccountAndForgetsTheOwn(t *testing.T) {
+	r, v := v2World(t, "former")
+	mine, former := r.put("mine", []byte("one")), r.put("former", []byte("two"))
+	for _, h := range []common.Hash{mine, former} {
+		if _, err := Download(context.Background(), h.Hex(), Location{V2: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	doubts := Doubts()
+	from := V2{Relayer: v.Relayer, ChainID: v.ChainID, Payouts: v.Payouts, Read: v.Read}
+	r.hotStatus, r.hotRefuse = 402, &relaywire.Error{Code: "PermissionDenied", Reason: "ACCOUNT", AccountReason: "no_funds", Message: "no"}
+	_, err := Download(context.Background(), former.Hex(), Location{V2: true, From: &from, Brief: true})
+	var refused *Refused
+	if !errors.As(err, &refused) || !refused.Source || refused.Error() != "storage refused: no_funds (the source's account)" || Doubts() != doubts {
+		t.Fatalf("the source's: %v, %d doubts", err, Doubts()-doubts)
+	}
+	if held, err := v.Holds(context.Background(), mine); err != nil || !held {
+		t.Fatalf("a refusal of the source's account says something about the own: %v, %v", held, err)
+	}
+	refused = nil
+	if _, err = v.Look(context.Background(), mine); !errors.As(err, &refused) || refused.Source || refused.Error() != "storage refused: no_funds" || Doubts() != doubts+1 {
+		t.Fatalf("the own: %v, %d doubts", err, Doubts()-doubts)
+	}
+	r.hotRefuse = nil
+	r.mu.Lock()
+	delete(r.files, mine)
+	r.mu.Unlock()
+	if held, err := v.Holds(context.Background(), mine); err != nil || held {
+		t.Fatalf("what was held before the refusal still counts: %v, %v", held, err)
+	}
+	if a, ok := AccountOf(former); !ok || a != "former" {
+		t.Fatal("where the source's files are is forgotten")
+	}
+}
+
+func TestLook_AsksThoughItIsKnown(t *testing.T) {
+	r, v := v2World(t)
+	h, err := UploadV2(context.Background(), blob(t, 300), v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asks := len(r.tickets)
+	if held, err := v.Look(context.Background(), h); err != nil || !held || len(r.tickets) != asks+1 {
+		t.Fatalf("%v, %v after %d asks", held, err, len(r.tickets)-asks)
+	}
+	r.mu.Lock()
+	delete(r.files, common.Hash(h))
+	r.mu.Unlock()
+	if held, err := v.Look(context.Background(), h); err != nil || held {
+		t.Fatalf("%v, %v", held, err)
+	}
+}
+
+func TestDownload_AMergesReadsSayNothingAboutWhereTheAgentsFilesAre(t *testing.T) {
+	r, v := v2World(t, "source")
+	h := r.put("source", []byte("in both"))
+	from := V2{Relayer: v.Relayer, ChainID: v.ChainID, Payouts: v.Payouts, Read: v.Read}
+	if _, err := Download(context.Background(), h.Hex(), Location{V2: true, From: &from}); err != nil {
+		t.Fatal(err)
+	}
+	if a, ok := AccountOf(h); ok {
+		t.Fatalf("remembered as in %s", a)
+	}
+}
+
+func TestDownload_BriefGivesUpSoon(t *testing.T) {
+	r, _ := v2World(t)
+	unit := ReadBackoff
+	ReadBackoff = time.Millisecond
+	t.Cleanup(func() { ReadBackoff = unit })
+	_, err := Download(context.Background(), common.Hash{1}.Hex(), Location{V2: true, Brief: true})
+	if !NotThere(err) || len(r.tickets) != briefAttempts {
+		t.Fatalf("%v after %d tries", err, len(r.tickets))
+	}
+	r.tickets = nil
+	if _, err = Download(context.Background(), common.Hash{1}.Hex(), Location{V2: true}); !NotThere(err) || len(r.tickets) != downloadAttempts {
+		t.Fatalf("%v after %d tries", err, len(r.tickets))
+	}
+	if NotThere(errors.New("connection reset")) {
+		t.Fatal("a broken connection counts as an answer")
 	}
 }

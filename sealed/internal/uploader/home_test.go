@@ -132,24 +132,31 @@ func (h *houses) Forget() {
 func (h *houses) Doubts() int { return h.doubts }
 
 type taken struct {
-	chain    *mockChain
-	commits  []Commit
-	fail     error
-	room     Room
-	asked    int
-	standing Standing
-	askFail  error
+	chain     *mockChain
+	commits   []Commit
+	fail      error
+	next      []error
+	room      Room
+	asked     int
+	askedLast bool
+	standing  Standing
+	askFail   error
 }
 
-func (c *taken) Ask(context.Context, *big.Int, bool) (Standing, error) {
+func (c *taken) Ask(_ context.Context, _ *big.Int, last bool) (Standing, error) {
 	c.asked++
+	c.askedLast = last
 	return c.standing, c.askFail
 }
 
 func (c *taken) Commit(ctx context.Context, commit Commit) (Room, error) {
 	c.commits = append(c.commits, commit)
-	if c.fail != nil {
-		return c.room, c.fail
+	fail := c.fail
+	if len(c.next) > 0 {
+		fail, c.next = c.next[0], c.next[1:]
+	}
+	if fail != nil {
+		return c.room, fail
 	}
 	updates := c.chain.updateCount
 	_, err := c.chain.Update(ctx, commit.AgentID, commit.Entries, commit.SealedKeys, nil)
