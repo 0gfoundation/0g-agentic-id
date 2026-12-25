@@ -57,7 +57,7 @@ pub use events::WsEvent;
 pub use words::without_addresses;
 pub use traits::{
     ChainClient, CryptoModule, DeploymentRepo, EventBus, EventSubscription, IdempotencyStore,
-    JobQueue, Lane, SandboxClient, SentUpdate, StaleRunner, StorageClient,
+    JobQueue, Lane, Nonces, SandboxClient, SentUpdate, StaleRunner, StorageClient, Update,
 };
 pub use types::*;
 

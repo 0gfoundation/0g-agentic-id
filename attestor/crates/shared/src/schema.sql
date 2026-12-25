@@ -317,6 +317,11 @@ CREATE TABLE IF NOT EXISTS operator_teardowns (
 -- report confirms the version only when its applied digest equals this one.
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS served_settings_version BIGINT;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS served_settings_digest BYTEA;
+-- The boot a stop or a reset has just ended: its container may still hand in
+-- one last save (crates/shared/src/commits.rs).
+ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_hash BYTEA;
+ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
+ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_ticket BYTEA;
 
 CREATE TABLE IF NOT EXISTS inference_provider_registry (
     chain_id BIGINT NOT NULL,
@@ -560,12 +565,19 @@ CREATE TABLE IF NOT EXISTS agent_commits (
     payload_hash BYTEA NOT NULL,
     payload      TEXT,
     version      BYTEA NOT NULL,
+    owner        BYTEA NOT NULL,
+    ticket       BYTEA,
     tx_hash      BYTEA,
+    block        BIGINT,
     reason       TEXT,
     worker       TEXT,
-    kept_at      TIMESTAMPTZ,
+    tries        INT NOT NULL DEFAULT 0,
+    saves        INT NOT NULL DEFAULT 0,
     paid_until   TIMESTAMPTZ,
     created_at   TIMESTAMPTZ NOT NULL,
+    tried_at     TIMESTAMPTZ,
+    again_at     TIMESTAMPTZ,
+    kept_at      TIMESTAMPTZ,
     sent_at      TIMESTAMPTZ,
     settled_at   TIMESTAMPTZ,
     PRIMARY KEY (seal_id, number)
@@ -574,6 +586,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS agent_commits_one_open ON agent_commits (seal_
 CREATE INDEX IF NOT EXISTS agent_commits_open ON agent_commits (created_at) WHERE state IN ('queued', 'sending');
 CREATE INDEX IF NOT EXISTS agent_commits_version ON agent_commits (seal_id, version);
 CREATE INDEX IF NOT EXISTS agent_commits_undone ON agent_commits (settled_at) WHERE state IN ('stale', 'failed');
+CREATE INDEX IF NOT EXISTS agent_commits_sent ON agent_commits (sent_at) INCLUDE (saves) WHERE sent_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS agent_files (
     seal_id BYTEA NOT NULL REFERENCES deployments(seal_id) ON DELETE CASCADE,

@@ -156,7 +156,10 @@ async fn main() -> anyhow::Result<()> {
         )
     })?;
 
-    let saved = attestor_shared::commits::PostgresCommitStore::new(pool.clone());
+    let saved = attestor_shared::commits::PostgresCommitStore::with_saves_a_day(
+        pool.clone(),
+        attestor_shared::commits::saves_a_day(std::env::var("ATTESTOR_SAVES_A_DAY").ok().as_deref())?,
+    );
     let stores = attestor_shared::placements::Stores::over(pool.clone());
     let placements = stores.placements.clone();
     let placement_queries: std::sync::Arc<dyn attestor_shared::placements::PlacementsQuery> =
@@ -291,7 +294,7 @@ async fn main() -> anyhow::Result<()> {
             kms.clone(),
             &pool,
             Arc::new(attestor_shared::commits::FilesOnChain {
-                commits: saved,
+                commits: saved.clone(),
                 chain: ctx.chain.clone(),
                 deployments: ctx.deployments.clone(),
             }),
@@ -380,6 +383,8 @@ async fn main() -> anyhow::Result<()> {
 
                 // (c) Provision deadline.
                 let now = chrono::Utc::now();
+                provision_deadline::wait_for_open_saves(deployments.as_ref(), saved.as_ref(), now)
+                    .await;
                 provision_deadline::reconcile_provision_timeouts(
                     deployments.as_ref(),
                     reaper_ctx.runtime_creates.as_ref(),

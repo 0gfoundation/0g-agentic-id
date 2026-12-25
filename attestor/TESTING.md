@@ -178,9 +178,10 @@ OWNER_PRIV=0x<funded> ATTESTOR_URL=$API node scripts/transfer-live.cjs
 
 # auto-update (evolution): tops up the agentSeal of a fresh agent and
 # asserts sealed commits its first-boot state on chain (deterministic, no
-# LLM).
-# The hash flip proves the WRITE path (only agentSeal can author an
-# Update, and the probe's sole input is gas); close the loop by
+# LLM). On AgenticID 1.5.0 the attestor sends the update and pays its gas; on
+# storage v1 agentSeal still pays the upload.
+# The hash flip proves the WRITE path (only the agent's container can hand in
+# an update, and the probe's sole input is gas); close the loop by
 # resetting AFTER the probe — the new container restores from the
 # evolved chain state, and its bootstrap log decrypting every entry
 # proves the committed blob is valid and restorable (READ path).

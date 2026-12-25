@@ -48,6 +48,22 @@ pub struct SentUpdate {
     pub gas: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Update {
+    pub agent_id: AgentId,
+    pub entries: Vec<IntelligentData>,
+    pub sealed_keys: Vec<Bytes>,
+    pub base: alloy::primitives::B256,
+    pub owner: Address,
+    pub not_before: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nonces {
+    pub mined: u64,
+    pub given: u64,
+}
+
 #[async_trait]
 pub trait ChainClient: Send + Sync {
     async fn register_with_seal(&self, params: MintParams) -> anyhow::Result<TxHash>;
@@ -164,6 +180,14 @@ pub trait ChainClient: Send + Sync {
     async fn intelligent_datas_of(&self, agent_id: AgentId)
         -> anyhow::Result<Vec<IntelligentData>>;
 
+    async fn entries_since(
+        &self,
+        agent_id: AgentId,
+        _not_before: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, u64)> {
+        Ok((self.intelligent_datas_of(agent_id).await?, 0))
+    }
+
     /// ERC-7857 `sealedKeysOf(agentId)` view — the per-iData sealed data
     /// keys (ECIES to the agent's agentSeal), in the same order as
     /// `intelligentDatasOf`. This is the AUTHORITATIVE current state (the
@@ -266,16 +290,23 @@ pub trait ChainClient: Send + Sync {
         Ok(false)
     }
 
-    async fn update_i_data(
-        &self,
-        _agent_id: AgentId,
-        _entries: Vec<IntelligentData>,
-        _sealed_keys: Vec<Bytes>,
-    ) -> anyhow::Result<SentUpdate> {
+    async fn update_i_data(&self, _update: Update) -> anyhow::Result<SentUpdate> {
         anyhow::bail!("update_i_data: not supported by this chain client")
     }
 
     async fn updates_left(&self) -> anyhow::Result<Option<u64>> {
+        Ok(None)
+    }
+
+    async fn nonces(&self) -> anyhow::Result<Nonces> {
+        Ok(Nonces { mined: 0, given: 0 })
+    }
+
+    async fn replace_hanging(&self, _mined: u64) -> anyhow::Result<u64> {
+        Ok(0)
+    }
+
+    async fn tip_below_the_nodes(&self) -> anyhow::Result<Option<(u128, u128)>> {
         Ok(None)
     }
 }

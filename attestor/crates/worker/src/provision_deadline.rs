@@ -1,3 +1,4 @@
+use attestor_shared::commits::CommitStore;
 use attestor_shared::runtime_creates::RuntimeCreateRepo;
 use attestor_shared::traits::ExpiredProvision;
 use attestor_shared::{DeploymentRepo, EventBus, SandboxClient, StageStatus, WsEvent};
@@ -9,6 +10,32 @@ use crate::sweep::SLOW_START_GIVEUP_SECS;
 pub const EXTEND_BY_SECS: i64 = 5 * 60;
 const NO_SANDBOX: &str = "no sandbox was created for it";
 const NEVER_REPORTED: &str = "the agent never reported that it runs";
+
+/// A start that waits for the agent's last save is not late: the container
+/// gets its keys only when the save is on chain (`/provision`).
+pub async fn wait_for_open_saves(
+    deployments: &dyn DeploymentRepo,
+    commits: &dyn CommitStore,
+    now: DateTime<Utc>,
+) {
+    let expired = match deployments.expired_provision_candidates(now).await {
+        Ok(expired) => expired,
+        Err(e) => {
+            tracing::warn!(error = %e, "provision deadline query failed");
+            return;
+        }
+    };
+    for e in expired.iter().filter(|e| e.sandbox_id.as_deref().is_some_and(|s| !s.is_empty())) {
+        match commits.is_open(e.seal_id).await {
+            Ok(true) => {
+                tracing::warn!(?e.seal_id, "provision deadline: the start waits for the agent's last save, deadline moved 5 minutes ahead");
+                extend(deployments, e, now).await;
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(?e.seal_id, %error, "provision deadline: whether a save is open could not be read"),
+        }
+    }
+}
 
 pub async fn reconcile_provision_timeouts(
     deployments: &dyn DeploymentRepo,
@@ -369,6 +396,35 @@ mod tests {
                 .unwrap()
                 .clone()
         }
+    }
+
+    #[tokio::test]
+    async fn a_start_that_waits_for_the_last_save_is_not_late() {
+        use attestor_shared::commits::{AgentCommit, InMemoryCommitStore, Outcome};
+        let now = Utc::now();
+        let save = AgentCommit::parse(
+            &serde_json::json!({
+                "v": 1, "seal_id": B256::from(SEAL), "agent_id": "1", "base": B256::ZERO,
+                "entries": [{"description": "{}", "hash": B256::ZERO}], "sealed_keys": ["0xaa"], "files": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let commits = InMemoryCommitStore::new();
+        let w = World::new(None, None);
+        w.set_state(Some("started"), None);
+        commits.submit(&save, [1; 32], alloy::primitives::Address::ZERO, now).await.unwrap();
+        wait_for_open_saves(&w.repo, commits.as_ref(), now).await;
+        w.run(now).await;
+        assert!(matches!(w.stage(), StageStatus::Submitted { .. }), "{:?}", w.stage());
+        assert_eq!(w.row().provision_deadline, Some(now + Duration::seconds(EXTEND_BY_SECS)));
+
+        let open = commits.claim("w", now).await.unwrap().unwrap();
+        commits.settle(B256::from(SEAL), 1, &open.claim, &Outcome::Stale, now).await.unwrap();
+        let later = now + Duration::seconds(EXTEND_BY_SECS + 1);
+        wait_for_open_saves(&w.repo, commits.as_ref(), later).await;
+        w.run(later).await;
+        assert!(matches!(w.stage(), StageStatus::Failed { .. }), "{:?}", w.stage());
     }
 
     #[tokio::test]

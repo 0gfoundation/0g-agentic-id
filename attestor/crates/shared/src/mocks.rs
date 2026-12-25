@@ -8,7 +8,7 @@
 use crate::events::WsEvent;
 use crate::sandbox::CanonicalSignedMessage;
 use crate::traits::{
-    ChainClient, DeploymentRepo, EventBus, IdempotencyStore, JobQueue, SandboxClient, SentUpdate, StorageClient, IdentitySettled,
+    ChainClient, DeploymentRepo, EventBus, IdempotencyStore, JobQueue, SandboxClient, SentUpdate, StorageClient, IdentitySettled, Update,
 };
 use crate::types::*;
 use alloy::primitives::{keccak256, Address, Bytes, TxHash, B256, U256};
@@ -331,6 +331,10 @@ pub struct MockUpdates {
     pub next: Mutex<Vec<UpdateFate>>,
     pub fates: Mutex<HashMap<TxHash, UpdateFate>>,
     pub reads: Mutex<Vec<anyhow::Result<Vec<IntelligentData>>>>,
+    pub asked: Mutex<Vec<(B256, Address, u64)>>,
+    pub head: AtomicU64,
+    pub nonces: Mutex<Vec<crate::traits::Nonces>>,
+    pub replaced: Mutex<Vec<u64>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -932,12 +936,28 @@ impl ChainClient for MockChain {
         Ok(self.updates.allowed.load(Ordering::SeqCst))
     }
 
-    async fn update_i_data(
+    async fn entries_since(
         &self,
         agent_id: AgentId,
-        entries: Vec<IntelligentData>,
-        sealed_keys: Vec<Bytes>,
-    ) -> anyhow::Result<SentUpdate> {
+        not_before: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, u64)> {
+        let head = self.updates.head.load(Ordering::SeqCst);
+        anyhow::ensure!(head >= not_before, "the chain node is behind");
+        Ok((self.intelligent_datas_of(agent_id).await?, head))
+    }
+
+    async fn nonces(&self) -> anyhow::Result<crate::traits::Nonces> {
+        let mut next = self.updates.nonces.lock().unwrap();
+        anyhow::ensure!(!next.is_empty(), "the chain does not answer");
+        Ok(if next.len() > 1 { next.remove(0) } else { next[0] })
+    }
+
+    async fn replace_hanging(&self, mined: u64) -> anyhow::Result<u64> {
+        self.updates.replaced.lock().unwrap().push(mined);
+        Ok(1)
+    }
+
+    async fn update_i_data(&self, update: Update) -> anyhow::Result<SentUpdate> {
         let error = {
             let mut errors = self.updates.errors.lock().unwrap();
             (!errors.is_empty()).then(|| errors.remove(0))
@@ -945,6 +965,21 @@ impl ChainClient for MockChain {
         if let Some(error) = error {
             return Err(error);
         }
+        self.updates
+            .asked
+            .lock()
+            .unwrap()
+            .push((update.base, update.owner, update.not_before));
+        if crate::commits::version_of(&self.idata.lock().unwrap()) != update.base {
+            return Err(crate::chain::UpdateRefused::Moved.into());
+        }
+        let Update {
+            agent_id,
+            entries,
+            sealed_keys,
+            ..
+        } = update;
+        let head = self.updates.head.fetch_add(1, Ordering::SeqCst) + 1;
         let fate = {
             let mut next = self.updates.next.lock().unwrap();
             if next.is_empty() {
@@ -965,7 +1000,7 @@ impl ChainClient for MockChain {
                 tx_hash,
                 ReceiptSummary {
                     tx_hash,
-                    block_number: 0,
+                    block_number: head,
                     success: fate == UpdateFate::Mined,
                     agent_id: None,
                 },

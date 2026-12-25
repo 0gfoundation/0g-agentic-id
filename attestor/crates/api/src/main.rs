@@ -157,7 +157,10 @@ async fn main() -> anyhow::Result<()> {
         stores.notes.clone(),
     );
     let sandbox: Arc<dyn SandboxClient> = ways.clone();
-    let commits = attestor_shared::commits::PostgresCommitStore::new(pool.clone());
+    let commits = attestor_shared::commits::PostgresCommitStore::with_saves_a_day(
+        pool.clone(),
+        attestor_shared::commits::saves_a_day(std::env::var("ATTESTOR_SAVES_A_DAY").ok().as_deref())?,
+    );
     let storage = attestor_shared::storage_accounts::from_config(
         &cfg,
         kms.clone(),

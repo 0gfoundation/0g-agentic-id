@@ -16,7 +16,7 @@
 
 use crate::auth::operator::OperatorCheckpoint;
 use crate::traits::{
-    ChainClient, OperatorContinuity, OperatorContinuityRejection, SentUpdate,
+    ChainClient, Nonces, OperatorContinuity, OperatorContinuityRejection, SentUpdate, Update,
     MAX_OPERATOR_CHECKPOINT_SPAN, OPERATOR_TRANSFER_LOG_CHUNK,
 };
 use crate::types::*;
@@ -1174,22 +1174,49 @@ where
         Ok(answer)
     }
 
-    async fn update_i_data(
+    async fn entries_since(
         &self,
         agent_id: AgentId,
-        entries: Vec<IntelligentData>,
-        sealed_keys: Vec<Bytes>,
-    ) -> anyhow::Result<SentUpdate> {
+        not_before: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, u64)> {
+        let head = self.provider.get_block_number().await?;
+        anyhow::ensure!(
+            head >= not_before,
+            "the chain node is behind: at block {head}, and the agent's last save is in block {not_before}"
+        );
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        let raw = c
+            .intelligentDatasOf(agent_id)
+            .block(head.into())
+            .call()
+            .await?
+            ._0;
+        Ok((
+            raw.into_iter()
+                .map(|d| IntelligentData {
+                    description: d.dataDescription,
+                    data_hash: d.dataHash,
+                })
+                .collect(),
+            head,
+        ))
+    }
+
+    async fn update_i_data(&self, update: Update) -> anyhow::Result<SentUpdate> {
+        let Update {
+            agent_id, base, owner, not_before, ..
+        } = update;
         let call_data = AgenticID::updateCall {
             tokenId: agent_id,
-            newDatas: entries
+            newDatas: update
+                .entries
                 .into_iter()
                 .map(|d| AgenticID::IntelligentData {
                     dataDescription: d.description,
                     dataHash: d.data_hash,
                 })
                 .collect(),
-            sealedKeys: sealed_keys,
+            sealedKeys: update.sealed_keys,
         }
         .abi_encode();
         let mut tx = TransactionRequest::default()
@@ -1216,10 +1243,21 @@ where
             crate::nonce_submit::SUBMIT_TIMEOUT,
             || async {
                 let _guard = self.submit_lock.lock().await;
-                self.provider.send_transaction(tx).await.map_err(decode_err)
+                let (live, _) = self.entries_since(agent_id, not_before).await?;
+                if crate::commits::version_of(&live) != base {
+                    return Ok(Err(UpdateRefused::Moved));
+                }
+                if self.owner_of(agent_id).await? != owner {
+                    return Ok(Err(UpdateRefused::Sold));
+                }
+                self.provider
+                    .send_transaction(tx)
+                    .await
+                    .map(Ok)
+                    .map_err(decode_err)
             },
         )
-        .await?;
+        .await??;
         let tx_hash = *pending.tx_hash();
         tracing::info!(?tx_hash, %agent_id, gas, "alloy: update submitted");
         Ok(SentUpdate {
@@ -1236,6 +1274,83 @@ where
         }
         Ok(Some((balance / price).try_into().unwrap_or(u64::MAX)))
     }
+
+    async fn nonces(&self) -> anyhow::Result<Nonces> {
+        Ok(Nonces {
+            mined: self.provider.get_transaction_count(self.sender).await?,
+            given: self
+                .provider
+                .get_transaction_count(self.sender)
+                .pending()
+                .await?,
+        })
+    }
+
+    async fn replace_hanging(&self, mined: u64) -> anyhow::Result<u64> {
+        crate::nonce_submit::with_nonce_lock(
+            &self.submit_pool,
+            self.sender.as_slice(),
+            "replace hanging transactions",
+            crate::nonce_submit::SUBMIT_TIMEOUT,
+            || async {
+                let _guard = self.submit_lock.lock().await;
+                let now = self.nonces().await?;
+                if now.mined != mined {
+                    return Ok(0);
+                }
+                let suggested = self.provider.get_max_priority_fee_per_gas().await?;
+                let mut tip = suggested.max(self.priority_fee_wei);
+                let mut most = self.max_fee_wei.max(tip);
+                let mut replaced = 0;
+                for nonce in now.mined..now.given.min(now.mined + REPLACED_AT_ONCE) {
+                    let mut tries = 0;
+                    loop {
+                        (tip, most) = (dearer(tip), dearer(most));
+                        let tx = TransactionRequest::default()
+                            .with_from(self.sender)
+                            .with_to(self.sender)
+                            .with_nonce(nonce)
+                            .with_gas_limit(21_000)
+                            .with_max_priority_fee_per_gas(tip)
+                            .with_max_fee_per_gas(most);
+                        tries += 1;
+                        match self.provider.send_transaction(tx).await {
+                            Ok(sent) => {
+                                tracing::warn!(nonce, tip, tx_hash = ?sent.tx_hash(), "a transaction of the attestor's wallet hung; an empty one takes its place");
+                                replaced += 1;
+                                break;
+                            }
+                            Err(e) if says_mined_already(&e.to_string()) => break,
+                            Err(e) if says_underpriced(&e.to_string()) && tries < DEAREST_AFTER => {}
+                            Err(e) => return Err(decode_err(e)),
+                        }
+                    }
+                }
+                Ok(replaced)
+            },
+        )
+        .await
+    }
+
+    async fn tip_below_the_nodes(&self) -> anyhow::Result<Option<(u128, u128)>> {
+        let suggested = self.provider.get_max_priority_fee_per_gas().await?;
+        Ok((self.priority_fee_wei < suggested).then_some((self.priority_fee_wei, suggested)))
+    }
+}
+
+const REPLACED_AT_ONCE: u64 = 32;
+const DEAREST_AFTER: u32 = 12;
+
+fn dearer(price: u128) -> u128 {
+    price + price / 4 + 1
+}
+
+fn says_underpriced(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("underpriced")
+}
+
+fn says_mined_already(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("nonce too low")
 }
 
 const MOST_UPDATE_GAS: u128 = 12_000_000;
@@ -1246,6 +1361,10 @@ pub enum UpdateRefused {
     Reverts(String),
     #[error("the update takes {0} gas, more than one save may")]
     TooMuchGas(u128),
+    #[error("the chain moved on since the save was made")]
+    Moved,
+    #[error("the agent has another owner than when the save was made")]
+    Sold,
 }
 
 pub fn agentic_id_lets_attestors_update(version: &str) -> bool {
@@ -1265,6 +1384,28 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attestors_update_from_1_5_on() {
+        for yes in ["1.5.0", "1.10.0", "2.0.0", " 1.5.1 "] {
+            assert!(agentic_id_lets_attestors_update(yes), "{yes}");
+        }
+        for no in ["1.4.0", "1.4.9", "0.9.0", "", "1", "v1.5.0", "one.five"] {
+            assert!(!agentic_id_lets_attestors_update(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_replacement_is_a_tenth_dearer_at_least() {
+        for price in [0u128, 1, 7, 9, 1_000_000_000, 4_000_000_000_000] {
+            assert!(dearer(price) > price && dearer(price) * 10 >= price * 11, "{price}");
+        }
+        assert!(says_underpriced("server returned: replacement transaction underpriced"));
+        assert!(says_underpriced("transaction underpriced"));
+        assert!(!says_underpriced("insufficient funds"));
+        assert!(says_mined_already("Nonce too low: next nonce 8, tx nonce 7"));
+        assert!(!says_mined_already("nonce too high"));
+    }
 
     #[test]
     fn clone_gate_owner_path_starts_at_1_2_0() {

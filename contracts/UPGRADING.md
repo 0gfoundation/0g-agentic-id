@@ -183,10 +183,9 @@ AgenticID's views (`script/TrustMigration.sol` documents what is copied and
 checked). `FROM_BLOCK` stays 0 or AgenticID's deployment block, never later —
 the script refuses a range that does not hold AgenticID's deployment. It reads
 the events with `eth_getLogs`, the whole range in one call unless `LOG_CHUNK`
-sets the blocks per call: testnet's RPC takes the whole range, mainnet's
-(`https://evmrpc.0g.ai`) refuses a call whose `toBlock - fromBlock` exceeds
-100000 (`query exceeds max block range 100000`, measured 2026-11-24), so every
-mainnet run sets `LOG_CHUNK=100000` or lower (QUIRKS.md). Per
+sets the blocks per call: the public RPCs of both networks refuse a call whose
+`toBlock - fromBlock` exceeds 100000 (`query exceeds max block range 100000`,
+measured 2026-12-25), so every run sets `LOG_CHUNK=100000` or lower (QUIRKS.md). Per
 environment — dev, then test, then mainnet:
 
 0. Choose `IMAGES`, the image hashes the registry keeps: every image a
@@ -289,12 +288,23 @@ upgrade (§2): no registry change, no migration, nothing to hand over.
    then `/provision` says nothing about commits and every agent goes on sending
    `update` from its own wallet. An agent learns of the change at its next boot.
 4. After the execution: `VERSION()` is 1.5.0, and the attestor's wallet holds what
-   the agents' commits cost from now on (its log warns below 100 commits).
+   the agents' commits cost from now on (its log warns below 100 commits). Set
+   `ATTESTOR_SAVES_A_DAY` to what the wallet can pay in a day: a commit is about
+   0.55 0G on the testnet and 0.0011 0G on mainnet.
 
-Rollback: the beacon back to the 1.4.0 implementation. The attestor then answers
-`409 commits_off`, and an agent that was told the attestor sends its commits can
-save again only after its next boot, so roll back only with a restart of the
-agents in mind.
+**No way back once an agent's data is on 0G Storage v2.** From then on only the
+attestor can say which files a version consists of, so only its commits keep the
+data paid for, and such an agent does not start (`503 commits_off`) where the
+attestor may not commit. The same holds while the attestor is off the registry's
+list of trusted attestors. Before the first agent moves: the beacon back to the
+1.4.0 implementation. The attestor then answers `409 commits_off`, and an agent
+that was told the attestor sends its commits can save again only after its next
+boot, so roll back only with a restart of the agents in mind.
+
+An older attestor on the same database: containers that were told the attestor
+sends their commits get a 404 for each and can save again only after their next
+boot; commits that are still open stay in the table, and a newer attestor carries
+them out when it returns.
 
 ### TrustRegistry 1.1.0 and the owner move
 

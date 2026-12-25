@@ -34,7 +34,7 @@ pub fn verify_commit_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commits::{is_on_v2, version_of, AgentCommit};
+    use crate::commits::{is_on_v2, version_of, AgentCommit, Handed, Question};
     use crate::crypto::RealCrypto;
     use crate::types::IntelligentData;
     use alloy::primitives::B256;
@@ -101,14 +101,15 @@ mod tests {
             .map(|(e, key)| serde_json::json!({"description": e.description, "hash": e.data_hash, "sealed_key": key}))
             .collect();
         assert_eq!(serde_json::json!(entries), v["entries"]);
-        let mut files: Vec<_> = v["files"].as_array().unwrap().clone();
-        files.sort_by_key(|f| f["hash"].as_str().unwrap().to_string());
-        let named: Vec<_> = commit
-            .files
-            .iter()
-            .map(|f| serde_json::json!({"account": f.account, "hash": f.hash, "size": f.size}))
-            .collect();
-        assert_eq!(named, files);
+        for (name, told) in [("files", &commit.files), ("loose", &commit.loose)] {
+            let mut files: Vec<_> = v[name].as_array().unwrap().clone();
+            files.sort_by_key(|f| f["hash"].as_str().unwrap().to_string());
+            let told: Vec<_> = told
+                .iter()
+                .map(|f| serde_json::json!({"account": f.account, "hash": f.hash, "size": f.size}))
+                .collect();
+            assert_eq!(told, files);
+        }
         let before: Vec<_> = v["base_entries"]
             .as_array()
             .unwrap()
@@ -121,21 +122,34 @@ mod tests {
         assert_eq!(version_of(&before), commit.base);
         assert!(!is_on_v2(&before[0].description) && is_on_v2(&before[1].description));
 
-        assert_eq!(
-            canonical_message(commit.seal_id, &text("status_binding"), &text("payload")),
-            text("message")
-        );
         let signer: PrivateKeySigner = text("agent_seal_private_key").parse().unwrap();
         assert_eq!(signer.address(), text("agent_seal").parse::<Address>().unwrap());
-        verify_commit_signature(
-            commit.seal_id,
-            &text("status_binding"),
-            &text("payload"),
-            &text("signature").parse().unwrap(),
-            signer.address(),
-            &RealCrypto::new_for_test([0u8; 32]),
-        )
-        .unwrap();
+        let question = Handed::parse(v["question"]["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            question,
+            Handed::Question(Question {
+                seal_id: commit.seal_id,
+                agent_id: commit.agent_id,
+                last: true
+            })
+        );
+        for signed in [&v, &v["question"]] {
+            let text = |name: &str| signed[name].as_str().unwrap();
+            let token = v["status_binding"].as_str().unwrap();
+            assert_eq!(
+                canonical_message(commit.seal_id, token, text("payload")),
+                text("message")
+            );
+            verify_commit_signature(
+                commit.seal_id,
+                token,
+                text("payload"),
+                &text("signature").parse().unwrap(),
+                signer.address(),
+                &RealCrypto::new_for_test([0u8; 32]),
+            )
+            .unwrap();
+        }
         assert!(crate::auth::status::is_status_token(&text("status_binding")));
     }
 }

@@ -117,6 +117,13 @@ pub(crate) async fn deployment_tx(pool: &PgPool) -> anyhow::Result<Transaction<'
 
 // ── DeploymentRepo ───────────────────────────────────────────────────────
 
+/// Ends the present boot. Its container may still hand in one last save for a
+/// short time (`commits.rs`), until the next boot is bound.
+const CLOSE_THE_BOOT: &str = "UPDATE container_status_bindings SET enabled=FALSE,closed_hash=COALESCE(binding_hash,closed_hash),closed_at=CASE WHEN binding_hash IS NULL THEN closed_at ELSE now() END,closed_ticket=CASE WHEN binding_hash IS NULL THEN closed_ticket ELSE ticket_hash END,binding_hash=NULL,generation=generation+1 WHERE seal_id=$1";
+
+/// Ends the present boot for good: its container may write nothing more.
+const END_THE_BOOT: &str = "UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,closed_hash=NULL,generation=generation+1 WHERE seal_id=$1";
+
 pub struct PostgresDeploymentRepo {
     pool: PgPool,
 }
@@ -212,7 +219,7 @@ impl PostgresDeploymentRepo {
             .bind(seal.as_slice()).bind(serde_json::to_value(stage)?).bind(phase.serde_tag())
             .bind(deadline).bind(deadline_reason).bind(stopped).bind(keeps_deadline).execute(&mut *tx).await?;
         if stopped {
-            sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,generation=generation+1 WHERE seal_id=$1")
+            sqlx::query(CLOSE_THE_BOOT)
                 .bind(seal.as_slice()).execute(&mut *tx).await?;
         }
         tx.commit().await?;
@@ -329,10 +336,10 @@ impl PostgresDeploymentRepo {
         let generation: Option<i64> = if let Some(ticket) = ticket {
             sqlx::query(&format!("UPDATE deployments SET {CLEAR_CONTAINER_RECORD},last_provision_error=NULL,last_provision_error_at=NULL,last_provision_refusal=NULL,updated_at=now() WHERE seal_id=$1"))
                 .bind(seal.as_slice()).execute(&mut *tx).await?;
-            Some(sqlx::query_scalar("INSERT INTO container_status_bindings(seal_id,binding_hash,generation,ticket_hash,ticket_issued_at,enabled,authorized_owner,authorized_operator,operator_version) VALUES($1,NULL,1,$2,EXTRACT(EPOCH FROM now())::BIGINT,TRUE,$3,$4,$5) ON CONFLICT(seal_id) DO UPDATE SET generation=container_status_bindings.generation+1,ticket_hash=EXCLUDED.ticket_hash,ticket_issued_at=EXCLUDED.ticket_issued_at,enabled=TRUE,binding_hash=NULL,boot_started_at=0,boot_id=NULL,authorized_owner=EXCLUDED.authorized_owner,authorized_operator=EXCLUDED.authorized_operator,operator_version=EXCLUDED.operator_version,authorized_sandbox_id=NULL,authorized_container_pubkey=NULL RETURNING generation")
+            Some(sqlx::query_scalar("INSERT INTO container_status_bindings(seal_id,binding_hash,generation,ticket_hash,ticket_issued_at,enabled,authorized_owner,authorized_operator,operator_version) VALUES($1,NULL,1,$2,EXTRACT(EPOCH FROM now())::BIGINT,TRUE,$3,$4,$5) ON CONFLICT(seal_id) DO UPDATE SET generation=container_status_bindings.generation+1,ticket_hash=EXCLUDED.ticket_hash,ticket_issued_at=EXCLUDED.ticket_issued_at,enabled=TRUE,closed_hash=CASE WHEN container_status_bindings.authorized_owner IS NOT DISTINCT FROM EXCLUDED.authorized_owner THEN COALESCE(container_status_bindings.binding_hash,container_status_bindings.closed_hash) END,closed_at=CASE WHEN container_status_bindings.binding_hash IS NULL THEN container_status_bindings.closed_at ELSE now() END,closed_ticket=CASE WHEN container_status_bindings.binding_hash IS NULL THEN container_status_bindings.closed_ticket ELSE container_status_bindings.ticket_hash END,binding_hash=NULL,boot_started_at=0,boot_id=NULL,authorized_owner=EXCLUDED.authorized_owner,authorized_operator=EXCLUDED.authorized_operator,operator_version=EXCLUDED.operator_version,authorized_sandbox_id=NULL,authorized_container_pubkey=NULL RETURNING generation")
                 .bind(seal.as_slice()).bind(ticket.as_slice()).bind(owner.as_slice()).bind(actor).bind(version).fetch_one(&mut *tx).await?)
         } else {
-            let generation = sqlx::query_scalar("UPDATE container_status_bindings SET generation=generation+1,enabled=TRUE,binding_hash=NULL,boot_started_at=0,boot_id=NULL,authorized_owner=$2,authorized_operator=$3,operator_version=$4 WHERE seal_id=$1 AND ticket_hash IS NOT NULL RETURNING generation")
+            let generation = sqlx::query_scalar("UPDATE container_status_bindings SET generation=generation+1,enabled=TRUE,closed_hash=COALESCE(binding_hash,closed_hash),closed_at=CASE WHEN binding_hash IS NULL THEN closed_at ELSE now() END,closed_ticket=CASE WHEN binding_hash IS NULL THEN closed_ticket ELSE ticket_hash END,binding_hash=NULL,boot_started_at=0,boot_id=NULL,authorized_owner=$2,authorized_operator=$3,operator_version=$4 WHERE seal_id=$1 AND ticket_hash IS NOT NULL RETURNING generation")
                 .bind(seal.as_slice()).bind(owner.as_slice()).bind(actor).bind(version).fetch_optional(&mut *tx).await?;
             if generation.is_some() {
                 sqlx::query("UPDATE deployments SET container_status=NULL WHERE seal_id=$1")
@@ -460,7 +467,7 @@ async fn retire_runtime(
     let phase = derive_phase(&storage, &mint, &StageStatus::NotStarted);
     sqlx::query(&format!("UPDATE deployments SET sandbox_id=NULL,{CLEAR_CONTAINER_RECORD},provisioned_at=NULL,provision_deadline=NULL,provision_timeout_reason=NULL,start_seen_at=NULL,last_heartbeat=NULL,container_stage=$2,phase=$3,updated_at=now() WHERE seal_id=$1"))
         .bind(seal).bind(serde_json::to_value(StageStatus::NotStarted)?).bind(phase.serde_tag()).execute(&mut **tx).await?;
-    sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,generation=generation+1,authorized_sandbox_id=NULL,authorized_container_pubkey=NULL WHERE seal_id=$1")
+    sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,closed_hash=NULL,generation=generation+1,authorized_sandbox_id=NULL,authorized_container_pubkey=NULL WHERE seal_id=$1")
         .bind(seal).execute(&mut **tx).await?;
     Ok(())
 }
@@ -1237,7 +1244,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         let phase = derive_phase(&storage, &mint, &stage);
         sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,provision_deadline=NULL,provision_timeout_reason=NULL,start_seen_at=NULL,last_provision_refusal=NULL,container_status=NULL,updated_at=now() WHERE seal_id=$1")
             .bind(seal_id.as_slice()).bind(serde_json::to_value(stage)?).bind(phase.serde_tag()).execute(&mut *tx).await?;
-        sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,generation=generation+1 WHERE seal_id=$1")
+        sqlx::query(CLOSE_THE_BOOT)
             .bind(seal_id.as_slice()).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(true)
@@ -1259,7 +1266,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
             let mint: StageStatus = serde_json::from_value(row.try_get("mint_stage")?)?;
             let phase = derive_phase(&storage, &mint, &stage);
             sqlx::query("UPDATE deployments SET container_stage=$2,phase=$3,provision_deadline=NULL,provision_timeout_reason=NULL,start_seen_at=NULL,last_provision_refusal=NULL,container_status=NULL,updated_at=now() WHERE seal_id=$1").bind(seal_id.as_slice()).bind(serde_json::to_value(stage)?).bind(phase.serde_tag()).execute(&mut *tx).await?;
-            sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,generation=generation+1 WHERE seal_id=$1").bind(seal_id.as_slice()).execute(&mut *tx).await?;
+            sqlx::query(CLOSE_THE_BOOT).bind(seal_id.as_slice()).execute(&mut *tx).await?;
             tx.commit().await?;
             Ok(())
         } else {
@@ -1308,7 +1315,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
             .execute(&mut *tx)
             .await?;
         if revoke {
-            sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,generation=generation+1 WHERE seal_id=$1").bind(seal_id.as_slice()).execute(&mut *tx).await?;
+            sqlx::query(CLOSE_THE_BOOT).bind(seal_id.as_slice()).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(true)
@@ -1344,7 +1351,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         .execute(&mut *tx)
         .await?;
 
-        sqlx::query("UPDATE container_status_bindings SET enabled=FALSE,binding_hash=NULL,generation=generation+1 WHERE seal_id=$1").bind(seal_id.as_slice()).execute(&mut *tx).await?;
+        sqlx::query(END_THE_BOOT).bind(seal_id.as_slice()).execute(&mut *tx).await?;
 
         // Recompute phase from all stages (container now NotStarted → Ready
         // when storage + mint are Confirmed).
@@ -2078,7 +2085,7 @@ impl DeploymentRepo for PostgresDeploymentRepo {
         .bind(seal_id.as_slice())
         .fetch_one(&mut *tx)
         .await?;
-        let n=sqlx::query("UPDATE container_status_bindings SET binding_hash=$2,boot_id=$3,boot_started_at=$4,served_settings_version=$8,served_settings_digest=$9 WHERE seal_id=$1 AND enabled=TRUE AND generation=$5 AND ticket_hash=$6 AND boot_started_at<$4 AND authorized_sandbox_id=$7")
+        let n=sqlx::query("UPDATE container_status_bindings SET binding_hash=$2,closed_hash=NULL,boot_id=$3,boot_started_at=$4,served_settings_version=$8,served_settings_digest=$9 WHERE seal_id=$1 AND enabled=TRUE AND generation=$5 AND ticket_hash=$6 AND boot_started_at<$4 AND authorized_sandbox_id=$7")
             .bind(seal_id.as_slice()).bind(token_hash.as_slice()).bind(claim.boot_id.as_slice()).bind(claim.started_at).bind(claim.generation).bind(claim.ticket_hash.as_slice()).bind(sandbox.as_deref())
             .bind(served.map(|s| s.version)).bind(served.map(|s| s.digest.to_vec()))
             .execute(&mut *tx).await?.rows_affected();

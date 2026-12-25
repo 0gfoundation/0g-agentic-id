@@ -24,12 +24,20 @@ type vector struct {
 	Base        []vectorEntry   `json:"base_entries"`
 	Entries     []vectorEntry   `json:"entries"`
 	Files       []uploader.File `json:"files"`
+	Loose       []uploader.File `json:"loose"`
 	Last        bool            `json:"last"`
 	BaseVersion string          `json:"base_version"`
 	Version     string          `json:"version"`
 	Payload     string          `json:"payload"`
 	Message     string          `json:"message"`
 	Signature   string          `json:"signature"`
+	Question    signedText      `json:"question"`
+}
+
+type signedText struct {
+	Payload   string `json:"payload"`
+	Message   string `json:"message"`
+	Signature string `json:"signature"`
 }
 
 type vectorEntry struct {
@@ -65,7 +73,7 @@ func TestTheSharedVector(t *testing.T) {
 	if !ok {
 		t.Fatal(v.AgentID)
 	}
-	c := uploader.Commit{AgentID: id, Base: entries(v.Base), Entries: entries(v.Entries), Files: v.Files, Last: v.Last}
+	c := uploader.Commit{AgentID: id, Base: entries(v.Base), Entries: entries(v.Entries), Files: v.Files, Loose: v.Loose, Last: v.Last}
 	for _, e := range v.Entries {
 		c.SealedKeys = append(c.SealedKeys, bytesOf(e.SealedKey))
 	}
@@ -74,22 +82,28 @@ func TestTheSharedVector(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &Attestor{SealID: v.SealID, Priv: bytesOf(v.PrivateKey), Token: func() string { return v.Token }}
-	body, err := a.body(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var sent map[string]string
-	if err := json.Unmarshal(body, &sent); err != nil {
-		t.Fatal(err)
+	sent := func(body []byte, err error) signedText {
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sent map[string]string
+		if err := json.Unmarshal(body, &sent); err != nil {
+			t.Fatal(err)
+		}
+		if sent["status_binding"] != v.Token || len(sent) != 3 {
+			t.Fatalf("sent %v", sent)
+		}
+		return signedText{sent["payload"], Message(v.SealID, v.Token, []byte(sent["payload"])), sent["agent_seal_signature"]}
 	}
 	got := v
 	got.AgentSeal = strings.ToLower(crypto.PubkeyToAddress(key.PublicKey).Hex())
 	got.BaseVersion, got.Version = Digest(c.Base), Digest(c.Entries)
-	got.Payload, got.Signature = sent["payload"], sent["agent_seal_signature"]
-	got.Message = Message(v.SealID, v.Token, []byte(sent["payload"]))
+	commit := sent(a.body(c))
+	got.Payload, got.Message, got.Signature = commit.Payload, commit.Message, commit.Signature
+	got.Question = sent(a.signed(question{V: 1, SealID: a.seal(), AgentID: v.AgentID, Ask: true, Last: true}))
 	want, _ := json.MarshalIndent(v, "", "  ")
 	have, _ := json.MarshalIndent(got, "", "  ")
-	if string(want) != string(have) || sent["status_binding"] != v.Token {
+	if string(want) != string(have) {
 		t.Fatalf("the vector says\n%s\nsealed makes\n%s", want, have)
 	}
 }
