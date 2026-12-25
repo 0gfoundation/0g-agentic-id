@@ -1,6 +1,6 @@
 use super::rows::{
     GuestRow, MemoryStorageStore, PostgresStorageStore, RowWrite, Seen, SeenState, StorageRow,
-    StorageStore, Turn,
+    StorageStore,
 };
 use crate::types::SealId;
 use alloy::primitives::Address;
@@ -47,7 +47,14 @@ async fn the_store_protects_its_writers(
     );
     assert!(
         store
-            .write(a, &first.id, &RowWrite::Wanted { card: "card-1".into(), owner: owner(0x61) })
+            .write(
+                a,
+                &first.id,
+                &RowWrite::Wanted {
+                    card: "card-1".into(),
+                    owner: owner(0x61)
+                }
+            )
             .await
             .unwrap(),
         "the writer of the turn writes"
@@ -73,12 +80,10 @@ async fn the_store_protects_its_writers(
             .unwrap(),
         "a late write of the first writer does nothing"
     );
-    assert!(
-        store
-            .write(a, &second.id, &RowWrite::NothingWanted)
-            .await
-            .unwrap()
-    );
+    assert!(store
+        .write(a, &second.id, &RowWrite::NothingWanted)
+        .await
+        .unwrap());
     let_the_turn_go();
     store.end_turn(a, &second.id).await.unwrap();
 
@@ -87,23 +92,17 @@ async fn the_store_protects_its_writers(
         .await
         .unwrap()
         .expect("a turn that ran out is taken by somebody else");
-    assert!(
-        store
-            .write(
-                a,
-                &third.id,
-                &RowWrite::Account("00000000-0000-7000-8000-000000000001".into())
-            )
-            .await
-            .unwrap()
-    );
+    assert!(store
+        .write(
+            a,
+            &third.id,
+            &RowWrite::Account("00000000-0000-7000-8000-000000000001".into())
+        )
+        .await
+        .unwrap());
     assert!(
         !store
-            .write(
-                a,
-                &third.id,
-                &RowWrite::Account("another-one".into())
-            )
+            .write(a, &third.id, &RowWrite::Account("another-one".into()))
             .await
             .unwrap(),
         "the account is set only while it is null"
@@ -116,16 +115,14 @@ async fn the_store_protects_its_writers(
         .await
         .unwrap()
         .expect("another agent has its own turn");
-    assert!(
-        store
-            .write(
-                b,
-                &b_turn.id,
-                &RowWrite::Account("00000000-0000-7000-8000-000000000002".into())
-            )
-            .await
-            .unwrap()
-    );
+    assert!(store
+        .write(
+            b,
+            &b_turn.id,
+            &RowWrite::Account("00000000-0000-7000-8000-000000000002".into())
+        )
+        .await
+        .unwrap());
     store.end_turn(b, &b_turn.id).await.unwrap();
 
     let seen = Seen {
@@ -154,15 +151,15 @@ async fn the_store_protects_its_writers(
     let who = store.agents_of_accounts(&accounts).await.unwrap();
     assert_eq!(
         who,
-        [
-            (accounts[0].clone(), a),
-            (accounts[1].clone(), b)
-        ]
-        .into_iter()
-        .collect(),
+        [(accounts[0].clone(), a), (accounts[1].clone(), b)]
+            .into_iter()
+            .collect(),
         "both stores name the agents of their accounts alike"
     );
-    let many = store.get_many(&[a, b, SealId::repeat_byte(0x53)]).await.unwrap();
+    let many = store
+        .get_many(&[a, b, SealId::repeat_byte(0x53)])
+        .await
+        .unwrap();
     assert_eq!(many.len(), 2);
 
     assert_eq!(
@@ -185,21 +182,42 @@ async fn the_store_protects_its_writers(
     let (one, two) = tokio::join!(store.put_guest(&guest), store.put_guest(&guest));
     one.unwrap();
     two.unwrap();
-    assert_eq!(store.guest(&guest.account_id, guest.guest).await.unwrap().as_ref(), Some(&guest));
+    assert_eq!(
+        store
+            .guest(&guest.account_id, guest.guest)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&guest)
+    );
 
     let later = GuestRow {
         expires_at: 199,
         ..guest.clone()
     };
     store.put_guest(&later).await.unwrap();
-    assert_eq!(store.guest(&guest.account_id, guest.guest).await.unwrap().as_ref(), Some(&later));
+    assert_eq!(
+        store
+            .guest(&guest.account_id, guest.guest)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&later)
+    );
 
     let richer = GuestRow {
         month_micros: 12_000,
         ..later.clone()
     };
     store.put_guest(&richer).await.unwrap();
-    assert_eq!(store.guest(&guest.account_id, guest.guest).await.unwrap().as_ref(), Some(&richer));
+    assert_eq!(
+        store
+            .guest(&guest.account_id, guest.guest)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&richer)
+    );
 
     let earlier = GuestRow {
         expires_at: 150,
@@ -208,7 +226,11 @@ async fn the_store_protects_its_writers(
     };
     store.put_guest(&earlier).await.unwrap();
     assert_eq!(
-        store.guest(&guest.account_id, guest.guest).await.unwrap().as_ref(),
+        store
+            .guest(&guest.account_id, guest.guest)
+            .await
+            .unwrap()
+            .as_ref(),
         Some(&richer),
         "an earlier expiry wins over nothing, however rich it is"
     );
@@ -221,11 +243,21 @@ async fn the_store_protects_its_writers(
     };
     store.put_guest(&grown).await.unwrap();
     assert_eq!(
-        store.guest(&guest.account_id, guest.guest).await.unwrap().as_ref(),
+        store
+            .guest(&guest.account_id, guest.guest)
+            .await
+            .unwrap()
+            .as_ref(),
         Some(&grown),
         "a higher number wins"
     );
-    assert_eq!(store.guest(&guest.account_id, SealId::repeat_byte(0x62)).await.unwrap(), None);
+    assert_eq!(
+        store
+            .guest(&guest.account_id, SealId::repeat_byte(0x62))
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]

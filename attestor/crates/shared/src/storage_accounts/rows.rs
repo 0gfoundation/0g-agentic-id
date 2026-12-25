@@ -111,7 +111,10 @@ pub enum RowWrite {
     /// The storage account, while the row has none yet.
     Account(String),
     /// The card that was asked for, and by whom.
-    Wanted { card: String, owner: Address },
+    Wanted {
+        card: String,
+        owner: Address,
+    },
     NothingWanted,
     /// The card that was taken, by whom, and what it pays a month.
     Card {
@@ -150,15 +153,18 @@ pub struct Turn {
     pub id: String,
 }
 
+fn a_turn() -> Turn {
+    Turn {
+        id: hex::encode(rand::random::<[u8; 16]>()),
+    }
+}
+
 #[async_trait]
 pub trait StorageStore: Send + Sync {
     async fn get(&self, agent: SealId) -> anyhow::Result<Option<StorageRow>>;
 
     /// Many agents in one query.
-    async fn get_many(
-        &self,
-        agents: &[SealId],
-    ) -> anyhow::Result<HashMap<SealId, StorageRow>>;
+    async fn get_many(&self, agents: &[SealId]) -> anyhow::Result<HashMap<SealId, StorageRow>>;
 
     /// The agents that own these storage accounts.
     async fn agents_of_accounts(
@@ -228,66 +234,171 @@ impl MemoryStorageStore {
     }
 }
 
+fn apply_write(kept: &mut Kept, what: &RowWrite) -> bool {
+    match what {
+        RowWrite::Account(account) => {
+            if kept.row.account_id.is_some() {
+                return false;
+            }
+            kept.row.account_id = Some(account.clone());
+        }
+        RowWrite::Wanted { card, owner } => {
+            kept.row.wanted_card = Some(card.clone());
+            kept.row.wanted_owner = Some(*owner);
+        }
+        RowWrite::NothingWanted => {
+            kept.row.wanted_card = None;
+            kept.row.wanted_owner = None;
+        }
+        RowWrite::Card {
+            id,
+            owner,
+            cap_micros,
+        } => {
+            kept.row.card_id = Some(id.clone());
+            kept.row.card_owner = Some(*owner);
+            kept.row.cap_micros = Some(*cap_micros);
+        }
+        RowWrite::Key {
+            number,
+            id,
+            address,
+            principal,
+            owner,
+        } => {
+            kept.row.key_number = *number;
+            kept.row.key_id = Some(id.clone());
+            kept.row.key_address = Some(*address);
+            kept.row.key_principal = Some(principal.clone());
+            kept.row.key_owner = Some(*owner);
+        }
+        RowWrite::NumberReached(number) => kept.row.key_number = *number,
+    }
+    true
+}
+
 #[async_trait]
 impl StorageStore for MemoryStorageStore {
     async fn get(&self, agent: SealId) -> anyhow::Result<Option<StorageRow>> {
-        let _ = agent;
-        unimplemented!()
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .get(&agent)
+            .map(|kept| kept.row.clone()))
     }
 
-    async fn get_many(
-        &self,
-        agents: &[SealId],
-    ) -> anyhow::Result<HashMap<SealId, StorageRow>> {
-        let _ = agents;
-        unimplemented!()
+    async fn get_many(&self, agents: &[SealId]) -> anyhow::Result<HashMap<SealId, StorageRow>> {
+        let rows = self.rows.lock().unwrap();
+        Ok(agents
+            .iter()
+            .filter_map(|agent| rows.get(agent).map(|kept| (*agent, kept.row.clone())))
+            .collect())
     }
 
     async fn agents_of_accounts(
         &self,
         accounts: &[String],
     ) -> anyhow::Result<HashMap<String, SealId>> {
-        let _ = accounts;
-        unimplemented!()
+        let rows = self.rows.lock().unwrap();
+        Ok(rows
+            .iter()
+            .filter_map(|(agent, kept)| {
+                kept.row
+                    .account_id
+                    .as_ref()
+                    .filter(|account| accounts.contains(account))
+                    .map(|account| (account.clone(), *agent))
+            })
+            .collect())
     }
 
     async fn is_empty(&self) -> anyhow::Result<bool> {
-        unimplemented!()
+        Ok(self.rows.lock().unwrap().is_empty())
     }
 
     async fn make(&self, agent: SealId) -> anyhow::Result<()> {
-        let _ = agent;
-        unimplemented!()
+        let mut rows = self.rows.lock().unwrap();
+        rows.entry(agent).or_insert_with(|| Kept {
+            row: StorageRow::fresh(agent),
+            turn: None,
+            turn_until: 0,
+        });
+        Ok(())
     }
 
     async fn take_turn(&self, agent: SealId, secs: i64) -> anyhow::Result<Option<Turn>> {
-        let _ = (agent, secs);
-        unimplemented!()
+        let now = (self.now)();
+        let mut rows = self.rows.lock().unwrap();
+        let Some(kept) = rows.get_mut(&agent) else {
+            return Ok(None);
+        };
+        if kept.turn.is_some() && kept.turn_until >= now {
+            return Ok(None);
+        }
+        let turn = a_turn();
+        kept.turn = Some(turn.id.clone());
+        kept.turn_until = now + secs;
+        Ok(Some(turn))
     }
 
     async fn end_turn(&self, agent: SealId, turn: &str) -> anyhow::Result<()> {
-        let _ = (agent, turn);
-        unimplemented!()
+        if let Some(kept) = self.rows.lock().unwrap().get_mut(&agent) {
+            if kept.turn.as_deref() == Some(turn) {
+                kept.turn = None;
+                kept.turn_until = 0;
+            }
+        }
+        Ok(())
     }
 
     async fn write(&self, agent: SealId, turn: &str, what: &RowWrite) -> anyhow::Result<bool> {
-        let _ = (agent, turn, what);
-        unimplemented!()
+        let mut rows = self.rows.lock().unwrap();
+        let Some(kept) = rows.get_mut(&agent) else {
+            return Ok(false);
+        };
+        if kept.turn.as_deref() != Some(turn) {
+            return Ok(false);
+        }
+        Ok(apply_write(kept, what))
     }
 
     async fn seen(&self, seen: &Seen) -> anyhow::Result<()> {
-        let _ = seen;
-        unimplemented!()
+        let mut rows = self.rows.lock().unwrap();
+        let Some(kept) = rows.get_mut(&seen.agent) else {
+            return Ok(());
+        };
+        if kept.row.card_id == seen.card_id && kept.row.read_at < seen.read_at {
+            kept.row.state = seen.state;
+            kept.row.ends_at = seen.ends_at;
+            kept.row.read_at = seen.read_at;
+        }
+        Ok(())
     }
 
     async fn guest(&self, account_id: &str, guest: SealId) -> anyhow::Result<Option<GuestRow>> {
-        let _ = (account_id, guest);
-        unimplemented!()
+        Ok(self
+            .guests
+            .lock()
+            .unwrap()
+            .get(&(account_id.to_string(), guest))
+            .cloned())
     }
 
     async fn put_guest(&self, row: &GuestRow) -> anyhow::Result<()> {
-        let _ = row;
-        unimplemented!()
+        let mut guests = self.guests.lock().unwrap();
+        let at = (row.account_id.clone(), row.guest);
+        let better = |new: &GuestRow, old: &GuestRow| {
+            (new.key_number, new.expires_at, new.month_micros)
+                > (old.key_number, old.expires_at, old.month_micros)
+        };
+        match guests.get(&at) {
+            Some(old) if !better(row, old) => {}
+            _ => {
+                guests.insert(at, row.clone());
+            }
+        }
+        Ok(())
     }
 
     async fn due(
@@ -296,8 +407,101 @@ impl StorageStore for MemoryStorageStore {
         seen_after: i64,
         at_most: usize,
     ) -> anyhow::Result<Vec<SealId>> {
-        let _ = (not_active_after, seen_after, at_most);
-        unimplemented!()
+        let now = (self.now)();
+        let rows = self.rows.lock().unwrap();
+        let mut due: Vec<(i64, SealId)> = rows
+            .iter()
+            .filter(|(_, kept)| {
+                let row = &kept.row;
+                row.account_id.is_some()
+                    && (row.wanted_card.is_some()
+                        || (row.state != SeenState::Active
+                            && row.read_at + not_active_after <= now)
+                        || row.read_at + seen_after <= now)
+            })
+            .map(|(agent, kept)| (kept.row.read_at, *agent))
+            .collect();
+        due.sort();
+        Ok(due
+            .into_iter()
+            .take(at_most)
+            .map(|(_, agent)| agent)
+            .collect())
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct RawAccount {
+    seal_id: Vec<u8>,
+    account_id: Option<String>,
+    key_number: i32,
+    key_id: Option<String>,
+    key_address: Option<String>,
+    key_principal: Option<String>,
+    key_owner: Option<String>,
+    card_id: Option<String>,
+    card_owner: Option<String>,
+    cap_micros: Option<i64>,
+    wanted_card: Option<String>,
+    wanted_owner: Option<String>,
+    state: String,
+    ends_at: Option<i64>,
+    read_at: i64,
+}
+
+const ACCOUNT_COLUMNS: &str = "seal_id,account_id,key_number,key_id,key_address,key_principal,key_owner,card_id,card_owner,cap_micros,wanted_card,wanted_owner,state,ends_at,read_at";
+
+impl TryFrom<RawAccount> for StorageRow {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: RawAccount) -> anyhow::Result<Self> {
+        Ok(Self {
+            agent: SealId::try_from(raw.seal_id.as_slice())?,
+            account_id: raw.account_id,
+            key_number: raw.key_number.max(0) as u32,
+            key_id: raw.key_id,
+            key_address: raw.key_address.and_then(|a| a.parse().ok()),
+            key_principal: raw.key_principal,
+            key_owner: raw.key_owner.and_then(|a| a.parse().ok()),
+            card_id: raw.card_id,
+            card_owner: raw.card_owner.and_then(|a| a.parse().ok()),
+            cap_micros: raw.cap_micros,
+            wanted_card: raw.wanted_card,
+            wanted_owner: raw.wanted_owner.and_then(|a| a.parse().ok()),
+            state: SeenState::parse(&raw.state)
+                .ok_or_else(|| anyhow::anyhow!("an unknown storage state {}", raw.state))?,
+            ends_at: raw.ends_at,
+            read_at: raw.read_at,
+        })
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct RawGuest {
+    account_id: String,
+    seal_id: Vec<u8>,
+    key_number: i32,
+    key_id: String,
+    key_address: String,
+    key_principal: String,
+    expires_at: i64,
+    month_micros: i64,
+}
+
+impl TryFrom<RawGuest> for GuestRow {
+    type Error = anyhow::Error;
+
+    fn try_from(raw: RawGuest) -> anyhow::Result<Self> {
+        Ok(Self {
+            account_id: raw.account_id,
+            guest: SealId::try_from(raw.seal_id.as_slice())?,
+            key_number: raw.key_number.max(0) as u32,
+            key_id: raw.key_id,
+            key_address: raw.key_address.parse()?,
+            key_principal: raw.key_principal,
+            expires_at: raw.expires_at,
+            month_micros: raw.month_micros,
+        })
     }
 }
 
@@ -314,63 +518,217 @@ impl PostgresStorageStore {
 #[async_trait]
 impl StorageStore for PostgresStorageStore {
     async fn get(&self, agent: SealId) -> anyhow::Result<Option<StorageRow>> {
-        let _ = agent;
-        unimplemented!()
+        Ok(sqlx::query_as::<_, RawAccount>(&format!(
+            "SELECT {ACCOUNT_COLUMNS} FROM storage_accounts WHERE seal_id=$1"
+        ))
+        .bind(agent.as_slice())
+        .fetch_optional(&self.pool)
+        .await?
+        .map(TryInto::try_into)
+        .transpose()?)
     }
 
-    async fn get_many(
-        &self,
-        agents: &[SealId],
-    ) -> anyhow::Result<HashMap<SealId, StorageRow>> {
-        let _ = agents;
-        unimplemented!()
+    async fn get_many(&self, agents: &[SealId]) -> anyhow::Result<HashMap<SealId, StorageRow>> {
+        let rows = sqlx::query_as::<_, RawAccount>(&format!(
+            "SELECT {ACCOUNT_COLUMNS} FROM storage_accounts WHERE seal_id = ANY($1)"
+        ))
+        .bind(agents.iter().map(SealId::as_slice).collect::<Vec<_>>())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|raw| {
+                let row = StorageRow::try_from(raw)?;
+                Ok((row.agent, row))
+            })
+            .collect()
     }
 
     async fn agents_of_accounts(
         &self,
         accounts: &[String],
     ) -> anyhow::Result<HashMap<String, SealId>> {
-        let _ = accounts;
-        unimplemented!()
+        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT account_id, seal_id FROM storage_accounts WHERE account_id = ANY($1)",
+        )
+        .bind(accounts)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(account, seal)| Ok((account, SealId::try_from(seal.as_slice())?)))
+            .collect()
     }
 
     async fn is_empty(&self) -> anyhow::Result<bool> {
-        unimplemented!()
+        let empty: bool = sqlx::query_scalar(
+            "SELECT NOT EXISTS(SELECT 1 FROM storage_accounts WHERE account_id IS NOT NULL)",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(empty)
     }
 
     async fn make(&self, agent: SealId) -> anyhow::Result<()> {
-        let _ = agent;
-        unimplemented!()
+        sqlx::query(
+            "INSERT INTO storage_accounts(seal_id) VALUES($1) ON CONFLICT (seal_id) DO NOTHING",
+        )
+        .bind(agent.as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn take_turn(&self, agent: SealId, secs: i64) -> anyhow::Result<Option<Turn>> {
-        let _ = (agent, secs);
-        unimplemented!()
+        let id: Option<String> = sqlx::query_scalar(
+            "UPDATE storage_accounts SET turn=$2, turn_until=now()+make_interval(secs => $3::double precision) \
+             WHERE seal_id=$1 AND (turn IS NULL OR turn_until < now()) RETURNING turn",
+        )
+        .bind(agent.as_slice())
+        .bind(a_turn().id)
+        .bind(secs as f64)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(id.map(|id| Turn { id }))
     }
 
     async fn end_turn(&self, agent: SealId, turn: &str) -> anyhow::Result<()> {
-        let _ = (agent, turn);
-        unimplemented!()
+        sqlx::query(
+            "UPDATE storage_accounts SET turn=NULL, turn_until=NULL WHERE seal_id=$1 AND turn=$2",
+        )
+        .bind(agent.as_slice())
+        .bind(turn)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn write(&self, agent: SealId, turn: &str, what: &RowWrite) -> anyhow::Result<bool> {
-        let _ = (agent, turn, what);
-        unimplemented!()
+        let written = match what {
+            RowWrite::Account(account) => sqlx::query(
+                "UPDATE storage_accounts SET account_id=$3 \
+                 WHERE seal_id=$1 AND turn=$2 AND account_id IS NULL",
+            )
+            .bind(agent.as_slice())
+            .bind(turn)
+            .bind(account)
+            .execute(&self.pool)
+            .await?
+            .rows_affected(),
+            RowWrite::Wanted { card, owner } => sqlx::query(
+                "UPDATE storage_accounts SET wanted_card=$3, wanted_owner=$4 \
+                 WHERE seal_id=$1 AND turn=$2",
+            )
+            .bind(agent.as_slice())
+            .bind(turn)
+            .bind(card)
+            .bind(format!("{owner:#x}"))
+            .execute(&self.pool)
+            .await?
+            .rows_affected(),
+            RowWrite::NothingWanted => {
+                sqlx::query(
+                    "UPDATE storage_accounts SET wanted_card=NULL, wanted_owner=NULL \
+                     WHERE seal_id=$1 AND turn=$2",
+                )
+                .bind(agent.as_slice())
+                .bind(turn)
+                .execute(&self.pool)
+                .await?
+                .rows_affected()
+            }
+            RowWrite::Card { id, owner, cap_micros } => sqlx::query(
+                "UPDATE storage_accounts SET card_id=$3, card_owner=$4, cap_micros=$5 \
+                 WHERE seal_id=$1 AND turn=$2",
+            )
+            .bind(agent.as_slice())
+            .bind(turn)
+            .bind(id)
+            .bind(format!("{owner:#x}"))
+            .bind(cap_micros)
+            .execute(&self.pool)
+            .await?
+            .rows_affected(),
+            RowWrite::Key {
+                number,
+                id,
+                address,
+                principal,
+                owner,
+            } => sqlx::query(
+                "UPDATE storage_accounts SET key_number=$3, key_id=$4, key_address=$5, key_principal=$6, key_owner=$7 \
+                 WHERE seal_id=$1 AND turn=$2",
+            )
+            .bind(agent.as_slice())
+            .bind(turn)
+            .bind(*number as i32)
+            .bind(id)
+            .bind(format!("{address:#x}"))
+            .bind(principal)
+            .bind(format!("{owner:#x}"))
+            .execute(&self.pool)
+            .await?
+            .rows_affected(),
+            RowWrite::NumberReached(number) => sqlx::query(
+                "UPDATE storage_accounts SET key_number=$3 WHERE seal_id=$1 AND turn=$2",
+            )
+            .bind(agent.as_slice())
+            .bind(turn)
+            .bind(*number as i32)
+            .execute(&self.pool)
+            .await?
+            .rows_affected(),
+        };
+        Ok(written > 0)
     }
 
     async fn seen(&self, seen: &Seen) -> anyhow::Result<()> {
-        let _ = seen;
-        unimplemented!()
+        sqlx::query(
+            "UPDATE storage_accounts SET state=$2, ends_at=$3, read_at=$4 \
+             WHERE seal_id=$1 AND card_id IS NOT DISTINCT FROM $5 AND read_at < $4",
+        )
+        .bind(seen.agent.as_slice())
+        .bind(seen.state.as_str())
+        .bind(seen.ends_at)
+        .bind(seen.read_at)
+        .bind(seen.card_id.as_deref())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn guest(&self, account_id: &str, guest: SealId) -> anyhow::Result<Option<GuestRow>> {
-        let _ = (account_id, guest);
-        unimplemented!()
+        Ok(sqlx::query_as::<_, RawGuest>(
+            "SELECT account_id,seal_id,key_number,key_id,key_address,key_principal,expires_at,month_micros \
+             FROM storage_guests WHERE account_id=$1 AND seal_id=$2",
+        )
+        .bind(account_id)
+        .bind(guest.as_slice())
+        .fetch_optional(&self.pool)
+        .await?
+        .map(TryInto::try_into)
+        .transpose()?)
     }
 
     async fn put_guest(&self, row: &GuestRow) -> anyhow::Result<()> {
-        let _ = row;
-        unimplemented!()
+        sqlx::query(
+            "INSERT INTO storage_guests(account_id,seal_id,key_number,key_id,key_address,key_principal,expires_at,month_micros) \
+             VALUES($1,$2,$3,$4,$5,$6,$7,$8) \
+             ON CONFLICT (account_id,seal_id) DO UPDATE SET \
+               key_number=EXCLUDED.key_number, key_id=EXCLUDED.key_id, key_address=EXCLUDED.key_address, \
+               key_principal=EXCLUDED.key_principal, expires_at=EXCLUDED.expires_at, month_micros=EXCLUDED.month_micros \
+             WHERE (EXCLUDED.key_number, EXCLUDED.expires_at, EXCLUDED.month_micros) \
+                   > (storage_guests.key_number, storage_guests.expires_at, storage_guests.month_micros)",
+        )
+        .bind(&row.account_id)
+        .bind(row.guest.as_slice())
+        .bind(row.key_number as i32)
+        .bind(&row.key_id)
+        .bind(format!("{:#x}", row.key_address))
+        .bind(&row.key_principal)
+        .bind(row.expires_at)
+        .bind(row.month_micros)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn due(
@@ -379,7 +737,21 @@ impl StorageStore for PostgresStorageStore {
         seen_after: i64,
         at_most: usize,
     ) -> anyhow::Result<Vec<SealId>> {
-        let _ = (not_active_after, seen_after, at_most);
-        unimplemented!()
+        let rows: Vec<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT seal_id FROM storage_accounts \
+             WHERE account_id IS NOT NULL \
+               AND (wanted_card IS NOT NULL \
+                    OR (state <> 'active' AND read_at + $1 <= extract(epoch from now())::bigint) \
+                    OR read_at + $2 <= extract(epoch from now())::bigint) \
+             ORDER BY read_at ASC, seal_id ASC LIMIT $3",
+        )
+        .bind(not_active_after)
+        .bind(seen_after)
+        .bind(at_most as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(seal,)| Ok(SealId::try_from(seal.as_slice())?))
+            .collect()
     }
 }
