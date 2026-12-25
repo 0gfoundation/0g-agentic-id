@@ -30,6 +30,11 @@ export { AgenticID as AgentDNA, AgenticID, AgentApi, AdminApi, ReputationApi } f
 export type { DelegationsApi, SandboxPlacement } from './AgenticID';
 export type { ContainerStatus, DeployAccepted, WaitLevel, ModelKeyLifecycleOpts } from './AgenticID';
 export { SandboxSellerError, AccountRefusedError } from './SandboxSeller';
+export {
+  AgentStorageError, StorageCardMissingError, StorageCardRefusedError, StorageRefusedError,
+  STORAGE_AUTH_DOMAIN, STORAGE_STATES, storageAuthMessage, storageOfRow, agentStorageOf,
+} from './AgentStorage';
+export type { AgentStorageStatus, StorageConfig, StorageOffer, CardState, StorageRowOfDeployment } from './AgentStorage';
 export { sandboxOffer, SandboxOfferError } from './SandboxOffer';
 export type { SandboxOffer } from './SandboxOffer';
 export { StopRefusedError, RequestRefusedError } from './AgenticID';

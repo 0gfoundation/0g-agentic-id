@@ -81,7 +81,9 @@ export function agentStorageOf(body: unknown): AgentStorageStatus {
 }
 
 /** One row of a deployment listing: `storage` as /deployments carries it, or null. */
-export function storageOfRow(v: unknown): { state: CardState; capMicros: number; endsAt: number } | null {
+export type StorageRowOfDeployment = { state: CardState; capMicros: number; endsAt: number };
+
+export function storageOfRow(v: unknown): StorageRowOfDeployment | null {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
   const b = v as Record<string, unknown>;
   if (typeof b.state !== 'string') return null;
@@ -186,10 +188,11 @@ function parseRefusal(status: number, text: string): Error {
 }
 
 export class AgentStorage {
-  constructor(private readonly ctx: Ctx, private readonly base: string) {}
+  constructor(private readonly ctx: Ctx) {}
 
   private url(path: string): string {
-    return `${this.base.replace(/\/$/, '')}${path}`;
+    if (!this.ctx.attestorUrl) throw new Error('attestorUrl is required for storage');
+    return `${this.ctx.attestorUrl.replace(/\/$/, '')}${path}`;
   }
 
   /** The one place an owner's storage request is signed and sent. */

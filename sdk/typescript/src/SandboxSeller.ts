@@ -1,4 +1,5 @@
 import type { SandboxPayFrom } from './context';
+import { StorageCardMissingError, StorageRefusedError } from './AgentStorage';
 
 export class SandboxSellerError extends Error {
   readonly code: 'wrong_seller' | 'not_the_payer' | 'sandbox_broker_unavailable';
@@ -32,7 +33,7 @@ export function accountAnswerOf(
   text: string,
   grantMissing: (action: string | null, payFrom: SandboxPayFrom | null, message: string) => Error,
 ): Error | null {
-  let parsed: { error?: { code?: unknown; message?: unknown }; reason?: unknown; way?: unknown; action?: unknown };
+  let parsed: { error?: { code?: unknown; message?: unknown }; reason?: unknown; way?: unknown; action?: unknown; state?: unknown; resets_at?: unknown; whose?: unknown };
   try {
     parsed = JSON.parse(text) as typeof parsed;
   } catch {
@@ -42,6 +43,17 @@ export function accountAnswerOf(
   const code = parsed?.error?.code;
   const message = typeof parsed.error?.message === 'string' ? parsed.error.message : String(code ?? '');
   if (typeof code !== 'string') return null;
+  if (code === 'storage_card_missing' && status === 402) {
+    return new StorageCardMissingError(typeof parsed.state === 'string' ? parsed.state : 'none', message);
+  }
+  if (code === 'storage_refused' && status === 402) {
+    return new StorageRefusedError(
+      typeof parsed.reason === 'string' ? parsed.reason : '',
+      parsed.resets_at == null ? null : Number(parsed.resets_at),
+      typeof parsed.whose === 'string' ? parsed.whose : 'own',
+      message,
+    );
+  }
   if (code === 'account_refused' && status === 402) {
     return new AccountRefusedError(typeof parsed.reason === 'string' ? parsed.reason : '', message);
   }

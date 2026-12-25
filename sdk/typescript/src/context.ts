@@ -133,6 +133,11 @@ export interface AttestorPublicConfig {
    *  broker; absent when none is configured. `signer` is null while the
    *  broker cannot be authenticated. */
   sandbox_broker?: SandboxBrokerConfig;
+  /** Present when this attestor keeps agent data on 0G Storage v2, paid by a
+   *  card from a 0G account: the account service its owners sign in at, the
+   *  card amount it proposes, and the confirm page it names (null when the
+   *  account team has published none). Absent: storage stays as today. */
+  storage?: import('./AgentStorage').StorageConfig;
 }
 
 export function depositAckAppIds(cfg: AttestorPublicConfig | null): string[] | null {

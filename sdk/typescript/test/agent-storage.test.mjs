@@ -66,7 +66,6 @@ const agAt = async (port) => {
   const { AgentStorage } = await loadOnce();
   return new AgentStorage(
     { attestorUrl: `http://127.0.0.1:${port}`, account: ACCOUNT, walletClient: { signMessage: ({ message }) => ACCOUNT.signMessage({ message }) }, chain: { id: 16602 } },
-    `http://127.0.0.1:${port}`,
   );
 };
 
@@ -237,7 +236,7 @@ test('a login with the settings permission may read; its holder signs and its re
       account: holder,
     },
   };
-  const ag = new AgentStorage(ctx, `http://127.0.0.1:${a.port}`);
+  const ag = new AgentStorage({ ...ctx, attestorUrl: `http://127.0.0.1:${a.port}` });
   const s = await ag.status(SEAL);
   assert.equal(s.state, 'active');
   const req = a.seen().find((r) => r.path === '/storage/account');
@@ -261,9 +260,92 @@ test('a login without the settings permission refuses before anything is sent', 
       account: holder,
     },
   };
-  const ag = new AgentStorage(ctx, `http://127.0.0.1:${a.port}`);
+  const ag = new AgentStorage({ ...ctx, attestorUrl: `http://127.0.0.1:${a.port}` });
   const e = await ag.status(SEAL).then(() => null, (err) => err);
   assert.ok(e instanceof MissingPermissionError);
   assert.equal(a.seen().filter((r) => r.path === '/storage/account').length, 0);
   a.server.close();
+});
+
+test('accountAnswerOf turns a storage answer of /start, /reset and /retry into the storage errors', async () => {
+  const { StorageCardMissingError, StorageRefusedError } = await loadOnce();
+  const { accountAnswerOf } = await import('../dist/SandboxSeller.js');
+  const none = accountAnswerOf(402, JSON.stringify({ error: { code: 'storage_card_missing', message: 'needs a card' }, state: 'none' }), () => null);
+  assert.ok(none instanceof StorageCardMissingError);
+  assert.equal(none.state, 'none');
+  const refused = accountAnswerOf(402, JSON.stringify({ error: { code: 'storage_refused', message: 'no money' }, reason: 'no_funds', resets_at: null, whose: 'own' }), () => null);
+  assert.ok(refused instanceof StorageRefusedError);
+  assert.equal(refused.reason, 'no_funds');
+  assert.equal(refused.resetsAt, null);
+  assert.equal(accountAnswerOf(200, '{}', () => null), null);
+  assert.equal(accountAnswerOf(402, JSON.stringify({ error: { code: 'account_refused', message: 'x' } }), () => null).code, 'account_refused', 'the earlier codes keep their classes');
+});
+
+test('storageOfRow: a listing row carries storage as camelCase, missing or malformed is null', async () => {
+  const { storageOfRow } = await loadOnce();
+  assert.deepEqual(storageOfRow({ state: 'active', cap_micros: 1000000, ends_at: 1798761600 }), { state: 'active', capMicros: 1000000, endsAt: 1798761600 });
+  assert.equal(storageOfRow(null), null);
+  assert.equal(storageOfRow(undefined), null);
+  assert.equal(storageOfRow('active'), null);
+  assert.equal(storageOfRow({}), null);
+});
+
+test('the config carries the attestor\'s storage slice, and ag.storage answers through the facade', async () => {
+  const { AgenticID } = await import('../dist/index.js');
+  const a = await mockAttestor({ 'GET /storage/account': okAnswer });
+  const cfgServer = createServer((req, res) => {
+    req.on('end', () => {
+      const url = new URL(req.url, 'http://x');
+      const json = (code, o) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
+      if (url.pathname === '/config') return json(200, { storage: STORAGE_CONFIG, chain_id: 16602 });
+      if (req.method === 'GET' && url.pathname === '/storage/account') return json(200, FULL_ANSWER);
+      res.writeHead(404).end();
+    });
+    req.resume();
+  });
+  cfgServer.unref();
+  await new Promise((r) => cfgServer.listen(0, '127.0.0.1', r));
+  const ag = new AgenticID({
+    attestorUrl: `http://127.0.0.1:${cfgServer.address().port}`,
+    account: ACCOUNT,
+    addresses: { agenticID: `0x${'11'.repeat(20)}` },
+  });
+  assert.equal(typeof ag.storage.status, 'function');
+  assert.equal(typeof ag.storage.open, 'function');
+  assert.equal(typeof ag.storage.accept, 'function');
+  const cfg = await ag.attestorConfig();
+  assert.deepEqual(cfg.storage, STORAGE_CONFIG);
+  const s = await ag.storage.status(SEAL);
+  assert.equal(s.state, 'active');
+  assert.equal(s.account, FULL_ANSWER.account);
+  cfgServer.close();
+  a.server.close();
+});
+
+test('listMyDeployments rows carry storage when the attestor sends it, null when it does not', async () => {
+  const { AgenticID } = await import('../dist/index.js');
+  const withRow = { seal_id: LOWER_SEAL, agent_id: '0x77', phase: 'running', storage: { state: 'active', cap_micros: 1000000, ends_at: 1798761600 } };
+  const withoutRow = { seal_id: LOWER_SEAL, agent_id: '0x77', phase: 'running' };
+  const srv = (rows) => {
+    const s = createServer((req, res) => {
+      req.on('end', () => {
+        const url = new URL(req.url, 'http://x');
+        if (url.pathname === '/config') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({})); return; }
+        if (url.pathname === '/deployments') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(rows)); return; }
+        res.writeHead(404).end();
+      });
+      req.resume();
+    });
+    s.unref();
+    return new Promise((r) => s.listen(0, '127.0.0.1', () => r(s)));
+  };
+  const s1 = await srv([withRow]);
+  const ag1 = new AgenticID({ attestorUrl: `http://127.0.0.1:${s1.address().port}`, account: ACCOUNT, addresses: { agenticID: `0x${'11'.repeat(20)}` } });
+  const rows1 = await ag1.agent.listMyDeployments();
+  assert.deepEqual(rows1[0].storage, { state: 'active', capMicros: 1000000, endsAt: 1798761600 });
+  s1.close();
+  const s2 = await srv([withoutRow]);
+  const ag2 = new AgenticID({ attestorUrl: `http://127.0.0.1:${s2.address().port}`, account: ACCOUNT, addresses: { agenticID: `0x${'11'.repeat(20)}` } });
+  assert.equal((await ag2.agent.listMyDeployments())[0].storage, null, 'a row without storage reads as null');
+  s2.close();
 });
