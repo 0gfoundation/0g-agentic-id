@@ -51,6 +51,7 @@ A sandbox without a placement is deleted only when it can be the lost answer of 
 | `deleted a sandbox that somebody paid for and no agent used` (warning) | the pass did its work | nothing. Often: creates end without an answer, look at the broker |
 | `lost sandboxes could not be looked for or not be deleted` (warning) | the broker or the database did not answer | nothing, it is tried every minute |
 | `sandbox broker not authenticated` (warning) | the broker is down, or its app has no node the scan verifies; the way is closed for 30 seconds after a call without an answer whose `GET /healthz` got none either | look at the broker and the scan; the deposit way is not affected |
+| `the sandbox broker cannot be verified; stops, deletes and reads go by its last identity` (warning, once when it begins) | no lookup of the broker's app succeeds at the moment. What only ends or reads something goes on by the identity that was verified last, for at most a day; creates, starts, grants and the list of providers answer `sandbox_broker_unavailable`. An attestor that starts now has no last identity: it can do neither | look at the scan. A broker whose app was removed, whose node runs no production image or that names another signer is not used at all, however recent the last verification is |
 | `the sandbox state is unknown` (warning) | this agent's provider did not answer in time (`502 provider_unreachable`, a 504, or no answer from a broker that is well). For a minute the pass then leaves the other sandboxes of that provider app alone — one silent provider delays only its own agents; everything a person asks for is still sent | nothing while the provider is down. The row stays; after the minute the pass looks again |
 
 **The price has risen before anybody looked.** A provider may change its price at any time; a create whose answer is `no_provider` with providers left out over `max_hourly` is not the payer's permission's fault. The client shows the price again and the payer signs a new one.
@@ -131,6 +132,7 @@ What the broker refuses later, while the worker is at it, stands in the agent's 
 | `deleted a sandbox that somebody paid for and no agent used`（warning） | 清理起了作用 | 不用管；经常出现说明创建常常没有回音，去看 broker |
 | `lost sandboxes could not be looked for or not be deleted`（warning） | broker 或数据库没回应 | 不用管，每分钟重试 |
 | `sandbox broker not authenticated`（warning） | broker 没在运行，或者它的 app 没有通过 scan 验证的节点。一次没有回音的调用、且它的 `GET /healthz` 也没有回音之后，这条路关闭 30 秒 | 查 broker 和 scan；押金方式不受影响 |
+| `the sandbox broker cannot be verified; stops, deletes and reads go by its last identity`（warning，开始时记一次） | 现在查不到 broker 的 app。只是停、删、查看的操作，按上次验证过的身份继续，最多一天；新建、启动、授权和 provider 列表回答 `sandbox_broker_unavailable`。这段时间里新启动的认证器没有“上次的身份”，两类都做不了 | 查 scan。broker 的 app 已被移除、节点跑的不是正式镜像、或者它报出了另一个签名地址时，不管上次验证有多近，都不会再用它 |
 | `the sandbox state is unknown`（warning） | 这个智能体所在的 provider 没有及时回应（`502 provider_unreachable`、504，或者 broker 本身还活着时它没回音）。接下来一分钟，清理任务不再去看这家的其他沙盒——一家 provider 罢工，只会耽误它自己家的智能体；主人主动发起的请求照发 | provider 恢复前不用管。这一行保持原样，一分钟后再看 |
 
 **价钱涨了，谁都没来得及看。** provider 随时可以改价；创建被拒、错误里 `max_hourly` 排除了 provider 时，不是授权的问题，而是签好的价钱已经不够了。客户端把价钱再看一遍，付款人重新签一个。
