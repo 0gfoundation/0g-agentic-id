@@ -52,7 +52,8 @@ English: [RELEASING.md](RELEASING.md).
 
      compose 会挂载 `./releases`，并设好 `ATTESTOR_RELEASES_FILE`。
    - 设好 `ATTESTOR_CLI_LATEST`，再写一行 `ATTESTOR_CLI_NOTES`，写明过渡期的结束日期和要 reset。发布通知出现之前的旧版 CLI 只显示这一行。
-   - 重启 attestor，并重新确认信任根。
+   - 重启 attestor。谁都不用再确认新版本；还不认识 `deposit_ack_app_ids` 的
+     CLI 或 SDK 仍会要求它自己的用户确认。
 5. **CLI**：按[发布顺序](sdk/typescript/MIGRATION.zh.md)发布 `@0gfoundation/0g-agentdna` 和它的兼容包。还有网络在跑上一个版本时用 `next` 标签；所有网络都换到这个版本后，再把 `latest` 指过来。npm 上有了 `ATTESTOR_CLI_LATEST` 写的版本后，`0g-agentdna update` 就安装这个版本，不论它的 dist-tag；npm `latest` 更新时装 `latest`。0.6.1 之前的 CLI 装的是 `latest`（见 attestor README 的[发布通知](attestor/README.zh.md#发布通知)）。
 6. **冒烟测试**：reset 一个 agent 到默认版本（不指定快照），然后跑 `attestor/scripts/verify-agent.sh`，看 `/hello`（它会列出已上架的哈希），再聊一句。
 

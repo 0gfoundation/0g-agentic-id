@@ -10,6 +10,7 @@ mod jobs;
 mod lineage;
 mod lost_creates;
 mod provision_deadline;
+mod storage_pass;
 mod sweep;
 
 use attestor_shared::{
@@ -198,7 +199,11 @@ async fn main() -> anyhow::Result<()> {
         notes,
         placement_queries,
     };
-    tokio::spawn(commits::run(ctx.chain.clone(), saved, worker_id.clone()));
+    tokio::spawn(commits::run(
+        ctx.chain.clone(),
+        saved.clone(),
+        worker_id.clone(),
+    ));
     match lost_creates::elsewhere(&ctx).await {
         Ok(lost_creates::Elsewhere {
             agents: 0,
@@ -273,6 +278,21 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     }
+
+    storage_pass::spawn(
+        attestor_shared::storage_accounts::from_config(
+            &cfg,
+            kms.clone(),
+            &pool,
+            Arc::new(attestor_shared::commits::FilesOnChain {
+                commits: saved,
+                chain: ctx.chain.clone(),
+                deployments: ctx.deployments.clone(),
+            }),
+        )
+        .await?,
+        pool.clone(),
+    );
 
     // background sweep task — four responsibilities, same 60s tick:
     //  (a) job-queue retention (delete done/failed older than threshold)

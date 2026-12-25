@@ -35,9 +35,10 @@ pub struct ConfigResponse {
     pub chain_id: u64,
     pub agentic_id_addr: String,
 
-    // Trust-roots ack. Frontend uses these to build the pre-deploy ack
-    // modal (TappRegistry.acknowledgeApps batch). Any field empty/null →
-    // the corresponding ack slot is disabled (dev / mock setup).
+    // The apps an agent depends on. A wallet that pays from a deposit
+    // acknowledges `sandbox_app_id` (TappRegistry.acknowledgeApps); the
+    // others are for whoever checks their code. Empty/null: not set (dev /
+    // mock setup).
     pub tapp_registry_addr: String,
     pub attestor_app_id: Option<String>,
     pub kms_app_id: Option<String>,
@@ -45,6 +46,10 @@ pub struct ConfigResponse {
     pub sandbox_provider_addr: Option<String>,
     pub sandbox_serving_addr: Option<String>,
     pub sandbox_snapshot: String,
+    /// The apps a wallet that pays from a deposit acknowledges on TappRegistry
+    /// before it buys a sandbox. Nobody acknowledges anything else. An attestor
+    /// that does not say this wants all three apps from everybody.
+    pub deposit_ack_app_ids: Vec<String>,
     /// Absent where sandboxes are paid from a deposit only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox_broker: Option<SandboxBrokerInfo>,
@@ -164,6 +169,10 @@ pub async fn handle(
         sandbox_provider_addr: provider.map(|a| format!("{:#x}", a)),
         sandbox_serving_addr: state.cfg.sandbox_serving_addr.map(|a| format!("{:#x}", a)),
         sandbox_snapshot: state.cfg.sandbox_snapshot.clone(),
+        deposit_ack_app_ids: super::preflight::deposit_ack(&state.cfg)
+            .map(|(_, app_id)| app_id.to_string())
+            .into_iter()
+            .collect(),
         sandbox_broker,
         reputation_registry_addr: state
             .cfg
@@ -266,6 +275,7 @@ mod tests {
             sandbox_provider_addr: None,
             sandbox_serving_addr: None,
             sandbox_snapshot: String::new(),
+            deposit_ack_app_ids: vec![],
             sandbox_broker: None,
             reputation_registry_addr: None,
             verified_feedback_addr: None,

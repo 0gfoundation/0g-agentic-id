@@ -96,10 +96,9 @@ The KMS mock derives per-material locally, so the per-seal derivation path
   `app_id` registered on-chain for the environment (a boot-loop with
   `app not found on-chain` means it isn't).
 - a funded owner key: native OG for gas, SandboxServing balance ≥ 0.1 OG
-  deposited toward the provider, trust-roots acked (the deploy console
-  handles both gates interactively; via the SDK pass componentAppIds
-  from GET /config — the built-in defaults are the non-dev app names and
-  acknowledgeApps reverts "app not found" otherwise).
+  deposited toward the provider and the provider's app acknowledged (the
+  deploy console handles both gates interactively; SDK: `ack()` and
+  `deposit()`). A wallet that pays from a 0G account needs neither.
 
 **Steps** (from the attestor host or anywhere with curl/jq/cast):
 
@@ -253,7 +252,7 @@ the sandbox (it keeps running and billing until the provider GCs it).
 
 | Symptom | Layer | Meaning |
 |---|---|---|
-| `/deploy`, `/clone` or `/reset` returns 402 immediately, code `trust_roots_not_acked` or `insufficient_sandbox_balance` | preflight (by design) | the owner wallet hasn't acked the component set / holds < 0.1 OG prepaid — fix with `ack()` / `deposit()` (console: the matching dialog) and retry; this replaces the old silent async worker 402 |
+| `/deploy`, `/clone` or `/reset` returns 402 immediately, code `trust_roots_not_acked` or `insufficient_sandbox_balance` | preflight (by design) | the wallet that pays from a deposit hasn't acknowledged the sandbox provider's app / holds < 0.1 OG prepaid — fix with `ack()` / `deposit()` (console: the matching dialog) and retry; this replaces the old silent async worker 402 |
 | binaries boot-loop, `GetAppSecretKey`/`GetSecretResource`: `app not found on-chain` | registration | the environment's `app_id` isn't registered in the tapp/KMS registry — register/update it on-chain first |
 | binary refuses to boot: `KMS returned identical keys for different material` | tapp version | tapp-server predates the `material` passthrough (0g-tapp#33) — upgrade tapp before this attestor |
 | `/deploy` 500 after ~1 min, worker logs `GetSecretResource timed out` | KMS | KMS DPRF derive is slow/stuck (cluster degraded / waiting on threshold) — fix the cluster; the attestor timeout only makes it visible |

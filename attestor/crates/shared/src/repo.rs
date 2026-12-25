@@ -23,6 +23,10 @@ const SCHEMA_BOOTSTRAP_LOCK_ID: i64 = 0x4154_5445_5354_5452; // "ATTESTR"
 /// one worker process runs it at a time.
 pub const LINEAGE_BACKFILL_LOCK_ID: i64 = 0x4154_5445_4c49_4e45; // "ATTELINE"
 
+/// The same for the hourly look at who pays for storage
+/// ([`crate::agent_storage::AgentStorage::tend`]).
+pub const STORAGE_TEND_LOCK_ID: i64 = 0x4154_5445_5354_4f52; // "ATTESTOR"
+
 /// A session advisory lock held on a connection of its own, detached from
 /// the pool: no transaction stays open while it is held, and no pooled
 /// connection is kept from other work. `release` ends it; so does the

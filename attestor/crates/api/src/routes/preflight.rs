@@ -1,12 +1,14 @@
-//! Deploy-edge preflight: the two owner prerequisites (trust-roots ack +
-//! prepaid sandbox balance) checked SYNCHRONOUSLY at request accept.
+//! Deploy-edge preflight: what whoever pays for a sandbox needs first,
+//! checked SYNCHRONOUSLY at request accept. A 0G account: its permission for
+//! this attestor, and that it serves. A deposit: the provider's app
+//! acknowledged, which SandboxServing settles nothing without, and a balance.
 //!
 //! Without this, a request that will inevitably fail is accepted, burns a
 //! worker slot, and the real error (a sandbox 402) surfaces minutes later
 //! with no request context — the owner sees an agent stuck in a phase and
-//! has to go digging. Checking here turns both into an immediate,
+//! has to go digging. Checking here turns each into an immediate,
 //! actionable 402 with a stable error code the console/SDK can route to
-//! the matching fix-up flow (ack modal / top-up modal).
+//! the matching fix-up flow (grant / ack / top-up modal).
 //!
 //! Each check self-disables when its chain surface isn't configured
 //! (zero/absent addresses or app ids) so dev/mock environments keep
@@ -19,6 +21,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 use alloy::primitives::{Address, U256};
 use attestor_shared::broker::{AccountWay, BrokerError};
+use attestor_shared::config::Config;
 use attestor_shared::sandbox_ways::Way;
 use attestor_shared::traits::ChainClient;
 use axum::http::StatusCode;
@@ -33,41 +36,14 @@ pub async fn check_payer_ready(
     way: Way,
 ) -> Result<(), ApiError> {
     match (way, state.ways.account()) {
-        (Way::Account, Some(account)) => check_account_ready(state, payer, account).await,
+        (Way::Account, Some(account)) => check_account_ready(payer, account).await,
         _ => check_owner_ready(state, payer).await,
     }
 }
 
-/// The apps whose code an owner acknowledges. With `sandbox` it is the deposit
-/// provider's too; what the broker chooses from, the broker checks.
-fn trust_roots(state: &AppState, sandbox: bool) -> Vec<(&'static str, Option<&str>)> {
-    let mut roots = vec![
-        ("attestor", state.cfg.app_id.as_deref()),
-        ("kms", state.cfg.kms_app_id.as_deref()),
-    ];
-    if sandbox {
-        roots.push(("sandbox", state.cfg.sandbox_app_id.as_deref()));
-    }
-    roots
-}
-
 /// A 0G account pays when its wallet has allowed this attestor to order and
 /// the account serves. An answer that cannot be had lets the request through.
-async fn check_account_ready(
-    state: &AppState,
-    payer: Address,
-    account: &AccountWay,
-) -> Result<(), ApiError> {
-    check_inner(
-        state.chain.as_ref(),
-        payer,
-        state.cfg.tapp_registry_addr,
-        &trust_roots(state, false),
-        None,
-        None,
-    )
-    .await?;
-
+async fn check_account_ready(payer: Address, account: &AccountWay) -> Result<(), ApiError> {
     let not_allowed = || grant_missing(StatusCode::PAYMENT_REQUIRED, "create");
     let (grant, account) = tokio::join!(
         within(account.broker.grant(payer)),
@@ -129,9 +105,16 @@ async fn check_account_ready(
     )
 }
 
-/// Check trust-roots ack + sandbox balance for `owner`. `Ok(())` when both
-/// pass or are unconfigured; `Err(402 …)` with code `trust_roots_not_acked`
-/// or `insufficient_sandbox_balance` otherwise.
+/// What a wallet that pays from a deposit has to have acknowledged, and where.
+/// `/config` says it too. Nobody acknowledges anything else.
+pub fn deposit_ack(cfg: &Config) -> Option<(Address, &str)> {
+    let app_id = cfg.sandbox_app_id.as_deref().filter(|id| !id.is_empty())?;
+    (cfg.tapp_registry_addr != Address::ZERO).then_some((cfg.tapp_registry_addr, app_id))
+}
+
+/// Check that `owner` has acknowledged the deposit provider and has a balance
+/// there. `Ok(())` when both pass or are unconfigured; `Err(402 …)` with code
+/// `trust_roots_not_acked` or `insufficient_sandbox_balance` otherwise.
 pub async fn check_owner_ready(state: &AppState, owner: Address) -> Result<(), ApiError> {
     let provider = state
         .sandbox
@@ -143,8 +126,7 @@ pub async fn check_owner_ready(state: &AppState, owner: Address) -> Result<(), A
     check_inner(
         state.chain.as_ref(),
         owner,
-        state.cfg.tapp_registry_addr,
-        &trust_roots(state, true),
+        deposit_ack(&state.cfg),
         state.cfg.sandbox_serving_addr,
         provider,
     )
@@ -155,59 +137,33 @@ pub async fn check_owner_ready(state: &AppState, owner: Address) -> Result<(), A
 /// online later is asked then.
 pub async fn check_cloner_ready(state: &AppState, cloner: Address) -> Result<(), ApiError> {
     if state.ways.account().is_some() {
-        check_owner_trust_ready(state, cloner).await
-    } else {
-        check_owner_ready(state, cloner).await
+        return Ok(());
     }
-}
-
-/// Minting an agent does not allocate compute. The NFT owner still
-/// acknowledges the configured trust roots, but need not fund a sandbox
-/// balance when a delegated operator will provision and pay for it later. The
-/// deposit provider is a trust root only while nobody else runs sandboxes.
-pub async fn check_owner_trust_ready(state: &AppState, owner: Address) -> Result<(), ApiError> {
-    check_inner(
-        state.chain.as_ref(),
-        owner,
-        state.cfg.tapp_registry_addr,
-        &trust_roots(state, state.ways.account().is_none()),
-        None,
-        None,
-    )
-    .await
+    check_owner_ready(state, cloner).await
 }
 
 async fn check_inner(
     chain: &dyn ChainClient,
     owner: Address,
-    registry: Address,
-    slots: &[(&str, Option<&str>)],
+    ack: Option<(Address, &str)>,
     serving: Option<Address>,
     provider: Option<Address>,
 ) -> Result<(), ApiError> {
-    // ── Trust roots ─────────────────────────────────────────────────
-    if registry != Address::ZERO {
-        let mut missing: Vec<String> = Vec::new();
-        for (label, id) in slots {
-            let Some(app_id) = id.filter(|s| !s.is_empty()) else {
-                continue; // slot unconfigured — dev setups leave these blank
-            };
-            match chain.is_acknowledged(registry, owner, app_id).await {
-                Ok(true) => {}
-                Ok(false) => missing.push(format!("{app_id} ({label})")),
-                Err(e) => {
-                    tracing::warn!(%owner, app_id, "preflight ack read failed (failing open): {e:#}");
-                }
+    // ── The deposit provider's app ──────────────────────────────────
+    if let Some((registry, app_id)) = ack {
+        match chain.is_acknowledged(registry, owner, app_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(ApiError::precondition(
+                    "trust_roots_not_acked",
+                    format!(
+                        "trust roots not acknowledged for this wallet: {app_id} (sandbox) — call TappRegistry.acknowledgeApps (console: the ack dialog; SDK: ack()) and retry"
+                    ),
+                ));
             }
-        }
-        if !missing.is_empty() {
-            return Err(ApiError::precondition(
-                "trust_roots_not_acked",
-                format!(
-                    "trust roots not acknowledged for this wallet: {} — call TappRegistry.acknowledgeApps (console: the ack dialog; SDK: ack()) and retry",
-                    missing.join(", ")
-                ),
-            ));
+            Err(e) => {
+                tracing::warn!(%owner, app_id, "preflight ack read failed (failing open): {e:#}");
+            }
         }
     }
 
@@ -243,11 +199,8 @@ mod tests {
     fn addr(n: u8) -> Address {
         Address::repeat_byte(n)
     }
-    const SLOTS: &[(&str, Option<&str>)] = &[
-        ("attestor", Some("0g-attestor-dev")),
-        ("kms", Some("0g-kms-dev")),
-        ("sandbox", Some("0g-sandbox-provider-dev")),
-    ];
+    const APP: Option<(Address, &str)> =
+        Some((Address::repeat_byte(1), "0g-sandbox-provider-dev"));
 
     #[tokio::test]
     async fn passes_when_acked_and_funded() {
@@ -255,8 +208,7 @@ mod tests {
         let r = check_inner(
             &chain,
             addr(9),
-            addr(1),
-            SLOTS,
+            APP,
             Some(addr(2)),
             Some(addr(3)),
         )
@@ -271,8 +223,7 @@ mod tests {
         let e = check_inner(
             &chain,
             addr(9),
-            addr(1),
-            SLOTS,
+            APP,
             Some(addr(2)),
             Some(addr(3)),
         )
@@ -280,8 +231,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.code, "trust_roots_not_acked");
         assert!(
-            e.message.contains("0g-kms-dev"),
-            "names every missing slot: {}",
+            e.message.contains("0g-sandbox-provider-dev"),
+            "names the app: {}",
             e.message
         );
     }
@@ -293,8 +244,7 @@ mod tests {
         let e = check_inner(
             &chain,
             addr(9),
-            addr(1),
-            SLOTS,
+            APP,
             Some(addr(2)),
             Some(addr(3)),
         )
@@ -310,8 +260,7 @@ mod tests {
         let r = check_inner(
             &chain,
             addr(9),
-            addr(1),
-            SLOTS,
+            APP,
             Some(addr(2)),
             Some(addr(3)),
         )
@@ -321,12 +270,23 @@ mod tests {
 
     #[tokio::test]
     async fn unconfigured_surfaces_self_disable() {
-        // Hostile knobs but nothing configured: zero registry disables the
-        // ack check, absent serving/provider disables the balance check.
+        // Hostile knobs but nothing configured: no registry or no app
+        // disables the ack check, absent serving/provider the balance check.
         let chain = ConfigurableChain::new();
         chain.set_acked(false);
         chain.set_sandbox_balance(U256::ZERO);
-        let r = check_inner(&chain, addr(9), Address::ZERO, SLOTS, None, None).await;
+        let r = check_inner(&chain, addr(9), None, None, None).await;
         assert!(r.is_ok());
+        let mut cfg = crate::state::state_for_tests().cfg;
+        for (registry, app, asked) in [
+            (addr(1), Some("app"), true),
+            (Address::ZERO, Some("app"), false),
+            (addr(1), Some(""), false),
+            (addr(1), None, false),
+        ] {
+            cfg.tapp_registry_addr = registry;
+            cfg.sandbox_app_id = app.map(str::to_string);
+            assert_eq!(deposit_ack(&cfg).is_some(), asked, "{registry} {app:?}");
+        }
     }
 }
