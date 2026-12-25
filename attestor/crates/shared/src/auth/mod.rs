@@ -32,6 +32,7 @@ pub mod merge;
 pub mod operator;
 pub mod settings;
 pub mod status;
+pub mod storage;
 
 /// Canonical signed message — tagged with a domain constant to prevent
 /// cross-action replay.

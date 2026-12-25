@@ -124,6 +124,10 @@ pub struct Config {
     /// The broker that sells sandboxes to 0G accounts (`crate::broker`).
     /// None: sandboxes are paid from a deposit at `sandbox_app_id` only.
     pub sandbox_broker: Option<SandboxBroker>,
+    /// Storage that agents' owners pay from their 0G accounts
+    /// (`crate::account_service`). None: every agent's data is stored as
+    /// before, and nobody is asked for a card.
+    pub storage_accounts: Option<StorageAccounts>,
     /// SandboxServing contract address. Separate from TappRegistry; holds
     /// the per-provider business state (price schedule, service URL).
     pub sandbox_serving_addr: Option<Address>,
@@ -329,6 +333,7 @@ impl Config {
                 env_opt("ATTESTOR_SANDBOX_BROKER_URL"),
                 env_opt("ATTESTOR_SANDBOX_IMAGE_HASHES"),
             )?,
+            storage_accounts: StorageAccounts::parse(env_opt)?,
             reputation_registry_addr: env_opt("ATTESTOR_REPUTATION_ADDR")
                 .and_then(|s| s.parse().ok()),
             // Strict, unlike its discovery-only siblings: this one becomes the
@@ -456,6 +461,78 @@ impl SandboxBroker {
                 "ATTESTOR_SANDBOX_BROKER_APP_ID and ATTESTOR_SANDBOX_BROKER_URL go together"
             ),
         }
+    }
+}
+
+/// Where storage paid from 0G accounts is bought (`ATTESTOR_ACCOUNT_*`,
+/// `ATTESTOR_STORAGE_*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageAccounts {
+    /// The account service.
+    pub account_url: String,
+    /// The domain its sign-in texts name: its console's host.
+    pub signin_domain: String,
+    /// The storage service every key signs its requests to.
+    pub relayer: String,
+    /// The contract that names the storage service's deployment. It is part of
+    /// what is signed, so it is set here and never taken from the relayer.
+    pub payouts: Address,
+    /// What a card is offered with unless its giver says otherwise, a month.
+    pub card_micros: i64,
+}
+
+impl StorageAccounts {
+    pub const CARD_MICROS: i64 = 1_000_000;
+
+    fn parse(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Self>> {
+        const TOGETHER: [&str; 4] = [
+            "ATTESTOR_ACCOUNT_URL",
+            "ATTESTOR_ACCOUNT_SIGNIN_DOMAIN",
+            "ATTESTOR_STORAGE_V2_RELAYER",
+            "ATTESTOR_STORAGE_V2_PAYOUTS",
+        ];
+        let set = |key: &str| {
+            env(key)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let [account_url, signin_domain, relayer, payouts] = TOGETHER.map(set);
+        let (account_url, signin_domain, relayer, payouts) =
+            match (account_url, signin_domain, relayer, payouts) {
+                (None, None, None, None) => return Ok(None),
+                (Some(a), Some(b), Some(c), Some(d)) => (a, b, c, d),
+                _ => anyhow::bail!("{} go together", TOGETHER.join(", ")),
+            };
+        anyhow::ensure!(
+            !signin_domain.contains(['/', ' ', '@']),
+            "ATTESTOR_ACCOUNT_SIGNIN_DOMAIN must be a host, not a URL"
+        );
+        let url = |key: &str, raw: String| -> anyhow::Result<String> {
+            let parsed = reqwest::Url::parse(&raw).map_err(|e| anyhow::anyhow!("{key}: {e}"))?;
+            anyhow::ensure!(
+                parsed.scheme() == "https" && parsed.query().is_none(),
+                "{key} must be an https URL"
+            );
+            Ok(raw.trim_end_matches('/').to_string())
+        };
+        let card_micros = match set("ATTESTOR_STORAGE_CARD_MICROS") {
+            None => Self::CARD_MICROS,
+            Some(raw) => raw
+                .parse()
+                .ok()
+                .filter(|micros| *micros > 0)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("ATTESTOR_STORAGE_CARD_MICROS must be a whole number above 0")
+                })?,
+        };
+        Ok(Some(Self {
+            account_url: url(TOGETHER[0], account_url)?,
+            signin_domain,
+            relayer: url(TOGETHER[2], relayer)?,
+            payouts: parse_opt_addr(TOGETHER[3], Some(&payouts))?
+                .ok_or_else(|| anyhow::anyhow!("{} is empty", TOGETHER[3]))?,
+            card_micros,
+        }))
     }
 }
 
@@ -672,6 +749,59 @@ mod tests {
                 parse(Some("broker"), Some("https://broker.test"), Some(&bad)).is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn storage_accounts_need_all_four_settings() {
+        const PAYOUTS: &str = "0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b";
+        let all = [
+            ("ATTESTOR_ACCOUNT_URL", "https://account.test/"),
+            ("ATTESTOR_ACCOUNT_SIGNIN_DOMAIN", " console.account.test "),
+            ("ATTESTOR_STORAGE_V2_RELAYER", "https://storage.test"),
+            ("ATTESTOR_STORAGE_V2_PAYOUTS", PAYOUTS),
+        ];
+        let parse = |settings: &[(&str, &str)]| {
+            StorageAccounts::parse(|key| {
+                settings
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.to_string())
+            })
+        };
+        let with = |key: &'static str, value: &'static str| {
+            let mut settings = all.to_vec();
+            settings.retain(|(k, _)| *k != key);
+            settings.push((key, value));
+            parse(&settings)
+        };
+
+        assert_eq!(parse(&[]).unwrap(), None);
+        assert_eq!(parse(&all.map(|(k, _)| (k, " "))).unwrap(), None);
+        for left_out in 0..all.len() {
+            let mut some = all.to_vec();
+            some.remove(left_out);
+            assert!(parse(&some).is_err(), "without {}", all[left_out].0);
+        }
+        let got = parse(&all).unwrap().unwrap();
+        assert_eq!(got.account_url, "https://account.test");
+        assert_eq!(got.signin_domain, "console.account.test");
+        assert_eq!(got.relayer, "https://storage.test");
+        assert_eq!(got.payouts, PAYOUTS.parse::<Address>().unwrap());
+        assert_eq!(got.card_micros, 1_000_000);
+        let got = with("ATTESTOR_STORAGE_CARD_MICROS", "250000").unwrap();
+        assert_eq!(got.unwrap().card_micros, 250_000);
+
+        for (key, bad) in [
+            ("ATTESTOR_ACCOUNT_URL", "http://account.test"),
+            ("ATTESTOR_ACCOUNT_URL", "https://account.test/?a=1"),
+            ("ATTESTOR_ACCOUNT_SIGNIN_DOMAIN", "https://console.account.test"),
+            ("ATTESTOR_STORAGE_V2_RELAYER", "storage.test"),
+            ("ATTESTOR_STORAGE_V2_PAYOUTS", "0x12"),
+            ("ATTESTOR_STORAGE_CARD_MICROS", "0"),
+            ("ATTESTOR_STORAGE_CARD_MICROS", "1.5"),
+        ] {
+            assert!(with(key, bad).is_err(), "{key}={bad}");
         }
     }
 

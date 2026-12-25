@@ -53,6 +53,7 @@ fn router_cfg() -> Config {
             url: "https://broker.test".into(),
             image_hashes: Default::default(),
         }),
+        storage_accounts: None,
         reputation_registry_addr: None,
         verified_feedback_addr: None,
         feedback_batcher_addr: None,
