@@ -906,18 +906,38 @@ async fn an_operator_paying_for_the_sandbox_is_asked_for_the_owners_card() {
     // itself. The card demanded is Li's, never the operator's.
     let storage = MockAgentStorage::new();
     storage.refuse("ready", refused_create_refusal());
-    let s = make_setup(storage.clone());
-    let nonce = "operators-create-nonce";
+    let mut s = make_setup(storage.clone());
+    seed_boot(&s);
+    let grantee = attestor_shared::sandbox::AdminSigner::from_priv([0x77; 32])
+        .unwrap()
+        .address();
+    let sandbox = Arc::new(attestor_shared::mocks::ConfigurableSandbox::new());
+    sandbox.grants.lock().unwrap().insert(
+        (s.owner.address(), grantee),
+        attestor_shared::sandbox::SandboxGrant {
+            owner: format!("{:#x}", s.owner.address()),
+            grantee: format!("{grantee:#x}"),
+            actions: vec!["start".into(), "stop".into()],
+            valid_until: 0,
+            created_at: 1,
+        },
+    );
+    s.state.sandbox = sandbox;
+    s.state.sandbox_grantee = Some(format!("{grantee:#x}"));
     let env = signed_envelope_full(
         &priv_of(&s.holder),
-        "create",
-        "",
+        "start",
+        "sb-1",
         serde_json::Value::Object(Default::default()),
         Utc::now().timestamp() + 120,
-        nonce,
+        "operators-start-nonce",
     );
-    let headers = login_headers(&s, &SESSION_PRESET.iter().map(|p| p.as_str()).collect::<Vec<_>>(), &StorageAct::Read);
-    call(
+    let headers = login_headers(
+        &s,
+        &SESSION_PRESET.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+        &StorageAct::Read,
+    );
+    let (status, answer) = call(
         &s.state,
         Method::POST,
         "/start",
@@ -931,6 +951,9 @@ async fn an_operator_paying_for_the_sandbox_is_asked_for_the_owners_card() {
         headers,
     )
     .await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{answer}");
+    assert_eq!(answer["error"]["code"], "storage_card_missing", "{answer}");
+    assert!(s.jobs.submitted.lock().unwrap().is_empty());
     assert_eq!(
         storage.calls(),
         vec![StorageCall::Ready(s.seal_id, s.owner.address())],

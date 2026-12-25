@@ -92,7 +92,7 @@ pub(super) async fn authorize_lifecycle(
     state: &AppState,
     d: &Deployment,
     envelope: &SandboxEnvelope,
-) -> ApiResult<()> {
+) -> ApiResult<Address> {
     verify_envelope(envelope, state.crypto.as_ref())
         .map_err(|e| ApiError::unauthorized(format!("envelope: {e}")))?;
     let owner = match d.agent_id {
@@ -108,7 +108,9 @@ pub(super) async fn authorize_lifecycle(
             "envelope signer is not the current owner",
         ));
     }
-    Ok(())
+    // The live owner this signature was compared with: the one whose card
+    // the agent's storage needs, read again by nobody.
+    Ok(owner)
 }
 
 pub(crate) async fn presented_authorized(

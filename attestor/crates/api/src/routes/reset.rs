@@ -97,7 +97,12 @@ pub async fn handle(
         .check_create(&req.sandbox_envelope, &canonical)
         .await
         .map_err(super::ways::refused)?;
-    super::preflight::check_payer_ready(&state, principal.actor, way).await?;
+    let (payer, storage) = tokio::join!(
+        super::preflight::check_payer_ready(&state, principal.actor, way),
+        state.storage.ready(req.seal_id, principal.owner)
+    );
+    payer?;
+    storage.map_err(super::storage::refused)?;
 
     // Keep the row's recorded framework in sync when the owner switches
     // harness on reset (review #154 F1): without this the next default reset
