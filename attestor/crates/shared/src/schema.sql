@@ -586,3 +586,22 @@ CREATE TABLE IF NOT EXISTS agent_files (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS agent_files_named ON agent_files (seal_id, account, hash) WHERE until IS NULL;
 CREATE INDEX IF NOT EXISTS agent_files_held ON agent_files (account, hash) INCLUDE (size);
+
+CREATE TABLE IF NOT EXISTS storage_accounts (
+    seal_id bytea primary key,
+    account_id text unique,
+    key_number integer not null default 0, key_id text, key_address text, key_principal text, key_owner text,
+    card_id text, card_owner text, cap_micros bigint,
+    wanted_card text, wanted_owner text,
+    state text not null default 'none', ends_at bigint, read_at bigint not null default 0,
+    tried_at bigint not null default 0,
+    turn text, turn_until timestamptz,
+    created_at timestamptz not null default now()
+);
+CREATE INDEX IF NOT EXISTS storage_accounts_read_at ON storage_accounts (read_at);
+CREATE TABLE IF NOT EXISTS storage_guests (
+    account_id text not null, seal_id bytea not null,
+    key_number integer not null, key_id text not null, key_address text not null, key_principal text not null,
+    expires_at bigint not null, month_micros bigint not null,
+    primary key (account_id, seal_id)
+);
