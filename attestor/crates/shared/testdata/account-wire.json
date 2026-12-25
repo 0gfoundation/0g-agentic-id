@@ -1,0 +1,1368 @@
+[
+ {
+  "name": "sign in: nonce",
+  "method": "POST",
+  "path": "/v1/auth/wallet/nonce",
+  "status": 200,
+  "answer": {
+   "nonce": "f77e28c4b34b1a9237e99c8a040c3b66"
+  }
+ },
+ {
+  "name": "sign in: verify (owner)",
+  "method": "POST",
+  "path": "/v1/auth/wallet/verify",
+  "body": {
+   "message": "console.example.com wants you to sign in with your Ethereum account:\n0xaeA572316038d5C63A8F450b1FB284c870340F05\n\nSign in to 0G Account.\n\nURI: https://console.example.com\nVersion: 1\nChain ID: 16602\nNonce: f77e28c4b34b1a9237e99c8a040c3b66\nIssued At: 2026-12-25T09:58:33Z",
+   "signature": "0xf85751db8ac30038d8a2c478ac867b0e459ab231106fa01aaba56863e03d872c4617d5d27e1710717a97a8e7fbe050faaf53194366f32cf24ff9e8c7980b03d91b"
+  },
+  "status": 200,
+  "answer": {
+   "session": "session-1",
+   "expires_at": 1798797513,
+   "user_id": "01a2aca3-4e39-7ca2-9adb-ffcea5a62793",
+   "created": true,
+   "email_bound": false
+  }
+ },
+ {
+  "name": "sign in: nonce",
+  "method": "POST",
+  "path": "/v1/auth/wallet/nonce",
+  "status": 200,
+  "answer": {
+   "nonce": "addce68d51be6330ffcf93ba751b2319"
+  }
+ },
+ {
+  "name": "sign in: verify (notices)",
+  "method": "POST",
+  "path": "/v1/auth/wallet/verify",
+  "body": {
+   "message": "console.example.com wants you to sign in with your Ethereum account:\n0xD38f60e374Ac9d3703fdf0B404DBB11716f01c1A\n\nSign in to 0G Account.\n\nURI: https://console.example.com\nVersion: 1\nChain ID: 16602\nNonce: addce68d51be6330ffcf93ba751b2319\nIssued At: 2026-12-25T09:58:33Z",
+   "signature": "0xb6a5891cd3935281c28efffcdbe005bdc7ae5f12ba90e2e6216ab3188d86c0284605528d84b2867949095d4e4eebd949f29ebbb086b4830b612bbef97d5ca2c71c"
+  },
+  "status": 200,
+  "answer": {
+   "session": "session-2",
+   "expires_at": 1798797513,
+   "user_id": "01a2aca3-4e4b-7795-8fc9-abea511307a1",
+   "created": true,
+   "email_bound": false
+  }
+ },
+ {
+  "name": "notices: e-mail start",
+  "method": "POST",
+  "path": "/v1/me/logins/email/start",
+  "as": "notices",
+  "body": {
+   "address": "storage-notices-1798192713@agentdna.example.com"
+  },
+  "status": 202
+ },
+ {
+  "name": "notices: e-mail wrong code",
+  "method": "POST",
+  "path": "/v1/me/logins",
+  "as": "notices",
+  "body": {
+   "address": "storage-notices-1798192713@agentdna.example.com",
+   "code": "000000",
+   "kind": "email"
+  },
+  "status": 401,
+  "answer": {
+   "error": {
+    "code": "bad_code",
+    "message": "the code is wrong or has expired"
+   }
+  }
+ },
+ {
+  "name": "notices: e-mail bind",
+  "method": "POST",
+  "path": "/v1/me/logins",
+  "as": "notices",
+  "body": {
+   "address": "storage-notices-1798192713@agentdna.example.com",
+   "code": "790856",
+   "kind": "email"
+  },
+  "status": 204
+ },
+ {
+  "name": "notices: me",
+  "method": "GET",
+  "path": "/v1/me",
+  "as": "notices",
+  "status": 200,
+  "answer": {
+   "user_id": "01a2aca3-4e4b-7795-8fc9-abea511307a1",
+   "created_at": 1798192713,
+   "email_bound": true,
+   "logins": [
+    {
+     "kind": "email",
+     "subject": "storage-notices-1798192713@agentdna.example.com"
+    },
+    {
+     "kind": "wallet",
+     "subject": "0xd38f60e374ac9d3703fdf0b404dbb11716f01c1a"
+    }
+   ],
+   "privy_users": []
+  }
+ },
+ {
+  "name": "account: create",
+  "method": "POST",
+  "path": "/v1/orgs",
+  "as": "owner",
+  "idempotency_key": "agentdna-org-0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca",
+  "body": {
+   "name": "AgentDNA wang's helper 0x9d61\u2026b3ca"
+  },
+  "status": 201,
+  "answer": {
+   "id": "01a2aca3-507e-7766-93af-0bffe322d384",
+   "kind": "org",
+   "name": "AgentDNA wang's helper 0x9d61\u2026b3ca",
+   "status": "active",
+   "role": "owner",
+   "principal_id": "01a2aca3-5080-74da-a29a-2ba0b33a42c2"
+  }
+ },
+ {
+  "name": "account: invite notices",
+  "method": "POST",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/invitations",
+  "as": "owner",
+  "idempotency_key": "agentdna-inv-0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca",
+  "body": {
+   "invitee": "0xd38f60e374ac9d3703fdf0b404dbb11716f01c1a",
+   "invitee_kind": "wallet",
+   "role": "billing"
+  },
+  "status": 201,
+  "answer": {
+   "id": "01a2aca3-5089-7497-850b-21ad2c5084c7",
+   "account_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+   "account_name": "AgentDNA wang's helper 0x9d61\u2026b3ca",
+   "role": "billing",
+   "invitee_kind": "wallet",
+   "invitee": "0xd38f60e374ac9d3703fdf0b404dbb11716f01c1a",
+   "inviter_id": "01a2aca3-4e39-7ca2-9adb-ffcea5a62793",
+   "status": "pending",
+   "created_at": 1798192713,
+   "expires_at": 1798797513
+  }
+ },
+ {
+  "name": "account: notices accepts",
+  "method": "POST",
+  "path": "/v1/me/invitations/01a2aca3-5089-7497-850b-21ad2c5084c7/accept",
+  "as": "notices",
+  "status": 200,
+  "answer": {
+   "id": "01a2aca3-507e-7766-93af-0bffe322d384",
+   "kind": "org",
+   "name": "AgentDNA wang's helper 0x9d61\u2026b3ca",
+   "status": "active",
+   "role": "billing",
+   "principal_id": "01a2aca3-5094-7299-937d-2ee37b5c492d"
+  }
+ },
+ {
+  "name": "account: notices accepts again",
+  "method": "POST",
+  "path": "/v1/me/invitations/01a2aca3-5089-7497-850b-21ad2c5084c7/accept",
+  "as": "notices",
+  "status": 409,
+  "answer": {
+   "error": {
+    "code": "invitation_closed",
+    "message": "the invitation is no longer open"
+   }
+  }
+ },
+ {
+  "name": "account: create again",
+  "method": "POST",
+  "path": "/v1/orgs",
+  "as": "owner",
+  "idempotency_key": "agentdna-org-0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca",
+  "body": {
+   "name": "AgentDNA wang's helper 0x9d61\u2026b3ca"
+  },
+  "status": 201,
+  "replayed": true,
+  "answer": {
+   "id": "01a2aca3-507e-7766-93af-0bffe322d384",
+   "kind": "org",
+   "name": "AgentDNA wang's helper 0x9d61\u2026b3ca",
+   "status": "active",
+   "role": "owner",
+   "principal_id": "01a2aca3-5080-74da-a29a-2ba0b33a42c2"
+  }
+ },
+ {
+  "name": "account: invite notices again",
+  "method": "POST",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/invitations",
+  "as": "owner",
+  "body": {
+   "invitee": "0xd38f60e374ac9d3703fdf0b404dbb11716f01c1a",
+   "invitee_kind": "wallet",
+   "role": "billing"
+  },
+  "status": 409,
+  "answer": {
+   "error": {
+    "code": "already_member",
+    "message": "already a member"
+   }
+  }
+ },
+ {
+  "name": "sign in: nonce",
+  "method": "POST",
+  "path": "/v1/auth/wallet/nonce",
+  "status": 200,
+  "answer": {
+   "nonce": "7b1132dd31e5a2b1987b541c6c263290"
+  }
+ },
+ {
+  "name": "sign in: verify (wang)",
+  "method": "POST",
+  "path": "/v1/auth/wallet/verify",
+  "body": {
+   "message": "console.example.com wants you to sign in with your Ethereum account:\n0xBAE8293E1046b4636346f31d0230c50C94d04c78\n\nSign in to 0G Account.\n\nURI: https://console.example.com\nVersion: 1\nChain ID: 16602\nNonce: 7b1132dd31e5a2b1987b541c6c263290\nIssued At: 2026-12-25T09:58:33Z",
+   "signature": "0x163081d5a052bc0d1be941f3e40718cd31d46f7335fe143a6eba96474b525cc82a92981e460804b800efcc194356f6c12fbfc819bfe3a070b62bbce95117f1e31c"
+  },
+  "status": 200,
+  "answer": {
+   "session": "session-3",
+   "expires_at": 1798797513,
+   "user_id": "01a2aca3-50a5-7645-8909-4365b727757b",
+   "created": true,
+   "email_bound": false
+  }
+ },
+ {
+  "name": "payer: accounts",
+  "method": "GET",
+  "path": "/v1/accounts",
+  "as": "wang",
+  "status": 200,
+  "answer": {
+   "accounts": [
+    {
+     "id": "01a2aca3-50a5-7649-b79c-ba65d427dd3e",
+     "kind": "personal",
+     "name": "",
+     "status": "active",
+     "role": "owner",
+     "principal_id": "01a2aca3-50a5-764d-8303-00fbcc60939b"
+    }
+   ]
+  }
+ },
+ {
+  "name": "card: offer",
+  "method": "POST",
+  "path": "/v1/sponsorships",
+  "as": "wang",
+  "body": {
+   "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+   "cap_micros": 1000000,
+   "products": [
+    "storage"
+   ],
+   "sponsor_id": "01a2aca3-50a5-7649-b79c-ba65d427dd3e"
+  },
+  "status": 201,
+  "answer": {
+   "sponsorship": {
+    "id": "01a2aca3-50b1-7315-952e-6da267aba852",
+    "sponsor_id": "01a2aca3-50a5-7649-b79c-ba65d427dd3e",
+    "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+    "products": [
+     "storage"
+    ],
+    "cap_micros": 1000000,
+    "status": "offered",
+    "cause": "",
+    "created_at": 1798192713,
+    "accepted_at": 0,
+    "ends_at": 0,
+    "expires_at": 1798797513
+   }
+  }
+ },
+ {
+  "name": "card: offer",
+  "method": "POST",
+  "path": "/v1/sponsorships",
+  "as": "wang",
+  "body": {
+   "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+   "cap_micros": 2000000,
+   "products": [
+    "storage"
+   ],
+   "sponsor_id": "01a2aca3-50a5-7649-b79c-ba65d427dd3e"
+  },
+  "status": 409,
+  "answer": {
+   "error": {
+    "code": "offer_pending",
+    "message": "the sponsor has an offer pending to this account"
+   }
+  }
+ },
+ {
+  "name": "card: accept",
+  "method": "POST",
+  "path": "/v1/sponsorships/01a2aca3-50b1-7315-952e-6da267aba852/accept",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "sponsorship": {
+    "id": "01a2aca3-50b1-7315-952e-6da267aba852",
+    "sponsor_id": "01a2aca3-50a5-7649-b79c-ba65d427dd3e",
+    "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+    "products": [
+     "storage"
+    ],
+    "cap_micros": 1000000,
+    "status": "active",
+    "cause": "",
+    "created_at": 1798192713,
+    "accepted_at": 1798192713,
+    "ends_at": 0,
+    "expires_at": 1798797513
+   }
+  }
+ },
+ {
+  "name": "card: accept",
+  "method": "POST",
+  "path": "/v1/sponsorships/01a2aca3-50b1-7315-952e-6da267aba852/accept",
+  "as": "owner",
+  "status": 409,
+  "answer": {
+   "error": {
+    "code": "sponsorship_state",
+    "message": "the sponsorship's state does not allow this"
+   }
+  }
+ },
+ {
+  "name": "own: principal",
+  "method": "POST",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/services",
+  "as": "owner",
+  "idempotency_key": "agentdna-svc-01a2aca3-507e-7766-93af-0bffe322d384-0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca",
+  "body": {
+   "name": "own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca"
+  },
+  "status": 201,
+  "answer": {
+   "id": "01a2aca3-50e3-7864-981e-640e4dded01f",
+   "name": "own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca",
+   "created_at": 1798192713
+  }
+ },
+ {
+  "name": "own: publish off",
+  "method": "PUT",
+  "path": "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/publish",
+  "as": "owner",
+  "body": {
+   "value": 0
+  },
+  "status": 204
+ },
+ {
+  "name": "own: delete off",
+  "method": "PUT",
+  "path": "/v1/principals/01a2aca3-50e3-7864-981e-640e4dded01f/limits/storage/delete",
+  "as": "owner",
+  "body": {
+   "value": 0
+  },
+  "status": 204
+ },
+ {
+  "name": "key: nonce",
+  "method": "POST",
+  "path": "/v1/keys/nonce",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "nonce": "96b7b15c3db13ec3ecc17a02a2c922d9"
+  }
+ },
+ {
+  "name": "key: register own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca 1",
+  "method": "POST",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/keys",
+  "as": "owner",
+  "body": {
+   "address": "0x85710013e979e630e9218ef7ae1aee0ae088be57",
+   "name": "own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca 1",
+   "nonce": "96b7b15c3db13ec3ecc17a02a2c922d9",
+   "principal_id": "01a2aca3-50e3-7864-981e-640e4dded01f",
+   "products": [
+    "storage"
+   ],
+   "signature": "0x2522b968b863e9429954a3129499303a44cbc943aca078ee32737d1fbf4d6c270d8feef4193f98d2e7ddf37141136b1909dae20b578a0915a9e82e22370425581c",
+   "type": "signed"
+  },
+  "status": 201,
+  "answer": {
+   "id": "01a2aca3-50f6-77c8-8649-656c56ed561d",
+   "type": "signed",
+   "address": "0x85710013e979e630e9218ef7ae1aee0ae088be57",
+   "account_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+   "principal_id": "01a2aca3-50e3-7864-981e-640e4dded01f",
+   "kind": "key",
+   "purpose": "product",
+   "name": "own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca 1",
+   "products": [
+    "storage"
+   ],
+   "scopes": [],
+   "created_at": 1798192713,
+   "expires_at": 0,
+   "last_used_at": 0
+  }
+ },
+ {
+  "name": "key: nonce",
+  "method": "POST",
+  "path": "/v1/keys/nonce",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "nonce": "f3b8434ba8dfa644c2ff00f100c5b747"
+  }
+ },
+ {
+  "name": "key: register own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca 1",
+  "method": "POST",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/keys",
+  "as": "owner",
+  "body": {
+   "address": "0x85710013e979e630e9218ef7ae1aee0ae088be57",
+   "name": "own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca 1",
+   "nonce": "f3b8434ba8dfa644c2ff00f100c5b747",
+   "principal_id": "01a2aca3-50e3-7864-981e-640e4dded01f",
+   "products": [
+    "storage"
+   ],
+   "signature": "0x064cfe876b420038f73d17d60a4e79e064b9fe9d42aa3d550699ae53cd5571d5398ec07dc12fe6e726c342cfbfe32da7f0f5a50b416142ac434175e0622ba8b91c",
+   "type": "signed"
+  },
+  "status": 409,
+  "answer": {
+   "error": {
+    "code": "key_taken",
+    "message": "that key is registered already"
+   }
+  }
+ },
+ {
+  "name": "account: keys",
+  "method": "GET",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/keys",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "keys": [
+    {
+     "id": "01a2aca3-50f6-77c8-8649-656c56ed561d",
+     "type": "signed",
+     "address": "0x85710013e979e630e9218ef7ae1aee0ae088be57",
+     "account_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+     "principal_id": "01a2aca3-50e3-7864-981e-640e4dded01f",
+     "kind": "key",
+     "purpose": "product",
+     "name": "own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca 1",
+     "products": [
+      "storage"
+     ],
+     "scopes": [],
+     "created_at": 1798192713,
+     "expires_at": 0,
+     "last_used_at": 0
+    }
+   ]
+  }
+ },
+ {
+  "name": "sign in: nonce",
+  "method": "POST",
+  "path": "/v1/auth/wallet/nonce",
+  "status": 200,
+  "answer": {
+   "nonce": "54deadebd2c1391c0626d8d5324336cd"
+  }
+ },
+ {
+  "name": "sign in: verify (li)",
+  "method": "POST",
+  "path": "/v1/auth/wallet/verify",
+  "body": {
+   "message": "console.example.com wants you to sign in with your Ethereum account:\n0xb2Bc2a7fA398365d86Ba1FE105e934720FC5A6c0\n\nSign in to 0G Account.\n\nURI: https://console.example.com\nVersion: 1\nChain ID: 16602\nNonce: 54deadebd2c1391c0626d8d5324336cd\nIssued At: 2026-12-25T09:58:34Z",
+   "signature": "0x7603ce72adcd52ed0aa54958ecfca50a70e6e701e0706ef81a359ff35d19354b17c9666a92d2929f44c8fcb0d0ecc35d6fb5770f49136801df850e9bfda0a15a1c"
+  },
+  "status": 200,
+  "answer": {
+   "session": "session-4",
+   "expires_at": 1798797514,
+   "user_id": "01a2aca3-513e-7d23-aefb-c7bfb7529044",
+   "created": true,
+   "email_bound": false
+  }
+ },
+ {
+  "name": "payer: accounts",
+  "method": "GET",
+  "path": "/v1/accounts",
+  "as": "li",
+  "status": 200,
+  "answer": {
+   "accounts": [
+    {
+     "id": "01a2aca3-513e-7d27-8bff-febf4dfcfb83",
+     "kind": "personal",
+     "name": "",
+     "status": "active",
+     "role": "owner",
+     "principal_id": "01a2aca3-513e-7d2c-9f8b-0dc5e522e913"
+    }
+   ]
+  }
+ },
+ {
+  "name": "card: offer",
+  "method": "POST",
+  "path": "/v1/sponsorships",
+  "as": "li",
+  "body": {
+   "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+   "cap_micros": 1000000,
+   "products": [
+    "storage"
+   ],
+   "sponsor_id": "01a2aca3-513e-7d27-8bff-febf4dfcfb83"
+  },
+  "status": 201,
+  "answer": {
+   "sponsorship": {
+    "id": "01a2aca3-514c-73a1-a697-8bee62cf341f",
+    "sponsor_id": "01a2aca3-513e-7d27-8bff-febf4dfcfb83",
+    "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+    "products": [
+     "storage"
+    ],
+    "cap_micros": 1000000,
+    "status": "offered",
+    "cause": "",
+    "created_at": 1798192714,
+    "accepted_at": 0,
+    "ends_at": 0,
+    "expires_at": 1798797514
+   }
+  }
+ },
+ {
+  "name": "card: accept",
+  "method": "POST",
+  "path": "/v1/sponsorships/01a2aca3-514c-73a1-a697-8bee62cf341f/accept",
+  "as": "owner",
+  "status": 409,
+  "answer": {
+   "error": {
+    "code": "already_sponsored",
+    "message": "the beneficiary is sponsored already for one of these products"
+   }
+  }
+ },
+ {
+  "name": "card: leave",
+  "method": "POST",
+  "path": "/v1/sponsorships/01a2aca3-50b1-7315-952e-6da267aba852/leave",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "sponsorship": {
+    "id": "01a2aca3-50b1-7315-952e-6da267aba852",
+    "sponsor_id": "01a2aca3-50a5-7649-b79c-ba65d427dd3e",
+    "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+    "products": [
+     "storage"
+    ],
+    "cap_micros": 1000000,
+    "status": "ended",
+    "cause": "left",
+    "created_at": 1798192713,
+    "accepted_at": 1798192713,
+    "ends_at": 1798192714,
+    "expires_at": 1798797513
+   }
+  }
+ },
+ {
+  "name": "card: leave",
+  "method": "POST",
+  "path": "/v1/sponsorships/01a2aca3-50b1-7315-952e-6da267aba852/leave",
+  "as": "owner",
+  "status": 409,
+  "answer": {
+   "error": {
+    "code": "sponsorship_state",
+    "message": "the sponsorship's state does not allow this"
+   }
+  }
+ },
+ {
+  "name": "card: accept",
+  "method": "POST",
+  "path": "/v1/sponsorships/01a2aca3-514c-73a1-a697-8bee62cf341f/accept",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "sponsorship": {
+    "id": "01a2aca3-514c-73a1-a697-8bee62cf341f",
+    "sponsor_id": "01a2aca3-513e-7d27-8bff-febf4dfcfb83",
+    "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+    "products": [
+     "storage"
+    ],
+    "cap_micros": 1000000,
+    "status": "active",
+    "cause": "",
+    "created_at": 1798192714,
+    "accepted_at": 1798192714,
+    "ends_at": 0,
+    "expires_at": 1798797514
+   }
+  }
+ },
+ {
+  "name": "key: nonce",
+  "method": "POST",
+  "path": "/v1/keys/nonce",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "nonce": "996c561339f6433de499e62452c9c148"
+  }
+ },
+ {
+  "name": "key: register own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca 2",
+  "method": "POST",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/keys",
+  "as": "owner",
+  "body": {
+   "address": "0x44760b5cf0221f3eed3877a98e3edb5f64b2cda7",
+   "name": "own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca 2",
+   "nonce": "996c561339f6433de499e62452c9c148",
+   "principal_id": "01a2aca3-50e3-7864-981e-640e4dded01f",
+   "products": [
+    "storage"
+   ],
+   "signature": "0xfe608421d021c5dfe240dce64fbe48c7ad47bcd69a98b548c73a8b841232c1b546385088b7c54c46753cd264a6fd7e6c733d4358c7034580fa13bf33b006e4fa1b",
+   "type": "signed"
+  },
+  "status": 201,
+  "answer": {
+   "id": "01a2aca3-51b3-736b-b355-947baa3bb42c",
+   "type": "signed",
+   "address": "0x44760b5cf0221f3eed3877a98e3edb5f64b2cda7",
+   "account_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+   "principal_id": "01a2aca3-50e3-7864-981e-640e4dded01f",
+   "kind": "key",
+   "purpose": "product",
+   "name": "own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca 2",
+   "products": [
+    "storage"
+   ],
+   "scopes": [],
+   "created_at": 1798192714,
+   "expires_at": 0,
+   "last_used_at": 0
+  }
+ },
+ {
+  "name": "key: revoke",
+  "method": "DELETE",
+  "path": "/v1/keys/01a2aca3-50f6-77c8-8649-656c56ed561d",
+  "as": "owner",
+  "status": 204
+ },
+ {
+  "name": "key: revoke again",
+  "method": "DELETE",
+  "path": "/v1/keys/01a2aca3-50f6-77c8-8649-656c56ed561d",
+  "as": "owner",
+  "status": 204
+ },
+ {
+  "name": "key: nonce",
+  "method": "POST",
+  "path": "/v1/keys/nonce",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "nonce": "0d291d36e1c3eb7c6c721c3a3358c1fb"
+  }
+ },
+ {
+  "name": "key: register own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca 1",
+  "method": "POST",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/keys",
+  "as": "owner",
+  "body": {
+   "address": "0x85710013e979e630e9218ef7ae1aee0ae088be57",
+   "name": "own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca 1",
+   "nonce": "0d291d36e1c3eb7c6c721c3a3358c1fb",
+   "principal_id": "01a2aca3-50e3-7864-981e-640e4dded01f",
+   "products": [
+    "storage"
+   ],
+   "signature": "0x4a4ae2c4c79d27940ac92e59d2ebe31aff9c6762a7b5d0c7eef90d3baef7f5db5684726e8a2f5c6422c62c108c76611b339a360c0515e1fa58e50e631737f4091b",
+   "type": "signed"
+  },
+  "status": 409,
+  "answer": {
+   "error": {
+    "code": "key_taken",
+    "message": "that key is registered already"
+   }
+  }
+ },
+ {
+  "name": "account: spend of the month",
+  "method": "GET",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/spend?from=1796083200&to=1798243200",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "spend": [
+    {
+     "day": 1798156800,
+     "product": "storage",
+     "sku": "bytes",
+     "principal_id": "01a2aca3-50e3-7864-981e-640e4dded01f",
+     "key_id": "01a2aca3-50f6-77c8-8649-656c56ed561d",
+     "amount_micros": 120000,
+     "quantity_micros": 1000000
+    }
+   ]
+  }
+ },
+ {
+  "name": "sign in: nonce",
+  "method": "POST",
+  "path": "/v1/auth/wallet/nonce",
+  "status": 200,
+  "answer": {
+   "nonce": "2edbcc752d49fcef64106130e8461d32"
+  }
+ },
+ {
+  "name": "sign in: verify (zhao)",
+  "method": "POST",
+  "path": "/v1/auth/wallet/verify",
+  "body": {
+   "message": "console.example.com wants you to sign in with your Ethereum account:\n0xA87A7dEC8437A44Fb9cF641837030F5da6471EF8\n\nSign in to 0G Account.\n\nURI: https://console.example.com\nVersion: 1\nChain ID: 16602\nNonce: 2edbcc752d49fcef64106130e8461d32\nIssued At: 2026-12-25T09:58:34Z",
+   "signature": "0xa13e95b8c1e8d56544df0e71b9455601c7bf8228762a3d9d88316ccf839585ea25bde31343d68baaf1c9c096097cbdf5bf89abba010ffabf8dd6147ddc2217c61c"
+  },
+  "status": 200,
+  "answer": {
+   "session": "session-5",
+   "expires_at": 1798797514,
+   "user_id": "01a2aca3-5208-79d3-98e4-268c5830ca37",
+   "created": true,
+   "email_bound": false
+  }
+ },
+ {
+  "name": "payer: accounts",
+  "method": "GET",
+  "path": "/v1/accounts",
+  "as": "zhao",
+  "status": 200,
+  "answer": {
+   "accounts": [
+    {
+     "id": "01a2aca3-5208-79d7-9eb6-a2010688a31f",
+     "kind": "personal",
+     "name": "",
+     "status": "active",
+     "role": "owner",
+     "principal_id": "01a2aca3-5208-79db-afbe-a1f974aeb0de"
+    }
+   ]
+  }
+ },
+ {
+  "name": "card: offer",
+  "method": "POST",
+  "path": "/v1/sponsorships",
+  "as": "zhao",
+  "body": {
+   "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+   "cap_micros": 1000000,
+   "products": [
+    "storage"
+   ],
+   "sponsor_id": "01a2aca3-5208-79d7-9eb6-a2010688a31f"
+  },
+  "status": 201,
+  "answer": {
+   "sponsorship": {
+    "id": "01a2aca3-5213-7ca2-8544-76b84d859f9b",
+    "sponsor_id": "01a2aca3-5208-79d7-9eb6-a2010688a31f",
+    "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+    "products": [
+     "storage"
+    ],
+    "cap_micros": 1000000,
+    "status": "offered",
+    "cause": "",
+    "created_at": 1798192714,
+    "accepted_at": 0,
+    "ends_at": 0,
+    "expires_at": 1798797514
+   }
+  }
+ },
+ {
+  "name": "card: leave",
+  "method": "POST",
+  "path": "/v1/sponsorships/01a2aca3-514c-73a1-a697-8bee62cf341f/leave",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "sponsorship": {
+    "id": "01a2aca3-514c-73a1-a697-8bee62cf341f",
+    "sponsor_id": "01a2aca3-513e-7d27-8bff-febf4dfcfb83",
+    "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+    "products": [
+     "storage"
+    ],
+    "cap_micros": 1000000,
+    "status": "ended",
+    "cause": "left",
+    "created_at": 1798192714,
+    "accepted_at": 1798192714,
+    "ends_at": 1798192714,
+    "expires_at": 1798797514
+   }
+  }
+ },
+ {
+  "name": "card: accept",
+  "method": "POST",
+  "path": "/v1/sponsorships/01a2aca3-5213-7ca2-8544-76b84d859f9b/accept",
+  "as": "owner",
+  "status": 409,
+  "answer": {
+   "error": {
+    "code": "sponsor_unfunded",
+    "message": "the sponsor's balance does not cover the sponsorship"
+   }
+  }
+ },
+ {
+  "name": "account: balance",
+  "method": "GET",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/balance",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "balances": [
+    {
+     "product": "sandbox",
+     "spendable_micros": 0,
+     "debt_micros": 0,
+     "live_micros": 0,
+     "recurring_micros": 0,
+     "runway_secs": 0,
+     "read_at": 1798192714,
+     "linked": true
+    },
+    {
+     "product": "storage",
+     "spendable_micros": 0,
+     "debt_micros": 0,
+     "live_micros": 0,
+     "recurring_micros": 0,
+     "runway_secs": 0,
+     "read_at": 1798192714,
+     "linked": true
+    }
+   ]
+  }
+ },
+ {
+  "name": "card: accept",
+  "method": "POST",
+  "path": "/v1/sponsorships/01a2aca3-5213-7ca2-8544-76b84d859f9b/accept",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "sponsorship": {
+    "id": "01a2aca3-5213-7ca2-8544-76b84d859f9b",
+    "sponsor_id": "01a2aca3-5208-79d7-9eb6-a2010688a31f",
+    "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+    "products": [
+     "storage"
+    ],
+    "cap_micros": 1000000,
+    "status": "active",
+    "cause": "",
+    "created_at": 1798192714,
+    "accepted_at": 1798192714,
+    "ends_at": 0,
+    "expires_at": 1798797514
+   }
+  }
+ },
+ {
+  "name": "guest: principal",
+  "method": "POST",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/services",
+  "as": "owner",
+  "idempotency_key": "agentdna-svc-01a2aca3-507e-7766-93af-0bffe322d384-0x5c4f893f52162b76905f7110d0cf6b5c0fe4182679e926f32821d86cdc3e10b3",
+  "body": {
+   "name": "guest 0x5c4f893f52162b76905f7110d0cf6b5c0fe4182679e926f32821d86cdc3e10b3"
+  },
+  "status": 201,
+  "answer": {
+   "id": "01a2aca3-5286-7c58-9d8c-65eb877c4df4",
+   "name": "guest 0x5c4f893f52162b76905f7110d0cf6b5c0fe4182679e926f32821d86cdc3e10b3",
+   "created_at": 1798192714
+  }
+ },
+ {
+  "name": "guest: publish off",
+  "method": "PUT",
+  "path": "/v1/principals/01a2aca3-5286-7c58-9d8c-65eb877c4df4/limits/storage/publish",
+  "as": "owner",
+  "body": {
+   "value": 0
+  },
+  "status": 204
+ },
+ {
+  "name": "guest: delete off",
+  "method": "PUT",
+  "path": "/v1/principals/01a2aca3-5286-7c58-9d8c-65eb877c4df4/limits/storage/delete",
+  "as": "owner",
+  "body": {
+   "value": 0
+  },
+  "status": 204
+ },
+ {
+  "name": "guest: upload off",
+  "method": "PUT",
+  "path": "/v1/principals/01a2aca3-5286-7c58-9d8c-65eb877c4df4/limits/storage/upload",
+  "as": "owner",
+  "body": {
+   "value": 0
+  },
+  "status": 204
+ },
+ {
+  "name": "guest: budget",
+  "method": "PUT",
+  "path": "/v1/principals/01a2aca3-5286-7c58-9d8c-65eb877c4df4/budgets/lifetime?product=storage",
+  "as": "owner",
+  "body": {
+   "amount_micros": 50000
+  },
+  "status": 204
+ },
+ {
+  "name": "key: nonce",
+  "method": "POST",
+  "path": "/v1/keys/nonce",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "nonce": "6bbc672ef536693c7e6cc7d34518736e"
+  }
+ },
+ {
+  "name": "key: register guest 0x5c4f893f52162b76905f7110d0cf6b5c0fe4182679e926f32821d86cdc3e10b3 1",
+  "method": "POST",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/keys",
+  "as": "owner",
+  "body": {
+   "address": "0xb16bb9472f0a2eb1f0c6f7e33f12228e2d5e0e3e",
+   "expires_at": 1800784714,
+   "name": "guest 0x5c4f893f52162b76905f7110d0cf6b5c0fe4182679e926f32821d86cdc3e10b3 1",
+   "nonce": "6bbc672ef536693c7e6cc7d34518736e",
+   "principal_id": "01a2aca3-5286-7c58-9d8c-65eb877c4df4",
+   "products": [
+    "storage"
+   ],
+   "signature": "0x4cab9b81647533b52092c44f76b569f687b5190cd59e91cefdda0812853fd7a93eaadf9c93d065f41319677718c8b76ef4f65b7f0353eee78671b4500b035f691c",
+   "type": "signed"
+  },
+  "status": 201,
+  "answer": {
+   "id": "01a2aca3-52a2-7271-959e-47f334bf74d1",
+   "type": "signed",
+   "address": "0xb16bb9472f0a2eb1f0c6f7e33f12228e2d5e0e3e",
+   "account_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+   "principal_id": "01a2aca3-5286-7c58-9d8c-65eb877c4df4",
+   "kind": "key",
+   "purpose": "product",
+   "name": "guest 0x5c4f893f52162b76905f7110d0cf6b5c0fe4182679e926f32821d86cdc3e10b3 1",
+   "products": [
+    "storage"
+   ],
+   "scopes": [],
+   "created_at": 1798192714,
+   "expires_at": 1800784714,
+   "last_used_at": 0
+  }
+ },
+ {
+  "name": "account: services",
+  "method": "GET",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/services",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "services": [
+    {
+     "id": "01a2aca3-5286-7c58-9d8c-65eb877c4df4",
+     "name": "guest 0x5c4f893f52162b76905f7110d0cf6b5c0fe4182679e926f32821d86cdc3e10b3",
+     "created_at": 1798192714
+    },
+    {
+     "id": "01a2aca3-50e3-7864-981e-640e4dded01f",
+     "name": "own 0x9d61b1dbf31228a48652230293d86c32c338bce5f8c130729d7c189b9311b3ca",
+     "created_at": 1798192713
+    }
+   ]
+  }
+ },
+ {
+  "name": "key: extend",
+  "method": "PATCH",
+  "path": "/v1/keys/01a2aca3-52a2-7271-959e-47f334bf74d1",
+  "as": "owner",
+  "body": {
+   "expires_at": 1803376714
+  },
+  "status": 200,
+  "answer": {
+   "id": "01a2aca3-52a2-7271-959e-47f334bf74d1",
+   "type": "signed",
+   "address": "0xb16bb9472f0a2eb1f0c6f7e33f12228e2d5e0e3e",
+   "account_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+   "principal_id": "01a2aca3-5286-7c58-9d8c-65eb877c4df4",
+   "kind": "key",
+   "purpose": "product",
+   "name": "guest 0x5c4f893f52162b76905f7110d0cf6b5c0fe4182679e926f32821d86cdc3e10b3 1",
+   "products": [
+    "storage"
+   ],
+   "scopes": [],
+   "created_at": 1798192714,
+   "expires_at": 1803376714,
+   "last_used_at": 0
+  }
+ },
+ {
+  "name": "key: revoke",
+  "method": "DELETE",
+  "path": "/v1/keys/01a2aca3-52a2-7271-959e-47f334bf74d1",
+  "as": "owner",
+  "status": 204
+ },
+ {
+  "name": "card: hand-back",
+  "method": "POST",
+  "path": "/v1/sponsorships/01a2aca3-5213-7ca2-8544-76b84d859f9b/hand-back",
+  "as": "zhao",
+  "status": 200,
+  "answer": {
+   "sponsorship": {
+    "id": "01a2aca3-5213-7ca2-8544-76b84d859f9b",
+    "sponsor_id": "01a2aca3-5208-79d7-9eb6-a2010688a31f",
+    "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+    "products": [
+     "storage"
+    ],
+    "cap_micros": 1000000,
+    "status": "handing_back",
+    "cause": "sponsor",
+    "created_at": 1798192714,
+    "accepted_at": 1798192714,
+    "ends_at": 1800784714,
+    "expires_at": 1798797514
+   }
+  }
+ },
+ {
+  "name": "card: list",
+  "method": "GET",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/sponsorships",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "sponsorships": [
+    {
+     "id": "01a2aca3-5213-7ca2-8544-76b84d859f9b",
+     "sponsor_id": "01a2aca3-5208-79d7-9eb6-a2010688a31f",
+     "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+     "products": [
+      "storage"
+     ],
+     "cap_micros": 1000000,
+     "status": "handing_back",
+     "cause": "sponsor",
+     "created_at": 1798192714,
+     "accepted_at": 1798192714,
+     "ends_at": 1800784714,
+     "expires_at": 1798797514
+    },
+    {
+     "id": "01a2aca3-514c-73a1-a697-8bee62cf341f",
+     "sponsor_id": "01a2aca3-513e-7d27-8bff-febf4dfcfb83",
+     "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+     "products": [
+      "storage"
+     ],
+     "cap_micros": 1000000,
+     "status": "ended",
+     "cause": "left",
+     "created_at": 1798192714,
+     "accepted_at": 1798192714,
+     "ends_at": 1798192714,
+     "expires_at": 1798797514
+    },
+    {
+     "id": "01a2aca3-50b1-7315-952e-6da267aba852",
+     "sponsor_id": "01a2aca3-50a5-7649-b79c-ba65d427dd3e",
+     "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+     "products": [
+      "storage"
+     ],
+     "cap_micros": 1000000,
+     "status": "ended",
+     "cause": "left",
+     "created_at": 1798192713,
+     "accepted_at": 1798192713,
+     "ends_at": 1798192714,
+     "expires_at": 1798797513
+    }
+   ]
+  }
+ },
+ {
+  "name": "card: offer",
+  "method": "POST",
+  "path": "/v1/sponsorships",
+  "as": "li",
+  "body": {
+   "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+   "cap_micros": 1000000,
+   "products": [
+    "storage"
+   ],
+   "sponsor_id": "01a2aca3-513e-7d27-8bff-febf4dfcfb83"
+  },
+  "status": 201,
+  "answer": {
+   "sponsorship": {
+    "id": "01a2aca3-52e9-7582-8a7d-54a22c2c1d9e",
+    "sponsor_id": "01a2aca3-513e-7d27-8bff-febf4dfcfb83",
+    "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+    "products": [
+     "storage"
+    ],
+    "cap_micros": 1000000,
+    "status": "offered",
+    "cause": "",
+    "created_at": 1798192714,
+    "accepted_at": 0,
+    "ends_at": 0,
+    "expires_at": 1798797514
+   }
+  }
+ },
+ {
+  "name": "card: accept",
+  "method": "POST",
+  "path": "/v1/sponsorships/01a2aca3-52e9-7582-8a7d-54a22c2c1d9e/accept",
+  "as": "owner",
+  "status": 409,
+  "answer": {
+   "error": {
+    "code": "already_sponsored",
+    "message": "the beneficiary is sponsored already for one of these products"
+   }
+  }
+ },
+ {
+  "name": "card: leave",
+  "method": "POST",
+  "path": "/v1/sponsorships/01a2aca3-5213-7ca2-8544-76b84d859f9b/leave",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "sponsorship": {
+    "id": "01a2aca3-5213-7ca2-8544-76b84d859f9b",
+    "sponsor_id": "01a2aca3-5208-79d7-9eb6-a2010688a31f",
+    "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+    "products": [
+     "storage"
+    ],
+    "cap_micros": 1000000,
+    "status": "ended",
+    "cause": "left",
+    "created_at": 1798192714,
+    "accepted_at": 1798192714,
+    "ends_at": 1798192714,
+    "expires_at": 1798797514
+   }
+  }
+ },
+ {
+  "name": "card: accept",
+  "method": "POST",
+  "path": "/v1/sponsorships/01a2aca3-52e9-7582-8a7d-54a22c2c1d9e/accept",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "sponsorship": {
+    "id": "01a2aca3-52e9-7582-8a7d-54a22c2c1d9e",
+    "sponsor_id": "01a2aca3-513e-7d27-8bff-febf4dfcfb83",
+    "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+    "products": [
+     "storage"
+    ],
+    "cap_micros": 1000000,
+    "status": "active",
+    "cause": "",
+    "created_at": 1798192714,
+    "accepted_at": 1798192714,
+    "ends_at": 0,
+    "expires_at": 1798797514
+   }
+  }
+ },
+ {
+  "name": "card: list",
+  "method": "GET",
+  "path": "/v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/sponsorships",
+  "as": "owner",
+  "status": 200,
+  "answer": {
+   "sponsorships": [
+    {
+     "id": "01a2aca3-52e9-7582-8a7d-54a22c2c1d9e",
+     "sponsor_id": "01a2aca3-513e-7d27-8bff-febf4dfcfb83",
+     "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+     "products": [
+      "storage"
+     ],
+     "cap_micros": 1000000,
+     "status": "active",
+     "cause": "",
+     "created_at": 1798192714,
+     "accepted_at": 1798192714,
+     "ends_at": 0,
+     "expires_at": 1798797514
+    },
+    {
+     "id": "01a2aca3-5213-7ca2-8544-76b84d859f9b",
+     "sponsor_id": "01a2aca3-5208-79d7-9eb6-a2010688a31f",
+     "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+     "products": [
+      "storage"
+     ],
+     "cap_micros": 1000000,
+     "status": "ended",
+     "cause": "left",
+     "created_at": 1798192714,
+     "accepted_at": 1798192714,
+     "ends_at": 1798192714,
+     "expires_at": 1798797514
+    },
+    {
+     "id": "01a2aca3-514c-73a1-a697-8bee62cf341f",
+     "sponsor_id": "01a2aca3-513e-7d27-8bff-febf4dfcfb83",
+     "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+     "products": [
+      "storage"
+     ],
+     "cap_micros": 1000000,
+     "status": "ended",
+     "cause": "left",
+     "created_at": 1798192714,
+     "accepted_at": 1798192714,
+     "ends_at": 1798192714,
+     "expires_at": 1798797514
+    },
+    {
+     "id": "01a2aca3-50b1-7315-952e-6da267aba852",
+     "sponsor_id": "01a2aca3-50a5-7649-b79c-ba65d427dd3e",
+     "beneficiary_id": "01a2aca3-507e-7766-93af-0bffe322d384",
+     "products": [
+      "storage"
+     ],
+     "cap_micros": 1000000,
+     "status": "ended",
+     "cause": "left",
+     "created_at": 1798192713,
+     "accepted_at": 1798192713,
+     "ends_at": 1798192714,
+     "expires_at": 1798797513
+    }
+   ]
+  }
+ },
+ {
+  "name": "no such account",
+  "method": "POST",
+  "path": "/v1/accounts/01900000-0000-7000-8000-000000000000/services",
+  "as": "owner",
+  "body": {
+   "name": "x"
+  },
+  "status": 404,
+  "answer": {
+   "error": {
+    "code": "not_found",
+    "message": "no such account"
+   }
+  }
+ },
+ {
+  "name": "bad session",
+  "method": "GET",
+  "path": "/v1/accounts",
+  "as": "nobody",
+  "status": 401,
+  "answer": {
+   "error": {
+    "code": "invalid_credential",
+    "message": "the session, key or signature is invalid or has expired"
+   }
+  }
+ }
+]
