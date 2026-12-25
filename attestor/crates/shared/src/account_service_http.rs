@@ -1,11 +1,10 @@
 use crate::account_service::{
-    account_user_material, AccountService, AccountUser, AddedKey, Card, CardState, KeyRole,
-    NewKey, Standing, StorageMoney,
+    account_user_material, AccountService, AccountUser, AddedKey, Card, NewKey, Standing,
+    StorageMoney,
 };
 use crate::config::{Config, StorageAccounts};
 use crate::kms::KmsClient;
 use crate::types::SealId;
-use alloy::primitives::Address;
 use async_trait::async_trait;
 use std::sync::Arc;
 use std::time::Duration;

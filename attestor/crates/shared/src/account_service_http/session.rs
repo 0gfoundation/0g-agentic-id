@@ -1,7 +1,6 @@
-use crate::account_service::{AccountError, AccountUser};
+use crate::account_service::AccountError;
 use alloy::primitives::{keccak256, Address};
 use k256::ecdsa::{SigningKey, VerifyingKey};
-use k256::elliptic_curve::sec1::ToEncodedPoint;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 

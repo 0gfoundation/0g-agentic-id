@@ -129,6 +129,7 @@ impl Fake {
 
 struct Rig {
     server: Standin,
+    #[allow(dead_code)]
     fake: Arc<Fake>,
 }
 
@@ -1943,10 +1944,85 @@ async fn an_unreadable_invitation_list_is_unavailable() {
 }
 
 #[tokio::test]
-async fn an_answer_without_its_list_counts_as_none() {
+async fn an_answer_without_its_list_cannot_be_read() {
     let empty = "{}";
-    let making = rig(&[
+
+    let orgs = rig(&[
         (("GET", "/v1/accounts"), vec![(200, empty.to_string())]),
+        (("POST", "/v1/orgs"), vec![(201, org_answer(ORG_ID))]),
+    ]);
+    let orgs_service = service(&orgs);
+    assert!(matches!(
+        orgs_service.inner.open(AGENT).await,
+        Err(AccountError::Unavailable { why, .. }) if why == "the answer cannot be read"
+    ));
+    assert_eq!(count(&orgs, "POST", "/v1/orgs"), 0);
+
+    let services = rig(&[
+        (("GET", "/v1/accounts/*/services"), vec![(200, empty.to_string())]),
+        (("POST", "/v1/accounts/*/services"), vec![(201, format!(r#"{{"id":"{SERVICE_ID}","name":"n","created_at":0}}"#))]),
+    ]);
+    let services_service = service(&services);
+    assert!(matches!(
+        services_service.inner.add_key(&registered_key()).await,
+        Err(AccountError::Unavailable { why, .. }) if why == "the answer cannot be read"
+    ));
+    assert_eq!(count_prefix(&services, "POST", "/v1/accounts/"), 0);
+
+    let mut keys_routes: Vec<((&str, &str), Vec<(u16, String)>)> = vec![
+        (("GET", "/v1/accounts/*/services"), vec![(200, services_answer(&[&format!("agent {AGENT:#x}")]))]),
+        (("PUT", "/v1/principals/*/limits/storage/publish"), vec![(204, String::new())]),
+        (("PUT", "/v1/principals/*/limits/storage/delete"), vec![(204, String::new())]),
+        (("POST", "/v1/keys/nonce"), vec![(200, r#"{"nonce":"96b7b15c3db13ec3ecc17a02a2c922d9"}"#.into())]),
+        (("POST", "/v1/accounts/*/keys"), vec![(409, r#"{"error":{"code":"key_taken","message":"taken"}}"#.into())]),
+        (("GET", "/v1/accounts/*/keys"), vec![(200, empty.to_string())]),
+    ];
+    let keys = rig(&keys_routes);
+    let keys_service = service(&keys);
+    assert!(matches!(
+        keys_service.inner.add_key(&registered_key()).await,
+        Err(AccountError::Unavailable { why, .. }) if why == "the answer cannot be read"
+    ));
+
+    let sponsorships = rig(&[
+        (("GET", "/v1/accounts/*/sponsorships"), vec![(200, empty.to_string())]),
+    ]);
+    let sponsorships_service = service(&sponsorships);
+    assert!(matches!(
+        sponsorships_service.inner.cards(ORG_ID).await,
+        Err(AccountError::Unavailable { why, .. }) if why == "the answer cannot be read"
+    ));
+
+    let invitations = already_invited_routes(empty.to_string());
+    let invitations_rig = rig(&invitations);
+    let invitations_service = service(&invitations_rig);
+    assert!(matches!(
+        invitations_service.inner.open(AGENT).await,
+        Err(AccountError::Unavailable { .. })
+    ));
+
+    let spend = rig(&[
+        (("GET", "/v1/accounts/*/spend"), vec![(200, empty.to_string())]),
+        (("GET", "/v1/accounts/*/balance"), vec![(200, r#"{"balances":[]}"#.into())]),
+    ]);
+    let spend_service = service(&spend);
+    assert!(matches!(
+        spend_service.inner.money(ORG_ID, 0, 0).await,
+        Err(AccountError::Unavailable { why, .. }) if why == "the answer cannot be read"
+    ));
+
+    let balances = rig(&[
+        (("GET", "/v1/accounts/*/spend"), vec![(200, r#"{"spend":[]}"#.into())]),
+        (("GET", "/v1/accounts/*/balance"), vec![(200, empty.to_string())]),
+    ]);
+    let balances_service = service(&balances);
+    assert!(matches!(
+        balances_service.inner.money(ORG_ID, 0, 0).await,
+        Err(AccountError::Unavailable { why, .. }) if why == "the answer cannot be read"
+    ));
+
+    let making = rig(&[
+        (("GET", "/v1/accounts"), vec![(200, r#"{"accounts":[]}"#.into())]),
         (("POST", "/v1/orgs"), vec![(201, org_answer(ORG_ID))]),
         (("POST", "/v1/accounts/*/invitations"), vec![(201, invitations_answer(INVITE_ID))]),
         (("POST", "/v1/me/invitations/*/accept"), vec![(200, org_answer(ORG_ID))]),
@@ -1956,50 +2032,18 @@ async fn an_answer_without_its_list_counts_as_none() {
     assert_eq!(id, ORG_ID);
     assert_eq!(count(&making, "POST", "/v1/orgs"), 1);
 
-    let principal_routes: Vec<((&str, &str), Vec<(u16, String)>)> = vec![
-        (("GET", "/v1/accounts/*/services"), vec![(200, empty.to_string())]),
+    let principals = rig(&[
+        (("GET", "/v1/accounts/*/services"), vec![(200, r#"{"services":[]}"#.into())]),
         (("POST", "/v1/accounts/*/services"), vec![(201, format!(r#"{{"id":"{SERVICE_ID}","name":"n","created_at":0}}"#))]),
         (("PUT", "/v1/principals/*/limits/storage/publish"), vec![(204, String::new())]),
         (("PUT", "/v1/principals/*/limits/storage/delete"), vec![(204, String::new())]),
         (("POST", "/v1/keys/nonce"), vec![(200, r#"{"nonce":"96b7b15c3db13ec3ecc17a02a2c922d9"}"#.into())]),
         (("POST", "/v1/accounts/*/keys"), vec![(201, key_answer(&format!("{:#x}", session::address_of(&[0x42; 32])), SERVICE_ID, 0))]),
-    ];
-    let principals = rig(&principal_routes);
+    ]);
     let principals_service = service(&principals);
     let added = principals_service.inner.add_key(&registered_key()).await.unwrap();
     assert_eq!(added.principal_id, SERVICE_ID);
-
-    let mut taken = principal_routes.clone();
-    taken.push((
-        ("GET", "/v1/accounts/*/keys"),
-        vec![(200, empty.to_string())],
-    ));
-    taken.push((
-        ("POST", "/v1/accounts/*/keys"),
-        vec![(409, r#"{"error":{"code":"key_taken","message":"taken"}}"#.into())],
-    ));
-    let taken_rig = rig(&taken);
-    let taken_service = service(&taken_rig);
-    assert!(matches!(
-        taken_service.inner.add_key(&registered_key()).await,
-        Err(AccountError::KeyTaken)
-    ));
-
-    let listing = rig(&[
-        (("GET", "/v1/accounts/*/sponsorships"), vec![(200, empty.to_string())]),
-    ]);
-    let listing_service = service(&listing);
-    assert_eq!(listing_service.inner.cards(ORG_ID).await.unwrap().len(), 0);
-
-    let money = rig(&[
-        (("GET", "/v1/accounts/*/spend"), vec![(200, empty.to_string())]),
-        (("GET", "/v1/accounts/*/balance"), vec![(200, empty.to_string())]),
-    ]);
-    let money_service = service(&money);
-    let sums = money_service.inner.money(ORG_ID, 0, 0).await.unwrap();
-    assert_eq!(sums.used_micros, 0);
-    assert_eq!(sums.unpaid_since, None);
-    assert_eq!(sums.kept_until, None);
+    assert_eq!(count_prefix(&principals, "POST", "/v1/accounts/"), 2);
 }
 
 #[tokio::test]
@@ -2029,10 +2073,8 @@ async fn the_limits_and_the_budget_go_out_together() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let arrived = Arc::new(AtomicUsize::new(0));
-    let begun = Arc::new(tokio::sync::Barrier::new(1));
     {
         let arrived = arrived.clone();
-        let begun = Arc::new(tokio::sync::Barrier::new(1));
         tokio::spawn(async move {
             loop {
                 let Ok((mut socket, _)) = listener.accept().await else { return };
@@ -2068,7 +2110,7 @@ async fn the_limits_and_the_budget_go_out_together() {
                     } else if first.contains("/v1/auth/wallet/verify") {
                         (200, format!(r#"{{"session":"session-r","expires_at":{},"user_id":"u","created":true,"email_bound":false}}"#, unix_now() + 7 * 86400))
                     } else if first.contains("/services") && first.starts_with("GET /") {
-                        (200, "{}".to_string())
+                        (200, r#"{"services":[]}"#.to_string())
                     } else if first.contains("/keys/nonce") {
                         (200, r#"{"nonce":"96b7b15c3db13ec3ecc17a02a2c922d9"}"#.to_string())
                     } else if first.contains("/keys") && first.starts_with("POST /") {
@@ -2099,9 +2141,7 @@ async fn the_limits_and_the_budget_go_out_together() {
                 });
             }
         });
-        drop(begun);
     }
-    drop(begun);
     let mut set = settings(&url);
     set.relayer = url.clone();
     let service = HttpAccountService::new(&set, 16602, OWNER_KEY, NOTICES_KEY)

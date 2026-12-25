@@ -23,7 +23,6 @@ pub(crate) struct MeAnswer {
 
 #[derive(Deserialize)]
 pub(crate) struct AccountsAnswer {
-    #[serde(default)]
     pub(crate) accounts: Vec<AccountEntry>,
 }
 
@@ -38,8 +37,6 @@ pub(crate) struct AccountEntry {
     pub(crate) role: String,
     #[serde(default)]
     pub(crate) name: String,
-    #[serde(default)]
-    pub(crate) principal_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -49,7 +46,6 @@ pub(crate) struct IdAnswer {
 
 #[derive(Deserialize)]
 pub(crate) struct ServicesAnswer {
-    #[serde(default)]
     pub(crate) services: Vec<ServiceEntry>,
 }
 
@@ -62,7 +58,6 @@ pub(crate) struct ServiceEntry {
 
 #[derive(Deserialize)]
 pub(crate) struct KeysAnswer {
-    #[serde(default)]
     pub(crate) keys: Vec<KeyEntry>,
 }
 
@@ -85,7 +80,6 @@ pub(crate) struct SponsorshipAnswer {
 
 #[derive(Deserialize)]
 pub(crate) struct MeInvitations {
-    #[serde(default)]
     pub(crate) invitations: Vec<InvitationEntry>,
 }
 
@@ -99,7 +93,6 @@ pub(crate) struct InvitationEntry {
 
 #[derive(Deserialize)]
 pub(crate) struct SponsorshipsAnswer {
-    #[serde(default)]
     pub(crate) sponsorships: Vec<SponsorshipEntry>,
 }
 
@@ -124,7 +117,6 @@ pub(crate) struct SponsorshipEntry {
 
 #[derive(Deserialize)]
 pub(crate) struct SpendAnswer {
-    #[serde(default)]
     pub(crate) spend: Vec<SpendEntry>,
 }
 
@@ -138,7 +130,6 @@ pub(crate) struct SpendEntry {
 
 #[derive(Deserialize)]
 pub(crate) struct BalancesAnswer {
-    #[serde(default)]
     pub(crate) balances: Vec<BalanceEntry>,
 }
 
@@ -653,7 +644,7 @@ impl Inner {
             return self.accept_invitation(&waiting.id, account_id).await;
         }
         let invitee = format!("{:#x}", self.users[AccountUser::Notices as usize].address);
-        let mut invitation = match self
+        let invitation = match self
             .send(
                 AccountUser::Owner,
                 OP,
