@@ -613,8 +613,7 @@ What the card's amount does: it is the ceiling for a month at the storage
 service — `max_bytes` is what it pays for a whole month (20 GiB per 1 USD).
 What it does not do: once the amount is used up, nothing new is written or
 read, but what is stored already **goes on costing** beyond the amount, until
-30 days after the card has ended. The giver ends a card at 0G Account; after
-the end the data is kept 30 days and may then be erased.
+30 days after the card has ended. The giver ends a card at 0G Account. When the giver ends the card, what is stored stays on the giver's bill for 30 days more and is then kept for another 30 days that nobody pays for; when the giver's money runs out, only those last 30 days remain. After that it may be erased.
 
 ```ts
 // Li owns agent 812 and gives it a card of at most $1.00 a month

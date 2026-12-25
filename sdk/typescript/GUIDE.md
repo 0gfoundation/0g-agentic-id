@@ -718,8 +718,7 @@ const after = await ag.storage.giveCard('0x<seal id>', { capMicros: 1_000_000 })
 The amount is a ceiling per month (20 GiB per 1 USD at the storage service),
 not a cut-off: once it is used up nothing new is written or read, but what is
 stored already goes on costing beyond it, until 30 days after the card has
-ended. The giver ends the card at 0G Account; after the end the data is kept
-30 days and may then be erased. `listMyDeployments()` rows carry
+ended. When the giver ends the card, what is stored stays on the giver's bill for 30 days more and is then kept for another 30 days that nobody pays for; when the giver's money runs out, only those last 30 days remain. After that it may be erased. `listMyDeployments()` rows carry
 `storage: { state, capMicros, endsAt } | null` for the CLI to list.
 
 To pay for somebody else's agent, the giver offers and the owner accepts:

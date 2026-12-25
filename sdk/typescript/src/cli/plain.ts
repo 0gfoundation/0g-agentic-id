@@ -182,7 +182,7 @@ function httpFields(e: unknown): { status: number; what: string; body: string } 
 export function explainError(e: unknown): Plain {
   if (e instanceof StorageCardMissingError) {
     const words = storageCardMissingWords(e.state, { id: '<id>' });
-    return { code: 'STORAGE_CARD_MISSING', message: words.lead, remedy: words.helps.map((h) => h.replace('<id>', '<id>')).join(' ') };
+    return { code: 'STORAGE_CARD_MISSING', message: words.lead, remedy: words.helps.join(' · ') };
   }
   if (e instanceof StorageRefusedError) {
     const words = storageReasonWords(e.reason, { id: '<id>', resetsAt: e.resetsAt, whose: e.whose });

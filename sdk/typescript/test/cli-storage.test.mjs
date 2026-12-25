@@ -335,6 +335,7 @@ test('storage offer takes its chain from the attestor, and a network with no acc
   let askedOf = [];
   let saidOf = [];
   const noService = me(cfg16661, null);
+  noService.offerStorageCard = undefined;
   await storageOp(noService, ['offer', STORAGE_ACCOUNT, '2.00']);
   assert.ok(signed.length === 0, 'nothing signed for a chain with no known service');
   assert.match(saidOf.join('\n'), /no 0G account service is known for chain 16661/);
@@ -347,6 +348,7 @@ test('storage offer takes its chain from the attestor, and a network with no acc
   assert.deepEqual(made[0].accountService, { url: 'https://account.example', signinDomain: 'account.example' });
 
   const noChain = me({ storage: { card_micros: 1000000, confirm_url: null } }, null);
+  noChain.offerStorageCard = undefined;
   saidOf = []; made.length = 0;
   await storageOp(noChain, ['offer', STORAGE_ACCOUNT]);
   assert.equal(made.length, 0, 'nothing signed without a chain');
@@ -393,11 +395,12 @@ test('the card line begins with the state in words, the amounts only when known'
     };
     return storageOp(io, ['812']).then(() => said.join('\n'));
   };
-  assert.equal(await run('waiting', null, null), 'card     offer waiting\n');
-  assert.match(await run('ending', 1000000, 120000), /card ending, at most \$1\.00 a month; \$0\.12 used this month/);
-  assert.match(await run('unpaid', null, null), /unpaid\n/);
-  assert.match(await run('other', null, null), /a former owner's card\n/);
-  assert.match(await run('active', 1000000, 120000), /card active, at most \$1\.00 a month; \$0\.12 used this month/);
+  const cardLine = async (state, cap, used) => (await run(state, cap, used)).split('\n').find((l) => l.startsWith('card '));
+  assert.equal(await cardLine('waiting', null, null), 'card     offer waiting');
+  assert.equal(await cardLine('ending', 1000000, 120000), 'card     card ending, at most $1.00 a month; $0.12 used this month');
+  assert.equal(await cardLine('unpaid', null, null), 'card     unpaid');
+  assert.equal(await cardLine('other', null, null), "card     a former owner's card");
+  assert.equal(await cardLine('active', 1000000, 120000), 'card     card active, at most $1.00 a month; $0.12 used this month');
 });
 
 test('one amount and one from=, in either order; anything else is the usage line and sends nothing', async () => {
