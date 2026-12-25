@@ -58,7 +58,20 @@ impl Fake {
             }
         }
         let key = format!("{method} {}", path.split('?').next().unwrap_or(path));
-        if let Some(queue) = self.routes.lock().unwrap().get_mut(&key) {
+        let matched = {
+            let routes = self.routes.lock().unwrap();
+            if routes.get(&key).is_some_and(|q| !q.is_empty()) {
+                Some(key)
+            } else {
+                routes
+                    .keys()
+                    .find(|k| k.ends_with('*') && key.starts_with(k.trim_end_matches('*')))
+                    .cloned()
+            }
+        };
+        if let Some(matched) = matched {
+            let mut routes = self.routes.lock().unwrap();
+            let queue = routes.get_mut(&matched).unwrap();
             if queue.len() > 1 {
                 return queue.pop_front().unwrap();
             }
@@ -547,6 +560,266 @@ async fn no_error_text_carries_the_host_the_session_or_a_key() {
     }
 }
 
+
+const AGENT: SealId = SealId::repeat_byte(0xab);
+const ORG_ID: &str = "01a2aca3-507e-7766-93af-0bffe322d384";
+const INVITE_ID: &str = "01a2aca3-5089-7497-850b-21ad2c5084c7";
+const PRINCIPAL: &str = "01a2aca3-5080-74da-a29a-2ba0b33a42c2";
+
+fn org_answer(id: &str) -> String {
+    format!(r#"{{"id":"{id}","kind":"org","name":"x","status":"active","role":"owner","principal_id":"{PRINCIPAL}"}}"#)
+}
+
+fn invitations_answer(id: &str) -> String {
+    format!(r#"{{"id":"{id}","account_id":"{ORG_ID}","role":"billing","invitee_kind":"wallet","invitee":"0xd38f60e374ac9d3703fdf0b404dbb11716f01c1a","status":"pending","created_at":0,"expires_at":0}}"#)
+}
+
+fn happy_open_routes() -> Vec<((&'static str, &'static str), Vec<(u16, String)>)> {
+    vec![
+        (("POST", "/v1/orgs"), vec![(201, org_answer(ORG_ID))]),
+        (("POST", "/v1/accounts/*"), vec![(201, invitations_answer(INVITE_ID))]),
+        (("POST", "/v1/me/invitations/*"), vec![(200, org_answer(ORG_ID))]),
+    ]
+}
+
+fn count_prefix(rig: &Rig, method: &str, path_prefix: &str) -> usize {
+    rig.server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == method && r.path.starts_with(path_prefix))
+        .count()
+}
+
+#[tokio::test]
+async fn open_makes_the_account_in_the_recorded_order() {
+    let rig = rig(&happy_open_routes());
+    let service = service(&rig);
+    let id = service.inner.open(AGENT).await.unwrap();
+    assert_eq!(id, ORG_ID);
+    let notices_line = session::address_of(&NOTICES_KEY).to_checksum(None);
+    let requests = rig.server.requests.lock().unwrap();
+    let mut seen = Vec::new();
+    for r in requests.iter() {
+        seen.push(format!("{} {}", r.method, r.path));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            "POST /v1/auth/wallet/nonce",
+            "POST /v1/auth/wallet/verify",
+            "GET /v1/accounts",
+            "POST /v1/auth/wallet/nonce",
+            "POST /v1/auth/wallet/verify",
+            "GET /v1/me",
+            "POST /v1/orgs",
+            "POST /v1/accounts/01a2aca3-507e-7766-93af-0bffe322d384/invitations",
+            "POST /v1/me/invitations/01a2aca3-5089-7497-850b-21ad2c5084c7/accept",
+        ]
+    );
+    let org = requests.iter().find(|r| r.path == "/v1/orgs").unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&org.body).unwrap();
+    assert_eq!(
+        body["name"],
+        crate::account_service::storage_account_name(AGENT)
+    );
+    assert_eq!(
+        org.headers["idempotency-key"],
+        format!("agentdna-org-{AGENT:#x}")
+    );
+    let invite = requests
+        .iter()
+        .find(|r| r.path.starts_with("/v1/accounts/"))
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&invite.body).unwrap();
+    assert_eq!(body["invitee"], notices_line.to_lowercase());
+    assert_eq!(body["invitee_kind"], "wallet");
+    assert_eq!(body["role"], "billing");
+    assert_eq!(
+        invite.headers["idempotency-key"],
+        format!("agentdna-inv-{AGENT:#x}-{ORG_ID}")
+    );
+}
+
+#[tokio::test]
+async fn open_takes_the_account_it_finds_and_invites_again() {
+    let name = crate::account_service::storage_account_name(AGENT);
+    let list = format!(
+        r#"{{"accounts":[{{"id":"01a2aca3-50b1-7315-952e-6da267aba852","kind":"org","name":"other","status":"active","role":"owner","principal_id":"{PRINCIPAL}"}},{{"id":"01a2aca3-50b1-7315-952e-6da267aba851","kind":"org","name":"{name}","status":"active","role":"owner","principal_id":"{PRINCIPAL}"}},{{"id":"01a2aca3-50b1-7315-952e-6da267aba850","kind":"org","name":"{name}","status":"active","role":"owner","principal_id":"{PRINCIPAL}"}}]}}"#
+    );
+    let mut routes = happy_open_routes();
+    routes.push((("GET", "/v1/accounts"), vec![(200, list)]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let id = service.inner.open(AGENT).await.unwrap();
+    assert_eq!(id, "01a2aca3-50b1-7315-952e-6da267aba850");
+    assert_eq!(count(&rig, "POST", "/v1/orgs"), 0);
+    assert_eq!(count(&rig, "GET", "/v1/me"), 0);
+    assert_eq!(
+        count_prefix(&rig, "POST", "/v1/accounts/01a2aca3-50b1-7315-952e-6da267aba850/invitations"),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_already_member_notices_needs_no_acceptance() {
+    let mut routes = happy_open_routes();
+    routes.push((
+        ("POST", "/v1/accounts/*"),
+        vec![(
+            409,
+            r#"{"error":{"code":"already_member","message":"already a member"}}"#.into(),
+        )],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    service
+        .inner
+        .notices_bound
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let id = service.inner.open(AGENT).await.unwrap();
+    assert_eq!(id, ORG_ID);
+    assert_eq!(count(&rig, "POST", "/v1/orgs"), 1);
+    assert_eq!(count_prefix(&rig, "POST", "/v1/me/invitations/"), 0);
+}
+
+#[tokio::test]
+async fn a_closed_acceptance_counts_as_done() {
+    let mut routes = happy_open_routes();
+    routes.push((
+        ("POST", "/v1/me/invitations/*"),
+        vec![(
+            409,
+            r#"{"error":{"code":"invitation_closed","message":"no longer open"}}"#.into(),
+        )],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    service
+        .inner
+        .notices_bound
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let id = service.inner.open(AGENT).await.unwrap();
+    assert_eq!(id, ORG_ID);
+}
+
+#[tokio::test]
+async fn without_an_e_mail_nothing_is_created() {
+    let rig = rig(&[
+        (("GET", "/v1/me"), vec![(200, r#"{"email_bound":false}"#.into())]),
+    ]);
+    let service = service(&rig);
+    match service.inner.open(AGENT).await {
+        Err(AccountError::Refused { op, code }) => {
+            assert_eq!((op, code.as_str()), ("open", "storage_not_ready"));
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert_eq!(count(&rig, "POST", "/v1/orgs"), 0);
+    assert_eq!(count_prefix(&rig, "POST", "/v1/accounts/"), 0);
+}
+
+#[tokio::test]
+async fn an_error_once_does_not_make_a_second_organisation() {
+    let mut routes = happy_open_routes();
+    routes.push((
+        ("POST", "/v1/orgs"),
+        vec![(500, String::new()), (201, org_answer(ORG_ID))],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    assert!(service.inner.open(AGENT).await.is_err());
+    let id = service.inner.open(AGENT).await.unwrap();
+    assert_eq!(id, ORG_ID);
+    assert_eq!(count(&rig, "POST", "/v1/orgs"), 2);
+    assert_eq!(count_prefix(&rig, "POST", "/v1/accounts/"), 1);
+}
+
+#[tokio::test]
+async fn a_failed_step_after_the_organisation_ends_with_the_same_one() {
+    let name = crate::account_service::storage_account_name(AGENT);
+    let closed = format!(
+        r#"{{"accounts":[{{"id":"{ORG_ID}","kind":"org","name":"{name}","status":"active","role":"owner","principal_id":"{PRINCIPAL}"}}]}}"#
+    );
+    let mut routes = happy_open_routes();
+    routes.push((
+        ("POST", "/v1/accounts/*"),
+        vec![
+            (500, String::new()),
+            (201, invitations_answer(INVITE_ID)),
+        ],
+    ));
+    routes.push((("GET", "/v1/accounts"), vec![(200, closed.clone())]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    assert!(service.inner.open(AGENT).await.is_err());
+    let id = service.inner.open(AGENT).await.unwrap();
+    assert_eq!(id, ORG_ID);
+    assert_eq!(count(&rig, "POST", "/v1/orgs"), 0);
+    assert_eq!(count_prefix(&rig, "POST", "/v1/accounts/"), 2);
+    assert_eq!(count_prefix(&rig, "POST", "/v1/me/invitations/"), 1);
+}
+
+#[tokio::test]
+async fn a_closed_or_foreign_organisation_of_the_same_name_is_not_taken() {
+    let name = crate::account_service::storage_account_name(AGENT);
+    let list = format!(
+        r#"{{"accounts":[{{"id":"01a2aca3-50b1-7315-952e-6da267aba859","kind":"org","name":"{name}","status":"closed","role":"owner","principal_id":"{PRINCIPAL}"}},{{"id":"01a2aca3-50b1-7315-952e-6da267aba858","kind":"org","name":"{name}","status":"active","role":"billing","principal_id":"{PRINCIPAL}"}}]}}"#
+    );
+    let mut routes = happy_open_routes();
+    routes.push((("GET", "/v1/accounts"), vec![(200, list)]));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    let id = service.inner.open(AGENT).await.unwrap();
+    assert_eq!(id, ORG_ID);
+}
+
+#[tokio::test]
+async fn a_bound_e_mail_is_remembered_for_the_life_of_the_process() {
+    let mut routes = happy_open_routes();
+    routes.push((
+        ("GET", "/v1/me"),
+        vec![(200, r#"{"email_bound":true}"#.into())],
+    ));
+    let rig = rig(&routes);
+    let service = service(&rig);
+    service.inner.open(AGENT).await.unwrap();
+    service.inner.open(SealId::repeat_byte(0xcd)).await.unwrap();
+    assert_eq!(count(&rig, "GET", "/v1/me"), 1);
+}
+
+#[tokio::test]
+async fn a_big_answer_is_read_within_the_limit() {
+    let pad = "a".repeat(5 * 1024 * 1024);
+    let me = format!(r#"{{"pad":"{pad}"}}"#);
+    let list = format!(r#"{{"accounts":[{{"pad":"{pad}"}}]}}"#);
+    let rig = rig(&[
+        (("GET", "/v1/me"), vec![(200, me)]),
+        (("GET", "/v1/accounts"), vec![(200, list)]),
+    ]);
+    let service = service(&rig);
+    let result = service.inner.notices_ready().await;
+    assert!(matches!(
+        result,
+        Err(AccountError::Unavailable { why, .. }) if why == "the answer cannot be read"
+    ));
+    let result = service
+        .inner
+        .send(
+            AccountUser::Owner,
+            "open",
+            "GET",
+            "/v1/accounts",
+            None,
+            None,
+            200,
+            false,
+        )
+        .await;
+    assert!(result.is_ok());
+}
+
 #[tokio::test]
 async fn from_config_is_none_without_the_settings() {
     let vars = [
@@ -576,7 +849,10 @@ async fn from_config_is_none_without_the_settings() {
     std::env::set_var("ATTESTOR_ACCOUNT_URL", "https://account.test");
     std::env::set_var("ATTESTOR_ACCOUNT_SIGNIN_DOMAIN", "account.test");
     std::env::set_var("ATTESTOR_STORAGE_V2_RELAYER", "https://storage.test");
-    std::env::set_var("ATTESTOR_STORAGE_V2_PAYOUTS", "0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b");
+    std::env::set_var(
+        "ATTESTOR_STORAGE_V2_PAYOUTS",
+        "0xcc1C3838D7E0DD987780fff7f28EAC7c70C5489b",
+    );
     let cfg = Config::from_env().unwrap();
     let service = from_config(&cfg, &kms).await.unwrap();
     assert!(service.is_some());
