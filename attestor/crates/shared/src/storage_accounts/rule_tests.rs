@@ -1,15 +1,15 @@
 use super::rows::{GuestRow, MemoryStorageStore, RowWrite, Seen, SeenState, StorageStore};
-use super::settle::guest_month_micros;
+use super::settle::{self, guest_month_micros};
 use super::tests::{an_agent_in_order, put_row, settings, world, KEYS};
 use super::{AccountStorage, Limits};
-use crate::account_service::mocks::{AccountCall, MockAccountService, GRACE_SECS};
+use crate::account_service::mocks::{address_of, AccountCall, MockAccountService, GRACE_SECS};
 use crate::account_service::{
     storage_key_material, AccountError, AccountService, AddedKey, Card, KeyRole, NewKey, Standing,
     StorageMoney,
 };
 use crate::agent_storage::mocks::MockAgentFiles;
 use crate::agent_storage::{AgentStorage as _, CardStanding, ListedStorage, StorageError, Whose};
-use crate::kms::{KmsClient as _, MockKmsClient};
+use crate::kms::{KmsClient, MockKmsClient};
 use crate::types::SealId;
 use alloy::primitives::{Address, B256};
 use std::collections::HashMap;
@@ -937,4 +937,465 @@ async fn the_list_names_only_agents_with_an_account_and_no_amount_of_an_ended_ca
         "a card that has ended tells no amount"
     );
     assert!(!told.contains_key(&none));
+}
+
+struct RevokedKey {
+    inner: Arc<MockAccountService>,
+}
+
+#[async_trait::async_trait]
+impl AccountService for RevokedKey {
+    async fn open(&self, agent: SealId) -> Result<String, AccountError> {
+        self.inner.open(agent).await
+    }
+
+    async fn add_key(&self, key: &NewKey) -> Result<AddedKey, AccountError> {
+        self.inner.add_key(key).await
+    }
+
+    async fn extend_key(&self, _key_id: &str, _expires_at: i64) -> Result<(), AccountError> {
+        Err(AccountError::Refused {
+            op: "extend_key",
+            code: "key_revoked".into(),
+        })
+    }
+
+    async fn revoke_key(&self, key_id: &str) -> Result<(), AccountError> {
+        self.inner.revoke_key(key_id).await
+    }
+
+    async fn cards(&self, account_id: &str) -> Result<Vec<Card>, AccountError> {
+        self.inner.cards(account_id).await
+    }
+
+    async fn take_card(&self, account_id: &str, card_id: &str) -> Result<Card, AccountError> {
+        self.inner.take_card(account_id, card_id).await
+    }
+
+    async fn leave_card(&self, account_id: &str, card_id: &str) -> Result<(), AccountError> {
+        self.inner.leave_card(account_id, card_id).await
+    }
+
+    async fn money(
+        &self,
+        account_id: &str,
+        from: i64,
+        to: i64,
+    ) -> Result<StorageMoney, AccountError> {
+        self.inner.money(account_id, from, to).await
+    }
+
+    async fn standing(&self, private_key: &[u8; 32]) -> Result<Standing, AccountError> {
+        self.inner.standing(private_key).await
+    }
+
+    async fn notices_ready(&self) -> Result<bool, AccountError> {
+        self.inner.notices_ready().await
+    }
+
+    async fn send_notices_code(&self, address: &str) -> Result<(), AccountError> {
+        self.inner.send_notices_code(address).await
+    }
+
+    async fn bind_notices(&self, address: &str, code: &str) -> Result<(), AccountError> {
+        self.inner.bind_notices(address, code).await
+    }
+}
+
+async fn settle_once(
+    store: &dyn StorageStore,
+    service: &dyn AccountService,
+    kms: &dyn KmsClient,
+    agent: SealId,
+    account: &str,
+    now: i64,
+) -> Result<bool, settle::SettleError> {
+    let turn = store.take_turn(agent, 60).await.unwrap().unwrap();
+    let row = store.get(agent).await.unwrap().unwrap();
+    let cards = service.cards(account).await.unwrap();
+    let done = settle::settle(
+        store, service, kms, &KEYS, &row, &turn.id, &cards, None, now,
+    )
+    .await;
+    store.end_turn(agent, &turn.id).await.unwrap();
+    done
+}
+
+#[tokio::test]
+async fn the_card_in_force_belongs_to_whoever_brought_it_while_another_is_wanted() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x59);
+    let (bringer, asker) = (Address::repeat_byte(0x69), Address::repeat_byte(0x6a));
+    let account = service.open(agent).await.unwrap();
+    let in_force = service.offer(&account, "zhao", 1_600_000);
+    service.take_card(&account, &in_force).await.unwrap();
+    let other = service.offer(&account, "qian", 1_700_000);
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((&in_force, bringer, 1_600_000)),
+        None,
+        Some((&other, asker)),
+    )
+    .await;
+    let storage = world(store.clone(), service.clone(), files);
+
+    assert_eq!(
+        storage.look(agent, bringer).await.unwrap().state,
+        CardStanding::Active,
+        "the card in force is the bringer's, although somebody asks for another one"
+    );
+    assert_eq!(
+        storage.look(agent, asker).await.unwrap().state,
+        CardStanding::Other,
+        "who asked for another card owns nothing yet"
+    );
+}
+
+#[tokio::test]
+async fn a_number_that_turned_out_to_be_taken_is_remembered_for_the_next_settle() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let kms = MockKmsClient::dev();
+    let agent = SealId::repeat_byte(0x5a);
+    let (former, buyer) = (Address::repeat_byte(0x6b), Address::repeat_byte(0x6c));
+    let account = service.open(agent).await.unwrap();
+    let old = service.offer(&account, "sun", 1_300_000);
+    service.take_card(&account, &old).await.unwrap();
+    let old_key = service
+        .add_key(&NewKey {
+            account_id: account.clone(),
+            holder: agent,
+            role: KeyRole::Own,
+            private_key: [11; 32],
+        })
+        .await
+        .unwrap();
+    let fresh = service.offer(&account, "zhou", 1_400_000);
+    service.leave_card(&account, &old).await.unwrap();
+    service.take_card(&account, &fresh).await.unwrap();
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((&old, former, 1_300_000)),
+        Some((
+            1,
+            &old_key.key_id,
+            old_key.address,
+            &old_key.principal_id,
+            former,
+        )),
+        Some((&fresh, buyer)),
+    )
+    .await;
+    let elsewhere = service.open(SealId::repeat_byte(0x5b)).await.unwrap();
+    let taken = kms
+        .derive(&storage_key_material(
+            16602,
+            KEYS.contract,
+            &account,
+            agent,
+            2,
+        ))
+        .await
+        .unwrap();
+    service
+        .add_key(&NewKey {
+            account_id: elsewhere,
+            holder: agent,
+            role: KeyRole::Own,
+            private_key: taken,
+        })
+        .await
+        .unwrap();
+    let counted = Arc::new(AtomicUsize::new(0));
+    service.meanwhile.lock().unwrap().replace(Box::new({
+        let counted = counted.clone();
+        move |_| {
+            let n = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 4 {
+                return Err(AccountError::Unavailable {
+                    op: "add_key",
+                    why: "no answer".into(),
+                });
+            }
+            Ok(())
+        }
+    }));
+
+    let lost = settle_once(
+        store.as_ref(),
+        service.as_ref(),
+        &kms,
+        agent,
+        &account,
+        1_798_190_000,
+    )
+    .await;
+    assert!(
+        matches!(lost, Err(settle::SettleError::Unavailable(_, _))),
+        "the number three got no answer: {lost:?}"
+    );
+    *service.meanwhile.lock().unwrap() = None;
+    settle_once(
+        store.as_ref(),
+        service.as_ref(),
+        &kms,
+        agent,
+        &account,
+        1_798_190_000,
+    )
+    .await
+    .unwrap();
+
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(
+        row.key_number, 4,
+        "the next settle begins after the number that was reached"
+    );
+    let number_four = kms
+        .derive(&storage_key_material(
+            16602,
+            KEYS.contract,
+            &account,
+            agent,
+            4,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(row.key_address, Some(address_of(&number_four)));
+}
+
+#[tokio::test]
+async fn a_wanted_card_that_is_in_force_already_counts_as_a_change() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x5c);
+    let (former, buyer) = (Address::repeat_byte(0x6d), Address::repeat_byte(0x6e));
+    let account = service.open(agent).await.unwrap();
+    let old = service.offer(&account, "feng", 1_300_000);
+    service.take_card(&account, &old).await.unwrap();
+    let wanted = service.offer(&account, "tang", 1_450_000);
+    service.leave_card(&account, &old).await.unwrap();
+    service.take_card(&account, &wanted).await.unwrap();
+    put_row(
+        store.as_ref(),
+        agent,
+        Some(&account),
+        Some((&old, former, 1_300_000)),
+        Some((
+            1,
+            "key-of-the-buyer",
+            Address::repeat_byte(0x88),
+            "principal-of-the-buyer",
+            buyer,
+        )),
+        Some((&wanted, buyer)),
+    )
+    .await;
+    let storage = world(store.clone(), service.clone(), files).with_limits(Limits {
+        not_active_after: 0,
+        seen_after: 0,
+        batch: 1,
+        chunk: 1,
+        away_after: 20,
+        ..Limits::default()
+    });
+    service.forget_calls();
+    storage.tend().await.unwrap();
+
+    let reads = service
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, AccountCall::Cards(_)))
+        .count();
+    assert_eq!(reads, 2, "a settle that changed something is read again");
+    let row = store.get(agent).await.unwrap().unwrap();
+    assert_eq!(row.card_id.as_deref(), Some(wanted.as_str()));
+    assert_eq!(row.wanted_card, None);
+    assert_eq!(row.card_owner, Some(buyer));
+}
+
+#[tokio::test]
+async fn a_longer_list_raises_the_guest_key_s_month() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let kms = MockKmsClient::dev();
+    let (reader, host) = (SealId::repeat_byte(0x5d), SealId::repeat_byte(0x5e));
+    let host_account = service.open(host).await.unwrap();
+    let now = 1_798_190_000;
+
+    let first = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        &kms,
+        &KEYS,
+        reader,
+        &host_account,
+        5_000_000,
+        now,
+    )
+    .await
+    .unwrap();
+    store.put_guest(&first.row).await.unwrap();
+
+    let grown = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        &kms,
+        &KEYS,
+        reader,
+        &host_account,
+        50_000_000,
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(grown.row.key_number, 1, "the same key serves a bigger list");
+    assert_eq!(grown.secret, first.secret);
+    assert_eq!(
+        grown.row.month_micros,
+        guest_month_micros(50_000_000),
+        "the month is worth the bigger list"
+    );
+    assert_eq!(
+        store
+            .guest(&host_account, reader)
+            .await
+            .unwrap()
+            .unwrap()
+            .month_micros,
+        guest_month_micros(50_000_000)
+    );
+}
+
+#[tokio::test]
+async fn a_guest_key_is_worth_its_list_from_the_first_day() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let kms = MockKmsClient::dev();
+    let (reader, host) = (SealId::repeat_byte(0x5f), SealId::repeat_byte(0x50));
+    let host_account = service.open(host).await.unwrap();
+
+    settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        &kms,
+        &KEYS,
+        reader,
+        &host_account,
+        50_000_000,
+        1_798_190_000,
+    )
+    .await
+    .unwrap();
+    let made = service
+        .keys()
+        .into_iter()
+        .find(|key| key.holder == reader)
+        .unwrap();
+    assert!(
+        matches!(made.role, KeyRole::Guest { month_micros, .. } if month_micros == guest_month_micros(50_000_000)),
+        "the account service knows what the key may cost from its first day"
+    );
+}
+
+#[tokio::test]
+async fn a_guest_key_that_was_revoked_is_followed_by_the_next_number() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let kms = MockKmsClient::dev();
+    let (reader, host) = (SealId::repeat_byte(0x51), SealId::repeat_byte(0x52));
+    let host_account = service.open(host).await.unwrap();
+    let now = 1_798_190_000;
+
+    let first = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        &kms,
+        &KEYS,
+        reader,
+        &host_account,
+        5_000_000,
+        now,
+    )
+    .await
+    .unwrap();
+    store.put_guest(&first.row).await.unwrap();
+    let gone: Arc<dyn AccountService> = Arc::new(RevokedKey {
+        inner: service.clone(),
+    });
+
+    let second = settle::guest_key(
+        store.as_ref(),
+        gone.as_ref(),
+        &kms,
+        &KEYS,
+        reader,
+        &host_account,
+        5_000_000,
+        now + 24 * 86_400,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        second.row.key_number, 2,
+        "a guest key that was revoked is never waited for"
+    );
+    assert_ne!(second.secret, first.secret);
+}
+
+#[tokio::test]
+async fn after_an_extension_the_row_says_the_new_end() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let kms = MockKmsClient::dev();
+    let (reader, host) = (SealId::repeat_byte(0x53), SealId::repeat_byte(0x54));
+    let host_account = service.open(host).await.unwrap();
+    let now = 1_798_190_000;
+
+    let first = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        &kms,
+        &KEYS,
+        reader,
+        &host_account,
+        5_000_000,
+        now,
+    )
+    .await
+    .unwrap();
+    store.put_guest(&first.row).await.unwrap();
+
+    let later = now + 24 * 86_400;
+    let held = settle::guest_key(
+        store.as_ref(),
+        service.as_ref(),
+        &kms,
+        &KEYS,
+        reader,
+        &host_account,
+        5_000_000,
+        later,
+    )
+    .await
+    .unwrap();
+    assert_eq!(held.row.key_number, 1);
+    assert_eq!(held.secret, first.secret);
+    assert_eq!(
+        store
+            .guest(&host_account, reader)
+            .await
+            .unwrap()
+            .unwrap()
+            .expires_at,
+        later + 30 * 86_400,
+        "after an extension the row says the new end"
+    );
 }
