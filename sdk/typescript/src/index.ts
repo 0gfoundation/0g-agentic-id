@@ -142,6 +142,9 @@ export {
   CREDENTIAL_SETS_WALLET_MESSAGE,
 } from './Credentials';
 export type {
+  CredentialSetSigner,
+  CredentialWriteOpts,
+  AppliedSet,
   CredentialSigner,
   CredentialMCP,
   CredentialBrowser,
