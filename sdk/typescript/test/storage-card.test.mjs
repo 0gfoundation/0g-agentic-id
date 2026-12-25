@@ -337,7 +337,7 @@ test('storage_busy on accept is tried again on a clock, for at most 30 s', async
   const q = await pair({ acceptBusy: 1000 }, {}, { timing: { busyRetryMs: 5, busyLimitMs: 40 } });
   const err = await q.ag.giveCard(SEAL, { accountService: q.accountService }).then(() => null, (e) => e);
   assert.ok(err instanceof Error);
-  assert.match(err.message, /storage_busy/);
+  assert.equal(err.code, 'storage_busy');
   assert.ok(q.att.acceptHits() >= 2, 'it tried again before giving up');
   q.att.server.close(); q.acc.server.close();
 });

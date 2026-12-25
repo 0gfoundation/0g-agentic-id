@@ -5,6 +5,7 @@ export { createOperatorRecord, registerDelegation } from './DelegationRecords';
 export type { CreateOperatorRecordOptions, IssuedDelegation, RecordSigner } from './DelegationRecords';
 export * from './SandboxGrant';
 export * from './SandboxSeller';
+export * from './AgentStorage';
 export { sandboxOffer, SandboxOfferError } from './SandboxOffer';
 export type { SandboxOffer } from './SandboxOffer';
 export { AttestorClient } from './AttestorClient';

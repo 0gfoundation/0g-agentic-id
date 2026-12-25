@@ -1,10 +1,12 @@
 import {
+  holderSigns,
   requireDelegatedAgent,
   requireDelegatedPermission,
   requireRequestSigner,
   recordHeaders,
   type Ctx,
 } from './context';
+import { AccountService, type AccountRow, type AccountServiceWallet, type Sponsorship } from './AccountService';
 
 export const STORAGE_AUTH_DOMAIN = 'AgenticID.Storage.v1';
 
@@ -201,7 +203,18 @@ function parseRefusal(routePath: string, what: string, status: number, text: str
 }
 
 export class AgentStorage {
-  constructor(private readonly ctx: Ctx) {}
+  private readonly busyRetryMs: number;
+  private readonly busyLimitMs: number;
+
+  constructor(private readonly ctx: Ctx, timing: { busyRetryMs?: number; busyLimitMs?: number } = {}) {
+    this.busyRetryMs = timing.busyRetryMs ?? 2_000;
+    this.busyLimitMs = timing.busyLimitMs ?? 30_000;
+  }
+
+  private serviceInUse(user?: GiverAccountServiceOpts): GiverAccountServiceOpts | undefined {
+    const own = user ?? (this.ctx as { accountService?: GiverAccountServiceOpts }).accountService;
+    return own ?? (this.ctx.chain?.id != null ? KNOWNS[this.ctx.chain.id] : undefined);
+  }
 
   private url(path: string): string {
     if (!this.ctx.attestorUrl) throw new Error('attestorUrl is required for storage');
@@ -266,4 +279,200 @@ export class AgentStorage {
       timeoutMs: 40_000,
     });
   }
+
+  private async acceptWithRetry(sealId: `0x${string}`, offerId: string): Promise<AgentStorageStatus> {
+    const deadline = Date.now() + this.busyLimitMs;
+    for (;;) {
+      try {
+        return await this.accept(sealId, offerId);
+      } catch (e) {
+        if (!(e instanceof AgentStorageError) || e.code !== 'storage_busy') throw e;
+        if (Date.now() + this.busyRetryMs >= deadline) throw e;
+        await new Promise((r) => setTimeout(r, this.busyRetryMs));
+      }
+    }
+  }
+
+  async giveCard(sealId: `0x${string}`, opts: GiveCardOpts = {}): Promise<AgentStorageStatus> {
+    if (inBrowser()) {
+      throw new Error('the account service takes a sign-in only for its own console; giveCard runs in Node, not in a browser');
+    }
+    if (holderSigns(this.ctx) && !opts.giver) {
+      throw new Error('a login cannot sign in at the account service; name the giver, the wallet whose 0G account pays');
+    }
+    const cfg = (await this.ctx.attestorConfig?.())?.storage ?? null;
+    if (!cfg) throw new Error('this attestor does not take cards for storage');
+    const service = this.serviceInUse(opts.accountService);
+    if (!service) {
+      throw new Error(`no 0G account service is known for chain ${String(this.ctx.chain?.id)}; pass accountService { url, signinDomain }`);
+    }
+    if (cfg.account_url && !sameService(cfg.account_url, service.url)) {
+      throw new Error(
+        `the attestor takes cards given through the 0G account service ${cfg.account_url}, ` +
+          `but this call would sign in at ${service.url}; nothing was signed`,
+      );
+    }
+    const cap = opts.capMicros ?? cfg.card_micros ?? 1_000_000;
+    if (!Number.isSafeInteger(cap) || cap <= 0) {
+      throw new Error(`capMicros must be a whole number above 0, got ${String(opts.capMicros)}`);
+    }
+    let wallet: GiverWallet | undefined = opts.giver;
+    if (!wallet) {
+      const own = this.ctx as { walletClient?: { signMessage(a: { message: string }): Promise<string> }; account?: { address: string } };
+      if (!own.walletClient || !own.account) {
+        throw new Error('giveCard needs the owner wallet (or a named giver) to sign in at the account service');
+      }
+      const account = own.account;
+      const walletClient = own.walletClient;
+      wallet = { account, signMessage: (a) => walletClient.signMessage(a) };
+    }
+    let s = await this.status(sealId);
+    if (!s.account) {
+      s = await this.open(sealId);
+      if (!s.account) throw new Error('the attestor answered no storage account');
+    }
+    const svc = new AccountService(service.url, { wallet: walletForGiver(wallet) });
+    const session = await svc.signIn(service.signinDomain, this.ctx.chain?.id ?? 16602);
+    const payer = await giverAccountsOf(svc, session, opts.from);
+    const beneficiary = s.account;
+    const [cards, balances] = await Promise.all([svc.sponsorships(session, payer.id), svc.balance(session, payer.id)]);
+    const mineLive = cards.find((c) => c.status === 'active' && c.beneficiaryId === beneficiary);
+    if (s.state === 'active' && mineLive) {
+      if (mineLive.capMicros === cap) return s;
+      await svc.changeCap(session, mineLive.id, cap);
+      return s;
+    }
+    const payingBalance = balances.find((b) => b.product === 'storage');
+    if (!payingBalance || payingBalance.spendableMicros <= 0) {
+      throw new StorageCardRefusedError('sponsor_unfunded', s, 'the 0G account that pays for this storage has nothing spendable');
+    }
+    const replacing = s.state === 'other' || s.state === 'ending' || (s.state === 'active' && !mineLive);
+    if (replacing && payingBalance.runwaySecs !== null && payingBalance.runwaySecs < RUNWAY_SECS_WHEN_REPLACING) {
+      throw new StorageCardRefusedError(
+        'runway', s,
+        `the old card is given up on the way, so the 0G account that pays has to last seven days; its runway is ${payingBalance.runwaySecs}s`,
+      );
+    }
+    const offerId = await offerTheCard(svc, session, payer, beneficiary, cap, cards);
+    return await this.acceptWithRetry(sealId, offerId);
+  }
+}
+
+const KNOWNS: Record<number, { url: string; signinDomain: string }> = {
+  16602: { url: 'https://galileo-account-server.0g.ai', signinDomain: 'galileo-account.0g.ai' },
+};
+
+export interface StorageAccountService {
+  url: string;
+  signinDomain: string;
+}
+
+export interface GiverAccountServiceOpts {
+  url: string;
+  signinDomain: string;
+}
+
+export type GiverWallet = AccountServiceWallet;
+
+export interface GiveCardOpts {
+  capMicros?: number;
+  from?: string;
+  giver?: GiverWallet;
+  accountService?: GiverAccountServiceOpts;
+}
+
+export interface OfferStorageCardOpts {
+  account: string;
+  capMicros: number;
+  giver: GiverWallet;
+  from?: string;
+  chainId: number;
+  accountService?: GiverAccountServiceOpts;
+}
+
+const RUNWAY_SECS_WHEN_REPLACING = 7 * 86400;
+
+function inBrowser(): boolean {
+  return (globalThis as { window?: unknown }).window !== undefined;
+}
+
+function sameService(a: string, b: string): boolean {
+  const strip = (u: string) => u.trim().replace(/\/+$/, '').toLowerCase();
+  return strip(a) === strip(b);
+}
+
+function walletForGiver(giver: GiverWallet | undefined): AccountServiceWallet {
+  if (!giver || !giver.account?.address || typeof giver.signMessage !== 'function') {
+    throw new Error('giver must be a wallet (an `account` with its address and `signMessage`)');
+  }
+  return giver;
+}
+
+async function giverAccountsOf(svc: AccountService, session: string, from: string | undefined): Promise<AccountRow> {
+  const rows = await svc.accounts(session);
+  const chosen = from !== undefined
+    ? rows.find((r) => r.id === from)
+    : rows.find((r) => r.kind === 'personal' && r.role === 'owner');
+  if (!chosen) {
+    throw new Error(from !== undefined
+      ? `the 0G account ${from} is not one of this wallet's accounts`
+      : 'this wallet has no personal 0G account to pay from');
+  }
+  if (chosen.status !== 'active' || chosen.role !== 'owner') {
+    throw new Error(`the 0G account ${chosen.id} is ${chosen.status}, role ${chosen.role}; a card can only be given from an active account of an owner`);
+  }
+  return chosen;
+}
+
+async function openOfferOf(svc: AccountService, session: string, payer: string, beneficiary: string): Promise<Sponsorship | undefined> {
+  const cards = await svc.sponsorships(session, payer);
+  return cards.find((c) => c.status === 'offered' && c.beneficiaryId === beneficiary);
+}
+
+async function offerTheCard(
+  svc: AccountService,
+  session: string,
+  payer: AccountRow,
+  beneficiary: string,
+  capMicros: number,
+  cards?: Sponsorship[],
+): Promise<string> {
+  const open = cards
+    ? cards.find((c) => c.status === 'offered' && c.beneficiaryId === beneficiary)
+    : await openOfferOf(svc, session, payer.id, beneficiary);
+  if (open) {
+    if (open.capMicros === capMicros) return open.id;
+    await svc.withdraw(session, open.id);
+  }
+  try {
+    return (await svc.offer(session, { sponsorId: payer.id, beneficiaryId: beneficiary, capMicros })).id;
+  } catch (e) {
+    if ((e as { status?: number; code?: string }).status !== 409 || (e as { code?: string }).code !== 'offer_pending') throw e;
+    return await openOfferOf(svc, session, payer.id, beneficiary).then((again) => {
+      if (!again) throw e;
+      if (again.capMicros === capMicros) return again.id;
+      return svc.withdraw(session, again.id).then(() => svc.offer(session, { sponsorId: payer.id, beneficiaryId: beneficiary, capMicros })).then((o) => o.id);
+    });
+  }
+}
+
+/** The offer alone, for whoever pays for somebody else's agent: signs in with
+ *  the giver's wallet at the account service, offers a storage card to
+ *  `account`, and answers the offer's id. Nothing is accepted here. */
+export async function offerStorageCard(p: OfferStorageCardOpts): Promise<{ offerId: string }> {
+  if (inBrowser()) {
+    throw new Error('the account service takes a sign-in only for its own console; offerStorageCard runs in Node, not in a browser');
+  }
+  const service = p.accountService ?? KNOWNS[p.chainId];
+  if (!service) {
+    throw new Error(`no 0G account service is known for chain ${p.chainId}; pass accountService { url, signinDomain }`);
+  }
+  if (!p.account) throw new Error('offerStorageCard: account is required');
+  if (!Number.isSafeInteger(p.capMicros) || p.capMicros <= 0) {
+    throw new Error(`capMicros must be a whole number above 0, got ${String(p.capMicros)}`);
+  }
+  const svc = new AccountService(service.url, { wallet: walletForGiver(p.giver) });
+  const session = await svc.signIn(service.signinDomain, p.chainId);
+  const payer = await giverAccountsOf(svc, session, p.from);
+  return { offerId: await offerTheCard(svc, session, payer, p.account, p.capMicros) };
 }
