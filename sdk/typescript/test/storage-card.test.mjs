@@ -493,7 +493,7 @@ test('the account service side of the same deadline says no_answer', async () =>
     attestorUrl: `http://127.0.0.1:${att.port}`,
     account: OWNER, walletClient: { signMessage: ({ message }) => OWNER.signMessage({ message }) }, chain: { id: 16602 },
     attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, account_url: `http://127.0.0.1:${acc.address().port}`, confirm_url: null } }),
-  }, { wholeLimitMs: 10 });
+  }, { wholeLimitMs: 300 });
   const err = await ag.giveCard(SEAL, { accountService: { url: `http://127.0.0.1:${acc.address().port}`, signinDomain: 'galileo-account.0g.ai' } })
     .then(() => null, (e) => e);
   assert.ok(err, 'a giveCard whose sign-in never answers ends');

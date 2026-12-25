@@ -108,22 +108,19 @@ export class AccountService {
     session: string | null,
     change: boolean,
     once: boolean = false,
-    deadlineMs?: number,
+    deadline?: { at: number },
   ): Promise<unknown> {
     const ATTEMPT_COUNT = once ? 1 : 3;
     let idem: string | undefined;
     if (change) idem = Array.from(randomBytes(16), (b) => b.toString(16).padStart(2, '0')).join('');
     let lastErr: unknown;
     for (let attempt = 0; attempt < ATTEMPT_COUNT; attempt++) {
-      if (attempt > 0) {
-        if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
-          throw new AccountServiceError(0, 'no_answer', 'the 0G account service did not answer');
-        }
-        const waitMs = deadlineMs === undefined ? 500 * 2 ** (attempt - 1) : Math.min(500 * 2 ** (attempt - 1), Math.max(0, deadlineMs - Date.now()));
-        await new Promise((r) => setTimeout(r, waitMs));
-      }
-      if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+      if (deadline !== undefined && Date.now() >= deadline.at) {
         throw new AccountServiceError(0, 'no_answer', 'the 0G account service did not answer');
+      }
+      if (attempt > 0) {
+        const waitMs = deadline === undefined ? 500 * 2 ** (attempt - 1) : Math.min(500 * 2 ** (attempt - 1), Math.max(0, deadline.at - Date.now()));
+        await new Promise((r) => setTimeout(r, waitMs));
       }
       let res: Response;
       try {
@@ -136,8 +133,8 @@ export class AccountService {
             ...(idem !== undefined ? { 'idempotency-key': idem } : {}),
           },
           ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-          signal: deadlineMs !== undefined
-            ? AbortSignal.any([AbortSignal.timeout(10_000), AbortSignal.timeout(Math.max(0, deadlineMs - Date.now()))])
+          signal: deadline !== undefined
+            ? AbortSignal.any([AbortSignal.timeout(10_000), AbortSignal.timeout(Math.max(0, deadline.at - Date.now()))])
             : AbortSignal.timeout(10_000),
         });
       } catch (e) {
@@ -195,9 +192,9 @@ export class AccountService {
     return (rows[key] as unknown[]).map(map);
   }
 
-  async signIn(domain: string, chainId: number, deadlineMs?: number): Promise<string> {
+  async signIn(domain: string, chainId: number, deadline?: { at: number }): Promise<string> {
     for (let attempt = 0; attempt < 2; attempt++) {
-      const nonceAnswer = await this.call('/v1/auth/wallet/nonce', 'POST', undefined, null, false, false, deadlineMs) as { nonce?: unknown };
+      const nonceAnswer = await this.call('/v1/auth/wallet/nonce', 'POST', undefined, null, false, false, deadline) as { nonce?: unknown };
       if (typeof nonceAnswer.nonce !== 'string' || !nonceAnswer.nonce) throw badAnswer(200, 'no nonce');
       const message = walletSigninMessage({
         domain, address: this.opts.wallet.account.address, nonce: nonceAnswer.nonce,
@@ -205,7 +202,7 @@ export class AccountService {
       });
       const signature = await this.opts.wallet.signMessage({ message });
       try {
-        const verified = await this.call('/v1/auth/wallet/verify', 'POST', { message, signature }, null, false, true, deadlineMs) as { session?: unknown };
+        const verified = await this.call('/v1/auth/wallet/verify', 'POST', { message, signature }, null, false, true, deadline) as { session?: unknown };
         if (typeof verified.session !== 'string' || !verified.session) throw badAnswer(200, 'no session');
         return verified.session;
       } catch (e) {
@@ -216,8 +213,8 @@ export class AccountService {
     throw new AccountServiceError(0, 'no_answer', 'the 0G account service did not answer');
   }
 
-  async accounts(session: string, deadlineMs?: number): Promise<AccountRow[]> {
-    const answer = await this.call('/v1/accounts', 'GET', undefined, session, false, false, deadlineMs);
+  async accounts(session: string, deadline?: { at: number }): Promise<AccountRow[]> {
+    const answer = await this.call('/v1/accounts', 'GET', undefined, session, false, false, deadline);
     return this.rowsOf(answer, 'accounts', (row) => {
       const r = (row ?? {}) as Record<string, unknown>;
       return {
@@ -231,8 +228,8 @@ export class AccountService {
     });
   }
 
-  async balance(session: string, accountId: string, deadlineMs?: number): Promise<ProductBalance[]> {
-    const answer = await this.call(`/v1/accounts/${encodeURIComponent(accountId)}/balance`, 'GET', undefined, session, false, false, deadlineMs);
+  async balance(session: string, accountId: string, deadline?: { at: number }): Promise<ProductBalance[]> {
+    const answer = await this.call(`/v1/accounts/${encodeURIComponent(accountId)}/balance`, 'GET', undefined, session, false, false, deadline);
     return this.rowsOf(answer, 'balances', (row) => {
       const r = (row ?? {}) as Record<string, unknown>;
       return {
@@ -248,18 +245,18 @@ export class AccountService {
     });
   }
 
-  async sponsorships(session: string, accountId: string, deadlineMs?: number): Promise<Sponsorship[]> {
-    const answer = await this.call(`/v1/accounts/${encodeURIComponent(accountId)}/sponsorships`, 'GET', undefined, session, false, false, deadlineMs);
+  async sponsorships(session: string, accountId: string, deadline?: { at: number }): Promise<Sponsorship[]> {
+    const answer = await this.call(`/v1/accounts/${encodeURIComponent(accountId)}/sponsorships`, 'GET', undefined, session, false, false, deadline);
     return this.rowsOf(answer, 'sponsorships', sponsorshipOf);
   }
 
-  async offer(session: string, p: { sponsorId: string; beneficiaryId: string; capMicros: number }, deadlineMs?: number): Promise<Sponsorship> {
+  async offer(session: string, p: { sponsorId: string; beneficiaryId: string; capMicros: number }, deadline?: { at: number }): Promise<Sponsorship> {
     const answer = await this.call('/v1/sponsorships', 'POST', {
       sponsor_id: p.sponsorId,
       beneficiary_id: p.beneficiaryId,
       products: ['storage'],
       cap_micros: p.capMicros,
-    }, session, true, false, deadlineMs) as { sponsorship?: unknown };
+    }, session, true, false, deadline) as { sponsorship?: unknown };
     const row = (answer ?? {}) as Record<string, unknown>;
     if (!row.sponsorship || typeof row.sponsorship !== 'object' || typeof (row.sponsorship as Record<string, unknown>).id !== 'string' || !(row.sponsorship as Record<string, unknown>).id) {
       throw badAnswer(201, 'no sponsorship with an id');
@@ -267,11 +264,11 @@ export class AccountService {
     return sponsorshipOf(row.sponsorship);
   }
 
-  async withdraw(session: string, sponsorshipId: string, deadlineMs?: number): Promise<void> {
-    await this.call(`/v1/sponsorships/${encodeURIComponent(sponsorshipId)}/withdraw`, 'POST', undefined, session, true, false, deadlineMs);
+  async withdraw(session: string, sponsorshipId: string, deadline?: { at: number }): Promise<void> {
+    await this.call(`/v1/sponsorships/${encodeURIComponent(sponsorshipId)}/withdraw`, 'POST', undefined, session, true, false, deadline);
   }
 
-  async changeCap(session: string, sponsorshipId: string, capMicros: number, deadlineMs?: number): Promise<void> {
-    await this.call(`/v1/sponsorships/${encodeURIComponent(sponsorshipId)}`, 'PATCH', { cap_micros: capMicros }, session, true, false, deadlineMs);
+  async changeCap(session: string, sponsorshipId: string, capMicros: number, deadline?: { at: number }): Promise<void> {
+    await this.call(`/v1/sponsorships/${encodeURIComponent(sponsorshipId)}`, 'PATCH', { cap_micros: capMicros }, session, true, false, deadline);
   }
 }

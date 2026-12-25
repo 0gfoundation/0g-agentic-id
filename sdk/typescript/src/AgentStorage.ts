@@ -228,23 +228,25 @@ export class AgentStorage {
     sealId: `0x${string}`,
     what: string,
     route: { method: 'GET' | 'POST'; path: string; body?: Record<string, unknown>; timeoutMs: number },
-    deadlineMs?: number,
+    deadline?: { at: number },
   ): Promise<AgentStorageStatus> {
     requireDelegatedAgent(this.ctx, sealId, `storage ${what}`);
     requireDelegatedPermission(this.ctx, 'settings', `storage ${what}`);
     const { walletClient, account } = requireRequestSigner(this.ctx);
     const message = storageAuthMessage(sealId, Math.floor(Date.now() / 1000), what);
+    const signedAt = Date.now();
     const signature = await walletClient.signMessage({ account, message });
+    if (deadline) deadline.at += Date.now() - signedAt;
     const payload = route.body === undefined ? undefined : JSON.stringify(route.body);
     const ATTEMPTS = 3;
     let lastErr: unknown;
     for (let i = 0; i < ATTEMPTS; i++) {
       if (i > 0) {
-        if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
-        const waitMs = deadlineMs === undefined ? 500 * 2 ** (i - 1) : Math.min(500 * 2 ** (i - 1), Math.max(0, deadlineMs - Date.now()));
+        if (deadline !== undefined && Date.now() >= deadline.at) break;
+        const waitMs = deadline === undefined ? 500 * 2 ** (i - 1) : Math.min(500 * 2 ** (i - 1), Math.max(0, deadline.at - Date.now()));
         await new Promise((r) => setTimeout(r, waitMs));
       }
-      if (deadlineMs !== undefined && Date.now() >= deadlineMs) break;
+      if (deadline !== undefined && Date.now() >= deadline.at) break;
       let res: Response;
       try {
         res = await fetch(this.url(route.path), {
@@ -256,7 +258,7 @@ export class AgentStorage {
             ...recordHeaders(this.ctx),
           },
           ...(payload ? { body: payload } : {}),
-          signal: combinedSignal(route.timeoutMs, deadlineMs),
+          signal: combinedSignal(route.timeoutMs, deadline),
         });
       } catch (e) {
         lastErr = e;
@@ -267,6 +269,9 @@ export class AgentStorage {
       const refusal = parseRefusal(route.path, what, res.status, text);
       if (res.status < 500) throw refusal;
       lastErr = refusal;
+    }
+    if (lastErr === undefined) {
+      throw new Error('the attestor did not answer in time; `storage status` says what became of it');
     }
     throw lastErr;
   }
@@ -288,8 +293,8 @@ export class AgentStorage {
     });
   }
 
-  private async acceptWithRetry(sealId: `0x${string}`, offerId: string, deadlineMs?: number): Promise<AgentStorageStatus> {
-    const deadline = Date.now() + this.busyLimitMs;
+  private async acceptWithRetry(sealId: `0x${string}`, offerId: string, deadline: { at: number }): Promise<AgentStorageStatus> {
+    const busyWall = Math.min(deadline.at, Date.now() + this.busyLimitMs);
     for (;;) {
       try {
         return await this.request(sealId, `accept-${offerId}`, {
@@ -297,17 +302,17 @@ export class AgentStorage {
           path: '/storage/account/accept',
           body: { seal_id: sealId.toLowerCase(), sponsorship: offerId },
           timeoutMs: 40_000,
-        }, deadlineMs ?? deadline);
+        }, deadline);
       } catch (e) {
         if (!(e instanceof AgentStorageError) || e.code !== 'storage_busy') throw e;
-        const wall = deadlineMs !== undefined ? Math.min(deadline, deadlineMs) : deadline;
-        if (Date.now() + this.busyRetryMs >= wall) throw e;
-        await new Promise((r) => setTimeout(r, this.busyRetryMs));
+        if (Date.now() + this.busyRetryMs >= busyWall) throw e;
+        await new Promise((r) => setTimeout(r, Math.min(this.busyRetryMs, Math.max(0, busyWall - Date.now()))));
       }
     }
   }
 
   async giveCard(sealId: `0x${string}`, opts: GiveCardOpts = {}): Promise<AgentStorageStatus> {
+    const deadline = { at: Date.now() + this.wholeLimitMs };
     if (inBrowser()) {
       throw new Error('the account service takes a sign-in only for its own console; giveCard runs in Node, not in a browser');
     }
@@ -340,29 +345,28 @@ export class AgentStorage {
       const walletClient = own.walletClient;
       wallet = { account, signMessage: (a) => walletClient.signMessage(a) };
     }
-    const deadlineMs = Date.now() + this.wholeLimitMs;
     const step = opts.onStep;
     step?.('read');
-    let s = await this.request(sealId, 'read', { method: 'GET', path: `/storage/account?seal_id=${sealId.toLowerCase()}`, timeoutMs: 15_000 }, deadlineMs);
+    let s = await this.request(sealId, 'read', { method: 'GET', path: `/storage/account?seal_id=${sealId.toLowerCase()}`, timeoutMs: 15_000 }, deadline);
     if (!s.account) {
-      s = await this.request(sealId, 'open', { method: 'POST', path: '/storage/account', body: { seal_id: sealId.toLowerCase() }, timeoutMs: 40_000 }, deadlineMs);
+      s = await this.request(sealId, 'open', { method: 'POST', path: '/storage/account', body: { seal_id: sealId.toLowerCase() }, timeoutMs: 40_000 }, deadline);
       if (!s.account) throw new Error('the attestor answered no storage account');
     }
     step?.('signin');
-    const svc = new AccountService(service.url, { wallet: walletForGiver(wallet) });
-    const session = await svc.signIn(service.signinDomain, this.ctx.chain?.id ?? 16602, deadlineMs);
-    const payer = await giverAccountsOf(svc, session, opts.from, deadlineMs);
+    const svc = new AccountService(service.url, { wallet: withDeadline(wallet, deadline) });
+    const session = await svc.signIn(service.signinDomain, this.ctx.chain?.id ?? 16602, deadline);
+    const payer = await giverAccountsOf(svc, session, opts.from, deadline);
     const beneficiary = s.account;
     const [cards, balances] = await Promise.all([
-      svc.sponsorships(session, payer.id, deadlineMs),
-      svc.balance(session, payer.id, deadlineMs),
+      svc.sponsorships(session, payer.id, deadline),
+      svc.balance(session, payer.id, deadline),
     ]);
     const mineLive = cards.find((c) => c.status === 'active' && forStorage(c, beneficiary));
     if (s.state === 'active' && mineLive) {
       if (mineLive.capMicros === cap) return s;
       step?.('change', { fromMicros: mineLive.capMicros, toMicros: cap });
-      await svc.changeCap(session, mineLive.id, cap, deadlineMs);
-      return await this.request(sealId, 'read', { method: 'GET', path: `/storage/account?seal_id=${sealId.toLowerCase()}`, timeoutMs: 15_000 }, deadlineMs);
+      await svc.changeCap(session, mineLive.id, cap, deadline);
+      return await this.request(sealId, 'read', { method: 'GET', path: `/storage/account?seal_id=${sealId.toLowerCase()}`, timeoutMs: 15_000 }, deadline);
     }
     const payingBalance = balances.find((b) => b.product === 'storage');
     if (!payingBalance || payingBalance.spendableMicros <= 0) {
@@ -376,9 +380,9 @@ export class AgentStorage {
       );
     }
     step?.('offer');
-    const offerId = await offerTheCard(svc, session, payer, beneficiary, cap, deadlineMs, cards);
+    const offerId = await offerTheCard(svc, session, payer, beneficiary, cap, deadline, cards);
     step?.('accept');
-    return await this.acceptWithRetry(sealId, offerId, deadlineMs);
+    return await this.acceptWithRetry(sealId, offerId, deadline);
   }
 }
 
@@ -423,15 +427,15 @@ function inBrowser(): boolean {
 
 const WHOLE_LIMIT_MS = 60_000;
 
-function combinedSignal(timeoutMs: number, deadlineMs?: number): AbortSignal {
+function combinedSignal(timeoutMs: number, deadline: { at: number } | undefined): AbortSignal {
   const own = AbortSignal.timeout(timeoutMs);
-  if (deadlineMs === undefined) return own;
+  if (deadline === undefined) return own;
   const any = (AbortSignal as { any?: (signals: AbortSignal[]) => AbortSignal }).any;
-  if (any) return any([own, AbortSignal.timeout(Math.max(0, deadlineMs - Date.now()))]);
+  if (any) return any([own, AbortSignal.timeout(Math.max(0, deadline.at - Date.now()))]);
   const controller = new AbortController();
   const abort = () => controller.abort();
   own.addEventListener('abort', abort);
-  AbortSignal.timeout(Math.max(0, deadlineMs - Date.now())).addEventListener('abort', abort);
+  AbortSignal.timeout(Math.max(0, deadline.at - Date.now())).addEventListener('abort', abort);
   return controller.signal;
 }
 
@@ -447,8 +451,8 @@ function walletForGiver(giver: GiverWallet | undefined): AccountServiceWallet {
   return giver;
 }
 
-async function giverAccountsOf(svc: AccountService, session: string, from: string | undefined, deadlineMs?: number): Promise<AccountRow> {
-  const rows = await svc.accounts(session, deadlineMs);
+async function giverAccountsOf(svc: AccountService, session: string, from: string | undefined, deadline?: { at: number }): Promise<AccountRow> {
+  const rows = await svc.accounts(session, deadline);
   const chosen = from !== undefined
     ? rows.find((r) => r.id === from)
     : rows.find((r) => r.kind === 'personal' && r.role === 'owner');
@@ -463,12 +467,26 @@ async function giverAccountsOf(svc: AccountService, session: string, from: strin
   return chosen;
 }
 
+function withDeadline(wallet: GiverWallet, deadline: { at: number }): GiverWallet {
+  return {
+    account: wallet.account,
+    signMessage: async (args) => {
+      const started = Date.now();
+      try {
+        return await wallet.signMessage(args);
+      } finally {
+        deadline.at += Date.now() - started;
+      }
+    },
+  };
+}
+
 function forStorage(card: Sponsorship, beneficiary: string): boolean {
   return card.beneficiaryId === beneficiary && card.products.includes('storage');
 }
 
-async function openOfferOf(svc: AccountService, session: string, payer: string, beneficiary: string, deadlineMs?: number): Promise<Sponsorship | undefined> {
-  const cards = await svc.sponsorships(session, payer, deadlineMs);
+async function openOfferOf(svc: AccountService, session: string, payer: string, beneficiary: string, deadline?: { at: number }): Promise<Sponsorship | undefined> {
+  const cards = await svc.sponsorships(session, payer, deadline);
   return cards.find((c) => c.status === 'offered' && forStorage(c, beneficiary));
 }
 
@@ -478,25 +496,25 @@ async function offerTheCard(
   payer: AccountRow,
   beneficiary: string,
   capMicros: number,
-  deadlineMs?: number,
+  deadline?: { at: number },
   cards?: Sponsorship[],
 ): Promise<string> {
   const open = cards
     ? cards.find((c) => c.status === 'offered' && forStorage(c, beneficiary))
-    : await openOfferOf(svc, session, payer.id, beneficiary, deadlineMs);
+    : await openOfferOf(svc, session, payer.id, beneficiary, deadline);
   if (open) {
     if (open.capMicros === capMicros) return open.id;
-    await svc.withdraw(session, open.id, deadlineMs);
+    await svc.withdraw(session, open.id, deadline);
   }
   try {
-    return (await svc.offer(session, { sponsorId: payer.id, beneficiaryId: beneficiary, capMicros }, deadlineMs)).id;
+    return (await svc.offer(session, { sponsorId: payer.id, beneficiaryId: beneficiary, capMicros }, deadline)).id;
   } catch (e) {
     if ((e as { status?: number; code?: string }).status !== 409 || (e as { code?: string }).code !== 'offer_pending') throw e;
-    const again = await openOfferOf(svc, session, payer.id, beneficiary, deadlineMs);
+    const again = await openOfferOf(svc, session, payer.id, beneficiary, deadline);
     if (!again || !forStorage(again, beneficiary)) throw e;
     if (again.capMicros === capMicros) return again.id;
-    await svc.withdraw(session, again.id, deadlineMs);
-    return (await svc.offer(session, { sponsorId: payer.id, beneficiaryId: beneficiary, capMicros }, deadlineMs)).id;
+    await svc.withdraw(session, again.id, deadline);
+    return (await svc.offer(session, { sponsorId: payer.id, beneficiaryId: beneficiary, capMicros }, deadline)).id;
   }
 }
 
@@ -515,9 +533,9 @@ export async function offerStorageCard(p: OfferStorageCardOpts): Promise<{ offer
   if (!Number.isSafeInteger(p.capMicros) || p.capMicros <= 0) {
     throw new Error(`capMicros must be a whole number above 0, got ${String(p.capMicros)}`);
   }
-  const deadlineMs = Date.now() + WHOLE_LIMIT_MS;
-  const svc = new AccountService(service.url, { wallet: walletForGiver(p.giver) });
-  const session = await svc.signIn(service.signinDomain, p.chainId, deadlineMs);
-  const payer = await giverAccountsOf(svc, session, p.from, deadlineMs);
-  return { offerId: await offerTheCard(svc, session, payer, p.account, p.capMicros, deadlineMs) };
+  const deadline = { at: Date.now() + WHOLE_LIMIT_MS };
+  const svc = new AccountService(service.url, { wallet: withDeadline(walletForGiver(p.giver), deadline) });
+  const session = await svc.signIn(service.signinDomain, p.chainId, deadline);
+  const payer = await giverAccountsOf(svc, session, p.from, deadline);
+  return { offerId: await offerTheCard(svc, session, payer, p.account, p.capMicros, deadline) };
 }
