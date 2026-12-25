@@ -33,8 +33,8 @@ pub enum AccountCall {
     ExtendKey(String, i64),
     RevokeKey(String),
     Cards(String),
-    TakeCard(String),
-    LeaveCard(String),
+    TakeCard(String, String),
+    LeaveCard(String, String),
     Money(String),
     Standing(Address),
     SendNoticesCode(String),
@@ -392,11 +392,18 @@ impl AccountService for MockAccountService {
             .collect())
     }
 
-    async fn take_card(&self, card_id: &str) -> Result<Card, AccountError> {
-        self.take("take_card", AccountCall::TakeCard(card_id.into()))
-            .await?;
+    async fn take_card(&self, account_id: &str, card_id: &str) -> Result<Card, AccountError> {
+        self.take(
+            "take_card",
+            AccountCall::TakeCard(account_id.into(), card_id.into()),
+        )
+        .await?;
         let mut state = self.state.lock().unwrap();
-        let Some(at) = state.cards.iter().position(|(_, c)| c.id == card_id) else {
+        let Some(at) = state
+            .cards
+            .iter()
+            .position(|(account, card)| account == account_id && card.id == card_id)
+        else {
             return Err(refused("take_card", "not_found"));
         };
         let (account, card) = state.cards[at].clone();
@@ -423,12 +430,19 @@ impl AccountService for MockAccountService {
         Ok(taken)
     }
 
-    async fn leave_card(&self, card_id: &str) -> Result<(), AccountError> {
-        self.take("leave_card", AccountCall::LeaveCard(card_id.into()))
-            .await?;
+    async fn leave_card(&self, account_id: &str, card_id: &str) -> Result<(), AccountError> {
+        self.take(
+            "leave_card",
+            AccountCall::LeaveCard(account_id.into(), card_id.into()),
+        )
+        .await?;
         {
             let mut state = self.state.lock().unwrap();
-            let Some((_, card)) = state.cards.iter_mut().find(|(_, c)| c.id == card_id) else {
+            let Some((_, card)) = state
+                .cards
+                .iter_mut()
+                .find(|(account, card)| account == account_id && card.id == card_id)
+            else {
                 return Err(refused("leave_card", "not_found"));
             };
             match card.state {
@@ -551,8 +565,14 @@ mod tests {
         assert_eq!(reason(&s, 1).await, "no_funds");
         let card = s.offer(&account, "wang", 1_000_000);
         assert_eq!(reason(&s, 1).await, "no_funds");
-        assert_eq!(s.take_card(&card).await.unwrap().state, CardState::Active);
-        assert_eq!(s.take_card(&card).await.unwrap().state, CardState::Active);
+        assert_eq!(
+            s.take_card(&account, &card).await.unwrap().state,
+            CardState::Active
+        );
+        assert_eq!(
+            s.take_card(&account, &card).await.unwrap().state,
+            CardState::Active
+        );
         assert!(s.standing(&[1; 32]).await.unwrap().serves);
         s.has_used(&account, 1_000_000);
         assert_eq!(reason(&s, 1).await, "sponsor_cap");
@@ -563,22 +583,31 @@ mod tests {
         let s = MockAccountService::new();
         let account = s.open(AGENT, "a").await.unwrap();
         s.add_key(&own(&account, 1)).await.unwrap();
+        let elsewhere = s.open(OTHER, "b").await.unwrap();
         let wang = s.offer(&account, "wang", 1_000_000);
-        s.take_card(&wang).await.unwrap();
+        let stray = s.take_card(&elsewhere, &wang).await.unwrap_err();
+        assert!(stray.refused_with("not_found"));
+        s.take_card(&account, &wang).await.unwrap();
         let li = s.offer(&account, "li", 1_000_000);
-        assert_eq!(s.take_card(&li).await, Err(AccountError::OtherCard));
+        assert_eq!(
+            s.take_card(&account, &li).await,
+            Err(AccountError::OtherCard)
+        );
 
         s.hand_back(&wang);
         assert_eq!(reason(&s, 1).await, "sponsor_ending");
-        assert_eq!(s.take_card(&li).await, Err(AccountError::OtherCard));
-        s.leave_card(&wang).await.unwrap();
-        s.leave_card(&wang).await.unwrap();
+        assert_eq!(
+            s.take_card(&account, &li).await,
+            Err(AccountError::OtherCard)
+        );
+        s.leave_card(&account, &wang).await.unwrap();
+        s.leave_card(&account, &wang).await.unwrap();
         s.has_money("li", false);
-        let refused = s.take_card(&li).await.unwrap_err();
+        let refused = s.take_card(&account, &li).await.unwrap_err();
         assert!(refused.refused_with("sponsor_unfunded"));
         assert_eq!(reason(&s, 1).await, "no_funds");
         s.has_money("li", true);
-        s.take_card(&li).await.unwrap();
+        s.take_card(&account, &li).await.unwrap();
         assert!(s.standing(&[1; 32]).await.unwrap().serves);
         let states: Vec<_> = s.cards(&account).await.unwrap();
         assert_eq!(states[0].sponsor_id, "li");
@@ -612,7 +641,7 @@ mod tests {
         let s = MockAccountService::new();
         let account = s.open(AGENT, "a").await.unwrap();
         let card = s.offer(&account, "wang", 1_000_000);
-        s.take_card(&card).await.unwrap();
+        s.take_card(&account, &card).await.unwrap();
         let late = s.offer(&account, "li", 1_000_000);
         let guest = NewKey {
             account_id: account.clone(),
@@ -627,7 +656,7 @@ mod tests {
         s.pass_time(8 * 86_400);
         assert!(s.standing(&[3; 32]).await.unwrap().serves);
         assert!(s
-            .take_card(&late)
+            .take_card(&account, &late)
             .await
             .unwrap_err()
             .refused_with("sponsorship_state"));

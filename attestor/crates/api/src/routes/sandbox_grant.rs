@@ -291,6 +291,7 @@ mod tests {
             sandbox_provider_addr: Some(PROVIDER),
             sandbox_serving_addr: None,
             sandbox_broker: None,
+            storage_accounts: None,
             reputation_registry_addr: None,
             verified_feedback_addr: None,
             feedback_batcher_addr: None,

@@ -157,13 +157,16 @@ pub trait AccountService: Send + Sync {
     async fn revoke_key(&self, key_id: &str) -> Result<(), AccountError>;
 
     /// Every card this storage account ever had or is offered, newest first.
+    /// An offer whose time is over is [`CardState::Over`], whatever it is
+    /// called.
     async fn cards(&self, account_id: &str) -> Result<Vec<Card>, AccountError>;
 
-    /// Takes an offer. Ok when it is taken already.
-    async fn take_card(&self, card_id: &str) -> Result<Card, AccountError>;
+    /// Takes an offer made to this storage account. Ok when it is taken
+    /// already.
+    async fn take_card(&self, account_id: &str, card_id: &str) -> Result<Card, AccountError>;
 
     /// Ends a card this storage account has, at once. Ok when it is over.
-    async fn leave_card(&self, card_id: &str) -> Result<(), AccountError>;
+    async fn leave_card(&self, account_id: &str, card_id: &str) -> Result<(), AccountError>;
 
     /// What was used between two midnights (UTC), `to` left out, whoever paid.
     async fn money(
@@ -179,6 +182,24 @@ pub trait AccountService: Send + Sync {
     /// Has a code mailed to the address the notices user shall have.
     async fn send_notices_code(&self, address: &str) -> Result<(), AccountError>;
     async fn bind_notices(&self, address: &str, code: &str) -> Result<(), AccountError>;
+}
+
+/// What the giver of a card reads in their own 0G account. The account service
+/// takes 1 to 100 printable characters.
+pub fn storage_account_name(agent: SealId, name: &str) -> String {
+    let id = format!("{agent:#x}");
+    let short = format!("{}\u{2026}{}", &id[..6], &id[62..]);
+    let readable: String = name
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| c.is_alphanumeric() || c.is_ascii_graphic() || *c == ' ')
+        .collect();
+    let words = readable.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = words.chars().take(60).collect();
+    match cut.trim_end() {
+        "" => format!("AgentDNA {short}"),
+        cut => format!("AgentDNA {cut} {short}"),
+    }
 }
 
 /// What a storage key is derived from: `kms(material)`. Longer than a seal's
@@ -227,6 +248,24 @@ pub mod mocks;
 mod tests {
     use super::*;
     use crate::crypto::seal_material;
+
+    #[test]
+    fn a_storage_account_is_named_after_its_agent() {
+        let agent: SealId = "0x12ab000000000000000000000000000000000000000000000000000000cdef01"
+            .parse()
+            .unwrap();
+        let named = |name: &str| storage_account_name(agent, name);
+        assert_eq!(named("Helper"), "AgentDNA Helper 0x12ab\u{2026}ef01");
+        assert_eq!(
+            named("\u{5c0f}\u{738b} \u{7684}\n helper"),
+            "AgentDNA \u{5c0f}\u{738b} \u{7684} helper 0x12ab\u{2026}ef01"
+        );
+        for nothing in ["", "  ", "\u{200d}\u{202e}\u{7}", "\u{1f916}"] {
+            assert_eq!(named(nothing), "AgentDNA 0x12ab\u{2026}ef01", "{nothing:?}");
+        }
+        assert_eq!(named(&"\u{738b}".repeat(500)).chars().count(), 81);
+        assert_eq!(named(&"a ".repeat(500)).chars().count(), 80);
+    }
 
     #[test]
     fn no_two_uses_share_a_material() {
