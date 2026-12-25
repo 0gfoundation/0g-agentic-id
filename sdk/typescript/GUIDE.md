@@ -20,7 +20,7 @@ const ag = await AgentDNA.fromAttestor('https://agentdna.0g.ai', {
 // pass `overrides: { agenticID: '0x…', … }` — explicit always wins.
 ```
 
-The trust model already rests on the TEE attestor you acknowledged — its
+The trust model rests on the TEE attestor — its
 /config is as trustworthy as everything else it does, so this is the one
 construction path you need.
 
@@ -86,7 +86,7 @@ Or skip the hand wiring: `AgentDNA.fromAttestor('https://agentdna.0g.ai', …)` 
 | **write to the chain** (deploy, transfer, feedback) | `+ account` | writes need a signature |
 | **manage containers / see deploy status** (stop/start, `deploying`→`running`) | `+ attestorUrl` | that status lives in the attestor's DB, not on chain |
 
-`attestorUrl` also lets the SDK auto-resolve a few values from the attestor's `/config` (sandbox-provider address, trust-root appIds, current sealed image). Without it those methods still work — you just pass those arguments explicitly.
+`attestorUrl` also lets the SDK auto-resolve a few values from the attestor's `/config` (sandbox-provider address, the apps a deposit payer acknowledges, current sealed image). Without it those methods still work — you just pass those arguments explicitly.
 
 `AgentDNAConfig` full shape: `{ addresses, account?, rpcUrl?, attestorUrl?, walletClient?, chain?, componentAppIds? }`.
 
@@ -483,7 +483,7 @@ await ag.reputation.revokeFeedback(agentId, idx);              // → tx hash "0
 
 ## Top-level ops (not scoped to one agent)
 
-Acknowledging the TEE trust-root set and funding the prepaid sandbox balance aren't agent-specific, so they sit directly on the facade.
+Acknowledging the sandbox provider's version (a deposit payer's one-time signature) and funding the prepaid sandbox balance aren't agent-specific, so they sit directly on the facade.
 
 > **Two different balances — don't confuse them:**
 > - **`ag.deposit()` → the prepaid sandbox balance** (SandboxServing). The agent's **runtime / serving cost**, **pay-as-you-go**: the sandbox provider bills it per-minute while the container runs. Per depositor, not per-agent; `getBalance()` reads it; deploy preflights it (≥ 0.1 OG).
@@ -497,8 +497,8 @@ import { parseEther } from 'viem';
 
 const provider = '0x2222222222222222222222222222222222222222';  // the sandbox provider's address
 
-// trust-root acknowledgment (TappRegistry, spans attestor + kms + sandbox-provider)
-await ag.ackStatus(owner);   // → { allAcked: false, missing: ["0g-kms"] }   what `owner` still needs to ack
+// what a deposit payer acknowledges: the sandbox provider's version (TappRegistry)
+await ag.ackStatus(owner);   // → { allAcked: false, missing: ["0g-sandbox-provider"] }   what `owner` still needs to ack; nothing on the 0G-account way
 await ag.components(owner);  // → per-component detail from TappRegistry: [{ appId, acked, ackVersion, owner, composeHash, imageHashes, nodes }, …] — the "what am I acking" data behind ack()
 const ackTx = await ag.ack();   // → tx hash "0x…", or null if nothing was missing
 if (ackTx) await ag.waitForTransaction(ackTx);   // see the read-after-write note below
@@ -513,9 +513,9 @@ const depositTx = await ag.deposit({ amountWei: parseEther('0.5') }); // → tx 
 await ag.waitForTransaction(depositTx);
 ```
 
-The trust-root component set auto-resolves from the attestor's `GET /config` when `attestorUrl` is set (each environment names its own apps), falling back to `['0g-attestor','0g-kms','0g-sandbox-provider']`; an explicit `componentAppIds` in the config always wins. (Agent-seal gas top-up is on the `agent` namespace above.)
+What a way needs acknowledged comes from the attestor's `GET /config`: with `deposit_ack_app_ids` the deposit way wants those apps and the 0G-account way nothing, without it the attestor's three `*_app_id` fields; an explicit `componentAppIds` in the config always wins. (Agent-seal gas top-up is on the `agent` namespace above.)
 
-`agent.deploy()` / `agent.clone()` **preflight** both prerequisites (all components acked + prepaid balance ≥ 0.1 OG) and throw a synchronous, actionable error naming the missing step — pass `{ preflight: false }` to skip. The attestor enforces the same two checks at accept (HTTP 402, codes `trust_roots_not_acked` / `insufficient_sandbox_balance`).
+`agent.deploy()` / `agent.clone()` **preflight** both prerequisites (what the pay way needs acknowledged + prepaid balance ≥ 0.1 OG) and throw a synchronous, actionable error naming the missing step — pass `{ preflight: false }` to skip. The attestor enforces the same two checks at accept (HTTP 402, codes `trust_roots_not_acked` / `insufficient_sandbox_balance`).
 
 **Read-after-write races the pending tx**: `ack()` / `deposit()` / `topUpAgentSeal()` / `attestFeedback()` are bare `writeContract` calls — they return the hash immediately, not after mining (`giveFeedback()` mines its canonical write internally but returns `attestTx` pending). Reading state right after (`ackStatus()` / `getBalance()` / `readFeedback()`) can see the pre-tx value. Each namespace has its own `waitForTransaction(txHash)` (top-level `ag`, `ag.agent`, `ag.reputation`) — await it before reading:
 
@@ -1197,7 +1197,7 @@ The CLI checks output files on entry, after replies and every 30 seconds. Automa
 
 | Command | What |
 |---|---|
-| `doctor` | Checks every deploy prerequisite — attestor reachable, RPC, wallet, gas, trust-root ack, sandbox balance ≥ 0.1 OG — and prints a remedy per failing item. Exit 0 when all green, 3 otherwise. |
+| `doctor` | Checks every deploy prerequisite — attestor reachable, RPC, wallet, gas, the sandbox provider's version acknowledged (a deposit payer's), sandbox balance ≥ 0.1 OG — and prints a remedy per failing item. Exit 0 when all green, 3 otherwise. |
 | `status <agent>` | One agent's full picture: phase, all three coordinates (agentId / sealId / agentSeal), failure reason (`--json` also carries the container `url`). `<agent>` is a decimal agentId **or** a `0x…` sealId — the CLI converts between them. When a failed deployment's reason is withheld from the public listing (#64), a configured key makes the CLI fetch it via the owner-signed listing automatically. |
 | `list [--mine] [--phase p]` | Deployment listing; `--mine` (owner-signed, needs the key) adds the owner-only fields. Empty result is `[]` + exit 0. |
 | `settings <agent> [k=v …]` | Show the agent's configuration document; with `key=value` assignments, change it. Keys: `provider`, `model`, `thinking` (`low\|high\|max`), `others` (opaque JSON — quote it: `others='{"a": 1}'`, in the REPL too), and on a 0g-harness agent `sealed` / `harness` (a version's sha256 from the trust registry's lists, which `settings <agent> versions` prints — a bare show says on one line which versions run; refused for an agent of another framework). Assignments **merge** onto the stored document; an empty value (`thinking=`) clears a field. **Both** directions are owner-signed (needs the key). A write is a compare-and-swap against the version just read: a concurrent edit by another client is refused with `SETTINGS_CONFLICT` (exit 3), never overwritten. A merged document with no `model` is refused before signing — that is the one state the container hard-fails on. The chosen model is checked against its provider's configured catalog before signing — an absence is a warning on stderr. Native providers without a catalog accept a manual model ID. A provider change requires a registered matching key and image support, then reports pending reset; execute `reset` with that provider's key. |

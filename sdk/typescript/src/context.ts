@@ -46,10 +46,6 @@ export interface AgenticIDConfig {
    * usually you just pass `account`. When set, its account is used for writes.
    */
   walletClient?: WalletClient;
-  /**
-   * Trust-root component appIds acknowledged by `sandbox.ack()`. Defaults to
-   * the standard set (attestor / kms / sandbox provider).
-   */
   componentAppIds?: string[];
   /**
    * LEGACY(model-key): only the request copy of a model key is sealed with
@@ -132,10 +128,17 @@ export interface AttestorPublicConfig {
   provider_registry_schema?: number;
   provider_registry_version?: number;
   provider_registry_digest?: string;
+  deposit_ack_app_ids?: string[];
   /** Present when this attestor orders account-way sandboxes through a
    *  broker; absent when none is configured. `signer` is null while the
    *  broker cannot be authenticated. */
   sandbox_broker?: SandboxBrokerConfig;
+}
+
+export function depositAckAppIds(cfg: AttestorPublicConfig | null): string[] | null {
+  const raw = cfg?.deposit_ack_app_ids;
+  if (!Array.isArray(raw)) return null;
+  return raw.every((id) => typeof id === 'string') ? (raw as string[]) : null;
 }
 
 /** Resolved context shared by the internal clients. */

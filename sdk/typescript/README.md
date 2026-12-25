@@ -28,7 +28,7 @@ One entry point: agent, reputation, and admin namespaces + top-level ops.
 | `ag.agent` | agent lifecycle (deploy / clone / transfer), reads (owner, agentSeal, iData…), agent-seal gas top-up |
 | `ag.reputation` | capture a TEE-signed serve-proof, verify it, submit/read on-chain feedback |
 | `ag.credentials` | the owner's credentials for an agent's sealed credential proxy: set, remove, approve requests, MCP login, audit |
-| `ag.ack()` / `ag.ackStatus()` | acknowledge the TEE trust-root component set (attestor + kms + sandbox-provider) |
+| `ag.ack()` / `ag.ackStatus()` | acknowledge the sandbox provider's version (only a wallet that pays from a deposit does) |
 | `ag.deposit()` / `ag.getBalance()` | fund / read the prepaid sandbox balance (pay-as-you-go runtime) |
 | `ag.getBalanceDetail()` / `ag.requestRefund()` / `ag.withdrawRefund()` | full 3-value account view; withdraw prepaid funds (time-locked two-step) |
 
@@ -387,8 +387,8 @@ Two distinct balances: **`ag.deposit()`** funds the prepaid sandbox balance (com
 ```ts
 import { parseEther } from 'viem';
 
-// trust-root acknowledgment (TappRegistry — spans attestor + kms + sandbox-provider)
-await ag.ackStatus(owner);   // → { allAcked, missing }
+// the deposit payer's acknowledgment of the sandbox provider's version
+await ag.ackStatus(owner);   // → { allAcked, missing }   on the deposit way; nothing on the 0G-account way
 await ag.components(owner);  // → per-component detail
 const ackTx = await ag.ack();   // → "0x…", or null if nothing was missing
 if (ackTx) await ag.waitForTransaction(ackTx);
@@ -399,7 +399,7 @@ const depositTx = await ag.deposit({ amountWei: parseEther('0.5') });
 await ag.waitForTransaction(depositTx);
 ```
 
-`deploy()`/`clone()` **preflight** both prerequisites (all components acked + balance ≥ 0.1 OG). Bare writes (`ack`/`deposit`/`topUpAgentSeal`) return before mining — `await ag.waitForTransaction(tx)` before reading state back; `giveFeedback` mines the canonical write internally and returns a pending `attestTx` to wait on (more in the [guide](./GUIDE.md#top-level-ops-not-scoped-to-one-agent)).
+`deploy()`/`clone()` **preflight** both prerequisites (what the pay way needs acknowledged + balance ≥ 0.1 OG). Bare writes (`ack`/`deposit`/`topUpAgentSeal`) return before mining — `await ag.waitForTransaction(tx)` before reading state back; `giveFeedback` mines the canonical write internally and returns a pending `attestTx` to wait on (more in the [guide](./GUIDE.md#top-level-ops-not-scoped-to-one-agent)).
 
 ## iData & framework
 
@@ -450,12 +450,13 @@ await ag.agent.start(rows[0].sealId, { payFrom: payFrom ?? 'deposit' });
 await ag.agent.stop(rows[0].sealId, sandboxId ?? rows[0].sandboxId!);
 ```
 
-A deploy on this way checks only the attestor and kms acknowledgements (the
-broker checks the providers) and a living grant naming `create`; a start
+A deploy on this way needs a living grant naming `create`, and no acknowledgment (the broker checks the providers); a start
 needs the grant that names `start`; a stop needs none. In the CLI `deploy`
 asks once who pays, `reset <id> [pay=0g-account|deposit]` moves an agent
 between the ways (only a reset moves it), and `account [allow <days>|revoke]`
-manages the permission.
+manages the permission. Only a wallet that pays from a deposit acknowledges
+an app — the sandbox provider's; nobody acknowledges the attestor or the KMS
+([what that means](https://github.com/0gfoundation/0g-agentic-id/blob/main/sealed/TRUST_MODEL.md#tapp-as-the-trust-ground)).
 
 ### The price and the highest one signed for
 

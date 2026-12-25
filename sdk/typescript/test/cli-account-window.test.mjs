@@ -33,7 +33,7 @@ const run = (att, args, input = 'quit\n') => new Promise((resolve, reject) => {
   child.on('close', (code) => { clearTimeout(t); resolve({ code, stdout }); });
 });
 
-function attestor({ broker = false, way = 'deposit', grant = null, grantFails = false, depositAcked = true, accountAgent = false, balanceLow = false } = {}) {
+function attestor({ broker = false, way = 'deposit', grant = null, grantFails = false, depositAcked = true, rootsAcked = true, accountAgent = false, balanceLow = false } = {}) {
   const row = (owner) => ({
     seal_id: SEAL, agent_id: 42, phase: 'running', framework: '0g-harness', owner,
     agent_card: { name: 'st' }, sandbox_id: 'sb-1', sandbox_way: way, created_at: '2026-12-01T00:00:00Z', settings_version: 2,
@@ -72,7 +72,8 @@ function attestor({ broker = false, way = 'deposit', grant = null, grantFails = 
           if (r.method === 'eth_getCode') return { jsonrpc: '2.0', id: r.id, result: '0x00' };
           if (r.method === 'eth_call' && (r.params?.[0]?.data ?? '').slice(0, 10) === toFunctionSelector('isAcknowledged(address,string)')) {
             const sandboxSlot = Buffer.from('app-sandbox').toString('hex');
-            const notAcked = !depositAcked && (r.params[0].data ?? '').includes(sandboxSlot);
+            const isSandbox = (r.params[0].data ?? '').includes(sandboxSlot);
+            const notAcked = isSandbox ? !depositAcked : !rootsAcked;
             return { jsonrpc: '2.0', id: r.id, result: `0x${'0'.repeat(63)}${notAcked ? '0' : '1'}` };
           }
           if (r.method === 'eth_call' && (r.params?.[0]?.data ?? '').slice(0, 10) === toFunctionSelector('getSealId(uint256)')) {
@@ -186,6 +187,18 @@ test('doctor: a grant that covers create and acked account roots pass, the depos
     assert.match(r.stdout, /⊘ ack +skipped \(only for the sandbox deposit: not acknowledged: app-sandbox\)/);
     assert.equal(r.code, 0, r.stdout);
   } finally { att.close(); }
+});
+
+test('doctor: an attestor that names no deposit list wants its roots acknowledged for the account too', async () => {
+  const acked = await attestor({ broker: true, grant: fullGrant });
+  const missing = await attestor({ broker: true, grant: fullGrant, rootsAcked: false });
+  try {
+    const a = await run(acked, ['doctor']);
+    assert.match(a.stdout, /✓ 0gAccount .*; account roots acknowledged \(/);
+    const m = await run(missing, ['doctor']);
+    assert.match(m.stdout, /⊘ 0gAccount +skipped \(the roots the 0G account needs are not acknowledged: run `ack`\)/);
+    assert.match(m.stdout, /✗ ack +not acknowledged: /, 'the deposit way is judged by itself');
+  } finally { acked.close(); missing.close(); }
 });
 
 test('doctor: a grant missing, ended, without create or unreadable skips 0gAccount and says what to do', async () => {

@@ -172,6 +172,7 @@ export async function run(ctx: CommandContext): Promise<void> {
     }
 
     const brokered = !!cfg.sandbox_broker;
+    const depositIds = ag ? await ag.depositAckAppIds().catch(() => null) : null;
     const nowSec = Math.floor(Date.now() / 1000);
     let accountOk = false;
     if (brokered && ag) {
@@ -184,19 +185,20 @@ export async function run(ctx: CommandContext): Promise<void> {
       }
       if (grantStatus) {
         if (grantCoversAction(grantStatus, 'create', nowSec)) {
-          try {
-            if ((await ag.ackStatus(owner, { payFrom: '0g-account' })).allAcked) {
-              accountOk = true;
-              const g = grantStatus.grant!;
-              checks.push({
-                name: '0gAccount', status: 'pass',
-                detail: `grant covers ${g.actions?.join(', ')} until ${new Date((g.valid_until ?? 0) * 1000).toLocaleString()}; account roots acknowledged (the money on the 0G account is not looked at here)`,
-              });
-            } else {
-              why = 'the roots the 0G account needs are not acknowledged: run `ack`';
+          if (depositIds === null) {
+            try {
+              if (!(await ag.ackStatus(owner, { payFrom: '0g-account' })).allAcked) why = 'the roots the 0G account needs are not acknowledged: run `ack`';
+            } catch (e) {
+              why = `the roots the 0G account needs could not be read: ${explainError(e).message}`;
             }
-          } catch (e) {
-            why = `the roots the 0G account needs could not be read: ${explainError(e).message}`;
+          }
+          if (!why) {
+            accountOk = true;
+            const g = grantStatus.grant!;
+            checks.push({
+              name: '0gAccount', status: 'pass',
+              detail: `grant covers ${g.actions?.join(', ')} until ${new Date((g.valid_until ?? 0) * 1000).toLocaleString()}${depositIds === null ? '; account roots acknowledged' : ''} (the money on the 0G account is not looked at here)`,
+            });
           }
         } else {
           why = "this wallet lets AgentDNA pay nothing from its 0G account right now: `account allow <days>` allows it (1 to 366 days)";
@@ -212,9 +214,18 @@ export async function run(ctx: CommandContext): Promise<void> {
     else if (!ag) checks.push({ name: 'ack', status: 'fail', code: 'PREFLIGHT_ACK', detail: agErr, remedy: 'verify the attestor environment, then retry' });
     else {
       try {
-        const { allAcked, missing } = await ag.ackStatus(owner);
-        if (allAcked) checks.push({ name: 'ack', status: 'pass', detail: 'all trust-root components acknowledged' });
-        else if (accountOk) skip('ack', `only for the sandbox deposit: not acknowledged: ${missing.join(', ')}`);
+        const [required, { allAcked, missing }] = await Promise.all([
+          ag.requiredApps(),
+          ag.ackStatus(owner),
+        ]);
+        if (allAcked) {
+          checks.push({
+            name: 'ack', status: 'pass',
+            detail: depositIds === null
+              ? 'all trust-root components acknowledged'
+              : required.length === 0 ? 'nothing to acknowledge' : "the sandbox provider's version is acknowledged",
+          });
+        } else if (accountOk) skip('ack', `only for the sandbox deposit: not acknowledged: ${missing.join(', ')}`);
         else {
           checks.push({
             name: 'ack', status: 'fail', code: 'PREFLIGHT_ACK',
