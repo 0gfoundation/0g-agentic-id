@@ -257,6 +257,9 @@ impl crate::attestor_tls::StatementSource for StaticStatementSource {
 
 // ── ChainClient mock ─────────────────────────────────────────────────────
 
+/// The trust registry `MockChain` answers.
+const MOCK_TRUST_REGISTRY: Address = Address::repeat_byte(0x77);
+
 pub struct MockChain {
     operator_continuity_failure: AtomicBool,
     operator_continuity_rejection: Mutex<Option<crate::traits::OperatorContinuityRejection>>,
@@ -306,9 +309,8 @@ pub struct MockChain {
     /// What `identity_registry_of` answers: `Some(addr)` = the registry's
     /// getIdentityRegistry(); `None` (default) = the read fails.
     identity_registry: Mutex<Option<Address>>,
-    /// What `trust_registry` answers; None (default) = a chain without one.
-    trust_registry: Mutex<Option<Address>>,
-    /// `trust_registry` fails as a node error does (not a revert).
+    /// `trust_registry` fails as an unreadable chain does; else it answers
+    /// `MOCK_TRUST_REGISTRY`.
     trust_registry_failure: AtomicBool,
     /// (kind, hash) pairs the trust registry lists.
     listed: Mutex<Vec<(B256, B256)>>,
@@ -407,15 +409,9 @@ impl MockChain {
             clone_gate: MockCloneGate::default(),
             past: Mutex::new(HashMap::new()),
             identity_registry: Mutex::new(None),
-            trust_registry: Mutex::new(None),
             trust_registry_failure: AtomicBool::new(false),
             listed: Mutex::new(Vec::new()),
         }
-    }
-
-    /// Give the chain a trust registry (test-only); None = AgenticID before 1.4.0.
-    pub fn set_trust_registry(&self, registry: Option<Address>) {
-        *self.trust_registry.lock().unwrap() = registry;
     }
 
     /// Make `trust_registry` fail as an unreadable chain does (test-only).
@@ -669,17 +665,17 @@ impl ChainClient for MockChain {
         Ok(self.valid_framework.load(Ordering::SeqCst))
     }
 
-    async fn trust_registry(&self) -> anyhow::Result<Option<Address>> {
+    async fn trust_registry(&self) -> anyhow::Result<Address> {
         anyhow::ensure!(
             !self.trust_registry_failure.load(Ordering::SeqCst),
             "server returned an error response: error code -32000: header not found"
         );
-        Ok(*self.trust_registry.lock().unwrap())
+        Ok(MOCK_TRUST_REGISTRY)
     }
 
     async fn is_listed(&self, registry: Address, kind: B256, hash: B256) -> anyhow::Result<bool> {
         anyhow::ensure!(
-            Some(registry) == *self.trust_registry.lock().unwrap(),
+            registry == MOCK_TRUST_REGISTRY,
             "isListed on {registry:#x}, which is not the chain's trust registry"
         );
         Ok(self.listed.lock().unwrap().contains(&(kind, hash)))

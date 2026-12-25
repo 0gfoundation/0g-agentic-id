@@ -13,11 +13,10 @@
 //! owner-authorized ticket and generation.
 //!
 //! Under the layered runtime (sealed/LAYERS.md §10) discovery answers
-//! `layered` once the chain has a trust registry; a container whose loader
-//! started sealed then names that program's hash in the claim
-//! (ProvisionBoot.v2), and gets the key only while the trust registry's
-//! sealed list holds it. A claim without a sealed hash is an image without
-//! the loader (`attestor_shared::legacy`).
+//! `layered`; a container whose loader started sealed then names that
+//! program's hash in the claim (ProvisionBoot.v2), and gets the key only
+//! while the trust registry's sealed list holds it. A claim without a sealed
+//! hash is an image without the loader (`attestor_shared::legacy`).
 //!
 //! Discovery also answers `hybrid_kem`. A layered container then adds a
 //! one-time ML-KEM-768 key to its claim (ProvisionBoot.v3), and every
@@ -61,27 +60,13 @@ pub async fn challenge(
         .get(query.seal_id)
         .await?
         .is_some_and(|d| d.container_record.is_some());
-    // An unreadable chain is a retry, not "no": a loader image told `false`
-    // would claim without its sealed hash. LEGACY(pre-1.4.0): `false` only
-    // for a chain whose AgenticID names no trust registry.
-    let layered = trust_registry(&state).await?.is_some();
     Ok(Json(serde_json::json!({
         "generation": auth.generation,
         "certificate_required": !recorded,
-        "layered": layered,
+        // Loader images wait until the attestor says so (sealed/LAYERS.md §10).
+        "layered": true,
         "hybrid_kem": true,
     })))
-}
-
-/// The chain's trust registry; None (LEGACY(pre-1.4.0)) only when AgenticID
-/// refuses the call, as one before 1.4.0 does. A chain read that fails for
-/// any other reason is a 503, which sealed retries.
-async fn trust_registry(state: &AppState) -> ApiResult<Option<alloy::primitives::Address>> {
-    state
-        .chain
-        .trust_registry()
-        .await
-        .map_err(|e| ApiError::unavailable(format!("trust registry lookup failed: {e}")))
 }
 
 /// Encrypts the answer of one `/provision` to its container: hybrid when the
@@ -364,13 +349,12 @@ async fn provision(
     // container signed into its claim, must be on the trust registry's sealed
     // list. A claim without one comes from an image without the loader.
     if let Some(sealed) = req.sealed_hash {
-        // LEGACY(pre-1.4.0): a chain without a trust registry runs no
-        // layered flow, so no claim on it names a sealed program.
-        let registry = trust_registry(state).await?.ok_or_else(|| {
-            ApiError::bad_request(
-                "sealed_hash reported, but the chain has no trust registry: this attestor runs no layered flow",
-            )
-        })?;
+        // A chain that cannot be read is a 503, which sealed retries.
+        let registry = state
+            .chain
+            .trust_registry()
+            .await
+            .map_err(|e| ApiError::unavailable(format!("trust registry lookup failed: {e}")))?;
         let listed = state
             .chain
             .is_listed(
@@ -1969,13 +1953,11 @@ pub(crate) mod tests {
 
     // ── Layered runtime: the sealed program in the claim ─────────────────
 
-    const TRUST: Address = Address::repeat_byte(0x77);
     const SEALED: B256 = B256::repeat_byte(0x55);
 
-    /// A chain with a trust registry whose sealed list holds `listed`.
+    /// A chain whose trust registry's sealed list holds `listed`.
     fn layered_chain(state: &mut AppState, listed: &[B256]) -> Arc<MockChain> {
         let chain = Arc::new(MockChain::new());
-        chain.set_trust_registry(Some(TRUST));
         for hash in listed {
             chain.set_listed("sealed", *hash, true);
         }
@@ -2005,17 +1987,6 @@ pub(crate) mod tests {
         req.sealed_hash = Some(sealed);
         sign_claim(&mut req, CONTAINER_PRIV);
         req
-    }
-
-    #[tokio::test]
-    async fn discovery_declares_layered_once_the_chain_has_a_trust_registry() {
-        let (mut state, _, seal) = setup(None).await;
-        assert!(
-            !layered(&state, seal).await,
-            "AgenticID before 1.4.0: no trust registry"
-        );
-        layered_chain(&mut state, &[]);
-        assert!(layered(&state, seal).await);
     }
 
     #[tokio::test]
@@ -2204,38 +2175,21 @@ pub(crate) mod tests {
         call(&state, req).await.unwrap();
     }
 
+    /// An unreadable trust registry is a 503 at the claim, which sealed
+    /// retries. Discovery reads no chain and still answers `layered`: a
+    /// loader image told `false` would claim without its sealed hash.
     #[tokio::test]
-    async fn a_sealed_hash_on_a_chain_without_a_trust_registry_is_400() {
-        let (state, repo, seal) = setup(None).await;
-        let error = call(&state, first_layered(&repo, seal, SEALED).await)
-            .await
-            .unwrap_err();
-        assert_eq!(error.status, StatusCode::BAD_REQUEST);
-    }
-
-    /// A trust-registry read the node answered with an error that is not a
-    /// revert says nothing about the chain: both sides are a 503, which
-    /// sealed retries — never `layered: false` (a loader image would claim
-    /// without its sealed hash) and never the final 400.
-    #[tokio::test]
-    async fn an_unreadable_trust_registry_is_503_at_discovery_and_at_the_claim() {
+    async fn an_unreadable_trust_registry_is_503_at_the_claim() {
         let (mut state, repo, seal) = setup(None).await;
         let chain = layered_chain(&mut state, &[SEALED]);
         chain.set_trust_registry_failure(true);
-        let error = challenge(
-            State(state.clone()),
-            axum::extract::Query(BootQuery { seal_id: seal }),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(layered(&state, seal).await);
         let error = call(&state, first_layered(&repo, seal, SEALED).await)
             .await
             .unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         // Readable again: the same claim is served.
         chain.set_trust_registry_failure(false);
-        assert!(layered(&state, seal).await);
         call(&state, first_layered(&repo, seal, SEALED).await)
             .await
             .unwrap();

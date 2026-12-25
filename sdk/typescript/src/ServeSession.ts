@@ -484,11 +484,6 @@ export class ServeSession {
    *  reason. */
   private async layersListed(proof: ServeProof, reasons: string[]): Promise<boolean> {
     const trust = await trustRegistryOf(this.publicClient, this.agenticID);
-    // LEGACY(pre-1.4.0): a chain whose AgenticID names no trust registry.
-    if (!trust) {
-      reasons.push('the chain has no trust registry (AgenticID before 1.4.0) — the layers a v2 proof names cannot be checked');
-      return false;
-    }
     const layers = [
       ['image', proof.frameworkHash],
       ['sealed', proof.sealedHash!],

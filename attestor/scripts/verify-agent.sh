@@ -298,14 +298,7 @@ fi
 # ── 3c. a v2 proof's layers on the trust registry's lists ───────────────
 if [ -n "$PROOF" ] && [ "${E_VER:-}" = "2" ]; then
   if ! TRUST=$(cast call --rpc-url "$RPC" "$CONTRACT" 'trustRegistry()(address)' 2>&1); then
-    if printf '%s' "$TRUST" | grep -qi 'execution reverted'; then
-      # LEGACY(pre-1.4.0): an AgenticID before 1.4.0 has no trustRegistry().
-      bad "v2 proof, but AgenticID $CONTRACT names no trust registry to check its layers against"
-    else
-      bad "v2 proof: trustRegistry() on AgenticID $CONTRACT could not be read ($TRUST)"
-    fi
-  elif [ "$TRUST" = "0x0000000000000000000000000000000000000000" ]; then
-    bad "v2 proof, but AgenticID $CONTRACT names no trust registry to check its layers against"
+    bad "v2 proof: trustRegistry() on AgenticID $CONTRACT could not be read ($TRUST)"
   else
     for layer in "image .framework_hash" "sealed .sealed_hash" "harness .harness_hash"; do
       read -r KIND FIELD <<<"$layer"

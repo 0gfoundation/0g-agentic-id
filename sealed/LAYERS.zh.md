@@ -291,7 +291,7 @@ salt(root) = HMAC-SHA256(数据密钥, "AgentDNA.Commitment.v1" ‖ 0x00 ‖ 角
 ### 兼容现有 0g-harness 镜像
 
 - 现有镜像照常运行：镜像名单整体搬进信任合约，它们的哈希照常有效；不报 sealed 哈希的容器，attestor 走原来的 provision 流程；它们照旧签 ServeProof v1。
-- 老流程的代码在 attestor、SDK、控制台和 `verify-agent.sh` 里各集中在一处，按数据分流：带 sealed 哈希的开机请求、带 `version` 的证明走新流程，其余走老流程。老镜像全部下线后，这几处整块删掉；合约里 v1 的入口保留。sealed 里 v1 证明和 v1 开机声明放在 `legacy_v1.go`（proxy 和 provision 两个包），其余为它们保留的分支都标了 `LEGACY(v1)`。sealed 以外，为 AgenticID 没有指向信任合约的链保留的分支标了 `LEGACY(pre-1.4.0)`；sealed 里没有这类分支，它的加载器镜像只在有信任合约的链上运行。sealed 为早先的加载器镜像写的 `layered` 标记，标了 `LEGACY(builtin-sealed)`（3.2）。
+- 老流程的代码在 attestor、SDK、控制台和 `verify-agent.sh` 里各集中在一处，按数据分流：带 sealed 哈希的开机请求、带 `version` 的证明走新流程，其余走老流程。老镜像全部下线后，这几处整块删掉；合约里 v1 的入口保留。sealed 里 v1 证明和 v1 开机声明放在 `legacy_v1.go`（proxy 和 provision 两个包），其余为它们保留的分支都标了 `LEGACY(v1)`。sealed 为早先的加载器镜像写的 `layered` 标记，标了 `LEGACY(builtin-sealed)`（3.2）。
 - 发布顺序：先合约（信任合约，以及同一批升级的 AgenticID 和注册合约），再 SDK、控制台和 `verify-agent.sh`，然后 attestor，再发布并登记 sealed 和 harness 包，最后是加载器镜像。新版 attestor 一运行就声明 `layered`，带加载器的镜像随即开始签 v2，验证方要先能验。
 - iData 两个方向都能读：新 sealed 读旧条目，没有明文承诺的在下次上传时补上；旧 sealed 解析条目描述时忽略多出来的字段，agent 退回旧镜像也能恢复。
 - SDK、attestor 控制台和 `verify-agent.sh` 按证明自己的版本选 v1 或 v2 来验，不按框架判断：迁移期间，同是 0g-harness 的 agent，两种证明都会有。

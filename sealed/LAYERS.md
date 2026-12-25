@@ -742,10 +742,7 @@ proofs that look the same.
   the old one. Once the old images are gone, those places are deleted whole;
   the contracts keep their v1 entry points. In sealed the v1 proof and the v1
   boot claim sit in `legacy_v1.go` (the proxy and provision packages), and
-  every other branch kept for them is marked `LEGACY(v1)`. Outside sealed,
-  the branches for a chain whose AgenticID names no trust registry are marked
-  `LEGACY(pre-1.4.0)`; sealed has none, since its loader image runs only on a
-  chain with a trust registry. The `layered` mark sealed writes for the
+  every other branch kept for them is marked `LEGACY(v1)`. The `layered` mark sealed writes for the
   earlier loader images is marked `LEGACY(builtin-sealed)` (§3.2).
 - Release order: the contracts first (the trust registry, plus AgenticID and
   the registry upgraded in one batch), then the SDK, the console and
