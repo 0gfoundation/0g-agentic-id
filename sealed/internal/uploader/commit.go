@@ -39,6 +39,7 @@ type Standing struct {
 type Committer interface {
 	Ask(ctx context.Context, agentID *big.Int, last bool) (Standing, error)
 	Commit(ctx context.Context, c Commit) (Room, error)
+	NoMore(ctx context.Context, agentID *big.Int) error
 }
 
 var (
@@ -78,6 +79,13 @@ func (u *Uploader) ThroughAttestor() bool { return u.committer != nil }
 func (u *Uploader) Unsettled() bool { return u.unsettled.Load() }
 
 func (u *Uploader) HeldBack() bool { return u.heldBack.Load() }
+
+func (u *Uploader) NoMore(ctx context.Context) error {
+	if u.committer == nil {
+		return nil
+	}
+	return u.committer.NoMore(ctx, u.tokenID)
+}
 
 func (u *Uploader) Doubts() int {
 	if u.home == nil {

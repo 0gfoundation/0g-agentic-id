@@ -318,10 +318,12 @@ CREATE TABLE IF NOT EXISTS operator_teardowns (
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS served_settings_version BIGINT;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS served_settings_digest BYTEA;
 -- The boot a stop or a reset has just ended: its container may still hand in
--- one last save (crates/shared/src/commits.rs).
+-- one last save (crates/shared/src/commits.rs). over_hash: the boot that said
+-- it saves nothing more.
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_hash BYTEA;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
 ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS closed_ticket BYTEA;
+ALTER TABLE container_status_bindings ADD COLUMN IF NOT EXISTS over_hash BYTEA;
 
 CREATE TABLE IF NOT EXISTS inference_provider_registry (
     chain_id BIGINT NOT NULL,

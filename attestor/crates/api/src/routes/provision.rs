@@ -1314,6 +1314,14 @@ pub(crate) mod tests {
 
         let (mut state, repo, seal) = setup(None).await;
         let s = saving(&mut state, seal);
+        s.boots(other_disk, 1);
+        s.commits.no_more(seal, THEN).await.unwrap();
+        let started = tokio::time::Instant::now();
+        call(&state, first(&repo, seal).await).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO, "it has said that it saves nothing more");
+
+        let (mut state, repo, seal) = setup(None).await;
+        let s = saving(&mut state, seal);
         s.boots(other_disk, 3);
         s.chain.updates.allowed.store(false, std::sync::atomic::Ordering::SeqCst);
         let started = tokio::time::Instant::now();

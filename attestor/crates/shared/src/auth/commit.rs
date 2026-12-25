@@ -130,7 +130,8 @@ mod tests {
             Handed::Question(Question {
                 seal_id: commit.seal_id,
                 agent_id: commit.agent_id,
-                last: true
+                last: true,
+                over: true
             })
         );
         for signed in [&v, &v["question"]] {

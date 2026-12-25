@@ -129,6 +129,9 @@ async fn owner_of_the_boot(
 }
 
 async fn ask(state: &AppState, question: &Question, boot: [u8; 32]) -> ApiResult<Response> {
+    if question.over {
+        state.commits.no_more(question.seal_id, boot).await?;
+    }
     let now = Utc::now();
     let standing = state
         .commits
@@ -460,6 +463,11 @@ mod tests {
                 .await
         }
 
+        async fn says_no_more(&self) -> Said {
+            self.hand_in(json!({"v": 1, "seal_id": SEAL, "agent_id": "42", "ask": true, "last": true, "over": true}))
+                .await
+        }
+
         fn end_the_boot(&self, owner: Address) {
             let mine = self.repo.status_bindings.lock().unwrap().remove(&SEAL).unwrap();
             self.commits.know(
@@ -653,7 +661,17 @@ mod tests {
         assert_eq!(w.hand_in(last(payload("b", &[]))).await.status, StatusCode::ACCEPTED);
 
         let w = world();
+        w.end_the_boot(w.owner().await);
+        assert_eq!(w.ask(true).await.status, StatusCode::OK);
+        let known = || w.commits.known(SEAL).unwrap();
+        assert_eq!(known().over, None);
+        assert_eq!(w.says_no_more().await.status, StatusCode::OK);
+        assert_eq!(known().over, known().closed.map(|(boot, _)| boot));
+
+        let w = world();
         w.end_the_boot(Address::repeat_byte(5));
+        assert_eq!(w.says_no_more().await.status, StatusCode::FORBIDDEN);
+        assert_eq!(w.commits.known(SEAL).unwrap().over, None);
         let said = w.hand_in(last(payload("b", &[]))).await;
         assert_eq!((said.status, said.code()), (StatusCode::FORBIDDEN, "not_the_current_boot"), "sold meanwhile");
         let w = world();

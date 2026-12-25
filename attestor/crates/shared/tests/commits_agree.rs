@@ -672,6 +672,8 @@ async fn the_last_save_of_a_boot_that_was_ended(store: &dyn CommitStore, boots: 
             reset,
             "after a stop the disk has it"
         );
+        store.no_more(seal, TWO).await.unwrap();
+        assert_eq!(store.last_save_expected(seal, secs(20)).await.unwrap(), reset, "not its word");
         boots.ago(seal, 21).await;
         assert!(!store.last_save_expected(seal, secs(20)).await.unwrap());
         let open = take(store, &farewell(seal, "bye"), t).await;
@@ -686,6 +688,21 @@ async fn the_last_save_of_a_boot_that_was_ended(store: &dyn CommitStore, boots: 
             store.submit(&farewell(seal, "too late"), ONE, OWNER, t).await.unwrap(),
             Submitted::NotTheCurrentBoot
         );
+    }
+    for before in [true, false] {
+        let seal = boots.agent().await;
+        boots.boot(seal, ONE).await;
+        if before {
+            store.no_more(seal, ONE).await.unwrap();
+            assert_eq!(store.boot(seal, ONE).await.unwrap(), BootSeen::Current);
+        }
+        boots.reset(seal, TWO).await;
+        assert_eq!(store.last_save_expected(seal, secs(20)).await.unwrap(), !before);
+        store.no_more(seal, ONE).await.unwrap();
+        assert!(!store.last_save_expected(seal, secs(20)).await.unwrap(), "it has said so");
+        boots.boot(seal, TWO).await;
+        boots.reset(seal, [3; 32]).await;
+        assert!(store.last_save_expected(seal, secs(20)).await.unwrap(), "the next one has not");
     }
     let seal = boots.agent().await;
     boots.boot(seal, ONE).await;
@@ -1102,6 +1119,10 @@ async fn postgres_and_the_mock_answer_alike_whatever_happens() {
                     context()
                 );
             }
+            if rng.gen_bool(0.1) {
+                pg_store.no_more(seal, boot).await.unwrap();
+                mock.no_more(seal, boot).await.unwrap();
+            }
             if rng.gen_bool(0.05) {
                 let at = t + Duration::days(8);
                 assert_eq!(
@@ -1290,10 +1311,14 @@ fn a_question_is_told_from_a_commit() {
     };
     for last in [false, true] {
         let handed = ask(json!({ "last": last })).unwrap();
-        assert_eq!(handed, Handed::Question(Question { seal_id: seal, agent_id: U256::from(42), last }));
+        assert_eq!(
+            handed,
+            Handed::Question(Question { seal_id: seal, agent_id: U256::from(42), last, over: false })
+        );
         assert_eq!((handed.seal_id(), handed.agent_id(), handed.last()), (seal, U256::from(42), last));
     }
     assert!(!ask(json!({})).unwrap().last());
+    assert!(matches!(ask(json!({"over": true})), Ok(Handed::Question(Question { over: true, .. }))));
     assert!(matches!(ask(json!({"v": 2})), Err(BadCommit::Malformed(_))));
     assert!(matches!(ask(json!({"agent_id": "042"})), Err(BadCommit::Malformed(_))));
     assert!(matches!(ask(json!({"seal_id": "0x01"})), Err(BadCommit::Malformed(_))));

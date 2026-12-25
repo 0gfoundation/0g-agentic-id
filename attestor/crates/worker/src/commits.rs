@@ -765,6 +765,9 @@ mod tests {
         async fn is_open(&self, _: B256) -> anyhow::Result<bool> {
             unimplemented!()
         }
+        async fn no_more(&self, _: B256, _: [u8; 32]) -> anyhow::Result<()> {
+            unimplemented!()
+        }
         async fn last_save_expected(&self, _: B256, _: Age) -> anyhow::Result<bool> {
             unimplemented!()
         }

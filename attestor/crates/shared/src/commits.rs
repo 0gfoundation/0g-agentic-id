@@ -44,6 +44,7 @@ pub struct Question {
     pub seal_id: SealId,
     pub agent_id: AgentId,
     pub last: bool,
+    pub over: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +64,8 @@ impl Handed {
             ask: bool,
             #[serde(default)]
             last: bool,
+            #[serde(default)]
+            over: bool,
         }
         let wire: Wire = serde_json::from_str(payload)
             .map_err(|e| BadCommit::Malformed(format!("the commit cannot be read: {e}")))?;
@@ -76,6 +79,7 @@ impl Handed {
             seal_id: wire.seal_id,
             agent_id: agent_id(&wire.agent_id)?,
             last: wire.last,
+            over: wire.over,
         }))
     }
 
@@ -359,6 +363,7 @@ pub trait CommitStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> anyhow::Result<bool>;
     async fn is_open(&self, seal_id: SealId) -> anyhow::Result<bool>;
+    async fn no_more(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<()>;
     async fn last_save_expected(
         &self,
         seal_id: SealId,
@@ -939,6 +944,18 @@ impl CommitStore for PostgresCommitStore {
         .await?)
     }
 
+    async fn no_more(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<()> {
+        sqlx::query(
+            r#"UPDATE container_status_bindings SET over_hash = $2
+               WHERE seal_id = $1 AND (binding_hash = $2 OR closed_hash = $2)"#,
+        )
+        .bind(seal_id.as_slice())
+        .bind(boot.as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn last_save_expected(
         &self,
         seal_id: SealId,
@@ -947,6 +964,7 @@ impl CommitStore for PostgresCommitStore {
         Ok(sqlx::query_scalar(
             r#"SELECT EXISTS (SELECT 1 FROM container_status_bindings b
                 WHERE b.seal_id = $1 AND b.closed_hash IS NOT NULL
+                  AND b.over_hash IS DISTINCT FROM b.closed_hash
                   AND b.closed_ticket IS DISTINCT FROM b.ticket_hash
                   AND b.closed_at > now() - make_interval(secs => $2)
                   AND NOT EXISTS (SELECT 1 FROM agent_commits c
@@ -1212,6 +1230,7 @@ pub struct KnownBoot {
     pub ticket: Option<[u8; 32]>,
     pub closed: Option<([u8; 32], DateTime<Utc>)>,
     pub closed_ticket: Option<[u8; 32]>,
+    pub over: Option<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -1507,6 +1526,15 @@ impl CommitStore for InMemoryCommitStore {
             .is_some_and(|rows| rows.iter().any(Kept::is_open)))
     }
 
+    async fn no_more(&self, seal_id: SealId, boot: [u8; 32]) -> anyhow::Result<()> {
+        if let Some(known) = self.boots.lock().unwrap().get_mut(&seal_id) {
+            if known.current == Some(boot) || known.closed.is_some_and(|(b, _)| b == boot) {
+                known.over = Some(boot);
+            }
+        }
+        Ok(())
+    }
+
     async fn last_save_expected(
         &self,
         seal_id: SealId,
@@ -1518,7 +1546,7 @@ impl CommitStore for InMemoryCommitStore {
             .unwrap()
             .get(&seal_id)
             .filter(|b| b.closed_ticket != b.ticket)
-            .and_then(|b| b.closed)
+            .and_then(|b| b.closed.filter(|(boot, _)| b.over != Some(*boot)))
             .filter(|(_, at)| *at > Utc::now() - within);
         let agents = self.agents.lock().unwrap();
         Ok(closed.is_some_and(|(boot, _)| {

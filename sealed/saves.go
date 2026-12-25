@@ -92,8 +92,14 @@ func (s *saves) stop(ctx context.Context, mgr stopManager) {
 		graceful = stopBeforeSave
 	}
 	stopAgent(ctx, s.watch, mgr, graceful)
-	if last && !s.sold() {
+	if s.sold() {
+		return
+	}
+	if last {
 		handInLast(ctx, s.watch, s.upload.HandInLast)
+	}
+	if err := s.upload.NoMore(ctx); err != nil {
+		logger.Logf("stop: the attestor does not know that nothing more is saved: %v", err)
 	}
 }
 

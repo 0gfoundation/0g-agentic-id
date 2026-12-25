@@ -100,7 +100,7 @@ func TestTheSharedVector(t *testing.T) {
 	got.BaseVersion, got.Version = Digest(c.Base), Digest(c.Entries)
 	commit := sent(a.body(c))
 	got.Payload, got.Message, got.Signature = commit.Payload, commit.Message, commit.Signature
-	got.Question = sent(a.signed(question{V: 1, SealID: a.seal(), AgentID: v.AgentID, Ask: true, Last: true}))
+	got.Question = sent(a.signed(question{V: 1, SealID: a.seal(), AgentID: v.AgentID, Ask: true, Last: true, Over: true}))
 	want, _ := json.MarshalIndent(v, "", "  ")
 	have, _ := json.MarshalIndent(got, "", "  ")
 	if string(want) != string(have) {

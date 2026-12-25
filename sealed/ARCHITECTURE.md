@@ -677,8 +677,9 @@ landed unseen.
 commit with what changed since (`handInLast`), if the agent is on v2 (a v1 upload can
 outlast the container) or had been told to wait. The framework gets 4 s to stop first.
 The commit only has to be taken, not mined; the attestor takes it outside its pace,
-once per boot, and for 60 s after it has ended the boot itself. After a reset the new
-container waits for it.
+once per boot, and for 60 s after it has ended the boot itself. At the end sealed says
+that it saves nothing more (`"over": true`). After a reset the new container waits
+for that, or for the last commit to be on chain.
 
 ### Upstream merge
 

@@ -247,6 +247,7 @@ type modelWire struct {
 	Loose      []uploader.File `json:"loose"`
 	Last       bool            `json:"last"`
 	Ask        bool            `json:"ask"`
+	Over       bool            `json:"over"`
 }
 
 func (p modelWire) entries() []chain.IntelligentData {
@@ -269,6 +270,7 @@ type modelAttestor struct {
 	pace   int
 
 	lastAsks int
+	over     string
 	said     int
 	lists    map[string][]uploader.File
 	told     map[string]int64
@@ -381,6 +383,13 @@ func (a *modelAttestor) take(raw []byte) (int, string, int) {
 		return 403, `{"error":{"code":"not_the_current_boot","message":"m"}}`, 0
 	}
 	open := a.open()
+	switch {
+	case p.Over:
+		a.over = body["status_binding"]
+		return 200, `{"next_in":0}`, 0
+	case !p.Ask && a.over == body["status_binding"]:
+		a.w.fail("a save comes after it has said that nothing more is saved")
+	}
 	if p.Ask {
 		if p.Last {
 			a.lastAsks++
@@ -1311,6 +1320,7 @@ func (w *modelWorld) stop(reset bool) {
 				last = p.saving.upload.HandInLast(ctx, plaintexts)
 				return last
 			})
+			_ = p.saving.upload.NoMore(ctx)
 			return last
 		})
 	}

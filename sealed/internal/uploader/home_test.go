@@ -141,6 +141,12 @@ type taken struct {
 	askedLast bool
 	standing  Standing
 	askFail   error
+	over      int
+}
+
+func (c *taken) NoMore(context.Context, *big.Int) error {
+	c.over++
+	return c.askFail
 }
 
 func (c *taken) Ask(_ context.Context, _ *big.Int, last bool) (Standing, error) {

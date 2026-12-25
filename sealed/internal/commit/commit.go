@@ -74,6 +74,7 @@ type question struct {
 	AgentID string `json:"agent_id"`
 	Ask     bool   `json:"ask"`
 	Last    bool   `json:"last,omitempty"`
+	Over    bool   `json:"over,omitempty"`
 }
 
 func Digest(entries []chain.IntelligentData) string {
@@ -164,7 +165,17 @@ func (a answer) refusal() error {
 }
 
 func (a *Attestor) Ask(ctx context.Context, agentID *big.Int, last bool) (uploader.Standing, error) {
-	body, err := a.signed(question{V: 1, SealID: a.seal(), AgentID: agentID.String(), Ask: true, Last: last})
+	return a.ask(ctx, question{AgentID: agentID.String(), Last: last})
+}
+
+func (a *Attestor) NoMore(ctx context.Context, agentID *big.Int) error {
+	_, err := a.ask(ctx, question{AgentID: agentID.String(), Last: true, Over: true})
+	return err
+}
+
+func (a *Attestor) ask(ctx context.Context, q question) (uploader.Standing, error) {
+	q.V, q.SealID, q.Ask = 1, a.seal(), true
+	body, err := a.signed(q)
 	if err != nil {
 		return uploader.Standing{}, err
 	}

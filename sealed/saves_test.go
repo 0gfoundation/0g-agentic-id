@@ -237,6 +237,9 @@ func TestSaves_AStopHandsInWhatIsThere(t *testing.T) {
 					asked++
 				}
 			}
+			if said := w.att.over == w.att.token; said != (!c.wallet && !c.sold && !c.held) {
+				t.Fatalf("it has said that nothing more is saved: %v", said)
+			}
 			tried := asked > 0 || w.att.lastAsks > 0
 			if tried != c.last || (mgr.graceful == stopBeforeSave) != (c.last || c.sold) {
 				t.Fatalf("a last save: %v, want %v; the framework had %s", tried, c.last, mgr.graceful)

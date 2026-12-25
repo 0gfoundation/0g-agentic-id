@@ -176,6 +176,9 @@ func TestAsk(t *testing.T) {
 	if _, err = a.Ask(context.Background(), big.NewInt(42), true); err != nil || !strings.HasSuffix(d.got[1]["payload"], `"ask":true,"last":true}`) {
 		t.Fatalf("asked %v, %v", d.got[1], err)
 	}
+	if err = a.NoMore(context.Background(), big.NewInt(42)); err != nil || !strings.HasSuffix(d.got[2]["payload"], `"ask":true,"last":true,"over":true}`) {
+		t.Fatalf("said %v, %v", d.got[2], err)
+	}
 
 	var closed *uploader.Closed
 	var answered *uploader.Answered
@@ -186,6 +189,9 @@ func TestAsk(t *testing.T) {
 		a, _, _ := world(t, &desk{status: c.status, body: `{"error":{"code":"` + c.code + `","message":"m"},"held_bytes":1,"max_bytes":2}`})
 		if s, err := a.Ask(context.Background(), big.NewInt(42), false); !errors.As(err, &closed) || closed.Code != c.code || !errors.As(err, &answered) || s.Room.Max != 2 {
 			t.Fatalf("%s: %+v, %v", c.code, s, err)
+		}
+		if err := a.NoMore(context.Background(), big.NewInt(42)); !errors.As(err, &closed) {
+			t.Fatalf("%s: %v", c.code, err)
 		}
 	}
 	for _, d := range []*desk{{hangUp: true}, {status: 502, body: "bad gateway"}} {

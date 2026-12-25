@@ -331,7 +331,7 @@ func (b *box) stop() {
 	defer cancel()
 	b.saving.once.Do(func() { close(b.saving.hurry) })
 	if !b.saving.upload.ThroughAttestor() || dataplane.ActiveV2() == nil && !b.saving.upload.HeldBack() {
-		b.say("stopped", map[string]any{"last_save": "none"})
+		b.say("stopped", map[string]any{"last_save": "none", "no_more": b.saving.upload.NoMore(ctx)})
 		return
 	}
 	last := errors.New("not handed in")
@@ -343,7 +343,7 @@ func (b *box) stop() {
 	if last != nil && !errors.Is(last, uploader.ErrUnsettled) {
 		said = "failed"
 	}
-	b.say("stopped", map[string]any{"last_save": said, "error": last, "open": b.saving.upload.Unsettled()})
+	b.say("stopped", map[string]any{"last_save": said, "error": last, "open": b.saving.upload.Unsettled(), "no_more": b.saving.upload.NoMore(ctx)})
 }
 
 func (b *box) status() {
