@@ -171,6 +171,12 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS expires_at      TIMESTAMPTZ;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS heartbeat_at    TIMESTAMPTZ;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS reap_cause      TEXT;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS reap_settled_at TIMESTAMPTZ;
+-- The claim of a lane walks the pending jobs oldest-first and, for each,
+-- asks whether an older job of the same agent is still open; that probe is
+-- per-seal, so it reads the open jobs of one agent and not the whole queue.
+CREATE INDEX IF NOT EXISTS idx_jobs_open_agents
+    ON jobs (seal_id, created_at)
+    WHERE status = 'pending' OR status = 'running';
 
 CREATE TABLE IF NOT EXISTS indexer_checkpoints (
     name       TEXT PRIMARY KEY,
@@ -512,3 +518,35 @@ EXCEPTION
     WHEN duplicate_table THEN NULL;
 END
 $$;
+
+CREATE TABLE IF NOT EXISTS sandbox_placements (
+    sandbox_id text primary key,
+    broker_app_id text not null,
+    seal_id bytea not null,
+    payer text not null,
+    provider_app_id text not null,
+    preview_urls jsonb not null,
+    hourly_micros bigint,
+    stopped_hourly_micros bigint,
+    created_at timestamptz not null default now()
+);
+ALTER TABLE sandbox_placements ADD COLUMN IF NOT EXISTS hourly_micros bigint;
+ALTER TABLE sandbox_placements ADD COLUMN IF NOT EXISTS stopped_hourly_micros bigint;
+
+CREATE TABLE IF NOT EXISTS spent_envelopes (
+    wallet text,
+    nonce text,
+    expires_at bigint,
+    primary key (wallet, nonce)
+);
+CREATE INDEX IF NOT EXISTS spent_envelopes_expires_at ON spent_envelopes (expires_at);
+
+CREATE TABLE IF NOT EXISTS placed_creates (
+    id bigserial primary key,
+    broker_app_id text not null,
+    seal_id bytea not null,
+    payer text not null,
+    sent_at timestamptz not null default now()
+);
+CREATE INDEX IF NOT EXISTS placed_creates_payer ON placed_creates (payer);
+CREATE INDEX IF NOT EXISTS placed_creates_sent_at ON placed_creates (sent_at);

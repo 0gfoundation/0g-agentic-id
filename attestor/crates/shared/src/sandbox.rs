@@ -323,6 +323,49 @@ impl AdminSigner {
             address: Address::from(addr_bytes),
         })
     }
+
+    /// Signs one request to `receiver`, an app that reads 0g-sandbox's signed
+    /// messages: bound to the method, path, query and body, for one use within
+    /// four minutes. `resource_id` is what the receiver acts on, empty where
+    /// its route names nothing.
+    pub fn sign_request(
+        &self,
+        receiver: Address,
+        method: &str,
+        path_and_query: &str,
+        resource_id: &str,
+        body: &[u8],
+    ) -> anyhow::Result<SignedRequest> {
+        let mut nonce = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let message = serde_json::to_vec(&CanonicalSignedMessage {
+            action: format!("{method}:{path_and_query}"),
+            body_sha256: Some(sha256_hex(body)),
+            agentic_id: None,
+            expires_at: chrono::Utc::now().timestamp() + 240,
+            nonce: hex::encode(nonce),
+            payload: serde_json::Value::Object(Default::default()),
+            provider: Some(format!("{receiver:#x}")),
+            resource_id: resource_id.to_string(),
+        })?;
+        let (signed_message, signature, wallet) = HttpSandbox::admin_wallet_headers(self, &message)?;
+        Ok(SignedRequest {
+            wallet,
+            signed_message,
+            signature,
+        })
+    }
+}
+
+/// What [`AdminSigner::sign_request`] puts into a request's headers.
+#[derive(Clone, Debug)]
+pub struct SignedRequest {
+    /// `X-Wallet-Address`
+    pub wallet: String,
+    /// `X-Signed-Message`
+    pub signed_message: String,
+    /// `X-Wallet-Signature`
+    pub signature: String,
 }
 
 /// Inject the `publicPorts` allowlist (0g-sandbox#57) into a create body.
@@ -633,10 +676,15 @@ fn check_envelope_provider(
             .as_deref()
             .and_then(|s| s.parse::<Address>().ok())
             == Some(provider),
-        "owner envelope targets another provider; refresh config and sign again"
+        ENVELOPE_TARGETS_ANOTHER_PROVIDER
     );
     Ok(())
 }
+
+/// Why an owner envelope is refused at the attestor itself: it names the
+/// provider the owner signed for before, and that one moved.
+pub const ENVELOPE_TARGETS_ANOTHER_PROVIDER: &str =
+    "owner envelope targets another provider; refresh config and sign again";
 
 /// The container key the provider certified for `seal_id` in a create
 /// response: the provider returns the new sandbox with its env, which holds
@@ -644,7 +692,7 @@ fn check_envelope_provider(
 /// stripped). The certificate's signature is checked at the first
 /// `/provision`; here only its key is taken, so that provision can require
 /// the container this create made.
-fn created_container_pubkey(body: &str, seal_id: SealId) -> Option<Vec<u8>> {
+pub(crate) fn created_container_pubkey(body: &str, seal_id: SealId) -> Option<Vec<u8>> {
     let response: serde_json::Value = serde_json::from_str(body).ok()?;
     let raw = response
         .get("env")?
@@ -660,6 +708,37 @@ fn apply_boot_ticket(env: &mut serde_json::Map<String, serde_json::Value>, ticke
     if let Some(ticket) = ticket {
         env.insert("SEAL_BOOT_TICKET".into(), ticket.into());
     }
+}
+
+/// The parts of a create body that both ways share, from the seller's own
+/// payload: the seal id as sandbox's protocol slot, the public-port
+/// allowlist, the environment this attestor hands containers (with the
+/// owner's allow-list enforced) and the boot ticket. The account way adds
+/// its own fields on top of this.
+pub fn shared_create_body(
+    payload: &serde_json::Value,
+    seal_id: SealId,
+    public_ports: &[u16],
+    attestor_public_url: &str,
+    extra_env: &[(String, String)],
+    boot_ticket: Option<&str>,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let mut body = payload.clone();
+    let obj = body.as_object_mut().ok_or_else(|| {
+        anyhow::anyhow!("sandbox create: canonical.payload must be a JSON object")
+    })?;
+    obj.insert(
+        "seal_id".into(),
+        serde_json::Value::String(hex::encode(seal_id.as_slice())),
+    );
+    apply_public_ports(obj, public_ports);
+    apply_attestor_env(obj, attestor_public_url, extra_env)?;
+    let env_obj = obj
+        .get_mut("env")
+        .and_then(serde_json::Value::as_object_mut)
+        .expect("apply_attestor_env validated env");
+    apply_boot_ticket(env_obj, boot_ticket);
+    Ok(obj.clone())
 }
 
 impl HttpSandbox {
@@ -752,6 +831,7 @@ impl HttpSandbox {
 impl SandboxClient for HttpSandbox {
     async fn authenticated_service_identity(
         &self,
+        _sandbox_id: &str,
     ) -> anyhow::Result<Option<crate::identity::SandboxServiceIdentity>> {
         let discovery = self.discovery.as_ref().ok_or_else(|| {
             anyhow::anyhow!("workload attestation requires authenticated sandbox discovery")
@@ -799,29 +879,14 @@ impl SandboxClient for HttpSandbox {
         let canonical: CanonicalSignedMessage = parse_signed_object(&msg_bytes)
             .map_err(|e| anyhow::anyhow!("sandbox create: parse canonical JSON: {e}"))?;
 
-        let seal_hex = hex::encode(seal_id.as_slice());
-
-        let mut body = canonical.payload.clone();
-        let obj = body.as_object_mut().ok_or_else(|| {
-            anyhow::anyhow!("sandbox create: canonical.payload must be a JSON object")
-        })?;
-
-        obj.insert("seal_id".into(), serde_json::Value::String(seal_hex));
-
-        // Optional public-port allowlist. When configured
-        // (ATTESTOR_SANDBOX_PUBLIC_PORTS), inject it like seal_id so only the
-        // agent-serving port(s) stay publicly reachable — SSH/toolbox/any
-        // stray port falls back to Daytona auth. Skipped when the signed
-        // payload already carries its own `publicPorts` (an explicit deployer
-        // choice wins) or when unconfigured (empty → field omitted →
-        // all-ports-public, safe against providers still on stock Daytona).
-        apply_public_ports(obj, &self.public_ports);
-
-        apply_attestor_env(obj, &self.attestor_public_url, &self.extra_env)?;
-        let env_obj = obj
-            .get_mut("env")
-            .and_then(serde_json::Value::as_object_mut)
-            .expect("apply_attestor_env validated env");
+        let body = shared_create_body(
+            &canonical.payload,
+            seal_id,
+            &self.public_ports,
+            &self.attestor_public_url,
+            &self.extra_env,
+            boot_ticket,
+        )?;
         // Never start a container this attestor could no longer provision.
         if let Some(identity) = &self.attestor_identity {
             identity.snapshot().await?;
@@ -829,7 +894,6 @@ impl SandboxClient for HttpSandbox {
         // The self-check can block; acquire the sandbox lease afterwards.
         let connection = self.connection().await?;
         self.check_provider(&canonical, &connection)?;
-        apply_boot_ticket(env_obj, boot_ticket);
 
         let sig_hex = format!("0x{}", hex::encode(envelope.wallet_signature.as_ref()));
         let addr_hex = format!("{:#x}", envelope.wallet_address);
@@ -2210,5 +2274,31 @@ mod tests {
             .unwrap();
         assert_eq!(recovered, signer.address());
         assert_eq!(headers["x-wallet-address"], format!("{:#x}", signer.address()));
+    }
+
+    #[test]
+    fn a_signed_request_is_bound_to_everything_it_sends_and_never_repeats() {
+        let signer = AdminSigner::from_priv([0x42; 32]).unwrap();
+        let receiver = Address::repeat_byte(0xb0);
+        let signed_message = || {
+            let request = signer
+                .sign_request(receiver, "POST", "/api/sandbox?on_behalf_of=0x01", "", b"{}")
+                .unwrap();
+            assert_eq!(request.wallet, format!("{:#x}", signer.address()));
+            let envelope = SandboxEnvelope {
+                wallet_address: signer.address(),
+                signed_message_b64: request.signed_message,
+                wallet_signature: request.signature.parse().unwrap(),
+            };
+            verify_envelope(&envelope, &crypto_for_tests()).expect("signed by the app signer")
+        };
+        let message = signed_message();
+        assert_eq!(message.action, "POST:/api/sandbox?on_behalf_of=0x01");
+        assert_eq!(message.body_sha256, Some(sha256_hex(b"{}")));
+        assert_eq!(message.provider, Some(format!("{receiver:#x}")));
+        assert_eq!(message.resource_id, "");
+        let left = message.expires_at - chrono::Utc::now().timestamp();
+        assert!((200..=300).contains(&left), "expires in {left} s");
+        assert_ne!(message.nonce, signed_message().nonce);
     }
 }

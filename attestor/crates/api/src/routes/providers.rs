@@ -205,6 +205,7 @@ mod tests {
             sandbox_app_id: None,
             sandbox_provider_addr: None,
             sandbox_serving_addr: None,
+            sandbox_broker: None,
             reputation_registry_addr: None,
             verified_feedback_addr: None,
             feedback_batcher_addr: None,
@@ -256,6 +257,7 @@ mod tests {
             jobs: Arc::new(InMemoryJobQueue::new()),
             events: Arc::new(InMemoryEventBus::new()),
             delegations: attestor_shared::auth::delegation_store::in_memory(),
+            ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
         };
         (state, chain)

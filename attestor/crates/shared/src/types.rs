@@ -635,6 +635,16 @@ pub struct Deployment {
 }
 
 impl Deployment {
+    /// True when only a new sandbox brings the agent up: resuming the deploy
+    /// (`/retry`) then creates one, and otherwise buys nothing.
+    pub fn needs_fresh_sandbox(&self) -> bool {
+        match self.container_stage {
+            StageStatus::Failed { .. } | StageStatus::Stopped { .. } => true,
+            StageStatus::NotStarted | StageStatus::Submitted { .. } => self.sandbox_id.is_none(),
+            StageStatus::Confirmed { .. } => false,
+        }
+    }
+
     /// True once the current container has completed `/provision`: the
     /// timestamp and its container record (key, image, provider instance)
     /// are written.
@@ -733,12 +743,25 @@ pub struct SandboxInfo {
     pub state: String,
     #[serde(default, rename = "desiredState")]
     pub desired_state: Option<String>,
+    /// Why the broker stopped the sandbox, in its own word (`no_funds`,
+    /// `stop_asked`, …). The deposit provider never names one.
+    #[serde(default)]
+    pub stop_reason: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy::primitives::{Address, B256, U256};
+
+    #[test]
+    fn the_deposit_providers_answer_names_no_stop_reason() {
+        let deposit: SandboxInfo = serde_json::from_str(
+            r#"{"id":"sb-1","state":"stopped","desiredState":"stopped"}"#,
+        )
+        .unwrap();
+        assert_eq!(deposit.stop_reason, None);
+    }
 
     fn envelope(secret: &str) -> SandboxEnvelope {
         SandboxEnvelope {
@@ -1315,6 +1338,41 @@ mod tests {
     }
 
     // ── derive_phase ──────────────────────────────────────────────────
+
+    #[test]
+    fn only_an_agent_whose_sandbox_is_gone_needs_another() {
+        let at = Utc::now();
+        let failed = || StageStatus::Failed {
+            at,
+            reason: "gone".into(),
+        };
+        let stopped = || StageStatus::Stopped {
+            at,
+            reason: "user".into(),
+        };
+        let submitted = || StageStatus::Submitted { tx_hash: None, at };
+        for (stage, sandbox, needed) in [
+            (failed(), Some("sb-1"), true),
+            (failed(), None, true),
+            (stopped(), Some("sb-1"), true),
+            (submitted(), Some("sb-1"), false),
+            (submitted(), None, true),
+            (StageStatus::NotStarted, None, true),
+            (StageStatus::NotStarted, Some("sb-1"), false),
+            (StageStatus::Confirmed { at }, Some("sb-1"), false),
+            (StageStatus::Confirmed { at }, None, false),
+        ] {
+            let mut d = crate::mocks::deployment_fixture(SealId::ZERO);
+            d.sandbox_id = sandbox.map(Into::into);
+            d.container_stage = stage;
+            assert_eq!(
+                d.needs_fresh_sandbox(),
+                needed,
+                "{:?}, {sandbox:?}",
+                d.container_stage
+            );
+        }
+    }
 
     #[test]
     fn derive_phase_failed_short_circuits() {
@@ -1917,6 +1975,12 @@ pub struct ReapedJob {
     pub kind: Option<String>,
     pub seal_id: Option<SealId>,
     pub cause: ReapCause,
+    /// When a worker took the job; None when none did. What the row says since
+    /// then can tell by itself how the request went on.
+    pub taken_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// A later job of the same agent is waiting, running or done: it tells
+    /// the owner, so the reaped one stays silent.
+    pub followed: bool,
 }
 
 /// What `DeploymentRepo::resolve_abandoned_stages` changed.

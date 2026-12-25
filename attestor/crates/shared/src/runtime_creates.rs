@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -27,6 +27,17 @@ pub struct PendingRuntimeCreate {
 pub trait RuntimeCreateRepo: Send + Sync {
     async fn record(&self, result: &PendingRuntimeCreate) -> anyhow::Result<()>;
     async fn pending(&self) -> anyhow::Result<Vec<PendingRuntimeCreate>>;
+    /// Which of these sandboxes a result still holds, however many there are.
+    async fn holding(&self, sandbox_ids: &[String]) -> anyhow::Result<HashSet<String>> {
+        let mut held: HashSet<String> = self
+            .pending()
+            .await?
+            .into_iter()
+            .map(|result| result.sandbox_id)
+            .collect();
+        held.retain(|id| sandbox_ids.contains(id));
+        Ok(held)
+    }
     async fn has_pending(&self, seal: SealId, generation: i64) -> anyhow::Result<bool>;
     async fn mark_attempt(&self, result: &PendingRuntimeCreate) -> anyhow::Result<()>;
     async fn complete_key(
@@ -79,6 +90,15 @@ impl RuntimeCreateRepo for PostgresRuntimeCreateRepo {
             .into_iter()
             .map(|row| Ok(serde_json::from_value(row.try_get("payload")?)?))
             .collect()
+    }
+    async fn holding(&self, sandbox_ids: &[String]) -> anyhow::Result<HashSet<String>> {
+        let held: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT sandbox_id FROM runtime_create_results WHERE sandbox_id = ANY($1)",
+        )
+        .bind(sandbox_ids)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(held.into_iter().collect())
     }
     async fn mark_attempt(&self, result: &PendingRuntimeCreate) -> anyhow::Result<()> {
         sqlx::query("UPDATE runtime_create_results SET last_attempt=clock_timestamp() WHERE seal_id=$1 AND generation=$2 AND sandbox_id=$3")
@@ -194,6 +214,12 @@ mod tests {
         assert!(repo.pending().await.unwrap().contains(&result));
         assert!(repo.has_pending(seal, 1).await.unwrap());
         assert!(!repo.has_pending(seal, 2).await.unwrap());
+        let asked = ["another-runtime".to_string(), result.sandbox_id.clone()];
+        assert_eq!(
+            repo.holding(&asked).await.unwrap(),
+            HashSet::from([result.sandbox_id.clone()])
+        );
+        assert!(repo.holding(&asked[..1]).await.unwrap().is_empty());
         let mut changed = result.clone();
         changed.actor = Address::repeat_byte(1);
         assert!(repo.record(&changed).await.is_err());
@@ -211,6 +237,7 @@ mod tests {
         repo.complete(&result).await.unwrap();
         assert!(!repo.pending().await.unwrap().contains(&result));
         assert!(!repo.has_pending(seal, 1).await.unwrap());
+        assert!(repo.holding(&asked).await.unwrap().is_empty());
     }
     #[tokio::test]
     async fn accepted_create_result_is_immutable_and_recoverable() {

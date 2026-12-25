@@ -14,6 +14,17 @@ use axum::extract::State;
 use axum::Json;
 use serde::Serialize;
 
+/// Whom an owner signs for when a 0G account pays for the sandbox.
+#[derive(Serialize)]
+pub struct SandboxBrokerInfo {
+    pub app_id: String,
+    pub url: String,
+    /// null while this attestor cannot say who the broker is: there is nobody
+    /// to sign for then. While it cannot be verified, the last known one; a
+    /// stop signed for it goes through, a create or a start does not.
+    pub signer: Option<String>,
+}
+
 #[derive(Serialize)]
 pub struct ConfigResponse {
     pub sandbox_proxy_addr: String,
@@ -25,9 +36,10 @@ pub struct ConfigResponse {
     pub chain_id: u64,
     pub agentic_id_addr: String,
 
-    // Trust-roots ack. Frontend uses these to build the pre-deploy ack
-    // modal (TappRegistry.acknowledgeApps batch). Any field empty/null →
-    // the corresponding ack slot is disabled (dev / mock setup).
+    // The apps an agent depends on. A wallet that pays from a deposit
+    // acknowledges `sandbox_app_id` (TappRegistry.acknowledgeApps); the
+    // others are for whoever checks their code. Empty/null: not set (dev /
+    // mock setup).
     pub tapp_registry_addr: String,
     pub attestor_app_id: Option<String>,
     pub kms_app_id: Option<String>,
@@ -35,6 +47,13 @@ pub struct ConfigResponse {
     pub sandbox_provider_addr: Option<String>,
     pub sandbox_serving_addr: Option<String>,
     pub sandbox_snapshot: String,
+    /// The apps a wallet that pays from a deposit acknowledges on TappRegistry
+    /// before it buys a sandbox. Nobody acknowledges anything else. An attestor
+    /// that does not say this wants all three apps from everybody.
+    pub deposit_ack_app_ids: Vec<String>,
+    /// Absent where sandboxes are paid from a deposit only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_broker: Option<SandboxBrokerInfo>,
 
     // Protocol-domain siblings of agentic_id_addr, served so ONE URL
     // describes the whole environment (SDK bootstrap) — the attestor
@@ -126,6 +145,14 @@ pub async fn handle(
         state.cfg.sandbox_provider_addr,
         Some(state.cfg.sandbox_endpoint.clone()),
     ));
+    let sandbox_broker = match &state.cfg.sandbox_broker {
+        Some(broker) => Some(SandboxBrokerInfo {
+            app_id: broker.app_id.clone(),
+            url: broker.url.clone(),
+            signer: state.ways.signer_shown().await.map(|a| format!("{a:#x}")),
+        }),
+        None => None,
+    };
     Ok(Json(ConfigResponse {
         sandbox_proxy_addr: state.cfg.sandbox_proxy_addr.clone(),
         agent_serve_port: state.cfg.agent_serve_port,
@@ -143,6 +170,11 @@ pub async fn handle(
         sandbox_provider_addr: provider.map(|a| format!("{:#x}", a)),
         sandbox_serving_addr: state.cfg.sandbox_serving_addr.map(|a| format!("{:#x}", a)),
         sandbox_snapshot: state.cfg.sandbox_snapshot.clone(),
+        deposit_ack_app_ids: super::preflight::deposit_ack(&state.cfg)
+            .map(|(_, app_id)| app_id.to_string())
+            .into_iter()
+            .collect(),
+        sandbox_broker,
         reputation_registry_addr: state
             .cfg
             .reputation_registry_addr
@@ -244,6 +276,8 @@ mod tests {
             sandbox_provider_addr: None,
             sandbox_serving_addr: None,
             sandbox_snapshot: String::new(),
+            deposit_ack_app_ids: vec![],
+            sandbox_broker: None,
             reputation_registry_addr: None,
             verified_feedback_addr: None,
             feedback_batcher_addr: None,

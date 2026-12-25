@@ -90,7 +90,8 @@ mainnet after it.
    - Set `ATTESTOR_CLI_LATEST` and an `ATTESTOR_CLI_NOTES` line that names the
      end of the transition period and the reset: a CLI from before release
      notices shows only that line.
-   - Restart the attestor and acknowledge the trust roots again.
+   - Restart the attestor. Nobody has to acknowledge the new version. A CLI or
+     SDK without `deposit_ack_app_ids` support still asks its own user to.
 5. **CLI.** Publish `@0gfoundation/0g-agentdna` and its compatibility package
    in the [release order](sdk/typescript/MIGRATION.md#release-order). Use the
    `next` dist-tag while another network still runs the previous version,

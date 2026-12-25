@@ -152,6 +152,7 @@ impl SandboxClient for Prov {
                 id: id.into(),
                 state: b.state.into(),
                 desired_state: Some(b.state.into()),
+                            stop_reason: None,
             }))
     }
     async fn grant_lookup(
@@ -709,10 +710,12 @@ async fn history(seed: u64) -> Outcome {
                         let alive = rng.chance(70);
                         sweep::reconcile_stale_runners(
                             w.repo.as_ref(),
+                            w.ctx.placements.as_ref(),
                             w.ctx.sandbox.as_ref(),
                             w.events.as_ref(),
                             &mut reports,
-                            |_s: String| async move { alive },
+                            &mut sweep::AccountReportPaths::new(None),
+                            |_| async move { alive },
                             Utc::now() + Duration::minutes(rng.below(45) as i64),
                         )
                         .await;

@@ -448,6 +448,7 @@ mod tests {
             sandbox_app_id: None,
             sandbox_provider_addr: None,
             sandbox_serving_addr: None,
+            sandbox_broker: None,
             reputation_registry_addr: None,
             verified_feedback_addr: None,
             feedback_batcher_addr: None,
@@ -555,6 +556,7 @@ mod tests {
             notify: None,
             idempotency: Arc::new(InMemoryIdempotencyStore::new()),
             delegations: attestor_shared::auth::delegation_store::in_memory(),
+            ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
             jobs: jobs.clone(),
             events: Arc::new(InMemoryEventBus::new()),
@@ -1303,6 +1305,7 @@ mod tests {
             0,
             None,
             true,
+            false,
         )
         .await
         .unwrap();
@@ -1640,12 +1643,10 @@ mod tests {
                 .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
         assert_eq!(*chain.balance_queries.lock().unwrap(), vec![s.operator]);
-        assert!(chain
-            .acknowledgement_queries
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|user| *user == s.operator));
+        assert_eq!(
+            *chain.acknowledgement_queries.lock().unwrap(),
+            vec![s.operator]
+        );
 
         let mut s = setup();
         appoint(&s, 0, false).await;
@@ -1707,10 +1708,7 @@ mod tests {
             s.owner
         );
         assert!(chain.balance_queries.lock().unwrap().is_empty());
-        assert_eq!(
-            *chain.acknowledgement_queries.lock().unwrap(),
-            vec![s.owner; 3]
-        );
+        assert!(chain.acknowledgement_queries.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

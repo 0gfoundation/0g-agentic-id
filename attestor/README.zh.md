@@ -144,9 +144,13 @@ dev 上通过发布测试计划的那几个：记下它们的 digest，并且只
    agent。容器创建于 0.4 之前的 agent 自第 4 步起都已下线，显示为 `stopped`，只有 reset
    才能恢复：0.4 之前创建的 sandbox 不能 resume（`/start` 带 `start`），会得到 409，因为
    那个运行时无法 provision。preflight 要求时，owner 需重新确认 provider（SDK `ack()`）。
-   请 owner 错开 reset：worker 一次只跑一个 job，签名后约 150 s 内没开始执行的 reset
-   会被丢弃，agent 保持原样。控制台显示 `request expired before it ran — sign it again`；
-   0.2.2 的 CLI 会一直等新容器直到超时，然后提示 agent 没有上线、请重新 reset。
+   请 owner 错开 reset：签名后约 150 s 内没开始执行的 reset 会被丢弃，agent 保持
+   原样，控制台显示 `reset refused: the request ran out before its turn came;
+   sign it again`。worker 仍然一次只执行一个创建、启动或 reset，所以 reset
+   可能要等在别人的作业后面；只有停止有自己的车道（一次八个，同一 agent 的请求仍
+   保持先后）。早于本版的 attestor 显示的是
+   `request expired before it ran — sign it again`。0.2.2 的 CLI 会一直等新容器
+   直到超时，然后提示 agent 没有上线、请重新 reset。
 
    第 4 步 provider 升级时会 archive 所有运行中的 sandbox，所以容器创建于 0.4 之前的
    agent 从那时起都已停止。心跳过期 15 min 后，sweep 发现它的 sandbox 已 archive，把它
@@ -301,7 +305,7 @@ NFT owner 可以给已铸造的 agent 指定一名运行时 operator（一份签
 
 | 路径 | 干什么 |
 |---|---|
-| `GET /deployments` | 列出当前 deployment。带 `?owner=` 和 owner 签名时，自己的行还带各 stage、`sandbox_id`、`last_provision_error`、`container_status`；已发布的版本替换了该 agent 的镜像时，还带 `migrate`（`version`、`framework`、`until`、`urgent`、`state`：`recommended`，7 天内为 `soon`，过期为 `overdue`）。。记录头（`X-Delegation-Record`/`-Signature`）让记录持有者读属主的行，以记录的 `agents` 与 `status` 权限为限（`operator` 类记录同样适用） |
+| `GET /deployments` | 列出当前 deployment。带 `?owner=` 和 owner 签名时，自己的行还带各 stage、`sandbox_id`、`last_provision_error` 及其时间（`last_provision_error_at`）、`container_status`；已发布的版本替换了该 agent 的镜像时，还带 `migrate`（`version`、`framework`、`until`、`urgent`、`state`：`recommended`，7 天内为 `soon`，过期为 `overdue`）。。记录头（`X-Delegation-Record`/`-Signature`）让记录持有者读属主的行，以记录的 `agents` 与 `status` 权限为限（`operator` 类记录同样适用） |
 | `GET /deployment/:seal_id` | 单条 deployment 详情（无需认证；不返回 settings 文档、容器记录、iData 重试材料）。`container_status`（`{level, reason, at}`）是当前容器最近一次 `/status` 上报：`phase` 把 `warning` 显示为 `running`，所以 agent 在运行却无法应答（例如配置里没有模型）时要看这里。新的启动被授权或被接受时清空，该次启动上报之前不出现 |
 | `GET /agent-seal-pubkey?seal_id=` | agent 的 agentSeal 公钥。SDK（以及本 console 的 Restore/Reset）用它加密推理 key（`SEAL_SECRET_ENV`），owner 钱包签名弹窗里不再出现明文 key（issue #166）。只回答已知 seal_id；按 seal 缓存，并限制同时进行的 KMS 派生数量 |
 | `GET /ws/subscribe` | WebSocket 事件流（indexer / worker 通过 EventBus 推 ） |
@@ -342,7 +346,7 @@ NFT owner 可以给已铸造的 agent 指定一名运行时 operator（一份签
 | env | 含义 |
 |---|---|
 | `ATTESTOR_APP_ID` | attestor 自己在 TappRegistry 注册的 appId |
-| `ATTESTOR_KMS_APP_ID` / `ATTESTOR_SANDBOX_APP_ID` | 信任的另外两个 Tapp app（trust-roots ack 用）|
+| `ATTESTOR_KMS_APP_ID` / `ATTESTOR_SANDBOX_APP_ID` | attestor 派生密钥所用的 KMS，以及用链上预存付款时的 sandbox provider。用预存付款的钱包需要 ack 这个 provider 的 app |
 | `ATTESTOR_TAPP_IP` / `ATTESTOR_TAPP_PORT` | tapp-server 本地 gRPC 端点（稳定 app signer 与按 `material` 逐 seal 派生的 KMS key；生产签名与身份发现要求本地 socket）；docker 里通过 `host.docker.internal` 解到宿主 |
 | `MOCK_TEE` / `MOCK_KMS` | dev mock 开关 |
 | `MOCK_APP_PRIVATE_KEY` / `MOCK_APP_ETH_ADDRESS` | `MOCK_TEE=true` 时必填；私钥需推得出地址（启动校验）|
@@ -353,6 +357,8 @@ NFT owner 可以给已铸造的 agent 指定一名运行时 operator（一份签
 | env | 含义 |
 |---|---|
 | `ATTESTOR_SANDBOX_PROVIDER_ADDR` | 仅开发覆盖（`MOCK_TEE=true`）；生产按 sandbox appId 发现 app_signer |
+| `ATTESTOR_SANDBOX_BROKER_APP_ID` / `ATTESTOR_SANDBOX_BROKER_URL` | 沙箱 broker 的 TappRegistry app id 和 URL，两值同设同空。设置后，owner 也可以从 0G 账户付费买沙箱：attestor 认证 broker 的 app signer 后替 owner 下单，并按它公开的 provider 清单决定哪些 provider 能承载 agent。非 `MOCK_TEE` 时 URL 必须是 `https`，且不能带账号、查询串或 fragment。broker 不可用不影响 api 或 worker 启动 |
+| `ATTESTOR_SANDBOX_IMAGE_HASHES` | JSON 对象，快照名 → `sha256:<64 位十六进制>`。创建时若命名了这里的快照，订单改为向 broker 指定该镜像而不是名字，这样所有提供此镜像的 provider 都能承载。运维说明见 [docs/sandbox-broker.md](docs/sandbox-broker.md) |
 | `ATTESTOR_SANDBOX_SERVING_ADDR` | SandboxServing 合约地址（前端 deploy gate 查 owner 余额 ≥ 0.1 OG 用）|
 | `ATTESTOR_SANDBOX_ENDPOINT` | Dev-only locator; production uses the authorized on-chain HTTPS URL |
 | `ATTESTOR_SANDBOX_SNAPSHOT` | 新 agent 容器创建时用的 sealed runtime snapshot，命名为 `agentdna-base-<镜像 digest 的前 8 位十六进制>`。版本换了镜像时指向新快照（[`RELEASING.zh.md`](../RELEASING.zh.md) §4）|

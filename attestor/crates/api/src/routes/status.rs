@@ -160,7 +160,12 @@ pub async fn handle(
             .await?
     {
         let stopped = match d.sandbox_id.as_deref().filter(|s| !s.is_empty()) {
-            Some(sb) => state.sandbox.stop_as_app(report.seal_id, sb).await,
+            Some(sb) => {
+                let (sandbox, seal_id, id) =
+                    (state.sandbox.clone(), report.seal_id, sb.to_string());
+                let stop = async move { sandbox.stop_as_app(seal_id, &id).await };
+                super::ways::answered(&state.ways, sb, super::ways::goes_on(stop)).await
+            }
             None => Err(anyhow::anyhow!("no sandbox id on the row")),
         };
         match stopped {
@@ -307,6 +312,7 @@ mod tests {
             sandbox_app_id: None,
             sandbox_provider_addr: None,
             sandbox_serving_addr: None,
+            sandbox_broker: None,
             reputation_registry_addr: None,
             verified_feedback_addr: None,
             feedback_batcher_addr: None,
@@ -429,6 +435,7 @@ mod tests {
             jobs: Arc::new(InMemoryJobQueue::new()),
             events: Arc::new(InMemoryEventBus::new()),
             delegations: attestor_shared::auth::delegation_store::in_memory(),
+            ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
         };
         let token = new_status_token();
@@ -1309,6 +1316,12 @@ mod tests {
             oss: attestor_shared::oss::OssClient::for_test(),
             credentials: s.state.credentials.clone(),
             runtime_creates: attestor_shared::runtime_creates::in_memory(),
+            placements: attestor_shared::broker::in_memory_placements(),
+            ways: std::sync::Arc::new(attestor_shared::sandbox_ways::SandboxWays::deposit_only(
+                sandbox.clone(),
+            )),
+            notes: attestor_shared::placements::InMemoryCreateNotes::new(),
+            placement_queries: attestor_shared::placements::PlacementsMirror::new(),
         };
         // The owner's stop and start name the row's sandbox.
         let canonical = json!({

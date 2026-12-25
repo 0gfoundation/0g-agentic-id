@@ -6,7 +6,7 @@ use alloy::primitives::Address;
 use attestor_shared::{
     auth::deploy::verify_deploy_signature,
     derive_phase,
-    sandbox::{check_owner_env, verify_envelope},
+    sandbox::{check_owner_env, verify_envelope, CanonicalSignedMessage},
     CryptoModule, DeployRequest, DeployResponse, Deployment, DeploymentPhase, JobPayload,
     SandboxEnvelope, StageStatus, WsEvent,
 };
@@ -43,15 +43,20 @@ pub async fn handle(
     verify_deploy_signature(&req, state.crypto.as_ref())
         .map_err(|e| signed_canonical_or(e, "owner_signature", ApiError::bad_request))?;
 
-    // Preflight the owner's two prerequisites (trust-roots ack + prepaid
-    // sandbox balance) HERE, with request context — otherwise the failure
-    // surfaces minutes later as an async worker 402 nobody can attribute.
-    if req.sandbox_envelope.is_some() {
-        super::preflight::check_owner_ready(&state, req.owner).await?;
-    } else {
-        // Mint-only owners may delegate compute to an operator later. They
-        // acknowledge trust roots without funding a sandbox account.
-        super::preflight::check_owner_trust_ready(&state, req.owner).await?;
+    // Sent again, it is answered with what the first one made, whatever has
+    // changed since: its envelope is used by now, and the first one's sandbox
+    // may have spent the balance.
+    if let Some(existing) = state.idempotency.get(&req.idempotency_key).await? {
+        return already_deployed(&state, &req.idempotency_key, existing).await;
+    }
+
+    // Preflight what the owner needs to pay for the sandbox HERE, with request
+    // context — otherwise the failure surfaces minutes later as an async
+    // worker 402 nobody can attribute. A mint without a sandbox needs nothing:
+    // whoever brings the agent online later is asked then.
+    if let Some(env) = &req.sandbox_envelope {
+        let way = super::ways::way_named(&state, env).await?;
+        super::preflight::check_payer_ready(&state, req.owner, way).await?;
     }
 
     tracing::info!(owner = %req.owner, key = %req.idempotency_key, n_idata = req.i_data.len(), framework = %framework, "deploy request");
@@ -61,12 +66,17 @@ pub async fn handle(
     //    Optional: absent = mint-only deploy (no container provisioned; the
     //    agent lands Offline and is brought online later via /start).
     if let Some(env) = &req.sandbox_envelope {
-        check_sandbox_envelope(
+        let signed = check_sandbox_envelope(
             env,
             req.owner,
             state.crypto.as_ref(),
             Utc::now().timestamp(),
         )?;
+        state
+            .ways
+            .check_create(env, &signed)
+            .await
+            .map_err(super::ways::refused)?;
     }
 
     // generate sealId + agentSeal
@@ -80,18 +90,7 @@ pub async fn handle(
         .try_reserve(&req.idempotency_key, seal_id)
         .await?
     {
-        // already deployed — return prior sealId
-        tracing::info!(key = %req.idempotency_key, "idempotency hit");
-        let d = state
-            .deployments
-            .get(existing)
-            .await?
-            .ok_or_else(|| ApiError::internal("idempotency points to missing deployment"))?;
-        return Ok(Json(DeployResponse {
-            seal_id: d.seal_id,
-            agent_seal_addr: d.agent_seal_addr,
-            subscribe_url: subscribe_url(&state, d.seal_id),
-        }));
+        return already_deployed(&state, &req.idempotency_key, existing).await;
     }
 
     // insert deployment row (all stages NotStarted). `agent_card` starts
@@ -173,6 +172,25 @@ pub async fn handle(
     }))
 }
 
+/// The answer to a deploy whose key is taken: the agent the first one made.
+async fn already_deployed(
+    state: &AppState,
+    key: &str,
+    existing: attestor_shared::SealId,
+) -> ApiResult<Json<DeployResponse>> {
+    tracing::info!(%key, "idempotency hit");
+    let d = state
+        .deployments
+        .get(existing)
+        .await?
+        .ok_or_else(|| ApiError::internal("idempotency points to missing deployment"))?;
+    Ok(Json(DeployResponse {
+        seal_id: d.seal_id,
+        agent_seal_addr: d.agent_seal_addr,
+        subscribe_url: subscribe_url(state, d.seal_id),
+    }))
+}
+
 /// The edge checks on a deploy's sandbox envelope: signed by the deploy
 /// owner, a `create` for no existing resource, not expired, and an `env`
 /// that carries only the inference key (`check_owner_env`).
@@ -181,7 +199,7 @@ fn check_sandbox_envelope(
     owner: Address,
     crypto: &dyn CryptoModule,
     now_secs: i64,
-) -> ApiResult<()> {
+) -> ApiResult<CanonicalSignedMessage> {
     if env.wallet_address != owner {
         return Err(ApiError::bad_request(
             "sandbox envelope signer must match deploy owner",
@@ -210,7 +228,7 @@ fn check_sandbox_envelope(
     // when the job reaches the sandbox create.
     check_owner_env(&canonical.payload)
         .map_err(|e| ApiError::bad_request(format!("sandbox envelope: {e}")))?;
-    Ok(())
+    Ok(canonical)
 }
 
 fn subscribe_url(state: &AppState, seal_id: attestor_shared::SealId) -> String {

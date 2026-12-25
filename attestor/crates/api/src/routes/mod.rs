@@ -21,6 +21,7 @@ mod deployment;
 mod deployments;
 mod lifecycle_auth;
 mod merge;
+mod offers;
 mod operator;
 mod preflight;
 mod probe;
@@ -34,6 +35,9 @@ mod settings;
 mod start;
 mod status;
 mod stop;
+mod ways;
+#[cfg(test)]
+mod ways_tests;
 mod ws;
 
 // Static assets — embedded into the binary at compile time so deployment
@@ -125,6 +129,7 @@ pub fn router(state: AppState) -> Router {
                 .delete(sandbox_grant::revoke),
         )
         .route("/config", get(config::handle))
+        .route("/sandbox-offer", get(offers::handle))
         .route("/releases", get(releases::handle))
         .route("/inference/providers", get(providers::read))
         .route(

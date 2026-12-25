@@ -18,8 +18,10 @@
 //! *accelerate* the discovery of a truly-dead container, which is the
 //! desired behavior.
 
+use super::ways::answered;
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+use attestor_shared::sandbox_ways::SandboxWays;
 use attestor_shared::{
     DeploymentPhase, DeploymentRepo, EventBus, SandboxClient, SealId, StageStatus, WsEvent,
 };
@@ -52,6 +54,7 @@ pub async fn handle(
     probe(
         state.deployments.as_ref(),
         state.sandbox.as_ref(),
+        &state.ways,
         state.events.as_ref(),
         req,
     )
@@ -61,6 +64,7 @@ pub async fn handle(
 async fn probe(
     deployments: &dyn DeploymentRepo,
     sandbox: &dyn SandboxClient,
+    ways: &SandboxWays,
     events: &dyn EventBus,
     req: ProbeRequest,
 ) -> ApiResult<Json<ProbeResponse>> {
@@ -93,7 +97,8 @@ async fn probe(
         }));
     };
 
-    let info = match sandbox.get_sandbox(sandbox_id).await {
+    let looked_up = answered(ways, sandbox_id, sandbox.get_sandbox(sandbox_id)).await;
+    let info = match looked_up {
         Ok(v) => v,
         Err(e) => {
             // Transport / auth / parse failure. Don't mutate state — a
@@ -122,7 +127,12 @@ async fn probe(
             ) {
                 attestor_shared::sandbox::ProviderView::Draining
                 | attestor_shared::sandbox::ProviderView::Down => {
-                    Outcome::Stopped("stopped by the provider".to_string())
+                    Outcome::Stopped(
+                        attestor_shared::broker::stop_reason_in_words(
+                            i.stop_reason.as_deref(),
+                        )
+                        .unwrap_or_else(|| "stopped by the provider".to_string()),
+                    )
                 }
                 attestor_shared::sandbox::ProviderView::Broken => {
                     Outcome::Failed(format!("sandbox {}", i.state))
@@ -212,7 +222,9 @@ async fn probe(
 mod tests {
     use super::*;
     use alloy::primitives::B256;
-    use attestor_shared::mocks::{ConfigurableSandbox, InMemoryDeploymentRepo, InMemoryEventBus};
+    use attestor_shared::mocks::{
+        deposit_only, ConfigurableSandbox, InMemoryDeploymentRepo, InMemoryEventBus,
+    };
     use attestor_shared::{SandboxCreateResponse, SandboxEnvelope, SandboxInfo};
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
@@ -280,6 +292,7 @@ mod tests {
                 id: sandbox_id.into(),
                 state: state.into(),
                 desired_state: None,
+                            stop_reason: None,
             }))
         }
         async fn grant_lookup(
@@ -322,7 +335,7 @@ mod tests {
         let sandbox = ConfigurableSandbox::new();
         *sandbox.sandbox_state.lock().unwrap() = None;
         let events = InMemoryEventBus::new();
-        let out = probe(repo.as_ref(), &sandbox, &events, request())
+        let out = probe(repo.as_ref(), &sandbox, &deposit_only(), &events, request())
             .await
             .unwrap();
         assert_eq!(out.flipped_to.as_deref(), Some("the sandbox is gone"));
@@ -341,7 +354,7 @@ mod tests {
                 answer,
             };
             let events = InMemoryEventBus::new();
-            let out = probe(repo.as_ref(), &sandbox, &events, request())
+            let out = probe(repo.as_ref(), &sandbox, &deposit_only(), &events, request())
                 .await
                 .unwrap();
             assert_eq!(out.flipped_to, None, "{answer:?}");
@@ -352,6 +365,87 @@ mod tests {
                 d.container_stage
             );
             assert!(events.events.lock().unwrap().is_empty(), "{answer:?}");
+        }
+    }
+
+
+    /// A sandbox whose answer also names why the broker stopped it.
+    struct StoppedFor {
+        stop_reason: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl SandboxClient for StoppedFor {
+        async fn create(
+            &self,
+            _: SealId,
+            _: &SandboxEnvelope,
+            _: Option<&str>,
+        ) -> anyhow::Result<SandboxCreateResponse> {
+            unreachable!("probe never creates")
+        }
+        async fn start(&self, _: SealId, _: &SandboxEnvelope) -> anyhow::Result<()> {
+            unreachable!("probe never starts")
+        }
+        async fn stop(&self, _: SealId, _: &SandboxEnvelope) -> anyhow::Result<()> {
+            unreachable!("probe never stops")
+        }
+        async fn admin_delete(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!("probe never deletes")
+        }
+        async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
+            Ok(Some(SandboxInfo {
+                id: sandbox_id.into(),
+                state: "stopped".into(),
+                desired_state: None,
+                stop_reason: Some(self.stop_reason.into()),
+            }))
+        }
+        async fn grant_lookup(
+            &self,
+            _: alloy::primitives::Address,
+            _: alloy::primitives::Address,
+        ) -> anyhow::Result<Option<attestor_shared::sandbox::SandboxGrant>> {
+            unreachable!("probe never looks up grants")
+        }
+        async fn relay_grant(
+            &self,
+            _: &SandboxEnvelope,
+            _: Option<&str>,
+            _: bool,
+        ) -> anyhow::Result<(u16, String)> {
+            unreachable!("probe never relays a grant")
+        }
+        async fn start_as_app(&self, _: SealId, _: &str) -> anyhow::Result<()> {
+            unreachable!("probe never starts as app")
+        }
+        async fn stop_as_app(&self, _: SealId, _: &str) -> anyhow::Result<()> {
+            unreachable!("probe never stops as app")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_sandbox_says_why_the_broker_stopped_it() {
+        let repo = Arc::new(InMemoryDeploymentRepo::new());
+        repo.seed(running_on("sb-1"));
+        let sandbox = StoppedFor {
+            stop_reason: "account_budget",
+        };
+        let events = InMemoryEventBus::new();
+        let out = probe(repo.as_ref(), &sandbox, &deposit_only(), &events, request())
+            .await
+            .unwrap();
+        assert_eq!(
+            out.flipped_to.as_deref(),
+            Some("stopped by the provider: the account's limit is reached")
+        );
+        let d = repo.get(B256::from(SEAL)).await.unwrap().unwrap();
+        match &d.container_stage {
+            StageStatus::Stopped { reason, .. } => assert_eq!(
+                reason,
+                "stopped by the provider: the account's limit is reached"
+            ),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -372,7 +466,7 @@ mod tests {
             *sandbox.sandbox_state.lock().unwrap() = Some(state.into());
             *sandbox.sandbox_desired_state.lock().unwrap() = desired.map(Into::into);
             let events = InMemoryEventBus::new();
-            let out = probe(repo.as_ref(), &sandbox, &events, request())
+            let out = probe(repo.as_ref(), &sandbox, &deposit_only(), &events, request())
                 .await
                 .unwrap();
             let d = repo.get(B256::from(SEAL)).await.unwrap().unwrap();
@@ -409,7 +503,7 @@ mod tests {
         *sandbox.sandbox_state.lock().unwrap() = Some("archived".into());
         *sandbox.sandbox_desired_state.lock().unwrap() = Some("started".into());
         let events = InMemoryEventBus::new();
-        let out = probe(repo.as_ref(), &sandbox, &events, request())
+        let out = probe(repo.as_ref(), &sandbox, &deposit_only(), &events, request())
             .await
             .unwrap();
         assert_eq!(out.flipped_to, None);
@@ -434,7 +528,7 @@ mod tests {
         let sandbox = ConfigurableSandbox::new();
         *sandbox.sandbox_state.lock().unwrap() = Some("stopped".into());
         let events = InMemoryEventBus::new();
-        let out = probe(repo.as_ref(), &sandbox, &events, request())
+        let out = probe(repo.as_ref(), &sandbox, &deposit_only(), &events, request())
             .await
             .unwrap();
         assert_eq!(out.flipped_to, None);

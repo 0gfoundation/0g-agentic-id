@@ -258,6 +258,7 @@ impl crate::attestor_tls::StatementSource for StaticStatementSource {
 // ── ChainClient mock ─────────────────────────────────────────────────────
 
 pub struct MockChain {
+    balance_wei: Mutex<U256>,
     operator_continuity_failure: AtomicBool,
     operator_continuity_rejection: Mutex<Option<crate::traits::OperatorContinuityRejection>>,
     operator_transfers: Mutex<HashMap<AgentId, Vec<u64>>>,
@@ -280,6 +281,8 @@ pub struct MockChain {
     /// set via `set_owner_of` to exercise the lifecycle owner gate in tests.
     owner: Mutex<Address>,
     owner_of_failure: AtomicBool,
+    owner_of_reverts: AtomicBool,
+    owner_of_fails_first: AtomicUsize,
     owner_of_calls: AtomicUsize,
     block_timestamp_calls: AtomicUsize,
     /// On-chain iData + sealed keys returned by `intelligent_datas_of` /
@@ -366,10 +369,14 @@ impl MockChain {
         true
     }
     fn preflight_balance(&self) -> U256 {
-        U256::MAX
+        *self.balance_wei.lock().unwrap()
+    }
+    pub fn set_sandbox_balance(&self, wei: U256) {
+        *self.balance_wei.lock().unwrap() = wei;
     }
     pub fn new() -> Self {
         Self {
+            balance_wei: Mutex::new(U256::MAX),
             operator_continuity_failure: AtomicBool::new(false),
             operator_continuity_rejection: Mutex::new(None),
             operator_transfers: Mutex::new(HashMap::new()),
@@ -393,6 +400,8 @@ impl MockChain {
             tx_counter: AtomicU64::new(1),
             owner: Mutex::new(Address::ZERO),
             owner_of_failure: AtomicBool::new(false),
+            owner_of_reverts: AtomicBool::new(false),
+            owner_of_fails_first: AtomicUsize::new(0),
             owner_of_calls: AtomicUsize::new(0),
             block_timestamp_calls: AtomicUsize::new(0),
             idata: Mutex::new(Vec::new()),
@@ -442,6 +451,16 @@ impl MockChain {
     /// Set the address `owner_of` returns (test-only).
     pub fn set_owner_of_failure(&self, failing: bool) {
         self.owner_of_failure.store(failing, Ordering::SeqCst);
+    }
+
+    /// Make `owner_of` answer with an execution revert (test-only).
+    pub fn set_owner_of_reverts(&self, reverting: bool) {
+        self.owner_of_reverts.store(reverting, Ordering::SeqCst);
+    }
+
+    /// Make `owner_of` fail this many times before it answers (test-only).
+    pub fn set_owner_of_fails_first(&self, times: usize) {
+        self.owner_of_fails_first.store(times, Ordering::SeqCst);
     }
 
     pub fn owner_of_calls(&self) -> usize {
@@ -560,10 +579,29 @@ impl ChainClient for MockChain {
 
     async fn owner_of(&self, _agent_id: AgentId) -> anyhow::Result<Address> {
         self.owner_of_calls.fetch_add(1, Ordering::SeqCst);
+        if self.owner_of_reverts.load(Ordering::SeqCst) {
+            return Err(alloy::contract::Error::TransportError(
+                alloy::transports::TransportError::ErrorResp(
+                    alloy::rpc::json_rpc::ErrorPayload::<Box<serde_json::value::RawValue>> {
+                        code: 3,
+                        message: "execution reverted".into(),
+                        data: None,
+                    },
+                ),
+            )
+            .into());
+        }
         anyhow::ensure!(
             !self.owner_of_failure.load(Ordering::SeqCst),
             "owner_of unavailable"
         );
+        if self
+            .owner_of_fails_first
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            .is_ok()
+        {
+            anyhow::bail!("owner_of unavailable");
+        }
         Ok(*self.owner.lock().unwrap())
     }
 
@@ -881,10 +919,6 @@ pub fn signed_envelope_with_provider(
     resource_id: &str,
     provider: Option<String>,
 ) -> SandboxEnvelope {
-    let sk = SigningKey::from_bytes(priv_bytes.into()).expect("valid signing key");
-    let encoded = sk.verifying_key().to_encoded_point(false);
-    let addr = Address::from_slice(&keccak256(&encoded.as_bytes()[1..])[12..]);
-
     let canonical = CanonicalSignedMessage {
         action: action.into(),
         body_sha256: None,
@@ -895,8 +929,22 @@ pub fn signed_envelope_with_provider(
         resource_id: resource_id.into(),
         agentic_id: None,
     };
-    let msg_bytes = serde_json::to_vec(&canonical).expect("serialize canonical");
-    let digest = crate::sandbox::eip191_digest(&msg_bytes);
+    signed_message(
+        priv_bytes,
+        &serde_json::to_vec(&canonical).expect("serialize canonical"),
+    )
+}
+
+/// `message` as an owner envelope of the wallet of `priv_bytes`.
+pub fn signed_request(priv_bytes: &[u8; 32], message: serde_json::Value) -> SandboxEnvelope {
+    signed_message(priv_bytes, message.to_string().as_bytes())
+}
+
+fn signed_message(priv_bytes: &[u8; 32], msg_bytes: &[u8]) -> SandboxEnvelope {
+    let sk = SigningKey::from_bytes(priv_bytes.into()).expect("valid signing key");
+    let encoded = sk.verifying_key().to_encoded_point(false);
+    let addr = Address::from_slice(&keccak256(&encoded.as_bytes()[1..])[12..]);
+    let digest = crate::sandbox::eip191_digest(msg_bytes);
     let (sig, rec_id): (Signature, RecoveryId) = sk.sign_prehash(&digest).expect("sign prehash");
     let mut sig_65 = [0u8; 65];
     sig_65[..64].copy_from_slice(&sig.to_bytes());
@@ -904,7 +952,7 @@ pub fn signed_envelope_with_provider(
 
     SandboxEnvelope {
         wallet_address: addr,
-        signed_message_b64: base64::engine::general_purpose::STANDARD.encode(&msg_bytes),
+        signed_message_b64: base64::engine::general_purpose::STANDARD.encode(msg_bytes),
         wallet_signature: Bytes::from(sig_65.to_vec()),
     }
 }
@@ -920,6 +968,13 @@ pub fn sandbox_action_matches(action: &str, method: &str, path_and_query: &str) 
 }
 
 // ── SandboxClient mock ──────────────────────────────────────────────────
+
+/// No broker and no placement: every sandbox is the deposit provider's.
+pub fn deposit_only() -> std::sync::Arc<crate::sandbox_ways::SandboxWays> {
+    std::sync::Arc::new(crate::sandbox_ways::SandboxWays::deposit_only(
+        std::sync::Arc::new(MockSandbox),
+    ))
+}
 
 pub struct MockSandbox;
 
@@ -975,6 +1030,7 @@ impl SandboxClient for MockSandbox {
             id: sandbox_id.to_string(),
             state: "started".into(),
             desired_state: Some("started".into()),
+                    stop_reason: None,
         }))
     }
 
@@ -1024,7 +1080,11 @@ pub struct ConfigurableSandbox {
     pub app_stop_fails: AtomicBool,
     /// Authenticated issuer scope is opt-in; no arbitrary-signer acceptance.
     pub authenticated_identity: Mutex<Option<crate::identity::SandboxServiceIdentity>>,
+    /// The provider and URL that discovery reports; none until set.
+    pub service: Mutex<Option<(Address, String)>>,
     pub identity_fails: AtomicBool,
+    /// `service_identity` never returns while set.
+    pub identity_silent: AtomicBool,
     pub attestor_tls: Mutex<Option<std::sync::Arc<crate::attestor_tls::AttestorTlsRelay>>>,
     pub create_id: Mutex<String>,
     pub create_fails: AtomicBool,
@@ -1048,6 +1108,8 @@ pub struct ConfigurableSandbox {
     pub sandbox_state: Mutex<Option<String>>,
     pub sandbox_desired_state: Mutex<Option<String>>,
     pub get_sandbox_fails: AtomicBool,
+    /// `get_sandbox` and `stop_as_app` never return while set.
+    pub silent: AtomicBool,
     pub get_sandbox_calls: AtomicU64,
     pub create_calls: AtomicU64,
     pub start_calls: AtomicU64,
@@ -1082,7 +1144,9 @@ impl ConfigurableSandbox {
             app_stop_fails: AtomicBool::new(false),
             create_delay_ms: AtomicU64::new(0),
             authenticated_identity: Mutex::new(None),
+            service: Mutex::new(None),
             identity_fails: AtomicBool::new(false),
+            identity_silent: AtomicBool::new(false),
             attestor_tls: Mutex::new(None),
             create_id: Mutex::new("mock-id".to_string()),
             create_fails: AtomicBool::new(false),
@@ -1095,6 +1159,7 @@ impl ConfigurableSandbox {
             sandbox_state: Mutex::new(Some("started".to_string())),
             sandbox_desired_state: Mutex::new(None),
             get_sandbox_fails: AtomicBool::new(false),
+            silent: AtomicBool::new(false),
             get_sandbox_calls: AtomicU64::new(0),
             create_calls: AtomicU64::new(0),
             start_calls: AtomicU64::new(0),
@@ -1157,8 +1222,20 @@ impl Default for ConfigurableSandbox {
 
 #[async_trait]
 impl SandboxClient for ConfigurableSandbox {
+    async fn service_identity(&self) -> anyhow::Result<Option<(Address, String)>> {
+        if self.identity_silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        anyhow::ensure!(
+            !self.identity_fails.load(Ordering::SeqCst),
+            "configured discovery failure"
+        );
+        Ok(self.service.lock().unwrap().clone())
+    }
+
     async fn authenticated_service_identity(
         &self,
+        _sandbox_id: &str,
     ) -> anyhow::Result<Option<crate::identity::SandboxServiceIdentity>> {
         if self.identity_fails.load(Ordering::SeqCst) {
             anyhow::bail!("configured discovery failure");
@@ -1241,6 +1318,9 @@ impl SandboxClient for ConfigurableSandbox {
     async fn get_sandbox(&self, sandbox_id: &str) -> anyhow::Result<Option<SandboxInfo>> {
         self.get_sandbox_calls.fetch_add(1, Ordering::SeqCst);
         self.record("get_sandbox", None, false, Some(sandbox_id.to_string()));
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.get_sandbox_fails.load(Ordering::SeqCst) {
             anyhow::bail!("configured to fail");
         }
@@ -1254,6 +1334,7 @@ impl SandboxClient for ConfigurableSandbox {
                 id: sandbox_id.to_string(),
                 state,
                 desired_state,
+                            stop_reason: None,
             }))
     }
 
@@ -1324,6 +1405,9 @@ impl SandboxClient for ConfigurableSandbox {
     async fn stop_as_app(&self, _seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
         self.app_stop_calls.fetch_add(1, Ordering::SeqCst);
         self.record("stop_as_app", None, true, Some(sandbox_id.to_string()));
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.app_stop_fails.load(Ordering::SeqCst) {
             return Err(self.fail_error());
         }
@@ -1424,7 +1508,7 @@ pub struct ConfigurableChain {
     /// Last `registerWithSeal` params (to, agent_seal, sealed_keys) so tests
     /// can assert who a mint/clone was minted to.
     pub last_register: Mutex<Option<(Address, Address, Vec<Bytes>)>>,
-    /// Preflight gate knobs: trust-roots ack + prepaid sandbox balance
+    /// Preflight gate knobs: the provider's ack + prepaid sandbox balance
     /// returned by `is_acknowledged` / `sandbox_balance`. Default permissive.
     pub acked: AtomicBool,
     pub balance_wei: Mutex<U256>,
@@ -1884,8 +1968,11 @@ pub struct InMemoryDeploymentRepo {
     pub set_agent_id_calls: AtomicU64,
     pub set_sandbox_id_calls: AtomicU64,
     pub fail_set_sandbox_id: AtomicBool,
+    /// `get` errors while set.
+    pub fail_get: AtomicBool,
     /// `resolve_abandoned_stages` errors while set.
     pub fail_resolve_abandoned_stages: AtomicBool,
+    pub fail_record_provision_error: AtomicBool,
     pub set_i_data_artifacts_calls: AtomicU64,
     pub update_i_data_artifacts_calls: AtomicU64,
     pub set_agent_uri_and_card_calls: AtomicU64,
@@ -2191,7 +2278,9 @@ impl InMemoryDeploymentRepo {
             set_agent_id_calls: AtomicU64::new(0),
             set_sandbox_id_calls: AtomicU64::new(0),
             fail_set_sandbox_id: AtomicBool::new(false),
+            fail_get: AtomicBool::new(false),
             fail_resolve_abandoned_stages: AtomicBool::new(false),
+            fail_record_provision_error: AtomicBool::new(false),
             set_i_data_artifacts_calls: AtomicU64::new(0),
             update_i_data_artifacts_calls: AtomicU64::new(0),
             set_agent_uri_and_card_calls: AtomicU64::new(0),
@@ -2690,6 +2779,10 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     }
 
     async fn get(&self, seal_id: SealId) -> anyhow::Result<Option<Deployment>> {
+        anyhow::ensure!(
+            !self.fail_get.load(Ordering::SeqCst),
+            "deployments unavailable"
+        );
         Ok(self.by_seal.lock().unwrap().get(&seal_id).cloned())
     }
 
@@ -2714,6 +2807,13 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
 
     async fn list_all(&self) -> anyhow::Result<Vec<Deployment>> {
         Ok(self.by_seal.lock().unwrap().values().cloned().collect())
+    }
+
+    async fn owners(&self) -> anyhow::Result<Vec<Address>> {
+        anyhow::ensure!(!self.fail_get.load(Ordering::SeqCst), "db unavailable");
+        let agents = self.by_seal.lock().unwrap();
+        let owners: std::collections::BTreeSet<Address> = agents.values().map(|d| d.owner).collect();
+        Ok(owners.into_iter().collect())
     }
 
     async fn set_storage_stage(&self, seal_id: SealId, stage: StageStatus) -> anyhow::Result<()> {
@@ -3032,6 +3132,10 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
     ) -> anyhow::Result<bool> {
         self.record_provision_error_calls
             .fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(
+            !self.fail_record_provision_error.load(Ordering::SeqCst),
+            "row write unavailable"
+        );
         if let Some(generation) = generation {
             let current = self
                 .boot_authorizations
@@ -3361,6 +3465,52 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         self.prepare_runtime_boot(seal, ticket, owner, None, None)
     }
 
+    async fn give_back_boot(
+        &self,
+        seal: SealId,
+        failed_generation: i64,
+        old: &crate::auth::status::BootAuthorization,
+        reason: &str,
+    ) -> anyhow::Result<bool> {
+        let mut rows = self.by_seal.lock().unwrap();
+        let mut auths = self.boot_authorizations.lock().unwrap();
+        let Some(boot) = auths.get_mut(&seal) else {
+            return Ok(false);
+        };
+        if boot.generation != failed_generation {
+            return Ok(false);
+        }
+        *boot = crate::auth::status::BootAuthorization {
+            generation: boot.generation + 1,
+            ticket_hash: old.ticket_hash,
+            ticket_issued_at: old.ticket_issued_at,
+            enabled: false,
+            started_at: 0,
+            owner: old.owner,
+            sandbox_id: old.sandbox_id.clone(),
+            container_pubkey: old.container_pubkey.clone(),
+            operator: old.operator,
+            operator_version: old.operator_version,
+        };
+        let now = chrono::Utc::now();
+        if let Some(d) = rows.get_mut(&seal) {
+            let stopped = StageStatus::Stopped {
+                at: now,
+                reason: reason.to_string(),
+            };
+            d.container_stage = stopped.clone();
+            d.last_provision_error = Some(reason.to_string());
+            d.last_provision_error_at = Some(now);
+            d.last_provision_refusal = None;
+            d.provision_deadline = None;
+            d.provision_timeout_reason = None;
+            d.start_seen_at = None;
+            d.container_status = None;
+            d.updated_at = now;
+        }
+        Ok(true)
+    }
+
     async fn boot_authorization(
         &self,
         seal: SealId,
@@ -3414,8 +3564,25 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         }
         d.last_provision_refusal = None;
         d.start_seen_at = None;
-        d.last_provision_error = None;
-        d.last_provision_error_at = None;
+        let keeps_told_refusal = |d: &Deployment| {
+            let at = match d.container_stage {
+                StageStatus::Submitted { at, .. }
+                | StageStatus::Confirmed { at }
+                | StageStatus::Failed { at, .. }
+                | StageStatus::Stopped { at, .. } => at,
+                StageStatus::NotStarted => return false,
+            };
+            d.last_provision_error.as_deref().is_some_and(|text| {
+                (text.starts_with("start refused: ")
+                    || text.starts_with("stop refused: ")
+                    || text.starts_with("reset refused: "))
+                    && d.last_provision_error_at.is_some_and(|told| told >= at)
+            })
+        };
+        if !keeps_told_refusal(&*d) {
+            d.last_provision_error = None;
+            d.last_provision_error_at = None;
+        }
         d.container_status = None;
         self.status_bindings
             .lock()
@@ -3565,6 +3732,22 @@ impl DeploymentRepo for InMemoryDeploymentRepo {
         }
     }
 
+    async fn confirmed_sandboxes(&self) -> anyhow::Result<Vec<(SealId, String)>> {
+        let rows = self.by_seal.lock().unwrap();
+        Ok(rows
+            .values()
+            .filter_map(|d| {
+                matches!(
+                    d.container_stage,
+                    crate::types::StageStatus::Confirmed { .. }
+                )
+                .then(|| d.sandbox_id.clone())
+                .flatten()
+                .map(|sb| (d.seal_id, sb))
+            })
+            .collect())
+    }
+
     async fn stale_running_candidates(
         &self,
         now: chrono::DateTime<chrono::Utc>,
@@ -3681,11 +3864,41 @@ impl Default for InMemoryJobQueue {
 #[async_trait]
 impl JobQueue for InMemoryJobQueue {
     async fn submit(&self, payload: JobPayload) -> anyhow::Result<JobId> {
-        self.submitted.lock().unwrap().push(payload);
+        let seal = payload.seal_id();
+        let mut submitted = self.submitted.lock().unwrap();
+        if payload.kind() == "sandbox_stop" {
+            if let JobPayload::SandboxStop { sandbox_envelope, .. } = &payload {
+                let same = submitted.iter().any(|earlier| {
+                    matches!(
+                        earlier,
+                        JobPayload::SandboxStop { sandbox_envelope: waiting, .. }
+                            if waiting.signed_message_b64 == sandbox_envelope.signed_message_b64
+                                && waiting.wallet_address == sandbox_envelope.wallet_address
+                    )
+                });
+                if same {
+                    return Ok(uuid::Uuid::new_v4());
+                }
+            }
+            submitted.retain(|earlier| {
+                earlier.seal_id() != seal
+                    || !matches!(
+                        earlier,
+                        JobPayload::SandboxStart { .. }
+                            | JobPayload::SandboxRecreate { .. }
+                            | JobPayload::ResumeDeploy { .. }
+                    )
+            });
+        }
+        submitted.push(payload);
         Ok(uuid::Uuid::new_v4())
     }
 
-    async fn claim_next(&self, _worker_id: &str) -> anyhow::Result<Option<(JobId, JobPayload)>> {
+    async fn claim_next(
+        &self,
+        _worker_id: &str,
+        _lane: crate::traits::Lane,
+    ) -> anyhow::Result<Option<(JobId, JobPayload)>> {
         Ok(None)
     }
 
@@ -3790,6 +4003,10 @@ impl Default for InMemoryIdempotencyStore {
 
 #[async_trait]
 impl IdempotencyStore for InMemoryIdempotencyStore {
+    async fn get(&self, key: &str) -> anyhow::Result<Option<SealId>> {
+        Ok(self.map.lock().unwrap().get(key).copied())
+    }
+
     async fn try_reserve(&self, key: &str, seal_id: SealId) -> anyhow::Result<Option<SealId>> {
         let mut m = self.map.lock().unwrap();
         if let Some(existing) = m.get(key).copied() {
@@ -3798,5 +4015,75 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             m.insert(key.to_string(), seal_id);
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod job_queue_tests {
+    use super::*;
+    use crate::traits::JobQueue as _;
+
+    fn blank_envelope() -> SandboxEnvelope {
+        SandboxEnvelope {
+            wallet_address: alloy::primitives::Address::ZERO,
+            signed_message_b64: String::new(),
+            wallet_signature: alloy::primitives::Bytes::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_voids_the_waiting_start_reset_and_retry_of_its_agent() {
+        let queue = InMemoryJobQueue::new();
+        let seal = SealId::repeat_byte(0x21);
+        let other = SealId::repeat_byte(0x22);
+        let envelope = blank_envelope();
+        for payload in [
+            JobPayload::SandboxStart {
+                seal_id: seal,
+                sandbox_envelope: envelope.clone(),
+                delegation: None,
+            },
+            JobPayload::SandboxRecreate {
+                seal_id: seal,
+                sandbox_envelope: envelope.clone(),
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: vec![],
+                sandbox_envelope: Some(envelope.clone()),
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: seal,
+                artifacts: vec![],
+                sandbox_envelope: None,
+            },
+            JobPayload::ResumeDeploy {
+                seal_id: other,
+                artifacts: vec![],
+                sandbox_envelope: Some(envelope),
+            },
+        ] {
+            queue.submit(payload).await.unwrap();
+        }
+        queue
+            .submit(JobPayload::SandboxStop {
+                seal_id: seal,
+                sandbox_envelope: blank_envelope(),
+                delegation: None,
+            })
+            .await
+            .unwrap();
+        let left: Vec<&'static str> = queue
+            .submitted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|job| job.kind())
+            .collect();
+        assert_eq!(
+            left,
+            vec!["resume_deploy", "sandbox_stop"],
+            "the stop voids the waiting start, reset and retry of its agent"
+        );
     }
 }

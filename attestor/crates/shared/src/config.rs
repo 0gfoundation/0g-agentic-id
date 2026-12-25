@@ -97,30 +97,31 @@ pub struct Config {
     pub tapp_socket: Option<String>,
     /// App identifier registered in TappRegistry. Shared by `GetAppSigner`
     /// (stable business EOA) and `GetSecretResource` (per-seal agentSeal keys). Required when
-    /// either `mock_tee=false` or `mock_kms=false`. Also surfaced to the
-    /// frontend as the "attestor" slot in the trust-roots ack modal.
+    /// either `mock_tee=false` or `mock_kms=false`. Also in `/config`, for
+    /// whoever checks this attestor's code against the registry.
     pub app_id: Option<String>,
 
-    // ── Trust-roots ack (TappRegistry + SandboxServing) ───────────────
+    // ── The apps an agent depends on (TappRegistry + SandboxServing) ──
     //
-    // Three Tapp apps the user is asked to acknowledge before their first
-    // deploy: attestor itself (`app_id` above), the KMS it derives keys
-    // from, and the sandbox it launches containers on. The frontend reads
-    // each app's composeHash / nodes / user-ack version from TappRegistry
-    // and (for the sandbox slot only) additionally pulls
-    // `SandboxServing.services[provider]` for url / pricing / createFee.
-    // A single batch tx (`TappRegistry.acknowledgeApps`) acks all missing
-    // ones at once.
+    // The KMS this attestor derives keys from, and the sandbox provider it
+    // launches containers on for whoever pays from a deposit. Only that
+    // payer acknowledges an app (`TappRegistry.acknowledgeApps`), and only
+    // the provider's: SandboxServing settles nothing without it. The
+    // frontend reads `SandboxServing.services[provider]` for url / pricing /
+    // createFee.
     //
-    // All four fields are Option so mock / dev setups keep working; when
-    // any is unset the frontend treats the ack flow as disabled.
+    // All four fields are Option so mock / dev setups keep working; a check
+    // whose field is unset is off.
     /// Tapp appId of the KMS attestor derives its master secret from.
     pub kms_app_id: Option<String>,
     /// Tapp appId of the sandbox provider attestor launches containers on.
     pub sandbox_app_id: Option<String>,
     /// Provider address registered in SandboxServing — the frontend reads
-    /// `services[this]` to render the sandbox slot's pricing / service URL.
+    /// `services[this]` to render its pricing / service URL.
     pub sandbox_provider_addr: Option<Address>,
+    /// The broker that sells sandboxes to 0G accounts (`crate::broker`).
+    /// None: sandboxes are paid from a deposit at `sandbox_app_id` only.
+    pub sandbox_broker: Option<SandboxBroker>,
     /// SandboxServing contract address. Separate from TappRegistry; holds
     /// the per-provider business state (price schedule, service URL).
     pub sandbox_serving_addr: Option<Address>,
@@ -321,6 +322,11 @@ impl Config {
                 .and_then(|s| s.parse().ok()),
             sandbox_serving_addr: env_opt("ATTESTOR_SANDBOX_SERVING_ADDR")
                 .and_then(|s| s.parse().ok()),
+            sandbox_broker: SandboxBroker::parse(
+                env_opt("ATTESTOR_SANDBOX_BROKER_APP_ID"),
+                env_opt("ATTESTOR_SANDBOX_BROKER_URL"),
+                env_opt("ATTESTOR_SANDBOX_IMAGE_HASHES"),
+            )?,
             reputation_registry_addr: env_opt("ATTESTOR_REPUTATION_ADDR")
                 .and_then(|s| s.parse().ok()),
             // Strict, unlike its discovery-only siblings: this one becomes the
@@ -398,6 +404,56 @@ impl Config {
             agent_dashboard_path: env_opt("ATTESTOR_AGENT_DASHBOARD_PATH")
                 .unwrap_or_else(|| "/dashboard".to_string()),
         })
+    }
+}
+
+/// The sandbox broker this deployment orders from (`ATTESTOR_SANDBOX_BROKER_*`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxBroker {
+    /// Its TappRegistry app id: whoever answers at `url` must prove to be it.
+    pub app_id: String,
+    pub url: String,
+    /// `ATTESTOR_SANDBOX_IMAGE_HASHES`, a JSON object of snapshot name to
+    /// `sha256:<64 hex>`. Providers name the same image differently, so a
+    /// create of a snapshot listed here asks the broker for its image; one
+    /// that is not listed is asked for by name.
+    pub image_hashes: std::collections::BTreeMap<String, String>,
+}
+
+impl SandboxBroker {
+    fn parse(
+        app_id: Option<String>,
+        url: Option<String>,
+        image_hashes: Option<String>,
+    ) -> anyhow::Result<Option<Self>> {
+        let set = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let image_hashes = match set(image_hashes) {
+            None => Default::default(),
+            Some(raw) => {
+                let hashes: std::collections::BTreeMap<String, String> = serde_json::from_str(&raw)
+                    .map_err(|e| anyhow::anyhow!("ATTESTOR_SANDBOX_IMAGE_HASHES: {e}"))?;
+                for (snapshot, hash) in &hashes {
+                    anyhow::ensure!(
+                        hash.strip_prefix("sha256:")
+                            .and_then(crate::image_attestation::lower_hex32)
+                            .is_some(),
+                        "ATTESTOR_SANDBOX_IMAGE_HASHES: {snapshot:?} must be sha256:<64 lowercase hex>"
+                    );
+                }
+                hashes
+            }
+        };
+        match (set(app_id), set(url)) {
+            (None, None) => Ok(None),
+            (Some(app_id), Some(url)) => Ok(Some(Self {
+                app_id,
+                url: url.trim_end_matches('/').to_string(),
+                image_hashes,
+            })),
+            _ => anyhow::bail!(
+                "ATTESTOR_SANDBOX_BROKER_APP_ID and ATTESTOR_SANDBOX_BROKER_URL go together"
+            ),
+        }
     }
 }
 
@@ -576,6 +632,46 @@ fn parse_framework_entries(raw: Option<String>) -> Vec<Framework> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sandbox_broker_is_an_app_id_and_a_url_together() {
+        let parse = |app: Option<&str>, url: Option<&str>, hashes: Option<&str>| {
+            SandboxBroker::parse(
+                app.map(str::to_string),
+                url.map(str::to_string),
+                hashes.map(str::to_string),
+            )
+        };
+        assert_eq!(parse(None, None, None).unwrap(), None);
+        assert_eq!(parse(Some(" "), Some(""), Some("")).unwrap(), None);
+        assert!(parse(Some("broker"), None, None).is_err());
+        assert!(parse(None, Some("https://broker.test"), None).is_err());
+
+        let hash = format!("sha256:{}", "ab".repeat(32));
+        let broker = parse(
+            Some(" broker "),
+            Some("https://broker.test/"),
+            Some(&format!(r#"{{"0g-harness-v3":"{hash}"}}"#)),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(broker.app_id, "broker");
+        assert_eq!(broker.url, "https://broker.test");
+        assert_eq!(broker.image_hashes["0g-harness-v3"], hash);
+
+        for bad in [
+            "[]".to_string(),
+            r#"{"a":1}"#.to_string(),
+            r#"{"a":"ab"}"#.to_string(),
+            format!(r#"{{"a":"{}"}}"#, "ab".repeat(32)),
+            format!(r#"{{"a":"sha256:{}"}}"#, "AB".repeat(32)),
+        ] {
+            assert!(
+                parse(Some("broker"), Some("https://broker.test"), Some(&bad)).is_err(),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn capabilities_follow_the_release_and_configured_framework_images() {

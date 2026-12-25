@@ -21,6 +21,7 @@
 use super::lifecycle_auth::{
     authorize_runtime_lifecycle, check_sandbox_grant, validate_operator_create,
 };
+use super::ways::{check_start_allowed, refused};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use attestor_shared::auth::operator::LifecyclePermission;
@@ -89,8 +90,27 @@ pub async fn handle(
             .await?;
     let delegated = principal.actor != principal.owner
         && super::lifecycle_auth::presented_delegation(&headers)?.is_some();
-    if action == "start" && delegated {
-        check_sandbox_grant(&state, &principal, "start").await?;
+    let mut placement = None;
+    if action == "start" {
+        let payer = if delegated {
+            principal.owner
+        } else {
+            principal.actor
+        };
+        placement = state
+            .ways
+            .check_start_stop_for(
+                payer,
+                d.sandbox_id.as_deref().unwrap_or_default(),
+                &req.sandbox_envelope,
+                &canonical,
+                true,
+            )
+            .await
+            .map_err(refused)?;
+        if placement.is_none() && delegated {
+            check_sandbox_grant(&state, &principal, "start").await?;
+        }
     }
     if action == "create" {
         validate_operator_create(
@@ -100,7 +120,12 @@ pub async fn handle(
             req.framework.as_deref(),
             &canonical.payload,
         )?;
-        super::preflight::check_owner_ready(&state, principal.actor).await?;
+        let way = state
+            .ways
+            .check_create(&req.sandbox_envelope, &canonical)
+            .await
+            .map_err(refused)?;
+        super::preflight::check_payer_ready(&state, principal.actor, way).await?;
     }
 
     // First-provision (action="create") may carry a framework, same contract
@@ -141,6 +166,9 @@ pub async fn handle(
         return Err(ApiError::conflict(
             attestor_shared::auth::status::NOT_RESUMABLE,
         ));
+    }
+    if let Some(placement) = &placement {
+        check_start_allowed(&state, placement, delegated).await?;
     }
     let delegation = if delegated {
         super::lifecycle_auth::presented_delegation(&headers)?
@@ -210,6 +238,7 @@ mod tests {
             sandbox_app_id: None,
             sandbox_provider_addr: None,
             sandbox_serving_addr: None,
+            sandbox_broker: None,
             reputation_registry_addr: None,
             verified_feedback_addr: None,
             feedback_batcher_addr: None,
@@ -345,6 +374,7 @@ mod tests {
             jobs: jobs.clone(),
             events,
             delegations: attestor_shared::auth::delegation_store::in_memory(),
+            ways: attestor_shared::mocks::deposit_only(),
             sandbox_grantee: None,
         };
         Setup {
@@ -1560,5 +1590,69 @@ mod start_grant_tests {
 
     fn s_owner(s: &Setup) -> alloy::primitives::Address {
         s.owner
+    }
+}
+
+#[cfg(test)]
+mod nothing_done {
+    use super::tests::*;
+    use super::*;
+
+    #[tokio::test]
+    async fn an_owners_start_that_ran_out_is_not_taken_on() {
+        let s = make_setup();
+        let env = attestor_shared::mocks::signed_envelope_full(
+            &OWNER_PRIV,
+            "start",
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            chrono::Utc::now().timestamp() - 86_400,
+            "yesterday",
+        );
+        let answer = handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(attestor_shared::LifecycleRequest {
+                seal_id: s.seal_id,
+                owner: env.wallet_address,
+                sandbox_envelope: env,
+                framework: None,
+            }),
+        )
+        .await;
+        let error = answer.expect_err("it ran out yesterday");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.message, "the signed request has expired; sign again");
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_start_that_is_still_valid_is_taken_on_as_today() {
+        let s = make_setup();
+        seed_boot_authorization(&s, Some(chrono::Utc::now().timestamp()));
+        let env = attestor_shared::mocks::signed_envelope_full(
+            &OWNER_PRIV,
+            "start",
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            chrono::Utc::now().timestamp() + 120,
+            "start-holder-nonce",
+        );
+        let (status, _) = handle(
+            State(s.state.clone()),
+            axum::http::HeaderMap::new(),
+            Json(attestor_shared::LifecycleRequest {
+                seal_id: s.seal_id,
+                owner: env.wallet_address,
+                sandbox_envelope: env,
+                framework: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let submitted = s.jobs.submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 1);
+        assert!(matches!(submitted[0], JobPayload::SandboxStart { .. }));
     }
 }

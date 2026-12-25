@@ -128,11 +128,35 @@ async fn main() -> anyhow::Result<()> {
         cfg.chain_id,
         cfg.agentic_id_addr,
     );
+    let stores = attestor_shared::placements::Stores::over(pool.clone());
+    let broker = match attestor_shared::broker_http::connect(
+        &cfg,
+        app_priv,
+        attestor_identity.clone(),
+    ) {
+        Ok(broker) => broker,
+        Err(error) => {
+            tracing::warn!(%error, "the sandbox broker client could not be built; the deposit way works");
+            None
+        }
+    };
+    let ways = attestor_shared::sandbox_ways::build_router(
+        &cfg,
+        sandbox.clone(),
+        crypto.clone(),
+        attestor_identity.clone(),
+        broker,
+        stores.placements.clone(),
+        stores.spent.clone(),
+        stores.notes.clone(),
+    );
+    let sandbox: Arc<dyn SandboxClient> = ways.clone();
     let state = AppState {
         providers,
         cfg: cfg.clone(),
         crypto,
         chain,
+        ways: ways.clone(),
         sandbox,
         deployments,
         credentials: attestor_shared::credentials_repo::PostgresCredentialRepo::new(pool.clone()),

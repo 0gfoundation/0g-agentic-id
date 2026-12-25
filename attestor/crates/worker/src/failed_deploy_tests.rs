@@ -47,6 +47,7 @@ fn cfg() -> Config {
         sandbox_app_id: None,
         sandbox_provider_addr: None,
         sandbox_serving_addr: None,
+        sandbox_broker: None,
         reputation_registry_addr: None,
         verified_feedback_addr: None,
         feedback_batcher_addr: None,
@@ -293,6 +294,12 @@ fn world() -> World {
         credentials: attestor_shared::credentials_repo::in_memory(),
         delegations: attestor_shared::auth::delegation_store::in_memory(),
         runtime_creates: attestor_shared::runtime_creates::in_memory(),
+        placements: attestor_shared::broker::in_memory_placements(),
+        ways: std::sync::Arc::new(attestor_shared::sandbox_ways::SandboxWays::deposit_only(
+            hooked.clone(),
+        )),
+        notes: attestor_shared::placements::InMemoryCreateNotes::new(),
+        placement_queries: attestor_shared::placements::PlacementsMirror::new(),
     };
     World {
         ctx,
@@ -370,10 +377,12 @@ async fn all_passes(w: &World, now: DateTime<Utc>) {
     let mut reports = sweep::ReportPath::unpinned();
     sweep::reconcile_stale_runners(
         w.repo.as_ref(),
+        w.ctx.placements.as_ref(),
         w.ctx.sandbox.as_ref(),
         w.events.as_ref(),
         &mut reports,
-        |_sb: String| async { false },
+        &mut sweep::AccountReportPaths::new(None),
+        |_| async { false },
         now,
     )
     .await;
@@ -382,9 +391,11 @@ async fn all_passes(w: &World, now: DateTime<Utc>) {
 fn abandoned(kind: &str) -> ReapedJob {
     ReapedJob {
         id: JobId::new_v4(),
+        taken_at: None,
         kind: Some(kind.into()),
         seal_id: Some(seal()),
         cause: ReapCause::Abandoned,
+        followed: false,
     }
 }
 

@@ -299,10 +299,12 @@ pub trait SandboxClient: Send + Sync {
     ) -> Result<Bytes, crate::attestor_tls::RelayError> {
         Err(crate::attestor_tls::RelayError::Unavailable)
     }
-    /// Full authenticated issuer scope used by workload attestations. Explicit
-    /// mocks must configure it; the default never authorizes an arbitrary key.
+    /// Full authenticated issuer scope used by workload attestations: of the
+    /// provider that runs `sandbox_id`. Explicit mocks must configure it; the
+    /// default never authorizes an arbitrary key.
     async fn authenticated_service_identity(
         &self,
+        _sandbox_id: &str,
     ) -> anyhow::Result<Option<crate::identity::SandboxServiceIdentity>> {
         Ok(None)
     }
@@ -425,6 +427,13 @@ pub trait DeploymentRepo: Send + Sync {
     }
 
     async fn pending_operator_teardowns(&self) -> anyhow::Result<Vec<(SealId, String)>> {
+        Ok(Vec::new())
+    }
+
+    /// The sandboxes of the rows in the container stage `confirmed`: the
+    /// sweep keeps one report path per provider that runs an agent of the
+    /// account way, whether or not its heartbeat is stale yet.
+    async fn confirmed_sandboxes(&self) -> anyhow::Result<Vec<(SealId, String)>> {
         Ok(Vec::new())
     }
 
@@ -568,6 +577,8 @@ pub trait DeploymentRepo: Send + Sync {
     /// List every deployment this attestor has handled, newest first.
     /// Used by the Discovery page (public, no owner filter).
     async fn list_all(&self) -> anyhow::Result<Vec<Deployment>>;
+    /// Every wallet that owns an agent, each once.
+    async fn owners(&self) -> anyhow::Result<Vec<Address>>;
 
     async fn set_storage_stage(&self, seal_id: SealId, stage: StageStatus) -> anyhow::Result<()>;
     async fn set_mint_stage(&self, seal_id: SealId, stage: StageStatus) -> anyhow::Result<()>;
@@ -843,6 +854,22 @@ pub trait DeploymentRepo: Send + Sync {
         &self,
         seal_id: SealId,
     ) -> anyhow::Result<Option<crate::auth::status::BootAuthorization>>;
+    /// §6: give an old sandbox its boot back after a reset whose create
+    /// certainly made nothing. In one transaction, only while
+    /// `failed_generation` is still the row's current generation, the
+    /// binding row returns to `old`'s ticket, sandbox, container key, owner,
+    /// operator and operator version, at `generation + 1`, `enabled = FALSE`
+    /// and no binding; the deployment's stage is `Stopped { reason }`, its
+    /// phase derived, `reason` with a new time in `last_provision_error`,
+    /// and no deadline. `false`: nothing was written, the row belongs to
+    /// somebody newer.
+    async fn give_back_boot(
+        &self,
+        seal_id: SealId,
+        failed_generation: i64,
+        old: &crate::auth::status::BootAuthorization,
+        reason: &str,
+    ) -> anyhow::Result<bool>;
     /// In one transaction: compare-and-set the boot claim (enabled,
     /// generation, ticket, strictly newer `started_at`, persisted sandbox),
     /// install the status token hash and the served settings, write
@@ -1039,6 +1066,8 @@ pub enum IdentitySettled {
 // ── Idempotency ─────────────────────────────────────────────────────────
 #[async_trait]
 pub trait IdempotencyStore: Send + Sync {
+    /// What `key` is reserved for, None while nobody has used it.
+    async fn get(&self, key: &str) -> anyhow::Result<Option<SealId>>;
     /// Reserve `key` for `seal_id`. If `key` already exists, returns the
     /// previously-reserved `SealId` (caller should dedupe-respond); else
     /// reserves and returns None.
@@ -1046,10 +1075,26 @@ pub trait IdempotencyStore: Send + Sync {
 }
 
 // ── Job queue ───────────────────────────────────────────────────────────
+/// Which jobs a worker asks for: stops have a lane of their own, so a stop
+/// never waits behind another agent's create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    Stops,
+    Others,
+}
+
 #[async_trait]
 pub trait JobQueue: Send + Sync {
     async fn submit(&self, payload: JobPayload) -> anyhow::Result<JobId>;
-    async fn claim_next(&self, worker_id: &str) -> anyhow::Result<Option<(JobId, JobPayload)>>;
+    /// Claim the oldest runnable job of `lane`. `sandbox_stop` is the one
+    /// kind of [`Lane::Stops`]. A job is claimable only when no older job of
+    /// the same agent is waiting and still runnable, or running with a sign
+    /// of life in the last 60 s.
+    async fn claim_next(
+        &self,
+        worker_id: &str,
+        lane: Lane,
+    ) -> anyhow::Result<Option<(JobId, JobPayload)>>;
     /// Mark a running job done. A job that is no longer running (the reaper
     /// failed it) keeps its status.
     async fn complete(&self, job_id: JobId) -> anyhow::Result<()>;

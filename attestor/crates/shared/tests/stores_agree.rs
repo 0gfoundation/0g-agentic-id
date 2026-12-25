@@ -742,3 +742,103 @@ async fn postgres_and_the_mock_agree() {
         shown.join("\n")
     );
 }
+
+async fn agree_after_told_refusal(
+    pool: &PgPool,
+    container: &'static str,
+    text: &str,
+    stage_at: DateTime<Utc>,
+) -> (Option<String>, Option<String>) {
+    let s = Seed {
+        storage: "confirmed",
+        mint: "confirmed",
+        container,
+        deadline: false,
+        provisioned: true,
+        evidence: EVIDENCE[0],
+    };
+    let p = seed(pool, &s).await;
+    for repo in [p.pg.as_ref() as &dyn DeploymentRepo, &p.mem] {
+        repo.record_provision_error(p.seal, text.into(), false, None)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE deployments SET container_stage=$2 WHERE seal_id=$1")
+        .bind(p.seal.as_slice())
+        .bind(serde_json::to_value(stage(container, stage_at)).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+    {
+        let mut rows = p.mem.by_seal.lock().unwrap();
+        rows.get_mut(&p.seal).unwrap().container_stage = stage(container, stage_at);
+    }
+    let mut told = Vec::new();
+    for repo in [p.pg.as_ref() as &dyn DeploymentRepo, &p.mem] {
+        let c = claim(repo, p.seal).await;
+        assert!(repo
+            .bind_status_boot(p.seal, &record(), [3u8; 32], None, &c)
+            .await
+            .unwrap());
+        told.push(repo.get(p.seal).await.unwrap().unwrap());
+    }
+    (
+        told[0].last_provision_error.clone(),
+        told[1].last_provision_error.clone(),
+    )
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+async fn a_told_refusal_newer_than_the_boot_stays_in_the_row() {
+    let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
+    let pool = connect(&url).await.unwrap();
+    let (pg, mem) = agree_after_told_refusal(
+        &pool,
+        "confirmed",
+        "stop refused: the chain did not answer; sign it again",
+        Utc::now() - Duration::minutes(1),
+    )
+    .await;
+    for (store, told) in [("pg", pg), ("mem", mem)] {
+        assert_eq!(
+            told.as_deref(),
+            Some("stop refused: the chain did not answer; sign it again"),
+            "{store}: the new container's boot wiped what the owner was told"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+async fn a_told_refusal_older_than_the_last_start_goes() {
+    let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
+    let pool = connect(&url).await.unwrap();
+    let (pg, mem) = agree_after_told_refusal(
+        &pool,
+        "confirmed",
+        "stop refused: the chain did not answer; sign it again",
+        Utc::now() + Duration::minutes(1),
+    )
+    .await;
+    for (store, told) in [("pg", pg), ("mem", mem)] {
+        assert_eq!(told, None, "{store}: a refusal from before the last start stays");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+async fn a_rejection_of_the_provision_itself_goes() {
+    let url = std::env::var("AGENTDNA_TEST_DATABASE_URL").expect("isolated DB URL");
+    let pool = connect(&url).await.unwrap();
+    let (pg, mem) = agree_after_told_refusal(
+        &pool,
+        "confirmed",
+        "some other error of an earlier provision",
+        Utc::now() - Duration::minutes(1),
+    )
+    .await;
+    for (store, told) in [("pg", pg), ("mem", mem)] {
+        assert_eq!(told, None, "{store}: only a told refusal stays");
+    }
+}

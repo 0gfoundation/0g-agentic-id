@@ -194,10 +194,14 @@ on dev would first meet the live provider with every agent already offline.
    resume (`/start` with `start`) of a sandbox created before 0.4 is refused
    with 409, because that runtime cannot provision. Owners
    acknowledge the provider again (SDK `ack()`) if the preflight asks. Ask
-   owners to spread their resets: the worker runs one job at a time, and a
-   reset not started within about 150 s of being signed is dropped and leaves
-   the agent as it was. The console shows
-   `request expired before it ran — sign it again`; the 0.2.2 CLI keeps
+   owners to spread their resets: a reset not started within about 150 s of
+   being signed is dropped and leaves the agent as it was, and the console
+   shows `reset refused: the request ran out before its turn came; sign it
+   again`. The worker still runs creates, starts and resets one at a time, so a
+   reset can wait behind other people's; only stops have a lane of their own
+   (eight at a time, one agent's requests still in order). Attestor releases
+   before this one show `request expired before it ran — sign it again`
+   instead. The 0.2.2 CLI keeps
    waiting for the new container until its limit, then says the agent did not
    come online and to run the reset again.
 
@@ -421,7 +425,7 @@ The NFT owner can appoint one runtime operator over a minted agent with one sign
 
 | Path | Purpose |
 |---|---|
-| `GET /deployments` | List current deployments. With `?owner=` and the owner's signature, your own rows also carry the stages, `sandbox_id`, `last_provision_error`, `container_status`, and `migrate` when a published release replaces the agent's image (`version`, `framework`, `until`, `urgent`, `state`: `recommended`, `soon` within 7 days, `overdue`). The record headers (`X-Delegation-Record`/`-Signature`) let a record's holder read the owner's rows within the record's `agents` and `status` permission, records of `operator` kind included |
+| `GET /deployments` | List current deployments. With `?owner=` and the owner's signature, your own rows also carry the stages, `sandbox_id`, `last_provision_error` with its time (`last_provision_error_at`), `container_status`, and `migrate` when a published release replaces the agent's image (`version`, `framework`, `until`, `urgent`, `state`: `recommended`, `soon` within 7 days, `overdue`). The record headers (`X-Delegation-Record`/`-Signature`) let a record's holder read the owner's rows within the record's `agents` and `status` permission, records of `operator` kind included |
 | `GET /deployment/:seal_id` | Single deployment detail (unauthenticated; never carries the settings document, the container record, or iData retry material). `container_status` (`{level, reason, at}`) is the current container's last `/status` report: `phase` shows a `warning` as `running`, so this is where a running agent that cannot answer (for example, its settings give it no model) shows. It is cleared when a new boot is authorized or accepted, and absent until that boot reports |
 | `GET /agent-seal-pubkey?seal_id=` | The agent's agentSeal public key. The SDK (and this console's Restore/Reset) seal the inference key to it (`SEAL_SECRET_ENV`) so the owner's wallet prompt never shows the key (issue #166). Known seal_ids only; cached per seal, with a small bound on concurrent KMS derivations |
 | `GET /ws/subscribe` | WebSocket event stream (indexer and worker push through the EventBus) |
@@ -467,7 +471,7 @@ load-bearing ones, grouped:
 | env | Meaning |
 |---|---|
 | `ATTESTOR_APP_ID` | Attestor's own appId registered on TappRegistry |
-| `ATTESTOR_KMS_APP_ID` / `ATTESTOR_SANDBOX_APP_ID` | The other two Tapp apps to trust (used for the trust-roots ack) |
+| `ATTESTOR_KMS_APP_ID` / `ATTESTOR_SANDBOX_APP_ID` | The KMS this attestor derives keys from, and the sandbox provider for deposits. A wallet that pays from a deposit acknowledges the provider's app |
 | `ATTESTOR_TAPP_IP` / `ATTESTOR_TAPP_PORT` | Local gRPC endpoint of tapp-server, which provides the stable app signer and per-seal KMS-derived keys (via `material`); production signing/discovery require the local socket. Inside docker, resolved via `host.docker.internal` |
 | `MOCK_TEE` / `MOCK_KMS` | Dev mock switches |
 | `MOCK_APP_PRIVATE_KEY` / `MOCK_APP_ETH_ADDRESS` | Required when `MOCK_TEE=true`. The priv key must derive the address (validated on startup) |
@@ -478,6 +482,8 @@ load-bearing ones, grouped:
 | env | Meaning |
 |---|---|
 | `ATTESTOR_SANDBOX_PROVIDER_ADDR` | Dev-only override (`MOCK_TEE=true`); production resolves app_signer from sandbox appId |
+| `ATTESTOR_SANDBOX_BROKER_APP_ID` / `ATTESTOR_SANDBOX_BROKER_URL` | The sandbox broker's TappRegistry app id and URL, both or neither. When set, an owner may also pay a sandbox from a 0G account: the attestor authenticates the broker's app signer and orders sandboxes on the owner's behalf, and its public provider list tells which providers can host an agent. The URL must be `https` outside `MOCK_TEE`, with no credentials, query or fragment. A broker that is down never keeps api or worker from starting |
+| `ATTESTOR_SANDBOX_IMAGE_HASHES` | JSON object, snapshot name → `sha256:<64 hex>`. When a create names a snapshot listed here, the order asks the broker for that image instead of the name, so every provider that advertises the image can host it. For operators: [docs/sandbox-broker.md](docs/sandbox-broker.md) |
 | `ATTESTOR_SANDBOX_SERVING_ADDR` | SandboxServing contract address. The frontend deploy gate uses it to check owner balance ≥ 0.1 OG |
 | `ATTESTOR_SANDBOX_ENDPOINT` | Dev-only locator; production uses the authorized on-chain HTTPS URL |
 | `ATTESTOR_SANDBOX_SNAPSHOT` | Sealed runtime snapshot new agent containers are created from, named `agentdna-base-<first 8 hex digits of the image digest>`. Point it at the new snapshot when a release changes the image ([`RELEASING.md`](../RELEASING.md) §4) |
