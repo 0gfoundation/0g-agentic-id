@@ -36,6 +36,7 @@ mod settings;
 mod start;
 mod status;
 mod stop;
+mod storage;
 #[cfg(test)]
 mod storage_tests;
 mod ways;
@@ -165,6 +166,14 @@ pub fn router(state: AppState) -> Router {
             get(settings::handle_get).post(settings::handle),
         )
         .route("/settings/seed", post(settings::handle_seed))
+        // The owner's storage: the card that pays for an agent's storage,
+        // read, opened and taken with the owner-signature headers of
+        // /settings.
+        .route(
+            "/storage/account",
+            get(storage::handle_get).post(storage::handle_open),
+        )
+        .route("/storage/account/accept", post(storage::handle_accept))
         // Owner credential sets for sealed's credential proxy: owner-signed
         // reads and writes, container writebacks signed by agentSeal, and
         // the owner's cross-agent pending counts.
