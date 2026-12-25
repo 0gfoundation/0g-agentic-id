@@ -149,7 +149,7 @@ contract UpgradeAgenticIDTest is AgenticIDTestBase {
 
     function _upgradeTo(TrustRegistry reg) internal {
         beacon.upgradeTo(address(new AgenticID(address(reg))));
-        assertEq(agenticId.VERSION(), "1.4.0", "post-upgrade VERSION");
+        assertEq(agenticId.VERSION(), "1.5.0", "post-upgrade VERSION");
     }
 
     // ── The migration ─────────────────────────────────────────────────────────
