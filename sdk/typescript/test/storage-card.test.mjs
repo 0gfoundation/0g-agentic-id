@@ -31,7 +31,7 @@ function walletStub(signed) {
 }
 
 function attestorServer(p = {}) {
-  const current = { account: p.account === undefined ? STORAGE_ACCOUNT : p.account, state: p.state ?? 'none', offers: p.offers ?? [] };
+  const current = { account: p.account === undefined ? STORAGE_ACCOUNT : p.account, state: p.state ?? 'none', offers: p.offers ?? [], cap: 1000000, reads: 0, accepts: 0 };
   const seen = [];
   let acceptHits = 0;
   const server = createServer((req, res) => {
@@ -41,13 +41,19 @@ function attestorServer(p = {}) {
       const url = new URL(req.url, 'http://x');
       seen.push({ method: req.method, path: url.pathname, raw: Buffer.concat(chunks).toString('utf8') });
       const json = (code, o) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
-      const body = () => ({ account: current.account, state: current.state, cap_micros: 1000000, used_micros: 0,
+      const body = () => ({ account: current.account, state: current.state, cap_micros: current.cap, used_micros: 0,
         held_bytes: 0, max_bytes: 21474836480, paid_until: null, kept_until: null, offers: current.offers, needed: true });
       if (url.pathname === '/config') return json(200, p.config === false ? {} : { storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null, ...(p.configUrl !== undefined ? { account_url: p.configUrl } : {}) } });
-      if (req.method === 'GET' && url.pathname === '/storage/account') return json(200, body());
+      if (req.method === 'GET' && url.pathname === '/storage/account') {
+        current.reads++;
+        if (p.capAfterPatch !== undefined && current.reads > 1) current.cap = p.capAfterPatch;
+        return json(200, body());
+      }
       if (req.method === 'POST' && url.pathname === '/storage/account') { current.account = p.afterOpen ?? STORAGE_ACCOUNT; return json(200, body()); }
       if (req.method === 'POST' && url.pathname === '/storage/account/accept') {
         acceptHits++;
+        current.accepts++;
+        if (p.capAtAccept !== undefined) current.cap = p.capAtAccept;
         if (acceptHits <= (p.acceptBusy ?? 0)) return json(409, { error: { code: 'storage_busy', message: 'one at a time' } });
         current.state = 'active';
         current.offers = [];
@@ -71,7 +77,7 @@ function accountServer(p = {}) {
   const seen = [];
   let offerSeq = 0;
   let raceInjected = false;
-  const wireOf = (c) => ({ id: c.id, sponsor_id: c.sponsorId, beneficiary_id: c.beneficiaryId, products: ['storage'],
+  const wireOf = (c) => ({ id: c.id, sponsor_id: c.sponsorId, beneficiary_id: c.beneficiaryId, products: c.products ?? ['storage'],
     cap_micros: c.capMicros, status: c.status, cause: '', created_at: 1, accepted_at: c.status === 'offered' ? 0 : 1, ends_at: c.endsAt ?? 0, expires_at: 9 });
   const server = createServer((req, res) => {
     const chunks = [];
@@ -103,12 +109,12 @@ function accountServer(p = {}) {
           world.cards.unshift({ id: 'off-race', sponsorId: bp.sponsor_id, beneficiaryId: bp.beneficiary_id, capMicros: p.raceCap ?? 1000000, status: 'offered' });
           return json(409, { error: { code: 'offer_pending', message: 'the sponsor has an offer pending to this account' } });
         }
-        const open = world.cards.find((c) => c.status === 'offered' && c.beneficiaryId === bp.beneficiary_id);
+        const open = world.cards.find((c) => c.status === 'offered' && c.beneficiaryId === bp.beneficiary_id && (c.products === undefined || c.products.includes('storage')));
         if (open) {
           if (open.capMicros === bp.cap_micros) return json(201, { sponsorship: wireOf(open) });
           return json(409, { error: { code: 'offer_pending', message: 'the sponsor has an offer pending to this account' } });
         }
-        const created = { id: `off-${++offerSeq}`, sponsorId: bp.sponsor_id, beneficiaryId: bp.beneficiary_id, capMicros: bp.cap_micros, status: 'offered' };
+        const created = { id: `off-${++offerSeq}`, sponsorId: bp.sponsor_id, beneficiaryId: bp.beneficiary_id, capMicros: bp.cap_micros, status: 'offered', products: bp.products ?? ['storage'] };
         world.cards.unshift(created);
         return json(201, { sponsorship: wireOf(created) });
       }
@@ -202,9 +208,10 @@ test('an active card of this giver: the same amount does nothing, another amount
   assert.ok(!same.att.seen().some((r) => r.path === '/storage/account/accept'), 'nothing accepted');
   same.att.server.close(); same.acc.server.close();
 
-  const changed = await pair({ state: 'active' }, { cards: live });
+  const changed = await pair({ state: 'active', capAfterPatch: 2000000 }, { cards: live });
   const r2 = await changed.ag.giveCard(SEAL, { capMicros: 2000000, accountService: changed.accountService });
   assert.equal(r2.state, 'active');
+  assert.equal(r2.capMicros, 2000000, 'what comes back is the status after the change');
   const patch = changed.acc.seen().find((r) => r.method === 'PATCH');
   assert.ok(patch, 'the live card is PATCHed');
   assert.deepEqual(JSON.parse(patch.raw), { cap_micros: 2000000 });
@@ -422,4 +429,75 @@ test('offerStorageCard: the offer alone, for whoever pays for somebody else\'s a
   assert.match(fromRun.offerId, /^off-/);
   assert.equal(acc2.cards()[0].capMicros, 1500000);
   att2.server.close(); acc2.server.close();
+});
+
+test('a card counts only when it pays for storage', async () => {
+  const cards = [
+    { id: 'live-x', sponsorId: GIVER_ID, beneficiaryId: STORAGE_ACCOUNT, capMicros: 3000000, status: 'active', products: ['compute'] },
+  ];
+  const p = await pair({ state: 'active' }, { cards });
+  const out = await p.ag.giveCard(SEAL, { accountService: p.accountService });
+  assert.equal(out.state, 'active');
+  assert.equal(p.acc.cards().filter((c) => c.status === 'offered').length, 1, 'a live card for another product does not count; a new offer is made');
+  p.att.server.close(); p.acc.server.close();
+
+  const offered = await pair({ state: 'waiting' }, { cards: [
+    { id: 'off-nope', sponsorId: GIVER_ID, beneficiaryId: STORAGE_ACCOUNT, capMicros: 1000000, status: 'offered', products: ['sandbox'] },
+  ] });
+  await offered.ag.giveCard(SEAL, { accountService: offered.accountService });
+  assert.equal(offerPosts(offered.acc).length, 1, 'an open offer for another product is not taken');
+  assert.equal(offered.acc.cards().filter((c) => c.status === 'offered' && c.id !== 'off-nope').length, 1);
+  offered.att.server.close(); offered.acc.server.close();
+});
+
+test('one deadline for the whole giveCard: no request waits past it', async () => {
+  const p = await pair({ state: 'active' }, {}, { timing: { wholeLimitMs: 10 } });
+  const slowPatchedAtt = await new Promise((resolve) => {
+    const server = createServer((req, res) => {
+      const url = new URL(req.url, 'http://x');
+      if (url.pathname === '/config') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null } })); return; }
+      setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ account: STORAGE_ACCOUNT, state: 'waiting', offers: [] })); }, 500);
+    });
+    server.unref();
+    server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port }));
+  });
+  const { AgentStorage } = await loadOnce();
+  const slowAg = new AgentStorage({
+    attestorUrl: `http://127.0.0.1:${slowPatchedAtt.port}`,
+    account: OWNER, walletClient: { signMessage: ({ message }) => OWNER.signMessage({ message }) }, chain: { id: 16602 },
+    attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, confirm_url: null } }),
+  }, { wholeLimitMs: 10 });
+  const started = Date.now();
+  const err = await slowAg.giveCard(SEAL, { accountService: p.accountService }).then(() => null, (e) => e);
+  const took = Date.now() - started;
+  assert.ok(err instanceof Error, 'a slow attestor does not outlive the deadline');
+  assert.ok(took < 400, `the deadline governs (${took}ms)`);
+  slowPatchedAtt.server.close(); p.att.server.close(); p.acc.server.close();
+});
+
+test('the account service side of the same deadline says no_answer', async () => {
+  const acc = createServer((req, res) => {
+    req.on('end', () => {
+      const url = new URL(req.url, 'http://x');
+      if (url.pathname === '/v1/auth/wallet/nonce') { setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ nonce: 'n1' })); }, 500); return; }
+      res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}');
+    });
+    req.resume();
+  });
+  acc.unref();
+  await new Promise((r) => acc.listen(0, '127.0.0.1', r));
+  const { AgentStorage, AccountServiceError } = await loadOnce();
+  const { AccountServiceError: ASE2 } = { AccountServiceError };
+  const att = await attestorServer({ state: 'none', account: STORAGE_ACCOUNT });
+  const ag = new AgentStorage({
+    attestorUrl: `http://127.0.0.1:${att.port}`,
+    account: OWNER, walletClient: { signMessage: ({ message }) => OWNER.signMessage({ message }) }, chain: { id: 16602 },
+    attestorConfig: async () => ({ storage: { chain_id: 16602, card_micros: 1000000, account_url: `http://127.0.0.1:${acc.address().port}`, confirm_url: null } }),
+  }, { wholeLimitMs: 10 });
+  const err = await ag.giveCard(SEAL, { accountService: { url: `http://127.0.0.1:${acc.address().port}`, signinDomain: 'galileo-account.0g.ai' } })
+    .then(() => null, (e) => e);
+  assert.ok(err, 'a giveCard whose sign-in never answers ends');
+  assert.equal(['no_answer', 'storage_off'].includes(err.code ?? ''), true, `no_answer or the attestor's last error, not a hang (${String(err)}`);
+  void ASE2;
+  acc.close(); att.server.close();
 });

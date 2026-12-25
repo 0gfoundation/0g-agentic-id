@@ -59,6 +59,7 @@ test('whose names the clone this one was cloned from', async () => {
   const sourceSeal = `0x${'ab'.repeat(32)}`;
   const words = storageReasonWords('runway', { id: '812', whose: sourceSeal });
   assert.equal(words.lead, `the storage of agent ${sourceSeal} this one was cloned from: the 0G account that pays for this agent's storage is empty`);
+  assert.deepEqual(words.helps, ['its owner has to help']);
   const own = storageReasonWords('runway', { id: '812', whose: 'own' });
   assert.equal(own.lead, "the 0G account that pays for this agent's storage is empty");
 });
