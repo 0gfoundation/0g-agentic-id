@@ -224,6 +224,15 @@ async fn drive(chain: &dyn ChainClient, commits: &dyn CommitStore, open: OpenCom
                 )
             }
         }
+        match chain.owner_of(commit.agent_id).await {
+            Ok(owner) if owner != open.owner => {
+                return Ended::Settled(Outcome::Failed(UpdateRefused::Sold.to_string()))
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return again(format!("the agent's owner could not be read: {error:#}"), false)
+            }
+        }
         let update = Update {
             agent_id: commit.agent_id,
             entries: commit.entries.clone(),
@@ -410,6 +419,7 @@ mod tests {
     fn world(on_chain: &str) -> World {
         let chain = Arc::new(MockChain::new());
         chain.seed_idata(vec![entry(on_chain)], vec![]);
+        chain.set_owner_of(OWNER);
         World {
             chain,
             store: InMemoryCommitStore::new(),
@@ -585,6 +595,21 @@ mod tests {
             matches!(&outcome, Some(Outcome::Failed(why)) if why.contains("reverted")),
             "{outcome:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sold_agents_save_ends_even_while_nothing_can_be_paid() {
+        let w = world("a");
+        w.chain.set_owner_of(Address::repeat_byte(0xbb));
+        w.fails("insufficient funds for gas");
+        let outcome = w.through(&commit("a", "b"), Utc::now()).await;
+        assert_eq!(outcome, Some(Outcome::Failed(UpdateRefused::Sold.to_string())), "its buyer waits for it");
+        let w = world("a");
+        w.chain.set_owner_of_failure(true);
+        assert_eq!(w.through(&commit("a", "b"), Utc::now()).await, None);
+        w.chain.set_owner_of_failure(false);
+        let (_, open) = w.next_try().await;
+        assert!(matches!(w.work_on(open).await, Some(Outcome::Done { .. })));
     }
 
     #[tokio::test(start_paused = true)]
