@@ -72,6 +72,7 @@ func TestParseStorage(t *testing.T) {
 		{"another version", `"version":1`, `"version":2`, "version 2"},
 		{"no chain", `16602`, `0`, "no chain_id"},
 		{"payouts", testPayouts.Hex(), "0x0", "is not an address"},
+		{"payouts zero", testPayouts.Hex(), "0x" + strings.Repeat("0", 40), "is not an address"},
 		{"no write account", `"account":"a"`, `"account":""`, "write: a key without an account"},
 		{"write key", `"account":"a","key":"` + key, `"account":"a","key":"0x12`, "write: the key of account a"},
 		{"read key", `"account":"b","key":"` + key, `"account":"b","key":"0x12`, "read: the key of account b"},
@@ -267,6 +268,18 @@ func TestHolds(t *testing.T) {
 	r.hotStatus, r.hotRefuse = 402, &relaywire.Error{Code: "PermissionDenied", Reason: "ACCOUNT", AccountReason: "no_funds", Message: "no"}
 	if _, err := v.Holds(context.Background(), common.Hash{8}); err == nil {
 		t.Fatal("a refusal counts as an answer")
+	}
+}
+
+func TestUseV2_ForgetsWhatTheOldKeysFound(t *testing.T) {
+	_, v := v2World(t)
+	h, err := UploadV2(context.Background(), []byte("x"), v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	UseV2(&v)
+	if a, ok := AccountOf(h); ok {
+		t.Fatalf("still known to be in %q", a)
 	}
 }
 
