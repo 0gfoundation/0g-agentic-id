@@ -97,10 +97,15 @@ pub(crate) fn brought_by(row: &StorageRow, live: Option<&str>) -> Option<Address
     }
 }
 
-/// What the row alone says of an owner. `live`: the card that was found paying
-/// now, when the cards were read at the same time.
-pub(crate) fn standing_for(row: &StorageRow, owner: Address, live: Option<&str>) -> CardStanding {
-    match row.state {
+/// What the cards say for an owner, with the word the reading found and the
+/// card that pays now.
+pub(crate) fn standing_of(
+    state: SeenState,
+    row: &StorageRow,
+    owner: Address,
+    live: Option<&str>,
+) -> CardStanding {
+    match state {
         SeenState::None => CardStanding::None,
         SeenState::Waiting => CardStanding::Waiting,
         SeenState::Ending => CardStanding::Ending,
@@ -110,6 +115,12 @@ pub(crate) fn standing_for(row: &StorageRow, owner: Address, live: Option<&str>)
             _ => CardStanding::Other,
         },
     }
+}
+
+/// What the row alone says of an owner. `live`: the card that was found paying
+/// now, when the cards were read at the same time.
+pub(crate) fn standing_for(row: &StorageRow, owner: Address, live: Option<&str>) -> CardStanding {
+    standing_of(row.state, row, owner, live)
 }
 
 /// What the amount of a card pays for a whole month, at 50_000 micro-USD a

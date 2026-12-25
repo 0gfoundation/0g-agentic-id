@@ -1,19 +1,51 @@
 //! What the routes, a boot and a merge ask for, against the store.
 
-use super::rows::{StorageRow, StorageStore};
-use super::settle;
+use super::rows::{RowWrite, SeenState, StorageRow, StorageStore};
+use super::settle::{self, max_bytes, month_window, sight, standing_for, standing_of};
 use super::Limits;
-use crate::account_service::AccountService;
-use crate::agent_storage::{AgentFiles, AgentStorage};
+use crate::account_service::{AccountError, AccountService, CardState};
+use crate::agent_storage::{
+    AgentFiles, AgentStorage, CardStanding, ListedStorage, Offer, OwnAccount, StorageAccess,
+    StorageError, StorageView, Tended,
+};
 use crate::config::StorageAccounts;
 use crate::kms::KmsClient;
-use crate::agent_storage::{
-    CardStanding, ListedStorage, OwnAccount, StorageAccess, StorageError, StorageView, Tended,
-};
 use crate::types::SealId;
 use alloy::primitives::Address;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+const AWAY: &str = "the 0G account service cannot be reached at the moment; try again";
+
+async fn asked<T, E>(
+    what: impl std::future::Future<Output = std::result::Result<T, E>>,
+    limit: std::time::Duration,
+) -> Option<T> {
+    match tokio::time::timeout(limit, what).await {
+        Ok(Ok(value)) => Some(value),
+        _ => None,
+    }
+}
+
+/// What the account service said, as a word for the owner: its refusal no
+/// person can put right reads like no answer, its code goes into the log.
+pub(crate) fn said(error: &AccountError) -> StorageError {
+    match error {
+        AccountError::Refused { code, .. } if code == "storage_not_ready" => StorageError::NotReady,
+        AccountError::Refused { op, code } => {
+            tracing::error!(op, code = %code, "storage: the account service refused");
+            StorageError::Unavailable(AWAY.into())
+        }
+        AccountError::Unavailable { op, why } => {
+            tracing::warn!(op, why = %why, "storage: no answer from the account service");
+            StorageError::Unavailable(AWAY.into())
+        }
+        one @ (AccountError::KeyTaken | AccountError::OtherCard) => {
+            tracing::error!(error = %one, "storage: the account service said neither yes nor no");
+            StorageError::Unavailable(AWAY.into())
+        }
+    }
+}
 
 /// The rules over the account service, with their two tables. Without a
 /// service every owner-facing answer is off; a start still decides from the
@@ -59,7 +91,10 @@ impl AccountStorage {
         self
     }
 
-    pub fn with_clock(mut self: Arc<Self>, now: impl Fn() -> i64 + Send + Sync + 'static) -> Arc<Self> {
+    pub fn with_clock(
+        mut self: Arc<Self>,
+        now: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("one holder").now = Box::new(now);
         self
     }
@@ -71,23 +106,131 @@ impl AgentStorage for AccountStorage {
         Ok(None)
     }
 
-    async fn look(&self, _agent: SealId, _owner: Address) -> Result<StorageView, StorageError> {
-        Ok(StorageView {
-            account: None,
+    async fn look(&self, agent: SealId, owner: Address) -> Result<StorageView, StorageError> {
+        let Some(service) = self.service.as_deref() else {
+            return Err(StorageError::Off);
+        };
+        let row = self
+            .store
+            .get(agent)
+            .await
+            .map_err(|_| StorageError::Unavailable(AWAY.into()))?;
+        let Some(account) = row.as_ref().and_then(|row| row.account_id.clone()) else {
+            let files = asked(self.files.current_files(agent), self.limits.page).await;
+            return Ok(StorageView {
+                account: None,
+                state: CardStanding::None,
+                cap_micros: None,
+                used_micros: None,
+                held_bytes: None,
+                max_bytes: None,
+                paid_until: None,
+                kept_until: None,
+                offers: Some(Vec::new()),
+                needed: files.map(|files| !files.is_empty()),
+            });
+        };
+        let (from, to) = month_window((self.now)());
+        let (cards, money, held, files) = tokio::join!(
+            asked(service.cards(&account), self.limits.page),
+            asked(service.money(&account, from, to), self.limits.page),
+            asked(self.files.held_bytes(&account), self.limits.page),
+            asked(self.files.current_files(agent), self.limits.page),
+        );
+        let mut view = StorageView {
+            account: Some(account.clone()),
             state: CardStanding::None,
             cap_micros: None,
             used_micros: None,
-            held_bytes: None,
+            held_bytes: held,
             max_bytes: None,
             paid_until: None,
             kept_until: None,
             offers: None,
             needed: None,
-        })
+        };
+        match cards {
+            Some(cards) => {
+                let row = row.unwrap_or_else(|| StorageRow::fresh(agent));
+                let seen = sight(&row, &cards, money.clone());
+                view.state = standing_of(seen.state, &row, owner, seen.live.as_deref());
+                view.cap_micros = seen.cap_micros;
+                match seen.state {
+                    SeenState::Ending => view.paid_until = seen.ends_at,
+                    SeenState::Unpaid => view.kept_until = seen.ends_at,
+                    _ => {}
+                }
+                view.offers = Some(
+                    cards
+                        .iter()
+                        .filter(|card| card.state == CardState::Offered)
+                        .map(|card| Offer {
+                            id: card.id.clone(),
+                            sponsor_id: card.sponsor_id.clone(),
+                            cap_micros: card.cap_micros,
+                            expires_at: card.expires_at.unwrap_or(0),
+                        })
+                        .collect(),
+                );
+            }
+            None => {
+                let row = row.unwrap_or_else(|| StorageRow::fresh(agent));
+                view.state = standing_for(&row, owner, None);
+                view.cap_micros = row.cap_micros;
+                match row.state {
+                    SeenState::Ending => view.paid_until = row.ends_at,
+                    SeenState::Unpaid => view.kept_until = row.ends_at,
+                    _ => {}
+                }
+            }
+        }
+        view.used_micros = money.as_ref().map(|money| money.used_micros);
+        view.max_bytes = view.cap_micros.map(max_bytes);
+        view.needed = files.map(|files| !files.is_empty());
+        Ok(view)
     }
 
-    async fn open(&self, _agent: SealId, _owner: Address) -> Result<StorageView, StorageError> {
-        Err(StorageError::Off)
+    async fn open(&self, agent: SealId, owner: Address) -> Result<StorageView, StorageError> {
+        let Some(service) = self.service.as_deref() else {
+            return Err(StorageError::Off);
+        };
+        if self.store.make(agent).await.is_err() {
+            return Err(StorageError::Unavailable(AWAY.into()));
+        }
+        let turn = match self
+            .store
+            .take_turn(agent, self.limits.turn.as_secs() as i64)
+            .await
+        {
+            Ok(Some(turn)) => turn,
+            Ok(None) => return Err(StorageError::Busy),
+            Err(_) => return Err(StorageError::Unavailable(AWAY.into())),
+        };
+        let said = match self.store.get(agent).await {
+            Ok(Some(row)) if row.account_id.is_some() => Ok(()),
+            Ok(_) => match tokio::time::timeout(self.limits.request, service.open(agent)).await {
+                Ok(Ok(account)) => match self
+                    .store
+                    .write(agent, &turn.id, &RowWrite::Account(account))
+                    .await
+                {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(StorageError::Busy),
+                    Err(_) => Err(StorageError::Unavailable(AWAY.into())),
+                },
+                Ok(Err(error)) => Err(said(&error)),
+                Err(_) => Err(StorageError::Unavailable(AWAY.into())),
+            },
+            Err(_) => Err(StorageError::Unavailable(AWAY.into())),
+        };
+        self.store
+            .end_turn(agent, &turn.id)
+            .await
+            .map_err(|_| StorageError::Unavailable(AWAY.into()))?;
+        match said {
+            Ok(()) => self.look(agent, owner).await,
+            Err(error) => Err(error),
+        }
     }
 
     async fn accept(

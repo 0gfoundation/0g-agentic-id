@@ -11,7 +11,7 @@ use crate::account_service::{
     StorageMoney,
 };
 use crate::agent_storage::mocks::MockAgentFiles;
-use crate::agent_storage::{AgentFiles, AgentStorage as _, CardStanding, StorageError, StorageView};
+use crate::agent_storage::{AgentStorage as _, CardStanding, StorageError, StorageView};
 use crate::kms::{KmsClient, MockKmsClient};
 use crate::types::SealId;
 use alloy::primitives::Address;
@@ -1093,8 +1093,15 @@ async fn a_look_tells_each_owner_what_the_storage_has_and_changes_nothing() {
         "Wang sees his own"
     );
     let row = store.get(agent).await.unwrap().unwrap();
-    assert_eq!((row.state, row.read_at), (SeenState::None, 0), "the row is as it was");
-    assert_eq!(store.get(agent).await.unwrap().unwrap().card_id, Some("card-2".into()));
+    assert_eq!(
+        (row.state, row.read_at),
+        (SeenState::None, 0),
+        "the row is as it was"
+    );
+    assert_eq!(
+        store.get(agent).await.unwrap().unwrap().card_id,
+        Some("card-2".into())
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1131,7 +1138,7 @@ async fn what_does_not_come_in_time_is_none_and_the_rest_stands() {
     assert_eq!(told.held_bytes, Some(5_000_000));
     assert_eq!(told.needed, Some(true));
 
-    service.accept("cards");
+    service.slow_down("cards", std::time::Duration::from_secs(0));
     service.forget_calls();
     service.refuse(
         "money",
@@ -1215,7 +1222,10 @@ async fn an_open_that_got_no_answer_is_told_and_repeated() {
 
     service.accept("open");
     let told = storage.open(agent, LI).await.unwrap();
-    assert_eq!(told.account, Some("00000000-0000-7000-8000-000000000001".into()));
+    assert_eq!(
+        told.account,
+        Some("00000000-0000-7000-8000-000000000001".into())
+    );
     assert_eq!(told.state, CardStanding::None);
     assert_eq!(
         storage.look(agent, LI).await.unwrap().account,
