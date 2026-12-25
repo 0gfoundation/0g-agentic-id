@@ -388,26 +388,25 @@ export class AgentApi {
    * read errors fail open — the attestor re-checks at accept anyway.
    * Opt out per call with `{ preflight: false }`.
    */
-  private async preflightOwnerReady(opts: { createsSandbox: boolean; checksBalance: boolean; payFrom?: import('./context').SandboxPayFrom }): Promise<void> {
+  private async preflightOwnerReady(opts: { createsSandbox: boolean; checksBalance: boolean; payFrom?: import('./context').SandboxPayFrom; isClone?: boolean }): Promise<void> {
     const who = this.ctx.account?.address;
     if (!who) return; // browser-wallet flows preflight in their own UI
     const cfg = (await this.ctx.attestorConfig()) ?? {};
     const withBroker = !!cfg.sandbox_broker;
-    // On the account way the broker checks the providers' code, so the
-    // sandbox slot is not this client's to acknowledge. A mint-only deploy or
-    // a clone creates nothing yet: with a broker, the later create checks its
-    // own way and its own trust roots.
-    const twoAcks = opts.payFrom === '0g-account' || (withBroker && !opts.createsSandbox);
     if (this.ctx.addresses.tappRegistry !== ZERO) {
       try {
-        const { allAcked, missing } = await this.infra.ackStatus(who, twoAcks ? { payFrom: '0g-account' } : {});
-        if (!allAcked) {
-          throw new Error(
-            `trust roots not acknowledged for ${who}: ${missing.join(', ')} — call ack() once, then retry`,
-          );
+        const required = await this.infra.requiredApps({ payFrom: opts.payFrom, createsSandbox: opts.createsSandbox, isClone: opts.isClone, withBroker });
+        if (required.length > 0) {
+          const { allAcked, missing } = await this.infra.ackStatusOf(who, required);
+          if (!allAcked) {
+            throw new Error((await this.infra.depositAckAppIds()) !== null
+              ? `the sandbox provider's version is not acknowledged by ${who}: ${missing.join(', ')} — call ack() once, then retry`
+              : `trust roots not acknowledged for ${who}: ${missing.join(', ')} — call ack() once, then retry`,
+            );
+          }
         }
       } catch (e) {
-        if (e instanceof Error && e.message.includes('trust roots')) throw e;
+        if (e instanceof Error && e.message.includes('call ack() once')) throw e;
         // chain read failed — fail open, attestor re-checks at accept
       }
     }
@@ -592,7 +591,7 @@ export class AgentApi {
   clone(params: CloneParams, opts: { wait: 'minted' } & WaitMintOpts): Promise<MintedResponse>;
   clone(params: CloneParams, opts?: { wait?: undefined } & WaitMintOpts): Promise<DeployAccepted>;
   async clone(params: CloneParams, opts?: { wait?: WaitLevel } & WaitMintOpts): Promise<DeployAccepted | MintedResponse | RunningResponse> {
-    if (opts?.preflight !== false) await this.preflightOwnerReady({ createsSandbox: false, checksBalance: true });
+    if (opts?.preflight !== false) await this.preflightOwnerReady({ createsSandbox: false, checksBalance: true, isClone: true });
     assertSealBound(await this.id.getAgentSeal(params.sourceAgentId), 'clone');
     const stagesBefore: DeploymentStages = {};
     const accepted = { ...acceptedOf(await this.attestor.clone(params)), stagesBefore };
@@ -2173,12 +2172,16 @@ export class AgenticID {
     return client;
   }
 
-  // — trust-root acknowledgment (spans attestor + kms + sandbox-provider) —
-  /** Acknowledge the TEE trust-root component set in one batched tx; null if already done. */
+  // — trust-root acknowledgment (what the pay way needs) —
+  /** The apps a pay way still needs acknowledged; an empty list means none. */
+  requiredApps(request?: import('./SandboxClient').RequiredAppsRequest): Promise<string[]> { return this.infra.requiredApps(request); }
+  /** The attestor's `deposit_ack_app_ids` (null when the field is absent or malformed). */
+  depositAckAppIds(): Promise<string[] | null> { return this.infra.depositAckAppIds(); }
+  /** Acknowledge what the pay way needs, in one batched tx; null if nothing is missing. */
   ack(opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<WriteContractReturnType | null> { return this.infra.ack(opts); }
-  /** TappRegistry details for every trust-root component (code hashes, ackVersion, nodes) — the data ack() signs off on. */
+  /** TappRegistry details for every trust-root component (code hashes, ackVersion, nodes) — what runs, not what to acknowledge. */
   components(user?: Address) { return this.infra.components(user); }
-  /** Which configured components `user` (or the connected account) still needs to acknowledge. */
+  /** Which apps the pay way still needs `user` (or the connected account) to acknowledge. */
   ackStatus(user?: Address, opts?: { payFrom?: import('./context').SandboxPayFrom }): Promise<{ allAcked: boolean; missing: string[] }> { return this.infra.ackStatus(user, opts); }
 
   // — prepaid sandbox balance —

@@ -40,6 +40,9 @@ function attestorServer({ field, broker } = {}) {
           ...(broker ? { sandbox_broker: BROKER } : {}),
         });
       }
+      if (req.method === 'GET' && url.pathname === '/sandbox-offer') {
+        return json(200, { snapshot: '0g-sealed', hourly_micros: 10800, stopped_hourly_micros: 200, providers: 2 });
+      }
       if (req.method === 'GET' && url.pathname === '/sandbox-grant') {
         return json(200, { grantee: '0x' + 'ee'.repeat(20), grant: { owner: OWNER.address, grantee: '0x' + 'ee'.repeat(20), actions: ['create', 'start', 'stop', 'delete'], valid_until: Math.floor(Date.now() / 1000) + 86400, created_at: 1 } });
       }
@@ -217,7 +220,7 @@ test('a deposit-way create with the field: preflight asks only the deposit list,
 });
 
 test('an account-way create with the field: no acknowledgement is read, the grant still is', async () => {
-  await withServer({ field: ['app-sandbox'] }, async (s) => {
+  await withServer({ field: ['app-sandbox'], broker: true }, async (s) => {
     const { ag, chainReads } = agAt(s.port, { acked: () => false });
     ag.agent.preflightCanReceiveNfts = async () => {};
     const accepted = await ag.agent.deploy({ name: 'a', description: 'b', sandbox: { payFrom: '0g-account' } });
