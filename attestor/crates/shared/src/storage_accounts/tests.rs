@@ -2,8 +2,12 @@ use super::rows::{
     GuestRow, MemoryStorageStore, PostgresStorageStore, RowWrite, Seen, SeenState, StorageRow,
     StorageStore,
 };
+use super::settle::{max_bytes, month_window, sight, standing_for, Sight};
+use crate::account_service::{Card, CardState, StorageMoney};
+use crate::agent_storage::CardStanding;
 use crate::types::SealId;
 use alloy::primitives::Address;
+use chrono::TimeZone as _;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -282,4 +286,183 @@ async fn one_writer_at_a_time_two_rows_two_guests_in_postgres() {
         std::thread::sleep(std::time::Duration::from_millis(200))
     })
     .await;
+}
+
+fn card(id: &str, state: CardState, cap_micros: i64) -> Card {
+    Card {
+        id: id.into(),
+        sponsor_id: "wang".into(),
+        state,
+        cap_micros,
+        ends_at: None,
+        expires_at: None,
+    }
+}
+
+#[test]
+fn what_a_list_of_cards_says() {
+    let row = StorageRow::fresh(SealId::repeat_byte(0x11));
+    let money = |used: i64, unpaid_since: Option<i64>, kept_until: Option<i64>| StorageMoney {
+        used_micros: used,
+        unpaid_since,
+        kept_until,
+    };
+    let cases: Vec<(Vec<Card>, Option<StorageMoney>, Sight)> = vec![
+        (
+            vec![card("c-live", CardState::Active, 1_000_000)],
+            None,
+            Sight {
+                state: SeenState::Active,
+                ends_at: None,
+                live: Some("c-live".into()),
+                cap_micros: Some(1_000_000),
+            },
+        ),
+        (
+            vec![
+                card("c-over", CardState::Over, 1_000_000),
+                card("c-back", CardState::HandingBack, 2_000_000),
+            ],
+            None,
+            Sight {
+                state: SeenState::Ending,
+                ends_at: None,
+                live: Some("c-back".into()),
+                cap_micros: Some(2_000_000),
+            },
+        ),
+        (
+            vec![],
+            Some(money(10, Some(100), Some(400))),
+            Sight {
+                state: SeenState::Unpaid,
+                ends_at: Some(400),
+                live: None,
+                cap_micros: None,
+            },
+        ),
+        (
+            vec![card("c-offer", CardState::Offered, 1_000_000)],
+            Some(money(10, Some(100), Some(400))),
+            Sight {
+                state: SeenState::Unpaid,
+                ends_at: Some(400),
+                live: None,
+                cap_micros: None,
+            },
+        ),
+        (
+            vec![card("c-offer", CardState::Offered, 1_000_000)],
+            None,
+            Sight {
+                state: SeenState::Waiting,
+                ends_at: None,
+                live: None,
+                cap_micros: None,
+            },
+        ),
+        (
+            vec![card("c-over", CardState::Over, 1_000_000)],
+            Some(money(0, None, None)),
+            Sight {
+                state: SeenState::None,
+                ends_at: None,
+                live: None,
+                cap_micros: None,
+            },
+        ),
+        (vec![], None, Sight {
+            state: SeenState::None,
+            ends_at: None,
+            live: None,
+            cap_micros: None,
+        }),
+    ];
+    for (cards, money, want) in cases {
+        assert_eq!(sight(&row, &cards, money), want, "for {cards:?}");
+    }
+    let handing_back = card("c-back", CardState::HandingBack, 1_000_000);
+    let mut handing_back = handing_back;
+    handing_back.ends_at = Some(1_234_567_890);
+    let seen = sight(&row, &[handing_back], None);
+    assert_eq!(
+        (seen.state, seen.ends_at),
+        (SeenState::Ending, Some(1_234_567_890))
+    );
+}
+
+#[test]
+fn whose_card_the_word_active_names() {
+    let mut row = StorageRow::fresh(SealId::repeat_byte(0x11));
+    row.state = SeenState::Active;
+    row.card_id = Some("c-wang".into());
+    row.card_owner = Some(owner(0x11));
+    assert_eq!(
+        standing_for(&row, owner(0x11), Some("c-wang")),
+        CardStanding::Active
+    );
+    assert_eq!(
+        standing_for(&row, owner(0x22), Some("c-wang")),
+        CardStanding::Other
+    );
+    assert_eq!(
+        standing_for(&row, owner(0x11), None),
+        CardStanding::Active,
+        "from the row alone the card in force is the owner's"
+    );
+    assert_eq!(
+        standing_for(&row, owner(0x11), Some("another-card")),
+        CardStanding::Other,
+        "a card nobody here took is nobody's we know"
+    );
+
+    row.wanted_card = Some("c-li".into());
+    row.wanted_owner = Some(owner(0x22));
+    assert_eq!(
+        standing_for(&row, owner(0x22), Some("c-li")),
+        CardStanding::Active
+    );
+    assert_eq!(
+        standing_for(&row, owner(0x22), None),
+        CardStanding::Active,
+        "while a card is wanted, the row alone names who asked for it"
+    );
+    assert_eq!(
+        standing_for(&row, owner(0x11), Some("c-li")),
+        CardStanding::Other,
+        "the old card's owner does not own the new one"
+    );
+
+    for (state, standing) in [
+        (SeenState::None, CardStanding::None),
+        (SeenState::Waiting, CardStanding::Waiting),
+        (SeenState::Ending, CardStanding::Ending),
+        (SeenState::Unpaid, CardStanding::Unpaid),
+    ] {
+        row.state = state;
+        assert_eq!(standing_for(&row, owner(0x11), None), standing);
+    }
+}
+
+#[test]
+fn how_much_a_card_pays_for() {
+    assert_eq!(max_bytes(1_000_000), 21_474_836_480);
+    assert_eq!(max_bytes(2_000_000), 42_949_672_960);
+    assert_eq!(max_bytes(0), 0);
+    assert_eq!(max_bytes(-1), 0);
+    assert_eq!(max_bytes(i64::MAX), u64::MAX);
+}
+
+#[test]
+fn the_month_and_its_midnights() {
+    let noon = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 25, 12, 30, 30)
+        .unwrap()
+        .timestamp();
+    let (from, to) = month_window(noon);
+    let midnight = |y, m, d| chrono::Utc.with_ymd_and_hms(y, m, d, 0, 0, 0).unwrap().timestamp();
+    assert_eq!(from, midnight(2026, 12, 1));
+    assert_eq!(to, midnight(2026, 12, 26));
+    let (from, to) = month_window(midnight(2026, 1, 1));
+    assert_eq!((from, to), (midnight(2026, 1, 1), midnight(2026, 1, 2)));
 }
