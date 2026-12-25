@@ -1135,3 +1135,217 @@ fn deploy_body(s: &Setup) -> String {
     body["owner_signed_message_b64"] = serde_json::json!(env.signed_message_b64);
     body.to_string()
 }
+
+// ── the operator's address for notices ───────────────────────────────────
+
+const MAILBOX: &str = "billing@example.test";
+
+fn notices_setup(
+    storage: Arc<dyn AgentStorage>,
+) -> (AppState, PrivateKeySigner, PrivateKeySigner) {
+    let mut s = make_setup(storage);
+    let admin = PrivateKeySigner::random();
+    s.state.cfg.tapp_registry_addr = Address::repeat_byte(0x22);
+    s.state.cfg.app_id = Some("attestor-test".into());
+    s.state.cfg.chain_id = 1;
+    s.state.cfg.agentic_id_addr = Address::ZERO;
+    s.chain.set_tapp_owner(admin.address());
+    (s.state, s.owner, admin)
+}
+
+fn notices_document(address: &str, code: Option<&str>) -> String {
+    let mut doc = serde_json::json!({
+        "schema": 1,
+        "chain_id": 1,
+        "agentic_id_addr": Address::ZERO,
+        "tapp_registry_addr": Address::repeat_byte(0x22),
+        "attestor_app_id": "attestor-test",
+        "expires_at": Utc::now().timestamp() + 180,
+        "address": address,
+    });
+    if let Some(code) = code {
+        doc["code"] = serde_json::json!(code);
+    }
+    doc.to_string()
+}
+
+fn notices_signature(
+    admin: &PrivateKeySigner,
+    document: &str,
+    domain: &str,
+) -> String {
+    use sha2::Digest;
+    let message = format!(
+        "{domain}:{}",
+        hex::encode(sha2::Sha256::digest(document.as_bytes()))
+    );
+    let sig = admin.sign_message_sync(message.as_bytes()).unwrap();
+    format!("0x{}", hex::encode(sig.as_bytes()))
+}
+
+async fn post_notices(
+    state: &AppState,
+    admin: &PrivateKeySigner,
+    document: &str,
+) -> (StatusCode, Value) {
+    let signature = notices_signature(admin, document, "AgentDNA.StorageNotices.v1");
+    post_notices_signed(state, document, &signature).await
+}
+
+async fn post_notices_signed(
+    state: &AppState,
+    document: &str,
+    signature: &str,
+) -> (StatusCode, Value) {
+    call(
+        state,
+        Method::POST,
+        "/storage/notices",
+        Some(
+            serde_json::json!({ "document": document, "signature": signature }).to_string(),
+        ),
+        HeaderMap::new(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_operator_binds_the_notices_address_in_two_steps() {
+    let storage = MockAgentStorage::new();
+    let (state, _, admin) = notices_setup(storage.clone());
+    let (status, body) = post_notices(&state, &admin, &notices_document(MAILBOX, None)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["ok"], true, "{body}");
+    let (status, body) = post_notices(
+        &state,
+        &admin,
+        &notices_document(MAILBOX, Some("123456")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        storage.calls(),
+        vec![
+            StorageCall::SendNoticesCode(MAILBOX.into()),
+            StorageCall::BindNotices(MAILBOX.into(), "123456".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn nobody_but_the_tapp_owner_mails_anybody() {
+    let storage = MockAgentStorage::new();
+    let (state, owner, admin) = notices_setup(storage.clone());
+    let (status, body) = post_notices(&state, &owner, &notices_document(MAILBOX, None)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        !serde_json::to_string(&body).unwrap().contains(MAILBOX),
+        "the address is in no answer: {body}"
+    );
+    assert!(storage.calls().is_empty());
+
+    let mut other_app = notices_document(MAILBOX, None);
+    other_app = other_app.replace("attestor-test", "another-attestor");
+    let (status, body) = post_notices(&state, &admin, &other_app).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(storage.calls().is_empty());
+}
+
+#[tokio::test]
+async fn an_old_document_and_a_foreign_signature_are_refused() {
+    let storage = MockAgentStorage::new();
+    let (state, _, admin) = notices_setup(storage.clone());
+    let mut old: serde_json::Value =
+        serde_json::from_str(&notices_document(MAILBOX, None)).unwrap();
+    old["expires_at"] = serde_json::json!(Utc::now().timestamp() - 10);
+    let (status, body) = post_notices(&state, &admin, &old.to_string()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    let document = notices_document(MAILBOX, None);
+    let signature = notices_signature(&admin, &document, "AgentDNA.ProviderRegistry.v1");
+    let (status, body) =
+        post_notices_signed(&state, &document, &signature).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a provider-registry signature is no notices signature: {body}"
+    );
+    assert!(storage.calls().is_empty());
+}
+
+#[tokio::test]
+async fn the_wrong_code_is_the_account_services_answer() {
+    let storage = MockAgentStorage::new();
+    storage.refuse(
+        "bind_notices",
+        StorageError::NoticesRefused("the code is not right".into()),
+    );
+    let (state, _, admin) = notices_setup(storage.clone());
+    let (status, body) = post_notices(
+        &state,
+        &admin,
+        &notices_document(MAILBOX, Some("000000")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "notices_refused", "{body}");
+    assert_eq!(body["reason"], "the code is not right", "{body}");
+    assert!(!serde_json::to_string(&body).unwrap().contains(MAILBOX));
+}
+
+#[tokio::test]
+async fn an_address_or_a_code_that_is_not_formed_is_refused() {
+    let storage = MockAgentStorage::new();
+    let (state, _, admin) = notices_setup(storage.clone());
+    let bad: Vec<&str> = vec![
+        "billingexample.test",
+        "billing example.test",
+        "billing@example.test extra@example.test",
+        "billing\x01@example.test",
+    ];
+    for address in bad {
+        let document = notices_document(address, None);
+        let (status, body) = post_notices(&state, &admin, &document).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{address:?}: {body}");
+        assert!(
+            !serde_json::to_string(&body).unwrap().contains(address),
+            "no malformed address is echoed: {body}"
+        );
+    }
+    let long = format!("{}@example.test", "a".repeat(254));
+    let (status, body) = post_notices(&state, &admin, &notices_document(&long, None)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    for code in ["123", "1234567890123", "12a456"] {
+        let document = notices_document(MAILBOX, Some(code));
+        let (status, body) = post_notices(&state, &admin, &document).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{code}: {body}");
+    }
+    assert!(storage.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_document_the_route_does_not_take_is_refused_without_reading_it() {
+    let storage = MockAgentStorage::new();
+    let (state, _, admin) = notices_setup(storage.clone());
+    let mut extra: serde_json::Value =
+        serde_json::from_str(&notices_document(MAILBOX, None)).unwrap();
+    extra["providers"] = serde_json::json!([]);
+    let (status, body) = post_notices(&state, &admin, &extra.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let padded = format!("{}{}",
+        notices_document(MAILBOX, None),
+        " ".repeat(2 * 1024));
+    let (status, body) = post_notices(&state, &admin, &padded).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(storage.calls().is_empty());
+}
+
+#[tokio::test]
+async fn without_storage_from_0g_accounts_the_operator_cannot_bind_an_address() {
+    let (state, _, admin) = notices_setup(Arc::new(attestor_shared::agent_storage::NoStorage));
+    let (status, body) = post_notices(&state, &admin, &notices_document(MAILBOX, None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "storage_off", "{body}");
+}

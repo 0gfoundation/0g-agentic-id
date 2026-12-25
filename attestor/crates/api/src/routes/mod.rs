@@ -174,6 +174,7 @@ pub fn router(state: AppState) -> Router {
             get(storage::handle_get).post(storage::handle_open),
         )
         .route("/storage/account/accept", post(storage::handle_accept))
+        .route("/storage/notices", post(storage::handle_notices))
         // Owner credential sets for sealed's credential proxy: owner-signed
         // reads and writes, container writebacks signed by agentSeal, and
         // the owner's cross-agent pending counts.

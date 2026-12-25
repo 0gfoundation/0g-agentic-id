@@ -229,3 +229,17 @@ pub async fn handle_accept(
     Ok((StatusCode::OK, Json(view)))
 }
 
+
+#[derive(Deserialize)]
+pub struct NoticesRequest {
+    pub document: String,
+    pub signature: String,
+}
+
+/// POST /storage/notices — the operator's two steps, red until written.
+pub async fn handle_notices(
+    State(_state): State<AppState>,
+    Json(_req): Json<NoticesRequest>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    Err(ApiError::internal("the notices route is not written yet"))
+}
