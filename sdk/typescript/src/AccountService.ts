@@ -107,8 +107,9 @@ export class AccountService {
     body: Record<string, unknown> | undefined,
     session: string | null,
     change: boolean,
+    once: boolean = false,
   ): Promise<unknown> {
-    const ATTEMPT_COUNT = 3;
+    const ATTEMPT_COUNT = once ? 1 : 3;
     let idem: string | undefined;
     if (change) idem = Array.from(randomBytes(16), (b) => b.toString(16).padStart(2, '0')).join('');
     let lastErr: unknown;
@@ -148,12 +149,19 @@ export class AccountService {
           throw badAnswer(res.status, 'no JSON');
         }
       }
+      if (once && res.status >= 500) {
+        throw new AccountServiceError(0, 'no_answer', 'the 0G account service did not answer');
+      }
       const refusal = this.refusal(res.status, text);
+      if (refusal instanceof AccountServiceError && refusal.status === 409 && refusal.code === 'idempotency_in_progress') {
+        lastErr = refusal;
+        continue;
+      }
       if (res.status < 500) throw refusal;
       lastErr = refusal;
     }
-    if (lastErr instanceof Error) throw lastErr;
-    throw badAnswer(0, 'nothing');
+    if (lastErr instanceof AccountServiceError) throw lastErr;
+    throw new AccountServiceError(0, 'no_answer', 'the 0G account service did not answer');
   }
 
   private refusal(status: number, text: string): Error {
@@ -176,16 +184,24 @@ export class AccountService {
   }
 
   async signIn(domain: string, chainId: number): Promise<string> {
-    const nonceAnswer = await this.call('/v1/auth/wallet/nonce', 'POST', undefined, null, false) as { nonce?: unknown };
-    if (typeof nonceAnswer.nonce !== 'string' || !nonceAnswer.nonce) throw badAnswer(200, 'no nonce');
-    const message = walletSigninMessage({
-      domain, address: this.opts.wallet.account.address, nonce: nonceAnswer.nonce,
-      issuedAt: issuedAtOf(this.opts.now ?? (() => Date.now())), chainId,
-    });
-    const signature = await this.opts.wallet.signMessage({ message });
-    const verified = await this.call('/v1/auth/wallet/verify', 'POST', { message, signature }, null, false) as { session?: unknown };
-    if (typeof verified.session !== 'string' || !verified.session) throw badAnswer(200, 'no session');
-    return verified.session;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const nonceAnswer = await this.call('/v1/auth/wallet/nonce', 'POST', undefined, null, false) as { nonce?: unknown };
+      if (typeof nonceAnswer.nonce !== 'string' || !nonceAnswer.nonce) throw badAnswer(200, 'no nonce');
+      const message = walletSigninMessage({
+        domain, address: this.opts.wallet.account.address, nonce: nonceAnswer.nonce,
+        issuedAt: issuedAtOf(this.opts.now ?? (() => Date.now())), chainId,
+      });
+      const signature = await this.opts.wallet.signMessage({ message });
+      try {
+        const verified = await this.call('/v1/auth/wallet/verify', 'POST', { message, signature }, null, false, true) as { session?: unknown };
+        if (typeof verified.session !== 'string' || !verified.session) throw badAnswer(200, 'no session');
+        return verified.session;
+      } catch (e) {
+        if (attempt === 0 && e instanceof AccountServiceError && e.status === 0 && e.code === 'no_answer') continue;
+        throw e;
+      }
+    }
+    throw new AccountServiceError(0, 'no_answer', 'the 0G account service did not answer');
   }
 
   async accounts(session: string): Promise<AccountRow[]> {
@@ -232,10 +248,11 @@ export class AccountService {
       products: ['storage'],
       cap_micros: p.capMicros,
     }, session, true) as { sponsorship?: unknown };
-    if (!answer || typeof answer !== 'object' || typeof (answer as Record<string, unknown>).sponsorship !== 'object') {
-      throw badAnswer(201, 'no sponsorship');
+    const row = (answer ?? {}) as Record<string, unknown>;
+    if (!row.sponsorship || typeof row.sponsorship !== 'object' || typeof (row.sponsorship as Record<string, unknown>).id !== 'string' || !(row.sponsorship as Record<string, unknown>).id) {
+      throw badAnswer(201, 'no sponsorship with an id');
     }
-    return sponsorshipOf((answer as Record<string, unknown>).sponsorship);
+    return sponsorshipOf(row.sponsorship);
   }
 
   async withdraw(session: string, sponsorshipId: string): Promise<void> {

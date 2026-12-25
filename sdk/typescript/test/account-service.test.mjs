@@ -292,11 +292,11 @@ test('a verify whose answer was lost begins again with a new nonce, once', async
   let verifies = 0;
   let nonces = 0;
   const port = await recordingServer([
-    { method: 'POST', path: '/v1/auth/wallet/nonce', handle: (req, res) => { nonces++; signInAnswer(res); } },
+    { method: 'POST', path: '/v1/auth/wallet/nonce', handle: (req, res) => { nonces++; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ nonce: 'a-' + nonces })); } },
     { method: 'POST', path: '/v1/auth/wallet/verify', handle: (req, res) => { verifies++; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ session: 'session-3', expires_at: 9 })); } },
   ]);
   const port2 = await recordingServer([
-    { method: 'POST', path: '/v1/auth/wallet/nonce', handle: (req, res) => { nonces++; signInAnswer(res); } },
+    { method: 'POST', path: '/v1/auth/wallet/nonce', handle: (req, res) => { nonces++; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ nonce: 'b-' + nonces })); } },
     { method: 'POST', path: '/v1/auth/wallet/verify', handle: (req, res) => {
       verifies++;
       if (verifies === 1) { res.destroy(); return; }
