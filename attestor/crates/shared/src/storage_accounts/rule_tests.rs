@@ -1,14 +1,14 @@
 use super::rows::{GuestRow, MemoryStorageStore, RowWrite, Seen, SeenState, StorageStore};
 use super::settle::guest_month_micros;
 use super::tests::{an_agent_in_order, put_row, settings, world, KEYS};
-use super::AccountStorage;
+use super::{AccountStorage, Limits};
 use crate::account_service::mocks::{AccountCall, MockAccountService, GRACE_SECS};
 use crate::account_service::{
     storage_key_material, AccountError, AccountService, AddedKey, Card, KeyRole, NewKey, Standing,
     StorageMoney,
 };
 use crate::agent_storage::mocks::MockAgentFiles;
-use crate::agent_storage::{AgentStorage as _, CardStanding, StorageError, Whose};
+use crate::agent_storage::{AgentStorage as _, CardStanding, ListedStorage, StorageError, Whose};
 use crate::kms::{KmsClient as _, MockKmsClient};
 use crate::types::SealId;
 use alloy::primitives::{Address, B256};
@@ -670,4 +670,271 @@ async fn a_merge_reads_the_reader_s_own_account_with_the_reader_s_own_key() {
         matches!(made.role, KeyRole::Own),
         "the reader keeps the place of its own key"
     );
+}
+
+fn numbered(byte: u16) -> SealId {
+    let mut id = [0u8; 32];
+    id[0] = 0x7b;
+    id[30] = (byte >> 8) as u8;
+    id[31] = (byte & 0xff) as u8;
+    B256::from(id)
+}
+
+fn poison_cards(service: &MockAccountService, away: bool, accounts: Vec<String>) {
+    service
+        .meanwhile
+        .lock()
+        .unwrap()
+        .replace(Box::new(move |call| {
+            if let AccountCall::Cards(one) = call {
+                if accounts.contains(one) {
+                    return Err(if away {
+                        AccountError::Unavailable {
+                            op: "cards",
+                            why: "no answer for this one".into(),
+                        }
+                    } else {
+                        AccountError::Refused {
+                            op: "cards",
+                            code: "forbidden".into(),
+                        }
+                    });
+                }
+            }
+            Ok(())
+        }));
+}
+
+#[tokio::test]
+async fn failures_with_an_answer_do_not_end_a_pass_and_a_working_one_starts_the_count_anew() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::with_now(|| 1_798_190_000);
+    let files = MockAgentFiles::new();
+    let mut refused = Vec::new();
+    for n in 1..=30u16 {
+        let agent = numbered(n);
+        refused.push((agent, service.open(agent).await.unwrap()));
+    }
+    for (agent, account) in &refused {
+        put_row(store.as_ref(), *agent, Some(account), None, None, None).await;
+    }
+    poison_cards(
+        &service,
+        false,
+        refused.iter().map(|(_, account)| account.clone()).collect(),
+    );
+    let storage = world(store.clone(), service.clone(), files).with_limits(Limits {
+        not_active_after: 0,
+        seen_after: 0,
+        batch: 30,
+        chunk: 1,
+        away_after: 20,
+        ..Limits::default()
+    });
+    let pass = storage.tend().await.unwrap();
+    assert_eq!(
+        (pass.agents, pass.failed),
+        (30, 30),
+        "a refusal is an answer: the pass reads them all"
+    );
+
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::with_now(|| 1_798_190_000);
+    let files = MockAgentFiles::new();
+    let mut silent = Vec::new();
+    for n in 41..=52u16 {
+        let agent = numbered(n);
+        let account = service.open(agent).await.unwrap();
+        put_row(store.as_ref(), agent, Some(&account), None, None, None).await;
+        if n % 3 != 2 {
+            silent.push(account);
+        }
+    }
+    poison_cards(&service, true, silent.clone());
+    let storage = world(store.clone(), service.clone(), files).with_limits(Limits {
+        not_active_after: 0,
+        seen_after: 0,
+        batch: 12,
+        chunk: 1,
+        away_after: 3,
+        ..Limits::default()
+    });
+    let pass = storage.tend().await.unwrap();
+    assert_eq!(
+        (pass.agents, pass.failed),
+        (12, 8),
+        "one that works between two without an answer starts the count anew"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_whose_cards_cannot_be_read_goes_to_the_end_of_the_line() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::with_now(|| 1_798_190_000);
+    let files = MockAgentFiles::new();
+    let (first, later) = (numbered(0x61), numbered(0x62));
+    let first_account = service.open(first).await.unwrap();
+    let later_account = service.open(later).await.unwrap();
+    put_row(
+        store.as_ref(),
+        first,
+        Some(&first_account),
+        None,
+        None,
+        None,
+    )
+    .await;
+    poison_cards(&service, true, vec![first_account.clone()]);
+    let storage = world(store.clone(), service.clone(), files).with_limits(Limits {
+        not_active_after: 0,
+        seen_after: 0,
+        batch: 10,
+        chunk: 1,
+        away_after: 20,
+        ..Limits::default()
+    });
+    let pass = storage.tend().await.unwrap();
+    assert_eq!((pass.agents, pass.failed), (1, 1));
+
+    put_row(
+        store.as_ref(),
+        later,
+        Some(&later_account),
+        None,
+        None,
+        None,
+    )
+    .await;
+    service.forget_calls();
+    storage.tend().await.unwrap();
+    let calls = service.calls();
+    assert_eq!(
+        calls[0],
+        AccountCall::Cards(later_account.clone()),
+        "the next pass begins with the others"
+    );
+    assert!(
+        calls.contains(&AccountCall::Cards(first_account.clone())),
+        "the one that could not be read is still looked at"
+    );
+}
+
+#[tokio::test]
+async fn a_look_after_leaves_the_turn_free_and_asks_no_money_of_a_card_in_force() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let agent = SealId::repeat_byte(0x55);
+    let owner = Address::repeat_byte(0x65);
+    an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, owner).await;
+    let storage = world(store.clone(), service.clone(), files).with_limits(Limits {
+        not_active_after: 0,
+        seen_after: 0,
+        batch: 1,
+        chunk: 1,
+        away_after: 20,
+        ..Limits::default()
+    });
+    service.forget_calls();
+    storage.tend().await.unwrap();
+    let said = service.calls();
+    assert!(
+        said.iter()
+            .any(|call| matches!(call, AccountCall::Cards(_))),
+        "the agent was looked at"
+    );
+    assert!(
+        !said
+            .iter()
+            .any(|call| matches!(call, AccountCall::Money(_))),
+        "nobody asks for the money of an agent whose card is in force"
+    );
+    assert!(
+        store.take_turn(agent, 300).await.unwrap().is_some(),
+        "after the look the turn is another writer's"
+    );
+}
+
+#[tokio::test]
+async fn the_list_names_only_agents_with_an_account_and_no_amount_of_an_ended_card() {
+    let service = MockAccountService::new();
+    let store = MemoryStorageStore::new();
+    let files = MockAgentFiles::new();
+    let owner = Address::repeat_byte(0x66);
+    let (active, unpaid, none) = (
+        SealId::repeat_byte(0x56),
+        SealId::repeat_byte(0x57),
+        SealId::repeat_byte(0x58),
+    );
+    let active_account = service.open(active).await.unwrap();
+    let unpaid_account = service.open(unpaid).await.unwrap();
+    put_row(
+        store.as_ref(),
+        active,
+        Some(&active_account),
+        Some(("card-of-the-owner", owner, 2_100_000)),
+        None,
+        None,
+    )
+    .await;
+    store
+        .seen(&Seen {
+            agent: active,
+            card_id: Some("card-of-the-owner".into()),
+            state: SeenState::Active,
+            ends_at: None,
+            read_at: 1,
+        })
+        .await
+        .unwrap();
+    put_row(
+        store.as_ref(),
+        unpaid,
+        Some(&unpaid_account),
+        Some(("card-that-has-ended", owner, 2_200_000)),
+        None,
+        None,
+    )
+    .await;
+    store
+        .seen(&Seen {
+            agent: unpaid,
+            card_id: Some("card-that-has-ended".into()),
+            state: SeenState::Unpaid,
+            ends_at: Some(1_800_600_000),
+            read_at: 1,
+        })
+        .await
+        .unwrap();
+    put_row(store.as_ref(), none, None, None, None, None).await;
+    let storage = world(store.clone(), service.clone(), files);
+
+    let told = storage
+        .listed(&[(active, owner), (unpaid, owner), (none, owner)])
+        .await
+        .unwrap();
+    assert_eq!(
+        told.len(),
+        2,
+        "a row without a storage account leaves its agent out of the list"
+    );
+    assert_eq!(
+        told[&active],
+        ListedStorage {
+            state: CardStanding::Active,
+            cap_micros: Some(2_100_000),
+            ends_at: None,
+        },
+        "the amount is there while a card pays"
+    );
+    assert_eq!(
+        told[&unpaid],
+        ListedStorage {
+            state: CardStanding::Unpaid,
+            cap_micros: None,
+            ends_at: Some(1_800_600_000),
+        },
+        "a card that has ended tells no amount"
+    );
+    assert!(!told.contains_key(&none));
 }
