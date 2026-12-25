@@ -98,7 +98,7 @@ func TestChainBootstrap_OnDialRunsBeforeLaterFailure(t *testing.T) {
 
 	var dialled string
 	onDial := func(_ context.Context, c *chain.Client) { dialled = c.ChainID().String() }
-	res, err := chainBootstrap(rpc.URL, "0x00000000000000000000000000000000000000A9", "not-a-seal-id", nil, "", onDial)
+	res, err := chainBootstrap(rpc.URL, "0x00000000000000000000000000000000000000A9", "not-a-seal-id", nil, nil, "", onDial)
 	if err == nil || res != nil {
 		t.Fatalf("chainBootstrap = %v, %v; want a seal-id error", res, err)
 	}

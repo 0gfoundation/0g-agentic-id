@@ -86,3 +86,14 @@ A → B → A 往返后的撤权依赖 indexer 追上进度，实时 owner 检�
 
 如果数据库在有限次重试后仍无法保存已受理的创建结果，worker 会保留沙盒并报告其 ID，
 要求 attestor 管理员介入。自动恢复需要该创建结果已持久保存。
+
+
+## 委托记录
+
+日常控制不再需要操作者授权：属主改签委托记录（`AgenticID.Delegation` v1，
+见[委托文档](../docs/delegations.zh.md)）。`session` 记录是属主的浏览器；
+`operator` 记录是平台替属主在所列 agent 上行事，权限取自
+`delegations.operator_allowed`。记录不带授权版本、不带 checkpoint，attestor
+一侧也不为它存储超出记录本身的状态。资金与所有权——部署、克隆、授权写入、
+凭据集签名、通知地址以及所有合约调用——从不接受记录。v1 操作者授权只覆盖
+v0.6.2 中它覆盖的内容：自己的沙箱、创建、启动、停止与重建。

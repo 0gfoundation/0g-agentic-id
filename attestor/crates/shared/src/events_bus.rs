@@ -30,7 +30,10 @@ impl PostgresEventBus {
     /// needed; subscribers inside the process share its broadcast.
     pub async fn connect(pool: PgPool) -> anyhow::Result<Arc<Self>> {
         let (tx, _rx) = broadcast::channel(BROADCAST_CAP);
-        let bus = Arc::new(Self { pool: pool.clone(), tx: tx.clone() });
+        let bus = Arc::new(Self {
+            pool: pool.clone(),
+            tx: tx.clone(),
+        });
 
         // spawn listen loop
         let listen_pool = pool;

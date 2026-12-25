@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/logger"
 )
 
@@ -61,6 +62,9 @@ func recoverClaim(t *testing.T, request provisionRequest) (common.Address, strin
 	if request.SealedHash != "" {
 		canonical = bootMessageV2(strings.TrimPrefix(request.SealID, "0x"), request.BootGeneration, sha256.Sum256([]byte(request.BootTicket)), id, request.BootStartedAt, strings.TrimPrefix(request.SealedHash, "0x"))
 	}
+	if request.KEMPublicKey != "" {
+		canonical = bootMessageV3(strings.TrimPrefix(request.SealID, "0x"), request.BootGeneration, sha256.Sum256([]byte(request.BootTicket)), id, request.BootStartedAt, strings.TrimPrefix(request.SealedHash, "0x"), kemPublicKey(t, request))
+	}
 	signature, err := hex.DecodeString(strings.TrimPrefix(request.ContainerSignature, "0x"))
 	if err != nil || len(signature) != 65 || (signature[64] != 27 && signature[64] != 28) {
 		t.Fatalf("container_signature %q", request.ContainerSignature)
@@ -73,6 +77,15 @@ func recoverClaim(t *testing.T, request provisionRequest) (common.Address, strin
 	return crypto.PubkeyToAddress(*pubkey), canonical
 }
 
+func kemPublicKey(t *testing.T, request provisionRequest) []byte {
+	t.Helper()
+	key, err := hex.DecodeString(strings.TrimPrefix(request.KEMPublicKey, "0x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
 // The first-provision and later-boot fixtures are what this package sends.
 func TestBootRequestFixtures(t *testing.T) {
 	vector := loadCertificateVector(t)
@@ -80,7 +93,8 @@ func TestBootRequestFixtures(t *testing.T) {
 		file    string
 		first   bool
 		layered bool
-	}{{"boot-v1-first.json", true, false}, {"boot-v1.json", false, false}, {"boot-v2.json", false, true}} {
+		hybrid  bool
+	}{{"boot-v1-first.json", true, false, false}, {"boot-v1.json", false, false, false}, {"boot-v2.json", false, true, false}, {"boot-v3.json", false, true, true}} {
 		t.Run(test.file, func(t *testing.T) {
 			fixture := loadBootFixture(t, test.file)
 			var fields map[string]json.RawMessage
@@ -93,6 +107,9 @@ func TestBootRequestFixtures(t *testing.T) {
 			}
 			if test.layered {
 				want = append(want, "sealed_hash")
+			}
+			if test.hybrid {
+				want = append(want, "kem_public_key")
 			}
 			if got := sortedKeys(fields); !reflect.DeepEqual(got, sortedStrings(want)) {
 				t.Fatalf("request fields %v, want %v", got, sortedStrings(want))
@@ -129,7 +146,13 @@ func TestBootRequestFixtures(t *testing.T) {
 			c := &claim{boot: boot, key: key, ticketHash: sha256.Sum256([]byte(request.BootTicket)), startedAt: request.BootStartedAt}
 			id, _ := hex.DecodeString(strings.TrimPrefix(request.BootID, "0x"))
 			copy(c.bootID[:], id)
-			built, err := c.request(authorization{Generation: request.BootGeneration, CertificateRequired: test.first, Layered: test.layered})
+			// The fixture's one-time key: ML-KEM-768 seed 0x22 × 64.
+			kem, err := hybridkem.FromSeed(bytes.Repeat([]byte{0x22}, 64))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.kem = kem
+			built, err := c.request(authorization{Generation: request.BootGeneration, CertificateRequired: test.first, Layered: test.layered, HybridKEM: test.hybrid})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -176,6 +199,8 @@ type mockAttestor struct {
 	sent    []provisionRequest
 	raw     []map[string]json.RawMessage
 	payload map[string]string
+	// hybridAnswer, when set, answers a 200 POST for its request.
+	hybridAnswer func(provisionRequest) any
 }
 
 func newMockAttestor(t *testing.T, containerKey []byte, gets, posts []answer) (*mockAttestor, *httptest.Server) {
@@ -231,6 +256,9 @@ func (m *mockAttestor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.body == nil && a.status == http.StatusOK {
 		a.body = m.payload
+		if m.hybridAnswer != nil {
+			a.body = m.hybridAnswer(m.sent[len(m.sent)-1])
+		}
 	}
 	w.WriteHeader(a.status)
 	switch body := a.body.(type) {
@@ -329,6 +357,99 @@ func TestLayeredClaimReportsSealedHash(t *testing.T) {
 	signer, canonical := recoverClaim(t, request)
 	if signer.Hex() != vector.ContainerKey.Address || !strings.HasPrefix(canonical, "ProvisionBoot.v2:") || !strings.HasSuffix(canonical, ":"+boot.SealedHash) {
 		t.Fatalf("claim %q signed by %s", canonical, signer.Hex())
+	}
+}
+
+// hybridPayload answers a claim sealed to its two keys.
+func hybridPayload(t *testing.T, containerKey []byte, request provisionRequest, root []byte) map[string]string {
+	t.Helper()
+	container, err := crypto.ToECDSA(containerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seal := func(context string, plaintext []byte) string {
+		blob, err := hybridkem.Seal(crypto.CompressPubkey(&container.PublicKey), kemPublicKey(t, request), context, plaintext)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return "0x" + hex.EncodeToString(blob)
+	}
+	payload := map[string]string{
+		"encrypted_agent_seal_priv": seal(hybridkem.ContextProvisionAgentSeal, bytes.Repeat([]byte{9}, 32)),
+		"encrypted_settings":        seal(hybridkem.ContextProvisionSettings, []byte(`{"model":"m"}`)),
+		"encrypted_credentials":     seal(hybridkem.ContextProvisionCredentials, []byte(`{}`)),
+		"encrypted_status_binding":  seal(hybridkem.ContextProvisionStatus, []byte(`{"token":"`+strings.Repeat("ab", 32)+`"}`)),
+	}
+	if root != nil {
+		payload["encrypted_pq_root"] = seal(hybridkem.ContextProvisionPQRoot, root)
+	}
+	return payload
+}
+
+// From an attestor that declares hybrid_kem, a layered boot claims with a
+// one-time ML-KEM key (ProvisionBoot.v3) and takes only hybrid ciphertexts.
+func TestHybridClaim(t *testing.T) {
+	vector := loadCertificateVector(t)
+	root := bytes.Repeat([]byte{0x55}, 32)
+	agentKey, err := hybridkem.AgentKey(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := vector.containerKey(t)
+	for _, test := range []struct {
+		name   string
+		answer func(provisionRequest) any // nil: the ECIES payload
+		ok     bool
+		kem    []byte
+	}{
+		{"with the root", func(r provisionRequest) any { return hybridPayload(t, key, r, root) }, true, agentKey.Public()},
+		{"without the root", func(r provisionRequest) any { return hybridPayload(t, key, r, nil) }, true, nil},
+		{"short root", func(r provisionRequest) any { return hybridPayload(t, key, r, root[:31]) }, false, nil},
+		{"ECIES answer", nil, false, nil},
+		{"swapped payloads", func(r provisionRequest) any {
+			p := hybridPayload(t, key, r, root)
+			p["encrypted_agent_seal_priv"] = p["encrypted_pq_root"]
+			return p
+		}, false, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := useFakeClock(t)
+			m, server := newMockAttestor(t, key,
+				[]answer{{200, authorization{Generation: 4, Layered: true, HybridKEM: true}}}, []answer{{200, nil}})
+			m.hybridAnswer = test.answer
+			boot := testBoot(t, server.URL, f.now)
+			boot.SealedHash = strings.Repeat("5a", 32)
+			result := FromAttestor(boot)
+			if signer, canonical := recoverClaim(t, m.sent[0]); signer.Hex() != vector.ContainerKey.Address || !strings.HasPrefix(canonical, "ProvisionBoot.v3:") {
+				t.Fatalf("claim %q signed by %s", canonical, signer.Hex())
+			}
+			if (result.AgentSealPriv != nil) != test.ok {
+				t.Fatalf("provisioned %v, want %v", result.AgentSealPriv != nil, test.ok)
+			}
+			if !test.ok {
+				return
+			}
+			if string(result.Settings) != `{"model":"m"}` || string(result.Credentials) != `{}` {
+				t.Fatalf("settings %q, credentials %q", result.Settings, result.Credentials)
+			}
+			if (result.AgentKEM != nil) != (test.kem != nil) || (test.kem != nil && !bytes.Equal(result.AgentKEM.Public(), test.kem)) {
+				t.Fatal("agent ML-KEM key differs")
+			}
+		})
+	}
+}
+
+// An image without the loader keeps the v1 claim from a hybrid attestor too.
+func TestClaimWithoutTheLoaderIsNeverHybrid(t *testing.T) {
+	vector := loadCertificateVector(t)
+	f := useFakeClock(t)
+	m, server := newMockAttestor(t, vector.containerKey(t),
+		[]answer{{200, authorization{Generation: 4, Layered: true, HybridKEM: true}}}, []answer{{200, nil}})
+	if result := FromAttestor(testBoot(t, server.URL, f.now)); result.AgentSealPriv == nil || result.AgentKEM != nil {
+		t.Fatalf("boot: %+v", result)
+	}
+	if _, ok := m.raw[0]["kem_public_key"]; ok {
+		t.Fatal("v1 claim carries kem_public_key")
 	}
 }
 
@@ -634,5 +755,74 @@ func TestRefusedLayeredClaimKeepsTheDeclaration(t *testing.T) {
 	result := FromAttestor(boot)
 	if result.AgentSealPriv != nil || !result.Layered || result.LayeredRequired {
 		t.Fatalf("refused claim: %+v", result)
+	}
+}
+
+func TestProvisionReadsOwnerSince(t *testing.T) {
+	vector := loadCertificateVector(t)
+	for name, c := range map[string]struct {
+		field any
+		want  int64
+		known bool
+	}{
+		"present":            {1765851400, 1765851400, true},
+		"zero":               {0, 0, true},
+		"absent":             {"absent", 0, false},
+		"null":               {nil, 0, false},
+		"negative":           {-5, 0, false},
+		"fraction":           {1.5, 0, false},
+		"a string":           {"1765851400", 0, false},
+		"beyond int64":       {1e19, 0, false},
+		"the json error tag": {"boom", 0, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := useFakeClock(t)
+			m, server := newMockAttestor(t, vector.containerKey(t), []answer{gen(1, true)}, []answer{{200, nil}})
+			body := map[string]any{}
+			for k, v := range m.payload {
+				body[k] = v
+			}
+			if c.field != "absent" {
+				body["owner_since"] = c.field
+			}
+			m.posts = []answer{{200, body}}
+			result := FromAttestor(testBoot(t, server.URL, f.now))
+			if result.AgentSealPriv == nil {
+				t.Fatal("provision failed")
+			}
+			if result.OwnerSince != c.want || result.OwnerSinceKnown != c.known {
+				t.Fatalf("owner_since %d known=%v from %v, want %d known=%v", result.OwnerSince, result.OwnerSinceKnown, c.field, c.want, c.known)
+			}
+		})
+	}
+}
+
+func TestUnknownOwnerSinceIsLoggedOnce(t *testing.T) {
+	vector := loadCertificateVector(t)
+	warned := func() int {
+		n := 0
+		for _, line := range logger.Lines() {
+			if strings.Contains(line, "owner_since is") && strings.Contains(line, "not a unix time") {
+				n++
+			}
+		}
+		return n
+	}
+	counts := []int{warned()}
+	for i := 0; i < 2; i++ {
+		f := useFakeClock(t)
+		m, server := newMockAttestor(t, vector.containerKey(t), []answer{gen(1, true)}, []answer{{200, nil}})
+		body := map[string]any{}
+		for k, v := range m.payload {
+			body[k] = v
+		}
+		m.posts = []answer{{200, body}}
+		if result := FromAttestor(testBoot(t, server.URL, f.now)); result.OwnerSinceKnown {
+			t.Fatalf("provision %d without owner_since reported it known", i)
+		}
+		counts = append(counts, warned())
+	}
+	if counts[2] < 1 || counts[1]-counts[0] > 1 || counts[2] > counts[1] {
+		t.Fatalf("warning lines about an unknown owner_since before, after one and after two provisions without it: %v; want one logged by this process at most once", counts)
 	}
 }

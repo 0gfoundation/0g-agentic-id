@@ -10,6 +10,7 @@ import (
 	"seal-verify/internal/chain"
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework/harness/legacy"
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/manifest"
 	"seal-verify/internal/uploader"
@@ -39,6 +40,9 @@ type theirsVersion struct {
 	hashes [][32]byte          // the tracked roles' dataHashes, in order (Digest)
 	refs   map[string]*roleRef // tracked roles
 	block  uint64
+	// hybrid: a tracked role's key came in the hybrid form, so the source
+	// may have moved to new data keys (LEGACY(ecies-data-key)).
+	hybrid bool
 }
 
 // baseVersion is the version the three-way compares against.
@@ -101,7 +105,7 @@ func (s *Service) fetchTheirs(ctx context.Context, source *big.Int) (*theirsVers
 	d := s.deps
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		ans, err := d.Attestor.MergeKeys(ctx)
+		ans, err := d.Attestor.MergeKeys(ctx, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -139,10 +143,11 @@ func (s *Service) fetchTheirs(ctx context.Context, source *big.Int) (*theirsVers
 				continue
 			}
 			tv.hashes = append(tv.hashes, e.DataHash)
-			key, err := dataplane.UnsealDataKey(sealedKeys[i], d.SealPriv)
+			key, err := dataplane.OpenDataKey(sealedKeys[i], d.SealPriv, d.AgentKEM)
 			if err != nil {
 				return nil, fmt.Errorf("open the source's %s key: %w", role, err)
 			}
+			tv.hybrid = tv.hybrid || hybridkem.IsHybrid(sealedKeys[i])
 			tv.refs[role] = &roleRef{Role: role, DataHash: e.DataHash, Key: key, Indexer: indexer}
 		}
 		return tv, nil
@@ -222,7 +227,7 @@ func (s *Service) readRecord(ctx context.Context) (rec *Record, at [32]byte, not
 	if !ok {
 		return unreadable(errors.New("it has no sealed key"))
 	}
-	key, err := dataplane.UnsealDataKey(sealed, d.SealPriv)
+	key, err := dataplane.OpenDataKey(sealed, d.SealPriv, d.AgentKEM)
 	if err != nil {
 		return unreadable(fmt.Errorf("open its key: %w", err))
 	}
@@ -239,7 +244,7 @@ func (s *Service) readRecord(ctx context.Context) (rec *Record, at [32]byte, not
 
 // baseOf is the base version: the record's merged list (each role opened
 // with the key of the same role in theirs: a role keeps its data key across
-// versions) and the units it left for the owner, or — no record — the
+// versions, but for the one move useOldKeys is for) and the units it left for the owner, or — no record — the
 // clone's own iData at its mint block,
 // whose keys are sealed to the clone. Historical reads that fail leave no
 // base, which note says.
@@ -261,6 +266,7 @@ func (s *Service) baseOf(ctx context.Context, rec *Record, tv *theirsVersion, mi
 			}
 			b.refs[m.Role] = ref
 		}
+		s.useOldKeys(ctx, rec, tv, b.refs)
 		return b
 	}
 	m, err := mint()
@@ -343,7 +349,7 @@ func (s *Service) mintBase(m *mintIData) baseVersion {
 			continue
 		}
 		ref := &roleRef{Role: role, DataHash: e.DataHash, Indexer: indexer}
-		if key, err := dataplane.UnsealDataKey(keys[i], d.SealPriv); err == nil {
+		if key, err := dataplane.OpenDataKey(keys[i], d.SealPriv, d.AgentKEM); err == nil {
 			ref.Key = key
 		}
 		b.refs[role] = ref

@@ -2,7 +2,7 @@
 // the bootstrap pipeline. Read path:
 //
 //  1. Download(root, indexer) -> ciphertext bytes
-//  2. UnsealDataKey(sealedKey, agentSealPriv) -> data_key
+//  2. OpenDataKey(sealedKey, agentSealPriv, agentKEM) -> data_key
 //  3. Decrypt(ciphertext, data_key) -> plaintext
 //
 // The uploader reuses SealDataKey, Encrypt and Upload for the symmetric
@@ -24,6 +24,7 @@ import (
 
 	eciesgo "github.com/ecies/go/v2"
 
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/privsep"
 )
@@ -76,8 +77,20 @@ func Encrypt(plaintext, dataKey []byte) ([]byte, error) {
 	return append(nonce, ct...), nil
 }
 
-// UnsealDataKey decrypts a sealed data_key with the agent's seal priv key.
-// Mirrors what bootstrap does for every iData entry.
+// OpenDataKey opens an on-chain sealedKey in either of its forms, told apart
+// by their first bytes: hybrid (internal/hybridkem), sealed to the agent's
+// agentSeal key and its ML-KEM key together, or ECIES to agentSeal alone.
+// agentKEM is nil when the attestor handed this boot no post-quantum root; a
+// hybrid key then does not open.
+func OpenDataKey(sealedKey, agentSealPriv []byte, agentKEM *hybridkem.Key) ([]byte, error) {
+	if hybridkem.IsHybrid(sealedKey) {
+		return hybridkem.Open(agentSealPriv, agentKEM, hybridkem.ContextDataKey, sealedKey)
+	}
+	return UnsealDataKey(sealedKey, agentSealPriv) // LEGACY(ecies-data-key)
+}
+
+// UnsealDataKey decrypts an ECIES-sealed data_key with the agent's seal priv
+// key. Readers of on-chain keys use OpenDataKey, which takes both forms.
 func UnsealDataKey(sealedKey, agentSealPriv []byte) ([]byte, error) {
 	priv := eciesgo.NewPrivateKeyFromBytes(agentSealPriv)
 	plaintext, err := eciesgo.Decrypt(priv, sealedKey)
@@ -87,6 +100,9 @@ func UnsealDataKey(sealedKey, agentSealPriv []byte) ([]byte, error) {
 	return plaintext, nil
 }
 
+// LEGACY(ecies-data-key): new keys are sealed hybrid once the attestor says so
+// (uploader.SetHybridDataKeys).
+//
 // SealDataKey wraps a data_key for delivery to the agent. agentSealPubkey
 // must be the secp256k1 compressed public key bytes corresponding to the
 // agent_seal address bound on chain.

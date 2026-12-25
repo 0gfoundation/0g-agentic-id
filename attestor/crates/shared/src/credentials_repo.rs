@@ -1,7 +1,4 @@
-//! Storage for owner credential sets (`auth::credentials`).
 //!
-//! One row per seal: the signed document as the owner posted it and the
-//! writebacks the container sent since. Beside it, per seal, the ownership
 //! epoch (the block of the agent's last transfer: it exists before any set
 //! does, because the owner signs the first set against one) and the
 //! container's last reported pending-request count (an agent with no set can
@@ -12,6 +9,7 @@ use crate::types::SealId;
 use alloy::primitives::{Address, B256};
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
+use crate::repo::connect;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -36,9 +34,6 @@ pub struct PendingCount {
 #[async_trait]
 pub trait CredentialRepo: Send + Sync {
     async fn get(&self, seal_id: SealId) -> anyhow::Result<Option<StoredCredentials>>;
-    /// Store `document` as version `base_version + 1` if the stored version
-    /// is still `base_version` (0 when none), with `writebacks` (those of
-    /// the replaced version whose definitions it keeps). Returns the new
     /// version, or None when stale.
     async fn put(
         &self,
@@ -49,7 +44,6 @@ pub trait CredentialRepo: Send + Sync {
         document: serde_json::Value,
         writebacks: serde_json::Value,
     ) -> anyhow::Result<Option<i64>>;
-    /// Record one writeback if the stored set is still `set_version`.
     async fn put_writeback(
         &self,
         seal_id: SealId,
@@ -101,17 +95,61 @@ pub trait CredentialRepo: Send + Sync {
         version: &str,
         kind: &str,
     ) -> anyhow::Result<()>;
-    /// Drop the set (with its writebacks), its pending count and the
-    /// reminders sent for it: the agent changed hands.
     async fn clear(&self, seal_id: SealId) -> anyhow::Result<()>;
     async fn epoch(&self, seal_id: SealId) -> anyhow::Result<i64>;
-    async fn set_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<()>;
-    /// Atomically advance the ownership epoch and discard the previous
-    /// owner's set, writebacks, pending count and reminders. Replayed or older
+    async fn set_epoch(
+        &self,
+        seal_id: SealId,
+        epoch: i64,
+    ) -> anyhow::Result<()>;
+    async fn set_epoch_time(
+        &self,
+        seal_id: SealId,
+        epoch: i64,
+        epoch_time: i64,
+    ) -> anyhow::Result<()>;
     /// events do nothing, preserving data stored under the current epoch.
-    async fn advance_ownership_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<bool>;
+    async fn advance_ownership_epoch(
+        &self,
+        seal_id: SealId,
+        epoch: i64,
+        epoch_time: i64,
+    ) -> anyhow::Result<bool>;
+    async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<Option<i64>>;
+    async fn pending_epoch_times(&self) -> anyhow::Result<Vec<(SealId, i64)>>;
+    async fn epoch_times(
+        &self,
+        seals: &[SealId],
+    ) -> anyhow::Result<std::collections::HashMap<SealId, Option<i64>>> {
+        let mut out = std::collections::HashMap::new();
+        for seal in seals {
+            if self.epoch(*seal).await? <= 0 {
+                out.insert(*seal, Some(0));
+            } else {
+                out.insert(*seal, self.epoch_time(*seal).await?);
+            }
+        }
+        Ok(out)
+    }
     /// The boot id of the container currently bound to this seal.
     async fn current_boot_id(&self, seal_id: SealId) -> anyhow::Result<Option<B256>>;
+}
+
+pub async fn epoch_time_backfilled(
+    chain: &dyn crate::traits::ChainClient,
+    repo: &dyn CredentialRepo,
+    seal_id: SealId,
+) -> anyhow::Result<i64> {
+    if let Some(stored) = repo.epoch_time(seal_id).await? {
+        return Ok(stored);
+    }
+    let epoch = repo.epoch(seal_id).await?;
+    if epoch <= 0 {
+        return Ok(0);
+    }
+    let ts = chain.block_timestamp(epoch as u64).await?;
+    repo.set_epoch_time(seal_id, epoch, ts).await?;
+    Ok(ts)
 }
 
 pub struct PostgresCredentialRepo {
@@ -154,8 +192,6 @@ impl CredentialRepo for PostgresCredentialRepo {
         document: serde_json::Value,
         writebacks: serde_json::Value,
     ) -> anyhow::Result<Option<i64>> {
-        // INSERT when no set exists and base is 0; otherwise a compare-and-
-        // swap on version. Either statement is the whole race window.
         let row = if base_version == 0 {
             sqlx::query(
                 "INSERT INTO credential_sets (seal_id, owner, owner_epoch, version, document, writebacks)
@@ -405,6 +441,45 @@ impl CredentialRepo for PostgresCredentialRepo {
         Ok(v.unwrap_or(0))
     }
 
+    async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<Option<i64>> {
+        let v: Option<Option<i64>> =
+            sqlx::query_scalar("SELECT epoch_time FROM credential_epochs WHERE seal_id = $1")
+                .bind(seal_id.as_slice())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(v.flatten())
+    }
+
+    async fn pending_epoch_times(&self) -> anyhow::Result<Vec<(SealId, i64)>> {
+        let rows = sqlx::query(
+            "SELECT seal_id, epoch FROM credential_epochs
+             WHERE epoch_time IS NULL AND epoch > 0",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (seal, epoch): (Option<&[u8]>, i64) = match (
+                row.try_get::<Option<&[u8]>, _>("seal_id"),
+                row.try_get::<i64, _>("epoch"),
+            ) {
+                (Ok(seal), Ok(epoch)) => (seal, epoch),
+                _ => {
+                    tracing::warn!("a malformed credential epoch row is dropped from the retry queue");
+                    continue;
+                }
+            };
+            let Some(seal) = seal else { continue };
+            if seal.len() != 32 {
+                continue;
+            }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(seal);
+            out.push((SealId::from(id), epoch));
+        }
+        Ok(out)
+    }
+
     async fn set_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO credential_epochs (seal_id, epoch) VALUES ($1, $2)
@@ -417,19 +492,76 @@ impl CredentialRepo for PostgresCredentialRepo {
         Ok(())
     }
 
-    async fn advance_ownership_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<bool> {
+    async fn set_epoch_time(&self, seal_id: SealId, epoch: i64, epoch_time: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE credential_epochs SET epoch_time = $3
+             WHERE seal_id = $1 AND epoch = $2 AND epoch_time IS NULL",
+        )
+        .bind(seal_id.as_slice())
+        .bind(epoch)
+        .bind(epoch_time)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn epoch_times(
+        &self,
+        seals: &[SealId],
+    ) -> anyhow::Result<std::collections::HashMap<SealId, Option<i64>>> {
+        let keys: Vec<Vec<u8>> = seals.iter().map(|s| s.to_vec()).collect();
+        let rows = sqlx::query(
+            "SELECT seal_id, epoch_time FROM credential_epochs WHERE seal_id = ANY($1)",
+        )
+        .bind(&keys)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (seal, epoch_time): (Option<&[u8]>, Option<i64>) = match (
+                row.try_get::<Option<&[u8]>, _>("seal_id"),
+                row.try_get::<Option<i64>, _>("epoch_time"),
+            ) {
+                (Ok(seal), Ok(epoch_time)) => (seal, epoch_time),
+                _ => {
+                    tracing::warn!("a malformed credential epoch row is dropped from the answer");
+                    continue;
+                }
+            };
+            let Some(seal) = seal else {
+                continue;
+            };
+            if seal.len() != 32 {
+                continue;
+            }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(seal);
+            out.insert(SealId::from(id), epoch_time);
+        }
+        Ok(out)
+    }
+
+    async fn advance_ownership_epoch(
+        &self,
+        seal_id: SealId,
+        epoch: i64,
+        epoch_time: i64,
+    ) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
+        let epoch_time: Option<i64> = (epoch_time != 0).then_some(epoch_time);
         // The conditional upsert serializes simultaneous transfer events for
         // this seal. An absent epoch is equivalent to zero, as in epoch().
         let advanced: Option<i64> = sqlx::query_scalar(
-            "INSERT INTO credential_epochs (seal_id, epoch)
-             SELECT $1, $2::BIGINT WHERE $2::BIGINT > 0
-             ON CONFLICT (seal_id) DO UPDATE SET epoch = EXCLUDED.epoch
+            "INSERT INTO credential_epochs (seal_id, epoch, epoch_time)
+             SELECT $1, $2::BIGINT, $3::BIGINT WHERE $2::BIGINT > 0
+             ON CONFLICT (seal_id) DO UPDATE SET epoch = EXCLUDED.epoch,
+               epoch_time = EXCLUDED.epoch_time
                WHERE credential_epochs.epoch < EXCLUDED.epoch
              RETURNING epoch",
         )
         .bind(seal_id.as_slice())
         .bind(epoch)
+        .bind(epoch_time)
         .fetch_optional(&mut *tx)
         .await?;
         if advanced.is_some() {
@@ -465,6 +597,8 @@ impl CredentialRepo for PostgresCredentialRepo {
 #[derive(Default)]
 pub struct InMemoryCredentialRepo {
     inner: Mutex<InMemoryState>,
+    pub epoch_time_calls: std::sync::atomic::AtomicUsize,
+    pub epoch_times_calls: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -475,6 +609,7 @@ struct InMemoryState {
     pending: HashMap<SealId, PendingState>,
     notify: HashMap<Address, String>,
     epochs: HashMap<SealId, i64>,
+    epoch_times: HashMap<SealId, Option<i64>>,
     boots: HashMap<SealId, B256>,
 }
 
@@ -670,20 +805,82 @@ impl CredentialRepo for InMemoryCredentialRepo {
             .copied()
             .unwrap_or(0))
     }
+    async fn epoch_time(&self, seal_id: SealId) -> anyhow::Result<Option<i64>> {
+        self.epoch_time_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self
+            .inner
+            .lock()
+            .unwrap()
+            .epoch_times
+            .get(&seal_id)
+            .copied()
+            .flatten())
+    }
+
+    async fn epoch_times(
+        &self,
+        seals: &[SealId],
+    ) -> anyhow::Result<std::collections::HashMap<SealId, Option<i64>>> {
+        self.epoch_times_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let s = self.inner.lock().unwrap();
+        Ok(seals
+            .iter()
+            .map(|seal| {
+                if !s.epochs.contains_key(seal) {
+                    (*seal, Some(0))
+                } else {
+                    (*seal, s.epoch_times.get(seal).copied().flatten())
+                }
+            })
+            .collect())
+    }
 
     async fn set_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<()> {
         let mut s = self.inner.lock().unwrap();
         let e = s.epochs.entry(seal_id).or_insert(0);
         *e = (*e).max(epoch);
+        s.epoch_times.entry(seal_id).or_insert(None);
         Ok(())
     }
 
-    async fn advance_ownership_epoch(&self, seal_id: SealId, epoch: i64) -> anyhow::Result<bool> {
+    async fn pending_epoch_times(&self) -> anyhow::Result<Vec<(SealId, i64)>> {
+        let s = self.inner.lock().unwrap();
+        Ok(s.epochs
+            .iter()
+            .filter(|(seal, epoch)| {
+                **epoch > 0 && s.epoch_times.get(*seal).copied().flatten().is_none()
+            })
+            .map(|(seal, epoch)| (*seal, *epoch))
+            .collect())
+    }
+
+    async fn set_epoch_time(&self, seal_id: SealId, epoch: i64, epoch_time: i64) -> anyhow::Result<()> {
+        let mut state = self.inner.lock().unwrap();
+        if state.epochs.get(&seal_id).copied() != Some(epoch)
+            || state.epoch_times.get(&seal_id).copied().flatten().is_some()
+        {
+            return Ok(());
+        }
+        state.epoch_times.insert(seal_id, Some(epoch_time));
+        Ok(())
+    }
+
+    async fn advance_ownership_epoch(
+        &self,
+        seal_id: SealId,
+        epoch: i64,
+        epoch_time: i64,
+    ) -> anyhow::Result<bool> {
         let mut state = self.inner.lock().unwrap();
         if epoch <= state.epochs.get(&seal_id).copied().unwrap_or(0) {
             return Ok(false);
         }
         state.epochs.insert(seal_id, epoch);
+        state
+            .epoch_times
+            .insert(seal_id, (epoch_time != 0).then_some(epoch_time));
         state.sets.remove(&seal_id);
         state.pending.remove(&seal_id);
         state.reminders.retain(|reminder| reminder.0 != seal_id);
@@ -728,7 +925,8 @@ mod tests {
         let owner = Address::from(rand::random::<[u8; 20]>());
         let expires_at = 1_900_000_000;
         assert_eq!(repo.epoch(seal).await.unwrap(), 0);
-        assert!(!repo.advance_ownership_epoch(seal, 0).await.unwrap());
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), None);
+        assert!(!repo.advance_ownership_epoch(seal, 0, 0).await.unwrap());
         repo.put(
             seal,
             owner,
@@ -746,8 +944,9 @@ mod tests {
             .await
             .unwrap());
 
-        assert!(repo.advance_ownership_epoch(seal, 100).await.unwrap());
+        assert!(repo.advance_ownership_epoch(seal, 100, 1_700).await.unwrap());
         assert_eq!(repo.epoch(seal).await.unwrap(), 100);
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_700));
         assert!(repo.get(seal).await.unwrap().is_none());
         assert!(repo.pending_counts(&[seal]).await.unwrap().is_empty());
         assert!(repo
@@ -768,8 +967,9 @@ mod tests {
         let current = repo.get(seal).await.unwrap();
         let pending = repo.pending_counts(&[seal]).await.unwrap();
         for epoch in [100, 50] {
-            assert!(!repo.advance_ownership_epoch(seal, epoch).await.unwrap());
+            assert!(!repo.advance_ownership_epoch(seal, epoch, 1_700).await.unwrap());
             assert_eq!(repo.epoch(seal).await.unwrap(), 100);
+            assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_700));
             assert_eq!(repo.get(seal).await.unwrap(), current);
             assert_eq!(repo.pending_counts(&[seal]).await.unwrap(), pending);
             assert_eq!(repo.claim_notification(seal, 3600).await.unwrap(), None);
@@ -779,14 +979,361 @@ mod tests {
                 .unwrap());
         }
 
-        assert!(repo.advance_ownership_epoch(seal, 101).await.unwrap());
+        assert!(repo.advance_ownership_epoch(seal, 101, 1_800).await.unwrap());
         assert_eq!(repo.epoch(seal).await.unwrap(), 101);
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_800));
         assert!(repo.get(seal).await.unwrap().is_none());
         assert!(repo.pending_counts(&[seal]).await.unwrap().is_empty());
         assert!(repo
             .claim_reminder(seal, "rt", 1, expires_at)
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_stale_epoch_time_backfill_never_overwrites_a_newer_transfer() {
+        let repo = in_memory();
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        repo.set_epoch(seal, 5).await.unwrap();
+        repo.set_epoch_time(seal, 5, 1_700).await.unwrap();
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_700));
+        repo.set_epoch_time(seal, 5, 1_600).await.unwrap();
+        assert_eq!(
+            repo.epoch_time(seal).await.unwrap(),
+            Some(1_700),
+            "a backfill never rewrites a time that is already recorded"
+        );
+        repo.advance_ownership_epoch(seal, 6, 1_800).await.unwrap();
+        repo.set_epoch_time(seal, 5, 1_700).await.unwrap();
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_800));
+        assert_eq!(repo.epoch(seal).await.unwrap(), 6);
+    }
+
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
+    async fn a_stale_epoch_time_backfill_never_overwrites_a_newer_transfer_on_postgres() {
+        let url = test_database_url();
+        let pool = connect(&url).await.unwrap();
+        let repo = PostgresCredentialRepo::new(pool);
+        let seal = B256::from(rand::random::<[u8; 32]>());
+        repo.set_epoch(seal, 5).await.unwrap();
+        repo.set_epoch_time(seal, 5, 1_700).await.unwrap();
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_700));
+        repo.set_epoch_time(seal, 5, 1_600).await.unwrap();
+        assert_eq!(
+            repo.epoch_time(seal).await.unwrap(),
+            Some(1_700),
+            "a backfill never rewrites a time that is already recorded"
+        );
+        repo.advance_ownership_epoch(seal, 6, 1_800).await.unwrap();
+        repo.set_epoch_time(seal, 5, 1_700).await.unwrap();
+        assert_eq!(repo.epoch_time(seal).await.unwrap(), Some(1_800));
+        assert_eq!(repo.epoch(seal).await.unwrap(), 6);
+    }
+
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
+    async fn a_listing_with_one_unreadable_epoch_row_answers_the_other_rows() {
+        let url = test_database_url();
+        let pool = connect(&url).await.unwrap();
+        let repo = PostgresCredentialRepo::new(pool.clone());
+        let a = B256::from(rand::random::<[u8; 32]>());
+        let b = B256::from(rand::random::<[u8; 32]>());
+        repo.advance_ownership_epoch(a, 100, 1_700).await.unwrap();
+        repo.advance_ownership_epoch(b, 100, 1_700).await.unwrap();
+        let both = repo.epoch_times(&[a, b]).await.unwrap();
+        assert_eq!(both.get(&a), Some(&Some(1_700)));
+        assert_eq!(both.get(&b), Some(&Some(1_700)));
+        sqlx::query("ALTER TABLE credential_epochs ALTER COLUMN epoch_time DROP NOT NULL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE credential_epochs SET epoch_time = NULL WHERE seal_id = $1")
+            .bind(a.as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let answered = repo
+            .epoch_times(&[a, b])
+            .await
+            .expect("one unreadable epoch row drops that row, not the listing");
+        assert_eq!(answered.get(&a), Some(&None));
+        assert_eq!(answered.get(&b), Some(&Some(1_700)));
+    }
+
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
+    async fn the_credential_sets_collapse_keeps_exactly_one_row_per_seal_on_a_tie() {
+        let url = test_database_url();
+        let admin = PgPool::connect(&url).await.unwrap();
+        let name = format!("agentdna_collapse_{}", hex::encode(rand::random::<[u8; 8]>()));
+        sqlx::query(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let db_url = format!(
+            "{}/{name}",
+            url.trim_end_matches('/')
+                .rsplit_once('/')
+                .expect("a database in the URL")
+                .0
+        );
+        {
+            let pool = PgPool::connect(&db_url).await.unwrap();
+            sqlx::raw_sql(
+                "CREATE TABLE credential_sets (
+                     seal_id     BYTEA  NOT NULL,
+                     holder      BYTEA  NOT NULL,
+                     owner       BYTEA  NOT NULL,
+                     owner_epoch BIGINT NOT NULL DEFAULT 0,
+                     version     BIGINT NOT NULL DEFAULT 0,
+                     document    JSONB  NOT NULL,
+                     writebacks  JSONB  NOT NULL DEFAULT '{}'::jsonb,
+                     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+                     PRIMARY KEY (seal_id, holder)
+                 );",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            let seal = [0x5au8; 32];
+            for owner_byte in [0x21u8, 0x22] {
+                let owner = [owner_byte; 20];
+                sqlx::query(
+                    "INSERT INTO credential_sets
+                         (seal_id, holder, owner, owner_epoch, version, document)
+                     VALUES ($1,$2,$2,7,3,'{}'::jsonb)",
+                )
+                .bind(seal.as_slice())
+                .bind(owner.as_slice())
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            sqlx::query(
+                "INSERT INTO credential_sets
+                     (seal_id, holder, owner, owner_epoch, version, document)
+                 VALUES ($1,$2,$2,3,1,'{}'::jsonb)",
+            )
+            .bind([0x5bu8; 32].as_slice())
+            .bind([0x23u8; 20].as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO credential_sets
+                     (seal_id, holder, owner, owner_epoch, version, document)
+                 VALUES ($1,$2,$2,4,9,'{}'::jsonb)",
+            )
+            .bind([0x5bu8; 32].as_slice())
+            .bind([0x24u8; 20].as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+        }
+        connect(&db_url).await.unwrap();
+        let pool = PgPool::connect(&db_url).await.unwrap();
+        let kept = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM credential_sets",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(kept, 2, "exactly one row per seal survives the collapse");
+        for seal in [[0x5au8; 32], [0x5bu8; 32]] {
+            let one = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM credential_sets WHERE seal_id = $1",
+            )
+            .bind(seal.as_slice())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(one, 1);
+        }
+        pool.close().await;
+        sqlx::query(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
+    }
+
+    #[ignore = "requires an isolated AGENTDNA_TEST_DATABASE_URL"]
+    #[tokio::test]
+    async fn schema_runs_idempotently_on_both_starting_shapes() {
+        let url = test_database_url();
+        let admin = PgPool::connect(&url).await.unwrap();
+        let name = format!("agentdna_schema_{}", hex::encode(rand::random::<[u8; 8]>()));
+        let db_base = url
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .expect("a database in the URL")
+            .0
+            .to_string();
+        let other_shape = format!("{name}_other_schema");
+        sqlx::query(&format!("CREATE DATABASE {other_shape}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        {
+            let db_url = format!("{db_base}/{other_shape}");
+            let pool = PgPool::connect(&db_url).await.unwrap();
+            sqlx::raw_sql(
+                "CREATE SCHEMA elsewhere;
+                 CREATE TABLE elsewhere.credential_sets (
+                     seal_id     BYTEA  NOT NULL,
+                     holder      BYTEA  NOT NULL,
+                     owner       BYTEA  NOT NULL,
+                     version     BIGINT NOT NULL DEFAULT 0,
+                     document    JSONB  NOT NULL,
+                     PRIMARY KEY (seal_id, holder)
+                 );",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+            connect(&db_url).await.unwrap();
+            let pool = PgPool::connect(&db_url).await.unwrap();
+            let holder_columns: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM information_schema.columns
+                  WHERE table_schema = 'elsewhere' AND table_name = 'credential_sets'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(holder_columns, 5, "the other schema's table is untouched");
+            pool.close().await;
+        }
+        for holder_shape in [true, false] {
+            let shape_name = format!("{name}_{}", if holder_shape { "dev" } else { "v062" });
+            sqlx::query(&format!("CREATE DATABASE {shape_name}"))
+                .execute(&admin)
+                .await
+                .unwrap();
+            let db_url = format!("{db_base}/{shape_name}");
+            let pool = PgPool::connect(&db_url).await.unwrap();
+            if holder_shape {
+                sqlx::raw_sql(
+                    "CREATE TABLE credential_sets (
+                        seal_id     BYTEA  NOT NULL,
+                        holder      BYTEA  NOT NULL,
+                        owner       BYTEA  NOT NULL,
+                        owner_epoch BIGINT NOT NULL DEFAULT 0,
+                        version     BIGINT NOT NULL DEFAULT 0,
+                        document    JSONB  NOT NULL,
+                        writebacks  JSONB  NOT NULL DEFAULT '{}'::jsonb,
+                        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+                    );",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            } else {
+                sqlx::raw_sql(
+                    "CREATE TABLE credential_sets (
+                        seal_id     BYTEA  PRIMARY KEY,
+                        owner       BYTEA  NOT NULL,
+                        owner_epoch BIGINT NOT NULL DEFAULT 0,
+                        version     BIGINT NOT NULL DEFAULT 0,
+                        document    JSONB  NOT NULL,
+                        writebacks  JSONB  NOT NULL DEFAULT '{}'::jsonb,
+                        updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+                    );",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            let owner = Address::from(rand::random::<[u8; 20]>());
+            if holder_shape {
+                sqlx::query("INSERT INTO credential_sets (seal_id, holder, owner, version, document) VALUES ($1,$2,$3,1,'{}')")
+                    .bind(B256::repeat_byte(1).as_slice())
+                    .bind(owner.as_slice())
+                    .bind(owner.as_slice())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("INSERT INTO credential_sets (seal_id, holder, owner, version, document) VALUES ($1,$2,$3,3,'{}')")
+                    .bind(B256::repeat_byte(1).as_slice())
+                    .bind(owner.as_slice())
+                    .bind(owner.as_slice())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                let operator = Address::from(rand::random::<[u8; 20]>());
+                sqlx::query("INSERT INTO credential_sets (seal_id, holder, owner, version, document) VALUES ($1,$2,$3,2,'{}')")
+                    .bind(B256::repeat_byte(1).as_slice())
+                    .bind(operator.as_slice())
+                    .bind(owner.as_slice())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query("INSERT INTO credential_sets (seal_id, owner, version, document) VALUES ($1,$2,1,'{}')")
+                    .bind(B256::repeat_byte(1).as_slice())
+                    .bind(owner.as_slice())
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            pool.close().await;
+            connect(&db_url).await.unwrap();
+            connect(&db_url).await.unwrap();
+            let pool = PgPool::connect(&db_url).await.unwrap();
+            let columns: Vec<String> = sqlx::query_scalar(
+                "SELECT column_name FROM information_schema.columns WHERE table_name = 'credential_sets' ORDER BY ordinal_position",
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                columns,
+                vec![
+                    "seal_id".to_string(),
+                    "owner".to_string(),
+                    "owner_epoch".to_string(),
+                    "version".to_string(),
+                    "document".to_string(),
+                    "writebacks".to_string(),
+                    "updated_at".to_string(),
+                ],
+                "the holder column is gone after the run on the {} shape",
+                if holder_shape { "dev" } else { "v0.6.2" }
+            );
+            let pk: String = sqlx::query_scalar(
+                "SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) WHERE i.indrelid = 'credential_sets'::regclass AND i.indisprimary",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(pk, "seal_id");
+            let rows = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM credential_sets")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(rows, 1, "only the owner's row survives");
+            if holder_shape {
+                let version: i64 =
+                    sqlx::query_scalar("SELECT version FROM credential_sets WHERE seal_id = $1")
+                        .bind(B256::repeat_byte(1).as_slice())
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert_eq!(version, 3, "the highest owner-held version survives");
+            }
+            pool.close().await;
+            sqlx::query(&format!("DROP DATABASE {shape_name}"))
+                .execute(&admin)
+                .await
+                .unwrap();
+        }
+        sqlx::query(&format!("DROP DATABASE {other_shape} WITH (FORCE)"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        admin.close().await;
     }
 
     #[tokio::test]

@@ -67,6 +67,7 @@ func startMerges(cfg *config.Bootstrap, adapter manager.Adapter, committed frame
 		},
 		CloneID:         res.agentID,
 		SealPriv:        agentSealPriv,
+		AgentKEM:        res.agentKEM,
 		FallbackIndexer: cfg.FallbackIndexer,
 		Committed:       committed,
 		Files:           files,

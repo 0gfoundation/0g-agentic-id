@@ -165,6 +165,7 @@ pub struct Config {
     /// headless: only the HTTP API (SDK surface) is exposed; "/" and
     /// static assets 404. Default true.
     pub console_enabled: bool,
+    pub console_origins: Vec<String>,
     /// Whether the sealed images this attestor launches open a sealed
     /// secret env (`SEAL_SECRET_ENV`, issue #166). When true, GET /config
     /// advertises `secret_env_scheme` and the SDK seals the owner's inference
@@ -173,6 +174,19 @@ pub struct Config {
     /// every image in `sandbox_snapshot` / `frameworks` reads SEAL_SECRET_ENV:
     /// an older image ignores it and boots without a key. Default false.
     pub secret_env_enabled: bool,
+
+    /// Env: `ATTESTOR_PQ_KEYS_ENABLED` (opt-in). Hand each agent its
+    /// post-quantum root with `/provision` (only in a hybrid answer). Needs
+    /// version-2 KMS keys: tapp-server >= 0.12.0 and a KMS cluster with K,
+    /// checked at startup (`kms::verify_v2_available`).
+    pub pq_keys_enabled: bool,
+    /// Env: `ATTESTOR_PQ_DATA_KEYS_ENABLED` (opt-in). Data keys go on chain sealed
+    /// to agentSeal and the agent's ML-KEM key together: a mint seals them so, and
+    /// `/provision` tells sealed to, which also moves an agent that has ECIES ones
+    /// to new data keys. Needs `pq_keys_enabled`. One way: a sealed that cannot
+    /// open hybrid keys no longer starts such an agent, so turn it on only once
+    /// every such version is delisted.
+    pub pq_data_keys_enabled: bool,
     /// Advertised to clients via GET /config as `cli_latest` — the newest
     /// published CLI/SDK version. Empty → not advertised. Set per release.
     pub cli_latest: String,
@@ -336,7 +350,17 @@ impl Config {
             console_enabled: env_opt("ATTESTOR_CONSOLE_ENABLED")
                 .map(|v| !matches!(v.to_lowercase().as_str(), "false" | "0" | "off" | "no"))
                 .unwrap_or(true),
+            console_origins: env_opt("ATTESTOR_CONSOLE_ORIGINS")
+                .map(|v| {
+                    v.split(',')
+                        .map(|o| o.trim().to_string())
+                        .filter(|o| !o.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
             secret_env_enabled: parse_opt_in(env_opt("ATTESTOR_SECRET_ENV_ENABLED").as_deref()),
+            pq_keys_enabled: parse_opt_in(env_opt("ATTESTOR_PQ_KEYS_ENABLED").as_deref()),
+            pq_data_keys_enabled: parse_opt_in(env_opt("ATTESTOR_PQ_DATA_KEYS_ENABLED").as_deref()),
             cli_latest: env_opt("ATTESTOR_CLI_LATEST").unwrap_or_default(),
             cli_notes: env_opt("ATTESTOR_CLI_NOTES").unwrap_or_default(),
             releases_file: env_opt("ATTESTOR_RELEASES_FILE").unwrap_or_default(),

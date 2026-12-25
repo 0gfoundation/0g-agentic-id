@@ -540,7 +540,8 @@ loopback 上的 `/healthz`,因为首次组合和模型解析可能比端口打�
 
 `/_seal/auth` 的完整验证由 proxy 负责(owner 用 EIP-191 签
 `0GSealAuth:0x<sealId>:<ts>:<audience>`,audience 是 agent 自己的 public URL;
-proxy 校验恢复出的地址 == 链上 owner,±300s 时间窗),验证通过才调
+proxy 校验恢复出的地址 == 链上 owner,或是列出了 `session` 的委托记录的持有者
+(`ARCHITECTURE.zh.md` §7),±300s 时间窗),验证通过才调
 `AuthResponse(ctx)`。你返回一个可 JSON
 编码的载荷,授予已验证的 owner 控制面访问权——0g-harness 返回
 `{"token": …}`,即 owner 的 bearer token,proxy 在 `bearer` 路由上把它换成

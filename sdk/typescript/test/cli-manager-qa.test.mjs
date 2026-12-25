@@ -348,10 +348,11 @@ const FAILED_SEAL = `0x6224b71b9a${'cd'.repeat(27)}`;
  *  sends none. */
 function mockAttestor(opts = {}) {
   let sent = 0;
+  const mintStage = { state: 'failed', at: '2026-11-18T00:00:00Z', reason: 'registerWithSeal reverted: seal already registered' };
   const rows = [
     { seal_id: MINTED_SEAL, agent_id: '0x2a', phase: 'running', framework: '0g-harness', owner: ME, agent_card: { name: 'echo' }, created_at: '2026-11-01T00:00:00Z' },
     { seal_id: UNMINTED_SEAL, phase: 'deploying', framework: 'openclaw', agent_card: { name: 'minting' }, created_at: '2026-11-18T00:00:00Z' },
-    ...(opts.failed ? [{ seal_id: FAILED_SEAL, phase: 'failed', framework: '0g-harness', owner: ME, agent_card: { name: 'stuck' }, created_at: '2026-11-18T00:00:00Z', mint_stage: { status: 'failed', reason: 'registerWithSeal reverted: seal already registered' } }] : []),
+    ...(opts.failed ? [{ seal_id: FAILED_SEAL, phase: 'failed', framework: '0g-harness', owner: ME, agent_card: { name: 'stuck' }, created_at: '2026-11-18T00:00:00Z', mint_stage: mintStage }] : []),
   ];
   const server = createServer((req, res) => {
     const chunks = [];
@@ -362,7 +363,10 @@ function mockAttestor(opts = {}) {
       if (url.pathname === '/config') return json({ chain_id: 31337, chain_rpc: `http://127.0.0.1:${server.address().port}/rpc`, frameworks: [{ name: 'openclaw' }, { name: '0g-harness' }] });
       if (url.pathname === '/deployments') return json(opts.ownerFails && url.searchParams.get('owner') ? [] : rows);
       if (url.pathname.startsWith('/deployment/')) return json(rows.find((r) => url.pathname.endsWith(r.seal_id)) ?? {}, 200);
-      if (url.pathname === '/retry' && req.method === 'POST') return json({ ok: true });
+      if (url.pathname === '/retry' && req.method === 'POST') {
+        setTimeout(() => { mintStage.at = '2026-11-18T01:00:00Z'; }, 50);
+        return json({ ok: true });
+      }
       if (url.pathname === '/rpc') {
         const body = JSON.parse(Buffer.concat(chunks).toString());
         const one = (r) => {

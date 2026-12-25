@@ -1,12 +1,10 @@
-//! Owner-appointed, operator-funded runtime control. The owner signs each
-//! grant mutation; no sandbox spending or NFT/settings authority is delegated.
 
-use crate::error::{ApiError, ApiResult};
+use crate::error::{signed_canonical_or, ApiError, ApiResult};
 use crate::state::AppState;
 use alloy::primitives::{Address, Bytes};
 use attestor_shared::auth::operator::{
     checkpoint_acceptance_digest, verify_operator_directive, verify_operator_grant,
-    OperatorCheckpoint, OperatorGrant,
+    OperatorCheckpoint, OperatorGrant, RuntimeAuthorizationError,
 };
 use attestor_shared::traits::{OperatorCheckpointSuperseded, OperatorContinuity};
 use attestor_shared::{Deployment, SealId};
@@ -31,8 +29,10 @@ pub struct WriteRequest {
     pub signature: Bytes,
 }
 
-/// Public routing/authorization metadata only. Neither owner signature bytes
-/// nor container credentials, settings or workload data are returned.
+/// Public routing/authorization metadata, plus the owner-signed grant itself
+/// so a client can verify the owner's signature instead of trusting this
+/// summary. No credentials, settings, workload data or container proof
+/// material are returned.
 #[derive(Debug, Serialize)]
 pub struct OperatorSummary {
     pub seal_id: SealId,
@@ -86,9 +86,6 @@ pub async fn handle_get(
         return Ok(Json(summary));
     }
     if let Some(grant) = grant {
-        // A seller's old grant and a corrupted/foreign record grant no
-        // authority. Preserve the stored version so the current owner can
-        // replace it with a fresh compare-and-swap write.
         if grant.owner != owner {
             return Ok(Json(summary));
         }
@@ -154,7 +151,7 @@ pub async fn handle_set(
         request.seal_id,
         state.crypto.as_ref(),
     )
-    .map_err(|e| ApiError::unauthorized(format!("operator authorization: {e}")))?;
+    .map_err(|e| signed_canonical_or(e, "operator authorization", ApiError::unauthorized))?;
     let now = Utc::now().timestamp();
     if now.abs_diff(directive.issued_at) > 300 {
         return Err(ApiError::unauthorized(
@@ -458,7 +455,10 @@ mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             secret_env_enabled: false,
+            pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
 
             cli_latest: String::new(),
             cli_notes: String::new(),
@@ -529,7 +529,9 @@ mod tests {
             provisioned_at: None,
             container_record: None,
             provision_deadline: None,
-            last_provision_error: None,
+            provision_timeout_reason: None,
+            start_seen_at: None,
+            last_provision_error: None, last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -554,6 +556,8 @@ mod tests {
             credentials: attestor_shared::credentials_repo::in_memory(),
             notify: None,
             idempotency: Arc::new(InMemoryIdempotencyStore::new()),
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
+            sandbox_grantee: None,
             jobs: jobs.clone(),
             events: Arc::new(InMemoryEventBus::new()),
         };
@@ -640,6 +644,29 @@ mod tests {
             },
             framework: None,
         }
+    }
+
+    #[tokio::test]
+    async fn v062_accepts_an_operator_equal_to_the_owner_or_the_agent_seal_address() {
+        let s = setup();
+        let as_owner =
+            handle_set(State(s.state.clone()), Json(request(&s, &OWNER_KEY, &directive(&s, 0, Some(s.owner), false))))
+                .await
+                .unwrap()
+                .0;
+        assert_eq!(as_owner.operator, Some(s.owner));
+        let as_seal = handle_set(
+            State(s.state.clone()),
+            Json(request(
+                &s,
+                &OWNER_KEY,
+                &directive(&s, 1, Some(Address::from([0x22; 20])), false),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(as_seal.operator, Some(Address::from([0x22; 20])));
     }
 
     #[tokio::test]
@@ -803,7 +830,7 @@ mod tests {
         assert_eq!(summary.checkpoint, None);
         assert_eq!(summary.version, 1);
         let error =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
+            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
                 .await
                 .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
@@ -820,13 +847,13 @@ mod tests {
         appoint(&s, 0, false).await;
         let mut retired = lifecycle(&s, "create", 1);
         retired.framework = Some("openclaw".into());
-        let error = super::super::start::handle(State(s.state.clone()), Json(retired))
+        let error = super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(retired))
             .await
             .unwrap_err();
         assert_eq!(error.status, StatusCode::FORBIDDEN);
         let mut request = lifecycle(&s, "create", 1);
         request.framework = Some("0g-harness".into());
-        let (status, _) = super::super::start::handle(State(s.state.clone()), Json(request))
+        let (status, _) = super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(request))
             .await
             .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
@@ -852,7 +879,7 @@ mod tests {
         .0;
         assert_eq!(summary.operator, Some(s.operator));
         let (status, _) =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
+            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
                 .await
                 .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
@@ -1106,7 +1133,7 @@ mod tests {
         .0;
         assert_eq!(summary.operator, Some(s.operator));
         let error =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
+            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
                 .await
                 .unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -1154,6 +1181,7 @@ mod tests {
             assert_eq!(summary.version, 1);
             let error = super::super::start::handle(
                 State(s.state.clone()),
+                axum::http::HeaderMap::new(),
                 Json(lifecycle(&s, "create", 1)),
             )
             .await
@@ -1259,16 +1287,24 @@ mod tests {
         let s = setup();
         appoint(&s, 0, false).await;
         let deployment = s.deployments.get(s.seal_id).await.unwrap().unwrap();
+        let live = attestor_shared::auth::operator::live_owner(s.chain.as_ref(), &deployment)
+            .await
+            .unwrap();
         let request = lifecycle(&s, "create", 1);
         let principal = authorize_runtime(
             s.chain.as_ref(),
             s.state.crypto.as_ref(),
             s.deployments.as_ref(),
+            s.state.delegations.as_ref(),
             s.state.cfg.chain_id,
             s.state.cfg.agentic_id_addr,
             &deployment,
+            live,
             &request.sandbox_envelope,
             LifecyclePermission::Provision,
+            0,
+            None,
+            true,
         )
         .await
         .unwrap();
@@ -1339,7 +1375,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         let error =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
+            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
                 .await
                 .unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -1363,7 +1399,7 @@ mod tests {
         );
         s.deployments.insert(&deployment).await.unwrap();
         let error =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
+            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
                 .await
                 .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
@@ -1494,7 +1530,7 @@ mod tests {
         let s = setup();
         appoint(&s, 0, false).await;
         let request = lifecycle(&s, "create", 1);
-        let (status, _) = super::super::start::handle(State(s.state.clone()), Json(request))
+        let (status, _) = super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(request))
             .await
             .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
@@ -1516,7 +1552,7 @@ mod tests {
         let s = setup();
         appoint(&s, 0, false).await;
         let request = lifecycle(&s, "create", 1);
-        let error = super::super::reset::handle(State(s.state.clone()), Json(request))
+        let error = super::super::reset::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(request))
             .await
             .unwrap_err();
         assert_eq!(error.status, StatusCode::UNAUTHORIZED);
@@ -1524,7 +1560,7 @@ mod tests {
 
         appoint(&s, 1, true).await;
         let (status, _) =
-            super::super::reset::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 2)))
+            super::super::reset::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 2)))
                 .await
                 .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
@@ -1536,7 +1572,7 @@ mod tests {
         appoint(&s, 0, true).await;
         let mut request = lifecycle(&s, "create", 1);
         request.framework = Some("hermes".into());
-        let error = super::super::start::handle(State(s.state.clone()), Json(request))
+        let error = super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(request))
             .await
             .unwrap_err();
         assert_eq!(error.status, StatusCode::FORBIDDEN);
@@ -1553,6 +1589,7 @@ mod tests {
             s.deployments.insert(&deployment).await.unwrap();
             let error = super::super::start::handle(
                 State(s.state.clone()),
+                axum::http::HeaderMap::new(),
                 Json(lifecycle(&s, "create", 1)),
             )
             .await
@@ -1582,7 +1619,7 @@ mod tests {
             let (signed_message_b64, wallet_signature) = signed_value(&OPERATOR_KEY, &message);
             request.sandbox_envelope.signed_message_b64 = signed_message_b64;
             request.sandbox_envelope.wallet_signature = wallet_signature;
-            let error = super::super::start::handle(State(s.state.clone()), Json(request))
+            let error = super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(request))
                 .await
                 .unwrap_err();
             assert!(
@@ -1600,7 +1637,7 @@ mod tests {
         let operator = s.operator;
         let chain = enable_payer_checks(&mut s, operator);
         let (status, _) =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
+            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
                 .await
                 .unwrap();
         assert_eq!(status, StatusCode::ACCEPTED);
@@ -1617,7 +1654,7 @@ mod tests {
         let owner = s.owner;
         let chain = enable_payer_checks(&mut s, owner);
         let error =
-            super::super::start::handle(State(s.state.clone()), Json(lifecycle(&s, "create", 1)))
+            super::super::start::handle(State(s.state.clone()), axum::http::HeaderMap::new(), Json(lifecycle(&s, "create", 1)))
                 .await
                 .unwrap_err();
         assert_eq!(error.status, StatusCode::PAYMENT_REQUIRED);
@@ -1676,5 +1713,95 @@ mod tests {
             *chain.acknowledgement_queries.lock().unwrap(),
             vec![s.owner; 3]
         );
+    }
+
+    #[tokio::test]
+    async fn an_array_directive_canonical_is_refused_as_malformed_record() {
+        let s = setup();
+        let err = handle_set(
+            State(s.state.clone()),
+            Json(request(&s, &OWNER_KEY, &json!([1, 2, 3]))),
+        )
+        .await
+        .expect_err("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use alloy::primitives::B256;
+    use alloy::signers::{local::PrivateKeySigner, SignerSync};
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use serde_json::{json, Value};
+
+    pub(crate) async fn put_signed(
+        state: &AppState,
+        seal_id: SealId,
+        signer: &PrivateKeySigner,
+        value: &Value,
+    ) -> ApiResult<OperatorSummary> {
+        let data = serde_json::to_vec(value).unwrap();
+        let digest = B256::from(attestor_shared::sandbox::eip191_digest(&data));
+        let signature: Vec<u8> = signer.sign_hash_sync(&digest).unwrap().into();
+        handle_set(
+            State(state.clone()),
+            Json(WriteRequest {
+                seal_id,
+                signed_message_b64: B64.encode(data),
+                signature: signature.into(),
+            }),
+        )
+        .await
+        .map(|json| json.0)
+    }
+
+    pub(crate) async fn v1_directive(
+        state: &AppState,
+        seal_id: SealId,
+        owner: Address,
+        base_version: i64,
+        operator: Option<Address>,
+        allow_recreate: bool,
+    ) -> Value {
+        let checkpoint = match operator {
+            Some(_) => Some(state.chain.operator_checkpoint().await.unwrap()),
+            None => None,
+        };
+        json!({
+            "domain": "AgenticID.Operator.v1",
+            "chain_id": state.cfg.chain_id,
+            "contract": state.cfg.agentic_id_addr,
+            "seal_id": seal_id,
+            "owner": owner,
+            "base_version": base_version,
+            "operator": operator,
+            "allow_recreate": allow_recreate,
+            "expires_at": 0,
+            "issued_at": Utc::now().timestamp(),
+            "checkpoint": checkpoint,
+        })
+    }
+
+    pub(crate) async fn appoint_v1(
+        state: &AppState,
+        seal_id: SealId,
+        owner: &PrivateKeySigner,
+        base_version: i64,
+        operator: Address,
+        allow_recreate: bool,
+    ) -> OperatorSummary {
+        let value = v1_directive(
+            state,
+            seal_id,
+            owner.address(),
+            base_version,
+            Some(operator),
+            allow_recreate,
+        )
+        .await;
+        put_signed(state, seal_id, owner, &value).await.unwrap()
     }
 }

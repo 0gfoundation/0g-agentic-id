@@ -47,6 +47,7 @@ import (
 	"seal-verify/internal/dataplane"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/framework/harness"
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/inference"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/manager"
@@ -176,6 +177,8 @@ func main() {
 	//   before provision completes; handlers return 503 until agent_seal_priv
 	//   is loaded into state.Agent.
 	sealedProxy := proxy.New(agent, cfg.PublicURL)
+	sealedProxy.SetDelegationState(privsep.StateDir + "/delegation-revocations.json")
+	sealedProxy.SetDelegationAttestor(cfg.AttestorURL)
 	// For an adapter that declares framework.SigningRules (0g-harness), what
 	// the sign socket signs is recorded for the owner and it does not sign
 	// AgenticID's iData writes (the watcher's); both are set up before it
@@ -289,7 +292,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		cfg.VerifiedFeedbackAddr = anchorValidator(ctx, c.IdentityRegistryOf, c.ContractAddr(),
 			cfg.VerifiedFeedbackAddr, validatorAnchorAttempts, validatorAnchorBackoff)
 	}
-	res, err := chainBootstrap(cfg.ChainRPC, cfg.ContractAddr, cfg.Attestation.SealID, agentSealPriv, cfg.FallbackIndexer, onDial)
+	res, err := chainBootstrap(cfg.ChainRPC, cfg.ContractAddr, cfg.Attestation.SealID, agentSealPriv, prov.AgentKEM, cfg.FallbackIndexer, onDial)
 	if err != nil {
 		logger.Logf("FAIL bootstrap: %v", err)
 		report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, "error", "bootstrap: "+err.Error(), cfg.StatusBinding)
@@ -297,6 +300,7 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 		failTrial(cfg, "chain bootstrap", transient(err))
 		return
 	}
+	res.hybridDataKeys = prov.HybridDataKeys
 
 	// The owner's sealed secret env needs both agentSeal_priv (Phase 1) and
 	// the on-chain owner (Phase 2), so it opens here, before any adapter
@@ -367,6 +371,8 @@ func runMainPipeline(cfg *config.Bootstrap, adapter manager.Adapter, agent *stat
 			report.Status(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, level, m, cfg.StatusBinding)
 		})
 	}
+
+	sealedProxy.SetOwnerSince(prov.OwnerSince, prov.OwnerSinceKnown)
 
 	// The credential proxy and store come up before the framework, so the
 	// framework's first environment already points its tools at them.
@@ -517,13 +523,18 @@ type chainBootstrapResult struct {
 	owner   string
 	agentID *big.Int
 	client  *chain.Client
+	// agentKEM is the agent's ML-KEM key, which opens hybrid data keys; nil
+	// without a post-quantum root (provision.Result.AgentKEM).
+	agentKEM *hybridkem.Key
+	// hybridDataKeys: provision.Result.HybridDataKeys.
+	hybridDataKeys bool
 }
 
 // chainBootstrap executes Phase 2 (mint observation, intelligentDatasOf,
 // sealedKey scan, per-entry download + decrypt). Returns nil + error on
 // any unrecoverable failure. onDial (may be nil) runs once the chain client
 // has dialled, before any later step can fail.
-func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte, fallbackIndexer string, onDial func(context.Context, *chain.Client)) (*chainBootstrapResult, error) {
+func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte, agentKEM *hybridkem.Key, fallbackIndexer string, onDial func(context.Context, *chain.Client)) (*chainBootstrapResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), bootstrapTimeout)
 	defer cancel()
 
@@ -581,7 +592,7 @@ func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte,
 			allOK = false
 			continue
 		}
-		entry, ok := decryptEntry(ctx, i, d, sealed, agentSealPriv, fallbackIndexer)
+		entry, ok := decryptEntry(ctx, i, d, sealed, agentSealPriv, agentKEM, fallbackIndexer)
 		if !ok {
 			allOK = false
 			continue
@@ -603,17 +614,18 @@ func chainBootstrap(rpcURL, contractHex, sealIDHex string, agentSealPriv []byte,
 
 	logger.Logf("OK   bootstrap complete")
 	return &chainBootstrapResult{
-		entries: entries,
-		owner:   ownerHex,
-		agentID: agentID,
-		client:  c,
+		entries:  entries,
+		owner:    ownerHex,
+		agentID:  agentID,
+		client:   c,
+		agentKEM: agentKEM,
 	}, nil
 }
 
 // decryptEntry resolves dataDescription -> indexer + role, downloads the
 // ciphertext (dataplane.Download stages it in a root-only scratch directory
-// and removes it), ECIES-unseals the data_key and AES-GCM decrypts the body.
-func decryptEntry(ctx context.Context, idx int, d chain.IntelligentData, sealedKey, agentSealPriv []byte, fallbackIndexer string) (decryptedEntry, bool) {
+// and removes it), opens the data_key (dataplane.OpenDataKey) and AES-GCM decrypts the body.
+func decryptEntry(ctx context.Context, idx int, d chain.IntelligentData, sealedKey, agentSealPriv []byte, agentKEM *hybridkem.Key, fallbackIndexer string) (decryptedEntry, bool) {
 	tag := fmt.Sprintf("[%d]", idx)
 	dataHashHex := "0x" + hex.EncodeToString(d.DataHash[:])
 
@@ -638,9 +650,9 @@ func decryptEntry(ctx context.Context, idx int, d chain.IntelligentData, sealedK
 		return decryptedEntry{}, false
 	}
 
-	dataKey, err := dataplane.UnsealDataKey(sealedKey, agentSealPriv)
+	dataKey, err := dataplane.OpenDataKey(sealedKey, agentSealPriv, agentKEM)
 	if err != nil {
-		logger.Logf("FAIL bootstrap%s ECIES decrypt sealedKey: %v", tag, err)
+		logger.Logf("FAIL bootstrap%s open sealedKey: %v", tag, err)
 		return decryptedEntry{}, false
 	}
 	plaintext, err := dataplane.Decrypt(blob, dataKey)
@@ -995,6 +1007,8 @@ func startAgent(
 	if err != nil {
 		return fmt.Errorf("init uploader: %w", err)
 	}
+	upload.SetAgentKEM(res.agentKEM)
+	upload.SetHybridDataKeys(res.hybridDataKeys)
 	if pc, ok := any(adapter).(framework.PlaintextCommitter); ok && pc.CommitsPlaintext() {
 		upload.SetPlaintextCommitments(true)
 	}
@@ -1453,6 +1467,11 @@ func startAgent(
 		startMerges(cfg, adapter, idata, res, agentSealPriv, upload, w, sealedProxy, restartHarness)
 	}()
 	go w.Run(watchCtx)
+	if res.hybridDataKeys { // LEGACY(ecies-data-key)
+		go runRekey(watchCtx, upload, w, sealedProxy.OwnerLocked, func() {
+			commitSucceeded(cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding)
+		})
+	}
 	// A stop (shutdown.go) stops the agent before sealed exits. What the
 	// agent changed since its last commit stays on disk for the next boot
 	// (synced.go).
@@ -1471,20 +1490,35 @@ func startAgent(
 	if lr != nil {
 		onBeat = lr.recheck
 	}
+	go runRevocationPuller(watchCtx, revocationPullInterval, cfg.AttestorURL, sealedProxy)
 	go runHeartbeat(watchCtx, cfg.AttestorURL, agentSealPriv, cfg.Attestation.SealID, cfg.StatusBinding, onBeat)
 
 	return nil
+}
+
+const revocationPullInterval = 60 * time.Second
+
+func runRevocationPuller(ctx context.Context, interval time.Duration, attestorURL string, sealedProxy *proxy.Server) {
+	pull := func() {
+		sealedProxy.RefreshDelegationState(ctx, attestorURL)
+	}
+	pull()
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			pull()
+		}
+	}
 }
 
 // runHeartbeat re-reports the current runtime status every
 // heartbeatInterval. Stops when ctx is cancelled. Failures inside
 // report.Status are already logged by that package, so we don't
 // decorate them here.
-//
-// Previously this hard-coded "running", which silently overwrote any
-// "error" state handleDrift had reported. It now reads currentStatus
-// so a heartbeat keeps confirming the *actual* level (running,
-// warning, or error) and never clobbers a real failure.
 const heartbeatInterval = 5 * time.Minute
 
 func runHeartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding, onBeat func()) {
@@ -1495,14 +1529,19 @@ func runHeartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte,
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			level, msg := currentStatus.Get()
-			report.Status(attestorURL, agentSealPriv, sealID, level, msg, binding)
-			if onBeat != nil {
-				go onBeat()
-			}
+			heartbeat(ctx, attestorURL, agentSealPriv, sealID, binding, onBeat)
 		}
 	}
 }
+
+func heartbeat(ctx context.Context, attestorURL string, agentSealPriv []byte, sealID string, binding *report.Binding, onBeat func()) {
+	level, msg := currentStatus.Get()
+	report.Status(attestorURL, agentSealPriv, sealID, level, msg, binding)
+	if onBeat != nil {
+		go onBeat()
+	}
+}
+
 
 // handleDrift is the watcher's per-tick callback. Fires only on ticks
 // where at least one role's disk hash differs from chainSnapshot.

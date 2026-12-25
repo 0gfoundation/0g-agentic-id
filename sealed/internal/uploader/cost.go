@@ -13,6 +13,7 @@ import (
 
 	"seal-verify/internal/chain"
 	"seal-verify/internal/framework"
+	"seal-verify/internal/hybridkem"
 	"seal-verify/internal/manifest"
 )
 
@@ -23,6 +24,41 @@ type CommitPlan struct {
 	Uploads int
 	Entries int
 	Send    bool
+	// Hybrid and NewHybrid count the entries whose data key goes hybrid: as
+	// it is on chain already, and written there for the first time.
+	Hybrid, NewHybrid int
+}
+
+// Gas a hybrid sealed key (about 1.2 KB) adds to an update, rounded up from
+// the contract's storage code run on anvil (2026-12-22, 6 entries): 0.75M an
+// entry when first written, 0.19M in every update after it, since an update
+// clears and writes every sealed key again.
+const (
+	newHybridKeyGas  = 800_000
+	heldHybridKeyGas = 200_000
+)
+
+func (p CommitPlan) keyGas() int64 {
+	return heldHybridKeyGas*int64(p.Hybrid) + newHybridKeyGas*int64(p.NewHybrid)
+}
+
+// keyGasOf is keyGas of an update that writes sealedKeys over onChain's.
+func keyGasOf(sealedKeys [][]byte, onChain map[[32]byte][]byte) int64 {
+	held := map[string]bool{}
+	for _, k := range onChain {
+		held[string(k)] = true
+	}
+	var p CommitPlan
+	for _, k := range sealedKeys {
+		switch {
+		case !hybridkem.IsHybrid(k):
+		case held[string(k)]:
+			p.Hybrid++
+		default:
+			p.NewHybrid++
+		}
+	}
+	return p.keyGas()
 }
 
 // UpdateGasFor is the gas an AgenticID update carrying entries takes,
@@ -50,12 +86,21 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 		return CommitPlan{}, fmt.Errorf("uploader.PlanCommit: read sealedKeysOf: %w", err)
 	}
 	var p CommitPlan
+	countKey := func(onChain *chain.IntelligentData) {
+		switch {
+		case onChain == nil && u.sealsHybrid():
+			p.NewHybrid++
+		case onChain != nil && hybridkem.IsHybrid(chainSealedKeys[onChain.DataHash]):
+			p.Hybrid++
+		}
+	}
 	for _, r := range u.adapter.Roles() {
 		chainEntry := findChainEntry(chainEntries, r.Name)
 		plaintext, ok := plaintexts[r.Name]
 		if !ok {
 			if chainEntry != nil {
 				p.Entries++
+				countKey(chainEntry)
 			}
 			continue
 		}
@@ -70,8 +115,10 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 			}
 		case chainEntry != nil && u.agent.ChainEntry(r.Name).ContentHash == contentHashHex:
 			p.Entries++
+			countKey(chainEntry)
 		default:
 			p.Entries++
+			countKey(chainEntry)
 			dataKey, _, err := u.resolveKey(r.Name, chainEntry, chainSealedKeys)
 			if err != nil {
 				return CommitPlan{}, err
@@ -104,6 +151,7 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 	switch {
 	case up != nil:
 		p.Entries++
+		countKey(onChain)
 		p.Send = true
 		sum := sha256.Sum256(up.Plaintext)
 		if _, reused := u.pending.leaf(UpstreamRole, basisOf(onChain), hex.EncodeToString(sum[:])); !reused {
@@ -111,6 +159,7 @@ func (u *Uploader) PlanCommit(ctx context.Context, plaintexts map[string][]byte,
 		}
 	case onChain != nil:
 		p.Entries++
+		countKey(onChain)
 	}
 	return p, nil
 }
@@ -205,7 +254,7 @@ func (u *Uploader) CommitFunds(ctx context.Context, p CommitPlan) (WalletFunds, 
 	}
 	gas := int64(p.Uploads) * StorageSubmitGas
 	if p.Send {
-		gas += UpdateGasFor(p.Entries)
+		gas += UpdateGasFor(p.Entries) + p.keyGas()
 	}
 	return WalletFunds{Address: addr, Balance: balance, Need: new(big.Int).Mul(price, big.NewInt(gas))}, nil
 }

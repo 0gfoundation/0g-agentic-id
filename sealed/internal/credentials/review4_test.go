@@ -64,7 +64,7 @@ func TestDecideRefusesOvertakenOwnerAnswer(t *testing.T) {
 	}
 	appr, sigA := f.approve(t, s, e.Message)
 	lag.Store(true)
-	derr := s.Decide(ctx, e.Message, "once", appr, sigA)
+	derr := s.Decide(ctx, signerOf(f.owner), e.Message, "once", appr, sigA)
 	lag.Store(false)
 	v, re := s.Reveal(ctx, "gitlab", "r")
 	if derr == nil || v != nil {
@@ -158,7 +158,7 @@ func TestAgentRequestDoesNotStandInForSealeds(t *testing.T) {
 	if e != nil {
 		t.Fatal(e.Message)
 	}
-	if err := s.Decide(context.Background(), p.AuthReqID, "deny", nil, ""); err != nil {
+	if err := s.Decide(context.Background(), signerOf(f.owner), p.AuthReqID, "deny", nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	s.askLogin("linear", &Definition{Name: "linear", MCP: &MCPSpec{URL: mcpURL}}, s.gen, "the login expired or was revoked")

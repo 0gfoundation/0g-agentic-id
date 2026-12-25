@@ -26,7 +26,8 @@ The goals:
 | Party | Does | Sees |
 |---|---|---|
 | owner (CLI or SDK) | sets entries; approves or refuses the agent's requests | everything it sets; the agent's requests and the audit log |
-| attestor (the platform server) | keeps the owner-signed credential set and hands it to the container at each boot | the set and the definitions; values only as ciphertext |
+| the owner's browser session, on a `session` record with `credentials` | reads the owner's set and decides the agent's requests under it; it cannot store a set — only the owner's wallet signs one | everything the owner's set holds; the requests and audit records |
+| attestor (the platform server) | keeps the owner's signed credential set and hands it to the container at each boot | the set and the definitions; values only as ciphertext |
 | sealed (the trusted process in the container) | keeps the values and uses them by the owner's rules | the values, in memory |
 | agent (the model and the tools it runs) | writes placeholders into requests; asks the owner | names, allowed hosts and positions; a value only when it is handed over |
 
@@ -71,13 +72,13 @@ The agent can ask for three things: a value handed over, a new credential (namin
   - Later.
 - **Unanswered means no.** A request lapses after 72 hours, and does not survive a restart of the agent's container; the agent asks again.
 - **Email.**
-  - The owner registers one address for the wallet with `cred notify <email>`; it covers every agent the wallet owns.
+  - The owner registers one address for the wallet with `cred notify <email>`; it covers every agent the wallet owns ([delegations](./delegations.md) govern who may read it).
   - When requests wait, the attestor emails the agent's number, the count and the command to run. A week before an entry expires, it sends a reminder.
   - The platform writes the email in a fixed form. The agent cannot touch it and never learns the address.
 
 ## Storage and versions
 
-- **The credential set.** All the owner's entries form one list, signed with the wallet (EIP-712). Every change makes a new list with the version plus one. Values are encrypted to the agent's key on the owner's machine before they are sent; the attestor stores only ciphertext.
+- **The credential set.** All the owner's entries form one list, signed with the owner's wallet (EIP-712); a set signed by any other wallet is refused. Every change makes a new list with the version plus one. Values are encrypted to the agent's key on the owner's machine before they are sent; the attestor stores only ciphertext.
 - **The master and the copy.** The attestor keeps the master per agent and hands it over at each boot; the running agent works from a copy. Containers get reset or replaced, so the master lives at the attestor.
 - **Order of a change.** The change is stored at the attestor first, then pushed to the running agent at once. If storing fails, the CLI stops with an error and both sides keep the old version, so the agent is never ahead of the attestor.
 - **Old lists stay out.**

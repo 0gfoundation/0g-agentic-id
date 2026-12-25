@@ -23,7 +23,7 @@
 use super::{verify_eip191_envelope, Canonical};
 use crate::traits::CryptoModule;
 use crate::types::{AgentId, CloneAuthorization, CloneRequest};
-use alloy::primitives::{Address, B256, keccak256};
+use alloy::primitives::{keccak256, Address, B256};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -89,8 +89,7 @@ pub fn verify_clone_signature(
         _ => anyhow::bail!("clone envelope: owner-mode credentials missing"),
     };
 
-    let canon: CanonicalClone =
-        verify_eip191_envelope(signed_b64, sig, expected_signer, crypto)?;
+    let canon: CanonicalClone = verify_eip191_envelope(signed_b64, sig, expected_signer, crypto)?;
 
     if canon.idempotency_key != req.idempotency_key {
         anyhow::bail!("clone envelope: idempotency_key mismatch");
@@ -252,7 +251,10 @@ mod tests {
         let mut req = owner_req(&signer, "idem-1", U256::from(7u64), target);
         req.target_owner = Address::from([0xcc; 20]);
         let err = verify_clone_signature(&req, signer.address(), crypto().as_ref()).unwrap_err();
-        assert!(err.to_string().contains("target_owner mismatch"), "got: {err}");
+        assert!(
+            err.to_string().contains("target_owner mismatch"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -262,8 +264,7 @@ mod tests {
         let not_owner = PrivateKeySigner::random();
         let target = Address::from([0xbb; 20]);
         let req = owner_req(&signer, "idem-1", U256::from(7u64), target);
-        let err =
-            verify_clone_signature(&req, not_owner.address(), crypto().as_ref()).unwrap_err();
+        let err = verify_clone_signature(&req, not_owner.address(), crypto().as_ref()).unwrap_err();
         assert!(err.to_string().contains("signer mismatch"), "got: {err}");
     }
 
@@ -274,7 +275,10 @@ mod tests {
         let mut req = owner_req(&signer, "idem-1", U256::from(7u64), target);
         req.owner_signed_message_b64 = None;
         let err = verify_clone_signature(&req, signer.address(), crypto().as_ref()).unwrap_err();
-        assert!(err.to_string().contains("credentials missing"), "got: {err}");
+        assert!(
+            err.to_string().contains("credentials missing"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -303,15 +307,53 @@ mod tests {
         assert!(err.to_string().contains("domain"), "got: {err}");
     }
 
+    #[test]
+    fn an_array_form_clone_canonical_is_refused() {
+        let signer = PrivateKeySigner::random();
+        let target = Address::from([0xbb; 20]);
+        let bytes = serde_json::to_vec(&serde_json::json!([
+            CanonicalClone::DOMAIN,
+            "idem-1",
+            U256::from(7u64),
+            target,
+        ]))
+        .unwrap();
+        let digest = eip191_digest(&bytes);
+        let sig = signer.sign_hash_sync(&B256::from(digest)).unwrap();
+        let sig_bytes: Vec<u8> = sig.into();
+        let req = CloneRequest {
+            idempotency_key: "idem-1".to_string(),
+            source_agent_id: U256::from(7u64),
+            target_owner: target,
+            owner_signature: Some(Bytes::from(sig_bytes)),
+            owner_signed_message_b64: Some(B64.encode(&bytes)),
+            authorization: None,
+        };
+        let err = verify_clone_signature(&req, signer.address(), crypto().as_ref()).unwrap_err();
+        assert!(err.to_string().contains("JSON object"), "got: {err}");
+    }
+
     // ── contract mode (buyer intent) ──────────────────────────────────────
 
     #[test]
     fn contract_intent_verifies() {
         let buyer = PrivateKeySigner::random();
         let authorizer = Address::from([0xAA; 20]);
-        let req = contract_req(&buyer, "idem-9", U256::from(5u64), buyer.address(), b"purchase-1", authorizer);
-        verify_clone_contract_intent(&req, buyer.address(), Address::from([0xAA; 20]), crypto().as_ref())
-            .expect("buyer intent should verify");
+        let req = contract_req(
+            &buyer,
+            "idem-9",
+            U256::from(5u64),
+            buyer.address(),
+            b"purchase-1",
+            authorizer,
+        );
+        verify_clone_contract_intent(
+            &req,
+            buyer.address(),
+            Address::from([0xAA; 20]),
+            crypto().as_ref(),
+        )
+        .expect("buyer intent should verify");
     }
 
     #[test]
@@ -320,9 +362,21 @@ mod tests {
         // submit it — verification only cares that target_owner signed.
         let buyer = PrivateKeySigner::random();
         let authorizer = Address::from([0xAA; 20]);
-        let req = contract_req(&buyer, "idem-9", U256::from(5u64), buyer.address(), b"purchase-1", authorizer);
-        verify_clone_contract_intent(&req, buyer.address(), Address::from([0xAA; 20]), crypto().as_ref())
-            .expect("relayed intent should verify");
+        let req = contract_req(
+            &buyer,
+            "idem-9",
+            U256::from(5u64),
+            buyer.address(),
+            b"purchase-1",
+            authorizer,
+        );
+        verify_clone_contract_intent(
+            &req,
+            buyer.address(),
+            Address::from([0xAA; 20]),
+            crypto().as_ref(),
+        )
+        .expect("relayed intent should verify");
     }
 
     #[test]
@@ -331,11 +385,26 @@ mod tests {
         // canonical still names the buyer, so the cross-check fails.
         let buyer = PrivateKeySigner::random();
         let authorizer = Address::from([0xAA; 20]);
-        let mut req = contract_req(&buyer, "idem-9", U256::from(5u64), buyer.address(), b"p", authorizer);
+        let mut req = contract_req(
+            &buyer,
+            "idem-9",
+            U256::from(5u64),
+            buyer.address(),
+            b"p",
+            authorizer,
+        );
         req.target_owner = Address::from([0xee; 20]);
-        let err =
-            verify_clone_contract_intent(&req, buyer.address(), Address::from([0xAA; 20]), crypto().as_ref()).unwrap_err();
-        assert!(err.to_string().contains("target_owner mismatch"), "got: {err}");
+        let err = verify_clone_contract_intent(
+            &req,
+            buyer.address(),
+            Address::from([0xAA; 20]),
+            crypto().as_ref(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("target_owner mismatch"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -344,9 +413,21 @@ mod tests {
         // own key) — must not verify.
         let buyer = PrivateKeySigner::random();
         let marketplace = PrivateKeySigner::random();
-        let req = contract_req(&marketplace, "idem-9", U256::from(5u64), buyer.address(), b"p", Address::from([0xAA; 20]));
-        let err =
-            verify_clone_contract_intent(&req, buyer.address(), Address::from([0xAA; 20]), crypto().as_ref()).unwrap_err();
+        let req = contract_req(
+            &marketplace,
+            "idem-9",
+            U256::from(5u64),
+            buyer.address(),
+            b"p",
+            Address::from([0xAA; 20]),
+        );
+        let err = verify_clone_contract_intent(
+            &req,
+            buyer.address(),
+            Address::from([0xAA; 20]),
+            crypto().as_ref(),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("signer mismatch"), "got: {err}");
     }
 
@@ -399,13 +480,22 @@ mod tests {
         // owner-mode credentials must fail the domain check too.
         let buyer = PrivateKeySigner::random();
         let authorizer = Address::from([0xAA; 20]);
-        let mut req = contract_req(&buyer, "idem-9", U256::from(5u64), buyer.address(), b"p", authorizer);
+        let mut req = contract_req(
+            &buyer,
+            "idem-9",
+            U256::from(5u64),
+            buyer.address(),
+            b"p",
+            authorizer,
+        );
         // Extract the intent credentials, then move them into the owner-mode
         // slots verbatim (fields are now Options).
         let (intent_sig, intent_msg) = match &req.authorization {
-            Some(CloneAuthorization::Contract { intent_signature, intent_signed_message_b64, .. }) => {
-                (intent_signature.clone(), intent_signed_message_b64.clone())
-            }
+            Some(CloneAuthorization::Contract {
+                intent_signature,
+                intent_signed_message_b64,
+                ..
+            }) => (intent_signature.clone(), intent_signed_message_b64.clone()),
             other => panic!("expected Contract auth, got {other:?}"),
         };
         req.owner_signature = Some(intent_sig);
@@ -423,13 +513,20 @@ mod tests {
         // clone. The signed auth_data_keccak must pin the exact bytes.
         let buyer = PrivateKeySigner::random();
         let authorizer = Address::from([0xAA; 20]);
-        let mut req =
-            contract_req(&buyer, "idem-9", U256::from(5u64), buyer.address(), b"purchase-1", authorizer);
+        let mut req = contract_req(
+            &buyer,
+            "idem-9",
+            U256::from(5u64),
+            buyer.address(),
+            b"purchase-1",
+            authorizer,
+        );
         if let Some(CloneAuthorization::Contract { auth_data, .. }) = req.authorization.as_mut() {
             *auth_data = Bytes::copy_from_slice(b"purchase-2");
         }
-        let err = verify_clone_contract_intent(&req, buyer.address(), authorizer, crypto().as_ref())
-            .unwrap_err();
+        let err =
+            verify_clone_contract_intent(&req, buyer.address(), authorizer, crypto().as_ref())
+                .unwrap_err();
         assert!(
             err.to_string().contains("auth_data does not match"),
             "got: {err}"
@@ -453,8 +550,9 @@ mod tests {
             b"purchase-1",
             old_authorizer,
         );
-        let err = verify_clone_contract_intent(&req, buyer.address(), new_authorizer, crypto().as_ref())
-            .unwrap_err();
+        let err =
+            verify_clone_contract_intent(&req, buyer.address(), new_authorizer, crypto().as_ref())
+                .unwrap_err();
         assert!(
             err.to_string().contains("authorizer mismatch"),
             "got: {err}"

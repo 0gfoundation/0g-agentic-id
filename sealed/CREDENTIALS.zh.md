@@ -189,20 +189,22 @@ agent 在 MCP 配置中给该服务器加请求头 `Authorization: Bearer [[cred
 
 ## owner 一侧
 
-agent 上的 owner 路由（`/_seal/*`，经 `:8080`）使用 `X-Auth-Message` / `X-Auth-Signature`（链上现任 owner 的 EIP-191 签名），格式为 `<tag>:0x<sealId>:<unix 秒>[:<sha256(body)>]:<audience>`。签名的 `POST` 只接受一次：在有效时间窗内再次发送同一条消息返回 409。每个请求都把签名者记为 owner，所以新 owner 的第一个请求（包括读取）会先清掉前任 owner 的状态，再返回任何内容；owner 查询被更晚开始的查询超越、且结果是另一个人时，请求返回 503。
+agent 上的 owner 路由（`/_seal/*`，经 `:8080`）使用 `X-Auth-Message` / `X-Auth-Signature`（链上现任 owner 的 EIP-191 签名），格式为 `<tag>:0x<sealId>:<unix 秒>[:<sha256(body)>]:<audience>`。`session` 委托记录的持有者用自己的 key 签同样的消息，并把记录放在请求旁边（`X-Delegation-Record`、`X-Delegation-Signature`；见 [ARCHITECTURE.zh.md](ARCHITECTURE.zh.md) §7）。签名的 `POST` 只接受一次：在有效时间窗内再次发送同一条消息返回 409。每个请求都记下它对照检查的现任 owner，所以新 owner 的第一个请求（包括读取）会先清掉前任 owner 的状态，再返回任何内容；owner 查询被更晚开始的查询超越、且结果是另一个人时，请求返回 503。
 
 | 路由 | Tag | |
 |---|---|---|
-| `GET` / `POST /_seal/credentials` | `0GSealCredentials` | 列出已加载条目和当前用的模型 key（`model`）/ 加载签名凭据集（更旧的版本返回 409 `stale_version`） |
+| `GET` / `POST /_seal/credentials` | `0GSealCredentials` | 列出已加载条目和当前用的模型 key（`model`）/ 加载签名凭据集：凭据集的 EIP-712 签名必须恢复为现任 owner，与请求由谁签名无关（否则返回 403 `owner_signature_required`，先于任何版本应答；更旧的版本返回 409 `stale_version`） |
 | `GET /_seal/credentials/pending` | `0GSealCredPending` | 待办：sealed 记录的 `facts` 与 agent 给出的 `reason` 分开展示 |
-| `POST /_seal/credentials/decide` | `0GSealCredDecide` | `{auth_req_id, decision: "once" \| "deny", approval?, signature?}` |
+| `POST /_seal/credentials/decide` | `0GSealCredDecide` | `{auth_req_id, decision: "once" \| "deny", approval?, signature?}`；`approval` 由签署该请求的一方签名 |
 | `GET /_seal/credentials/audit?after=` | `0GSealCredAudit` | agent 做了什么（代填、换 token、签名、交出、登录、写回），以及凭据集里哪些条目被跳过、原因是什么，不含值。按时间从旧到新，分三份各保留最近 1000 条：代理使用；钱包签名；其余记录（owner 的决定、登录、断开、加载、sealed 自己做的事），所以 agent 能引发的记录不会把 owner 的记录挤掉。从某份里挤出的记录按类（操作、条目、域名、结果）计数，不会不留痕迹地丢掉。agent 可以随意重复的操作（换 token、刷新、写回、失败的签名、预先允许的交出）以及 sealed 自己提供的值（`sealed:` 条目，如框架的推理 key）的成功使用，每类合并为一条记录，带 `count`、`first` 和最近一次的 `ts`；每种操作的每种结果（冒号之前的部分）各有 32 类的额度，再多的只按结果合并计数，所以对一种结果的大量请求只会让这种结果之后的记录变模糊；总数超过 1024 类后，所有操作的新类别都只按结果合并计数。域名和条目名截到有限长度，控制字符和格式字符显示为 `?`，标准 HTTP 方法以外的方法记为 `OTHER`。stop/start 后保留，并记下属于哪个 owner，只为同一个 owner 恢复；启动时读不了的已保存记录原样保留，不会被覆盖 |
 | `POST /_seal/credentials/login` | `0GSealCredLogin` | 发起 MCP 登录，或 owner 在 agent 浏览器里对网页登录的登录；返回 `{authorize_url}`（网页登录为浏览器的待命页） |
 | `POST /_seal/credentials/browser` | `0GSealCredBrowser` | owner 自己浏览器里对网页登录的登录：`{name, value}`，状态加密给 agent（见网页登录）；返回 `GET` 列出的该条目 |
 | `POST /_seal/credentials/disconnect` | `0GSealCredDisconnect` | 结束 MCP 登录：服务器支持时请它作废 token，并丢掉 token（网页登录：忘掉登录状态）；返回 `{revoked, note}`，期间条目变了时返回 409 `{code: "changed", message, revoked, note}` |
 | `GET /_seal/oauth/callback` | 无 | 登录后浏览器的回跳 |
 
-**授权。** "只允许这一次"是链上现任 owner 签的 EIP-712 `Approval(bytes32 sealId,bytes32 bootId,bytes32 authReqId,bytes32 requestDigest,uint64 expiresAt)`（同一个 domain），绑定本次启动、这条申请及其摘要，只能使用一次（SDK 给 1 小时，不超过申请本身的过期时间）。sealed 只对仍在等待的申请接受决定，所以用过之后再次提交的批准会被拒绝。待办保留 72 小时，容器重启后丢失，agent 重新申请即可。新增凭据和登录的申请，通过实际去新增、去登录来应答。不表态即视为不允许。
+**授权。** "只允许这一次"是由签署请求的一方（链上现任 owner，或 `session` 记录的持有者）签的 EIP-712 `Approval(bytes32 sealId,bytes32 bootId,bytes32 authReqId,bytes32 requestDigest,uint64 expiresAt)`（同一个 domain），绑定本次启动、这条申请及其摘要，只能使用一次（SDK 给 1 小时，不超过申请本身的过期时间）。sealed 只对仍在等待的申请接受决定，所以用过之后再次提交的批准会被拒绝。待办保留 72 小时，容器重启后丢失，agent 重新申请即可。新增凭据和登录的申请，通过实际去新增、去登录来应答。不表态即视为不允许。
+
+**委托记录。** `session` 记录的持有者可以像 owner 一样使用上面每一条路由，只有一个例外：凭据集只能由 owner 自己的钱包签名（`docs/delegation-permissions.json` 中 `sealed_signatures.CredentialSet` 为 `owner`）。凭据集的 EIP-712 签名不能恢复为现任 owner 时，`POST /_seal/credentials` 返回 403 `owner_signature_required`，即使请求本身由 session 持有者签名；owner 的凭据集无论由谁持记录推送，都会加载。`operator` 记录不能通过以上任何一条路由：它列出 `credentials` 时被拒绝为 `outside_operator_set`，没有列出时被拒绝为 `missing_permission`。在记录下签名的请求，以及由记录签发的 bearer，在 sealed 的吊销拉取过期期间返回 503 `revocations_stale`（见 [ARCHITECTURE.zh.md](ARCHITECTURE.zh.md) §7）。
 
 **attestor 路由**（owner 消息为 EIP-191；见 `attestor/README.zh.md`）：
 

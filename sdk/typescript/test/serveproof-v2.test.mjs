@@ -13,11 +13,10 @@
  *   reads the envelope as UTF-8, so a non-ASCII model or URL verifies;
  * - ServeSession.verifyProof checks a v2 proof's image, sealed and harness
  *   hashes against the trust registry's lists (layersListed), and says why
- *   when a list misses one or the chain has no registry;
+ *   when a list misses one;
  * - ReputationClient routes a v2 proof to attestVersionedFeedback (and the
- *   batcher's giveFeedbackAndAttestVersioned when it has one — the probe
- *   keeps the batcher's answer, never a node error), refuses it before any
- *   broadcast on a registry before 1.3.0, and leaves v1 alone;
+ *   batcher's giveFeedbackAndAttestVersioned), refuses a malformed one
+ *   before any broadcast, and leaves v1 alone;
  * - the CLI proof jar keeps a v2 ticket's version and layers.
  */
 
@@ -27,10 +26,6 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  ContractFunctionRevertedError,
-  ExecutionRevertedError,
-  InternalRpcError,
-  encodeErrorResult,
   encodeEventTopics,
   encodeAbiParameters,
   getAddress,
@@ -251,7 +246,7 @@ const LISTED = {
 };
 
 /** Stub Ctx: the agent's seal is `seal`, its iData holds DATA_HASH; the
- *  chain's trust registry lists `listed` (null: AgenticID before 1.4.0). */
+ *  chain's trust registry lists `listed`. */
 function mkSession(listed = LISTED) {
   const reads = [];
   const ctx = {
@@ -262,10 +257,7 @@ function mkSession(listed = LISTED) {
         reads.push(functionName);
         if (functionName === 'getAgentSeal') return seal.address;
         if (functionName === 'intelligentDatasOf') return [{ dataDescription: '{}', dataHash: DATA_HASH }];
-        if (functionName === 'trustRegistry') {
-          if (!listed) throw new ExecutionRevertedError({ message: 'execution reverted' });
-          return TRUST;
-        }
+        if (functionName === 'trustRegistry') return TRUST;
         if (functionName === 'isListed') {
           return (listed[args[0]] ?? []).some((h) => h.toLowerCase() === args[1].toLowerCase());
         }
@@ -304,16 +296,6 @@ test('verifyProof: a layer off its list fails with that layer named; a v1 proof 
   assert.ok(!reads.includes('trustRegistry') && !reads.includes('isListed'), 'v1 reads no lists');
 });
 
-test('verifyProof: no trust registry on chain → layers cannot be checked, named reason', async () => {
-  const proof = await signServeProof(v2Params(), (hash) => seal.sign({ hash }));
-  const { session } = mkSession(null);
-  const v = await session.verifyProof(proof);
-  assert.equal(v.ok, false);
-  assert.equal(v.layersListed, false);
-  assert.equal(v.signerMatches, true);
-  assert.match(v.reasons[0], /no trust registry \(AgenticID before 1\.4\.0\)/);
-});
-
 test('verifyProof: an unknown version is named and nothing is read for the signature', async () => {
   const proof = await signServeProof(v2Params(), (hash) => seal.sign({ hash }));
   const { session, reads } = mkSession();
@@ -350,11 +332,9 @@ function feedbackVerifiedLog(feedbackIndex) {
   return { address: VFR, data, topics };
 }
 
-/** `opts`: { registryVersion, batcher, code, batcherHasVersioned, probeNodeError, authThrows }
- *  (registryVersion and probeNodeError may change between calls: the stub
- *  reads them live). */
+/** `opts`: { batcher, code, authThrows } */
 function mkRep(opts = {}) {
-  const calls = { writes: [], sends: [], probes: 0, reads: [] };
+  const calls = { writes: [], sends: [], reads: [] };
   const ctx = {
     addresses: { agenticID: AGENTIC_ID, verifiedFeedback: VFR, feedbackBatcher: opts.batcher ?? ZERO },
     account: { address: ME, type: 'local' },
@@ -364,7 +344,6 @@ function mkRep(opts = {}) {
       getBlock: async () => ({ timestamp: BLOCK_TS }),
       readContract: async ({ functionName, args }) => {
         calls.reads.push(functionName);
-        if (functionName === 'VERSION') return opts.registryVersion ?? '1.3.0';
         if (functionName === 'getCanonicalReputation') return CANONICAL;
         if (functionName === 'getLastIndex') return 7n;
         if (functionName === 'getAgentSeal') return seal.address;
@@ -374,28 +353,6 @@ function mkRep(opts = {}) {
         if (functionName === 'isNonceConsumed') return false;
         if (functionName === 'getServeLayers') return [KAT_LAYERS.sealedHash, KAT_LAYERS.harnessHash];
         throw new Error(`unstubbed read: ${functionName} ${args ?? ''}`);
-      },
-      // The batcher probe: a batcher with the versioned entry answers
-      // BatcherNotSelf to an outside caller; one without it reverts bare.
-      // viem's chain for a revert: ContractFunctionRevertedError ←
-      // ExecutionRevertedError (the node's code 3). A node's internal error
-      // (-32603) gets a ContractFunctionRevertedError too, without a revert
-      // under it.
-      simulateContract: async ({ functionName }) => {
-        calls.probes += 1;
-        assert.equal(functionName, 'giveFeedbackAndAttestVersioned');
-        if (opts.probeNodeError) {
-          throw new ContractFunctionRevertedError({
-            abi: feedbackBatcherAbi, functionName, message: 'internal error',
-            cause: new InternalRpcError(new Error('internal error')),
-          });
-        }
-        throw new ContractFunctionRevertedError({
-          abi: feedbackBatcherAbi,
-          functionName,
-          data: opts.batcherHasVersioned ? encodeErrorResult({ abi: feedbackBatcherAbi, errorName: 'BatcherNotSelf' }) : '0x',
-          cause: new ExecutionRevertedError({ message: 'execution reverted' }),
-        });
       },
       waitForTransactionReceipt: async () => ({ status: 'success', logs: [feedbackVerifiedLog(7n)] }),
     },
@@ -436,40 +393,16 @@ test('sequential v2 with a task: the reveal rides attestVersionedFeedback', asyn
   assert.deepEqual(attest.args[3], TASK);
 });
 
-test('v2 on a registry before 1.3.0 is refused before anything is broadcast', async () => {
-  const { rep, calls } = mkRep({ registryVersion: '1.2.0', batcher: BATCHER, batcherHasVersioned: true });
-  await assert.rejects(
-    () => rep.giveFeedback({ agentId: 352n, value: 5n, serveProof: PROOF_V2 }),
-    /is 1\.2\.0; a v2 serve-proof needs 1\.3\.0 or later/,
-  );
-  assert.equal(calls.writes.length + calls.sends.length, 0);
-  await assert.rejects(() => rep.attestFeedback(352n, 7n, PROOF_V2), /needs 1\.3\.0 or later/);
-  await assert.rejects(() => rep.getServeLayers(352n, ME, 7n), /records serve layers from 1\.3\.0 on/);
-  assert.equal(calls.writes.length, 0);
-});
-
-test('a registry upgraded while the client lives takes v2 without a restart', async () => {
-  const opts = { registryVersion: '1.2.0' };
-  const { rep, calls } = mkRep(opts);
-  await assert.rejects(() => rep.giveFeedback({ agentId: 352n, value: 5n, serveProof: PROOF_V2 }), /needs 1\.3\.0 or later/);
-  opts.registryVersion = '1.3.0';
-  await rep.giveFeedback({ agentId: 352n, value: 5n, serveProof: PROOF_V2 });
-  assert.deepEqual(calls.writes.map((w) => w.functionName), ['giveFeedback', 'attestVersionedFeedback']);
-  const reads = calls.reads.filter((f) => f === 'VERSION').length;
-  await rep.giveFeedback({ agentId: 352n, value: 4n, serveProof: PROOF_V2 });
-  assert.equal(calls.reads.filter((f) => f === 'VERSION').length, reads, 'a 1.3.0 registry is not read again');
-});
-
 test('an unknown version or malformed layers are refused before anything is broadcast', async () => {
   for (const over of [{ version: 3 }, { sealedHash: '0x55' }]) {
-    const { rep, calls } = mkRep({ batcher: BATCHER, batcherHasVersioned: true });
+    const { rep, calls } = mkRep({ batcher: BATCHER });
     await assert.rejects(() => rep.giveFeedback({ agentId: 352n, value: 5n, serveProof: { ...PROOF_V2, ...over } }), /nothing was broadcast/);
     assert.equal(calls.writes.length + calls.sends.length, 0, JSON.stringify(over));
   }
 });
 
-test('atomic v2: a batcher with the versioned entry gets giveFeedbackAndAttestVersioned', async () => {
-  const { rep, calls } = mkRep({ batcher: BATCHER, code: DESIGNATOR, batcherHasVersioned: true });
+test('atomic v2: the batcher gets giveFeedbackAndAttestVersioned', async () => {
+  const { rep, calls } = mkRep({ batcher: BATCHER, code: DESIGNATOR });
   const fb = await rep.giveFeedback({ agentId: 352n, value: 5n, serveProof: PROOF_V2, task: TASK });
   assert.equal(calls.sends.length, 1);
   assert.equal(calls.writes.length, 0);
@@ -479,45 +412,18 @@ test('atomic v2: a batcher with the versioned entry gets giveFeedbackAndAttestVe
   assert.deepEqual(call.args[8], V2_TUPLE);
   assert.deepEqual(call.args[9], TASK);
   assert.equal(fb.feedbackTx, fb.attestTx);
-  // The probe's answer is kept: a second rating asks no more.
-  await rep.giveFeedback({ agentId: 352n, value: 4n, serveProof: PROOF_V2 });
-  assert.equal(calls.probes, 1);
 });
 
-test('atomic v2: a batcher without the versioned entry → sequential path, nothing signed for 7702', async () => {
-  const { rep, calls } = mkRep({ batcher: BATCHER, batcherHasVersioned: false });
-  await rep.giveFeedback({ agentId: 352n, value: 5n, serveProof: PROOF_V2 });
-  assert.equal(calls.sends.length, 0, 'no type-4 transaction');
-  assert.deepEqual(calls.writes.map((w) => w.functionName), ['giveFeedback', 'attestVersionedFeedback']);
-  // The batcher's bare revert is its answer: kept.
-  await rep.giveFeedback({ agentId: 352n, value: 4n, serveProof: PROOF_V2 });
-  assert.equal(calls.probes, 1);
-});
-
-test('atomic v2: a node error during the batcher probe is no answer — sequential now, asked again next time', async () => {
-  const opts = { batcher: BATCHER, code: DESIGNATOR, batcherHasVersioned: true, probeNodeError: true };
-  const { rep, calls } = mkRep(opts);
-  await rep.giveFeedback({ agentId: 352n, value: 5n, serveProof: PROOF_V2 });
-  assert.equal(calls.sends.length, 0, 'sequential this time');
-  assert.deepEqual(calls.writes.map((w) => w.functionName), ['giveFeedback', 'attestVersionedFeedback']);
-  opts.probeNodeError = false;
-  await rep.giveFeedback({ agentId: 352n, value: 4n, serveProof: PROOF_V2 });
-  assert.equal(calls.probes, 2, 'not kept');
-  assert.equal(calls.sends.length, 1, 'the batcher answered: atomic');
-});
-
-test('v1 proofs keep the v1 entry points and never probe the batcher', async () => {
+test('v1 proofs keep the v1 entry points', async () => {
   const { version: _, sealedHash: _s, harnessHash: _h, inferenceURL: _i, model: _m, validator: _v, ...v1Params } = v2Params({ agentId: 352n });
   const { validator: _vv, ...v1 } = await signServeProof({ ...v1Params, validator: VFR }, (hash) => seal.sign({ hash }));
   const seq = mkRep();
   await seq.rep.giveFeedback({ agentId: 352n, value: 5n, serveProof: v1 });
   assert.deepEqual(seq.calls.writes.map((w) => w.functionName), ['giveFeedback', 'attestFeedback']);
-  assert.ok(!seq.calls.reads.includes('VERSION'), 'a v1 proof needs no registry version');
-  const atomic = mkRep({ batcher: BATCHER, code: DESIGNATOR, batcherHasVersioned: true });
+  const atomic = mkRep({ batcher: BATCHER, code: DESIGNATOR });
   await atomic.rep.giveFeedback({ agentId: 352n, value: 5n, serveProof: v1 });
   const { decodeFunctionData } = await import('viem');
   assert.equal(decodeFunctionData({ abi: feedbackBatcherAbi, data: atomic.calls.sends[0].data }).functionName, 'giveFeedbackAndAttest');
-  assert.equal(atomic.calls.probes, 0);
 });
 
 test('getServeLayers reads the layers a verified entry recorded', async () => {

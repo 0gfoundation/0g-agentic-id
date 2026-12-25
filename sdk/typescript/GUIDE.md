@@ -276,7 +276,7 @@ await ag.agent.setSettings(sealId, { ...(settings ?? {}), model: '0gm-1.0-35b-a3
 
 **Whole-document write.** `setSettings` replaces the document — read it first and spread it to change one field. A `thinking` outside `low|high|max` (case-insensitive, as the container compares it) is refused before signing.
 
-**Version picks (0g-harness).** `versions: { sealed, harness }` pins the layered runtime to a sealed program and an official harness version, each by its sha256 (`"0x"` + 64 hex; anything else is refused before signing). A pick for a layer this SDK does not know is written back as it is, as an unknown top-level field is. `ag.agent.listedVersions()` reads what the trust registry lists — `{ registry, sealed: [...], harness: [...] }` in listing order, the last the newest; `null` on a chain without a trust registry (AgenticID before 1.4.0, whose `trustRegistry()` reverts); any other failed read throws. The agent runs a pick while it is listed; a layer with no pick keeps its running version while that stays listed and otherwise moves to the newest. The container applies a pushed document at once (`pushSettingsToContainer`), every boot, and every five minutes; the other frameworks ignore `versions`.
+**Version picks (0g-harness).** `versions: { sealed, harness }` pins the layered runtime to a sealed program and an official harness version, each by its sha256 (`"0x"` + 64 hex; anything else is refused before signing). A pick for a layer this SDK does not know is written back as it is, as an unknown top-level field is. `ag.agent.listedVersions()` reads what the trust registry lists — `{ registry, sealed: [...], harness: [...] }` in listing order, the last the newest; a failed read throws. The agent runs a pick while it is listed; a layer with no pick keeps its running version while that stays listed and otherwise moves to the newest. The container applies a pushed document at once (`pushSettingsToContainer`), every boot, and every five minutes; the other frameworks ignore `versions`.
 
 **Who may read or write it.** Owner-signed, both directions, against the **live on-chain owner** read at request time — so a seller cannot keep configuring (or reading) an agent they already sold. The SDK signs `AgenticID.Settings.v1:<sealId>:<ts>:<base_version>:<sha256 of the document>` (EIP-191) for a write, and the same message minus the digest for a read (`GET /settings`, no body, base version 0). A rejected call is a clearly-worded HTTP 401. The document is on **no** listing tier and on no public deployment row: `getSettings` is the only way to read it.
 
@@ -802,6 +802,21 @@ const [latest] = await ag.agent.releases();   // newest first
   must match the envelope's id when it does, and is bound to the URL on chain
   like a discovered id. An `ag` with a key that still ends up with no agentId
   gets a public handle and a console warning, never a silent downgrade.
+
+  **Opening an agent you already know.** Resolving an agent from its id takes
+  several chain reads one after another. With its URL in hand (a
+  `listMyDeployments` row), pass it: `client(agentId, { known: { url } })`
+  reads the agent's `/hello` and its two on-chain facts at the same time and
+  accepts the URL when `/hello` is signed by the agent's on-chain agentSeal,
+  the signature covers this very answer, and the answer names this address as
+  the agent's `public_url`: a host that passes the agent's `/hello` on is not
+  taken for the agent.
+  The handle's `identity` holds the two facts (`sealId`, `agentSeal`). Pass
+  them back, `{ known: { url, ...identity } }`, and the agent opens and signs
+  the owner in without a chain read; when the `agentSeal` no longer matches,
+  both are read again. When the URL answers but is not signed by the agent, the handle
+  is resolved from the chain as without `known`; when it does not answer,
+  `client` rejects.
 
   **Multi-window clients: the single-driver seat.** The container admits ONE
   driving client at a time (WeChat login semantics — configuration is global,

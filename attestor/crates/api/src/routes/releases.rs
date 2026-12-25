@@ -1,12 +1,3 @@
-//! GET /releases — the published release notices (`releases.rs` in shared),
-//! newest first; and the hourly sweep that emails owners whose agents a
-//! release asks to move.
-//!
-//! Public: release notes and the images they replace are not secret (the
-//! image hashes are on the trust registry). Which of an owner's agents run
-//! one of those images is told only to the owner, on the owner tier of
-//! `GET /deployments` (`migrate`) and by email.
-
 use crate::error::ApiResult;
 use crate::routes::credentials::live_owner;
 use crate::state::AppState;
@@ -37,14 +28,6 @@ pub async fn handle(State(state): State<AppState>) -> ApiResult<Json<ReleasesRes
 /// owner in one sweep, and the provider limits the send rate.
 const SEND_GAP: std::time::Duration = std::time::Duration::from_millis(600);
 
-/// Email each owner with a registered address about their agents that a
-/// published release asks to move: once when the release is out
-/// (`published`, listing the agents with more than a week left) and once in
-/// the last [`releases::REMINDER_DAYS`] days of each transition period
-/// (`reminder:<until>`, listing the agents due then). Only agents the owner
-/// still holds on chain; nothing after the period ends. A send that fails
-/// gives its claim back, so the next sweep tries again. Returns how many were
-/// sent.
 pub async fn remind_releases(state: &AppState) -> anyhow::Result<usize> {
     let Some(notify) = state.notify.clone() else {
         return Ok(0);
@@ -54,7 +37,6 @@ pub async fn remind_releases(state: &AppState) -> anyhow::Result<usize> {
         return Ok(0);
     }
     let now = Utc::now();
-    // (owner, version, kind) → the agents that email lists.
     let mut groups: BTreeMap<(Address, String, String), Vec<(String, MigrationNotice)>> =
         BTreeMap::new();
     for d in state.deployments.list_all().await? {
@@ -88,16 +70,17 @@ pub async fn remind_releases(state: &AppState) -> anyhow::Result<usize> {
             .push((agent, notice));
     }
     let mut sent = 0;
-    for ((owner, version, kind), agents) in groups {
+    for ((to_address, version, kind), agents) in groups {
         let Some(release) = all.iter().find(|r| r.version == version) else {
             continue;
         };
-        let Some(to) = state.credentials.notify_address(owner).await? else {
+        let Some(to) = state.credentials.notify_address(to_address).await? else {
             continue;
         };
+        let claim = kind.clone();
         if !state
             .credentials
-            .claim_release_notice(owner, &version, &kind)
+            .claim_release_notice(to_address, &version, &claim)
             .await?
         {
             continue;
@@ -109,13 +92,13 @@ pub async fn remind_releases(state: &AppState) -> anyhow::Result<usize> {
         match notify.notifier.send(&to, &subject, &text).await {
             Ok(()) => sent += 1,
             Err(e) => {
-                tracing::warn!(owner = %owner, version = %version, error = %e, "release email not sent; the next sweep tries again");
+                tracing::warn!(to = %to_address, version = %version, error = %e, "release email not sent; the next sweep tries again");
                 if let Err(e) = state
                     .credentials
-                    .unclaim_release_notice(owner, &version, &kind)
+                    .unclaim_release_notice(to_address, &version, &claim)
                     .await
                 {
-                    tracing::warn!(owner = %owner, version = %version, error = %e, "release email claim not given back");
+                    tracing::warn!(to = %to_address, version = %version, error = %e, "release email claim not given back");
                 }
             }
         }
@@ -180,7 +163,9 @@ mod tests {
                 },
             }),
             provision_deadline: None,
-            last_provision_error: None,
+            provision_timeout_reason: None,
+            start_seen_at: None,
+            last_provision_error: None, last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -216,6 +201,7 @@ mod tests {
 
     struct Setup {
         state: AppState,
+        repo: Arc<InMemoryDeploymentRepo>,
         creds: Arc<InMemoryCredentialRepo>,
         chain: Arc<MockChain>,
         sent: Arc<FlakyNotifier>,
@@ -280,7 +266,7 @@ mod tests {
             crypto: Arc::new(RealCrypto::new_for_test([0u8; 32])),
             chain: chain.clone(),
             sandbox: Arc::new(MockSandbox),
-            deployments: repo,
+            deployments: repo.clone(),
             credentials: creds.clone(),
             notify: Some(Arc::new(OwnerNotify {
                 notifier: sent.clone(),
@@ -289,9 +275,12 @@ mod tests {
             idempotency: Arc::new(InMemoryIdempotencyStore::new()),
             jobs: Arc::new(InMemoryJobQueue::new()),
             events: Arc::new(InMemoryEventBus::new()),
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
+            sandbox_grantee: None,
         };
         Setup {
             state,
+            repo,
             creds,
             chain,
             sent,
@@ -463,4 +452,5 @@ mod tests {
         quiet.state.cfg.releases_file = String::new();
         assert_eq!(remind_releases(&quiet.state).await.unwrap(), 0);
     }
+
 }

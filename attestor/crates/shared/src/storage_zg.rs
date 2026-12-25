@@ -26,7 +26,7 @@ use ethers::middleware::SignerMiddleware;
 use ethers::providers::Middleware;
 use ethers::providers::{Http, Provider};
 use ethers::signers::{LocalWallet, Signer};
-use ethers::types::{BlockId, BlockNumber};
+use ethers::types::{BlockId, BlockNumber, H256};
 use zg_storage_client::cmd::upload::{FinalityRequirement, UploadOption};
 use zg_storage_client::core::in_mem::DataInMemory;
 use zg_storage_client::indexer::client::IndexerClient;
@@ -36,6 +36,7 @@ type Web3Client = Arc<SignerMiddleware<Provider<Http>, LocalWallet>>;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(120);
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const LOCKED_UPLOAD_TIMEOUT: Duration = Duration::from_secs(750);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn chain_provider(chain_rpc: &str, rpc_timeout: Duration) -> Result<Provider<Http>> {
     let url = reqwest_legacy::Url::parse(chain_rpc)
@@ -217,11 +218,87 @@ impl StorageClient for ZgStorage {
         );
         Ok(())
     }
+
+    async fn holds(&self, root: B256) -> Result<bool> {
+        is_held(&self.indexer, root).await
+    }
+}
+
+async fn is_held(indexer: &IndexerClient, root: B256) -> Result<bool> {
+    let lookup = indexer.get_file_locations(H256::from_slice(root.as_slice()));
+    match tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
+        .await
+        .context("the storage index did not answer")?
+    {
+        Ok(nodes) => Ok(nodes.is_some_and(|n| !n.is_empty())),
+        Err(e) if e.message.to_lowercase().contains("file not found") => Ok(false),
+        Err(e) => Err(anyhow::anyhow!("the storage index could not be read: {e}")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn index_answering(status: &'static str, body: &'static str) -> IndexerClient {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).await.unwrap();
+                let text = String::from_utf8_lossy(&request[..read]).to_string();
+                if !text.contains("indexer_getFileLocations") {
+                    let more = stream.read(&mut request).await.unwrap();
+                    assert!(String::from_utf8_lossy(&request[..more]).contains("getFileLocations"));
+                }
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        IndexerClient::new(&url).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_the_index_itself_can_say_that_a_file_is_missing() {
+        let root = B256::repeat_byte(0x5e);
+        let stored = r#"{"jsonrpc":"2.0","id":0,"result":[{"url":"http://n:5678","config":{"shardId":0,"numShard":1},"latency":1,"since":0}]}"#;
+        assert!(is_held(&index_answering("200 OK", stored).await, root).await.unwrap());
+        for missing in [
+            r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"file not found"}}"#,
+            r#"{"jsonrpc":"2.0","id":0,"result":[]}"#,
+            r#"{"jsonrpc":"2.0","id":0,"result":null}"#,
+        ] {
+            let index = index_answering("200 OK", missing).await;
+            assert!(!is_held(&index, root).await.unwrap(), "{missing}");
+        }
+        for (status, unclear) in [
+            ("200 OK", r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"no trusted node"}}"#),
+            ("404 Not Found", "<h1>404 Not Found</h1>"),
+            ("502 Bad Gateway", "bad gateway"),
+        ] {
+            let index = index_answering(status, unclear).await;
+            is_held(&index, root).await.expect_err(unclear);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "asks the public testnet index"]
+    async fn live_roundtrip_of_a_lookup() {
+        let index = IndexerClient::new("https://indexer-storage-testnet-turbo.0g.ai")
+            .await
+            .unwrap();
+        let stored: B256 = "0x9a115494bb6dbcb108186e2a0475d68172de7d934394c0179cb56358451e8ac2"
+            .parse()
+            .unwrap();
+        assert!(is_held(&index, stored).await.unwrap());
+        assert!(!is_held(&index, B256::repeat_byte(0x5e)).await.unwrap());
+    }
 
     async fn stalled_rpc() -> (
         String,

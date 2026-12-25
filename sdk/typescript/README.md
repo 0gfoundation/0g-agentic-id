@@ -63,6 +63,116 @@ const owner = '0xAaAa...';    // the address that owns the agent
 const buyer = '0xBbBb...';    // the address leaving feedback (attribution is msg.sender)
 ```
 
+## Delegation records: a browser login, a platform record
+
+The browser entry (`@0gfoundation/0g-agentdna/browser`) logs the console in
+once with the wallet and then acts through a `session` delegation record
+([docs/delegations.md](../docs/delegations.md)). The attestor takes the
+record right after the wallet signs it:
+
+```ts
+import { AgentDNA, createSessionLogin, localStorageLoginStore, signOutThisDevice } from '@0gfoundation/0g-agentdna/browser';
+
+const store = localStorageLoginStore();
+let login = await store.load();
+if (!login) {
+  login = await createSessionLogin({ provider: window.ethereum, domain, attestorUrl });  // one wallet prompt, one registration
+  await store.save(login);
+}
+const ag = await AgentDNA.fromAttestor(attestorUrl, {
+  delegation: { record: login.record, signature: login.signature, holderKey: login.holderKey },
+});
+
+await ag.agent.getSettings(sealId);      // signed by the holder, record riding the request
+await ag.agent.start(sealId, sandboxId); // lifecycle envelope, holder-signed too
+await ag.delegations.list();             // the attestor's logins and operator records
+
+await signOutThisDevice(store, (l) => ag.delegations.revoke(l));  // holder-signed, no wallet
+```
+
+The holder key is generated and kept in the browser. Money and ownership
+(transfer, deploy/clone, operator grants) and every credential set still ask
+the wallet: under the login alone `ag.credentials` lists entries, answers
+pending requests and runs the web-login routes, while `put`, `remove`,
+`setAllowReveal`, `setModelKey`, `sealModelKey`, `removeModelKey` and
+`setNotifyAddress` throw `OwnerWalletRequiredError`. Hand the writes the owner's
+wallet and it signs the new set, once; the login signs everything around it:
+
+```ts
+await ag.credentials.put(sealId, entries, { baseVersion, wallet: { walletClient, account } });
+await ag.credentials.setModelKey(sealId, '0g-compute', key, { wallet: { walletClient, account } });
+```
+
+A write also hands the new set to the running agent and tells in `applied`,
+`pushWarning` and `skipped` whether the agent took it: until it does, it goes on
+with the old one. With `push: false` a write only stores;
+`ag.credentials.apply(sealId)` hands the stored set over, as often as needed and
+without a signature. A runtime older than 0.7.0 knows no logins and takes a set
+from the owner only: `ag.credentials.apply(sealId, { wallet })`.
+
+Sign out everywhere is
+`ag.delegations.revokeSessions()`, which the wallet signs. The bundle is
+proven free of Node built-ins by an esbuild test in `npm test`.
+
+The login key sits in the console origin's storage (localStorage), so any
+script running on that origin can use it until it expires or is revoked —
+the 7-day cap and sign-out bound that damage, and your console must serve a
+strict `Content-Security-Policy`, since nothing else walls the key off from
+scripts on the same origin.
+
+### Issuing a platform record
+
+An owner issues an `operator` record for a platform from the wallet; it is
+signed once and registered at once:
+
+```ts
+import { createOperatorRecord } from '@0gfoundation/0g-agentdna';
+
+const { record, signature } = await createOperatorRecord({
+  attestorUrl, provider: window.ethereum, domain,
+  holder: platformAddress,
+  agents: [sealId],
+  permissions: ['start', 'stop', 'logs'],   // from operator_allowed; never credentials
+});
+```
+
+The owner hands `{ record, signature }` to the platform, which keeps a key
+for `holder` and works with `new AgentDNA({ ..., delegation: { record,
+signature, holderKey } })`: its "my agents" are the record's `agents`, and a
+call the record does not cover is refused before any request
+(`MissingPermissionError`, `AgentOutOfScopeError`). The CLI issues the same
+record with `0g-agentdna operator issue`.
+
+### Start and stop from a record
+
+A record's start and stop go through the attestor and are billed to the
+owner. Start needs the owner's one-time sandbox grant: the owner's wallet
+signs once, at the attestor, that the attestor may start and stop their
+sandboxes. The console calls `createSessionLogin` and then
+`ensureSandboxGrant`:
+
+```ts
+import { ensureSandboxGrant } from '@0gfoundation/0g-agentdna/browser';
+
+const { grantee, prompted } = await ensureSandboxGrant({
+  attestorUrl, provider: window.ethereum,
+});
+```
+
+The wallet prompt appears only the first time ever for that owner — on a new
+device or a new login `ensureSandboxGrant` sees the stored grant and prompts
+nothing (`prompted: false`, the wallet untouched). After that,
+`ag.agent.start(sealId, sandboxId)` on the session never asks the wallet: the
+attestor starts with its own identity under the grant, and `ag.agent.stop`
+needs no grant.
+
+`agent.start` throws `SandboxGrantMissingError` (`code:
+'sandbox_grant_missing'`) when the owner has no grant or revoked it — call
+`ensureSandboxGrant` again to re-prompt once. `ag.sandboxGrant.revoke()`
+(taken from the owner's wallet, not a session) takes the grant back;
+`ag.sandboxGrant.status(owner?)` reads it, and `ag.sandboxGrant.allow()`
+creates it outside the browser helper.
+
 ## `ag.agent` — lifecycle + reads
 
 > `iData` is the encrypted content minted for an agent (persona, skills, memory). `deploy` assembles it from `name`/`description`/`inference` via `defaultIData()` (the persona seed alone); pass your own `iData` for full control ([details in the guide](./GUIDE.md#the-runtime-image-framework-and-idata-shapes)).

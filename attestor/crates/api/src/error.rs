@@ -89,6 +89,23 @@ impl ApiError {
         }
     }
 
+    pub fn with_code(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: msg.into(),
+            details: None,
+        }
+    }
+
+    pub fn malformed_record(msg: impl Into<String>) -> Self {
+        Self::with_code(StatusCode::BAD_REQUEST, "malformed_record", msg)
+    }
+
+    pub fn too_many(code: &'static str, msg: impl Into<String>) -> Self {
+        Self::with_code(StatusCode::TOO_MANY_REQUESTS, code, msg)
+    }
+
     pub fn unavailable(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -129,6 +146,22 @@ impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         tracing::error!(error = ?e, "unhandled error");
         ApiError::internal(e.to_string())
+    }
+}
+
+pub(crate) fn signed_canonical_or(
+    e: anyhow::Error,
+    prefix: &str,
+    fallback: fn(String) -> ApiError,
+) -> ApiError {
+    let msg = format!("{prefix}: {e}");
+    let is_record = e
+        .chain()
+        .any(|c| c.is::<attestor_shared::sandbox::SignedObjectParseError>());
+    if is_record {
+        ApiError::malformed_record(msg)
+    } else {
+        fallback(msg)
     }
 }
 

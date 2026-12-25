@@ -44,6 +44,12 @@ async fn main() -> anyhow::Result<()> {
     // goes over local gRPC to tapp-server's GetSecretResource.
     let kms = build_kms_client(&cfg).await?;
     attestor_shared::kms::verify_material_honored(kms.as_ref()).await?;
+    attestor_shared::kms::verify_pq_switches(
+        kms.as_ref(),
+        cfg.pq_keys_enabled,
+        cfg.pq_data_keys_enabled,
+    )
+    .await?;
 
     let crypto = Arc::new(RealCrypto::new(
         kms.clone(),
@@ -73,12 +79,18 @@ async fn main() -> anyhow::Result<()> {
     let jobs = PostgresJobQueue::new(pool.clone());
     let events = PostgresEventBus::connect(pool.clone()).await?;
 
+    let admin_signer = (!cfg.mock_sandbox)
+        .then(|| AdminSigner::from_priv(app_priv).ok())
+        .flatten();
+    let sandbox_grantee = admin_signer
+        .as_ref()
+        .map(|s| format!("{:#x}", s.address()));
+
     // Authenticated discovery is shared with the worker; lifecycle mutations
     // and cleanup belong to the worker. Provision rejection stays read-only.
     let sandbox: Arc<dyn SandboxClient> = if cfg.mock_sandbox {
         Arc::new(MockSandbox)
     } else {
-        let admin_signer = AdminSigner::from_priv(app_priv).ok();
         let client = HttpSandbox::new(
             cfg.sandbox_endpoint.clone(),
             cfg.attestor_public_url.clone(),
@@ -132,6 +144,10 @@ async fn main() -> anyhow::Result<()> {
         credentials: attestor_shared::credentials_repo::PostgresCredentialRepo::new(pool.clone()),
         notify: attestor_shared::notify::OwnerNotify::from_env(),
         idempotency,
+        delegations: attestor_shared::auth::delegation_store::PostgresDelegationRepo::new(
+            pool.clone(),
+        ),
+        sandbox_grantee,
         jobs,
         events,
     };

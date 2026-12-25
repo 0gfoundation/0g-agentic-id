@@ -12,25 +12,31 @@ use alloy::primitives::keccak256;
 use async_trait::async_trait;
 use k256::ecdsa::SigningKey;
 
-fn canonical_commitment(scheme: &str, commitment: &[u8]) -> bool {
+/// Commitment schemes of version-1 and version-2 KMS keys.
+pub(crate) const COMMITMENT_V1: &str = "poseidon-bn254-4-v1";
+pub(crate) const COMMITMENT_V2: &str = "poseidon-bn254-4-v2";
+
+fn canonical_commitment(commitment: &[u8]) -> bool {
     // Canonical 32-byte big-endian BN254 Fr, without modulo reduction.
     const MODULUS: [u8; 32] = [
         0x30, 0x64, 0x4e, 0x72, 0xe1, 0x31, 0xa0, 0x29, 0xb8, 0x50, 0x45, 0xb6, 0x81, 0x81, 0x58,
         0x5d, 0x28, 0x33, 0xe8, 0x48, 0x79, 0xb9, 0x70, 0x91, 0x43, 0xe1, 0xf5, 0x93, 0xf0, 0x00,
         0x00, 0x01,
     ];
-    scheme == "poseidon-bn254-4-v1" && commitment.len() == 32 && commitment < MODULUS.as_slice()
+    commitment.len() == 32 && commitment < MODULUS.as_slice()
 }
 
 /// Validate the local tapp's evidence declaration without interpreting a secret
 /// as any particular curve scalar. Both generic KMS and signer RPCs use this.
+/// The scheme names the key's version, so it must be the one asked for.
 pub(crate) fn validate_measured_commitment(
+    expected_scheme: &str,
     scheme: &str,
     commitment: &[u8],
     measured_in_evidence: bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        measured_in_evidence && canonical_commitment(scheme, commitment),
+        measured_in_evidence && scheme == expected_scheme && canonical_commitment(commitment),
         "tapp did not return a measured canonical KMS commitment"
     );
     Ok(())
@@ -147,11 +153,11 @@ impl TeeKeyProvider for TappTeeKeyProvider {
                         anyhow::bail!("GetAppSigner bad private_key length: {}", resp.secret.len());
                     }
                     anyhow::ensure!(
-                        resp.key_source == "kms"
-                            && resp.derivation == "raw-scalar-v1",
+                        resp.key_source == "kms" && resp.derivation == "raw-scalar-v1",
                         "GetAppSigner did not return a stable KMS identity"
                     );
                     validate_measured_commitment(
+                        COMMITMENT_V1,
                         &resp.commitment_scheme,
                         &resp.commitment,
                         resp.measured_in_evidence,
@@ -194,13 +200,16 @@ mod tests {
 
     #[test]
     fn only_accepts_frozen_scheme_and_canonical_field_encoding() {
-        assert!(canonical_commitment("poseidon-bn254-4-v1", &[0; 32]));
-        assert!(!canonical_commitment("other", &[0; 32]));
-        assert!(!canonical_commitment("poseidon-bn254-4-v1", &[0; 31]));
-        assert!(!canonical_commitment("poseidon-bn254-4-v1", &[255; 32]));
+        assert!(canonical_commitment(&[0; 32]));
+        assert!(!canonical_commitment(&[0; 31]));
+        assert!(!canonical_commitment(&[255; 32]));
+        for scheme in ["other", COMMITMENT_V2] {
+            assert!(validate_measured_commitment(COMMITMENT_V1, scheme, &[0; 32], true).is_err());
+        }
+        assert!(validate_measured_commitment(COMMITMENT_V1, COMMITMENT_V1, &[0; 32], true).is_ok());
         let modulus =
             hex::decode("30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001")
                 .unwrap();
-        assert!(!canonical_commitment("poseidon-bn254-4-v1", &modulus));
+        assert!(!canonical_commitment(&modulus));
     }
 }

@@ -1,8 +1,11 @@
 //! Attestor worker. Consumes jobs from Postgres, drives deploy / sandbox
 //! lifecycle actions.
 
+#[cfg(test)]
+mod failed_deploy_tests;
 mod jobs;
 mod lineage;
+mod provision_deadline;
 mod sweep;
 
 use attestor_shared::{
@@ -85,6 +88,12 @@ async fn main() -> anyhow::Result<()> {
     // KMS for per-seal agentSeal derivation (same source as api).
     let kms = build_kms_client(&cfg).await?;
     attestor_shared::kms::verify_material_honored(kms.as_ref()).await?;
+    attestor_shared::kms::verify_pq_switches(
+        kms.as_ref(),
+        cfg.pq_keys_enabled,
+        cfg.pq_data_keys_enabled,
+    )
+    .await?;
 
     let crypto = Arc::new(RealCrypto::new(
         kms.clone(),
@@ -182,6 +191,9 @@ async fn main() -> anyhow::Result<()> {
         events,
         oss,
         credentials: attestor_shared::credentials_repo::PostgresCredentialRepo::new(pool.clone()),
+        delegations: attestor_shared::auth::delegation_store::PostgresDelegationRepo::new(
+            pool.clone(),
+        ),
         runtime_creates: attestor_shared::runtime_creates::PostgresRuntimeCreateRepo::new(
             pool.clone(),
         ),
@@ -319,35 +331,15 @@ async fn main() -> anyhow::Result<()> {
 
                 // (c) Provision deadline.
                 let now = chrono::Utc::now();
-                let timeouts = match deployments
-                    .flip_provision_timeouts(now, "provision timeout".to_string())
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "provision timeout sweep failed");
-                        continue;
-                    }
-                };
-                for seal_id in timeouts {
-                    tracing::info!(
-                        ?seal_id,
-                        "provision timeout: container_stage flipped Failed"
-                    );
-                    if let Err(e) = events
-                        .publish(attestor_shared::WsEvent::ContainerFailed {
-                            seal_id,
-                            reason: "provision timeout".to_string(),
-                        })
-                        .await
-                    {
-                        tracing::warn!(?seal_id, error = %e, "publish ContainerFailed failed");
-                    }
-                }
+                provision_deadline::reconcile_provision_timeouts(
+                    deployments.as_ref(),
+                    reaper_ctx.runtime_creates.as_ref(),
+                    sandbox.as_ref(),
+                    events.as_ref(),
+                    now,
+                )
+                .await;
 
-                // (d) Heartbeat staleness. The /healthz probe confirms a
-                // started sandbox is really serving, and is the fallback
-                // liveness signal when get_sandbox itself is unavailable.
                 let healthz_ok = |sb: String| {
                     let url = attestor_shared::agent_card::build_healthz_url(
                         &sandbox_proxy_addr,
@@ -365,6 +357,27 @@ async fn main() -> anyhow::Result<()> {
                     now,
                 )
                 .await;
+            }
+        });
+    }
+
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            let (proxy, port) = (ctx.cfg.sandbox_proxy_addr.clone(), ctx.cfg.agent_serve_port);
+            let healthz_ok = |sandbox: String| {
+                let url = attestor_shared::agent_card::build_healthz_url(&proxy, &sandbox, port);
+                async move { attestor_shared::agent_card::agent_is_healthy(&url).await }
+            };
+            jobs::stop_unjudged_sandboxes(&ctx, healthz_ok).await
+        });
+    }
+    {
+        let ctx = ctx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                jobs::reconcile_with_chain(&ctx).await;
             }
         });
     }
@@ -395,6 +408,9 @@ async fn main() -> anyhow::Result<()> {
                             tracing::error!(error = %e, %job_id, "failed to mark complete");
                         }
                         tracing::info!(%job_id, kind, ?seal_id, "job done");
+                    }
+                    Some(Err(e)) if jobs::is_unsettled(&e) => {
+                        tracing::error!(error = ?e, %job_id, kind, ?seal_id, "job failed and its stages are still open; left to the reaper");
                     }
                     Some(Err(e)) if jobs::is_revoked_during_create(&e) => {
                         tracing::warn!(
@@ -468,9 +484,13 @@ mod tests {
 
     #[test]
     fn validator_env_is_lowercase_hex_or_blank() {
-        let vf: alloy::primitives::Address =
-            "0x00000000000000000000000000000000000000B7".parse().unwrap();
-        assert_eq!(validator_env(Some(vf)), "0x00000000000000000000000000000000000000b7");
+        let vf: alloy::primitives::Address = "0x00000000000000000000000000000000000000B7"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            validator_env(Some(vf)),
+            "0x00000000000000000000000000000000000000b7"
+        );
         // Blank, not omitted: the key must still override the payload env.
         assert_eq!(validator_env(None), "");
     }
@@ -479,7 +499,9 @@ mod tests {
         Config {
             chain_rpc: "http://rpc.local:8545".into(),
             chain_id: 16602,
-            agentic_id_addr: "0x00000000000000000000000000000000000000A9".parse().unwrap(),
+            agentic_id_addr: "0x00000000000000000000000000000000000000A9"
+                .parse()
+                .unwrap(),
             canonical_addr: Address::ZERO,
             tapp_registry_addr: Address::ZERO,
             storage_indexer: "http://indexer.local".into(),
@@ -509,13 +531,19 @@ mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             secret_env_enabled: false,
+            pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
             cli_latest: String::new(),
             cli_notes: String::new(),
             releases_file: String::new(),
             sandbox_snapshot: "0g-test-sealed".into(),
             sandbox_public_ports: vec![],
-            frameworks: vec![attestor_shared::Framework { name: "0g-harness".into(), image: None }],
+            frameworks: vec![attestor_shared::Framework {
+                name: "0g-harness".into(),
+                image: None,
+            }],
             tapp_socket: None,
             chain_priority_fee_gwei: 2,
             chain_max_fee_gwei: 10,
@@ -532,7 +560,11 @@ mod tests {
     fn env_map(cfg: &Config) -> BTreeMap<String, String> {
         let env = container_extra_env(cfg);
         let map: BTreeMap<_, _> = env.iter().cloned().collect();
-        assert_eq!(map.len(), env.len(), "duplicate key in container env: {env:?}");
+        assert_eq!(
+            map.len(),
+            env.len(),
+            "duplicate key in container env: {env:?}"
+        );
         map
     }
 
@@ -544,18 +576,33 @@ mod tests {
         let keys: Vec<&str> = env.keys().map(String::as_str).collect();
         assert_eq!(
             keys,
-            ["AGENTIC_ID_ADDR", "CHAIN_RPC_URL", "INDEXER_URL", "VERIFIED_FEEDBACK_ADDR"]
+            [
+                "AGENTIC_ID_ADDR",
+                "CHAIN_RPC_URL",
+                "INDEXER_URL",
+                "VERIFIED_FEEDBACK_ADDR"
+            ]
         );
         assert_eq!(env["VERIFIED_FEEDBACK_ADDR"], "");
-        assert_eq!(env["AGENTIC_ID_ADDR"], "0x00000000000000000000000000000000000000a9");
+        assert_eq!(
+            env["AGENTIC_ID_ADDR"],
+            "0x00000000000000000000000000000000000000a9"
+        );
         assert_eq!(env["CHAIN_RPC_URL"], "http://rpc.local:8545");
         assert_eq!(env["INDEXER_URL"], "http://indexer.local");
 
         // Registry configured: lowercase 0x-hex.
         let mut cfg = test_config();
-        cfg.verified_feedback_addr = Some("0x00000000000000000000000000000000000000B7".parse().unwrap());
+        cfg.verified_feedback_addr = Some(
+            "0x00000000000000000000000000000000000000B7"
+                .parse()
+                .unwrap(),
+        );
         let env = env_map(&cfg);
-        assert_eq!(env["VERIFIED_FEEDBACK_ADDR"], "0x00000000000000000000000000000000000000b7");
+        assert_eq!(
+            env["VERIFIED_FEEDBACK_ADDR"],
+            "0x00000000000000000000000000000000000000b7"
+        );
         assert_eq!(env.len(), 4);
     }
 }

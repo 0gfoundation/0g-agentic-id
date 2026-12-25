@@ -363,8 +363,9 @@ the harness runs only official versions, they can ship on their own (§8):
    reaches models only through sealed. The platform doc is not handed to the
    harness as a file, so no role holds platform text and nothing needs
    stripping before upload.
-2. Only the owner can use the harness's interfaces: the entry checks the owner
-   token, and the harness never gets it.
+2. Only the owner, and the holder of a delegation record listing `session`,
+   can use the harness's interfaces: the entry checks the owner token, which
+   `/_seal/auth` hands to either, and the harness never gets it.
 3. Which interfaces are reachable from outside: the adapter lists the routes
    and methods, and sealed lets only those through. An interface the harness
    adds on its own is not reachable.
@@ -741,10 +742,7 @@ proofs that look the same.
   the old one. Once the old images are gone, those places are deleted whole;
   the contracts keep their v1 entry points. In sealed the v1 proof and the v1
   boot claim sit in `legacy_v1.go` (the proxy and provision packages), and
-  every other branch kept for them is marked `LEGACY(v1)`. Outside sealed,
-  the branches for a chain whose AgenticID names no trust registry are marked
-  `LEGACY(pre-1.4.0)`; sealed has none, since its loader image runs only on a
-  chain with a trust registry. The `layered` mark sealed writes for the
+  every other branch kept for them is marked `LEGACY(v1)`. The `layered` mark sealed writes for the
   earlier loader images is marked `LEGACY(builtin-sealed)` (§3.2).
 - Release order: the contracts first (the trust registry, plus AgenticID and
   the registry upgraded in one batch), then the SDK, the console and
@@ -897,6 +895,50 @@ that is, v1's message followed by the sealed hash. The shared fixture is
 `sealed/internal/inference/testdata/boot-v2.json`. A sealed hash not on the
 list gets 403: sealed gets no key, and switches to the newest listed version
 (§3.1).
+
+**Hybrid answer** (post-quantum): the discovery answer also has `hybrid_kem`;
+absent means `false`. When it is `true`, a layered claim adds
+`kem_public_key`, a one-time ML-KEM-768 public key made for this boot (`0x`
+and 1184 bytes in hex), and the signature covers
+
+```
+ProvisionBoot.v3:<v2's fields>:<sha256(kem_public_key) hex>
+```
+
+(fixture: `boot-v3.json`, next to v2's). Every ciphertext of the answer is
+then sealed to the container key and this key together
+(`sealed/internal/hybridkem`), each under its own context; sealed refuses an
+ECIES one. An attestor with `ATTESTOR_PQ_KEYS_ENABLED` adds
+`encrypted_pq_root`, 32 bytes from a version-2 KMS key, from which sealed
+derives the agent's own ML-KEM key. With it sealed opens an on-chain
+`sealedKey` in the hybrid form as well as the ECIES one.
+
+**Hybrid data keys** (`ATTESTOR_PQ_DATA_KEYS_ENABLED`, needs the switch above):
+a mint seals its data keys to agentSeal and the agent's ML-KEM key together,
+and the answer adds `hybrid_data_keys: true`, on which sealed does the same
+for every new data key. An agent that still has ECIES ones moves off them
+(`LEGACY(ecies-data-key)`, `internal/uploader/rekey.go`): one minute after a
+confirmed start, sealed gives every such entry a new data key, encrypts and
+uploads its content again, and commits all of it in one update. Sealing the
+old key in the new form would not help, since the chain already shows it under
+ECIES; for the same reason a clone or a merge re-seals each key in the form it
+has, and the clone moves at its own first start. A wallet that cannot pay for
+the whole move, or a step that fails, leaves the agent on its keys and
+running; sealed tries four times in a boot, over about seven hours, then at
+the next one. What was
+published under the old keys stays readable to whoever opens them. After the
+source of a clone moves, the version the clone last merged is still under the
+old keys: the clone names the block of that merge in `POST /merge/keys`, and
+the attestor reads the keys the source had there, for a block at which the
+clone existed and could merge. When the node has no state for that block, that
+one merge has no base, and the agent decides the units that differ. A source
+that moved also needs its clones on a sealed that opens the hybrid form.
+
+It is one way: a sealed that cannot open the hybrid form no longer starts such
+an agent. Turn it on only once every such version is delisted and no image
+without the loader is offered. A hybrid key is about 1.2 KB, and an update
+writes every key again: with 6 entries about 1.1M more gas per commit, and
+4.5M more for the move itself.
 
 **Settings document**: the owner's settings document adds `versions`,
 `{"sealed": "0x<sha256>", "harness": "0x<sha256>"}`, the owner's picks; a

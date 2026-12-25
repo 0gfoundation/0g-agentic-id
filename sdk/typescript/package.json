@@ -1,6 +1,6 @@
 {
   "name": "@0gfoundation/0g-agentdna",
-  "version": "0.6.2",
+  "version": "0.7.0",
   "description": "0G AgentDNA TypeScript SDK and CLI for on-chain AI agent identities",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -16,7 +16,11 @@
       "types": "./dist/seal.d.ts",
       "default": "./dist/seal.js"
     },
-    "./cli": "./dist/cli/main.js"
+    "./cli": "./dist/cli/main.js",
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
+    }
   },
   "files": [
     "dist",
@@ -61,8 +65,9 @@
     "viem": "^2.21.0"
   },
   "devDependencies": {
-    "typescript": "^5.6.0",
-    "@types/node": "^22.0.0"
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.6.0"
   },
   "engines": {
     "node": ">=18"

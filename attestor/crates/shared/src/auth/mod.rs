@@ -25,6 +25,8 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 
 pub mod clone;
 pub mod credentials;
+pub mod delegation;
+pub mod delegation_store;
 pub mod deploy;
 pub mod merge;
 pub mod operator;
@@ -65,8 +67,7 @@ pub fn verify_eip191_envelope<T: Canonical>(
         );
     }
 
-    let canon: T = serde_json::from_slice(&bytes)
-        .map_err(|e| anyhow::anyhow!("envelope: JSON parse failed: {e}"))?;
+    let canon: T = crate::sandbox::parse_signed_object(&bytes)?;
     if canon.domain() != T::DOMAIN {
         anyhow::bail!(
             "envelope: domain {} does not match expected {}",

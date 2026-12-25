@@ -18,7 +18,9 @@
 //! container cannot provision, so only a `create` brings the agent back. A
 //! `start` signed for a sandbox other than the deployment's is also 409.
 
-use super::lifecycle_auth::{authorize_runtime_lifecycle, validate_operator_create};
+use super::lifecycle_auth::{
+    authorize_runtime_lifecycle, check_sandbox_grant, validate_operator_create,
+};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use attestor_shared::auth::operator::LifecyclePermission;
@@ -34,6 +36,7 @@ use serde_json::json;
 
 pub async fn handle(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<LifecycleRequest>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     tracing::info!(seal_id = ?req.seal_id, owner = %req.owner, "start request");
@@ -50,8 +53,9 @@ pub async fn handle(
     let msg_bytes = base64::engine::general_purpose::STANDARD
         .decode(req.sandbox_envelope.signed_message_b64.as_bytes())
         .map_err(|e| ApiError::bad_request(format!("envelope base64: {e}")))?;
-    let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
-        .map_err(|e| ApiError::bad_request(format!("envelope JSON: {e}")))?;
+    let canonical: CanonicalSignedMessage =
+        attestor_shared::sandbox::parse_signed_object(&msg_bytes)
+            .map_err(|e| ApiError::malformed_record(format!("envelope JSON: {e}")))?;
     let action = canonical.action.as_str();
     if action != "start" && action != "create" {
         return Err(ApiError::bad_request(format!(
@@ -81,7 +85,13 @@ pub async fn handle(
         attestor_shared::auth::operator::create_permission(&d)
     };
     let principal =
-        authorize_runtime_lifecycle(&state, &d, &req.sandbox_envelope, permission).await?;
+        authorize_runtime_lifecycle(&state, &d, &req.sandbox_envelope, permission, &headers)
+            .await?;
+    let delegated = principal.actor != principal.owner
+        && super::lifecycle_auth::presented_delegation(&headers)?.is_some();
+    if action == "start" && delegated {
+        check_sandbox_grant(&state, &principal, "start").await?;
+    }
     if action == "create" {
         validate_operator_create(
             &state,
@@ -132,10 +142,17 @@ pub async fn handle(
             attestor_shared::auth::status::NOT_RESUMABLE,
         ));
     }
+    let delegation = if delegated {
+        super::lifecycle_auth::presented_delegation(&headers)?
+            .map(|p| (p.record.owner, p.record.id))
+    } else {
+        None
+    };
     let payload = if action == "start" {
         JobPayload::SandboxStart {
             seal_id: req.seal_id,
             sandbox_envelope: req.sandbox_envelope,
+            delegation,
         }
     } else {
         JobPayload::SandboxRecreate {
@@ -161,6 +178,7 @@ mod tests {
         derive_phase, Config, Deployment, DeploymentRepo, JobPayload, SandboxEnvelope, SealId,
         StageStatus,
     };
+    use axum::http::HeaderMap;
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
     use chrono::Utc;
     use std::sync::Arc;
@@ -199,7 +217,10 @@ mod tests {
             standard_clone_authorizer_addr: None,
             tee_data_verifier_addr: None,
             console_enabled: true,
+            console_origins: vec![],
             secret_env_enabled: false,
+            pq_keys_enabled: false,
+            pq_data_keys_enabled: false,
 
             cli_latest: String::new(),
             cli_notes: String::new(),
@@ -223,12 +244,12 @@ mod tests {
         }
     }
 
-    const OWNER_PRIV: [u8; 32] = [0x11; 32];
+    pub(crate) const OWNER_PRIV: [u8; 32] = [0x11; 32];
     const ATTACKER_PRIV: [u8; 32] = [0x99; 32];
 
     /// A lifecycle request whose envelope is validly signed by `priv_bytes`.
     /// A `start` names the deployment's sandbox; a `create` names none.
-    fn signed_req(
+    pub(crate) fn signed_req(
         seal_id: SealId,
         priv_bytes: &[u8; 32],
         action: &str,
@@ -252,15 +273,16 @@ mod tests {
         }
     }
 
-    struct Setup {
-        state: AppState,
-        deployments: Arc<InMemoryDeploymentRepo>,
-        jobs: Arc<InMemoryJobQueue>,
-        owner: Address,
-        seal_id: SealId,
+    pub(crate) struct Setup {
+        pub(crate) state: AppState,
+        pub(crate) deployments: Arc<InMemoryDeploymentRepo>,
+        pub(crate) jobs: Arc<InMemoryJobQueue>,
+        pub(crate) owner: Address,
+        pub(crate) seal_id: SealId,
+        pub(crate) chain: Arc<MockChain>,
     }
 
-    fn make_setup() -> Setup {
+    pub(crate) fn make_setup() -> Setup {
         let crypto = Arc::new(RealCrypto::new_for_test([0u8; 32]));
         let chain = Arc::new(MockChain::new());
         let deployments = Arc::new(InMemoryDeploymentRepo::new());
@@ -295,7 +317,9 @@ mod tests {
             provisioned_at: None,
             container_record: None,
             provision_deadline: None,
-            last_provision_error: None,
+            provision_timeout_reason: None,
+            start_seen_at: None,
+            last_provision_error: None, last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -314,7 +338,7 @@ mod tests {
             ),
             cfg: test_config(),
             crypto,
-            chain,
+            chain: chain.clone(),
             sandbox: Arc::new(attestor_shared::mocks::MockSandbox),
             deployments: deployments.clone(),
             credentials: attestor_shared::credentials_repo::in_memory(),
@@ -322,6 +346,8 @@ mod tests {
             idempotency,
             jobs: jobs.clone(),
             events,
+            delegations: attestor_shared::auth::delegation_store::in_memory(),
+            sandbox_grantee: None,
         };
         Setup {
             state,
@@ -329,6 +355,7 @@ mod tests {
             jobs,
             owner,
             seal_id,
+            chain: chain.clone(),
         }
     }
 
@@ -369,9 +396,13 @@ mod tests {
         let s = make_setup();
         seed_boot_authorization(&s, Some(Utc::now().timestamp()));
         let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("handler should accept");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("handler should accept");
         assert_eq!(status, StatusCode::ACCEPTED);
         let submitted = s.jobs.submitted.lock().unwrap();
         assert_eq!(submitted.len(), 1, "exactly one job enqueued");
@@ -381,7 +412,7 @@ mod tests {
         }
     }
 
-    fn seed_boot_authorization(s: &Setup, ticket_issued_at: Option<i64>) {
+    pub(crate) fn seed_boot_authorization(s: &Setup, ticket_issued_at: Option<i64>) {
         s.deployments.boot_authorizations.lock().unwrap().insert(
             s.seal_id,
             attestor_shared::auth::status::BootAuthorization {
@@ -404,19 +435,51 @@ mod tests {
         let s = make_setup();
         seed_boot_authorization(&s, None);
         let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect_err("a pre-v3 sandbox cannot provision");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect_err("a pre-v3 sandbox cannot provision");
         assert_eq!(err.status, StatusCode::CONFLICT);
         assert!(err.message.contains("reset the agent"), "{}", err.message);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
 
         // A new container is the way back: create is still accepted.
         let req = signed_req(s.seal_id, &OWNER_PRIV, "create");
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("create replaces the old sandbox");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("create replaces the old sandbox");
         assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn an_array_envelope_is_refused_as_malformed_record() {
+        let s = make_setup();
+        let raw = r#"["start",null,null,2000000000,"n1",null,null,"sb-old"]"#;
+        let env = attestor_shared::mocks::signed_envelope_raw_bytes(&OWNER_PRIV, raw.as_bytes());
+        let req = attestor_shared::LifecycleRequest {
+            seal_id: s.seal_id,
+            owner: env.wallet_address,
+            sandbox_envelope: env,
+            framework: None,
+        };
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a signed canonical is a JSON object, never an array");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.code, "malformed_record", "{}", err.message);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -434,9 +497,13 @@ mod tests {
             sandbox_envelope: env,
             framework: None,
         };
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect_err("refused before any job");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect_err("refused before any job");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("SSL_CERT_FILE"), "{}", err.message);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
@@ -447,9 +514,13 @@ mod tests {
         // Created before AgenticID 1.3: no boot ticket was ever issued for it.
         let s = make_setup();
         let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect_err("a sandbox with no boot ticket cannot provision");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect_err("a sandbox with no boot ticket cannot provision");
         assert_eq!(err.status, StatusCode::CONFLICT);
         assert!(err.message.contains("reset the agent"), "{}", err.message);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
@@ -471,13 +542,45 @@ mod tests {
                 .unwrap()
                 .sandbox_id = authorized.map(str::to_owned);
             let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
-            let err = handle(axum::extract::State(s.state.clone()), Json(req))
-                .await
-                .expect_err("the row's sandbox holds a superseded ticket");
+            let err = handle(
+                axum::extract::State(s.state.clone()),
+                HeaderMap::new(),
+                Json(req),
+            )
+            .await
+            .expect_err("the row's sandbox holds a superseded ticket");
             assert_eq!(err.status, StatusCode::CONFLICT, "{authorized:?}");
             assert!(err.message.contains("reset the agent"), "{}", err.message);
             assert!(s.jobs.submitted.lock().unwrap().is_empty());
         }
+    }
+
+
+    #[tokio::test]
+    async fn an_owner_start_reads_the_live_owner_once() {
+        let s = make_setup();
+        s.chain.set_owner_of(s.owner);
+        let now = Utc::now();
+        s.deployments.seed(Deployment {
+            agent_id: Some(alloy::primitives::U256::from(42u64)),
+            ..s.deployments
+                .get(s.seal_id)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        let _ = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(signed_req(s.seal_id, &OWNER_PRIV, "start")),
+        )
+        .await;
+        assert_eq!(
+            s.chain.owner_of_calls(),
+            1,
+            "the owner-signed start reads the live owner exactly once"
+        );
+        let _ = now;
     }
 
     #[tokio::test]
@@ -489,9 +592,13 @@ mod tests {
             let s = make_setup();
             seed_boot_authorization(&s, Some(Utc::now().timestamp()));
             let req = signed_req_for(s.seal_id, &OWNER_PRIV, "start", signed_for);
-            let err = handle(axum::extract::State(s.state.clone()), Json(req))
-                .await
-                .expect_err("the envelope names another sandbox");
+            let err = handle(
+                axum::extract::State(s.state.clone()),
+                HeaderMap::new(),
+                Json(req),
+            )
+            .await
+            .expect_err("the envelope names another sandbox");
             assert_eq!(err.status, StatusCode::CONFLICT, "{signed_for:?}");
             assert!(
                 err.message.contains("not this agent's current sandbox"),
@@ -507,9 +614,13 @@ mod tests {
         let s = make_setup();
         seed_boot_authorization(&s, Some(Utc::now().timestamp()));
         let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("a v3 sandbox resumes");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("a v3 sandbox resumes");
         assert_eq!(status, StatusCode::ACCEPTED);
     }
 
@@ -517,15 +628,46 @@ mod tests {
     async fn action_create_enqueues_sandbox_recreate() {
         let s = make_setup();
         let req = signed_req(s.seal_id, &OWNER_PRIV, "create");
-        let (status, _) = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .expect("handler should accept");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("handler should accept");
         assert_eq!(status, StatusCode::ACCEPTED);
         let submitted = s.jobs.submitted.lock().unwrap();
         match &submitted[0] {
             JobPayload::SandboxRecreate { seal_id, .. } => assert_eq!(*seal_id, s.seal_id),
             other => panic!("expected SandboxRecreate, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_create_for_a_failed_deploy_is_queued_and_the_job_finishes_the_deploy_first() {
+        let s = make_setup();
+        s.deployments
+            .set_mint_stage(
+                s.seal_id,
+                StageStatus::Failed {
+                    at: Utc::now(),
+                    reason: "it failed".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(signed_req(s.seal_id, &OWNER_PRIV, "create")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert!(matches!(
+            s.jobs.submitted.lock().unwrap().as_slice(),
+            [JobPayload::SandboxRecreate { .. }]
+        ));
     }
 
     #[tokio::test]
@@ -536,10 +678,14 @@ mod tests {
         // worse, fall through to a default branch.
         let s = make_setup();
         let req = lifecycle_req(s.seal_id, s.owner, "stop");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(
             s.jobs.submitted.lock().unwrap().is_empty(),
@@ -551,10 +697,14 @@ mod tests {
     async fn action_garbage_is_rejected_with_400() {
         let s = make_setup();
         let req = lifecycle_req(s.seal_id, s.owner, "supercreate");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("supercreate"), "msg: {}", err.message);
     }
@@ -564,10 +714,14 @@ mod tests {
         let s = make_setup();
         let mut req = lifecycle_req(s.seal_id, s.owner, "start");
         req.sandbox_envelope.signed_message_b64 = "!!!not!!!base64!!!".into();
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("base64"), "msg: {}", err.message);
     }
@@ -579,10 +733,14 @@ mod tests {
         // base64 of valid bytes that aren't a JSON object the canonical
         // schema can parse.
         req.sandbox_envelope.signed_message_b64 = B64.encode(b"this is not json");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(err.message.contains("JSON"), "msg: {}", err.message);
     }
@@ -591,10 +749,14 @@ mod tests {
     async fn unknown_seal_id_is_404() {
         let s = make_setup();
         let req = lifecycle_req(B256::repeat_byte(0xff), s.owner, "start");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::NOT_FOUND);
     }
 
@@ -606,14 +768,799 @@ mod tests {
         // envelope, but is not the deployment owner — the gate rejects it.
         let s = make_setup();
         let req = signed_req(s.seal_id, &ATTACKER_PRIV, "create");
-        let err = handle(axum::extract::State(s.state.clone()), Json(req))
-            .await
-            .err()
-            .expect("must reject");
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("must reject");
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert!(s.jobs.submitted.lock().unwrap().is_empty());
         // sanity: deployment row untouched
         let d = s.deployments.get(s.seal_id).await.unwrap().expect("seeded");
         assert_eq!(d.sandbox_id.as_deref(), Some("sb-old"));
+    }
+}
+
+#[cfg(test)]
+mod start_grant_tests {
+    use super::tests::*;
+    use super::*;
+    use alloy::signers::local::PrivateKeySigner;
+    use alloy::signers::SignerSync;
+    use attestor_shared::auth::delegation::{DelegationWire, SESSION_PRESET};
+    use attestor_shared::mocks::ConfigurableSandbox;
+    use attestor_shared::sandbox::{AdminSigner, SandboxGrant};
+    use axum::http::HeaderMap;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    use chrono::Utc;
+    use std::sync::Arc;
+
+    const HOLDER_PRIV: [u8; 32] = [0x55; 32];
+
+    fn key(priv_bytes: &[u8; 32]) -> PrivateKeySigner {
+        PrivateKeySigner::from_bytes(&alloy::primitives::B256::from(*priv_bytes)).unwrap()
+    }
+
+    fn record(owner: alloy::primitives::Address, holder: alloy::primitives::Address) -> DelegationWire {
+        let now = Utc::now().timestamp();
+        DelegationWire {
+            owner,
+            holder,
+            kind: "session".into(),
+            agents: vec![],
+            permissions: SESSION_PRESET.iter().map(|p| p.to_string()).collect(),
+            expires_at: now + 86_400,
+            issued_at: now,
+            id: alloy::primitives::B256::repeat_byte(0xd1),
+        }
+    }
+
+    fn delegation_headers(record: &DelegationWire, owner: &PrivateKeySigner) -> HeaderMap {
+        let digest = record.signing_hash(1, alloy::primitives::Address::ZERO).unwrap();
+        let sig: Vec<u8> = owner.sign_hash_sync(&digest).unwrap().into();
+        let raw = serde_json::to_vec(record).unwrap();
+        let mut h = HeaderMap::new();
+        h.insert("X-Delegation-Record", B64.encode(&raw).parse().unwrap());
+        h.insert(
+            "X-Delegation-Signature",
+            format!("0x{}", hex::encode(sig)).parse().unwrap(),
+        );
+        h
+    }
+
+    fn admin_hex() -> String {
+        format!("{:#x}", AdminSigner::from_priv([0x77; 32]).unwrap().address())
+    }
+
+    fn swap_sandbox(
+        mut s: Setup,
+        sandbox: Arc<ConfigurableSandbox>,
+        grantee: Option<String>,
+    ) -> Setup {
+        let state = {
+            let mut state = s.state.clone();
+            state.sandbox = sandbox;
+            state.sandbox_grantee = grantee;
+            state
+        };
+        s.state = state;
+        s
+    }
+
+    fn grant_for(owner: alloy::primitives::Address, grantee: alloy::primitives::Address) -> SandboxGrant {
+        SandboxGrant {
+            owner: format!("{owner:#x}"),
+            grantee: format!("{grantee:#x}"),
+            actions: vec!["start".into(), "stop".into()],
+            valid_until: 0,
+            created_at: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_previous_owner_s_expired_record_is_named_owner_not_live_owner() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let s = swap_sandbox(base, Arc::new(ConfigurableSandbox::new()), None);
+        let previous = key(&[0x31; 32]);
+        let holder = key(&HOLDER_PRIV);
+        let expired = DelegationWire {
+            expires_at: Utc::now().timestamp() - 10,
+            ..record(previous.address(), holder.address())
+        };
+        let headers = delegation_headers(&expired, &previous);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "order-nonce",
+        );
+        req.owner = previous.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a previous owner's expired record is refused");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert!(
+            err.message.contains("owner_not_live_owner"),
+            "the first failing rule in the documented order names the refusal: {}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owner_start_with_stray_record_headers_answers_as_v0_6_2() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let double = Arc::new(ConfigurableSandbox::new());
+        let s = swap_sandbox(base, double.clone(), Some(admin_hex()));
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .expect("the owner's own envelope ignores the record headers");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let calls = double.calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|c| c.method != "grant_lookup"),
+            "an owner start checks no grant even with record headers present"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_record_start_without_the_grant_is_409_and_queues_nothing() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let s = swap_sandbox(base, Arc::new(ConfigurableSandbox::new()), Some(admin_hex()));
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "grant-test-nonce",
+        );
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("no grant, no start");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+        assert_eq!(err.code, "sandbox_grant_missing", "{}", err.message);
+        assert!(
+            err.message.starts_with("sandbox_grant_missing: "),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains(&admin_hex()), "{}", err.message);
+        assert!(err.message.contains("start"), "{}", err.message);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    fn timed_record_req(
+        seal_id: attestor_shared::SealId,
+        action: &str,
+        expires_at: i64,
+        nonce: &str,
+    ) -> attestor_shared::LifecycleRequest {
+        let env = attestor_shared::mocks::signed_envelope_full(
+            &HOLDER_PRIV,
+            action,
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            expires_at,
+            nonce,
+        );
+        attestor_shared::LifecycleRequest {
+            seal_id,
+            owner: env.wallet_address,
+            sandbox_envelope: env,
+            framework: None,
+        }
+    }
+
+    async fn granted_record_setup() -> Setup {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let double = Arc::new(ConfigurableSandbox::new());
+        let grantee = AdminSigner::from_priv([0x77; 32]).unwrap().address();
+        double
+            .grants
+            .lock()
+            .unwrap()
+            .insert((s_owner(&base), grantee), grant_for(s_owner(&base), grantee));
+        swap_sandbox(base, double, Some(admin_hex()))
+    }
+
+    #[tokio::test]
+    async fn an_overlong_record_started_envelope_nonce_refuses_before_any_write() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        for length in [200usize, 4096] {
+            let long_nonce = "n".repeat(length);
+            let mut req = timed_record_req(
+                s.seal_id,
+                "start",
+                Utc::now().timestamp() + 120,
+                &long_nonce,
+            );
+            req.owner = owner.address();
+            let err = handle(
+                axum::extract::State(s.state.clone()),
+                headers.clone(),
+                Json(req),
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("a {length}-character nonce is refused"));
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "{length}");
+            assert!(
+                s.state
+                    .delegations
+                    .remember_envelope_nonce(&long_nonce)
+                    .await
+                    .unwrap(),
+                "{length}: the refused envelope leaves no nonce row"
+            );
+            assert!(
+                s.state
+                    .delegations
+                    .get(rec.owner, rec.id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{length}: the refused record is not stored"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_record_signed_start_with_a_129_character_nonce_is_refused() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let long_nonce = "n".repeat(129);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            &long_nonce,
+        );
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("an envelope nonce longer than 128 characters is refused");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_record_signed_start_outside_the_five_minute_window_is_refused() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 600,
+            "nonce-1",
+        );
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a record-signed envelope is refused beyond five minutes");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_record_signed_start_without_a_nonce_is_refused() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(s.seal_id, "start", Utc::now().timestamp() + 100, "");
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a record-signed envelope carries a nonce like the v1 operator path");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_record_signed_start_envelope_is_refused() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 100,
+            "nonce-replay",
+        );
+        req.owner = owner.address();
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers.clone(),
+            Json(req.clone()),
+        )
+        .await
+        .expect("the first submission is accepted");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let err = handle(axum::extract::State(s.state.clone()), headers, Json(req))
+            .await
+            .err()
+            .expect("the same envelope cannot be replayed");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    }
+
+    async fn fill_row_cap(state: &crate::state::AppState, owner: alloy::primitives::Address, rows: u32) {
+        let now = Utc::now().timestamp();
+        for n in 0..rows {
+            let mut id = [0u8; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            attestor_shared::auth::delegation_store::DelegationRepo::record_seen(
+                state.delegations.as_ref(),
+                &DelegationWire {
+                    owner,
+                    holder: alloy::primitives::Address::repeat_byte(2),
+                    kind: "session".into(),
+                    agents: vec![],
+                    permissions: SESSION_PRESET.iter().map(|p| p.to_string()).collect(),
+                    expires_at: now + 86_400,
+                    issued_at: now,
+                    id: alloy::primitives::B256::from(id),
+                },
+                &[1u8; 65],
+                Utc::now(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn at_the_row_cap_an_unstored_record_start_is_429_and_queues_nothing() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        fill_row_cap(&s.state, owner.address(), 500).await;
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "cap-unstored-nonce",
+        );
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("a record that cannot be stored must not authorize a start");
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(err.code, "too_many_records");
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+        assert!(
+            s.state
+                .delegations
+                .remember_envelope_nonce("cap-unstored-nonce")
+                .await
+                .unwrap(),
+            "a 429 start leaves no nonce row"
+        );
+    }
+
+    #[tokio::test]
+    async fn at_the_row_cap_a_stored_record_start_is_202() {
+        let s = granted_record_setup().await;
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        fill_row_cap(&s.state, owner.address(), 499).await;
+        let rec = record(owner.address(), holder.address());
+        attestor_shared::auth::delegation_store::DelegationRepo::record_seen(
+            s.state.delegations.as_ref(),
+            &rec,
+            &[1u8; 65],
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "cap-stored-nonce",
+        );
+        req.owner = owner.address();
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .expect("a record already stored honors its authority at the cap");
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    fn owner_start_req(s: &Setup, nonce: &str) -> attestor_shared::LifecycleRequest {
+        let env = attestor_shared::mocks::signed_envelope_full(
+            &OWNER_PRIV,
+            "start",
+            "sb-old",
+            serde_json::Value::Object(Default::default()),
+            Utc::now().timestamp() + 120,
+            nonce,
+        );
+        attestor_shared::LifecycleRequest {
+            seal_id: s.seal_id,
+            owner: env.wallet_address,
+            sandbox_envelope: env,
+            framework: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_owner_start_ignores_every_record_header_rule() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let s = swap_sandbox(
+            base,
+            Arc::new(ConfigurableSandbox::new()),
+            Some(admin_hex()),
+        );
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let mut malformed = delegation_headers(&rec, &owner);
+        let mut unsigned = malformed.clone();
+        unsigned.remove("X-Delegation-Signature");
+        malformed.insert(
+            "X-Delegation-Record",
+            "not-base64!!!".parse().unwrap(),
+        );
+        for (headers, nonce) in [
+            (malformed, "grant-test-nonce"),
+            (unsigned, "grant-test-nonce"),
+        ] {
+            let (status, _) = handle(
+                axum::extract::State(s.state.clone()),
+                headers,
+                Json(owner_start_req(&s, nonce)),
+            )
+            .await
+            .expect("the owner's own envelope ignores the record headers");
+            assert_eq!(status, StatusCode::ACCEPTED);
+        }
+        let headers = delegation_headers(&rec, &owner);
+        let long_nonce = "n".repeat(200);
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(owner_start_req(&s, &long_nonce)),
+        )
+        .await
+        .expect("the owner's own envelope ignores the record envelope nonce rule");
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn a_session_record_start_with_the_grant_is_202() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let double = Arc::new(ConfigurableSandbox::new());
+        let grantee = AdminSigner::from_priv([0x77; 32]).unwrap().address();
+        double
+            .grants
+            .lock()
+            .unwrap()
+            .insert((s_owner(&base), grantee), grant_for(s_owner(&base), grantee));
+        let s = swap_sandbox(base, double, Some(admin_hex()));
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "grant-test-nonce",
+        );
+        req.owner = owner.address();
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .expect("the grant covers the start");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let submitted = s.jobs.submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 1);
+        match &submitted[0] {
+            JobPayload::SandboxStart { delegation, .. } => assert_eq!(
+                *delegation,
+                Some((rec.owner, rec.id)),
+                "the queued start job re-checks the record that authorized it by owner and id"
+            ),
+            other => panic!("expected SandboxStart, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_grant_check_outage_is_503() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let double = Arc::new(ConfigurableSandbox::new());
+        double.grant_lookup_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let s = swap_sandbox(base, double, Some(admin_hex()));
+        let owner = key(&OWNER_PRIV);
+        let holder = key(&HOLDER_PRIV);
+        let rec = record(owner.address(), holder.address());
+        let headers = delegation_headers(&rec, &owner);
+        let mut req = timed_record_req(
+            s.seal_id,
+            "start",
+            Utc::now().timestamp() + 120,
+            "grant-test-nonce",
+        );
+        req.owner = owner.address();
+        let err = handle(
+            axum::extract::State(s.state.clone()),
+            headers,
+            Json(req),
+        )
+        .await
+        .err()
+        .expect("the check must fail closed");
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(err.message.contains("sandbox grant check unavailable"), "{}", err.message);
+        assert!(s.jobs.submitted.lock().unwrap().is_empty());
+    }
+
+    struct EpochlessCreds {
+        inner: std::sync::Arc<dyn attestor_shared::credentials_repo::CredentialRepo>,
+    }
+
+    #[async_trait::async_trait]
+    impl attestor_shared::credentials_repo::CredentialRepo for EpochlessCreds {
+        async fn get(
+            &self,
+            seal_id: attestor_shared::SealId,
+        ) -> anyhow::Result<Option<attestor_shared::credentials_repo::StoredCredentials>> {
+            self.inner.get(seal_id).await
+        }
+        async fn put(
+            &self,
+            seal_id: attestor_shared::SealId,
+            owner: alloy::primitives::Address,
+            owner_epoch: i64,
+            base_version: i64,
+            document: serde_json::Value,
+            writebacks: serde_json::Value,
+        ) -> anyhow::Result<Option<i64>> {
+            self.inner
+                .put(seal_id, owner, owner_epoch, base_version, document, writebacks)
+                .await
+        }
+        async fn put_writeback(
+            &self,
+            seal_id: attestor_shared::SealId,
+            name: &str,
+            set_version: i64,
+            writeback: serde_json::Value,
+        ) -> anyhow::Result<bool> {
+            self.inner
+                .put_writeback(seal_id, name, set_version, writeback)
+                .await
+        }
+        async fn pending_counts(
+            &self,
+            seals: &[attestor_shared::SealId],
+        ) -> anyhow::Result<Vec<attestor_shared::credentials_repo::PendingCount>> {
+            self.inner.pending_counts(seals).await
+        }
+        async fn set_pending(
+            &self,
+            seal_id: attestor_shared::SealId,
+            pending: i32,
+        ) -> anyhow::Result<()> {
+            self.inner.set_pending(seal_id, pending).await
+        }
+        async fn claim_notification(
+            &self,
+            seal_id: attestor_shared::SealId,
+            cooldown_secs: i64,
+        ) -> anyhow::Result<Option<i32>> {
+            self.inner.claim_notification(seal_id, cooldown_secs).await
+        }
+        async fn notify_address(
+            &self,
+            owner: alloy::primitives::Address,
+        ) -> anyhow::Result<Option<String>> {
+            self.inner.notify_address(owner).await
+        }
+        async fn set_notify_address(
+            &self,
+            owner: alloy::primitives::Address,
+            email: Option<&str>,
+        ) -> anyhow::Result<()> {
+            self.inner.set_notify_address(owner, email).await
+        }
+        async fn all_sets(
+            &self,
+        ) -> anyhow::Result<Vec<(
+            attestor_shared::SealId,
+            attestor_shared::credentials_repo::StoredCredentials,
+        )>> {
+            self.inner.all_sets().await
+        }
+        async fn claim_reminder(
+            &self,
+            seal_id: attestor_shared::SealId,
+            name: &str,
+            version: i64,
+            expires_at: i64,
+        ) -> anyhow::Result<bool> {
+            self.inner
+                .claim_reminder(seal_id, name, version, expires_at)
+                .await
+        }
+        async fn claim_release_notice(
+            &self,
+            owner: alloy::primitives::Address,
+            version: &str,
+            kind: &str,
+        ) -> anyhow::Result<bool> {
+            self.inner.claim_release_notice(owner, version, kind).await
+        }
+        async fn unclaim_release_notice(
+            &self,
+            owner: alloy::primitives::Address,
+            version: &str,
+            kind: &str,
+        ) -> anyhow::Result<()> {
+            self.inner.unclaim_release_notice(owner, version, kind).await
+        }
+        async fn clear(&self, seal_id: attestor_shared::SealId) -> anyhow::Result<()> {
+            self.inner.clear(seal_id).await
+        }
+        async fn epoch(&self, seal_id: attestor_shared::SealId) -> anyhow::Result<i64> {
+            self.inner.epoch(seal_id).await
+        }
+        async fn set_epoch(
+            &self,
+            seal_id: attestor_shared::SealId,
+            epoch: i64,
+        ) -> anyhow::Result<()> {
+            self.inner.set_epoch(seal_id, epoch).await
+        }
+        async fn advance_ownership_epoch(
+            &self,
+            seal_id: attestor_shared::SealId,
+            epoch: i64,
+            epoch_time: i64,
+        ) -> anyhow::Result<bool> {
+            self.inner
+                .advance_ownership_epoch(seal_id, epoch, epoch_time)
+                .await
+        }
+        async fn epoch_time(
+            &self,
+            _seal_id: attestor_shared::SealId,
+        ) -> anyhow::Result<Option<i64>> {
+            anyhow::bail!("epoch_time must not be read without a presented record")
+        }
+        async fn pending_epoch_times(&self) -> anyhow::Result<Vec<(attestor_shared::SealId, i64)>> {
+            Ok(Vec::new())
+        }
+        async fn set_epoch_time(
+            &self,
+            seal_id: attestor_shared::SealId,
+            epoch: i64,
+            epoch_time: i64,
+        ) -> anyhow::Result<()> {
+            self.inner.set_epoch_time(seal_id, epoch, epoch_time).await
+        }
+        async fn current_boot_id(
+            &self,
+            seal_id: attestor_shared::SealId,
+        ) -> anyhow::Result<Option<alloy::primitives::B256>> {
+            self.inner.current_boot_id(seal_id).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_v1_owner_start_reads_no_owner_since() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let s = swap_sandbox(base, Arc::new(ConfigurableSandbox::new()), Some(admin_hex()));
+        let mut state = s.state.clone();
+        state.credentials = std::sync::Arc::new(EpochlessCreds {
+            inner: s.state.credentials.clone(),
+        });
+        let (status, _) = handle(
+            axum::extract::State(state.clone()),
+            HeaderMap::new(),
+            Json(signed_req(s.seal_id, &OWNER_PRIV, "start")),
+        )
+        .await
+        .expect("a v1 owner start gains no new database read");
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn an_owner_start_does_no_grant_lookup() {
+        let base = make_setup();
+        seed_boot_authorization(&base, Some(Utc::now().timestamp()));
+        let double = Arc::new(ConfigurableSandbox::new());
+        let s = swap_sandbox(base, double.clone(), Some(admin_hex()));
+        let req = signed_req(s.seal_id, &OWNER_PRIV, "start");
+        let (status, _) = handle(
+            axum::extract::State(s.state.clone()),
+            HeaderMap::new(),
+            Json(req),
+        )
+        .await
+        .expect("the owner needs no grant");
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let calls = double.calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|c| c.method != "grant_lookup"),
+            "{calls:?}"
+        );
+    }
+
+    fn s_owner(s: &Setup) -> alloy::primitives::Address {
+        s.owner
     }
 }

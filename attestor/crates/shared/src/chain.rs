@@ -26,7 +26,7 @@ use alloy::primitives::B256;
 use alloy::primitives::{Address, Bytes, TxHash, U256};
 use alloy::providers::fillers::{ChainIdFiller, NonceFiller, NonceManager};
 use alloy::providers::{Provider, ProviderBuilder};
-use alloy::rpc::types::{Filter, TransactionRequest};
+use alloy::rpc::types::{Filter, TransactionReceipt, TransactionRequest};
 use alloy::signers::local::PrivateKeySigner;
 use alloy::sol;
 use alloy::sol_types::{SolCall, SolEvent};
@@ -34,6 +34,9 @@ use alloy::transports::{Transport, TransportResult};
 use async_trait::async_trait;
 use std::marker::PhantomData;
 use std::sync::Arc;
+
+const RECEIPT_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+const RECEIPT_POLL: std::time::Duration = std::time::Duration::from_secs(10);
 
 sol!(
     #[sol(rpc)]
@@ -238,6 +241,32 @@ pub fn decode_revert_data_in_error(err: &str) -> Option<String> {
 /// Map any chain-RPC error to anyhow::Error, appending the decoded
 /// revert name if present. Used on `.map_err(decode_err)` at every
 /// `estimate_gas` / `send_transaction` call site.
+fn summary_of(tx_hash: TxHash, receipt: &TransactionReceipt) -> ReceiptSummary {
+    let success = receipt.status();
+    let block_number = receipt.block_number.unwrap_or(0);
+    let agent_id = receipt.inner.logs().iter().find_map(|log| {
+        if let Ok(ev) = AgenticID::Registered::decode_log(&log.inner, true) {
+            return Some(ev.data.agentId);
+        }
+        ICloneGate::ClonedFrom::decode_log(&log.inner, true)
+            .ok()
+            .map(|ev| ev.data.newAgentId)
+    });
+    tracing::info!(
+        ?tx_hash,
+        block_number,
+        success,
+        ?agent_id,
+        "alloy: receipt mined"
+    );
+    ReceiptSummary {
+        tx_hash,
+        block_number,
+        success,
+        agent_id,
+    }
+}
+
 fn decode_err<E: std::fmt::Display>(e: E) -> anyhow::Error {
     let s = e.to_string();
     match decode_revert_data_in_error(&s) {
@@ -322,14 +351,13 @@ where
     submit_lock: tokio::sync::Mutex<()>,
     submit_pool: sqlx::PgPool,
     /// AgenticID's `trustRegistry()` answer (`TRUST_REGISTRY_TTL`).
-    trust_registry_answer: AnswerCache<Option<Address>>,
+    trust_registry_answer: AnswerCache<Address>,
     _t: PhantomData<T>,
 }
 
 /// How long `trust_registry` keeps the chain's answer. The address is fixed
 /// in the AgenticID implementation and changes only with a beacon upgrade,
-/// so `GET /provision`, which every boot calls, reads it from the chain at
-/// most once a minute.
+/// so the claims of the boots within a minute share one read.
 const TRUST_REGISTRY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// One chain answer, kept for `ttl` after it was read. A read that failed is
@@ -546,42 +574,44 @@ where
     }
 
     async fn wait_receipt(&self, tx_hash: TxHash) -> anyhow::Result<ReceiptSummary> {
-        use std::time::Duration;
-        for _ in 0..300 {
-            if let Some(receipt) = self.provider.get_transaction_receipt(tx_hash).await? {
-                let success = receipt.status();
-                let block_number = receipt.block_number.unwrap_or(0);
-
-                // Mint-transaction agent ids: `Registered` (deploy and every
-                // registerWithSeal — the gate's cloneFrom mints through it, so
-                // clone receipts carry it too) with the gate's `ClonedFrom`
-                // as a redundant fallback.
-                let agent_id = receipt.inner.logs().iter().find_map(|log| {
-                    if let Ok(ev) = AgenticID::Registered::decode_log(&log.inner, true) {
-                        return Some(ev.data.agentId);
-                    }
-                    ICloneGate::ClonedFrom::decode_log(&log.inner, true)
-                        .ok()
-                        .map(|ev| ev.data.newAgentId)
-                });
-
-                tracing::info!(
-                    ?tx_hash,
-                    block_number,
-                    success,
-                    ?agent_id,
-                    "alloy: receipt mined"
-                );
-                return Ok(ReceiptSummary {
-                    tx_hash,
-                    block_number,
-                    success,
-                    agent_id,
-                });
+        let mut last_error = None;
+        let until = tokio::time::Instant::now() + RECEIPT_WAIT;
+        while tokio::time::Instant::now() < until {
+            let poll = self.provider.get_transaction_receipt(tx_hash);
+            let polled = match tokio::time::timeout(RECEIPT_POLL, poll).await {
+                Ok(Ok(receipt)) => receipt,
+                Ok(Err(e)) => {
+                    tracing::warn!(?tx_hash, error = %e, "alloy: receipt poll failed; polling on");
+                    last_error = Some(e.to_string());
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!(?tx_hash, "alloy: receipt poll had no answer; polling on");
+                    last_error = Some("no answer from the chain".to_string());
+                    None
+                }
+            };
+            if let Some(receipt) = polled {
+                return Ok(summary_of(tx_hash, &receipt));
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
-        anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?}");
+        match last_error {
+            Some(e) => anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?} (last poll error: {e})"),
+            None => anyhow::bail!("timeout waiting for tx receipt: {tx_hash:?}"),
+        }
+    }
+
+    async fn transaction_outcome(&self, tx_hash: TxHash) -> anyhow::Result<TransactionOutcome> {
+        let receipt = self.provider.get_transaction_receipt(tx_hash);
+        if let Some(receipt) = tokio::time::timeout(RECEIPT_POLL, receipt).await?? {
+            return Ok(TransactionOutcome::Mined(summary_of(tx_hash, &receipt)));
+        }
+        let read = self.provider.get_transaction_by_hash(tx_hash);
+        Ok(match tokio::time::timeout(RECEIPT_POLL, read).await?? {
+            Some(_) => TransactionOutcome::Pending,
+            None => TransactionOutcome::Unknown,
+        })
     }
 
     async fn get_agent_id_by_seal_id(&self, seal_id: SealId) -> anyhow::Result<Option<AgentId>> {
@@ -593,6 +623,17 @@ where
     async fn owner_of(&self, agent_id: AgentId) -> anyhow::Result<Address> {
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
         Ok(c.ownerOf(agent_id).call().await?._0)
+    }
+
+    async fn block_timestamp(&self, block: u64) -> anyhow::Result<i64> {
+        let header = self
+            .provider
+            .get_block_by_number(BlockNumberOrTag::Number(block), false)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("block {block} is not readable"))?
+            .header;
+        i64::try_from(header.timestamp)
+            .map_err(|_| anyhow::anyhow!("block {block} timestamp exceeds range"))
     }
 
     async fn operator_checkpoint(&self) -> anyhow::Result<OperatorCheckpoint> {
@@ -809,6 +850,51 @@ where
         Ok((r.sourceAgentId, r.allowed))
     }
 
+    async fn merge_allowed_at(
+        &self,
+        clone_agent_id: AgentId,
+        block: u64,
+    ) -> anyhow::Result<(AgentId, bool)> {
+        let gate = self.clone_gate.ok_or_else(|| {
+            anyhow::anyhow!("clone gate not configured (ATTESTOR_CLONE_GATE_ADDR unset)")
+        })?;
+        let c = ICloneGate::new(gate, self.provider.clone());
+        let r = c
+            .mergeAllowed(clone_agent_id)
+            .block(block.into())
+            .call()
+            .await?;
+        Ok((r.sourceAgentId, r.allowed))
+    }
+
+    async fn idata_and_keys_at(
+        &self,
+        agent_id: AgentId,
+        block: u64,
+    ) -> anyhow::Result<(Vec<IntelligentData>, Vec<Bytes>)> {
+        let c = AgenticID::new(self.contract_addr, self.provider.clone());
+        let datas = c
+            .intelligentDatasOf(agent_id)
+            .block(block.into())
+            .call()
+            .await?
+            ._0;
+        let keys = c
+            .sealedKeysOf(agent_id)
+            .block(block.into())
+            .call()
+            .await?
+            ._0;
+        let datas = datas
+            .into_iter()
+            .map(|d| IntelligentData {
+                description: d.dataDescription,
+                data_hash: d.dataHash,
+            })
+            .collect();
+        Ok((datas, keys))
+    }
+
     async fn record_clone_source(
         &self,
         source_agent_id: AgentId,
@@ -919,20 +1005,12 @@ where
         Ok(c.isTrustedAttestor(addr).call().await?._0)
     }
 
-    async fn trust_registry(&self) -> anyhow::Result<Option<Address>> {
+    async fn trust_registry(&self) -> anyhow::Result<Address> {
         if let Some(answer) = self.trust_registry_answer.get(std::time::Instant::now()) {
             return Ok(answer);
         }
         let c = AgenticID::new(self.contract_addr, self.provider.clone());
-        let answer = match c.trustRegistry().call().await {
-            Ok(r) => (r._0 != Address::ZERO).then_some(r._0),
-            // LEGACY(pre-1.4.0): the contract refused the call, as an
-            // AgenticID without the function does (0G answers JSON-RPC code
-            // 3, "execution reverted"). Every other error, one the node
-            // answered included, stays an error, never "no registry".
-            Err(alloy::contract::Error::TransportError(e)) if is_execution_revert(&e) => None,
-            Err(e) => return Err(e.into()),
-        };
+        let answer = c.trustRegistry().call().await?._0;
         self.trust_registry_answer
             .put(std::time::Instant::now(), answer);
         Ok(answer)
@@ -1413,31 +1491,10 @@ mod tests {
         );
     }
 
-    /// AgenticID before 1.4.0 has no `trustRegistry()`: 0G answers the call
-    /// with code 3 (measured on Galileo). A revert, and only a revert, is "no
-    /// registry"; an error the node answered for another reason, or no
-    /// answer at all, is an error, and is not kept.
+    /// A failed read is an error and is not kept; an answer is.
     #[tokio::test]
-    async fn trust_registry_is_none_only_when_the_call_reverts() {
+    async fn trust_registry_keeps_the_answer_and_never_a_failure() {
         use std::sync::atomic::Ordering::SeqCst;
-        let (url, served, server) = jsonrpc_peer(vec![serde_json::json!({
-            "error": {"code": 3, "message": "execution reverted", "data": "0x"}
-        })])
-        .await;
-        let chain = chain_at(url);
-        assert_eq!(chain.trust_registry().await.unwrap(), None);
-        assert_eq!(chain.trust_registry().await.unwrap(), None);
-        assert_eq!(served.load(SeqCst), 1, "the answer is kept");
-        server.await.unwrap();
-
-        // A node that reports the revert under another code.
-        let (url, _, server) = jsonrpc_peer(vec![serde_json::json!({
-            "error": {"code": -32000, "message": "execution reverted"}
-        })])
-        .await;
-        assert_eq!(chain_at(url).trust_registry().await.unwrap(), None);
-        server.await.unwrap();
-
         // No answer: nothing listens there.
         let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", closed.local_addr().unwrap())
@@ -1449,15 +1506,15 @@ mod tests {
         let registry = Address::repeat_byte(0x77);
         let (url, served, server) = jsonrpc_peer(vec![
             serde_json::json!({"error": {"code": -32000, "message": "header not found"}}),
-            serde_json::json!({"error": {"code": -32603, "message": "internal error"}}),
+            serde_json::json!({"error": {"code": 3, "message": "execution reverted", "data": "0x"}}),
             serde_json::json!({"result": format!("0x{}", hex::encode(registry.into_word()))}),
         ])
         .await;
         let chain = chain_at(url);
         assert!(chain.trust_registry().await.is_err());
         assert!(chain.trust_registry().await.is_err());
-        assert_eq!(chain.trust_registry().await.unwrap(), Some(registry));
-        assert_eq!(chain.trust_registry().await.unwrap(), Some(registry));
+        assert_eq!(chain.trust_registry().await.unwrap(), registry);
+        assert_eq!(chain.trust_registry().await.unwrap(), registry);
         assert_eq!(served.load(SeqCst), 3, "errors are not kept; the answer is");
         server.await.unwrap();
     }

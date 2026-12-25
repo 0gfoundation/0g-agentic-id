@@ -29,6 +29,10 @@ type fakeCredentials struct {
 	logins        []string
 	observed      []common.Address
 	pushed        map[string][]byte
+	ownerChecked  []credentials.Document
+	ownerErr      error
+	disconnected  []string
+	decidedBy     []common.Address
 }
 
 func (f *fakeCredentials) BeginOwnerLookup() credentials.OwnerLookup {
@@ -46,6 +50,11 @@ func (f *fakeCredentials) Load(_ context.Context, doc credentials.Document, _ ui
 	f.loaded = append(f.loaded, doc)
 	return &credentials.Opened{Set: doc.Set}, nil
 }
+
+func (f *fakeCredentials) OwnerSigned(_ context.Context, doc credentials.Document) error {
+	f.ownerChecked = append(f.ownerChecked, doc)
+	return f.ownerErr
+}
 func (f *fakeCredentials) Version() uint64 { return 7 }
 func (f *fakeCredentials) List() []credentials.EntryInfo {
 	return []credentials.EntryInfo{{Name: "github", Source: "owner"}}
@@ -53,11 +62,12 @@ func (f *fakeCredentials) List() []credentials.EntryInfo {
 func (f *fakeCredentials) PendingList() []credentials.Pending {
 	return []credentials.Pending{{AuthReqID: "0xaa", Op: "reveal", Name: "github"}}
 }
-func (f *fakeCredentials) Decide(_ context.Context, id, decision string, _ *credentials.Approval, _ string) error {
+func (f *fakeCredentials) Decide(_ context.Context, signer common.Address, id, decision string, _ *credentials.Approval, _ string) error {
 	if f.decideErr != nil {
 		return f.decideErr
 	}
 	f.decided = append(f.decided, id+":"+decision)
+	f.decidedBy = append(f.decidedBy, signer)
 	return nil
 }
 func (f *fakeCredentials) AuditSince(int64) []credentials.AuditRecord { return nil }
@@ -80,6 +90,7 @@ func (f *fakeCredentials) PutBrowserLogin(_ context.Context, name string, sealed
 	return &credentials.EntryInfo{Name: name, Use: "browser", LoggedInAt: 1794220000, SavedBy: "owner"}, nil
 }
 func (f *fakeCredentials) Disconnect(_ context.Context, name string) (bool, string, error) {
+	f.disconnected = append(f.disconnected, name)
 	if name == "moving" {
 		return true, "", credentials.ErrEntryChanged
 	}

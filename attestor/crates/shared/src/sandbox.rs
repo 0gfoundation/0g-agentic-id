@@ -94,6 +94,8 @@ impl std::error::Error for SandboxError {}
 pub struct CanonicalSignedMessage {
     pub action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agentic_id: Option<crate::auth::operator::RuntimeBinding>,
     pub expires_at: i64,
     pub nonce: String,
@@ -125,19 +127,63 @@ pub fn envelope_names_sandbox(envelope: &SandboxEnvelope, sandbox_id: Option<&st
     base64::engine::general_purpose::STANDARD
         .decode(envelope.signed_message_b64.as_bytes())
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<CanonicalSignedMessage>(&bytes).ok())
+        .and_then(|bytes| parse_signed_object::<CanonicalSignedMessage>(&bytes).ok())
         .is_some_and(|canonical| canonical.resource_id == sandbox_id)
 }
 
 /// Compute the EIP-191 `personal_sign` digest for arbitrary bytes.
 ///
 /// digest = keccak256("\x19Ethereum Signed Message:\n{len}" || msg)
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    format!("0x{}", hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+pub fn sha256_hex_matches(signed: &str, bytes: &[u8]) -> bool {
+    let computed = sha256_hex(bytes);
+    let digits = computed.trim_start_matches("0x");
+    let signed_digits = if signed.len() == 66 {
+        signed
+            .strip_prefix("0x")
+            .or_else(|| signed.strip_prefix("0X"))
+            .unwrap_or_default()
+    } else {
+        signed
+    };
+    signed_digits.len() == digits.len() && signed_digits.eq_ignore_ascii_case(digits)
+}
+
 pub fn eip191_digest(msg: &[u8]) -> [u8; 32] {
     let prefix = format!("\x19Ethereum Signed Message:\n{}", msg.len());
     let mut buf = Vec::with_capacity(prefix.len() + msg.len());
     buf.extend_from_slice(prefix.as_bytes());
     buf.extend_from_slice(msg);
     keccak256(&buf).0
+}
+
+#[derive(Debug)]
+pub struct SignedObjectParseError(pub String);
+
+impl std::fmt::Display for SignedObjectParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SignedObjectParseError {}
+
+pub fn parse_signed_object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
+    let is_json_ws = |b: &u8| matches!(*b, b' ' | b'\t' | b'\n' | b'\r');
+    if bytes.iter().find(|b| !is_json_ws(b)).is_none_or(|b| *b != b'{') {
+        return Err(anyhow::Error::new(SignedObjectParseError(
+            "a signed message is a JSON object, not any other JSON value".to_owned(),
+        )));
+    }
+    serde_json::from_slice(bytes).map_err(|e| {
+        anyhow::Error::new(SignedObjectParseError(format!(
+            "signed JSON parse failed: {e}"
+        )))
+    })
 }
 
 /// Verify envelope integrity at the attestor edge.
@@ -170,8 +216,7 @@ pub fn verify_envelope(
         );
     }
 
-    let parsed: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
-        .map_err(|e| anyhow::anyhow!("envelope: canonical JSON parse failed: {e}"))?;
+    let parsed: CanonicalSignedMessage = parse_signed_object(&msg_bytes)?;
 
     Ok(parsed)
 }
@@ -185,6 +230,80 @@ pub fn verify_envelope(
 pub struct AdminSigner {
     priv_key: [u8; 32],
     address: Address,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProviderView {
+    Running,
+    StartPending,
+    StartStuck,
+    Draining,
+    Down,
+    Missing,
+    Broken,
+    Unknown,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StageOutcome {
+    FollowsSandbox,
+    Stopped,
+    Failed,
+    StartPending,
+    Undecided,
+}
+
+impl ProviderView {
+    pub fn stage_outcome(&self) -> StageOutcome {
+        match self {
+            ProviderView::Running | ProviderView::Draining | ProviderView::StartStuck => {
+                StageOutcome::FollowsSandbox
+            }
+            ProviderView::Down => StageOutcome::Stopped,
+            ProviderView::Missing | ProviderView::Broken => StageOutcome::Failed,
+            ProviderView::StartPending => StageOutcome::StartPending,
+            ProviderView::Unknown => StageOutcome::Undecided,
+        }
+    }
+
+    pub fn of(state: &str, desired_state: Option<&str>) -> Self {
+        const START_STATES: [&str; 7] = [
+            "starting",
+            "restoring",
+            "creating",
+            "pulling_snapshot",
+            "pending_build",
+            "building_snapshot",
+            "pending",
+        ];
+        const END_STATES: [&str; 4] = ["stopped", "stopping", "archived", "archiving"];
+        match (state, desired_state) {
+            ("error" | "build_failed" | "destroyed" | "destroying", _)
+            | (_, Some("destroyed")) => Self::Broken,
+            (s, Some("stopped" | "archived"))
+                if s == "started" || START_STATES.contains(&s) =>
+            {
+                Self::Draining
+            }
+            ("started", _) => Self::Running,
+            (start_state, None) if START_STATES.contains(&start_state) => Self::StartStuck,
+            (_, Some("started")) if START_STATES.contains(&state) => Self::StartPending,
+            (end_state, _) if END_STATES.contains(&end_state) && desired_state == Some("started") => {
+                Self::StartPending
+            }
+            (end_state, _) if END_STATES.contains(&end_state) => Self::Down,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SandboxGrant {
+    pub owner: String,
+    pub grantee: String,
+    pub actions: Vec<String>,
+    pub valid_until: i64,
+    pub created_at: i64,
 }
 
 impl AdminSigner {
@@ -543,6 +662,92 @@ fn apply_boot_ticket(env: &mut serde_json::Map<String, serde_json::Value>, ticke
     }
 }
 
+impl HttpSandbox {
+    fn admin_wallet_headers(
+        signer: &AdminSigner,
+        msg_bytes: &[u8],
+    ) -> anyhow::Result<(String, String, String)> {
+        let digest = eip191_digest(msg_bytes);
+        let sk = SigningKey::from_bytes((&signer.priv_key).into())
+            .map_err(|e| anyhow::anyhow!("admin signer: invalid priv key: {e}"))?;
+        let (sig, rec_id): (Signature, RecoveryId) = sk
+            .sign_prehash(&digest)
+            .map_err(|e| anyhow::anyhow!("admin signer: sign_prehash: {e}"))?;
+        let mut sig_65 = [0u8; 65];
+        sig_65[..64].copy_from_slice(&sig.to_bytes());
+        sig_65[64] = Into::<u8>::into(rec_id) + 27;
+        Ok((
+            base64::engine::general_purpose::STANDARD.encode(msg_bytes),
+            format!("0x{}", hex::encode(sig_65)),
+            format!("{:#x}", signer.address),
+        ))
+    }
+
+    async fn app_lifecycle_call(
+        &self,
+        seal_id: SealId,
+        sandbox_id: &str,
+        verb: &str,
+    ) -> anyhow::Result<()> {
+        let Some(signer) = &self.admin_signer else {
+            anyhow::bail!("sandbox {verb} as app requires an admin signer");
+        };
+        if sandbox_id.is_empty() {
+            anyhow::bail!("sandbox {verb} as app: empty sandbox_id");
+        }
+        let connection = self.connection().await?;
+        let nonce = {
+            let mut buf = [0u8; 16];
+            rand::thread_rng().fill_bytes(&mut buf);
+            hex::encode(buf)
+        };
+        let canonical = CanonicalSignedMessage {
+            agentic_id: None,
+            action: format!("POST:/api/sandbox/{sandbox_id}/{verb}"),
+            body_sha256: Some(sha256_hex(&[])),
+            expires_at: chrono::Utc::now().timestamp() + 240,
+            nonce,
+            payload: serde_json::Value::Object(Default::default()),
+            provider: (connection.provider != Address::ZERO)
+                .then(|| format!("{:#x}", connection.provider)),
+            resource_id: sandbox_id.to_string(),
+        };
+        let msg_bytes = serde_json::to_vec(&canonical)
+            .map_err(|e| anyhow::anyhow!("sandbox {verb} as app: serialize canonical: {e}"))?;
+        let (signed_b64, sig_hex, addr_hex) = Self::admin_wallet_headers(signer, &msg_bytes)?;
+        let url = format!(
+            "{}/api/sandbox/{sandbox_id}/{verb}",
+            connection.base_url.trim_end_matches('/'),
+        );
+        let op: &'static str = match verb {
+            "start" => "sandbox start as app",
+            "stop" => "sandbox stop as app",
+            _ => "sandbox lifecycle as app",
+        };
+        let res = send_text_in_snapshot(&connection, op, RetryPolicy::Strict, || {
+            connection
+                .http
+                .post(&url)
+                .header("Content-Length", "0")
+                .header("X-Wallet-Address", &addr_hex)
+                .header("X-Signed-Message", &signed_b64)
+                .header("X-Wallet-Signature", &sig_hex)
+        })
+        .await;
+        if res.is_err() {
+            if let Some(discovery) = &self.discovery {
+                discovery.invalidate().await;
+            }
+        }
+        let (status, body) = res?;
+        if !status.is_success() {
+            return Err(SandboxError::new(verb, status.as_u16(), body).into());
+        }
+        tracing::info!(?seal_id, %sandbox_id, %verb, "sandbox: app-identity lifecycle ok");
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl SandboxClient for HttpSandbox {
     async fn authenticated_service_identity(
@@ -591,7 +796,7 @@ impl SandboxClient for HttpSandbox {
         let msg_bytes = base64::engine::general_purpose::STANDARD
             .decode(envelope.signed_message_b64.as_bytes())
             .map_err(|e| anyhow::anyhow!("sandbox create: base64 decode: {e}"))?;
-        let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
+        let canonical: CanonicalSignedMessage = parse_signed_object(&msg_bytes)
             .map_err(|e| anyhow::anyhow!("sandbox create: parse canonical JSON: {e}"))?;
 
         let seal_hex = hex::encode(seal_id.as_slice());
@@ -715,7 +920,8 @@ impl SandboxClient for HttpSandbox {
         };
         let canonical = CanonicalSignedMessage {
             agentic_id: None,
-            action: "stop".into(),
+            action: format!("DELETE:/api/sandbox/{sandbox_id}/force"),
+            body_sha256: Some(sha256_hex(&[])),
             expires_at: chrono::Utc::now().timestamp() + 240,
             nonce,
             payload: serde_json::Value::Object(Default::default()),
@@ -805,7 +1011,8 @@ impl SandboxClient for HttpSandbox {
         };
         let canonical = CanonicalSignedMessage {
             agentic_id: None,
-            action: "get_sandbox".into(),
+            action: format!("GET:/api/sandbox/{sandbox_id}"),
+            body_sha256: Some(sha256_hex(&[])),
             expires_at: chrono::Utc::now().timestamp() + 240,
             nonce,
             payload: serde_json::Value::Object(Default::default()),
@@ -865,6 +1072,107 @@ impl SandboxClient for HttpSandbox {
             .map_err(|e| anyhow::anyhow!("get_sandbox: parse response: {e}"))?;
         Ok(Some(info))
     }
+
+    async fn grant_lookup(
+        &self,
+        owner: Address,
+        grantee: Address,
+    ) -> anyhow::Result<Option<SandboxGrant>> {
+        let connection = self.connection().await?;
+        let url = format!(
+            "{}/api/grants/{owner:#x}/{grantee:#x}",
+            connection.base_url.trim_end_matches('/'),
+        );
+        let res = send_text_in_snapshot(&connection, "sandbox grant_lookup", RetryPolicy::Idempotent, || {
+            connection.http.get(&url)
+        })
+        .await;
+        if res.is_err() {
+            if let Some(discovery) = &self.discovery {
+                discovery.invalidate().await;
+            }
+        }
+        let (status, body) = res?;
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(SandboxError::new("grant_lookup", status.as_u16(), body).into());
+        }
+        let grant: SandboxGrant = serde_json::from_str(&body)
+            .map_err(|e| anyhow::anyhow!("sandbox grant_lookup: parse response: {e}"))?;
+        Ok(Some(grant))
+    }
+
+    async fn relay_grant(
+        &self,
+        envelope: &SandboxEnvelope,
+        body: Option<&str>,
+        revoke: bool,
+    ) -> anyhow::Result<(u16, String)> {
+        let msg_bytes = base64::engine::general_purpose::STANDARD
+            .decode(envelope.signed_message_b64.as_bytes())
+            .map_err(|e| anyhow::anyhow!("sandbox relay_grant: base64 decode: {e}"))?;
+        let canonical: CanonicalSignedMessage = parse_signed_object(&msg_bytes)
+            .map_err(|e| anyhow::anyhow!("sandbox relay_grant: parse canonical: {e}"))?;
+        let connection = self.connection().await?;
+        let sig_hex = format!("0x{}", hex::encode(envelope.wallet_signature.as_ref()));
+        let addr_hex = format!("{:#x}", envelope.wallet_address);
+        let url = if revoke {
+            format!(
+                "{}/api/grants/{}",
+                connection.base_url.trim_end_matches('/'),
+                canonical.resource_id,
+            )
+        } else {
+            format!("{}/api/grants", connection.base_url.trim_end_matches('/'))
+        };
+        let op: &'static str = if revoke {
+            "sandbox grant revoke"
+        } else {
+            "sandbox grant"
+        };
+        let res = if revoke {
+            send_text_in_snapshot(&connection, op, RetryPolicy::Strict, || {
+                connection
+                    .http
+                    .delete(&url)
+                    .header("Content-Length", "0")
+                    .header("X-Wallet-Address", &addr_hex)
+                    .header("X-Signed-Message", &envelope.signed_message_b64)
+                    .header("X-Wallet-Signature", &sig_hex)
+            })
+            .await
+        } else {
+            let body = body.unwrap_or_default().to_string();
+            let http = connection.http.clone();
+            let signed = envelope.signed_message_b64.clone();
+            send_text_in_snapshot(&connection, op, RetryPolicy::Strict, move || {
+                http.post(&url)
+                    .header("Content-Type", "application/json")
+                    .header("X-Wallet-Address", &addr_hex)
+                    .header("X-Signed-Message", &signed)
+                    .header("X-Wallet-Signature", &sig_hex)
+                    .body(body.clone())
+            })
+            .await
+        };
+        if res.is_err() {
+            if let Some(discovery) = &self.discovery {
+                discovery.invalidate().await;
+            }
+        }
+        let (status, body) = res?;
+        Ok((status.as_u16(), body))
+    }
+
+    async fn start_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        self.app_lifecycle_call(seal_id, sandbox_id, "start").await
+    }
+
+    async fn stop_as_app(&self, seal_id: SealId, sandbox_id: &str) -> anyhow::Result<()> {
+        self.app_lifecycle_call(seal_id, sandbox_id, "stop").await
+    }
 }
 
 impl HttpSandbox {
@@ -890,7 +1198,7 @@ impl HttpSandbox {
         let msg_bytes = base64::engine::general_purpose::STANDARD
             .decode(envelope.signed_message_b64.as_bytes())
             .map_err(|e| refused(format!("base64 decode: {e}")))?;
-        let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes)
+        let canonical: CanonicalSignedMessage = parse_signed_object(&msg_bytes)
             .map_err(|e| refused(format!("parse canonical JSON: {e}")))?;
         let connection = self.connection().await?;
         self.check_provider(&canonical, &connection)
@@ -1252,6 +1560,7 @@ mod tests {
         let canonical = CanonicalSignedMessage {
             agentic_id: None,
             action: "start".into(),
+            body_sha256: None,
             expires_at: 9_999_999_999,
             nonce: "0123456789abcdef0123456789abcdef".into(),
             payload: serde_json::json!({}),
@@ -1352,6 +1661,7 @@ mod tests {
         let canonical = CanonicalSignedMessage {
             agentic_id: None,
             action: "create".to_string(),
+            body_sha256: None,
             expires_at: 9_999_999_999,
             nonce: "0123456789abcdef0123456789abcdef".to_string(),
             payload: serde_json::json!({
@@ -1555,6 +1865,18 @@ mod tests {
     }
 
     #[test]
+    fn a_formfeed_is_not_the_start_of_a_signed_object() {
+        let bytes = b"\x0c{\"action\":\"stop\",\"ts\":1}";
+        let err = parse_signed_object::<serde_json::Value>(bytes)
+            .err()
+            .expect("the first-byte check refuses the form feed itself");
+        assert!(
+            err.to_string().contains("a signed message is a JSON object"),
+            "the refusal must come from the first-byte check, got {err}"
+        );
+    }
+
+    #[test]
     fn verify_envelope_roundtrip() {
         let (sk, addr) = test_keypair();
         let (envelope, expected) = make_envelope(&sk, addr);
@@ -1641,7 +1963,8 @@ mod tests {
 
         let canonical = CanonicalSignedMessage {
             agentic_id: None,
-            action: "stop".into(),
+            action: "POST:/api/sandbox/sb-orphan-xyz/stop".into(),
+            body_sha256: Some(sha256_hex(&[])),
             expires_at: 9_999_999_999,
             nonce: "deadbeefcafebabedeadbeefcafebabe".into(),
             payload: serde_json::Value::Object(Default::default()),
@@ -1663,7 +1986,7 @@ mod tests {
         };
         let crypto = crypto_for_tests();
         let parsed = verify_envelope(&envelope, &crypto).expect("must verify");
-        assert_eq!(parsed.action, "stop");
+        assert_eq!(parsed.action, "POST:/api/sandbox/sb-orphan-xyz/stop");
         assert_eq!(parsed.resource_id, "sb-orphan-xyz");
         // Most important: AdminSigner.address == envelope's wallet_address
         // == recovered address.
@@ -1694,5 +2017,198 @@ mod tests {
         assert_eq!(env["API_KEY"], "other");
         apply_boot_ticket(&mut env, None);
         assert!(!env.contains_key("SEAL_BOOT_TICKET"));
+    }
+
+    #[test]
+    fn the_rust_encoder_round_trips_0g_sandbox_signed_messages_byte_for_byte() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../testdata/0g-sandbox-signer-vectors.json"
+        ))
+        .expect("the 0g-sandbox signer vectors");
+        for case in vectors
+            .as_array()
+            .expect("cases")
+            .iter()
+            .filter(|c| c.get("bodySha256").is_some())
+        {
+            let message = case["message"].as_str().expect("the exact message bytes");
+            let parsed: CanonicalSignedMessage =
+                serde_json::from_str(message).expect("the message parses");
+            let reencoded = serde_json::to_vec(&parsed).expect("re-encode");
+            assert_eq!(
+                reencoded.as_slice(),
+                message.as_bytes(),
+                "the case {:?} re-encodes to the same bytes 0g-sandbox signed",
+                case["name"].as_str().unwrap()
+            );
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&reencoded);
+            assert_eq!(b64, case["messageB64"].as_str().unwrap());
+        }
+    }
+
+    async fn bound_admin_request_capture(op: BoundAdminOp) -> serde_json::Value {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_seen, request) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let read = socket.read(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf[..read]).to_string();
+            let body = match op {
+                BoundAdminOp::Get => "{\"id\":\"sb-4\",\"state\":\"stopped\"}",
+                _ => "{}",
+            };
+            socket
+                .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes())
+                .await
+                .unwrap();
+            let _ = request_seen.send(text);
+        });
+        let mut sandbox = HttpSandbox::new(
+            format!("http://{address}"),
+            "http://attestor.test",
+            Vec::new(),
+            Vec::new(),
+            Some(AdminSigner::from_priv([0x77; 32]).unwrap()),
+            Some(format!("{:#x}", Address::repeat_byte(0x33))),
+        );
+        sandbox.http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let seal = SealId::repeat_byte(0xaa);
+        match op {
+            BoundAdminOp::Start => sandbox.start_as_app(seal, "sb-9").await.unwrap(),
+            BoundAdminOp::Delete => sandbox.admin_delete("sb-4").await.unwrap(),
+            BoundAdminOp::Get => {
+                sandbox.get_sandbox("sb-4").await.unwrap();
+            }
+        }
+        server.abort();
+        let http = request.await.expect("the provider saw the request");
+        let headers: std::collections::HashMap<String, String> = http
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+            .collect();
+        let msg_bytes = base64::engine::general_purpose::STANDARD
+            .decode(headers["x-signed-message"].as_bytes())
+            .unwrap();
+        serde_json::from_slice(&msg_bytes).unwrap()
+    }
+
+    #[derive(Clone, Copy)]
+    enum BoundAdminOp {
+        Start,
+        Delete,
+        Get,
+    }
+
+    fn empty_body_sha256() -> String {
+        use sha2::Digest as _;
+        format!("0x{}", hex::encode(sha2::Sha256::digest(b"")))
+    }
+
+    #[tokio::test]
+    async fn an_app_identity_start_is_request_bound() {
+        let canonical = bound_admin_request_capture(BoundAdminOp::Start).await;
+        assert_eq!(canonical["action"], serde_json::json!("POST:/api/sandbox/sb-9/start"));
+        assert_eq!(
+            canonical["body_sha256"].as_str().unwrap_or_default(),
+            empty_body_sha256()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_admin_delete_is_request_bound() {
+        let canonical = bound_admin_request_capture(BoundAdminOp::Delete).await;
+        assert_eq!(canonical["action"], serde_json::json!("DELETE:/api/sandbox/sb-4/force"));
+        assert_eq!(
+            canonical["body_sha256"].as_str().unwrap_or_default(),
+            empty_body_sha256()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_get_sandbox_is_request_bound() {
+        let canonical = bound_admin_request_capture(BoundAdminOp::Get).await;
+        assert_eq!(canonical["action"], serde_json::json!("GET:/api/sandbox/sb-4"));
+        assert_eq!(
+            canonical["body_sha256"].as_str().unwrap_or_default(),
+            empty_body_sha256()
+        );
+    }
+
+    #[tokio::test]
+    async fn start_as_app_targets_the_lifecycle_path_with_the_admin_signer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_seen, request) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let read = socket.read(&mut buf).await.unwrap();
+            let text = String::from_utf8_lossy(&buf[..read]).to_string();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            let _ = request_seen.send(text);
+        });
+        let signer = AdminSigner::from_priv([0x77; 32]).unwrap();
+        let mut sandbox = HttpSandbox::new(
+            format!("http://{address}"),
+            "http://attestor.test",
+            Vec::new(),
+            Vec::new(),
+            Some(AdminSigner::from_priv([0x77; 32]).unwrap()),
+            Some(format!("{:#x}", Address::repeat_byte(0x33))),
+        );
+        sandbox.http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        sandbox
+            .start_as_app(SealId::repeat_byte(0xaa), "sb-9")
+            .await
+            .expect("the app-identity start is accepted");
+        server.abort();
+        let http = request.await.expect("the provider saw the request");
+        let request_line = http.lines().next().unwrap();
+        assert!(
+            request_line.contains("/api/sandbox/sb-9/start"),
+            "{request_line}"
+        );
+        assert!(request_line.starts_with("POST "), "{request_line}");
+        let headers: std::collections::HashMap<String, String> = http
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .map(|(k, v)| (k.trim().to_lowercase(), v.trim().to_string()))
+            .collect();
+        let msg_bytes = base64::engine::general_purpose::STANDARD
+            .decode(headers["x-signed-message"].as_bytes())
+            .unwrap();
+        let canonical: CanonicalSignedMessage = serde_json::from_slice(&msg_bytes).unwrap();
+        assert_eq!(canonical.action, "POST:/api/sandbox/sb-9/start");
+        assert_eq!(canonical.resource_id, "sb-9");
+        assert_eq!(canonical.payload, serde_json::json!({}));
+        assert_eq!(
+            canonical.provider.as_deref(),
+            Some(format!("{:#x}", Address::repeat_byte(0x33)).as_str())
+        );
+        let now = chrono::Utc::now().timestamp();
+        assert!(
+            canonical.expires_at > now && canonical.expires_at <= now + 240,
+            "{}",
+            canonical.expires_at
+        );
+        let sig = hex::decode(headers["x-wallet-signature"].trim_start_matches("0x")).unwrap();
+        use crate::traits::CryptoModule as _;
+        let crypto = crate::crypto::RealCrypto::new_for_test([0u8; 32]);
+        let recovered = crypto
+            .recover_signer(&eip191_digest(&msg_bytes), &sig)
+            .unwrap();
+        assert_eq!(recovered, signer.address());
+        assert_eq!(headers["x-wallet-address"], format!("{:#x}", signer.address()));
     }
 }

@@ -4,6 +4,7 @@
  * internal per-contract clients. Constructed once; passed to each sub-client.
  */
 
+import { getAddress, type Address, type Hash } from 'viem';
 import {
   createPublicClient,
   createWalletClient,
@@ -15,6 +16,7 @@ import {
 } from 'viem';
 import { privateKeyToAccount } from 'viem/accounts';
 import { ZERO_G_TESTNET, RPC_URL, type ContractAddresses } from './constants';
+import { delegationHeaders, parseDelegationRecord, type DelegationRecord } from './Delegations';
 
 /** A stored credential set's place in order, and its EIP-712 digest. */
 export interface CredentialMarkRecord {
@@ -80,6 +82,11 @@ export interface AgenticIDConfig {
     record(key: string, mark: CredentialMarkRecord): void | Promise<void>;
     where?: string;
   };
+  delegation?: {
+    record: DelegationRecord;
+    signature: `0x${string}`;
+    holderKey: `0x${string}`;
+  };
 }
 
 /** The slice of the attestor's GET /config the SDK auto-configures from. */
@@ -90,11 +97,13 @@ export interface AttestorPublicConfig {
   sandbox_endpoint?: string;
   sandbox_provider_addr?: `0x${string}`;
   sandbox_serving_addr?: `0x${string}`;
+  sandbox_grantee?: string | null;
   /** Default sealed image when a framework declares none. */
   sandbox_snapshot?: string;
   /** Selectable frameworks + the sealed image each needs (`image` omitted →
    *  `sandbox_snapshot`). The SDK resolves a deploy's image from here. */
   frameworks?: Array<{ name: string; image?: string }>;
+  console_origins?: string[];
   /** Present when this attestor's sealed images open a sealed secret env
    *  (`'agent-seal-ecies-v1'`, issue #166): start/reset/retry then seal the
    *  inference key to the agent instead of signing it in clear. */
@@ -106,8 +115,15 @@ export interface AttestorPublicConfig {
 }
 
 /** Resolved context shared by the internal clients. */
+export interface DelegationCtx {
+  record: DelegationRecord;
+  signature: `0x${string}`;
+  account: Account;
+}
+
 export interface Ctx {
   publicClient: PublicClient;
+  delegation?: DelegationCtx;
   walletClient?: WalletClient;
   account?: Account;
   chain: Chain;
@@ -153,17 +169,32 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
     walletClient = createWalletClient({ account, chain, transport: http(rpcUrl) });
   }
 
-  // One shared, memoized /config fetch per Ctx. Failure memoizes null —
-  // callers fall back to explicit config / built-in defaults.
+  // One shared, memoized /config fetch per Ctx. A failure answers null —
+  // callers fall back to explicit config / built-in defaults — and is not
+  // kept: the next caller asks again.
   let cfgPromise: Promise<AttestorPublicConfig | null> | undefined;
   const attestorUrl = config.attestorUrl?.replace(/\/$/, '');
   const attestorConfig = () => {
     if (!attestorUrl) return Promise.resolve(null);
     cfgPromise ??= fetch(`${attestorUrl}/config`)
       .then((r) => (r.ok ? (r.json() as Promise<AttestorPublicConfig>) : null))
-      .catch(() => null);
+      .catch(() => null)
+      .then((cfg) => {
+        if (cfg === null) cfgPromise = undefined;
+        return cfg;
+      });
     return cfgPromise;
   };
+
+  let delegation: DelegationCtx | undefined;
+  if (config.delegation) {
+    const record = parseDelegationRecord(config.delegation.record);
+    const holder = privateKeyToAccount(config.delegation.holderKey);
+    if (getAddress(holder.address) !== getAddress(record.holder)) {
+      throw new Error("delegation: the holder key does not match the record's holder address");
+    }
+    delegation = { record, signature: config.delegation.signature, account: holder };
+  }
 
   return {
     chain,
@@ -171,6 +202,7 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
     attestorUrl: config.attestorUrl,
     walletClient,
     account,
+    delegation,
     componentAppIds: config.componentAppIds ?? DEFAULT_COMPONENT_APP_IDS,
     componentAppIdsExplicit: config.componentAppIds !== undefined,
     attestorConfig,
@@ -180,10 +212,100 @@ export function buildCtx(config: AgenticIDConfig): Ctx {
   };
 }
 
+export const OWNER_WALLET_REQUIRED_MESSAGE =
+  'money and ownership never delegate: this call needs the owner\'s wallet — connect it (account/walletClient), or sign out of the login';
+
+export class MissingPermissionError extends Error {
+  readonly code = 'missing_permission';
+
+  constructor(readonly permission: string, what: string, message: string = `${what}: the delegation record does not list the ${permission} permission`) {
+    super(message);
+    this.name = 'MissingPermissionError';
+  }
+}
+
+export class AgentOutOfScopeError extends Error {
+  readonly code = 'agent_out_of_scope';
+
+  constructor(readonly agent: Hash, what: string) {
+    super(`${what}: agent ${agent} is not among the delegation record's agents`);
+    this.name = 'AgentOutOfScopeError';
+  }
+}
+
+export class OwnerWalletRequiredError extends Error {
+  readonly code = 'owner_wallet_required';
+
+  constructor(message: string = OWNER_WALLET_REQUIRED_MESSAGE) {
+    super(message);
+    this.name = 'OwnerWalletRequiredError';
+  }
+}
+
+export type RequestSigner = 'wallet' | 'holder' | 'none';
+
+export function requestSigner(ctx: Ctx): RequestSigner {
+  if (ctx.walletClient && ctx.account) return 'wallet';
+  return ctx.delegation ? 'holder' : 'none';
+}
+
+export function holderSigns(ctx: Ctx): boolean {
+  return requestSigner(ctx) === 'holder';
+}
+
+export function recordHeaders(ctx: Ctx): Record<string, string> {
+  const { delegation } = ctx;
+  return delegation && holderSigns(ctx) ? delegationHeaders(delegation) : {};
+}
+
+export function holderLacks(ctx: Ctx, permission: string): boolean {
+  const { delegation } = ctx;
+  return !!delegation && holderSigns(ctx) && !delegation.record.permissions.includes(permission);
+}
+
+export function requireDelegatedPermission(ctx: Ctx, permission: string, what: string): void {
+  if (!holderLacks(ctx, permission)) return;
+  throw new MissingPermissionError(permission, what);
+}
+
+export function requireDelegatedAgent(ctx: Ctx, sealId: Hash, what: string): void {
+  const { delegation } = ctx;
+  const agents = delegation && holderSigns(ctx) ? delegation.record.agents : [];
+  if (agents.length === 0 || agents.some((a) => a.toLowerCase() === sealId.toLowerCase())) return;
+  throw new AgentOutOfScopeError(sealId, what);
+}
+
+export function requestOwner(ctx: Ctx): Address | undefined {
+  const { delegation } = ctx;
+  return delegation && holderSigns(ctx) ? delegation.record.owner : ctx.account?.address;
+}
+
+export function requestSignerAddress(ctx: Ctx): Address | undefined {
+  const { delegation } = ctx;
+  return delegation && holderSigns(ctx) ? delegation.account.address : ctx.account?.address;
+}
+
 /** Guard used by write methods. */
 export function requireWallet(ctx: Ctx): { walletClient: WalletClient; account: Account } {
-  if (!ctx.walletClient || !ctx.account) {
-    throw new Error('a walletClient + account are required for write operations');
+  const { walletClient, account } = ctx;
+  if (walletClient && account) return { walletClient, account };
+  if (ctx.delegation) {
+    throw new OwnerWalletRequiredError();
   }
-  return { walletClient: ctx.walletClient, account: ctx.account };
+  throw new Error('a walletClient + account are required for write operations');
+}
+
+export function requireRequestSigner(ctx: Ctx): { walletClient: WalletClient; account: Account } {
+  const { walletClient, account } = ctx;
+  if (walletClient && account) return { walletClient, account };
+  if (ctx.delegation) {
+    const holder = ctx.delegation.account;
+    const holderWallet = {
+      signMessage: ({ message }: { message: string }) => holder.signMessage!({ message }),
+      signTypedData: (args: { domain: unknown; types: unknown; primaryType: string; message: unknown }) =>
+        holder.signTypedData!(args as Parameters<NonNullable<Account['signTypedData']>>[0]),
+    } as unknown as WalletClient;
+    return { walletClient: holderWallet, account: holder };
+  }
+  throw new Error('a walletClient + account (or a delegation login) are required for this request');
 }

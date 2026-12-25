@@ -85,12 +85,18 @@ func TestHTTPAttestor(t *testing.T) {
 	if err != nil || g != common.HexToAddress(gate) {
 		t.Fatalf("gate %s, %v", g.Hex(), err)
 	}
-	ans, err := a.MergeKeys(context.Background())
+	ans, err := a.MergeKeys(context.Background(), 0)
 	if err != nil || ans.Source.Int64() != 7 {
 		t.Fatalf("keys %+v, %v", ans, err)
 	}
 	if got["seal_id"] != "0x"+strings.ToLower(seal) || got["timestamp"] != float64(at.Unix()) {
 		t.Fatalf("request %v", got)
+	}
+	if _, has := got["block"]; has {
+		t.Fatalf("a request for the current keys names a block: %v", got)
+	}
+	if _, err := a.MergeKeys(context.Background(), 77); err != nil || got["block"] != float64(77) {
+		t.Fatalf("request at a block: %v, %v", got, err)
 	}
 	msg := "MergeKeys.v1:0x" + strings.ToLower(seal) + ":1765000000"
 	if mergeKeysMessage(seal, at.Unix()) != msg {
@@ -125,7 +131,7 @@ func TestHTTPAttestorRefusals(t *testing.T) {
 	if _, err := a.CloneGate(context.Background()); err == nil {
 		t.Fatal("zero gate accepted")
 	}
-	if _, err := a.MergeKeys(context.Background()); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+	if _, err := a.MergeKeys(context.Background(), 0); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Fatalf("403: %v", err)
 	}
 }

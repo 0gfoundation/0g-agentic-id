@@ -185,7 +185,9 @@ mod tests {
             provisioned_at: None,
             container_record: None,
             provision_deadline: None,
-            last_provision_error: None,
+            provision_timeout_reason: None,
+            start_seen_at: None,
+            last_provision_error: None, last_provision_refusal: None,
             last_provision_error_at: None,
             container_status: None,
             settings: None,
@@ -267,6 +269,9 @@ mod tests {
             &self,
             _seal_id: SealId,
         ) -> anyhow::Result<attestor_shared::AgentSealKeyPair> {
+            anyhow::bail!("kms node 10.0.0.7:8443 refused: dprf share 2/3 missing")
+        }
+        async fn derive_pq_root(&self, _seal_id: SealId) -> anyhow::Result<[u8; 32]> {
             anyhow::bail!("kms node 10.0.0.7:8443 refused: dprf share 2/3 missing")
         }
         fn aes_gcm_encrypt(&self, p: &[u8], k: &[u8; 32]) -> anyhow::Result<Vec<u8>> {

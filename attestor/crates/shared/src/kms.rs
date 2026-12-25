@@ -20,6 +20,13 @@ pub trait KmsClient: Send + Sync {
     /// Per-`material` derivation — one agentSeal per call. `material` is the
     /// opaque binding built by `crypto::seal_material`.
     async fn derive(&self, material: &[u8]) -> anyhow::Result<[u8; 32]>;
+
+    /// The version-2 key of `material`: derived from the KMS's BLS master and
+    /// its symmetric master K together, so a quantum computer cannot recompute
+    /// it from anything public. A different key from `derive`'s. Needs
+    /// tapp-server >= 0.12.0 and a KMS cluster that has K; anything less is an
+    /// error, never a version-1 key.
+    async fn derive_v2(&self, material: &[u8]) -> anyhow::Result<[u8; 32]>;
 }
 
 /// Dev-only mock backed by a caller-supplied 32-byte key.
@@ -33,14 +40,15 @@ impl MockKmsClient {
     /// Historical dev default (kept for tests & backwards compatibility).
     /// New code should use `from_hex` against an env-supplied value.
     pub const DEV_MASTER_KEY: [u8; 32] = [
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-        0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
-        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
-        0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
+        0x1f, 0x20,
     ];
 
     pub fn dev() -> Self {
-        Self { key: Self::DEV_MASTER_KEY }
+        Self {
+            key: Self::DEV_MASTER_KEY,
+        }
     }
 
     pub fn from_bytes(key: [u8; 32]) -> Self {
@@ -49,14 +57,24 @@ impl MockKmsClient {
 
     pub fn from_hex(hex_str: &str) -> anyhow::Result<Self> {
         let trimmed = hex_str.trim_start_matches("0x");
-        let bytes = hex::decode(trimmed)
-            .map_err(|e| anyhow::anyhow!("MOCK_APP_SECRET hex decode: {e}"))?;
+        let bytes =
+            hex::decode(trimmed).map_err(|e| anyhow::anyhow!("MOCK_APP_SECRET hex decode: {e}"))?;
         if bytes.len() != 32 {
             anyhow::bail!("MOCK_APP_SECRET must be 32 bytes, got {}", bytes.len());
         }
         let mut key = [0u8; 32];
         key.copy_from_slice(&bytes);
         Ok(Self { key })
+    }
+}
+
+impl MockKmsClient {
+    fn expand(&self, material: &[u8], info: &[u8]) -> anyhow::Result<[u8; 32]> {
+        let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(material), &self.key);
+        let mut out = [0u8; 32];
+        hkdf.expand(info, &mut out)
+            .map_err(|e| anyhow::anyhow!("mock derive hkdf expand: {e}"))?;
+        Ok(out)
     }
 }
 
@@ -67,12 +85,46 @@ impl KmsClient for MockKmsClient {
     /// keys), so tests and local dev exercise per-seal derivation without a
     /// KMS cluster. NOT the real construction — dev only.
     async fn derive(&self, material: &[u8]) -> anyhow::Result<[u8; 32]> {
-        let hkdf = hkdf::Hkdf::<sha2::Sha256>::new(Some(material), &self.key);
-        let mut out = [0u8; 32];
-        hkdf.expand(b"mock-dprf.v1", &mut out)
-            .map_err(|e| anyhow::anyhow!("mock derive hkdf expand: {e}"))?;
-        Ok(out)
+        self.expand(material, b"mock-dprf.v1")
     }
+
+    async fn derive_v2(&self, material: &[u8]) -> anyhow::Result<[u8; 32]> {
+        self.expand(material, b"mock-dprf.v2")
+    }
+}
+
+/// Startup guard for the post-quantum switches (`verify_v2_available`), for the
+/// binaries that act on them.
+pub async fn verify_pq_switches(
+    kms: &dyn KmsClient,
+    pq_keys: bool,
+    pq_data_keys: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        pq_keys || !pq_data_keys,
+        "ATTESTOR_PQ_DATA_KEYS_ENABLED needs ATTESTOR_PQ_KEYS_ENABLED: an agent without its \
+         post-quantum root cannot open the data keys sealed to it"
+    );
+    if pq_keys {
+        verify_v2_available(kms).await?;
+    }
+    Ok(())
+}
+
+/// Startup guard for `pq_keys_enabled`: the KMS path serves version-2 keys,
+/// per material and distinct from version 1. A tapp-server before 0.12.0 or a
+/// KMS without K stops the boot here rather than failing every provision.
+pub async fn verify_v2_available(kms: &dyn KmsClient) -> anyhow::Result<()> {
+    let a = kms.derive_v2(b"0g-kms-selfcheck:a").await.map_err(|e| {
+        anyhow::anyhow!("ATTESTOR_PQ_KEYS_ENABLED is on, but the KMS serves no version-2 key: {e}")
+    })?;
+    let b = kms.derive_v2(b"0g-kms-selfcheck:b").await?;
+    let v1 = kms.derive(b"0g-kms-selfcheck:a").await?;
+    anyhow::ensure!(
+        a != b && a != v1,
+        "KMS version-2 keys are not distinct per material and version"
+    );
+    Ok(())
 }
 
 /// Startup guard against the silent-fallback hazard: derive two distinct
@@ -101,11 +153,33 @@ use crate::tapp_grpc;
 use crate::Config;
 use tonic::transport::Channel;
 
-fn secret_from_response(resp: tapp_grpc::proto::GetSecretResourceResponse) -> anyhow::Result<[u8; 32]> {
+/// Which key of a material a `GetSecretResource` call asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyVersion {
+    V1,
+    V2,
+}
+
+fn secret_from_response(
+    version: KeyVersion,
+    resp: tapp_grpc::proto::GetSecretResourceResponse,
+) -> anyhow::Result<[u8; 32]> {
     anyhow::ensure!(resp.success, "GetSecretResource failed: {}", resp.message);
     anyhow::ensure!(resp.secret.len() == 32,
         "GetSecretResource bad secret length: {}", resp.secret.len());
+    // A tapp-server before 0.12.0 ignores key_version in the request, answers
+    // with the version-1 key and leaves the field 0.
+    let (scheme, answered) = match version {
+        KeyVersion::V1 => (crate::tee::COMMITMENT_V1, resp.key_version <= 1),
+        KeyVersion::V2 => (crate::tee::COMMITMENT_V2, resp.key_version == 2),
+    };
+    anyhow::ensure!(
+        answered,
+        "GetSecretResource answered with key version {} (tapp-server before 0.12.0 has no version 2)",
+        resp.key_version
+    );
     crate::tee::validate_measured_commitment(
+        scheme,
         &resp.commitment_scheme,
         &resp.commitment,
         resp.measured_in_evidence,
@@ -144,7 +218,7 @@ impl TappKmsClient {
     /// material — so every agentSeal would derive identically. The startup
     /// self-check in the binaries (two materials must differ) guards this;
     /// do not remove it until every tapp-server is known-upgraded.
-    async fn fetch(&self, material: &[u8]) -> anyhow::Result<[u8; 32]> {
+    async fn fetch(&self, material: &[u8], version: KeyVersion) -> anyhow::Result<[u8; 32]> {
         use tapp_grpc::proto::tapp_service_client::TappServiceClient;
         use tapp_grpc::proto::GetSecretResourceRequest;
 
@@ -163,12 +237,17 @@ impl TappKmsClient {
             let call = client.get_secret_resource(GetSecretResourceRequest {
                 app_id: self.app_id.clone(),
                 material: material_hex.clone(),
+                // 0 for version 1: byte-identical to the request before versions.
+                key_version: match version {
+                    KeyVersion::V1 => 0,
+                    KeyVersion::V2 => 2,
+                },
             });
             let outcome = tokio::time::timeout(Self::CALL_TIMEOUT, call).await;
 
             let err = match outcome {
                 Ok(Ok(r)) => {
-                    return secret_from_response(r.into_inner());
+                    return secret_from_response(version, r.into_inner());
                 }
                 Ok(Err(e)) => anyhow::anyhow!("GetSecretResource RPC failed: {}", e),
                 Err(_) => anyhow::anyhow!(
@@ -204,7 +283,11 @@ impl TappKmsClient {
 #[async_trait]
 impl KmsClient for TappKmsClient {
     async fn derive(&self, material: &[u8]) -> anyhow::Result<[u8; 32]> {
-        self.fetch(material).await
+        self.fetch(material, KeyVersion::V1).await
+    }
+
+    async fn derive_v2(&self, material: &[u8]) -> anyhow::Result<[u8; 32]> {
+        self.fetch(material, KeyVersion::V2).await
     }
 }
 
@@ -225,7 +308,7 @@ mod tests {
 
     #[test]
     fn generic_secret_remains_opaque_even_outside_curve_scalar_ranges() {
-        assert_eq!(secret_from_response(measured_response()).unwrap(), [255; 32]);
+        assert_eq!(secret_from_response(KeyVersion::V1, measured_response()).unwrap(), [255; 32]);
     }
 
     #[test]
@@ -240,8 +323,30 @@ mod tests {
         for mutate in mutations {
             let mut response = measured_response();
             mutate(&mut response);
-            assert!(secret_from_response(response).is_err());
+            assert!(secret_from_response(KeyVersion::V1, response).is_err());
         }
+    }
+
+    /// A version-1 key never passes for a version-2 one, whichever of the two
+    /// places that name the version says so, and the other way round.
+    #[test]
+    fn the_key_version_asked_for_is_the_one_accepted() {
+        let v1 = measured_response();
+        let v2 = tapp_grpc::proto::GetSecretResourceResponse {
+            commitment_scheme: "poseidon-bn254-4-v2".into(),
+            key_version: 2,
+            ..measured_response()
+        };
+        assert_eq!(secret_from_response(KeyVersion::V2, v2.clone()).unwrap(), [255; 32]);
+        assert!(secret_from_response(KeyVersion::V1, v2.clone()).is_err());
+        // An old tapp-server: the field was ignored, version 1 came back.
+        assert!(secret_from_response(KeyVersion::V2, v1.clone()).is_err());
+        let mut mixed = v1;
+        mixed.key_version = 2;
+        assert!(secret_from_response(KeyVersion::V2, mixed).is_err());
+        let mut mixed = v2;
+        mixed.key_version = 1;
+        assert!(secret_from_response(KeyVersion::V2, mixed).is_err());
     }
 
     /// A KMS that ignores material (returns one key for everything) —
@@ -251,6 +356,9 @@ mod tests {
     impl KmsClient for MaterialIgnoringKms {
         async fn derive(&self, _material: &[u8]) -> anyhow::Result<[u8; 32]> {
             Ok(self.0) // BUG being guarded: same key regardless of material
+        }
+        async fn derive_v2(&self, _material: &[u8]) -> anyhow::Result<[u8; 32]> {
+            Ok(self.0)
         }
     }
 
@@ -266,6 +374,12 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("material"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn v2_selfcheck_needs_keys_distinct_per_material_and_version() {
+        assert!(verify_v2_available(&MockKmsClient::dev()).await.is_ok());
+        assert!(verify_v2_available(&MaterialIgnoringKms([5u8; 32])).await.is_err());
     }
 
     #[tokio::test]

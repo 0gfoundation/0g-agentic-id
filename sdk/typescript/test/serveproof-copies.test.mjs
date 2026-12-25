@@ -231,17 +231,11 @@ test('console servedVersionsListed: the image, sealed and harness a v2 proof nam
     assert.deepEqual(roles(await versionsListed(chain.provider, KAT_IDENTITY, env)), ['image:passed', 'sealed:failed', 'harness:passed']);
   } finally { chain.close(); }
 
-  // AgenticID before 1.4.0: the call reverts (as 0G answers it) — no registry.
-  chain = await trustChain(ethers, { trustRegistry: { error: { code: 3, message: 'execution reverted', data: '0x' } } });
-  try {
-    await assert.rejects(versionsListed(chain.provider, KAT_IDENTITY, env), /no trust registry/);
-  } finally { chain.close(); }
-
-  // A node error that is no revert is a failed read, not "no registry".
+  // A failed read throws: never an answer about the lists.
   for (const error of [{ code: -32603, message: 'internal error' }, { code: -32000, message: 'header not found' }]) {
     chain = await trustChain(ethers, { trustRegistry: { error } });
     try {
-      await assert.rejects(versionsListed(chain.provider, KAT_IDENTITY, env), (e) => !/no trust registry/.test(e.message), JSON.stringify(error));
+      await assert.rejects(versionsListed(chain.provider, KAT_IDENTITY, env), undefined, JSON.stringify(error));
     } finally { chain.close(); }
   }
 });

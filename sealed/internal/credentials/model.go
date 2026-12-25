@@ -203,6 +203,15 @@ func (s *Store) ReleaseSystem(name string) {
 	}
 }
 
+func (s *Store) heldLocked(name string) bool {
+	if s.values[name] != nil || s.defs[name] != nil && s.defs[name].Browser != nil {
+		return true
+	}
+	provider, isModelKey := strings.CutPrefix(name, ModelKeyPrefix)
+	_, isSet := s.models[provider]
+	return isModelKey && isSet
+}
+
 // swapModelsLocked installs the model keys of a newly loaded set, notes them
 // in the owner's audit log (as loaded for the boot's first set, otherwise as
 // set or removed), and reports whether any changed.

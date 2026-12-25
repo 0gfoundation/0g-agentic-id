@@ -640,7 +640,8 @@ composition and model resolution can lag the port being open.
 `proxy` handles the whole `/_seal/auth` verification (owner signs
 `0GSealAuth:0x<sealId>:<ts>:<audience>` with EIP-191, the audience being the
 agent's own public URL; proxy checks the recovered address against the
-on-chain owner, ±300s window) and only then calls
+on-chain owner, or the holder of a delegation record listing `session`
+(`ARCHITECTURE.md` §7), ±300s window) and only then calls
 `AuthResponse(ctx)`. You return a JSON-encodable payload granting the
 verified owner control-plane access — 0g-harness returns `{"token": …}`,
 the owner's bearer token, which the proxy swaps for the harness's own on

@@ -45,6 +45,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"net/http"
 	"net/http/httputil"
@@ -58,6 +59,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"seal-verify/internal/delegation"
 	"seal-verify/internal/framework"
 	"seal-verify/internal/logger"
 	"seal-verify/internal/privsep"
@@ -135,6 +137,42 @@ type Server struct {
 	// agenticID is the contract whose iData writes the sign socket does not
 	// sign (signrules.go); zero turns the rule off.
 	agenticID common.Address
+
+	delegationBearerMu  sync.Mutex
+	delegationBearers   map[string]delegationBearer
+	delegationBearerSeq uint64
+
+	delegationOwnerMu    sync.Mutex
+	delegationOwnerCache map[string]delegationOwnerEntry
+
+	delegationHoldMu   sync.Mutex
+	delegationHolds    map[uint64]delegationHold
+	delegationHoldNext uint64
+
+	ownerSince      int64
+	ownerSinceKnown bool
+
+	revocations        *revocationState
+	delegationPullMu   sync.Mutex
+	delegationAttestor string
+	nextStalePull      time.Time
+}
+
+const ownerSinceUnknown = math.MaxInt64
+
+func (s *Server) SetOwnerSince(t int64, known bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ownerSince, s.ownerSinceKnown = t, known
+}
+
+func (s *Server) ownerSinceAtBoot() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.ownerSinceKnown {
+		return ownerSinceUnknown
+	}
+	return s.ownerSince
 }
 
 // OwnerResolver returns the agent's owner as of right now, by reading the
@@ -254,20 +292,46 @@ func (s *Server) matchFrameworkRoute(path string) (framework.Route, bool) {
 // (framework.BearerTranslator). It reports false when r does not carry the
 // owner's token; other adapters' requests pass unchanged.
 func (s *Server) translateBearer(r *http.Request) bool {
-	bt, ok := s.getAdapter().(framework.BearerTranslator)
-	if !ok {
-		return true
+	ok, _ := s.translateBearerAs(r)
+	return ok
+}
+
+func (s *Server) translateBearerAs(r *http.Request) (ok, stale bool) {
+	bt, isTranslator := s.getAdapter().(framework.BearerTranslator)
+	if !isTranslator {
+		return true, false
 	}
 	token, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !found {
-		return false
+		return false, false
 	}
-	own, ok := bt.TranslateBearer(strings.TrimSpace(token))
+	own, isOwner := bt.TranslateBearer(strings.TrimSpace(token))
+	if isOwner {
+		r.Header.Set("Authorization", "Bearer "+own)
+		return true, false
+	}
+	if !s.delegationBearerHeld(strings.TrimSpace(token)) {
+		return false, false
+	}
+	if s.delegationsStale() {
+		s.pullDelegationsForStaleRequest()
+		return false, true
+	}
+	record := s.delegationBearerRecord(r.Context(), strings.TrimSpace(token))
+	if record == nil {
+		return false, false
+	}
+	s.holdDelegationRequest(r, record)
+	own = s.adapterOwnerToken(r.Context())
+	if own == "" {
+		return false, false
+	}
+	own, ok = bt.TranslateBearer(strings.TrimSpace(own))
 	if !ok {
-		return false
+		return false, false
 	}
 	r.Header.Set("Authorization", "Bearer "+own)
-	return true
+	return true, false
 }
 
 // frameworkRoutesForHello maps the declared routes to the public /hello wire
@@ -349,17 +413,13 @@ func (s *Server) Listen() {
 
 	go func() {
 		fmt.Println("Listening on :8080  GET /healthz | /log | /log/agent (owner-only) | /hello (signed) | /_seal/auth (owner-only) | /* (agent proxy)")
-		_ = http.ListenAndServe(":8080", corsMiddleware(s.ownerGate(mux)))
+		_ = http.ListenAndServe(":8080", s.corsMiddleware(s.ownerGate(mux)))
 	}()
 }
 
 // ── Middleware ──────────────────────────────────────────────────────────────
 
-// corsMiddleware adds the one CORS header the upstream proxy can't set: an
-// explicit Access-Control-Expose-Headers entry for X-Agent-Proof so browsers
-// surface it to JS. Specifically does NOT set Allow-Origin; the outer Daytona
-// proxy already echoes Origin.
-func corsMiddleware(next http.Handler) http.Handler {
+func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Expose-Headers", "X-Agent-Proof")
 		next.ServeHTTP(w, r)
@@ -512,18 +572,25 @@ func (s *Server) handleHello(w http.ResponseWriter, r *http.Request) {
 // On success returns the server's current unix time; on any failure it writes
 // the HTTP error response and returns ok=false, so callers just `return`.
 func (s *Server) verifyOwnerSig(w http.ResponseWriter, r *http.Request, tag, sealID, cachedOwner, wantDigest string) (int64, bool) {
-	ts, _, ok := s.verifyOwnerSigAs(w, r, tag, sealID, cachedOwner, wantDigest)
-	return ts, ok
+	by, ok := s.verifyOwnerSigAs(w, r, tag, sealID, cachedOwner, wantDigest)
+	return by.now, ok
+}
+
+type signedBy struct {
+	now        int64
+	owner      string
+	signer     string
+	delegation *delegation.Record
 }
 
 // verifyOwnerSigAs is verifyOwnerSig, also returning the owner the
-// signature was checked against.
-func (s *Server) verifyOwnerSigAs(w http.ResponseWriter, r *http.Request, tag, sealID, cachedOwner, wantDigest string) (int64, string, bool) {
+// signature was checked against and who signed it.
+func (s *Server) verifyOwnerSigAs(w http.ResponseWriter, r *http.Request, tag, sealID, cachedOwner, wantDigest string) (signedBy, bool) {
 	msg := r.Header.Get("X-Auth-Message")
 	sigHex := r.Header.Get("X-Auth-Signature")
 	if msg == "" || sigHex == "" {
 		http.Error(w, "missing X-Auth-Message or X-Auth-Signature", http.StatusBadRequest)
-		return 0, "", false
+		return signedBy{}, false
 	}
 
 	// Grammar:
@@ -555,12 +622,12 @@ func (s *Server) verifyOwnerSigAs(w http.ResponseWriter, r *http.Request, tag, s
 			grammar = fmt.Sprintf("%q:0x<sealID>:<ts>:<sha256(body)>:<audience>", tag)
 		}
 		http.Error(w, "X-Auth-Message must be "+grammar, http.StatusBadRequest)
-		return 0, "", false
+		return signedBy{}, false
 	}
 	if wantDigest != "" {
 		if !strings.EqualFold(strings.TrimPrefix(parts[3], "0x"), wantDigest) {
 			http.Error(w, "signed body digest does not match the request body", http.StatusUnauthorized)
-			return 0, "", false
+			return signedBy{}, false
 		}
 		// Shift so the audience check below stays one expression for both
 		// grammars: audience is the last field either way.
@@ -568,31 +635,31 @@ func (s *Server) verifyOwnerSigAs(w http.ResponseWriter, r *http.Request, tag, s
 	}
 	if !strings.EqualFold(parts[1], "0x"+sealID) {
 		http.Error(w, "seal_id mismatch", http.StatusUnauthorized)
-		return 0, "", false
+		return signedBy{}, false
 	}
 	ts, err := strconv.ParseInt(parts[2], 10, 64)
 	if err != nil {
 		http.Error(w, "bad timestamp in X-Auth-Message", http.StatusBadRequest)
-		return 0, "", false
+		return signedBy{}, false
 	}
 	now := time.Now().Unix()
 	if ts > now+authWindowSec || ts < now-authWindowSec {
 		http.Error(w, "stale or future X-Auth-Message timestamp", http.StatusUnauthorized)
-		return 0, "", false
+		return signedBy{}, false
 	}
 	if s.publicURL != "" {
 		want := strings.TrimRight(s.publicURL, "/")
 		got := strings.TrimRight(parts[3], "/")
 		if !strings.EqualFold(got, want) {
 			http.Error(w, "audience mismatch: signature not bound to this agent's URL", http.StatusUnauthorized)
-			return 0, "", false
+			return signedBy{}, false
 		}
 	}
 
 	sigBytes, err := hex.DecodeString(strings.TrimPrefix(sigHex, "0x"))
 	if err != nil || len(sigBytes) != 65 {
 		http.Error(w, "X-Auth-Signature must be 65-byte hex", http.StatusBadRequest)
-		return 0, "", false
+		return signedBy{}, false
 	}
 	if sigBytes[64] >= 27 {
 		sigBytes[64] -= 27
@@ -602,12 +669,12 @@ func (s *Server) verifyOwnerSigAs(w http.ResponseWriter, r *http.Request, tag, s
 	pub, err := crypto.SigToPub(hash, sigBytes)
 	if err != nil {
 		http.Error(w, "signature recover: "+err.Error(), http.StatusBadRequest)
-		return 0, "", false
+		return signedBy{}, false
 	}
 	owner, ok := s.resolveOwner(r.Context(), cachedOwner)
 	if !ok {
 		http.Error(w, "owner lookup unavailable, retry", http.StatusServiceUnavailable)
-		return 0, "", false
+		return signedBy{}, false
 	}
 	// The agent belongs to someone else now: this container serves neither
 	// owner (ownerlock.go). The owner cached at bootstrap is the one it was
@@ -615,15 +682,18 @@ func (s *Server) verifyOwnerSigAs(w http.ResponseWriter, r *http.Request, tag, s
 	s.SetBootOwner(cachedOwner)
 	if locked, _ := s.ObserveOwner(owner); locked {
 		writeOwnerLocked(w)
-		return 0, "", false
+		return signedBy{}, false
 	}
 
-	recovered := crypto.PubkeyToAddress(*pub).Hex()
-	if !strings.EqualFold(recovered, owner) {
-		http.Error(w, "signer is not the agent owner", http.StatusUnauthorized)
-		return 0, "", false
+	recovered := crypto.PubkeyToAddress(*pub)
+	if strings.EqualFold(recovered.Hex(), owner) {
+		return signedBy{now: now, owner: owner, signer: owner}, true
 	}
-	return now, owner, true
+	if len(r.Header.Values(DelegationRecordHeader)) > 0 {
+		return s.verifyDelegation(w, r, tag, sealID, owner, recovered, now)
+	}
+	http.Error(w, "signer is not the agent owner", http.StatusUnauthorized)
+	return signedBy{}, false
 }
 
 // resolveOwner returns the owner to check a signature against. With a
@@ -666,7 +736,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "agent not ready", http.StatusServiceUnavailable)
 		return
 	}
-	now, ok := s.verifyOwnerSig(w, r, "0GSealAuth", sealID, owner, "")
+	by, ok := s.verifyOwnerSigAs(w, r, "0GSealAuth", sealID, owner, "")
 	if !ok {
 		return
 	}
@@ -676,21 +746,35 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "framework adapter not resolved yet", http.StatusServiceUnavailable)
 		return
 	}
-	payload, err := adapter.AuthResponse(r.Context())
-	if err != nil {
-		http.Error(w, "auth response: "+err.Error(), http.StatusServiceUnavailable)
-		return
-	}
 
-	envelope := map[string]any{}
-	if m, ok := payload.(map[string]any); ok {
-		for k, v := range m {
-			envelope[k] = v
+	var envelope map[string]any
+	if by.delegation != nil {
+		if !s.signedRequestTaken(r) {
+			http.Error(w, "this signed request was already used; sign a fresh one", http.StatusConflict)
+			return
 		}
+		token := s.mintDelegationBearer(by.delegation, by.owner, by.now)
+		if token == "" {
+			http.Error(w, "mint delegation bearer: no entropy", http.StatusInternalServerError)
+			return
+		}
+		envelope = map[string]any{"token": token, "ts": by.now}
 	} else {
-		envelope["payload"] = payload
+		payload, err := adapter.AuthResponse(r.Context())
+		if err != nil {
+			http.Error(w, "auth response: "+err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		envelope = map[string]any{}
+		if m, ok := payload.(map[string]any); ok {
+			for k, v := range m {
+				envelope[k] = v
+			}
+		} else {
+			envelope["payload"] = payload
+		}
+		envelope["ts"] = by.now
 	}
-	envelope["ts"] = now
 
 	body, err := json.Marshal(envelope)
 	if err != nil {
@@ -804,9 +888,16 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		if rt.Auth == "bearer" && r.Method != http.MethodOptions && !s.translateBearer(r) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
+		if rt.Auth == "bearer" && r.Method != http.MethodOptions {
+			ok, stale := s.translateBearerAs(r)
+			if stale {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "revocations_stale"})
+				return
+			}
+			if !ok {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
 		}
 		// A route may pin its own loopback backend (a framework whose
 		// surfaces are separate processes/ports); empty keeps the single
