@@ -212,13 +212,14 @@ pub(crate) async fn settle(
     cards: &[Card],
     money: Option<StorageMoney>,
     now: i64,
-) -> Result<(), SettleError> {
+) -> Result<bool, SettleError> {
     let Some(account) = row.account_id.clone() else {
-        return Ok(());
+        return Ok(false);
     };
     let agent = row.agent;
     let mut current = row.clone();
     let mut taken_now: Option<Address> = None;
+    let mut changed = false;
 
     if let (Some(wanted), Some(by)) = (row.wanted_card.clone(), row.wanted_owner) {
         let found = cards.iter().find(|card| card.id == wanted).cloned();
@@ -242,6 +243,7 @@ pub(crate) async fn settle(
                 current.cap_micros = Some(cap_micros);
                 current.wanted_card = None;
                 current.wanted_owner = None;
+                changed = true;
             }
             Some(CardState::Offered) => {
                 for card in cards {
@@ -286,6 +288,7 @@ pub(crate) async fn settle(
                         current.cap_micros = Some(card.cap_micros);
                         current.wanted_card = None;
                         current.wanted_owner = None;
+                        changed = true;
                     }
                     Err(AccountError::Refused { op, code }) => {
                         put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
@@ -306,6 +309,7 @@ pub(crate) async fn settle(
                 put_or_busy(store, agent, turn, RowWrite::NothingWanted).await?;
                 current.wanted_card = None;
                 current.wanted_owner = None;
+                changed = true;
             }
         }
     }
@@ -379,6 +383,7 @@ pub(crate) async fn settle(
                         current.key_address = Some(added.address);
                         current.key_principal = Some(added.principal_id);
                         current.key_owner = Some(by);
+                        changed = true;
                         break;
                     }
                     Err(AccountError::KeyTaken) => {
@@ -432,7 +437,7 @@ pub(crate) async fn settle(
         })
         .await
         .map_err(|error| SettleError::Unavailable("store", format!("{error}")))?;
-    Ok(())
+    Ok(changed)
 }
 
 const GUEST_LIFE: i64 = 30 * 86_400;

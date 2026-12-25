@@ -1,17 +1,17 @@
 //! What the routes, a boot and a merge ask for, against the store.
 
-use super::rows::{RowWrite, SeenState, StorageRow, StorageStore};
+use super::rows::{RowWrite, Seen, SeenState, StorageRow, StorageStore};
 use super::settle::{self, brought_by, max_bytes, month_window, sight, standing_for, standing_of};
 use super::Limits;
-use crate::account_service::{AccountError, AccountService, CardState};
+use crate::account_service::{AccountError, AccountService, Card, CardState, Standing};
 use crate::agent_storage::{
-    AgentFiles, AgentStorage, CardStanding, ListedStorage, Offer, OwnAccount, StorageAccess,
-    StorageError, StorageView, Tended,
+    AgentFile, AgentFiles, AgentStorage, CardStanding, ListedStorage, Offer, OwnAccount,
+    OwnStorage, ReadKey, StorageAccess, StorageError, StorageView, Tended, Whose,
 };
 use crate::config::StorageAccounts;
 use crate::kms::KmsClient;
 use crate::types::SealId;
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -110,8 +110,16 @@ impl AccountStorage {
 
 #[async_trait::async_trait]
 impl AgentStorage for AccountStorage {
-    async fn own_account(&self, _agent: SealId) -> Result<Option<OwnAccount>, StorageError> {
-        Ok(None)
+    async fn own_account(&self, agent: SealId) -> Result<Option<OwnAccount>, StorageError> {
+        let row = self.store.get(agent).await.map_err(records)?;
+        let Some(account) = row.as_ref().and_then(|row| row.account_id.clone()) else {
+            return Ok(None);
+        };
+        let cap = row.expect("read").cap_micros;
+        Ok(Some(OwnAccount {
+            account,
+            max_bytes: cap.map_or(0, max_bytes),
+        }))
     }
 
     async fn look(&self, agent: SealId, owner: Address) -> Result<StorageView, StorageError> {
@@ -273,31 +281,214 @@ impl AgentStorage for AccountStorage {
         said
     }
 
-    async fn ready(&self, _agent: SealId, _owner: Address) -> Result<(), StorageError> {
-        Ok(())
+    async fn ready(&self, agent: SealId, owner: Address) -> Result<(), StorageError> {
+        let files = match self.files.current_files(agent).await {
+            Ok(files) => files,
+            Err(_) => return Err(StorageError::Unavailable(NOT_READ.into())),
+        };
+        if files.is_empty() {
+            let row = self.store.get(agent).await.map_err(records)?;
+            if row
+                .as_ref()
+                .and_then(|row| row.account_id.as_ref())
+                .is_none()
+            {
+                return Ok(());
+            }
+            match self.look_after(agent, false).await {
+                Looked::Done | Looked::Skipped => {}
+                one => {
+                    tracing::warn!(trouble = ?one, "storage: a card could not be settled");
+                }
+            }
+            return Ok(());
+        }
+        self.ready_on_files(agent, owner, &files).await
     }
 
     async fn for_boot(
         &self,
-        _agent: SealId,
-        _owner: Address,
+        agent: SealId,
+        owner: Address,
     ) -> Result<Option<StorageAccess>, StorageError> {
-        Ok(None)
+        let files = match self.files.current_files(agent).await {
+            Ok(files) => files,
+            Err(_) => return Err(StorageError::Unavailable(NOT_READ.into())),
+        };
+        if !files.is_empty() {
+            let settings = self
+                .settings
+                .as_ref()
+                .ok_or_else(|| StorageError::Unavailable(AWAY.into()))?;
+            let row = self.store.get(agent).await.map_err(records)?;
+            let Some(row) = row else {
+                return Err(StorageError::Unavailable(AWAY.into()));
+            };
+            let Some(account) = row.account_id.clone() else {
+                return Err(StorageError::Unavailable(AWAY.into()));
+            };
+            if row.key_id.is_none() || row.key_owner != Some(owner) {
+                return Err(StorageError::Unavailable(AWAY.into()));
+            }
+            let secret = match self.own_key_of(&row, &account).await? {
+                Some(secret) => secret,
+                None => return Err(StorageError::Unavailable(AWAY.into())),
+            };
+            let mut read = Vec::new();
+            for other in other_accounts(&files, Some(&account)) {
+                read.push(self.living_guest_key(agent, &other).await?);
+            }
+            let held = self
+                .files
+                .held_bytes(&account)
+                .await
+                .map_err(|_| StorageError::Unavailable(NOT_READ.into()))?;
+            let access = StorageAccess {
+                version: 1,
+                relayer: settings.relayer.clone(),
+                chain_id: self.chain_id,
+                payouts: format!("{:#x}", settings.payouts),
+                write: Some(OwnStorage {
+                    account: account.clone(),
+                    key: B256::from(secret),
+                    max_bytes: row.cap_micros.map_or(0, max_bytes),
+                    held_bytes: held,
+                }),
+                read,
+            };
+            return Ok(Some(access));
+        }
+        let Some(settings) = self.settings.as_ref() else {
+            return Ok(None);
+        };
+        let row = self.store.get(agent).await.map_err(records)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if row.account_id.is_none() {
+            return Ok(None);
+        }
+        if !(row.key_id.is_some()
+            && row.key_owner == Some(owner)
+            && row.card_owner == Some(owner)
+            && row.state == SeenState::Active)
+        {
+            return Ok(None);
+        }
+        let account = row.account_id.clone().expect("checked");
+        let Some(secret) = self.own_key_of(&row, &account).await? else {
+            return Ok(None);
+        };
+        let held = self
+            .files
+            .held_bytes(&account)
+            .await
+            .map_err(|_| StorageError::Unavailable(NOT_READ.into()))?;
+        Ok(Some(StorageAccess {
+            version: 1,
+            relayer: settings.relayer.clone(),
+            chain_id: self.chain_id,
+            payouts: format!("{:#x}", settings.payouts),
+            write: Some(OwnStorage {
+                account,
+                key: B256::from(secret),
+                max_bytes: row.cap_micros.map_or(0, max_bytes),
+                held_bytes: held,
+            }),
+            read: Vec::new(),
+        }))
     }
 
     async fn for_merge(
         &self,
-        _source: SealId,
-        _reader: SealId,
+        source: SealId,
+        reader: SealId,
     ) -> Result<Option<StorageAccess>, StorageError> {
-        Ok(None)
+        let files = match self.files.current_files(source).await {
+            Ok(files) => files,
+            Err(_) => return Err(StorageError::Unavailable(NOT_READ.into())),
+        };
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let Some(settings) = self.settings.as_ref() else {
+            return Err(StorageError::Unavailable(AWAY.into()));
+        };
+        let reader_row = self.store.get(reader).await.map_err(records)?;
+        let own = reader_row.as_ref().and_then(|row| row.account_id.clone());
+        let mut read = Vec::new();
+        for account in other_accounts(&files, None) {
+            if Some(&account) == own.as_ref() {
+                let Some(row) = reader_row.as_ref() else {
+                    return Err(StorageError::Unavailable(AWAY.into()));
+                };
+                let Some(secret) = self.own_key_of(row, &account).await? else {
+                    return Err(StorageError::Unavailable(AWAY.into()));
+                };
+                read.push(ReadKey {
+                    account,
+                    key: B256::from(secret),
+                });
+            } else {
+                let guest = self
+                    .guest_for(reader, &account, files.iter().filter(|file| file.account == account).map(|file| file.size).sum())
+                    .await
+                    .map_err(|error| match error {
+                        settle::SettleError::Refused(op, code) => {
+                            tracing::error!(op, code = %code, "storage: a guest key could not be made");
+                            StorageError::Unavailable(AWAY.into())
+                        }
+                        settle::SettleError::Unavailable(op, why) => {
+                            tracing::warn!(op, why = %why, "storage: no answer for a guest key");
+                            StorageError::Unavailable(AWAY.into())
+                        }
+                        settle::SettleError::Busy => StorageError::Busy,
+                    })?;
+                read.push(ReadKey {
+                    account,
+                    key: B256::from(guest.secret),
+                });
+            }
+        }
+        Ok(Some(StorageAccess {
+            version: 1,
+            relayer: settings.relayer.clone(),
+            chain_id: self.chain_id,
+            payouts: format!("{:#x}", settings.payouts),
+            write: None,
+            read,
+        }))
     }
 
     async fn listed(
         &self,
-        _agents: &[(SealId, Address)],
+        agents: &[(SealId, Address)],
     ) -> Result<HashMap<SealId, ListedStorage>, StorageError> {
-        Ok(HashMap::new())
+        let wanted: Vec<SealId> = agents.iter().map(|(agent, _)| *agent).collect();
+        let rows = self.store.get_many(&wanted).await.map_err(records)?;
+        Ok(agents
+            .iter()
+            .filter_map(|(agent, owner)| {
+                let row = rows.get(agent)?;
+                row.account_id.as_ref()?;
+                let cap = match row.state {
+                    SeenState::Active | SeenState::Ending => row.cap_micros,
+                    _ => None,
+                };
+                let ends_at = match row.state {
+                    SeenState::Ending | SeenState::Unpaid => row.ends_at,
+                    _ => None,
+                };
+                Some((
+                    *agent,
+                    ListedStorage {
+                        state: standing_for(row, *owner, None),
+                        cap_micros: cap,
+                        ends_at,
+                    },
+                ))
+            })
+            .collect())
     }
 
     async fn send_notices_code(&self, _address: &str) -> Result<(), StorageError> {
@@ -309,7 +500,60 @@ impl AgentStorage for AccountStorage {
     }
 
     async fn tend(&self) -> Result<Tended, StorageError> {
-        Ok(Tended::default())
+        if self.service.is_none() {
+            return Ok(Tended::default());
+        }
+        let due = self
+            .store
+            .due(
+                self.limits.not_active_after,
+                self.limits.seen_after,
+                self.limits.batch,
+            )
+            .await
+            .map_err(records)?;
+        let mut counted = Tended::default();
+        let mut away = 0;
+        for chunk in due.chunks(self.limits.chunk) {
+            let mut held = Vec::new();
+            for agent in chunk {
+                held.push(self.look_after(*agent, true).await);
+            }
+            for outcome in held {
+                if away >= self.limits.away_after {
+                    break;
+                }
+                match outcome {
+                    Looked::Skipped => {}
+                    Looked::Done => counted.agents += 1,
+                    Looked::Answered => {
+                        counted.agents += 1;
+                        counted.failed += 1;
+                        away += 1;
+                    }
+                    Looked::Away => {
+                        counted.agents += 1;
+                        counted.failed += 1;
+                        away += 1;
+                    }
+                }
+            }
+            if away >= self.limits.away_after {
+                tracing::error!("storage: the account service is away; the pass ends early");
+                break;
+            }
+        }
+        let Some(service) = self.service.as_deref() else {
+            return Ok(counted);
+        };
+        match service.notices_ready().await {
+            Ok(true) => {}
+            Ok(false) => tracing::error!(
+                "storage: no agent can save anything until the notices address is bound again (POST /storage/notices)"
+            ),
+            Err(error) => tracing::warn!(error = %format!("{error:?}"), "storage: notices cannot be asked"),
+        }
+        Ok(counted)
     }
 }
 
@@ -392,7 +636,7 @@ impl AccountStorage {
         )
         .await
         {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(settle::SettleError::Refused(_, code)) => {
                 let now = self.look(agent, owner).await?;
                 return Err(StorageError::CardRefused {
@@ -407,5 +651,376 @@ impl AccountStorage {
             Err(settle::SettleError::Busy) => return Err(StorageError::Busy),
         }
         self.look(agent, owner).await
+    }
+}
+
+/// What one pass over one agent came to.
+#[derive(Clone, Copy, Debug)]
+enum Looked {
+    /// Somebody else held the turn.
+    Skipped,
+    /// Everything was done.
+    Done,
+    /// Something was said, but not well.
+    Answered,
+    /// No answer at all.
+    Away,
+}
+
+fn other_accounts(files: &[AgentFile], except: Option<&str>) -> Vec<String> {
+    let mut accounts = Vec::new();
+    for file in files {
+        if Some(file.account.as_str()) != except && !accounts.contains(&file.account) {
+            accounts.push(file.account.clone());
+        }
+    }
+    accounts
+}
+
+/// What the row alone says a start that cannot read the cards: a card in
+/// force that somebody else brought is `Other`, whatever its last seen state.
+fn row_alone_standing(row: &StorageRow, owner: Address) -> CardStanding {
+    if row.card_owner == Some(owner) {
+        return CardStanding::Active;
+    }
+    if row.card_id.is_some() {
+        return CardStanding::Other;
+    }
+    standing_for(row, owner, None)
+}
+
+fn account_bytes(files: &[AgentFile], account: &str) -> u64 {
+    files
+        .iter()
+        .filter(|file| file.account == account)
+        .map(|file| file.size)
+        .sum()
+}
+
+impl AccountStorage {
+    fn keys(&self) -> settle::KeySource {
+        settle::KeySource {
+            chain_id: self.chain_id,
+            contract: self.contract,
+        }
+    }
+
+    /// The key of the row, derived by its number, given out only when its
+    /// address is the one the row says.
+    async fn own_key_of(
+        &self,
+        row: &StorageRow,
+        account: &str,
+    ) -> Result<Option<[u8; 32]>, StorageError> {
+        if row.key_number == 0 {
+            return Ok(None);
+        }
+        let material = crate::account_service::storage_key_material(
+            self.chain_id,
+            self.contract,
+            account,
+            row.agent,
+            row.key_number,
+        );
+        let secret = self
+            .kms
+            .derive(&material)
+            .await
+            .map_err(|error| records(error))?;
+        let address = crate::account_service::mocks::address_of(&secret);
+        if row.key_address != Some(address) {
+            tracing::error!("storage: the key of a row is not the one it says");
+            return Err(StorageError::Unavailable(AWAY.into()));
+        }
+        Ok(Some(secret))
+    }
+
+    /// A living guest key of `agent` for `account`, derived by its number.
+    async fn living_guest_key(
+        &self,
+        agent: SealId,
+        account: &str,
+    ) -> Result<ReadKey, StorageError> {
+        let row = self
+            .store
+            .guest(account, agent)
+            .await
+            .map_err(records)?
+            .ok_or_else(|| StorageError::Unavailable(AWAY.into()))?;
+        if row.expires_at <= (self.now)() {
+            return Err(StorageError::Unavailable(AWAY.into()));
+        }
+        let material = crate::account_service::storage_key_material(
+            self.chain_id,
+            self.contract,
+            account,
+            agent,
+            row.key_number,
+        );
+        let secret = self
+            .kms
+            .derive(&material)
+            .await
+            .map_err(|error| records(error))?;
+        if crate::account_service::mocks::address_of(&secret) != row.key_address {
+            tracing::error!("storage: a guest key of a row is not the one it says");
+            return Err(StorageError::Unavailable(AWAY.into()));
+        }
+        Ok(ReadKey {
+            account: account.to_string(),
+            key: B256::from(secret),
+        })
+    }
+
+    async fn guest_for(
+        &self,
+        reader: SealId,
+        account: &str,
+        bytes: u64,
+    ) -> Result<settle::Guest, settle::SettleError> {
+        let service = self.service.as_deref().expect("asked with settings");
+        settle::guest_key(
+            self.store.as_ref(),
+            service,
+            self.kms.as_ref(),
+            &self.keys(),
+            reader,
+            account,
+            bytes,
+            (self.now)(),
+        )
+        .await
+    }
+
+    /// The whole start check for an agent whose data is on the new storage.
+    async fn ready_on_files(
+        &self,
+        agent: SealId,
+        owner: Address,
+        files: &[AgentFile],
+    ) -> Result<(), StorageError> {
+        let Some(settings) = self.settings.as_ref() else {
+            return Err(StorageError::Unavailable(AWAY.into()));
+        };
+        let _ = settings;
+        let row = self.store.get(agent).await.map_err(records)?;
+        let Some(row) = row else {
+            return Err(StorageError::CardMissing(CardStanding::None));
+        };
+        let Some(account) = row.account_id.clone() else {
+            return Err(StorageError::CardMissing(CardStanding::None));
+        };
+        let others = other_accounts(files, Some(&account));
+        let guest_futures: Vec<_> = others
+            .iter()
+            .map(|other| self.guest_for(agent, other, account_bytes(files, other)))
+            .collect();
+        let (cards, guests) = tokio::join!(
+            self.asked_cards(&account),
+            futures::future::join_all(guest_futures)
+        );
+        let (_, fresh) = self.look_after_inner(agent, false, cards.as_deref()).await;
+        let cards = fresh.or(cards);
+        let row = self.store.get(agent).await.map_err(records)?;
+        let Some(row) = row else {
+            return Err(StorageError::CardMissing(CardStanding::None));
+        };
+        match cards.as_ref() {
+            Some(cards) => {
+                let seen = sight(&row, cards, None);
+                if seen.state == SeenState::Active
+                    && brought_by(&row, seen.live.as_deref()) == Some(owner)
+                {
+                } else {
+                    return Err(StorageError::CardMissing(standing_of(
+                        seen.state,
+                        &row,
+                        owner,
+                        seen.live.as_deref(),
+                    )));
+                }
+            }
+            None => {
+                if row.card_owner != Some(owner) && row.wanted_owner != Some(owner) {
+                    return Err(StorageError::CardMissing(row_alone_standing(&row, owner)));
+                }
+            }
+        }
+        for guest in guests {
+            if let Err(error) = guest {
+                tracing::warn!(error = %format!("{error:?}"), "storage: a guest key could not be made");
+                return Err(StorageError::Unavailable(AWAY.into()));
+            }
+        }
+        let mut refusals = Vec::new();
+        if let Some(secret) = self.own_key_of(&row, &account).await? {
+            if let Some(standing) = self.asked_standing(&secret).await {
+                if !standing.serves {
+                    refusals.push((Whose::Own, standing));
+                }
+            }
+        } else {
+            return Err(StorageError::Unavailable(AWAY.into()));
+        }
+        let whose = self
+            .store
+            .agents_of_accounts(&others)
+            .await
+            .map_err(records)?;
+        for other in &others {
+            let Some(row) = self.store.guest(other, agent).await.map_err(records)? else {
+                continue;
+            };
+            let material = crate::account_service::storage_key_material(
+                self.chain_id,
+                self.contract,
+                other,
+                agent,
+                row.key_number,
+            );
+            let Ok(secret) = self.kms.derive(&material).await else {
+                continue;
+            };
+            if let Some(standing) = self.asked_standing(&secret).await {
+                if !standing.serves {
+                    let whose = whose
+                        .get(other)
+                        .map(|agent| Whose::Agent(*agent))
+                        .unwrap_or(Whose::Own);
+                    refusals.push((whose, standing));
+                }
+            }
+        }
+        for (whose, standing) in refusals {
+            if matches!(
+                standing.reason.as_str(),
+                "key_unknown" | "key_revoked" | "key_not_storage" | "account_inactive"
+            ) {
+                tracing::error!(
+                    reason = %standing.reason,
+                    "storage: a key this agent needs is broken; AgentDNA has to repair it"
+                );
+                return Err(StorageError::Unavailable(AWAY.into()));
+            }
+            return Err(StorageError::Refused {
+                whose,
+                reason: standing.reason,
+                resets_at: standing.resets_at,
+            });
+        }
+        Ok(())
+    }
+
+    async fn asked_cards(&self, account: &str) -> Option<Vec<Card>> {
+        let Some(service) = self.service.as_deref() else {
+            return None;
+        };
+        asked(service.cards(account), self.limits.page).await
+    }
+
+    async fn asked_standing(&self, secret: &[u8; 32]) -> Option<Standing> {
+        let Some(service) = self.service.as_deref() else {
+            return None;
+        };
+        asked(service.standing(secret), self.limits.page).await
+    }
+
+    /// Reads the cards, settles what is open while the turn is free, and
+    /// notes what was seen. One agent's trouble stays with that agent.
+    async fn look_after(&self, agent: SealId, with_money: bool) -> Looked {
+        self.look_after_inner(agent, with_money, None).await.0
+    }
+
+    async fn look_after_inner(
+        &self,
+        agent: SealId,
+        with_money: bool,
+        cards: Option<&[Card]>,
+    ) -> (Looked, Option<Vec<Card>>) {
+        let Some(service) = self.service.as_deref() else {
+            return (Looked::Skipped, None);
+        };
+        let Some(row) = self.store.get(agent).await.ok().flatten() else {
+            return (Looked::Skipped, None);
+        };
+        let Some(account) = row.account_id.clone() else {
+            return (Looked::Skipped, None);
+        };
+        let cards = match cards {
+            Some(cards) => Some(cards.to_vec()),
+            None => asked(service.cards(&account), self.limits.page).await,
+        };
+        let mut looked = Looked::Done;
+        if cards.is_none() {
+            looked = Looked::Away;
+        }
+        let turn = self
+            .store
+            .take_turn(agent, self.limits.turn.as_secs() as i64)
+            .await;
+        let mut money = None;
+        let mut settled: Option<Vec<Card>> = None;
+        if let Ok(Some(turn)) = turn {
+            if let Some(cards) = cards.clone() {
+                match settle::settle(
+                    self.store.as_ref(),
+                    service,
+                    self.kms.as_ref(),
+                    &self.keys(),
+                    &row,
+                    &turn.id,
+                    &cards,
+                    None,
+                    (self.now)(),
+                )
+                .await
+                {
+                    Ok(true) => {
+                        settled = Some(
+                            asked(service.cards(&account), self.limits.page)
+                                .await
+                                .unwrap_or(cards.clone()),
+                        );
+                    }
+                    Ok(false) => settled = Some(cards),
+                    Err(_) => looked = Looked::Answered,
+                }
+            }
+            if let Err(error) = self.store.end_turn(agent, &turn.id).await {
+                tracing::warn!(error = %error, "storage: the turn stays until it runs out");
+            }
+        } else {
+            looked = Looked::Skipped;
+        }
+        let row = self.store.get(agent).await.ok().flatten().unwrap_or(row);
+        let cards = settled.clone().or(cards);
+        let seen = match cards.as_ref() {
+            Some(cards) => {
+                if with_money
+                    && !cards
+                        .iter()
+                        .any(|card| matches!(card.state, CardState::Active))
+                {
+                    let (from, to) = month_window((self.now)());
+                    money = asked(service.money(&account, from, to), self.limits.page).await;
+                }
+                sight(&row, cards, money)
+            }
+            None => return (looked, None),
+        };
+        if let Err(error) = self
+            .store
+            .seen(&Seen {
+                agent,
+                card_id: row.card_id.clone(),
+                state: seen.state,
+                ends_at: seen.ends_at,
+                read_at: (self.now)(),
+            })
+            .await
+        {
+            tracing::warn!(error = %error, "storage: what was seen could not be noted");
+        }
+        (looked, cards)
     }
 }

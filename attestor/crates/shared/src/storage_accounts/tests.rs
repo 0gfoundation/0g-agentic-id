@@ -585,7 +585,7 @@ async fn settle_it(
     account: &str,
     money: Option<StorageMoney>,
     now: i64,
-) -> Result<(), settle::SettleError> {
+) -> Result<bool, settle::SettleError> {
     let turn = store.take_turn(agent, 60).await.unwrap().expect("the turn");
     let row = store.get(agent).await.unwrap().unwrap();
     let cards = service.cards(account).await.unwrap();
@@ -1821,7 +1821,7 @@ impl KillWorld {
         .with_clock(|| 1_798_190_000)
     }
 
-    async fn the_end_is_as_before(&self, agent: SealId) {
+    async fn the_end_is_as_before(&self, agent: SealId, ending: bool) {
         let row = self.store.get(agent).await.unwrap().unwrap();
         assert_eq!(row.card_id.as_deref(), Some(self.wang_card.as_str()));
         assert_eq!(row.card_owner, Some(WANG));
@@ -1829,11 +1829,16 @@ impl KillWorld {
         assert_eq!(row.key_number, 1, "Wang's key is still the one");
         assert_eq!(row.key_owner, Some(WANG));
         let cards = self.service.cards(&self.account).await.unwrap();
+        let wang_state = if ending {
+            CardState::HandingBack
+        } else {
+            CardState::Active
+        };
         assert!(
             cards
                 .iter()
-                .any(|card| card.id == self.wang_card && card.state == CardState::Active),
-            "Wang's card still pays: {cards:?}"
+                .any(|card| card.id == self.wang_card && card.state == wang_state),
+            "Wang's card is as it was: {cards:?}"
         );
         assert!(
             cards
@@ -2019,22 +2024,49 @@ async fn wherever_it_dies_the_next_accept_start_or_pass_finishes_it_the_same_way
                             )
                         }
                     };
-                    let who = if wallet { LI } else { WANG };
+                    let who = LI;
                     let _ = interrupted.accept(agent, who, &world.offer, wallet).await;
                     *world.service.meanwhile.lock().unwrap() = None;
+                    let row_after = world.store.get(agent).await.unwrap().unwrap();
+                    let wanted = row_after.wanted_card.clone();
+                    let whole = wanted.is_some()
+                        || row_after.card_id.as_deref() == Some(world.offer.as_str());
                     let storage = world.storage();
                     match recover {
                         Recover::Accept => {
                             let _ = storage.accept(agent, LI, &world.offer, true).await.unwrap();
+                            world.the_end_is_whole(agent).await;
                         }
                         Recover::Ready => {
-                            storage.ready(agent, LI).await.unwrap();
+                            if whole {
+                                storage.ready(agent, LI).await.unwrap_or_else(|one| {
+                                    panic!("{mode} at {n}, order {order}: {one:?}")
+                                });
+                                world.the_end_is_whole(agent).await;
+                            } else {
+                                let standing = if ending {
+                                    CardStanding::Ending
+                                } else {
+                                    CardStanding::Other
+                                };
+                                match storage.ready(agent, LI).await {
+                                    Err(one) => assert_eq!(one, StorageError::CardMissing(standing)),
+                                    Ok(()) => panic!(
+                                        "{mode} at {n}, order {order}: ready passed where the row wanted nothing"
+                                    ),
+                                }
+                                world.the_end_is_as_before(agent, ending).await;
+                            }
                         }
                         Recover::Tend => {
                             storage.tend().await.unwrap();
+                            if whole {
+                                world.the_end_is_whole(agent).await;
+                            } else {
+                                world.the_end_is_as_before(agent, ending).await;
+                            }
                         }
                     }
-                    world.the_end_is_whole(agent).await;
                 }
             }
         }
@@ -2398,12 +2430,22 @@ async fn an_agent_in_order(
     let account = service.open(agent).await.unwrap();
     let card = service.offer(&account, "wang", 1_000_000);
     service.take_card(&account, &card).await.unwrap();
+    let secret = MockKmsClient::dev()
+        .derive(&storage_key_material(
+            16602,
+            KEYS.contract,
+            &account,
+            agent,
+            1,
+        ))
+        .await
+        .unwrap();
     let key = service
         .add_key(&NewKey {
             account_id: account.clone(),
             holder: agent,
             role: KeyRole::Own,
-            private_key: [3; 32],
+            private_key: secret,
         })
         .await
         .unwrap();
@@ -2586,6 +2628,17 @@ async fn a_start_makes_a_key_for_every_other_account_of_the_list() {
     let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
     let other = SealId::repeat_byte(0x22);
     let other_account = service.open(other).await.unwrap();
+    let host_card = service.offer(&other_account, "host", 1_000_000);
+    service.take_card(&other_account, &host_card).await.unwrap();
+    put_row(
+        store.as_ref(),
+        other,
+        Some(&other_account),
+        None,
+        None,
+        None,
+    )
+    .await;
     files.stores_in(agent, &[&account, &other_account]);
     let storage = world(store.clone(), service.clone(), files.clone());
 
@@ -2595,7 +2648,11 @@ async fn a_start_makes_a_key_for_every_other_account_of_the_list() {
         "a guest key for the other account is made"
     );
 
-    let storage = world(store, service.clone(), files);
+    let storage = world(store, service.clone(), files.clone());
+    files.stores_in(
+        SealId::repeat_byte(0x33),
+        &["00000000-0000-7000-8000-000000000099"],
+    );
     service.refuse(
         "add_key",
         AccountError::Unavailable {
@@ -2695,6 +2752,15 @@ async fn a_refused_guest_key_names_the_agent_whose_account_it_is() {
         .take_card(&other_account, &other_card)
         .await
         .unwrap();
+    put_row(
+        store.as_ref(),
+        other,
+        Some(&other_account),
+        None,
+        None,
+        None,
+    )
+    .await;
     files.stores_in(agent, &[&account, &other_account]);
     let storage = world(store.clone(), service.clone(), files.clone());
 
@@ -2721,8 +2787,9 @@ async fn a_start_of_an_agent_that_is_not_on_the_new_storage_asks_for_its_cards_o
     let agent = SealId::repeat_byte(0x11);
     let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
     *files.files.lock().unwrap() = HashMap::new();
-    let storage = world(store, service.clone(), files);
+    let storage = world(store, service.clone(), files.clone());
 
+    service.forget_calls();
     storage.ready(agent, LI).await.unwrap();
     let said: Vec<_> = service
         .calls()
@@ -2846,6 +2913,17 @@ async fn for_boot_needs_a_living_guest_key_for_every_other_account() {
     let account = an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, LI).await;
     let other = SealId::repeat_byte(0x22);
     let other_account = service.open(other).await.unwrap();
+    let host_card = service.offer(&other_account, "host", 1_000_000);
+    service.take_card(&other_account, &host_card).await.unwrap();
+    put_row(
+        store.as_ref(),
+        other,
+        Some(&other_account),
+        None,
+        None,
+        None,
+    )
+    .await;
     files.stores_in(agent, &[&account, &other_account]);
     let storage = world(store.clone(), service.clone(), files.clone());
 
@@ -2863,6 +2941,7 @@ async fn for_boot_needs_a_living_guest_key_for_every_other_account() {
     let row = store.guest(&other_account, agent).await.unwrap().unwrap();
     store
         .put_guest(&GuestRow {
+            key_number: 2,
             expires_at: 1,
             ..row
         })
@@ -2888,6 +2967,16 @@ async fn for_boot_of_an_agent_not_on_the_new_storage_needs_the_card_of_its_owner
         let files = MockAgentFiles::new();
         let account =
             an_agent_in_order(store.clone(), service.clone(), files.clone(), agent, whose).await;
+        store
+            .seen(&Seen {
+                agent,
+                card_id: Some("card-2".into()),
+                state: SeenState::Active,
+                ends_at: None,
+                read_at: 1,
+            })
+            .await
+            .unwrap();
         *files.files.lock().unwrap() = HashMap::new();
         let storage = world(store, service, files);
         let told = storage.for_boot(agent, LI).await.unwrap();
