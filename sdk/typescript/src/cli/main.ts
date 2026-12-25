@@ -101,7 +101,8 @@ INTERACTIVE SHELL (default — no command)
 
 COMMANDS
   doctor           Check every deploy prerequisite (attestor reachable, RPC,
-                   wallet, gas, trust-root ack, sandbox balance). Each failing
+                   wallet, gas, the sandbox provider's version acknowledged —
+                   a deposit payer's, sandbox balance). Each failing
                    item prints a remedy. Exit 0 all green; exit 3 otherwise,
                    carrying the FIRST failing check's code. Diagnostics only:
                    its ack and deposit remedies are transactions you run in
