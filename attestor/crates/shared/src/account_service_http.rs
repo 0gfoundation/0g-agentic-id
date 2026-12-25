@@ -65,6 +65,7 @@ impl HttpAccountService {
     ) -> anyhow::Result<Self> {
         let limits = Limits::default();
         let client = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(limits.connect)
             .build()?;

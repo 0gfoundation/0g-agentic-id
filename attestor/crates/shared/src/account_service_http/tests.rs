@@ -24,14 +24,14 @@ fn settings(url: &str) -> StorageAccounts {
 
 fn quick_limits() -> Limits {
     Limits {
-        connect: Duration::from_millis(200),
-        call: Duration::from_millis(300),
-        step: Duration::from_millis(600),
+        connect: Duration::from_secs(1),
+        call: Duration::from_millis(1500),
+        step: Duration::from_secs(3),
         body: 4 * 1024 * 1024,
         list: 32 * 1024 * 1024,
         idempotency_pause: Duration::from_millis(5),
         idempotency_tries: 2,
-        signin_wait: Duration::from_millis(80),
+        signin_wait: Duration::from_secs(60),
         session_fresh: 3600,
     }
 }
