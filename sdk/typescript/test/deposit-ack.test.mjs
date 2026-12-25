@@ -178,6 +178,23 @@ test('an explicit componentAppIds wins over the field on both ways', async () =>
   });
 });
 
+test('components() keeps describing all three apps, whatever the way or the field', async () => {
+  await withServer({ field: ['app-sandbox'] }, async (s) => {
+    const { ag } = agAt(s.port);
+    ag['ctx'].publicClient.readContract = async ({ functionName, args }) => {
+      if (functionName === 'getAppInfo') {
+        return { composeHash: '0x' + '11'.repeat(32), volumesHash: '0x' + '22'.repeat(32), imageHashes: [], owner: OWNER.address, registeredAt: 1n };
+      }
+      if (functionName === 'getAckVersion') return 1n;
+      if (functionName === 'getNodeList') return [];
+      if (functionName === 'isAcknowledged') return false;
+      throw new Error(`unexpected read ${functionName} ${args?.join(',')}`);
+    };
+    const listed = await ag.components(OWNER.address);
+    assert.deepEqual(listed.map((c) => c.appId), ['app-attestor', 'app-kms', 'app-sandbox']);
+  });
+});
+
 test('ack(): null when nothing is missing, the missing app written when one is', async () => {
   await withServer({ field: ['app-sandbox'] }, async (s) => {
     const { ag } = agAt(s.port, { acked: (id) => id !== 'app-sandbox' });
