@@ -7,6 +7,7 @@ use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StorageCall {
+    OwnAccount(SealId),
     Look(SealId, Address),
     Open(SealId, Address),
     Accept {
@@ -27,6 +28,7 @@ pub enum StorageCall {
 }
 
 pub struct MockAgentStorage {
+    pub own: Mutex<Option<OwnAccount>>,
     pub view: Mutex<StorageView>,
     pub boot: Mutex<Option<StorageAccess>>,
     pub merge: Mutex<Option<StorageAccess>>,
@@ -40,6 +42,7 @@ impl MockAgentStorage {
     /// Agents that store as before.
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            own: Default::default(),
             view: Mutex::new(StorageView {
                 account: None,
                 state: CardStanding::None,
@@ -89,6 +92,12 @@ impl MockAgentStorage {
 
 #[async_trait]
 impl AgentStorage for MockAgentStorage {
+    async fn own_account(&self, agent: SealId) -> Result<Option<OwnAccount>, StorageError> {
+        self.take("own_account", StorageCall::OwnAccount(agent))
+            .await?;
+        Ok(self.own.lock().unwrap().clone())
+    }
+
     async fn look(&self, agent: SealId, owner: Address) -> Result<StorageView, StorageError> {
         self.take("look", StorageCall::Look(agent, owner)).await?;
         Ok(self.view.lock().unwrap().clone())
