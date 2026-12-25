@@ -825,12 +825,6 @@ function factLines(p: PendingCredentialRequest): string[] {
   return out;
 }
 
-/**
- * A URL that came from the agent, as one word of a line the owner may paste
- * into any shell: only letters, digits and signs that no shell reads as its
- * own (cmd fills in %NAME% and PowerShell hands & to a .cmd file, both also
- * between quotes). `<mcp-url>` for every other address.
- */
 export function urlWord(raw: unknown): string {
   const href = hrefOf(raw);
   return href !== undefined && /^https:\/\/[a-z0-9.-]+(:\d+)?\/[a-z0-9\-._~:/?=+,;@]*$/i.test(href) ? `"${href}"` : '<mcp-url>';
@@ -844,10 +838,8 @@ function hrefOf(raw: unknown): string | undefined {
   }
 }
 
-/** Whether two addresses are one, however they are written (a missing slash, a capital in the host). */
 export const isSameUrl = (a: unknown, b: unknown): boolean => a === b || (hrefOf(a) !== undefined && hrefOf(a) === hrefOf(b));
 
-/** What the set holds under each name: the address of a connection, or '' for another kind of credential. */
 export type StoredAddresses = ReadonlyMap<string, string>;
 
 const isRenewal = (p: PendingCredentialRequest): boolean => p.facts?.source === 'sealed';
@@ -857,18 +849,11 @@ const isElsewhere = (p: PendingCredentialRequest, stored?: StoredAddresses): boo
 
 const isTaken = (p: PendingCredentialRequest, stored?: StoredAddresses): boolean => !isRenewal(p) && stored?.get(p.name) === '';
 
-/** Read only when a request names an address: undefined when the set could not be read. */
 async function storedAddresses(cred: AgenticID['credentials'], sealId: Hash, list: PendingCredentialRequest[]): Promise<StoredAddresses | undefined> {
   if (!list.some((p) => p.op === 'login' && !isRenewal(p))) return undefined;
   return cred.get(sealId).then(({ definitions }) => new Map(definitions.map((d) => [d.name, d.mcp?.url ?? ''])), () => undefined);
 }
 
-/**
- * The line that answers a login request. A login sealed asks to renew, and one
- * the agent asks for at the address it is connected to, is connected as the
- * owner defined it: by its name alone. The agent's address is offered only
- * when nothing is stored under that name, because connecting replaces it.
- */
 function connectHint(p: PendingCredentialRequest, stored?: StoredAddresses): string {
   if (isTaken(p, stored)) return `deny ${printable(p.auth_req_id.slice(0, 10))}`;
   if (isRenewal(p) || (stored?.has(p.name) && !isElsewhere(p, stored))) return `connect ${p.name}`;

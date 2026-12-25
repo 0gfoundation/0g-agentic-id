@@ -451,7 +451,6 @@ async function safely<T>(f: () => T | Promise<T>): Promise<T | undefined> {
   }
 }
 
-/** The owner's wallet, handed to a write by a client that works under a login. */
 export interface CredentialSetSigner {
   walletClient: WalletClient;
   account: Account;
@@ -459,13 +458,10 @@ export interface CredentialSetSigner {
 
 export interface CredentialWriteOpts {
   agentUrl?: string;
-  /** Under a login: signs the set, which only the owner may; the login signs the requests. */
   wallet?: CredentialSetSigner;
-  /** `false`: store the set only; {@link CredentialsApi.apply} hands it to the running agent. */
   push?: boolean;
 }
 
-/** What a running agent did with a set: the entries it left out, each with its reason. */
 export interface AppliedSet {
   applied: boolean;
   skipped: Record<string, string>;
@@ -697,13 +693,6 @@ export class CredentialsApi {
     return { version, ...(await this.handOver(sealId, doc, opts)) };
   }
 
-  /**
-   * Hand the stored set to the running agent, once more when it did not take
-   * it with the change. `applied` is false when the agent does not run: it
-   * loads the set at its next start. Throws when a running agent refuses it.
-   * A runtime from before logins (0.7.0) takes a set from the owner only:
-   * `wallet` signs that one request.
-   */
   async apply(sealId: Hash, opts?: { agentUrl?: string; wallet?: CredentialSetSigner }): Promise<AppliedSet> {
     this.admit('apply', sealId);
     const wallet = opts?.wallet && this.requireSetSigner(opts.wallet);
@@ -711,7 +700,6 @@ export class CredentialsApi {
     return document ? this.push(sealId.toLowerCase() as Hash, document, opts?.agentUrl, wallet) : NOT_APPLIED;
   }
 
-  /** The push that follows a stored change: a refusal is told, not thrown, since the change stands. */
   private async handOver(sealId: Hash, doc: CredentialDocument, opts?: CredentialWriteOpts): Promise<AppliedSet & { pushWarning?: string }> {
     if (opts?.push === false) return NOT_APPLIED;
     return this.push(sealId, doc, opts?.agentUrl).catch((e: unknown) => ({ ...NOT_APPLIED, pushWarning: String(e instanceof Error ? e.message : e) }));
@@ -1038,7 +1026,6 @@ export class CredentialsApi {
     const r = await this.sealRequest(sealId, base, '0GSealCredentials', '/_seal/credentials', JSON.stringify(doc), wallet);
     if (!r.ok) throw Object.assign(new Error(`push to the running agent failed: HTTP ${r.status} ${plainText(await r.text().catch(() => ''))}`), { status: r.status });
     const { version, skipped } = (await r.json().catch(() => ({}))) as { version?: number; skipped?: Record<string, string> | null };
-    // sealed names the version it loaded; an answer that does not is not sealed's.
     if (version !== doc.set.version) throw new Error(`push to the running agent failed: its answer names version ${plainText(String(version))}, not ${doc.set.version}`);
     return { applied: true, skipped: Object.fromEntries(Object.entries(skipped ?? {}).map(([name, why]) => [plainText(name), plainText(String(why))])) };
   }
