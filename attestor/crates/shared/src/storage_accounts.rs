@@ -15,6 +15,8 @@ mod rows;
 mod settle;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod rule_tests;
 
 pub use checks::AccountStorage;
 

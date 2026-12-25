@@ -522,7 +522,7 @@ const KEYS: settle::KeySource = settle::KeySource {
 const WANG: Address = Address::repeat_byte(0x21);
 const LI: Address = Address::repeat_byte(0x22);
 
-async fn put_row(
+pub(super) async fn put_row(
     store: &dyn StorageStore,
     agent: SealId,
     account: Option<&str>,
@@ -1024,7 +1024,7 @@ fn settings() -> crate::config::StorageAccounts {
     }
 }
 
-fn world(
+pub(super) fn world(
     store: Arc<MemoryStorageStore>,
     service: Arc<MockAccountService>,
     files: Arc<MockAgentFiles>,
