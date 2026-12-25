@@ -36,7 +36,7 @@ where `<what>` is `read`, `open` or `accept-<id of the offer>`. A captured reque
 | `ending` | Its giver ended it, or has no money left (`paid_until`): nothing can be read or written until they pay again. |
 | `unpaid` | Nobody pays (`kept_until`): from then on the storage service may erase. |
 
-An owner confirms a card at the 0G account service itself (`account_url`, signing in at `signin_domain`), or a client signs in and offers with the wallet. Until the account team publishes the confirmation page, only a Node client does it without a question in between: sign in, offer, `accept` here, forget the session. The giver ends or changes a card at their own account; there is no route for it here.
+An owner confirms a card at the 0G account service itself (`account_url`, signing in at `signin_domain`), or a client signs in and offers with the wallet. There is no page yet on which a giver confirms a card, so `confirm_url` in `/config` is null; until there is one, only a Node client does it without a question in between: sign in, offer, `accept` here, forget the session. The giver ends or changes a card at their own account; there is no route for it here.
 
 ## What changes for a start
 
