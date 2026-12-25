@@ -513,8 +513,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_long_list_of_files_is_not_too_much_for_the_door() {
         let w = world();
-        w.storage.own.lock().unwrap().as_mut().unwrap().max_bytes = u64::MAX;
-        let files: Vec<_> = (0..25_000).map(|n| json!({"account": "own", "hash": keccak256(n.to_string()), "size": 1})).collect();
+        let account = "3b9f6c1e-0000-4000-8000-000000000001";
+        *w.storage.own.lock().unwrap() = Some(OwnAccount {
+            account: account.into(),
+            max_bytes: u64::MAX,
+        });
+        let files: Vec<_> = (0..attestor_shared::commits::MAX_FILES)
+            .map(|n| json!({"account": account, "hash": keccak256(n.to_string()), "size": 1}))
+            .collect();
         let mut p = payload("a", &[]);
         p["files"] = json!(files);
         assert!(p.to_string().len() > 2 << 20, "larger than what the other routes take");
